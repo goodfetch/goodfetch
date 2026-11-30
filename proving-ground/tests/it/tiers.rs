@@ -181,3 +181,25 @@ fn a_guarded_lists_api_answers_only_the_pinned_browser() {
         ((403, false), (403, false), 6)
     );
 }
+
+/// `/cross-host-refused` serves a page whose inline script fetches the
+/// Proving ground's watched target on loopback (a refused cross-host
+/// address) and writes the fetch outcome into `p.fetch-result` (#1776).
+#[test]
+fn the_cross_host_refused_page_fetches_the_watched_target() {
+    let proving_ground = ProvingGround::start(SEED);
+    let target = proving_ground.target();
+    let answer = proving_ground.get(&proving_ground.url("tiers.test", "/cross-host-refused"));
+
+    assert_eq!(
+        (
+            answer.status,
+            answer.body.contains("<h1>cross-host-refused</h1>"),
+            answer
+                .body
+                .contains(&format!("data-target=\"http://{target}/cross-host\"")),
+            answer.body.contains("fetch("),
+        ),
+        (200, true, true, true)
+    );
+}

@@ -42,8 +42,9 @@ pub enum Refusal {
     TargetGone,
     /// The URL is not one the browser can navigate to.
     InvalidUrl,
-    /// The execution context the command named is gone with its document,
-    /// such as after a navigation: a world made in it must be made again.
+    /// The execution context or remote-object handle the command named is
+    /// gone, such as after a navigation or release: a world or handle made
+    /// in it must be made again.
     ContextGone,
     /// A message this table does not know yet: logged at `warn`, and the
     /// call that met it raises its own generic code (ADR 0127).
@@ -103,7 +104,7 @@ pub enum Failure {
 
 /// The messages the browser refuses with, each with its meaning. Chromium's
 /// texts, as its protocol handlers word them.
-const REFUSALS: [(&str, Refusal); 8] = [
+const REFUSALS: [(&str, Refusal); 9] = [
     ("Target closed", Refusal::TargetGone),
     ("Session with given id not found", Refusal::TargetGone),
     ("No target with given id found", Refusal::TargetGone),
@@ -115,6 +116,7 @@ const REFUSALS: [(&str, Refusal); 8] = [
     ),
     ("Execution context was destroyed", Refusal::ContextGone),
     ("Inspected target navigated or closed", Refusal::ContextGone),
+    ("Could not find object with given id", Refusal::ContextGone),
 ];
 
 impl Failure {

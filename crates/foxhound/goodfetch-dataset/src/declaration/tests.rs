@@ -108,3 +108,81 @@ fn a_run_file_no_crawl_wrote_declares_no_dataset() {
         (0, "dataset_unknown")
     );
 }
+
+/// Top-level fields starting with `#` are reserved for the engine (such as
+/// an Export's `#wall` marker) and refused with `record_invalid`, one issue
+/// per such field, for Datasets with or without a schema, with zero deep
+/// copies and zero validator builds. A `#` inside a field name (`a#b`) or
+/// inside a nested object is accepted.
+#[test]
+fn top_level_hash_fields_are_refused_in_place_while_inner_and_nested_hashes_hold() {
+    let datasets = declared();
+    let work = CountedWork::default();
+
+    // Accepted: `#` inside a top-level name and `#` in a nested object's field.
+    datasets
+        .check_pushed(
+            "books",
+            vec![data(&json!({
+                "title": "Dune",
+                "a#b": 1,
+                "nested": { "#wall": true, "#other": "ok" }
+            }))],
+            &work,
+        )
+        .unwrap();
+    datasets
+        .check_pushed(
+            "free",
+            vec![data(&json!({
+                "a#b": 1,
+                "nested": { "#wall": true }
+            }))],
+            &work,
+        )
+        .unwrap();
+
+    // Refused on a Dataset with a schema (including multiple `#`-prefixed fields).
+    let with_schema = datasets
+        .check_pushed(
+            "books",
+            vec![data(&json!({
+                "title": "Dune",
+                "#wall": { "kind": "paywall" },
+                "#meta/a~b": 1
+            }))],
+            &work,
+        )
+        .unwrap_err();
+    assert_eq!(with_schema.error.code(), "record_invalid");
+    assert_eq!(with_schema.staged.records(), []);
+    let issues = with_schema.error.details().unwrap()["records"][0]["issues"]
+        .as_array()
+        .unwrap();
+    let paths: Vec<&str> = issues
+        .iter()
+        .map(|issue| issue["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, vec!["/#meta~1a~0b", "/#wall"]);
+
+    // Refused on a Dataset without a schema, via both `check_pushed` and `check`.
+    let without_schema = datasets
+        .check_pushed("free", vec![data(&json!({ "#wall": "custom" }))], &work)
+        .unwrap_err();
+    assert_eq!(without_schema.error.code(), "record_invalid");
+    assert_eq!(without_schema.staged.records(), []);
+    let issues = without_schema.error.details().unwrap()["records"][0]["issues"]
+        .as_array()
+        .unwrap();
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0]["path"], "/#wall");
+
+    let via_check = datasets
+        .check(vec![pushed("free", &json!({ "#wall": "custom" }))], &work)
+        .unwrap_err();
+    assert_eq!(via_check.code(), "record_invalid");
+
+    // Shared paths (ADR 0140): 0 validator builds, 0 deep copies, 2 schema validations.
+    assert_eq!(counted(&work), (0, 2));
+    assert_eq!(work.read(Row::RecordDeepCopies), 0);
+}

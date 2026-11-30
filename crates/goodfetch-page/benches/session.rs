@@ -22,8 +22,10 @@
 //! kind: C3's units. The actions on a page come after its reads, so no
 //! gesture falls in a read's window.
 //!
-//! C2's reads are locator waits the browser answers as ready at once, each one
-//! engine read, done once the Session's work after each navigation ended: the
+//! C2's reads are locator waits the browser answers as ready at once and
+//! isolated-world `page.evaluate` calls running in the page-functions world
+//! kept per frame and document with its walker installed once per context
+//! (C2-4), done once the Session's work after each navigation ended: the
 //! rows of [`READ_ROWS`] are what those reads counted, never the reads a
 //! navigation judges its document with, which are C4's outcome. After them the
 //! program reads each document's formats once, a serialization of the page
@@ -345,6 +347,18 @@ pub(crate) struct Counted {
     pub(crate) documents: u64,
     /// The commands the browser read while the program read.
     pub(crate) read_commands: u64,
+    /// The isolated-world `page.evaluate` calls the browser answered by
+    /// walker handle (C2-4).
+    pub(crate) isolated_evaluates: u64,
+    /// The `Page.createIsolatedWorld` commands for `"goodfetch-page-functions"`
+    /// across the Session: one per document and frame, never per call (C2-4).
+    pub(crate) isolated_world_creations: u64,
+    /// The one-time walker-handle installations (`returnByValue: false`) in
+    /// the page-functions world: one per context, never per call (C2-4).
+    pub(crate) walker_installs: u64,
+    /// The `Runtime.callFunctionOn` commands carrying `walk.js`'s source:
+    /// only the one-time installations, never a handle call (C2-4).
+    pub(crate) walker_source_sends: u64,
     /// The serializations of the page the browser answered while the
     /// program read its formats, each one `DOM.getOuterHTML`.
     pub(crate) serializations: u64,
@@ -385,6 +399,8 @@ pub(crate) struct Counted {
     pub(crate) frames: u64,
     /// Its Counted work.
     pub(crate) work: CountedWork,
+    /// The `response.encoding` each `page.goto` returned (Borrowed browser).
+    pub(crate) encodings: Vec<Option<String>>,
     /// What [`READ_ROWS`], [`SERIALIZATION_ROWS`], [`FIELD_READ_ROWS`] and
     /// [`ACTION_ROWS`] counted while the program read.
     during_reads: BTreeMap<&'static str, u64>,
@@ -416,6 +432,14 @@ struct Reading {
     commands: AtomicU64,
     /// The document and frame of each world a call ran in.
     documents: Mutex<BTreeSet<(String, String)>>,
+    /// Isolated-world `page.evaluate` handle calls answered by the browser.
+    isolated_evaluates: AtomicU64,
+    /// `Page.createIsolatedWorld` commands for `"goodfetch-page-functions"`.
+    isolated_world_creations: AtomicU64,
+    /// One-time walker-handle installations (`returnByValue: false`).
+    walker_installs: AtomicU64,
+    /// `Runtime.callFunctionOn` calls carrying `walk.js`'s source.
+    walker_source_sends: AtomicU64,
     /// Whether the program reads a page's formats now.
     serializing: AtomicBool,
     /// The serializations answered while it read formats.
@@ -461,12 +485,15 @@ impl Reading {
     }
 }
 
-/// The browser's one page: its frame's document, by its loader, and each
-/// isolated world it made, by its context, with the document it was made in.
+/// The browser's one page: its frame's document, by its loader, each
+/// isolated world it made, by its context, with the document it was made in,
+/// and each installed page-function walker handle (`objectId`), with its
+/// frame, document loader, and context.
 #[derive(Default)]
 pub(crate) struct Page {
     loader: String,
     worlds: BTreeMap<u64, (String, String)>,
+    walkers: BTreeMap<String, (String, String, u64)>,
 }
 
 impl Page {
@@ -805,10 +832,7 @@ pub(crate) fn answered(
             (json!({ "executionContextId": context }), Vec::new())
         }
         "Page.addScriptToEvaluateOnNewDocument" => (json!({ "identifier": "script" }), Vec::new()),
-        "Runtime.callFunctionOn" => {
-            gone(page, &params["executionContextId"])?;
-            called(params, &page.loader)
-        }
+        "Runtime.callFunctionOn" => call_function_on(params, page)?,
         "Runtime.evaluate" => {
             gone(page, &params["contextId"])?;
             let expression = params["expression"].as_str().unwrap_or_default();
@@ -863,6 +887,46 @@ fn gone(page: &Page, context: &Value) -> Result<(), Value> {
     Ok(())
 }
 
+/// Answers `Runtime.callFunctionOn` on `page`: handle calls on an installed
+/// walker, one-time walker installations (`returnByValue: false`), or guard/
+/// engine reads on an execution context.
+fn call_function_on(params: &Value, page: &mut Page) -> Result<(Value, Vec<Value>), Value> {
+    if let Some(object_id) = params["objectId"].as_str() {
+        gone_walker(page, object_id)?;
+        return Ok((
+            json!({ "result": { "type": "object", "value": { "value": "ok" } } }),
+            Vec::new(),
+        ));
+    }
+    gone(page, &params["executionContextId"])?;
+    if params["returnByValue"] == json!(false) {
+        let context = params["executionContextId"].as_u64().unwrap_or(0);
+        let (frame, loader) = page
+            .worlds
+            .get(&context)
+            .cloned()
+            .unwrap_or_else(|| (FRAME.to_owned(), page.loader.clone()));
+        let handle = format!("walker-{}", page.walkers.len() + 1);
+        page.walkers
+            .insert(handle.clone(), (frame, loader, context));
+        return Ok((
+            json!({ "result": { "type": "object", "objectId": handle } }),
+            Vec::new(),
+        ));
+    }
+    Ok(called(params, &page.loader))
+}
+
+/// The browser's error for a call on `object_id`, a walker handle of a
+/// document `page` no longer shows: an earlier document's handle is gone.
+fn gone_walker(page: &Page, object_id: &str) -> Result<(), Value> {
+    let walker = page.walkers.get(object_id);
+    if walker.is_none_or(|(_, loader, _)| *loader != page.loader) {
+        return Err(json!({ "code": -32000, "message": "Cannot find context with specified id" }));
+    }
+    Ok(())
+}
+
 /// What a function called in an isolated world of `document` answers, and
 /// the events it sends: the guard's check finds its target ready at once, its
 /// disarm says the gesture landed, a locator wait finds its state at once, the
@@ -909,18 +973,27 @@ fn called(params: &Value, document: &str) -> (Value, Vec<Value>) {
     if WAITED.contains(&argument["action"].as_str().unwrap_or_default()) {
         return (value(json!({ "state": "ready" })), Vec::new());
     }
+    let consent = document == CONSENT_PAGE;
     if function.contains("function pageCheck(") {
         let matches = argument["matches"].as_array().map_or(0, Vec::len);
         let found = vec![true; matches];
+        let stands = if argument["check_consent"] == json!(true) && consent {
+            "settled"
+        } else {
+            "none"
+        };
+        let encoding = (argument["read_encoding"] == json!(true)).then_some("UTF-8");
         return (
-            value(json!({ "found": found, "password": false, "robots": [] })),
+            value(json!({
+                "markers": [],
+                "found": found,
+                "password": false,
+                "robots": [],
+                "consent": stands,
+                "encoding": encoding,
+            })),
             Vec::new(),
         );
-    }
-    let consent = document == CONSENT_PAGE;
-    if function.starts_with("function detecting(") {
-        let stands = if consent { "settled" } else { "none" };
-        return (value(json!(stands)), Vec::new());
     }
     if function.starts_with("function start(") {
         let context = params["executionContextId"].clone();
@@ -1233,6 +1306,56 @@ impl Screencast {
     }
 }
 
+/// Records the browser's read, isolated page-function, format, field, and
+/// guard check counts for one incoming CDP command.
+fn record_reading(method: &str, params: &Value, page: &Page, counts: &Heard) {
+    let reading = &counts.reading;
+    if method == "Page.createIsolatedWorld"
+        && params["worldName"].as_str() == Some("goodfetch-page-functions")
+    {
+        reading
+            .isolated_world_creations
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    if method == "Runtime.callFunctionOn" {
+        let function = params["functionDeclaration"].as_str().unwrap_or_default();
+        if function.contains("async function walk(") {
+            reading.walker_source_sends.fetch_add(1, Ordering::Relaxed);
+        }
+        if params["returnByValue"] == json!(false) {
+            reading.walker_installs.fetch_add(1, Ordering::Relaxed);
+        } else if params["objectId"].is_string() {
+            reading.isolated_evaluates.fetch_add(1, Ordering::Relaxed);
+        }
+        if function == CHECK && !reading.now.load(Ordering::Relaxed) {
+            counts.checks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    reading.formats_and_fields(method, params);
+    if reading.now.load(Ordering::Relaxed) {
+        reading.commands.fetch_add(1, Ordering::Relaxed);
+        if method == "Runtime.callFunctionOn" {
+            reading.calls.fetch_add(1, Ordering::Relaxed);
+            let document = params["executionContextId"]
+                .as_u64()
+                .and_then(|context| page.worlds.get(&context).cloned())
+                .or_else(|| {
+                    params["objectId"]
+                        .as_str()
+                        .and_then(|id| page.walkers.get(id))
+                        .map(|(frame, loader, _)| (frame.clone(), loader.clone()))
+                });
+            if let Some(document) = document {
+                reading
+                    .documents
+                    .lock()
+                    .expect("invariant: no holder panics")
+                    .insert(document);
+            }
+        }
+    }
+}
+
 /// The browser: reads each command of its one connection, does `plant`,
 /// answers at once, until the engine closes it or asks it to close. Each
 /// event a command on a page's session leads to goes on that session.
@@ -1266,28 +1389,7 @@ async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>) {
             if method == "Page.navigate" && !on_background {
                 counts.navigations.fetch_add(1, Ordering::Relaxed);
             }
-            let reading = &counts.reading;
-            if method == "Runtime.callFunctionOn"
-                && command["params"]["functionDeclaration"].as_str() == Some(CHECK)
-                && !reading.now.load(Ordering::Relaxed)
-            {
-                counts.checks.fetch_add(1, Ordering::Relaxed);
-            }
-            reading.formats_and_fields(method, &command["params"]);
-            if reading.now.load(Ordering::Relaxed) {
-                reading.commands.fetch_add(1, Ordering::Relaxed);
-                if method == "Runtime.callFunctionOn" {
-                    reading.calls.fetch_add(1, Ordering::Relaxed);
-                    let context = command["params"]["executionContextId"].as_u64();
-                    if let Some(document) = context.and_then(|context| page.worlds.get(&context)) {
-                        reading
-                            .documents
-                            .lock()
-                            .expect("invariant: no holder panics")
-                            .insert(document.clone());
-                    }
-                }
-            }
+            record_reading(method, &command["params"], &page, &counts);
         }
         if let Some(plant) = &plant {
             plant();
@@ -1441,6 +1543,64 @@ impl Client {
             .write_all(&line)
             .await
             .expect("invariant: the engine reads its Connection");
+    }
+
+    /// Subscribes to `engine.system_info` and waits for a governor sample
+    /// whose `memory.browsers` is at least `min_bytes`, then cancels the
+    /// subscription so later calls see no leftover event notifications.
+    #[cfg(test)]
+    async fn wait_for_browser_sample(&mut self, min_bytes: u64) -> u64 {
+        let id = self
+            .start("events.subscribe", &json!({ "system_info": true }))
+            .await;
+        self.write(&json!({
+            "jsonrpc": "2.0",
+            "method": "$/credit",
+            "params": { "id": id, "credits": 1 },
+        }))
+        .await;
+        let measured = loop {
+            let line = self
+                .lines
+                .next_line()
+                .await
+                .expect("invariant: the engine's lines read")
+                .expect("invariant: the engine sends the governor sample");
+            let message: Value =
+                serde_json::from_str(&line).expect("invariant: the engine writes JSON");
+            assert!(
+                message.get("error").is_none(),
+                "events.subscribe failed: {message}"
+            );
+            if message["method"] != "$/events" {
+                continue;
+            }
+            let browsers = message["params"]["events"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|event| event["event"] == "engine.system_info")
+                .and_then(|event| event["data"]["memory"]["browsers"].as_u64());
+            if let Some(browsers) = browsers
+                && browsers >= min_bytes
+            {
+                break browsers;
+            }
+            self.write(&json!({
+                "jsonrpc": "2.0",
+                "method": "$/credit",
+                "params": { "id": id, "credits": 1 },
+            }))
+            .await;
+        };
+        self.write(&json!({
+            "jsonrpc": "2.0",
+            "method": "$/cancel",
+            "params": { "id": id },
+        }))
+        .await;
+        let _ = self.answer(id).await;
+        measured
     }
 
     /// Closes its end and waits for the engine to close its own.
@@ -1607,9 +1767,10 @@ async fn program(
     (heard, work): (&Heard, &CountedWork),
     (during_reads, by_fields): (&mut BTreeMap<&'static str, u64>, &mut ByFields),
     watch: Option<oneshot::Sender<Watch>>,
-) -> (BTreeMap<&'static str, u64>, u64) {
+) -> (BTreeMap<&'static str, u64>, u64, Vec<Option<String>>) {
     client.start_run(settings).await;
     let mut attempts = BTreeMap::new();
+    let mut encodings = Vec::new();
     if browsers == Browsers::Pool {
         // Every page opens in the one Session `pooled` names.
         for url in PAGES {
@@ -1631,7 +1792,7 @@ async fn program(
                 )
                 .await;
         }
-        return (attempts, 1);
+        return (attempts, 1, encodings);
     }
     let session = client
         .call(
@@ -1674,12 +1835,17 @@ async fn program(
         quiet(&heard.units, work).await;
     }
     for url in PAGES {
-        client
+        let navigated = client
             .call(
                 "page.goto",
                 &json!({ "page_id": opened["page_id"], "url": url }),
             )
             .await;
+        encodings.push(
+            navigated["response"]["encoding"]
+                .as_str()
+                .map(str::to_owned),
+        );
         quiet(&heard.units, work).await;
         on_page(
             client,
@@ -1689,20 +1855,22 @@ async fn program(
         )
         .await;
     }
-    (attempts, 1)
+    (attempts, 1, encodings)
 }
 
 /// What [`FIELD_READ_ROWS`] counted and the commands the browser read over
 /// the `page.read` calls of each number of fields, over all documents.
 type ByFields = BTreeMap<usize, (u64, u64)>;
 
-/// What the program does on the page `page_id` once it shows `url`: reads
-/// its document [`READS`] times once the navigation's own work ended,
-/// adding what [`READ_ROWS`] counted meanwhile to `during_reads`, then its
-/// formats once, adding what [`SERIALIZATION_ROWS`] counted, then its
-/// fields once at each of [`FIELD_COUNTS`], adding what
-/// [`FIELD_READ_ROWS`] counted to `during_reads` and, by the number of
-/// fields, to `by_fields`, then, on each
+/// What the program does on the page `page_id` once it shows `url`: runs one
+/// warmup isolated `page.evaluate` to create the document's page-functions
+/// world and install its walker handle, then reads its document [`READS`]
+/// times via `locator.wait_for` and [`READS`] times via isolated
+/// `page.evaluate` once the navigation's own work ended, adding what
+/// [`READ_ROWS`] counted meanwhile to `during_reads`, then its formats once,
+/// adding what [`SERIALIZATION_ROWS`] counted, then its fields once at each
+/// of [`FIELD_COUNTS`], adding what [`FIELD_READ_ROWS`] counted to
+/// `during_reads` and, by the number of fields, to `by_fields`, then, on each
 /// page but the Consent prompt's, clicks, fills and presses, adding each
 /// to `attempts`: the prompt's page is C4's, and its runner's work no
 /// action's.
@@ -1716,6 +1884,11 @@ async fn on_page(
         &mut BTreeMap<&'static str, u64>,
     ),
 ) {
+    // First isolated `page.evaluate` in this document: creates the
+    // page-functions isolated world once for this document and installs the
+    // walker handle once for this context (C2-4).
+    evaluate_isolated(client, page_id).await;
+    quiet(&heard.units, work).await;
     let locator = json!({ "page_id": page_id, "selector": FIELD });
     let before = READ_ROWS.map(|row| work.read(row));
     let actions_before = ACTION_ROWS.map(|row| work.read(row));
@@ -1730,6 +1903,9 @@ async fn on_page(
                 }),
             )
             .await;
+    }
+    for _ in 0..READS {
+        evaluate_isolated(client, page_id).await;
     }
     quiet(&heard.units, work).await;
     heard.reading.now.store(false, Ordering::Relaxed);
@@ -1802,6 +1978,20 @@ async fn on_page(
             *attempts.entry(kind).or_insert(0) += 1;
         }
     }
+}
+
+/// Runs one isolated-world `page.evaluate` on `page_id` (C2-4).
+async fn evaluate_isolated(client: &mut Client, page_id: &Value) {
+    client
+        .call(
+            "page.evaluate",
+            &json!({
+                "page_id": page_id,
+                "function": "() => 'ok'",
+                "world": "isolated",
+            }),
+        )
+        .await;
 }
 
 /// `count` fields as `page.read` takes them: a heading, then for twenty
@@ -1914,6 +2104,7 @@ fn pooled(name: &str) -> PooledSession {
         address_ordinal: None,
         proxy_kind: None,
         place: HeldPlace::default(),
+        local_cdp: None,
     }
 }
 
@@ -1961,6 +2152,7 @@ fn pool_pages(pages: &PoolPages) -> Contribution {
                         headers: None,
                         body: None,
                         bypass_cache: false,
+                        filter_lists_off: false,
                     };
                     let pooled = pooled(params["pooled"].as_str().unwrap_or(POOLED));
                     let (page_id, _) = pages.open(&run_id, &pooled, own, &context).await?;
@@ -2084,7 +2276,7 @@ pub(crate) fn counted(
         .enable_all()
         .build()
         .expect("invariant: the runtime starts");
-    let ((attempts, sessions_opened), frames) = runtime.block_on(async {
+    let ((attempts, sessions_opened, encodings), frames) = runtime.block_on(async {
         let (listener, cdp_url) = devtools_listener().await;
         let (daemon_listener, dialer) = in_memory_daemon(SOCKET);
         let (live_view_listener, live_view_dialer) = in_memory_daemon("b2-daemon-address");
@@ -2143,17 +2335,15 @@ pub(crate) fn counted(
         reads: reading.calls.load(Ordering::Relaxed),
         documents: reading.documents(),
         read_commands: reading.commands.load(Ordering::Relaxed),
+        isolated_evaluates: reading.isolated_evaluates.load(Ordering::Relaxed),
+        isolated_world_creations: reading.isolated_world_creations.load(Ordering::Relaxed),
+        walker_installs: reading.walker_installs.load(Ordering::Relaxed),
+        walker_source_sends: reading.walker_source_sends.load(Ordering::Relaxed),
         serializations: reading.serializations.load(Ordering::Relaxed),
         serialization_commands: reading.serialization_commands.load(Ordering::Relaxed),
         field_reads: reading.field_reads.load(Ordering::Relaxed),
-        field_read_commands: by_fields
-            .iter()
-            .map(|(count, (_, commands))| (*count, *commands))
-            .collect(),
-        field_rows: by_fields
-            .into_iter()
-            .map(|(count, (rows, _))| (count, rows))
-            .collect(),
+        field_read_commands: by_fields.iter().map(|(c, (_, n))| (*c, *n)).collect(),
+        field_rows: by_fields.into_iter().map(|(c, (r, _))| (c, r)).collect(),
         pages_opened: heard.pages.load(Ordering::Relaxed),
         sessions_opened,
         requests,
@@ -2165,6 +2355,7 @@ pub(crate) fn counted(
         signed: heard.units.signed.load(Ordering::Relaxed),
         frames,
         work,
+        encodings,
         during_reads,
     }
 }
@@ -2237,6 +2428,100 @@ pub(crate) fn alive_around_a_recycle(home: &Path, metrics: Metrics) -> (u64, u64
         };
         engine_ended.expect("invariant: the engine got its Connection");
         alive
+    })
+}
+
+/// Runs a browser pool against a governor reading `proc`, a stand-in `/proc`
+/// directory, for a scripted browser process `browser_pid` (not in the real
+/// `/proc`), with `memory_cap`: opens page 1, waits for a sample below the
+/// cap, opens page 2 (staying in browser 1), calls `grow_memory` to raise
+/// the browser's footprint in the stand-in `/proc` above `memory_cap`, waits
+/// for the governor sample to read at least `min_grown_bytes`, then opens
+/// page 3 (moving to browser 2). Returns `(browsers_before_growth,
+/// browsers_after_growth, pool_walks)`.
+#[cfg(test)]
+pub(crate) fn recycle_on_governor_sample(
+    home: &Path,
+    proc: std::path::PathBuf,
+    browser_pid: u32,
+    memory_cap: u64,
+    min_grown_bytes: u64,
+    grow_memory: impl FnOnce(),
+) -> (usize, usize, u64) {
+    let metrics = Metrics::none();
+    let work = metrics.counted_work().clone();
+    let settings = Map::from_iter([
+        (
+            "egress".to_owned(),
+            json!({ "private_ranges": [PAGES_RANGE] }),
+        ),
+        (
+            "governor".to_owned(),
+            json!({ "browser": { "memory_cap": memory_cap } }),
+        ),
+    ]);
+    let (launcher, mut started) = Launcher::scripted(Some(browser_pid));
+    let engine = engine(metrics, launcher)
+        .with_governor(goodfetch_engine::governor::System::linux_files(proc));
+    let heard = Heard::default();
+    let launched_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let runtime = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: the runtime starts");
+    runtime.block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let count_for_ends = Arc::clone(&launched_count);
+        let served = async {
+            let mut browsers = FuturesUnordered::new();
+            loop {
+                tokio::select! {
+                    pipe = started.next() => match pipe {
+                        Some(pipe) => {
+                            count_for_ends.fetch_add(1, Ordering::SeqCst);
+                            browsers.push(browser(Wire::pipe(pipe), heard.clone(), None));
+                        }
+                        None => break,
+                    },
+                    Some(()) = browsers.next(), if !browsers.is_empty() => {}
+                }
+            }
+            while browsers.next().await.is_some() {}
+        };
+        let client = async {
+            let mut client = Client::connected(&dialer).await;
+            client.start_run(settings).await;
+            let open = |url: &str| json!({ "run_id": RUN, "url": url });
+            client.call(OPEN_POOL_PAGE.name, &open(PAGES[0])).await;
+            // Wait for a governor sample measuring the browser below the cap.
+            client.wait_for_browser_sample(1).await;
+            client.call(OPEN_POOL_PAGE.name, &open(PAGES[1])).await;
+            let before_growth = launched_count.load(Ordering::SeqCst);
+
+            // Raise the stand-in /proc footprint past memory_cap and wait for
+            // the governor sample to observe it.
+            grow_memory();
+            client.wait_for_browser_sample(min_grown_bytes).await;
+            client.call(OPEN_POOL_PAGE.name, &open(PAGES[2])).await;
+            let after_growth = launched_count.load(Ordering::SeqCst);
+            let walks = work.read(Row::PoolWalks);
+            client.close().await;
+            (before_growth, after_growth, walks)
+        };
+        let dependencies = dependencies(home);
+        let ran = async {
+            tokio::join!(
+                engine.run_attached(Network::InMemory(network), dependencies),
+                client,
+            )
+        };
+        tokio::pin!(ran);
+        let (engine_ended, result) = tokio::select! {
+            ran = &mut ran => ran,
+            () = served => ran.await,
+        };
+        engine_ended.expect("invariant: the engine got its Connection");
+        result
     })
 }
 

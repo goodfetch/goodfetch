@@ -233,6 +233,67 @@ async fn fetching(on: &RunIdentity) -> Fetching {
     }
 }
 
+/// Whether a browser can be started for `on` without downloading a missing
+/// build into the Browser cache (ADR 0048; issue 1638).
+///
+/// A scripted launcher is available while its receiver stays open. A Borrowed
+/// browser (`session.source.cdp_url`) needs no cached build. For a local
+/// launch, checks whether the pinned build's executable already exists in the
+/// cache (or an installed distribution browser is present on platforms that
+/// use one) without starting a download or hashing the whole tree.
+pub(crate) async fn is_installed(
+    on: &RunIdentity,
+    (launcher, home, pins): (&Launcher, &Home, &Pins),
+) -> bool {
+    match launcher {
+        Launcher::Scripted(scripted) => !scripted.browsers.is_closed(),
+        Launcher::Executable => {
+            let settings = on.settings().map(RunSettings::resolved);
+            if settings.is_some_and(|resolved| {
+                resolved
+                    .value(&goodfetch_protocol::settings::SESSION_SOURCE)
+                    .get("cdp_url")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some()
+            }) {
+                return true;
+            }
+            let shell = get_or_default::<bool>(settings, &BROWSER_HEADLESS_SHELL);
+            let choice = BrowserChoice::Default;
+            match browser_source(Platform::current(), &choice, &BTreeMap::new()) {
+                BrowserSource::Pinned { name, platform, .. } => {
+                    let name = if shell { CHROME_HEADLESS_SHELL } else { name };
+                    let Some(pinned) = pins.browser(name, platform) else {
+                        return false;
+                    };
+                    let location = CacheLocation::new(
+                        home.root(),
+                        home.browsers_path().map(Path::to_path_buf),
+                    );
+                    let files = location.artifact_files(&pinned.id);
+                    let Some(executable) = executable_in(&files, platform, shell) else {
+                        return false;
+                    };
+                    on.owner().blocking(move || executable.is_file()).await
+                }
+                BrowserSource::Installed { candidates, .. } => {
+                    if shell {
+                        return false;
+                    }
+                    installed_browser(
+                        &on.owner().blocking_threads(),
+                        &choice,
+                        &candidates,
+                        pins.pinned_by.product,
+                    )
+                    .await
+                    .is_ok()
+                }
+            }
+        }
+    }
+}
+
 /// The browser's executable, the build it holds while it runs, and its
 /// kind, as `goodfetch.browser.running`'s `browser` label names it: the
 /// pinned release's headless shell under `browser.headless_shell`, which

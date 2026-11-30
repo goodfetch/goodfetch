@@ -10,6 +10,8 @@ use std::time::Duration;
 use goodfetch_counted_work::{CountedWork, ParsedHtml, Row};
 use url::Url;
 
+use crate::headers::Headers;
+
 /// A document's refresh directive.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Refresh {
@@ -31,12 +33,12 @@ impl Refresh {
     }
 }
 
-/// The refresh directive of the document at `url` with `headers` (names
-/// lower-cased) and `body`, whose `<meta>` is read only when it is HTML;
-/// `None` when it has none that parses.
+/// The refresh directive of the document at `url` with `headers` and `body`,
+/// whose `<meta>` is read only when it is HTML; `None` when it has none that
+/// parses.
 pub(crate) fn directive(
     url: &Url,
-    headers: &[(String, String)],
+    headers: &Headers,
     body: &[u8],
     html: bool,
     work: &CountedWork,
@@ -48,13 +50,10 @@ pub(crate) fn directive(
     in_markup(url, body, work)
 }
 
-/// The first `Refresh` header among `headers` (names lower-cased) of the
-/// document at `url` that parses.
-pub(crate) fn in_header(url: &Url, headers: &[(String, String)]) -> Option<Refresh> {
-    headers
-        .iter()
-        .filter(|(name, _)| name == "refresh")
-        .find_map(|(_, value)| parse(value, url))
+/// The first `Refresh` header among `headers` of the document at `url` that
+/// parses.
+pub(crate) fn in_header(url: &Url, headers: &Headers) -> Option<Refresh> {
+    headers.all("refresh").find_map(|value| parse(value, url))
 }
 
 /// The first `<meta http-equiv="refresh">` outside `<noscript>` of the
@@ -191,7 +190,7 @@ pub fn fuzz_refresh(data: &[u8]) {
     let url = Url::parse("http://fuzz.test/a/b?c").expect("invariant: the URL parses");
     let text = String::from_utf8_lossy(data);
     let _ = parse(&text, &url);
-    let _ = directive(&url, &[], data, true, &CountedWork::default());
+    let _ = directive(&url, &Headers::new(), data, true, &CountedWork::default());
 }
 
 #[cfg(test)]

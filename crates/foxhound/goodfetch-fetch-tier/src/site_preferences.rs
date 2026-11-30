@@ -33,6 +33,7 @@
 //! When a request may start after the robots.txt it read is its caller's
 //! pacing; [`Reading::start_after`] is the part every caller shares.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -43,6 +44,7 @@ use goodfetch_engine::robots_txt::{
     self, Answer, Copies, Fetch, Fetched, Judgment, OwnCopies, Rule,
 };
 use goodfetch_engine::run_identity::RunIdentity;
+use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_engine::settings::Resolved;
 use goodfetch_page::robots_txt::{ProductToken, applicable_groups};
 use goodfetch_protocol::foxhound::outcomes::SkipReason;
@@ -299,6 +301,38 @@ pub enum AfterRobotsTxt {
     Kept,
 }
 
+/// The most unavailable robots.txt locations remembered per Run to avoid
+/// repeating Provenance entries for the same origin (STYLE.md: a collection
+/// that grows with load is bounded).
+const MAX_RECORDED_UNAVAILABLE: usize = 256;
+
+/// Unmarks an origin's in-progress `unavailable` Provenance record if the
+/// [`SitePreferences::read_robots_txt`] future is dropped before
+/// `trace.provenance` finishes (STYLE.md / ADR 0148: uses `lock_on_drop` so
+/// unwinding never aborts).
+struct UnavailableRecordGuard<'a> {
+    recorded: &'a crate::sync::Mutex<VecDeque<String>>,
+    location: Option<&'a str>,
+}
+
+impl UnavailableRecordGuard<'_> {
+    /// Disarms the guard once `trace.provenance` has completed, keeping the
+    /// origin marked for the Run.
+    fn disarm(mut self) {
+        self.location = None;
+    }
+}
+
+impl Drop for UnavailableRecordGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(location) = self.location
+            && let Some(mut recorded) = self.recorded.lock_on_drop()
+        {
+            recorded.retain(|seen| seen != location);
+        }
+    }
+}
+
 /// The Run's settings for a site's preferences, read once as its crawl
 /// starts, and the AI-use signal files it fetched, each once for all its
 /// requests.
@@ -320,6 +354,9 @@ pub struct SitePreferences {
     signal_files: SignalFiles,
     /// `network.max_json_depth`, for the signal files read as JSON.
     limits: Limits,
+    /// Robots.txt locations whose unavailable outcome this Run has already
+    /// recorded in its Provenance, bounded by [`MAX_RECORDED_UNAVAILABLE`].
+    unavailable_recorded: crate::sync::Mutex<VecDeque<String>>,
 }
 
 impl SitePreferences {
@@ -340,7 +377,31 @@ impl SitePreferences {
             purpose,
             signal_files: SignalFiles::default(),
             limits: Limits::of(settings),
+            unavailable_recorded: crate::sync::Mutex::new(VecDeque::new()),
         }
+    }
+
+    /// Marks `location` as having its unavailable robots.txt recorded in
+    /// this Run's Provenance, returning a guard when it was not yet marked.
+    /// Dropping the guard before calling [`UnavailableRecordGuard::disarm`]
+    /// removes the mark so a cancelled Provenance write is not lost for the
+    /// Run.
+    fn mark_unavailable_recorded<'a>(
+        &'a self,
+        location: &'a str,
+    ) -> Option<UnavailableRecordGuard<'a>> {
+        let mut recorded = self.unavailable_recorded.lock();
+        if recorded.iter().any(|seen| seen == location) {
+            return None;
+        }
+        if recorded.len() == MAX_RECORDED_UNAVAILABLE {
+            recorded.pop_front();
+        }
+        recorded.push_back(location.to_owned());
+        Some(UnavailableRecordGuard {
+            recorded: &self.unavailable_recorded,
+            location: Some(location),
+        })
     }
 
     /// Whether robots.txt's rules are respected.
@@ -379,11 +440,14 @@ impl SitePreferences {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future drops a fetch it runs and keeps nothing (the
-    /// copy's own).
+    /// Dropping the future drops a fetch it runs (the copy's own) and unmarks
+    /// any in-progress `unavailable` Provenance record so it is not lost for
+    /// the Run; if dropped after the line was already sent to the trace
+    /// writer, a later read of the same origin may record it again.
     pub async fn read_robots_txt<F, Fut>(
         &self,
         copies: &RobotsTxtCopies,
+        trace: &RunTrace,
         url: &Url,
         fetch: F,
     ) -> Option<Reading>
@@ -401,6 +465,22 @@ impl SitePreferences {
             answer
         });
         let copy = copies.read().copy(&location, fetching).await;
+        if let Fetched::Unavailable(reason) = copy.as_ref()
+            && trace.logs_provenance()
+            && let Some(guard) = self.mark_unavailable_recorded(location.as_str())
+        {
+            let entry = serde_json::json!({
+                "action": "robots_txt",
+                "robots_txt": location.as_str(),
+                "file": "unavailable",
+                "reason": reason,
+                "allowed": true,
+            });
+            if let Err(error) = trace.provenance(entry).await {
+                tracing::warn!(%error, "a robots.txt entry of the Run trace cannot be written");
+            }
+            guard.disarm();
+        }
         Some(Reading {
             location,
             copy,
@@ -631,7 +711,7 @@ impl Applying {
 /// `operator` (ADRs 0086 and 0090).
 fn applying(fetched: &Fetched, operator: Option<&ProductToken>, url: &Url) -> Applying {
     match fetched {
-        Fetched::NotFound(_) => Applying::nothing(),
+        Fetched::NotFound(_) | Fetched::Unavailable(_) => Applying::nothing(),
         Fetched::Unreachable(reason) => Applying {
             disallowed: Some(Disallowed::Unreachable(reason.clone())),
             crawl_delay: None,
@@ -674,3 +754,6 @@ fn applying_groups<'a>(
 ) -> Vec<&'a robots_txt::Group> {
     applicable_groups(file.groups(), robots_txt::Group::user_agents, operator)
 }
+
+#[cfg(test)]
+mod tests;

@@ -191,6 +191,9 @@ fn outcome(proving_ground: &ProvingGround, task: &str, status: ToolStatus) -> Va
 #[case::moved("actionability/18", &[Step::Click("#target")])]
 #[case::ambiguous_until_rerendered("actionability/27", &[Step::Click("#target")])]
 #[case::hover_menu("actionability/29", &[Step::Click("#menu"), Step::Click("#export")])]
+#[case::wrapped_link("actionability/31", &[Step::Click("#target")])]
+#[case::sticky_bar("actionability/32", &[Step::Click("#target")])]
+#[case::covered_centre("actionability/33", &[Step::Click("#target")])]
 fn a_task_done_through_clicks_is_verified_by_the_oracle(
     #[case] task: &str,
     #[case] steps: &[Step],
@@ -334,14 +337,20 @@ fn a_target_still_ambiguous_at_the_deadline_raises_target_not_unique_listing_eve
 /// setting; nothing was carried out on the page.
 /// Covers: story:5-2, error:deadline_exceeded, setting:timeout.action, operation:locator.click
 #[rstest]
-#[case::never_found("actionability/7", "#nothing", "target_attached")]
-#[case::never_enabled("actionability/7", "#target", "target_enabled")]
-#[case::never_uncovered("actionability/8", "#target", "target_receives_events")]
-#[case::swapped_under_the_pointer("actionability/19", "#target", "target_attached")]
+#[case::never_found("actionability/7", "#nothing", "target_attached", None)]
+#[case::never_enabled("actionability/7", "#target", "target_enabled", None)]
+#[case::never_uncovered(
+    "actionability/8",
+    "#target",
+    "target_receives_events",
+    Some("<div id=\"overlay\"></div>")
+)]
+#[case::swapped_under_the_pointer("actionability/19", "#target", "target_attached", None)]
 fn a_target_never_actionable_raises_deadline_exceeded_naming_the_step(
     #[case] task: &str,
     #[case] selector: &'static str,
     #[case] waited_for: &str,
+    #[case] message_contains: Option<&str>,
 ) {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
@@ -374,6 +383,13 @@ fn a_target_never_actionable_raises_deadline_exceeded_naming_the_step(
         ),
         "{clicked} {verdict}"
     );
+    if let Some(expected) = message_contains {
+        let message = clicked["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(expected),
+            "expected error message to name `{expected}`, got: {clicked}"
+        );
+    }
 }
 
 /// How many times the Run's trace records each CDP method.

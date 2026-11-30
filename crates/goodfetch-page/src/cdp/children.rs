@@ -90,6 +90,12 @@ impl ChildEvents {
 }
 
 impl CdpPage {
+    /// Whether this browser supports filtered per-page `Target.setAutoAttach`
+    /// for out-of-process frames and dedicated workers.
+    pub(crate) fn attaches_children(&self) -> bool {
+        !self.page.is_local_cdp()
+    }
+
     /// The session of the page's own target, its first children's parent.
     pub(crate) fn session(&self) -> &TargetSession {
         self.page.session()

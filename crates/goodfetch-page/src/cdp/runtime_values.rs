@@ -18,6 +18,16 @@ pub(super) fn returned(returns: runtime::EvaluateReturns) -> Returned {
     }
 }
 
+/// What `Runtime.callFunctionOn` answered for an isolated page function: the
+/// walker's answer, or what the call itself threw (such as a `SyntaxError`
+/// in the program's source).
+pub(super) fn called_returned(returns: runtime::CallFunctionOnReturns) -> Returned {
+    match returns.exception_details {
+        Some(details) => Returned::NotRun(not_run(&details)),
+        None => Returned::Walked(returns.result.value.unwrap_or(Value::Null)),
+    }
+}
+
 /// What an exception the evaluation itself raised, such as the source's
 /// `SyntaxError`, says.
 fn not_run(details: &runtime::ExceptionDetails) -> Thrown {

@@ -33,8 +33,9 @@
 //!   included (ADR 0081).
 //!
 //! Beside them, a rule the manifests cannot hold: outside `crates/foxhound/`,
-//! only `goodfetch-protocol` and `xtask` name the protocol's `foxhound`
-//! module in their source (ADR 0099, [`crate::foxhound_module`]).
+//! only `goodfetch-protocol`, `xtask`, and `goodfetch-bench` name the
+//! protocol's `foxhound` module in their source (ADRs 0087, 0099,
+//! [`crate::foxhound_module`]).
 //!
 //! `goodfetch-workspace-hack` (build side, in `[dependencies]`) and
 //! `goodfetch-dev-workspace-hack` (code side, in `[dev-dependencies]` only,
@@ -81,6 +82,8 @@ const DEV_WORKSPACE_HACK: &str = "goodfetch-dev-workspace-hack";
 const MCP_FIXTURE_SERVER: &str = "goodfetch-mcp-fixture-server";
 const RUNTIME: &str = "goodfetch-runtime";
 const XTASK: &str = "xtask";
+/// The standalone cross-platform benchmarking harness crate (ADR 0087 amendment, 2026-11-30).
+const BENCH: &str = "goodfetch-bench";
 /// The Proving ground's manifest, from the workspace's root (ADR 0032).
 const PROVING_GROUND_MANIFEST: &str = "proving-ground/Cargo.toml";
 
@@ -159,9 +162,10 @@ pub(crate) fn check(cargo: &OsStr, root: &Path) -> Result<Vec<Finding>> {
                 ),
             ));
         }
-        if package.name != PROTOCOL && package.name != XTASK {
+        if package.name != PROTOCOL && package.name != XTASK && package.name != BENCH {
             foxhound_module::check(&root, package, &mut findings)?;
         }
+        check_bench_isolation(package, &mut findings);
         if package.name == XTASK
             && let Some(dependency) =
                 members().find(|d| d.name != PROTOCOL && d.kind.as_deref() != Some("dev"))
@@ -180,6 +184,27 @@ pub(crate) fn check(cargo: &OsStr, root: &Path) -> Result<Vec<Finding>> {
         in_unit_tests_of_its_dependencies(adapter, &packages, &root, &mut findings)?;
     }
     Ok(findings)
+}
+
+/// Enforces ADR 0087's non-product tooling isolation for `goodfetch-bench`:
+/// never published, and never taken as a normal or build dependency by any crate.
+fn check_bench_isolation(package: &Package, findings: &mut Vec<Finding>) {
+    if package.name == BENCH && !package.publish.as_ref().is_some_and(Vec::is_empty) {
+        findings.push(Finding::new(
+            "bench-published",
+            &package.name,
+            "the benchmarking crate is never published (`publish = false`, ADR 0087)",
+        ));
+    }
+    if takes_outside_dev(package, BENCH) {
+        findings.push(Finding::new(
+            "bench-not-shipped",
+            &package.name,
+            format!(
+                "it takes `{BENCH}` outside `[dev-dependencies]`; `{BENCH}` never ships in either Product (ADR 0087)"
+            ),
+        ));
+    }
 }
 
 /// Enforces ADR 0033's rule that `goodfetch-sandbox` and

@@ -25,7 +25,6 @@ use goodfetch_engine::settings::Values;
 use goodfetch_engine::tasks::TaskStarter;
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_protocol::connection::ClosedValue;
-use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::page::events::PageEventName;
 use goodfetch_protocol::page::session_pages::{
     PAGE_CLOSE, PAGE_POPUP, PagePopup, SESSION_PAGE, SessionOnEnded, SessionPages,
@@ -34,6 +33,7 @@ use goodfetch_protocol::page::{PageId, PageOpened, SessionId};
 use goodfetch_protocol::settings::page_check::PageCheck;
 use tokio::sync::watch;
 
+use super::charset_refetch;
 use super::life::{Ending, PageLife};
 use super::lifecycle::PageEffect;
 use super::robots_txt;
@@ -50,7 +50,7 @@ use crate::fingerprint_method::{self, FingerprintPlan};
 use crate::gesture_order::{GestureOrder, PointerAsks};
 use crate::hiding::{Hiding, PageHiding, Sheets};
 use crate::init_scripts::InitScripts;
-use crate::interception::{OnDocument, PageInterception};
+use crate::interception::{CharsetRefetch, OnDocument, PageHooks, PageInterception};
 use crate::page_children::{self, OnChild};
 use crate::page_events::{self, PageEvents, Refusals};
 use crate::page_owner::{BrowserPagePart, PageOwner, PageParts, RequestPart};
@@ -483,6 +483,12 @@ impl Sessions {
         // 0086).
         let reader = robots_txt::Reader::of(self, page, session, &driver.value(), (run, starting))
             .map(|reader| Arc::new(reader) as Arc<dyn OnDocument>);
+        // A page with a document reader verifies chunked or coded documents on
+        // the charset path with a single second GET (ADR 0118, D13, #1783).
+        let refetch = driver.reader().is_some().then(|| {
+            Arc::new(charset_refetch::Refetcher::of(self, session, driver, run))
+                as Arc<dyn CharsetRefetch>
+        });
         let bodies = taken_in
             .events
             .as_ref()
@@ -496,7 +502,12 @@ impl Sessions {
                 driver,
                 (&interception_run(run), starting),
                 settings,
-                (refusals, bodies, reader),
+                PageHooks {
+                    refusals,
+                    bodies,
+                    on_document: reader,
+                    charset_refetch: refetch,
+                },
             )
             .await?;
         taken_in.interception = Some(held.page);
@@ -584,7 +595,12 @@ impl Sessions {
             .get(&opener_id)
             .and_then(|owner| owner.interception().discovery());
         let run = Arc::clone(&open.run);
-        let admission = run.governor.share().admit(WorkKind::BrowserPage).await;
+        let opener_value = PageValue::clone(&opener.driver.value());
+        let Ok(admission) =
+            super::admit_browser_page(&run, &opener_value, opener_events.stream()).await
+        else {
+            return false;
+        };
         let in_browser = open.seat.popup_in(opener.in_browser.browser(), &driver);
         let driver = driver
             .for_session(SessionEgress {
@@ -796,6 +812,7 @@ impl Sessions {
         page.life.renamed(next.clone(), value.lease().cloned());
         // Every clone of the page's driver, its frames' and workers'
         // included, serves the next request under its value.
+        session.interception.replace_worker_value(value.clone());
         page.driver.replace_value(value);
         Ok(next)
     }

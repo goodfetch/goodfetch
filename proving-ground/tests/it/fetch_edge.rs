@@ -150,6 +150,9 @@ fn a_gzip_body_ending_before_its_content_length_is_recorded_against_it() {
 #[case::content_length("/cut/late/content-length")]
 #[case::chunked("/cut/late/chunked")]
 #[case::gzip_content_length("/cut/late/gzip-content-length")]
+#[case::charset_content_length("/cut/late/charset/content-length")]
+#[case::charset_chunked("/cut/late/charset/chunked")]
+#[case::charset_gzip_content_length("/cut/late/charset/gzip-content-length")]
 fn a_late_cut_closes_its_connection_a_while_after_its_half_body(#[case] path: &str) {
     let proving_ground = ProvingGround::start(SEED);
 

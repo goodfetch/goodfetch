@@ -35,8 +35,10 @@ mod document;
 mod driver;
 mod expected_page;
 mod gate;
+mod headers;
 mod hedging;
 mod http_profile;
+mod kept_responses;
 mod light_browser;
 mod proxied;
 mod redirects;
@@ -65,26 +67,32 @@ pub use cached::over as cached_transport;
 pub use chain::{Following, Gating, HopGate, Redirected, Skip, Stop, Unfollowed, follow};
 #[doc(hidden)]
 pub use charset::fuzz_prescan;
-pub use choice::{Choosing, Forced, HttpFrom, LabelSettings, SetTier, TierChoice};
+pub use choice::{Choosing, Forced, HttpFrom, LabelSettings, RunTier, SetTier, TierChoice};
 pub use content_types::ContentTypes;
 pub use discovered_api::{Call as CapturedCall, Capture, Plan as ReplayPlan, infer as infer_plan};
 pub use document::{
     Matched, SelectorInvalid, check_fields, check_selector, check_xpath, value_locators,
 };
 pub use driver::{
-    Body, CallFailure, FetchBounds, FetchFailure, Fetched, Hop, Reuse, Sending, Sent, Transport,
-    TransportFailure, fetch, met,
+    Body, CallFailure, FetchBounds, FetchFailure, Fetched, Finishing, Hop, Reuse, Sending, Sent,
+    Transport, TransportFailure, fetch, met,
 };
 pub use gate::{
-    ChainHop, ConditionalRevisit, FetchAdmission, HandOver, HopAnswer, HopChecks, ReservedSend,
-    RobotsTxtFetch, RunHandOver, room_taken,
+    BrowserChain, BrowserStop, ChainHop, ConditionalRevisit, FetchAdmission, HandOver, HopAnswer,
+    HopChecks, ReservedSend, RobotsTxtFetch, RunHandOver, room_taken,
 };
 pub use goodfetch_extractor::BuiltIn;
 pub use goodfetch_page::BrowserRun;
-pub use goodfetch_page::page_value::DiscoveredByClicking;
-pub use goodfetch_page::page_value::{HeldPlace, PooledSession};
+pub use goodfetch_page::page_value::{
+    BrowserSampleFacts, DiscoveredByClicking, HeldPlace, PooledSession, RemovedFields,
+};
 pub use goodfetch_page::{OfferedProxyKind, offered_proxy_kinds};
+pub use headers::Headers;
 pub use http_profile::HttpProfile;
+pub use kept_responses::{
+    KeptResponses, KeptResponsesConfig, compile_matcher as compile_kept_matcher,
+    describe_matcher as describe_kept_matcher,
+};
 pub use light_browser::{
     LIGHTPANDA, Prepared as LightBrowserBuild, pins as light_browser_pins,
     prepare as prepare_light_browser, unsent as light_browser_unsent,
@@ -99,7 +107,7 @@ pub use site_preferences::{
 pub use sniffing::sniff;
 pub use tiers::calls::markup::compile_selectors as compile_served_call_selectors;
 pub use tiers::{
-    Chosen, FetchTiers, FieldsFound, HandedOver, HttpTier, Judged, Lesson, LinksUnread,
+    BuiltError, Chosen, FetchTiers, FieldsFound, HandedOver, HttpTier, Judged, Lesson, LinksUnread,
     PAGE_CHECK_CALL, PageFacts, Race, RaceEnd, ServedLinks, Signed, SourceHeaders,
     SyndicationFetched, WebSubSubscribeError, record_race, record_tier, tier_provenance,
 };

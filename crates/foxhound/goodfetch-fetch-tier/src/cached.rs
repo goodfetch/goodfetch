@@ -31,7 +31,10 @@ use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::provenance::ResponseOrigin;
 use url::Url;
 
-use crate::driver::{Body, CallFailure, Hop, Reuse, Sending, Sent, Transport, TransportFailure};
+use crate::driver::{
+    Body, CallFailure, Finishing, Hop, Reuse, Sending, Sent, Transport, TransportFailure,
+};
+use crate::headers::Headers;
 
 /// One completed HTTP response held in memory until Block classification and
 /// Page check pass (ADRs 0006 and 0046, issue 795).
@@ -125,7 +128,7 @@ fn kept(
 ) -> Sent {
     let head = ResponseHead {
         status: sent.status,
-        headers: sent.headers.clone(),
+        headers: sent.headers.as_pairs().to_vec(),
     };
     let kept_out = in_effect.then_some(KeptOut::Effect).or_else(|| {
         (sent.certificate_exception.is_some() || sent.custom_tls)
@@ -140,6 +143,7 @@ fn kept(
         body: Box::new(Teed {
             body: sent.body,
             read: BytesMut::new(),
+            ended: false,
             storing: Some(Storing {
                 caching: Arc::clone(caching),
                 deferred: deferred.cloned(),
@@ -169,8 +173,12 @@ impl Transport for Cached {
         self.transport.proxy()
     }
 
-    fn presents(&self, url: &Url) -> Vec<(String, String)> {
+    fn presents(&self, url: &Url) -> Headers {
         self.transport.presents(url)
+    }
+
+    fn sign(&self, url: &Url) -> Option<goodfetch_engine::request_signing::SignedHeaders> {
+        self.transport.sign(url)
     }
 
     fn send<'a>(&'a self, hop: &'a Hop, reuse: Reuse) -> Sending<'a, Sent> {
@@ -180,7 +188,7 @@ impl Transport for Cached {
             let request = CacheRequest::new(
                 hop.method.as_str(),
                 &hop.url,
-                &hop.headers,
+                hop.headers.as_pairs(),
                 hop.body.clone().unwrap_or_default(),
             );
             let stale = match caching
@@ -229,7 +237,7 @@ impl Transport for Cached {
                 Source::Stale(stale) => stale,
             };
             let mut conditional = hop.clone();
-            conditional.headers.retain(|(name, _)| {
+            conditional.headers.retain(|name, _| {
                 !stale
                     .conditions
                     .iter()
@@ -248,7 +256,7 @@ impl Transport for Cached {
             }
             let head = ResponseHead {
                 status: sent.status,
-                headers: sent.headers.clone(),
+                headers: sent.headers.as_pairs().to_vec(),
             };
             if let Some(hit) = caching.revalidated(stale, &request, &head).await {
                 return Ok(Sent {
@@ -282,7 +290,7 @@ impl Transport for Cached {
 fn whole(head: ResponseHead, body: Bytes, origin: Option<ResponseOrigin>) -> Sent {
     Sent {
         status: head.status,
-        headers: head.headers,
+        headers: head.headers.into_iter().collect(),
         body: Box::new(Whole(Some(body).filter(|body| !body.is_empty()))),
         reused: false,
         decoded: false,
@@ -299,7 +307,7 @@ fn whole(head: ResponseHead, body: Bytes, origin: Option<ResponseOrigin>) -> Sen
 fn cut_body(head: ResponseHead, body: Bytes) -> Sent {
     Sent {
         status: head.status,
-        headers: head.headers,
+        headers: head.headers.into_iter().collect(),
         body: Box::new(Cut(Some(body).filter(|body| !body.is_empty()))),
         reused: false,
         decoded: false,
@@ -346,12 +354,14 @@ struct Storing {
     record_live: bool,
 }
 
-/// A body read on, its bytes kept until it ends whole (when they are stored
-/// and/or recorded) or breaks off (when a recording Run records the cut
-/// response with `WARC-Truncated: disconnect` and the cache stores nothing).
+/// A body read on, its bytes kept until the driver finishes decoding it
+/// whole (when they are stored and/or recorded) or it breaks off (when a
+/// recording Run records the cut response with `WARC-Truncated: disconnect`
+/// and the cache stores nothing).
 struct Teed {
     body: Box<dyn Body>,
     read: BytesMut,
+    ended: bool,
     storing: Option<Storing>,
 }
 
@@ -364,35 +374,7 @@ impl Body for Teed {
                     Ok(Some(chunk))
                 }
                 Ok(None) => {
-                    if let Some(storing) = self.storing.take() {
-                        let body = std::mem::take(&mut self.read).freeze();
-                        if storing.record_live {
-                            storing
-                                .caching
-                                .record(
-                                    storing.request.clone(),
-                                    storing.head.clone(),
-                                    body.clone(),
-                                    false,
-                                )
-                                .await;
-                        }
-                        if storing.store_in_cache {
-                            if let Some(deferred) = storing.deferred {
-                                deferred.push(PendingStore {
-                                    caching: storing.caching,
-                                    request: storing.request,
-                                    head: storing.head,
-                                    body,
-                                });
-                            } else {
-                                storing
-                                    .caching
-                                    .store(&storing.request, &storing.head, body)
-                                    .await;
-                            }
-                        }
-                    }
+                    self.ended = true;
                     Ok(None)
                 }
                 Err(error) => {
@@ -407,6 +389,57 @@ impl Body for Teed {
                     }
                     Err(error)
                 }
+            }
+        })
+    }
+
+    fn finish(&mut self) -> Finishing<'_> {
+        Box::pin(async move {
+            if !self.ended {
+                return;
+            }
+            if let Some(storing) = self.storing.take() {
+                let body = std::mem::take(&mut self.read).freeze();
+                if storing.record_live {
+                    storing
+                        .caching
+                        .record(
+                            storing.request.clone(),
+                            storing.head.clone(),
+                            body.clone(),
+                            false,
+                        )
+                        .await;
+                }
+                if storing.store_in_cache {
+                    if let Some(deferred) = storing.deferred {
+                        deferred.push(PendingStore {
+                            caching: storing.caching,
+                            request: storing.request,
+                            head: storing.head,
+                            body,
+                        });
+                    } else {
+                        storing
+                            .caching
+                            .store(&storing.request, &storing.head, body)
+                            .await;
+                    }
+                }
+            }
+        })
+    }
+
+    fn truncated(&mut self) -> Finishing<'_> {
+        Box::pin(async move {
+            if let Some(storing) = self.storing.take()
+                && storing.record_live
+            {
+                let body = std::mem::take(&mut self.read).freeze();
+                storing
+                    .caching
+                    .record(storing.request, storing.head, body, true)
+                    .await;
             }
         })
     }

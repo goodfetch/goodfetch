@@ -174,6 +174,16 @@ impl GovernedBrowser {
         }
     }
 
+    /// What the browser and its descendants used at the governor's last
+    /// sample, in bytes, once measured.
+    pub fn footprint(&self) -> Option<u64> {
+        self.browsers
+            .table()
+            .list
+            .get(&self.id)
+            .and_then(|entry| entry.footprint)
+    }
+
     /// Answers once the governor shed it: the pool closes it when it holds
     /// no open page, and recycles it otherwise. The future holds no borrow
     /// of the browser, so a task may wait on it while the pool keeps it.

@@ -620,3 +620,71 @@ fn published_mcp_fixture_server_fails() {
     );
     assert_eq!(outcome.code, 1);
 }
+
+#[test]
+fn goodfetch_bench_may_name_foxhound_module_while_product_crates_still_fail() {
+    let workspace = Workspace::from_fixture("dependency-direction");
+    workspace.write(
+        "Cargo.toml",
+        b"[workspace]\nresolver = \"3\"\nmembers = [\n  \"crates/goodfetch-*\",\n  \"goodfetch-bench\",\n  \"proving-ground\",\n  \"xtask\",\n]\n",
+    );
+    workspace.write(
+        "goodfetch-bench/Cargo.toml",
+        b"[package]\nname = \"goodfetch-bench\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[dependencies]\ngoodfetch-protocol = { path = \"../crates/goodfetch-protocol\" }\n",
+    );
+    workspace.write(
+        "goodfetch-bench/src/lib.rs",
+        b"//! Fixture bench crate.\n\npub fn uses_foxhound_protocol() { let _ = goodfetch_protocol::foxhound::MARKER; }\n",
+    );
+
+    let clean = workspace.xtask(&["dependency-direction"]);
+    assert_eq!(clean.findings(), vec![], "{}", clean.stderr);
+    assert_eq!(clean.code, 0);
+
+    workspace.write(
+        "crates/goodfetch-engine/src/leak.rs",
+        b"//! Product crate leaking foxhound protocol.\n\npub fn leak() { let _ = goodfetch_protocol::foxhound::MARKER; }\n",
+    );
+    let violated = workspace.xtask(&["dependency-direction"]);
+    assert_eq!(
+        violated.findings(),
+        vec![finding(
+            "names-foxhound-module",
+            "crates/goodfetch-engine/src/leak.rs"
+        )],
+        "{}",
+        violated.stderr
+    );
+    assert_eq!(violated.code, 1);
+}
+
+#[test]
+fn product_crate_depending_on_goodfetch_bench_or_publishing_it_fails() {
+    let workspace = Workspace::from_fixture("dependency-direction");
+    workspace.write(
+        "Cargo.toml",
+        b"[workspace]\nresolver = \"3\"\nmembers = [\n  \"crates/goodfetch-*\",\n  \"goodfetch-bench\",\n  \"proving-ground\",\n  \"xtask\",\n]\n",
+    );
+    workspace.write(
+        "goodfetch-bench/Cargo.toml",
+        b"[package]\nname = \"goodfetch-bench\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+    );
+    workspace.write("goodfetch-bench/src/lib.rs", b"//! Fixture bench crate.\n");
+    workspace.write(
+        "crates/goodfetch-engine/Cargo.toml",
+        b"[package]\nname = \"goodfetch-engine\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[dependencies]\ngoodfetch-workspace-hack = { path = \"../goodfetch-workspace-hack\" }\ngoodfetch-protocol = { path = \"../goodfetch-protocol\" }\ngoodfetch-bench = { path = \"../../goodfetch-bench\" }\n",
+    );
+
+    let outcome = workspace.xtask(&["dependency-direction"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![
+            finding("bench-not-shipped", "goodfetch-engine"),
+            finding("bench-published", "goodfetch-bench"),
+        ],
+        "{}",
+        outcome.stderr
+    );
+    assert_eq!(outcome.code, 1);
+}

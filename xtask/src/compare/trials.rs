@@ -110,6 +110,112 @@ pub(crate) const RULE_RUNS: u32 = 3;
 /// their spread, against the rungs site's manifest.
 pub(crate) const AUTO_RUNS: u32 = 3;
 
+/// Summary of the twelve PGO training workloads (`xtask/src/compare/training.rs`).
+pub(crate) const DEFAULT_PGO_TRAINING_WORKLOADS: &str = "12 workloads (foxhound raw/extraction/defaults, collie click/form/navigation/sessions/at-once)";
+/// Default allocator disclosure for Goodfetch and Spider comparison runs.
+pub(crate) const DEFAULT_ALLOCATOR_DISCLOSURE: &str = "mimalloc (counted) for Goodfetch; system allocator for Spider default (jemalloc/mimalloc on sensitivity rows)";
+
+/// Whether an optional build optimization was enabled for Goodfetch's release binary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OptimizationStatus {
+    Enabled,
+    Disabled,
+}
+
+impl OptimizationStatus {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+/// Profile-guided optimization (PGO) status and training workload disclosure.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(crate) enum PgoStatus {
+    Enabled { training_workloads: String },
+    Disabled,
+}
+
+impl PgoStatus {
+    pub(crate) const fn label(&self) -> &'static str {
+        match self {
+            Self::Enabled { .. } => "enabled",
+            Self::Disabled => "disabled",
+        }
+    }
+
+    pub(crate) fn training_workloads_label(&self) -> &str {
+        match self {
+            Self::Enabled { training_workloads } => training_workloads.as_str(),
+            Self::Disabled => "none",
+        }
+    }
+}
+
+/// Host transparent huge pages (THP) setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TransparentHugePages {
+    Always,
+    Madvise,
+    Never,
+    Unsupported,
+    Unknown,
+}
+
+impl TransparentHugePages {
+    /// Parses the Linux sysfs string from `/sys/kernel/mm/transparent_hugepage/enabled`,
+    /// where the active mode is enclosed in brackets (for example `always [madvise] never`).
+    pub(crate) fn parse_linux_sysfs(raw: &str) -> Self {
+        let active = raw.split_whitespace().find_map(|token| {
+            token
+                .strip_prefix('[')
+                .and_then(|rest| rest.strip_suffix(']'))
+        });
+        match active {
+            Some("always") => Self::Always,
+            Some("madvise") => Self::Madvise,
+            Some("never") => Self::Never,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Madvise => "madvise",
+            Self::Never => "never",
+            Self::Unsupported => "unsupported",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Build and host optimization settings disclosed in the comparison report
+/// header (spec #4140, #4149).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BuildDisclosure {
+    pub(crate) pgo: PgoStatus,
+    pub(crate) symbol_ordering: OptimizationStatus,
+    pub(crate) allocator: String,
+    pub(crate) transparent_huge_pages: TransparentHugePages,
+}
+
+impl Default for BuildDisclosure {
+    fn default() -> Self {
+        Self {
+            pgo: PgoStatus::Disabled,
+            symbol_ordering: OptimizationStatus::Disabled,
+            allocator: DEFAULT_ALLOCATOR_DISCLOSURE.to_owned(),
+            transparent_huge_pages: TransparentHugePages::Unknown,
+        }
+    }
+}
+
 /// What was declared before the first trial.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Declared {
@@ -148,6 +254,9 @@ pub(crate) struct Declared {
     /// The command that reruns the run: the recipe and the arguments it
     /// was started with.
     pub(crate) command: String,
+    /// Build and host optimization settings disclosed in the report header.
+    #[serde(default)]
+    pub(crate) build_disclosure: BuildDisclosure,
 }
 
 fn every_scenario() -> Vec<Scenario> {

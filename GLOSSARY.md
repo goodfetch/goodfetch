@@ -865,7 +865,7 @@ One thing the Proving ground asks a tool to do on one page family, with its star
 _Avoid_: fixture, test case
 
 **Standing**:
-What a comparison report says of the Product's figure against a competitor's on one metric: ahead when every trial of the Product's is better than every trial of the competitor's, behind when every one is worse, overlapping when their ranges overlap.
+What a benchmark report says of a Product's figure against a comparator on one metric, computed by paired-block statistical inference with a practical equivalence band (ROPE/TOST calibrated by A/A runs) and worst-rank completion for failed or timed-out trials: `ahead`, `behind`, `equivalent`, `inconclusive`, or `unreliable`.
 _Avoid_: verdict, winner
 
 **Result document**:

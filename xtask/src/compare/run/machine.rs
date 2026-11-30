@@ -13,7 +13,7 @@ use anyhow::{Result, bail};
 use crate::output;
 
 use super::super::trials::{
-    Cores, Machine, QUIET_SAMPLE_SECONDS, QUIET_WAIT_SECONDS, QuietReading,
+    Cores, Machine, QUIET_SAMPLE_SECONDS, QUIET_WAIT_SECONDS, QuietReading, TransparentHugePages,
 };
 
 /// The machine: the name given it, OS and version, CPU, threads, memory,
@@ -87,6 +87,22 @@ pub(super) fn load() -> Option<f64> {
     std::fs::read_to_string("/proc/loadavg")
         .ok()
         .and_then(|text| text.split_whitespace().next()?.parse().ok())
+}
+
+/// Host transparent huge pages (THP) setting, read from Linux sysfs where available.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "xtask is synchronous: it reads Linux sysfs with a blocking call (STYLE.md)"
+)]
+pub(super) fn transparent_huge_pages() -> TransparentHugePages {
+    if cfg!(target_os = "linux") {
+        std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+            .map_or(TransparentHugePages::Unknown, |text| {
+                TransparentHugePages::parse_linux_sysfs(&text)
+            })
+    } else {
+        TransparentHugePages::Unsupported
+    }
 }
 
 /// The seconds between the end of one reading of the quiet check and the

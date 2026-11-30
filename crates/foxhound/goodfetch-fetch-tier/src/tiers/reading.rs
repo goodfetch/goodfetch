@@ -150,6 +150,33 @@ impl BrowserReader {
             }
         }
     }
+    fn record_not_document(
+        &self,
+        document: &ReadDocument<'_>,
+        essence: String,
+        body: &[u8],
+    ) -> Reading {
+        let limits = Limits::of_run(self.hand_over.run().identity.settings());
+        let decoded = u64::try_from(body.len()).unwrap_or(u64::MAX);
+        let declared = header_content_length(document.headers);
+        if let Err(exceeded) = limits.judge_decoded(document.url, decoded, declared) {
+            if document.own {
+                self.hand_over
+                    .browser_stop
+                    .record(Stop::failed(exceeded.error()));
+                return Reading::Abort(exceeded.error().message().to_owned());
+            }
+            return Reading::Stop;
+        }
+        let not_document = NotDocument {
+            content_type: essence,
+            request_id: document.request_id.to_owned(),
+            body: Bytes::copy_from_slice(body),
+            run: Arc::clone(self.hand_over.run()),
+        };
+        self.learn(document, |read| read.not_document = Some(not_document));
+        Reading::Stop
+    }
 }
 
 impl DocumentReader for BrowserReader {
@@ -207,26 +234,7 @@ impl DocumentReader for BrowserReader {
             return Reading::Body;
         };
         if !is_document(&essence) {
-            let limits = Limits::of_run(self.hand_over.run().identity.settings());
-            let decoded = u64::try_from(body.len()).unwrap_or(u64::MAX);
-            let declared = header_content_length(document.headers);
-            if let Err(exceeded) = limits.judge_decoded(document.url, decoded, declared) {
-                if document.own {
-                    self.hand_over
-                        .browser_stop
-                        .record(Stop::failed(exceeded.error()));
-                    return Reading::Abort(exceeded.error().message().to_owned());
-                }
-                return Reading::Stop;
-            }
-            let not_document = NotDocument {
-                content_type: essence,
-                request_id: document.request_id.to_owned(),
-                body: Bytes::copy_from_slice(body),
-                run: Arc::clone(self.hand_over.run()),
-            };
-            self.learn(document, |read| read.not_document = Some(not_document));
-            return Reading::Stop;
+            return self.record_not_document(document, essence, body);
         }
         let forced = self.hand_over.encoding.filter(|_| document.own);
         let found = charset::read(body, Kind::of(&essence), charset.as_deref(), forced);

@@ -1478,16 +1478,15 @@ fn rendered_document_obeys_max_body_size_under_all_bodies_and_succeeds_under_wai
             ..FakeBrowser::default()
         };
 
-        let refused = match drive(
+        let Err(refused) = drive(
             &mut played,
             &mut connection,
             super::document(&cdp, Some(&all_bodies)),
             &mut browser,
         )
         .await
-        {
-            Err(error) => error,
-            Ok(_) => panic!("all_bodies must refuse rendered DOM exceeding network.max_body_size"),
+        else {
+            panic!("all_bodies must refuse rendered DOM exceeding network.max_body_size")
         };
         assert_eq!(refused.code(), RESPONSE_LIMIT_EXCEEDED.name);
         assert!(

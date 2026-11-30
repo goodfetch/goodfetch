@@ -1337,9 +1337,15 @@ async fn deliver(
             websub.as_deref(),
         );
         let shown = (resolved, read.policy);
+        let handlers = if halt.is_some() {
+            progress::HandlerRoom::Held
+        } else if free {
+            progress::HandlerRoom::Free
+        } else {
+            progress::HandlerRoom::Full
+        };
         let gates = progress::RoomGates {
-            held: halt.is_some(),
-            free,
+            handlers,
             starved,
             budget_held,
         };
@@ -1541,7 +1547,9 @@ async fn show(
     let handlers = servers.iter().map(|server| server.in_flight).sum();
     let now = run.browser.identity.clock().now();
     let rate = admission.rate_held(now);
-    gates.held = gates.held || !serving;
+    if !serving {
+        gates.handlers = progress::HandlerRoom::Held;
+    }
     let room = progress::room(gates, rate);
     let concurrency = policy.handler_concurrency;
     let queued = admission.queued(now, HELD_DOMAINS);

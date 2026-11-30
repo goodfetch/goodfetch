@@ -92,13 +92,22 @@ pub(crate) enum Room {
     None,
 }
 
-/// Independent admission-gate flags resolved in priority order by [`room`].
+/// Serving-connection handler availability resolved ahead of governor and
+/// analysis-budget gates in [`room`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum HandlerRoom {
+    /// The Run is stopping or no serving Connection is attached.
+    Held,
+    /// Every attached Connection is at its handler concurrency limit.
+    Full,
+    /// At least one serving Connection has a free handler slot.
+    Free,
+}
+
+/// Independent admission-gate state resolved in priority order by [`room`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RoomGates {
-    /// The Run is stopping or no serving Connection is attached.
-    pub(crate) held: bool,
-    /// At least one serving Connection has a free handler slot.
-    pub(crate) free: bool,
+    pub(crate) handlers: HandlerRoom,
     /// The Resource governor starves new HTTP admissions.
     pub(crate) starved: bool,
     /// The analysis pending-bytes budget is holding new Leases back.
@@ -108,18 +117,12 @@ pub(crate) struct RoomGates {
 /// Whether the due requests no domain holds may go, resolving `gates` in
 /// priority order before the Run's rate cap (`rate`).
 pub(crate) fn room(gates: RoomGates, rate: Option<RateHeld>) -> Room {
-    if gates.held {
-        Room::None
-    } else if !gates.free {
-        Room::Full
-    } else if gates.starved {
-        Room::Starved
-    } else if gates.budget_held {
-        Room::AnalysisPendingBytes
-    } else if let Some(rate) = rate {
-        Room::RateCapped(rate.until)
-    } else {
-        Room::Free
+    match gates.handlers {
+        HandlerRoom::Held => Room::None,
+        HandlerRoom::Full => Room::Full,
+        HandlerRoom::Free if gates.starved => Room::Starved,
+        HandlerRoom::Free if gates.budget_held => Room::AnalysisPendingBytes,
+        HandlerRoom::Free => rate.map_or(Room::Free, |rate| Room::RateCapped(rate.until)),
     }
 }
 

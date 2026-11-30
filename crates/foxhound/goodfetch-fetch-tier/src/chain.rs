@@ -402,6 +402,16 @@ impl Reading for MarkupRefresh {
 /// whose key `gate` found admitted for another request among them, as a
 /// redirect to it still counts as evidence (ADR 0120).
 ///
+fn is_http_redirect(hop: &Hop, fetched: &Fetched, following: &Following) -> bool {
+    !(following.handled.contains(&fetched.status)
+        || (following.conditional_revisit && fetched.status == 304))
+        && fetched.unaccepted.is_none()
+        && matches!(
+            redirects::next(hop, fetched.status, fetched.headers.get("location")),
+            Next::Follow(_)
+        )
+}
+
 /// # Cancel safety
 ///
 /// Those of [`follow`].
@@ -465,14 +475,7 @@ where
             // never parse a body. Under `all_bodies`, `body_waiting` returns
             // `None` so the attempt's reserved slot stays held across HTTP
             // redirect and refresh hops until `Step::End` settles it.
-            let is_http_redirect = !(following.conditional_revisit && fetched.status == 304)
-                && !following.handled.contains(&fetched.status)
-                && fetched.unaccepted.is_none()
-                && matches!(
-                    redirects::next(&hop, fetched.status, fetched.headers.get("location")),
-                    Next::Follow(_)
-                );
-            let waiting_guard = if is_http_redirect {
+            let waiting_guard = if is_http_redirect(&hop, &fetched, following) {
                 None
             } else {
                 gate.body_waiting(actual_len)

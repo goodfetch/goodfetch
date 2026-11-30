@@ -2268,14 +2268,15 @@ proptest! {
             .build()
             .unwrap();
         rt.block_on(async {
+            type HeldWake = (
+                std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+                bool,
+            );
             let pending = goodfetch_fetch_tier::PendingBytes::untracked();
             let gate = crate::run_state::AnalysisBudget::new(budget, pending.clone());
             let mut in_flight: Vec<(goodfetch_fetch_tier::AttemptBytes, Vec<goodfetch_fetch_tier::PendingBytesGuard>)> = Vec::new();
             let mut late_guards: Vec<goodfetch_fetch_tier::PendingBytesGuard> = Vec::new();
-            let mut held_wake: Option<(
-                std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
-                bool,
-            )> = None;
+            let mut held_wake: Option<HeldWake> = None;
 
             for step in steps {
                 match step {
@@ -2516,22 +2517,17 @@ proptest! {
     }
 }
 
-/// Regression proof for F1(a)/(b)/(c) against the real [`RunState`] actor:
+/// Regression proof for F1(a) and F1(c) against the real [`RunState`] actor:
 /// - F1(a): under `all_bodies` with `max_body <= budget < 2 * max_body` and
-///   `races = true`, `RunState::lease` downgrades `Chosen::Racing` to a
+///   `races = true`, `RunState::plan` downgrades `Chosen::Racing` to a
 ///   1-body `Chosen::Planned` plan instead of deadlocking in `undrawn`.
-/// - F1(b): under `waiting` with `max_pending_bytes == 0`, when browser-Session
-///   draw fails (`undrawn() == 1`), `allows_plan(active_in_flight = 0, _)`
-///   still allows redraw once a browser-page place frees up.
 /// - F1(c): when a concurrent hedge claims the last `all_bodies` slot before
 ///   leasing, pre-reservation fails before `RunState::lease`, keeping
 ///   `undrawn() == 0`.
 #[test]
-fn run_state_lease_draw_undrawn_and_tier_race_budget_invariants() {
+fn run_state_all_bodies_tier_race_downgrade_and_hedge_pre_reserve() {
     use goodfetch_engine::governor::Governor;
     use goodfetch_fetch_tier::{BudgetScope, HttpFrom, PendingBytes, RunTier};
-    use goodfetch_protocol::foxhound::fetch::FetchTier;
-    use goodfetch_protocol::governor::WorkKind;
     use goodfetch_session_pool::PoolSettings;
 
     use crate::hooks::Hooks;
@@ -2543,7 +2539,6 @@ fn run_state_lease_draw_undrawn_and_tier_race_budget_invariants() {
     let sealed = subject.seal();
     assert_eq!(sealed.len(), 2);
 
-    // F1(a) + F1(c): all_bodies with max_body = 1024, budget = 1536 (< 2 * max_body), races = true.
     let pending = PendingBytes::untracked_with(BudgetScope::AllBodies, Some(1_536), 1_024);
     let budget = AnalysisBudget::of(BudgetScope::AllBodies, Some(1_536), 1_024, pending.clone());
     subject.crawl().state.set_analysis_budget(budget);
@@ -2610,9 +2605,8 @@ fn run_state_lease_draw_undrawn_and_tier_race_budget_invariants() {
             .unwrap()
     };
     let planned0 = subject.crawl().state.plan(&drawing, leased0);
-    let drawn0 = match subject.crawl().state.draw(&drawing, planned0, reserved) {
-        Ok(drawn) => drawn,
-        Err(_) => panic!("downgraded 1-body plan must draw immediately"),
+    let Ok(drawn0) = subject.crawl().state.draw(&drawing, planned0, reserved) else {
+        panic!("downgraded 1-body plan must draw immediately");
     };
     assert!(
         matches!(drawn0.chosen, Chosen::Planned(_)),
@@ -2621,27 +2615,64 @@ fn run_state_lease_draw_undrawn_and_tier_race_budget_invariants() {
     assert_eq!(subject.crawl().state.undrawn(), 0);
     drop(drawn0);
     assert_eq!(pending.read(), 0);
+}
 
-    // F1(b): waiting + max_pending_bytes == 0 with an item parked in undrawn
-    // (all browser-page places exhausted during initial draw).
+/// Regression proof for F1(b) against the real [`RunState`] actor:
+/// under `waiting` with `max_pending_bytes == 0`, when browser-Session draw
+/// fails (`undrawn() == 1`), `allows_plan(active_in_flight = 0, _)` still
+/// allows redraw once a browser-page place frees up.
+#[test]
+fn run_state_waiting_zero_budget_allows_undrawn_redraw() {
+    use goodfetch_engine::governor::Governor;
+    use goodfetch_fetch_tier::{HttpFrom, PendingBytes, RunTier};
+    use goodfetch_protocol::foxhound::fetch::FetchTier;
+    use goodfetch_protocol::governor::WorkKind;
+    use goodfetch_session_pool::PoolSettings;
+
+    use crate::hooks::Hooks;
+    use crate::labels::Declared;
+    use crate::run_state::{AnalysisBudget, Drawing};
+    use crate::tier_choice::ForcedWallTest;
+
+    let mut subject = Subject::new((Level::Batch, 64 * 1024), Bound::LOOSE, &[0]);
+    let sealed = subject.seal();
+    assert_eq!(sealed.len(), 1);
+
     let pending_zero = PendingBytes::untracked();
     let zero_budget = AnalysisBudget::new(Some(0), pending_zero);
     subject.crawl().state.set_analysis_budget(zero_budget);
+
+    let governor = Governor::unsampled();
+    let share = governor.join(1);
     let held_places: Vec<_> =
         std::iter::from_fn(|| share.try_admit(WorkKind::BrowserPage)).collect();
     assert!(!held_places.is_empty());
+
+    let resolved = goodfetch_engine::settings::resolve(
+        &goodfetch_engine::settings::Layers::default(),
+        goodfetch_protocol::catalog::Product::Foxhound,
+        goodfetch_protocol::catalog::Product::Foxhound,
+    )
+    .unwrap();
+    let labels = Declared::none(&resolved);
+    let hooks = Hooks::of(Vec::new(), &resolved, &labels.settings);
     let browser_drawing = Drawing {
+        labels: &labels,
+        settings: PoolSettings::of(&resolved),
         run_tier: RunTier::Forced(FetchTier::Browser),
+        http_from: HttpFrom::Transport,
+        wall_test: ForcedWallTest::Off,
         races: false,
-        ..drawing
+        hooks: &hooks,
+        reads_site_files: false,
+        wall: (subject.env.start_time(), 0),
+        places: &share,
     };
     let id1 = {
         let conn = subject.reader();
-        conn.query_row(
-            "SELECT id FROM work_items ORDER BY id DESC LIMIT 1",
-            [],
-            |row| row.get::<_, String>(0),
-        )
+        conn.query_row("SELECT id FROM work_items ORDER BY id LIMIT 1", [], |row| {
+            row.get::<_, String>(0)
+        })
         .unwrap()
     };
     let reserved = subject

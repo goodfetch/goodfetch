@@ -350,26 +350,29 @@ fn proving_ground_waiting_and_all_bodies_bounds_and_refusals() {
                 if waiting_held.len() == 2 {
                     // Add 4 more seeds while 2 x 16 KiB handlers hold (6 free
                     // handler slots remain, so only the 16 KiB budget holds them).
-                    let more: Vec<Value> = (3..=6)
-                        .map(|i| json!({ "url": fixed.url(&format!("/w/{i}")), "label": "page" }))
-                        .collect();
-                    engine.send(&json!({
-                        "jsonrpc": "2.0",
-                        "id": "add-waiting-seeds",
-                        "method": "run.add_seed",
-                        "params": {
-                            "run_id": "waiting-slow-analysis",
-                            "seeds": more,
-                        },
-                    }));
-                    loop {
-                        let reply = engine.next().unwrap();
-                        if reply["id"] == "add-waiting-seeds" {
-                            assert!(reply["result"].is_object(), "{reply}");
-                            break;
-                        }
-                        if reply["method"] == "crawl_request.handle" {
-                            waiting_held.push(reply);
+                    for i in 3..=6 {
+                        let add_id = format!("add-waiting-seed-{i}");
+                        engine.send(&json!({
+                            "jsonrpc": "2.0",
+                            "id": add_id,
+                            "method": "run.add_seed",
+                            "params": {
+                                "run_id": "waiting-slow-analysis",
+                                "seed": {
+                                    "url": fixed.url(&format!("/w/{i}")),
+                                    "label": "page",
+                                },
+                            },
+                        }));
+                        loop {
+                            let reply = engine.next().unwrap();
+                            if reply["id"] == add_id {
+                                assert!(reply["result"].is_object(), "{reply}");
+                                break;
+                            }
+                            if reply["method"] == "crawl_request.handle" {
+                                waiting_held.push(reply);
+                            }
                         }
                     }
                     let mut saw_reason = false;
@@ -550,39 +553,28 @@ fn proving_ground_waiting_and_all_bodies_bounds_and_refusals() {
     .expect("peak pending bytes metric present");
     assert_eq!(current, 0.0, "pending bytes must return to 0 after finish");
     assert!(
-        peak <= budget as f64,
+        peak <= f64::from(u32::try_from(budget).unwrap()),
         "peak pending bytes metric {peak} exceeded budget {budget}"
     );
     assert!(engine.finished());
 }
 
-/// Proof for #3249 AC #2 (F7e): under `all_bodies`, a `"sampled"` label on
-/// `fetch.tier: auto` with fake browser pages attached completes BOTH its HTTP
-/// and browser sample phases sequentially while keeping pending bytes bounded
-/// and returning to 0.
-///
-/// Covers: setting:crawl.analysis.budget_scope, setting:crawl.analysis.max_pending_bytes, operation:crawl.start
-#[test]
-fn all_bodies_sampled_completes_http_and_browser_phases_within_budget() {
+mod sampled_browser {
     use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use goodfetch_engine::clock::Clock;
-    use goodfetch_engine::entropy::Entropy;
-    use goodfetch_engine::home::{Home, RunStateLocation};
     use goodfetch_engine::run_identity::RunIdentity;
-    use goodfetch_engine::run_state::RunStateOptions;
-    use goodfetch_engine::tasks::BlockingPolicy;
     use goodfetch_engine::tls::ExceptionUsed;
-    use goodfetch_engine::transport::{self, Network};
-    use goodfetch_engine::{CallContext, CallError, Channel, Dependencies, Engine, Identity};
-    use goodfetch_fetch_tier::{BuiltIn, FetchTiers, PooledSession};
-    use goodfetch_memory_site::{MemorySite, Page};
+    use goodfetch_engine::transport::InMemoryDialer;
+    use goodfetch_engine::{CallContext, CallError};
+    use goodfetch_fetch_tier::{BuiltIn, PooledSession};
     use goodfetch_page::BrowserRun;
     use goodfetch_page::blocks::Block;
     use goodfetch_page::document_request::{DocumentRequest, Unread};
     use goodfetch_page::page_value::{
-        BrowserPages, CosmeticSelectors, EngineFetch, EngineFetched, FetchedBody,
-        HandlerPages as _, Opening, OwnFetch, PageValue, ServedFormatsAhead,
+        BrowserPages, CosmeticSelectors, EngineFetch, EngineFetched, FetchedBody, Opening,
+        OwnFetch, PageValue, ServedFormatsAhead,
     };
     use goodfetch_protocol::catalog::Product;
     use goodfetch_protocol::connection::{ProductVersion, Surface};
@@ -591,10 +583,11 @@ fn all_bodies_sampled_completes_http_and_browser_phases_within_budget() {
     };
     use goodfetch_protocol::run::RunId;
     use goodfetch_test_client::Hello;
+    use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
-    struct SampleBrowser {
-        opens: AtomicUsize,
+    pub(super) struct SampleBrowser {
+        pub(super) opens: AtomicUsize,
     }
 
     impl BrowserPages for SampleBrowser {
@@ -699,7 +692,7 @@ fn all_bodies_sampled_completes_http_and_browser_phases_within_budget() {
             Box::pin(std::future::ready(Ok(PageFormats {
                 url: "https://shop.test/sample".to_owned(),
                 base_url: "https://shop.test/sample".to_owned(),
-                main_content: Some("sampled".to_owned()),
+                main_content: None,
                 markdown: None,
                 html: Some("<html><body><main>sampled</main></body></html>".to_owned()),
                 text: Some("sampled".to_owned()),
@@ -725,8 +718,109 @@ fn all_bodies_sampled_completes_http_and_browser_phases_within_budget() {
         }
     }
 
+    pub(super) async fn drive(dialer: InMemoryDialer) -> Value {
+        let (reader, mut writer) = dialer.connect().await.unwrap().split();
+        let mut lines = BufReader::new(reader).lines();
+        let hello = Hello::needing(Product::Foxhound)
+            .id("hello")
+            .surface(Surface::Rust)
+            .with(|p| p.product_version = ProductVersion::parse("1.4.0").unwrap())
+            .message()
+            .to_string();
+        writer
+            .write_all(format!("{hello}\n").as_bytes())
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        let _ = lines.next_line().await.unwrap().unwrap();
+
+        let start = json!({
+            "jsonrpc": "2.0",
+            "id": "start",
+            "method": "crawl.start",
+            "params": {
+                "run_id": "all-bodies-sampled-browser",
+                "seeds": [{ "url": "https://shop.test/sample", "label": "sampled" }],
+                "labels": { "sampled": { "settings": { "fetch": { "tier": "auto" } } } },
+                "settings": {
+                    "crawl": {
+                        "retry": { "max": 0 },
+                        "analysis": {
+                            "budget_scope": "all_bodies",
+                            "max_pending_bytes": 4_096,
+                        },
+                    },
+                    "network": { "max_body_size": 4_096 },
+                    "site_preferences": { "respect_robots_txt": false },
+                },
+            },
+        });
+        writer
+            .write_all(format!("{start}\n").as_bytes())
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        let mut handled = 0usize;
+        loop {
+            let line = lines.next_line().await.unwrap().unwrap();
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg["id"] == "start" {
+                assert!(msg["result"].is_object(), "{msg}");
+                let finish = json!({
+                    "jsonrpc": "2.0",
+                    "id": "finish",
+                    "method": "run.finish",
+                    "params": { "run_id": "all-bodies-sampled-browser" },
+                });
+                writer
+                    .write_all(format!("{finish}\n").as_bytes())
+                    .await
+                    .unwrap();
+                writer.flush().await.unwrap();
+            } else if msg["method"] == "crawl_request.handle" {
+                handled += 1;
+                let reply = json!({ "jsonrpc": "2.0", "id": msg["id"], "result": {} });
+                writer
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+                writer.flush().await.unwrap();
+            } else if msg["id"] == "finish" {
+                assert_eq!(
+                    handled, 2,
+                    "sampled label must execute both HTTP and browser handler phases"
+                );
+                return msg;
+            }
+        }
+    }
+}
+
+/// Proof for #3249 AC #2 (F7e): under `all_bodies`, a `"sampled"` label on
+/// `fetch.tier: auto` with fake browser pages attached completes BOTH its HTTP
+/// and browser sample phases sequentially while keeping pending bytes bounded
+/// and returning to 0.
+///
+/// Covers: setting:crawl.analysis.budget_scope, setting:crawl.analysis.max_pending_bytes, operation:crawl.start
+#[test]
+fn all_bodies_sampled_completes_http_and_browser_phases_within_budget() {
+    use std::collections::BTreeMap;
+
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::entropy::Entropy;
+    use goodfetch_engine::home::{Home, RunStateLocation};
+    use goodfetch_engine::run_state::RunStateOptions;
+    use goodfetch_engine::tasks::BlockingPolicy;
+    use goodfetch_engine::transport::{self, Network};
+    use goodfetch_engine::{Channel, Dependencies, Engine, Identity};
+    use goodfetch_fetch_tier::FetchTiers;
+    use goodfetch_memory_site::{MemorySite, Page};
+    use goodfetch_page::page_value::{BrowserPages, HandlerPages as _};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+
     let env = TestEnv::new();
-    let browser = Arc::new(SampleBrowser {
+    let browser = Arc::new(sampled_browser::SampleBrowser {
         opens: AtomicUsize::new(0),
     });
     let tiers: FetchTiers =
@@ -753,81 +847,10 @@ fn all_bodies_sampled_completes_http_and_browser_phases_within_budget() {
             run_state: RunStateOptions::default(),
             politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
         };
-        let drive = async move {
-            let (reader, mut writer) = dialer.connect().await;
-            let mut lines = BufReader::new(reader).lines();
-            let hello = Hello::of(Product::Foxhound)
-                .id("hello")
-                .surface(Surface::Rust)
-                .with(|p| p.product_version = ProductVersion::parse("1.4.0").unwrap())
-                .message()
-                .to_string();
-            writer
-                .write_all(format!("{hello}\n").as_bytes())
-                .await
-                .unwrap();
-            writer.flush().await.unwrap();
-            let _ = lines.next_line().await.unwrap().unwrap();
-
-            let start = json!({
-                "jsonrpc": "2.0",
-                "id": "start",
-                "method": "crawl.start",
-                "params": {
-                    "run_id": "all-bodies-sampled-browser",
-                    "seeds": [{ "url": "https://shop.test/sample", "label": "sampled" }],
-                    "labels": { "sampled": { "settings": { "fetch": { "tier": "auto" } } } },
-                    "settings": {
-                        "crawl": {
-                            "retry": { "max": 0 },
-                            "analysis": {
-                                "budget_scope": "all_bodies",
-                                "max_pending_bytes": 4_096,
-                            },
-                        },
-                        "network": { "max_body_size": 4_096 },
-                        "site_preferences": { "respect_robots_txt": false },
-                    },
-                },
-            });
-            writer
-                .write_all(format!("{start}\n").as_bytes())
-                .await
-                .unwrap();
-            writer.flush().await.unwrap();
-            let mut handled = 0usize;
-            loop {
-                let line = lines.next_line().await.unwrap().unwrap();
-                let msg: Value = serde_json::from_str(&line).unwrap();
-                if msg["id"] == "start" {
-                    assert!(msg["result"].is_object(), "{msg}");
-                    let finish = json!({
-                        "jsonrpc": "2.0",
-                        "id": "finish",
-                        "method": "run.finish",
-                        "params": { "run_id": "all-bodies-sampled-browser" },
-                    });
-                    writer
-                        .write_all(format!("{finish}\n").as_bytes())
-                        .await
-                        .unwrap();
-                    writer.flush().await.unwrap();
-                } else if msg["method"] == "crawl_request.handle" {
-                    handled += 1;
-                    let reply = json!({ "jsonrpc": "2.0", "id": msg["id"], "result": {} });
-                    writer
-                        .write_all(format!("{reply}\n").as_bytes())
-                        .await
-                        .unwrap();
-                    writer.flush().await.unwrap();
-                } else if msg["id"] == "finish" {
-                    assert_eq!(handled, 1);
-                    return msg;
-                }
-            }
-        };
-        let (served, report) =
-            tokio::join!(engine.run_attached(Network::InMemory(network), deps), drive,);
+        let (served, report) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), deps),
+            sampled_browser::drive(dialer),
+        );
         served.unwrap();
         report
     });

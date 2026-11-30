@@ -22,6 +22,10 @@
 //!   same as a last-resort safety net.
 //! - All atomics come from [`crate::sync`], which maps to `loom` under
 //!   `--cfg goodfetch_loom` so `loom_tests` explores every interleaving.
+//!
+//! Size: one atomic byte-budget subsystem (Run counter, attempt reservation
+//! and settlement guards, wake registration, and the inline unit + `loom`
+//! tests that exercise the private `Counter` and `AttemptCounter` state).
 
 use std::fmt;
 use std::sync::Arc as StdArc;
@@ -591,6 +595,14 @@ impl fmt::Debug for AttemptBytes {
     }
 }
 
+struct EscalationWaiterGuard<'a>(&'a PendingBytes);
+
+impl Drop for EscalationWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.0.escalation_waiters.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl AttemptBytes {
     /// Bytes currently held by this attempt.
     #[must_use]
@@ -698,18 +710,12 @@ impl AttemptBytes {
         let Some(budget) = self.0.run.0.max_pending_bytes else {
             return;
         };
-        struct WaiterGuard<'a>(&'a PendingBytes);
-        impl Drop for WaiterGuard<'_> {
-            fn drop(&mut self) {
-                self.0.0.escalation_waiters.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
         self.0
             .run
             .0
             .escalation_waiters
             .fetch_add(1, Ordering::SeqCst);
-        let _guard = WaiterGuard(&self.0.run);
+        let _guard = EscalationWaiterGuard(&self.0.run);
         loop {
             let notified = self.0.run.0.escalation_wake.notified();
             tokio::pin!(notified);

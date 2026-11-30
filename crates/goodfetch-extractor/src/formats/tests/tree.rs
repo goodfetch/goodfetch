@@ -123,7 +123,14 @@ fn a_page_a_built_in_finds_nothing_in_reads_the_fallback_from_the_tree_it_kept(
         ..Chosen::default()
     }
     .extractor();
-    let found = extractor.main_content(ParsedHtml::from(BUTTON_PAGE), URL);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ADR 0138: a test's own parse, on no page's path"
+    )]
+    let found = extractor.main_content(
+        CountedWork::default().parse_html(Row::PageParses, BUTTON_PAGE),
+        URL,
+    );
 
     let (kept, kept_counts) = read(extractor);
     let (copied, copied_counts) = read(&FindsNothing);

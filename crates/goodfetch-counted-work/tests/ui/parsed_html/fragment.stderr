@@ -1,0 +1,16 @@
+error[E0599]: no associated function or constant named `fragment` found for struct `ParsedHtml` in the current scope
+ --> tests/ui/parsed_html/fragment.rs:6:25
+  |
+6 |     let _ = ParsedHtml::fragment("<p>uncounted</p>");
+  |                         ^^^^^^^^ associated function or constant not found in `ParsedHtml`
+  |
+note: if you're trying to build a new `ParsedHtml`, consider using `ParsedHtml::from_document` which returns `ParsedHtml`
+ --> src/lib.rs
+  |
+  |     pub fn from_document(document: dom_query::Document) -> Self {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: the function `fragment` is implemented on `dom_query::document::Document`
+ --> tests/ui/parsed_html/fragment.rs:6:13
+  |
+6 |     let _ = ParsedHtml::fragment("<p>uncounted</p>");
+  |             ^^^^^^^^^^

@@ -22,7 +22,7 @@
 //!   and the `just` command of each step (`steps`), which `ci/pre-merge.sh`
 //!   follows.
 //! - **plan**: prints the `previous`, `head`, `members` and `unowned` lines,
-//!   the `stress.base` and `perf.base` lines, then each step's `<step>.action` (`run`, `part`,
+//!   the `perf.base` line, then each step's `<step>.action` (`run`, `part`,
 //!   `reuse`, `covered` for the Quick suite and the codegen tests, whose
 //!   tests the Pre-merge suite's units hold, `left` for a step a hosted job
 //!   leaves to the layer that owns it, or the Release cell to its own steps,
@@ -31,9 +31,7 @@
 //!   `ci/pre-merge.sh` reads through `ci/output-value.sh` and follows; says
 //!   the same in words on stderr for the run's log, with the evidence that
 //!   reaches a member the selection misses; and writes the plan and the
-//!   carried results into the run's record. `stress.base` is where the stress
-//!   run's range starts when quick merges came since the last full gate: that
-//!   gate's head, so their tests get their runs (`earlier`).
+//!   carried results into the run's record.
 //! - **record**: appends a step's result to the run's record, only for the
 //!   planned head on a clean tree. A failed step run per member records
 //!   green each crate its nextest JUnit files show passed in full, and its
@@ -57,12 +55,17 @@
 //! - **quick**: whether `just quick` already passed with a key, and a run's
 //!   result, for the implementer's `just quick` and the pre-push hook
 //!   (`quick_runs`).
+//!
+//! Size: single CLI entry point for `xtask gate` dispatching across its
+//! submodules (`host`, `steps`, `plan`, `record`, `verify`, `circuit_breaker`,
+//! `attribution`, `compare`, `duplicates`, `shards`, `quick_runs`).
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs and blocking-process bans target async crates (STYLE.md)"
 )]
 
 mod attribution;
+mod circuit_breaker;
 mod compare;
 mod duplicates;
 mod earlier;
@@ -89,7 +92,7 @@ use anyhow::{Context as _, Result, bail};
 use crate::affected::{self, Job, Range, RepoPath, WorkspaceMembers};
 use crate::environment::Environment;
 use crate::{git, github, metadata, output};
-use earlier::{PerfBase, Previous, StressBase};
+use earlier::{PerfBase, Previous};
 use evidence::RustInputs;
 use plan::{
     Action, GateRun, Head, Layer, LintReads, Outcome, Pin, Planned, Touched, UNOWNED, short, unit,
@@ -190,6 +193,31 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: quick_runs::Command,
     },
+    /// Computes the host's dynamic gate resource budget and verifies the
+    /// shared `quiet share` host lock (`#4152`, `#4201`) is not held.
+    HostCheck {
+        /// Optional path to the shared `quiet share` lock file; defaults to
+        /// `<git-common-dir>/goodfetch-bench-host.lock`.
+        #[arg(long)]
+        quiet_share_lock: Option<std::path::PathBuf>,
+        /// Skip probing the shared `quiet share` lock when the parent launcher
+        /// already acquired it (`GOODFETCH_QUIET_SHARE_LOCK_HELD=1`).
+        #[arg(long)]
+        lock_held: bool,
+        /// Optional core budget override (`GOODFETCH_GATE_CORES`).
+        #[arg(long)]
+        cores: Option<usize>,
+        /// Optional CPU affinity override (`GOODFETCH_GATE_CPUS`).
+        #[arg(long)]
+        cpus: Option<String>,
+        /// Optional memory high cap override in GiB (`GOODFETCH_GATE_MEMORY_HIGH_GB`).
+        #[arg(long)]
+        memory_high_gib: Option<u64>,
+    },
+    /// Evaluates the `t2-integration` bounded circuit breaker (`#4202`):
+    /// trips on > 15 new failing tests (excluding `ci/known-failures.toml`),
+    /// >= 3 independent failing packages, or an infrastructure fault.
+    CircuitBreaker(circuit_breaker::Arguments),
 }
 
 /// What `xtask gate plan` takes.
@@ -315,6 +343,39 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         }
         Command::Shards(arguments) => return shards::run(&arguments, environment),
         Command::Quick { command } => return quick_runs::run(command, environment),
+        Command::HostCheck {
+            quiet_share_lock,
+            lock_held,
+            cores,
+            cpus,
+            memory_high_gib,
+        } => {
+            if !lock_held {
+                let lock_path = if let Some(path) = quiet_share_lock {
+                    environment.path(&path)
+                } else {
+                    let common = git::line(
+                        root,
+                        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                    )
+                    .map_or_else(|_| root.join("target"), std::path::PathBuf::from);
+                    common.join(host::DEFAULT_QUIET_SHARE_LOCK_FILE)
+                };
+                host::check_quiet_share_lock(&lock_path)?;
+            }
+            let budget = host::compute_budget(
+                host::detect_host_capacity(),
+                host::BudgetOverrides {
+                    cores,
+                    cpus_spec: cpus,
+                    memory_high_gib,
+                },
+            );
+            output::line(&host::render_budget(&budget));
+        }
+        Command::CircuitBreaker(arguments) => {
+            return circuit_breaker::run(&arguments, environment);
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -391,11 +452,9 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
         &touched,
     );
     let previous_head = previous.map(|record| record.head.as_str());
-    let stress_base = earlier::stress_base(root, &members_read, records, &head, &base, &key)?;
     let perf_base = earlier::perf_base(root, records, &head, &base, &key)?;
     let machine = render(
         previous_head,
-        stress_base.last_full_gate(),
         perf_base.last_green_perf(),
         &head,
         &members,
@@ -403,13 +462,7 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
         &planned,
     );
     output::error(&plan_log(
-        records,
-        &earlier,
-        &hosted,
-        &planned,
-        &stress_base,
-        &perf_base,
-        &beyond,
+        records, &earlier, &hosted, &planned, &perf_base, &beyond,
     ));
     output::line(machine.trim_end());
     if options.dry_run {
@@ -511,7 +564,6 @@ fn plan_log(
     previous: &Previous,
     hosted: &[GateRun],
     planned: &[Planned],
-    stress_base: &StressBase,
     perf_base: &PerfBase,
     beyond: &[String],
 ) -> String {
@@ -540,7 +592,6 @@ fn plan_log(
         record.as_ref().map(|(head, file)| (*head, file.as_path())),
         planned,
     ));
-    log.push_str(&describe_stress_base(stress_base));
     log.push_str(&describe_perf_base(perf_base));
     if !beyond.is_empty() {
         log.push_str(
@@ -586,7 +637,7 @@ fn plan_dirty(plan_file: &Path, form: steps::Form) -> Result<()> {
             })
         })
         .collect();
-    let machine = render(None, None, None, NO_HEAD, &BTreeSet::new(), &[], &planned);
+    let machine = render(None, None, NO_HEAD, &BTreeSet::new(), &[], &planned);
     output::line(machine.trim_end());
     Ok(())
 }
@@ -836,16 +887,13 @@ const NO_HEAD: &str = "none";
 
 /// The plan as `ci/pre-merge.sh` reads it, through `ci/output-value.sh`,
 /// and `xtask gate record` (`plan_value`): the `previous`, `head`, `members`
-/// and `unowned` lines; the `stress.base` line, the head the stress run
-/// compares this one with in place of the change's base
-/// ([`earlier::stress_base`]), `-` when it is the change's base; then each
-/// step's `<step>.action` (`run`, `part`, `reuse`, `covered`, `left` or `red`), `<step>.members` and
-/// `<step>.why` lines, with `<step>.earned`, the members that keep passes, for
-/// a step that counts them. A list is its items joined by spaces, `-` when it
-/// is empty; a value is one line.
+/// and `unowned` lines, then each step's `<step>.action` (`run`, `part`,
+/// `reuse`, `covered`, `left` or `red`), `<step>.members` and `<step>.why`
+/// lines, with `<step>.earned`, the members that keep passes, for a step that
+/// counts them. A list is its items joined by spaces, `-` when it is empty;
+/// a value is one line.
 fn render(
     previous: Option<&str>,
-    stress_base: Option<&str>,
     perf_base: Option<&str>,
     head: &str,
     members: &BTreeSet<String>,
@@ -874,7 +922,6 @@ fn render(
             unowned.join(" ")
         },
     );
-    line("stress.base", stress_base.unwrap_or("-"));
     line("perf.base", perf_base.unwrap_or("-"));
     for Planned {
         step,
@@ -922,21 +969,6 @@ fn plan_value<'a>(plan: &'a str, key: &str) -> Result<&'a str> {
     }
 }
 
-/// The stress run's range in words, for the run's log: the last full gate's
-/// head when the range starts there, and what the range leaves out when no
-/// record says where that gate's stress run ended. Nothing when the change's
-/// base is the whole of it.
-fn describe_stress_base(stress_base: &StressBase) -> String {
-    match stress_base {
-        StressBase::LastFullGate(last_full_gate) => format!(
-            "The stress run compares the head with {}, the head of the last full gate whose stress run passed: a test reads what merged since.\n",
-            short(last_full_gate)
-        ),
-        StressBase::NoFullGateRecorded => "The stress run compares the head with its own base: no record of an earlier full gate whose stress run passed is on the base's history, so the tests merged on the quick gate since are not run their 20 times here.\n".to_owned(),
-        StressBase::RunOnTheBase | StressBase::NoTestReadsWhatMerged => String::new(),
-    }
-}
-
 fn describe_perf_base(perf_base: &PerfBase) -> String {
     match perf_base {
         PerfBase::LastGreenPerf(last_green) => format!(
@@ -947,7 +979,6 @@ fn describe_perf_base(perf_base: &PerfBase) -> String {
         PerfBase::RunOnTheBase | PerfBase::BaseAlreadyGreen => String::new(),
     }
 }
-
 /// The plan in words, for the run's log: each step rerun or reused, and
 /// from which run, record, head and layer.
 fn describe(previous: Option<(&str, &Path)>, planned: &[Planned]) -> String {

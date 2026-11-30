@@ -68,6 +68,8 @@ mod feature_generators;
 mod features;
 mod features_report;
 mod fixture_size;
+#[cfg(unix)]
+mod flake_check;
 mod floor_guard;
 mod fuzz_nightly;
 mod gate;

@@ -222,7 +222,7 @@ own_runs="$worktree/target/gate-runs"
 stoppable just fetch
 
 gate=pass
-GOODFETCH_GATE_FULL=1 GOODFETCH_GATE_RECORDS="$own_runs" GOODFETCH_GATE_LAYER=backstop \
+GOODFETCH_GATE_FAIL_FAST=0 GOODFETCH_GATE_FULL=1 GOODFETCH_GATE_RECORDS="$own_runs" GOODFETCH_GATE_LAYER=backstop \
   stoppable just pre-merge all || gate=fail
 echo "== the full run on $commit: $gate"
 

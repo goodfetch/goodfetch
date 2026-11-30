@@ -61,6 +61,11 @@ pub(crate) struct Arguments {
     /// than the first of them.
     #[arg(long, requires = "selection")]
     started: Option<u64>,
+    /// The step was halted early by the `t2-integration` circuit breaker
+    /// (#4202): only crates that actually appeared passing in `--junit` are
+    /// recorded green; unrun crates remain red.
+    #[arg(long)]
+    halted: bool,
 }
 
 pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()> {
@@ -77,6 +82,7 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
         selection,
         red_commands,
         started,
+        halted,
     } = arguments;
     let key = super::resolve_key(environment, key.as_deref(), true)?;
     let Some(step) = Step::from_name(&step) else {
@@ -111,6 +117,7 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
             started,
             crates,
             unjudged,
+            halted,
         })
     } else {
         None

@@ -18,8 +18,9 @@ use serde::Deserialize;
 
 /// A test runner: the quarantine list, the stress run and the gate name
 /// tests by it.
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(clap::ValueEnum, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
+#[value(rename_all = "lowercase")]
 pub(crate) enum Runner {
     Nextest,
     Vitest,

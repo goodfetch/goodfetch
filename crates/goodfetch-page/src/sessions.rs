@@ -82,7 +82,7 @@ use goodfetch_extractor::BuiltIn;
 use goodfetch_identity_profile::IdentitySeed;
 use goodfetch_protocol::browser_cache::PinnedBy;
 use goodfetch_protocol::catalog::{Authority, SettingScope};
-use goodfetch_protocol::connection::{CLOSED, CancelledBy, ClosedValue};
+use goodfetch_protocol::connection::{CLOSED, CancelledBy, ClosedValue, WaitedFor};
 use goodfetch_protocol::egress::{EGRESS_LOCAL_ADDRESSES, LocalAddressFailure};
 use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
@@ -97,7 +97,7 @@ use goodfetch_protocol::setting_scopes;
 use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{
     CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, RunOrigin, SESSION_SOURCE, SettingLimit,
-    SettingsLayer, TIMEOUT_ACTION, TIMEOUT_WAIT,
+    SettingsLayer, TIMEOUT_ACTION, TIMEOUT_NAVIGATION, TIMEOUT_WAIT,
 };
 use goodfetch_protocol::tls::{
     CERTIFICATE_EXCEPTION_UNSUPPORTED, CertificateExceptionUnsupportedDetails,
@@ -1422,31 +1422,43 @@ impl Sessions {
             Some(held) => held,
             None => run.governor.share().admit(WorkKind::BrowserPage).await,
         };
-        // A Session closed while the page waited, or whose browser went
-        // under it, raises what its table says now (#697, S8, S9).
-        let (driver, in_browser) = match open.seat.new_page(Visibility::Visible).await {
-            Ok(opened) => opened,
-            Err(error) => return Err(open.life.settled(error).await),
-        };
-        let driver = driver
-            .with_value(value, run.identity.clock())
-            .with_progress(run.progress.clone(), run.identity.clock())
-            .with_reader(self.handler_pages.reader(run.identity.id(), session));
         let open_session = Arc::clone(&open);
-        // Its set-up is the rest of its opening (ADR 0140's C7).
-        let page = counted_as_opening(
-            run.identity.metrics().counted_work(),
-            self.adopt(session_pages::Adopting {
-                observer: self.handler_pages.observer(run.identity.id(), session),
-                settings,
-                open,
-                driver,
-                in_browser,
-                admission,
-                events: context.events().clone(),
-            }),
-        )
-        .await?;
+        let clock = run.identity.clock();
+        let deadline = page_open_deadline(&run.identity);
+        // The whole opening of a page — seating its Session (with any recycle
+        // move), creating its target, and adopting it — is bounded by
+        // `timeout.navigation` (ADR 0080, #2683).
+        let page = match Box::pin(deadline.within(&clock, WaitedFor::BROWSER_ANSWER, async {
+            // A Session closed while the page waited, or whose browser went
+            // under it, raises what its table says now (#697, S8, S9).
+            let (driver, in_browser) = match open.seat.new_page(Visibility::Visible).await {
+                Ok(opened) => opened,
+                Err(error) => return Err(open.life.settled(error).await),
+            };
+            let driver = driver
+                .with_value(value, clock)
+                .with_progress(run.progress.clone(), clock)
+                .with_reader(self.handler_pages.reader(run.identity.id(), session));
+            // Its set-up is the rest of its opening (ADR 0140's C7).
+            counted_as_opening(
+                run.identity.metrics().counted_work(),
+                self.adopt(session_pages::Adopting {
+                    observer: self.handler_pages.observer(run.identity.id(), session),
+                    settings,
+                    open,
+                    driver,
+                    in_browser,
+                    admission,
+                    events: context.events().clone(),
+                }),
+            )
+            .await
+        }))
+        .await
+        {
+            Ok(result) => result?,
+            Err(timeout) => return Err(open_session.life.settled(timeout).await),
+        };
         tracing::Span::current().record("page_id", page.0.as_str());
         mark_egress(&open_session, session).await;
         Ok(PageOpened {
@@ -2444,7 +2456,18 @@ impl Sessions {
         }
         open.life.call().await?;
         lease_holds(value)?;
-        let (driver, in_browser) = open.seat.new_engine_page(races).await?;
+        let clock = open.run.identity.clock();
+        let deadline = page_open_deadline(&open.run.identity);
+        let (driver, in_browser) = match Box::pin(deadline.within(
+            &clock,
+            WaitedFor::BROWSER_ANSWER,
+            open.seat.new_engine_page(races),
+        ))
+        .await
+        {
+            Ok(result) => result?,
+            Err(timeout) => return Err(open.life.settled(timeout).await),
+        };
         Ok(EnginePage {
             driver: driver
                 .with_value(value.clone(), open.run.identity.clock())
@@ -5051,6 +5074,16 @@ fn wait_deadline(identity: &RunIdentity) -> Deadline {
     Deadline::of_resolved(
         identity.settings().map(RunSettings::resolved),
         &TIMEOUT_WAIT,
+    )
+}
+
+/// The `timeout.navigation` of the Run `identity` names, bounding the whole
+/// opening of a page (seating, recycle move, target creation, and adoption;
+/// ADR 0080, #2683).
+fn page_open_deadline(identity: &RunIdentity) -> Deadline {
+    Deadline::of_resolved(
+        identity.settings().map(RunSettings::resolved),
+        &TIMEOUT_NAVIGATION,
     )
 }
 

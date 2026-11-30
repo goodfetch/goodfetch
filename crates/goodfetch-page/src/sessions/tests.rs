@@ -55,7 +55,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStrea
 use tokio::sync::watch;
 
 use super::life::{Ending, PageLife};
-use super::{Opener, ResolvedSource, Sessions, held_browser, set_outside_code};
+use super::{EngineWork, Opener, ResolvedSource, Sessions, held_browser, set_outside_code};
 use crate::access_mode::{AccessMode, SessionIdentityPlan};
 use crate::approvals::Approvals;
 use crate::browser_run::BrowserRun;
@@ -136,6 +136,13 @@ const READER_TASK_PANICKED: Operation = Operation {
 const REQUEST_REPLACED: Operation = Operation {
     name: "test.request_replaced",
     description: "Opens a page, replaces its request part and calls each of its IDs after.",
+    ..STOPPED_OPEN
+};
+
+/// Opens a page against a slow scripted browser under `timeout.navigation`.
+const PAGE_OPEN_BOUNDED: Operation = Operation {
+    name: "test.page_open_bounded",
+    description: "Opens a page against a scripted browser whose commands each stay under `timeout.navigation`.",
     ..STOPPED_OPEN
 };
 
@@ -698,7 +705,8 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(&SESSION_PANICKED, session_panicked))
                 .with_handler(Handler::new(&BROWSER_PANICKED, browser_panicked))
                 .with_handler(Handler::new(&READER_TASK_PANICKED, reader_task_panicked))
-                .with_handler(Handler::new(&REQUEST_REPLACED, request_replaced)),
+                .with_handler(Handler::new(&REQUEST_REPLACED, request_replaced))
+                .with_handler(Handler::new(&PAGE_OPEN_BOUNDED, page_open_bounded)),
         );
     Engine::new(identity, &composition).unwrap()
 }
@@ -1122,4 +1130,212 @@ fn a_run_whose_browser_reader_task_panics_ends_failed_within_the_deadline() {
         }),
         "{reply}"
     );
+}
+
+/// Plays a browser with a window on `pipe`, delaying each command past
+/// `Browser.getVersion` by `per_command` on `clock` so each command stays
+/// under `timeout.navigation` while their sum exceeds it.
+async fn played_browser_delayed(pipe: DuplexStream, clock: Clock, per_command: Duration) {
+    let (reader, mut writer) = tokio::io::split(pipe);
+    let mut reader = BufReader::new(reader);
+    let mut text = Vec::new();
+    while reader.read_until(0, &mut text).await.unwrap_or(0) > 0 {
+        if text.last() == Some(&0) {
+            text.pop();
+        }
+        let command: Value = serde_json::from_slice(&text).unwrap();
+        text.clear();
+        let method = command["method"].as_str().unwrap();
+        if method != "Browser.getVersion" && !per_command.is_zero() {
+            clock.sleep_until(clock.now() + per_command).await;
+        }
+        let result = match method {
+            "Browser.getVersion" => json!({
+                "protocolVersion": "1.3",
+                "product": "Scripted/1.0",
+                "revision": "0",
+                "userAgent": "Scripted",
+                "jsVersion": "0",
+            }),
+            "Target.createBrowserContext" => json!({ "browserContextId": "context" }),
+            "Target.createTarget" => json!({ "targetId": "page-target" }),
+            "Target.attachToTarget" => json!({ "sessionId": "page-session" }),
+            "Page.getFrameTree" => json!({ "frameTree": { "frame": {
+                "id": "page-target",
+                "loaderId": "loader",
+                "url": "about:blank",
+                "domainAndRegistry": "",
+                "securityOrigin": "null",
+                "mimeType": "text/html",
+                "secureContextType": "InsecureScheme",
+                "crossOriginIsolatedContextType": "NotIsolated",
+                "gatedAPIFeatures": [],
+            } } }),
+            "Page.createIsolatedWorld" => json!({ "executionContextId": 1 }),
+            "Page.addScriptToEvaluateOnNewDocument" => json!({ "identifier": "script" }),
+            "Runtime.evaluate" | "Runtime.callFunctionOn" => {
+                json!({ "result": { "type": "undefined" } })
+            }
+            _ => json!({}),
+        };
+        let mut answer = json!({ "id": command["id"], "result": result });
+        if let Some(session) = command.get("sessionId") {
+            answer["sessionId"] = session.clone();
+        }
+        let mut written = serde_json::to_vec(&answer).unwrap();
+        written.push(0);
+        if writer.write_all(&written).await.is_err() || method == "Browser.close" {
+            return;
+        }
+    }
+}
+
+/// `test.page_open_bounded`: starts a Run with `timeout.navigation` set to
+/// `timeout_ms`, opens a held Session, and opens a program or engine page
+/// against a scripted browser whose commands each sleep `per_command_ms` on
+/// the Run's clock. Answers whether the open succeeded, its error if any, and
+/// its elapsed milliseconds on the Run's clock.
+async fn page_open_bounded(params: Value, context: CallContext) -> Result<Value, CallError> {
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let timeout_ms = params["timeout_ms"].as_u64().unwrap();
+    let per_command = Duration::from_millis(params["per_command_ms"].as_u64().unwrap());
+    let engine_page = params["engine_page"].as_bool().unwrap_or(false);
+    let (settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+                "timeout": { "navigation": timeout_ms },
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&run_id, &context, Some(settings)).await?;
+    let clock = run.identity.clock();
+    let (launcher, mut browsers) = Launcher::scripted(None);
+    let sessions = Sessions::new(
+        (Vec::new(), launcher),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let browser = browser_run(&run, &context);
+    sessions.reach(&browser, &context).await?;
+    let position = sessions
+        .open_held(
+            &browser,
+            &fresh_source(),
+            (&STANDARD, &super::SessionEmulation::default()),
+            Opener::Default,
+            &context,
+        )
+        .await?;
+    let session = super::session_id(run.identity.id(), position);
+    let opening = async {
+        let started = clock.now();
+        let outcome = if engine_page {
+            sessions
+                .engine_page(&session, &PageValue::empty(), EngineWork::Request)
+                .await
+                .map(drop)
+        } else {
+            sessions
+                .new_page(&session, &Map::new(), &HeldPlace::default(), &context)
+                .await
+                .map(drop)
+        };
+        let elapsed_ms = u64::try_from((clock.now() - started).as_millis()).unwrap();
+        match outcome {
+            Ok(()) => json!({
+                "ok": true,
+                "elapsed_ms": elapsed_ms,
+            }),
+            Err(error) => json!({
+                "ok": false,
+                "code": error.code(),
+                "retryable": error.retryable(),
+                "limit_key": error.details().and_then(|d| d.get("limit")).and_then(|l| l.get("key")),
+                "limit_value": error.details().and_then(|d| d.get("limit")).and_then(|l| l.get("value")),
+                "waited_for": error.details().and_then(|d| d.get("waited_for")),
+                "elapsed_ms": elapsed_ms,
+            }),
+        }
+    };
+    let played = async {
+        if let Some(pipe) = browsers.next().await {
+            played_browser_delayed(pipe, clock, per_command).await;
+        }
+    };
+    let (answer, ()) = tokio::join!(
+        async {
+            let answer = opening.await;
+            let_go(&run).await;
+            answer
+        },
+        played
+    );
+    Ok(answer)
+}
+
+/// Opening a page (program or engine) is bounded as a whole by
+/// `timeout.navigation`, even when every individual CDP command stays under
+/// that limit: past it, the open fails with retryable `deadline_exceeded`
+/// naming `timeout.navigation` (#2683).
+#[rstest]
+#[case::program_page(false)]
+#[case::engine_page(true)]
+fn page_opening_is_bounded_by_timeout_navigation(#[case] engine_page: bool) {
+    let env = TestEnv::new();
+
+    let reply = call(
+        &env,
+        "test.page_open_bounded",
+        json!({
+            "run_id": if engine_page { "engine-page-open-bounded" } else { "page-open-bounded" },
+            "timeout_ms": 1000,
+            "per_command_ms": 400,
+            "engine_page": engine_page,
+        }),
+    );
+
+    assert_eq!(
+        reply["result"],
+        json!({
+            "ok": false,
+            "code": "deadline_exceeded",
+            "retryable": true,
+            "limit_key": "timeout.navigation",
+            "limit_value": 1000,
+            "waited_for": "browser_answer",
+            "elapsed_ms": 1000,
+        }),
+        "{reply}"
+    );
+}
+
+/// A page whose opening finishes within `timeout.navigation` opens normally
+/// (#2683).
+#[rstest]
+#[case::program_page(false)]
+#[case::engine_page(true)]
+fn page_opening_within_timeout_navigation_succeeds(#[case] engine_page: bool) {
+    let env = TestEnv::new();
+
+    let reply = call(
+        &env,
+        "test.page_open_bounded",
+        json!({
+            "run_id": if engine_page { "engine-page-open-fast" } else { "page-open-fast" },
+            "timeout_ms": 1000,
+            "per_command_ms": 0,
+            "engine_page": engine_page,
+        }),
+    );
+
+    assert_eq!(reply["result"]["ok"], json!(true), "{reply}");
 }

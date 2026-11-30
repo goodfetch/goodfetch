@@ -144,7 +144,7 @@ addopts = [
 junit_logging = "out-err"
 junit_log_passing_tests = false
 # pytest-timeout: killed at 5 min above the Quick suite; `just test quick`
-# passes `--timeout=60`.
+# passes `--timeout=15` (recalibrated under cgroup v2 isolation, #4207).
 timeout = "300"
 # Replaces pytest's default list, so hidden folders (other worktrees under
 # `.claude/`) and fixture folders (samples xtask runs on purpose) are named.

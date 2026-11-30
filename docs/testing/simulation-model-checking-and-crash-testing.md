@@ -77,7 +77,7 @@ Placed in the suites of [Suites, commands and time budgets](suites-commands-and-
 | Check | Quick | Pre-merge | Release | Nightly-only job |
 |---|---|---|---|---|
 | Pure time rules, proptest of decision logic | yes | yes | yes | |
-| Model-based tests with the crash VFS | 16 cases and committed regressions, within the 10 s kill | own job: 256 cases and committed regressions | as Pre-merge, every OS | random seeds, 1 h |
+| Model-based tests with the crash VFS | 16 cases and committed regressions, within the 15 s kill | own job: 256 cases and committed regressions | as Pre-merge, every OS | random seeds, 1 h |
 | Simulation (own `tokio_unstable` job) | | committed Fault plans, 16 seeds per scenario, determinism check on 4 seeds, within 10 min | as Pre-merge | random seeds, 2 h |
 | loom | | changed crates, 2 preemptions, within 10 min | every crate, 2 preemptions | every crate, 3 preemptions |
 | TLC | | when a model or traced module changes, with trace validation, within 10 min | every model | larger constants, 2 h |

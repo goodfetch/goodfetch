@@ -112,6 +112,7 @@ mod sweep_target;
 mod targets;
 mod telemetry;
 mod test_facts;
+mod test_tiers;
 mod test_tools;
 mod tlc;
 mod tree;
@@ -534,6 +535,11 @@ enum Command {
     /// Fails on a setting that could turn telemetry on and on an analytics
     /// client in `Cargo.lock`, `uv.lock` or `pnpm-lock.yaml` (ADR 0043).
     Telemetry,
+    /// Fails when any workspace `tests/it/` integration module lacks a cost
+    /// tier classification (`hermetic`, `browser`, `container`, `heavy`) or
+    /// belongs to more than one tier in `.config/nextest.toml`, or when any
+    /// required suite profile (`t2`, `smoke`, `t3`) is missing (#4207).
+    TestTiers,
     /// Builds the commit's executables that tests run with the tests' own
     /// Cargo profile and writes the test tool manifest of their paths, which
     /// `just test` puts in `GOODFETCH_TEST_TOOLS` (ADRs 0062 and 0094), and
@@ -896,6 +902,7 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::SweepTarget(arguments) => sweep_target::run(&arguments, environment),
         Command::Targets { command } => targets::run(command, environment),
         Command::Telemetry => Ok(check::report(&telemetry::check(root)?)),
+        Command::TestTiers => Ok(check::report(&test_tiers::check(root, cargo)?)),
         Command::TestTools { command } => test_tools::run(command, environment),
         Command::Tlc { command } => tlc::run(command, environment),
         Command::Watchlist(arguments) => watchlist::run(&arguments, environment),

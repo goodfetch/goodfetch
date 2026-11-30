@@ -16,14 +16,19 @@
 
 use std::time::SystemTime;
 
-use goodfetch_counted_work::{CountedWork, Row};
+use goodfetch_counted_work::Row;
 use goodfetch_engine::CallError;
 use goodfetch_engine::retry_after::{self, RetryAfter};
 use goodfetch_protocol::block::BlockCause;
-use goodfetch_protocol::page::{BLOCKED, BlockedDetails, PageResponse};
+use goodfetch_protocol::page::{
+    BLOCKED, BROWSER_BLOCK_CLASSIFICATION, BlockedDetails, PageResponse,
+};
+use goodfetch_protocol::run::warning::BLOCK_CLASSIFICATION_OFF;
+use goodfetch_protocol::run::{AxisReason, RunKind, RunReport, RunWarning};
 use serde_json::json;
 
-use crate::blocks::{Block, BlockClassifier};
+use crate::blocks::{self, Block, BlockClassifier};
+use crate::browser_run::BrowserRun;
 use crate::cdp::CdpPage;
 use crate::cdp::driver::PageDriver;
 use crate::consent_walls::Walls;
@@ -40,22 +45,28 @@ const READ: &str = include_str!("blocked/markers.js");
 const NEXT_CALL: &str = "page";
 
 /// The Block cause of the document `response` answered on the page
-/// `driver` drives, as `blocks` classifies it; none when no rule decides
+/// `driver` drives in `run`, as `blocks` classifies it; none when
+/// `browser.block_classification` is off (ADR 0138) or when no rule decides
 /// one. A failure to read the document raises the code of the operation
 /// `operation` that waited for its navigation; with none, for the page's
 /// next call, it reads as a document holding no marker. A read is one of its
-/// navigation's detection reads, counted on `work` (ADR 0140's C4).
+/// navigation's detection reads, counted on `run`'s `CountedWork` (ADR 0140's
+/// C4).
 ///
 /// # Cancel safety
 ///
 /// Cancel safe: it only reads the page.
 pub(crate) async fn block_of(
+    run: &BrowserRun,
     driver: &PageDriver,
-    work: &CountedWork,
     blocks: &dyn BlockClassifier,
     response: &PageResponse,
     operation: Option<&'static str>,
 ) -> Result<Option<Block>, CallError> {
+    if !blocks::enabled(&run.identity) {
+        return Ok(None);
+    }
+    let work = run.identity.metrics().counted_work();
     // Who answered, by the proxy-or-site rule: the Session's proxy's own
     // answer, such as its 429, is a proxy error the classifier never reads
     // as a site's Block cause (ADR 0053), so its document is not read.
@@ -152,4 +163,58 @@ pub(super) fn blocked(block: Block, response: &PageResponse, received: SystemTim
             retry_after: retry_after.map(SystemTime::from),
         },
     )
+}
+
+/// Reports `browser.block_classification: false` in the Run's report: adds the
+/// `block_classification_off` warning and lowers the Verdict to `needs_review`
+/// naming `browser.block_classification` (ADRs 0029 and 0138; #857).
+pub(super) struct ReportPart;
+
+impl ReportPart {
+    fn apply(report: &mut RunReport) {
+        if !report
+            .weakened
+            .iter()
+            .any(|setting| setting.key == BROWSER_BLOCK_CLASSIFICATION.name)
+        {
+            return;
+        }
+        if !report
+            .warnings
+            .iter()
+            .any(|warning| warning.code == BLOCK_CLASSIFICATION_OFF)
+        {
+            report.warnings.push(RunWarning {
+                code: BLOCK_CLASSIFICATION_OFF.to_owned(),
+                message: "`browser.block_classification` is off: no browser page navigation was read for Block markers or classified for a Block cause, so a page a site blocked may be among the results."
+                    .to_owned(),
+                sessions: Vec::new(),
+                folder: None,
+            });
+        }
+        report.needs_review(AxisReason {
+            code: BROWSER_BLOCK_CLASSIFICATION.name.to_owned(),
+            message: format!(
+                "`{}` was switched off: no browser page navigation was classified for a Block cause, so a page a site blocked may be among the results.",
+                BROWSER_BLOCK_CLASSIFICATION.name
+            ),
+            count: None,
+            call_id: None,
+        });
+    }
+}
+
+impl goodfetch_engine::runs::ReportPart for ReportPart {
+    fn fill(
+        &self,
+        _connection: &rusqlite::Connection,
+        report: &mut RunReport,
+    ) -> rusqlite::Result<()> {
+        Self::apply(report);
+        Ok(())
+    }
+
+    fn fill_without_state(&self, _kind: RunKind, report: &mut RunReport) {
+        Self::apply(report);
+    }
 }

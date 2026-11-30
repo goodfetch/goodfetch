@@ -5,11 +5,10 @@ import type { AuditKind as CollieAuditKind, BlockCause as CollieBlockCause, Comp
 /**
  * A `audit_kind`, a type both Products share (ADR 0095): Collie's values and Foxhound's own below; a value this package does not know is kept as received (ADR 0079).
  *
- * - `feature_switched_off`: A run switched off a per-page feature that is on by default, `provenance.log`, `dataset.records`, `fetch.block_classification`, `crawl.trap_links.avoid` or the browser-fetch of `fetch.http_from` (its value `transport`), once per run per key, with the key, its value, its built-in default and the layer that set it (ADR 0138): no page of the run does that feature's work.
  * - `learning_switched_off`: A run switched `frontier.learning` off, once per run, with the key, its value, its built-in default and the layer that set it (ADR 0138): its Frontier learns no URL rule from its pages.
  * - `run_data_erased`: A person erased data from a Run's stored Records, Baseline rows, Checkpoint or Response cache entries (`dataset.erase` or `run.erase`, ADR 0016), recording the operation and counts without repeating any erased personal value.
  */
-export type AuditKind = CollieAuditKind | "feature_switched_off" | "learning_switched_off" | "run_data_erased";
+export type AuditKind = CollieAuditKind | "learning_switched_off" | "run_data_erased";
 
 /**
  * A `block_cause`, a type both Products share (ADR 0095): Collie's values and Foxhound's own below; a value this package does not know is kept as received (ADR 0079).
@@ -71,7 +70,6 @@ export type NotificationEvent = CollieNotificationEvent | "dataset_schema_change
 /**
  * A `run_warning_code`, a type both Products share (ADR 0095): Collie's values and Foxhound's own below; a value this package does not know is kept as received (ADR 0079).
  *
- * - `block_classification_off`: The crawl ran with `fetch.block_classification` off: no document was read for a Challenge or a captcha, so a page a site blocked may be among its successes.
  * - `browser_version_unread`: The installed browser's version could not be read, so a `standard` Session's own HTTP transport presented no browser identity.
  * - `continuous_no_sink`: A Continuous crawl has no Sink configured, so committed Records remain in its run file and the file will keep growing.
  * - `lastmod_generated`: A sitemap file of at least 10 entries carried the same `<lastmod>` on at least 90 % of its entries, so its dates were ignored as generated at build time.
@@ -87,7 +85,7 @@ export type NotificationEvent = CollieNotificationEvent | "dataset_schema_change
  * - `websub_listener_unavailable`: `crawl.syndication.websub.mode: auto` started without `http_listener.public_url`, so WebSub subscriptions are disabled and syndication feeds poll normally.
  * - `websub_private_hub`: A syndication feed advertised a WebSub hub on a private address, which was refused.
  */
-export type RunWarningCode = CollieRunWarningCode | "block_classification_off" | "browser_version_unread" | "continuous_no_sink" | "lastmod_generated" | "learning_off" | "local_address_rotated_within_block" | "provenance_off" | "records_off" | "revisit_browser_signature" | "revisit_domain_behind" | "trap_links_off" | "websub_bad_signature" | "websub_lease_lapsed" | "websub_listener_unavailable" | "websub_private_hub";
+export type RunWarningCode = CollieRunWarningCode | "browser_version_unread" | "continuous_no_sink" | "lastmod_generated" | "learning_off" | "local_address_rotated_within_block" | "provenance_off" | "records_off" | "revisit_browser_signature" | "revisit_domain_behind" | "trap_links_off" | "websub_bad_signature" | "websub_lease_lapsed" | "websub_listener_unavailable" | "websub_private_hub";
 
 /**
  * A `sampled_folder`, a type both Products share (ADR 0095): Collie's values and Foxhound's own below; a value this package does not know is kept as received (ADR 0079).

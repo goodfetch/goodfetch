@@ -594,6 +594,121 @@ fn a_body_no_waiter_kept_reads_on_demand_while_the_browser_holds_it() {
     );
 }
 
+/// A response body read through `page.goto`, `page.wait_for_response` and
+/// `page.wait_for_request_finished` keeps the bytes after content coding
+/// rather than the browser's decoded UTF-8 text: a `Shift_JIS` resource
+/// keeps its served `Shift_JIS` bytes, a binary body keeps its exact bytes,
+/// and a gzip-encoded body comes back content-decoded (ADRs 0118 and 0119,
+/// issue #2919).
+/// Covers: story:5-46, operation:response.body, operation:page.wait_for_response, operation:page.wait_for_request_finished
+#[test]
+fn a_response_body_keeps_wire_bytes_for_legacy_charset_binary_and_gzip() {
+    const SHIFT_JIS: [u8; 6] = [0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA];
+    const BINARY: &[u8] = b"Sniffed\x00as\x01binary\x02bytes";
+
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let (mut exchange, page) = page_of(&env, &proving_ground, "wire-bytes", &Map::new());
+    let shift_jis = proving_ground.url("fetch-edge.test", "/text/shift-jis");
+    let binary = proving_ground.url("fetch-edge.test", "/sniffed/binary");
+    let gzip = proving_ground.url("8.content-coding.test", "/page");
+
+    let read_body = |exchange: &mut Exchange, request_id: &Value| {
+        let reply = exchange.call(
+            "response.body",
+            &json!({ "page_id": page, "request_id": request_id }),
+        );
+        body_of(&reply["result"])
+    };
+
+    // Arm `wait_for_response` and `wait_for_request_finished` for two
+    // distinct navigations to `/text/shift-jis` so `goto` + `wait_for_response`
+    // read on demand while `wait_for_request_finished` reads the kept body.
+    let waiting_response = exchange.request(
+        "page.wait_for_response",
+        &json!({ "page_id": page, "url": { "kind": "glob", "pattern": "**/text/shift-jis" } }),
+    );
+    let went_shift_jis = exchange.call("page.goto", &json!({ "page_id": page, "url": shift_jis }));
+    let responded = exchange.answer(waiting_response);
+    let goto_bytes = read_body(
+        &mut exchange,
+        &went_shift_jis["result"]["response"]["request_id"],
+    );
+    let waited_response_bytes = read_body(
+        &mut exchange,
+        &responded["result"]["response"]["request_id"],
+    );
+
+    let shift_jis_kept_url = proving_ground.url("fetch-edge.test", "/text/shift-jis?kept=1");
+    let waiting_finished = finished_waiter(&mut exchange, &page, "**/text/shift-jis*");
+    exchange.call(
+        "page.goto",
+        &json!({ "page_id": page, "url": shift_jis_kept_url }),
+    );
+    let finished = exchange.answer(waiting_finished);
+    let waited_finished_bytes =
+        read_body(&mut exchange, &finished["result"]["response"]["request_id"]);
+
+    // Fetch a binary resource and a Shift_JIS resource as subresources
+    // (non-Document) from the same origin, proving `wait_for_request_finished`
+    // keeps exact wire bytes for subresources too.
+    let waiting_binary = finished_waiter(&mut exchange, &page, "**/sniffed/binary");
+    let _ = exchange.call(
+        "page.evaluate",
+        &json!({ "page_id": page, "function": format!("() => fetch({binary:?}).then(r => r.status)") }),
+    );
+    let finished_binary = exchange.answer(waiting_binary);
+    let binary_bytes = read_body(
+        &mut exchange,
+        &finished_binary["result"]["response"]["request_id"],
+    );
+
+    let shift_jis_sub_url = proving_ground.url("fetch-edge.test", "/text/shift-jis?sub=1");
+    let waiting_sub_shift_jis = finished_waiter(&mut exchange, &page, "**/text/shift-jis?sub=1");
+    let _ = exchange.call(
+        "page.evaluate",
+        &json!({ "page_id": page, "function": format!("() => fetch({shift_jis_sub_url:?}).then(r => r.status)") }),
+    );
+    let finished_sub_shift_jis = exchange.answer(waiting_sub_shift_jis);
+    let sub_shift_jis_bytes = read_body(
+        &mut exchange,
+        &finished_sub_shift_jis["result"]["response"]["request_id"],
+    );
+
+    let went_gzip = exchange.call("page.goto", &json!({ "page_id": page, "url": gzip }));
+    let gzip_bytes = read_body(
+        &mut exchange,
+        &went_gzip["result"]["response"]["request_id"],
+    );
+
+    let _ = exchange.call("run.finish", &json!({ "run_id": "wire-bytes" }));
+    let _ = exchange.engine.finish();
+
+    assert_eq!(
+        (
+            went_shift_jis["result"]["response"]["encoding"].clone(),
+            goto_bytes,
+            waited_response_bytes,
+            waited_finished_bytes,
+            sub_shift_jis_bytes,
+            binary_bytes,
+            gzip_bytes.starts_with(&[0x1F, 0x8B]),
+            String::from_utf8_lossy(&gzip_bytes).contains("<html"),
+        ),
+        (
+            json!("Shift_JIS"),
+            SHIFT_JIS.to_vec(),
+            SHIFT_JIS.to_vec(),
+            SHIFT_JIS.to_vec(),
+            SHIFT_JIS.to_vec(),
+            BINARY.to_vec(),
+            false,
+            true,
+        ),
+        "{went_shift_jis}"
+    );
+}
+
 /// Once the browser dropped a body no waiter kept, as after the next
 /// navigation, `response.body` raises `body_unavailable`, whose fix names
 /// the waiter that would have kept it (ADR 0085).
@@ -672,12 +787,12 @@ const LATE_CUTS: [&str; 2] = ["/cut/late/chunked", "/cut/late/gzip-content-lengt
 const COPIES: usize = 10;
 
 /// A body broken off once the browser was reading it, chunked or coded,
-/// which no length tells cut, is never read as whole: a navigation waiting
-/// for `load` raises `response_truncated`, its document never read at the
-/// response stage on a Collie page, so the browser reports the failure as
-/// it came; and the body of `page.request`'s response, which the engine
-/// reads at the response stage, where the pinned Chromium's interception
-/// loses the failure of such loads, raises it too (#1732).
+/// which no length tells cut, is never read as whole: both a navigation
+/// waiting for `load` (whose document wire bytes are read at the response
+/// stage) and the body of `page.request`'s response are guarded by
+/// `cut_though_finished` where the pinned Chromium's interception loses
+/// the failure of such loads, so both raise `response_truncated` every
+/// time (#1732).
 /// Covers: story:5-29, story:5-45, operation:page.goto, operation:page.request, operation:response.body, error:response_truncated
 #[test]
 fn a_body_cut_once_the_browser_read_it_raises_response_truncated_every_time() {

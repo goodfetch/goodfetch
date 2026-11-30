@@ -484,6 +484,11 @@ impl Sessions {
         // 0086).
         let reader = robots_txt::Reader::of(self, page, session, &driver.value(), (run, starting))
             .map(|reader| Arc::new(reader) as Arc<dyn OnDocument>);
+        let bodies = taken_in
+            .events
+            .as_ref()
+            .map(PageEvents::bodies)
+            .unwrap_or_default();
         let held = self
             .interception
             .start(
@@ -492,7 +497,7 @@ impl Sessions {
                 driver,
                 (&interception_run(run), starting),
                 settings,
-                (refusals, reader),
+                (refusals, bodies, reader),
             )
             .await?;
         taken_in.interception = Some(held.page);

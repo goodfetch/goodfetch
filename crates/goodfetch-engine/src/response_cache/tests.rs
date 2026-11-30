@@ -1351,3 +1351,47 @@ async fn saving_identity_drops_unapproved_consent_entries_and_keeps_others() {
         Lookup::Fresh(_)
     ));
 }
+
+/// Once warmed at Session setup, storing a response and serving fresh hits
+/// flushes `used_at` through the existing writer actor with zero tasks or
+/// actors started on `C5.spawns` (ADR 0140, #796).
+///
+/// Covers: story:6-41
+#[tokio::test]
+async fn a_warmed_caches_store_and_hit_flush_start_no_task() {
+    let env = TestEnv::new();
+    let work = CountedWork::default();
+    let cache = cache_with(&env, None, &work);
+    cache.warm();
+
+    let request = get("/warm-hit", &[]);
+    let spawns = CountedWork::default();
+    crate::tasks::counting_starts(spawns.clone(), Row::InterceptedSpawns, async {
+        stored(&cache, &request).await;
+        assert!(matches!(
+            cache.lookup(&ada(), &request, at(10)).await,
+            Lookup::Fresh(_)
+        ));
+        assert!(matches!(
+            cache.lookup(&ada(), &request, at(20)).await,
+            Lookup::Fresh(_)
+        ));
+    })
+    .await;
+
+    assert_eq!(spawns.read(Row::InterceptedSpawns), 0);
+    // A round-trip write orders after the queued use flush on the writer actor.
+    stored(&cache, &get("/after-flush", &[])).await;
+    let connection = Connection::open(folder(&env).join("index.sqlite")).unwrap();
+    let used_at: String = connection
+        .query_row(
+            "SELECT used_at FROM entries WHERE url = ?1",
+            [request.url.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        goodfetch_protocol::point_in_time::from_rfc3339(&used_at).unwrap(),
+        at(20)
+    );
+}

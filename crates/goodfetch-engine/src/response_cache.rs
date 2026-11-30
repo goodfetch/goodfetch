@@ -453,6 +453,15 @@ impl ResponseCache {
         self.without.get().is_some()
     }
 
+    /// Starts the writer actor once, outside any per-request Shared path, so
+    /// intercepted requests and responses never start an actor on `C5.spawns`
+    /// (ADR 0140). Does nothing while running without the cache.
+    pub(crate) fn warm(&self) {
+        if !self.running_without() {
+            self.store.start();
+        }
+    }
+
     /// Pauses serving cached entries until the returned [`ErasureSyncHold`] is
     /// dropped (when deferred startup erasure sync finishes or the Daemon
     /// leaves its group, ADRs 0046 and 0055).
@@ -814,19 +823,22 @@ impl ResponseCache {
     }
 
     /// Writes the hits' uses recorded so far, in one transaction on the
-    /// writer, after the lookup that recorded the first of them answered.
+    /// writer, after the lookup that recorded the first of them answered,
+    /// without starting a task per hit (`C5.spawns`, ADR 0140).
     fn flush_uses(&self) {
         let cache = self.clone();
-        self.owner.spawn(async move {
-            let flushed = cache
-                .store
-                .write(None, |file, connection| {
-                    sqlite_store::immediate(connection, |connection| file.flush(connection))
-                        .map_err(|error| file.failed(&error))
-                })
-                .await;
-            cache.settled(flushed);
-        });
+        let queued = self.store.try_write(
+            |file, connection| {
+                sqlite_store::immediate(connection, |connection| file.flush(connection))
+                    .map_err(|error| file.failed(&error))
+            },
+            move |flushed| {
+                cache.settled(flushed);
+            },
+        );
+        if !queued {
+            self.store.file().uses.lock().flushing = false;
+        }
     }
 
     /// `answer`'s value; none for an error, which is logged, and after

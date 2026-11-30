@@ -168,6 +168,19 @@ pub struct ConditionalRevisit {
     pub last_modified: Option<String>,
 }
 
+/// Handle to mark a tier-race navigation branch cancelled so late browser
+/// document reads do not charge bytes after the losing branch's reservation
+/// was released (spec #2194).
+#[derive(Clone, Debug)]
+pub struct NavigationCancel(Arc<crate::sync::AtomicBool>);
+
+impl NavigationCancel {
+    /// Marks the associated navigation branch cancelled.
+    pub fn cancel(&self) {
+        self.0.store(true, crate::sync::Ordering::SeqCst);
+    }
+}
+
 /// What a crawl's attempt hands over with its pages, built once per
 /// attempt: what every attempt of its Run hands over alike, and what its
 /// own request adds. Every tier the attempt runs on takes it whole.
@@ -251,6 +264,10 @@ pub struct HandOver {
     /// Per-attempt ledger of pending analysis bytes owned by [`AttemptPages`](crate::AttemptPages)
     /// (spec #2194).
     pub attempt_bytes: AttemptBytes,
+    /// Per-navigation cancellation flag set when a tier-race navigation loses,
+    /// preventing late document reads from charging or recording bytes after
+    /// the losing branch's reservation was released (spec #2194).
+    pub navigation_cancelled: Option<Arc<crate::sync::AtomicBool>>,
 }
 
 /// A redirect hop of a crawl request, as the actor that owns its crawl's
@@ -522,10 +539,13 @@ impl FetchAdmission {
         Self(Arc::new(AdmissionCell::new(Some(admission))))
     }
 
-    /// Gives the admission back, if no clone did yet.
-    pub fn give_back(&self) {
+    /// Gives the admission back, if no clone did yet, returning whether a live
+    /// admission was released.
+    pub fn give_back(&self) -> bool {
         let admission = self.0.lock().take();
+        let released = admission.is_some();
         drop(admission);
+        released
     }
 
     /// Holds `admission` in place of any prior one, as when a redirect or
@@ -596,6 +616,27 @@ impl HandOver {
             crawl_request_id: self.crawl_request.clone(),
             lease_epoch: self.lease_epoch,
         }
+    }
+
+    /// A copy of this hand-over bound to a per-navigation cancellation flag
+    /// (used by a tier race's browser branch so late document callbacks do not
+    /// charge bytes after the loser is cancelled).
+    #[must_use]
+    pub fn with_navigation_cancelled(&self) -> (Self, NavigationCancel) {
+        let flag = Arc::new(crate::sync::AtomicBool::new(false));
+        let hand_over = Self {
+            navigation_cancelled: Some(Arc::clone(&flag)),
+            ..self.clone()
+        };
+        (hand_over, NavigationCancel(flag))
+    }
+
+    /// Whether this hand-over belongs to a cancelled race navigation.
+    #[must_use]
+    pub fn is_navigation_cancelled(&self) -> bool {
+        self.navigation_cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(crate::sync::Ordering::SeqCst))
     }
 
     /// A copy of this hand-over carrying `secret_headers` from the attempt's
@@ -1692,6 +1733,10 @@ impl HopGate for ChainGate {
                 }
             }
         })
+    }
+
+    fn body_waiting(&self, bytes: u64) -> Option<PendingBytesGuard> {
+        self.hand_over.attempt_bytes.body_waiting(bytes)
     }
 
     fn body_fetched(&self, bytes: u64) -> Option<PendingBytesGuard> {

@@ -1776,6 +1776,7 @@ async fn resume(params: RunResumeParams, context: CallContext) -> Result<RunStar
         })
         .await
         .map_err(|error| settings_error(&error, &context))?;
+    crate::response_limits::check_analysis_budget(settings.resolved())?;
     // A roll-back is recorded as the caller's (ADR 0002's note of #2322).
     let rollback = params.rollback.then(|| RollbackBy {
         actor: Actor::Person {

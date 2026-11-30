@@ -60,7 +60,9 @@ use goodfetch_engine::governor::RunShare;
 use goodfetch_engine::ledger::{ChargeError, RunCharging, UnjournaledCharges};
 use goodfetch_engine::local_addresses::{SessionAddresses, Unavailable};
 use goodfetch_engine::run_state::{BatchRows, BatchWriter, RunStateError};
-use goodfetch_fetch_tier::{Choosing, HeldPlace, HttpFrom, PooledSession, RunTier, TierChoice};
+use goodfetch_fetch_tier::{
+    AttemptBytes, Choosing, HeldPlace, HttpFrom, PooledSession, RunTier, TierChoice,
+};
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::session_pool::ServingSession;
 use goodfetch_protocol::governor::WorkKind;
@@ -865,6 +867,7 @@ impl RunState {
         charging: &RunCharging,
         charges: UnjournaledCharges,
         asked: Vec<(String, String)>,
+        mut reserved_bytes: Vec<AttemptBytes>,
         drawing: &Drawing<'_>,
     ) -> Result<Vec<Drawn>, StateError> {
         let leased = self.leasable(asked).await?;
@@ -881,7 +884,10 @@ impl RunState {
         let mut drawn = Vec::with_capacity(leased.len());
         for leased in leased {
             let planned = self.plan(drawing, leased);
-            match self.draw(drawing, planned) {
+            let attempt_bytes = reserved_bytes.pop().expect(
+                "invariant: caller pre-reserved one AttemptBytes per asked work item before claiming",
+            );
+            match self.draw(drawing, planned, attempt_bytes) {
                 Ok(one) => drawn.push(one),
                 Err(waits) => self.undrawn.push_back(*waits),
             }
@@ -889,19 +895,38 @@ impl RunState {
         Ok(drawn)
     }
 
+    /// Pre-reserves analysis budget slots for up to `room` undrawn work items
+    /// in queue order before calling [`redraw`](Self::redraw).
+    pub(crate) fn reserve_undrawn(&self, room: usize) -> Vec<AttemptBytes> {
+        let mut reserved = Vec::new();
+        for planned in self.undrawn.iter().take(room) {
+            let (bodies, keep) = chosen_bodies(&planned.chosen);
+            let Some(bytes) = self.analysis_budget.try_reserve(bodies, keep) else {
+                break;
+            };
+            reserved.push(bytes);
+        }
+        reserved
+    }
+
     /// Draws again, in the order they were leased, the Sessions of at most
-    /// `room` work items whose request waits for a Session of the browser
-    /// client to have room or for a browser-page place (#2178): those
-    /// drawn now, each still waiting kept in its turn.
-    pub(crate) fn redraw(&mut self, drawing: &Drawing<'_>, room: usize) -> Vec<Drawn> {
+    /// `reserved_bytes.len()` work items whose request waits for a Session of
+    /// the browser client to have room or for a browser-page place (#2178):
+    /// those drawn now, each still waiting kept in its turn.
+    pub(crate) fn redraw(
+        &mut self,
+        drawing: &Drawing<'_>,
+        reserved_bytes: Vec<AttemptBytes>,
+    ) -> Vec<Drawn> {
+        let mut reserved = reserved_bytes.into_iter();
         let mut drawn = Vec::new();
         let mut still = VecDeque::with_capacity(self.undrawn.len());
         while let Some(planned) = self.undrawn.pop_front() {
-            if drawn.len() == room {
+            let Some(attempt_bytes) = reserved.next() else {
                 still.push_back(planned);
                 continue;
-            }
-            match self.draw(drawing, planned) {
+            };
+            match self.draw(drawing, planned, attempt_bytes) {
                 Ok(one) => drawn.push(one),
                 Err(waits) => still.push_back(*waits),
             }
@@ -1130,7 +1155,10 @@ impl RunState {
             }),
             Some(Choosing::Engine) if keeps_fragment => Chosen::Planned(browser),
             Some(Choosing::Engine)
-                if drawing.races && !to_browser && drawing.hooks.lets_race(&request.label) =>
+                if drawing.races
+                    && !to_browser
+                    && drawing.hooks.lets_race(&request.label)
+                    && self.analysis_budget.fits_when_empty(2) =>
             {
                 Chosen::Racing(learned())
             }
@@ -1186,11 +1214,14 @@ impl RunState {
     /// Sessions all send from the browser draws, in the same draw, a
     /// Session of the transport to read them, one already open while there
     /// is one (#2422).
-    fn draw(&mut self, drawing: &Drawing<'_>, planned: Planned) -> Result<Drawn, Box<Planned>> {
+    fn draw(
+        &mut self,
+        drawing: &Drawing<'_>,
+        planned: Planned,
+        attempt_bytes: AttemptBytes,
+    ) -> Result<Drawn, Box<Planned>> {
         let (bodies, keep_reservation) = chosen_bodies(&planned.chosen);
-        let Some(attempt_bytes) = self.analysis_budget.try_reserve(bodies, keep_reservation) else {
-            return Err(Box::new(planned));
-        };
+        attempt_bytes.fit_plan(bodies, keep_reservation);
         let labels = drawing.labels;
         let (key, sends_from) = (&planned.key, planned.sends_from);
         let domain_key = planned.leased.waiting.key.as_str();

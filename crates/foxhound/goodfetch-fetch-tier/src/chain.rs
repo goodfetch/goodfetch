@@ -218,9 +218,18 @@ pub trait HopGate: Send + Sync {
     /// admission reached `hop`'s key first (ADR 0120).
     fn reached<'a>(&'a self, hop: &'a Hop) -> Gating<'a, Result<(), Stop>>;
 
-    /// Called once a hop's body finished downloading, before any markup read
-    /// or CPU-pool analysis runs; the returned guard holds the body's pending
-    /// bytes until the hop is replaced or handed off to its served page
+    /// Called once a non-redirect hop's body finished downloading, before any
+    /// markup read or CPU-pool analysis runs, to charge bytes under `waiting`
+    /// while leaving an `all_bodies` reservation intact across redirect and
+    /// refresh hops until [`Self::body_fetched`] settles the final document
+    /// (spec #2194).
+    fn body_waiting(&self, _bytes: u64) -> Option<PendingBytesGuard> {
+        None
+    }
+
+    /// Called once the chain ends on its final document, settling any
+    /// `all_bodies` reservation to the document's decoded byte length (or
+    /// charging it under `waiting` when [`Self::body_waiting`] was not used)
     /// (spec #2194).
     fn body_fetched(&self, _bytes: u64) -> Option<PendingBytesGuard> {
         None
@@ -416,9 +425,12 @@ where
         let mut hop = first;
         let mut permit: Option<Permit> = None;
         loop {
-            gate.sending(&hop, redirects.is_empty()).await?;
             if !redirects.is_empty() {
                 gate.acquire_fetch_admission(&hop).await;
+            }
+            if let Err(stop) = gate.sending(&hop, redirects.is_empty()).await {
+                gate.release_fetch_admission();
+                return Err(stop);
             }
             let sent = clock.now();
             let mut fetched = fetch(hop.clone()).await.map_err(|failure| {
@@ -447,23 +459,34 @@ where
             // 0118 and 0138; #3246).
             drop(permit.take());
             gate.release_fetch_admission();
-            let is_http_redirect = matches!(fetched.status, 301 | 302 | 303 | 307 | 308)
+            let actual_len = u64::try_from(fetched.body.len()).unwrap_or(u64::MAX);
+            // Under `waiting`, charge the body before `next_hop` may dispatch
+            // CPU-pool markup analysis, skipping pure HTTP redirects that
+            // never parse a body. Under `all_bodies`, `body_waiting` returns
+            // `None` so the attempt's reserved slot stays held across HTTP
+            // redirect and refresh hops until `Step::End` settles it.
+            let is_http_redirect = !(following.conditional_revisit && fetched.status == 304)
                 && !following.handled.contains(&fetched.status)
-                && fetched.headers.get("location").is_some();
-            let body_guard = if is_http_redirect {
+                && fetched.unaccepted.is_none()
+                && matches!(
+                    redirects::next(&hop, fetched.status, fetched.headers.get("location")),
+                    Next::Follow(_)
+                );
+            let waiting_guard = if is_http_redirect {
                 None
             } else {
-                gate.body_fetched(u64::try_from(fetched.body.len()).unwrap_or(u64::MAX))
+                gate.body_waiting(actual_len)
             };
             let next = match next_hop(&hop, &mut fetched, following, (owner, reading)).await? {
                 Step::Next(next) => {
-                    drop(body_guard);
+                    drop(waiting_guard);
                     next
                 }
                 Step::End(read) => {
                     if !redirects.is_empty() {
                         gate.reached(&hop).await?;
                     }
+                    let body_guard = waiting_guard.or_else(|| gate.body_fetched(actual_len));
                     return Ok(Followed {
                         fetched,
                         read,

@@ -26,7 +26,8 @@
 use std::fmt;
 use std::sync::Arc as StdArc;
 
-use goodfetch_engine::metrics::{Metrics, SharedLevel, U64Gauge};
+use goodfetch_engine::metrics::{Metrics, MonotonicU64Gauge, SharedLevel};
+use goodfetch_protocol::entries::ANALYSIS_BUDGET_RULE;
 use goodfetch_protocol::foxhound::crawl::{ANALYSIS_PENDING_BYTES, ANALYSIS_PENDING_BYTES_PEAK};
 use tokio::sync::Notify;
 
@@ -44,12 +45,16 @@ pub enum BudgetScope {
 }
 
 impl BudgetScope {
-    /// Parses `crawl.analysis.budget_scope` at a Run boundary.
+    /// Parses `crawl.analysis.budget_scope` at a Run boundary, matching the
+    /// protocol-declared scope values explicitly.
     #[must_use]
-    pub fn parse(value: &str) -> Self {
-        match value {
-            "all_bodies" => Self::AllBodies,
-            _ => Self::Waiting,
+    pub fn parse(value: &str) -> Option<Self> {
+        if value == ANALYSIS_BUDGET_RULE.waiting {
+            Some(Self::Waiting)
+        } else if value == ANALYSIS_BUDGET_RULE.all_bodies {
+            Some(Self::AllBodies)
+        } else {
+            None
         }
     }
 }
@@ -165,8 +170,10 @@ impl Counter {
 }
 
 /// Pure atomic per-attempt byte ledger paired with [`Counter`], ensuring that
-/// concurrent [`AttemptCounter::release`], [`AttemptCounter::settle_reserved`],
-/// and [`AttemptCounter::release_all`] calls never double-subtract or leak bytes.
+/// concurrent [`AttemptCounter::release`],
+/// [`AttemptCounter::take_reserved_slot`],
+/// [`AttemptCounter::release_unused_slots`], and
+/// [`AttemptCounter::release_all`] calls never double-subtract or leak bytes.
 struct AttemptCounter {
     held: AtomicU64,
     reserved_slots: AtomicU64,
@@ -189,6 +196,36 @@ impl AttemptCounter {
 
     fn held(&self) -> u64 {
         self.held.load(Ordering::Acquire)
+    }
+
+    fn has_reserved_slot(&self) -> bool {
+        self.reserved_slots.load(Ordering::Acquire) > 0
+    }
+
+    fn add_reserved_slot(&self, per_body: u64) {
+        self.held.fetch_add(per_body, Ordering::AcqRel);
+        self.reserved_slots.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Lowers `reserved_slots` to `target` when currently higher, releasing
+    /// the surplus slots' bytes from both this attempt and `run`.
+    fn shrink_reserved_slots(&self, run: &Counter, target: u64, per_body: u64) -> (u64, u64, bool) {
+        let mut cur = self.reserved_slots.load(Ordering::Acquire);
+        let dropped = loop {
+            if cur <= target {
+                return (0, run.read(), false);
+            }
+            match self.reserved_slots.compare_exchange_weak(
+                cur,
+                target,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break cur - target,
+                Err(observed) => cur = observed,
+            }
+        };
+        self.release(run, dropped.saturating_mul(per_body))
     }
 
     fn take_reserved_slot(&self) -> bool {
@@ -269,15 +306,14 @@ impl AttemptCounter {
 #[derive(Clone)]
 struct PendingMetrics {
     level: SharedLevel,
-    peak: U64Gauge,
+    peak: MonotonicU64Gauge,
 }
 
 impl PendingMetrics {
     fn of(metrics: &Metrics) -> Self {
         let level = metrics.shared_level(&ANALYSIS_PENDING_BYTES);
-        let peak = metrics.u64_gauge(&ANALYSIS_PENDING_BYTES_PEAK);
+        let peak = metrics.monotonic_u64_gauge(&ANALYSIS_PENDING_BYTES_PEAK);
         level.add(0);
-        peak.record(0);
         Self { level, peak }
     }
 
@@ -286,7 +322,7 @@ impl PendingMetrics {
             self.level.add(i64::try_from(bytes).unwrap_or(i64::MAX));
         }
         if let Some(peak) = new_peak {
-            self.peak.record(peak);
+            self.peak.raise(peak);
         }
     }
 
@@ -301,6 +337,8 @@ impl PendingMetrics {
 struct Inner {
     counter: Counter,
     wake: Notify,
+    escalation_waiters: AtomicU64,
+    escalation_wake: Notify,
     metrics: Option<PendingMetrics>,
     scope: BudgetScope,
     max_pending_bytes: Option<u64>,
@@ -349,6 +387,8 @@ impl PendingBytes {
         Self(StdArc::new(Inner {
             counter: Counter::new(),
             wake: Notify::new(),
+            escalation_waiters: AtomicU64::new(0),
+            escalation_wake: Notify::new(),
             metrics: Some(PendingMetrics::of(metrics)),
             scope,
             max_pending_bytes,
@@ -373,6 +413,8 @@ impl PendingBytes {
         Self(StdArc::new(Inner {
             counter: Counter::new(),
             wake: Notify::new(),
+            escalation_waiters: AtomicU64::new(0),
+            escalation_wake: Notify::new(),
             metrics: None,
             scope,
             max_pending_bytes,
@@ -419,7 +461,7 @@ impl PendingBytes {
             counter: AttemptCounter::new(),
             scope: self.0.scope,
             max_body_size: self.0.max_body_size,
-            keep_reservation: false,
+            keep_reservation: AtomicBool::new(false),
         }))
     }
 
@@ -445,7 +487,7 @@ impl PendingBytes {
             counter: AttemptCounter::new_reserved(bodies, self.0.max_body_size),
             scope: BudgetScope::AllBodies,
             max_body_size: self.0.max_body_size,
-            keep_reservation,
+            keep_reservation: AtomicBool::new(keep_reservation),
         })))
     }
 
@@ -504,6 +546,9 @@ impl PendingBytes {
         if should_wake {
             self.0.wake.notify_one();
         }
+        if self.0.escalation_waiters.load(Ordering::SeqCst) > 0 {
+            self.0.escalation_wake.notify_waiters();
+        }
     }
 }
 
@@ -512,7 +557,7 @@ struct AttemptInner {
     counter: AttemptCounter,
     scope: BudgetScope,
     max_body_size: u64,
-    keep_reservation: bool,
+    keep_reservation: AtomicBool,
 }
 
 impl Drop for AttemptInner {
@@ -567,46 +612,126 @@ impl AttemptBytes {
         }
     }
 
+    /// Adjusts a pre-reserved attempt's slot count downward to match the
+    /// chosen plan (`bodies <= reserved_slots`) and records whether sequential
+    /// phases keep the reservation held. Releases any surplus slots at once.
+    pub fn fit_plan(&self, bodies: u64, keep_reservation: bool) {
+        if self.0.scope != BudgetScope::AllBodies {
+            return;
+        }
+        self.0
+            .keep_reservation
+            .store(keep_reservation, Ordering::Release);
+        let (released, _, wake) = self.0.counter.shrink_reserved_slots(
+            &self.0.run.0.counter,
+            bodies,
+            self.0.max_body_size,
+        );
+        if released > 0 {
+            self.0.run.record_subtracted(released, wake);
+        }
+    }
+
+    /// Charges `actual_len` before intermediate hop analysis under `waiting`
+    /// only. Under `all_bodies`, returns `None` because the attempt already
+    /// holds `max_body_size` reserved across redirect/refresh hops until the
+    /// chain ends.
+    #[must_use = "the charged bytes are released when this guard drops"]
+    pub fn body_waiting(&self, actual_len: u64) -> Option<PendingBytesGuard> {
+        if self.0.scope == BudgetScope::Waiting {
+            Some(self.hold(actual_len))
+        } else {
+            None
+        }
+    }
+
     /// Records that one body of `actual_len` bytes completed downloading.
     ///
     /// Under `waiting`, adds `actual_len` and returns a guard that subtracts it
     /// on drop. Under `all_bodies`, replaces one `max_body_size` reservation
-    /// with `actual_len` (releasing `max_body_size - actual_len`), or keeps the
-    /// full `max_body_size` reservation until attempt drop when the attempt is
-    /// a multi-phase sequential plan (such as a sample).
+    /// with `actual_len.min(max_body_size)` (releasing the difference), keeps
+    /// the full `max_body_size` reservation when `keep_reservation` is set, or
+    /// returns an empty guard if the slot was already released (for example, a
+    /// cancelled tier-race loser).
     #[must_use = "the charged bytes are released when this guard drops"]
     pub fn body_fetched(&self, actual_len: u64) -> PendingBytesGuard {
         if self.0.scope != BudgetScope::AllBodies {
             return self.hold(actual_len);
         }
-        if self.0.keep_reservation {
+        if self.0.keep_reservation.load(Ordering::Acquire) {
             return PendingBytesGuard::empty();
         }
         if self.0.counter.take_reserved_slot() {
-            let max_body = self.0.max_body_size;
-            if actual_len <= max_body {
-                let freed = max_body - actual_len;
+            let settled = actual_len.min(self.0.max_body_size);
+            let freed = self.0.max_body_size - settled;
+            if freed > 0 {
                 let (released, _, wake) = self.0.counter.release(&self.0.run.0.counter, freed);
                 if released > 0 {
                     self.0.run.record_subtracted(released, wake);
                 }
-            } else {
-                let excess = actual_len - max_body;
-                let (_, new_peak) = self.0.counter.charge(&self.0.run.0.counter, excess);
-                self.0.run.record_added(excess, new_peak);
             }
             return PendingBytesGuard {
                 attempt: Some(self.clone()),
-                bytes: actual_len,
+                bytes: settled,
             };
         }
-        self.hold(actual_len)
+        PendingBytesGuard::empty()
+    }
+
+    /// Ensures this attempt holds at least one reserved `max_body_size` slot
+    /// before fetching an escalated browser document under `all_bodies`,
+    /// waiting until room opens on the Run's [`PendingBytes`] counter if
+    /// needed. Under `waiting` (or when a slot or multi-phase reservation is
+    /// already held), returns immediately.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future unregisters the waiter count cleanly and holds no
+    /// extra bytes.
+    pub async fn reserve_slot(&self) {
+        if self.0.scope != BudgetScope::AllBodies
+            || self.0.keep_reservation.load(Ordering::Acquire)
+            || self.0.counter.has_reserved_slot()
+        {
+            return;
+        }
+        let Some(budget) = self.0.run.0.max_pending_bytes else {
+            return;
+        };
+        struct WaiterGuard<'a>(&'a PendingBytes);
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.0.escalation_waiters.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.0
+            .run
+            .0
+            .escalation_waiters
+            .fetch_add(1, Ordering::SeqCst);
+        let _guard = WaiterGuard(&self.0.run);
+        loop {
+            let notified = self.0.run.0.escalation_wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.0.counter.has_reserved_slot() {
+                return;
+            }
+            let bytes = self.0.max_body_size;
+            if let Some((_, new_peak)) = self.0.run.0.counter.try_add_within(bytes, budget) {
+                self.0.counter.add_reserved_slot(bytes);
+                self.0.run.record_added(bytes, new_peak);
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Releases any reserved body slots whose download never completed (for
     /// example, the cancelled loser of a tier race).
     pub fn release_unused_reservation(&self) {
-        if self.0.scope != BudgetScope::AllBodies || self.0.keep_reservation {
+        if self.0.scope != BudgetScope::AllBodies || self.0.keep_reservation.load(Ordering::Acquire)
+        {
             return;
         }
         let (released, _, wake) = self
@@ -759,6 +884,87 @@ mod tests {
         drop(a1);
         assert_eq!(run.read(), 0);
         assert_eq!(run.peak(), 4_096);
+    }
+
+    #[test]
+    fn budget_scope_parse_matches_declared_values_only() {
+        assert_eq!(BudgetScope::parse("waiting"), Some(BudgetScope::Waiting));
+        assert_eq!(
+            BudgetScope::parse("all_bodies"),
+            Some(BudgetScope::AllBodies)
+        );
+        assert_eq!(BudgetScope::parse("other"), None);
+    }
+
+    #[test]
+    fn all_bodies_fit_plan_and_cancelled_race_loser_never_exceed_budget() {
+        let run = PendingBytes::untracked_with(BudgetScope::AllBodies, Some(2_048), 1_024);
+
+        // Pre-reserve 2 slots (for tier_race) and shrink to 1 slot when plan chooses single body.
+        let a1 = run.try_reserve_attempt(2, false).expect("2 slots fit");
+        assert_eq!(run.read(), 2_048);
+        a1.fit_plan(1, false);
+        assert_eq!(run.read(), 1_024);
+
+        // Remaining 1 slot fits a second attempt.
+        let a2 = run.try_reserve_attempt(1, false).expect("1 slot fits");
+        assert_eq!(run.read(), 2_048);
+
+        // Releasing unused reservation on a1 followed by a late body_fetched
+        // (e.g. cancelled race loser) must NOT charge past budget.
+        a1.release_unused_reservation();
+        assert_eq!(run.read(), 1_024);
+        let late = a1.body_fetched(1_024);
+        assert_eq!(late.bytes(), 0);
+        assert_eq!(run.read(), 1_024);
+
+        // Even an oversized body_fetched on a valid slot never charges past max_body_size.
+        let g2 = a2.body_fetched(4_096);
+        assert_eq!(g2.bytes(), 1_024);
+        assert_eq!(run.read(), 1_024);
+        assert!(run.peak() <= 2_048);
+
+        drop((g2, late, a2, a1));
+        assert_eq!(run.read(), 0);
+    }
+
+    #[test]
+    fn all_bodies_reserve_slot_waits_until_room_opens_for_escalation() {
+        use std::task::{Context, Poll};
+
+        let rt = goodfetch_test_support::runtime();
+        rt.block_on(async {
+            let run = PendingBytes::untracked_with(BudgetScope::AllBodies, Some(1_024), 1_024);
+            let a1 = run.try_reserve_attempt(1, false).expect("1 slot fits");
+            // HTTP body settled and dropped, then another attempt grabbed the budget.
+            let g1 = a1.body_fetched(512);
+            drop(g1);
+            assert_eq!(run.read(), 0);
+            let a2 = run.try_reserve_attempt(1, false).expect("a2 fills budget");
+            assert_eq!(run.read(), 1_024);
+
+            // Escalating a1 must wait while budget is full, then reserve once a2 drops.
+            {
+                let fut = a1.reserve_slot();
+                tokio::pin!(fut);
+                let waker = std::task::Waker::noop();
+                let mut cx = Context::from_waker(waker);
+                assert!(
+                    matches!(fut.as_mut().poll(&mut cx), Poll::Pending),
+                    "must wait while budget is full"
+                );
+
+                drop(a2);
+                fut.await;
+            }
+            assert_eq!(run.read(), 1_024);
+            assert!(run.peak() <= 1_024);
+
+            let g_esc = a1.body_fetched(256);
+            assert_eq!(run.read(), 256);
+            drop((g_esc, a1));
+            assert_eq!(run.read(), 0);
+        });
     }
 }
 

@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use goodfetch_encoding::Kind;
+use goodfetch_engine::response_limits::Limits;
 use goodfetch_page::BrowserRun;
 use goodfetch_page::page_value::{DocumentReader, ReadDocument, Reading};
 use url::Url;
@@ -96,12 +97,26 @@ impl BrowserReader {
     }
 
     /// Records the crawl request's own browser document read and binds its
-    /// pending-bytes guard to the page's owning attempt.
+    /// pending-bytes guard to the page's owning attempt. Bodies exceeding
+    /// `network.max_body_size` are discarded by `stage_read_paused` as
+    /// `StagedBody::PastLimit` and are never charged past `max_body_size`
+    /// (spec #2194; #3250).
     fn record_own_document(&self, document: &ReadDocument<'_>, body: &[u8], found: Option<Read>) {
-        let guard = self
-            .hand_over
-            .attempt_bytes
-            .body_fetched(u64::try_from(body.len()).unwrap_or(u64::MAX));
+        if self.hand_over.is_navigation_cancelled() {
+            return;
+        }
+        let limits = Limits::of_run(self.hand_over.run().identity.settings());
+        let decoded = u64::try_from(body.len()).unwrap_or(u64::MAX);
+        let declared = header_content_length(document.headers);
+        let charged = if limits
+            .judge_decoded(document.url, decoded, declared)
+            .is_ok()
+        {
+            decoded
+        } else {
+            0
+        };
+        let guard = self.hand_over.attempt_bytes.body_fetched(charged);
         let lookup = BorrowedAttemptKey::from_hand_over(&self.hand_over);
         let mut pages = lock(&self.served.pages);
         if let Some(owned) = pages.by_attempt.get_mut(lookup.as_lookup()) {
@@ -192,6 +207,18 @@ impl DocumentReader for BrowserReader {
             return Reading::Body;
         };
         if !is_document(&essence) {
+            let limits = Limits::of_run(self.hand_over.run().identity.settings());
+            let decoded = u64::try_from(body.len()).unwrap_or(u64::MAX);
+            let declared = header_content_length(document.headers);
+            if let Err(exceeded) = limits.judge_decoded(document.url, decoded, declared) {
+                if document.own {
+                    self.hand_over
+                        .browser_stop
+                        .record(Stop::failed(exceeded.error()));
+                    return Reading::Abort(exceeded.error().message().to_owned());
+                }
+                return Reading::Stop;
+            }
             let not_document = NotDocument {
                 content_type: essence,
                 request_id: document.request_id.to_owned(),
@@ -232,4 +259,11 @@ impl DocumentReader for BrowserReader {
             _ => Reading::AsItCame,
         }
     }
+}
+
+fn header_content_length(headers: &[(String, String)]) -> Option<u64> {
+    headers
+        .iter()
+        .find(|(name, _)| name == "content-length")
+        .and_then(|(_, value)| value.trim().parse::<u64>().ok())
 }

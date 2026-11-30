@@ -7,8 +7,10 @@
 //! that measures what only it runs, such as Foxhound's crawl, makes its own
 //! instruments on the same meter, which each Run hands out.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::sync::{AtomicU64, Mutex, Ordering};
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::connection::{PanicEnded, Surface};
 use goodfetch_protocol::governor::{
@@ -62,6 +64,8 @@ struct Instruments {
     /// The counts `goodfetch.counted_work` reads whole at each collection,
     /// which each primitive adds to (ADR 0140).
     counted_work: CountedWork,
+    /// Monotonic high-water gauges shared across Runs on this engine's meter.
+    monotonic_gauges: Mutex<HashMap<&'static str, MonotonicU64Gauge>>,
 }
 
 /// What a sampled folder holds, the `holds` label of the storage metrics
@@ -256,6 +260,7 @@ impl Metrics {
                 .build(),
             storage,
             counted_work,
+            monotonic_gauges: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -336,16 +341,30 @@ impl Metrics {
         )
     }
 
-    /// A `u64` gauge for `metric` with no label, cloneable across tasks.
-    pub fn u64_gauge(&self, metric: &goodfetch_protocol::catalog::Metric) -> U64Gauge {
-        U64Gauge(
-            self.0
-                .meter
-                .u64_gauge(metric.name)
-                .with_description(metric.description)
-                .with_unit(metric.unit)
-                .build(),
-        )
+    /// A monotonic high-water `u64` gauge for `metric` with no label, shared
+    /// across every caller on this engine's meter so concurrent updates never
+    /// regress and starting a new Run never resets an earlier Run's peak.
+    pub fn monotonic_u64_gauge(
+        &self,
+        metric: &goodfetch_protocol::catalog::Metric,
+    ) -> MonotonicU64Gauge {
+        let mut map = self.0.monotonic_gauges.lock();
+        map.entry(metric.name)
+            .or_insert_with(|| {
+                let gauge = self
+                    .0
+                    .meter
+                    .u64_gauge(metric.name)
+                    .with_description(metric.description)
+                    .with_unit(metric.unit)
+                    .build();
+                MonotonicU64Gauge(Arc::new(MonotonicU64GaugeInner {
+                    gauge,
+                    peak: AtomicU64::new(0),
+                    write: Mutex::new(()),
+                }))
+            })
+            .clone()
     }
 
     /// An `f64` counter for `metric` with no label (for example, seconds
@@ -505,14 +524,30 @@ impl SharedLevel {
     }
 }
 
-/// A `u64` gauge with no label, recording instantaneous or high-water values.
+/// A monotonic high-water `u64` gauge with no label, shared per engine so
+/// concurrent updates never regress and new Runs never reset an earlier peak.
 #[derive(Clone, Debug)]
-pub struct U64Gauge(Gauge<u64>);
+pub struct MonotonicU64Gauge(Arc<MonotonicU64GaugeInner>);
 
-impl U64Gauge {
-    /// Records `value`.
-    pub fn record(&self, value: u64) {
-        self.0.record(value, &[]);
+#[derive(Debug)]
+struct MonotonicU64GaugeInner {
+    gauge: Gauge<u64>,
+    peak: AtomicU64,
+    write: Mutex<()>,
+}
+
+impl MonotonicU64Gauge {
+    /// Records `value` if it strictly exceeds the highest value recorded so far
+    /// on this engine's meter.
+    pub fn raise(&self, value: u64) {
+        if value <= self.0.peak.load(Ordering::Acquire) {
+            return;
+        }
+        let _guard = self.0.write.lock();
+        if value > self.0.peak.load(Ordering::Relaxed) {
+            self.0.peak.store(value, Ordering::Release);
+            self.0.gauge.record(value, &[]);
+        }
     }
 }
 

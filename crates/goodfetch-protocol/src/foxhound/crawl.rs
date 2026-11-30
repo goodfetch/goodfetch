@@ -958,8 +958,14 @@ pub const CRAWL_ANALYSIS_MAX_PENDING_BYTES: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// `crawl.analysis.budget_scope` value for counting complete pages waiting for analysis.
+pub const BUDGET_SCOPE_WAITING: &str = "waiting";
+
+/// `crawl.analysis.budget_scope` value for reserving every body upfront at `network.max_body_size`.
+pub const BUDGET_SCOPE_ALL_BODIES: &str = "all_bodies";
+
 /// What `crawl.analysis.max_pending_bytes` counts (spec #2194).
-pub const ANALYSIS_BUDGET_SCOPES: &[&str] = &["waiting", "all_bodies"];
+pub const ANALYSIS_BUDGET_SCOPES: &[&str] = &[BUDGET_SCOPE_WAITING, BUDGET_SCOPE_ALL_BODIES];
 
 /// `crawl.analysis.budget_scope` (spec #2194).
 pub const CRAWL_ANALYSIS_BUDGET_SCOPE: Setting = Setting {

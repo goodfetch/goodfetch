@@ -953,8 +953,29 @@ fn all_bodies_bounds_pending_bytes_and_in_flight_requests_to_budget() {
                     .dispatch_engine_message(message, &mut |_| Reply::Silent)
                     .await;
             }
-            // Wait on paused clock to verify no 5th Lease is issued while 4 hold.
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            // Poll `client.next()` across 200 ms of paused clock to prove no 5th
+            // `crawl_request.handle` arrives while 4 handlers hold.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(200);
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(remaining, client.next()).await {
+                    Ok(Some(message)) => {
+                        let _ = client
+                            .dispatch_engine_message(message, &mut |_| Reply::Silent)
+                            .await;
+                        assert_eq!(
+                            client.handled.len(),
+                            4,
+                            "a 5th crawl_request.handle arrived while 4 handlers held"
+                        );
+                    }
+                    Ok(None) => panic!("engine closed early while 4 handlers held"),
+                    Err(_) => break,
+                }
+            }
             let concurrent_while_held = client.handled.len();
             let pending_while_held =
                 value_of(&registry, "goodfetch_crawl_analysis_pending_bytes_bytes").unwrap_or(0.0);
@@ -1560,5 +1581,237 @@ fn all_bodies_cut_refused_failed_and_sampled_return_pending_bytes_to_zero() {
     assert!(
         peak <= budget as f64,
         "peak must never exceed budget ({budget}), got {peak}"
+    );
+}
+
+/// Regression proof for F1(a): under `all_bodies` with `fetch.tier_race: true`
+/// and `max_body_size <= budget < 2 * max_body_size`, the crawl downgrades
+/// racing to single-body plans and completes all seeds without deadlocking.
+#[test]
+fn all_bodies_with_tier_race_and_single_body_budget_downgrades_without_deadlock() {
+    let env = TestEnv::new();
+    let max_body: usize = 4_096;
+    let budget: u64 = 6_144; // >= max_body, < 2 * max_body
+    let body = html_of_size(1_024);
+    let body_for_site = body.clone();
+    let (engine, registry, _provider) = metered_site(move |_| Page::html(body_for_site.clone()));
+
+    let report = crawl_on(
+        &engine,
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "all-bodies-race-downgrade",
+                        "seeds": [
+                            { "url": "https://shop.test/r1", "label": "page" },
+                            { "url": "https://shop.test/r2", "label": "page" },
+                            { "url": "https://shop.test/r3", "label": "page" },
+                        ],
+                        "settings": {
+                            "crawl": {
+                                "analysis": {
+                                    "budget_scope": "all_bodies",
+                                    "max_pending_bytes": budget,
+                                },
+                            },
+                            "fetch": { "tier": "auto", "tier_race": true },
+                            "network": { "max_body_size": max_body },
+                            "site_preferences": { "respect_robots_txt": false },
+                        },
+                        "labels": { "page": {} },
+                    }),
+                    &mut |_| Reply::Records(vec![json!({ "ok": true })]),
+                )
+                .await;
+            assert!(started["result"].is_object(), "{started}");
+            client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "all-bodies-race-downgrade" }),
+                    &mut |_| Reply::Records(vec![json!({ "ok": true })]),
+                )
+                .await
+        },
+    )
+    .0;
+
+    assert_eq!(report["result"]["lifecycle"], json!("finished"), "{report}");
+    assert_eq!(
+        value_of(&registry, "goodfetch_crawl_analysis_pending_bytes_bytes"),
+        Some(0.0)
+    );
+    let peak = value_of(
+        &registry,
+        "goodfetch_crawl_analysis_pending_bytes_peak_bytes",
+    )
+    .expect("peak recorded");
+    assert!(peak <= budget as f64, "peak {peak} exceeded {budget}");
+}
+
+/// Regression proof for F6: starting a second crawl Run on the same engine
+/// must not reset or overwrite an earlier Run's higher
+/// `goodfetch.crawl.analysis_pending_bytes_peak`.
+#[test]
+fn second_crawl_run_preserves_first_runs_analysis_pending_bytes_peak() {
+    let env = TestEnv::new();
+    let big = html_of_size(8_192);
+    let small = html_of_size(512);
+    let big_len = big.len() as f64;
+    let (engine, registry, _provider) = metered_site(move |url| {
+        if url.path() == "/big" {
+            Page::html(big.clone())
+        } else {
+            Page::html(small.clone())
+        }
+    });
+
+    let (r1, r2) = crawl_on(
+        &engine,
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let s1 = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "peak-run-1",
+                        "seeds": [{ "url": "https://shop.test/big", "label": "page" }],
+                        "labels": { "page": {} },
+                    }),
+                    &mut |_| Reply::Records(vec![json!({ "ok": true })]),
+                )
+                .await;
+            assert!(s1["result"].is_object(), "{s1}");
+            let r1 = client
+                .call("run.finish", json!({ "run_id": "peak-run-1" }), &mut |_| {
+                    Reply::Records(vec![json!({ "ok": true })])
+                })
+                .await;
+
+            let s2 = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "peak-run-2",
+                        "seeds": [{ "url": "https://shop.test/small", "label": "page" }],
+                        "labels": { "page": {} },
+                    }),
+                    &mut |_| Reply::Records(vec![json!({ "ok": true })]),
+                )
+                .await;
+            assert!(s2["result"].is_object(), "{s2}");
+            let r2 = client
+                .call("run.finish", json!({ "run_id": "peak-run-2" }), &mut |_| {
+                    Reply::Records(vec![json!({ "ok": true })])
+                })
+                .await;
+            (r1, r2)
+        },
+    )
+    .0;
+
+    assert_eq!(r1["result"]["lifecycle"], json!("finished"), "{r1}");
+    assert_eq!(r2["result"]["lifecycle"], json!("finished"), "{r2}");
+    assert_eq!(
+        value_of(
+            &registry,
+            "goodfetch_crawl_analysis_pending_bytes_peak_bytes"
+        ),
+        Some(big_len),
+        "starting a second Run must never reset or regress the engine-wide peak gauge"
+    );
+}
+
+/// Regression proof for F9: `run.resume` refuses invalid `all_bodies` settings
+/// overrides with `setting_invalid` naming the offending settings.
+#[test]
+fn run_resume_refuses_invalid_all_bodies_settings_override() {
+    let env = TestEnv::new();
+    let body = html_of_size(512);
+    let (engine, _registry, _provider) = metered_site(move |_| Page::html(body.clone()));
+
+    let (stopped, refused_unset, refused_small) = crawl_on(
+        &engine,
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "resume-invalid-ab",
+                        "seeds": [
+                            { "url": "https://shop.test/a", "label": "page" },
+                            { "url": "https://shop.test/b", "label": "page" },
+                        ],
+                        "settings": { "crawl": { "keep_alive": true } },
+                        "labels": { "page": {} },
+                    }),
+                    &mut |_| Reply::Records(vec![json!({ "ok": true })]),
+                )
+                .await;
+            assert!(started["result"].is_object(), "{started}");
+            let stopped = client
+                .call(
+                    "run.stop",
+                    json!({ "run_id": "resume-invalid-ab" }),
+                    &mut |_| Reply::Records(vec![json!({ "ok": true })]),
+                )
+                .await;
+            let refused_unset = client
+                .call(
+                    "run.resume",
+                    json!({
+                        "run_id": "resume-invalid-ab",
+                        "settings": {
+                            "crawl": {
+                                "analysis": {
+                                    "budget_scope": "all_bodies",
+                                    "max_pending_bytes": null,
+                                }
+                            }
+                        }
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            let refused_small = client
+                .call(
+                    "run.resume",
+                    json!({
+                        "run_id": "resume-invalid-ab",
+                        "settings": {
+                            "crawl": {
+                                "analysis": {
+                                    "budget_scope": "all_bodies",
+                                    "max_pending_bytes": 1024,
+                                }
+                            },
+                            "network": { "max_body_size": 2048 },
+                        }
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            (stopped, refused_unset, refused_small)
+        },
+    )
+    .0;
+
+    assert_eq!(
+        stopped["result"]["lifecycle"],
+        json!("stopped"),
+        "{stopped}"
+    );
+    assert_eq!(
+        refused_unset["error"]["data"]["code"],
+        json!("setting_invalid"),
+        "{refused_unset}"
+    );
+    assert_eq!(
+        refused_small["error"]["data"]["code"],
+        json!("setting_invalid"),
+        "{refused_small}"
     );
 }

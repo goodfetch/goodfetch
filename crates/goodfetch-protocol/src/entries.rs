@@ -199,6 +199,8 @@ pub const PRESET_SOURCES: [PresetSource; 2] = [
 pub struct AnalysisBudgetRule {
     /// `crawl.analysis.budget_scope`.
     pub scope: &'static Setting,
+    /// Value that counts complete pages waiting for analysis (`"waiting"`).
+    pub waiting: &'static str,
     /// Value that enables upfront per-body budgeting (`"all_bodies"`).
     pub all_bodies: &'static str,
     /// `crawl.analysis.max_pending_bytes`.
@@ -210,7 +212,8 @@ pub struct AnalysisBudgetRule {
 /// The analysis budget rule shared between `config explain` and response limits.
 pub const ANALYSIS_BUDGET_RULE: AnalysisBudgetRule = AnalysisBudgetRule {
     scope: &foxhound::crawl::CRAWL_ANALYSIS_BUDGET_SCOPE,
-    all_bodies: "all_bodies",
+    waiting: foxhound::crawl::BUDGET_SCOPE_WAITING,
+    all_bodies: foxhound::crawl::BUDGET_SCOPE_ALL_BODIES,
     max_pending_bytes: &foxhound::crawl::CRAWL_ANALYSIS_MAX_PENDING_BYTES,
     max_body_size: &response_limits::NETWORK_MAX_BODY_SIZE,
 };

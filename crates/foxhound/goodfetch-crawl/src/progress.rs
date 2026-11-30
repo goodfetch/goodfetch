@@ -92,28 +92,29 @@ pub(crate) enum Room {
     None,
 }
 
-/// Whether the due requests no domain holds may go: none while the Run
-/// stops or no Connection serves it (`held`), else as the serving
-/// Connections' room (`free`), the governor (`starved`), the analysis byte
-/// budget (`budget_held`), and the Run's rate cap (`rate`) say.
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "four independent admission-gate flags resolved in priority order"
-)]
-pub(crate) fn room(
-    held: bool,
-    free: bool,
-    starved: bool,
-    budget_held: bool,
-    rate: Option<RateHeld>,
-) -> Room {
-    if held {
+/// Independent admission-gate flags resolved in priority order by [`room`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RoomGates {
+    /// The Run is stopping or no serving Connection is attached.
+    pub(crate) held: bool,
+    /// At least one serving Connection has a free handler slot.
+    pub(crate) free: bool,
+    /// The Resource governor starves new HTTP admissions.
+    pub(crate) starved: bool,
+    /// The analysis pending-bytes budget is holding new Leases back.
+    pub(crate) budget_held: bool,
+}
+
+/// Whether the due requests no domain holds may go, resolving `gates` in
+/// priority order before the Run's rate cap (`rate`).
+pub(crate) fn room(gates: RoomGates, rate: Option<RateHeld>) -> Room {
+    if gates.held {
         Room::None
-    } else if !free {
+    } else if !gates.free {
         Room::Full
-    } else if starved {
+    } else if gates.starved {
         Room::Starved
-    } else if budget_held {
+    } else if gates.budget_held {
         Room::AnalysisPendingBytes
     } else if let Some(rate) = rate {
         Room::RateCapped(rate.until)

@@ -47,6 +47,7 @@ use goodfetch_protocol::response_limits::{
     MAX_JSON_DEPTH_CEILING, NETWORK_MAX_BODY_SIZE, NETWORK_MAX_DECOMPRESSION_RATIO,
     NETWORK_MAX_JSON_DEPTH, RESPONSE_LIMIT_EXCEEDED, ResponseLimitExceededDetails,
 };
+use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, SettingsLayer};
 
 use crate::call_error::{CallError, named};
 use crate::settings::{Resolved, RunSettings};
@@ -123,7 +124,91 @@ impl Limits {
         }
         Self::of(resolved).judge_decoded(url, bytes, None)
     }
+}
 
+/// Refuses `crawl.analysis.budget_scope: all_bodies` when
+/// `crawl.analysis.max_pending_bytes` is unset or smaller than
+/// `network.max_body_size`, naming both settings and their layers (spec #2194;
+/// #3247). Safe to call on Collie Runs (where the crawl settings are absent).
+///
+/// # Errors
+///
+/// `setting_invalid` naming the offending settings and their effective layers.
+pub fn check_analysis_budget(resolved: &Resolved) -> Result<(), CallError> {
+    let Some(scope_effective) = resolved.effective(ANALYSIS_BUDGET_RULE.scope) else {
+        return Ok(());
+    };
+    if scope_effective.value.as_str() != Some(ANALYSIS_BUDGET_RULE.all_bodies) {
+        return Ok(());
+    }
+    let scope_layer = scope_effective.layer;
+    let budget: Option<u64> = resolved.get(ANALYSIS_BUDGET_RULE.max_pending_bytes);
+    let budget_layer = resolved
+        .effective(ANALYSIS_BUDGET_RULE.max_pending_bytes)
+        .map_or(SettingsLayer::Default, |effective| effective.layer);
+    let Some(budget) = budget else {
+        let reason = format!(
+            "`{}` (`{}`, set by `{}`) requires `{}` (unset by `{}`) to be set",
+            ANALYSIS_BUDGET_RULE.scope.name,
+            ANALYSIS_BUDGET_RULE.all_bodies,
+            scope_layer.as_str(),
+            ANALYSIS_BUDGET_RULE.max_pending_bytes.name,
+            budget_layer.as_str(),
+        );
+        return Err(CallError::new(
+            &SETTING_INVALID,
+            reason.clone(),
+            &SettingInvalidDetails {
+                key: ANALYSIS_BUDGET_RULE.scope.name.to_owned(),
+                layer: Some(scope_layer),
+                reason,
+                limit: None,
+                fix: Some(format!(
+                    "Set `{}` to at least `{}`, or leave `{}` at `{}`.",
+                    ANALYSIS_BUDGET_RULE.max_pending_bytes.name,
+                    ANALYSIS_BUDGET_RULE.max_body_size.name,
+                    ANALYSIS_BUDGET_RULE.scope.name,
+                    ANALYSIS_BUDGET_RULE.waiting,
+                )),
+            },
+        ));
+    };
+    let max_body: u64 = resolved.get(ANALYSIS_BUDGET_RULE.max_body_size);
+    let max_body_layer = resolved
+        .effective(ANALYSIS_BUDGET_RULE.max_body_size)
+        .map_or(SettingsLayer::Default, |effective| effective.layer);
+    if max_body > budget {
+        let reason = format!(
+            "`{}` (`{}`, set by `{}`) cannot start while `{}` ({max_body} bytes, set by `{}`) is larger than `{}` ({budget} bytes, set by `{}`)",
+            ANALYSIS_BUDGET_RULE.scope.name,
+            ANALYSIS_BUDGET_RULE.all_bodies,
+            scope_layer.as_str(),
+            ANALYSIS_BUDGET_RULE.max_body_size.name,
+            max_body_layer.as_str(),
+            ANALYSIS_BUDGET_RULE.max_pending_bytes.name,
+            budget_layer.as_str(),
+        );
+        return Err(CallError::new(
+            &SETTING_INVALID,
+            reason.clone(),
+            &SettingInvalidDetails {
+                key: ANALYSIS_BUDGET_RULE.scope.name.to_owned(),
+                layer: Some(scope_layer),
+                reason,
+                limit: None,
+                fix: Some(format!(
+                    "Lower `{}` to at most `{}` or raise `{}` to at least {max_body} bytes.",
+                    ANALYSIS_BUDGET_RULE.max_body_size.name,
+                    ANALYSIS_BUDGET_RULE.max_pending_bytes.name,
+                    ANALYSIS_BUDGET_RULE.max_pending_bytes.name,
+                )),
+            },
+        ));
+    }
+    Ok(())
+}
+
+impl Limits {
     /// Judges a body another reader decoded, such as a browser: `decoded`
     /// bytes of it, from `received` bytes on the wire when that is known.
     ///

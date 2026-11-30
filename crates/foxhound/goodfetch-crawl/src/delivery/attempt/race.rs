@@ -70,6 +70,7 @@ impl On<'_> {
         let (cancel, cancelled) = oneshot::channel::<()>();
         let (navigated, mut navigation) = oneshot::channel::<Navigated>();
         let (sending, mut sent) = oneshot::channel::<()>();
+        let (nav_hand_over, nav_cancel) = hand_over.with_navigation_cancelled();
         // A request a hidden link reached is a decoy on any browser tier:
         // its race opens no navigation, which loses as a browser run of it
         // ends.
@@ -80,7 +81,7 @@ impl On<'_> {
                     Navigation {
                         run: Arc::clone(run),
                         tiers: tiers.clone(),
-                        hand_over: Arc::clone(&hand_over),
+                        hand_over: Arc::new(nav_hand_over),
                         pooled: self.in_browser.clone(),
                         crawl_request: request.into_owned(),
                         context: self.context.clone(),
@@ -125,14 +126,19 @@ impl On<'_> {
         let ended = first_to_win(document, (&mut navigation, decoy.map(Lost::Decoy)), lease).await;
         // The loser is cancelled: the first request's connection closed as
         // its future dropped, and a navigation not yet sent is never sent.
+        // Mark the losing navigation branch cancelled before releasing its
+        // unused reservation so a late document callback cannot charge bytes.
+        if !matches!(ended.won, Won::Navigation(..)) {
+            nav_cancel.cancel();
+        }
         drop(cancel);
-        self.hand_over.attempt_bytes.release_unused_reservation();
         if !matches!(ended.won, Won::Navigation(..)) {
             navigation.close();
             if let Ok(Navigated::Opened(page_id, _)) = navigation.try_recv() {
                 tiers.close_browser(&page_id).await;
             }
         }
+        self.hand_over.attempt_bytes.release_unused_reservation();
         record_race(
             &run.browser.trace,
             &Race {
@@ -275,6 +281,9 @@ impl On<'_> {
                 // stages anew: what the first run staged goes with it.
                 self.lease.renew(self.lease.length());
                 self.lease.restage();
+                if let Some(ended) = self.reserve_for_escalation().await {
+                    return (ended, false);
+                }
                 let answer = self
                     .browser(tiers, &BROWSER, Chosen::Escalated(call), blocking_off)
                     .await;
@@ -283,6 +292,9 @@ impl On<'_> {
             None if self.moves(&answer, &FETCHED, Chosen::Raced) => {
                 self.lease.renew(self.lease.length());
                 self.lease.restage();
+                if let Some(ended) = self.reserve_for_escalation().await {
+                    return (ended, false);
+                }
                 let answer = self
                     .browser(tiers, &BROWSER, Chosen::Escalated(BLOCKED), blocking_off)
                     .await;

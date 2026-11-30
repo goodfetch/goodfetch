@@ -80,7 +80,7 @@ pub use driver::{
 };
 pub use gate::{
     BrowserChain, BrowserStop, ChainHop, ConditionalRevisit, FetchAdmission, HandOver, HopAnswer,
-    HopChecks, ReservedSend, RobotsTxtFetch, RunHandOver, room_taken,
+    HopChecks, NavigationCancel, ReservedSend, RobotsTxtFetch, RunHandOver, room_taken,
 };
 pub use goodfetch_extractor::BuiltIn;
 pub use goodfetch_page::BrowserRun;

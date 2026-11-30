@@ -569,7 +569,8 @@ pub(super) async fn run_hand_over(
             goodfetch_fetch_tier::BudgetScope::parse(
                 settings
                     .get::<&str>(&goodfetch_protocol::foxhound::crawl::CRAWL_ANALYSIS_BUDGET_SCOPE),
-            ),
+            )
+            .expect("invariant: crawl.analysis.budget_scope is resolved from the catalog enum"),
             settings.get(&goodfetch_protocol::foxhound::crawl::CRAWL_ANALYSIS_MAX_PENDING_BYTES),
             settings.get(&goodfetch_protocol::response_limits::NETWORK_MAX_BODY_SIZE),
         ),
@@ -1300,6 +1301,9 @@ impl On<'_> {
     /// request then take its Permit, in a crawl that takes it after them
     /// ([`On::permitted`]).
     async fn ended_in(&self, stages: &[CrawlHookStage]) -> Option<Answer> {
+        let release_admission = stages.contains(&CrawlHookStage::BeforeRequest)
+            && (self.permit.is_some() || self.hooks.before_request());
+        let released = release_admission && self.hand_over.fetch_admission.give_back();
         for stage in stages {
             if *stage == CrawlHookStage::BeforeRequest {
                 match hook_call::before_request(self.hook_target()).await {
@@ -1317,7 +1321,12 @@ impl On<'_> {
             }
         }
         if stages.contains(&CrawlHookStage::BeforeRequest) {
-            return self.permitted().await;
+            if let Some(ended) = self.permitted().await {
+                return Some(ended);
+            }
+            if released {
+                return self.reacquire_fetch_admission().await;
+            }
         }
         None
     }
@@ -1456,7 +1465,21 @@ impl On<'_> {
     /// client is its browser, drawn for it from its Label's pool, which
     /// carries nothing of the first (#2416). A failed answer, retried, when
     /// the crawl ended before that Session was drawn.
+    /// Re-reserves a body slot under `all_bodies` before an escalated browser
+    /// fetch runs (after the HTTP page already dropped its settled bytes),
+    /// without holding a browser-page place while waiting.
+    pub(super) async fn reserve_for_escalation(&self) -> Option<Answer> {
+        tokio::select! {
+            biased;
+            _ = self.lease.ended() => Some(Answer::LeaseEnded),
+            () = self.hand_over.attempt_bytes.reserve_slot() => None,
+        }
+    }
+
     async fn escalate(&self, tiering: &Tiering, choice: &TierChoice, call: &'static str) -> Answer {
+        if let Some(ended) = self.reserve_for_escalation().await {
+            return ended;
+        }
         let how = Chosen::Escalated(call);
         let escalating = match &tiering.escalating {
             Some(escalating) if self.sends_from == SendsFrom::Transport => escalating,
@@ -3018,11 +3041,13 @@ impl On<'_> {
         {
             return ended;
         }
-        if self
+        match self
             .browser_revisit_unchanged(tiers, page_id, response.as_ref(), how)
             .await
         {
-            return Answer::Unchanged;
+            Ok(true) => return Answer::Unchanged,
+            Ok(false) => {}
+            Err(ended) => return ended,
         }
         self.in_flight.lock().await.went_on(
             self.run,
@@ -3089,9 +3114,9 @@ impl On<'_> {
         page_id: &PageId,
         response: Option<&PageResponse>,
         how: Chosen,
-    ) -> bool {
+    ) -> Result<bool, Answer> {
         if !self.revisit.continuous || matches!(how, Chosen::Sample(_)) {
-            return false;
+            return Ok(false);
         }
         let page_url = response.map_or(self.leased.crawl_request.url.as_str(), |r| r.url.as_str());
         let signature = tiers
@@ -3102,6 +3127,7 @@ impl On<'_> {
                 self.hand_over.extractor,
             )
             .await
+            .map_err(|error| failed(&error))?
             .map(hex_signature);
         let unchanged = self.leased.is_revisit_attempt()
             && signature.is_some()
@@ -3117,7 +3143,7 @@ impl On<'_> {
             unchanged,
             ..RevisitMeta::default()
         });
-        unchanged && self.revisit.on_unchanged == RevisitOnUnchanged::Skip
+        Ok(unchanged && self.revisit.on_unchanged == RevisitOnUnchanged::Skip)
     }
 }
 

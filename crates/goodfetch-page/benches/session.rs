@@ -22,8 +22,10 @@
 //! kind: C3's units. The actions on a page come after its reads, so no
 //! gesture falls in a read's window.
 //!
-//! C2's reads are locator waits the browser answers as ready at once, each one
-//! engine read, done once the Session's work after each navigation ended: the
+//! C2's reads are locator waits the browser answers as ready at once and
+//! isolated-world `page.evaluate` calls running in the page-functions world
+//! kept per frame and document with its walker installed once per context
+//! (C2-4), done once the Session's work after each navigation ended: the
 //! rows of [`READ_ROWS`] are what those reads counted, never the reads a
 //! navigation judges its document with, which are C4's outcome. After them the
 //! program reads each document's formats once, a serialization of the page
@@ -339,6 +341,18 @@ pub(crate) struct Counted {
     pub(crate) documents: u64,
     /// The commands the browser read while the program read.
     pub(crate) read_commands: u64,
+    /// The isolated-world `page.evaluate` calls the browser answered by
+    /// walker handle (C2-4).
+    pub(crate) isolated_evaluates: u64,
+    /// The `Page.createIsolatedWorld` commands for `"goodfetch-page-functions"`
+    /// across the Session: one per document and frame, never per call (C2-4).
+    pub(crate) isolated_world_creations: u64,
+    /// The one-time walker-handle installations (`returnByValue: false`) in
+    /// the page-functions world: one per context, never per call (C2-4).
+    pub(crate) walker_installs: u64,
+    /// The `Runtime.callFunctionOn` commands carrying `walk.js`'s source:
+    /// only the one-time installations, never a handle call (C2-4).
+    pub(crate) walker_source_sends: u64,
     /// The serializations of the page the browser answered while the
     /// program read its formats, each one `DOM.getOuterHTML`.
     pub(crate) serializations: u64,
@@ -409,6 +423,14 @@ struct Reading {
     commands: AtomicU64,
     /// The document and frame of each world a call ran in.
     documents: Mutex<BTreeSet<(String, String)>>,
+    /// Isolated-world `page.evaluate` handle calls answered by the browser.
+    isolated_evaluates: AtomicU64,
+    /// `Page.createIsolatedWorld` commands for `"goodfetch-page-functions"`.
+    isolated_world_creations: AtomicU64,
+    /// One-time walker-handle installations (`returnByValue: false`).
+    walker_installs: AtomicU64,
+    /// `Runtime.callFunctionOn` calls carrying `walk.js`'s source.
+    walker_source_sends: AtomicU64,
     /// Whether the program reads a page's formats now.
     serializing: AtomicBool,
     /// The serializations answered while it read formats.
@@ -454,12 +476,15 @@ impl Reading {
     }
 }
 
-/// The browser's one page: its frame's document, by its loader, and each
-/// isolated world it made, by its context, with the document it was made in.
+/// The browser's one page: its frame's document, by its loader, each
+/// isolated world it made, by its context, with the document it was made in,
+/// and each installed page-function walker handle (`objectId`), with its
+/// frame, document loader, and context.
 #[derive(Default)]
 pub(crate) struct Page {
     loader: String,
     worlds: BTreeMap<u64, (String, String)>,
+    walkers: BTreeMap<String, (String, String, u64)>,
 }
 
 impl Page {
@@ -760,10 +785,7 @@ pub(crate) fn answered(
             (json!({ "executionContextId": context }), Vec::new())
         }
         "Page.addScriptToEvaluateOnNewDocument" => (json!({ "identifier": "script" }), Vec::new()),
-        "Runtime.callFunctionOn" => {
-            gone(page, &params["executionContextId"])?;
-            called(params, &page.loader)
-        }
+        "Runtime.callFunctionOn" => call_function_on(params, page)?,
         "Runtime.evaluate" => {
             gone(page, &params["contextId"])?;
             let expression = params["expression"].as_str().unwrap_or_default();
@@ -808,6 +830,46 @@ fn gone(page: &Page, context: &Value) -> Result<(), Value> {
         .as_u64()
         .and_then(|context| page.worlds.get(&context));
     if world.is_some_and(|(_, loader)| *loader != page.loader) {
+        return Err(json!({ "code": -32000, "message": "Cannot find context with specified id" }));
+    }
+    Ok(())
+}
+
+/// Answers `Runtime.callFunctionOn` on `page`: handle calls on an installed
+/// walker, one-time walker installations (`returnByValue: false`), or guard/
+/// engine reads on an execution context.
+fn call_function_on(params: &Value, page: &mut Page) -> Result<(Value, Vec<Value>), Value> {
+    if let Some(object_id) = params["objectId"].as_str() {
+        gone_walker(page, object_id)?;
+        return Ok((
+            json!({ "result": { "type": "object", "value": { "value": "ok" } } }),
+            Vec::new(),
+        ));
+    }
+    gone(page, &params["executionContextId"])?;
+    if params["returnByValue"] == json!(false) {
+        let context = params["executionContextId"].as_u64().unwrap_or(0);
+        let (frame, loader) = page
+            .worlds
+            .get(&context)
+            .cloned()
+            .unwrap_or_else(|| (FRAME.to_owned(), page.loader.clone()));
+        let handle = format!("walker-{}", page.walkers.len() + 1);
+        page.walkers
+            .insert(handle.clone(), (frame, loader, context));
+        return Ok((
+            json!({ "result": { "type": "object", "objectId": handle } }),
+            Vec::new(),
+        ));
+    }
+    Ok(called(params, &page.loader))
+}
+
+/// The browser's error for a call on `object_id`, a walker handle of a
+/// document `page` no longer shows: an earlier document's handle is gone.
+fn gone_walker(page: &Page, object_id: &str) -> Result<(), Value> {
+    let walker = page.walkers.get(object_id);
+    if walker.is_none_or(|(_, loader, _)| *loader != page.loader) {
         return Err(json!({ "code": -32000, "message": "Cannot find context with specified id" }));
     }
     Ok(())
@@ -1189,6 +1251,56 @@ impl Screencast {
     }
 }
 
+/// Records the browser's read, isolated page-function, format, field, and
+/// guard check counts for one incoming CDP command.
+fn record_reading(method: &str, params: &Value, page: &Page, counts: &Heard) {
+    let reading = &counts.reading;
+    if method == "Page.createIsolatedWorld"
+        && params["worldName"].as_str() == Some("goodfetch-page-functions")
+    {
+        reading
+            .isolated_world_creations
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    if method == "Runtime.callFunctionOn" {
+        let function = params["functionDeclaration"].as_str().unwrap_or_default();
+        if function.contains("async function walk(") {
+            reading.walker_source_sends.fetch_add(1, Ordering::Relaxed);
+        }
+        if params["returnByValue"] == json!(false) {
+            reading.walker_installs.fetch_add(1, Ordering::Relaxed);
+        } else if params["objectId"].is_string() {
+            reading.isolated_evaluates.fetch_add(1, Ordering::Relaxed);
+        }
+        if function == CHECK && !reading.now.load(Ordering::Relaxed) {
+            counts.checks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    reading.formats_and_fields(method, params);
+    if reading.now.load(Ordering::Relaxed) {
+        reading.commands.fetch_add(1, Ordering::Relaxed);
+        if method == "Runtime.callFunctionOn" {
+            reading.calls.fetch_add(1, Ordering::Relaxed);
+            let document = params["executionContextId"]
+                .as_u64()
+                .and_then(|context| page.worlds.get(&context).cloned())
+                .or_else(|| {
+                    params["objectId"]
+                        .as_str()
+                        .and_then(|id| page.walkers.get(id))
+                        .map(|(frame, loader, _)| (frame.clone(), loader.clone()))
+                });
+            if let Some(document) = document {
+                reading
+                    .documents
+                    .lock()
+                    .expect("invariant: no holder panics")
+                    .insert(document);
+            }
+        }
+    }
+}
+
 /// The browser: reads each command of its one connection, does `plant`,
 /// answers at once, until the engine closes it or asks it to close. Each
 /// event a command on a page's session leads to goes on that session.
@@ -1222,28 +1334,7 @@ async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>) {
             if method == "Page.navigate" && !on_background {
                 counts.navigations.fetch_add(1, Ordering::Relaxed);
             }
-            let reading = &counts.reading;
-            if method == "Runtime.callFunctionOn"
-                && command["params"]["functionDeclaration"].as_str() == Some(CHECK)
-                && !reading.now.load(Ordering::Relaxed)
-            {
-                counts.checks.fetch_add(1, Ordering::Relaxed);
-            }
-            reading.formats_and_fields(method, &command["params"]);
-            if reading.now.load(Ordering::Relaxed) {
-                reading.commands.fetch_add(1, Ordering::Relaxed);
-                if method == "Runtime.callFunctionOn" {
-                    reading.calls.fetch_add(1, Ordering::Relaxed);
-                    let context = command["params"]["executionContextId"].as_u64();
-                    if let Some(document) = context.and_then(|context| page.worlds.get(&context)) {
-                        reading
-                            .documents
-                            .lock()
-                            .expect("invariant: no holder panics")
-                            .insert(document.clone());
-                    }
-                }
-            }
+            record_reading(method, &command["params"], &page, &counts);
         }
         if let Some(plant) = &plant {
             plant();
@@ -1678,6 +1769,11 @@ async fn on_page(
         &mut BTreeMap<&'static str, u64>,
     ),
 ) {
+    // First isolated `page.evaluate` in this document: creates the
+    // page-functions isolated world once for this document and installs the
+    // walker handle once for this context (C2-4).
+    evaluate_isolated(client, page_id).await;
+    quiet(&heard.units, work).await;
     let locator = json!({ "page_id": page_id, "selector": FIELD });
     let before = READ_ROWS.map(|row| work.read(row));
     let actions_before = ACTION_ROWS.map(|row| work.read(row));
@@ -1692,6 +1788,9 @@ async fn on_page(
                 }),
             )
             .await;
+    }
+    for _ in 0..READS {
+        evaluate_isolated(client, page_id).await;
     }
     quiet(&heard.units, work).await;
     heard.reading.now.store(false, Ordering::Relaxed);
@@ -1764,6 +1863,20 @@ async fn on_page(
             *attempts.entry(kind).or_insert(0) += 1;
         }
     }
+}
+
+/// Runs one isolated-world `page.evaluate` on `page_id` (C2-4).
+async fn evaluate_isolated(client: &mut Client, page_id: &Value) {
+    client
+        .call(
+            "page.evaluate",
+            &json!({
+                "page_id": page_id,
+                "function": "() => 'ok'",
+                "world": "isolated",
+            }),
+        )
+        .await;
 }
 
 /// `count` fields as `page.read` takes them: a heading, then for twenty
@@ -2105,6 +2218,10 @@ pub(crate) fn counted(
         reads: reading.calls.load(Ordering::Relaxed),
         documents: reading.documents(),
         read_commands: reading.commands.load(Ordering::Relaxed),
+        isolated_evaluates: reading.isolated_evaluates.load(Ordering::Relaxed),
+        isolated_world_creations: reading.isolated_world_creations.load(Ordering::Relaxed),
+        walker_installs: reading.walker_installs.load(Ordering::Relaxed),
+        walker_source_sends: reading.walker_source_sends.load(Ordering::Relaxed),
         serializations: reading.serializations.load(Ordering::Relaxed),
         serialization_commands: reading.serialization_commands.load(Ordering::Relaxed),
         field_reads: reading.field_reads.load(Ordering::Relaxed),

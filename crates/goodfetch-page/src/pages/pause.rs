@@ -176,9 +176,9 @@ impl CompiledUntil {
             }
             Self::Url { pattern, .. } => {
                 let cdp = CdpPage::of(&page.driver);
-                let expression = page_functions::expression("window.location.href", None);
-                let Ok(returned) =
-                    page_reads::evaluate(&cdp, &expression, World::Isolated, PAGE_PAUSE.name).await
+                let prepared =
+                    page_functions::prepare("window.location.href", None, World::Isolated);
+                let Ok(returned) = page_reads::evaluate(&cdp, &prepared, PAGE_PAUSE.name).await
                 else {
                     return false;
                 };

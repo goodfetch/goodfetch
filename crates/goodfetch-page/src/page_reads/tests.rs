@@ -1,15 +1,17 @@
 //! Tests for per-frame isolated world caching and invalidation in [`Reads`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use goodfetch_counted_work::Row;
+use goodfetch_protocol::page::functions::World;
 use serde_json::{Value, json};
 
 use crate::cdp::driver::replay::{self, Played};
 use crate::cdp::{CdpPage, TargetSession};
 use crate::live_run::{Served, played_page};
+use crate::page_functions::{self, Returned};
 
-use super::Reads;
+use super::{Reads, evaluate};
 
 /// Runs `work` beside `connection`, driving `played` with `browser` on each
 /// incoming CDP command.
@@ -33,12 +35,18 @@ async fn drive<T>(
     }
 }
 
-/// Minimal scripted browser tracking isolated world creations and calls.
+/// Minimal scripted browser tracking isolated world creations, walker
+/// installations, and handle/context calls.
 #[derive(Default)]
 struct FakeBrowser {
     next_context: i64,
+    next_walker: u64,
     created: Vec<(String, String)>,
+    created_worlds: Vec<(String, String, String)>,
     called: Vec<(String, i64)>,
+    walker_installs: Vec<(String, i64)>,
+    walker_handles: BTreeMap<String, i64>,
+    handle_calls: Vec<(String, String, String)>,
     dropped_contexts: BTreeSet<i64>,
     runtime_enabled: bool,
 }
@@ -58,13 +66,66 @@ impl FakeBrowser {
                     .as_str()
                     .unwrap_or_default()
                     .to_owned();
-                self.created.push((session, frame));
+                let world_name = command["params"]["worldName"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                self.created.push((session.clone(), frame.clone()));
+                self.created_worlds.push((session, frame, world_name));
                 replay::answer(command, json!({ "executionContextId": self.next_context }))
             }
             "Runtime.callFunctionOn" => {
+                if let Some(object_id) = command["params"]["objectId"].as_str() {
+                    let function = command["params"]["functionDeclaration"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    self.handle_calls
+                        .push((session.clone(), object_id.to_owned(), function));
+                    let context = self.walker_handles.get(object_id).copied();
+                    if context.is_some_and(|ctx| self.dropped_contexts.contains(&ctx)) {
+                        return json!({
+                            "id": command["id"],
+                            "sessionId": session,
+                            "error": {
+                                "code": -32000,
+                                "message": "Cannot find context with specified id"
+                            }
+                        });
+                    }
+                    return replay::answer(
+                        command,
+                        json!({
+                            "result": {
+                                "type": "object",
+                                "value": { "value": context.unwrap_or(0) }
+                            }
+                        }),
+                    );
+                }
                 let context = command["params"]["executionContextId"]
                     .as_i64()
                     .expect("executionContextId");
+                if command["params"]["returnByValue"] == json!(false) {
+                    self.walker_installs.push((session.clone(), context));
+                    if self.dropped_contexts.contains(&context) {
+                        return json!({
+                            "id": command["id"],
+                            "sessionId": session,
+                            "error": {
+                                "code": -32000,
+                                "message": "Cannot find context with specified id"
+                            }
+                        });
+                    }
+                    self.next_walker += 1;
+                    let object_id = format!("walker-{}", self.next_walker);
+                    self.walker_handles.insert(object_id.clone(), context);
+                    return replay::answer(
+                        command,
+                        json!({ "result": { "type": "object", "objectId": object_id } }),
+                    );
+                }
                 self.called.push((session.clone(), context));
                 if self.dropped_contexts.contains(&context) {
                     json!({
@@ -395,6 +456,21 @@ impl Harness {
         .expect("read succeeds")
     }
 
+    async fn eval_isolated(
+        &mut self,
+        cdp: &CdpPage,
+        prepared: &page_functions::Prepared,
+    ) -> Returned {
+        drive(
+            &mut self.played,
+            &mut self.connection,
+            evaluate(cdp, prepared, "page.evaluate"),
+            &mut self.browser,
+        )
+        .await
+        .expect("isolated evaluate succeeds")
+    }
+
     async fn deliver(&mut self, event: Value, sub: &mut goodfetch_cdp::Subscription) {
         self.played.send(&[event]).await;
         assert!(
@@ -695,6 +771,128 @@ fn context_gone_on_retry_forgets_newly_created_world() {
         );
 
         drop((reads, driver, played));
+        connection.await;
+    });
+}
+
+/// Isolated-world page functions create `"goodfetch-page-functions"` once per
+/// frame and document, install the result walker once per context, invoke it
+/// by remote-object handle on every subsequent call (without resending
+/// `walk.js`), keep both across same-document navigations, and drop both on
+/// cross-document `Page.frameNavigated` without enabling `Runtime`.
+#[test]
+fn isolated_evaluate_reuses_world_and_walker_handle_per_document() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut harness) = Harness::new();
+        let mut events = driver.events();
+        let cdp = CdpPage::of(&driver);
+        let prepared = page_functions::prepare("() => 1", None, World::Isolated);
+
+        let first = harness.eval_isolated(&cdp, &prepared).await;
+        let second = harness.eval_isolated(&cdp, &prepared).await;
+        assert!(matches!(first, Returned::Walked(v) if v == json!({ "value": 1 })));
+        assert!(matches!(second, Returned::Walked(v) if v == json!({ "value": 1 })));
+        assert_eq!(harness.browser.created_worlds.len(), 1);
+        assert_eq!(
+            harness.browser.created_worlds[0].2,
+            "goodfetch-page-functions"
+        );
+        assert_eq!(
+            harness.browser.walker_installs,
+            vec![(replay::SESSION.to_owned(), 1)]
+        );
+        assert_eq!(harness.browser.handle_calls.len(), 2);
+        assert!(harness.browser.handle_calls.iter().all(
+            |(_, handle, body)| handle == "walker-1" && !body.contains("async function walk(")
+        ));
+        assert_eq!(cdp.work().read(Row::PageReadDocumentWorlds), 1);
+        assert_eq!(cdp.work().read(Row::PageReadWorldCreations), 0);
+
+        // Same-document navigation preserves both the world and walker handle.
+        let same_doc = navigated_within_document(
+            replay::SESSION,
+            replay::FRAME,
+            "http://192.0.2.1/first#hash",
+        );
+        harness.deliver(same_doc, &mut events).await;
+        let third = harness.eval_isolated(&cdp, &prepared).await;
+        assert!(matches!(third, Returned::Walked(v) if v == json!({ "value": 1 })));
+        assert_eq!(harness.browser.created_worlds.len(), 1);
+        assert_eq!(harness.browser.walker_installs.len(), 1);
+        assert_eq!(harness.browser.handle_calls.len(), 3);
+
+        // Cross-document navigation drops both context and walker so the next
+        // document (including a reused page's new document) starts clean.
+        let cross_doc = frame_navigated(replay::SESSION, replay::FRAME, "http://192.0.2.1/second");
+        harness.deliver(cross_doc, &mut events).await;
+        let fourth = harness.eval_isolated(&cdp, &prepared).await;
+        let fifth = harness.eval_isolated(&cdp, &prepared).await;
+        assert!(matches!(fourth, Returned::Walked(v) if v == json!({ "value": 2 })));
+        assert!(matches!(fifth, Returned::Walked(v) if v == json!({ "value": 2 })));
+        assert_eq!(harness.browser.created_worlds.len(), 2);
+        assert_eq!(harness.browser.walker_installs.len(), 2);
+        assert_eq!(harness.browser.handle_calls[3].1, "walker-2");
+        assert_eq!(harness.browser.handle_calls[4].1, "walker-2");
+        assert_eq!(cdp.work().read(Row::PageReadDocumentWorlds), 2);
+        assert_eq!(cdp.work().read(Row::PageReadWorldCreations), 0);
+        assert!(!harness.browser.runtime_enabled);
+
+        drop((events, cdp, driver));
+        harness.finish().await;
+    });
+}
+
+/// When Chromium drops the kept page-functions context (`ContextGone`),
+/// isolated `evaluate` forgets both context and walker, recreates the world
+/// and reinstalls the walker once, and still answers; later calls reuse the
+/// recreated handle.
+#[test]
+fn isolated_evaluate_recovers_from_dropped_context_and_reuses_new_walker() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let cdp = CdpPage::of(&driver);
+        let mut browser = FakeBrowser::default();
+
+        let prepared = page_functions::prepare("() => 1", None, World::Isolated);
+        let first = drive(
+            &mut played,
+            &mut connection,
+            evaluate(&cdp, &prepared, "page.evaluate"),
+            &mut browser,
+        )
+        .await
+        .expect("first evaluate");
+        assert!(matches!(first, Returned::Walked(v) if v == json!({ "value": 1 })));
+
+        browser.dropped_contexts.insert(1);
+
+        let second = drive(
+            &mut played,
+            &mut connection,
+            evaluate(&cdp, &prepared, "page.evaluate"),
+            &mut browser,
+        )
+        .await
+        .expect("recovers after ContextGone");
+        let third = drive(
+            &mut played,
+            &mut connection,
+            evaluate(&cdp, &prepared, "page.evaluate"),
+            &mut browser,
+        )
+        .await
+        .expect("reuses recreated walker");
+
+        assert!(matches!(second, Returned::Walked(v) if v == json!({ "value": 2 })));
+        assert!(matches!(third, Returned::Walked(v) if v == json!({ "value": 2 })));
+        assert_eq!(browser.created_worlds.len(), 2);
+        assert_eq!(browser.walker_installs.len(), 2);
+        assert_eq!(cdp.work().read(Row::PageReadDocumentWorlds), 2);
+        assert_eq!(cdp.work().read(Row::PageReadWorldCreations), 1);
+
+        drop((cdp, driver, played));
         connection.await;
     });
 }

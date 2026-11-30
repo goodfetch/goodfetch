@@ -12,9 +12,9 @@ use serde_json::Value;
 
 use super::CdpPage;
 use super::driver::{GUARD_WORLD, world};
-use super::functions::{evaluation, page_function_world};
+use super::functions::{call_walker, evaluation, install_walker, page_function_world};
 use super::paused::NotTaken;
-use super::runtime_values::returned;
+use super::runtime_values::{called_returned, returned};
 use crate::errors::Call;
 use crate::page_functions::Returned;
 use crate::page_worlds::PageWorlds;
@@ -101,7 +101,7 @@ impl CdpPage {
         &self,
         context: i64,
         function: &str,
-        argument: Value,
+        argument: &Value,
     ) -> Result<Result<Option<Value>, Thrown>, NotTaken> {
         let called = self
             .page
@@ -114,35 +114,68 @@ impl CdpPage {
     }
 
     /// Makes the page functions' world in the main frame's current
-    /// document, or finds the one there, within `call`'s deadline: answers
-    /// its context.
+    /// document, or finds the one there: answers its context.
     ///
     /// # Errors
     ///
-    /// The code of `call` when the browser refuses.
-    pub(crate) async fn page_function_world(&self, call: &Call) -> Result<i64, CallError> {
+    /// When the frame or its document went, or the page's target.
+    pub(crate) async fn page_function_world(&self) -> Result<i64, NotTaken> {
         let made = self
             .page
-            .command_for(&page_function_world(self.page.main_frame().clone()), call)
+            .command(&page_function_world(self.page.main_frame().clone()))
             .await?;
         Ok(made.execution_context_id)
     }
 
-    /// Evaluates `expression` in the world whose context is `world`, or in
-    /// the main world of the page's main frame when none, its promise
-    /// awaited and its value answered by value, for as long as it takes.
+    /// Installs the page-function walker bundle `installer` in `context`
+    /// once and answers its remote-object handle (`objectId`).
     ///
     /// # Errors
     ///
     /// When the world's document went, or the page's target.
-    pub(crate) async fn evaluate(
+    pub(crate) async fn install_page_function_walker(
         &self,
-        expression: &str,
-        world: Option<i64>,
+        context: i64,
+        installer: &str,
+    ) -> Result<Result<Option<String>, Thrown>, NotTaken> {
+        let outcome = self
+            .page
+            .command(&install_walker(installer, context))
+            .await?;
+        Ok(match outcome.exception_details {
+            Some(thrown) => Err(Thrown(thrown.text)),
+            None => Ok(outcome.result.object_id),
+        })
+    }
+
+    /// Invokes a prepared isolated-world page function `call` on the
+    /// context's installed walker handle `walker_object_id`, its promise
+    /// awaited and its walked JSON returned by value.
+    ///
+    /// # Errors
+    ///
+    /// When the world's document went, or the page's target.
+    pub(crate) async fn call_page_function(
+        &self,
+        walker_object_id: &str,
+        call: &str,
     ) -> Result<Returned, NotTaken> {
-        Ok(returned(
-            self.page.command(&evaluation(expression, world)).await?,
+        Ok(called_returned(
+            self.page
+                .command(&call_walker(walker_object_id, call))
+                .await?,
         ))
+    }
+
+    /// Evaluates `expression` in the main world of the page's main frame,
+    /// its promise awaited and its value answered by value, for as long as
+    /// it takes.
+    ///
+    /// # Errors
+    ///
+    /// When the document went, or the page's target.
+    pub(crate) async fn evaluate(&self, expression: &str) -> Result<Returned, NotTaken> {
+        Ok(returned(self.page.command(&evaluation(expression)).await?))
     }
 
     /// The page's document as the DOM holds it now, serialized once, every

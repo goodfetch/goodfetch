@@ -286,21 +286,38 @@ fn a_planted_encode_adds_one_a_command() {
     );
 }
 
-/// Each engine read in a frame sends one command, its call in the kept
-/// isolated world of that frame's document, making no world once the
-/// document's navigation already made it, once its Page's owner answered
-/// its one ask (ADR 0146): every command sent while the program read is a
-/// read's, and two reads ran in each of the three documents.
+/// Each engine read in a frame (locator wait or isolated-world page function)
+/// sends one command in the kept isolated world of that frame's document,
+/// making no world once the document's world was made, once its Page's owner
+/// answered its one ask (ADR 0146): every command sent while the program read
+/// is a read's, and four reads (two locator waits and two isolated evaluates)
+/// ran in each of the three documents.
 #[test]
 fn each_read_counts_its_commands_its_world_and_its_ask() {
     let counted = run(None);
 
-    assert_eq!((counted.reads, counted.documents), (6, 3));
+    assert_eq!((counted.reads, counted.documents), (12, 3));
     assert_eq!(
         READ_ROWS.map(|row| counted.count(row)),
         [counted.reads, 0, 0, counted.reads]
     );
     assert_eq!(counted.read_commands, counted.count(Row::PageReadCommands));
+}
+
+/// Isolated-world `page.evaluate` calls run in the page-functions world kept
+/// per frame and document (`Page.createIsolatedWorld` once per document,
+/// never per call) and install the result walker once per context, calling it
+/// by remote-object handle on every evaluation without resending `walk.js`
+/// (ADR 0140's C2, case C2-4, #3238).
+#[test]
+fn isolated_evaluate_creates_one_world_and_installs_walker_once_per_document() {
+    let counted = run(None);
+
+    assert_eq!(counted.documents, 3);
+    assert_eq!(counted.isolated_evaluates, 9);
+    assert_eq!(counted.isolated_world_creations, counted.documents);
+    assert_eq!(counted.walker_installs, counted.documents);
+    assert_eq!(counted.walker_source_sends, counted.walker_installs);
 }
 
 /// A formats read serializes the page with two commands, `DOM.getDocument`

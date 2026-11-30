@@ -14,7 +14,7 @@
 // live inside it.
 /* eslint-disable unicorn/consistent-function-scoping -- CDP sends the function alone */
 // eslint-disable-next-line no-unused-vars -- the engine's expression calls it
-async function walk(thunk, argument, given, targets) {
+async function walk(thunk, argument, given, targets, wrap) {
   // What a thrown value says: an error of any realm by its name, message
   // and stack, any other value as its text.
   const thrownOf = (error) => {
@@ -38,6 +38,9 @@ async function walk(thunk, argument, given, targets) {
   let value;
   try {
     value = thunk();
+    if (wrap !== undefined) {
+      value = wrap(value);
+    }
     if (typeof value === "function") {
       value = await (targets === undefined ? value(argument) : value(target, argument));
     } else if (given) {

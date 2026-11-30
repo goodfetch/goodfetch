@@ -102,10 +102,73 @@ impl Mode {
 /// the Session.
 #[derive(Default)]
 pub(crate) struct SessionHiding {
-    lifted: Mutex<BTreeSet<String>>,
+    /// `(version, lifted_selectors)`: bumped on every new lift and shared via
+    /// `Arc` so reads never deep-copy the lifted set (C2-2).
+    lifted: crate::sync::Mutex<(u64, Arc<BTreeSet<String>>)>,
     /// Its pages under live hiding; a page that went is dropped from it
     /// when the next one comes.
     pages: Mutex<Vec<Weak<PageHiding>>>,
+}
+
+impl SessionHiding {
+    fn lifted_version(&self) -> u64 {
+        self.lifted.lock().0
+    }
+
+    fn lifted_snapshot(&self) -> (u64, Arc<BTreeSet<String>>) {
+        let guard = self.lifted.lock();
+        (guard.0, Arc::clone(&guard.1))
+    }
+
+    fn extend_lifted(&self, selectors: &[String]) {
+        let mut guard = self.lifted.lock();
+        if selectors.iter().all(|selector| guard.1.contains(selector)) {
+            return;
+        }
+        let set = Arc::make_mut(&mut guard.1);
+        set.extend(selectors.iter().cloned());
+        guard.0 = guard.0.wrapping_add(1);
+    }
+}
+
+/// Cached unlifted rules and selectors for a page's main frame at a specific
+/// `SessionHiding` lifted version, reused across reads with zero clones
+/// until the main frame's sheet changes or a rule is lifted (C2-2).
+struct AppliedSnapshot {
+    lifted_version: u64,
+    rules: Arc<[CssRule]>,
+    selectors: Arc<[String]>,
+}
+
+impl AppliedSnapshot {
+    fn empty(lifted_version: u64) -> Self {
+        Self {
+            lifted_version,
+            rules: Arc::from([]),
+            selectors: Arc::from([]),
+        }
+    }
+
+    fn build(lifted_version: u64, rules: &[CssRule], lifted: &BTreeSet<String>) -> Self {
+        let kept: Vec<CssRule> = rules
+            .iter()
+            .filter(|rule| !lifted.contains(&rule.selector))
+            .cloned()
+            .collect();
+        let selectors: Vec<String> = kept.iter().map(|rule| rule.selector.clone()).collect();
+        Self {
+            lifted_version,
+            rules: Arc::from(kept),
+            selectors: Arc::from(selectors),
+        }
+    }
+}
+
+/// The per-frame cosmetic rules and cached main-frame applied snapshot.
+#[derive(Default)]
+struct FramesState {
+    by_frame: BTreeMap<FrameId, (u64, Vec<CssRule>)>,
+    main_applied: Option<AppliedSnapshot>,
 }
 
 /// One page's hiding, which its owner holds: its live hiding, when it
@@ -128,8 +191,8 @@ pub(crate) struct PageHiding {
     sheets: Arc<Sheets>,
     session: Arc<SessionHiding>,
     /// The rules each frame's sheet holds now, with the order of the
-    /// refresh that wrote them.
-    frames: Mutex<BTreeMap<FrameId, (u64, Vec<CssRule>)>>,
+    /// refresh that wrote them, plus the cached main-frame applied snapshot.
+    frames: Mutex<FramesState>,
     /// The order of the next refresh of a frame's sheet.
     refreshes: AtomicU64,
 }
@@ -150,12 +213,13 @@ impl Hiding {
     }
 
     /// The selectors of the cosmetic rules the sheet of the page's main
-    /// frame applies now, but for those lifted for its Session; none when
-    /// live hiding hides nothing on it.
-    pub(crate) async fn applied(&self) -> Vec<String> {
+    /// frame applies now, but for those lifted for its Session; empty when
+    /// live hiding hides nothing on it. Shared across reads via `Arc` with
+    /// no per-read copy of the Session's lifted set or frame rules (C2-2).
+    pub(crate) async fn applied(&self) -> Arc<[String]> {
         match &self.live {
             Some(live) => live.applied().await,
-            None => Vec::new(),
+            None => Arc::from([]),
         }
     }
 
@@ -227,7 +291,7 @@ impl PageHiding {
             cosmetic,
             sheets: Arc::clone(sheets),
             session: Arc::clone(session),
-            frames: Mutex::owned(BTreeMap::new(), identity.owner().state_owner()),
+            frames: Mutex::owned(FramesState::default(), identity.owner().state_owner()),
             refreshes: AtomicU64::new(0),
         });
         let mut pages = session.pages.lock().await;
@@ -300,23 +364,36 @@ impl PageHiding {
     /// rules, never an earlier one's.
     async fn refresh(&self, frame: &FrameId) {
         let order = self.refreshes.fetch_add(1, Ordering::AcqRel);
-        let lifted = self.session.lifted.lock().await.clone();
+        let (lifted_version, lifted) = self.session.lifted_snapshot();
         let written = self.write(frame, &lifted, order).await;
         let mut frames = self.frames.lock().await;
-        if frames.get(frame).is_some_and(|(newest, _)| *newest > order) {
+        if frames
+            .by_frame
+            .get(frame)
+            .is_some_and(|(newest, _)| *newest > order)
+        {
             return;
         }
         match written {
             Ok(Some(rules)) => {
-                frames.insert(frame.clone(), (order, rules));
+                frames.by_frame.insert(frame.clone(), (order, rules));
             }
             Ok(None) => {
-                frames.remove(frame);
+                frames.by_frame.remove(frame);
             }
             Err(failure) => {
                 tracing::debug!(%failure, "a frame's live-hiding sheet was not written: its document went");
-                frames.remove(frame);
+                frames.by_frame.remove(frame);
             }
+        }
+        if frame == self.driver.main_frame() {
+            frames.main_applied = match frames.by_frame.get(frame) {
+                Some((_, rules)) if self.session.lifted_version() == lifted_version => {
+                    Some(AppliedSnapshot::build(lifted_version, rules, &lifted))
+                }
+                Some(_) => None,
+                None => Some(AppliedSnapshot::empty(self.session.lifted_version())),
+            };
         }
     }
 
@@ -357,29 +434,37 @@ impl PageHiding {
         Ok(Some(rules))
     }
 
+    /// Returns the cached main-frame unlifted rules and selectors, rebuilding
+    /// only if the Session's lifted set changed since the last main-frame
+    /// refresh (C2-2).
+    async fn applied_snapshot(&self) -> (Arc<[CssRule]>, Arc<[String]>) {
+        let current_version = self.session.lifted_version();
+        let mut frames = self.frames.lock().await;
+        if let Some(snapshot) = &frames.main_applied
+            && snapshot.lifted_version == current_version
+        {
+            return (Arc::clone(&snapshot.rules), Arc::clone(&snapshot.selectors));
+        }
+        let (version, lifted) = self.session.lifted_snapshot();
+        let snapshot = match frames.by_frame.get(self.driver.main_frame()) {
+            Some((_, rules)) => AppliedSnapshot::build(version, rules, &lifted),
+            None => AppliedSnapshot::empty(version),
+        };
+        let out = (Arc::clone(&snapshot.rules), Arc::clone(&snapshot.selectors));
+        frames.main_applied = Some(snapshot);
+        out
+    }
+
     /// The cosmetic rules the sheet of the page's main frame applies now,
     /// but for those lifted for its Session.
-    async fn applied_rules(&self) -> Vec<CssRule> {
-        let lifted = self.session.lifted.lock().await.clone();
-        self.frames
-            .lock()
-            .await
-            .get(self.driver.main_frame())
-            .into_iter()
-            .flat_map(|(_, rules)| rules)
-            .filter(|rule| !lifted.contains(&rule.selector))
-            .cloned()
-            .collect()
+    async fn applied_rules(&self) -> Arc<[CssRule]> {
+        self.applied_snapshot().await.0
     }
 
     /// The selectors of the cosmetic rules the sheet of the page's main
     /// frame applies now, but for those lifted for its Session.
-    async fn applied(&self) -> Vec<String> {
-        self.applied_rules()
-            .await
-            .into_iter()
-            .map(|rule| rule.selector)
-            .collect()
+    async fn applied(&self) -> Arc<[String]> {
+        self.applied_snapshot().await.1
     }
 
     /// Lifts the rules of `applied` whose selectors are in `hiding` for the
@@ -392,11 +477,7 @@ impl PageHiding {
         hiding: &[String],
         (selector, operation): (&str, &str),
     ) {
-        self.session
-            .lifted
-            .lock()
-            .await
-            .extend(hiding.iter().cloned());
+        self.session.extend_lifted(hiding);
         let pages: Vec<Arc<PageHiding>> = self
             .session
             .pages
@@ -406,7 +487,7 @@ impl PageHiding {
             .filter_map(Weak::upgrade)
             .collect();
         for page in pages {
-            let frames: Vec<FrameId> = page.frames.lock().await.keys().cloned().collect();
+            let frames: Vec<FrameId> = page.frames.lock().await.by_frame.keys().cloned().collect();
             for frame in frames {
                 page.refresh(&frame).await;
             }
@@ -464,7 +545,7 @@ impl Hidden<'_> {
     ) -> Result<bool, Unanswered> {
         let live = match self.live {
             Some(page) => page.applied_rules().await,
-            None => Vec::new(),
+            None => Arc::from([]),
         };
         let runner = self.sheets.runner_applied();
         if live.is_empty() && runner.is_empty() {
@@ -513,5 +594,52 @@ impl Hidden<'_> {
             }
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use goodfetch_clean_up_rules::cosmetic::CssRule;
+    use goodfetch_clean_up_rules::list::List;
+
+    use super::{AppliedSnapshot, SessionHiding};
+
+    #[test]
+    fn session_hiding_lifted_snapshot_shares_arc_until_new_lift() {
+        let session = SessionHiding::default();
+        let (v0, s0) = session.lifted_snapshot();
+        let (v1, s1) = session.lifted_snapshot();
+        assert_eq!(v0, v1);
+        assert!(Arc::ptr_eq(&s0, &s1));
+
+        session.extend_lifted(&[".ad".to_owned()]);
+        let (v2, s2) = session.lifted_snapshot();
+        assert_ne!(v0, v2);
+        assert!(s2.contains(".ad"));
+
+        // Re-lifting an already lifted selector does not bump the version or rebuild.
+        session.extend_lifted(&[".ad".to_owned()]);
+        let (v3, s3) = session.lifted_snapshot();
+        assert_eq!(v2, v3);
+        assert!(Arc::ptr_eq(&s2, &s3));
+
+        let rules = [
+            CssRule {
+                selector: ".ad".to_owned(),
+                style: "display: none !important".to_owned(),
+                list: List::Ads,
+            },
+            CssRule {
+                selector: ".banner".to_owned(),
+                style: "display: none !important".to_owned(),
+                list: List::Ads,
+            },
+        ];
+        let snap = AppliedSnapshot::build(v3, &rules, &s3);
+        assert_eq!(snap.lifted_version, v3);
+        assert_eq!(snap.selectors.as_ref(), &[".banner".to_owned()]);
+        assert_eq!(snap.rules.len(), 1);
     }
 }

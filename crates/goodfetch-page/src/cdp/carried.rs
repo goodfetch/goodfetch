@@ -11,6 +11,23 @@ use goodfetch_protocol::page::identity::DomainCookieExpiry;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+/// Wire tag used by live-browser `IndexedDB` capture/restore to preserve
+/// structured-clone types across browser recycles (never emitted into exported
+/// Playwright 1.64 `storageState` JSON).
+pub(super) const CAPTURED_IDB_TAG: &str = "$gfIdbType";
+
+/// One origin's carried `IndexedDB` databases, keeping external Playwright 1.64
+/// `storageState` payloads distinct from live-browser captured payloads whose
+/// record values and keys use [`CAPTURED_IDB_TAG`] structured-clone envelopes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "encoding", content = "databases", rename_all = "snake_case")]
+pub(crate) enum IndexedDbOrigin {
+    /// External Playwright 1.64 `storageState` `indexedDB` array (plain JSON).
+    Playwright(Value),
+    /// Live-browser captured `IndexedDB` array with structured-clone envelopes.
+    Captured(Value),
+}
+
 /// A Session's cookies and storage, taken from one browser for the next,
 /// imported from a `state_file` / `cookie_header` (ADR 0056), or kept sealed
 /// in run state for a resumed Run (ADRs 0040, 0092, 0102).
@@ -19,9 +36,9 @@ pub(crate) struct Carried {
     cookies: Vec<network::CookieParam>,
     /// Each origin's `localStorage` items, in their order.
     storage: Vec<(String, Vec<(String, String)>)>,
-    /// Each origin's `IndexedDB` databases (Playwright 1.64 `storageState`).
+    /// Each origin's `IndexedDB` databases, tagged by source encoding.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    indexed_db: Vec<(String, Value)>,
+    indexed_db: Vec<(String, IndexedDbOrigin)>,
     /// Each origin's OPFS files (Playwright 1.64 `storageState`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     opfs: Vec<(String, Value)>,
@@ -71,16 +88,20 @@ impl ConsentAcceptedItems {
 }
 
 impl Carried {
-    /// Builds [`Carried`] from cookies and `localStorage` captured from a live
-    /// browser context.
+    /// Builds [`Carried`] from cookies, `localStorage`, and `IndexedDB`
+    /// captured from a live browser context.
     pub(super) fn from_captured(
         cookies: Vec<network::CookieParam>,
         storage: Vec<(String, Vec<(String, String)>)>,
+        indexed_db: Vec<(String, Value)>,
     ) -> Self {
         Self {
             cookies,
             storage,
-            indexed_db: Vec::new(),
+            indexed_db: indexed_db
+                .into_iter()
+                .map(|(origin, dbs)| (origin, IndexedDbOrigin::Captured(dbs)))
+                .collect(),
             opfs: Vec::new(),
             virtual_authenticators: None,
         }
@@ -94,7 +115,7 @@ impl Carried {
         &self.storage
     }
 
-    pub(super) fn indexed_db(&self) -> &[(String, Value)] {
+    pub(super) fn indexed_db(&self) -> &[(String, IndexedDbOrigin)] {
         &self.indexed_db
     }
 
@@ -140,7 +161,7 @@ impl Carried {
                 storage.push((origin.origin.clone(), origin.local_storage));
             }
             if let Some(idb) = origin.indexed_db {
-                indexed_db.push((origin.origin.clone(), idb));
+                indexed_db.push((origin.origin.clone(), IndexedDbOrigin::Playwright(idb)));
             }
             if let Some(files) = origin.opfs {
                 opfs.push((origin.origin, files));
@@ -434,7 +455,11 @@ impl Carried {
             entry
                 .entry("localStorage".to_owned())
                 .or_insert_with(|| Value::Array(Vec::new()));
-            entry.insert("indexedDB".to_owned(), idb.clone());
+            let exported = match idb {
+                IndexedDbOrigin::Playwright(dbs) => dbs.clone(),
+                IndexedDbOrigin::Captured(dbs) => captured_idb_to_playwright_json(dbs),
+            };
+            entry.insert("indexedDB".to_owned(), exported);
         }
         for (origin, opfs) in &self.opfs {
             let entry = by_origin.entry(origin.clone()).or_default();
@@ -455,6 +480,197 @@ impl Carried {
         }
         serde_json::to_string_pretty(&Value::Object(root))
     }
+}
+
+/// Converts a live-browser captured `IndexedDB` array (whose record `value`
+/// and `key` fields carry [`CAPTURED_IDB_TAG`] structured-clone envelopes)
+/// into plain Playwright 1.64 `storageState` JSON without internal wire tags.
+fn captured_idb_to_playwright_json(dbs: &Value) -> Value {
+    let Some(list) = dbs.as_array() else {
+        return dbs.clone();
+    };
+    Value::Array(
+        list.iter()
+            .map(|db| {
+                let Some(db_obj) = db.as_object() else {
+                    return db.clone();
+                };
+                let mut out_db = db_obj.clone();
+                if let Some(stores) = db_obj.get("stores").and_then(Value::as_array) {
+                    let out_stores = stores
+                        .iter()
+                        .map(|store| {
+                            let Some(store_obj) = store.as_object() else {
+                                return store.clone();
+                            };
+                            let mut out_store = store_obj.clone();
+                            if let Some(records) =
+                                store_obj.get("records").and_then(Value::as_array)
+                            {
+                                let out_records = records
+                                    .iter()
+                                    .map(|record| {
+                                        let Some(rec_obj) = record.as_object() else {
+                                            return record.clone();
+                                        };
+                                        let mut out_rec = rec_obj.clone();
+                                        if let Some(value) = rec_obj.get("value") {
+                                            let mut resolved = BTreeMap::new();
+                                            out_rec.insert(
+                                                "value".to_owned(),
+                                                unwrap_captured_value(value, &mut resolved),
+                                            );
+                                        }
+                                        if let Some(key) = rec_obj.get("key") {
+                                            let mut resolved = BTreeMap::new();
+                                            out_rec.insert(
+                                                "key".to_owned(),
+                                                unwrap_captured_value(key, &mut resolved),
+                                            );
+                                        }
+                                        Value::Object(out_rec)
+                                    })
+                                    .collect();
+                                out_store.insert("records".to_owned(), Value::Array(out_records));
+                            }
+                            Value::Object(out_store)
+                        })
+                        .collect();
+                    out_db.insert("stores".to_owned(), Value::Array(out_stores));
+                }
+                Value::Object(out_db)
+            })
+            .collect(),
+    )
+}
+
+/// Unwraps one [`CAPTURED_IDB_TAG`]-encoded structured-clone record value into
+/// plain JSON. Cyclic `"ref"` back-edges (referencing an ancestor still being
+/// unwrapped) resolve to `null`; non-cyclic shared references resolve to the
+/// previously unwrapped value.
+fn unwrap_captured_value(value: &Value, resolved: &mut BTreeMap<u64, Value>) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| unwrap_captured_value(item, resolved))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            if let Some(kind) = map.get(CAPTURED_IDB_TAG).and_then(Value::as_str) {
+                if kind == "ref" {
+                    return map
+                        .get("id")
+                        .and_then(Value::as_u64)
+                        .and_then(|id| resolved.get(&id).cloned())
+                        .unwrap_or(Value::Null);
+                }
+                let out = unwrap_tagged_value(kind, map, resolved);
+                if let Some(id) = map.get("id").and_then(Value::as_u64) {
+                    resolved.insert(id, out.clone());
+                }
+                return out;
+            }
+            let mut obj = serde_json::Map::with_capacity(map.len());
+            for (key, val) in map {
+                obj.insert(key.clone(), unwrap_captured_value(val, resolved));
+            }
+            Value::Object(obj)
+        }
+        _ => value.clone(),
+    }
+}
+
+/// Unwraps the body of one non-`"ref"` [`CAPTURED_IDB_TAG`] envelope into plain
+/// JSON.
+fn unwrap_tagged_value(
+    kind: &str,
+    map: &serde_json::Map<String, Value>,
+    resolved: &mut BTreeMap<u64, Value>,
+) -> Value {
+    match kind {
+        "undefined" => Value::Null,
+        "number" => match map.get("v").and_then(Value::as_str) {
+            Some("-0") => json!(0),
+            _ => Value::Null,
+        },
+        "bigint" | "arraybuffer" | "view" | "blob" => map.get("v").cloned().unwrap_or(Value::Null),
+        "date" => map
+            .get("v")
+            .and_then(Value::as_i64)
+            .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+            .map_or(Value::Null, |ts| Value::String(ts.to_string())),
+        "regexp" => Value::Object(serde_json::Map::new()),
+        "file" => unwrap_captured_file(map),
+        "map" => Value::Array(
+            map.get("v")
+                .and_then(Value::as_array)
+                .map(|pairs| {
+                    pairs
+                        .iter()
+                        .filter_map(|pair| {
+                            let pair = pair.as_array()?;
+                            (pair.len() == 2).then(|| {
+                                Value::Array(vec![
+                                    unwrap_captured_value(&pair[0], resolved),
+                                    unwrap_captured_value(&pair[1], resolved),
+                                ])
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        ),
+        "set" | "array" => Value::Array(
+            map.get("v")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|item| unwrap_captured_value(item, resolved))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        ),
+        "object" => {
+            let mut obj = serde_json::Map::new();
+            if let Some(entries) = map.get("v").and_then(Value::as_array) {
+                for pair in entries {
+                    if let Some(pair) = pair.as_array()
+                        && pair.len() == 2
+                        && let Some(key) = pair[0].as_str()
+                    {
+                        obj.insert(key.to_owned(), unwrap_captured_value(&pair[1], resolved));
+                    }
+                }
+            }
+            Value::Object(obj)
+        }
+        _ => {
+            let mut obj = serde_json::Map::new();
+            for (key, val) in map {
+                if key != CAPTURED_IDB_TAG {
+                    obj.insert(key.clone(), unwrap_captured_value(val, resolved));
+                }
+            }
+            Value::Object(obj)
+        }
+    }
+}
+
+fn unwrap_captured_file(map: &serde_json::Map<String, Value>) -> Value {
+    let mut file = serde_json::Map::new();
+    for (src, dst) in [
+        ("name", "name"),
+        ("type", "type"),
+        ("lastModified", "lastModified"),
+        ("v", "contentBase64"),
+    ] {
+        if let Some(val) = map.get(src) {
+            file.insert(dst.to_owned(), val.clone());
+        }
+    }
+    Value::Object(file)
 }
 
 fn cookie_identity_key(cookie: &network::CookieParam) -> (String, String, String) {
@@ -500,6 +716,7 @@ mod tests {
                 "https://consent.test".to_owned(),
                 vec![("auth_token".to_owned(), "keep_me".to_owned())],
             )],
+            Vec::new(),
         );
         let mut after = Carried::from_captured(
             vec![
@@ -513,6 +730,7 @@ mod tests {
                     ("consent_pref".to_owned(), "accepted".to_owned()),
                 ],
             )],
+            Vec::new(),
         );
 
         let diff = Carried::diff_consent_items(&before, &after);
@@ -547,5 +765,143 @@ mod tests {
         assert_eq!(storage.len(), 1);
         assert_eq!(storage[0]["name"], "auth_token");
         assert_eq!(storage[0]["value"], "keep_me");
+    }
+
+    #[test]
+    fn to_storage_state_json_unwraps_captured_indexed_db_without_leaking_tags() {
+        use serde_json::json;
+
+        let captured_dbs = json!([{
+            "name": "app",
+            "version": 2,
+            "stores": [{
+                "name": "kv",
+                "autoIncrement": false,
+                "keyPath": null,
+                "indexes": [],
+                "records": [
+                    {
+                        "key": { "$gfIdbType": "date", "v": 1_700_000_000_000_i64 },
+                        "value": {
+                            "when": { "$gfIdbType": "date", "v": 1_700_000_000_000_i64 },
+                            "undef": { "$gfIdbType": "undefined" },
+                            "nanVal": { "$gfIdbType": "number", "v": "NaN" },
+                            "negZero": { "$gfIdbType": "number", "v": "-0" },
+                            "big": { "$gfIdbType": "bigint", "v": "9007199254740993" },
+                            "pattern": { "$gfIdbType": "regexp", "source": "a+", "flags": "i" },
+                            "bytes": { "$gfIdbType": "view", "ctor": "Uint8Array", "v": "AQID" },
+                            "blob": { "$gfIdbType": "blob", "type": "text/plain", "v": "aGk=" },
+                            "file": {
+                                "$gfIdbType": "file", "name": "a.txt", "type": "text/plain",
+                                "lastModified": 1234, "v": "aGk="
+                            },
+                            "map": { "$gfIdbType": "map", "v": [["m", 3]] },
+                            "set": { "$gfIdbType": "set", "v": ["s1", "s2"] },
+                            "shared": {
+                                "a": { "$gfIdbType": "object", "id": 0, "v": [["n", 7]] },
+                                "b": { "$gfIdbType": "ref", "id": 0 },
+                            },
+                        },
+                    },
+                    {
+                        "key": "cycle",
+                        "value": {
+                            "$gfIdbType": "object",
+                            "id": 0,
+                            "v": [["x", 1], ["self", { "$gfIdbType": "ref", "id": 0 }]],
+                        },
+                    },
+                    {
+                        "key": "escaped",
+                        "value": {
+                            "$gfIdbType": "object",
+                            "v": [["$gfIdbType", "user-data"], ["nested", 1]],
+                        },
+                    },
+                ],
+            }],
+        }]);
+
+        let carried = Carried::from_captured(
+            Vec::new(),
+            Vec::new(),
+            vec![("https://shop.test".to_owned(), captured_dbs)],
+        );
+        let round_tripped = Carried::from_bytes(&carried.to_bytes().unwrap()).unwrap();
+        assert_eq!(round_tripped, carried);
+
+        let exported: serde_json::Value =
+            serde_json::from_str(&round_tripped.to_storage_state_json().unwrap()).unwrap();
+        let records = exported["origins"][0]["indexedDB"][0]["stores"][0]["records"]
+            .as_array()
+            .unwrap();
+
+        assert_eq!(records[0]["key"], json!("2023-11-14T22:13:20Z"));
+        assert_eq!(
+            records[0]["value"],
+            json!({
+                "when": "2023-11-14T22:13:20Z",
+                "undef": null, "nanVal": null, "negZero": 0,
+                "big": "9007199254740993", "pattern": {},
+                "bytes": "AQID", "blob": "aGk=",
+                "file": { "name": "a.txt", "type": "text/plain", "lastModified": 1234, "contentBase64": "aGk=" },
+                "map": [["m", 3]], "set": ["s1", "s2"],
+                "shared": { "a": { "n": 7 }, "b": { "n": 7 } },
+            })
+        );
+        let first_two = serde_json::to_string(&records[..2]).unwrap();
+        assert!(
+            !first_two.contains(super::CAPTURED_IDB_TAG),
+            "internal wire tag leaked into exported storageState: {first_two}"
+        );
+        assert_eq!(records[1]["value"], json!({ "x": 1, "self": null }));
+        assert_eq!(
+            records[2]["value"],
+            json!({ "$gfIdbType": "user-data", "nested": 1 })
+        );
+    }
+
+    #[test]
+    fn from_imported_preserves_playwright_indexed_db_verbatim_on_export() {
+        use serde_json::json;
+
+        let playwright_dbs = json!([{
+            "name": "app",
+            "version": 1,
+            "stores": [{
+                "name": "kv",
+                "autoIncrement": false,
+                "keyPath": null,
+                "indexes": [],
+                "records": [
+                    { "key": "k1", "value": { "$gfIdbType": "undefined" } },
+                    { "key": "k2", "value": { "$gfIdbType": "map", "v": "x" } },
+                ],
+            }],
+        }]);
+        let raw = serde_json::to_vec(&json!({
+            "cookies": [],
+            "origins": [{
+                "origin": "https://shop.test",
+                "localStorage": [],
+                "indexedDB": playwright_dbs,
+            }],
+        }))
+        .unwrap();
+        let imported = crate::state_import::parse_storage_state(&raw).unwrap();
+        let carried = Carried::from_imported(imported);
+        assert_eq!(
+            carried.indexed_db(),
+            &[(
+                "https://shop.test".to_owned(),
+                super::IndexedDbOrigin::Playwright(playwright_dbs.clone()),
+            )]
+        );
+        let round_tripped = Carried::from_bytes(&carried.to_bytes().unwrap()).unwrap();
+        assert_eq!(round_tripped, carried);
+
+        let exported: serde_json::Value =
+            serde_json::from_str(&round_tripped.to_storage_state_json().unwrap()).unwrap();
+        assert_eq!(exported["origins"][0]["indexedDB"], playwright_dbs);
     }
 }

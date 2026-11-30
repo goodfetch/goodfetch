@@ -1411,10 +1411,7 @@ impl Subject {
             run_id: RunId::parse("model").unwrap(),
             crawl_request_id: leased.crawl_request.id.clone(),
             lease_epoch: leased.lease_epoch,
-            locator: Locator {
-                page_id: PageId("model".to_owned()),
-                selector: "a".to_owned(),
-            },
+            locator: Locator::new(PageId("model".to_owned()), "a"),
             label: "page".to_owned(),
             payload: None,
             payloads: None,

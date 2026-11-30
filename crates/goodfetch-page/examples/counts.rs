@@ -381,6 +381,11 @@ fn requests_sent(cell: &Counted, default_refused: u64) {
         cell.name,
         session.fulfilled
     );
+    assert_eq!(
+        session.cache_fulfilled, 0,
+        "the cell {} fulfilled {} cached subresources with cache.mode off",
+        cell.name, session.cache_fulfilled
+    );
     if cell.name == BLOCK_RESOURCES {
         assert!(
             session.refused > default_refused,

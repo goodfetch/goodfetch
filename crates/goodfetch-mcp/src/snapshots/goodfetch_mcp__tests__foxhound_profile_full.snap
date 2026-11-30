@@ -1493,5 +1493,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "usage.set"
     }
   ],
-  "tools_list_bytes": 316319
+  "tools_list_bytes": 330458
 }

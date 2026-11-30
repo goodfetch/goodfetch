@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use goodfetch_protocol::connection::WaitedFor;
+use goodfetch_protocol::page::LocatorStep;
 use goodfetch_protocol::page::waits::ElementState;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,8 +20,8 @@ const CLICK_EVENTS: [&str; 5] = ["pointerdown", "mousedown", "pointerup", "mouse
 /// What a check looks at.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Target<'a> {
-    /// A CSS selector's one match.
-    Selector(&'a str),
+    /// A locator (root CSS selector plus optional ordered steps).
+    Locator(&'a str, &'a [LocatorStep]),
     /// The element another engine script put in the world's registry of
     /// guard targets under this handle.
     Handle(u64),
@@ -46,18 +47,24 @@ pub(crate) fn argument(
         argument["human_scroll"] = json!(true);
     }
     match target {
-        Target::Selector(selector) => argument["selector"] = json!(selector),
+        Target::Locator(selector, steps) => {
+            argument["selector"] = json!(selector);
+            if !steps.is_empty() {
+                argument["steps"] = json!(steps);
+            }
+        }
         Target::Handle(handle) => argument["handle"] = json!(handle),
     }
     argument
 }
 
-/// A locator wait's check's argument: the selector, the state its
-/// matches are waited for in, `attached`, `detached`, `visible`, `hidden`
-/// or `count` within `min` and `max`, and how long it may wait in the page
-/// before it answers.
+/// A locator wait's check's argument: the selector and optional steps, the
+/// state its matches are waited for in, `attached`, `detached`, `visible`,
+/// `hidden` or `count` within `min` and `max`, and how long it may wait in
+/// the page before it answers.
 pub(crate) fn wait_argument(
     selector: &str,
+    steps: &[LocatorStep],
     state: &str,
     (min, max): (Option<u64>, Option<u64>),
     slice: Duration,
@@ -67,6 +74,9 @@ pub(crate) fn wait_argument(
         "action": state,
         "slice": u64::try_from(slice.as_millis()).unwrap_or(u64::MAX),
     });
+    if !steps.is_empty() {
+        argument["steps"] = json!(steps);
+    }
     if let Some(min) = min {
         argument["min"] = json!(min);
     }
@@ -148,8 +158,11 @@ pub(crate) enum Seen {
         #[serde(default)]
         matches: Vec<String>,
     },
-    /// The selector is no CSS the page parses.
+    /// A selector or pattern in the locator could not be parsed by the page.
     Invalid {
+        /// The selector that failed to parse, when the failure came from CSS.
+        #[serde(default)]
+        selector: Option<String>,
         /// The page's own words.
         message: String,
     },

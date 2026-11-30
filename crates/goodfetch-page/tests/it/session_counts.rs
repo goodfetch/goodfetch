@@ -909,3 +909,95 @@ fn browser_block_classification_off_makes_no_block_detection_reads() {
         ]
     );
 }
+
+/// With `cache.mode: off` (the default), the Response cache arms no
+/// interception and does zero lookups, body-file opens or body writes, while
+/// `C5.fetch_messages_no_rule`, `C5.file_opens` and `C5.spawns` stay at their
+/// register figures even with a cacheable subresource on every page
+/// (ADR 0140, #796).
+///
+/// Covers: story:6-41, setting:cache.mode
+#[test]
+fn cache_off_does_no_cache_work_and_keeps_c5_figures() {
+    let Counted {
+        requests,
+        paused,
+        refused,
+        fulfilled,
+        cache_fulfilled,
+        work,
+        ..
+    } = run(None);
+
+    assert_eq!((refused, fulfilled, cache_fulfilled), (6, 3, 0));
+    assert_eq!(
+        [
+            Row::CacheLookups,
+            Row::CacheFileOpens,
+            Row::CacheBodyWrites,
+            Row::InterceptedFetchMessages,
+            Row::InterceptedAnswers,
+            Row::InterceptedSpawns,
+            Row::InterceptedFileOpens,
+            Row::InterceptedCompilations,
+        ]
+        .map(|row| work.read(row)),
+        [0, 0, 0, 2 * paused + 1, paused, 0, 0, 0]
+    );
+    assert!(
+        work.read(Row::InterceptedFetchMessages) * 2 <= requests * 7,
+        "C5.fetch_messages_no_rule exceeded register figure 3.5: {} over {requests}",
+        work.read(Row::InterceptedFetchMessages)
+    );
+}
+
+/// Under `cache.mode: revalidate`, B2's cacheable subresource is stored once
+/// on the first page and answered from the Response cache with one
+/// `Fetch.fulfillRequest` on each later page, with zero spawns (`C5.spawns`),
+/// zero refusal file opens (`C5.file_opens`), zero compilations, one lookup
+/// per consulted request (`C5.cache_lookups`) and one body-file open per hit
+/// (`C5.cache_file_opens`) (ADR 0140, #796).
+///
+/// Covers: story:6-41, setting:cache.mode
+#[test]
+fn a_cached_subresource_hit_fulfills_once_with_no_spawns_or_extra_opens() {
+    let settings = Map::from_iter([("cache".to_owned(), json!({ "mode": "revalidate" }))]);
+    let Counted {
+        requests,
+        paused,
+        refused,
+        fulfilled,
+        cache_fulfilled,
+        work,
+        ..
+    } = run_with(settings, None);
+
+    // Three pages: 3 stand-ins + 2 cache hits on the cached subresource (pages 2 and 3).
+    assert_eq!((refused, fulfilled, cache_fulfilled), (6, 5, 2));
+    assert_eq!(
+        [
+            Row::InterceptedSpawns,
+            Row::InterceptedFileOpens,
+            Row::InterceptedCompilations,
+            Row::InterceptedAnswers,
+            Row::CacheLookups,
+            Row::CacheFileOpens,
+            Row::CacheBodyWrites,
+        ]
+        .map(|row| work.read(row)),
+        [
+            0,      // C5.spawns: cache lookup, store and hit start zero tasks
+            0,      // C5.file_opens: zero files opened per refused request
+            0,      // C5.compilations: zero compilations per paused request
+            paused, // C5.answers: 1 CDP answer per pause (1 Fetch.fulfillRequest per hit)
+            6, // C5.cache_lookups: 0 before index exists on page 1, 1 per consulted request on pages 2-3
+            2, // C5.cache_file_opens: 1 body-file open per cache hit, 0 per miss
+            2, // C5.cache_body_writes: bodies dir + 1 body file for the 1 stored response
+        ]
+    );
+    assert!(
+        work.read(Row::InterceptedFetchMessages) * 2 <= requests * 7,
+        "C5.fetch_messages_no_rule exceeded register figure 3.5: {} over {requests}",
+        work.read(Row::InterceptedFetchMessages)
+    );
+}

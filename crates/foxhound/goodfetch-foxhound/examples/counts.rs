@@ -946,6 +946,26 @@ fn round_robin() -> Cell {
     }
 }
 
+/// The cell with `crawl.analysis.max_pending_bytes` unset (`null`), beside the
+/// default 16 MiB analysis byte budget, at 16 requests at once: checking the
+/// atomic pending-bytes count at admission adds no counted work (spec #2194;
+/// #3245).
+fn analysis_budget_off() -> Cell {
+    let mut settings = scoped(json!({
+        "politeness": { "domain": { "delay": 0, "concurrency": 16 } },
+    }));
+    settings["crawl"]["analysis"] = json!({ "max_pending_bytes": null });
+    Cell {
+        name: "analysis_budget_off",
+        settings,
+        frontier: FRONTIER,
+        removes: &[],
+        removes_syncs: false,
+        handler: false,
+        limit: false,
+    }
+}
+
 /// The bound of the cell `bounded`, far above the site's requests: it
 /// refuses none, so the cell crawls the default cell's site.
 const BOUND: u64 = 1_000;
@@ -1241,6 +1261,7 @@ fn cells() -> Vec<Cell> {
         ),
         bounded(),
         round_robin(),
+        analysis_budget_off(),
         robots_txt_off(),
         Cell {
             name: OFF_CELL,

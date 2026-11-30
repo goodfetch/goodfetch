@@ -54,6 +54,7 @@ struct FakeBrowser {
     dropped_objects: BTreeSet<String>,
     runtime_enabled: bool,
     next_call_result: Option<Value>,
+    rendered_html: Option<(String, String)>,
 }
 
 impl FakeBrowser {
@@ -183,6 +184,34 @@ impl FakeBrowser {
                         json!({ "result": { "type": "number", "value": context } }),
                     )
                 }
+            }
+            "DOM.getDocument" => {
+                let url = self
+                    .rendered_html
+                    .as_ref()
+                    .map_or("https://example.test/", |(url, _)| url.as_str());
+                replay::answer(
+                    command,
+                    json!({
+                        "root": {
+                            "nodeId": 1,
+                            "backendNodeId": 1,
+                            "nodeType": 9,
+                            "nodeName": "#document",
+                            "localName": "",
+                            "nodeValue": "",
+                            "documentURL": url,
+                            "baseURL": url,
+                        }
+                    }),
+                )
+            }
+            "DOM.getOuterHTML" => {
+                let html = self
+                    .rendered_html
+                    .as_ref()
+                    .map_or("<html></html>", |(_, html)| html.as_str());
+                replay::answer(command, json!({ "outerHTML": html }))
             }
             _ => replay::answer(command, json!({})),
         }
@@ -1372,6 +1401,110 @@ fn typed_reads_preserve_thrown_exceptions_for_primitives_and_rejected_promises()
         assert_failed_with(err, "Uncaught (in promise) timeout");
 
         drop((turn, reads, cdp, driver, played));
+        connection.await;
+    });
+}
+
+/// Proof for #3250 AC #1: reading a rendered browser page through
+/// `page_reads::document` (the shared entry point for `page.formats` and Hook
+/// `page.body`) refuses a rendered DOM larger than `network.max_body_size`
+/// with `response_limit_exceeded` naming `network.max_body_size` under
+/// `crawl.analysis.budget_scope: all_bodies`, while the same rendered DOM
+/// succeeds under `waiting`.
+#[test]
+fn rendered_document_obeys_max_body_size_under_all_bodies_and_succeeds_under_waiting() {
+    use goodfetch_engine::home::Home;
+    use goodfetch_engine::settings::{Opening, Settings, SettingsFiles};
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::response_limits::{NETWORK_MAX_BODY_SIZE, RESPONSE_LIMIT_EXCEEDED};
+    use goodfetch_test_support::TestEnv;
+
+    let env = TestEnv::new();
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let files = SettingsFiles::of(
+            &Home::new(env.home().to_owned()),
+            &ProductVersion::parse("0.1.0").unwrap(),
+        );
+        let settings_store = Settings::new(files, Product::Foxhound, owner);
+        let (all_bodies, _) = settings_store
+            .open(Opening {
+                run: Some(Product::Foxhound),
+                settings: serde_json::from_value(json!({
+                    "crawl": {
+                        "analysis": {
+                            "budget_scope": "all_bodies",
+                            "max_pending_bytes": 4_096,
+                        }
+                    },
+                    "network": { "max_body_size": 1_024 },
+                }))
+                .unwrap(),
+                ..Opening::default()
+            })
+            .await
+            .unwrap();
+        let (waiting, _) = settings_store
+            .open(Opening {
+                run: Some(Product::Foxhound),
+                settings: serde_json::from_value(json!({
+                    "crawl": {
+                        "analysis": {
+                            "budget_scope": "waiting",
+                            "max_pending_bytes": 4_096,
+                        }
+                    },
+                    "network": { "max_body_size": 1_024 },
+                }))
+                .unwrap(),
+                ..Opening::default()
+            })
+            .await
+            .unwrap();
+
+        let rendered_html = format!("<html><body>{}</body></html>", "x".repeat(2_048));
+        assert!(rendered_html.len() > 1_024);
+
+        let (driver, mut played, mut connection) = played_page();
+        let cdp = CdpPage::of(&driver);
+        let mut browser = FakeBrowser {
+            rendered_html: Some((
+                "https://shop.test/rendered".to_owned(),
+                rendered_html.clone(),
+            )),
+            ..FakeBrowser::default()
+        };
+
+        let Err(refused) = drive(
+            &mut played,
+            &mut connection,
+            super::document(&cdp, Some(&all_bodies)),
+            &mut browser,
+        )
+        .await
+        else {
+            panic!("all_bodies must refuse rendered DOM exceeding network.max_body_size")
+        };
+        assert_eq!(refused.code(), RESPONSE_LIMIT_EXCEEDED.name);
+        assert!(
+            refused.message().contains(NETWORK_MAX_BODY_SIZE.name),
+            "refusal must name network.max_body_size: {refused}"
+        );
+
+        let allowed = drive(
+            &mut played,
+            &mut connection,
+            super::document(&cdp, Some(&waiting)),
+            &mut browser,
+        )
+        .await
+        .expect("waiting scope must allow the same rendered DOM");
+        assert_eq!(allowed.html.as_str(), rendered_html);
+
+        drop((cdp, driver, played, settings_store));
         connection.await;
     });
 }

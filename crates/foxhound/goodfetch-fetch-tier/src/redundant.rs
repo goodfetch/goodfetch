@@ -74,7 +74,8 @@ pub struct Requester<'a> {
 }
 
 /// What a redundant request reads of its Run (ADR 0145): its clock, the
-/// room its share of the Resource governor and its Usage give a hedge, and
+/// room its share of the Resource governor and its Usage give a hedge,
+/// its Run's analysis byte budget (`all_bodies`; #3249), and
 /// its Run trace, where a hedge or a shared response is recorded.
 #[derive(Clone, Copy)]
 pub(crate) struct OfRun<'a> {
@@ -82,6 +83,7 @@ pub(crate) struct OfRun<'a> {
     pub(crate) trace: &'a RunTrace,
     pub(crate) charging: &'a RunCharging,
     pub(crate) governor: &'a RunGovernor,
+    pub(crate) pending_bytes: &'a crate::PendingBytes,
 }
 
 /// A fetch's outcome, which an identical request in flight may share.
@@ -385,9 +387,14 @@ async fn hedged(
             },
         }
     };
-    let governed = run.governor.share().try_admit(WorkKind::Http);
+    let hedge_bytes = run.pending_bytes.try_reserve_hedge();
+    let governed = hedge_bytes
+        .as_ref()
+        .and_then(|_| run.governor.share().try_admit(WorkKind::Http));
     let spent = governed.is_some() && lock(&hedges.budget).spend();
     if !spent || run.charging.charge(REQUESTS, 1).await.is_err() {
+        drop(governed);
+        drop(hedge_bytes);
         requester.second_copies.give_back(copy).await;
         return first.await;
     }
@@ -415,6 +422,7 @@ async fn hedged(
         },
     };
     drop(governed);
+    drop(hedge_bytes);
     requester.second_copies.give_back(copy).await;
     provenance(
         run.trace,

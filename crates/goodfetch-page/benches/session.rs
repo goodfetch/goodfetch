@@ -664,6 +664,10 @@ impl Requests {
     }
 
     /// The events of the answer `method` to the request paused at `id`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "scripted CDP Fetch state machine covers visible document, subresources, and hidden hop responses"
+    )]
     fn answered(
         &mut self,
         method: &str,
@@ -1852,6 +1856,10 @@ async fn daemon(
 /// opens, and it hands its Session to `watch`, when given, once its page
 /// opened, and goes on once the viewer got its first frame and that
 /// frame's work ended.
+#[expect(
+    clippy::too_many_lines,
+    reason = "B2 benchmark driver exercises both Borrowed and Pool (pages + hops) modes in sequence"
+)]
 async fn program(
     client: &mut Client,
     (browsers, armed, cdp_url, settings): (Browsers, Armed, &str, Map<String, Value>),
@@ -2296,6 +2304,10 @@ impl HandlerPages for PoolPages {
 }
 
 /// The program's operations on the browser pool's pages.
+#[expect(
+    clippy::too_many_lines,
+    reason = "registers all B2 test-only pool page and hop handlers in one contribution"
+)]
 fn pool_pages(pages: &PoolPages) -> Contribution {
     let (opening, closing, releasing, fetching, retiring) = (
         pages.clone(),
@@ -2517,6 +2529,10 @@ async fn devtools_listener() -> (TcpListener, String) {
 /// it counted.
 ///
 /// `metrics` is the engine's, whose [`CountedWork`] counts it all.
+#[expect(
+    clippy::too_many_lines,
+    reason = "wires and collects all B2 session metrics, units, and per-window deltas"
+)]
 pub(crate) fn counted(
     (browsers, armed, viewer): (Browsers, Armed, Viewer),
     home: &Path,

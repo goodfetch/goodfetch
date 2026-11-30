@@ -157,14 +157,11 @@ struct SpareNavigationGate {
 }
 
 impl SpareNavigationGate {
-    fn new(
-        notify: Arc<Notify>,
-        #[expect(
-            clippy::disallowed_types,
-            reason = "single atomic trip flag paired with Notify, never locked (ADR 0060)"
-        )]
-        tripped: Arc<std::sync::atomic::AtomicBool>,
-    ) -> Self {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "single atomic trip flag paired with Notify, never locked (ADR 0060)"
+    )]
+    fn new(notify: Arc<Notify>, tripped: Arc<std::sync::atomic::AtomicBool>) -> Self {
         Self { notify, tripped }
     }
 }
@@ -225,10 +222,10 @@ impl SessionSpares {
 
     /// Pushes `spare` unless the Session already ended; returns `Err(spare)`
     /// when ended so the caller closes it immediately outside the lock.
-    pub(super) fn push(&self, spare: SparePage) -> Result<(), SparePage> {
+    pub(super) fn push(&self, spare: SparePage) -> Result<(), Box<SparePage>> {
         let mut inner = self.inner.lock();
         if inner.ended {
-            return Err(spare);
+            return Err(Box::new(spare));
         }
         inner.pages.push(spare);
         Ok(())
@@ -343,7 +340,7 @@ impl Sessions {
         // Check governor demand right now: if memory is under pressure, the
         // Run owes browser pages, or another Session of this Run is waiting,
         // close immediately instead of holding a Spare page.
-        if let Some(reason) = self.release_demand_reason(&open) {
+        if let Some(reason) = Self::release_demand_reason(&open) {
             record_spare_close(&open.run, &page.session, page_id, reason);
             let guard = open.evicting_spares.begin();
             self.close_page_detached_with_guard(page_id, guard);
@@ -390,82 +387,24 @@ impl Sessions {
             ready: ready_rx,
         };
         if let Err(spare) = open.spares.push(spare) {
-            self.close_spare_page(&open, spare, Some(SpareCloseReason::SessionRetired), None);
+            Self::close_spare_page(&open, *spare, Some(SpareCloseReason::SessionRetired), None);
             return;
         }
-        let sessions = self.clone();
-        let open_session = Arc::clone(&open);
-        let release_owner = page.owner.clone();
-        let release_driver = page.driver.clone();
-        let release_clock = page.clock.clone();
-        let release_in_browser = Arc::clone(&page.in_browser);
-        // Release work runs off the attempt's return path as a child task of
-        // the Page's owner (ADR 0143, ADR 0146).
-        page.owner.tasks().spawn(async move {
-            let cleaned = counted_as_releasing(async {
-                if !release_owner.init_scripts().remove_for_release().await {
-                    return false;
-                }
-                if !release_owner.events().disable_runtime_for_release().await {
-                    return false;
-                }
-                if options.spare_page == SparePageMode::Blank
-                    && release_driver.navigate_blank().await.is_err()
-                {
-                    return false;
-                }
-                true
-            })
-            .await;
-            let self_navigated = self_nav_tripped.load(Ordering::Acquire);
-            let recycled = release_in_browser.is_recycled();
-            if !cleaned || self_navigated || recycled || release_driver.is_lost() {
-                let _ = ready_tx.send_replace(Some(false));
-                if let Some(spare) = open_session.spares.take_by_order(order) {
-                    let reason = if self_navigated {
-                        Some(SpareCloseReason::SelfNavigation)
-                    } else if recycled {
-                        Some(SpareCloseReason::BrowserRecycled)
-                    } else {
-                        None
-                    };
-                    sessions.close_spare_page(&open_session, spare, reason, None);
-                }
-                return;
-            }
-            let _ = ready_tx.send_replace(Some(true));
-            // Watch for idle timeout and (under `live`) self-started navigations
-            // until the Spare page is taken for reuse or closed externally.
-            let idle = async {
-                match options.idle_timeout {
-                    Some(timeout) => release_clock.sleep(timeout).await,
-                    None => std::future::pending().await,
-                }
-            };
-            let live_self_nav = async {
-                if options.spare_page != SparePageMode::Live {
-                    std::future::pending::<()>().await;
-                }
-                tokio::select! {
-                    () = self_nav.notified() => {}
-                    () = release_owner.events().wait_for_document_change() => {}
-                }
-            };
-            let reason = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return,
-                () = live_self_nav => SpareCloseReason::SelfNavigation,
-                () = idle => SpareCloseReason::IdleTimeout,
-            };
-            if let Some(spare) = open_session.spares.take_by_order(order) {
-                sessions.close_spare_page(&open_session, spare, Some(reason), None);
-            }
-        });
+        spawn_spare_release_task(
+            Arc::clone(&open),
+            &page,
+            options,
+            order,
+            cancel,
+            ready_tx,
+            self_nav,
+            self_nav_tripped,
+        );
     }
 
     /// Checks whether governor demand requires closing a releasing page
     /// immediately rather than keeping it as a Spare page.
-    fn release_demand_reason(&self, open: &Session) -> Option<SpareCloseReason> {
+    fn release_demand_reason(open: &Session) -> Option<SpareCloseReason> {
         let share = open.run.governor.share();
         let (level, source) = *share.sample_pressure().borrow();
         if is_memory_pressure(level, source) {
@@ -516,11 +455,11 @@ impl Sessions {
                     .in_browser
                     .is_recycled()
                     .then_some(SpareCloseReason::BrowserRecycled);
-                self.close_spare_page(open, spare, reason, None);
+                Self::close_spare_page(open, spare, reason, None);
                 continue;
             }
             if spare.page.life.reuse_from_spare().is_err() {
-                self.close_spare_page(open, spare, None, None);
+                Self::close_spare_page(open, spare, None, None);
                 continue;
             }
             let next = {
@@ -545,13 +484,13 @@ impl Sessions {
             self.page_owners.kept(next.clone(), owner);
             if !open.pages.hold(next.clone(), renamed) {
                 self.page_owners.close(std::slice::from_ref(&next));
-                self.close_spare_page(open, spare, Some(SpareCloseReason::SessionRetired), None);
+                Self::close_spare_page(open, spare, Some(SpareCloseReason::SessionRetired), None);
                 return None;
             }
             if !self.index.kept(&next, (session, open)) {
                 self.page_owners.close(std::slice::from_ref(&next));
                 let _ = self.index.remove_page(&next);
-                self.close_spare_page(open, spare, Some(SpareCloseReason::SessionRetired), None);
+                Self::close_spare_page(open, spare, Some(SpareCloseReason::SessionRetired), None);
                 return None;
             }
             spare.page.in_browser.record_request_served();
@@ -564,7 +503,6 @@ impl Sessions {
     /// `spares`, on a task of its Session's owner (waited for by retirement
     /// and Run end).
     pub(super) fn close_spare_page(
-        &self,
         open: &Arc<Session>,
         spare: SparePage,
         reason: Option<SpareCloseReason>,
@@ -604,12 +542,9 @@ impl Sessions {
             drop(evicting);
             return;
         };
-        let effect = match page.life.end(&Ending::Closed(ClosedValue::Page)) {
-            Ok(effect) => effect,
-            Err(_) => {
-                drop(evicting);
-                return;
-            }
+        let Ok(effect) = page.life.end(&Ending::Closed(ClosedValue::Page)) else {
+            drop(evicting);
+            return;
         };
         let sessions = self.clone();
         let span = page.run.identity.span().clone();
@@ -654,7 +589,7 @@ impl Sessions {
             return false;
         };
         let guard = evicting.begin();
-        self.close_spare_page(&open, spare, Some(reason), Some(guard));
+        Self::close_spare_page(&open, spare, Some(reason), Some(guard));
         true
     }
 
@@ -690,7 +625,7 @@ impl Sessions {
                                 for (_, open) in sessions.index.sessions_of(&run_id) {
                                     for spare in open.spares.take_all() {
                                         let guard = evicting.begin();
-                                        sessions.close_spare_page(
+                                        Self::close_spare_page(
                                             &open,
                                             spare,
                                             Some(SpareCloseReason::MemoryPressure),
@@ -698,7 +633,7 @@ impl Sessions {
                                         );
                                     }
                                     for kept in open.hop_pages.take_all() {
-                                        sessions.close_kept_hop_page(&open, kept);
+                                        Self::close_kept_hop_page(&open, kept);
                                     }
                                 }
                             }
@@ -726,7 +661,7 @@ impl Sessions {
                             let _ = *recycled.borrow_and_update();
                             for (_, open) in sessions.index.sessions_of(&run_id) {
                                 for spare in open.spares.take_recycled() {
-                                    sessions.close_spare_page(
+                                    Self::close_spare_page(
                                         &open,
                                         spare,
                                         Some(SpareCloseReason::BrowserRecycled),
@@ -734,7 +669,7 @@ impl Sessions {
                                     );
                                 }
                                 for kept in open.hop_pages.take_recycled() {
-                                    sessions.close_kept_hop_page(&open, kept);
+                                    Self::close_kept_hop_page(&open, kept);
                                 }
                             }
                         }
@@ -747,12 +682,94 @@ impl Sessions {
 
     /// Drains and closes any Spare page of `open` matching `target` (used when
     /// a Spare page's target crashes or is destroyed in the browser).
-    pub(super) fn drop_dead_spare(&self, open: &Session, target: &TargetId) {
+    pub(super) fn drop_dead_spare(open: &Session, target: &TargetId) {
         if let Some(spare) = open.spares.take_by_target(target) {
             close_spare_parts(&spare);
             drop(spare);
         }
     }
+}
+
+/// Runs a Spare page's detached release cleanup (`remove_for_release`,
+/// `disable_runtime_for_release`, optional `about:blank`) and watches for
+/// idle timeout or self-started navigations until reuse or eviction.
+#[expect(
+    clippy::disallowed_types,
+    clippy::too_many_arguments,
+    reason = "single atomic self-navigation trip flag paired with Notify (ADR 0060)"
+)]
+fn spawn_spare_release_task(
+    open_session: Arc<Session>,
+    page: &OpenPage,
+    options: ReleaseOptions,
+    order: u64,
+    cancel: CancellationToken,
+    ready_tx: watch::Sender<Option<bool>>,
+    self_nav: Arc<Notify>,
+    self_nav_tripped: Arc<std::sync::atomic::AtomicBool>,
+) {
+    let release_owner = page.owner.clone();
+    let release_driver = page.driver.clone();
+    let release_clock = page.clock;
+    let release_in_browser = Arc::clone(&page.in_browser);
+    page.owner.tasks().spawn(async move {
+        let cleaned = counted_as_releasing(async {
+            if !release_owner.init_scripts().remove_for_release().await {
+                return false;
+            }
+            if !release_owner.events().disable_runtime_for_release().await {
+                return false;
+            }
+            if options.spare_page == SparePageMode::Blank
+                && release_driver.navigate_blank().await.is_err()
+            {
+                return false;
+            }
+            true
+        })
+        .await;
+        let self_navigated = self_nav_tripped.load(Ordering::Acquire);
+        let recycled = release_in_browser.is_recycled();
+        if !cleaned || self_navigated || recycled || release_driver.is_lost() {
+            let _ = ready_tx.send_replace(Some(false));
+            if let Some(spare) = open_session.spares.take_by_order(order) {
+                let reason = if self_navigated {
+                    Some(SpareCloseReason::SelfNavigation)
+                } else if recycled {
+                    Some(SpareCloseReason::BrowserRecycled)
+                } else {
+                    None
+                };
+                Sessions::close_spare_page(&open_session, spare, reason, None);
+            }
+            return;
+        }
+        let _ = ready_tx.send_replace(Some(true));
+        let idle = async {
+            match options.idle_timeout {
+                Some(timeout) => release_clock.sleep(timeout).await,
+                None => std::future::pending().await,
+            }
+        };
+        let live_self_nav = async {
+            if options.spare_page != SparePageMode::Live {
+                std::future::pending::<()>().await;
+            }
+            tokio::select! {
+                () = self_nav.notified() => {}
+                () = release_owner.events().wait_for_document_change() => {}
+            }
+        };
+        let reason = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return,
+            () = live_self_nav => SpareCloseReason::SelfNavigation,
+            () = idle => SpareCloseReason::IdleTimeout,
+        };
+        if let Some(spare) = open_session.spares.take_by_order(order) {
+            Sessions::close_spare_page(&open_session, spare, Some(reason), None);
+        }
+    });
 }
 
 /// Whether a governor sample's `(level, source)` represents memory pressure

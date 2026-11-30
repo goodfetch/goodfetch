@@ -20,6 +20,10 @@
     clippy::disallowed_methods,
     reason = "integration tests write stand-in /proc files on the test thread"
 )]
+#![expect(
+    clippy::doc_markdown,
+    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
+)]
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -184,6 +188,10 @@ fn base_settings() -> Map<String, Value> {
     )])
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "scripted CDP browser mock handles visible pages, hidden hop pages, and held concurrent hops"
+)]
 async fn spy_browser(mut wire: Wire, spy: HopSpy) {
     spy.browsers_launched.fetch_add(1, Ordering::SeqCst);
     let mut page = Page::blank();
@@ -780,6 +788,7 @@ async fn run_engine<F, Fut>(
     run_engine_with(home, metrics, None, clock, None, spy, drive).await;
 }
 
+/// Covers: setting:crawl.browser.page_reuse, setting:crawl.browser.spare_page, setting:crawl.browser.spare_page_idle
 #[test]
 fn kept_hop_page_reuses_target_with_zero_opens_four_commands_and_two_pauses() {
     let home = tempfile::tempdir().expect("tempdir");

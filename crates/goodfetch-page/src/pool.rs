@@ -1054,11 +1054,16 @@ impl Pool {
             pooled.report();
         }
         self.judge_pages(&mut browsers, number);
+        #[expect(
+            clippy::disallowed_types,
+            reason = "active hold count on one page, never paired with any lock (ADR 0060)"
+        )]
+        let holds = Arc::new(std::sync::atomic::AtomicU32::new(0));
         InBrowser {
             pool: self.clone(),
             number,
             seat,
-            holds: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            holds,
         }
     }
 

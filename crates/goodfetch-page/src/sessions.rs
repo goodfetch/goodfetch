@@ -546,7 +546,7 @@ pub(crate) struct OpenPage {
     pub(crate) always_logged_in: bool,
     /// Its admission of the governor's `browser_page` kind, given back once
     /// the page leaves and no call holds it.
-    _admission: Arc<Permit>,
+    admission: Arc<Permit>,
     /// Its place among its browser's open pages, left at the same moment.
     in_browser: Arc<InBrowser>,
     /// Number of popups opened by this page that are currently open (ADR 0143).
@@ -585,7 +585,7 @@ pub(super) fn new_popup_counter() -> Arc<std::sync::atomic::AtomicU32> {
 impl OpenPage {
     /// Its governor `browser_page` admission.
     pub(super) fn admission(&self) -> &Permit {
-        &self._admission
+        &self.admission
     }
 
     /// Whether any popup opened by this page is still open.

@@ -383,14 +383,11 @@ impl Sessions {
             return Err(self.closed_session(session));
         }
         let life = PageLife::new(page.clone(), driver.value().lease().cloned(), routed);
-        let page_check = open.checking(driver.value().page_check());
         let human_input = match &open.human_input {
             Some(plan) => Some(plan.for_page(run.entropy.fork().await)),
             None => None,
         };
-        // Nothing awaits from here until the page is in the table.
         let (in_browser, parts) = taken_in.kept();
-        // Its owner, under its Session's (ADR 0146).
         let owner = PageOwner::start(
             (&open.owner, tasks),
             run.identity.span(),
@@ -402,14 +399,14 @@ impl Sessions {
         self.page_owners.kept(page.clone(), owner.clone());
         let opened = OpenPage {
             clock: run.identity.clock(),
+            page_check: open.checking(driver.value().page_check()),
+            action_timeout,
             run,
             session: session.clone(),
             settings,
             driver,
             owner,
             life,
-            action_timeout,
-            page_check,
             injections: open.injections.clone(),
             human_input,
             browser_family: open.browser_family,
@@ -417,13 +414,11 @@ impl Sessions {
             proxy: open.proxy.clone(),
             identified: open.access_mode == crate::access_mode::AccessMode::Identified,
             always_logged_in: open.is_profile_directory || open.borrowed_source.is_some(),
-            _admission: Arc::new(admission),
+            admission: Arc::new(admission),
             in_browser: Arc::new(in_browser),
             open_popups: super::new_popup_counter(),
             _popup_of: popup_of,
         };
-        // Its Session holds it before the index names it: a Session that
-        // ended meanwhile, or ends now, takes it with its own pages.
         if !open.pages.hold(page.clone(), opened.clone()) {
             self.page_owners.close(std::slice::from_ref(&page));
             return Err(self.closed_session(session));
@@ -431,19 +426,14 @@ impl Sessions {
         if !self.index.kept(&page, (session, &open)) {
             return Err(self.closed_session(session));
         }
-        // Its popups are followed once it is in its Session, so no lock of
-        // the Sessions is held across the Session's frames' lock
-        // (STYLE.md); a popup it opens finds its opener there.
         self.follow_popups(session, &open, &opened.driver).await;
         self.watch(opened, Arc::clone(&open), browser);
         if open.page_listeners.any() {
-            let opened = PageOpened {
+            let ev = PageOpened {
                 page_id: page.clone(),
                 session_id: session.clone(),
             };
-            stream
-                .publish(&SESSION_PAGE, Some(&session.0), &opened)
-                .await;
+            stream.publish(&SESSION_PAGE, Some(&session.0), &ev).await;
         }
         Ok(page)
     }

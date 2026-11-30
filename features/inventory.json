@@ -12164,7 +12164,7 @@
     {
       "id": "setting:crawl.browser.page_reuse",
       "kind": "setting",
-      "area": null,
+      "area": 5,
       "milestone": null,
       "status": "active",
       "products": [
@@ -12174,7 +12174,7 @@
     {
       "id": "setting:crawl.browser.spare_page",
       "kind": "setting",
-      "area": null,
+      "area": 5,
       "milestone": null,
       "status": "active",
       "products": [
@@ -12184,7 +12184,7 @@
     {
       "id": "setting:crawl.browser.spare_page_idle",
       "kind": "setting",
-      "area": null,
+      "area": 5,
       "milestone": null,
       "status": "active",
       "products": [

@@ -192,9 +192,8 @@ pub(super) struct LightPage {
 
 /// Whether `crawl.browser.page_reuse` is enabled for `run` (ADR 0143).
 fn page_reuse_enabled(run: &RunIdentity) -> bool {
-    run.settings().map_or(true, |settings| {
-        settings.resolved().get::<bool>(&CRAWL_BROWSER_PAGE_REUSE)
-    })
+    run.settings()
+        .is_none_or(|settings| settings.resolved().get::<bool>(&CRAWL_BROWSER_PAGE_REUSE))
 }
 
 /// Computes [`ReleaseOptions`] from `run`'s `crawl.browser.*` settings and

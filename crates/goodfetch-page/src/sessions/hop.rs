@@ -78,11 +78,11 @@ impl SessionHopPages {
     }
 
     /// Pushes `kept` unless the Session has already ended.
-    pub(super) fn push(&self, kept: KeptHopPage) -> Result<(), KeptHopPage> {
+    pub(super) fn push(&self, kept: KeptHopPage) -> Result<(), Box<KeptHopPage>> {
         let mut held = self.held.lock();
         if held.ended {
             drop(held);
-            return Err(kept);
+            return Err(Box::new(kept));
         }
         held.pages.push(kept);
         Ok(())
@@ -169,7 +169,7 @@ impl Sessions {
                     || kept.in_browser.is_recycled()
                     || !open.life.serves()
                 {
-                    self.close_kept_hop_page(&open, kept);
+                    Self::close_kept_hop_page(&open, kept);
                     continue;
                 }
                 kept.driver.replace_value(value.clone());
@@ -244,10 +244,9 @@ impl Sessions {
             ready: ready_rx,
         };
         if let Err(kept) = open.hop_pages.push(kept) {
-            self.close_kept_hop_page(&open, kept);
+            Self::close_kept_hop_page(&open, *kept);
             return;
         }
-        let sessions = self.clone();
         let open_session = Arc::clone(&open);
         let clock = open.run.identity.clock();
         let span = open.run.identity.span().clone();
@@ -263,7 +262,7 @@ impl Sessions {
                 if !cleaned || driver.is_lost() {
                     let _ = ready_tx.send_replace(Some(false));
                     if let Some(kept) = open_session.hop_pages.take_by_order(order) {
-                        sessions.close_kept_hop_page(&open_session, kept);
+                        Self::close_kept_hop_page(&open_session, kept);
                     }
                     return;
                 }
@@ -280,7 +279,7 @@ impl Sessions {
                     () = idle => {}
                 }
                 if let Some(kept) = open_session.hop_pages.take_by_order(order) {
-                    sessions.close_kept_hop_page(&open_session, kept);
+                    Self::close_kept_hop_page(&open_session, kept);
                 }
             }
             .instrument(span),
@@ -290,7 +289,7 @@ impl Sessions {
     /// Closes a kept hop page that was already removed from its Session's
     /// `hop_pages`, on a task of its Session's owner so retirement and Run
     /// end wait for it cleanly.
-    pub(super) fn close_kept_hop_page(&self, open: &Arc<Session>, kept: KeptHopPage) {
+    pub(super) fn close_kept_hop_page(open: &Arc<Session>, kept: KeptHopPage) {
         cancel_kept_hop(&kept);
         let KeptHopPage {
             driver,

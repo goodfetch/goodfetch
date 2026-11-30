@@ -3,6 +3,11 @@
 //! the Session's retirement and the Run's end wait for the close to finish, and
 //! teardown clears Consent walls alongside events, dialogs and routes.
 
+#![expect(
+    clippy::disallowed_types,
+    reason = "integration test harness coordinates a scripted close gate across tasks (ADR 0071)"
+)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -138,6 +143,10 @@ fn navigation_events(session_id: &str, url: &str, request_id: &str) -> Vec<Value
 /// Runs the scripted browser on `wire`, holding `Target.closeTarget` for
 /// foreground pages behind `gate` (background targets used for headless
 /// identity reads answer immediately).
+#[expect(
+    clippy::too_many_lines,
+    reason = "scripted CDP browser mock for detached Target.closeTarget gating"
+)]
 async fn gated_browser(mut wire: Wire, gate: CloseGate) {
     let mut page = Page::blank();
     let mut attached: BTreeMap<u64, String> = BTreeMap::new();

@@ -24,6 +24,14 @@
     clippy::disallowed_methods,
     reason = "integration tests read Run trace files and stand-in /proc files on the test thread"
 )]
+#![expect(
+    clippy::doc_markdown,
+    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
+)]
+#![expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Spare-page integration scenarios assert full lifecycles in sequence"
+)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -52,6 +60,9 @@ const URL_A: &str = "http://192.0.2.1/a";
 const URL_B: &str = "http://192.0.2.1/b";
 const URL_C: &str = "http://192.0.2.1/c";
 
+/// Recorded `(session_id, method, params)` CDP commands captured by [`BrowserSpy`].
+type RecordedCommands = Arc<Mutex<Vec<(Option<String>, String, Value)>>>;
+
 /// Shared hooks and recorded events for the scripted browser used by reuse tests.
 #[derive(Clone, Default)]
 struct BrowserSpy {
@@ -62,7 +73,7 @@ struct BrowserSpy {
     /// Target IDs closed (foreground only), in close order.
     closed_targets: Arc<Mutex<Vec<String>>>,
     /// All CDP methods recorded on foreground sessions as `(session_id, method, params)`.
-    commands: Arc<Mutex<Vec<(Option<String>, String, Value)>>>,
+    commands: RecordedCommands,
     /// When set, `Page.removeScriptToEvaluateOnNewDocument` returns a CDP error.
     fail_remove_init_script: Arc<AtomicBool>,
     /// When set, `Runtime.disable` returns a CDP error.
@@ -711,6 +722,7 @@ async fn run_engine_with_client<F, Fut>(
     engine_ended.expect("invariant: engine ran cleanly");
 }
 
+/// Covers: setting:crawl.browser.page_reuse
 #[test]
 fn reused_page_sends_no_setup_commands_and_old_page_id_raises_closed() {
     let home = tempfile::tempdir().expect("tempdir");
@@ -1082,6 +1094,7 @@ fn armed_init_script_and_failed_removal_and_route_dialog_cleanup() {
     ));
 }
 
+/// Covers: setting:crawl.browser.spare_page
 #[test]
 fn live_spare_refuses_self_navigation_and_blank_navigates_to_about_blank() {
     let home = tempfile::tempdir().expect("tempdir");
@@ -1196,6 +1209,7 @@ fn live_spare_refuses_self_navigation_and_blank_navigates_to_about_blank() {
     );
 }
 
+/// Covers: setting:crawl.browser.spare_page_idle
 #[test]
 fn idle_timeout_closes_at_30s_on_paused_clock_and_never_when_unset() {
     let home = tempfile::tempdir().expect("tempdir");
@@ -1926,7 +1940,7 @@ fn governor_two_runs_in_use_protected_and_one_place_alternates() {
                     &json!({ "page_id": p_a1, "reuse": true, "healthy": true }),
                 )
                 .await;
-            let p_b1 = tokio::time::timeout(Duration::from_secs(3), client.answer(b_req))
+            let run_b_page = tokio::time::timeout(Duration::from_secs(3), client.answer(b_req))
                 .await
                 .expect("Run B admitted once Run A released")["result"]["page_id"]
                 .as_str()
@@ -1946,7 +1960,7 @@ fn governor_two_runs_in_use_protected_and_one_place_alternates() {
             client
                 .call(
                     "test.release_pool_page",
-                    &json!({ "page_id": p_b1, "reuse": true, "healthy": true }),
+                    &json!({ "page_id": run_b_page, "reuse": true, "healthy": true }),
                 )
                 .await;
             let a2 = tokio::time::timeout(Duration::from_secs(3), client.answer(a_req))
@@ -2054,12 +2068,12 @@ fn governor_three_runs_six_places_and_fair_share_with_one_spare() {
 fn governor_memory_pressure_closes_all_spares_while_cpu_lowered_count_closes_excess() {
     let env = TestEnv::new();
     env.user_configuration(
-        "governor.browser_page.floor = 1\ngovernor.browser_page.ceiling = 4\ngovernor.sample_interval = 120\n",
+        "governor.browser_page.floor = 1\ngovernor.browser_page.ceiling = 4\ngovernor.sample_interval = 200\n",
     );
     let fake_proc = FakeProc::new(999_996);
     let spy = BrowserSpy::default();
     let rt = goodfetch_runtime::multi_thread()
-        .worker_threads(2)
+        .worker_threads(4)
         .enable_all()
         .build()
         .expect("runtime");
@@ -2152,13 +2166,13 @@ fn real_chromium_runtime_disable_at_release_reads_like_never_enabled() {
             .await
             .expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let probe_html = r#"<!doctype html><html><body><script>
+        let probe_html = r"<!doctype html><html><body><script>
             window.__pst = false;
             const err = new Error('probe');
             Error.prepareStackTrace = () => { window.__pst = true; return 'x'; };
             console.debug(err);
             document.title = window.__pst ? 'DETECTED' : 'CLEAN';
-        </script></body></html>"#;
+        </script></body></html>";
         let server = tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {

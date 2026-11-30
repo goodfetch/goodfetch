@@ -89,6 +89,10 @@ const BLOCK_RESOURCES: &str = "block_resources";
 /// is matched or answered with a stand-in.
 const FILTER_LISTS_OFF: &str = "filter_lists_off";
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "declarative table of all 13 B2 counts benchmark cells"
+)]
 fn cells() -> [Cell; 13] {
     [
         // The cell with a viewer: a person watches its Session through a

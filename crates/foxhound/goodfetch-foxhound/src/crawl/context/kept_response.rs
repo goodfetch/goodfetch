@@ -12,16 +12,26 @@ use goodfetch_protocol::foxhound::crawl::{
 };
 use goodfetch_protocol::page::PageResponse;
 use goodfetch_protocol::page::route::UrlMatcher;
+use goodfetch_protocol::settings::TIMEOUT_WAIT;
 
-use super::Attempt;
+use super::{Attempt, WireTimeout};
 
 /// The wait for one kept response of a handler's attempt
 /// (`crawl_request.kept_response`, ADR 0110), which awaiting sends.
+///
+/// # Errors
+///
+/// As [`crate::CrawlContext::kept_response`].
+///
+/// # Cancel safety
+///
+/// As [`crate::CrawlContext::kept_response`].
 #[must_use = "a kept_response wait is sent only when it is awaited"]
 #[derive(Debug)]
 pub struct KeptResponse {
     attempt: Arc<Attempt>,
     params: CrawlRequestKeptResponseParams,
+    timeout: WireTimeout,
 }
 
 impl KeptResponse {
@@ -36,19 +46,19 @@ impl KeptResponse {
                 url,
                 timeout: None,
             },
+            timeout: WireTimeout::Default,
         }
     }
 
     /// How long the wait may take, in place of `timeout.wait` (ADR 0080).
     pub fn timeout(mut self, duration: Duration) -> Self {
-        let ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
-        self.params.timeout = Some(Some(ms.max(1)));
+        self.timeout = WireTimeout::After(duration);
         self
     }
 
     /// Waits with no per-call timeout (enclosing timeouts still apply, ADR 0080).
     pub fn no_timeout(mut self) -> Self {
-        self.params.timeout = Some(None);
+        self.timeout = WireTimeout::Off;
         self
     }
 }
@@ -58,9 +68,18 @@ impl IntoFuture for KeptResponse {
     type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send + 'static>>;
 
     fn into_future(self) -> Self::IntoFuture {
-        let Self { attempt, params } = self;
+        let Self {
+            attempt,
+            params,
+            timeout,
+        } = self;
         let page = attempt.page.clone();
-        let call = attempt.call::<PageResponse, _>(CRAWL_REQUEST_KEPT_RESPONSE.name, Ok(params));
+        let call = attempt.call_with_wire_timeout::<PageResponse, _>(
+            CRAWL_REQUEST_KEPT_RESPONSE.name,
+            TIMEOUT_WAIT.name,
+            timeout,
+            Ok(params),
+        );
         Box::pin(async move {
             let response = call.await?;
             Ok(page.response_of(response))

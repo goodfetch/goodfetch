@@ -4,6 +4,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use goodfetch_collie_client::{BoxError, ClientConnection, Error, Locator, Page, Response, Run};
 use goodfetch_protocol::foxhound::crawl::{
@@ -153,6 +154,46 @@ impl Attempt {
         self.ensure_running()?;
         self.connection.call::<T>(method, &params).await
     }
+
+    /// As [`Attempt::call`], forwarding the operation's own `timeout` under
+    /// `setting` so the client bounds queue wait behind `calls_in_flight` and
+    /// encodes durations with `wire_millis` (ADR 0080).
+    async fn call_with_wire_timeout<T, C>(
+        self: Arc<Self>,
+        method: &'static str,
+        setting: &'static str,
+        timeout: WireTimeout,
+        params: Result<C, Error>,
+    ) -> Result<T, Error>
+    where
+        T: DeserializeOwned + Send + 'static,
+        C: Serialize + Send + 'static,
+    {
+        let params = params?;
+        self.ensure_running()?;
+        let mut call = self
+            .connection
+            .call::<T>(method, &params)
+            .wire_timeout(setting);
+        call = match timeout {
+            WireTimeout::Default => call,
+            WireTimeout::Off => call.no_timeout(),
+            WireTimeout::After(duration) => call.timeout(duration),
+        };
+        call.await
+    }
+}
+
+/// How an attempt call carrying its own wire `timeout` parameter sets it
+/// (ADR 0080).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WireTimeout {
+    /// Leave `timeout` absent so the engine applies its default setting.
+    Default,
+    /// Send `timeout: null` (enclosing timeouts still apply).
+    Off,
+    /// Send `timeout` in whole milliseconds rounded up via `wire_millis`.
+    After(Duration),
 }
 
 /// What a handler is given for one attempt of a request of its Label
@@ -439,6 +480,22 @@ impl<P> CrawlContext<P> {
     /// ends.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Awaiting it fails with `responses_not_kept` on a Label that sets no
+    /// `fetch.kept_responses.urls`, `browser_required` on a forced non-browser
+    /// tier that cannot answer the wait, `deadline_exceeded` once its
+    /// `timeout` runs out (or while queued behind `calls_in_flight`),
+    /// `setting_invalid` for a zero timeout, `pattern_unsupported` for a
+    /// matcher the engine cannot match, and `attempt_ended` once the attempt
+    /// has ended (including escalation under `fetch.tier: auto`).
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe: dropping the future cancels the wait with `$/cancel`
+    /// without removing any already-kept response from the attempt's
+    /// collector.
     pub fn kept_response(&self, url: UrlMatcher) -> KeptResponse {
         KeptResponse::new(&self.attempt, url)
     }
@@ -453,6 +510,19 @@ impl<P> CrawlContext<P> {
     /// under a forced tier. Fails with `attempt_ended` once the attempt ends.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Awaiting it fails with `responses_not_kept` on a Label that sets no
+    /// `fetch.kept_responses.urls`, `browser_required` on a forced non-browser
+    /// tier that cannot answer the call, `pattern_unsupported` for a filter
+    /// the engine cannot match, and `attempt_ended` once the attempt has ended
+    /// (including escalation under `fetch.tier: auto`).
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe: dropping the future stops reading without removing any
+    /// already-kept response from the attempt's collector.
     pub fn kept_responses(
         &self,
         url: Option<UrlMatcher>,

@@ -30,7 +30,11 @@ from typing import (
     overload,
 )
 
-from goodfetch_collie_client.generated.models import KeyValueStoreAttempt
+from goodfetch_collie_client.caller import result_of
+from goodfetch_collie_client.generated.models import (
+    KeyValueStoreAttempt,
+    PageResponse,
+)
 from goodfetch_collie_client.generated.models import Locator as LocatorId
 from goodfetch_collie_client.handle import NotGiven, not_given, timeout_of
 from goodfetch_collie_client.json_values import non_json
@@ -95,7 +99,7 @@ if TYPE_CHECKING:
         Locator,
         Page,
     )
-    from goodfetch_collie_client.generated.models import PageId, UrlMatcher
+    from goodfetch_collie_client.generated.models import PageId, RunId, UrlMatcher
     from goodfetch_collie_client.handle import AsyncHandleHost, HandleHost
     from goodfetch_collie_client.json_values import JSONObject, JSONValue
     from goodfetch_collie_client.key_value_store import (
@@ -928,6 +932,7 @@ class AsyncCrawlContext(Generic[P]):
         operations: AsyncFoxhoundOperations,
         page: AsyncPage,
         page_host: AsyncHandleHost[PageId],
+        host: AsyncHandleHost[RunId],
     ) -> None:
         """Takes the attempt's request, lease and Run, that Run's calls and its page."""
         self._request = request
@@ -936,6 +941,7 @@ class AsyncCrawlContext(Generic[P]):
         self._operations = operations
         self._page = page
         self._page_host = page_host
+        self._host = host
 
     @property
     def request(self) -> CrawlRequest[P]:
@@ -1239,8 +1245,10 @@ class AsyncCrawlContext(Generic[P]):
             DEPRECATED_OPERATIONS,
         )
         params = self._attempt.kept_response_params(url, timeout)
-        response = await self._operations.crawl_request_kept_response(params)
-        return AsyncResponse(self._page_host, response)
+        answer = await self._host.call(
+            "crawl_request.kept_response", params, timeout_setting="timeout.wait"
+        )
+        return AsyncResponse(self._page_host, result_of(PageResponse, answer))
 
     async def kept_responses(
         self,
@@ -1286,6 +1294,7 @@ class CrawlContext(Generic[P]):
         operations: FoxhoundOperations,
         page: Page,
         page_host: HandleHost[PageId],
+        host: HandleHost[RunId],
     ) -> None:
         """Takes the attempt's request, lease and Run, that Run's calls and its page."""
         self._request = request
@@ -1294,6 +1303,7 @@ class CrawlContext(Generic[P]):
         self._operations = operations
         self._page = page
         self._page_host = page_host
+        self._host = host
 
     @property
     def request(self) -> CrawlRequest[P]:
@@ -1580,8 +1590,10 @@ class CrawlContext(Generic[P]):
             DEPRECATED_OPERATIONS,
         )
         params = self._attempt.kept_response_params(url, timeout)
-        response = self._operations.crawl_request_kept_response(params)
-        return Response(self._page_host, response)
+        answer = self._host.call(
+            "crawl_request.kept_response", params, timeout_setting="timeout.wait"
+        )
+        return Response(self._page_host, result_of(PageResponse, answer))
 
     def kept_responses(
         self,

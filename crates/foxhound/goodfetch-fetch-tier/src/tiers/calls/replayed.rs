@@ -49,7 +49,7 @@ use crate::kept_responses::KeptResponses;
 
 /// Which shape an armed `page.wait_for_*` call returns when answered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum WaitKind {
+pub(in crate::tiers) enum WaitKind {
     /// `page.wait_for_request`: returns [`PageRequest`].
     Request,
     /// `page.wait_for_response` and `page.wait_for_request_finished`: return
@@ -63,7 +63,14 @@ pub(in crate::tiers) struct ReplayCursor {
 }
 
 enum CursorState {
-    Active(Box<Replay>),
+    Active {
+        replay: Box<Replay>,
+        /// The call already pulled from `replay.next_call()` whose fetch or
+        /// delivery has not completed yet. Kept on the cursor so dropping
+        /// `step_one` mid-await leaves it available for the next read to retry
+        /// without advancing `replay` into `end_series()`.
+        in_flight: Option<Url>,
+    },
     Exhausted,
     Broken,
     Failed(CallError),
@@ -75,14 +82,20 @@ impl ReplayCursor {
     pub(in crate::tiers) fn new(initial: Option<Replay>) -> Self {
         Self {
             state: match initial {
-                Some(replay) => CursorState::Active(Box::new(replay)),
+                Some(replay) => CursorState::Active {
+                    replay: Box::new(replay),
+                    in_flight: None,
+                },
                 None => CursorState::Exhausted,
             },
         }
     }
 
     fn reset(&mut self, replay: Replay) {
-        self.state = CursorState::Active(Box::new(replay));
+        self.state = CursorState::Active {
+            replay: Box::new(replay),
+            in_flight: None,
+        };
     }
 }
 
@@ -110,7 +123,7 @@ enum Step {
     clippy::option_option,
     reason = "the param's three states as the protocol carries them (ADR 0080): absent, `null` or a duration"
 )]
-pub(super) fn arm(
+pub(in crate::tiers) fn arm(
     tiers: &FetchTiers,
     page_id: &PageId,
     page: &ServedPage,
@@ -320,12 +333,16 @@ async fn step_one(
     cursor: &mut ReplayCursor,
 ) -> Step {
     let call = match &mut cursor.state {
-        CursorState::Active(replay) => {
-            let Some(call) = replay.next_call() else {
+        CursorState::Active { replay, in_flight } => {
+            if let Some(call) = in_flight.clone() {
+                call
+            } else if let Some(call) = replay.next_call() {
+                *in_flight = Some(call.clone());
+                call
+            } else {
                 cursor.state = CursorState::Exhausted;
                 return Step::Done;
-            };
-            call
+            }
         }
         CursorState::Exhausted => return Step::Done,
         CursorState::Broken => return Step::Broken,
@@ -382,7 +399,7 @@ async fn step_one(
         // a signed one, a token taken once: no wait is answered from it.
         tracing::debug!(
             run_id = %run.identity.id(),
-            url = %call,
+            origin = %call.origin().ascii_serialization(),
             status = fetched.status,
             "a replayed call was not answered with JSON"
         );
@@ -392,16 +409,18 @@ async fn step_one(
         cursor.state = CursorState::Broken;
         return Step::Broken;
     }
-    if let CursorState::Active(replay) = &mut cursor.state {
+    if let CursorState::Active { replay, in_flight } = &mut cursor.state {
+        *in_flight = None;
         replay.answered(&json);
     }
     Step::Continued
 }
 
 fn finish_call_failure(cursor: &mut ReplayCursor) -> Step {
-    if let CursorState::Active(replay) = &mut cursor.state
+    if let CursorState::Active { replay, in_flight } = &mut cursor.state
         && replay.can_end_on_failure()
     {
+        *in_flight = None;
         replay.failed();
         return Step::Continued;
     }

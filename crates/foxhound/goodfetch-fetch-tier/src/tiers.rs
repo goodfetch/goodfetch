@@ -2432,8 +2432,9 @@ impl FetchTiers {
         let initial = Url::parse(&page.document.url)
             .ok()
             .map(|document| plan.replay(&document));
-        let cursor = Arc::new(crate::sync::AsyncMutex::new(
+        let cursor = Arc::new(crate::sync::AsyncMutex::owned(
             calls::replayed::ReplayCursor::new(initial),
+            page.hand_over.run().identity.owner().state_owner(),
         ));
         pages.replays.insert(
             page_id.clone(),
@@ -2896,7 +2897,9 @@ impl FetchTiers {
     /// # Cancel safety
     ///
     /// Cancel safe: dropping the future stops waiting; any call already
-    /// replayed remains kept in the page's collector for later reads.
+    /// replayed remains kept in the page's collector for later reads, and any
+    /// in-flight call is retried on the next read without skipping the rest of
+    /// its series.
     pub async fn replayed_kept_response(
         &self,
         page_id: &PageId,
@@ -2918,7 +2921,9 @@ impl FetchTiers {
     /// # Cancel safety
     ///
     /// Cancel safe: dropping the future stops stepping the replay cursor;
-    /// calls already replayed remain kept in the page's collector.
+    /// calls already replayed remain kept in the page's collector, and any
+    /// in-flight call is retried on the next read without skipping the rest of
+    /// its series.
     pub async fn replayed_kept_responses(
         &self,
         page_id: &PageId,

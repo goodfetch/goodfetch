@@ -1002,7 +1002,7 @@ class AsyncCrawlRun(AsyncRun):
             store = self._attempt_key_value_store(lease.key_value_store_attempt())
             run = AsyncAttemptRun(self.id, store, _AttemptReads(self, seed_attempt))
             context = AsyncCrawlContext(
-                crawl_request, lease, run, operations, page, page_host
+                crawl_request, lease, run, operations, page, page_host, self._host
             )
             await cast("Callable[[AsyncCrawlContext[Any]], Awaitable[None]]", handler)(
                 context
@@ -1025,6 +1025,7 @@ class AsyncCrawlRun(AsyncRun):
             FoxhoundOperations(threaded.host),
             sync_page,
             sync_page_host,
+            threaded.host,
         )
         # The thread's calls run on the loop outside the attempt's scope,
         # which waits for the thread, so closing the Run cancels them apart.

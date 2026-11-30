@@ -130,7 +130,7 @@ impl Crawl {
             .handle(label, move |inner: crate::CrawlContext<P>| async move {
                 let connection = inner.connection().clone();
                 match connection
-                    .run_blocking(move || Ok(handler(CrawlContext { inner })))
+                    .run_blocking(move || Ok(handler(CrawlContext::new(inner))))
                     .await
                 {
                     Ok(outcome) => outcome,
@@ -261,6 +261,11 @@ pub struct CrawlContext<P> {
 }
 
 impl<P> CrawlContext<P> {
+    /// Wraps an async [`crate::CrawlContext`] for a blocking handler thread.
+    pub(crate) fn new(inner: crate::CrawlContext<P>) -> Self {
+        Self { inner }
+    }
+
     /// The request's Payload.
     pub fn payload(&self) -> &P {
         self.inner.payload()

@@ -294,22 +294,22 @@ fn navigated(
 /// `response.body` of the request `request_id` on the served page
 /// `page_id`, `page`: a `page.request`'s or a navigation's body, kept, or
 /// its crawl request's own document's, stored once asked for.
-fn body(
+pub(super) fn body(
     tiers: &FetchTiers,
     page_id: &PageId,
     page: Arc<ServedPage>,
     operation: &'static str,
     request_id: &str,
 ) -> Served {
-    if let Some(body) = page.bodies.get(request_id) {
-        return ready(Ok(encoded(body)));
-    }
     if let Some(kept_body) = tiers.replayed_kept_body(page_id, request_id, &page.document.run) {
         drop(page);
         return Box::pin(async move {
             let stored = kept_body.await?;
             Ok(encoded(&stored))
         });
+    }
+    if let Some(body) = page.bodies.get(request_id) {
+        return ready(Ok(encoded(body)));
     }
     let own = match &page.own {
         Some((response, body)) if response.request_id == request_id => Some((

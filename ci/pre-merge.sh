@@ -118,10 +118,25 @@ went_red() {
   red+=("$1: exit status $2")
   [[ $verdict -ne 0 ]] || verdict=$2
 }
-# The gate's end: passes when no step ended red, else names each red step
-# and fails with the first one's status.
+# Automatically ingests pass and fail JUnit XML outputs from every planned T1
+# and T2 gate run into the persistent local history store (`GOODFETCH_RESULTS_DIR`;
+# spec #4186, #4203). Non-fatal if ingestion warns so it never masks a gate verdict.
+ingest_local_results() {
+  [[ -n ${planning:-} ]] || return 0
+  local outcome=pass
+  [[ ${1:-0} -eq 0 ]] || outcome=fail
+  just _gate-ingest-results "$form" "$outcome" ||
+    echo "warning: local JUnit history ingest failed for $form ($outcome)" >&2
+}
+# The gate's end: ingests local T1/T2 JUnit results on both pass and fail,
+# passes when no step ended red, else names each red step and fails with the
+# first one's status.
 conclude() {
-  [[ ${#red[@]} -gt 0 ]] || exit 0
+  if [[ ${#red[@]} -eq 0 ]]; then
+    ingest_local_results 0
+    exit 0
+  fi
+  ingest_local_results "$verdict"
   local noun=steps
   [[ ${#red[@]} -gt 1 ]] || noun=step
   if [[ -n $halted_reason ]]; then

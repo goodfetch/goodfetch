@@ -328,6 +328,8 @@ struct Run {
     /// The incremental gate's calls: `_gate-plan`, `_gate-record <layer> <head> <step> <status>`;
     /// the step list's, `_gate-steps <form>`, are in neither.
     gate: Vec<String>,
+    /// Local JUnit history ingest calls (`_gate-ingest-results <form> <status>`).
+    ingest: Vec<String>,
     /// Each call as `<arguments>|<session bus>|<GOODFETCH_OS_SERVICES>|<GOODFETCH_TEST_DNS_NAMESPACE>`.
     variables: Vec<String>,
     stdout: String,
@@ -382,16 +384,25 @@ fn pre_merge_with_env(
             .collect()
     };
     let is_gate = |call: &String| call.starts_with("_gate-");
-    let (gate, calls) = read("calls")
+    let raw_calls = read("calls");
+    let ingest: Vec<String> = raw_calls
+        .iter()
+        .filter(|call| call.starts_with("_gate-ingest-results "))
+        .cloned()
+        .collect();
+    let (gate, calls) = raw_calls
         .into_iter()
         .filter(|call| {
-            !call.starts_with("_gate-steps ") && !call.starts_with("_gate-circuit-breaker ")
+            !call.starts_with("_gate-steps ")
+                && !call.starts_with("_gate-circuit-breaker ")
+                && !call.starts_with("_gate-ingest-results ")
         })
         .partition(is_gate);
     Run {
         code: status.code(),
         calls,
         gate,
+        ingest,
         variables: read("variables")
             .into_iter()
             .filter(|call| !is_gate(call))
@@ -2494,4 +2505,38 @@ fi
         "halted pre-merge must record partial JUnit with --halted: {:?}",
         run2.gate
     );
+}
+
+#[test]
+fn t1_and_t2_gates_automatically_ingest_local_junit_on_both_pass_and_fail() {
+    // 1. Passing T1 (`quick`) gate ingests with status `pass`.
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+    let pass_run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["quick"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
+    );
+    assert_eq!(pass_run.code, Some(0), "{}", pass_run.stderr);
+    assert_eq!(pass_run.ingest, vec!["_gate-ingest-results quick pass"]);
+
+    // 2. Failing T2 (`all`) gate still ingests with status `fail`.
+    let workspace2 = Workspace::from_fixture("empty");
+    let stand_in2 = stand_in_just(&workspace2);
+    std::fs::write(stand_in2.join("failing"), "lint").unwrap();
+    let fail_run = pre_merge_with_env(
+        &workspace2,
+        &stand_in2,
+        &["all"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
+    );
+    assert_eq!(fail_run.code, Some(3), "{}", fail_run.stderr);
+    assert_eq!(fail_run.ingest, vec!["_gate-ingest-results all fail"]);
 }

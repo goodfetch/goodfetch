@@ -2622,6 +2622,12 @@ _gate-record by head step status *evidence:
 _gate-circuit-breaker *args:
     cargo run --quiet --bin xtask -- gate circuit-breaker {{ args }}
 
+# Automatically ingests passing and failing JUnit XML outputs from a local T1
+# or T2 gate run into the persistent local history store (`GOODFETCH_RESULTS_DIR`,
+# defaulting to `<git-common-dir>/goodfetch-test-results`; spec #4186, #4203).
+_gate-ingest-results form status:
+    cargo run --quiet --bin xtask -- results ingest --local --store "$(ci/results/store-dir.sh)" --form {{ form }} --status {{ status }}
+
 # Checks a gate run's signed verdict before `just merge` merges it (ADR 0135):
 # every unit of every required step of `form` holds a signed green result on
 # `head` or reused from an earlier signed run on an ancestor with that

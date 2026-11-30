@@ -608,13 +608,24 @@ enum ResultsCommand {
         arch: Option<results::Arch>,
     },
     /// Writes one run attempt into the store: its JUnit files as written,
-    /// one record per test run and one per job.
-    Ingest {
-        #[command(flatten)]
-        attempt: AttemptArguments,
-        /// A checkout of the results store.
+    /// one record per test run and one per job. With `--local`, ingests local
+    /// `T1`/`T2` gate JUnit XML outputs directly into `GOODFETCH_RESULTS_DIR`
+    /// (defaulting to `<git-common-dir>/goodfetch-test-results`) without
+    /// calling GitHub Actions (#4203).
+    Ingest(Box<IngestArguments>),
+    /// Prints indexed local JUnit outcomes (`(test_id, tree_hash, config, order_seed)`)
+    /// stored in `GOODFETCH_RESULTS_DIR` (#4203).
+    Index {
+        /// Persistent local results store (defaults to `GOODFETCH_RESULTS_DIR`
+        /// or `<git-common-dir>/goodfetch-test-results`).
         #[arg(long)]
-        store: PathBuf,
+        store: Option<PathBuf>,
+        /// Optional test ID substring filter.
+        #[arg(long)]
+        test: Option<String>,
+        /// Optional tree hash filter.
+        #[arg(long)]
+        tree: Option<String>,
     },
     /// Writes each conformance document's Live check result as one test
     /// case of a JUnit file, `conformance <suite> <target>[ gate]`: failed,
@@ -680,6 +691,59 @@ enum ResultsCommand {
         #[command(flatten)]
         github: github::Arguments,
     },
+}
+
+/// Arguments for `xtask results ingest` (GitHub Actions or `--local` mode).
+#[derive(clap::Args)]
+struct IngestArguments {
+    /// Ingest local gate JUnit XML outputs directly without GitHub API.
+    #[arg(long)]
+    local: bool,
+    #[command(flatten)]
+    github: github::Arguments,
+    #[arg(long, required_unless_present = "local")]
+    run_id: Option<u64>,
+    #[arg(long, required_unless_present = "local")]
+    attempt: Option<u32>,
+    /// The folder the run's artifacts were downloaded into, one folder each.
+    #[arg(long, required_unless_present = "local")]
+    artifacts: Option<PathBuf>,
+    /// A checkout of the results store (defaults to `GOODFETCH_RESULTS_DIR`
+    /// or `<git-common-dir>/goodfetch-test-results` in `--local` mode).
+    #[arg(long, required_unless_present = "local")]
+    store: Option<PathBuf>,
+    /// Local gate form (`quick`, `all`, `batch`, `preflight`).
+    #[arg(long, default_value = "all")]
+    form: String,
+    /// Suite name recorded for `--local` runs (`quick` or `pre-merge`).
+    #[arg(long)]
+    suite: Option<String>,
+    /// Tier name recorded for `--local` runs.
+    #[arg(long, default_value = "local-gate")]
+    tier: String,
+    /// Overall local gate outcome (`pass` or `fail`).
+    #[arg(long, default_value = "pass")]
+    status: String,
+    /// Commit SHA override for `--local` runs (defaults to `HEAD`).
+    #[arg(long)]
+    commit: Option<String>,
+    /// Tree hash override for `--local` runs (defaults to `HEAD^{tree}`).
+    #[arg(long)]
+    tree: Option<String>,
+    /// Branch name override for `--local` runs.
+    #[arg(long)]
+    branch: Option<String>,
+    /// Order seed override for `--local` runs.
+    #[arg(long)]
+    order_seed: Option<String>,
+    /// Entropy seed override for `--local` runs.
+    #[arg(long)]
+    entropy_seed: Option<String>,
+    /// Explicit JUnit XML files or directories to ingest in `--local` mode
+    /// (defaults to `target/nextest/*/junit.xml`, `target/junit/`,
+    /// `target/t2-junit/`, and `target/red-steps/`).
+    #[arg(long = "junit")]
+    junit_paths: Vec<PathBuf>,
 }
 
 /// One run attempt of the repository and the folder of its downloaded
@@ -868,10 +932,22 @@ fn run_results(command: ResultsCommand, environment: &Environment) -> anyhow::Re
             let platform = results::Platform { os, arch };
             print_failed(&attempt.source(environment, &artifacts), &platform)
         }
-        ResultsCommand::Ingest { attempt, store } => {
-            let artifacts = path(&attempt.artifacts);
-            let written = results::ingest(&attempt.source(environment, &artifacts), &path(&store))?;
-            output::line(&format!("wrote {}", written.display()));
+        ResultsCommand::Ingest(arguments) => run_results_ingest(*arguments, environment),
+        ResultsCommand::Index { store, test, tree } => {
+            let store_dir = results::resolve_store_dir(&environment.root, store.as_deref());
+            for row in results::read_index(&store_dir)? {
+                if let Some(filter) = &test
+                    && !row.key.test_id.contains(filter)
+                {
+                    continue;
+                }
+                if let Some(filter) = &tree
+                    && row.key.tree_hash != *filter
+                {
+                    continue;
+                }
+                output::line(&serde_json::to_string(&row)?);
+            }
             Ok(ExitCode::SUCCESS)
         }
         ResultsCommand::LiveCheck { documents, junit } => {
@@ -918,6 +994,54 @@ fn run_results(command: ResultsCommand, environment: &Environment) -> anyhow::Re
 }
 
 /// Prints a failed attempt's tests as a diagnostic job matrix (ADR 0064).
+fn run_results_ingest(
+    args: IngestArguments,
+    environment: &Environment,
+) -> anyhow::Result<ExitCode> {
+    if args.local {
+        let store_dir = results::resolve_store_dir(&environment.root, args.store.as_deref());
+        let report = results::ingest_local(&results::LocalIngest {
+            root: &environment.root,
+            store: store_dir,
+            form: args.form,
+            suite: args.suite,
+            tier: args.tier,
+            status: args.status,
+            commit: args.commit,
+            tree: args.tree,
+            branch: args.branch,
+            order_seed: args.order_seed,
+            entropy_seed: args.entropy_seed,
+            junit_paths: args.junit_paths,
+        })?;
+        if let Some(archive) = report.archive {
+            output::line(&format!(
+                "wrote {} ({} files, {} test runs)",
+                archive.display(),
+                report.files_ingested,
+                report.test_runs_ingested
+            ));
+        } else {
+            output::line("no local JUnit files found to ingest");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let attempt_args = AttemptArguments {
+        github: args.github,
+        run_id: args.run_id.expect("clap required_unless_present=local"),
+        attempt: args.attempt.expect("clap required_unless_present=local"),
+        artifacts: args.artifacts.expect("clap required_unless_present=local"),
+    };
+    let store = args.store.expect("clap required_unless_present=local");
+    let artifacts_path = environment.path(&attempt_args.artifacts);
+    let written = results::ingest(
+        &attempt_args.source(environment, &artifacts_path),
+        &environment.path(&store),
+    )?;
+    output::line(&format!("wrote {}", written.display()));
+    Ok(ExitCode::SUCCESS)
+}
+
 fn print_failed(
     source: &results::Source<'_>,
     platform: &results::Platform,

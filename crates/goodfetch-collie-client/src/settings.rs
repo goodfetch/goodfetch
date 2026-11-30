@@ -316,8 +316,9 @@ impl IntoSettingValue<Option<String>> for &str {}
 
 /// How long a Run may last, as its start gives it, in place of its
 /// `timeout.run` setting: [`crate::Start`]'s or a handler-less start's.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum RunTimeout {
+pub enum RunTimeout {
     /// As its `timeout.run` setting says: nothing sent.
     Setting,
     /// At most this long.
@@ -329,11 +330,8 @@ pub(crate) enum RunTimeout {
 /// A Run's own `timeout` as its params carry it: absent for the setting's
 /// value, null for none, else whole milliseconds, a zero one refused as
 /// the engine refuses it.
-#[expect(
-    clippy::option_option,
-    reason = "the params' field is absent, null or a number on the wire (ADR 0080)"
-)]
-pub(crate) fn wire_timeout(timeout: RunTimeout) -> Result<Option<Option<u64>>, Error> {
+#[doc(hidden)]
+pub fn wire_timeout(timeout: RunTimeout) -> Result<Option<Option<u64>>, Error> {
     match timeout {
         RunTimeout::Setting => Ok(None),
         RunTimeout::Unbounded => Ok(Some(None)),

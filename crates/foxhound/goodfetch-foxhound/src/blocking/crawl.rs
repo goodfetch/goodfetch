@@ -12,6 +12,7 @@
 use std::fmt;
 use std::future::IntoFuture as _;
 use std::sync::Arc;
+use std::time::Duration;
 
 use goodfetch_collie_client::{Answer, BoxError, Error, Limits};
 use goodfetch_protocol::foxhound::export::ExportFormat;
@@ -538,6 +539,23 @@ impl StartCrawl {
     pub fn limits(self, limits: Limits) -> Self {
         Self {
             start: self.start.limits(limits),
+            ..self
+        }
+    }
+
+    /// Bounds how long the Run may last, as [`crate::StartCrawl::timeout`] does.
+    pub fn timeout(self, timeout: Duration) -> Self {
+        Self {
+            start: self.start.timeout(timeout),
+            ..self
+        }
+    }
+
+    /// Lets the Run last as long as it takes, as
+    /// [`crate::StartCrawl::no_timeout`] does.
+    pub fn no_timeout(self) -> Self {
+        Self {
+            start: self.start.no_timeout(),
             ..self
         }
     }

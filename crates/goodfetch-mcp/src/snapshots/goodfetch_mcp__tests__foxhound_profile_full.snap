@@ -142,7 +142,8 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
         "run_id",
         "seeds",
         "settings",
-        "tags"
+        "tags",
+        "timeout"
       ],
       "name": "crawl_start",
       "operation": "crawl.start"
@@ -1493,5 +1494,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "usage.set"
     }
   ],
-  "tools_list_bytes": 330458
+  "tools_list_bytes": 331298
 }

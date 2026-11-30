@@ -37,6 +37,7 @@ mod progress;
 mod public_items;
 mod resume;
 mod seeds;
+mod service_crawl;
 mod settings;
 mod sinks;
 mod test_values;

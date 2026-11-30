@@ -15,9 +15,7 @@ use goodfetch_protocol::foxhound::export::ExportFormat;
 use goodfetch_protocol::foxhound::frontier::Enqueued;
 use goodfetch_protocol::foxhound::progress::CrawlRunProgress;
 use goodfetch_protocol::foxhound::report::{CrawlRunReport, RUN_REPORT_SO_FAR, RunReportSoFar};
-use goodfetch_protocol::run::{
-    RUN_REPORT, RunFinishParams, RunId, RunParams, RunStopParams, StartedAs,
-};
+use goodfetch_protocol::run::{RunFinishParams, RunId, RunParams, RunStopParams, StartedAs};
 use serde_json::Value;
 
 use super::export::ExportDataset;
@@ -575,17 +573,11 @@ impl CrawlRun {
         RetryFailed::new(self.connection.clone(), self.id().clone())
     }
 
-    /// The Run's report, which the engine answers once the Run ends.
-    pub(super) fn ended(&self) -> Reply<CrawlRunReport> {
-        self.connection
-            .call::<CrawlRunReport>(
-                RUN_REPORT.name,
-                &RunParams {
-                    run_id: self.id().clone(),
-                },
-            )
-            .no_timeout()
-            .into_future()
+    /// The Run's report, which the engine answers once the Run ends. Goes
+    /// through `self.run.report()` so the Run's handle notes that it ended
+    /// and does not warn on drop after a finished `serve()`.
+    pub(super) fn ended(&self) -> Reply<Answer<CrawlRunReport>> {
+        self.run.report().typed().no_timeout().into_future()
     }
 }
 
@@ -600,7 +592,7 @@ struct Reading {
     /// The Run's report, whose answer ends the stream, or `None` once the
     /// stream ended. The lock only makes the stream `Sync`: the report is
     /// polled through `get_mut`, never locked.
-    ended: Option<Mutex<Reply<CrawlRunReport>>>,
+    ended: Option<Mutex<Reply<Answer<CrawlRunReport>>>>,
     forget: Forget,
     connection: ClientConnection,
     run: Run,

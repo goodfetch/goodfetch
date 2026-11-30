@@ -15,7 +15,7 @@ nextest-version = { required = "0.9.148" }
 
 # Local runs without a suite: the Pre-merge caps.
 [profile.default]
-default-filter = "not (kind(test) & test(/^lazyfs::/))"
+default-filter = "not (kind(test) & test(/^lazyfs::/)) and not (binary_id(goodfetch-foxhound::it) & test(/^http_identity::a_standard_sessions_http_tier_sends_the_distribution_chromiums_document_request/))"
 retries = 0
 flaky-result = "fail"
 fail-fast = false
@@ -40,8 +40,10 @@ leak-timeout = { period = "1s", result = "fail" }
 path = "junit.xml"
 
 # The Pre-merge and Release suites in CI: slow after 30 s, killed at 5 min.
+# The distribution-Chromium identity test runs only on Linux arm64 and musl
+# (the `[[profile.ci.overrides]]` entry below, issue 2556).
 [profile.ci]
-default-filter = "not (kind(test) & test(/^lazyfs::/))"
+default-filter = "not (kind(test) & test(/^lazyfs::/)) and not (binary_id(goodfetch-foxhound::it) & test(/^http_identity::a_standard_sessions_http_tier_sends_the_distribution_chromiums_document_request/))"
 retries = 0
 flaky-result = "fail"
 fail-fast = false

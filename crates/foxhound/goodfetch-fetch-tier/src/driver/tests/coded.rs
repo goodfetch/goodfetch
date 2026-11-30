@@ -67,10 +67,12 @@ impl Transport for Coded {
         Box::pin(async move {
             Ok(Sent {
                 status: 200,
-                headers: vec![
-                    ("content-type".to_owned(), "text/html".to_owned()),
-                    ("content-encoding".to_owned(), self.encoding.to_owned()),
-                ],
+                headers: [
+                    ("content-type", "text/html"),
+                    ("content-encoding", self.encoding),
+                ]
+                .into_iter()
+                .collect(),
                 body: Box::new(Chunks {
                     chunks: self.chunks.iter().cloned().collect(),
                     endless: self.endless,

@@ -2,8 +2,8 @@
 
 import type { CallOptions, Caller } from "@goodfetch/collie-client/generated";
 import { type EntryMarkers, warnExperimental } from "@goodfetch/collie-client/runtime";
-import type { RunParams } from "@goodfetch/collie-client/generated/types";
-import type { CrawlRequestEnqueueLinksByClickingElementsParams, CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestLinks, CrawlRequestLinksParams, CrawlRequestOutcomes, CrawlRequestPushParams, CrawlRequestPushed, CrawlRunReport, CrawlStartParams, CrawlStarted, DatasetList, DatasetListParams, DatasetPage, DatasetPageParams, DatasetQueryParams, DatasetQueryResult, DatasetSearchPage, DatasetSearchParams, Enqueued, EnqueuedLinks, EnqueuedLinksByClickingElements, Export, ExportSaveAsParams, ExportSaved, ExportStreamParams, ExportStreamed, FailedRequests, RecordSearchParams, RecordSearchResult, RecordsRead, RejectedRecords, RetriedFailed, RunAddSeedParams, RunAddSeedsParams, RunExportParams, RunFailedRequestsParams, RunOutcomesParams, RunRecordsParams, RunRejectedRecordsParams, RunReportSoFar, RunRetryFailedParams, RunSeeds, RunSeedsAdded, RunSeedsParams, SampleCrawlParams, SampleCrawlResult, SinkDeliver, SinkDeliverParams, SinkList, SinkListParams, SinkProbe, SinkProbeParams } from "./types.ts";
+import type { PageResponse, RunParams } from "@goodfetch/collie-client/generated/types";
+import type { CrawlRequestEnqueueLinksByClickingElementsParams, CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestKeptResponseParams, CrawlRequestKeptResponses, CrawlRequestKeptResponsesParams, CrawlRequestLinks, CrawlRequestLinksParams, CrawlRequestOutcomes, CrawlRequestPushParams, CrawlRequestPushed, CrawlRunReport, CrawlStartParams, CrawlStarted, DatasetList, DatasetListParams, DatasetPage, DatasetPageParams, DatasetQueryParams, DatasetQueryResult, DatasetSearchPage, DatasetSearchParams, Enqueued, EnqueuedLinks, EnqueuedLinksByClickingElements, Export, ExportSaveAsParams, ExportSaved, ExportStreamParams, ExportStreamed, FailedRequests, RecordSearchParams, RecordSearchResult, RecordsRead, RejectedRecords, RetriedFailed, RunAddSeedParams, RunAddSeedsParams, RunExportParams, RunFailedRequestsParams, RunOutcomesParams, RunRecordsParams, RunRejectedRecordsParams, RunReportSoFar, RunRetryFailedParams, RunSeeds, RunSeedsAdded, RunSeedsParams, SampleCrawlParams, SampleCrawlResult, SinkDeliver, SinkDeliverParams, SinkList, SinkListParams, SinkProbe, SinkProbeParams } from "./types.ts";
 import { warnDeprecatedSettings } from "./settings.ts";
 
 /** The params and result of each of Foxhound's operations. */
@@ -13,6 +13,8 @@ export interface FoxhoundOperationTypes {
   "crawl_request.enqueue": { params: CrawlRequestEnqueueParams; result: Enqueued };
   "crawl_request.enqueue_links": { params: CrawlRequestEnqueueLinksParams; result: EnqueuedLinks };
   "crawl_request.enqueue_links_by_clicking_elements": { params: CrawlRequestEnqueueLinksByClickingElementsParams; result: EnqueuedLinksByClickingElements };
+  "crawl_request.kept_response": { params: CrawlRequestKeptResponseParams; result: PageResponse };
+  "crawl_request.kept_responses": { params: CrawlRequestKeptResponsesParams; result: CrawlRequestKeptResponses };
   "crawl_request.links": { params: CrawlRequestLinksParams; result: CrawlRequestLinks };
   "crawl_request.push": { params: CrawlRequestPushParams; result: CrawlRequestPushed };
   "dataset.list": { params: DatasetListParams; result: DatasetList };
@@ -45,6 +47,8 @@ export const foxhoundOperations: Readonly<Record<keyof FoxhoundOperationTypes, E
   "crawl_request.enqueue": { experimental: true, deprecated: undefined },
   "crawl_request.enqueue_links": { experimental: true, deprecated: undefined },
   "crawl_request.enqueue_links_by_clicking_elements": { experimental: true, deprecated: undefined },
+  "crawl_request.kept_response": { experimental: true, deprecated: undefined },
+  "crawl_request.kept_responses": { experimental: true, deprecated: undefined },
   "crawl_request.links": { experimental: true, deprecated: undefined },
   "crawl_request.push": { experimental: true, deprecated: undefined },
   "dataset.list": { experimental: true, deprecated: undefined },
@@ -77,6 +81,8 @@ export const foxhoundOperationNames: Readonly<Record<keyof FoxhoundOperationType
   "crawl_request.enqueue": "crawlRequest.enqueue",
   "crawl_request.enqueue_links": "crawlRequest.enqueueLinks",
   "crawl_request.enqueue_links_by_clicking_elements": "crawlRequest.enqueueLinksByClickingElements",
+  "crawl_request.kept_response": "crawlRequest.keptResponse",
+  "crawl_request.kept_responses": "crawlRequest.keptResponses",
   "crawl_request.links": "crawlRequest.links",
   "crawl_request.push": "crawlRequest.push",
   "dataset.list": "dataset.list",
@@ -109,6 +115,8 @@ export const foxhoundOperationClasses: Readonly<Record<keyof FoxhoundOperationTy
   "crawl_request.enqueue": "idempotent_write",
   "crawl_request.enqueue_links": "idempotent_write",
   "crawl_request.enqueue_links_by_clicking_elements": "idempotent_write",
+  "crawl_request.kept_response": "read",
+  "crawl_request.kept_responses": "read",
   "crawl_request.links": "read",
   "crawl_request.push": "idempotent_write",
   "dataset.list": "read",
@@ -191,6 +199,26 @@ export class FoxhoundOperations {
   crawlRequestEnqueueLinksByClickingElements(params: CrawlRequestEnqueueLinksByClickingElementsParams): Promise<EnqueuedLinksByClickingElements> {
     warnExperimental("crawl_request.enqueue_links_by_clicking_elements");
     return this.#caller.call("crawl_request.enqueue_links_by_clicking_elements", params, {});
+  }
+
+  /**
+   * Returns the first kept response of the crawl request's own page whose URL matches `url`, in arrival order, waiting under `timeout.wait` for one to arrive from the start of the request's navigation (redirects and service workers included) until its attempt ends (ADRs 0110 and 0121). The response's body is read with `response.body`, raising `body_unavailable` naming `fetch.kept_responses.max_size` when it passed the cap. On a Label that sets no `fetch.kept_responses.urls`, fails at once with `responses_not_kept`. On `http` or `browser_fetch`, escalates under `fetch.tier: auto` and fails with `browser_required` under a forced tier. Past `timeout`, raises `deadline_exceeded` naming `timeout.wait` and the matcher, with a fix naming `fetch.kept_responses.urls`. Fails with `attempt_ended` once the attempt ends.
+   *
+   * @experimental
+   */
+  crawlRequestKeptResponse(params: CrawlRequestKeptResponseParams, options: CallOptions = {}): Promise<PageResponse> {
+    warnExperimental("crawl_request.kept_response");
+    return this.#caller.call("crawl_request.kept_response", params, options);
+  }
+
+  /**
+   * Lists the kept responses of the crawl request's own page kept so far, optionally filtered by `url`, in arrival order and without waiting (ADRs 0110 and 0121). Each response's body is read with `response.body`, raising `body_unavailable` naming `fetch.kept_responses.max_size` when it passed the cap. On a Label that sets no `fetch.kept_responses.urls`, fails at once with `responses_not_kept`. On `http` or `browser_fetch`, escalates under `fetch.tier: auto` and fails with `browser_required` under a forced tier. Fails with `attempt_ended` once the attempt ends.
+   *
+   * @experimental
+   */
+  crawlRequestKeptResponses(params: CrawlRequestKeptResponsesParams, options: CallOptions = {}): Promise<CrawlRequestKeptResponses> {
+    warnExperimental("crawl_request.kept_responses");
+    return this.#caller.call("crawl_request.kept_responses", params, options);
   }
 
   /**

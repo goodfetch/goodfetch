@@ -308,7 +308,13 @@ fn the_same_handler_under_a_forced_http_tier_fails_the_scripted_page_with_browse
             json!({ "url": feed, "label": "page" }),
         ],
         &json!({ "page": {} }),
-        &settings(&proving_ground, &json!({ "fetch": { "tier": "http" } })),
+        &settings(
+            &proving_ground,
+            &json!({
+                "fetch": { "tier": "http" },
+                "consent": { "handling": "off" },
+            }),
+        ),
         &mut handler(&mut seen),
     );
     let ended = outcomes(&mut engine, "tiers-forced");
@@ -432,7 +438,13 @@ fn page_request_on_a_document_tier_goes_through_the_gate_and_never_escalates() {
         "tiers-request",
         &[json!({ "url": seed, "label": "page" })],
         &json!({ "page": {} }),
-        &settings(&proving_ground, &json!({ "fetch": { "tier": "http" } })),
+        &settings(
+            &proving_ground,
+            &json!({
+                "fetch": { "tier": "http" },
+                "consent": { "handling": "off" },
+            }),
+        ),
         &mut |inside, handle| {
             tiers_seen.push(handle["tier"].clone());
             let page_id = handle["page_id"].clone();
@@ -1506,6 +1518,7 @@ fn a_response_one_tier_kept_is_served_to_the_other_where_its_key_matches() {
                 &proving_ground,
                 &json!({
                     "fetch": { "tier": tier },
+                    "consent": { "handling": "off" },
                     "cache": { "mode": "revalidate" },
                     "site_preferences": { "respect_robots_txt": false },
                 }),

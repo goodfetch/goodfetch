@@ -183,5 +183,59 @@ fn a_browser_pages_formats_read_parses_its_serialization_once_with_every_format(
 
     assert_eq!(work.read(goodfetch_counted_work::Row::PageParses), 1);
     assert!(!formats.html.unwrap().contains("ad-slot"));
-    assert!(done.is_some_and(|done| !done.removed.is_empty()));
+    let done = done.unwrap();
+    assert_eq!(done.removed.len(), 1);
+    let removed_fields: Vec<&str> = done.removed_fields().names().collect();
+    assert_eq!(
+        removed_fields,
+        vec![
+            "main_content",
+            "markdown",
+            "html",
+            "text",
+            "images",
+            "media",
+            "tables",
+            "metadata",
+            "contacts"
+        ]
+    );
+}
+
+/// Extraction's removal report lists only the cleaned fields requested when
+/// removal took elements out, never `links` or `html.raw`, and is empty when
+/// nothing was removed (issue 1637).
+#[test]
+fn removal_report_lists_cleaned_fields_only_when_elements_were_removed() {
+    let work = goodfetch_counted_work::CountedWork::default();
+    let document = SerializedDocument {
+        html: ARTICLE.into(),
+        url: "https://kites.test/journal/lines".to_owned(),
+        base_url: "https://kites.test/journal/lines".to_owned(),
+    };
+    let request: FormatsRequest =
+        serde_json::from_value(json!({ "text": true, "html": { "kind": "raw" }, "links": true }))
+            .unwrap();
+    let hidden = [".ad-slot".to_owned()];
+
+    let (_, removed) = read(
+        (&document, None),
+        Serialization::Dom,
+        request,
+        (Chosen::default().extractor(), ShareMeasure::default()),
+        (None, &hidden),
+        &work,
+    );
+    let removed_names: Vec<&str> = removed.unwrap().removed_fields().names().collect();
+    assert_eq!(removed_names, vec!["main_content", "text"]);
+
+    let (_, untouched) = read(
+        (&document, None),
+        Serialization::Dom,
+        request,
+        (Chosen::default().extractor(), ShareMeasure::default()),
+        (None, &[]),
+        &work,
+    );
+    assert!(untouched.unwrap().removed_fields().is_empty());
 }

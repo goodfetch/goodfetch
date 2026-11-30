@@ -30,9 +30,9 @@
 //! - `page.close`, which closes the page;
 //! - `page.read`, each field found in the document's tree as a browser
 //!   finds it and read as on the browser tier (ADR 0147);
-//! - on `discovered_api`, `page.wait_for_response` and
-//!   `page.wait_for_request_finished`, answered from the calls the page's
-//!   next navigation replays (the `replayed` module).
+//! - on `discovered_api`, `page.wait_for_request`, `page.wait_for_response`,
+//!   `page.wait_for_request_finished` and `crawl_request.kept_response(s)`,
+//!   answered from the calls the page replays (the `replayed` module).
 //!
 //! Any other call is one the tier cannot serve exactly. Once a call
 //! escalated, every later call on the page fails as it did. A navigation
@@ -45,6 +45,10 @@
 //! document fails at once with `response_not_document`, on every tier,
 //! never escalating; `response.body` reads its response's body, stored in
 //! the Run's folder once asked for.
+//!
+//! Size: the single call dispatcher and shared helpers for served document
+//! and `light_browser` pages; navigation, markup visibility, and
+//! `discovered_api` replay already live in their own submodules.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -72,8 +76,8 @@ use goodfetch_protocol::page::route::UrlMatcher;
 use goodfetch_protocol::page::session_pages::PAGE_CLOSE;
 use goodfetch_protocol::page::waits::{
     Count, Counted, ElementState, LOCATOR_WAIT_FOR, LOCATOR_WAIT_FOR_COUNT, LocatorWaitForParams,
-    PAGE_WAIT_FOR_LOAD_STATE, PAGE_WAIT_FOR_RESPONSE, PAGE_WAIT_FOR_URL, Reached,
-    WaitForCountParams, WaitForExchangeParams, WaitForLoadStateParams, WaitForUrlParams,
+    PAGE_WAIT_FOR_LOAD_STATE, PAGE_WAIT_FOR_REQUEST, PAGE_WAIT_FOR_RESPONSE, PAGE_WAIT_FOR_URL,
+    Reached, WaitForCountParams, WaitForExchangeParams, WaitForLoadStateParams, WaitForUrlParams,
 };
 use goodfetch_protocol::page::{
     GotoParams, NAVIGATION_FAILED, NavigationFailedDetails, PAGE_FORMATS, PAGE_GO_BACK,
@@ -96,7 +100,7 @@ use navigation::{Step, navigate};
 
 pub(crate) mod markup;
 mod navigation;
-mod replayed;
+pub(super) mod replayed;
 
 /// The answer to the call `operation`, its params `params`, on the served
 /// page `page_id`; `None` for a page no tier serves, a call the page crate
@@ -185,21 +189,53 @@ pub(super) fn answer(
             let params: &ResponseBodyParams = read(params)?;
             Some(body(tiers, page_id, page, operation, &params.request_id))
         }
-        name if name == PAGE_WAIT_FOR_RESPONSE.name => {
-            let params: &WaitForExchangeParams = read(params)?;
-            let waited = (params.url.as_ref(), params.timeout);
-            Some(replayed::arm(tiers, page_id, &page, operation, waited))
-        }
-        name if name == PAGE_WAIT_FOR_REQUEST_FINISHED.name => {
-            let params: &WaitForRequestFinishedParams = read(params)?;
-            let waited = (params.url.as_ref(), params.timeout);
-            Some(replayed::arm(tiers, page_id, &page, operation, waited))
+        name if [
+            PAGE_WAIT_FOR_REQUEST.name,
+            PAGE_WAIT_FOR_RESPONSE.name,
+            PAGE_WAIT_FOR_REQUEST_FINISHED.name,
+        ]
+        .contains(&name) =>
+        {
+            arm_replayed(tiers, page_id, &page, name, params)
         }
         _ => {
             drop(page);
             Some(ready(Err(tiers.unserved(page_id, operation, false))))
         }
     }
+}
+
+/// Arms a `discovered_api` replayed-call wait (`page.wait_for_request`,
+/// `page.wait_for_response`, or `page.wait_for_request_finished`).
+fn arm_replayed(
+    tiers: &FetchTiers,
+    page_id: &PageId,
+    page: &ServedPage,
+    operation: &'static str,
+    params: ReadParams<'_>,
+) -> Option<Served> {
+    let (kind, waited) = if operation == PAGE_WAIT_FOR_REQUEST_FINISHED.name {
+        let params: &WaitForRequestFinishedParams = read(params)?;
+        (
+            replayed::WaitKind::Exchange,
+            (params.url.as_ref(), params.timeout),
+        )
+    } else {
+        let params: &WaitForExchangeParams = read(params)?;
+        let kind = if operation == PAGE_WAIT_FOR_REQUEST.name {
+            replayed::WaitKind::Request
+        } else {
+            replayed::WaitKind::Exchange
+        };
+        (kind, (params.url.as_ref(), params.timeout))
+    };
+    Some(replayed::arm(
+        tiers,
+        page_id,
+        page,
+        (operation, kind),
+        waited,
+    ))
 }
 
 /// `page.wait_for_url` with `params` on the served page `page_id`,
@@ -267,6 +303,13 @@ fn body(
 ) -> Served {
     if let Some(body) = page.bodies.get(request_id) {
         return ready(Ok(encoded(body)));
+    }
+    if let Some(kept_body) = tiers.replayed_kept_body(page_id, request_id, &page.document.run) {
+        drop(page);
+        return Box::pin(async move {
+            let stored = kept_body.await?;
+            Ok(encoded(&stored))
+        });
     }
     let own = match &page.own {
         Some((response, body)) if response.request_id == request_id => Some((

@@ -18,12 +18,12 @@
 //! more than the bit. The generic rules a class or ID keys stay per page,
 //! as they depend on the classes and IDs it holds.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use adblock::cosmetic_filter_cache::UrlSpecificResources;
 use adblock::request::Request;
-use dom_query::Matcher;
+use dom_query::{Matcher, NodeRef};
 
 use super::{Procedural, Rule, procedural};
 use crate::cosmetic::{self, HIDDEN};
@@ -108,29 +108,34 @@ impl HostKey {
             ListSet::default()
         }
     }
+
+    /// About how many bytes this key holds.
+    fn bytes(&self) -> usize {
+        size_of::<Self>() + self.version.capacity() + self.host.as_ref().map_or(0, String::capacity)
+    }
 }
 
 /// What one host adds to the generic set, for one key.
 pub(super) struct Host {
     /// The lists whose live generic set applies.
-    pub(super) generic: ListSet,
+    generic: ListSet,
     /// The lists whose removal-only cookie-section generic set applies.
-    pub(super) removal_generic: ListSet,
+    removal_generic: ListSet,
     /// The host's own plain rules, in rule order, filed in `index`.
-    pub(super) rules: Vec<HostRule>,
-    pub(super) index: Index,
+    rules: Vec<HostRule>,
+    index: Index,
     /// The lists among `generic` that take each generic selector back, by
     /// its position in the live generic set.
-    pub(super) excepted: HashMap<usize, ListSet>,
+    excepted: HashMap<usize, ListSet>,
     /// The lists among `removal_generic` that take each removal-only
     /// generic selector back, by its position in the removal-only generic
     /// set.
-    pub(super) removal_excepted: HashMap<usize, ListSet>,
+    removal_excepted: HashMap<usize, ListSet>,
     /// The merged exceptions of each list whose class and ID rules apply,
     /// paired with whether live and removal-only class/ID rules apply.
-    pub(super) exceptions: Vec<(List, bool, bool, HashSet<String>)>,
+    exceptions: Vec<(List, bool, bool, HashSet<String>)>,
     /// The procedural rules that are no plain CSS, in list order.
-    pub(super) procedural: Vec<Rule<Procedural>>,
+    procedural: Vec<Rule<Procedural>>,
     /// The bytes it holds, about.
     bytes: u64,
 }
@@ -138,13 +143,13 @@ pub(super) struct Host {
 /// One of a host's plain rules, ranked as `PageRules::css_rules` adds them
 /// within a list: its hiding selectors (0), then its procedural rules that
 /// are plain CSS (2); the page's class and ID rules come between (1).
-pub(super) struct HostRule {
-    pub(super) selector: String,
-    pub(super) list: List,
-    pub(super) rank: u8,
+struct HostRule {
+    selector: String,
+    list: List,
+    rank: u8,
     /// Its compiled form: none for a rule that hides by other declarations,
     /// which removal leaves out, or one that does not compile.
-    pub(super) matcher: Option<Matcher>,
+    matcher: Option<Matcher>,
 }
 
 impl HostCache {
@@ -181,12 +186,7 @@ impl HostCache {
             hosts.run_pending_tasks();
             hosts
                 .iter()
-                .map(|(key, host)| {
-                    let key = size_of::<HostKey>()
-                        + key.version.capacity()
-                        + key.host.as_ref().map_or(0, String::capacity);
-                    key as u64 + host.bytes
-                })
+                .map(|(key, host)| key.bytes() as u64 + host.bytes)
                 .sum()
         })
     }
@@ -298,28 +298,138 @@ impl Host {
         host
     }
 
-    /// The generic set's lists that apply at `at` here.
-    pub(super) fn generic_lists(&self, at: usize, lists: ListSet) -> ListSet {
-        lists
-            .and(self.generic)
-            .without(self.excepted.get(&at).copied().unwrap_or_default())
+    /// Whether this host applies no generic, plain or procedural rules.
+    pub(super) fn is_empty(&self) -> bool {
+        self.generic.is_empty()
+            && self.removal_generic.is_empty()
+            && self.rules.is_empty()
+            && self.procedural.is_empty()
+    }
+
+    /// The page's class and ID selectors from `lists` that apply on this
+    /// host, calling `collect` for the document's classes and IDs only when
+    /// at least one list applies.
+    pub(super) fn class_and_id_selectors(
+        &self,
+        lists: &FilterLists,
+        collect: impl FnOnce() -> (BTreeSet<String>, BTreeSet<String>),
+    ) -> Vec<(String, List)> {
+        let mut rules = Vec::new();
+        if self.exceptions.is_empty() {
+            return rules;
+        }
+        let (classes, ids) = collect();
+        for (list, live_cid, rem_cid, exceptions) in &self.exceptions {
+            if *live_cid && let Some(engine) = lists.engine_of(*list) {
+                rules.extend(
+                    engine
+                        .hidden_class_id_selectors(classes.iter(), ids.iter(), exceptions)
+                        .into_iter()
+                        .map(|selector| (selector, *list)),
+                );
+            }
+            if *rem_cid && let Some(extra) = lists.removal_only(*list) {
+                rules.extend(
+                    extra
+                        .hidden_class_id_selectors(classes.iter(), ids.iter(), exceptions)
+                        .into_iter()
+                        .map(|selector| (selector, *list)),
+                );
+            }
+        }
+        rules
+    }
+
+    /// The live generic rules `node` could match on this host, as
+    /// `(position, list)`, reusing `scratch` across elements.
+    pub(super) fn generic_candidates<'a>(
+        &'a self,
+        generic: &'a Generic,
+        node: &NodeRef<'_>,
+        scratch: &'a mut Vec<usize>,
+    ) -> impl Iterator<Item = (usize, List)> + 'a {
+        scratch.clear();
+        if !self.generic.is_empty() {
+            generic.candidates(node, scratch);
+        }
+        scratch.iter().filter_map(|&at| {
+            let list = self.generic_list(at, generic.rule(at).1)?;
+            Some((at, list))
+        })
+    }
+
+    /// The removal-only generic rules `node` could match on this host, as
+    /// `(position, list)`, reusing `scratch` across elements.
+    pub(super) fn removal_generic_candidates<'a>(
+        &'a self,
+        removal_generic: &'a Generic,
+        node: &NodeRef<'_>,
+        scratch: &'a mut Vec<usize>,
+    ) -> impl Iterator<Item = (usize, List)> + 'a {
+        scratch.clear();
+        if !self.removal_generic.is_empty() {
+            removal_generic.candidates(node, scratch);
+        }
+        scratch.iter().filter_map(|&at| {
+            let list = self.removal_generic_list(at, removal_generic.rule(at).1)?;
+            Some((at, list))
+        })
+    }
+
+    /// This host's own plain rules `node` could match, as
+    /// `(position, list, rank)`, reusing `scratch` across elements.
+    pub(super) fn candidates<'a>(
+        &'a self,
+        node: &NodeRef<'_>,
+        scratch: &'a mut Vec<usize>,
+    ) -> impl Iterator<Item = (usize, List, u8)> + 'a {
+        self.index.candidates(node, scratch);
+        scratch.iter().map(|&at| {
+            let rule = &self.rules[at];
+            (at, rule.list, rule.rank)
+        })
+    }
+
+    /// The selector of this host's plain rule at `at`.
+    pub(super) fn selector(&self, at: usize) -> &str {
+        &self.rules[at].selector
+    }
+
+    /// The compiled matcher of this host's plain rule at `at`, if any.
+    pub(super) fn matcher(&self, at: usize) -> Option<&Matcher> {
+        self.rules[at].matcher.as_ref()
+    }
+
+    /// Evaluates this host's procedural rules over `root`, returning how
+    /// many rules were tested and every matching `(node, rule, list)`.
+    pub(super) fn match_procedural<'a, 'd>(
+        &'a self,
+        root: &NodeRef<'d>,
+    ) -> (u64, impl Iterator<Item = (NodeRef<'d>, &'a str, List)> + 'a)
+    where
+        'd: 'a,
+    {
+        let tested = self.procedural.len() as u64;
+        let root = *root;
+        let matched = self
+            .procedural
+            .iter()
+            .flat_map(move |rule| rule.matches(root));
+        (tested, matched)
     }
 
     /// The first list a generic selector held by `lists` is credited to
     /// here, when any applies.
-    pub(super) fn generic_list(&self, at: usize, lists: ListSet) -> Option<List> {
-        self.generic_lists(at, lists).first()
-    }
-
-    /// Whether the removal-only cookie-section generic set applies here
-    /// for any list.
-    pub(super) fn applies_removal_generic(&self) -> bool {
-        !self.removal_generic.is_empty()
+    fn generic_list(&self, at: usize, lists: ListSet) -> Option<List> {
+        lists
+            .and(self.generic)
+            .without(self.excepted.get(&at).copied().unwrap_or_default())
+            .first()
     }
 
     /// The first list a removal-only generic selector held by `lists` is
     /// credited to here, when any applies.
-    pub(super) fn removal_generic_list(&self, at: usize, lists: ListSet) -> Option<List> {
+    fn removal_generic_list(&self, at: usize, lists: ListSet) -> Option<List> {
         lists
             .and(self.removal_generic)
             .without(self.removal_excepted.get(&at).copied().unwrap_or_default())
@@ -344,11 +454,7 @@ impl Host {
                     + exceptions.iter().map(String::capacity).sum::<usize>()
             })
             .sum();
-        let procedural: usize = self
-            .procedural
-            .iter()
-            .map(|rule| size_of::<Rule<Procedural>>() + rule.name.capacity() + rule.kind.bytes())
-            .sum();
+        let procedural: usize = self.procedural.iter().map(Rule::bytes).sum();
         (size_of::<Self>() + rules + self.index.bytes() + excepted + exceptions + procedural) as u64
     }
 }

@@ -73,17 +73,14 @@ pub fn prescanned(bytes: &[u8]) -> Prescanned {
     for (consumed, byte) in bytes.iter().enumerate() {
         let sink = &tokenizer.sink;
         // Blink's tokenizer ends a run of text when a tag opens.
-        if *byte == b'<' && sink.text.take() && sink.done(consumed) {
+        if sink.ends_before(*byte, consumed) {
             return Prescanned::Ended;
         }
         let character = char::from(*byte).encode_utf8(&mut character);
         queue.push_back((&*character).into());
         let _ = tokenizer.feed(&queue);
-        if let Some(found) = sink.found.get() {
-            return Prescanned::Found(found);
-        }
-        if sink.ended.take() && sink.done(consumed + 1) {
-            return Prescanned::Ended;
+        if let Some(verdict) = sink.verdict(consumed + 1) {
+            return verdict;
         }
     }
     Prescanned::Unended
@@ -106,6 +103,24 @@ impl Prescan {
     /// Whether the scan stops, `consumed` bytes read.
     fn done(&self, consumed: usize) -> bool {
         self.left_head.get() && consumed >= UNCONDITIONAL
+    }
+
+    /// Ends an open run of text when `byte` opens a tag, reporting whether
+    /// the scan stops after `consumed` bytes.
+    fn ends_before(&self, byte: u8, consumed: usize) -> bool {
+        byte == b'<' && self.text.take() && self.done(consumed)
+    }
+
+    /// Reports the scan's verdict once `consumed` bytes have been fed, if
+    /// it has already decided.
+    fn verdict(&self, consumed: usize) -> Option<Prescanned> {
+        if let Some(found) = self.found.get() {
+            return Some(Prescanned::Found(found));
+        }
+        if self.ended.take() && self.done(consumed) {
+            return Some(Prescanned::Ended);
+        }
+        None
     }
 
     fn tag(&self, tag: &Tag) -> TokenSinkResult<()> {

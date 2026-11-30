@@ -486,3 +486,113 @@ fn run_end_waits_for_detached_page_close() {
         engine_ended.expect("invariant: engine shuts down cleanly once close answers");
     });
 }
+
+#[test]
+fn detached_close_rejects_on_route_and_dialog_before_close_target_answers() {
+    let home = tempfile::tempdir().expect("invariant: temporary directory");
+    let settings = Map::from_iter([(
+        "egress".to_owned(),
+        json!({ "private_ranges": [PAGES_RANGE] }),
+    )]);
+    let (launcher, started) = Launcher::scripted(Some(std::process::id()));
+    let engine = engine(Metrics::none(), launcher);
+    let gate = CloseGate::default();
+    let runtime = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: runtime starts");
+    runtime.block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let served = serve_launched(started, gate.clone());
+        let client_gate = gate.clone();
+        let client = async {
+            let mut client = Client::connected(&dialer).await;
+            client.start_run(settings).await;
+            let opened = client
+                .call(
+                    "test.open_pool_page",
+                    &json!({ "run_id": RUN, "url": FIRST_PAGE, "pooled": "p1" }),
+                )
+                .await;
+            let page_id = opened["page_id"]
+                .as_str()
+                .expect("invariant: page_id returned")
+                .to_owned();
+
+            // Close detached while Target.closeTarget stays held unanswered.
+            client
+                .call("test.close_pool_page", &json!({ "page_id": page_id }))
+                .await;
+            tokio::time::timeout(Duration::from_secs(2), client_gate.wait_for_close_request())
+                .await
+                .expect("Target.closeTarget must be sent in the background");
+            assert!(
+                !client_gate.released.load(Ordering::SeqCst),
+                "Target.closeTarget must still be held"
+            );
+
+            // page.on, page.route, and page.on_dialog must immediately raise `closed`
+            // before Target.closeTarget answers.
+            let on_id = client
+                .start(
+                    "page.on",
+                    &json!({ "page_id": page_id, "event": "console" }),
+                )
+                .await;
+            let on_ans = tokio::time::timeout(Duration::from_secs(2), client.answer(on_id))
+                .await
+                .expect("page.on must fail immediately after detached close");
+            assert_eq!(
+                on_ans["error"]["data"]["code"].as_str(),
+                Some("closed"),
+                "page.on must raise closed: {on_ans}"
+            );
+
+            let route_id = client
+                .start(
+                    "page.route",
+                    &json!({
+                        "page_id": page_id,
+                        "url": { "kind": "glob", "pattern": "**/api/**" },
+                    }),
+                )
+                .await;
+            let route_ans = tokio::time::timeout(Duration::from_secs(2), client.answer(route_id))
+                .await
+                .expect("page.route must fail immediately after detached close");
+            assert_eq!(
+                route_ans["error"]["data"]["code"].as_str(),
+                Some("closed"),
+                "page.route must raise closed: {route_ans}"
+            );
+
+            let dlg_id = client
+                .start("page.on_dialog", &json!({ "page_id": page_id }))
+                .await;
+            let dlg_ans = tokio::time::timeout(Duration::from_secs(2), client.answer(dlg_id))
+                .await
+                .expect("page.on_dialog must fail immediately after detached close");
+            assert_eq!(
+                dlg_ans["error"]["data"]["code"].as_str(),
+                Some("closed"),
+                "page.on_dialog must raise closed: {dlg_ans}"
+            );
+
+            client_gate.release();
+            client.close().await;
+        };
+        let deps = dependencies(home.path());
+        let ran = async {
+            tokio::join!(
+                engine.run_attached(Network::InMemory(network), deps),
+                client,
+            )
+        };
+        tokio::pin!(ran);
+        let (engine_ended, ()) = tokio::select! {
+            ran = &mut ran => ran,
+            () = served => ran.await,
+        };
+        engine_ended.expect("invariant: engine got its Connection");
+    });
+}

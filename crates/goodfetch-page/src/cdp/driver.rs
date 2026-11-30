@@ -751,7 +751,10 @@ impl Behind {
     ///
     /// Dropping the future stops waiting: the browser still closes.
     pub(crate) async fn stop(&self) {
-        self.owned().0.stop().await;
+        match self {
+            Self::Launched(browser) => browser.close().await,
+            Self::Borrowed(browser) => browser.stop().await,
+        }
     }
 }
 

@@ -1083,12 +1083,18 @@ impl PageEvents {
         }
     }
 
-    /// Waits until the main frame commits a new document after the current
-    /// one (used by a live Spare page watcher to catch non-Fetch
+    /// Snapshots the current main-frame document generation so a later
+    /// [`Self::wait_for_document_change_since`] catches any commit that
+    /// occurred in between (ADR 0143).
+    pub(crate) fn document_generation(&self) -> u64 {
+        self.shared.document.borrow().generation()
+    }
+
+    /// Waits until the main frame commits a new document past `baseline`
+    /// (used by a live Spare page watcher to catch non-Fetch
     /// self-navigations, ADR 0143).
-    pub(crate) async fn wait_for_document_change(&self) {
+    pub(crate) async fn wait_for_document_change_since(&self, baseline: u64) {
         let mut doc = self.shared.document.subscribe();
-        let baseline = doc.borrow_and_update().generation();
         let _ = doc.wait_for(|d| d.generation() > baseline).await;
     }
 

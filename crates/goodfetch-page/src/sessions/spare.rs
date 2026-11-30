@@ -17,7 +17,7 @@ use std::sync::atomic::Ordering;
 
 use goodfetch_engine::CallError;
 use goodfetch_protocol::connection::ClosedValue;
-use goodfetch_protocol::governor::{GovernorLevel, PressureSource, WorkKind};
+use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::page::{PageId, SessionId};
 use goodfetch_protocol::run::RunId;
 use serde_json::json;
@@ -27,7 +27,7 @@ use tracing::Instrument as _;
 
 use super::life::Ending;
 use super::lifecycle::PageEffect;
-use super::{OpenPage, Session, Sessions};
+use super::{EvictingGuard, EvictingSpares, OpenPage, Session, Sessions, is_memory_pressure};
 use crate::browser_run::BrowserRun;
 use crate::cdp::TargetId;
 use crate::cdp::driver::counted_as_releasing;
@@ -88,6 +88,9 @@ pub(super) fn record_spare_close(
         reason = reason.as_str(),
         "closing a Spare page"
     );
+    if !run.trace.logs_provenance() {
+        return;
+    }
     let trace = run.trace.clone();
     let entry = json!({
         "action": "spare_page_closed",
@@ -111,37 +114,6 @@ static NEXT_SPARE_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 
 fn next_spare_order() -> u64 {
     NEXT_SPARE_ORDER.fetch_add(1, Ordering::Relaxed)
-}
-
-/// Shared counter tracking how many Spare-page evictions of a Run are
-/// currently closing asynchronously before their governor `Permit` drops.
-#[derive(Clone, Default)]
-pub(super) struct EvictingSpares(
-    #[expect(
-        clippy::disallowed_types,
-        reason = "single per-Run atomic in-flight eviction count, never locked or held across `.await` (ADR 0060)"
-    )]
-    Arc<std::sync::atomic::AtomicU32>,
-);
-
-impl EvictingSpares {
-    pub(super) fn count(&self) -> u32 {
-        self.0.load(Ordering::Acquire)
-    }
-
-    pub(super) fn begin(&self) -> EvictingGuard {
-        self.0.fetch_add(1, Ordering::AcqRel);
-        EvictingGuard(self.clone())
-    }
-}
-
-/// Decrements [`EvictingSpares`] once the evicted Spare page's `Permit` drops.
-pub(super) struct EvictingGuard(EvictingSpares);
-
-impl Drop for EvictingGuard {
-    fn drop(&mut self) {
-        self.0.0.fetch_sub(1, Ordering::AcqRel);
-    }
 }
 
 /// Installed as the [`NavigationGate`] on a `live` Spare page (ADR 0143):
@@ -305,6 +277,22 @@ pub(super) fn close_spare_parts(spare: &SparePage) {
     owner.interception().close();
 }
 
+/// Closes a popped [`SparePage`] if `try_take_spare_page` is cancelled while
+/// awaiting its release task or `Sessions.state`, preventing target and
+/// `PageOwner` leaks.
+struct PendingSpareTake<'a> {
+    open: &'a Arc<Session>,
+    spare: Option<SparePage>,
+}
+
+impl Drop for PendingSpareTake<'_> {
+    fn drop(&mut self) {
+        if let Some(spare) = self.spare.take() {
+            Sessions::close_spare_page(self.open, spare, None, None);
+        }
+    }
+}
+
 impl Sessions {
     /// Releases a crawl handler's browser page `page_id` back to its Session
     /// as a Spare page when `options` and the page's health allow it,
@@ -344,7 +332,7 @@ impl Sessions {
         if let Some(reason) = Self::release_demand_reason(&open) {
             record_spare_close(&open.run, &page.session, page_id, reason);
             let guard = open.evicting_spares.begin();
-            self.close_page_detached_with_guard(page_id, guard);
+            self.close_page_detached_inner(page_id, Some(guard));
             return;
         }
         if page.life.release_to_spare().is_err() {
@@ -411,11 +399,10 @@ impl Sessions {
         if is_memory_pressure(level, source) {
             return Some(SpareCloseReason::MemoryPressure);
         }
-        let (owed_for_target, owed_to_runs) = share.owes_detail();
+        let owed = share.owes_detail();
         let evicting = open.evicting_spares.count();
-        let total_owed = owed_for_target.saturating_add(owed_to_runs);
-        if total_owed > evicting {
-            return Some(if owed_for_target > evicting {
+        if owed.total() > evicting {
+            return Some(if owed.for_lowered_target > evicting {
                 SpareCloseReason::LoweredCount
             } else {
                 SpareCloseReason::OtherRun
@@ -443,31 +430,47 @@ impl Sessions {
         while let Some(spare) = open.spares.take_newest() {
             spare.cancel.cancel();
             spare.page.admission().set_spare(false);
+            let mut pending = PendingSpareTake {
+                open,
+                spare: Some(spare),
+            };
             let ready = {
-                let mut rx = spare.ready.clone();
+                let mut rx = pending
+                    .spare
+                    .as_ref()
+                    .expect("invariant: spare held across wait")
+                    .ready
+                    .clone();
                 rx.wait_for(Option::is_some).await.ok().and_then(|v| *v)
             };
+            let spare_ref = pending
+                .spare
+                .as_ref()
+                .expect("invariant: spare still held after wait");
             if ready != Some(true)
-                || spare.page.driver.is_lost()
-                || spare.page.in_browser.is_recycled()
+                || spare_ref.page.driver.is_lost()
+                || spare_ref.page.in_browser.is_recycled()
                 || !open.life.serves()
             {
-                let reason = spare
+                let reason = spare_ref
                     .page
                     .in_browser
                     .is_recycled()
                     .then_some(SpareCloseReason::BrowserRecycled);
+                let spare = pending.spare.take().expect("invariant: spare held");
                 Self::close_spare_page(open, spare, reason, None);
-                continue;
-            }
-            if spare.page.life.reuse_from_spare().is_err() {
-                Self::close_spare_page(open, spare, None, None);
                 continue;
             }
             let next = {
                 let mut state = self.state.lock().await;
                 super::session_pages::next_page_id(&mut state)
             };
+            // Past the last `.await`: disarm the cancel-safety drop guard.
+            let spare = pending.spare.take().expect("invariant: spare held");
+            if spare.page.life.reuse_from_spare().is_err() {
+                Self::close_spare_page(open, spare, None, None);
+                continue;
+            }
             let owner = spare.page.owner.for_request(&next);
             let renamed = OpenPage {
                 owner: owner.clone(),
@@ -533,41 +536,6 @@ impl Sessions {
         );
     }
 
-    /// Closes an open page detached (like `close_page_detached`) while holding
-    /// an [`EvictingGuard`] until the page's governor permit drops.
-    fn close_page_detached_with_guard(&self, page_id: &PageId, evicting: EvictingGuard) {
-        let Some(page) = self.index.page(page_id) else {
-            drop(evicting);
-            return;
-        };
-        let Some(open) = self.index.session(&page.session) else {
-            drop(evicting);
-            return;
-        };
-        let Ok(effect) = page.life.end(&Ending::Closed(ClosedValue::Page)) else {
-            drop(evicting);
-            return;
-        };
-        let sessions = self.clone();
-        let span = page.run.identity.span().clone();
-        open.owner.spawn(
-            async move {
-                match effect {
-                    PageEffect::Close => {
-                        page.driver.close().await;
-                        if let Ok(destroyed) = page.life.end(&Ending::Destroyed) {
-                            sessions.page_ended(&page.run, &page.life, destroyed).await;
-                        }
-                    }
-                    other => sessions.page_ended(&page.run, &page.life, other).await,
-                }
-                drop(page);
-                drop(evicting);
-            }
-            .instrument(span),
-        );
-    }
-
     /// Evicts the oldest Spare page across all Sessions of `run_id` with
     /// `reason`, returning `true` if one was evicted.
     pub(super) fn evict_oldest_spare(
@@ -614,6 +582,22 @@ impl Sessions {
         run.identity.spawn(
             async move {
                 let share = run_owned.governor.share();
+                let evict_for_memory_pressure = || {
+                    for (_, open) in sessions.index.sessions_of(&run_id) {
+                        for spare in open.spares.take_all() {
+                            let guard = evicting.begin();
+                            Self::close_spare_page(
+                                &open,
+                                spare,
+                                Some(SpareCloseReason::MemoryPressure),
+                                Some(guard),
+                            );
+                        }
+                        for kept in open.hop_pages.take_all() {
+                            Self::close_kept_hop_page(&open, kept);
+                        }
+                    }
+                };
                 loop {
                     tokio::select! {
                         biased;
@@ -624,28 +608,20 @@ impl Sessions {
                             }
                             let (level, source) = *pressure.borrow_and_update();
                             if is_memory_pressure(level, source) {
-                                for (_, open) in sessions.index.sessions_of(&run_id) {
-                                    for spare in open.spares.take_all() {
-                                        let guard = evicting.begin();
-                                        Self::close_spare_page(
-                                            &open,
-                                            spare,
-                                            Some(SpareCloseReason::MemoryPressure),
-                                            Some(guard),
-                                        );
-                                    }
-                                    for kept in open.hop_pages.take_all() {
-                                        Self::close_kept_hop_page(&open, kept);
-                                    }
-                                }
+                                evict_for_memory_pressure();
                             }
                         }
                         () = share.owes_more() => {
-                            let (owed_for_target, owed_to_runs) = share.owes_detail();
+                            let (level, source) = *pressure.borrow();
+                            if is_memory_pressure(level, source) {
+                                evict_for_memory_pressure();
+                                continue;
+                            }
+                            let owed = share.owes_detail();
                             let mut already = evicting.count();
-                            let total = owed_for_target.saturating_add(owed_to_runs);
+                            let total = owed.total();
                             while already < total {
-                                let reason = if already < owed_for_target {
+                                let reason = if already < owed.for_lowered_target {
                                     SpareCloseReason::LoweredCount
                                 } else {
                                     SpareCloseReason::OtherRun
@@ -714,6 +690,10 @@ fn spawn_spare_release_task(
     let release_driver = page.driver.clone();
     let release_clock = page.clock;
     let release_in_browser = Arc::clone(&page.in_browser);
+    // Capture the document generation BEFORE spawning and BEFORE
+    // `counted_as_releasing` so a non-Fetch main-frame commit during release
+    // cleanup is never missed on a `live` Spare page (ADR 0143).
+    let doc_baseline = page.owner.events().document_generation();
     page.owner.tasks().spawn(async move {
         let cleaned = counted_as_releasing(async {
             if !release_owner.init_scripts().remove_for_release().await {
@@ -730,7 +710,9 @@ fn spawn_spare_release_task(
             true
         })
         .await;
-        let self_navigated = self_nav_tripped.load(Ordering::Acquire);
+        let doc_changed = options.spare_page == SparePageMode::Live
+            && release_owner.events().document_generation() > doc_baseline;
+        let self_navigated = self_nav_tripped.load(Ordering::Acquire) || doc_changed;
         let recycled = release_in_browser.is_recycled();
         if !cleaned || self_navigated || recycled || release_driver.is_lost() {
             let _ = ready_tx.send_replace(Some(false));
@@ -759,7 +741,7 @@ fn spawn_spare_release_task(
             }
             tokio::select! {
                 () = self_nav.notified() => {}
-                () = release_owner.events().wait_for_document_change() => {}
+                () = release_owner.events().wait_for_document_change_since(doc_baseline) => {}
             }
         };
         let reason = tokio::select! {
@@ -772,14 +754,4 @@ fn spawn_spare_release_task(
             Sessions::close_spare_page(&open_session, spare, Some(reason), None);
         }
     });
-}
-
-/// Whether a governor sample's `(level, source)` represents memory pressure
-/// (`Memory` or `HostMemory` at `Pressure` or `Critical`, ADR 0143).
-pub(super) fn is_memory_pressure(level: GovernorLevel, source: Option<PressureSource>) -> bool {
-    matches!(level, GovernorLevel::Pressure | GovernorLevel::Critical)
-        && matches!(
-            source,
-            Some(PressureSource::Memory | PressureSource::HostMemory)
-        )
 }

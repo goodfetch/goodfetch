@@ -49,7 +49,9 @@ use goodfetch_engine::transport::{self, Network};
 use goodfetch_page::Launcher;
 use goodfetch_protocol::home::RUN_TRACE_PROVENANCE;
 use goodfetch_test_client::HomeLayout;
-use goodfetch_test_support::TestEnv;
+use goodfetch_test_support::{
+    ProvingGround, TestEnv, browser_cache, capturing, chrome_for_testing,
+};
 use serde_json::{Map, Value, json};
 use tokio::sync::{Notify, mpsc};
 
@@ -70,6 +72,8 @@ struct BrowserSpy {
     targets_closed: Arc<AtomicU64>,
     /// Target IDs created (foreground only), in creation order.
     created_targets: Arc<Mutex<Vec<String>>>,
+    /// Browser context IDs of foreground targets, in creation order.
+    created_contexts: Arc<Mutex<Vec<String>>>,
     /// Target IDs closed (foreground only), in close order.
     closed_targets: Arc<Mutex<Vec<String>>>,
     /// All CDP methods recorded on foreground sessions as `(session_id, method, params)`.
@@ -98,6 +102,8 @@ enum Injected {
         method: String,
         params: Value,
     },
+    /// Emit a browser-level CDP event without a `sessionId` (e.g. `Target.attachedToTarget`).
+    BrowserEvent { method: String, params: Value },
 }
 
 impl BrowserSpy {
@@ -128,6 +134,22 @@ impl BrowserSpy {
             .collect()
     }
 
+    fn context_of_target(&self, index: usize) -> String {
+        self.created_contexts
+            .lock()
+            .expect("invariant: spy lock")
+            .get(index)
+            .cloned()
+            .expect("invariant: foreground target context exists")
+    }
+
+    fn closed_target_ids(&self) -> Vec<String> {
+        self.closed_targets
+            .lock()
+            .expect("invariant: spy lock")
+            .clone()
+    }
+
     fn inject_event(&self, target_index: Option<usize>, method: &str, params: Value) {
         if let Some(tx) = self.inject.lock().expect("invariant: spy lock").as_ref() {
             let _ = tx.send(Injected::Event {
@@ -135,6 +157,39 @@ impl BrowserSpy {
                 method: method.to_owned(),
                 params,
             });
+        }
+    }
+
+    fn inject_browser_event(&self, method: &str, params: Value) {
+        if let Some(tx) = self.inject.lock().expect("invariant: spy lock").as_ref() {
+            let _ = tx.send(Injected::BrowserEvent {
+                method: method.to_owned(),
+                params,
+            });
+        }
+    }
+
+    async fn wait_for_command(
+        &self,
+        method: &str,
+        predicate: impl Fn(Option<&str>, &Value) -> bool,
+    ) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let matched = self
+                .commands
+                .lock()
+                .expect("invariant: spy lock")
+                .iter()
+                .any(|(s, m, p)| m == method && predicate(s.as_deref(), p));
+            if matched {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for CDP command `{method}`"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -286,15 +341,22 @@ async fn spy_browser(mut wire: Wire, spy: BrowserSpy) {
                 continue;
             }
             Some(injected) = inject_rx.recv() => {
-                let Injected::Event { target_index, method, params } = injected;
-                let sid = match target_index {
-                    Some(idx) => fg_sessions.get(idx).cloned(),
-                    None => fg_sessions.last().cloned(),
+                let event = match injected {
+                    Injected::Event { target_index, method, params } => {
+                        let sid = match target_index {
+                            Some(idx) => fg_sessions.get(idx).cloned(),
+                            None => fg_sessions.last().cloned(),
+                        };
+                        let mut event = json!({ "method": method, "params": params });
+                        if let Some(sid) = sid {
+                            event["sessionId"] = json!(sid);
+                        }
+                        event
+                    }
+                    Injected::BrowserEvent { method, params } => {
+                        json!({ "method": method, "params": params })
+                    }
                 };
-                let mut event = json!({ "method": method, "params": params });
-                if let Some(sid) = sid {
-                    event["sessionId"] = json!(sid);
-                }
                 if !wire.send(event.to_string()).await {
                     return;
                 }
@@ -325,6 +387,14 @@ async fn spy_browser(mut wire: Wire, spy: BrowserSpy) {
                     .lock()
                     .expect("invariant: spy lock")
                     .push(tid.clone());
+                let ctx = params["browserContextId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                spy.created_contexts
+                    .lock()
+                    .expect("invariant: spy lock")
+                    .push(ctx);
                 tid
             };
             let answer = json!({ "id": id, "result": { "targetId": target_id } });
@@ -968,13 +1038,59 @@ fn unhealthy_states_close_page_instead_of_reusing() {
                 )
                 .await;
             // Opening next request must create a fresh target (6), never reusing the crashed one.
-            let _p6 = client
+            let p6 = client
                 .call(
                     "test.open_pool_page",
                     &json!({ "run_id": RUN, "url": URL_B, "pooled": "s1" }),
                 )
-                .await;
+                .await["page_id"]
+                .as_str()
+                .expect("id")
+                .to_owned();
             assert_eq!(spy.created(), 6, "crashed page was not reused");
+
+            // 6. Open popup attached to p6 closes p6 instead of becoming Spare (#2182 AC2).
+            let p6_target = spy.target_id(5);
+            let p6_context = spy.context_of_target(5);
+            spy.inject_browser_event(
+                "Target.attachedToTarget",
+                json!({
+                    "sessionId": "popup-session-1",
+                    "targetInfo": {
+                        "targetId": "popup-target-1",
+                        "type": "page",
+                        "title": "",
+                        "url": "about:blank",
+                        "attached": true,
+                        "canAccessOpener": true,
+                        "openerId": p6_target,
+                        "browserContextId": p6_context,
+                    },
+                    "waitingForDebugger": true,
+                }),
+            );
+            spy.wait_for_command("Runtime.runIfWaitingForDebugger", |sid, _| {
+                sid == Some("popup-session-1")
+            })
+            .await;
+            client
+                .call(
+                    "test.release_pool_page",
+                    &json!({ "page_id": p6, "reuse": true, "healthy": true }),
+                )
+                .await;
+            spy.wait_for_closes(5).await;
+            assert!(
+                spy.closed_target_ids().contains(&p6_target),
+                "page with an open popup must close instead of becoming Spare"
+            );
+            let _p7 = client
+                .call(
+                    "test.open_pool_page",
+                    &json!({ "run_id": RUN, "url": URL_C, "pooled": "s1" }),
+                )
+                .await;
+            assert_eq!(spy.created(), 7, "page with open popup was not reused");
 
             client.close().await;
         },
@@ -1017,7 +1133,7 @@ fn armed_init_script_and_failed_removal_and_route_dialog_cleanup() {
                     &json!({ "page_id": p1, "function": "window.__armed = true;" }),
                 )
                 .await;
-            let _route_call = client
+            let route_call = client
                 .start(
                     "page.route",
                     &json!({
@@ -1026,7 +1142,7 @@ fn armed_init_script_and_failed_removal_and_route_dialog_cleanup() {
                     }),
                 )
                 .await;
-            let _dlg_call = client
+            let dlg_call = client
                 .start("page.on_dialog", &json!({ "page_id": p1 }))
                 .await;
             tokio::time::sleep(Duration::from_millis(60)).await;
@@ -1061,6 +1177,58 @@ fn armed_init_script_and_failed_removal_and_route_dialog_cleanup() {
                 .expect("id")
                 .to_owned();
             assert_eq!(spy.created(), 1, "reused target after clean script removal");
+
+            // Confirm p1's armed route and dialog subscriptions ended cleanly at release
+            // and do NOT intercept a matching request or dialog on reused p2 (#2182 AC2).
+            let route_end = tokio::time::timeout(Duration::from_secs(2), client.answer(route_call))
+                .await
+                .expect("p1 route subscription ended on release");
+            assert!(
+                route_end.get("error").is_none(),
+                "p1 route subscription ended cleanly: {route_end}"
+            );
+            let dlg_end = tokio::time::timeout(Duration::from_secs(2), client.answer(dlg_call))
+                .await
+                .expect("p1 dialog subscription ended on release");
+            assert!(
+                dlg_end.get("error").is_none(),
+                "p1 dialog subscription ended cleanly: {dlg_end}"
+            );
+            spy.inject_event(
+                Some(0),
+                "Fetch.requestPaused",
+                json!({
+                    "requestId": "p2-api-req",
+                    "request": {
+                        "url": "http://192.0.2.1/api/after-reuse",
+                        "method": "GET",
+                        "headers": {},
+                        "initialPriority": "High",
+                        "referrerPolicy": "strict-origin-when-cross-origin",
+                    },
+                    "frameId": spy.target_id(0),
+                    "resourceType": "Fetch",
+                    "networkId": "p2-api-net",
+                }),
+            );
+            spy.wait_for_command("Fetch.continueRequest", |_, params| {
+                params["requestId"].as_str() == Some("p2-api-req")
+            })
+            .await;
+            spy.inject_event(
+                Some(0),
+                "Page.javascriptDialogOpening",
+                json!({
+                    "url": URL_B,
+                    "frameId": spy.target_id(0),
+                    "message": "dialog on p2",
+                    "type": "alert",
+                    "hasBrowserHandler": false,
+                    "defaultPrompt": "",
+                }),
+            );
+            spy.wait_for_command("Page.handleJavaScriptDialog", |_, _| true)
+                .await;
 
             // Now arm a script on p2 and inject a failure on `removeScriptToEvaluateOnNewDocument`.
             let _script2 = client
@@ -1859,6 +2027,33 @@ fn governor_two_runs_four_places_fair_share_and_remaining_spares_reused() {
                 "Run A's 1 Spare stays open when Run B holds 3 and waits for a 4th"
             );
 
+            // Run A's next request on `a-3` is served by that kept Spare page (#2182 AC5 bullet 3).
+            let created_before_a3_reuse = spy.created();
+            let opening_before_a3_reuse = work.read(Row::PageOpeningCommands);
+            let a3_reused = tokio::time::timeout(
+                Duration::from_secs(3),
+                client.call(
+                    "test.open_pool_page",
+                    &json!({ "run_id": run_a, "url": URL_A, "pooled": "a-3" }),
+                ),
+            )
+            .await
+            .expect("Run A's kept Spare serves its next request");
+            assert!(
+                a3_reused["page_id"].is_string(),
+                "expected reused page_id: {a3_reused}"
+            );
+            assert_eq!(
+                spy.created(),
+                created_before_a3_reuse,
+                "Run A's 1 Spare served its next request without creating a target"
+            );
+            assert_eq!(
+                work.read(Row::PageOpeningCommands),
+                opening_before_a3_reuse,
+                "Run A's 1 Spare served with zero opening commands"
+            );
+
             tokio::time::timeout(
                 Duration::from_secs(2),
                 client.call("run.stop", &json!({ "run_id": run_b })),
@@ -2150,50 +2345,15 @@ fn governor_memory_pressure_closes_all_spares_while_cpu_lowered_count_closes_exc
 /// reading identically to a page where `Runtime` was never enabled.
 #[test]
 fn real_chromium_runtime_disable_at_release_reads_like_never_enabled() {
-    let chrome =
-        PathBuf::from("/g/goodfetch-chrome-for-testing-156.0.8078.4-chrome-linux64/chrome");
-    if !chrome.is_file() {
-        return;
-    }
-
     let rt = goodfetch_runtime::current_thread()
         .enable_all()
         .build()
         .expect("runtime");
     rt.block_on(async move {
-        // Start a tiny local HTTP server serving the probe HTML page.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let probe_html = r"<!doctype html><html><body><script>
-            window.__pst = false;
-            const err = new Error('probe');
-            Error.prepareStackTrace = () => { window.__pst = true; return 'x'; };
-            console.debug(err);
-            document.title = window.__pst ? 'DETECTED' : 'CLEAN';
-        </script></body></html>";
-        let server = tokio::spawn(async move {
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let body = probe_html.to_owned();
-                tokio::spawn(async move {
-                    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-                    let mut buf = [0_u8; 4096];
-                    let _ = stream.read(&mut buf).await;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                });
-            }
-        });
-
         let env = TestEnv::new();
+        let cache = browser_cache(&env).expect("browser cache with Chrome for Testing");
+        let chrome = chrome_for_testing(&cache);
+        let proving_ground = ProvingGround::start(&env, 720).expect("the Proving ground starts");
         let layout = HomeLayout::of(env.home());
         std::fs::create_dir_all(layout.per_major()).expect("per_major");
         std::fs::write(
@@ -2209,19 +2369,34 @@ fn real_chromium_runtime_disable_at_release_reads_like_never_enabled() {
         let work = metrics.counted_work().clone();
         let eng = engine(metrics, Launcher::Executable);
         let (network, dialer) = transport::in_memory();
-        let probe_url = format!("http://{addr}/probe");
+        let resolve: Map<String, Value> = proving_ground
+            .description()
+            .resolve
+            .iter()
+            .map(|(host, address)| (host.clone(), json!([address])))
+            .collect();
+        let probe_url = proving_ground.url("2.navigation.test", "/");
+        let probe_fn = r"() => {
+            let detected = false;
+            const err = new Error('probe');
+            const orig = Error.prepareStackTrace;
+            Error.prepareStackTrace = () => { detected = true; return 'x'; };
+            console.debug(err);
+            Error.prepareStackTrace = orig;
+            return detected ? 'DETECTED' : 'CLEAN';
+        }";
 
         let client_fut = async {
             let mut client = Client::connected(&dialer).await;
             let mut settings = Map::new();
             settings.insert(
                 "egress".to_owned(),
-                json!({ "private_ranges": ["127.0.0.0/8"] }),
+                json!({ "private_ranges": resolve.keys().collect::<Vec<_>>() }),
             );
+            settings.insert("network".to_owned(), json!({ "resolve": resolve }));
             client.start_run(settings).await;
 
-            // Request 1: open page, arm `page.on("console")` (enables Runtime), load probe URL
-            // -> while Runtime is enabled, `document.title` reads "DETECTED".
+            // Request 1: fresh page with Runtime never enabled reads "CLEAN".
             let p1 = client
                 .call(
                     "test.open_pool_page",
@@ -2231,17 +2406,27 @@ fn real_chromium_runtime_disable_at_release_reads_like_never_enabled() {
                 .as_str()
                 .expect("p1")
                 .to_owned();
+            let before_enable = client
+                .call(
+                    "page.evaluate",
+                    &json!({ "page_id": p1, "function": probe_fn }),
+                )
+                .await;
+            assert_eq!(
+                before_enable["value"].as_str(),
+                Some("CLEAN"),
+                "baseline: when Runtime was never enabled, Error.prepareStackTrace is not invoked"
+            );
+
+            // Arm `page.on("console")` (enables Runtime): probe now reads "DETECTED".
             let _console_sub = client
                 .start("page.on", &json!({ "page_id": p1, "event": "console" }))
                 .await;
             tokio::time::sleep(Duration::from_millis(150)).await;
-            client
-                .call("page.goto", &json!({ "page_id": p1, "url": probe_url }))
-                .await;
             let while_enabled = client
                 .call(
                     "page.evaluate",
-                    &json!({ "page_id": p1, "function": "() => document.title" }),
+                    &json!({ "page_id": p1, "function": probe_fn }),
                 )
                 .await;
             assert_eq!(
@@ -2260,7 +2445,7 @@ fn real_chromium_runtime_disable_at_release_reads_like_never_enabled() {
                 )
                 .await;
 
-            // Request 2 reuses the SAME Chromium target (0 opening commands!) and loads the probe.
+            // Request 2 reuses the SAME Chromium target (0 opening commands!) and reloads the probe URL.
             let p2 = client
                 .call(
                     "test.open_pool_page",
@@ -2282,7 +2467,7 @@ fn real_chromium_runtime_disable_at_release_reads_like_never_enabled() {
             let after_disable = client
                 .call(
                     "page.evaluate",
-                    &json!({ "page_id": p2, "function": "() => document.title" }),
+                    &json!({ "page_id": p2, "function": probe_fn }),
                 )
                 .await;
             assert_eq!(
@@ -2300,6 +2485,261 @@ fn real_chromium_runtime_disable_at_release_reads_like_never_enabled() {
             client_fut,
         );
         engine_ended.expect("real Chromium engine run cleanly");
-        server.abort();
+        drop(proving_ground);
     });
+}
+
+#[test]
+fn route_failure_from_earlier_handler_clears_before_reused_page_first_call() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let spy = BrowserSpy::default();
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(run_engine_with_client(
+        home.path(),
+        Metrics::none(),
+        None,
+        None,
+        None,
+        spy,
+        |mut client, spy| async move {
+            client.start_run(base_settings()).await;
+
+            // Handler A opens p1 and arms a route handler.
+            let p1 = client
+                .call(
+                    "test.open_pool_page",
+                    &json!({ "run_id": RUN, "url": URL_A, "pooled": "s-route-fail" }),
+                )
+                .await["page_id"]
+                .as_str()
+                .expect("p1")
+                .to_owned();
+            let route_call = client
+                .start(
+                    "page.route",
+                    &json!({
+                        "page_id": p1,
+                        "url": { "kind": "glob", "pattern": "**/api/**" },
+                    }),
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // Trigger a matching request on p1 and fail the route handler so a
+            // `page_handler_failed` failure stays queued on p1's interception.
+            spy.inject_event(
+                Some(0),
+                "Fetch.requestPaused",
+                json!({
+                    "requestId": "a-fail-req",
+                    "request": {
+                        "url": "http://192.0.2.1/api/boom",
+                        "method": "GET",
+                        "headers": {},
+                        "initialPriority": "High",
+                        "referrerPolicy": "strict-origin-when-cross-origin",
+                    },
+                    "frameId": spy.target_id(0),
+                    "resourceType": "Fetch",
+                    "networkId": "a-fail-net",
+                }),
+            );
+            let handle_req = tokio::time::timeout(
+                Duration::from_secs(2),
+                client.wait_for_method("route.handle"),
+            )
+            .await
+            .expect("engine invoked route.handle for handler A");
+            client
+                .write(&json!({
+                    "jsonrpc": "2.0",
+                    "id": handle_req["id"],
+                    "error": { "code": -32000, "message": "handler A failed" },
+                }))
+                .await;
+            let route_ans = tokio::time::timeout(Duration::from_secs(2), client.answer(route_call))
+                .await
+                .expect("page.route ends with handler A failure");
+            assert_eq!(
+                route_ans["error"]["data"]["code"].as_str(),
+                Some("page_handler_failed"),
+                "handler A route failure recorded: {route_ans}"
+            );
+
+            // Release p1 without making another call on p1 (failure was left pending).
+            client
+                .call(
+                    "test.release_pool_page",
+                    &json!({ "page_id": p1, "reuse": true, "healthy": true, "spare_page": "live" }),
+                )
+                .await;
+
+            // Handler B reuses the same target; its FIRST call must succeed (#2182 AC2).
+            let p2 = client
+                .call(
+                    "test.open_pool_page",
+                    &json!({ "run_id": RUN, "url": URL_B, "pooled": "s-route-fail" }),
+                )
+                .await["page_id"]
+                .as_str()
+                .expect("p2")
+                .to_owned();
+            assert_eq!(spy.created(), 1, "handler B reused handler A's target");
+            let formats_id = client
+                .start(
+                    "page.formats",
+                    &json!({ "page_id": p2, "formats": { "links": true } }),
+                )
+                .await;
+            let formats_ans =
+                tokio::time::timeout(Duration::from_secs(2), client.answer(formats_id))
+                    .await
+                    .expect("handler B first call answered");
+            assert!(
+                formats_ans.get("error").is_none(),
+                "handler A's route failure must not leak to handler B's first call: {formats_ans}"
+            );
+
+            client.close().await;
+        },
+    ));
+}
+
+#[test]
+fn cancelling_spare_reuse_while_awaiting_release_closes_target() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let spy = BrowserSpy::default();
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(run_engine_with_client(
+        home.path(),
+        Metrics::none(),
+        None,
+        None,
+        None,
+        spy,
+        |mut client, spy| async move {
+            client.start_run(base_settings()).await;
+
+            let p1 = client
+                .call(
+                    "test.open_pool_page",
+                    &json!({ "run_id": RUN, "url": URL_A, "pooled": "s-cancel" }),
+                )
+                .await["page_id"]
+                .as_str()
+                .expect("p1")
+                .to_owned();
+            assert_eq!(spy.created(), 1);
+
+            // Hold `Page.navigate` (to `about:blank`) during release so p2 pops the
+            // Spare page and blocks awaiting `ready`.
+            *spy.hold_method.lock().expect("invariant: spy lock") =
+                Some("Page.navigate".to_owned());
+            client
+                .call(
+                    "test.release_pool_page",
+                    &json!({ "page_id": p1, "reuse": true, "healthy": true, "spare_page": "blank" }),
+                )
+                .await;
+            tokio::time::timeout(Duration::from_secs(2), spy.wait_for_hold_arrived())
+                .await
+                .expect("release task reached held Page.navigate");
+
+            // Start p2 (pops Spare and awaits `ready`), then cancel it.
+            let p2_call = client
+                .start(
+                    "test.open_pool_page",
+                    &json!({ "run_id": RUN, "url": URL_B, "pooled": "s-cancel" }),
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            client
+                .write(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/cancel",
+                    "params": { "id": p2_call },
+                }))
+                .await;
+            let ans = tokio::time::timeout(Duration::from_secs(2), client.answer(p2_call))
+                .await
+                .expect("cancelled open_pool_page answered");
+            assert!(
+                ans.get("error").is_some(),
+                "cancelled open_pool_page returned error: {ans}"
+            );
+
+            // Release the held `Page.navigate` and verify the Spare page's target
+            // closed cleanly instead of leaking.
+            spy.release_hold();
+            spy.wait_for_closes(1).await;
+
+            client.close().await;
+        },
+    ));
+}
+
+#[test]
+fn spare_close_emits_debug_log_with_reason_and_ids() {
+    let (subscriber, captured) =
+        capturing(&[("goodfetch_page::sessions::spare", tracing::Level::DEBUG)]);
+    tracing::subscriber::with_default(subscriber, || {
+        let home = tempfile::tempdir().expect("tempdir");
+        let spy = BrowserSpy::default();
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(run_engine_with_client(
+            home.path(),
+            Metrics::none(),
+            None,
+            None,
+            None,
+            spy,
+            |mut client, _spy| async move {
+                client.start_run(base_settings()).await;
+                let p1 = client
+                    .call(
+                        "test.open_pool_page",
+                        &json!({ "run_id": RUN, "url": URL_A, "pooled": "s-debug-log" }),
+                    )
+                    .await["page_id"]
+                    .as_str()
+                    .expect("p1")
+                    .to_owned();
+                client
+                    .call(
+                        "test.release_pool_page",
+                        &json!({ "page_id": p1, "reuse": true, "healthy": true }),
+                    )
+                    .await;
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                tracing::callsite::rebuild_interest_cache();
+                client
+                    .call(
+                        "test.retire_pool_session",
+                        &json!({ "run_id": RUN, "pooled": "s-debug-log" }),
+                    )
+                    .await;
+                client.close().await;
+            },
+        ));
+    });
+
+    let logged = String::from_utf8(captured.written()).expect("invariant: utf8 tracing output");
+    assert!(
+        logged.lines().any(|line| {
+            line.contains("closing a Spare page")
+                && line.contains("reason=\"session_retired\"")
+                && line.contains("session_id=")
+                && line.contains("page_id=")
+        }),
+        "expected tracing::debug! line for Spare page close with reason, session_id, page_id:\n{logged}"
+    );
 }

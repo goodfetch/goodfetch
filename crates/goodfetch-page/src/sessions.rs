@@ -312,7 +312,7 @@ struct RunSessions {
     human_input: Arc<OnceCell<human_input::Plan>>,
     /// In-flight Spare-page eviction count shared across the Run's Sessions
     /// so async closes do not trigger over-eviction (ADR 0143; #2182).
-    evicting_spares: spare::EvictingSpares,
+    evicting_spares: EvictingSpares,
 }
 
 /// One Session this engine holds: opening, open, or crashed.
@@ -327,7 +327,7 @@ struct Session {
     /// Kept hidden browser-fetch hop pages held between HTTP hops (ADR 0143; #3266).
     hop_pages: hop::SessionHopPages,
     /// Its Run's shared in-flight Spare-page eviction count.
-    evicting_spares: spare::EvictingSpares,
+    evicting_spares: EvictingSpares,
     run: Arc<BrowserRun>,
     position: u32,
     /// Its seat in its Run's browser pool.
@@ -585,6 +585,56 @@ pub(super) fn new_popup_counter() -> Arc<std::sync::atomic::AtomicU32> {
     Arc::new(std::sync::atomic::AtomicU32::new(0))
 }
 
+/// Shared counter tracking how many Spare-page evictions of a Run are
+/// currently closing asynchronously before their governor `Permit` drops.
+#[derive(Clone, Default)]
+pub(super) struct EvictingSpares(
+    #[expect(
+        clippy::disallowed_types,
+        reason = "single per-Run atomic in-flight eviction count, never locked or held across `.await` (ADR 0060)"
+    )]
+    Arc<std::sync::atomic::AtomicU32>,
+);
+
+impl EvictingSpares {
+    pub(super) fn count(&self) -> u32 {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn begin(&self) -> EvictingGuard {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        EvictingGuard(self.clone())
+    }
+}
+
+/// Decrements [`EvictingSpares`] once the evicted Spare page's `Permit` drops.
+pub(super) struct EvictingGuard(EvictingSpares);
+
+impl Drop for EvictingGuard {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Whether a governor sample's `(level, source)` represents memory pressure
+/// (`Memory` or `HostMemory` at `Pressure` or `Critical`, ADR 0143).
+pub(super) fn is_memory_pressure(
+    level: goodfetch_protocol::governor::GovernorLevel,
+    source: Option<goodfetch_protocol::governor::PressureSource>,
+) -> bool {
+    matches!(
+        level,
+        goodfetch_protocol::governor::GovernorLevel::Pressure
+            | goodfetch_protocol::governor::GovernorLevel::Critical
+    ) && matches!(
+        source,
+        Some(
+            goodfetch_protocol::governor::PressureSource::Memory
+                | goodfetch_protocol::governor::PressureSource::HostMemory
+        )
+    )
+}
+
 impl OpenPage {
     /// Its governor `browser_page` admission.
     pub(super) fn admission(&self) -> &Permit {
@@ -773,7 +823,7 @@ impl Sessions {
         run: &BrowserRun,
         value: &PageValue,
         events: &goodfetch_engine::events::Events,
-        evicting: &spare::EvictingSpares,
+        evicting: &EvictingSpares,
     ) -> Result<goodfetch_engine::governor::Permit, CallError> {
         if let Some(permit) = run.governor.share().try_admit(WorkKind::BrowserPage) {
             return Ok(permit);
@@ -1829,11 +1879,12 @@ impl Sessions {
                 Some((&self.approvals, context)),
                 (None, None, &SessionEmulation::borrowed()),
             );
+            let state_owner = owner.state_owner();
             let open = Arc::new(Session {
                 owner,
                 pages: HeldPages::default(),
-                spares: spare::SessionSpares::default(),
-                hop_pages: hop::SessionHopPages::default(),
+                spares: spare::SessionSpares::owned(state_owner.clone()),
+                hop_pages: hop::SessionHopPages::owned(state_owner),
                 evicting_spares: runs.evicting_spares.clone(),
                 run: Arc::clone(&run),
                 position,
@@ -2919,7 +2970,7 @@ impl Sessions {
         }
         let recorded = recorded_sessions(run, context).await?;
         let (pool, losses) = self.new_pool(run, context);
-        let evicting_spares = spare::EvictingSpares::default();
+        let evicting_spares = EvictingSpares::default();
         let mut runs = RunSessions {
             pool: pool.clone(),
             last: 0,
@@ -3650,7 +3701,7 @@ async fn reopened_session(
         &Arc<BrowserRun>,
         &Pool,
         &OnceCell<human_input::Plan>,
-        &spare::EvictingSpares,
+        &EvictingSpares,
     ),
     position: u32,
     seed: IdentitySeed,

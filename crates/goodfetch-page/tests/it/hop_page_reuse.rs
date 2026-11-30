@@ -67,6 +67,9 @@ struct HopSpy {
     /// When true, hold `Fetch.continueRequest` on hidden hop pages until
     /// `release_held` is called (used to test concurrent hops in flight).
     hold_hops: Arc<AtomicBool>,
+    /// When true, hold `Page.navigate` to `about:blank` until `release_held`
+    /// is called (used to test cancel-safety during kept hop reuse).
+    hold_blank: Arc<AtomicBool>,
     held_count: Arc<AtomicU64>,
     held_arrived: Arc<Notify>,
     release_held: Arc<Notify>,
@@ -177,6 +180,7 @@ impl HopSpy {
 
     fn release_all_held(&self) {
         self.hold_hops.store(false, Ordering::SeqCst);
+        self.hold_blank.store(false, Ordering::SeqCst);
         self.release_held.notify_waiters();
     }
 }
@@ -360,6 +364,16 @@ async fn spy_browser(mut wire: Wire, spy: HopSpy) {
             answer["sessionId"] = json!(s);
         }
 
+        if method == "Page.navigate"
+            && !is_bg
+            && params["url"].as_str() == Some("about:blank")
+            && spy.hold_blank.load(Ordering::SeqCst)
+        {
+            spy.held_count.fetch_add(1, Ordering::SeqCst);
+            spy.held_arrived.notify_waiters();
+            held_messages.push((answer, events));
+            continue;
+        }
         if method == "Page.navigate"
             && !is_bg
             && let Some(sid) = session_id
@@ -1579,6 +1593,82 @@ fn cpu_pressure_closes_no_kept_hop_pages() {
                 2,
                 "both kept hop pages survived CPU pressure and were reused"
             );
+
+            client.close().await;
+        },
+    ));
+}
+
+#[test]
+fn cancelling_hop_reuse_while_awaiting_release_closes_target() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let spy = HopSpy::default();
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(run_engine_with(
+        home.path(),
+        Metrics::none(),
+        None,
+        None,
+        None,
+        spy,
+        |mut client, spy| async move {
+            client.start_run(base_settings()).await;
+
+            // Hold `about:blank` navigation during hop 1's `blank` release so hop 2
+            // pops the kept hop page and awaits `ready`.
+            spy.hold_blank.store(true, Ordering::SeqCst);
+            let r1 = client
+                .call(
+                    "test.fetch_pool_hop",
+                    &json!({
+                        "run_id": RUN,
+                        "url": URL_A,
+                        "pooled": "cancel-hop",
+                        "page_reuse": true,
+                        "spare_page": "blank",
+                    }),
+                )
+                .await;
+            assert_eq!(r1["status"], json!(200));
+            assert_eq!(spy.hidden_created(), 1);
+            spy.wait_for_held(1).await;
+
+            // Start hop 2 (pops kept hop page, awaits `ready`), then cancel it.
+            let h2 = client
+                .start(
+                    "test.fetch_pool_hop",
+                    &json!({
+                        "run_id": RUN,
+                        "url": URL_B,
+                        "pooled": "cancel-hop",
+                        "page_reuse": true,
+                        "spare_page": "blank",
+                    }),
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            client
+                .write(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/cancel",
+                    "params": { "id": h2 },
+                }))
+                .await;
+            let ans = tokio::time::timeout(Duration::from_secs(2), client.answer(h2))
+                .await
+                .expect("cancelled hop answers");
+            assert!(
+                ans.get("error").is_some(),
+                "cancelled hop must return an error: {ans}"
+            );
+
+            // Release the held `about:blank` and verify the cancelled kept hop
+            // page's Chromium target closes immediately instead of leaking.
+            spy.release_all_held();
+            spy.wait_for_hidden_closes(1).await;
 
             client.close().await;
         },

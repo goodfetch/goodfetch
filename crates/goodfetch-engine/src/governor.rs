@@ -58,7 +58,7 @@ pub use browsers::{BrowserUse, GovernedBrowser, PageHold};
 pub use ladder::{Weight, last_resort_run};
 pub use plugins::GovernedPlugin;
 pub use published::{PublishedCeilingsError, PublishedGovernorCeilings, PublishedWorkKindCeilings};
-pub use shares::{Permit, RunShare};
+pub use shares::{OwedBrowserPages, Permit, RunShare};
 pub use storage::{
     Filesystem, FilesystemInodes, FilesystemReading, FilesystemSource, Held, StorageSample,
 };
@@ -339,9 +339,12 @@ impl HostGovernor {
 
     /// The host reported `info`, what its governor read and decided.
     pub fn report(&self, info: &SystemInfo) {
+        // Publish pressure before lowering targets so watchers waking on
+        // `owes_more` observe Memory pressure instead of classifying eviction
+        // as `lowered_count` (ADR 0143).
+        self.shares.sampled(info.level, info.pressure_source);
         self.shares
             .set_targets(WorkKind::ALL.map(|kind| info.concurrency.of(kind).target));
-        self.shares.sampled(info.level, info.pressure_source);
     }
 
     /// A Session on the host joins with `share`, its Run's
@@ -474,8 +477,10 @@ impl Sampler {
                     in_use: self.shares.in_use(),
                 },
             );
-            self.shares.set_targets(decision.admits);
+            // Publish pressure before lowering targets so Spare watchers waking
+            // on `owes_more` observe Memory pressure first (ADR 0143).
             self.shares.sampled(decision.level, decision.source);
+            self.shares.set_targets(decision.admits);
             if decision.level == GovernorLevel::Critical {
                 for process in self.shares.browsers().shed_at_critical() {
                     tracing::info!(process, "memory is critical: the governor sheds a browser");

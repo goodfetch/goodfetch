@@ -23,7 +23,6 @@ use std::sync::atomic::Ordering;
 use goodfetch_counted_work::Row;
 use goodfetch_engine::CallError;
 use goodfetch_engine::tasks::TaskStarter;
-use goodfetch_protocol::governor::{GovernorLevel, PressureSource};
 use goodfetch_protocol::page::SessionId;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -134,6 +133,21 @@ pub(super) fn cancel_kept_hop(kept: &KeptHopPage) {
     kept.cancel.cancel();
 }
 
+/// Closes a popped [`KeptHopPage`] if `hop_engine_page` is cancelled while
+/// awaiting its release task, preventing target and `InBrowser` leaks.
+struct PendingHopTake<'a> {
+    open: &'a Arc<Session>,
+    kept: Option<KeptHopPage>,
+}
+
+impl Drop for PendingHopTake<'_> {
+    fn drop(&mut self) {
+        if let Some(kept) = self.kept.take() {
+            Sessions::close_kept_hop_page(self.open, kept);
+        }
+    }
+}
+
 impl Sessions {
     /// Returns a hidden engine page for a browser-fetch HTTP hop on `session`,
     /// reusing a kept hop page from `open.hop_pages` when `reuse` is true and
@@ -160,10 +174,23 @@ impl Sessions {
         if reuse {
             while let Some(kept) = open.hop_pages.take_newest() {
                 kept.cancel.cancel();
+                let mut pending = PendingHopTake {
+                    open: &open,
+                    kept: Some(kept),
+                };
                 let ready = {
-                    let mut rx = kept.ready.clone();
+                    let mut rx = pending
+                        .kept
+                        .as_ref()
+                        .expect("invariant: kept hop held across wait")
+                        .ready
+                        .clone();
                     rx.wait_for(Option::is_some).await.ok().and_then(|v| *v)
                 };
+                let kept = pending
+                    .kept
+                    .take()
+                    .expect("invariant: kept hop still held after wait");
                 if ready != Some(true)
                     || kept.driver.is_lost()
                     || kept.in_browser.is_recycled()
@@ -205,11 +232,7 @@ impl Sessions {
             return;
         };
         let (level, source) = *open.run.governor.share().sample_pressure().borrow();
-        let memory_pressured = matches!(level, GovernorLevel::Pressure | GovernorLevel::Critical)
-            && matches!(
-                source,
-                Some(PressureSource::Memory | PressureSource::HostMemory)
-            );
+        let memory_pressured = super::is_memory_pressure(level, source);
         let healthy = options.reuse
             && options.healthy
             && !memory_pressured

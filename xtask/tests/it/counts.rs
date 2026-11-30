@@ -983,6 +983,11 @@ const B2_ROWS: &str = "\
 | `C7.opening_commands` | CDP commands awaited per page opened | no cap (ratchet) | 12 | B2 | must not grow | `just counts` | implementer done |
 | `C7.contexts_created` | browser contexts created per Session opened | ≤ 1 | 1 | B2 | must not grow | `just counts` | implementer done |
 | `C7.page_tasks` | tasks a page's opening starts per page opened | no cap (ratchet) | 11 | B2 | must not grow | `just counts` | implementer done |
+| `C7.runner_registrations` | Consent prompt runner registrations per page target created | 1 | 1 | B2 | must not grow | `just counts` | implementer done |
+| `C7.release_commands` | CDP commands per page released back to its Session | 0 | 0 | B2 | must not grow | `just counts` | implementer done |
+| `C7.hop_pages_opened` | page targets created per browser-fetch hop | 0 | 0 | B2 | must not grow | `just counts` | implementer done |
+| `C7.hop_commands` | CDP commands sent per browser-fetch hop | 4 | 4 | B2 | must not grow | `just counts` | implementer done |
+| `C7.hop_pauses` | pauses answered per browser-fetch hop | 2 | 2 | B2 | must not grow | `just counts` | implementer done |
 | `C4.detection_reads` | detection reads per navigation | ≤ 1 | 4 | B2 | must not grow | `just counts` | implementer done |
 | `C4.compilations` | glob and regex compilations per navigation | 0 | 1 | B2 | must not grow | `just counts` | implementer done |
 | `C4.script_compilations` | script compilations per navigation | 0 | after #1583 | B2 | must not grow | `just counts` | implementer done |
@@ -1031,6 +1036,11 @@ fn b2_benchmark(planted: &str, extra: u64) -> String {
         ("C7.opening_commands", 12),
         ("C7.contexts_created", 0),
         ("C7.page_tasks", 11),
+        ("C7.runner_registrations", 1),
+        ("C7.release_commands", 0),
+        ("C7.hop_pages_opened", 0),
+        ("C7.hop_commands", 4),
+        ("C7.hop_pauses", 2),
         ("C5.fetch_messages_no_rule", 13),
         ("C5.spawns", 0),
         ("C5.file_opens", 4),
@@ -1060,7 +1070,7 @@ fn b2_benchmark(planted: &str, extra: u64) -> String {
     format!(
         "#!/bin/sh\nplant=$2\n\
          planted() {{ if [ \"$1\" = \"$plant\" ] && [ \"$1\" = {planted} ]; then echo {extra}; else echo 0; fi; }}\n\
-         echo '{{\"cell\":\"default\",\"units\":{{\"commands\":20,\"reads\":4,\"documents\":2,\"serializations\":2,\"field_reads\":4,\"pages_opened\":1,\"no_listener_pages\":1,\"sessions_opened\":1,\"requests\":4,\"pauses\":6,\"refusals\":2,\"checks\":1,\"click_attempts\":1,\"fill_attempts\":1,\"press_attempts\":1,\"attempts\":3,\"navigations\":3,\"events\":10,\"frames\":2}},\"counts\":{{{counts}}}}}'\n"
+         echo '{{\"cell\":\"default\",\"units\":{{\"commands\":20,\"reads\":4,\"documents\":2,\"serializations\":2,\"field_reads\":4,\"pages_opened\":1,\"pages_released\":1,\"hops\":1,\"no_listener_pages\":1,\"sessions_opened\":1,\"requests\":4,\"pauses\":6,\"refusals\":2,\"checks\":1,\"click_attempts\":1,\"fill_attempts\":1,\"press_attempts\":1,\"attempts\":3,\"navigations\":3,\"events\":10,\"frames\":2}},\"counts\":{{{counts}}}}}'\n"
     )
 }
 

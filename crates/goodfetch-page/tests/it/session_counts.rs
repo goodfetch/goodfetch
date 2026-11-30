@@ -986,7 +986,7 @@ fn stealth_with_human_input_off_keeps_standard_c3_action_figures() {
             Row::ActionHumanInputCommands,
         ]
         .map(|row| counted.count(row)),
-        [10, 4, 8, 0]
+        [10, 8, 8, 0]
     );
 }
 

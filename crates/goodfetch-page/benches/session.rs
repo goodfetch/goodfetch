@@ -1801,6 +1801,31 @@ impl Client {
         measured
     }
 
+    /// Reads messages from the engine until a server-initiated request or
+    /// notification whose `method` equals `method` arrives, buffering any
+    /// out-of-order responses in `ahead`.
+    #[cfg(test)]
+    pub(crate) async fn wait_for_method(&mut self, method: &str) -> Value {
+        loop {
+            let line = self
+                .lines
+                .next_line()
+                .await
+                .expect("invariant: the engine's lines read")
+                .expect("invariant: the engine stays open while waiting for method");
+            let message: Value =
+                serde_json::from_str(&line).expect("invariant: the engine writes JSON");
+            if message.get("method").and_then(Value::as_str) == Some(method) {
+                return message;
+            }
+            if message.get("method").is_none()
+                && let Some(answered) = message["id"].as_u64()
+            {
+                self.ahead.insert(answered, message);
+            }
+        }
+    }
+
     /// Closes its end and waits for the engine to close its own.
     pub(crate) async fn close(&mut self) {
         self.writer.shutdown().await.expect("invariant: in memory");
@@ -2317,7 +2342,7 @@ const OPEN_POOL_PAGE: Operation = Operation {
     params: schema_of::<Value>,
     result: schema_of::<Value>,
     events: &[],
-    cancellable: false,
+    cancellable: true,
     input: None,
     bound: None,
     stability: Stability::Experimental,

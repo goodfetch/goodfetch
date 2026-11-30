@@ -755,10 +755,23 @@ impl Sessions {
     /// and the unified teardown finish on the Session's owner, which the
     /// Session's retirement and its Run's end wait for.
     pub(crate) fn close_page_detached(&self, page_id: &PageId) {
+        self.close_page_detached_inner(page_id, None);
+    }
+
+    /// Canonical detached-close implementation shared by [`Self::close_page_detached`]
+    /// and Spare-eviction release paths that hold an [`EvictingGuard`](super::EvictingGuard)
+    /// until the page's governor permit drops.
+    pub(super) fn close_page_detached_inner(
+        &self,
+        page_id: &PageId,
+        evicting: Option<super::EvictingGuard>,
+    ) {
         let Some(page) = self.index.page(page_id) else {
+            drop(evicting);
             return;
         };
         let Some(open) = self.index.session(&page.session) else {
+            drop(evicting);
             return;
         };
         let effect = match page.life.end(&Ending::Closed(ClosedValue::Page)) {
@@ -769,9 +782,24 @@ impl Sessions {
                     page_id = %page_id.0,
                     "a handler's browser page was closed already"
                 );
+                drop(evicting);
                 return;
             }
         };
+        // Evict `page_id` from both open-page tables synchronously before
+        // returning so `page.on`, `page.route`, `page.on_dialog`, and every
+        // other page call immediately raise `closed` while `Target.closeTarget`
+        // runs in the background.
+        if effect != PageEffect::Quit
+            && let Some(owner) = self.page_owners.get(page_id)
+        {
+            owner.events().publish_end(
+                PageEventName::Close,
+                &goodfetch_protocol::page::events::PAGE_CLOSE,
+            );
+        }
+        let _ = self.index.remove_page(page_id);
+        self.page_owners.close(std::slice::from_ref(page_id));
         let sessions = self.clone();
         let span = page.run.identity.span().clone();
         let page_id_owned = page_id.clone();
@@ -795,6 +823,11 @@ impl Sessions {
                     }
                     other => sessions.page_ended(&page.run, &page.life, other).await,
                 }
+                // Drop `page` (releasing its governor `Permit` and `InBrowser`)
+                // BEFORE `evicting` so the governor observes the returned
+                // permit before `evicting_spares` decrements.
+                drop(page);
+                drop(evicting);
             }
             .instrument(span),
         );

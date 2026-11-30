@@ -475,6 +475,23 @@ impl State {
     }
 }
 
+/// How many `browser_page` places a Run owes, split by cause (ADR 0143).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OwedBrowserPages {
+    /// Places owed because the governor lowered its `browser_page` target.
+    pub for_lowered_target: u32,
+    /// Places owed to other waiting Runs.
+    pub to_waiting_runs: u32,
+}
+
+impl OwedBrowserPages {
+    /// Total `browser_page` places owed across both causes.
+    #[must_use]
+    pub const fn total(self) -> u32 {
+        self.for_lowered_target.saturating_add(self.to_waiting_runs)
+    }
+}
+
 impl RunShare {
     /// An admission of `kind` now, when the Run's turn and share allow;
     /// otherwise none, and [`RunShare::turn`] answers once it may try
@@ -528,18 +545,15 @@ impl RunShare {
             .map_or(0, Member::owed_browser_pages)
     }
 
-    /// How many `browser_page` places the Run owes split by cause (ADR 0143):
-    /// `(owed_for_lowered_target, owed_to_waiting_runs)`.
-    pub fn owes_detail(&self) -> (u32, u32) {
+    /// How many `browser_page` places the Run owes, split by cause (ADR 0143).
+    pub fn owes_detail(&self) -> OwedBrowserPages {
         self.shares
             .state()
             .runs
             .get(&self.run)
-            .map_or((0, 0), |member| {
-                (
-                    member.owed_for_target,
-                    u32::try_from(member.owed_browser_pages.len()).unwrap_or(u32::MAX),
-                )
+            .map_or_else(OwedBrowserPages::default, |member| OwedBrowserPages {
+                for_lowered_target: member.owed_for_target,
+                to_waiting_runs: u32::try_from(member.owed_browser_pages.len()).unwrap_or(u32::MAX),
             })
     }
 

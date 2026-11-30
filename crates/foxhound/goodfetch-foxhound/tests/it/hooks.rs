@@ -73,7 +73,7 @@ fn a_browser_requests_hooks_run_at_each_stage_in_order_around_its_navigation() {
                 json!({ "result": {} })
             } else {
                 seen.push((json!("handler"), Value::Null, sent));
-                json!({ "result": { "records": [] } })
+                json!({ "result": {} })
             }
         },
     );
@@ -272,13 +272,14 @@ fn a_before_request_hook_secret_placeholder_reaches_bound_domain_and_later_hooks
     let finished = crawl_from(
         &mut engine,
         &bound_secret_crawl_params(&proving_ground, &target_url),
-        &mut |_, params| {
+        &mut |inside, params| {
             replies.push(params.clone());
             if let Some(hook) = params.get("hook").and_then(Value::as_str) {
                 hook_contexts.push((hook.to_owned(), params.clone()));
                 return answer_bound_secret_hook(hook);
             }
-            json!({ "result": { "records": [{ "dataset": "default", "data": { "ok": true } }] } })
+            inside.push(params, "default", json!({ "ok": true }));
+            json!({ "result": {} })
         },
     );
     replies.push(finished);
@@ -418,7 +419,7 @@ fn a_before_request_hook_secret_placeholder_is_dropped_on_cross_domain_redirect(
                     }
                 });
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
 
@@ -493,7 +494,7 @@ fn sign_api_token_hook(params: &Value) -> Value {
             }
         });
     }
-    json!({ "result": { "records": [] } })
+    json!({ "result": {} })
 }
 
 /// Concurrent multi-Label browser crawls keep each Label's pooled browser
@@ -650,7 +651,7 @@ fn single_before_request_hook_duplicate_secret_headers_fails_with_invalid_params
                     }
                 });
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
 
@@ -810,7 +811,7 @@ fn drive_bearer_crawl(
                     assert_eq!(enq["result"]["kind"], json!("added"), "{enq}");
                     replies.push(enq);
                 }
-                send_reply(engine, &message["id"], &json!({ "records": [] }));
+                send_reply(engine, &message["id"], &json!({}));
             }
             _ if message["id"] == "start" => {
                 assert_eq!(message["result"]["run_id"], json!(run_id), "{message}");
@@ -1058,7 +1059,7 @@ fn literal_authorization_and_same_origin_unbound_domain_are_refused(#[case] tier
             }),
         );
         enqueue_literal_code = enq["error"]["data"]["code"].clone();
-        json!({ "result": { "records": [] } })
+        json!({ "result": {} })
     });
 
     let read = engine.call(
@@ -1259,7 +1260,7 @@ fn drive_route_own_fetch_crawl(
                         assert_eq!(enq["result"]["kind"], json!("added"), "{enq}");
                     }
                 }
-                send_reply(engine, &message["id"], &json!({ "records": [] }));
+                send_reply(engine, &message["id"], &json!({}));
             }
             _ if message["id"] == "start" => {
                 assert_eq!(message["result"]["run_id"], json!(run_id), "{message}");

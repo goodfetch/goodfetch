@@ -1,16 +1,18 @@
-//! Pacing cases (spec #582's Testing Decisions; the protocol against the
-//! Proving ground): crawls under `fetch.tier: http` on Foxhound's
-//! executable against the `pacing` family's host, whose latency rises with
-//! the Proving ground's time step, judged on when the host received each
-//! page. The adaptive delay lengthens a domain's delay as its responses
-//! slow, never below `politeness.domain.delay` and never past
-//! `politeness.backoff.max`; and `politeness.domain.rate` holds two runs
-//! sharing the domain key, each in an engine of its own under one
-//! Goodfetch home, to the rate together. A Run whose Politeness is its own
-//! (`politeness.sharing: run`), held in memory, keeps the same delay and
-//! rate (#2171). Eight handlers and eight HTTP
-//! fetches run at once, and eight requests may be in flight on the domain,
-//! so only the pacing under test spaces the pages, not their answers.
+//! Pacing cases (spec #582's Testing Decisions and #1621; the protocol
+//! against the Proving ground): crawls under `fetch.tier: http` and
+//! `fetch.tier: browser` on Foxhound's executable against the `pacing`
+//! family's host, whose latency rises with the Proving ground's time step,
+//! and against the `statuses` family's host (`statuses.test`) for multi-hop
+//! redirect chains, judged on when the host received each request. The
+//! adaptive delay lengthens a domain's delay as its responses slow, never
+//! below `politeness.domain.delay` and never past `politeness.backoff.max`;
+//! and `politeness.domain.rate` holds two runs sharing the domain key, each
+//! in an engine of its own under one Goodfetch home, and redirect hops on
+//! HTTP and browser tiers alike, to the rate together. A Run whose
+//! Politeness is its own (`politeness.sharing: run`), held in memory, keeps
+//! the same delay and rate (#2171). Eight handlers and eight fetches/pages
+//! run at once, and eight requests may be in flight on the domain, so only
+//! the pacing under test spaces the pages, not their answers.
 #![expect(
     clippy::doc_markdown,
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
@@ -32,14 +34,46 @@ const SEED: u64 = 897;
 /// The `pacing` family's host.
 const HOST: &str = "pacing.test";
 
+/// The `statuses` family's host, serving four-redirect chains.
+const STATUSES_HOST: &str = "statuses.test";
+
 /// The time step whose answers the host holds about 4.9 s.
 const SLOW: u64 = 245;
 
-/// A home whose governor admits eight HTTP fetches at once.
+/// A home whose governor admits eight HTTP fetches and eight browser pages at
+/// once.
 fn home() -> TestEnv {
     let env = TestEnv::new();
-    env.user_configuration("governor.http.floor = 8\ngovernor.http.ceiling = 8\n");
+    env.user_configuration(
+        "governor.http.floor = 8\ngovernor.http.ceiling = 8\n\
+         governor.browser_page.floor = 8\ngovernor.browser_page.ceiling = 8\n",
+    );
     env
+}
+
+/// A crawl of `host` under `tier`, eight handlers at once and eight requests
+/// in flight on the domain at most, with `domain` and `backoff` merged into
+/// `politeness`, whose Politeness is shared with the user's other Runs or,
+/// under `sharing: run`, the Run's own.
+fn settings_for(
+    proving_ground: &ProvingGround,
+    host: &str,
+    tier: &str,
+    sharing: &str,
+    domain: &Value,
+    backoff: &Value,
+) -> Value {
+    let mut politeness_domain = json!({ "concurrency": 8 });
+    if let (Some(into), Some(more)) = (politeness_domain.as_object_mut(), domain.as_object()) {
+        into.extend(more.clone());
+    }
+    json!({
+        "fetch": { "tier": tier },
+        "network": { "resolve": { host: [proving_ground.address().ip().to_string()] } },
+        "egress": { "private_ranges": [host] },
+        "crawl": { "handler": { "concurrency": 8 } },
+        "politeness": { "sharing": sharing, "domain": politeness_domain, "backoff": backoff },
+    })
 }
 
 /// A crawl of `pacing.test` under `fetch.tier: http`, eight handlers at
@@ -52,17 +86,7 @@ fn settings(
     domain: &Value,
     backoff: &Value,
 ) -> Value {
-    let mut politeness_domain = json!({ "concurrency": 8 });
-    if let (Some(into), Some(more)) = (politeness_domain.as_object_mut(), domain.as_object()) {
-        into.extend(more.clone());
-    }
-    json!({
-        "fetch": { "tier": "http" },
-        "network": { "resolve": { HOST: [proving_ground.address().ip().to_string()] } },
-        "egress": { "private_ranges": [HOST] },
-        "crawl": { "handler": { "concurrency": 8 } },
-        "politeness": { "sharing": sharing, "domain": politeness_domain, "backoff": backoff },
-    })
+    settings_for(proving_ground, HOST, "http", sharing, domain, backoff)
 }
 
 fn articles(proving_ground: &ProvingGround, numbers: std::ops::RangeInclusive<u64>) -> Vec<Value> {
@@ -78,10 +102,21 @@ fn articles(proving_ground: &ProvingGround, numbers: std::ops::RangeInclusive<u6
 /// committing nothing and `handled` told of each page handled, until every
 /// Run finished with each of its seeds succeeded.
 fn crawl_at_once(env: &TestEnv, runs: &[(&str, Vec<Value>, Value)], handled: &mut dyn FnMut()) {
+    crawl_with(env, runs, attached, handled);
+}
+
+/// [`crawl_at_once`] with a custom engine starter (for browser-tier crawls
+/// that bind the Chrome for Testing cache).
+fn crawl_with(
+    env: &TestEnv,
+    runs: &[(&str, Vec<Value>, Value)],
+    start_engine: fn(&TestEnv) -> Attached,
+    handled: &mut dyn FnMut(),
+) {
     let mut engines: Vec<(Attached, &str, usize, bool)> = runs
         .iter()
         .map(|(run, seeds, settings)| {
-            let mut engine = attached(env);
+            let mut engine = start_engine(env);
             engine.send(&json!({
                 "jsonrpc": "2.0", "id": "start", "method": "crawl.start",
                 "params": { "run_id": run, "seeds": seeds, "settings": settings, "labels": { "page": {} } },
@@ -100,7 +135,7 @@ fn crawl_at_once(env: &TestEnv, runs: &[(&str, Vec<Value>, Value)], handled: &mu
             if message["method"] == "crawl_request.handle" {
                 handled();
                 engine.send(&json!({
-                    "jsonrpc": "2.0", "id": message["id"], "result": { "records": [] },
+                    "jsonrpc": "2.0", "id": message["id"], "result": {},
                 }));
             } else if message["id"] == "start" {
                 assert_eq!(message["result"]["run_id"], *run, "{message}");
@@ -263,5 +298,114 @@ fn a_domain_rate_holds_a_run_whose_politeness_is_its_own_to_it() {
     assert!(
         gaps.len() == 5 && gaps.iter().all(|gap| *gap >= 1_800_000),
         "{gaps:?}"
+    );
+}
+
+/// A browser-tier crawl of `pacing.test` with `politeness.domain.adaptive_delay`
+/// on lengthens its gaps as the host slows, bounded between
+/// `politeness.domain.delay` and `politeness.backoff.max`, judged on the
+/// Proving ground's article arrivals (#1621).
+///
+/// Covers: story:6-247, setting:politeness.domain.adaptive_delay, setting:politeness.backoff.max, setting:fetch.tier
+#[test]
+fn a_browser_tier_crawl_lengthens_its_gaps_under_the_adaptive_delay() {
+    let env = home();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut handled = 0;
+
+    crawl_with(
+        &env,
+        &[(
+            "browser-adaptive",
+            articles(&proving_ground, 1..=11),
+            settings_for(
+                &proving_ground,
+                HOST,
+                "browser",
+                "shared",
+                &json!({ "delay": 1_500, "adaptive_delay": true }),
+                &json!({ "max": 2_500 }),
+            ),
+        )],
+        crate::fetch_tiers::engine,
+        &mut || {
+            handled += 1;
+            if handled == 3 {
+                proving_ground.set_time_step(SLOW).unwrap();
+            }
+        },
+    );
+
+    let article_arrivals: Vec<u64> = arrivals(&proving_ground, HOST)
+        .into_iter()
+        .filter(|(target, _)| target.starts_with("/articles/"))
+        .map(|(_, at)| at)
+        .collect();
+    let gaps: Vec<u64> = article_arrivals
+        .windows(2)
+        .map(|pair| pair[1].saturating_sub(pair[0]))
+        .collect();
+
+    let never_below = gaps.iter().all(|gap| *gap >= 1_200_000);
+    let lengthened = gaps.iter().rev().take(3).all(|gap| *gap >= 2_250_000);
+    let never_past = gaps.iter().rev().take(3).all(|gap| *gap < 4_500_000);
+    assert!(
+        gaps.len() == 10 && never_below && lengthened && never_past,
+        "{gaps:?}"
+    );
+}
+
+/// A redirect chain under `politeness.domain.rate` of 30 a minute (burst 1,
+/// no delay of its own) sends no more than 30 hops a minute to its domain
+/// on both the HTTP and browser tiers, judged on the Proving ground's
+/// arrivals (#1621).
+///
+/// Covers: story:6-248, setting:politeness.domain.rate, setting:politeness.domain.burst
+#[rstest]
+#[case::http("http")]
+#[case::browser("browser")]
+fn a_redirect_chain_obeys_the_domain_rate(#[case] tier: &str) {
+    let env = home();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let seed = proving_ground.url(STATUSES_HOST, "/chain/A-0036/4");
+    let start_engine: fn(&TestEnv) -> Attached = if tier == "browser" {
+        crate::fetch_tiers::engine
+    } else {
+        attached
+    };
+
+    crawl_with(
+        &env,
+        &[(
+            "redirect-rate",
+            vec![json!({ "url": seed, "label": "page" })],
+            settings_for(
+                &proving_ground,
+                STATUSES_HOST,
+                tier,
+                "shared",
+                &json!({ "delay": 0, "rate": 30, "burst": 1 }),
+                &json!({}),
+            ),
+        )],
+        start_engine,
+        &mut || {},
+    );
+
+    let hop_arrivals: Vec<u64> = arrivals(&proving_ground, STATUSES_HOST)
+        .into_iter()
+        .filter(|(target, _)| target.starts_with("/chain/") || target.starts_with("/articles/"))
+        .map(|(_, at)| at)
+        .collect();
+    let gaps: Vec<u64> = hop_arrivals
+        .windows(2)
+        .map(|pair| pair[1].saturating_sub(pair[0]))
+        .collect();
+
+    assert_eq!(hop_arrivals.len(), 5, "{hop_arrivals:?}");
+    let total_span = hop_arrivals[4].saturating_sub(hop_arrivals[0]);
+    assert!(
+        total_span >= 7_200_000 && gaps.iter().all(|gap| *gap >= 1_600_000),
+        "total_span={total_span} gaps={gaps:?}"
     );
 }

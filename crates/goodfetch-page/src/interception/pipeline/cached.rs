@@ -869,7 +869,8 @@ impl PageContext {
             .state
             .blocks
             .markers(head.status)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|marker| contains_ascii_case_insensitive(body, marker.as_bytes()))
             .collect();
         let markup = matched.join("\n");

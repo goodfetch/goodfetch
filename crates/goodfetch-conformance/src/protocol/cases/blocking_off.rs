@@ -244,7 +244,7 @@ fn retry_failed(
     );
     checks.check(
         "the route saw the document's two loads",
-        routes.handled.len() == 2,
+        routes.handled_count() == 2,
     );
     finish(connection, run_id)?;
     let retried = blocking_off(target, run_id, "/ads?retry=fails", checks);

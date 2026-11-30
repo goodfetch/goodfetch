@@ -16,28 +16,15 @@
 
 mod rules;
 
+use std::borrow::Cow;
+use std::sync::OnceLock;
+
 use goodfetch_page::Party;
 use goodfetch_page::blocks::{Block, BlockClassifier};
 use goodfetch_protocol::block::BlockCause;
 use goodfetch_protocol::page::PageResponse;
 
 use rules::{HeaderMarker, RULES, Rule};
-
-/// What `classify` reads of a response.
-pub(crate) struct Response<'a> {
-    /// Its HTTP status.
-    pub(crate) status: u16,
-    /// Its headers, each `(name, value)`, as received.
-    pub(crate) headers: &'a [(&'a str, &'a str)],
-    /// Who answered it: the site, or the proxy itself.
-    pub(crate) party: Party,
-}
-
-/// What `classify` reads of the document a response carries.
-pub(crate) struct Document<'a> {
-    /// Its markup: a response's body, or a page's serialized document.
-    pub(crate) markup: &'a str,
-}
 
 /// A Block cause with the evidence that gave it.
 #[derive(Debug, PartialEq, Eq)]
@@ -70,95 +57,173 @@ pub(crate) struct Detector;
 
 impl BlockClassifier for Detector {
     fn classify(&self, response: &PageResponse, party: Party, markup: &str) -> Option<Block> {
-        let headers: Vec<(&str, &str)> = response
-            .headers
-            .iter()
-            .map(|(name, value)| (name.as_str(), value.as_str()))
-            .collect();
-        let response = Response {
-            status: response.status,
-            headers: &headers,
+        classify_headers(
+            response.status,
+            || {
+                response
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str()))
+            },
             party,
-        };
-        classify(&response, &Document { markup }).map(|classification| Block {
+            markup,
+        )
+        .map(|classification| Block {
             cause: classification.cause,
             rule: classification.evidence.rule,
         })
     }
 
-    fn markers(&self, status: u16) -> Vec<&'static str> {
+    fn markers(&self, status: u16) -> &'static [&'static str] {
         markers(status)
     }
 }
 
-/// The markers, lowercase, that the rules reading a response with `status`
-/// look for in its document, each once: none when no rule reads the
-/// document of such a response. Since a rule only asks whether the markup
-/// holds each, the markers a document holds, each on a line of its own,
-/// classify as its whole markup does.
-pub(crate) fn markers(status: u16) -> Vec<&'static str> {
-    let mut markers: Vec<&'static str> = RULES
-        .iter()
-        .filter(|rule| rule.statuses.contains(&status))
-        .flat_map(|rule| {
-            rule.markers
-                .iter()
-                .flat_map(|group| group.iter())
-                .chain(rule.unless)
-        })
-        .copied()
-        .collect();
-    markers.sort_unstable();
-    markers.dedup();
-    markers
+/// Precomputed marker slice for one HTTP status code.
+type StatusMarkers = (u16, Box<[&'static str]>);
+
+/// Precomputed sorted, deduplicated marker slices indexed by HTTP status,
+/// built once from [`RULES`] so no navigation allocates or sorts (ADR 0140's
+/// C4, case C4-6).
+fn markers_by_status() -> &'static [StatusMarkers] {
+    static BY_STATUS: OnceLock<Vec<StatusMarkers>> = OnceLock::new();
+    BY_STATUS.get_or_init(|| {
+        let mut statuses: Vec<u16> = RULES
+            .iter()
+            .flat_map(|rule| rule.statuses.iter().copied())
+            .collect();
+        statuses.sort_unstable();
+        statuses.dedup();
+        statuses
+            .into_iter()
+            .filter_map(|status| {
+                let mut list: Vec<&'static str> = RULES
+                    .iter()
+                    .filter(|rule| rule.statuses.contains(&status))
+                    .flat_map(|rule| {
+                        rule.markers
+                            .iter()
+                            .flat_map(|group| group.iter())
+                            .chain(rule.unless)
+                    })
+                    .copied()
+                    .collect();
+                list.sort_unstable();
+                list.dedup();
+                (!list.is_empty()).then(|| (status, list.into_boxed_slice()))
+            })
+            .collect()
+    })
 }
 
-/// The Block cause of a response with `document`, if a rule decides one;
-/// none for the proxy's own answer.
-pub(crate) fn classify(response: &Response<'_>, document: &Document<'_>) -> Option<Classification> {
-    if response.party == Party::Proxy {
+/// The markers, lowercase, that the rules reading a response with `status`
+/// look for in its document, each once: empty when no rule reads the
+/// document of such a response. Borrowed from a static table built once
+/// from [`RULES`] (ADR 0140's C4, case C4-6). Since a rule only asks whether
+/// the markup holds each, the markers a document holds, each on a line of
+/// its own, classify as its whole markup does.
+pub(crate) fn markers(status: u16) -> &'static [&'static str] {
+    let table = markers_by_status();
+    table
+        .binary_search_by_key(&status, |(code, _)| *code)
+        .map_or(&[], |index| &table[index].1)
+}
+
+/// Classifies a response by iterating headers lazily without allocating an
+/// intermediate `Vec` or lowercasing headers/markup unless a matching rule
+/// inspects them (ADR 0140's C4, case C4-6).
+fn classify_headers<'a, I, F>(
+    status: u16,
+    headers: F,
+    party: Party,
+    markup: &'a str,
+) -> Option<Classification>
+where
+    I: Iterator<Item = (&'a str, &'a str)>,
+    F: Fn() -> I + Copy,
+{
+    if party == Party::Proxy {
         return None;
     }
-    let headers: Vec<(String, String)> = response
-        .headers
-        .iter()
-        .map(|(name, value)| (name.to_ascii_lowercase(), value.to_lowercase()))
-        .collect();
-    let markup = document.markup.to_lowercase();
+    let mut lowered_markup: Option<Cow<'a, str>> = None;
     RULES
         .iter()
-        .find_map(|rule| fire(rule, response.status, &headers, &markup))
+        .find_map(|rule| fire(rule, status, headers, markup, &mut lowered_markup))
 }
 
-/// `rule`'s classification of a response with `status`, the lowercased
-/// `headers` and the lowercased `markup`, if every group of its header
-/// markers has one in the headers, every group of its markers has one in
-/// the markup, and the markup holds none of what it is `unless`.
-fn fire(
+/// Whether `haystack` contains `needle` (which is lowercase ASCII in
+/// [`RULES`]) case-insensitively without allocating on ASCII input.
+fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        return haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()));
+    }
+    haystack.to_lowercase().contains(needle)
+}
+
+/// Returns `raw` lowercased, borrowing without allocation when `raw`
+/// already has no uppercase characters.
+fn lowercase_markup<'a, 'b>(raw: &'a str, cache: &'b mut Option<Cow<'a, str>>) -> &'b str {
+    let cow: &'b Cow<'a, str> = cache.get_or_insert_with(|| {
+        if raw.chars().any(char::is_uppercase) {
+            Cow::Owned(raw.to_lowercase())
+        } else {
+            Cow::Borrowed(raw)
+        }
+    });
+    cow.as_ref()
+}
+
+/// `rule`'s classification of a response with `status`, `headers` and
+/// `markup`, if every group of its header markers has one in the headers,
+/// every group of its markers has one in the markup, and the markup holds
+/// none of what it is `unless`.
+fn fire<'a, I, F>(
     rule: &Rule,
     status: u16,
-    headers: &[(String, String)],
-    markup: &str,
-) -> Option<Classification> {
-    if !rule.statuses.contains(&status) || rule.unless.iter().any(|text| markup.contains(text)) {
+    headers: F,
+    raw_markup: &'a str,
+    lowered_markup: &mut Option<Cow<'a, str>>,
+) -> Option<Classification>
+where
+    I: Iterator<Item = (&'a str, &'a str)>,
+    F: Fn() -> I,
+{
+    if !rule.statuses.contains(&status) {
         return None;
     }
-    let matched_headers = rule
-        .headers
-        .iter()
-        .map(|group| {
-            group.iter().copied().find(|marker| {
-                headers
-                    .iter()
-                    .any(|(name, value)| name == marker.name && value.contains(marker.value))
+    let matched_headers = if rule.headers.is_empty() {
+        Vec::new()
+    } else {
+        rule.headers
+            .iter()
+            .map(|group| {
+                group.iter().copied().find(|marker| {
+                    headers().any(|(name, value)| {
+                        name.eq_ignore_ascii_case(marker.name)
+                            && contains_case_insensitive(value, marker.value)
+                    })
+                })
             })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let markers = rule
-        .markers
-        .iter()
-        .map(|group| group.iter().copied().find(|marker| markup.contains(marker)))
-        .collect::<Option<Vec<_>>>()?;
+            .collect::<Option<Vec<_>>>()?
+    };
+    let matched_markers = if rule.markers.is_empty() && rule.unless.is_empty() {
+        Vec::new()
+    } else {
+        let markup = lowercase_markup(raw_markup, lowered_markup);
+        if rule.unless.iter().any(|text| markup.contains(text)) {
+            return None;
+        }
+        rule.markers
+            .iter()
+            .map(|group| group.iter().copied().find(|marker| markup.contains(marker)))
+            .collect::<Option<Vec<_>>>()?
+    };
     Some(Classification {
         cause: rule.cause.clone(),
         evidence: Evidence {
@@ -167,7 +232,7 @@ fn fire(
             license: rule.source.license(),
             status,
             headers: matched_headers,
-            markers,
+            markers: matched_markers,
         },
     })
 }

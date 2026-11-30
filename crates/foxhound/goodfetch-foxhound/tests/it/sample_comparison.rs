@@ -144,7 +144,7 @@ fn a_listing_whose_links_appear_only_after_script_enqueues_nothing_over_http_and
                     links.len(),
                 ));
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -221,7 +221,7 @@ fn a_samples_discarded_http_run_teaches_the_frontier_nothing() {
                 .matches("<li class=\"item\">")
                 .count();
             push(inside, handle, &json!({ "items": items }));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let read = engine.call(
@@ -320,7 +320,7 @@ fn records_that_differ_only_in_whitespace_match_and_the_browsers_run_commits_eit
                 json!({ "path": path, "tier": handle["tier"] })
             };
             push(inside, handle, &data);
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -383,7 +383,8 @@ fn a_script_redirect_keeps_the_label_on_the_browser() {
                 &json!({ "page_id": handle["page_id"], "state": "load" }),
             );
             assert!(waited.get("result").is_some(), "{waited}");
-            json!({ "result": { "records": [{ "dataset": "pages", "data": { "moved": true } }] } })
+            inside.push(handle, "pages", json!({ "moved": true }));
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -433,7 +434,7 @@ fn a_sample_count_below_three_is_a_weakened_control() {
             &proving_ground,
             &json!({ "fetch": { "tier": "auto", "http_from": "browser", "sample": { "count": 1 } } }),
         ),
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     assert!(engine.finished());
 
@@ -501,7 +502,7 @@ fn a_choice_that_served_its_requests_is_sampled_again() {
         ),
         &mut |_, handle| {
             attempts.push(handle["attempt"].clone());
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -569,7 +570,7 @@ fn block_resources_on_a_crawls_start_holds_on_every_browser_run_of_a_sample(
                 "browser": { "block_resources": ["image", "font"] },
             }),
         ),
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     assert!(engine.finished());
 
@@ -658,7 +659,7 @@ fn a_page_that_needs_an_ad_script_keeps_blocking_off_for_its_label() {
                     "text": text,
                 }),
             );
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -749,7 +750,7 @@ fn a_page_whose_blocked_ads_do_not_change_results_keeps_blocking_on() {
                     "text": text,
                 }),
             );
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -806,7 +807,7 @@ fn a_declared_total_mismatch_invalidates_the_learned_tier_and_samples_the_next_r
             // Request 3 declares a total of 2 while only 1 Record was staged,
             // invalidating the learned tier so request 4 samples again.
             let expected = if url.ends_with("/products/3") { 2 } else { 1 };
-            json!({ "result": { "records": [], "expected_records": expected } })
+            json!({ "result": { "expected_records": expected } })
         },
     );
     assert!(engine.finished());
@@ -869,7 +870,7 @@ fn a_forced_http_tier_still_takes_one_browser_wall_probe_and_blocks_walled_domai
         ),
         &mut |_, _| {
             handled += 1;
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let outcomes_reply = engine.call(
@@ -959,7 +960,7 @@ fn a_forced_http_tier_proceeds_when_consent_domains_accepts_the_wall() {
         ),
         &mut |_, handle| {
             tiers_seen.push(handle["tier"].clone());
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -1007,7 +1008,7 @@ fn a_forced_http_tier_without_an_installed_browser_records_no_wall_test_in_prove
                 "site_preferences": { "respect_robots_txt": false },
             }),
         ),
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     assert!(engine.finished());
 

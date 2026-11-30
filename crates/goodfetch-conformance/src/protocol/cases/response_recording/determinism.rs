@@ -238,7 +238,7 @@ fn start_replay_with_live_host(
     live_host: &str,
     path: &Path,
 ) -> Result<Value, Gone> {
-    let mut settings = site.mapped(&json!({}), connection.acts_for_model());
+    let mut settings = site.mapped(&json!({}), connection);
     let live_addr = settings["network"]["resolve"][live_host].clone();
     settings["network"]["resolve"] = json!({ live_host: live_addr });
     let id = connection.request(

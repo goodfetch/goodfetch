@@ -98,7 +98,7 @@ fn crawl(
     checks: &mut Checks,
 ) -> Result<Option<Crawled>, Gone> {
     settings["fetch"]["tier"] = json!("http");
-    let settings = site.mapped(&settings, connection.acts_for_model());
+    let settings = site.mapped(&settings, connection);
     let id = connection.request(
         CRAWL_START,
         &json!({
@@ -140,7 +140,7 @@ fn crawl(
                 .unwrap_or_default()
                 .to_owned(),
         ));
-        connection.reply(&message["id"], &json!({ "records": [] }))?;
+        connection.reply(&message["id"], &json!({}))?;
     }
     let mut outcomes = Vec::new();
     let mut after: Option<u64> = None;
@@ -572,7 +572,7 @@ pub(super) fn refused_hops(
             },
             "egress": { "blocked_domains": ["bücher.test"] },
         }),
-        connection.acts_for_model(),
+        connection,
     );
     handled_page(connection, run_id, &control, &settings, checks)?;
     let urls: Vec<&str> = refused.iter().map(|(url, _)| url.as_str()).collect();
@@ -660,7 +660,7 @@ fn handled_page(
             .as_str()
             .is_some_and(|url| url.ends_with("/redirect/hops/0")),
     );
-    connection.reply(&handle["id"], &json!({ "records": [] }))?;
+    connection.reply(&handle["id"], &json!({}))?;
     Ok(())
 }
 
@@ -891,7 +891,7 @@ pub(super) fn redirect_authorization(
     let major = home.and_then(|home| walls::major_of(home, first));
     let authority = checks.needs(
         "the Proving ground serves its certificate authority",
-        site.proving_ground.certificate_authority(),
+        site.certificate_authority(),
     );
     let (Some(major), Some(authority)) = (major, authority) else {
         checks.check(
@@ -942,7 +942,7 @@ fn auth_redirect_settings(connection: &Connection, site: &Site) -> Value {
                 }
             }
         }),
-        connection.acts_for_model(),
+        connection,
     );
     if let Some(addr) = settings["network"]["resolve"][HOST].clone().as_array() {
         settings["network"]["resolve"][OTHER_HOST] = Value::Array(addr.clone());
@@ -1008,7 +1008,7 @@ fn run_redirect_authorization(
                 .unwrap_or_default()
                 .to_owned(),
         );
-        connection.reply(&message["id"], &json!({ "records": [] }))?;
+        connection.reply(&message["id"], &json!({}))?;
     }
     let finish = connection.request(RUN_FINISH.name, &json!({ "run_id": run_id }))?;
     let finished = connection.answer(finish)?.message;

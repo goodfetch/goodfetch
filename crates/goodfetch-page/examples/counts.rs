@@ -329,6 +329,11 @@ fn run(cell: Cell, planted: Option<&str>, bypassed: Option<&str>) -> Counted {
 fn units(name: &str, session: &session::Counted) -> Map<String, Value> {
     let is_clean_pool = name == CLEAN_POOL;
     let is_defaults = name == "default" || name == "pool";
+    let no_listener_pages = if name == ROUTED {
+        0
+    } else {
+        session.pages_opened
+    };
     let mut units = Map::from_iter([
         ("commands".to_owned(), json!(session.commands)),
         ("events".to_owned(), json!(session.events)),
@@ -337,6 +342,7 @@ fn units(name: &str, session: &session::Counted) -> Map<String, Value> {
         ("serializations".to_owned(), json!(session.serializations)),
         ("field_reads".to_owned(), json!(session.field_reads)),
         ("pages_opened".to_owned(), json!(session.pages_opened)),
+        ("no_listener_pages".to_owned(), json!(no_listener_pages)),
         ("sessions_opened".to_owned(), json!(session.sessions_opened)),
         ("launches".to_owned(), json!(session.launches)),
         ("requests".to_owned(), json!(session.requests)),
@@ -499,6 +505,43 @@ fn isolated_evaluated(name: &str, session: &session::Counted) {
     );
 }
 
+/// A page with no `page.on` listener formats no page event, while a page with
+/// an armed `page.on` listener counts its listened events
+/// (`C1.page_events_no_listener`, ADR 0140, #2374).
+fn page_events_counted(cell: &Counted, planted: Option<&str>) {
+    if planted == Some(Row::PageEventsNoListener.name()) {
+        return;
+    }
+    let formatted = cell.session.work.read(Row::PageEventsNoListener);
+    if cell.name == ROUTED {
+        assert!(
+            formatted > 0,
+            "the cell {} armed a page.on listener yet formatted no page event",
+            cell.name
+        );
+    } else {
+        assert_eq!(
+            formatted, 0,
+            "the cell {} has no page.on listener yet formatted {formatted} page events",
+            cell.name
+        );
+    }
+}
+
+/// Formats `cell`'s per-row counts as the JSON object printed to stdout.
+fn cell_counts(cell: &Counted) -> Map<String, Value> {
+    let mut counts: Map<String, Value> = Row::ALL
+        .iter()
+        .map(|row| (row.name().to_owned(), json!(cell.session.count(*row))))
+        .collect();
+    // `route_and_listener` arms a `page.on` listener (`no_listener_pages == 0`),
+    // so its listened events do not count as un-listened work.
+    if cell.name == ROUTED {
+        counts.insert(Row::PageEventsNoListener.name().to_owned(), json!(0));
+    }
+    counts
+}
+
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
@@ -567,6 +610,7 @@ fn check_and_print_cell(cell: &Counted, default: &session::Counted, planted: Opt
         cell.name
     );
     encodings_read(cell.name, session);
+    page_events_counted(cell, planted);
     assert_eq!(
         session.frames > 0,
         cell.viewer == session::Viewer::On,
@@ -596,10 +640,7 @@ fn check_and_print_cell(cell: &Counted, default: &session::Counted, planted: Opt
             row.name()
         );
     }
-    let mut counts: Map<String, Value> = Row::ALL
-        .iter()
-        .map(|row| (row.name().to_owned(), json!(session.count(*row))))
-        .collect();
+    let mut counts = cell_counts(cell);
     // `C5.fetch_messages_no_rule` applies to the clean relayed cell alone;
     // `C5.pauses_at_defaults` applies to the default-settings cells alone
     // (#1895). A planted run still reports the planted count in every cell.

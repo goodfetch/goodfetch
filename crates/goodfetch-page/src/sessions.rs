@@ -148,7 +148,7 @@ use crate::page_owner::{PageOwner, PageOwners};
 use crate::page_value::{HandlerPages, HeldPlace, PageValue, PooledSession};
 use crate::pool::{BrowserPlacement, InBrowser, LocalFailure, Placement, Pool, Seat};
 use crate::proxy::{self, Opening, SessionProxy};
-use crate::recovery::Checking;
+use crate::recovery::{Checking, Declared};
 use crate::trace;
 
 /// What the page crate adds to every run file: each Session the Run opened,
@@ -323,6 +323,9 @@ struct Session {
     seat: Seat,
     /// Its own settings, which its pages take over the Run's.
     settings: Values,
+    /// Its compiled Page check (`session.page_check`), compiled once when the
+    /// Session opens so every page and navigation reuses it (ADR 0140's C4).
+    page_check: Option<Arc<Declared>>,
     /// Where it is, through its table.
     life: SessionLife,
     /// Its one proxy, if it has one.
@@ -1020,6 +1023,7 @@ impl Sessions {
         let settings = self
             .session_settings_for(&run, &params.settings, context)
             .await?;
+        let page_check = Declared::of(&run.identity, &settings)?.map(Arc::new);
         let browser_family = BrowserFamily::of(named.as_ref().map(|n| &n.source));
         let (identity, mut emulation) =
             session_plans(&settings, &run.identity, named.as_ref(), context)?;
@@ -1164,6 +1168,7 @@ impl Sessions {
                 position,
                 seat,
                 settings: settings.clone(),
+                page_check,
                 life: life.clone(),
                 proxy,
                 egress_marked: OnceCell::new(),
@@ -1402,6 +1407,7 @@ impl Sessions {
             source_of(borrowed),
             borrowed.map_or("launched", |target| target.source_kind),
         )?;
+        let page_check = Declared::of(&run.identity, own)?.map(Arc::new);
         let signing = open_signing(run, identity.signing.as_ref(), context).await?;
         let seed = match source.saved_identity() {
             Some(saved) => saved.identity_seed,
@@ -1538,6 +1544,7 @@ impl Sessions {
             position,
             seat,
             settings: own.clone(),
+            page_check,
             life: SessionLife::new(session.clone(), attributes, SessionState::Open),
             proxy,
             egress_marked: OnceCell::new(),
@@ -1723,6 +1730,7 @@ impl Sessions {
 
         let settings = own_settings(&Map::new(), &run, context)?;
         no_certificate_exception_on(&run, &settings, Source::Borrowed, "client_browser")?;
+        let page_check = Declared::of(&run.identity, &settings)?.map(Arc::new);
         let owner = run.identity.owner().child();
         let (position, session, life, open) = {
             let mut state = self.state.lock().await;
@@ -1766,6 +1774,7 @@ impl Sessions {
                 position,
                 seat,
                 settings,
+                page_check,
                 life: life.clone(),
                 proxy: None,
                 egress_marked: OnceCell::new(),
@@ -3650,6 +3659,10 @@ async fn reopened_session(
             named_source(run, None, context)
                 .and_then(|named| reimportable_source(&named.source, named.layer))
         });
+    let (page_check, reopen_failed) = match Declared::of(&run.identity, &settings) {
+        Ok(check) => (check.map(Arc::new), reopen_failed),
+        Err(error) => (None, reopen_failed.or(Some(error))),
+    };
     warn_gpc(run, &session, gpc).await;
     Ok(Session {
         pages: HeldPages::owned(owner.state_owner()),
@@ -3658,6 +3671,7 @@ async fn reopened_session(
         position,
         seat,
         settings,
+        page_check,
         life: SessionLife::new(session, attributes, SessionState::Open),
         proxy,
         egress_marked: OnceCell::new(),

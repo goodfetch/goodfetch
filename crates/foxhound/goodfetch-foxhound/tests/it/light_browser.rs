@@ -146,7 +146,8 @@ fn a_label_whose_sample_matches_chromes_runs_on_lightpanda_and_one_that_differs_
                 handle["tier"].clone(),
                 data.clone(),
             ));
-            json!({ "result": { "records": [{ "dataset": "pages", "data": { "read": data } }] } })
+            inside.push(handle, "pages", json!({ "read": data }));
+            json!({ "result": {} })
         },
     );
     let observations = proving_ground.observations().unwrap();
@@ -264,7 +265,12 @@ fn a_call_the_light_browser_cannot_serve_escalates_under_auto_and_fails_when_for
                     return json!({ "error": reply["error"] });
                 }
             }
-            json!({ "result": { "records": [{ "dataset": "pages", "data": { "items": texts(&html, "<li class=\"item\">") } }] } })
+            inside.push(
+                handle,
+                "pages",
+                json!({ "items": texts(&html, "<li class=\"item\">") }),
+            );
+            json!({ "result": {} })
         },
     );
 
@@ -293,7 +299,7 @@ fn a_call_the_light_browser_cannot_serve_escalates_under_auto_and_fails_when_for
                 click["error"]["data"]["code"].clone(),
                 click["error"]["data"]["call"].clone(),
             ));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -451,7 +457,12 @@ fn a_post_crawl_request_on_a_label_learned_onto_the_light_browser_escalates_to_t
                 path_of(handle["crawl_request"]["url"].as_str().unwrap()),
                 handle["tier"].clone(),
             ));
-            json!({ "result": { "records": [{ "dataset": "pages", "data": { "items": texts(&html, "<li class=\"item\">") } }] } })
+            inside.push(
+                handle,
+                "pages",
+                json!({ "items": texts(&html, "<li class=\"item\">") }),
+            );
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -572,7 +583,8 @@ fn rows_handler(
         let number: usize = url.rsplit('/').next().unwrap().parse().unwrap();
         let Some(row) = number.checked_sub(first).and_then(|index| ROWS.get(index)) else {
             let items = texts(&raw_html(inside, handle), "<li class=\"item\">");
-            return json!({ "result": { "records": [{ "dataset": "pages", "data": { "items": items } }] } });
+            inside.push(handle, "pages", json!({ "items": items }));
+            return json!({ "result": {} });
         };
         let products = url.replace(&format!("/blog/{number}"), "/products/1");
         let (method, params, part) = row_call(row, &handle["page_id"], &products);
@@ -584,7 +596,7 @@ fn rows_handler(
         if answer == "browser_required" || answer == "attempt_ended" {
             json!({ "error": reply["error"] })
         } else {
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         }
     }
 }
@@ -775,7 +787,7 @@ fn a_run_allowing_the_light_browser_beside_a_proxy_fails_its_start() {
             .expect("the engine closed before the Run ended");
         if message["method"] == "crawl_request.handle" {
             engine.send(&json!({
-                "jsonrpc": "2.0", "id": message["id"], "result": { "records": [] },
+                "jsonrpc": "2.0", "id": message["id"], "result": {},
             }));
         } else if message["id"] == "start" {
             if message.get("error").is_some() {
@@ -852,7 +864,7 @@ fn run_light_https(
         &seeds,
         &json!({ "page": {} }),
         &settings,
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     let outcomes = engine.call(
         "outcomes",
@@ -1000,7 +1012,7 @@ fn the_light_browser_bridge_refuses_a_scripts_cross_host_fetch_while_serving_the
         &mut |inside, handle| {
             let html = raw_html(inside, handle);
             handled.push((handle["tier"].clone(), html));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let observations = proving_ground.observations().unwrap();
@@ -1108,7 +1120,7 @@ fn a_forced_light_browser_serves_evaluate_wait_for_function_and_reload_on_one_pr
                 reloaded["result"]["response"]["status"].clone(),
                 eval_after["result"]["value"].clone(),
             ));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let received = proving_ground.received_requests().unwrap();
@@ -1216,7 +1228,7 @@ fn light_browser_gates_redirects_and_recovers_its_page_slot_after_lease_cancella
                 continue;
             }
             engine.send(&json!({
-                "jsonrpc": "2.0", "id": message["id"], "result": { "records": [] },
+                "jsonrpc": "2.0", "id": message["id"], "result": {},
             }));
         }
     }

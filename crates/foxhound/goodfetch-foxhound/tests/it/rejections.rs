@@ -147,7 +147,7 @@ fn a_record_the_engine_rejects_enters_its_datasets_rejection_table_numbered_with
             } else {
                 refusals.push(push(inside, handle, "books", &untitled));
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let books = rejected(&mut engine, "rejecting", "books", None);
@@ -264,7 +264,7 @@ fn a_read_through_a_number_ends_there_even_while_its_run_is_live() {
                 past_last["result"]["ended"].clone(),
             ));
             push(inside, handle, "notes", &json!({ "n": 1 }));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let mut bounded = json!({ "run_id": "bounded", "dataset": "notes", "through": 1 });
@@ -348,7 +348,7 @@ fn the_rejection_table_is_read_after_a_number_and_holds_only_the_committing_atte
             for n in 1..=2 {
                 push(inside, handle, "notes", &unkeyed(handle, n));
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let all = rejected(&mut engine, "resumed", "notes", None);

@@ -281,6 +281,12 @@ impl Browser {
     /// A browser no Run holds, over `connection`, under the timeouts'
     /// declared defaults, as a test plays one in process.
     fn played(connection: Connection) -> Self {
+        Self::played_on(connection, CountedWork::default())
+    }
+
+    /// As [`Self::played`], sharing `work` with the played connection so
+    /// `PageDriver::work` sees CDP-layer counts alongside page-layer counts.
+    fn played_on(connection: Connection, work: CountedWork) -> Self {
         Self {
             connection,
             exit: watch::channel(None).1,
@@ -302,7 +308,7 @@ impl Browser {
                 action: Deadline::declared(&TIMEOUT_ACTION),
                 close: Deadline::declared(&TIMEOUT_CLOSE),
             }),
-            work: CountedWork::default(),
+            work,
         }
     }
 }
@@ -314,7 +320,12 @@ impl PageDriver {
     /// `connection`, as a test plays one in process: its reader is read
     /// once the test runs [`PageDriver::reading`].
     pub(crate) fn played(connection: Connection) -> Self {
-        let browser = Browser::played(connection);
+        Self::played_on(connection, CountedWork::default())
+    }
+
+    /// As [`Self::played`], sharing `work` with the played connection.
+    pub(crate) fn played_on(connection: Connection, work: CountedWork) -> Self {
+        let browser = Browser::played_on(connection, work);
         let session = TargetSession(replay::SESSION.to_owned());
         Self::new(
             browser,
@@ -2185,6 +2196,21 @@ impl PageDriver {
         if let Some(gate) = self.value().gate() {
             gate.sending(url).await;
         }
+    }
+
+    /// Tells the page's navigation gate that a request to `url` it
+    /// admitted answered `latency` after it was sent
+    /// ([`page_value::NavigationGate::answered`]); nothing on a page with no
+    /// gate.
+    pub(crate) async fn answered(&self, url: &str, latency: Duration) {
+        if let Some(gate) = self.value().gate() {
+            gate.answered(url, latency).await;
+        }
+    }
+
+    /// The Run's clock attached to this page when carrying a value.
+    pub(crate) fn clock(&self) -> Option<Clock> {
+        self.waits.as_ref().map(|waits| waits.clock())
     }
 
     /// A Permit for one hop of a navigation through its Session's proxy,

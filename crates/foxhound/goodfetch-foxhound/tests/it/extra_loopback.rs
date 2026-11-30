@@ -26,7 +26,7 @@ use goodfetch_test_support::{
 use serde_json::{Value, json};
 
 use crate::attached_with;
-use crate::frontier::{crawl_declaring, crawl_with};
+use crate::frontier::{Inside, crawl_declaring, crawl_with};
 
 /// The Proving ground's seed.
 const SEED: u64 = 682;
@@ -95,7 +95,7 @@ fn ip(text: &str) -> IpAddr {
 
 /// A handler's answer: the Error code `blocked` with `ip_block` for a page
 /// whose path is in `blocked`, else a Record naming the page.
-fn answer(params: &Value, blocked: &[&str]) -> Value {
+fn answer(inside: &mut Inside<'_>, params: &Value, blocked: &[&str]) -> Value {
     let url = params["crawl_request"]["url"].as_str().unwrap();
     if blocked.iter().any(|path| url.ends_with(path)) {
         json!({ "error": {
@@ -104,7 +104,8 @@ fn answer(params: &Value, blocked: &[&str]) -> Value {
             "data": { "code": "blocked", "retryable": false, "cause": "ip_block" },
         } })
     } else {
-        json!({ "result": { "records": [{ "dataset": "pages", "data": { "url": url } }] } })
+        inside.push(params, "pages", json!({ "url": url }));
+        json!({ "result": {} })
     }
 }
 
@@ -132,7 +133,7 @@ fn a_crawl_reaches_the_site_from_its_sessions_local_addresses() {
         "spread",
         &seeds,
         &settings,
-        &mut |_, handle| answer(handle, &[]),
+        &mut |inside, handle| answer(inside, handle, &[]),
     );
     let observations = proving_ground.observations().unwrap();
     assert!(engine.finished());
@@ -181,7 +182,7 @@ fn a_replacement_after_a_block_reaches_the_site_from_an_unblocked_block() {
         "outside",
         &seeds(&["/consistency/1", "/consistency/2", "/version"]),
         &settings(&proving_ground, &["127.0.0.2", "127.0.0.3", "127.0.0.4"]),
-        &mut |_, handle| answer(handle, &["/consistency/1"]),
+        &mut |inside, handle| answer(inside, handle, &["/consistency/1"]),
     );
     let first = proving_ground.observations().unwrap();
     let within = crawl_with(
@@ -189,7 +190,7 @@ fn a_replacement_after_a_block_reaches_the_site_from_an_unblocked_block() {
         "within",
         &seeds(&["/probe", "/cdp-probe", "/identity"]),
         &settings(&proving_ground, &["127.0.0.5", "127.0.0.8"]),
-        &mut |_, handle| answer(handle, &["/probe", "/cdp-probe"]),
+        &mut |inside, handle| answer(inside, handle, &["/probe", "/cdp-probe"]),
     );
     let second = proving_ground.observations().unwrap();
     assert!(engine.finished());
@@ -269,7 +270,7 @@ fn a_run_that_sets_a_proxy_reaches_the_site_only_through_it_a_replacement_from_a
         "proxied",
         &seeds,
         &settings,
-        &mut |_, handle| answer(handle, &["/consistency/1"]),
+        &mut |inside, handle| answer(inside, handle, &["/consistency/1"]),
     );
     let observations = proving_ground.observations().unwrap();
     assert!(engine.finished());
@@ -347,7 +348,7 @@ fn a_replacement_on_the_browser_tier_reaches_the_site_from_the_pools_unblocked_a
             "browser": { "settings": { "fetch": { "tier": "browser" } } },
         }),
         &settings,
-        &mut |_, handle| answer(handle, &["/consistency/1"]),
+        &mut |inside, handle| answer(inside, handle, &["/consistency/1"]),
     );
     let observations = proving_ground.observations().unwrap();
     assert!(engine.finished());
@@ -398,8 +399,9 @@ fn a_crawl_whose_blocks_retire_sessions_drops_closed_local_transports_and_bounds
         "retire-transports",
         &seeds,
         &settings,
-        &mut |_, handle| {
+        &mut |inside, handle| {
             answer(
+                inside,
                 handle,
                 &["/consistency/1", "/consistency/2", "/version", "/probe"],
             )
@@ -499,7 +501,10 @@ fn a_light_browser_crawl_sends_every_bridge_connection_from_the_sessions_local_a
         "light-local-address",
         &seeds,
         &settings,
-        &mut |_, _| json!({ "result": { "records": [{ "dataset": "pages", "data": { "ok": true } }] } }),
+        &mut |inside, handle| {
+            inside.push(handle, "pages", json!({ "ok": true }));
+            json!({ "result": {} })
+        },
     );
     let observations = proving_ground.observations().unwrap();
     assert!(engine.finished());

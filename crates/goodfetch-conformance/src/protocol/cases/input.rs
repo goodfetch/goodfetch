@@ -8,7 +8,6 @@
 
 use std::time::Duration;
 
-use goodfetch_protocol::journey::TaskId;
 use goodfetch_protocol::page::functions::PAGE_EVALUATE;
 use goodfetch_protocol::page::input::{
     PAGE_KEYBOARD_DOWN, PAGE_KEYBOARD_INSERT_TEXT, PAGE_KEYBOARD_PRESS, PAGE_KEYBOARD_TYPE,
@@ -22,7 +21,6 @@ use serde_json::{Value, json};
 use super::{Checks, Site, finish_run, new_page, poll, run_trace, start_run};
 use crate::protocol::connection::{Connection, Gone};
 use crate::protocol::target::EngineTarget;
-use crate::proving_ground::Submission;
 
 /// How long the oracle is asked again for the canvas stroke Effect posted
 /// after `pointerup`.
@@ -235,17 +233,11 @@ fn draw_canvas_stroke(
         "start": colours["start"],
         "end": colours["end"],
     });
-    let id = TaskId::try_from(task.to_owned()).expect("invariant: valid task ID");
     let verified = poll::try_until(
         EFFECT_WAIT,
         Duration::from_millis(100),
         || {
-            site.proving_ground
-                .judge(&Submission {
-                    task: &id,
-                    status: "success",
-                    records: std::slice::from_ref(&record),
-                })
+            site.judge(task, "success", std::slice::from_ref(&record))
                 .map(|answer| answer.outcome)
         },
         |outcome| *outcome == OracleOutcome::Verified,

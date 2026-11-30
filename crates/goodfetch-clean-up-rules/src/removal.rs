@@ -99,6 +99,27 @@ struct Rule<K> {
     kind: K,
 }
 
+impl Rule<Procedural> {
+    /// About how many bytes this procedural rule holds.
+    fn bytes(&self) -> usize {
+        size_of::<Self>() + self.name.capacity() + self.kind.bytes()
+    }
+
+    /// The elements this procedural rule matches under `root`, each paired
+    /// with its rule text and list.
+    fn matches<'a, 'd>(
+        &'a self,
+        root: NodeRef<'d>,
+    ) -> impl Iterator<Item = (NodeRef<'d>, &'a str, List)> + 'a
+    where
+        'd: 'a,
+    {
+        matches(&root, &self.kind)
+            .into_iter()
+            .map(move |node| (node, self.name.as_str(), self.list))
+    }
+}
+
 /// A procedural rule's operators, in order.
 struct Procedural(Vec<Step>);
 
@@ -154,12 +175,7 @@ pub fn remove(document: &ParsedHtml, url: &str, rules: Rules<'_>, work: &Counted
         });
     let roots = roots(document, work);
     let page = class_and_id_rules(rules.lists, &host, &roots, &selector);
-    if host.generic.is_empty()
-        && !host.applies_removal_generic()
-        && host.rules.is_empty()
-        && page.rules.is_empty()
-        && host.procedural.is_empty()
-    {
+    if host.is_empty() && page.rules.is_empty() {
         return Removal::default();
     }
     let sources = Sources {
@@ -196,7 +212,7 @@ pub fn remove(document: &ParsedHtml, url: &str, rules: Rules<'_>, work: &Counted
                             let matcher = match *at {
                                 At::Generic(at) => generic.matcher(at, selector),
                                 At::RemovalGeneric(at) => removal_generic.matcher(at, selector),
-                                At::Host(at) => host.rules[at].matcher.as_ref(),
+                                At::Host(at) => host.matcher(at),
                                 At::Page(at) => page.rules[at].kind.as_ref(),
                             }?;
                             tests += 1;
@@ -207,12 +223,8 @@ pub fn remove(document: &ParsedHtml, url: &str, rules: Rules<'_>, work: &Counted
                 Some((node, rule, list))
             })
             .collect();
-        tests += host.procedural.len() as u64;
-        let procedurally = host.procedural.iter().flat_map(|rule| {
-            matches(root, &rule.kind)
-                .into_iter()
-                .map(|node| (node, rule.name.as_str(), rule.list))
-        });
+        let (procedural_tests, procedurally) = host.match_procedural(root);
+        tests += procedural_tests;
         for (node, rule, list) in found.into_iter().chain(procedurally) {
             if gone_with_an_ancestor(&node, &gone) {
                 continue;
@@ -252,28 +264,9 @@ fn class_and_id_rules(
     roots: &[(NodeRef<'_>, Option<NodeRef<'_>>)],
     selector: &impl Fn(&str) -> Option<Matcher>,
 ) -> ClassAndIdRules {
-    let mut rules: Vec<(String, List)> = Vec::new();
-    if !host.exceptions.is_empty() {
-        let (classes, ids) = classes_and_ids(roots.iter().map(|(root, _)| root));
-        for (list, live_cid, rem_cid, exceptions) in &host.exceptions {
-            if *live_cid && let Some(engine) = lists.engine_of(*list) {
-                rules.extend(
-                    engine
-                        .hidden_class_id_selectors(classes.iter(), ids.iter(), exceptions)
-                        .into_iter()
-                        .map(|selector| (selector, *list)),
-                );
-            }
-            if *rem_cid && let Some(extra) = lists.removal_only(*list) {
-                rules.extend(
-                    extra
-                        .hidden_class_id_selectors(classes.iter(), ids.iter(), exceptions)
-                        .into_iter()
-                        .map(|selector| (selector, *list)),
-                );
-            }
-        }
-    }
+    let mut rules = host.class_and_id_selectors(lists, || {
+        classes_and_ids(roots.iter().map(|(root, _)| root))
+    });
     rules.sort_unstable();
     rules.dedup_by(|later, earlier| later.0 == earlier.0);
     let rules: Vec<Rule<Option<Matcher>>> = rules
@@ -313,7 +306,7 @@ impl<'r> Sources<'r> {
         match at {
             At::Generic(at) => self.generic.rule(at).0,
             At::RemovalGeneric(at) => self.removal_generic.rule(at).0,
-            At::Host(at) => &self.host.rules[at].selector,
+            At::Host(at) => self.host.selector(at),
             At::Page(at) => &self.page.rules[at].name,
         }
     }
@@ -343,28 +336,18 @@ impl Candidates {
             page,
         } = sources;
         self.all.clear();
-        if !host.generic.is_empty() {
-            generic.index().candidates(node, &mut self.generic);
-            self.all.extend(self.generic.iter().filter_map(|at| {
-                let list = host.generic_list(*at, generic.rule(*at).1)?;
-                Some((At::Generic(*at), list, 0))
-            }));
-        }
-        if host.applies_removal_generic() {
-            removal_generic
-                .index()
-                .candidates(node, &mut self.removal_generic);
-            self.all
-                .extend(self.removal_generic.iter().filter_map(|at| {
-                    let list = host.removal_generic_list(*at, removal_generic.rule(*at).1)?;
-                    Some((At::RemovalGeneric(*at), list, 0))
-                }));
-        }
-        host.index.candidates(node, &mut self.host);
-        self.all.extend(self.host.iter().map(|at| {
-            let rule = &host.rules[*at];
-            (At::Host(*at), rule.list, rule.rank)
-        }));
+        self.all.extend(
+            host.generic_candidates(generic, node, &mut self.generic)
+                .map(|(at, list)| (At::Generic(at), list, 0)),
+        );
+        self.all.extend(
+            host.removal_generic_candidates(removal_generic, node, &mut self.removal_generic)
+                .map(|(at, list)| (At::RemovalGeneric(at), list, 0)),
+        );
+        self.all.extend(
+            host.candidates(node, &mut self.host)
+                .map(|(at, list, rank)| (At::Host(at), list, rank)),
+        );
         page.index.candidates(node, &mut self.page);
         self.all.extend(
             self.page

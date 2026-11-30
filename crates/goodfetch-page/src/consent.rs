@@ -396,16 +396,13 @@ async fn attach(
 /// Starts the runner in the guard's world of `frame`'s new document on
 /// `session`, the document of `loader`, once its binding is there.
 async fn begin(shared: &Shared, session: &TargetSession, frame: String, loader: String) {
-    let made = shared
-        .cdp
-        .isolated_world((session, &frame), GUARD_WORLD)
-        .await;
+    let made = shared.cdp.guard_world_on((session, &frame)).await;
     let Ok(context) = made else { return };
     shared
         .frames
         .lock()
         .await
-        .document(session, frame, context, loader);
+        .document(session, frame.clone(), context, loader);
     if shared
         .cdp
         .bind(session, BINDING, GUARD_WORLD)
@@ -424,10 +421,16 @@ async fn begin(shared: &Shared, session: &TargetSession, frame: String, loader: 
         .counted_work()
         .count(Row::NavigationDetectionReads);
     let driver = &shared.driver;
-    if let Ok(Value::String(started)) = driver.call_in(session, context, START, options).await
-        && started == "absent"
-    {
-        tracing::debug!("a document's guard world never ran the Consent prompt runner's bundle");
+    match driver.call_in(session, context, START, options).await {
+        Ok(Value::String(started)) if started == "absent" => {
+            tracing::debug!(
+                "a document's guard world never ran the Consent prompt runner's bundle"
+            );
+        }
+        Err(unanswered) if unanswered.is_world_gone() => {
+            shared.cdp.forget_guard_world_on((session, &frame), context);
+        }
+        _ => {}
     }
 }
 

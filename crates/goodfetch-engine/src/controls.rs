@@ -185,6 +185,7 @@ impl SwitchedOff {
                 Recorded::As { kind, built_in } => {
                     let default = built_in();
                     tracing::warn!(
+                        target: "goodfetch::controls",
                         run_id = %run_id,
                         setting = %switched.key,
                         layer = switched.layer.as_str(),
@@ -203,6 +204,7 @@ impl SwitchedOff {
                 }
                 Recorded::Switch => {
                     tracing::warn!(
+                        target: "goodfetch::controls",
                         run_id = %run_id,
                         setting = %switched.key,
                         layer = switched.layer.as_str(),

@@ -540,13 +540,13 @@ async fn attempt(
             let grace = remaining.saturating_add(CHECK_GRACE);
             tokio::select! {
                 biased;
-                res = budget.track(turn.check(&GUARD_BUNDLE, CALL_CHECK, argument)) => Some(res),
+                res = budget.track(turn.check::<_, Seen>(&GUARD_BUNDLE, CALL_CHECK, &argument)) => Some(res),
                 () = sleep_window(clock, progress.as_ref(), grace) => None,
             }
         } else {
             Some(
                 budget
-                    .track(turn.check(&GUARD_BUNDLE, CALL_CHECK, argument))
+                    .track(turn.check::<_, Seen>(&GUARD_BUNDLE, CALL_CHECK, &argument))
                     .await,
             )
         };
@@ -554,10 +554,11 @@ async fn attempt(
             return Err(deadline_error(&request, last, budget.spent()));
         };
         let seen = match check_result {
-            Ok(value) => {
+            Ok(Some(seen)) => {
                 answered_any = true;
-                Seen::read(&value).map_err(|error| unreadable(&value, &error))?
+                seen
             }
+            Ok(None) => return Err(no_value()),
             Err(Unanswered::WorldGone) => continue,
             Err(Unanswered::Failed(error)) => return Err(error),
         };
@@ -909,18 +910,18 @@ pub(crate) async fn check_element(
     let Ok(bundle) = element_bundle(page, element).await else {
         return Readiness::Gone;
     };
-    let Ok(value) = page
+    let Ok(Some(seen)) = page
         .counting(Row::ActionCheckCommands)
-        .call_handle_in(element.session, &bundle, CALL_CHECK, &argument, true)
+        .call_handle_in_typed::<_, Seen>(element.session, &bundle, CALL_CHECK, &argument, true)
         .await
     else {
         page.worlds()
             .forget_guard(&element.session.0, element.frame, element.context);
         return Readiness::Gone;
     };
-    match Seen::read(&value) {
-        Ok(Seen::Armed { x, y, .. }) => Readiness::Ready { x, y },
-        Ok(Seen::Waiting { .. }) => Readiness::Waiting,
+    match seen {
+        Seen::Armed { x, y, .. } => Readiness::Ready { x, y },
+        Seen::Waiting { .. } => Readiness::Waiting,
         _ => Readiness::Gone,
     }
 }
@@ -935,16 +936,16 @@ pub(crate) async fn landed_on(page: &PageDriver, element: &Element<'_>) -> bool 
         Err(Unanswered::Failed(_)) => return false,
     };
     match page
-        .call_handle_no_args_in(element.session, &bundle, CALL_DISARM, false)
+        .call_handle_no_args_in_typed::<Landed>(element.session, &bundle, CALL_DISARM, false)
         .await
     {
-        Ok(value) => matches!(Landed::deserialize(&value), Ok(Landed::Landed)),
+        Ok(Some(Landed::Landed)) => true,
         Err(Unanswered::WorldGone) => {
             page.worlds()
                 .forget_guard(&element.session.0, element.frame, element.context);
             true
         }
-        Err(Unanswered::Failed(_)) => false,
+        Ok(_) | Err(Unanswered::Failed(_)) => false,
     }
 }
 
@@ -955,7 +956,7 @@ pub(crate) async fn landed_on(page: &PageDriver, element: &Element<'_>) -> bool 
 /// input epilogue). A document gone with the input sent them already.
 async fn settled(turn: &mut Turn) -> Result<(), CallError> {
     match turn
-        .call_guard_no_args(&GUARD_BUNDLE, CALL_SETTLED, false)
+        .call_guard_no_args::<serde::de::IgnoredAny>(&GUARD_BUNDLE, CALL_SETTLED, false)
         .await
     {
         Ok(_) | Err(Unanswered::WorldGone) => Ok(()),
@@ -979,10 +980,11 @@ async fn click(
 /// landed, since nothing was left to cancel it.
 async fn landed(turn: &mut Turn) -> Result<Landed, CallError> {
     match turn
-        .call_guard_no_args(&GUARD_BUNDLE, CALL_DISARM, false)
+        .call_guard_no_args::<Landed>(&GUARD_BUNDLE, CALL_DISARM, false)
         .await
     {
-        Ok(value) => Landed::deserialize(&value).map_err(|error| unreadable(&value, &error)),
+        Ok(Some(landed)) => Ok(landed),
+        Ok(None) => Err(no_value()),
         Err(Unanswered::WorldGone) => Ok(Landed::Landed),
         Err(Unanswered::Failed(error)) => Err(error),
     }
@@ -1020,14 +1022,15 @@ struct ValueSet {
 /// own.
 async fn set_picked(turn: &mut Turn, value: &str) -> Result<bool, CallError> {
     let answer = match turn
-        .call_guard(&GUARD_BUNDLE, CALL_SET_VALUE, value, false)
+        .call_guard::<_, ValueSet>(&GUARD_BUNDLE, CALL_SET_VALUE, &value, false)
         .await
     {
-        Ok(answer) => answer,
+        Ok(Some(answer)) => answer,
+        Ok(None) => return Err(no_value()),
         Err(Unanswered::WorldGone) => return Ok(false),
         Err(Unanswered::Failed(error)) => return Err(error),
     };
-    match ValueSet::deserialize(&answer).map_err(|error| unreadable(&answer, &error))? {
+    match answer {
         ValueSet { set: true, .. } => Ok(true),
         ValueSet { gone: true, .. } => Ok(false),
         ValueSet { .. } => Err(CallError::protocol(
@@ -1047,12 +1050,11 @@ fn mismatched(seen: &impl std::fmt::Debug) -> CallError {
     )
 }
 
-/// The guard's script answered `value`, which does not read as what it
-/// returns.
-fn unreadable(value: &serde_json::Value, error: &serde_json::Error) -> CallError {
+/// The guard's script answered no value where it always returns one.
+fn no_value() -> CallError {
     CallError::protocol(
         ProtocolFailure::InternalError,
-        format!("the guard's script answered {value}, which does not read: {error}"),
+        "the guard's script answered no value",
     )
 }
 
@@ -1158,7 +1160,7 @@ pub(crate) async fn wait(
         // #1893, C3-2).
         let checked = tokio::select! {
             biased;
-            res = checking.call_guard(&GUARD_BUNDLE, CALL_CHECK, &argument, wait.operation) => res?,
+            res = checking.call_guard::<_, Seen>(&GUARD_BUNDLE, CALL_CHECK, &argument, wait.operation) => res?,
             () = &mut expired => {
                 let window = wait.window.expect("invariant: expired fires only with a window");
                 let asked = Asked {
@@ -1169,7 +1171,7 @@ pub(crate) async fn wait(
                 return Err(at_deadline(asked, last, window.duration));
             }
         };
-        let Some(value) = checked else {
+        let Some(seen) = checked else {
             // The document went, or is not yet: checked again in the next.
             tokio::select! {
                 biased;
@@ -1186,21 +1188,22 @@ pub(crate) async fn wait(
             }
             continue;
         };
-        match Seen::read(&value).map_err(|error| unreadable(&value, &error))? {
+        match seen {
             Seen::Ready { count } => {
                 return match (wait.awaited, count) {
                     (Awaited::State(_), _) => Ok(Waited::State),
                     (Awaited::Count(_), Some(count)) => Ok(Waited::Count(count)),
                     (Awaited::Count(_), None) => Err(CallError::protocol(
                         ProtocolFailure::InternalError,
-                        format!(
-                            "the guard's script answered {value} to a count wait, with no count"
-                        ),
+                        "the guard's script answered ready to a count wait, with no count",
                     )),
                 };
             }
-            Seen::Armed { .. } | Seen::Scroll { .. } | Seen::Focused { .. } | Seen::Scrolled => {
-                return Err(mismatched(&value));
+            seen @ (Seen::Armed { .. }
+            | Seen::Scroll { .. }
+            | Seen::Focused { .. }
+            | Seen::Scrolled) => {
+                return Err(mismatched(&seen));
             }
             Seen::Invalid { selector, message } => {
                 return Err(locator::unparsed(selector.as_deref(), &message));

@@ -105,7 +105,7 @@ fn run_browser_crawl(
                 .unwrap_or_default()
                 .to_owned();
             handled.insert(req_path, (status, final_url));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let outcomes = outcomes_by_path(&mut engine, run_id);
@@ -447,7 +447,7 @@ fn browser_post_302_records_get_key_so_following_get_is_duplicate() {
                 json!("duplicate"),
                 "GET /target must be deduplicated against POST->302->GET reached key: {enqueued}"
             );
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());

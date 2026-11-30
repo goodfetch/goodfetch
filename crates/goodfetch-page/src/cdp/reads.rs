@@ -9,7 +9,7 @@ use goodfetch_cdp::generated::{dom, input, page};
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::CallError;
 use serde::Serialize;
-use serde_json::Value;
+use serde::de::DeserializeOwned;
 
 use super::CdpPage;
 use super::driver::{GUARD_WORLD, world};
@@ -44,6 +44,12 @@ impl NotTaken {
                 ..
             }
         )
+    }
+
+    /// Whether the browser's answer did not decode into the requested return
+    /// type.
+    pub(crate) fn is_unreadable(&self) -> bool {
+        matches!(self.0, goodfetch_cdp::Failure::Unreadable { .. })
     }
 }
 
@@ -92,21 +98,23 @@ impl CdpPage {
 
     /// Calls `function`, a JavaScript function's source, with `argument` in
     /// the world whose context is `context`, on the page's own target, its
-    /// promise awaited: answers its value, none for one the browser cannot
-    /// return by value, or what it threw.
+    /// promise awaited: decodes its value straight into `R` from the CDP
+    /// frame's bytes, answering none for a value the browser cannot return by
+    /// value (or `null`), or what it threw.
     ///
     /// # Errors
     ///
-    /// When the world's document went, or the page's target.
-    pub(crate) async fn call_in_world<A: Serialize + Sync>(
+    /// When the world's document went, the page's target went, or the answer
+    /// does not decode as `R`.
+    pub(crate) async fn call_in_world<A: Serialize + Sync, R: DeserializeOwned>(
         &self,
         context: i64,
         function: &str,
         argument: &A,
-    ) -> Result<Result<Option<Value>, Thrown>, NotTaken> {
+    ) -> Result<Result<Option<R>, Thrown>, NotTaken> {
         let called = self
             .page
-            .command(&world::call(function, argument, context))
+            .command(&world::call_typed::<_, R>(function, argument, context))
             .await?;
         Ok(match called.exception_details {
             Some(thrown) => Err(Thrown(thrown.text)),
@@ -137,21 +145,23 @@ impl CdpPage {
     }
 
     /// Invokes `function` on the kept remote-object handle `object_id` with
-    /// `argument`, returning its JSON value or what it threw.
+    /// `argument`, decoding its value straight into `R` from the CDP frame's
+    /// bytes, or answering what it threw.
     ///
     /// # Errors
     ///
-    /// When the handle's document went, the handle is stale, or the page's target went.
-    pub(crate) async fn call_on_handle<A: Serialize + Sync>(
+    /// When the handle's document went, the handle is stale, the page's target
+    /// went, or the answer does not decode as `R`.
+    pub(crate) async fn call_on_handle<A: Serialize + Sync, R: DeserializeOwned>(
         &self,
         object_id: &str,
         function: &str,
         argument: &A,
         await_promise: bool,
-    ) -> Result<Result<Option<Value>, Thrown>, NotTaken> {
+    ) -> Result<Result<Option<R>, Thrown>, NotTaken> {
         let called = self
             .page
-            .command(&world::call_handle(
+            .command(&world::call_handle_typed::<_, R>(
                 object_id,
                 function,
                 argument,
@@ -165,20 +175,22 @@ impl CdpPage {
     }
 
     /// Invokes the zero-argument `function` on the kept remote-object handle
-    /// `object_id`, returning its JSON value or what it threw.
+    /// `object_id`, decoding its value straight into `R` from the CDP frame's
+    /// bytes, or answering what it threw.
     ///
     /// # Errors
     ///
-    /// When the handle's document went, the handle is stale, or the page's target went.
-    pub(crate) async fn call_on_handle_no_args(
+    /// When the handle's document went, the handle is stale, the page's target
+    /// went, or the answer does not decode as `R`.
+    pub(crate) async fn call_on_handle_no_args<R: DeserializeOwned>(
         &self,
         object_id: &str,
         function: &str,
         await_promise: bool,
-    ) -> Result<Result<Option<Value>, Thrown>, NotTaken> {
+    ) -> Result<Result<Option<R>, Thrown>, NotTaken> {
         let called = self
             .page
-            .command(&world::call_handle_no_args(
+            .command(&world::call_handle_no_args_typed::<R>(
                 object_id,
                 function,
                 await_promise,

@@ -75,6 +75,14 @@ pub(crate) enum Unanswered {
     Failed(CallError),
 }
 
+impl Unanswered {
+    /// Whether the failure means the execution context went away with its
+    /// document.
+    pub(crate) fn is_world_gone(&self) -> bool {
+        matches!(self, Self::WorldGone)
+    }
+}
+
 /// The error of the navigation or request to `url` the gate refused,
 /// `egress_refused`, `site_preferences_refused` or `response_limit_exceeded`,
 /// that `refusal` refused at the page's navigation gate (ADRs 0017, 0086 and

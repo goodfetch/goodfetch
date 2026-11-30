@@ -56,9 +56,29 @@ impl PageDriver {
         function: &str,
         argument: serde_json::Value,
     ) -> Result<serde_json::Value, Unanswered> {
-        unwrap_call_outcome(
+        self.call_in_typed::<_, serde_json::Value>(session, context, function, &argument)
+            .await
+            .map(Option::unwrap_or_default)
+    }
+
+    /// As [`Self::call_in`], decoding `result.value` straight into `R` from
+    /// the CDP frame's bytes without an intermediate `serde_json::Value`.
+    pub(crate) async fn call_in_typed<
+        A: serde::Serialize + Sync,
+        R: serde::de::DeserializeOwned,
+    >(
+        &self,
+        session: &TargetSession,
+        context: runtime::ExecutionContextId,
+        function: &str,
+        argument: &A,
+    ) -> Result<Option<R>, Unanswered> {
+        unwrap_typed_call_outcome(
             self.browser
-                .try_send(Some(session), &world::call(function, argument, context))
+                .try_send(
+                    Some(session),
+                    &world::call_typed::<_, R>(function, argument, context),
+                )
                 .await,
         )
     }
@@ -104,38 +124,43 @@ impl PageDriver {
     }
 
     /// Invokes `function` on the remote-object handle `object_id` on `session`
-    /// with `argument`, returning its JSON value.
-    pub(crate) async fn call_handle_in<A: serde::Serialize + Sync>(
+    /// with `argument`, decoding `result.value` straight into `R` from the CDP
+    /// frame's bytes.
+    pub(crate) async fn call_handle_in_typed<
+        A: serde::Serialize + Sync,
+        R: serde::de::DeserializeOwned,
+    >(
         &self,
         session: &TargetSession,
         object_id: &str,
         function: &str,
         argument: &A,
         await_promise: bool,
-    ) -> Result<serde_json::Value, Unanswered> {
-        unwrap_call_outcome(
+    ) -> Result<Option<R>, Unanswered> {
+        unwrap_typed_call_outcome(
             self.browser
                 .try_send(
                     Some(session),
-                    &world::call_handle(object_id, function, argument, await_promise),
+                    &world::call_handle_typed::<_, R>(object_id, function, argument, await_promise),
                 )
                 .await,
         )
     }
 
-    /// Invokes the zero-argument `function` on `object_id` on `session`.
-    pub(crate) async fn call_handle_no_args_in(
+    /// Invokes the zero-argument `function` on `object_id` on `session`,
+    /// decoding `result.value` straight into `R` from the CDP frame's bytes.
+    pub(crate) async fn call_handle_no_args_in_typed<R: serde::de::DeserializeOwned>(
         &self,
         session: &TargetSession,
         object_id: &str,
         function: &str,
         await_promise: bool,
-    ) -> Result<serde_json::Value, Unanswered> {
-        unwrap_call_outcome(
+    ) -> Result<Option<R>, Unanswered> {
+        unwrap_typed_call_outcome(
             self.browser
                 .try_send(
                     Some(session),
-                    &world::call_handle_no_args(object_id, function, await_promise),
+                    &world::call_handle_no_args_typed::<R>(object_id, function, await_promise),
                 )
                 .await,
         )
@@ -219,18 +244,18 @@ pub(crate) fn mouse_event(
     }
 }
 
-/// Unwraps the result of a `Runtime.callFunctionOn` engine-script call into
-/// its JSON return value or an [`Unanswered`] failure.
-fn unwrap_call_outcome(
-    outcome: Result<runtime::CallFunctionOnReturns, Failure>,
-) -> Result<serde_json::Value, Unanswered> {
+/// Unwraps the result of a typed `Runtime.callFunctionOn` engine-script call
+/// into its decoded return value or an [`Unanswered`] failure.
+fn unwrap_typed_call_outcome<R>(
+    outcome: Result<world::TypedCallReturns<R>, Failure>,
+) -> Result<Option<R>, Unanswered> {
     match outcome {
         Ok(called) => match called.exception_details {
             Some(thrown) => Err(Unanswered::Failed(CallError::protocol(
                 ProtocolFailure::InternalError,
                 format!("an engine script threw in the page: {}", thrown.text),
             ))),
-            None => Ok(called.result.value.unwrap_or(serde_json::Value::Null)),
+            None => Ok(called.result.value),
         },
         Err(Failure::Refused {
             refusal: Refusal::ContextGone,

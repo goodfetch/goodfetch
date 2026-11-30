@@ -75,10 +75,8 @@ impl Case {
 
 /// The canaries the Proving ground plants of each of `kinds`.
 fn planted(site: &Site, kinds: &[&str], checks: &mut Checks) -> Option<Vec<PlantedCanary>> {
-    let planted: Result<Vec<PlantedCanary>, _> = kinds
-        .iter()
-        .map(|kind| site.proving_ground.plant_canary(kind))
-        .collect();
+    let planted: Result<Vec<PlantedCanary>, _> =
+        kinds.iter().map(|kind| site.plant_canary(kind)).collect();
     checks.read(
         "the Proving ground plants the case's Secret canaries",
         planted,

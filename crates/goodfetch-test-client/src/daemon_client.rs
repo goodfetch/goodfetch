@@ -63,6 +63,17 @@ impl DaemonClient {
         client.next().is_none()
     }
 
+    /// Whether a listener accepts a new Connection at `endpoint` now.
+    pub fn is_listening(endpoint: &DaemonEndpoint) -> bool {
+        match endpoint {
+            #[cfg(unix)]
+            DaemonEndpoint::Unix(path) => std::os::unix::net::UnixStream::connect(path).is_ok(),
+            #[cfg(not(unix))]
+            DaemonEndpoint::Unix(_) => unreachable!("a Daemon listens on loopback TCP here"),
+            DaemonEndpoint::Tcp(address) => std::net::TcpStream::connect(address).is_ok(),
+        }
+    }
+
     fn connected(endpoint: &DaemonEndpoint, deadline: Option<Duration>) -> Self {
         let (reader, writer): (Box<dyn Read + Send>, Box<dyn Write + Send>) = match endpoint {
             #[cfg(unix)]

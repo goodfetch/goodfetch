@@ -212,7 +212,6 @@ fn with_function_wait_handlers(contribution: Contribution, pages: &Pages) -> Con
                     let wait = FunctionWait {
                         page_id: &params.page_id,
                         prepared: &prepared,
-                        world,
                         polling_interval: params.polling_interval,
                         timeout: params.timeout,
                         by: (Injection::WaitForFunction, PAGE_WAIT_FOR_FUNCTION.name),
@@ -238,7 +237,6 @@ fn with_function_wait_handlers(contribution: Contribution, pages: &Pages) -> Con
                         let wait = FunctionWait {
                             page_id: &params.locator.page_id,
                             prepared: &prepared,
-                            world,
                             polling_interval: params.polling_interval,
                             timeout: params.timeout,
                             by: (
@@ -254,12 +252,11 @@ fn with_function_wait_handlers(contribution: Contribution, pages: &Pages) -> Con
 }
 
 /// A function wait: its page, its page function's call as
-/// `page_functions` built it, its world, its interval and its deadline, as
+/// `page_functions` built it, its interval and its deadline, as
 /// its call gave them, and the operation it is with its Provenance mark.
 struct FunctionWait<'a> {
     page_id: &'a PageId,
     prepared: &'a page_functions::Prepared,
-    world: World,
     polling_interval: Option<u64>,
     #[expect(
         clippy::option_option,
@@ -347,20 +344,20 @@ impl Pages {
             .events(wait.page_id)?
             .wait_deadline(wait.timeout)?
             .having_spent(spent);
-        if wait.world == World::Main {
+        if wait.prepared.world() == World::Main {
             page.injections
                 .mark(&page.run.trace, &page.session, wait.page_id, injection)
                 .await;
         }
-        let reads = page.owner.reads(CdpPage::of(&page.driver)).await?;
-        let truthy = Box::pin(page_functions::until_truthy(
-            || reads.evaluate(wait.prepared, operation),
-            operation,
-            (interval, deadline.clock()),
-            form,
-        ));
         page.life
             .call(PageEvent::read(context.surface().acts_for_model()), async {
+                let reads = page.owner.reads(CdpPage::of(&page.driver)).await?;
+                let truthy = Box::pin(page_functions::until_truthy(
+                    || reads.evaluate(wait.prepared, operation),
+                    operation,
+                    (interval, deadline.clock()),
+                    form,
+                ));
                 deadline.within(WaitedFor::FUNCTION, truthy).await?
             })
             .await

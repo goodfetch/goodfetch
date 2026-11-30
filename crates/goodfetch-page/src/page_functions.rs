@@ -1,21 +1,26 @@
 //! Page functions (ADR 0085): JavaScript source run in a page with one
-//! explicit JSON argument, its result crossing back as JSON. `evaluate`'s
-//! expression calls the walker (`walk.js`) with the program's source in a
-//! thunk of its own, so the source sees the page's globals and its argument
-//! only; the walker answers the result's JSON, the first value outside JSON
-//! by its path and kind (`page_value_invalid`), or what the page threw
-//! (`page_function_failed`). An init script is the source called with its
-//! argument when it is a function, or the script as it is, which the page's
-//! owner adds (`init_scripts`). Each Session's first main-world call and
-//! first init script are marked in its Provenance (ADRs 0019 and 0021).
-//! `page.wait_for_function` runs the same expression again at each interval
-//! until its result is truthy ([`until_truthy`]). A locator's page function,
-//! `locator.evaluate_all`'s and `locator.wait_for_function`'s, takes the
-//! locator's matches first, found in its world by `targets.js`
-//! ([`on_locator`]): every match, or the one match, a check while there are
-//! none or several answering no value, which is falsy. A scroll collection's
-//! step reads every match through `collect.js`, which calls the program's
-//! function with each and answers the rows it kept ([`scroll_collect`]).
+//! explicit JSON argument, its result crossing back as JSON. In the main
+//! world, [`prepare`] builds a `Runtime.evaluate` expression calling the
+//! walker (`walk.js`) with the program's source in a thunk of its own; in the
+//! isolated world, [`prepare`] builds a `Runtime.callFunctionOn` body that
+//! invokes the context's installed walker handle ([`walker_installer`])
+//! without resending `walk.js`, `targets.js`, or `collect.js`, binding the
+//! thunk to `globalThis` so the source sees the page's globals and its
+//! argument only. The walker answers the result's JSON, the first value
+//! outside JSON by its path and kind (`page_value_invalid`), or what the page
+//! threw (`page_function_failed`). An init script is the source called with
+//! its argument when it is a function, or the script as it is, which the
+//! page's owner adds (`init_scripts`). Each Session's first main-world call
+//! and first init script are marked in its Provenance (ADRs 0019 and 0021).
+//! `page.wait_for_function` runs the same prepared call again at each
+//! interval until its result is truthy ([`until_truthy`]). A locator's page
+//! function, `locator.evaluate_all`'s and `locator.wait_for_function`'s,
+//! takes the locator's matches first, found in its world by `targets.js`
+//! ([`prepare_on_locator`]): every match, or the one match, a check while
+//! there are none or several answering no value, which is falsy. A scroll
+//! collection's step reads every match through `collect.js`, which calls the
+//! program's function with each and answers the rows it kept
+//! ([`prepare_scroll_collect`]).
 
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
@@ -66,6 +71,16 @@ pub(crate) enum Prepared {
     /// context's installed walker handle (carries no `walk.js`, `targets.js`,
     /// or `collect.js` source).
     Isolated(String),
+}
+
+impl Prepared {
+    /// The world this prepared call targets.
+    pub(crate) const fn world(&self) -> World {
+        match self {
+            Self::Main(_) => World::Main,
+            Self::Isolated(_) => World::Isolated,
+        }
+    }
 }
 
 /// The one-time `Runtime.callFunctionOn` installer that builds and returns
@@ -180,7 +195,7 @@ pub(crate) struct Row {
 }
 
 /// The rows of a scroll collection's step, from `evaluated`, the answer to
-/// [`scroll_collect`]'s expression.
+/// [`prepare_scroll_collect`].
 ///
 /// # Errors
 ///
@@ -278,11 +293,11 @@ pub(crate) enum Returned {
     NotRun(Thrown),
 }
 
-/// Runs `evaluate`, which evaluates an expression [`expression`] built for
-/// the operation `operation` in its page, again every `interval` on
-/// `clock`, and in each new document, until its result is truthy as
-/// JavaScript judges it, and answers that result; its errors are spelled
-/// in `form`.
+/// Runs `evaluate`, which evaluates a prepared call [`prepare`] or
+/// [`prepare_on_locator`] built for the operation `operation` in its page,
+/// again every `interval` on `clock`, and in each new document, until its
+/// result is truthy as JavaScript judges it, and answers that result; its
+/// errors are spelled in `form`.
 ///
 /// # Errors
 ///
@@ -324,9 +339,9 @@ fn truthy(value: Option<&Value>) -> bool {
     }
 }
 
-/// The answer to a page function `Runtime.evaluate` ran as [`expression`]
-/// built it for the operation `operation`, its errors spelled in
-/// `form`.
+/// The answer to a page function run as [`prepare`] or
+/// [`prepare_on_locator`] built it for the operation `operation`, its errors
+/// spelled in `form`.
 pub(crate) fn answered(
     returns: Returned,
     spelled: (Form, &'static str),

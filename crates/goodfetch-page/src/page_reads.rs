@@ -11,6 +11,7 @@ use std::sync::Arc;
 use goodfetch_counted_work::Row;
 use goodfetch_engine::CallError;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::cdp::{CdpPage, NotTaken, SerializedDocument};
@@ -56,11 +57,11 @@ impl Reads {
     /// # Errors
     ///
     /// When the frame or its document went.
-    pub(crate) async fn in_frame(
+    pub(crate) async fn in_frame<A: Serialize + Sync>(
         &self,
         frame: &str,
         function: &str,
-        argument: Value,
+        argument: A,
     ) -> Result<Option<Value>, NotTaken> {
         let work = self.cdp.work();
         let session = self.cdp.session().0.as_str();
@@ -102,10 +103,10 @@ impl Reads {
     /// # Errors
     ///
     /// The browser's failure as the code of the operation `operation`.
-    pub(crate) async fn in_page(
+    pub(crate) async fn in_page<A: Serialize + Sync>(
         &self,
         function: &str,
-        argument: Value,
+        argument: A,
         operation: &'static str,
     ) -> Result<Option<Value>, CallError> {
         match self
@@ -151,7 +152,7 @@ impl Reads {
 /// # Errors
 ///
 /// The browser's failure as the code of the operation `operation`.
-pub(crate) async fn evaluate(
+async fn evaluate(
     cdp: &CdpPage,
     prepared: &Prepared,
     operation: &'static str,

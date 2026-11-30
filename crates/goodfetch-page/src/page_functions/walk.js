@@ -1,9 +1,13 @@
-// A page function's call and its result's walk (ADR 0085), evaluated in the
-// page's main world or in the page functions' isolated world with
-// `Runtime.evaluate`, never through `Runtime.enable`. The engine sends it as
-// `(walk)(() => (source), argument, given)`: the thunk keeps the program's
-// source outside this function's scope, so it sees only the page's globals
-// and its argument. A source that evaluates to a function is called with the
+// A page function's call and its result's walk (ADR 0085), run in the page's
+// main world with `Runtime.evaluate` or in the page functions' isolated world
+// by calling the context's installed walker handle with `Runtime.callFunctionOn`,
+// never through `Runtime.enable`. The engine sends `(walk)(() => (source),
+// argument, given, targets, wrap)` in the main world and `this.walk(function()
+// { return (source); }.bind(globalThis), argument, given, targets, wrap)` on
+// the isolated handle: the thunk keeps the program's source outside this
+// function's scope, so it sees only the page's globals and its argument, and
+// `wrap` wraps the resolved function (used by `collect.js` for scroll
+// collection). A source that evaluates to a function is called with the
 // argument, and any other value is an expression's, which takes none. The
 // result, awaited, is copied as JSON: `undefined` is dropped from objects and
 // `null` in arrays, `-0` is `0`, and the first value outside JSON stops the

@@ -8,6 +8,7 @@ use bytestring::ByteString;
 use goodfetch_cdp::generated::{dom, input, page};
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::CallError;
+use serde::Serialize;
 use serde_json::Value;
 
 use super::CdpPage;
@@ -97,11 +98,11 @@ impl CdpPage {
     /// # Errors
     ///
     /// When the world's document went, or the page's target.
-    pub(crate) async fn call_in_world(
+    pub(crate) async fn call_in_world<A: Serialize + Sync>(
         &self,
         context: i64,
         function: &str,
-        argument: &Value,
+        argument: &A,
     ) -> Result<Result<Option<Value>, Thrown>, NotTaken> {
         let called = self
             .page

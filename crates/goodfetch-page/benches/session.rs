@@ -1749,13 +1749,15 @@ async fn program(
 /// the `page.read` calls of each number of fields, over all documents.
 type ByFields = BTreeMap<usize, (u64, u64)>;
 
-/// What the program does on the page `page_id` once it shows `url`: reads
-/// its document [`READS`] times once the navigation's own work ended,
-/// adding what [`READ_ROWS`] counted meanwhile to `during_reads`, then its
-/// formats once, adding what [`SERIALIZATION_ROWS`] counted, then its
-/// fields once at each of [`FIELD_COUNTS`], adding what
-/// [`FIELD_READ_ROWS`] counted to `during_reads` and, by the number of
-/// fields, to `by_fields`, then, on each
+/// What the program does on the page `page_id` once it shows `url`: runs one
+/// warmup isolated `page.evaluate` to create the document's page-functions
+/// world and install its walker handle, then reads its document [`READS`]
+/// times via `locator.wait_for` and [`READS`] times via isolated
+/// `page.evaluate` once the navigation's own work ended, adding what
+/// [`READ_ROWS`] counted meanwhile to `during_reads`, then its formats once,
+/// adding what [`SERIALIZATION_ROWS`] counted, then its fields once at each
+/// of [`FIELD_COUNTS`], adding what [`FIELD_READ_ROWS`] counted to
+/// `during_reads` and, by the number of fields, to `by_fields`, then, on each
 /// page but the Consent prompt's, clicks, fills and presses, adding each
 /// to `attempts`: the prompt's page is C4's, and its runner's work no
 /// action's.

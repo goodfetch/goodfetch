@@ -11,7 +11,7 @@ use crate::cdp::{CdpPage, TargetSession};
 use crate::live_run::{Served, played_page};
 use crate::page_functions::{self, Returned};
 
-use super::{Reads, evaluate};
+use super::Reads;
 
 /// Runs `work` beside `connection`, driving `played` with `browser` on each
 /// incoming CDP command.
@@ -48,10 +48,22 @@ struct FakeBrowser {
     walker_handles: BTreeMap<String, i64>,
     handle_calls: Vec<(String, String, String)>,
     dropped_contexts: BTreeSet<i64>,
+    dropped_objects: BTreeSet<String>,
     runtime_enabled: bool,
 }
 
 impl FakeBrowser {
+    fn error_reply(command: &Value, session: &str, message: &str) -> Value {
+        json!({
+            "id": command["id"],
+            "sessionId": session,
+            "error": {
+                "code": -32000,
+                "message": message
+            }
+        })
+    }
+
     fn handle(&mut self, command: &Value) -> Value {
         let method = command["method"].as_str().unwrap_or_default();
         let session = command["sessionId"].as_str().unwrap_or_default().to_owned();
@@ -82,16 +94,20 @@ impl FakeBrowser {
                         .to_owned();
                     self.handle_calls
                         .push((session.clone(), object_id.to_owned(), function));
+                    if self.dropped_objects.contains(object_id) {
+                        return Self::error_reply(
+                            command,
+                            &session,
+                            "Could not find object with given id",
+                        );
+                    }
                     let context = self.walker_handles.get(object_id).copied();
                     if context.is_some_and(|ctx| self.dropped_contexts.contains(&ctx)) {
-                        return json!({
-                            "id": command["id"],
-                            "sessionId": session,
-                            "error": {
-                                "code": -32000,
-                                "message": "Cannot find context with specified id"
-                            }
-                        });
+                        return Self::error_reply(
+                            command,
+                            &session,
+                            "Cannot find context with specified id",
+                        );
                     }
                     return replay::answer(
                         command,
@@ -109,14 +125,11 @@ impl FakeBrowser {
                 if command["params"]["returnByValue"] == json!(false) {
                     self.walker_installs.push((session.clone(), context));
                     if self.dropped_contexts.contains(&context) {
-                        return json!({
-                            "id": command["id"],
-                            "sessionId": session,
-                            "error": {
-                                "code": -32000,
-                                "message": "Cannot find context with specified id"
-                            }
-                        });
+                        return Self::error_reply(
+                            command,
+                            &session,
+                            "Cannot find context with specified id",
+                        );
                     }
                     self.next_walker += 1;
                     let object_id = format!("walker-{}", self.next_walker);
@@ -128,14 +141,7 @@ impl FakeBrowser {
                 }
                 self.called.push((session.clone(), context));
                 if self.dropped_contexts.contains(&context) {
-                    json!({
-                        "id": command["id"],
-                        "sessionId": session,
-                        "error": {
-                            "code": -32000,
-                            "message": "Cannot find context with specified id"
-                        }
-                    })
+                    Self::error_reply(command, &session, "Cannot find context with specified id")
                 } else {
                     replay::answer(
                         command,
@@ -461,10 +467,11 @@ impl Harness {
         cdp: &CdpPage,
         prepared: &page_functions::Prepared,
     ) -> Returned {
+        let reads = Reads::of(cdp.clone());
         drive(
             &mut self.played,
             &mut self.connection,
-            evaluate(cdp, prepared, "page.evaluate"),
+            reads.evaluate(prepared, "page.evaluate"),
             &mut self.browser,
         )
         .await
@@ -853,13 +860,14 @@ fn isolated_evaluate_recovers_from_dropped_context_and_reuses_new_walker() {
     runtime.block_on(async {
         let (driver, mut played, mut connection) = played_page();
         let cdp = CdpPage::of(&driver);
+        let reads = Reads::of(cdp.clone());
         let mut browser = FakeBrowser::default();
 
         let prepared = page_functions::prepare("() => 1", None, World::Isolated);
         let first = drive(
             &mut played,
             &mut connection,
-            evaluate(&cdp, &prepared, "page.evaluate"),
+            reads.evaluate(&prepared, "page.evaluate"),
             &mut browser,
         )
         .await
@@ -871,7 +879,7 @@ fn isolated_evaluate_recovers_from_dropped_context_and_reuses_new_walker() {
         let second = drive(
             &mut played,
             &mut connection,
-            evaluate(&cdp, &prepared, "page.evaluate"),
+            reads.evaluate(&prepared, "page.evaluate"),
             &mut browser,
         )
         .await
@@ -879,7 +887,7 @@ fn isolated_evaluate_recovers_from_dropped_context_and_reuses_new_walker() {
         let third = drive(
             &mut played,
             &mut connection,
-            evaluate(&cdp, &prepared, "page.evaluate"),
+            reads.evaluate(&prepared, "page.evaluate"),
             &mut browser,
         )
         .await
@@ -892,7 +900,71 @@ fn isolated_evaluate_recovers_from_dropped_context_and_reuses_new_walker() {
         assert_eq!(cdp.work().read(Row::PageReadDocumentWorlds), 2);
         assert_eq!(cdp.work().read(Row::PageReadWorldCreations), 1);
 
-        drop((cdp, driver, played));
+        drop((reads, cdp, driver, played));
+        connection.await;
+    });
+}
+
+/// When V8 drops a remote-object walker handle while its execution context
+/// still exists (`"Could not find object with given id"`), isolated
+/// `evaluate` classifies it as `ContextGone`, forgets the stale walker
+/// handle instead of poisoning `PageWorlds`, reinstalls the walker, and
+/// succeeds on retry.
+#[test]
+fn isolated_evaluate_recovers_from_stale_walker_handle_and_reuses_reinstalled() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let cdp = CdpPage::of(&driver);
+        let reads = Reads::of(cdp.clone());
+        let mut browser = FakeBrowser::default();
+
+        let prepared = page_functions::prepare("() => 1", None, World::Isolated);
+        let first = drive(
+            &mut played,
+            &mut connection,
+            reads.evaluate(&prepared, "page.evaluate"),
+            &mut browser,
+        )
+        .await
+        .expect("first evaluate");
+        assert!(matches!(first, Returned::Walked(v) if v == json!({ "value": 1 })));
+        assert_eq!(browser.handle_calls[0].1, "walker-1");
+
+        // Drop only the remote object handle, leaving execution context 1 alive.
+        browser.dropped_objects.insert("walker-1".to_owned());
+
+        let second = drive(
+            &mut played,
+            &mut connection,
+            reads.evaluate(&prepared, "page.evaluate"),
+            &mut browser,
+        )
+        .await
+        .expect("recovers after stale walker objectId");
+        let third = drive(
+            &mut played,
+            &mut connection,
+            reads.evaluate(&prepared, "page.evaluate"),
+            &mut browser,
+        )
+        .await
+        .expect("reuses reinstalled walker");
+
+        assert!(matches!(second, Returned::Walked(v) if v == json!({ "value": 2 })));
+        assert!(matches!(third, Returned::Walked(v) if v == json!({ "value": 2 })));
+        assert_eq!(browser.created_worlds.len(), 2);
+        assert_eq!(browser.walker_installs.len(), 2);
+        assert_eq!(
+            browser
+                .handle_calls
+                .iter()
+                .map(|(_, handle, _)| handle.as_str())
+                .collect::<Vec<_>>(),
+            vec!["walker-1", "walker-1", "walker-2", "walker-2"]
+        );
+
+        drop((reads, cdp, driver, played));
         connection.await;
     });
 }

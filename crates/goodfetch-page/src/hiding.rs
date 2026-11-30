@@ -599,47 +599,197 @@ impl Hidden<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
     use std::sync::Arc;
 
-    use goodfetch_clean_up_rules::cosmetic::CssRule;
-    use goodfetch_clean_up_rules::list::List;
+    use goodfetch_clean_up_rules::matching::Choices;
+    use goodfetch_clean_up_rules::removal::HostCache;
+    use goodfetch_clean_up_rules::rules::{FilterLists, ListTexts};
+    use goodfetch_protocol::page::{PageId, SessionId};
+    use goodfetch_test_support::{TestEnv, runtime};
+    use serde_json::{Value, json};
+    use tokio::sync::oneshot;
 
-    use super::{AppliedSnapshot, SessionHiding};
+    use crate::cdp::CdpPage;
+    use crate::cdp::driver::replay::{self, Played};
+    use crate::gesture_order::GestureOrder;
+    use crate::interception::{Cosmetic, PageCleanUp};
+    use crate::live_run::{LiveRun, played_page};
+    use crate::page_reads::Turn;
 
+    use super::{Hiding, PageHiding, SessionHiding, Sheets};
+
+    fn answer_cdp(command: &Value, sheet_writes: &mut usize) -> Value {
+        match command["method"].as_str().unwrap_or_default() {
+            "Page.createIsolatedWorld" => {
+                replay::answer(command, json!({ "executionContextId": 1 }))
+            }
+            "CSS.createStyleSheet" => replay::answer(command, json!({ "styleSheetId": "sheet-1" })),
+            "CSS.setStyleSheetText" => {
+                *sheet_writes += 1;
+                replay::answer(command, json!({}))
+            }
+            "Runtime.callFunctionOn" => {
+                let is_collect = command["params"]["arguments"][0]["value"].is_null();
+                if is_collect {
+                    replay::answer(
+                        command,
+                        json!({
+                            "result": {
+                                "type": "object",
+                                "value": {
+                                    "url": "https://example.test/page",
+                                    "classes": ["ad", "banner"],
+                                    "ids": []
+                                }
+                            }
+                        }),
+                    )
+                } else {
+                    replay::answer(
+                        command,
+                        json!({
+                            "result": {
+                                "type": "object",
+                                "value": [".ad"]
+                            }
+                        }),
+                    )
+                }
+            }
+            _ => replay::answer(command, json!({})),
+        }
+    }
+
+    async fn drive<T>(
+        played: &mut Played,
+        sheet_writes: &mut usize,
+        work: impl Future<Output = T>,
+    ) -> T {
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                biased;
+                outcome = &mut work => return outcome,
+                command = played.command() => {
+                    let reply = answer_cdp(&command, sheet_writes);
+                    played.send(&[reply]).await;
+                }
+            }
+        }
+    }
+
+    /// `Hiding::applied` reuses the same `Arc<[String]>` across reads while
+    /// the main frame's applied cosmetic rules are unchanged, and returns a
+    /// new `Arc` excluding a lifted rule after `Hidden::lift` lifts it.
     #[test]
-    fn session_hiding_lifted_snapshot_shares_arc_until_new_lift() {
-        let session = SessionHiding::default();
-        let (v0, s0) = session.lifted_snapshot();
-        let (v1, s1) = session.lifted_snapshot();
-        assert_eq!(v0, v1);
-        assert!(Arc::ptr_eq(&s0, &s1));
+    fn applied_shares_arc_across_reads_until_rule_is_lifted() {
+        let env = TestEnv::new();
+        runtime().block_on(async {
+            let (live, run_served) = LiveRun::start(&env).await;
+            let (driver, mut played, page_served) = played_page();
 
-        session.extend_lifted(&[".ad".to_owned()]);
-        let (v2, s2) = session.lifted_snapshot();
-        assert_ne!(v0, v2);
-        assert!(s2.contains(".ad"));
+            let ((), (), ()) = tokio::join!(run_served, page_served, async move {
+                let lists = Arc::new(FilterLists::compile(&ListTexts {
+                    ads: "example.test##.ad\nexample.test##.banner\n",
+                    trackers: "",
+                    annoyances: "",
+                    unbreak: "",
+                }));
+                let clean_up = PageCleanUp {
+                    cosmetic: Some(Cosmetic {
+                        lists,
+                        version: "test".to_owned(),
+                        choices: Choices {
+                            ads: true,
+                            ..Choices::default()
+                        },
+                        hosts: Arc::new(HostCache::new(16)),
+                    }),
+                    live_hiding: "always".to_owned(),
+                };
+                let sheets = Arc::new(Sheets::new(&driver, &live.run.identity));
+                let session = Arc::new(SessionHiding::default());
+                let page_id = PageId("page-1".to_owned());
+                let session_id = SessionId("session-1".to_owned());
+                let mut sheet_writes = 0;
 
-        // Re-lifting an already lifted selector does not bump the version or rebuild.
-        session.extend_lifted(&[".ad".to_owned()]);
-        let (v3, s3) = session.lifted_snapshot();
-        assert_eq!(v2, v3);
-        assert!(Arc::ptr_eq(&s2, &s3));
+                let live_hiding = drive(
+                    &mut played,
+                    &mut sheet_writes,
+                    PageHiding::start(
+                        (&page_id, &session_id),
+                        &driver,
+                        (&live.run.identity, &live.run.trace),
+                        &clean_up,
+                        &sheets,
+                        &session,
+                    ),
+                )
+                .await
+                .expect("PageHiding::start succeeds");
+                assert!(live_hiding.is_some());
+                let hiding = Hiding::new(live_hiding, Arc::clone(&sheets));
 
-        let rules = [
-            CssRule {
-                selector: ".ad".to_owned(),
-                style: "display: none !important".to_owned(),
-                list: List::Ads,
-            },
-            CssRule {
-                selector: ".banner".to_owned(),
-                style: "display: none !important".to_owned(),
-                list: List::Ads,
-            },
-        ];
-        let snap = AppliedSnapshot::build(v3, &rules, &s3);
-        assert_eq!(snap.lifted_version, v3);
-        assert_eq!(snap.selectors.as_ref(), &[".banner".to_owned()]);
-        assert_eq!(snap.rules.len(), 1);
+                // Drive a main-frame refresh via DOMContentLoaded lifecycle event.
+                played
+                    .send(&[json!({
+                        "method": "Page.lifecycleEvent",
+                        "sessionId": replay::SESSION,
+                        "params": {
+                            "frameId": replay::FRAME,
+                            "loaderId": "loader-1",
+                            "name": "DOMContentLoaded",
+                            "timestamp": 1.0
+                        }
+                    })])
+                    .await;
+
+                while sheet_writes < 1 {
+                    let command = played.command().await;
+                    let reply = answer_cdp(&command, &mut sheet_writes);
+                    played.send(&[reply]).await;
+                }
+                let first = loop {
+                    let applied = hiding.applied().await;
+                    if !applied.is_empty() {
+                        break applied;
+                    }
+                    tokio::task::yield_now().await;
+                };
+                let second = hiding.applied().await;
+                assert_eq!(first.as_ref(), &[".ad".to_owned(), ".banner".to_owned()]);
+                assert!(Arc::ptr_eq(&first, &second));
+
+                let (mut order, _asks) = GestureOrder::new();
+                let (tx, rx) = oneshot::channel();
+                order.ask(tx);
+                let granted = rx.await.expect("gesture turn granted");
+                let mut turn = Turn::granted(
+                    CdpPage::of(&driver),
+                    driver.worlds().clone(),
+                    "locator.click",
+                    granted,
+                );
+
+                let lifted = drive(
+                    &mut played,
+                    &mut sheet_writes,
+                    hiding
+                        .hidden(&live.run.trace, (&page_id, &session_id))
+                        .lift(&mut turn, ".ad", "locator.click"),
+                )
+                .await;
+                assert!(matches!(lifted, Ok(true)));
+
+                let third = hiding.applied().await;
+                let fourth = hiding.applied().await;
+                assert_eq!(third.as_ref(), &[".banner".to_owned()]);
+                assert!(!Arc::ptr_eq(&first, &third));
+                assert!(Arc::ptr_eq(&third, &fourth));
+
+                drop((turn, order, hiding, sheets, driver, played, live));
+            });
+        });
     }
 }

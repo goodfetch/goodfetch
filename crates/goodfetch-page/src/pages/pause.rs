@@ -44,7 +44,6 @@ use crate::cdp::CdpPage;
 use crate::guard::{self, Awaited, Wait, Window};
 use crate::page_events::HumanPauseEventHold;
 use crate::page_functions::{self, Returned};
-use crate::page_reads;
 use crate::sessions::{OpenPage, PageEvent};
 use crate::sync::{Mutex, MutexGuard};
 use crate::url_pattern::UrlPattern;
@@ -175,11 +174,12 @@ impl CompiledUntil {
                 guard::wait(&page.driver, wait, &page.clock).await.is_ok()
             }
             Self::Url { pattern, .. } => {
-                let cdp = CdpPage::of(&page.driver);
                 let prepared =
                     page_functions::prepare("window.location.href", None, World::Isolated);
-                let Ok(returned) = page_reads::evaluate(&cdp, &prepared, PAGE_PAUSE.name).await
-                else {
+                let Ok(reads) = page.owner.reads(CdpPage::of(&page.driver)).await else {
+                    return false;
+                };
+                let Ok(returned) = reads.evaluate(&prepared, PAGE_PAUSE.name).await else {
                     return false;
                 };
                 matches!(

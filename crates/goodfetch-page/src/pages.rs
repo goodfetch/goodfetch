@@ -99,7 +99,8 @@ use goodfetch_protocol::page::{
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, SettingsLayer};
 use goodfetch_protocol::usage::REQUESTS;
-use serde_json::Value;
+use serde::Serialize;
+use serde_json::{Map, Value};
 
 use crate::approvals::Approvals;
 use crate::blocks::{Block, BlockClassifier, NoBlocks};
@@ -124,8 +125,9 @@ use crate::page_navigation::{self, Destination};
 use crate::page_owner::PageOwners;
 use crate::page_reads;
 use crate::page_value::{
-    BrowserPages, DiscoveredByClicking, EngineFetch, EngineFetched, FetchedBody, HandlerPages,
-    HeldPlace, Opening, OwnFetch, PageValue, PooledSession, ProgramPages, ServedFormatsAhead,
+    BrowserPages, CosmeticSelectors, DiscoveredByClicking, EngineFetch, EngineFetched, FetchedBody,
+    HandlerPages, HeldPlace, Opening, OwnFetch, PageValue, PooledSession, ProgramPages,
+    ServedFormatsAhead,
 };
 use crate::placeholders::{HeaderPlaceholders, Placeholders};
 use crate::proxy;
@@ -441,7 +443,7 @@ fn with_function_handlers(contribution: Contribution, pages: &Pages) -> Contribu
                     pages
                         .evaluate(
                             &params.page_id,
-                            (&prepared, world),
+                            &prepared,
                             (Injection::Evaluate, PAGE_EVALUATE.name),
                             &context,
                         )
@@ -464,7 +466,7 @@ fn with_function_handlers(contribution: Contribution, pages: &Pages) -> Contribu
                     pages
                         .evaluate(
                             &params.locator.page_id,
-                            (&prepared, world),
+                            &prepared,
                             (Injection::EvaluateAll, LOCATOR_EVALUATE_ALL.name),
                             &context,
                         )
@@ -1514,34 +1516,52 @@ impl BrowserPages for Opener {
         &'a self,
         page_id: &'a PageId,
         function: &'static str,
-        mut argument: Value,
+        argument: Value,
+        cosmetic: CosmeticSelectors,
         operation: &'static str,
     ) -> Opening<'a, Result<Option<Value>, CallError>> {
+        /// Borrows the read's object fields and the page's applied cosmetic
+        /// selectors directly into CDP serialization with zero selector clones
+        /// (C2-2).
+        #[derive(Serialize)]
+        struct WithCosmetic<'a> {
+            #[serde(flatten)]
+            argument: &'a Map<String, Value>,
+            cosmetic: &'a [String],
+        }
+
         Box::pin(async move {
             let page = self.pages.sessions.page(page_id).await?;
-            // Only reads that inspect cosmetic hiding (such as `trap_links`)
-            // receive the applied selectors; `fields::READ` never reads them
-            // (C2-2).
-            if function != crate::fields::READ
-                && let Some(fields) = argument.as_object_mut()
-            {
-                let cosmetic = page.owner.hiding().applied().await;
-                let value = if cosmetic.is_empty() {
-                    Value::Array(Vec::new())
-                } else {
-                    Value::Array(cosmetic.iter().cloned().map(Value::String).collect())
-                };
-                fields.insert("cosmetic".to_owned(), value);
-            }
-            page.life
-                .call(PageEvent::Read, async {
-                    page.owner
-                        .reads(CdpPage::of(&page.driver))
-                        .await?
-                        .in_page(function, argument, operation)
+            match (cosmetic, argument) {
+                (CosmeticSelectors::Include, Value::Object(mut fields)) => {
+                    fields.remove("cosmetic");
+                    page.life
+                        .call(PageEvent::Read, async {
+                            let applied = page.owner.hiding().applied().await;
+                            let argument = WithCosmetic {
+                                argument: &fields,
+                                cosmetic: &applied,
+                            };
+                            page.owner
+                                .reads(CdpPage::of(&page.driver))
+                                .await?
+                                .in_page(function, &argument, operation)
+                                .await
+                        })
                         .await
-                })
-                .await
+                }
+                (_, argument) => {
+                    page.life
+                        .call(PageEvent::Read, async {
+                            page.owner
+                                .reads(CdpPage::of(&page.driver))
+                                .await?
+                                .in_page(function, argument, operation)
+                                .await
+                        })
+                        .await
+                }
+            }
         })
     }
 
@@ -2226,14 +2246,14 @@ impl Pages {
     }
 
     /// Runs `prepared`, a page function's call as `page_functions` built
-    /// it, on the page `page_id`, in `world`, for the operation `operation`,
+    /// it, on the page `page_id`, for the operation `operation`,
     /// and answers its JSON; a main-world call marks the Session in
     /// Provenance as `injection`. Its errors are spelled in `form`.
     #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %page_id.0, operation = operation, run_id = tracing::field::Empty))]
     async fn evaluate(
         &self,
         page_id: &PageId,
-        (prepared, world): (&page_functions::Prepared, World),
+        prepared: &page_functions::Prepared,
         (injection, operation): (Injection, &'static str),
         context: &CallContext,
     ) -> Result<Evaluated, CallError> {
@@ -2246,7 +2266,7 @@ impl Pages {
             )
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
-        if world == World::Main {
+        if prepared.world() == World::Main {
             page.injections
                 .mark(&page.run.trace, &page.session, page_id, injection)
                 .await;

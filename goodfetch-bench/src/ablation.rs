@@ -7,12 +7,8 @@
 //! verification without affecting `just quick` or `just merge`.
 //!
 //! Size: one concern, the Layer 2 ablation orchestrator (schema, marginal deltas,
-//! interaction overhead, dry-run validation, and HostBackend dispatch) kept together
+//! interaction overhead, dry-run validation, and `HostBackend` dispatch) kept together
 //! alongside its `foxhound` and `collie` product submodules.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "goodfetch-bench orchestrates isolated worker subprocesses and JSON artifacts synchronously (STYLE.md)"
-)]
 
 pub mod collie;
 pub mod foxhound;
@@ -21,33 +17,28 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
 
 use crate::ablation::collie::{
     ColliePage, CollieRow, locate_pinned_chrome_cache, run_collie_worker,
 };
 use crate::ablation::foxhound::{FoxhoundRow, run_foxhound_worker};
-use crate::backend::{HostBackend, IdentityContext};
-use crate::gate::{
-    GateDecision, GateRequest, QuietThresholds, evaluate_block_start, plan_disjoint_cores,
-    validate_capabilities,
-};
+use crate::backend::HostBackend;
 use crate::identity::HostIdentity;
-use crate::lock::HostLockManager;
 use crate::proving_ground::ProvingGroundHandle;
 use crate::schema::{
     CallgrindMetrics, CountingVfsMetrics, DhatMetrics, MeasurementMode, MicroError, ValgrindStatus,
 };
+use crate::session::{HostSessionParams, native_backend, open_host_session, write_pretty_json};
 use crate::types::{
-    CommandSpec, CoreAssignment, ExecutionClass, HostFailureStatus, NetworkShaperMode,
-    OptimizationFlag, PageCacheMode, PgoDisclosure, RunTermination, WorkloadKind,
+    CommandSpec, CoreAssignment, ExecutionClass, PageCacheMode, ProcessTreeUsage, RunTermination,
 };
-use crate::valgrind::{ValgrindConfig, ValgrindPolicy, run_callgrind_and_dhat};
+use crate::valgrind::{ValgrindConfig, ValgrindPolicy, resolve_transport, run_callgrind_and_dhat};
 
 /// Schema version stamped on every Layer 2 ablation report.
 pub const ABLATION_REPORT_SCHEMA_VERSION: &str = "goodfetch-bench.ablation.v1";
@@ -375,9 +366,9 @@ impl AblationReport {
             self.dry_run
         );
         out.push_str(
-            "| Row | Page | Status | Δwall_ms | ΔCPU·s | ΔRAM·GB·s | Δpeak_KB | ΔIr | Δallocs | Δfsync | Δ$/1k |\n",
+            "| Row | Page | Status | Δwall_ms | ΔCPU·s | ΔRAM·GB·s | Δpeak_KB | Δbytes | ΔIr | Δallocs | Δfsync | Δ$/1k |\n",
         );
-        out.push_str("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+        out.push_str("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
         for row in &self.rows {
             let page = row.plan.page.as_deref().unwrap_or("-");
             let status = match &row.plan.status {
@@ -394,7 +385,7 @@ impl AblationReport {
                     .map_or_else(|| "n/a".to_owned(), |v| format!("{v:+}"));
                 let _ = writeln!(
                     out,
-                    "| `{}` | {} | {} | {:+.2} | {:+.5} | {:+.6} | {:+} | {} | {} | {:+} | {:+.6} |",
+                    "| `{}` | {} | {} | {:+.2} | {:+.5} | {:+.6} | {:+} | {:+} | {} | {} | {:+} | {:+.6} |",
                     row.plan.name,
                     page,
                     status,
@@ -402,6 +393,7 @@ impl AblationReport {
                     d.delta_cpu_s,
                     d.delta_ram_gb_s,
                     d.delta_memory_peak_bytes / 1024,
+                    d.delta_bytes_transferred,
                     ir,
                     allocs,
                     d.delta_fsyncs,
@@ -414,7 +406,7 @@ impl AblationReport {
                 let allocs = m.allocs.map_or_else(|| "n/a".to_owned(), |v| v.to_string());
                 let _ = writeln!(
                     out,
-                    "| `{}` | {} | {} (base) | {:.2} | {:.5} | {:.6} | {} | {} | {} | {} | {:.6} |",
+                    "| `{}` | {} | {} (base) | {:.2} | {:.5} | {:.6} | {} | {} | {} | {} | {} | {:.6} |",
                     row.plan.name,
                     page,
                     status,
@@ -422,6 +414,7 @@ impl AblationReport {
                     m.cpu_s,
                     m.ram_gb_s,
                     m.memory_peak_bytes / 1024,
+                    m.bytes_transferred,
                     ir,
                     allocs,
                     m.fsyncs,
@@ -430,7 +423,7 @@ impl AblationReport {
             } else {
                 let _ = writeln!(
                     out,
-                    "| `{}` | {} | {} | - | - | - | - | - | - | - | - |",
+                    "| `{}` | {} | {} | - | - | - | - | - | - | - | - | - |",
                     row.plan.name, page, status
                 );
             }
@@ -444,7 +437,7 @@ impl AblationReport {
                 .map_or_else(|| "n/a".to_owned(), |v| format!("{v:+}"));
             let _ = writeln!(
                 out,
-                "| **interaction (`Default - (Core + sum)`)** | - | active | {:+.2} | {:+.5} | {:+.6} | {:+} | {} | {} | {:+} | {:+.6} |",
+                "| **interaction (`Default - (Core + sum)`)** | - | active | {:+.2} | {:+.5} | {:+.6} | {:+} | - | {} | {} | {:+} | {:+.6} |",
                 io.wall_ms,
                 io.cpu_s,
                 io.ram_gb_s,
@@ -498,8 +491,9 @@ pub struct AblationRequest {
     pub browsers_path: Option<PathBuf>,
     /// Optional `GOODFETCH_HOME` resolved in `main` for Collie pinned Chrome lookup.
     pub goodfetch_home: Option<PathBuf>,
-    /// Optional OS user cache dir (`~/.cache/goodfetch` / `%LOCALAPPDATA%\goodfetch`) resolved in `main`.
-    pub user_cache_dir: Option<PathBuf>,
+    /// Optional OS default Goodfetch home dir (e.g. `$XDG_DATA_HOME/goodfetch`,
+    /// `~/Library/Application Support/goodfetch`, `%APPDATA%\goodfetch`) resolved in `main`.
+    pub default_goodfetch_home: Option<PathBuf>,
     /// Optional JSON output path.
     pub json_out: Option<PathBuf>,
     /// Exact reproduction command line.
@@ -527,7 +521,7 @@ impl Default for AblationRequest {
             valgrind_container_image: None,
             browsers_path: None,
             goodfetch_home: None,
-            user_cache_dir: None,
+            default_goodfetch_home: None,
             json_out: None,
             reproduction_command: "goodfetch-bench ablation".to_owned(),
         }
@@ -540,14 +534,8 @@ impl Default for AblationRequest {
 ///
 /// Returns [`MicroError`] on invalid targets, host-gate failure, or worker errors.
 pub fn run_ablation(request: &AblationRequest) -> Result<AblationReport, MicroError> {
-    #[cfg(target_os = "linux")]
-    let backend = crate::platform::linux::LinuxHostBackend::new();
-    #[cfg(target_os = "macos")]
-    let backend = crate::platform::macos::MacOsHostBackend::new();
-    #[cfg(target_os = "windows")]
-    let backend = crate::platform::windows::WindowsHostBackend::new();
-
-    run_ablation_with_backend(request, &backend)
+    let backend = native_backend();
+    run_ablation_with_backend(request, backend.as_ref())
 }
 
 /// Runs Layer 2 ablation against an injected [`HostBackend`].
@@ -603,6 +591,16 @@ fn collie_dry_run_row(row: CollieRow, page: ColliePage) -> AblationDryRunRow {
     }
 }
 
+fn ablation_build_profile(mode: MeasurementMode) -> &'static str {
+    if cfg!(debug_assertions) {
+        "dev"
+    } else if mode == MeasurementMode::Counted {
+        "bench"
+    } else {
+        "release"
+    }
+}
+
 fn run_collie_ablation(
     request: &AblationRequest,
     backend: &dyn HostBackend,
@@ -628,23 +626,41 @@ fn run_collie_ablation(
     }
 
     let needs_wall = matches!(request.mode, MeasurementMode::Wall | MeasurementMode::Both);
-    let _host_lock = if needs_wall {
-        let lock_path = request
-            .lock_path
-            .clone()
-            .unwrap_or_else(|| HostLockManager::lock_path_in(&std::env::temp_dir()));
-        Some(HostLockManager::acquire(&lock_path, "ablation:collie")?)
-    } else {
-        None
-    };
+    let needs_counted = matches!(
+        request.mode,
+        MeasurementMode::Counted | MeasurementMode::Both
+    );
 
-    let (host_identity, core_assignment, host_warnings) =
-        prepare_ablation_host(request, backend, execution_class, needs_wall)?;
+    if needs_counted && request.valgrind_policy == ValgrindPolicy::Require {
+        let _ = resolve_transport(&ValgrindConfig {
+            policy: request.valgrind_policy,
+            valgrind_bin: request.valgrind_bin.clone(),
+            container_image: request.valgrind_container_image.clone(),
+            build_profile: ablation_build_profile(request.mode).to_owned(),
+            adblock_seeded: false,
+            trace_children: true,
+        })?;
+    }
+
+    let session = open_host_session(
+        &HostSessionParams {
+            lock_label: "ablation:collie",
+            execution_class,
+            allow_invalidated_artifact: request.allow_invalidated_artifact,
+            requires_timed_gate: needs_wall,
+            page_cache: request.page_cache,
+            quiet_cores: &request.quiet_cores,
+            lock_path: request.lock_path.as_deref(),
+            build_profile: ablation_build_profile(request.mode),
+            reproduction_command: &request.reproduction_command,
+        },
+        backend,
+    )?;
 
     let chrome_cache = locate_pinned_chrome_cache(
         request.browsers_path.as_deref(),
         request.goodfetch_home.as_deref(),
-        request.user_cache_dir.as_deref(),
+        request.default_goodfetch_home.as_deref(),
     );
 
     let rows = match chrome_cache {
@@ -654,25 +670,26 @@ fn run_collie_ablation(
             &browsers_root,
             backend,
             request,
-            core_assignment.as_ref(),
+            session.core_assignment.as_ref(),
             &cost_model,
         )?,
     };
 
+    let any_measured = rows.iter().any(|r| r.metrics.is_some());
     let report = AblationReport {
         schema_version: ABLATION_REPORT_SCHEMA_VERSION.to_owned(),
         product: AblationProduct::Collie,
         mode: request.mode,
         dry_run: false,
         execution_class,
-        publishable: host_identity.is_publishable(),
-        host_identity: Some(host_identity),
-        host_warnings,
+        publishable: session.host_identity.is_publishable() && any_measured,
+        host_identity: Some(session.host_identity),
+        host_warnings: session.host_warnings,
         cost_model,
         rows,
         interaction_overhead: None,
     };
-    maybe_write_ablation_json(request.json_out.as_deref(), &report)?;
+    write_pretty_json(request.json_out.as_deref(), &report, "AblationReport")?;
     Ok(report)
 }
 
@@ -774,12 +791,13 @@ fn measure_collie_row(
     cost_model: &CostModel,
 ) -> Result<AblationMetrics, MicroError> {
     let needs_wall = matches!(request.mode, MeasurementMode::Wall | MeasurementMode::Both);
-    let tmp = TempDir::new().map_err(|source| MicroError::Io {
-        context: format!("creating temp dir for Collie row `{}`", row.name()),
-        source,
-    })?;
+    let needs_counted = matches!(
+        request.mode,
+        MeasurementMode::Counted | MeasurementMode::Both
+    );
+    let tmp = create_ablation_temp_dir(&format!("Collie row `{}`", row.name()))?;
     let out_file = tmp.path().join("collie-worker.json");
-    let worker_args = vec![
+    let args_without_out = vec![
         "__ablation-worker".to_owned(),
         "--product".to_owned(),
         "collie".to_owned(),
@@ -791,72 +809,57 @@ fn measure_collie_row(
         pg_addr.to_string(),
         "--browsers-root".to_owned(),
         browsers_root.display().to_string(),
-        "--out".to_owned(),
-        out_file.display().to_string(),
     ];
+    let mut worker_args = args_without_out.clone();
+    worker_args.push("--out".to_owned());
+    worker_args.push(out_file.display().to_string());
 
-    let (worker, host_usage) = if needs_wall {
-        let cmd = CommandSpec {
-            program: worker_bin.to_path_buf(),
-            args: worker_args,
-            cwd: None,
-            env: BTreeMap::new(),
-            timeout: Duration::from_secs(120),
-            page_cache: request.page_cache,
-            pinned_cores: pinned_cores.to_vec(),
-            sample_interval: Duration::from_millis(25),
+    let brick = format!("ablation/collie/{}{}", row.name(), page.path());
+    let (worker, usage) = run_ablation_worker_via_backend(
+        backend,
+        worker_bin,
+        worker_args,
+        &out_file,
+        row.name(),
+        &brick,
+        if needs_wall {
+            request.page_cache
+        } else {
+            PageCacheMode::Unchanged
+        },
+        if needs_wall { pinned_cores } else { &[] },
+    )?;
+
+    let (marginal_ir, allocs, callgrind_n1, dhat, valgrind_status) = if needs_counted {
+        let vg_config = ValgrindConfig {
+            policy: request.valgrind_policy,
+            valgrind_bin: request.valgrind_bin.clone(),
+            container_image: request.valgrind_container_image.clone(),
+            build_profile: ablation_build_profile(request.mode).to_owned(),
+            adblock_seeded: matches!(row, CollieRow::FilterLists | CollieRow::Default),
+            trace_children: true,
         };
-        let run = backend.run_workload(&cmd)?;
-        match run.termination {
-            RunTermination::Exited { code: Some(0) } => {}
-            other => {
-                return Err(MicroError::WorkerFailed {
-                    brick: format!("ablation/collie/{}{}", row.name(), page.path()),
-                    detail: format!("Collie wall ablation worker did not exit cleanly: {other:?}"),
-                });
-            }
-        }
+        let outcome = run_callgrind_and_dhat(&brick, worker_bin, &args_without_out, 1, &vg_config)?;
+        let ir = outcome
+            .callgrind
+            .as_ref()
+            .map(|cg| i64::try_from(cg.ir).unwrap_or(i64::MAX));
+        let allocs = outcome.dhat.as_ref().map(|d| d.allocs);
         (
-            read_ablation_worker(&out_file, row.name())?,
-            Some(run.usage),
+            ir,
+            allocs,
+            outcome.callgrind,
+            outcome.dhat,
+            Some(outcome.status),
         )
     } else {
-        let output = Command::new(worker_bin)
-            .args(&worker_args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|source| MicroError::Io {
-                context: format!("spawning Collie ablation worker `{}`", row.name()),
-                source,
-            })?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(MicroError::WorkerFailed {
-                brick: format!("ablation/collie/{}{}", row.name(), page.path()),
-                detail: format!("exited with {}: {}", output.status, stderr.trim()),
-            });
-        }
-        (read_ablation_worker(&out_file, row.name())?, None)
+        (None, None, None, None, None)
     };
 
-    let (wall_ms, cpu_s, ram_gb_s, memory_peak_bytes) = if let Some(usage) = host_usage {
-        (
-            usage.wall_seconds * 1_000.0,
-            usage.cpu.user_seconds + usage.cpu.system_seconds,
-            usage.ram_gb_seconds,
-            usage.peak_memory_bytes,
-        )
-    } else {
-        (
-            worker.wall_ms,
-            worker.cpu_user_s + worker.cpu_sys_s,
-            worker.ram_gb_s,
-            worker.memory_peak_bytes,
-        )
-    };
-
+    let wall_ms = usage.wall_seconds * 1_000.0;
+    let cpu_s = usage.cpu.user_seconds + usage.cpu.system_seconds;
+    let ram_gb_s = usage.ram_gb_seconds;
+    let memory_peak_bytes = usage.peak_memory_bytes.max(worker.memory_peak_bytes);
     let usd_per_1k_verified =
         normalized_usd_per_1k(cpu_s, ram_gb_s, worker.verified_results, cost_model);
 
@@ -867,14 +870,14 @@ fn measure_collie_row(
         ram_gb_s,
         memory_peak_bytes,
         bytes_transferred: worker.bytes_transferred,
-        marginal_ir: None,
-        allocs: None,
+        marginal_ir,
+        allocs,
         fsyncs: worker.counting_vfs.syncs,
         usd_per_1k_verified,
-        callgrind_n1: None,
+        callgrind_n1,
         callgrind_n2: None,
-        dhat: None,
-        valgrind_status: None,
+        dhat,
+        valgrind_status,
         counted_work: worker.counted_work,
     })
 }
@@ -939,7 +942,7 @@ fn build_dry_run_report(
         rows,
         interaction_overhead: None,
     };
-    maybe_write_ablation_json(request.json_out.as_deref(), &report)?;
+    write_pretty_json(request.json_out.as_deref(), &report, "AblationReport")?;
     Ok(report)
 }
 
@@ -970,18 +973,20 @@ fn run_foxhound_ablation(
     }
 
     let needs_wall = matches!(request.mode, MeasurementMode::Wall | MeasurementMode::Both);
-    let _host_lock = if needs_wall {
-        let lock_path = request
-            .lock_path
-            .clone()
-            .unwrap_or_else(|| HostLockManager::lock_path_in(&std::env::temp_dir()));
-        Some(HostLockManager::acquire(&lock_path, "ablation:foxhound")?)
-    } else {
-        None
-    };
-
-    let (host_identity, core_assignment, host_warnings) =
-        prepare_ablation_host(request, backend, execution_class, needs_wall)?;
+    let session = open_host_session(
+        &HostSessionParams {
+            lock_label: "ablation:foxhound",
+            execution_class,
+            allow_invalidated_artifact: request.allow_invalidated_artifact,
+            requires_timed_gate: needs_wall,
+            page_cache: request.page_cache,
+            quiet_cores: &request.quiet_cores,
+            lock_path: request.lock_path.as_deref(),
+            build_profile: ablation_build_profile(request.mode),
+            reproduction_command: &request.reproduction_command,
+        },
+        backend,
+    )?;
 
     let pg = match request.proving_ground_addr {
         Some(addr) => ProvingGroundHandle::connect(addr),
@@ -991,7 +996,8 @@ fn run_foxhound_ablation(
         context: "resolving current goodfetch-bench executable".to_owned(),
         source,
     })?;
-    let pinned_cores = core_assignment
+    let pinned_cores = session
+        .core_assignment
         .as_ref()
         .map(|a| a.tool_cores.clone())
         .unwrap_or_default();
@@ -1028,6 +1034,7 @@ fn run_foxhound_ablation(
     }
 
     let interaction_overhead = compute_foxhound_interaction_overhead(&measured_by_row);
+    let any_measured = rows.iter().any(|r| r.metrics.is_some());
 
     let report = AblationReport {
         schema_version: ABLATION_REPORT_SCHEMA_VERSION.to_owned(),
@@ -1035,110 +1042,15 @@ fn run_foxhound_ablation(
         mode: request.mode,
         dry_run: false,
         execution_class,
-        publishable: host_identity.is_publishable(),
-        host_identity: Some(host_identity),
-        host_warnings,
+        publishable: session.host_identity.is_publishable() && any_measured,
+        host_identity: Some(session.host_identity),
+        host_warnings: session.host_warnings,
         cost_model,
         rows,
         interaction_overhead,
     };
-    maybe_write_ablation_json(request.json_out.as_deref(), &report)?;
+    write_pretty_json(request.json_out.as_deref(), &report, "AblationReport")?;
     Ok(report)
-}
-
-fn prepare_ablation_host(
-    request: &AblationRequest,
-    backend: &dyn HostBackend,
-    execution_class: ExecutionClass,
-    needs_wall: bool,
-) -> Result<(HostIdentity, Option<CoreAssignment>, Vec<String>), MicroError> {
-    let logical_cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    let caps = backend.capabilities();
-
-    let (core_assignment, host_warnings, invalidated) = if needs_wall {
-        let gate_req = GateRequest {
-            execution_class,
-            workload_kind: WorkloadKind::TimedWall,
-            page_cache: request.page_cache,
-            network_shaper: NetworkShaperMode::None,
-            logical_cpus,
-            reserved_quiet_cores: request.quiet_cores.clone(),
-            allow_invalidated_artifact: execution_class == ExecutionClass::DevIsolated
-                && request.allow_invalidated_artifact,
-        };
-        let mut thresholds = QuietThresholds::default();
-        if execution_class == ExecutionClass::DevIsolated {
-            thresholds.max_wait_seconds = 0;
-        }
-        let started = Instant::now();
-        let decision = evaluate_block_start(
-            &caps,
-            &gate_req,
-            &thresholds,
-            || {
-                if execution_class == ExecutionClass::DevIsolated {
-                    backend.probe_reserved_cores(&request.quiet_cores)
-                } else {
-                    backend.probe()
-                }
-            },
-            |secs| std::thread::sleep(Duration::from_secs(secs)),
-            || started.elapsed().as_secs(),
-        )?;
-        match decision {
-            GateDecision::Proceed {
-                core_assignment, ..
-            } => (core_assignment, Vec::new(), false),
-            GateDecision::Invalidated { reasons, .. } => {
-                let cores = plan_disjoint_cores(
-                    logical_cpus,
-                    caps.core_isolation,
-                    execution_class,
-                    &request.quiet_cores,
-                );
-                (cores, reasons, true)
-            }
-        }
-    } else {
-        validate_capabilities(&caps, request.page_cache, NetworkShaperMode::None)?;
-        let cores = plan_disjoint_cores(
-            logical_cpus,
-            caps.core_isolation,
-            execution_class,
-            &request.quiet_cores,
-        );
-        (cores, Vec::new(), false)
-    };
-
-    let build_profile = if cfg!(debug_assertions) {
-        "dev"
-    } else if request.mode == MeasurementMode::Counted {
-        "bench"
-    } else {
-        "release"
-    };
-    let mut pinned_versions = BTreeMap::new();
-    pinned_versions.insert(
-        "goodfetch-bench".to_owned(),
-        env!("CARGO_PKG_VERSION").to_owned(),
-    );
-    let ctx = IdentityContext {
-        allocator: "system".to_owned(),
-        build_profile: build_profile.to_owned(),
-        pgo: PgoDisclosure::Disabled,
-        symbol_ordering: OptimizationFlag::Disabled,
-        pinned_versions,
-        execution_class,
-        core_assignment: core_assignment.clone(),
-        page_cache_mode: request.page_cache,
-        network_shaper_mode: NetworkShaperMode::None,
-        reproduction_command: request.reproduction_command.clone(),
-    };
-    let mut identity = backend.build_identity(&ctx)?;
-    if invalidated {
-        identity = identity.invalidated(HostFailureStatus::InvalidatedHost);
-    }
-    Ok((identity, core_assignment, host_warnings))
 }
 
 #[derive(Default)]
@@ -1169,6 +1081,7 @@ fn run_foxhound_two_point_valgrind(
             "bench".to_owned()
         },
         adblock_seeded: matches!(row, FoxhoundRow::FilterLists | FoxhoundRow::Default),
+        trace_children: row.uses_attached_ipc(),
     };
     let args_n1 = ablation_worker_args(row, pg_addr, n1, None);
     let outcome_n1 = run_callgrind_and_dhat(
@@ -1220,58 +1133,25 @@ fn measure_foxhound_row(
         MeasurementMode::Counted | MeasurementMode::Both
     );
 
-    let tmp = TempDir::new().map_err(|source| MicroError::Io {
-        context: format!("creating temp dir for ablation row `{}`", row.name()),
-        source,
-    })?;
+    let tmp = create_ablation_temp_dir(&format!("ablation row `{}`", row.name()))?;
     let out_file = tmp.path().join("worker.json");
     let worker_args = ablation_worker_args(row, pg_addr, request.pages, Some(&out_file));
+    let brick = format!("ablation/foxhound/{}", row.name());
 
-    let (worker, host_usage) = if needs_wall {
-        let cmd = CommandSpec {
-            program: worker_bin.to_path_buf(),
-            args: worker_args,
-            cwd: None,
-            env: BTreeMap::new(),
-            timeout: Duration::from_secs(120),
-            page_cache: request.page_cache,
-            pinned_cores: pinned_cores.to_vec(),
-            sample_interval: Duration::from_millis(25),
-        };
-        let run = backend.run_workload(&cmd)?;
-        match run.termination {
-            RunTermination::Exited { code: Some(0) } => {}
-            other => {
-                return Err(MicroError::WorkerFailed {
-                    brick: format!("ablation/foxhound/{}", row.name()),
-                    detail: format!("wall ablation worker did not exit cleanly: {other:?}"),
-                });
-            }
-        }
-        (
-            read_ablation_worker(&out_file, row.name())?,
-            Some(run.usage),
-        )
-    } else {
-        let output = Command::new(worker_bin)
-            .args(&worker_args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|source| MicroError::Io {
-                context: format!("spawning counted ablation worker `{}`", row.name()),
-                source,
-            })?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(MicroError::WorkerFailed {
-                brick: format!("ablation/foxhound/{}", row.name()),
-                detail: format!("exited with {}: {}", output.status, stderr.trim()),
-            });
-        }
-        (read_ablation_worker(&out_file, row.name())?, None)
-    };
+    let (worker, usage) = run_ablation_worker_via_backend(
+        backend,
+        worker_bin,
+        worker_args,
+        &out_file,
+        row.name(),
+        &brick,
+        if needs_wall {
+            request.page_cache
+        } else {
+            PageCacheMode::Unchanged
+        },
+        if needs_wall { pinned_cores } else { &[] },
+    )?;
 
     let vg = if needs_counted {
         run_foxhound_two_point_valgrind(row, pg_addr, worker_bin, request)?
@@ -1279,21 +1159,10 @@ fn measure_foxhound_row(
         TwoPointValgrind::default()
     };
 
-    let (wall_ms, cpu_s, ram_gb_s, memory_peak_bytes) = if let Some(usage) = host_usage {
-        (
-            usage.wall_seconds * 1_000.0,
-            usage.cpu.user_seconds + usage.cpu.system_seconds,
-            usage.ram_gb_seconds,
-            usage.peak_memory_bytes,
-        )
-    } else {
-        (
-            worker.wall_ms,
-            worker.cpu_user_s + worker.cpu_sys_s,
-            worker.ram_gb_s,
-            worker.memory_peak_bytes,
-        )
-    };
+    let wall_ms = usage.wall_seconds * 1_000.0;
+    let cpu_s = usage.cpu.user_seconds + usage.cpu.system_seconds;
+    let ram_gb_s = usage.ram_gb_seconds;
+    let memory_peak_bytes = usage.peak_memory_bytes.max(worker.memory_peak_bytes);
 
     let usd_per_1k_verified =
         normalized_usd_per_1k(cpu_s, ram_gb_s, worker.verified_results, cost_model);
@@ -1314,6 +1183,50 @@ fn measure_foxhound_row(
         dhat: vg.dhat,
         valgrind_status: vg.valgrind_status,
         counted_work: worker.counted_work,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared ablation worker launcher routes both wall and counted runs through HostBackend"
+)]
+fn run_ablation_worker_via_backend(
+    backend: &dyn HostBackend,
+    worker_bin: &Path,
+    worker_args: Vec<String>,
+    out_file: &Path,
+    row_name: &str,
+    brick: &str,
+    page_cache: PageCacheMode,
+    pinned_cores: &[u32],
+) -> Result<(AblationWorkerOutput, ProcessTreeUsage), MicroError> {
+    let cmd = CommandSpec {
+        program: worker_bin.to_path_buf(),
+        args: worker_args,
+        cwd: None,
+        env: BTreeMap::new(),
+        timeout: Duration::from_secs(120),
+        page_cache,
+        pinned_cores: pinned_cores.to_vec(),
+        sample_interval: Duration::from_millis(25),
+    };
+    let run = backend.run_workload(&cmd)?;
+    match run.termination {
+        RunTermination::Exited { code: Some(0) } => {}
+        other => {
+            return Err(MicroError::WorkerFailed {
+                brick: brick.to_owned(),
+                detail: format!("ablation worker did not exit cleanly: {other:?}"),
+            });
+        }
+    }
+    Ok((read_ablation_worker(out_file, row_name)?, run.usage))
+}
+
+fn create_ablation_temp_dir(label: &str) -> Result<TempDir, MicroError> {
+    TempDir::new().map_err(|source| MicroError::Io {
+        context: format!("creating temp dir for {label}"),
+        source,
     })
 }
 
@@ -1341,6 +1254,10 @@ fn ablation_worker_args(
     args
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads one ablation worker JSON output file synchronously"
+)]
 fn read_ablation_worker(path: &Path, row_name: &str) -> Result<AblationWorkerOutput, MicroError> {
     let raw = std::fs::read_to_string(path).map_err(|source| MicroError::WorkerFailed {
         brick: format!("ablation/{row_name}"),
@@ -1350,6 +1267,91 @@ fn read_ablation_worker(path: &Path, row_name: &str) -> Result<AblationWorkerOut
         context: format!("parsing ablation worker output `{}`", path.display()),
         source,
     })
+}
+
+pub(crate) fn diff_settings(
+    base: &BTreeMap<String, Value>,
+    current: &BTreeMap<String, Value>,
+) -> Vec<SettingDiff> {
+    let mut diffs = Vec::new();
+    for (key, value) in current {
+        if base.get(key) != Some(value) {
+            diffs.push(SettingDiff {
+                key: key.clone(),
+                baseline: base.get(key).cloned().unwrap_or(Value::Null),
+                active: value.clone(),
+            });
+        }
+    }
+    diffs
+}
+
+pub(crate) async fn rpc_call<R, W>(
+    lines: &mut tokio::io::Lines<BufReader<R>>,
+    writer: &mut W,
+    id: u64,
+    method: &str,
+    params: &Value,
+    label: &str,
+) -> Result<Value, MicroError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    });
+    writer
+        .write_all(format!("{req}\n").as_bytes())
+        .await
+        .map_err(|source| MicroError::Io {
+            context: format!("{label}: writing `{method}`"),
+            source,
+        })?;
+    writer.flush().await.map_err(|source| MicroError::Io {
+        context: format!("{label}: flushing `{method}`"),
+        source,
+    })?;
+
+    loop {
+        let next = tokio::time::timeout(Duration::from_secs(60), lines.next_line())
+            .await
+            .map_err(|_| MicroError::WorkerFailed {
+                brick: label.to_owned(),
+                detail: format!("timed out waiting for `{method}` reply"),
+            })?
+            .map_err(|source| MicroError::Io {
+                context: format!("{label}: reading `{method}` reply"),
+                source,
+            })?
+            .ok_or_else(|| MicroError::WorkerFailed {
+                brick: label.to_owned(),
+                detail: format!("engine closed before `{method}` reply"),
+            })?;
+        let parsed: Value = serde_json::from_str(&next).map_err(|source| MicroError::Json {
+            context: format!("{label}: parsing `{method}` JSON-RPC line"),
+            source,
+        })?;
+        let matches_id = parsed
+            .get("id")
+            .is_some_and(|v| v.as_u64() == Some(id) || v.as_str() == Some(&id.to_string()));
+        if matches_id {
+            return Ok(parsed);
+        }
+    }
+}
+
+pub(crate) fn check_rpc_ok(reply: &Value, method: &str, label: &str) -> Result<(), MicroError> {
+    if let Some(err) = reply.get("error") {
+        return Err(MicroError::WorkerFailed {
+            brick: label.to_owned(),
+            detail: format!("JSON-RPC `{method}` returned error: {err}"),
+        });
+    }
+    Ok(())
 }
 
 /// Computes `Default - (Core + sum(marginals))` when `Core`, `Default`, and all
@@ -1453,12 +1455,12 @@ pub fn run_ablation_worker(
     pg_addr: SocketAddr,
     pages: u64,
     browsers_root: Option<&Path>,
-    sidecar_bin: &Path,
+    attached_engine_bin: &Path,
 ) -> Result<AblationWorkerOutput, MicroError> {
     match product {
         AblationProduct::Foxhound => {
             let row = FoxhoundRow::parse(row_name)?;
-            run_foxhound_worker(row, pg_addr, pages, sidecar_bin)
+            run_foxhound_worker(row, pg_addr, pages, attached_engine_bin)
         }
         AblationProduct::Collie => {
             let row = CollieRow::parse(row_name)?;
@@ -1473,34 +1475,10 @@ pub fn run_ablation_worker(
     }
 }
 
-fn maybe_write_ablation_json(
-    path: Option<&Path>,
-    report: &AblationReport,
-) -> Result<(), MicroError> {
-    let Some(path) = path else {
-        return Ok(());
-    };
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|source| MicroError::Io {
-            context: format!("creating ablation JSON directory `{}`", parent.display()),
-            source,
-        })?;
-    }
-    let encoded = serde_json::to_string_pretty(report).map_err(|source| MicroError::Json {
-        context: "serializing AblationReport JSON".to_owned(),
-        source,
-    })?;
-    std::fs::write(path, encoded).map_err(|source| MicroError::Io {
-        context: format!("writing AblationReport JSON to `{}`", path.display()),
-        source,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ablation::foxhound::FOXHOUND_HANDLER_CONCURRENCY;
 
     #[test]
     fn foxhound_ablation_defines_minimal_core_12_single_toggles_and_default() {
@@ -1514,7 +1492,17 @@ mod tests {
             core["site_preferences.respect_robots_txt"],
             serde_json::json!(false)
         );
-        assert_eq!(core["politeness"]["mode"], serde_json::json!("off"));
+        assert_eq!(
+            core["politeness"],
+            serde_json::json!({
+                "sharing": "run",
+                "domain": { "delay": 0, "concurrency": Value::Null },
+            })
+        );
+        assert_eq!(
+            core["crawl.handler.concurrency"],
+            serde_json::json!(FOXHOUND_HANDLER_CONCURRENCY)
+        );
         assert_eq!(core["frontier.learning"], serde_json::json!(false));
         assert_eq!(core["provenance.log"], serde_json::json!(false));
         assert_eq!(core["dataset.records"], serde_json::json!(false));
@@ -1524,6 +1512,46 @@ mod tests {
             serde_json::json!({ "ads": false, "trackers": false, "annoyances": false })
         );
         assert_eq!(core["engine.transport"], serde_json::json!("linked"));
+
+        for row in FoxhoundRow::all() {
+            let resolved = row.resolved_settings();
+            assert_eq!(
+                resolved["crawl.handler.concurrency"],
+                serde_json::json!(FOXHOUND_HANDLER_CONCURRENCY),
+                "handler concurrency must stay constant across all Foxhound rows (`{}`)",
+                row.name()
+            );
+            let crawl_json = row.crawl_settings_json("127.0.0.1", "article.localhost");
+            assert_eq!(
+                crawl_json["crawl"]["handler"]["concurrency"],
+                serde_json::json!(FOXHOUND_HANDLER_CONCURRENCY),
+                "crawl.handler.concurrency must stay constant in emitted settings (`{}`)",
+                row.name()
+            );
+        }
+        let core_crawl = FoxhoundRow::Core.crawl_settings_json("127.0.0.1", "article.localhost");
+        assert!(core_crawl["politeness"]["domain"]["concurrency"].is_null());
+        assert_eq!(
+            core_crawl["politeness"]["domain"]["delay"],
+            serde_json::json!(0)
+        );
+        let ram_crawl =
+            FoxhoundRow::PolitenessRam.crawl_settings_json("127.0.0.1", "article.localhost");
+        assert_eq!(ram_crawl["politeness"]["sharing"], serde_json::json!("run"));
+        assert_eq!(
+            ram_crawl["politeness"]["domain"]["concurrency"],
+            serde_json::json!(FOXHOUND_HANDLER_CONCURRENCY)
+        );
+        let shared_crawl =
+            FoxhoundRow::PolitenessShared.crawl_settings_json("127.0.0.1", "article.localhost");
+        assert_eq!(
+            shared_crawl["politeness"]["sharing"],
+            serde_json::json!("shared")
+        );
+        assert_eq!(
+            shared_crawl["politeness"]["domain"]["concurrency"],
+            serde_json::json!(FOXHOUND_HANDLER_CONCURRENCY)
+        );
 
         for toggle in FoxhoundRow::single_toggles() {
             let diffs = toggle.diff_from_core();

@@ -9,25 +9,25 @@
 //! by merging [`HdrHistogram`] instances, and enforces statistical modesty on
 //! small-sample quantiles (`p95` suppressed below `N = 20`, `p99` suppressed
 //! below `N = 100`, `p99.9` suppressed below `N = 1,000`).
-#![expect(
-    clippy::disallowed_methods,
-    reason = "goodfetch-bench writes JSON reports synchronously from the host CLI (STYLE.md)"
-)]
 
 pub mod histogram;
 mod targets;
 
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use chacha20::ChaCha20Rng;
 use chacha20::rand_core::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 
+use crate::backend::HostBackend;
+use crate::identity::HostIdentity;
 use crate::open_loop::histogram::{
-    HdrHistogram, HdrHistogramSnapshot, QuantileSummary, merge_histograms, ns_to_ms,
+    HdrHistogram, HdrHistogramSnapshot, QuantileSummary, merge_histograms,
 };
 use crate::schema::MicroError;
+use crate::session::{HostSessionParams, native_backend, open_host_session, write_pretty_json};
+use crate::types::{ExecutionClass, PageCacheMode};
 
 /// Schema version stamped on every Layer 2 open-loop latency report.
 pub const OPEN_LOOP_REPORT_SCHEMA_VERSION: &str = "goodfetch-bench.open-loop.v1";
@@ -348,6 +348,18 @@ pub struct TargetOpenLoopReport {
 pub struct OpenLoopReport {
     /// Schema version (`goodfetch-bench.open-loop.v1`).
     pub schema_version: String,
+    /// Host identity stamped by the fail-closed host contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_identity: Option<HostIdentity>,
+    /// Execution class (`strict-exclusive` or `dev-isolated`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_class: Option<ExecutionClass>,
+    /// Whether this report is publishable (`strict-exclusive` and quiet-host valid).
+    #[serde(default)]
+    pub publishable: bool,
+    /// Quiet-host warnings collected under `--allow-invalidated-artifact`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_warnings: Vec<String>,
     /// Per-target merged open-loop results.
     pub targets: Vec<TargetOpenLoopReport>,
 }
@@ -397,6 +409,18 @@ pub struct OpenLoopRequest {
     pub trials: u32,
     /// Concurrency / connection-pool size for multi-connection targets.
     pub concurrency: usize,
+    /// Execution class (`strict-exclusive` default; `dev-isolated` with `--allow-dev-slot`).
+    pub execution_class: ExecutionClass,
+    /// Allow `dev-isolated` runs to proceed with `invalidated_host` when quiet-host checks fail.
+    pub allow_invalidated_artifact: bool,
+    /// Reserved quiet-share cores for `dev-isolated` runs.
+    pub quiet_cores: Vec<u32>,
+    /// Optional explicit host lock file path override (used by parallel tests).
+    pub lock_path: Option<PathBuf>,
+    /// Cargo build profile label stamped into `HostIdentity`.
+    pub build_profile: String,
+    /// Exact reproduction command line stamped into `HostIdentity`.
+    pub reproduction_command: String,
     /// Optional path to write the structured JSON [`OpenLoopReport`].
     pub json_out: Option<PathBuf>,
 }
@@ -411,18 +435,37 @@ impl Default for OpenLoopRequest {
             requests_per_trial: 120,
             trials: 2,
             concurrency: 4,
+            execution_class: ExecutionClass::StrictExclusive,
+            allow_invalidated_artifact: false,
+            quiet_cores: Vec::new(),
+            lock_path: None,
+            build_profile: "bench".to_owned(),
+            reproduction_command: "goodfetch-bench open-loop".to_owned(),
             json_out: None,
         }
     }
 }
 
-/// Runs `goodfetch-bench open-loop` over one or all 5 real service targets and
-/// merges trial histograms without ever averaging percentiles.
+/// Runs `goodfetch-bench open-loop` over one or all 5 real service targets on the
+/// active host and merges trial histograms without ever averaging percentiles.
 ///
 /// # Errors
 ///
-/// Returns [`MicroError`] on invalid arguments, service errors, or JSON/IO failures.
+/// Returns [`MicroError`] on host-gate refusal, invalid arguments, service errors, or JSON/IO failures.
 pub fn run_open_loop(request: &OpenLoopRequest) -> Result<OpenLoopReport, MicroError> {
+    let backend = native_backend();
+    run_open_loop_with_backend(request, backend.as_ref())
+}
+
+/// Runs `goodfetch-bench open-loop` using an explicit [`HostBackend`].
+///
+/// # Errors
+///
+/// Returns [`MicroError`] on host-gate refusal, invalid arguments, service errors, or JSON/IO failures.
+pub fn run_open_loop_with_backend(
+    request: &OpenLoopRequest,
+    backend: &dyn HostBackend,
+) -> Result<OpenLoopReport, MicroError> {
     if request.requests_per_trial == 0 {
         return Err(MicroError::InvalidArgument(
             "--requests must be >= 1".to_owned(),
@@ -435,6 +478,21 @@ pub fn run_open_loop(request: &OpenLoopRequest) -> Result<OpenLoopReport, MicroE
     }
     let _ = generate_arrival_offsets_ns(request.schedule, 1)?;
 
+    let session = open_host_session(
+        &HostSessionParams {
+            lock_label: "open-loop",
+            execution_class: request.execution_class,
+            allow_invalidated_artifact: request.allow_invalidated_artifact,
+            requires_timed_gate: true,
+            page_cache: PageCacheMode::Warm,
+            quiet_cores: &request.quiet_cores,
+            lock_path: request.lock_path.as_deref(),
+            build_profile: &request.build_profile,
+            reproduction_command: &request.reproduction_command,
+        },
+        backend,
+    )?;
+
     let selected: Vec<OpenLoopTarget> = match request.target {
         Some(single) => vec![single],
         None => OpenLoopTarget::all().to_vec(),
@@ -442,123 +500,108 @@ pub fn run_open_loop(request: &OpenLoopRequest) -> Result<OpenLoopReport, MicroE
 
     let mut target_reports = Vec::with_capacity(selected.len());
     for target in selected {
-        let mut response_hists = Vec::with_capacity(request.trials as usize);
-        let mut service_hists = Vec::with_capacity(request.trials as usize);
-        let mut jitter_hists: Vec<HdrHistogram> = Vec::new();
-        let mut trial_records = Vec::with_capacity(request.trials as usize);
-        let mut overall_max_queue = 0u64;
-
-        for trial_idx in 0..request.trials {
-            let trial_schedule = match request.schedule {
-                ArrivalSchedule::ConstantRate { rate_per_sec } => {
-                    ArrivalSchedule::ConstantRate { rate_per_sec }
-                }
-                ArrivalSchedule::Poisson { rate_per_sec, seed } => ArrivalSchedule::Poisson {
-                    rate_per_sec,
-                    seed: seed.wrapping_add(u64::from(trial_idx)),
-                },
-            };
-            let samples = targets::run_target_trial(
-                target,
-                trial_schedule,
-                request.requests_per_trial,
-                request.concurrency,
-            )?;
-
-            let mut resp_hist = HdrHistogram::default_nanos();
-            let mut svc_hist = HdrHistogram::default_nanos();
-            let mut maybe_jitter = matches!(target, OpenLoopTarget::PolitenessJitter)
-                .then(HdrHistogram::default_nanos);
-            let mut max_queue = 0u64;
-
-            for sample in &samples {
-                resp_hist.record(sample.response_time_ns);
-                svc_hist.record(sample.service_time_ns);
-                max_queue = max_queue.max(sample.queue_depth);
-                if let (Some(jhist), Some(jitter)) = (maybe_jitter.as_mut(), sample.jitter_ns) {
-                    jhist.record(jitter);
-                }
-            }
-            overall_max_queue = overall_max_queue.max(max_queue);
-
-            trial_records.push(OpenLoopTrialRecord {
-                trial_index: trial_idx,
-                requests: u64::try_from(samples.len()).unwrap_or(0),
-                max_queue_depth: max_queue,
-                response_summary: QuantileSummary::from_histogram(&resp_hist),
-                response_histogram: resp_hist.to_snapshot(),
-                service_histogram: svc_hist.to_snapshot(),
-                jitter_histogram: maybe_jitter.as_ref().map(HdrHistogram::to_snapshot),
-            });
-
-            response_hists.push(resp_hist);
-            service_hists.push(svc_hist);
-            if let Some(jhist) = maybe_jitter {
-                jitter_hists.push(jhist);
-            }
-        }
-
-        let merged_resp = merge_histograms(&response_hists)?;
-        let merged_svc = merge_histograms(&service_hists)?;
-        let merged_jitter = if jitter_hists.is_empty() {
-            None
-        } else {
-            Some(QuantileSummary::from_histogram(&merge_histograms(
-                &jitter_hists,
-            )?))
-        };
-
-        target_reports.push(TargetOpenLoopReport {
-            target: target.label().to_owned(),
-            schedule: request.schedule,
-            trials_merged: trial_records.len(),
-            max_queue_depth: overall_max_queue,
-            merged_response: QuantileSummary::from_histogram(&merged_resp),
-            merged_service: QuantileSummary::from_histogram(&merged_svc),
-            merged_jitter,
-            merged_response_histogram: merged_resp.to_snapshot(),
-            trials: trial_records,
-        });
+        target_reports.push(run_open_loop_target(target, request)?);
     }
 
     let report = OpenLoopReport {
         schema_version: OPEN_LOOP_REPORT_SCHEMA_VERSION.to_owned(),
+        publishable: session.host_identity.is_publishable(),
+        host_identity: Some(session.host_identity),
+        execution_class: Some(request.execution_class),
+        host_warnings: session.host_warnings,
         targets: target_reports,
     };
-    if let Some(path) = request.json_out.as_deref() {
-        write_open_loop_json(path, &report)?;
-    }
+    write_pretty_json(request.json_out.as_deref(), &report, "OpenLoopReport")?;
     Ok(report)
 }
 
-fn write_open_loop_json(path: &Path, report: &OpenLoopReport) -> Result<(), MicroError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|source| MicroError::Io {
-            context: format!("creating open-loop JSON directory `{}`", parent.display()),
-            source,
-        })?;
-    }
-    let encoded = serde_json::to_string_pretty(report).map_err(|source| MicroError::Json {
-        context: "serializing OpenLoopReport JSON".to_owned(),
-        source,
-    })?;
-    std::fs::write(path, encoded).map_err(|source| MicroError::Io {
-        context: format!("writing OpenLoopReport JSON to `{}`", path.display()),
-        source,
-    })
-}
+fn run_open_loop_target(
+    target: OpenLoopTarget,
+    request: &OpenLoopRequest,
+) -> Result<TargetOpenLoopReport, MicroError> {
+    let mut response_hists = Vec::with_capacity(request.trials as usize);
+    let mut service_hists = Vec::with_capacity(request.trials as usize);
+    let mut jitter_hists: Vec<HdrHistogram> = Vec::new();
+    let mut trial_records = Vec::with_capacity(request.trials as usize);
+    let mut overall_max_queue = 0u64;
 
-/// Formats a nanosecond value as milliseconds for human-readable diagnostics.
-#[must_use]
-pub fn format_ms(ns: u64) -> String {
-    format!("{:.3}ms", ns_to_ms(ns))
+    for trial_idx in 0..request.trials {
+        let trial_schedule = match request.schedule {
+            ArrivalSchedule::ConstantRate { rate_per_sec } => {
+                ArrivalSchedule::ConstantRate { rate_per_sec }
+            }
+            ArrivalSchedule::Poisson { rate_per_sec, seed } => ArrivalSchedule::Poisson {
+                rate_per_sec,
+                seed: seed.wrapping_add(u64::from(trial_idx)),
+            },
+        };
+        let samples = targets::run_target_trial(
+            target,
+            trial_schedule,
+            request.requests_per_trial,
+            request.concurrency,
+        )?;
+
+        let mut resp_hist = HdrHistogram::default_nanos();
+        let mut svc_hist = HdrHistogram::default_nanos();
+        let mut maybe_jitter =
+            matches!(target, OpenLoopTarget::PolitenessJitter).then(HdrHistogram::default_nanos);
+        let mut max_queue = 0u64;
+
+        for sample in &samples {
+            resp_hist.record(sample.response_time_ns);
+            svc_hist.record(sample.service_time_ns);
+            max_queue = max_queue.max(sample.queue_depth);
+            if let (Some(jhist), Some(jitter)) = (maybe_jitter.as_mut(), sample.jitter_ns) {
+                jhist.record(jitter);
+            }
+        }
+        overall_max_queue = overall_max_queue.max(max_queue);
+
+        trial_records.push(OpenLoopTrialRecord {
+            trial_index: trial_idx,
+            requests: u64::try_from(samples.len()).unwrap_or(0),
+            max_queue_depth: max_queue,
+            response_summary: QuantileSummary::from_histogram(&resp_hist),
+            response_histogram: resp_hist.to_snapshot(),
+            service_histogram: svc_hist.to_snapshot(),
+            jitter_histogram: maybe_jitter.as_ref().map(HdrHistogram::to_snapshot),
+        });
+
+        response_hists.push(resp_hist);
+        service_hists.push(svc_hist);
+        if let Some(jhist) = maybe_jitter {
+            jitter_hists.push(jhist);
+        }
+    }
+
+    let merged_resp = merge_histograms(&response_hists)?;
+    let merged_svc = merge_histograms(&service_hists)?;
+    let merged_jitter = if jitter_hists.is_empty() {
+        None
+    } else {
+        Some(QuantileSummary::from_histogram(&merge_histograms(
+            &jitter_hists,
+        )?))
+    };
+
+    Ok(TargetOpenLoopReport {
+        target: target.label().to_owned(),
+        schedule: request.schedule,
+        trials_merged: trial_records.len(),
+        max_queue_depth: overall_max_queue,
+        merged_response: QuantileSummary::from_histogram(&merged_resp),
+        merged_service: QuantileSummary::from_histogram(&merged_svc),
+        merged_jitter,
+        merged_response_histogram: merged_resp.to_snapshot(),
+        trials: trial_records,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::open_loop::histogram::ns_to_ms;
 
     #[test]
     fn analytical_stall_benchmark_exposes_tail_without_coordinated_omission() {

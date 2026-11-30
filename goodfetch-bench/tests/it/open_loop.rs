@@ -3,6 +3,7 @@
 
 use goodfetch_bench::open_loop::histogram::{HdrHistogram, merge_histograms};
 use goodfetch_bench::open_loop::{OPEN_LOOP_REPORT_SCHEMA_VERSION, OpenLoopReport, OpenLoopTarget};
+use goodfetch_bench::types::ExecutionClass;
 use tempfile::TempDir;
 
 use crate::run_cli;
@@ -11,6 +12,7 @@ use crate::run_cli;
 fn cli_open_loop_instruments_all_five_real_services_and_merges_hdr_histograms() {
     let dir = TempDir::new().expect("temp dir");
     let json_path = dir.path().join("open-loop.json");
+    let lock_path = dir.path().join("open-loop.lock");
 
     // 2 trials x 15 requests = 30 merged samples (N=30 >= 20 unlocks p95,
     // N=30 < 100 suppresses p99, exercising merged HdrHistogram + modesty live).
@@ -26,6 +28,10 @@ fn cli_open_loop_instruments_all_five_real_services_and_merges_hdr_histograms() 
         "2",
         "--concurrency",
         "2",
+        "--allow-dev-slot",
+        "--allow-invalidated-artifact",
+        "--lock-path",
+        lock_path.to_str().expect("utf-8"),
         "--json",
         json_path.to_str().expect("utf-8"),
     ]);
@@ -48,6 +54,9 @@ fn cli_open_loop_instruments_all_five_real_services_and_merges_hdr_histograms() 
     let raw = std::fs::read_to_string(&json_path).expect("read open-loop.json");
     let report: OpenLoopReport = serde_json::from_str(&raw).expect("parse OpenLoopReport");
     assert_eq!(report.schema_version, OPEN_LOOP_REPORT_SCHEMA_VERSION);
+    assert!(report.host_identity.is_some());
+    assert_eq!(report.execution_class, Some(ExecutionClass::DevIsolated));
+    assert!(!report.publishable);
     assert_eq!(report.targets.len(), OpenLoopTarget::all().len());
 
     let names: Vec<&str> = report.targets.iter().map(|t| t.target.as_str()).collect();
@@ -92,6 +101,12 @@ fn cli_open_loop_instruments_all_five_real_services_and_merges_hdr_histograms() 
             assert_eq!(jitter.sample_count, 30);
             assert!(jitter.p50_ns.is_some());
             assert!(jitter.p95_ns.is_some());
+            // 15 requests across 2 domains with 12 ms per-domain delay in MemoryTables must trigger real Hold::Delay pacing.
+            let max_ns = target.merged_response.max_ns.unwrap_or(0);
+            assert!(
+                max_ns >= 10_000_000,
+                "politeness-jitter must observe real Hold::Delay waits (>= 10ms), got max={max_ns}ns"
+            );
         }
     }
 }

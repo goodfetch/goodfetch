@@ -6,6 +6,7 @@ use goodfetch_bench::extraction::{
     evaluate_corpus, load_proving_ground_corpus,
 };
 use goodfetch_bench::proving_ground::ProvingGroundHandle;
+use goodfetch_bench::types::ExecutionClass;
 use goodfetch_test_support::{ArticleAnswers, ROUTES};
 use tempfile::TempDir;
 
@@ -126,10 +127,15 @@ fn cli_extraction_command_supports_local_corpus_hook() {
     .expect("write doc1.json");
 
     let json_path = dir.path().join("extraction.json");
+    let lock_path = dir.path().join("extraction.lock");
     let out = run_cli(&[
         "extraction",
         "--local-corpus",
         corpus_dir.to_str().expect("utf-8"),
+        "--allow-dev-slot",
+        "--allow-invalidated-artifact",
+        "--lock-path",
+        lock_path.to_str().expect("utf-8"),
         "--json",
         json_path.to_str().expect("utf-8"),
     ]);
@@ -146,4 +152,7 @@ fn cli_extraction_command_supports_local_corpus_hook() {
     assert_eq!(report.total_pages, 1);
     assert_eq!(report.templates, vec!["open-editorial"]);
     assert_ne!(report.pareto_frontier, Vec::<String>::new());
+    assert!(report.host_identity.is_some());
+    assert_eq!(report.execution_class, Some(ExecutionClass::DevIsolated));
+    assert!(!report.publishable);
 }

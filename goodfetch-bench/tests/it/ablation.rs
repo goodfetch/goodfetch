@@ -124,7 +124,7 @@ fn foxhound_ablation_executes_representative_toggles_end_to_end_against_proving_
     );
     assert!(delta.delta_usd_per_1k_verified.is_finite());
 
-    // 2. Test `+attached_ipc` (real sidecar JSON-RPC subprocess vs Linked in-process).
+    // 2. Test `+attached_ipc` (real Attached engine JSON-RPC subprocess vs Linked in-process).
     let ipc_json = dir.path().join("attached-ipc.json");
     let ipc_out = run_cli(&[
         "ablation",
@@ -150,13 +150,18 @@ fn foxhound_ablation_executes_representative_toggles_end_to_end_against_proving_
         serde_json::from_str(&std::fs::read_to_string(&ipc_json).expect("read ipc json"))
             .expect("parse ipc report");
     assert_eq!(ipc_report.rows.len(), 2);
+    let attached_metrics = ipc_report.rows[1]
+        .metrics
+        .as_ref()
+        .expect("attached_ipc metrics");
+    assert!(attached_metrics.verified_results >= 5);
     assert!(
-        ipc_report.rows[1]
-            .metrics
-            .as_ref()
-            .expect("attached_ipc metrics")
-            .verified_results
-            >= 5
+        !attached_metrics.counted_work.is_empty(),
+        "+attached_ipc must propagate engine-side CountedWork from the Attached engine child"
+    );
+    assert!(
+        ipc_report.format_markdown_table().contains("Δbytes"),
+        "ablation Markdown table must include the Δbytes column"
     );
 }
 
@@ -296,6 +301,11 @@ fn collie_ablation_executes_representative_rows_across_plain_and_ads_when_chrome
             ads_delta.delta_bytes_transferred < 0,
             "enabling +filter_lists on /ads must save network bytes vs Row 0, got delta_bytes={}",
             ads_delta.delta_bytes_transferred
+        );
+    } else {
+        assert!(
+            !report.publishable,
+            "an ablation report with zero measured rows must never be marked publishable"
         );
     }
 }

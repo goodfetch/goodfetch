@@ -19,6 +19,7 @@ pub mod profiler;
 pub mod proving_ground;
 pub mod runner;
 pub mod schema;
+pub mod session;
 pub mod telemetry;
 pub mod types;
 pub mod valgrind;
@@ -37,7 +38,7 @@ pub use extraction::{
     ExtractionCorpusPage, ExtractionReport, ExtractionRequest, ExtractorEvaluation, ExtractorKind,
     PageQualityScore, TemplateScore, compute_pareto_frontier, compute_rouge_lsum, evaluate_corpus,
     load_local_corpus, load_proving_ground_corpus, naive_main_selector_text, run_extraction,
-    score_page, tokenize,
+    run_extraction_with_backend, score_page, tokenize,
 };
 pub use gate::{
     DerivedViewEnvelope, GateDecision, GateRequest, QuietThresholds, evaluate_block_start,
@@ -48,7 +49,7 @@ pub use lock::{HostLockGuard, HostLockManager};
 pub use open_loop::{
     ArrivalSample, ArrivalSchedule, OPEN_LOOP_REPORT_SCHEMA_VERSION, OpenLoopReport,
     OpenLoopRequest, OpenLoopTarget, OpenLoopTrialRecord, SimulatedTrial, TargetOpenLoopReport,
-    generate_arrival_offsets_ns, run_open_loop, simulate_open_loop,
+    generate_arrival_offsets_ns, run_open_loop, run_open_loop_with_backend, simulate_open_loop,
 };
 #[cfg(target_os = "linux")]
 pub use platform::linux::LinuxHostBackend;

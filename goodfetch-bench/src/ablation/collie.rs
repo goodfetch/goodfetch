@@ -2,22 +2,18 @@
 //! single-control ablation toggles (`+filter_lists`, `+consent`,
 //! `+live_hiding`, `+page_check`, `+egress_proxy`, `+guard` as `Pending(#2440)`),
 //! and full `Default` measured on both `/plain` and `/ads` (spec #4143, #4171).
-#![expect(
-    clippy::disallowed_methods,
-    reason = "goodfetch-bench probes pinned Chrome for Testing cache and temp homes synchronously (STYLE.md)"
-)]
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::browser_cache::{CacheLocation, Platform};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
+use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::politeness::PolitenessOptions;
 use goodfetch_engine::run_state::RunStateOptions;
 use goodfetch_engine::tasks::BlockingPolicy;
@@ -33,7 +29,10 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
 use tokio::task::JoinSet;
 
-use crate::ablation::{AblationRowKind, AblationRowStatus, AblationWorkerOutput, SettingDiff};
+use crate::ablation::{
+    AblationRowKind, AblationRowStatus, AblationWorkerOutput, SettingDiff, check_rpc_ok,
+    diff_settings, rpc_call,
+};
 use crate::bricks::build_runtime;
 use crate::platform::{accumulate_ram_gb_seconds, self_cpu_time_ns};
 use crate::proving_ground::ProvingGroundHandle;
@@ -148,19 +147,6 @@ impl CollieRow {
             Self::PageCheck,
             Self::EgressProxy,
             Self::Guard,
-        ]
-    }
-
-    /// The 5 active single-control toggles implemented in Collie today
-    /// (excluding `+guard` which is `Pending(#2440)`).
-    #[must_use]
-    pub const fn active_default_toggles() -> [Self; 5] {
-        [
-            Self::FilterLists,
-            Self::Consent,
-            Self::LiveHiding,
-            Self::PageCheck,
-            Self::EgressProxy,
         ]
     }
 
@@ -298,19 +284,7 @@ impl CollieRow {
     /// Computes exact key-level differences between `self` and [`Self::Row0`].
     #[must_use]
     pub fn diff_from_row0(self) -> Vec<SettingDiff> {
-        let base = Self::Row0.resolved_settings();
-        let current = self.resolved_settings();
-        let mut diffs = Vec::new();
-        for (key, value) in &current {
-            if base.get(key) != Some(value) {
-                diffs.push(SettingDiff {
-                    key: key.clone(),
-                    baseline: base.get(key).cloned().unwrap_or(Value::Null),
-                    active: value.clone(),
-                });
-            }
-        }
-        diffs
+        diff_settings(&Self::Row0.resolved_settings(), &self.resolved_settings())
     }
 
     /// Emits the real Collie `run.start` `settings` JSON passed to the engine
@@ -364,13 +338,23 @@ fn row0_settings_map() -> BTreeMap<String, Value> {
 /// Locates Collie's pinned Chrome for Testing installation from explicit paths
 /// resolved in `main` (zero `std::env::var_os` in library code).
 ///
+/// Checks `browsers_path` (`GOODFETCH_BROWSERS_PATH`), then
+/// `CacheLocation::new(home, None).root()` (`<home>/browsers`) for both
+/// `goodfetch_home` (`GOODFETCH_HOME`) and `default_goodfetch_home` (the OS
+/// user data directory, e.g. `$XDG_DATA_HOME/goodfetch`,
+/// `~/Library/Application Support/goodfetch`, or `%APPDATA%\goodfetch`).
+///
 /// # Errors
 ///
 /// Returns a human-readable explanation if pinned Chrome for Testing is not installed.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "probes the pinned Chrome for Testing installation directory synchronously"
+)]
 pub fn locate_pinned_chrome_cache(
     browsers_path: Option<&Path>,
     goodfetch_home: Option<&Path>,
-    user_cache_dir: Option<&Path>,
+    default_goodfetch_home: Option<&Path>,
 ) -> Result<PathBuf, String> {
     let Some(build_platform) = Platform::current().build_platform() else {
         return Err(format!(
@@ -389,8 +373,10 @@ pub fn locate_pinned_chrome_cache(
     if let Some(home) = goodfetch_home {
         candidates.push(CacheLocation::new(home, None).root().to_path_buf());
     }
-    if let Some(cache) = user_cache_dir {
-        candidates.push(cache.to_path_buf());
+    if let Some(default_home) = default_goodfetch_home {
+        let mapped = CacheLocation::new(default_home, None).root().to_path_buf();
+        candidates.push(mapped);
+        candidates.push(default_home.to_path_buf());
     }
 
     for root in &candidates {
@@ -421,6 +407,10 @@ pub fn locate_pinned_chrome_cache(
     clippy::cast_precision_loss,
     reason = "wall and CPU durations in ablation worker telemetry fit cleanly in f64"
 )]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "creates an isolated temporary home directory for one Collie ablation page load"
+)]
 pub fn run_collie_worker(
     row: CollieRow,
     page: ColliePage,
@@ -438,7 +428,8 @@ pub fn run_collie_worker(
     let site_ip = pg_addr.ip().to_string();
     let target_url = format!("http://{PAGE_LOAD_HOST}:{}{}", pg_addr.port(), page.path());
     let settings = row.run_settings_json(&site_ip);
-    let work = CountedWork::default();
+    let metrics = Metrics::default();
+    let work = metrics.counted_work().clone();
     let vfs = CountingVfs::register();
 
     let pid = std::process::id();
@@ -452,7 +443,7 @@ pub fn run_collie_worker(
         home.path(),
         browsers_root,
         &vfs,
-        &work,
+        metrics,
         &target_url,
         &settings,
         &label,
@@ -508,25 +499,32 @@ fn read_page_load_bytes(pg: &ProvingGroundHandle) -> Result<u64, MicroError> {
     Ok(total)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "uses deterministic seeded Entropy for repeatable Collie ablation benchmark runs (ADR 0059)"
+)]
 fn run_collie_page_load(
     home_dir: &Path,
     browsers_root: &Path,
     vfs: &CountingVfs,
-    work: &CountedWork,
+    metrics: Metrics,
     target_url: &str,
     settings: &Value,
     label: &str,
 ) -> Result<(), MicroError> {
+    let work = metrics.counted_work().clone();
     let identity = Identity {
         product: Product::Collie,
         product_version: ProductVersion::parse("0.0.0").expect("invariant: literal version"),
         channel: Channel::CratesIo,
     };
     let composition = goodfetch_collie::composition();
-    let engine = Engine::new(identity, &composition).map_err(|err| MicroError::WorkerFailed {
-        brick: label.to_owned(),
-        detail: format!("Collie Engine::new failed: {err}"),
-    })?;
+    let engine = Engine::new(identity, &composition)
+        .map(|engine| engine.with_metrics(metrics))
+        .map_err(|err| MicroError::WorkerFailed {
+            brick: label.to_owned(),
+            detail: format!("Collie Engine::new failed: {err}"),
+        })?;
 
     let mut env = BTreeMap::new();
     env.insert(
@@ -536,7 +534,7 @@ fn run_collie_page_load(
     let deps = Dependencies {
         environment: env,
         keychain: goodfetch_engine::secrets::Keychain::absent(),
-        home: Home::new(home_dir.to_owned()),
+        home: Home::new(home_dir.to_owned()).with_browsers_path(Some(browsers_root.to_path_buf())),
         clock: Clock::system(),
         entropy: Entropy::seeded(4171),
         blocking: BlockingPolicy::Threads,
@@ -576,7 +574,7 @@ fn run_collie_page_load(
     })
 }
 
-async fn drive_collie_jsonrpc<R, W>(
+pub(crate) async fn drive_collie_jsonrpc<R, W>(
     reader: R,
     mut writer: W,
     target_url: &str,
@@ -603,7 +601,7 @@ where
         label,
     )
     .await?;
-    check_ok(&hello, "hello", label)?;
+    check_rpc_ok(&hello, "hello", label)?;
 
     let started = rpc_call(
         &mut lines,
@@ -617,7 +615,7 @@ where
         label,
     )
     .await?;
-    check_ok(&started, "run.start", label)?;
+    check_rpc_ok(&started, "run.start", label)?;
 
     let opened = rpc_call(
         &mut lines,
@@ -631,7 +629,7 @@ where
         label,
     )
     .await?;
-    check_ok(&opened, "run.new_page", label)?;
+    check_rpc_ok(&opened, "run.new_page", label)?;
     let page_id = opened["result"]["page_id"]
         .as_str()
         .ok_or_else(|| MicroError::WorkerFailed {
@@ -653,13 +651,13 @@ where
         label,
     )
     .await?;
-    check_ok(&navigated, "page.goto", label)?;
+    check_rpc_ok(&navigated, "page.goto", label)?;
 
-    let read = rpc_call(
+    let formats_reply = rpc_call(
         &mut lines,
         &mut writer,
         5,
-        "page.read",
+        "page.formats",
         &json!({
             "page_id": page_id,
             "formats": { "text": true },
@@ -667,7 +665,7 @@ where
         label,
     )
     .await?;
-    check_ok(&read, "page.read", label)?;
+    check_rpc_ok(&formats_reply, "page.formats", label)?;
 
     let finished = rpc_call(
         &mut lines,
@@ -678,76 +676,109 @@ where
         label,
     )
     .await?;
-    check_ok(&finished, "run.finish", label)?;
+    check_rpc_ok(&finished, "run.finish", label)?;
 
     let _ = writer.shutdown().await;
     Ok(())
 }
 
-async fn rpc_call<R, W>(
-    lines: &mut tokio::io::Lines<BufReader<R>>,
-    writer: &mut W,
-    id: u64,
-    method: &str,
-    params: &Value,
-    label: &str,
-) -> Result<Value, MicroError>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let req = json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": method,
-        "params": params,
-    });
-    writer
-        .write_all(format!("{req}\n").as_bytes())
-        .await
-        .map_err(|source| MicroError::Io {
-            context: format!("{label}: writing `{method}`"),
-            source,
-        })?;
-    writer.flush().await.map_err(|source| MicroError::Io {
-        context: format!("{label}: flushing `{method}`"),
-        source,
-    })?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use goodfetch_protocol::page::FormatsParams;
 
-    loop {
-        let next = tokio::time::timeout(Duration::from_secs(60), lines.next_line())
-            .await
-            .map_err(|_| MicroError::WorkerFailed {
-                brick: label.to_owned(),
-                detail: format!("timed out waiting for `{method}` reply"),
-            })?
-            .map_err(|source| MicroError::Io {
-                context: format!("{label}: reading `{method}` reply"),
-                source,
-            })?
-            .ok_or_else(|| MicroError::WorkerFailed {
-                brick: label.to_owned(),
-                detail: format!("engine closed before `{method}` reply"),
-            })?;
-        let parsed: Value = serde_json::from_str(&next).map_err(|source| MicroError::Json {
-            context: format!("{label}: parsing `{method}` reply"),
-            source,
-        })?;
-        let matches = parsed
-            .get("id")
-            .is_some_and(|v| v.as_u64() == Some(id) || v.as_str() == Some(&id.to_string()));
-        if matches {
-            return Ok(parsed);
-        }
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test creates a temporary directory layout for pinned Chrome cache discovery"
+    )]
+    fn locate_pinned_chrome_cache_resolves_default_home_browsers_subdir() {
+        let Some(build_platform) = Platform::current().build_platform() else {
+            return;
+        };
+        let Some(rel_exe) = build_platform.chrome_for_testing_executable() else {
+            return;
+        };
+        let tmp = TempDir::new().expect("tempdir");
+        let default_home = tmp.path().join("goodfetch");
+        let expected_root = CacheLocation::new(&default_home, None).root().to_path_buf();
+        let exe_path = expected_root
+            .join("chrome-for-testing")
+            .join("131.0.6778.204")
+            .join("files")
+            .join(rel_exe);
+        std::fs::create_dir_all(exe_path.parent().expect("exe parent")).expect("mkdirs");
+        std::fs::write(&exe_path, b"stub").expect("write stub exe");
+
+        let found = locate_pinned_chrome_cache(None, None, Some(&default_home))
+            .expect("must locate Chrome inside <default_home>/browsers");
+        assert_eq!(found, expected_root);
     }
-}
 
-fn check_ok(reply: &Value, method: &str, label: &str) -> Result<(), MicroError> {
-    if let Some(err) = reply.get("error") {
-        return Err(MicroError::WorkerFailed {
-            brick: label.to_owned(),
-            detail: format!("Collie JSON-RPC `{method}` returned error: {err}"),
+    #[test]
+    fn drive_collie_jsonrpc_uses_valid_page_formats_contract() {
+        let runtime = build_runtime("collie-rpc-test", 2, 1).expect("runtime");
+        runtime.block_on(async {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (srv_r, mut srv_w) = tokio::io::split(server_io);
+            let mut srv_set = JoinSet::new();
+            srv_set.spawn(async move {
+                let mut lines = BufReader::new(srv_r).lines();
+                let mut methods = Vec::new();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let msg: Value = serde_json::from_str(&line).expect("valid JSON-RPC request");
+                    let id = msg["id"].clone();
+                    let method = msg["method"].as_str().expect("method").to_owned();
+                    if method == "page.formats" {
+                        let parsed: FormatsParams = serde_json::from_value(msg["params"].clone())
+                            .expect("page.formats params must match goodfetch-protocol::page::FormatsParams");
+                        assert_eq!(parsed.page_id.0, "page-1");
+                        assert!(parsed.formats.text.is_some());
+                    }
+                    let result = match method.as_str() {
+                        "run.new_page" => json!({ "page_id": "page-1" }),
+                        "page.formats" => json!({ "text": "hello" }),
+                        "run.finish" => json!({ "lifecycle": "finished" }),
+                        _ => json!({}),
+                    };
+                    methods.push(method);
+                    let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                    srv_w
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .expect("write reply");
+                    srv_w.flush().await.expect("flush reply");
+                }
+                methods
+            });
+
+            let (cli_r, cli_w) = tokio::io::split(client_io);
+            drive_collie_jsonrpc(
+                cli_r,
+                cli_w,
+                "http://page-load.test:8080/plain",
+                &CollieRow::Row0.run_settings_json("127.0.0.1"),
+                "test/collie-rpc",
+            )
+            .await
+            .expect("drive_collie_jsonrpc succeeds");
+
+            let seen = srv_set
+                .join_next()
+                .await
+                .expect("server joined")
+                .expect("server task ok");
+            assert_eq!(
+                seen,
+                vec![
+                    "hello",
+                    "run.start",
+                    "run.new_page",
+                    "page.goto",
+                    "page.formats",
+                    "run.finish",
+                ]
+            );
         });
     }
-    Ok(())
 }

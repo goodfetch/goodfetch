@@ -13,10 +13,6 @@
 //!
 //! Size: one concern, the Layer 2 HTML extraction corpus loader, token F1 and
 //! ROUGE-LSum scorer, Pareto frontier computation, and real extractor driver.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "goodfetch-bench reads local corpus directories and writes JSON reports synchronously (STYLE.md)"
-)]
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -36,10 +32,14 @@ use goodfetch_test_support::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::backend::HostBackend;
+use crate::identity::HostIdentity;
 use crate::platform::{accumulate_ram_gb_seconds, self_cpu_time_ns};
 use crate::proving_ground::ProvingGroundHandle;
 use crate::schema::MicroError;
+use crate::session::{HostSessionParams, native_backend, open_host_session, write_pretty_json};
 use crate::telemetry::snapshot_counted_work;
+use crate::types::{ExecutionClass, PageCacheMode};
 
 /// Version identifier stamped on every Layer 2 extraction Pareto report.
 pub const EXTRACTION_REPORT_SCHEMA_VERSION: &str = "goodfetch-bench.extraction.v1";
@@ -196,6 +196,18 @@ pub struct ExtractorEvaluation {
 pub struct ExtractionReport {
     /// Schema version (`goodfetch-bench.extraction.v1`).
     pub schema_version: String,
+    /// Host identity stamped by the fail-closed host contract when run via [`run_extraction`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_identity: Option<HostIdentity>,
+    /// Execution class (`strict-exclusive` or `dev-isolated`) when run via [`run_extraction`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_class: Option<ExecutionClass>,
+    /// Whether this report is publishable (`strict-exclusive` and quiet-host valid).
+    #[serde(default)]
+    pub publishable: bool,
+    /// Quiet-host warnings collected under `--allow-invalidated-artifact`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_warnings: Vec<String>,
     /// Corpus origin (`proving-ground:corpus.localhost` or `local-corpus:<path>`).
     pub corpus_source: String,
     /// Deterministic seed when backed by the Proving ground.
@@ -261,6 +273,18 @@ pub struct ExtractionRequest {
     pub proving_ground_addr: Option<SocketAddr>,
     /// Whether to include the naive `<main>` selector baseline alongside Goodfetch extractors.
     pub include_naive_baseline: bool,
+    /// Execution class (`strict-exclusive` default; `dev-isolated` with `--allow-dev-slot`).
+    pub execution_class: ExecutionClass,
+    /// Allow `dev-isolated` runs to proceed with `invalidated_host` when quiet-host checks fail.
+    pub allow_invalidated_artifact: bool,
+    /// Reserved quiet-share cores for `dev-isolated` runs.
+    pub quiet_cores: Vec<u32>,
+    /// Optional explicit host lock file path override (used by parallel tests).
+    pub lock_path: Option<PathBuf>,
+    /// Cargo build profile label stamped into `HostIdentity`.
+    pub build_profile: String,
+    /// Exact reproduction command line stamped into `HostIdentity`.
+    pub reproduction_command: String,
     /// Optional path to write the JSON [`ExtractionReport`].
     pub json_out: Option<PathBuf>,
 }
@@ -274,28 +298,65 @@ impl Default for ExtractionRequest {
             proving_ground_bin: None,
             proving_ground_addr: None,
             include_naive_baseline: false,
+            execution_class: ExecutionClass::StrictExclusive,
+            allow_invalidated_artifact: false,
+            quiet_cores: Vec::new(),
+            lock_path: None,
+            build_profile: "bench".to_owned(),
+            reproduction_command: "goodfetch-bench extraction".to_owned(),
             json_out: None,
         }
     }
 }
 
-/// Runs the Layer 2 extraction quality-and-cost Pareto benchmark.
+/// Runs the Layer 2 extraction quality-and-cost Pareto benchmark on the active host.
 ///
 /// # Errors
 ///
-/// Returns [`MicroError`] on invalid parameters, corpus loading failure, or I/O error.
+/// Returns [`MicroError`] on host-gate refusal, invalid parameters, corpus loading failure, or I/O error.
 pub fn run_extraction(request: &ExtractionRequest) -> Result<ExtractionReport, MicroError> {
+    let backend = native_backend();
+    run_extraction_with_backend(request, backend.as_ref())
+}
+
+/// Runs the Layer 2 extraction quality-and-cost Pareto benchmark using an explicit [`HostBackend`].
+///
+/// # Errors
+///
+/// Returns [`MicroError`] on host-gate refusal, invalid parameters, corpus loading failure, or I/O error.
+pub fn run_extraction_with_backend(
+    request: &ExtractionRequest,
+    backend: &dyn HostBackend,
+) -> Result<ExtractionReport, MicroError> {
+    if request.local_corpus.is_none()
+        && (request.pages_per_template == 0 || request.pages_per_template > 1000)
+    {
+        return Err(MicroError::InvalidArgument(format!(
+            "--pages must be in 1..=1000, got {}",
+            request.pages_per_template
+        )));
+    }
+
+    let session = open_host_session(
+        &HostSessionParams {
+            lock_label: "extraction",
+            execution_class: request.execution_class,
+            allow_invalidated_artifact: request.allow_invalidated_artifact,
+            requires_timed_gate: true,
+            page_cache: PageCacheMode::Warm,
+            quiet_cores: &request.quiet_cores,
+            lock_path: request.lock_path.as_deref(),
+            build_profile: &request.build_profile,
+            reproduction_command: &request.reproduction_command,
+        },
+        backend,
+    )?;
+
     let (corpus_source, seed, pages_per_template, pages) =
         if let Some(dir) = request.local_corpus.as_deref() {
             let pages = load_local_corpus(dir)?;
             (format!("local-corpus:{}", dir.display()), None, None, pages)
         } else {
-            if request.pages_per_template == 0 || request.pages_per_template > 1000 {
-                return Err(MicroError::InvalidArgument(format!(
-                    "--pages must be in 1..=1000, got {}",
-                    request.pages_per_template
-                )));
-            }
             let handle = match request.proving_ground_addr {
                 Some(addr) => ProvingGroundHandle::connect(addr),
                 None => {
@@ -316,11 +377,13 @@ pub fn run_extraction(request: &ExtractionRequest) -> Result<ExtractionReport, M
         extractors.push(ExtractorKind::NaiveMainSelector);
     }
 
-    let report = evaluate_corpus(corpus_source, seed, pages_per_template, &pages, &extractors)?;
+    let mut report = evaluate_corpus(corpus_source, seed, pages_per_template, &pages, &extractors)?;
+    report.publishable = session.host_identity.is_publishable();
+    report.host_identity = Some(session.host_identity);
+    report.execution_class = Some(request.execution_class);
+    report.host_warnings = session.host_warnings;
 
-    if let Some(path) = request.json_out.as_deref() {
-        write_report_json(path, &report)?;
-    }
+    write_pretty_json(request.json_out.as_deref(), &report, "ExtractionReport")?;
 
     Ok(report)
 }
@@ -427,6 +490,10 @@ pub fn load_local_corpus(dir: &Path) -> Result<Vec<ExtractionCorpusPage>, MicroE
     load_local_paired_files(dir)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "local open-license corpus manifest loading runs synchronously outside any Tokio runtime"
+)]
 fn load_local_manifest(
     dir: &Path,
     manifest_path: &Path,
@@ -472,6 +539,10 @@ fn load_local_manifest(
     Ok(pages)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "local open-license corpus directory traversal runs synchronously outside any Tokio runtime"
+)]
 fn load_local_paired_files(dir: &Path) -> Result<Vec<ExtractionCorpusPage>, MicroError> {
     let mut html_files = Vec::new();
     let entries = std::fs::read_dir(dir).map_err(|source| MicroError::Io {
@@ -621,6 +692,10 @@ pub fn evaluate_corpus(
 
     Ok(ExtractionReport {
         schema_version: EXTRACTION_REPORT_SCHEMA_VERSION.to_owned(),
+        host_identity: None,
+        execution_class: None,
+        publishable: false,
+        host_warnings: Vec::new(),
         corpus_source,
         seed,
         pages_per_template,
@@ -653,6 +728,10 @@ impl Extractor for FallbackOnlyExtractor {
 #[expect(
     clippy::cast_precision_loss,
     reason = "page counts and nanosecond durations in benchmark summaries stay well within f64 precision"
+)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "measures real wall-clock extraction duration with Instant::now in the benchmark harness (ADR 0059)"
 )]
 fn evaluate_single_extractor(
     kind: ExtractorKind,
@@ -734,7 +813,6 @@ fn evaluate_single_extractor(
     let cpu_user_s = user_after.saturating_sub(user_before) as f64 / 1_000_000_000.0;
     let cpu_sys_s = sys_after.saturating_sub(sys_before) as f64 / 1_000_000_000.0;
     let wall_s = wall_elapsed.as_secs_f64();
-    // Use wall time as a lower bound if the OS CPU timer tick was coarser than a tiny test corpus.
     let cpu_total_s = cpu_user_s + cpu_sys_s;
     let scale_to_1k = 1000.0 / (pages.len() as f64);
 
@@ -868,9 +946,14 @@ pub fn naive_main_selector_text(html: &str) -> String {
     naive_main_selector_text_with_work(html, &CountedWork::default())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "naive <main> baseline explicitly parses HTML via CountedWork to compare against Goodfetch extractors"
+)]
 fn naive_main_selector_text_with_work(html: &str, work: &CountedWork) -> String {
     let doc = work.parse_html(Row::PageParses, html);
-    let sel = doc.select("main");
+    let matcher = work.literal_selector(Row::PageSelectorCompilations, "main");
+    let sel = doc.select_matcher(&matcher);
     if sel.is_empty() {
         return String::new();
     }
@@ -1140,25 +1223,6 @@ fn dominates(a: &ExtractorEvaluation, b: &ExtractorEvaluation) -> bool {
     at_least_as_good && strictly_better
 }
 
-fn write_report_json(path: &Path, report: &ExtractionReport) -> Result<(), MicroError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|source| MicroError::Io {
-            context: format!("creating extraction JSON directory `{}`", parent.display()),
-            source,
-        })?;
-    }
-    let encoded = serde_json::to_string_pretty(report).map_err(|source| MicroError::Json {
-        context: "serializing ExtractionReport JSON".to_owned(),
-        source,
-    })?;
-    std::fs::write(path, encoded).map_err(|source| MicroError::Io {
-        context: format!("writing ExtractionReport JSON to `{}`", path.display()),
-        source,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1233,6 +1297,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test writes temporary local corpus fixtures to a scratch directory"
+    )]
     fn local_corpus_loads_paired_files_and_manifest_and_fails_closed_on_missing() {
         let err = load_local_corpus(Path::new("/nonexistent-goodfetch-corpus-dir"))
             .expect_err("missing dir must fail closed");

@@ -3,23 +3,42 @@
 ablation = [
     "backend",
     "bricks",
-    "gate",
     "identity",
     "lock",
     "platform",
     "proving_ground",
     "schema",
+    "session",
     "telemetry",
     "types",
     "valgrind",
 ]
 backend = ["identity", "types"]
 bricks = ["schema", "telemetry", "workloads"]
-extraction = ["platform", "proving_ground", "schema", "telemetry"]
+extraction = [
+    "backend",
+    "identity",
+    "lock",
+    "platform",
+    "proving_ground",
+    "schema",
+    "session",
+    "telemetry",
+    "types",
+]
 gate = ["identity", "types"]
 identity = ["types"]
 lock = ["types"]
-open_loop = ["bricks", "schema", "telemetry"]
+open_loop = [
+    "backend",
+    "bricks",
+    "identity",
+    "lock",
+    "schema",
+    "session",
+    "telemetry",
+    "types",
+]
 platform = ["backend", "identity", "types"]
 profiler = ["schema", "types"]
 proving_ground = ["schema"]
@@ -38,6 +57,7 @@ runner = [
     "workloads",
 ]
 schema = ["identity", "types"]
+session = ["backend", "gate", "identity", "lock", "platform", "schema", "types"]
 telemetry = ["schema", "types"]
 types = []
 valgrind = ["schema", "types"]

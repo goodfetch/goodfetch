@@ -1,10 +1,6 @@
 //! Foxhound Layer 2 minimal HTTP core, 12 single-feature ablation toggles,
 //! full `Default` composite row, and real `goodfetch-foxhound` execution
-//! (`Linked` in-process and `Attached` sidecar JSON-RPC; spec #4143, #4170).
-#![expect(
-    clippy::disallowed_methods,
-    reason = "goodfetch-bench spawns isolated sidecar processes and temp homes synchronously (STYLE.md)"
-)]
+//! (`Linked` in-process and `Attached` engine JSON-RPC; spec #4143, #4170).
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -16,6 +12,7 @@ use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
+use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::politeness::PolitenessOptions;
 use goodfetch_engine::run_state::RunStateOptions;
 use goodfetch_engine::tasks::BlockingPolicy;
@@ -30,14 +27,21 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
 use tokio::task::JoinSet;
 
-use crate::ablation::{AblationRowKind, AblationWorkerOutput, SettingDiff};
+use crate::ablation::{
+    AblationRowKind, AblationWorkerOutput, SettingDiff, check_rpc_ok, diff_settings, rpc_call,
+};
 use crate::bricks::build_runtime;
 use crate::platform::{accumulate_ram_gb_seconds, self_cpu_time_ns};
 use crate::schema::{CountingVfsMetrics, MicroError};
+use crate::session::write_pretty_json;
 use crate::telemetry::snapshot_counted_work;
 
 /// Host served by the local Proving ground for Foxhound ablation crawls.
 pub const FOXHOUND_ABLATION_HOST: &str = "article.localhost";
+
+/// Constant handler concurrency held fixed across all Foxhound ablation rows so
+/// Politeness rows isolate Politeness alone without confounding concurrency.
+pub const FOXHOUND_HANDLER_CONCURRENCY: u64 = 8;
 
 /// Canonical Foxhound ablation rows: minimal HTTP core, 12 single-feature
 /// toggles, and the full `Default` composite row.
@@ -48,9 +52,9 @@ pub enum FoxhoundRow {
     Core,
     /// Single-feature toggle: `site_preferences.respect_robots_txt = true`.
     RobotsTxt,
-    /// Single-feature toggle: in-memory run-private Politeness (`politeness.sharing = "run"`).
+    /// Single-feature toggle: in-memory run-private Politeness (`politeness.sharing = "run"`, `domain.concurrency = 8`).
     PolitenessRam,
-    /// Single-feature toggle: SQLite shared Politeness (`politeness.sharing = "shared"`).
+    /// Single-feature toggle: SQLite shared Politeness (`politeness.sharing = "shared"`, `domain.concurrency = 8`).
     PolitenessShared,
     /// Single-feature toggle: `frontier.learning = true`.
     Learning,
@@ -68,7 +72,7 @@ pub enum FoxhoundRow {
     DurabilityBatch,
     /// Single-feature toggle: `run_state.durability = "full"`.
     DurabilityFull,
-    /// Single-feature toggle: sidecar JSON-RPC (`Attached`) vs in-process (`Linked`).
+    /// Single-feature toggle: Attached engine JSON-RPC (`Attached`) vs in-process (`Linked`).
     AttachedIpc,
     /// Composite row representing Foxhound's default HTTP crawl profile.
     Default,
@@ -209,7 +213,7 @@ impl FoxhoundRow {
             Self::DurabilityBatch => "Set run_state.durability = batch (batched synced commits)",
             Self::DurabilityFull => "Set run_state.durability = full (per-attempt synced commits)",
             Self::AttachedIpc => {
-                "Switch engine transport from in-process Linked to sidecar JSON-RPC"
+                "Switch engine transport from in-process Linked to Attached engine JSON-RPC"
             }
             Self::Default => {
                 "Full Foxhound default HTTP profile (composite of default-active features)"
@@ -217,7 +221,7 @@ impl FoxhoundRow {
         }
     }
 
-    /// Whether this row runs over sidecar JSON-RPC IPC rather than `Linked` in-process.
+    /// Whether this row runs over Attached engine JSON-RPC IPC rather than `Linked` in-process.
     #[must_use]
     pub const fn uses_attached_ipc(self) -> bool {
         matches!(self, Self::AttachedIpc)
@@ -241,13 +245,19 @@ impl FoxhoundRow {
             Self::PolitenessRam => {
                 map.insert(
                     "politeness".to_owned(),
-                    json!({ "mode": "ram", "sharing": "run", "delay_ms": 0, "concurrency": 4 }),
+                    json!({
+                        "sharing": "run",
+                        "domain": { "delay": 0, "concurrency": FOXHOUND_HANDLER_CONCURRENCY },
+                    }),
                 );
             }
             Self::PolitenessShared => {
                 map.insert(
                     "politeness".to_owned(),
-                    json!({ "mode": "shared", "sharing": "shared", "delay_ms": 0, "concurrency": 4 }),
+                    json!({
+                        "sharing": "shared",
+                        "domain": { "delay": 0, "concurrency": FOXHOUND_HANDLER_CONCURRENCY },
+                    }),
                 );
             }
             Self::Learning => {
@@ -287,7 +297,10 @@ impl FoxhoundRow {
                 );
                 map.insert(
                     "politeness".to_owned(),
-                    json!({ "mode": "shared", "sharing": "shared", "delay_ms": 0, "concurrency": 4 }),
+                    json!({
+                        "sharing": "shared",
+                        "domain": { "delay": 0, "concurrency": FOXHOUND_HANDLER_CONCURRENCY },
+                    }),
                 );
                 map.insert("frontier.learning".to_owned(), json!(true));
                 map.insert("provenance.log".to_owned(), json!(true));
@@ -306,19 +319,7 @@ impl FoxhoundRow {
     /// Computes exact key-level differences between `self` and [`Self::Core`].
     #[must_use]
     pub fn diff_from_core(self) -> Vec<SettingDiff> {
-        let base = Self::Core.resolved_settings();
-        let current = self.resolved_settings();
-        let mut diffs = Vec::new();
-        for (key, value) in &current {
-            if base.get(key) != Some(value) {
-                diffs.push(SettingDiff {
-                    key: key.clone(),
-                    baseline: base.get(key).cloned().unwrap_or(Value::Null),
-                    active: value.clone(),
-                });
-            }
-        }
-        diffs
+        diff_settings(&Self::Core.resolved_settings(), &self.resolved_settings())
     }
 
     /// Emits the real Foxhound `crawl.start` `settings` JSON passed to the
@@ -331,9 +332,9 @@ impl FoxhoundRow {
             .as_bool()
             .unwrap_or(false);
         let politeness = &resolved["politeness"];
-        let sharing = politeness["sharing"].as_str().unwrap_or("run");
-        let delay = politeness["delay_ms"].as_u64().unwrap_or(0);
-        let concurrency = politeness["concurrency"].as_u64().unwrap_or(8);
+        let handler_concurrency = resolved["crawl.handler.concurrency"]
+            .as_u64()
+            .unwrap_or(FOXHOUND_HANDLER_CONCURRENCY);
         let learning = resolved["frontier.learning"].as_bool().unwrap_or(false);
         let provenance = resolved["provenance.log"].as_bool().unwrap_or(false);
         let records = resolved["dataset.records"].as_bool().unwrap_or(false);
@@ -351,11 +352,8 @@ impl FoxhoundRow {
             },
             "run_state": { "durability": durability },
             "site_preferences": { "respect_robots_txt": robots },
-            "politeness": {
-                "sharing": sharing,
-                "domain": { "delay": delay, "concurrency": concurrency },
-            },
-            "crawl": { "handler": { "concurrency": concurrency } },
+            "politeness": politeness,
+            "crawl": { "handler": { "concurrency": handler_concurrency } },
             "frontier": { "learning": learning },
             "provenance": { "log": provenance },
             "dataset": { "records": records },
@@ -372,9 +370,17 @@ fn core_settings_map() -> BTreeMap<String, Value> {
         "site_preferences.respect_robots_txt".to_owned(),
         json!(false),
     );
+    // `goodfetch-frontier` disables Politeness when `domain.concurrency` is null and `domain.delay` is 0.
     map.insert(
         "politeness".to_owned(),
-        json!({ "mode": "off", "sharing": "run", "delay_ms": 0, "concurrency": 8 }),
+        json!({
+            "sharing": "run",
+            "domain": { "delay": 0, "concurrency": Value::Null },
+        }),
+    );
+    map.insert(
+        "crawl.handler.concurrency".to_owned(),
+        json!(FOXHOUND_HANDLER_CONCURRENCY),
     );
     map.insert("frontier.learning".to_owned(), json!(false));
     map.insert("provenance.log".to_owned(), json!(false));
@@ -388,22 +394,75 @@ fn core_settings_map() -> BTreeMap<String, Value> {
     map
 }
 
+/// Telemetry emitted by the Attached engine subprocess on clean EOF shutdown so
+/// `+attached_ipc` reports real engine-side `CountingVfs`, `CountedWork`, CPU,
+/// and memory counters instead of zeroed client-side counters.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct AttachedEngineTelemetry {
+    counting_vfs: CountingVfsMetrics,
+    counted_work: BTreeMap<String, u64>,
+    cpu_user_s: f64,
+    cpu_sys_s: f64,
+    memory_peak_bytes: u64,
+}
+
 /// Runs the real `goodfetch-foxhound` engine over stdin/stdout JSON-RPC for
-/// the `+attached_ipc` sidecar subprocess (`__ablation-sidecar`).
+/// the `+attached_ipc` Attached engine subprocess (`__ablation-attached-engine`).
 ///
 /// # Errors
 ///
-/// Returns [`MicroError`] if engine initialization or attached execution fails.
-pub fn run_foxhound_sidecar(home_dir: &Path) -> Result<(), MicroError> {
-    let engine = build_foxhound_engine("ablation/foxhound-sidecar")?;
-    let runtime = build_runtime("ablation/foxhound-sidecar", 2, 2)?;
-    let deps = foxhound_dependencies(home_dir, None, CountedWork::default());
+/// Returns [`MicroError`] if engine initialization, attached execution, or
+/// telemetry persistence fails.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "nanosecond CPU durations in attached engine telemetry fit cleanly in f64"
+)]
+pub fn run_foxhound_attached_engine(
+    home_dir: &Path,
+    telemetry_out: Option<&Path>,
+) -> Result<(), MicroError> {
+    let metrics = Metrics::default();
+    let work = metrics.counted_work().clone();
+    let engine = build_foxhound_engine("ablation/foxhound-attached-engine", metrics)?;
+    let runtime = build_runtime("ablation/foxhound-attached-engine", 2, 2)?;
+    let vfs = CountingVfs::register();
+    let deps = foxhound_dependencies(home_dir, Some(vfs.name().to_owned()), work.clone());
+
+    let pid = std::process::id();
+    let rss_before = private_resident_bytes_of(pid)
+        .or_else(|_| peak_resident_bytes())
+        .unwrap_or(0);
+    let (user_before, sys_before) = self_cpu_time_ns();
+
     runtime
         .block_on(engine.run_attached(Network::Os, deps))
         .map_err(|err| MicroError::WorkerFailed {
-            brick: "ablation/foxhound-sidecar".to_owned(),
-            detail: format!("Foxhound attached sidecar failed: {err}"),
-        })
+            brick: "ablation/foxhound-attached-engine".to_owned(),
+            detail: format!("Foxhound Attached engine failed: {err}"),
+        })?;
+
+    if let Some(path) = telemetry_out {
+        let (user_after, sys_after) = self_cpu_time_ns();
+        let rss_after = private_resident_bytes_of(pid)
+            .or_else(|_| peak_resident_bytes())
+            .unwrap_or(rss_before);
+        let peak_rss = peak_resident_bytes()
+            .unwrap_or(rss_after)
+            .max(rss_after)
+            .max(rss_before);
+        let telemetry = AttachedEngineTelemetry {
+            counting_vfs: CountingVfsMetrics {
+                syncs: vfs.syncs(),
+                opens: vfs.opens(),
+            },
+            counted_work: snapshot_counted_work(&work),
+            cpu_user_s: user_after.saturating_sub(user_before) as f64 / 1_000_000_000.0,
+            cpu_sys_s: sys_after.saturating_sub(sys_before) as f64 / 1_000_000_000.0,
+            memory_peak_bytes: peak_rss,
+        };
+        write_pretty_json(Some(path), &telemetry, "AttachedEngineTelemetry")?;
+    }
+    Ok(())
 }
 
 /// Executes one real Foxhound ablation crawl of `pages` pages against the local
@@ -417,11 +476,15 @@ pub fn run_foxhound_sidecar(home_dir: &Path) -> Result<(), MicroError> {
     clippy::cast_precision_loss,
     reason = "wall and CPU durations in ablation worker telemetry fit cleanly in f64"
 )]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "creates an isolated temporary home directory for one Foxhound ablation run"
+)]
 pub fn run_foxhound_worker(
     row: FoxhoundRow,
     pg_addr: SocketAddr,
     pages: u64,
-    sidecar_bin: &Path,
+    attached_engine_bin: &Path,
 ) -> Result<AblationWorkerOutput, MicroError> {
     let label = format!("ablation/foxhound/{}", row.name());
     let home = TempDir::new().map_err(|source| MicroError::Io {
@@ -434,7 +497,8 @@ pub fn run_foxhound_worker(
         pg_addr.port()
     );
     let settings = row.crawl_settings_json(&site_ip, FOXHOUND_ABLATION_HOST);
-    let work = CountedWork::default();
+    let metrics = Metrics::default();
+    let work = metrics.counted_work().clone();
     let vfs = CountingVfs::register();
 
     let pid = std::process::id();
@@ -444,10 +508,18 @@ pub fn run_foxhound_worker(
     let (user_before, sys_before) = self_cpu_time_ns();
     let wall_start = Instant::now();
 
-    let verified_pages = if row.uses_attached_ipc() {
-        run_crawl_over_sidecar(sidecar_bin, home.path(), &start_url, &settings, &label)?
+    let (verified_pages, child_telemetry) = if row.uses_attached_ipc() {
+        let (verified, telemetry) = run_crawl_over_attached_engine(
+            attached_engine_bin,
+            home.path(),
+            &start_url,
+            &settings,
+            &label,
+        )?;
+        (verified, Some(telemetry))
     } else {
-        run_crawl_linked(home.path(), &vfs, &work, &start_url, &settings, &label)?
+        let verified = run_crawl_linked(home.path(), &vfs, metrics, &start_url, &settings, &label)?;
+        (verified, None)
     };
 
     let wall_elapsed = wall_start.elapsed();
@@ -455,15 +527,32 @@ pub fn run_foxhound_worker(
     let rss_after = private_resident_bytes_of(pid)
         .or_else(|_| peak_resident_bytes())
         .unwrap_or(rss_before);
-    let peak_rss = peak_resident_bytes()
+    let mut peak_rss = peak_resident_bytes()
         .unwrap_or(rss_after)
         .max(rss_after)
         .max(rss_before);
 
     let wall_s = wall_elapsed.as_secs_f64();
-    let cpu_user_s = user_after.saturating_sub(user_before) as f64 / 1_000_000_000.0;
-    let cpu_sys_s = sys_after.saturating_sub(sys_before) as f64 / 1_000_000_000.0;
-    let ram_gb_s = accumulate_ram_gb_seconds(rss_after.max(rss_before), wall_s);
+    let mut cpu_user_s = user_after.saturating_sub(user_before) as f64 / 1_000_000_000.0;
+    let mut cpu_sys_s = sys_after.saturating_sub(sys_before) as f64 / 1_000_000_000.0;
+    let mut counted_work = snapshot_counted_work(&work);
+    let mut counting_vfs = CountingVfsMetrics {
+        syncs: vfs.syncs(),
+        opens: vfs.opens(),
+    };
+
+    if let Some(child) = child_telemetry {
+        cpu_user_s += child.cpu_user_s;
+        cpu_sys_s += child.cpu_sys_s;
+        peak_rss = peak_rss.saturating_add(child.memory_peak_bytes);
+        counting_vfs.syncs = counting_vfs.syncs.saturating_add(child.counting_vfs.syncs);
+        counting_vfs.opens = counting_vfs.opens.saturating_add(child.counting_vfs.opens);
+        for (k, v) in child.counted_work {
+            *counted_work.entry(k).or_insert(0) += v;
+        }
+    }
+
+    let ram_gb_s = accumulate_ram_gb_seconds(peak_rss, wall_s);
 
     Ok(AblationWorkerOutput {
         row_name: row.name().to_owned(),
@@ -475,27 +564,30 @@ pub fn run_foxhound_worker(
         ram_gb_s,
         memory_peak_bytes: peak_rss,
         bytes_transferred: 0,
-        counted_work: snapshot_counted_work(&work),
-        counting_vfs: CountingVfsMetrics {
-            syncs: vfs.syncs(),
-            opens: vfs.opens(),
-        },
+        counted_work,
+        counting_vfs,
     })
 }
 
-fn build_foxhound_engine(label: &str) -> Result<Engine, MicroError> {
+fn build_foxhound_engine(label: &str, metrics: Metrics) -> Result<Engine, MicroError> {
     let identity = Identity {
         product: Product::Foxhound,
         product_version: ProductVersion::parse("0.0.0").expect("invariant: literal version"),
         channel: Channel::CratesIo,
     };
     let composition = goodfetch_foxhound::composition();
-    Engine::new(identity, &composition).map_err(|err| MicroError::WorkerFailed {
-        brick: label.to_owned(),
-        detail: format!("Foxhound Engine::new failed: {err}"),
-    })
+    Engine::new(identity, &composition)
+        .map(|engine| engine.with_metrics(metrics))
+        .map_err(|err| MicroError::WorkerFailed {
+            brick: label.to_owned(),
+            detail: format!("Foxhound Engine::new failed: {err}"),
+        })
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "uses deterministic seeded Entropy for repeatable Foxhound ablation benchmark runs (ADR 0059)"
+)]
 fn foxhound_dependencies(
     home_dir: &Path,
     vfs_name: Option<String>,
@@ -525,14 +617,15 @@ fn foxhound_dependencies(
 fn run_crawl_linked(
     home_dir: &Path,
     vfs: &CountingVfs,
-    work: &CountedWork,
+    metrics: Metrics,
     start_url: &str,
     settings: &Value,
     label: &str,
 ) -> Result<u64, MicroError> {
-    let engine = build_foxhound_engine(label)?;
+    let work = metrics.counted_work().clone();
+    let engine = build_foxhound_engine(label, metrics)?;
     let runtime = build_runtime(label, 2, 2)?;
-    let deps = foxhound_dependencies(home_dir, Some(vfs.name().to_owned()), work.clone());
+    let deps = foxhound_dependencies(home_dir, Some(vfs.name().to_owned()), work);
     runtime.block_on(async {
         let (network, dialer) = transport::in_memory();
         let mut server_set = JoinSet::new();
@@ -555,60 +648,103 @@ fn run_crawl_linked(
     })
 }
 
-fn run_crawl_over_sidecar(
-    sidecar_bin: &Path,
+#[expect(
+    clippy::disallowed_methods,
+    reason = "spawns the Foxhound Attached engine subprocess and reads its telemetry JSON synchronously"
+)]
+fn run_crawl_over_attached_engine(
+    attached_engine_bin: &Path,
     home_dir: &Path,
     start_url: &str,
     settings: &Value,
     label: &str,
-) -> Result<u64, MicroError> {
-    let mut child = Command::new(sidecar_bin)
+) -> Result<(u64, AttachedEngineTelemetry), MicroError> {
+    let telemetry_path = home_dir.join("attached-engine-telemetry.json");
+    let mut child = Command::new(attached_engine_bin)
         .args([
-            "__ablation-sidecar",
+            "__ablation-attached-engine",
             "--product",
             "foxhound",
             "--home",
             &home_dir.display().to_string(),
+            "--telemetry-out",
+            &telemetry_path.display().to_string(),
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|source| MicroError::Io {
-            context: format!("spawning Foxhound sidecar `{}`", sidecar_bin.display()),
+            context: format!(
+                "spawning Foxhound Attached engine `{}`",
+                attached_engine_bin.display()
+            ),
             source,
         })?;
 
     let stdin = child.stdin.take().ok_or_else(|| MicroError::WorkerFailed {
         brick: label.to_owned(),
-        detail: "Foxhound sidecar stdin unavailable".to_owned(),
+        detail: "Foxhound Attached engine stdin unavailable".to_owned(),
     })?;
     let stdout = child
         .stdout
         .take()
         .ok_or_else(|| MicroError::WorkerFailed {
             brick: label.to_owned(),
-            detail: "Foxhound sidecar stdout unavailable".to_owned(),
+            detail: "Foxhound Attached engine stdout unavailable".to_owned(),
         })?;
 
     let runtime = build_runtime(label, 2, 2)?;
     let result = runtime.block_on(async {
         let tokio_stdout =
             tokio::process::ChildStdout::from_std(stdout).map_err(|source| MicroError::Io {
-                context: "wrapping sidecar stdout".to_owned(),
+                context: "wrapping Attached engine stdout".to_owned(),
                 source,
             })?;
         let tokio_stdin =
             tokio::process::ChildStdin::from_std(stdin).map_err(|source| MicroError::Io {
-                context: "wrapping sidecar stdin".to_owned(),
+                context: "wrapping Attached engine stdin".to_owned(),
                 source,
             })?;
         drive_foxhound_jsonrpc(tokio_stdout, tokio_stdin, start_url, settings, label).await
     });
 
-    let _ = child.kill();
-    let _ = child.wait();
-    result
+    // Wait cleanly after stdin EOF so the Attached engine flushes its telemetry file.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut exited = false;
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                exited = true;
+                break;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => break,
+        }
+    }
+    if !exited {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    let verified = result?;
+    let raw =
+        std::fs::read_to_string(&telemetry_path).map_err(|source| MicroError::WorkerFailed {
+            brick: label.to_owned(),
+            detail: format!(
+                "missing Foxhound Attached engine telemetry `{}`: {source}",
+                telemetry_path.display()
+            ),
+        })?;
+    let telemetry: AttachedEngineTelemetry =
+        serde_json::from_str(&raw).map_err(|source| MicroError::Json {
+            context: format!(
+                "parsing Foxhound Attached engine telemetry `{}`",
+                telemetry_path.display()
+            ),
+            source,
+        })?;
+    Ok((verified, telemetry))
 }
 
 async fn drive_foxhound_jsonrpc<R, W>(
@@ -684,72 +820,4 @@ where
         .or_else(|| report["counts"]["succeeded"].as_u64())
         .unwrap_or(1);
     Ok(succeeded)
-}
-
-async fn rpc_call<R, W>(
-    lines: &mut tokio::io::Lines<BufReader<R>>,
-    writer: &mut W,
-    id: u64,
-    method: &str,
-    params: &Value,
-    label: &str,
-) -> Result<Value, MicroError>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let req = json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": method,
-        "params": params,
-    });
-    writer
-        .write_all(format!("{req}\n").as_bytes())
-        .await
-        .map_err(|source| MicroError::Io {
-            context: format!("{label}: writing {method}"),
-            source,
-        })?;
-    writer.flush().await.map_err(|source| MicroError::Io {
-        context: format!("{label}: flushing {method}"),
-        source,
-    })?;
-
-    loop {
-        let next = tokio::time::timeout(Duration::from_secs(60), lines.next_line())
-            .await
-            .map_err(|_| MicroError::WorkerFailed {
-                brick: label.to_owned(),
-                detail: format!("timed out waiting for `{method}` reply"),
-            })?
-            .map_err(|source| MicroError::Io {
-                context: format!("{label}: reading `{method}` reply"),
-                source,
-            })?
-            .ok_or_else(|| MicroError::WorkerFailed {
-                brick: label.to_owned(),
-                detail: format!("engine closed before `{method}` reply"),
-            })?;
-        let parsed: Value = serde_json::from_str(&next).map_err(|source| MicroError::Json {
-            context: format!("{label}: parsing `{method}` JSON-RPC line"),
-            source,
-        })?;
-        let matches_id = parsed
-            .get("id")
-            .is_some_and(|v| v.as_u64() == Some(id) || v.as_str() == Some(&id.to_string()));
-        if matches_id {
-            return Ok(parsed);
-        }
-    }
-}
-
-fn check_rpc_ok(reply: &Value, method: &str, label: &str) -> Result<(), MicroError> {
-    if let Some(err) = reply.get("error") {
-        return Err(MicroError::WorkerFailed {
-            brick: label.to_owned(),
-            detail: format!("JSON-RPC `{method}` returned error: {err}"),
-        });
-    }
-    Ok(())
 }

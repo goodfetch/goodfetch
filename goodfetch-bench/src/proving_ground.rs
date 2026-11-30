@@ -3,14 +3,6 @@
 //!
 //! Ensures every spawned `goodfetch-proving-ground` child process is cleanly
 //! terminated and reaped on [`Drop`] on Linux, macOS, and Windows.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "goodfetch-bench is a synchronous host harness spawning local benchmark fixture servers (STYLE.md)"
-)]
-#![expect(
-    clippy::disallowed_types,
-    reason = "goodfetch-bench connects to the local proving-ground loopback HTTP server outside engine transport scope (ADR 0060)"
-)]
 
 use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
@@ -26,6 +18,10 @@ use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use serde::de::DeserializeOwned;
+#[expect(
+    clippy::disallowed_types,
+    reason = "connects directly to local loopback proving-ground HTTP fixture server"
+)]
 use tokio::net::TcpStream;
 
 use crate::schema::MicroError;
@@ -57,6 +53,10 @@ impl ProvingGroundHandle {
     ///
     /// Returns [`MicroError`] if the binary cannot be located, fails to start,
     /// or fails to emit a valid JSON [`ServeLine`].
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "spawns the local proving-ground fixture server synchronously"
+    )]
     pub fn start(seed: u64, bin_override: Option<&Path>) -> Result<Self, MicroError> {
         let program = resolve_proving_ground_bin(bin_override)?;
         let args = serve_arguments(seed, LOOPBACK_PORT_0, UNSHAPED);
@@ -64,7 +64,7 @@ impl ProvingGroundHandle {
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|source| MicroError::Io {
                 context: format!("spawning proving-ground `{}`", program.display()),
@@ -224,6 +224,10 @@ fn terminate_child(child: &mut Child) {
     let _ = child.wait();
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "connects directly to the local proving-ground loopback HTTP fixture server (ADR 0060)"
+)]
 async fn http_get_async(
     address: SocketAddr,
     host: Option<&str>,
@@ -295,6 +299,10 @@ async fn http_get_async(
 /// # Errors
 ///
 /// Returns [`MicroError`] if the executable cannot be found or built.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "probing and optionally building the local goodfetch-proving-ground binary synchronously"
+)]
 pub fn resolve_proving_ground_bin(bin_override: Option<&Path>) -> Result<PathBuf, MicroError> {
     if let Some(explicit) = bin_override {
         if explicit.is_file() {

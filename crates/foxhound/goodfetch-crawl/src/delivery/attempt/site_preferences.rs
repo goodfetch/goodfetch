@@ -88,7 +88,7 @@ impl On<'_> {
         }
         let reading = if reads || robots_seed {
             preferences
-                .read_robots_txt(&of_run.robots_txt, url, |location| {
+                .read_robots_txt(&of_run.robots_txt, &run.browser.trace, url, |location| {
                     self.hand_over.site_file(location)
                 })
                 .await

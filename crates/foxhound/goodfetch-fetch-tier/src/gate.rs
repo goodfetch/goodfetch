@@ -1315,9 +1315,12 @@ impl Gate {
         let run = &hand_over.run.identity;
         let reading = hand_over
             .site_preferences
-            .read_robots_txt(&hand_over.robots_txt, url, |location| {
-                self.0.site_file(location)
-            })
+            .read_robots_txt(
+                &hand_over.robots_txt,
+                &hand_over.run.trace,
+                url,
+                |location| self.0.site_file(location),
+            )
             .await?;
         if let (Some(at), Some(politeness)) = (reading.fetched(), &hand_over.politeness)
             && let Err(error) = goodfetch_frontier::started_again(politeness, key, at).await

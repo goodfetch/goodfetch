@@ -21,7 +21,9 @@ use std::sync::atomic::Ordering;
 
 use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt as _, StreamExt as _};
-use goodfetch_collie_client::{BoxError, ClientConnection, Error, EventStream, HandlerCall, Run};
+use goodfetch_collie_client::{
+    Answer, BoxError, ClientConnection, Error, EventStream, HandlerCall, Run,
+};
 use goodfetch_protocol::foxhound::crawl::{
     CRAWL_REQUEST_HANDLE, CRAWL_SERVE, CRAWL_START, CrawlRequestHandleParams, CrawlRequestHandled,
     CrawlStartParams, HANDLER_FAILED, HandlerFailedDetails, HandlerSkip, LABEL_DUPLICATE,
@@ -364,7 +366,7 @@ impl<'a> Crawl<'a> {
         };
         drop(loops);
         drop(extra_serves);
-        ended
+        ended.map(Answer::into_inner)
     }
 
     /// One serving loop polling `run.requests` and driving attempts until the
@@ -607,6 +609,7 @@ fn start_params(seeds: Vec<SeedRequest>) -> Result<CrawlStartParams, Error> {
         settings: serde_json::Map::new(),
         project: None,
         limits: Vec::new(),
+        timeout: None,
         recording: None,
         detached: false,
         group_member: None,

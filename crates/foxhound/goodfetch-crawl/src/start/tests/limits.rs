@@ -212,3 +212,70 @@ fn a_crawl_stops_at_its_next_safe_point_once_a_limit_has_nothing_left() {
         )
     );
 }
+
+/// A `timeout` given on `crawl.start` overrides `timeout.run` for that crawl,
+/// stopping a slow crawl early as `stopped` and `incomplete` with stop reason
+/// `timeout`, while `timeout: 0` fails before the Run opens with
+/// `setting_invalid` naming `timeout.run` (ADRs 0080 and 0102).
+#[test]
+fn a_timeout_given_at_a_crawls_start_bounds_it_and_zero_is_refused() {
+    let env = TestEnv::new();
+
+    let (zero, report) = crawl(
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let zero = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "zero",
+                        "seeds": seeds(2),
+                        "labels": { "page": {} },
+                        "timeout": 0,
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "bounded",
+                        "seeds": seeds(5),
+                        "labels": { "page": {} },
+                        "timeout": 500,
+                        "settings": { "politeness": { "domain": { "delay": 2_000 } } },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert!(started.get("result").is_some(), "{started:#?}");
+            let report = client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "bounded" }),
+                    &mut one_record,
+                )
+                .await;
+            (zero, report)
+        },
+    );
+
+    assert_eq!(
+        (
+            &zero["error"]["data"]["code"],
+            &zero["error"]["data"]["limit"]["key"],
+            &report["result"]["lifecycle"],
+            &report["result"]["completeness"],
+            &report["result"]["stop_reason"],
+        ),
+        (
+            &json!("setting_invalid"),
+            &json!("timeout.run"),
+            &json!("stopped"),
+            &json!("incomplete"),
+            &json!({ "kind": "timeout" }),
+        ),
+        "zero={zero:#?}\nreport={report:#?}"
+    );
+}

@@ -382,6 +382,7 @@ class AsyncFoxhound(AsyncConnection):
         checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
         settings: CrawlSettings | None = None,
         workers: int = 1,
     ) -> AsyncCrawlRun: ...
@@ -395,6 +396,7 @@ class AsyncFoxhound(AsyncConnection):
         checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
         settings: CrawlSettings | None = None,
         detached: bool = False,
     ) -> AsyncCrawlRun: ...
@@ -407,6 +409,7 @@ class AsyncFoxhound(AsyncConnection):
         checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
         settings: CrawlSettings | None = None,
         detached: bool = False,
         workers: int = 1,
@@ -445,6 +448,8 @@ class AsyncFoxhound(AsyncConnection):
                 (ADRs 0002 and 0104). Requires `run_id`.
             tags: Opaque Run tags (at most 16, each at most 64 characters).
             limits: The Run's own Limits (ADR 0080).
+            timeout: How long the Run may last, overriding `timeout.run` for
+                this Run; `None` for no timeout (ADR 0080).
             settings: The Run's own settings, Collie's and Foxhound's.
             detached: On a Daemon, lets a code-free crawl outlive its program.
             workers: Total handler processes serving the crawl (default 1, ADR 0024).
@@ -484,6 +489,7 @@ class AsyncFoxhound(AsyncConnection):
             checkpoint=checkpoint,
             tags=tags,
             limits=limits,
+            timeout=timeout,
             settings=settings,
             detached=detached,
             workers=workers,
@@ -833,6 +839,7 @@ class Foxhound(Connection):
         checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
         settings: CrawlSettings | None = None,
         workers: int = 1,
     ) -> CrawlRun: ...
@@ -846,6 +853,7 @@ class Foxhound(Connection):
         checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
         settings: CrawlSettings | None = None,
         detached: bool = False,
     ) -> CrawlRun: ...
@@ -858,6 +866,7 @@ class Foxhound(Connection):
         checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
         settings: CrawlSettings | None = None,
         detached: bool = False,
         workers: int = 1,
@@ -896,6 +905,8 @@ class Foxhound(Connection):
                 (ADRs 0002 and 0104). Requires `run_id`.
             tags: Opaque Run tags (at most 16, each at most 64 characters).
             limits: The Run's own Limits (ADR 0080).
+            timeout: How long the Run may last, overriding `timeout.run` for
+                this Run; `None` for no timeout (ADR 0080).
             settings: The Run's own settings, Collie's and Foxhound's.
             detached: On a Daemon, lets a code-free crawl outlive its program.
             workers: Total handler processes serving the crawl (default 1, ADR 0024).
@@ -923,6 +934,7 @@ class Foxhound(Connection):
             checkpoint=checkpoint,
             tags=None if tags is None else list(tags),
             limits=limits,
+            timeout=timeout,
             settings=settings,
             detached=detached,
             workers=workers,

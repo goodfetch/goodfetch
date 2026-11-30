@@ -43,10 +43,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use goodfetch_dataset::{Began, Datasets};
 use goodfetch_engine::admission::Keys;
 use goodfetch_engine::audit::Origin;
+use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::egress::Policy;
 use goodfetch_engine::run::{
     InProgram, ResumeSource, StartLimits, checkpoint_interval, client_start, resume_run, run_error,
@@ -865,12 +867,23 @@ async fn start_with_options(
 ) -> Result<CrawlStarted, CallError> {
     let (run_id, checkpoint) = parse_start_identity(&mut params)?;
     check_client_start(&params, &context)?;
+    // A `timeout` of 0 is refused before any Run starts; one given is the
+    // Run's `timeout.run`, over what its settings say (ADR 0080).
+    let given_timeout = params
+        .timeout
+        .map(|given| {
+            given
+                .map(|millis| Deadline::argument(&TIMEOUT_RUN, millis).map(|own| own.duration()))
+                .transpose()
+        })
+        .transpose()?;
     let given = std::mem::take(&mut params.limits);
     let limits = StartLimits::checked(given, run_id.as_ref(), &context).await?;
     let work = context.runs().metrics().counted_work().clone();
     let pages = code_free::declare(&mut params, &pages, &work, &context).await?;
     let own_sinks = run_own_sinks(&params.settings);
     let settings = opened_settings(&mut params, &context).await?;
+    let timeout = given_timeout.unwrap_or_else(|| settings.resolved().get(&TIMEOUT_RUN));
     let (fragments, avoid_trap_links, labels, datasets) =
         validate_crawl_config(&params, &settings, pages, sinks, &own_sinks, &context).await?;
     let unpacked = UnpackedPartitionOptions::from_option(partition_options);
@@ -903,7 +916,7 @@ async fn start_with_options(
         return resume_from_start(
             (&context, run_id, Some(checkpoint)),
             (replayed, record_path, software_label(&context)),
-            (settings, limits),
+            (settings, limits, timeout),
             (redeclared, &crawls),
             (opening, declared, serving.payloads().clone(), crawl),
             hooks,
@@ -920,7 +933,7 @@ async fn start_with_options(
     let new_answers: Arc<OnceLock<Vec<Enqueued>>> = Arc::default();
     let started = open_crawl_run(
         &context,
-        (run_id, params.tags, inputs, params.detached),
+        (run_id, params.tags, inputs, params.detached, timeout),
         &settings,
         &avoid_trap_links,
         initialize(
@@ -943,7 +956,7 @@ async fn start_with_options(
         crawls,
         (tiers, sinks, own_sinks),
         redeclared,
-        limits,
+        (limits, timeout),
         settings,
         egress,
         (opening, declared, serving, crawl, labels, hooks),
@@ -986,11 +999,12 @@ fn parse_start_identity(
 
 async fn open_crawl_run(
     context: &CallContext,
-    (run_id, tags, inputs, detached): (
+    (run_id, tags, inputs, detached, timeout): (
         Option<RunId>,
         goodfetch_protocol::run::Tags,
         BTreeMap<StartInput, serde_json::Value>,
         bool,
+        Option<Duration>,
     ),
     settings: &RunSettings,
     avoid_trap_links: &labels::TrapLinksAvoidance,
@@ -1014,7 +1028,7 @@ async fn open_crawl_run(
                 binding: None,
                 clean_up_digest: None,
                 checkpoint_interval: checkpoint_interval(settings.resolved()),
-                timeout: settings.resolved().get(&TIMEOUT_RUN),
+                timeout,
                 settings: Some(settings.clone()),
                 detached,
             },
@@ -1083,7 +1097,7 @@ async fn finish_started(
     crawls: Crawls,
     (tiers, sinks, own_sinks): (FetchTiers, Sinks, BTreeSet<String>),
     redeclared: Redeclared,
-    limits: StartLimits,
+    (limits, timeout): (StartLimits, Option<Duration>),
     settings: RunSettings,
     egress: Policy,
     declarations: (
@@ -1134,7 +1148,7 @@ async fn finish_started(
             resume_from_start(
                 (&context, run_id, None),
                 (replayed, record_path, software),
-                (settings, limits),
+                (settings, limits, timeout),
                 (redeclared, &crawls),
                 (opening, declared, serving.payloads().clone(), crawl),
                 hooks,
@@ -1438,7 +1452,7 @@ async fn resume_from_start(
         Option<String>,
         String,
     ),
-    (settings, limits): (RunSettings, StartLimits),
+    (settings, limits, timeout): (RunSettings, StartLimits, Option<Duration>),
     (redeclared, crawls): (Redeclared, &Crawls),
     kept: (
         Datasets,
@@ -1469,7 +1483,7 @@ async fn resume_from_start(
     }
     match resume_started(
         (context, run_id.clone(), checkpoint),
-        (settings, limits),
+        (settings, limits, timeout),
         (redeclared, crawls),
         kept,
         hooks,
@@ -1488,7 +1502,7 @@ async fn resume_from_start(
 /// Resumes an interrupted crawl under the declarations checked by `crawl.start`.
 async fn resume_started(
     (context, run_id, checkpoint): (&CallContext, RunId, Option<PathBuf>),
-    (settings, limits): (RunSettings, StartLimits),
+    (settings, limits, timeout): (RunSettings, StartLimits, Option<Duration>),
     (redeclared, crawls): (Redeclared, &Crawls),
     kept: (
         Datasets,
@@ -1516,7 +1530,6 @@ async fn resume_started(
         path,
         rollback: None,
     });
-    let timeout = settings.resolved().get(&TIMEOUT_RUN);
     let resumed = match resume_run(
         context,
         run_id,

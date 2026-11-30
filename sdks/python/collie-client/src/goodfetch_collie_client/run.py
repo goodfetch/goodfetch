@@ -1084,7 +1084,7 @@ class AsyncRun(AsyncRunMembers):
                 opened, threw; it is raised once the Run is closed.
         """
         warn_entry("run.abort", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        await self._closing.run(self._close)
+        await self._closing.run(self._close, shield=True)
         self._scope.raise_failures_within(None)
 
     async def _close(self) -> None:

@@ -104,6 +104,51 @@ impl Reads {
                 .await),
         }
     }
+
+    /// Calls `function` with `argument` in the guard's isolated world of the
+    /// page's main frame and keeps that world's context in `worlds`, so the
+    /// next gesture on the document finds it already made (ADR 0140's C4,
+    /// #3239).
+    ///
+    /// # Errors
+    ///
+    /// The browser's failure as the code of the operation `operation`.
+    pub(crate) async fn in_page_keeping_guard(
+        &self,
+        worlds: &PageWorlds,
+        function: &str,
+        argument: Value,
+        operation: &'static str,
+    ) -> Result<Option<Value>, CallError> {
+        let work = self.cdp.work();
+        for row in [
+            Row::PageReadCommands,
+            Row::PageReadDocumentWorlds,
+            Row::PageReadWorldCreations,
+        ] {
+            work.count(row);
+        }
+        let made = match self.cdp.guard_world(self.cdp.main_frame()).await {
+            Ok(made) => made,
+            Err(not_taken) if not_taken.context_gone() => return Ok(None),
+            Err(not_taken) => {
+                return Err(self
+                    .cdp
+                    .raised(&Call::Action { operation }, &not_taken)
+                    .await);
+            }
+        };
+        worlds.keep_guard(made);
+        work.count(Row::PageReadCommands);
+        match self.cdp.call_in_world(made, function, argument).await {
+            Ok(value) => Ok(value.unwrap_or(None)),
+            Err(not_taken) if not_taken.context_gone() => Ok(None),
+            Err(not_taken) => Err(self
+                .cdp
+                .raised(&Call::Action { operation }, &not_taken)
+                .await),
+        }
+    }
 }
 
 /// Evaluates `expression`, a page function's, in the main frame of the page

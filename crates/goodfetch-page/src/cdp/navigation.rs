@@ -1,11 +1,9 @@
 //! The primitives a Page's navigation sends and follows (ADR 0146): the
 //! history entry it goes to, the command that starts it and the page's
-//! events it follows until it ends or reaches the state it waits for, a
-//! renderer that crashed under it told apart, and the encoding its
-//! document was decoded with, read in a world, never through
-//! `Runtime.enable` (ADRs 0019 and 0119).
+//! events it follows until it ends or reaches the state it waits for, and a
+//! renderer that crashed under it told apart.
 
-use goodfetch_cdp::generated::{page, runtime};
+use goodfetch_cdp::generated::page;
 use goodfetch_cdp::{Failure, Subscription};
 use goodfetch_engine::CallError;
 use goodfetch_protocol::page::WaitUntil;
@@ -15,12 +13,8 @@ use super::driver::detached;
 use super::driver::navigation::{
     Arrived, Ended, Expected, Followed, Navigation, abandoned, navigated,
 };
-use super::paused::NotTaken;
 
 use crate::errors::Call;
-
-/// The expression that reads the encoding a document was decoded with.
-const DOCUMENT_ENCODING: &str = "document.characterSet";
 
 /// Where a navigation goes: its URL, and the command that goes there.
 pub(crate) struct Going {
@@ -203,20 +197,6 @@ impl CdpPage {
         }
     }
 
-    /// The encoding the document of the world whose context is `context`
-    /// was decoded with; none when it names none.
-    ///
-    /// # Errors
-    ///
-    /// When the world's document went, or the page's target.
-    pub(crate) async fn document_encoding(&self, context: i64) -> Result<Option<String>, NotTaken> {
-        let evaluated = self.page.command(&encoding_read(context)).await?;
-        Ok(evaluated
-            .result
-            .value
-            .and_then(|value| value.as_str().map(str::to_owned)))
-    }
-
     /// Follows the navigation `command` starts through the page's `events`,
     /// read while the command runs too, until it ends or reaches the state
     /// `wait_until` names.
@@ -296,28 +276,5 @@ impl CdpPage {
                 },
             }
         }
-    }
-}
-
-/// The command that reads the document's encoding in the world whose
-/// context is `context`, never through `Runtime.enable` (ADR 0019).
-fn encoding_read(context: runtime::ExecutionContextId) -> runtime::EvaluateParams {
-    runtime::EvaluateParams {
-        expression: DOCUMENT_ENCODING.to_owned(),
-        object_group: None,
-        include_command_line_api: None,
-        silent: Some(true),
-        context_id: Some(context),
-        return_by_value: Some(true),
-        generate_preview: None,
-        user_gesture: None,
-        await_promise: None,
-        throw_on_side_effect: None,
-        timeout: None,
-        disable_breaks: None,
-        repl_mode: None,
-        allow_unsafe_eval_blocked_by_csp: None,
-        unique_context_id: None,
-        serialization_options: None,
     }
 }

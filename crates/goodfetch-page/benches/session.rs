@@ -857,18 +857,27 @@ fn called(params: &Value, document: &str) -> (Value, Vec<Value>) {
     if WAITED.contains(&argument["action"].as_str().unwrap_or_default()) {
         return (value(json!({ "state": "ready" })), Vec::new());
     }
+    let consent = document == CONSENT_PAGE;
     if function.contains("function pageCheck(") {
         let matches = argument["matches"].as_array().map_or(0, Vec::len);
         let found = vec![true; matches];
+        let stands = if argument["check_consent"] == json!(true) && consent {
+            "settled"
+        } else {
+            "none"
+        };
+        let encoding = (argument["read_encoding"] == json!(true)).then_some("UTF-8");
         return (
-            value(json!({ "found": found, "password": false, "robots": [] })),
+            value(json!({
+                "markers": [],
+                "found": found,
+                "password": false,
+                "robots": [],
+                "consent": stands,
+                "encoding": encoding,
+            })),
             Vec::new(),
         );
-    }
-    let consent = document == CONSENT_PAGE;
-    if function.starts_with("function detecting(") {
-        let stands = if consent { "settled" } else { "none" };
-        return (value(json!(stands)), Vec::new());
     }
     if function.starts_with("function start(") {
         let context = params["executionContextId"].clone();

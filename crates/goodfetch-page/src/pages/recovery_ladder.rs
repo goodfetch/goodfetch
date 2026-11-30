@@ -722,7 +722,10 @@ impl Pages {
         } else {
             destination
         };
-        let arrived = page
+        let page_navigation::NavigationArrived {
+            arrived,
+            read_encoding,
+        } = page
             .life
             .call(
                 PageEvent::Goto,
@@ -749,18 +752,32 @@ impl Pages {
                 Arrived::Download { .. } => None,
             },
         };
-        let Some(response) = response else {
+        let Some(mut response) = response else {
             return Ok(Navigated { response: None });
         };
         if let Ok(page_events) = self.events(page_id) {
             page_events.judged(&response.request_id);
         }
-        match recovery::judge(
-            &arrival::judging(page, page_id, reload_target, self.blocks.as_ref()),
+        let judging = arrival::judging(page, page_id, reload_target, self.blocks.as_ref());
+        let mut detected = Box::pin(recovery::detect(
+            &judging,
             &response,
-        )
+            recovery::DetectionPlan {
+                markers: &[],
+                check_consent: crate::interception::ConsentHandling::of(&page.run.identity)
+                    != crate::interception::ConsentHandling::Off,
+                read_encoding,
+            },
+        ))
         .await
-        {
+        .map_err(|error| RejudgeError::StepFailed(error.to_string()))?;
+        if read_encoding {
+            response.encoding = detected.take_encoding();
+        }
+        if detected.consent_detected() {
+            page.owner.consent_walls().detected();
+        }
+        match Box::pin(recovery::judge_with_read(&judging, &response, detected)).await {
             Ok(()) => Ok(Navigated {
                 response: Some(response),
             }),

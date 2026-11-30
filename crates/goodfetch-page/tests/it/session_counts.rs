@@ -569,12 +569,12 @@ fn a_planted_unit_adds_one_to_an_intercepted_requests_row_a_command(#[case] row:
     assert_eq!(work.read(row), unplanted + commands, "{}", row.name());
 }
 
-/// With no Page check, each navigation's document is read once for its Block
-/// markers, once by the built-in detector for a password field (a Borrowed
-/// browser's Session may hold a login) and once for the Consent prompt
-/// runner's first pass, after the runner started in it: four detection
-/// reads. It compiles nothing, and the built-in detector writes one
-/// Provenance entry; the Consent page's prompt writes one more.
+/// With no Page check, each navigation runs at most two detection reads:
+/// the Consent prompt runner's start per document, and one composed read
+/// covering Block markers, the built-in detector, Consent first-pass
+/// detection, and `document.characterSet` (ADR 0140's C4, #3239). It
+/// compiles nothing, and the built-in detector writes one Provenance entry;
+/// the Consent page's prompt writes one more.
 #[test]
 fn each_navigation_counts_its_judgements_reads_and_entries() {
     let Counted {
@@ -582,13 +582,12 @@ fn each_navigation_counts_its_judgements_reads_and_entries() {
     } = run(None);
 
     assert_eq!(navigations, 3);
-    assert_eq!(judged(&work), [4 * navigations, 0, 0, navigations + 1]);
+    assert_eq!(judged(&work), [2 * navigations, 0, 0, navigations + 1]);
 }
 
-/// A Page check reads the document for its expected page's element in place
-/// of the built-in detector's read, and compiles its login page's glob at each
-/// judgement; the built-in detector writes no entry then, so only the
-/// prompt's is left.
+/// A Page check runs inside the same composed read in place of the built-in
+/// detector, and compiles its login page's glob at each judgement; the
+/// built-in detector writes no entry then, so only the prompt's is left.
 #[test]
 fn a_page_check_reads_in_the_detectors_place_and_compiles_its_glob_at_each_navigation() {
     let settings = match page_check() {
@@ -600,7 +599,29 @@ fn a_page_check_reads_in_the_detectors_place_and_compiles_its_glob_at_each_navig
         navigations, work, ..
     } = run_with(settings, None);
 
-    assert_eq!(judged(&work), [4 * navigations, navigations, 0, 1]);
+    assert_eq!(judged(&work), [2 * navigations, navigations, 0, 1]);
+}
+
+/// A navigation reads `document.characterSet` inside its composed detection
+/// read with no separate `Runtime.evaluate` call (ADR 0140's C4, #3239).
+#[test]
+fn a_navigation_reads_document_encoding_without_runtime_evaluate() {
+    let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let settings = Map::from_iter([(BROWSER_CDP_COMMAND_LOG.name.to_owned(), json!(true))]);
+
+    let Counted { navigations, .. } = run_at(
+        home.path(),
+        (Browsers::Borrowed, Viewer::Off),
+        settings,
+        None,
+    );
+
+    assert_eq!(navigations, 3);
+    let methods = logged_methods(home.path()).expect("the command log was written");
+    assert!(
+        !methods.iter().any(|method| method == "Runtime.evaluate"),
+        "a navigation must not send Runtime.evaluate for document encoding: {methods:?}"
+    );
 }
 
 /// A plant adds one unit of its navigation row per command the browser reads.
@@ -798,9 +819,10 @@ fn stealth_with_human_input_on_counts_on_its_own_c3_action_kind() {
 
 /// With `browser.block_classification` off, no navigation reads its document
 /// for Block markers: `C4.detection_reads` counts zero on a fresh pool Session
-/// with `consent.handling: "off"` (against one per navigation when on), and
-/// drops by one per navigation on a Borrowed browser Session (`3 * navigations`
-/// instead of `4 * navigations`) (ADR 0138, ADR 0140, #857).
+/// with `consent.handling: "off"` (against one per navigation when on), while
+/// a Borrowed browser Session still runs its composed read for the built-in
+/// detector and Consent first-pass (`2 * navigations`) (ADR 0138, ADR 0140,
+/// #857, #3239).
 ///
 /// Covers: setting:browser.block_classification
 #[test]
@@ -837,7 +859,7 @@ fn browser_block_classification_off_makes_no_block_detection_reads() {
     assert_eq!(
         judged(&borrowed_off.work),
         [
-            3 * borrowed_off.navigations,
+            2 * borrowed_off.navigations,
             0,
             0,
             borrowed_off.navigations + 1

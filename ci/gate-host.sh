@@ -34,14 +34,47 @@ gate_detect_host_capacity() {
 # explicit overrides (`GOODFETCH_GATE_CORES`, `GOODFETCH_GATE_CPUS`,
 # `GOODFETCH_GATE_MEMORY_HIGH_GB`), exporting `NEXTEST_TEST_THREADS` and
 # `CARGO_BUILD_JOBS` while preserving `.config/nextest.toml` concurrency groups.
+# Calls a prebuilt `xtask gate host-check` when available and falls back to the
+# equivalent shell math before `xtask` is built.
 gate_compute_budget() {
   gate_detect_host_capacity
 
-  gate_cores=${GOODFETCH_GATE_CORES:-$GATE_DEFAULT_CORES}
-  if ! [[ $gate_cores =~ ^[0-9]+$ ]] || ((gate_cores < 1)); then
-    echo "error: GOODFETCH_GATE_CORES must be a positive integer, not '$gate_cores'" >&2
+  if [[ -n ${GOODFETCH_GATE_CORES:-} ]] && { ! [[ $GOODFETCH_GATE_CORES =~ ^[0-9]+$ ]] || ((GOODFETCH_GATE_CORES < 1)); }; then
+    echo "error: GOODFETCH_GATE_CORES must be a positive integer, not '$GOODFETCH_GATE_CORES'" >&2
     exit 2
   fi
+  if [[ -n ${GOODFETCH_GATE_MEMORY_HIGH_GB:-} ]] && { ! [[ $GOODFETCH_GATE_MEMORY_HIGH_GB =~ ^[0-9]+$ ]] || ((GOODFETCH_GATE_MEMORY_HIGH_GB < 1)); }; then
+    echo "error: GOODFETCH_GATE_MEMORY_HIGH_GB must be a positive integer, not '$GOODFETCH_GATE_MEMORY_HIGH_GB'" >&2
+    exit 2
+  fi
+
+  local xtask_bin=${GOODFETCH_XTASK_BIN:-target/debug/xtask} hc_out="" hc_args=()
+  if [[ -x $xtask_bin && -z ${GOODFETCH_GATE_HOST_SHELL_ONLY:-} ]]; then
+    hc_args=(gate host-check --lock-held)
+    [[ -z ${GOODFETCH_GATE_CORES:-} ]] || hc_args+=(--cores "$GOODFETCH_GATE_CORES")
+    [[ -z ${GOODFETCH_GATE_CPUS:-} ]] || hc_args+=(--cpus "$GOODFETCH_GATE_CPUS")
+    [[ -z ${GOODFETCH_GATE_MEMORY_HIGH_GB:-} ]] || hc_args+=(--memory-high-gb "$GOODFETCH_GATE_MEMORY_HIGH_GB")
+    if hc_out=$("$xtask_bin" "${hc_args[@]}" 2>/dev/null); then
+      local key val
+      gate_cores="" gate_cpus="" gate_memory_high_gb="" gate_nextest_threads="" gate_cargo_jobs=""
+      while IFS='=' read -r key val; do
+        case "$key" in
+          allocated_cpus) gate_cores=$val ;;
+          allowed_cpus) gate_cpus=$val ;;
+          memory_high_gib) gate_memory_high_gb=$val ;;
+          nextest_test_threads) gate_nextest_threads=$val ;;
+          cargo_build_jobs) gate_cargo_jobs=$val ;;
+        esac
+      done <<<"$hc_out"
+      if [[ -n $gate_cores && -n $gate_cpus && -n $gate_memory_high_gb && -n $gate_nextest_threads && -n $gate_cargo_jobs ]]; then
+        export NEXTEST_TEST_THREADS="$gate_nextest_threads"
+        export CARGO_BUILD_JOBS="$gate_cargo_jobs"
+        return 0
+      fi
+    fi
+  fi
+
+  gate_cores=${GOODFETCH_GATE_CORES:-$GATE_DEFAULT_CORES}
   if ((gate_cores > gate_total_cpus)); then
     gate_cores=$gate_total_cpus
   fi
@@ -56,10 +89,6 @@ gate_compute_budget() {
 
   if [[ -n ${GOODFETCH_GATE_MEMORY_HIGH_GB:-} ]]; then
     gate_memory_high_gb=$GOODFETCH_GATE_MEMORY_HIGH_GB
-    if ! [[ $gate_memory_high_gb =~ ^[0-9]+$ ]] || ((gate_memory_high_gb < 1)); then
-      echo "error: GOODFETCH_GATE_MEMORY_HIGH_GB must be a positive integer, not '$gate_memory_high_gb'" >&2
-      exit 2
-    fi
   else
     gate_memory_high_gb=$((gate_total_mem_gb * gate_cores / gate_total_cpus))
     if ((gate_total_mem_gb >= 4 && gate_memory_high_gb < 4)); then

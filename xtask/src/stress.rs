@@ -87,20 +87,26 @@ impl StressTier {
 }
 
 /// Classifies whether a test belongs to the heavy (`browser`, `container`,
-/// E2E, `lazyfs`, `soak`, `journeys`) tier deferred to asynchronous `T3`
-/// stress (#4205).
+/// E2E, `lazyfs`, `soak`, `journeys`, trybuild `compile_fail`) tier deferred
+/// to asynchronous `T3` stress (#4205).
 pub(crate) fn is_heavy_test(runner: Runner, test: &TestId, test_file: Option<&str>) -> bool {
     match runner {
         Runner::Playwright => true,
         Runner::Nextest => {
             let name = test.nextest_name();
             let binary = test.nextest_binary();
-            let heavy_name_prefix = [
+            let has_prefix = |prefixes: &[&str]| {
+                prefixes
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix) || name.contains(&format!("::{prefix}")))
+            };
+            let heavy_name_prefix = has_prefix(&[
                 "lazyfs::",
                 "soak::",
                 "journeys::",
                 "browser_",
                 "browsers::",
+                "light_browser::",
                 "background_traffic::",
                 "container::",
                 "docker::",
@@ -108,15 +114,37 @@ pub(crate) fn is_heavy_test(runner: Runner, test: &TestId, test_file: Option<&st
                 "proxy::",
                 "service_manager::",
                 "virtual_display::",
-            ]
-            .iter()
-            .any(|prefix| name.starts_with(prefix) || name.contains(&format!("::{prefix}")));
+                "compile_fail::",
+            ]);
+            let heavy_sink_container = binary == "goodfetch-sink::it"
+                && has_prefix(&[
+                    "postgres::",
+                    "cloud_stores::",
+                    "mysql_duckdb_smtp::",
+                    "sftp_ftp::",
+                ]);
+            let heavy_collie_browser = binary == "goodfetch-collie::it"
+                && has_prefix(&[
+                    "navigation_egress::",
+                    "request_kinds::",
+                    "page::",
+                    "page_events::",
+                    "locator::",
+                    "sessions::",
+                    "source_build::",
+                ]);
             let heavy_binary = matches!(
                 binary,
-                "goodfetch-proving-ground::it" | "goodfetch-conformance::it"
+                "goodfetch-proving-ground::it"
+                    | "goodfetch-conformance::it"
+                    | "goodfetch-foxhound-compile-fail::it"
             );
             let heavy_file = test_file.is_some_and(is_heavy_path);
-            heavy_name_prefix || heavy_binary || heavy_file
+            heavy_name_prefix
+                || heavy_sink_container
+                || heavy_collie_browser
+                || heavy_binary
+                || heavy_file
         }
         Runner::Vitest | Runner::Pytest => test_file.is_some_and(is_heavy_path),
     }
@@ -824,4 +852,49 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heavy_classification_defers_real_container_browser_and_compile_fail_modules() {
+        let heavy_cases = [
+            "goodfetch-sink::it postgres::writes_rows",
+            "goodfetch-sink::it cloud_stores::s3_roundtrip",
+            "goodfetch-sink::it mysql_duckdb_smtp::mysql_insert",
+            "goodfetch-sink::it sftp_ftp::upload_and_read",
+            "goodfetch-collie::it navigation_egress::blocks_private_ip",
+            "goodfetch-collie::it request_kinds::blocks_fonts",
+            "goodfetch-collie::it page::navigates_to_url",
+            "goodfetch-collie::it page_events::emits_console",
+            "goodfetch-collie::it locator::clicks_button",
+            "goodfetch-collie::it sessions::isolates_cookies",
+            "goodfetch-collie::it source_build::smoke",
+            "goodfetch-foxhound::it light_browser::renders_page",
+            "goodfetch-fetch-tier::it light_browser::fallback",
+            "goodfetch-foxhound-compile-fail::it compile_fail::rejects_invalid_state",
+        ];
+        for raw in heavy_cases {
+            let id = TestId::parse(Runner::Nextest, raw).unwrap();
+            assert!(
+                is_heavy_test(Runner::Nextest, &id, None),
+                "expected heavy T3 classification for `{raw}`"
+            );
+        }
+
+        let lightweight_cases = [
+            "goodfetch-engine::goodfetch-engine router::matches_path",
+            "goodfetch-sink::goodfetch-sink batch::flushes_on_limit",
+            "goodfetch-collie::goodfetch-collie selector::parses_css",
+        ];
+        for raw in lightweight_cases {
+            let id = TestId::parse(Runner::Nextest, raw).unwrap();
+            assert!(
+                !is_heavy_test(Runner::Nextest, &id, None),
+                "expected lightweight T2 classification for `{raw}`"
+            );
+        }
+    }
 }

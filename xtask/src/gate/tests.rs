@@ -277,7 +277,7 @@ fn a_path_outside_the_worktree_stays_as_it_is(#[case] variables: &str) {
 /// sizing across gate budgets never busts incremental reuse, and `ci/pre-merge.sh`
 /// must never unconditionally `unset` them (spec #4186, #4201).
 #[test]
-fn every_variable_the_fingerprint_leaves_out_as_removed_is_one_the_gate_removes() {
+fn concurrency_variables_are_left_out_of_fingerprint_and_exported_by_gate_host() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("xtask sits in the repository");
@@ -1499,7 +1499,7 @@ fn the_whole_changes_checks_end_the_full_gate_before_any_step_beside(#[case] for
 #[rstest]
 #[case::all(Form::All)]
 #[case::changed(Form::Changed)]
-fn the_steps_beside_are_these_and_start_before_lint(#[case] form: Form) {
+fn the_steps_beside_are_these_and_start_after_lint_before_pre_merge(#[case] form: Form) {
     let list = entries(form);
     let beside: Vec<&str> = list
         .iter()
@@ -2370,4 +2370,118 @@ fn a_red_hosted_pre_merge_unit_makes_the_quick_gate_red() {
             action(&plan, step)
         );
     }
+}
+
+#[test]
+fn circuit_breaker_matches_known_failures_by_runner_and_canonical_id_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let xml = dir.path().join("nextest-ci.xml");
+    std::fs::write(
+        &xml,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="2" failures="2">
+  <testsuite name="crate-a::it" tests="1" failures="1">
+    <testcase classname="crate-a::it" name="shared_name"><failure message="boom"/></testcase>
+  </testsuite>
+  <testsuite name="crate-b::it" tests="1" failures="1">
+    <testcase classname="crate-b::it" name="other"><failure message="boom"/></testcase>
+  </testsuite>
+</testsuites>"#,
+    )
+    .unwrap();
+
+    let known = crate::known_failures::parse(
+        r#"
+[[failure]]
+runner = "vitest"
+id = "crate-a::it shared_name"
+issue = 4257
+recorded_at = 2026-11-30
+reason = "wrong runner"
+
+[[failure]]
+runner = "nextest"
+id = "shared_name"
+issue = 4257
+recorded_at = 2026-11-30
+reason = "bare short name must not match"
+
+[[failure]]
+runner = "nextest"
+id = "crate-b::it other"
+issue = 4257
+recorded_at = 2026-11-30
+reason = "exact runner + canonical id"
+"#,
+    )
+    .unwrap();
+
+    let decision = super::circuit_breaker::evaluate(&super::circuit_breaker::BreakerInput {
+        junit_files: &[xml],
+        known_failures: &known,
+        exit_statuses: &[100],
+        free_disk_gb: Some(100),
+        min_free_gb: 65,
+        log_text: None,
+        explicit_infra_fault: None,
+    })
+    .unwrap();
+
+    match decision {
+        super::circuit_breaker::BreakerDecision::Continue {
+            new_failures,
+            known_excluded,
+            failing_packages,
+        } => {
+            assert_eq!(new_failures, 1);
+            assert_eq!(known_excluded, 1);
+            assert!(failing_packages.contains("crate-a"));
+            assert!(!failing_packages.contains("crate-b"));
+        }
+        other @ super::circuit_breaker::BreakerDecision::Tripped { .. } => {
+            panic!("unexpected breaker decision: {other:?}")
+        }
+    }
+}
+
+#[test]
+fn circuit_breaker_trips_on_junit_embedded_infra_fault() {
+    let dir = tempfile::tempdir().unwrap();
+    let xml = dir.path().join("nextest-ci.xml");
+    std::fs::write(
+        &xml,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="1" failures="1">
+  <testsuite name="goodfetch-sink::it" tests="1" failures="1">
+    <testcase classname="goodfetch-sink::it" name="postgres::connects">
+      <failure message="Cannot connect to the Docker daemon">daemon down</failure>
+    </testcase>
+  </testsuite>
+</testsuites>"#,
+    )
+    .unwrap();
+
+    let decision = super::circuit_breaker::evaluate(&super::circuit_breaker::BreakerInput {
+        junit_files: &[xml],
+        known_failures: &[],
+        exit_statuses: &[100],
+        free_disk_gb: Some(100),
+        min_free_gb: 65,
+        log_text: None,
+        explicit_infra_fault: None,
+    })
+    .unwrap();
+
+    assert!(
+        matches!(
+            decision,
+            super::circuit_breaker::BreakerDecision::Tripped {
+                reason: super::circuit_breaker::TripReason::InfrastructureFault(
+                    super::circuit_breaker::InfraFault::ServiceDown { .. }
+                ),
+                ..
+            }
+        ),
+        "expected infra fault trip from JUnit failure message: {decision:?}"
+    );
 }

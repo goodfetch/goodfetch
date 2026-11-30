@@ -569,15 +569,7 @@ keep_failed_gate() {
 # A gate's builds, a dependency change's included, take up to this much on
 # the file system of its `target/`, which can be another than the
 # checkout's (a mount of its own); default 65 GB (spec #4186, #4201).
-min_free_gb=${GOODFETCH_GATE_MIN_FREE_GB:-65}
-on=$worktree/target
-[[ -e $on ]] || on=$root
-read -r free_gb mount < <(df -Pk "$on" | awk 'NR == 2 { print int($4 / 1048576), $6 }')
-if ((free_gb < min_free_gb)); then
-  echo "error: the gate's target/ is on $mount, which has $free_gb GB free, under the $min_free_gb GB a gate's builds need (GOODFETCH_GATE_MIN_FREE_GB); free space there first, for example with \`cargo run --bin xtask -- sweep-target --target $worktree/target --unused-hours 25\`" >&2
-  exit 1
-fi
-echo "The gate's target/ is on $mount, with $free_gb GB free (at least $min_free_gb GB needed)"
+gate_check_free_disk "$worktree/target" "The gate's target/"
 
 # A head without its base's tip becomes the merge of the two, pushed to the
 # pull request's branch so the pull request's head is the commit the gate

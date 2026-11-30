@@ -730,8 +730,8 @@ struct IngestArguments {
     #[arg(long, default_value = "local-gate")]
     tier: String,
     /// Overall local gate outcome (`pass` or `fail`).
-    #[arg(long, default_value = "pass")]
-    status: String,
+    #[arg(long, value_enum, default_value_t = results::LocalGateStatus::Pass)]
+    status: results::LocalGateStatus,
     /// Commit SHA override for `--local` runs (defaults to `HEAD`).
     #[arg(long)]
     commit: Option<String>,
@@ -748,8 +748,8 @@ struct IngestArguments {
     #[arg(long)]
     entropy_seed: Option<String>,
     /// Explicit JUnit XML files or directories to ingest in `--local` mode
-    /// (defaults to `target/nextest/*/junit.xml`, `target/junit/`,
-    /// `target/t2-junit/`, and `target/red-steps/`).
+    /// (defaults to `target/nextest/*/junit.xml`, `target/junit/`, and
+    /// `target/t2-junit/`).
     #[arg(long = "junit")]
     junit_paths: Vec<PathBuf>,
 }
@@ -943,7 +943,11 @@ fn run_results(command: ResultsCommand, environment: &Environment) -> anyhow::Re
         }
         ResultsCommand::Ingest(arguments) => run_results_ingest(*arguments, environment),
         ResultsCommand::Index { store, test, tree } => {
-            let store_dir = results::resolve_store_dir(&environment.root, store.as_deref());
+            let store_dir = results::resolve_store_dir(
+                &environment.root,
+                store.as_deref(),
+                environment.results_dir.as_deref(),
+            );
             for row in results::read_index(&store_dir)? {
                 if let Some(filter) = &test
                     && !row.key.test_id.contains(filter)
@@ -1008,7 +1012,11 @@ fn run_results_ingest(
     environment: &Environment,
 ) -> anyhow::Result<ExitCode> {
     if args.local {
-        let store_dir = results::resolve_store_dir(&environment.root, args.store.as_deref());
+        let store_dir = results::resolve_store_dir(
+            &environment.root,
+            args.store.as_deref(),
+            environment.results_dir.as_deref(),
+        );
         let report = results::ingest_local(&results::LocalIngest {
             root: &environment.root,
             store: store_dir,
@@ -1019,8 +1027,8 @@ fn run_results_ingest(
             commit: args.commit,
             tree: args.tree,
             branch: args.branch,
-            order_seed: args.order_seed,
-            entropy_seed: args.entropy_seed,
+            order_seed: args.order_seed.or_else(|| environment.order_seed.clone()),
+            entropy_seed: args.entropy_seed.or_else(|| environment.test_seed.clone()),
             junit_paths: args.junit_paths,
         })?;
         if let Some(archive) = report.archive {
@@ -1037,11 +1045,19 @@ fn run_results_ingest(
     }
     let attempt_args = AttemptArguments {
         github: args.github,
-        run_id: args.run_id.expect("clap required_unless_present=local"),
-        attempt: args.attempt.expect("clap required_unless_present=local"),
-        artifacts: args.artifacts.expect("clap required_unless_present=local"),
+        run_id: args
+            .run_id
+            .expect("invariant: clap required_unless_present=local"),
+        attempt: args
+            .attempt
+            .expect("invariant: clap required_unless_present=local"),
+        artifacts: args
+            .artifacts
+            .expect("invariant: clap required_unless_present=local"),
     };
-    let store = args.store.expect("clap required_unless_present=local");
+    let store = args
+        .store
+        .expect("invariant: clap required_unless_present=local");
     let artifacts_path = environment.path(&attempt_args.artifacts);
     let written = results::ingest(
         &attempt_args.source(environment, &artifacts_path),

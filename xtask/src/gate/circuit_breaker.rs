@@ -17,7 +17,7 @@
 )]
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
@@ -224,10 +224,10 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
 /// Evaluates whether the `t2-integration` circuit breaker should continue or
 /// halt remaining work.
 pub(crate) fn evaluate(input: &BreakerInput<'_>) -> Result<BreakerDecision> {
-    let (new_failures, known_excluded, failing_packages) =
+    let (new_failures, known_excluded, failing_packages, junit_infra_fault) =
         tally_failures(input.junit_files, input.known_failures)?;
 
-    if let Some(fault) = detect_infra_fault(input) {
+    if let Some(fault) = detect_infra_fault(input).or(junit_infra_fault) {
         return Ok(BreakerDecision::Tripped {
             reason: TripReason::InfrastructureFault(fault),
             new_failures,
@@ -271,10 +271,11 @@ pub(crate) fn evaluate(input: &BreakerInput<'_>) -> Result<BreakerDecision> {
 fn tally_failures(
     junit_files: &[PathBuf],
     known: &[KnownFailure],
-) -> Result<(usize, usize, BTreeSet<String>)> {
+) -> Result<(usize, usize, BTreeSet<String>, Option<InfraFault>)> {
     let mut new_failing_tests = BTreeSet::new();
     let mut known_excluded_tests = BTreeSet::new();
     let mut failing_packages = BTreeSet::new();
+    let mut junit_infra_fault = None;
 
     for path in junit_files {
         if !path.exists() {
@@ -282,20 +283,32 @@ fn tally_failures(
         }
         let xml = std::fs::read_to_string(path)
             .with_context(|| format!("reading JUnit file {}", path.display()))?;
-        let runner = infer_runner(path);
+        let runner = junit::infer_runner(path);
         let cases = junit::test_cases(runner, &xml)
             .with_context(|| format!("parsing JUnit file {}", path.display()))?;
         for case in cases {
             if case.ending != Ending::Failed {
                 continue;
             }
+            if junit_infra_fault.is_none() {
+                let failure_text = case.first_failure.as_ref().map_or("", |f| f.text.as_str());
+                let failure_msg = case
+                    .first_failure
+                    .as_ref()
+                    .and_then(|f| f.message.as_deref())
+                    .unwrap_or("");
+                junit_infra_fault = detect_infra_fault_in_log(&case.output)
+                    .or_else(|| detect_infra_fault_in_log(failure_text))
+                    .or_else(|| detect_infra_fault_in_log(failure_msg))
+                    .map(|detail| InfraFault::ServiceDown { detail });
+            }
             let test_id = canonical_test_id(&case.test);
-            if is_known_failure(&test_id, known) {
-                known_excluded_tests.insert(test_id);
+            if is_known_failure(runner, &test_id, known) {
+                known_excluded_tests.insert((runner.to_owned(), test_id));
                 continue;
             }
             failing_packages.insert(package_of_test(&test_id));
-            new_failing_tests.insert(test_id);
+            new_failing_tests.insert((runner.to_owned(), test_id));
         }
     }
 
@@ -303,6 +316,7 @@ fn tally_failures(
         new_failing_tests.len(),
         known_excluded_tests.len(),
         failing_packages,
+        junit_infra_fault,
     ))
 }
 
@@ -357,21 +371,6 @@ fn collect_xml_paths(inputs: &[PathBuf], environment: &Environment) -> Result<Ve
     Ok(files)
 }
 
-fn infer_runner(path: &Path) -> &str {
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("nextest.xml");
-    let raw = junit::runner(file_name);
-    if matches!(raw, "nextest" | "vitest" | "playwright" | "pytest") {
-        return raw;
-    }
-    if path.to_string_lossy().contains("nextest") || file_name.starts_with("chunk-") {
-        return "nextest";
-    }
-    "nextest"
-}
-
 fn canonical_test_id(test: &str) -> String {
     let Some((binary, name)) = test.split_once(' ') else {
         return test.to_owned();
@@ -382,13 +381,10 @@ fn canonical_test_id(test: &str) -> String {
     format!("{clean_binary} {name}")
 }
 
-fn is_known_failure(canonical: &str, known: &[KnownFailure]) -> bool {
-    let short_name = canonical
-        .split_once(' ')
-        .map_or(canonical, |(_, name)| name);
+fn is_known_failure(runner: &str, canonical: &str, known: &[KnownFailure]) -> bool {
     known
         .iter()
-        .any(|entry| entry.id == canonical || entry.id == short_name)
+        .any(|entry| entry.runner == runner && entry.id == canonical)
 }
 
 fn package_of_test(test_id: &str) -> String {

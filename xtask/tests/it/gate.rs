@@ -3504,8 +3504,7 @@ const NO_FULL_GATE_RECORDED: &str =
 /// With cumulative `stress.base` walkback retired (#4205), the plan no longer
 /// emits walkback warnings about unrelated quick merges on `main`.
 #[test]
-fn with_no_full_gate_recorded_the_plans_log_says_the_stress_run_leaves_the_quick_merges_tests_out()
-{
+fn with_no_full_gate_recorded_the_plans_log_emits_no_stress_base_walkback_note() {
     let (workspace, _folder, records, _) = quick_merges_since_a_full_gate();
     std::fs::remove_dir_all(&records).unwrap();
 

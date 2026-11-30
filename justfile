@@ -732,9 +732,13 @@ test suite *packages:
     # `--shuffled-all` (the incremental gate, ADR 0135): Vitest, Playwright
     # and pytest run every test, as over the whole workspace, so their order
     # is the full run's; the crates given narrow nextest alone.
+    # `--non-rust-only` (spec #4186, #4202): runs only Vitest, Playwright and
+    # pytest once after chunked Rust crate batches finish.
     shuffled_all=false
+    non_rust_only=false
     for package in {{ packages }}; do
       if [[ "$package" == --shuffled-all ]]; then shuffled_all=true
+      elif [[ "$package" == --non-rust-only ]]; then non_rust_only=true
       elif [[ -f "$package/package.json" ]]; then vitest+=("$package/")
       elif [[ -f "$package/pyproject.toml" ]]; then pytest+=("$package")
       # A test file that no package owns, as the incremental gate passes
@@ -757,6 +761,9 @@ test suite *packages:
     if $shuffled_all; then
       vitest=() pytest=() vitest_files=() playwright_files=()
       typescript=true python=true vitest_given=true playwright_given=true
+    fi
+    if $non_rust_only; then
+      rust=false
     fi
     # Vitest takes the package folders and its own files; Playwright the
     # folders and its own files.
@@ -1176,13 +1183,36 @@ repeat count *selection:
 # vitest, playwright, or pytest under locked `retries = 0` (ADR 0064;
 # spec #4186, #4204): reports pass/fail split and exact seeds without ever
 # altering a gate verdict or gate record.
+[positional-arguments]
 flake-check runner test_id *args:
-    cargo run --quiet --bin xtask -- flake-check --runner "{{ runner }}" --test "{{ test_id }}" {{ args }}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    runner=$1
+    test_id=$2
+    shift 2
+    {{ just_executable() }} _test-tools
+    export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
+    exec cargo run --quiet --bin xtask -- flake-check \
+      --runner "$runner" \
+      --test "$test_id" \
+      --cargo-profile "{{ test_profile }}" \
+      "$@"
 
 # Produces (or appends with `--write`) a validated `quarantine.toml` entry
 # linked to an open `flaky-test` issue using captured flake evidence (#4204).
+[positional-arguments]
 quarantine-triage runner test_id issue *args:
-    cargo run --quiet --bin xtask -- quarantine triage --runner "{{ runner }}" --id "{{ test_id }}" --issue "{{ issue }}" {{ args }}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    runner=$1
+    test_id=$2
+    issue=$3
+    shift 3
+    exec cargo run --quiet --bin xtask -- quarantine triage \
+      --runner "$runner" \
+      --id "$test_id" \
+      --issue "$issue" \
+      "$@"
 
 # `just repeat` once the test tool manifest is built: the stress run builds
 # it once for all its counts.
@@ -1269,9 +1299,10 @@ _repeat count *selection:
     done
     exit "$status"
 
-# The stress run before merge (ADR 0064): each test the change since `base`
-# (the merge base with `origin/main` by default) adds or changes runs 20
-# times, and each test it takes off the quarantine list 200 times, through
+# The stress run before merge (ADR 0064): each lightweight test the change since
+# `base` (the merge base with `origin/main` by default) adds or changes runs 20
+# times in `T2` (heavy tests deferred to `T3`), and each test it takes off the
+# quarantine list runs 200 times (lightweight) or 50 times (heavy), through
 # `just repeat`, in the order the tree under test seeds. `xtask stress select`
 # chooses them; the base's listings are those the cache-warming job saved,
 # else listed from a checkout of the base. Each count's JUnit files go to
@@ -2483,7 +2514,7 @@ hooks:
 # (ADR 0135's note of 2026-11-26). It refuses once 10 merges have landed on
 # `main` since the backstop's last green run (ci/merge-cap.sh) unless the
 # owner passes `--past-cap`: `just merge <number> --past-cap`. It refuses to start a gate
-# under GOODFETCH_GATE_MIN_FREE_GB (30) free on the file system of the gate's
+# under GOODFETCH_GATE_MIN_FREE_GB (65) free on the file system of the gate's
 # `target/` or, on Linux, a full gate unless GOODFETCH_LAZYFS names the LazyFS
 # build `just stress` needs, keeps a failing gate's log and test results in the common Git
 # folder's `goodfetch-gate-failures/` for 30 days, and sweeps the gate's

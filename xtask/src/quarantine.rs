@@ -274,8 +274,8 @@ pub(crate) enum Command {
     /// optionally appending it directly to `quarantine.toml`.
     Triage {
         /// Runner owning the flaky test (`nextest`, `vitest`, `playwright`, `pytest`).
-        #[arg(long)]
-        runner: String,
+        #[arg(long, value_enum)]
+        runner: Runner,
         /// Test ID as the runner names it.
         #[arg(long)]
         id: String,
@@ -325,11 +325,12 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             write,
         } => {
             let rendered =
-                render_triage_entry(&runner, &id, issue, date.as_deref(), evidence.as_deref())?;
+                render_triage_entry(runner, &id, issue, date.as_deref(), evidence.as_deref())?;
             if write {
-                append_triage_entry(root, &runner, &id, &rendered)?;
+                append_triage_entry(root, runner, &id, &rendered)?;
                 output::line(&format!(
-                    "appended validated quarantine entry for `{id}` ({runner}, issue #{issue}) to {LIST}"
+                    "appended validated quarantine entry for `{id}` ({}, issue #{issue}) to {LIST}",
+                    runner.name()
                 ));
             } else {
                 output::line(rendered.trim_end());
@@ -342,17 +343,12 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
 /// Renders and validates a `quarantine.toml` `[[test]]` block linked to a
 /// `flaky-test` issue (#4204).
 fn render_triage_entry(
-    runner_name: &str,
+    runner: Runner,
     id: &str,
     issue: NonZeroU64,
     date: Option<&str>,
     evidence: Option<&str>,
 ) -> Result<String> {
-    let Some(runner) = Runner::from_name(runner_name) else {
-        bail!(
-            "unsupported runner `{runner_name}`; expected one of nextest, vitest, playwright, pytest"
-        );
-    };
     let validated_id = TestId::parse(runner, id)?;
     let day = match date {
         Some(raw) => {
@@ -390,7 +386,7 @@ fn render_triage_entry(
     Ok(block)
 }
 
-fn append_triage_entry(root: &Path, runner_name: &str, id: &str, block: &str) -> Result<()> {
+fn append_triage_entry(root: &Path, runner: Runner, id: &str, block: &str) -> Result<()> {
     let path = root.join(LIST);
     let existing = if path.exists() {
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?
@@ -400,9 +396,9 @@ fn append_triage_entry(root: &Path, runner_name: &str, id: &str, block: &str) ->
     let entries = parse(&existing).with_context(|| format!("parsing {}", path.display()))?;
     if entries
         .iter()
-        .any(|entry| entry.runner.name() == runner_name && entry.test.as_str() == id)
+        .any(|entry| entry.runner == runner && entry.test.as_str() == id)
     {
-        bail!("{LIST} already holds `{id}` ({runner_name})");
+        bail!("{LIST} already holds `{id}` ({})", runner.name());
     }
     let mut updated = existing;
     if !updated.is_empty() && !updated.ends_with('\n') {

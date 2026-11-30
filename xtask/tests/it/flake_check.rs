@@ -146,6 +146,72 @@ fn flake_check_reports_deterministic_pass_fail_and_flaky_splits_without_touching
         entries.is_empty(),
         "flake-check must never touch gate records: {entries:?}"
     );
+    // Verify Playwright forwards `--shuffle=<seed>` (#4204).
+    if runner == "playwright" {
+        let log = std::fs::read_to_string(&log_file).unwrap();
+        assert!(
+            log.contains("--shuffle=1001"),
+            "Playwright flake-check must pass --shuffle=<order_seed>: {log}"
+        );
+    }
+}
+
+#[test]
+fn flake_check_masks_vitest_53bit_seed_and_forwards_nextest_profile_and_lazyfs_filter() {
+    let workspace = Workspace::from_fixture("empty");
+    let bin_dir = workspace.path().join("stand-in-bin");
+    let log_file = workspace.path().join("args.log");
+    let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
+    let path_os = std::ffi::OsStr::new(&path_env);
+
+    // 1. Vitest 64-bit seed is masked to 53 bits (`2^53 - 1`, matching vitest.config.ts).
+    install_stand_in_runner(&bin_dir, "pnpm", &[], &log_file);
+    let large_seed = (1_u64 << 60) + 41;
+    let vitest = workspace.xtask_with_env(
+        &[
+            "flake-check",
+            "--runner",
+            "vitest",
+            "--test",
+            "sdk > connects cleanly",
+            "--count",
+            "1",
+            "--seed",
+            &large_seed.to_string(),
+        ],
+        &[("PATH", path_os)],
+    );
+    assert_eq!(vitest.code, 0, "{}", vitest.stderr);
+    let log = std::fs::read_to_string(&log_file).unwrap();
+    assert!(
+        log.contains("--sequence.seed=42"),
+        "expected 53-bit masked Vitest seed 42, got: {log}"
+    );
+
+    // 2. Nextest forwards `--cargo-profile` and adds `--ignore-default-filter` for `lazyfs::`.
+    std::fs::write(&log_file, "").unwrap();
+    let cargo_bin = install_stand_in_runner(&bin_dir, "cargo", &[], &log_file);
+    let nextest = workspace.xtask_with_env(
+        &[
+            "flake-check",
+            "--runner",
+            "nextest",
+            "--test",
+            "goodfetch-engine::it lazyfs::power_cut",
+            "--count",
+            "1",
+            "--cargo-profile",
+            "ci-test",
+        ],
+        &[("PATH", path_os), ("CARGO", cargo_bin.as_os_str())],
+    );
+    assert_eq!(nextest.code, 0, "{}", nextest.stderr);
+    let nextest_log = std::fs::read_to_string(&log_file).unwrap();
+    assert!(
+        nextest_log.contains("--cargo-profile ci-test")
+            && nextest_log.contains("--ignore-default-filter"),
+        "expected --cargo-profile and --ignore-default-filter for lazyfs::, got: {nextest_log}"
+    );
 }
 
 #[test]

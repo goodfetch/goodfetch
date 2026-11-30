@@ -17,7 +17,7 @@ use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 use serde::Serialize;
 
 use crate::environment::Environment;
@@ -27,21 +27,31 @@ use crate::runners::{self, Runner, TestId};
 /// Default number of isolated repetitions for `just flake-check`.
 pub(crate) const DEFAULT_REPETITIONS: u32 = 5;
 
+/// Vitest's JS `Number` shuffle seed mask (`2^53 - 1`, matching `vitest.config.ts`).
+const VITEST_SEED_MASK: u64 = (1_u64 << 53) - 1;
+
 /// CLI arguments for `xtask flake-check`.
 #[derive(clap::Args)]
 pub(crate) struct Arguments {
     /// Runner owning the test (`nextest`, `vitest`, `playwright`, `pytest`).
-    #[arg(long)]
-    runner: String,
+    #[arg(long, value_enum)]
+    runner: Runner,
     /// Test ID as the runner names it.
     #[arg(long = "test")]
     test_id: String,
     /// Number of isolated repetitions to run (defaults to 5).
-    #[arg(long, default_value_t = NonZeroU32::new(DEFAULT_REPETITIONS).expect("non-zero default"))]
+    #[arg(
+        long,
+        default_value_t = NonZeroU32::new(DEFAULT_REPETITIONS)
+            .expect("invariant: DEFAULT_REPETITIONS is 5")
+    )]
     count: NonZeroU32,
     /// Optional base seed; iteration `i` derives distinct order & entropy seeds.
     #[arg(long)]
     seed: Option<u64>,
+    /// Optional Cargo profile forwarded to `cargo nextest run --cargo-profile`.
+    #[arg(long)]
+    cargo_profile: Option<String>,
     /// Emit machine-readable JSON summary instead of plain text.
     #[arg(long)]
     json: bool,
@@ -92,15 +102,14 @@ pub(crate) struct Report {
 /// Executes `xtask flake-check`: strictly read-only with respect to gate
 /// records and verdicts.
 pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<ExitCode> {
-    let Some(runner) = Runner::from_name(&arguments.runner) else {
-        bail!(
-            "unsupported runner `{}`; expected one of nextest, vitest, playwright, pytest",
-            arguments.runner
-        );
-    };
+    let runner = arguments.runner;
     let test = TestId::parse(runner, &arguments.test_id)?;
     let count = arguments.count.get();
     let base_seed = arguments.seed.unwrap_or_else(default_base_seed);
+    let cargo_profile = arguments
+        .cargo_profile
+        .as_deref()
+        .filter(|profile| !profile.trim().is_empty());
 
     let mut repetitions = Vec::with_capacity(usize::try_from(count).unwrap_or(5));
     for iteration in 1..=count {
@@ -114,6 +123,7 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
             &test,
             &environment.root,
             &environment.cargo,
+            cargo_profile,
             order_seed,
             entropy_seed,
             iteration,
@@ -170,16 +180,21 @@ fn default_base_seed() -> u64 {
     u64::try_from(now.as_millisecond()).unwrap_or(1)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-iteration runner inputs are distinct values from run()"
+)]
 fn run_once(
     runner: Runner,
     test: &TestId,
     root: &Path,
     cargo: &std::ffi::OsStr,
+    cargo_profile: Option<&str>,
     order_seed: u64,
     entropy_seed: u64,
     iteration: u32,
 ) -> Result<i32> {
-    let mut command = build_command(runner, test, cargo, order_seed);
+    let mut command = build_command(runner, test, cargo, cargo_profile, order_seed);
     command
         .current_dir(root)
         .env("GOODFETCH_ORDER_SEED", order_seed.to_string())
@@ -199,6 +214,7 @@ fn build_command(
     runner: Runner,
     test: &TestId,
     cargo: &std::ffi::OsStr,
+    cargo_profile: Option<&str>,
     order_seed: u64,
 ) -> Command {
     match runner {
@@ -209,15 +225,14 @@ fn build_command(
                 test.nextest_name()
             );
             let mut cmd = crate::child_cargo::command(cargo);
-            cmd.args([
-                "nextest",
-                "run",
-                "--workspace",
-                "--profile",
-                "ci",
-                "-E",
-                &filter,
-            ]);
+            cmd.args(["nextest", "run", "--workspace", "--profile", "ci"]);
+            if let Some(profile) = cargo_profile {
+                cmd.args(["--cargo-profile", profile]);
+            }
+            if test.nextest_name().starts_with("lazyfs::") {
+                cmd.arg("--ignore-default-filter");
+            }
+            cmd.args(["-E", &filter]);
             cmd
         }
         Runner::Vitest => {
@@ -225,12 +240,13 @@ fn build_command(
                 "^(?:{})$",
                 runners::alternation(std::iter::once(test.as_str().to_owned()))
             );
+            let vitest_seed = order_seed & VITEST_SEED_MASK;
             let mut cmd = Command::new("pnpm");
             cmd.args([
                 "exec",
                 "vitest",
                 "run",
-                &format!("--sequence.seed={order_seed}"),
+                &format!("--sequence.seed={vitest_seed}"),
                 &format!("--testNamePattern={pattern}"),
             ]);
             cmd
@@ -238,7 +254,13 @@ fn build_command(
         Runner::Playwright => {
             let pattern = runners::playwright_pattern(&[test]);
             let mut cmd = Command::new("pnpm");
-            cmd.args(["exec", "playwright", "test", &format!("--grep={pattern}")]);
+            cmd.args([
+                "exec",
+                "playwright",
+                "test",
+                &format!("--shuffle={order_seed}"),
+                &format!("--grep={pattern}"),
+            ]);
             cmd
         }
         Runner::Pytest => {

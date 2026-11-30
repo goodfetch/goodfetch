@@ -28,9 +28,6 @@ use crate::junit::{self, Ending};
 /// `GOODFETCH_RESULTS_DIR` is unset.
 pub(crate) const DEFAULT_RESULTS_FOLDER: &str = "goodfetch-test-results";
 
-/// Environment variable selecting the persistent local JUnit history store.
-pub(crate) const RESULTS_DIR_ENV: &str = "GOODFETCH_RESULTS_DIR";
-
 /// Append-only JSONL index filename inside the results store root.
 pub(crate) const INDEX_FILE: &str = "index.jsonl";
 
@@ -61,6 +58,23 @@ pub(crate) struct IndexedOutcome {
     pub(crate) archive: String,
 }
 
+/// Validated local gate outcome recorded into `jobs.jsonl` (#4203).
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+#[value(rename_all = "lowercase")]
+pub(crate) enum LocalGateStatus {
+    Pass,
+    Fail,
+}
+
+impl LocalGateStatus {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+        }
+    }
+}
+
 /// Parameters for local gate JUnit ingestion (`xtask results ingest --local`).
 pub(crate) struct LocalIngest<'a> {
     pub(crate) root: &'a Path,
@@ -68,7 +82,7 @@ pub(crate) struct LocalIngest<'a> {
     pub(crate) form: String,
     pub(crate) suite: Option<String>,
     pub(crate) tier: String,
-    pub(crate) status: String,
+    pub(crate) status: LocalGateStatus,
     pub(crate) commit: Option<String>,
     pub(crate) tree: Option<String>,
     pub(crate) branch: Option<String>,
@@ -85,26 +99,20 @@ pub(crate) struct LocalIngestReport {
 }
 
 /// Resolves the persistent local results store directory: explicit `--store`,
-/// else `GOODFETCH_RESULTS_DIR`, else `<git-common-dir>/goodfetch-test-results`
-/// (strictly outside ephemeral worktrees and `target/`).
-pub(crate) fn resolve_store_dir(root: &Path, explicit: Option<&Path>) -> PathBuf {
-    if let Some(path) = explicit {
+/// else `env_dir` (from `Environment.results_dir` / `GOODFETCH_RESULTS_DIR`),
+/// else `<git-common-dir>/goodfetch-test-results` (strictly outside ephemeral
+/// worktrees and `target/`).
+pub(crate) fn resolve_store_dir(
+    root: &Path,
+    explicit: Option<&Path>,
+    env_dir: Option<&Path>,
+) -> PathBuf {
+    if let Some(path) = explicit.or(env_dir) {
         return if path.is_absolute() {
             path.to_path_buf()
         } else {
             root.join(path)
         };
-    }
-    if let Ok(env_dir) = std::env::var(RESULTS_DIR_ENV) {
-        let trimmed = env_dir.trim();
-        if !trimmed.is_empty() {
-            let path = PathBuf::from(trimmed);
-            return if path.is_absolute() {
-                path
-            } else {
-                root.join(path)
-            };
-        }
     }
     let common = git::line(
         root,
@@ -147,7 +155,7 @@ pub(crate) fn ingest_local(local: &LocalIngest<'_>) -> Result<LocalIngestReport>
     }
 
     let now = Timestamp::now();
-    let meta = resolve_local_metadata(local, now);
+    let meta = resolve_local_metadata(local);
     let os = host_os_name().to_owned();
     let arch = host_arch_name().to_owned();
     let run = RunAttempt {
@@ -190,7 +198,7 @@ pub(crate) fn ingest_local(local: &LocalIngest<'_>) -> Result<LocalIngestReport>
         started_at: Some(now),
         completed_at: Some(Timestamp::now()),
         duration_seconds: 0,
-        conclusion: Some(local.status.clone()),
+        conclusion: Some(local.status.as_str().to_owned()),
     }];
 
     let test_runs_ingested = test_runs.len();
@@ -218,7 +226,7 @@ struct LocalMetadata {
     suite: String,
 }
 
-fn resolve_local_metadata(local: &LocalIngest<'_>, _now: Timestamp) -> LocalMetadata {
+fn resolve_local_metadata(local: &LocalIngest<'_>) -> LocalMetadata {
     let commit = local
         .commit
         .clone()
@@ -237,7 +245,6 @@ fn resolve_local_metadata(local: &LocalIngest<'_>, _now: Timestamp) -> LocalMeta
     let order_seed = local
         .order_seed
         .clone()
-        .or_else(|| std::env::var("GOODFETCH_ORDER_SEED").ok())
         .filter(|value| !value.trim().is_empty())
         .or_else(|| {
             tree.get(..16)
@@ -247,7 +254,6 @@ fn resolve_local_metadata(local: &LocalIngest<'_>, _now: Timestamp) -> LocalMeta
     let entropy_seed = local
         .entropy_seed
         .clone()
-        .or_else(|| std::env::var("GOODFETCH_TEST_SEED").ok())
         .filter(|value| !value.trim().is_empty());
     let suite = local.suite.clone().unwrap_or_else(|| {
         if local.form == "quick" {
@@ -289,7 +295,7 @@ fn ingest_local_file(
     let contents = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let text = std::str::from_utf8(&contents)
         .with_context(|| format!("{} is not UTF-8", path.display()))?;
-    let runner = infer_local_runner(path);
+    let runner = junit::infer_runner(path);
     let runtime = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -384,14 +390,24 @@ fn next_local_run_id(now: &Timestamp) -> u64 {
 fn collect_local_junit_files(root: &Path, explicit: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut seen = BTreeSet::new();
     let candidates: Vec<PathBuf> = if explicit.is_empty() {
-        vec![
+        let t2_junit_dir = root.join("target/t2-junit");
+        let has_chunk_xmls = t2_junit_dir.is_dir()
+            && std::fs::read_dir(&t2_junit_dir).is_ok_and(|entries| {
+                entries
+                    .filter_map(std::result::Result::ok)
+                    .any(|entry| is_xml(&entry.path()))
+            });
+        let mut defaults = vec![
             root.join("target/nextest/quick/junit.xml"),
-            root.join("target/nextest/ci/junit.xml"),
             root.join("target/nextest/default/junit.xml"),
             root.join("target/junit"),
-            root.join("target/t2-junit"),
-            root.join("target/red-steps"),
-        ]
+        ];
+        if has_chunk_xmls {
+            defaults.push(t2_junit_dir);
+        } else {
+            defaults.push(root.join("target/nextest/ci/junit.xml"));
+        }
+        defaults
     } else {
         explicit
             .iter()
@@ -437,33 +453,6 @@ fn is_xml(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
 }
 
-fn infer_local_runner(path: &Path) -> &'static str {
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("");
-    match junit::runner(file_name) {
-        "nextest" => "nextest",
-        "vitest" => "vitest",
-        "playwright" => "playwright",
-        "pytest" => "pytest",
-        _ => {
-            let full = path.to_string_lossy();
-            if full.contains("nextest") || full.contains("t2-junit") {
-                "nextest"
-            } else if full.contains("vitest") {
-                "vitest"
-            } else if full.contains("playwright") {
-                "playwright"
-            } else if full.contains("pytest") {
-                "pytest"
-            } else {
-                "nextest"
-            }
-        }
-    }
-}
-
 fn format_config(os: &str, arch: &str, runtime: Option<&str>) -> String {
     match runtime {
         Some(rt) => format!("{os}-{arch}-{rt}"),
@@ -488,5 +477,41 @@ fn host_arch_name() -> &'static str {
         "x86_64" => "x64",
         "aarch64" => "arm64",
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_local_junit_excludes_red_steps_and_deduplicates_chunked_ci_xml() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for rel in [
+            "target/nextest/ci/junit.xml",
+            "target/t2-junit/chunk-1.xml",
+            "target/t2-junit/chunk-2.xml",
+            "target/red-steps/pre-merge/nextest/ci/junit.xml",
+            "target/junit/vitest.xml",
+        ] {
+            let full = root.join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, "<testsuites/>").unwrap();
+        }
+
+        let files = collect_local_junit_files(root, &[]).unwrap();
+        let rels: Vec<String> = files
+            .iter()
+            .map(|p| p.strip_prefix(root).unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            rels,
+            vec![
+                "target/junit/vitest.xml",
+                "target/t2-junit/chunk-1.xml",
+                "target/t2-junit/chunk-2.xml",
+            ]
+        );
     }
 }

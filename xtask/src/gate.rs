@@ -196,6 +196,10 @@ pub(crate) enum Command {
         /// `<git-common-dir>/goodfetch-bench-host.lock`.
         #[arg(long)]
         quiet_share_lock: Option<std::path::PathBuf>,
+        /// Skip probing the shared `quiet share` lock when the parent launcher
+        /// already acquired it (`GOODFETCH_QUIET_SHARE_LOCK_HELD=1`).
+        #[arg(long)]
+        lock_held: bool,
         /// Optional core budget override (`GOODFETCH_GATE_CORES`).
         #[arg(long)]
         cores: Option<usize>,
@@ -337,21 +341,24 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         Command::Quick { command } => return quick_runs::run(command, environment),
         Command::HostCheck {
             quiet_share_lock,
+            lock_held,
             cores,
             cpus,
             memory_high_gib,
         } => {
-            let lock_path = if let Some(path) = quiet_share_lock {
-                environment.path(&path)
-            } else {
-                let common = git::line(
-                    root,
-                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-                )
-                .map_or_else(|_| root.join("target"), std::path::PathBuf::from);
-                common.join(host::DEFAULT_QUIET_SHARE_LOCK_FILE)
-            };
-            host::check_quiet_share_lock(&lock_path)?;
+            if !lock_held {
+                let lock_path = if let Some(path) = quiet_share_lock {
+                    environment.path(&path)
+                } else {
+                    let common = git::line(
+                        root,
+                        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                    )
+                    .map_or_else(|_| root.join("target"), std::path::PathBuf::from);
+                    common.join(host::DEFAULT_QUIET_SHARE_LOCK_FILE)
+                };
+                host::check_quiet_share_lock(&lock_path)?;
+            }
             let budget = host::compute_budget(
                 host::detect_host_capacity(),
                 host::BudgetOverrides {

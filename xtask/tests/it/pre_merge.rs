@@ -1528,7 +1528,7 @@ fn stress_calls(run: &Run) -> Vec<&str> {
 /// gate runs `just stress` against the current PR's own merge-base instead of
 /// walking back to an older full gate across unrelated quick merges.
 #[test]
-fn a_full_gates_stress_run_compares_its_head_with_the_last_full_gates() {
+fn a_full_gates_stress_run_uses_the_pull_requests_own_merge_base() {
     let (workspace, _folder, records, _full_gate) = crate::gate::quick_merges_since_a_full_gate();
     let plan = crate::gate::plan_text(&workspace, &records);
     let stand_in = stand_in_just(&workspace);
@@ -1543,7 +1543,7 @@ fn a_full_gates_stress_run_compares_its_head_with_the_last_full_gates() {
 /// A part of the stress run likewise uses an empty base (current PR merge-base)
 /// rather than a cumulative `stress.base` walkback (#4205).
 #[test]
-fn a_part_of_the_stress_run_compares_its_head_with_the_last_full_gates_too() {
+fn a_part_of_the_stress_run_uses_the_pull_requests_own_merge_base_too() {
     let workspace = Workspace::from_fixture("empty");
     let stand_in = stand_in_just(&workspace);
     let plan = incremental_plan(&workspace);
@@ -2436,8 +2436,8 @@ fn t2_circuit_breaker_halts_remaining_member_chunks_and_records_halted_evidence(
     let chunk_just = stand_in2.join("just");
     let base_script = std::fs::read_to_string(&chunk_just).unwrap();
     let hook = r#"
-if [ "$1" = test ] && [ "$2" = pre-merge ] && [ "$3" = --shuffled-all ]; then
-  member="$4"
+if [ "$1" = test ] && [ "$2" = pre-merge ] && [ "$3" != --shuffled-all ]; then
+  member="$3"
   mkdir -p target/nextest/ci
   case "$member" in
     crate-green)
@@ -2475,17 +2475,28 @@ fi
     assert_eq!(run2.code, Some(100), "{}", run2.stderr);
     assert!(
         run2.calls
-            .contains(&"test pre-merge --shuffled-all crate-green".to_owned())
-            && run2
-                .calls
-                .contains(&"test pre-merge --shuffled-all crate-bad3".to_owned()),
-        "expected green and 3rd failing chunk to run: {:?}",
+            .contains(&"test pre-merge crate-green".to_owned())
+            && run2.calls.contains(&"test pre-merge crate-bad3".to_owned()),
+        "expected green and 3rd failing Rust-only chunk to run: {:?}",
         run2.calls
     );
     assert!(
         !run2
             .calls
-            .contains(&"test pre-merge --shuffled-all crate-unrun".to_owned()),
+            .iter()
+            .any(|c| c.starts_with("test pre-merge --shuffled-all crate-")),
+        "Rust chunks must not re-run --shuffled-all non-Rust suites: {:?}",
+        run2.calls
+    );
+    assert!(
+        !run2.calls.contains(&"features-audit".to_owned()),
+        "features-audit must not run per chunk or after breaker trip: {:?}",
+        run2.calls
+    );
+    assert!(
+        !run2
+            .calls
+            .contains(&"test pre-merge crate-unrun".to_owned()),
         "unrun member chunk must be halted by 3-package circuit breaker: {:?}",
         run2.calls
     );
@@ -2517,10 +2528,10 @@ fn t1_and_t2_gates_automatically_ingest_local_junit_on_both_pass_and_fail() {
     assert_eq!(pass_run.code, Some(0), "{}", pass_run.stderr);
     assert_eq!(pass_run.ingest, vec!["_gate-ingest-results quick pass"]);
 
-    // 2. Failing T2 (`all`) gate still ingests with status `fail`.
+    // 2. Failing T2 (`all`) test step (`pre-merge`) still ingests with status `fail`.
     let workspace2 = Workspace::from_fixture("empty");
     let stand_in2 = stand_in_just(&workspace2);
-    std::fs::write(stand_in2.join("failing"), "lint").unwrap();
+    std::fs::write(stand_in2.join("failing"), "_suite pre-merge all").unwrap();
     let fail_run = pre_merge_with_env(
         &workspace2,
         &stand_in2,
@@ -2532,4 +2543,31 @@ fn t1_and_t2_gates_automatically_ingest_local_junit_on_both_pass_and_fail() {
     );
     assert_eq!(fail_run.code, Some(3), "{}", fail_run.stderr);
     assert_eq!(fail_run.ingest, vec!["_gate-ingest-results all fail"]);
+
+    // 3. Early pre-filter halt clears stale JUnit XML and does NOT ingest.
+    let workspace3 = Workspace::from_fixture("empty");
+    let stand_in3 = stand_in_just(&workspace3);
+    let stale_xml = workspace3.path().join("target/nextest/ci/junit.xml");
+    std::fs::create_dir_all(stale_xml.parent().unwrap()).unwrap();
+    std::fs::write(&stale_xml, "<testsuites/>").unwrap();
+    std::fs::write(stand_in3.join("failing"), "dco").unwrap();
+    let halted_run = pre_merge_with_env(
+        &workspace3,
+        &stand_in3,
+        &["all"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
+    );
+    assert_eq!(halted_run.code, Some(3), "{}", halted_run.stderr);
+    assert!(
+        halted_run.ingest.is_empty(),
+        "early pre-filter halt must not ingest stale JUnit: {:?}",
+        halted_run.ingest
+    );
+    assert!(
+        !stale_xml.exists(),
+        "gate start must clear stale target/nextest/ci/junit.xml"
+    );
 }

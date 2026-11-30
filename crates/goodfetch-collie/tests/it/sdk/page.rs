@@ -601,6 +601,59 @@ fn text_honours_a_legacy_charset_and_json_ignores_a_bom() {
     });
 }
 
+/// `goto`, `wait_for_response` and `wait_for_request_finished` keep the
+/// served `Shift_JIS` wire bytes rather than the browser's decoded UTF-8
+/// text, so `encoding()` is `Some("Shift_JIS")`, `body()` equals the served
+/// `Shift_JIS` bytes, and `text()` decodes to `"日本語"` (ADRs 0118 and
+/// 0119, issue #2919).
+/// Covers: story:11-85, operation:page.goto, operation:page.wait_for_response, operation:page.wait_for_request_finished, operation:response.body
+#[test]
+fn goto_and_waiters_keep_shift_jis_wire_bytes_and_decode_text() {
+    const SHIFT_JIS: [u8; 6] = [0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA];
+
+    let env = TestEnv::new();
+    let proving_ground = proving_ground(&env);
+    let shift_jis = proving_ground.url(FETCH_EDGE, "/text/shift-jis");
+    let shift_jis_kept = proving_ground.url(FETCH_EDGE, "/text/shift-jis?kept=1");
+    real_time_runtime().block_on(async {
+        let collie = Collie::connect(options(&env)).await.unwrap();
+        let run = collie.start().await.unwrap();
+        let page = run.new_page().await.unwrap();
+
+        let waiting_response = page.wait_for_response().url(UrlMatcher::Glob {
+            pattern: "**/text/shift-jis".to_owned(),
+        });
+        let (responded, went) = tokio::join!(waiting_response, page.goto(&shift_jis));
+        let went = went.unwrap().unwrap();
+        let responded = responded.unwrap();
+
+        let goto_encoding = went.encoding().map(str::to_owned);
+        let goto_body = went.body().await.unwrap();
+        let goto_text = went.text().await.unwrap();
+        let waited_response_body = responded.response().body().await.unwrap();
+        let waited_response_text = responded.response().text().await.unwrap();
+
+        let waiting_finished = page.wait_for_request_finished().url(UrlMatcher::Glob {
+            pattern: "**/text/shift-jis?kept=1".to_owned(),
+        });
+        let (finished, _) = tokio::join!(waiting_finished, page.goto(&shift_jis_kept));
+        let finished = finished.unwrap();
+        let waited_finished_body = finished.response().body().await.unwrap();
+        let waited_finished_text = finished.response().text().await.unwrap();
+
+        run.finish().await.unwrap();
+        collie.close().await.unwrap();
+
+        assert_eq!(goto_encoding.as_deref(), Some("Shift_JIS"));
+        assert_eq!(goto_body, SHIFT_JIS);
+        assert_eq!(goto_text, "日本語");
+        assert_eq!(waited_response_body, SHIFT_JIS);
+        assert_eq!(waited_response_text, "日本語");
+        assert_eq!(waited_finished_body, SHIFT_JIS);
+        assert_eq!(waited_finished_text, "日本語");
+    });
+}
+
 /// The response `wait_for_request_finished` answers keeps its body once
 /// the page has navigated away, where the navigation's own Response's
 /// body is dropped: the waiter armed before the action catches its

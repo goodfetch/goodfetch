@@ -33,14 +33,15 @@ use std::sync::Arc;
 
 use crate::sync::{Mutex, MutexGuard};
 
-use goodfetch_cdp::generated::target;
+use goodfetch_cdp::generated::{page, target};
 use goodfetch_cdp::{
-    Connection, Handing, Handout, MoreSessions, SessionId as TargetSession, Subscription,
+    Connection, Handing, Handout, MoreSessions, RawEvent, SessionId as TargetSession, Subscription,
     SubscriptionEnd,
 };
 use tokio::sync::{mpsc, oneshot};
 
 use super::carry::Watcher;
+use crate::page_worlds::PageWorlds;
 
 /// How many asks a reader holds unread: a page's parts ask one at a time
 /// each, a few at once.
@@ -74,6 +75,10 @@ struct Shared {
     /// Its subscription, its handing and its asks, until its task takes
     /// them.
     reading: Mutex<Option<Reading>>,
+    /// The isolated worlds kept per frame and document on this page and its
+    /// out-of-process frames, dropped on `Page.frameNavigated`,
+    /// `Page.frameDetached` and `Target.detachedFromTarget`.
+    worlds: PageWorlds,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -94,19 +99,32 @@ impl PageReader {
             listed: Mutex::default(),
             asks,
             reading: Mutex::new(Some((events, handing, asked))),
+            worlds: PageWorlds::default(),
         }))
     }
 
-    /// The events of `session`, the page's or one of its children's, that
-    /// the connection takes in from now on, which the reader hands on; the
-    /// reader is listed under a child's session the first time a part asks.
-    pub(super) fn events_on(&self, session: &TargetSession) -> Subscription {
+    /// The isolated worlds registry for this page and its out-of-process
+    /// frames.
+    pub(super) fn worlds(&self) -> &PageWorlds {
+        &self.0.worlds
+    }
+
+    /// Ensures the reader is listed under `session`, a child target's
+    /// session, so its navigation and detach events reach the reader.
+    pub(super) fn watch_session(&self, session: &TargetSession) {
         if *session != self.0.page {
             let mut listed = lock(&self.0.listed);
             if listed.insert(session.clone()) {
                 self.0.more.add(Some(session));
             }
         }
+    }
+
+    /// The events of `session`, the page's or one of its children's, that
+    /// the connection takes in from now on, which the reader hands on; the
+    /// reader is listed under a child's session the first time a part asks.
+    pub(super) fn events_on(&self, session: &TargetSession) -> Subscription {
+        self.watch_session(session);
         self.0.handout.subscribe(Some(session))
     }
 
@@ -172,7 +190,18 @@ async fn read(
         if let Some(detached) = event.read::<target::DetachedFromTargetEvent>() {
             let gone = TargetSession(detached.session_id);
             lock(&shared.listed).remove(&gone);
+            shared.worlds.session_detached(&gone.0);
             handing.detached(&gone);
+        } else if let Some(navigated) = event.read::<page::FrameNavigatedEvent>() {
+            if let Some(session) = session_of(shared, &event) {
+                shared
+                    .worlds
+                    .frame_navigated(&session.0, &navigated.frame.id);
+            }
+        } else if let Some(detached) = event.read::<page::FrameDetachedEvent>()
+            && let Some(session) = session_of(shared, &event)
+        {
+            shared.worlds.frame_detached(&session.0, &detached.frame_id);
         }
         handing.hand(&event);
         if let Some(watcher) = &origins
@@ -189,6 +218,18 @@ async fn read(
     if let Some(mut watcher) = origins {
         watcher.close().await;
     }
+}
+
+/// The session on which `event` arrived: the page's own or one of its
+/// listed child sessions.
+fn session_of(shared: &Shared, event: &RawEvent) -> Option<TargetSession> {
+    if event.is_on(&shared.page) {
+        return Some(shared.page.clone());
+    }
+    lock(&shared.listed)
+        .iter()
+        .find(|session| event.is_on(session))
+        .cloned()
 }
 
 /// A capture's ask of `origins`, answered; never without a watcher.

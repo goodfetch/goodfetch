@@ -342,12 +342,7 @@ pub(crate) async fn detect(
     });
     // A navigation's judgement, the Page's own work: no call's read.
     let read = Reads::of(CdpPage::of(judging.driver))
-        .in_page_keeping_guard(
-            judging.owner.worlds(),
-            READ,
-            argument,
-            judging.operation.unwrap_or(NEXT_CALL),
-        )
+        .in_page(READ, argument, judging.operation.unwrap_or(NEXT_CALL))
         .await;
     let read = match (read, judging.operation) {
         (Ok(read), _) => read,
@@ -591,12 +586,7 @@ async fn read_robots(judging: &Judging<'_>) -> Result<Vec<String>, CallError> {
         "read_encoding": false,
     });
     let read = Reads::of(CdpPage::of(judging.driver))
-        .in_page_keeping_guard(
-            judging.owner.worlds(),
-            READ,
-            argument,
-            judging.operation.unwrap_or(NEXT_CALL),
-        )
+        .in_page(READ, argument, judging.operation.unwrap_or(NEXT_CALL))
         .await;
     let read = match (read, judging.operation) {
         (Ok(read), _) => read,

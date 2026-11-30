@@ -41,15 +41,16 @@ impl Reads {
     }
 
     /// Calls `function`, a JavaScript function's source, with `argument` in
-    /// the guard's isolated world of the frame `frame`'s document, made or
-    /// found by its name, outside any gesture's turn: the reads engine
-    /// scripts make of a frame, such as live hiding's (ADR 0047). A
-    /// function that throws answers none.
+    /// the guard's isolated world of the frame `frame`'s document, made on
+    /// the frame's first read in that document and kept in [`PageWorlds`]
+    /// until `Page.frameNavigated` or detach, outside any gesture's turn:
+    /// the reads engine scripts make of a frame, such as live hiding's
+    /// (ADR 0047). A function that throws answers none. If Chromium dropped
+    /// the kept context, the world is made again and the read still answers.
     ///
     /// The one way an engine read reaches a frame, so it counts C2's work
-    /// (ADR 0140): each command it sends, and the world it makes, which,
-    /// with no registry of each frame's document yet, it makes on every read
-    /// and so counts as one past its document's first (X10).
+    /// (ADR 0140): each command it sends, each document's world creation,
+    /// and any creation past a document's first.
     ///
     /// # Errors
     ///
@@ -60,15 +61,46 @@ impl Reads {
         function: &str,
         argument: Value,
     ) -> Result<Option<Value>, NotTaken> {
-        let (value, _) = self.call_guard_in_frame(frame, function, argument).await?;
-        Ok(value)
+        let work = self.cdp.work();
+        let session = self.cdp.session().0.as_str();
+        let worlds = self.cdp.worlds();
+
+        let mut last_gone = None;
+        for _ in 0..2 {
+            let (kept, generation) = worlds.guard(session, frame);
+            let context = if let Some(context) = kept {
+                context
+            } else {
+                work.count(Row::PageReadCommands);
+                work.count(Row::PageReadDocumentWorlds);
+                let made = self.cdp.guard_world(frame).await?;
+                if worlds.keep_guard(session, frame, made, generation) {
+                    work.count(Row::PageReadWorldCreations);
+                }
+                made
+            };
+            work.count(Row::PageReadCommands);
+            match self
+                .cdp
+                .call_in_world(context, function, argument.clone())
+                .await
+            {
+                Ok(value) => return Ok(value.unwrap_or(None)),
+                Err(not_taken) if not_taken.context_gone() => {
+                    worlds.forget_guard(session, frame, context);
+                    last_gone = Some(not_taken);
+                }
+                Err(not_taken) => return Err(not_taken),
+            }
+        }
+        Err(last_gone.expect("invariant: loop exits only after recording ContextGone"))
     }
 
     /// Calls `function` with `argument` in the guard's isolated world of the
     /// page's main frame, outside any gesture's turn, as
-    /// [`in_frame`](Self::in_frame) does: the locator waits' checks. A
-    /// document gone or not there yet, or a function that throws, answers
-    /// none.
+    /// [`in_frame`](Self::in_frame) does: the locator waits' checks and a
+    /// navigation's composed detection read. A document gone or not there
+    /// yet, or a function that throws, answers none.
     ///
     /// # Errors
     ///
@@ -79,76 +111,11 @@ impl Reads {
         argument: Value,
         operation: &'static str,
     ) -> Result<Option<Value>, CallError> {
-        self.call_main_frame(None, function, argument, operation)
-            .await
-    }
-
-    /// Calls `function` with `argument` in the guard's isolated world of the
-    /// page's main frame and keeps that world's context in `worlds` when the
-    /// call succeeds, so the next gesture on the document finds it already
-    /// made (ADR 0140's C4, #3239).
-    ///
-    /// # Errors
-    ///
-    /// The browser's failure as the code of the operation `operation`.
-    pub(crate) async fn in_page_keeping_guard(
-        &self,
-        worlds: &PageWorlds,
-        function: &str,
-        argument: Value,
-        operation: &'static str,
-    ) -> Result<Option<Value>, CallError> {
-        self.call_main_frame(Some(worlds), function, argument, operation)
-            .await
-    }
-
-    /// The one way an engine read reaches a frame's guard world, counting
-    /// C2's work and returning the guard world's context ID alongside the
-    /// result.
-    async fn call_guard_in_frame(
-        &self,
-        frame: &str,
-        function: &str,
-        argument: Value,
-    ) -> Result<(Option<Value>, i64), NotTaken> {
-        let work = self.cdp.work();
-        for row in [
-            Row::PageReadCommands,
-            Row::PageReadDocumentWorlds,
-            Row::PageReadWorldCreations,
-        ] {
-            work.count(row);
-        }
-        let made = self.cdp.guard_world(frame).await?;
-        work.count(Row::PageReadCommands);
-        let value = self
-            .cdp
-            .call_in_world(made, function, argument)
-            .await?
-            .unwrap_or(None);
-        Ok((value, made))
-    }
-
-    /// Calls `function` in the main frame's guard world, keeping the context
-    /// in `keep_in` only when the call succeeds so a gone context is never
-    /// cached.
-    async fn call_main_frame(
-        &self,
-        keep_in: Option<&PageWorlds>,
-        function: &str,
-        argument: Value,
-        operation: &'static str,
-    ) -> Result<Option<Value>, CallError> {
         match self
-            .call_guard_in_frame(self.cdp.main_frame(), function, argument)
+            .in_frame(self.cdp.main_frame(), function, argument)
             .await
         {
-            Ok((value, made)) => {
-                if let Some(worlds) = keep_in {
-                    worlds.keep_guard(made);
-                }
-                Ok(value)
-            }
+            Ok(value) => Ok(value),
             Err(not_taken) if not_taken.context_gone() => Ok(None),
             Err(not_taken) => Err(self
                 .cdp
@@ -298,12 +265,15 @@ impl Turn {
     /// The context of the guard's world in the page's main frame, the one
     /// the Page keeps, or made and kept now, on first use in its document.
     async fn guard_world(&self) -> Result<i64, Unanswered> {
-        if let Some(context) = self.worlds.guard() {
+        let session = self.cdp.session().0.as_str();
+        let frame = self.cdp.main_frame();
+        let (kept, generation) = self.worlds.guard(session, frame);
+        if let Some(context) = kept {
             return Ok(context);
         }
-        match self.cdp.guard_world(self.cdp.main_frame()).await {
+        match self.cdp.guard_world(frame).await {
             Ok(context) => {
-                self.worlds.keep_guard(context);
+                self.worlds.keep_guard(session, frame, context, generation);
                 Ok(context)
             }
             Err(not_taken) => Err(self.unanswered(&not_taken).await),
@@ -329,7 +299,11 @@ impl Turn {
                 let unanswered = self.unanswered(&not_taken).await;
                 if matches!(unanswered, Unanswered::WorldGone) {
                     // Another command may have made the next document's.
-                    self.worlds.forget_guard(context);
+                    self.worlds.forget_guard(
+                        self.cdp.session().0.as_str(),
+                        self.cdp.main_frame(),
+                        context,
+                    );
                 }
                 Err(unanswered)
             }
@@ -346,3 +320,6 @@ impl Turn {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

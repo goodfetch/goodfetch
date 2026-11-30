@@ -286,11 +286,11 @@ fn a_planted_encode_adds_one_a_command() {
     );
 }
 
-/// Each engine read in a frame sends two commands, its isolated world's
-/// creation and its call, and makes its world again even in a document it
-/// read before (X10), once its Page's owner answered its one ask (ADR
-/// 0146): every command sent while the program read is a read's, and two
-/// reads ran in each of the three documents.
+/// Each engine read in a frame sends one command, its call in the kept
+/// isolated world of that frame's document, making no world once the
+/// document's navigation already made it, once its Page's owner answered
+/// its one ask (ADR 0146): every command sent while the program read is a
+/// read's, and two reads ran in each of the three documents.
 #[test]
 fn each_read_counts_its_commands_its_world_and_its_ask() {
     let counted = run(None);
@@ -298,12 +298,7 @@ fn each_read_counts_its_commands_its_world_and_its_ask() {
     assert_eq!((counted.reads, counted.documents), (6, 3));
     assert_eq!(
         READ_ROWS.map(|row| counted.count(row)),
-        [
-            2 * counted.reads,
-            counted.reads,
-            counted.reads,
-            counted.reads
-        ]
+        [counted.reads, 0, 0, counted.reads]
     );
     assert_eq!(counted.read_commands, counted.count(Row::PageReadCommands));
 }
@@ -326,31 +321,31 @@ fn each_serialization_counts_its_two_commands() {
     );
 }
 
-/// A `page.read` sends two commands, its isolated world's creation and its
-/// one call, whatever number of fields it holds (ADR 0147): the program
-/// reads one field and twenty in each of the three documents, and C2's
+/// A `page.read` sends one command, its call in the kept isolated world,
+/// whatever number of fields it holds (ADR 0147): the program reads one
+/// field and twenty in each of the three documents, and C2's
 /// `read_commands` counts every command the browser read meanwhile.
 #[test]
-fn a_fields_read_sends_the_same_two_commands_at_one_field_and_at_twenty() {
+fn a_fields_read_sends_the_same_one_command_at_one_field_and_at_twenty() {
     let counted = run(None);
 
     assert_eq!(counted.field_reads, 6);
-    assert_eq!(counted.field_rows, BTreeMap::from([(1, 6), (20, 6)]));
+    assert_eq!(counted.field_rows, BTreeMap::from([(1, 3), (20, 3)]));
     assert_eq!(counted.field_read_commands, counted.field_rows);
     assert_eq!(
         counted.count(Row::PageFieldReadCommands),
-        2 * counted.field_reads
+        counted.field_reads
     );
 }
 
-/// A plant runs once per command the browser reads, two per `page.read`.
+/// A plant runs once per command the browser reads, one per `page.read`.
 #[test]
-fn a_planted_unit_adds_two_a_fields_read() {
+fn a_planted_unit_adds_one_a_fields_read() {
     let counted = run(Some(Row::PageFieldReadCommands));
 
     assert_eq!(
         counted.count(Row::PageFieldReadCommands),
-        4 * counted.field_reads
+        2 * counted.field_reads
     );
 }
 
@@ -365,19 +360,19 @@ fn a_planted_unit_adds_two_a_serialization() {
     );
 }
 
-/// A plant runs once per command the browser reads, two per read, so each of
-/// C2's rows gains two units a read.
+/// A plant runs once per command the browser reads, one per read, so each of
+/// C2's rows gains one unit a read.
 #[rstest]
-#[case::commands(Row::PageReadCommands, 2)]
-#[case::world_creations(Row::PageReadWorldCreations, 1)]
-#[case::document_worlds(Row::PageReadDocumentWorlds, 1)]
+#[case::commands(Row::PageReadCommands, 1)]
+#[case::world_creations(Row::PageReadWorldCreations, 0)]
+#[case::document_worlds(Row::PageReadDocumentWorlds, 0)]
 #[case::owner_round_trips(Row::PageReadOwnerRoundTrips, 1)]
-fn a_planted_unit_adds_two_a_read(#[case] row: Row, #[case] per_read: u64) {
+fn a_planted_unit_adds_one_a_read(#[case] row: Row, #[case] per_read: u64) {
     let counted = run(Some(row));
 
     assert_eq!(
         counted.count(row),
-        (per_read + 2) * counted.reads,
+        (per_read + 1) * counted.reads,
         "{}",
         row.name()
     );

@@ -42,8 +42,8 @@ use goodfetch_page::BrowserRun;
 use goodfetch_page::blocks::Block;
 use goodfetch_page::document_request::{DocumentRequest, Unread};
 use goodfetch_page::page_value::{
-    BrowserPages, EngineFetch, EngineFetched, FetchedBody, HandlerPages as _, Opening, OwnFetch,
-    PageValue, ServedFormatsAhead,
+    BrowserPages, CosmeticSelectors, EngineFetch, EngineFetched, FetchedBody, HandlerPages as _,
+    Opening, OwnFetch, PageValue, ServedFormatsAhead,
 };
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
@@ -272,6 +272,7 @@ impl BrowserPages for Scripted {
         _page_id: &'a PageId,
         _function: &'static str,
         _argument: Value,
+        _cosmetic: CosmeticSelectors,
         _operation: &'static str,
     ) -> Opening<'a, Result<Option<Value>, CallError>> {
         Box::pin(async { Ok(None) })

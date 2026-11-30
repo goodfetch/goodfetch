@@ -65,9 +65,9 @@ use goodfetch_page::HeaderPlaceholders;
 use goodfetch_page::blocks::Block;
 use goodfetch_page::document_request::{DocumentRequest, Unread};
 use goodfetch_page::page_value::{
-    BrowserPages, BrowserSampleFacts, DiscoveredByClicking, HandlerPages, KeptFrom, KeptTree,
-    Observer, OwnFetch, PageValue, PooledSession, ProgramPages, Reader, RemovedFields,
-    RemovedFieldsSlot, ServedDocument, ServedFormatsAhead,
+    BrowserPages, BrowserSampleFacts, CosmeticSelectors, DiscoveredByClicking, HandlerPages,
+    KeptFrom, KeptTree, Observer, OwnFetch, PageValue, PooledSession, ProgramPages, Reader,
+    RemovedFields, RemovedFieldsSlot, ServedDocument, ServedFormatsAhead,
 };
 use goodfetch_protocol::browser_cache::PinnedBy;
 use goodfetch_protocol::catalog::{Product, Setting};
@@ -2149,6 +2149,7 @@ impl FetchTiers {
                 page_id,
                 goodfetch_page::fields::READ,
                 goodfetch_page::fields::argument(fields),
+                CosmeticSelectors::Omit,
                 CRAWL_START.name,
             )
             .await
@@ -2189,6 +2190,7 @@ impl FetchTiers {
                 page_id,
                 goodfetch_frontier::trap_links::READ,
                 goodfetch_frontier::trap_links::read_params(selector),
+                CosmeticSelectors::Include,
                 CRAWL_REQUEST_LINKS.name,
             )
             .await
@@ -2780,6 +2782,7 @@ impl FetchTiers {
                 page_id,
                 "() => ({ html: document.documentElement ? document.documentElement.outerHTML : '', base: document.baseURI || location.href })",
                 serde_json::json!({}),
+                CosmeticSelectors::Omit,
                 "revisit.signature",
             )
             .await

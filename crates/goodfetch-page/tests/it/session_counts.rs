@@ -286,21 +286,38 @@ fn a_planted_encode_adds_one_a_command() {
     );
 }
 
-/// Each engine read in a frame sends one command, its call in the kept
-/// isolated world of that frame's document, making no world once the
-/// document's navigation already made it, once its Page's owner answered
-/// its one ask (ADR 0146): every command sent while the program read is a
-/// read's, and two reads ran in each of the three documents.
+/// Each engine read in a frame (locator wait or isolated-world page function)
+/// sends one command in the kept isolated world of that frame's document,
+/// making no world once the document's world was made, once its Page's owner
+/// answered its one ask (ADR 0146): every command sent while the program read
+/// is a read's, and four reads (two locator waits and two isolated evaluates)
+/// ran in each of the three documents.
 #[test]
 fn each_read_counts_its_commands_its_world_and_its_ask() {
     let counted = run(None);
 
-    assert_eq!((counted.reads, counted.documents), (6, 3));
+    assert_eq!((counted.reads, counted.documents), (12, 3));
     assert_eq!(
         READ_ROWS.map(|row| counted.count(row)),
         [counted.reads, 0, 0, counted.reads]
     );
     assert_eq!(counted.read_commands, counted.count(Row::PageReadCommands));
+}
+
+/// Isolated-world `page.evaluate` calls run in the page-functions world kept
+/// per frame and document (`Page.createIsolatedWorld` once per document,
+/// never per call) and install the result walker once per context, calling it
+/// by remote-object handle on every evaluation without resending `walk.js`
+/// (ADR 0140's C2, case C2-4, #3238).
+#[test]
+fn isolated_evaluate_creates_one_world_and_installs_walker_once_per_document() {
+    let counted = run(None);
+
+    assert_eq!(counted.documents, 3);
+    assert_eq!(counted.isolated_evaluates, 9);
+    assert_eq!(counted.isolated_world_creations, counted.documents);
+    assert_eq!(counted.walker_installs, counted.documents);
+    assert_eq!(counted.walker_source_sends, counted.walker_installs);
 }
 
 /// A formats read serializes the page with two commands, `DOM.getDocument`
@@ -642,16 +659,15 @@ fn a_planted_unit_adds_one_to_a_navigation_row_a_command(#[case] row: Row) {
 }
 
 /// In the browser pool (C7), the three pages open one after another in one
-/// Session of the pool, in the one browser it launched: the pool walks that
-/// browser's processes for their memory before each page but the first,
-/// which it has nothing to judge by yet.
+/// Session of the pool, in the one browser it launched: memory is judged on
+/// governor samples, so opening a page walks no browser processes.
 #[test]
-fn a_pool_page_walks_its_browsers_memory_but_before_its_first() {
+fn a_pool_page_walks_no_browsers_memory_when_opening() {
     let Counted {
         pages_opened, work, ..
     } = run_in(Browsers::Pool, Map::new(), None);
 
-    assert_eq!((pages_opened, work.read(Row::PoolWalks)), (3, 2));
+    assert_eq!((pages_opened, work.read(Row::PoolWalks)), (3, 0));
 }
 
 /// A page's opening awaits each of its commands in turn (C7): its target's

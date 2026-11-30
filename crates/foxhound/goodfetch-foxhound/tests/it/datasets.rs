@@ -884,3 +884,93 @@ fn a_crawl_resumed_after_its_schema_changed_checks_new_records_against_it_and_ea
         )
     );
 }
+
+/// A pushed Record with a top-level field starting with `#` (such as `#wall`)
+/// is refused with `record_invalid` naming each such field's JSON Pointer and
+/// staged as a rejection, whether the Dataset declares a schema or not; `#`
+/// inside a field name (`a#b`) or in a nested object's field is accepted.
+///
+/// Covers: story:6-267, story:6-268, operation:crawl_request.push, error:record_invalid
+#[test]
+fn a_pushed_record_with_a_top_level_hash_field_is_refused_and_inner_or_nested_hashes_hold() {
+    let env = TestEnv::new();
+    let site = Site::start(&env);
+    let mut engine = site.engine(&env);
+    let valid_book = json!({
+        "title": "Dune",
+        "isbn": "0441013597",
+        "a#b": 1,
+        "nested": { "#wall": { "kind": "paywall" } },
+    });
+    let valid_note = json!({
+        "id": "n1",
+        "a#b": "ok",
+        "nested": { "#other": true },
+    });
+
+    let mut answers = Vec::new();
+    let report = crawl_from(
+        &mut engine,
+        &json!({
+            "labels": { "page": {} },
+            "run_id": "hash_fields",
+            "seeds": [{ "url": site.page("/book"), "label": "page" }],
+            "datasets": declared(),
+        }),
+        &mut |inside, handle| {
+            answers = vec![
+                push(
+                    inside,
+                    handle,
+                    "books",
+                    &json!({
+                        "title": "Dune",
+                        "isbn": "1",
+                        "#wall": { "kind": "paywall" },
+                        "#custom": 2,
+                    }),
+                ),
+                push(
+                    inside,
+                    handle,
+                    "notes",
+                    &json!({ "id": "n0", "#wall": true }),
+                ),
+                push(inside, handle, "books", &valid_book),
+                push(inside, handle, "notes", &valid_note),
+            ];
+            json!({ "result": { "records": [] } })
+        },
+    );
+    let read = outcomes(&mut engine, "hash_fields");
+    assert!(engine.finished());
+
+    assert_eq!(
+        (
+            &report["result"]["lifecycle"],
+            answers,
+            committed(&env, "hash_fields"),
+            read,
+        ),
+        (
+            &json!("finished"),
+            vec![
+                invalid("books", &[(0, &["/#custom", "/#wall"])]),
+                invalid("notes", &[(0, &["/#wall"])]),
+                json!({}),
+                json!({}),
+            ],
+            vec![
+                ("books".to_owned(), 1, "1".to_owned(), valid_book),
+                ("notes".to_owned(), 1, "1".to_owned(), valid_note),
+            ],
+            vec![json!({
+                "request": "1", "kind": "succeeded", "nothing_committed": null, "error": null,
+                "records": [
+                    { "dataset": "books", "committed": 1, "dropped": 0, "rejected": 1 },
+                    { "dataset": "notes", "committed": 1, "dropped": 0, "rejected": 1 },
+                ],
+            })],
+        )
+    );
+}

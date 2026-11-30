@@ -1,24 +1,29 @@
 //! Page functions (ADR 0085): JavaScript source run in a page with one
-//! explicit JSON argument, its result crossing back as JSON. `evaluate`'s
-//! expression calls the walker (`walk.js`) with the program's source in a
-//! thunk of its own, so the source sees the page's globals and its argument
-//! only; the walker answers the result's JSON, the first value outside JSON
-//! by its path and kind (`page_value_invalid`), or what the page threw
-//! (`page_function_failed`). An init script is the source called with its
-//! argument when it is a function, or the script as it is, which the page's
-//! owner adds (`init_scripts`). Each Session's first main-world call and
-//! first init script are marked in its Provenance (ADRs 0019 and 0021).
-//! `page.wait_for_function` runs the same expression again at each interval
-//! until its result is truthy ([`until_truthy`]). A locator's page function,
-//! `locator.evaluate_all`'s and `locator.wait_for_function`'s, takes the
-//! locator's matches first, found in its world by `targets.js`
-//! ([`on_locator`]): every match, or the one match, a check while there are
-//! none or several answering no value, which is falsy. A scroll collection's
-//! step reads every match through `collect.js`, which calls the program's
-//! function with each and answers the rows it kept ([`scroll_collect`]).
+//! explicit JSON argument, its result crossing back as JSON. In the main
+//! world, [`prepare`] builds a `Runtime.evaluate` expression calling the
+//! walker (`walk.js`) with the program's source in a thunk of its own; in the
+//! isolated world, [`prepare`] builds a `Runtime.callFunctionOn` body that
+//! invokes the context's installed walker handle ([`walker_installer`])
+//! without resending `walk.js`, `targets.js`, or `collect.js`, binding the
+//! thunk to `globalThis` so the source sees the page's globals and its
+//! argument only. The walker answers the result's JSON, the first value
+//! outside JSON by its path and kind (`page_value_invalid`), or what the page
+//! threw (`page_function_failed`). An init script is the source called with
+//! its argument when it is a function, or the script as it is, which the
+//! page's owner adds (`init_scripts`). Each Session's first main-world call
+//! and first init script are marked in its Provenance (ADRs 0019 and 0021).
+//! `page.wait_for_function` runs the same prepared call again at each
+//! interval until its result is truthy ([`until_truthy`]). A locator's page
+//! function, `locator.evaluate_all`'s and `locator.wait_for_function`'s,
+//! takes the locator's matches first, found in its world by `targets.js`
+//! ([`prepare_on_locator`]): every match, or the one match, a check while
+//! there are none or several answering no value, which is falsy. A scroll
+//! collection's step reads every match through `collect.js`, which calls the
+//! program's function with each and answers the rows it kept
+//! ([`prepare_scroll_collect`]).
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use goodfetch_engine::CallError;
@@ -26,11 +31,9 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::functions::{
-    Evaluated, PAGE_FUNCTION_FAILED, PAGE_VALUE_INVALID, PageFunctionFailedDetails,
-    PageValueDirection, PageValueInvalidDetails, PageValueKind,
-};
-use goodfetch_protocol::page::functions::{
-    LOCATOR_EVALUATE_ALL, LOCATOR_SCROLL_COLLECT, PAGE_EVALUATE,
+    Evaluated, LOCATOR_EVALUATE_ALL, LOCATOR_SCROLL_COLLECT, PAGE_EVALUATE, PAGE_FUNCTION_FAILED,
+    PAGE_VALUE_INVALID, PageFunctionFailedDetails, PageValueDirection, PageValueInvalidDetails,
+    PageValueKind, World,
 };
 use goodfetch_protocol::page::waits::{LOCATOR_WAIT_FOR_FUNCTION, PAGE_WAIT_FOR_FUNCTION};
 use goodfetch_protocol::page::{PageId, SessionId};
@@ -58,12 +61,49 @@ const COLLECT: &str = include_str!("page_functions/collect.js");
 /// The Provenance action that marks a main-world injection.
 const MAIN_WORLD_INJECTION: &str = "main_world_injection";
 
-/// The expression `Runtime.evaluate` runs for the page function `function`
-/// with `arg`: the walker called with a thunk of the source, kept outside
-/// the walker's scope, and the argument parsed from its JSON text, so that
-/// a key such as `__proto__` stays a key.
-pub(crate) fn expression(function: &str, arg: Option<&Value>) -> String {
-    called(function, arg, "undefined")
+/// A page function call prepared once for its target world before
+/// evaluation or polling (`wait_for_function`, `scroll_collect`).
+#[derive(Clone, Debug)]
+pub(crate) enum Prepared {
+    /// Main-world expression evaluated via `Runtime.evaluate`.
+    Main(String),
+    /// Isolated-world `Runtime.callFunctionOn` body invoked on the
+    /// context's installed walker handle (carries no `walk.js`, `targets.js`,
+    /// or `collect.js` source).
+    Isolated(String),
+}
+
+impl Prepared {
+    /// The world this prepared call targets.
+    pub(crate) const fn world(&self) -> World {
+        match self {
+            Self::Main(_) => World::Main,
+            Self::Isolated(_) => World::Isolated,
+        }
+    }
+}
+
+/// The one-time `Runtime.callFunctionOn` installer that builds and returns
+/// the walker helper object (`{ walk, targets, collect }`) in an isolated
+/// page-functions context so every subsequent call invokes it by handle.
+pub(crate) fn walker_installer() -> &'static str {
+    static INSTALLER: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "function() {{ return {{ walk: ({WALK}), targets: ({TARGETS}), collect: ({COLLECT}) }}; }}"
+        )
+    });
+    &INSTALLER
+}
+
+/// Prepares `function` with `arg` for `world`: in the main world, an
+/// expression for `Runtime.evaluate`; in the isolated world, a compact
+/// `Runtime.callFunctionOn` body invoking the context's installed walker
+/// handle without resending `walk.js`.
+pub(crate) fn prepare(function: &str, arg: Option<&Value>, world: World) -> Prepared {
+    match world {
+        World::Main => Prepared::Main(called(function, arg, "undefined")),
+        World::Isolated => Prepared::Isolated(on_handle(function, arg, "undefined", "undefined")),
+    }
 }
 
 /// Which matches of its locator a page function takes first.
@@ -76,30 +116,59 @@ pub(crate) enum Matches {
     One,
 }
 
-/// The expression `Runtime.evaluate` runs for the page function `function`
-/// of a locator whose CSS selector is `selector`, with `arg`: as
-/// [`expression`]'s, the locator's `matches` found in the same world and
-/// handed to the function before its argument.
-pub(crate) fn on_locator(
+/// Prepares `function` for a locator whose CSS selector is `selector`, with
+/// `arg`, in `world`: the locator's `matches` are found in the same world
+/// and handed to the function before its argument.
+pub(crate) fn prepare_on_locator(
     function: &str,
     arg: Option<&Value>,
     (selector, matches): (&str, Matches),
-) -> String {
+    world: World,
+) -> Prepared {
     let selector = Value::String(selector.to_owned()).to_string();
     let one = matches == Matches::One;
-    called(function, arg, &format!("({TARGETS})({selector}, {one})"))
+    match world {
+        World::Main => Prepared::Main(called(
+            function,
+            arg,
+            &format!("({TARGETS})({selector}, {one})"),
+        )),
+        World::Isolated => Prepared::Isolated(on_handle(
+            function,
+            arg,
+            &format!("this.targets({selector}, {one})"),
+            "undefined",
+        )),
+    }
 }
 
-/// The expression `Runtime.evaluate` runs for one step of a scroll
-/// collection whose locator's CSS selector is `selector`: the program's
-/// page function `function`, called with each match and `arg`, wrapped by
-/// `collect.js`, whose rows [`collected`] reads.
-pub(crate) fn scroll_collect(function: &str, arg: Option<&Value>, selector: &str) -> String {
-    on_locator(
-        &format!("({COLLECT})(\n{function}\n)"),
-        arg,
-        (selector, Matches::All),
-    )
+/// Prepares one step of a scroll collection whose locator's CSS selector is
+/// `selector` in `world`: the program's page function `function`, called
+/// with each match and `arg`, wrapped by `collect.js`, whose rows
+/// [`collected`] reads.
+pub(crate) fn prepare_scroll_collect(
+    function: &str,
+    arg: Option<&Value>,
+    selector: &str,
+    world: World,
+) -> Prepared {
+    match world {
+        World::Main => prepare_on_locator(
+            &format!("({COLLECT})(\n{function}\n)"),
+            arg,
+            (selector, Matches::All),
+            World::Main,
+        ),
+        World::Isolated => {
+            let selector = Value::String(selector.to_owned()).to_string();
+            Prepared::Isolated(on_handle(
+                function,
+                arg,
+                &format!("this.targets({selector}, false)"),
+                "this.collect",
+            ))
+        }
+    }
 }
 
 /// What one step of a scroll collection read: each row the program's
@@ -126,7 +195,7 @@ pub(crate) struct Row {
 }
 
 /// The rows of a scroll collection's step, from `evaluated`, the answer to
-/// [`scroll_collect`]'s expression.
+/// [`prepare_scroll_collect`].
 ///
 /// # Errors
 ///
@@ -147,6 +216,18 @@ fn called(function: &str, arg: Option<&Value>, targets: &str) -> String {
     let literal = Value::String(text).to_string();
     let given = arg.is_some();
     format!("({WALK})(() => (\n{function}\n), JSON.parse({literal}), {given}, {targets})")
+}
+
+/// The `Runtime.callFunctionOn` body invoking the context's installed walker
+/// handle (`this`) with `function` bound to `globalThis` (so `this` inside
+/// `function` is `globalThis` and no wrapper locals enter its scope).
+fn on_handle(function: &str, arg: Option<&Value>, targets: &str, wrap: &str) -> String {
+    let text = arg.map_or_else(|| "null".to_owned(), Value::to_string);
+    let literal = Value::String(text).to_string();
+    let given = arg.is_some();
+    format!(
+        "function() {{ return this.walk(function() {{ return (\n{function}\n); }}.bind(globalThis), JSON.parse({literal}), {given}, {targets}, {wrap}); }}"
+    )
 }
 
 /// What the walker answers.
@@ -212,11 +293,11 @@ pub(crate) enum Returned {
     NotRun(Thrown),
 }
 
-/// Runs `evaluate`, which evaluates an expression [`expression`] built for
-/// the operation `operation` in its page, again every `interval` on
-/// `clock`, and in each new document, until its result is truthy as
-/// JavaScript judges it, and answers that result; its errors are spelled
-/// in `form`.
+/// Runs `evaluate`, which evaluates a prepared call [`prepare`] or
+/// [`prepare_on_locator`] built for the operation `operation` in its page,
+/// again every `interval` on `clock`, and in each new document, until its
+/// result is truthy as JavaScript judges it, and answers that result; its
+/// errors are spelled in `form`.
 ///
 /// # Errors
 ///
@@ -258,9 +339,9 @@ fn truthy(value: Option<&Value>) -> bool {
     }
 }
 
-/// The answer to a page function `Runtime.evaluate` ran as [`expression`]
-/// built it for the operation `operation`, its errors spelled in
-/// `form`.
+/// The answer to a page function run as [`prepare`] or
+/// [`prepare_on_locator`] built it for the operation `operation`, its errors
+/// spelled in `form`.
 pub(crate) fn answered(
     returns: Returned,
     spelled: (Form, &'static str),

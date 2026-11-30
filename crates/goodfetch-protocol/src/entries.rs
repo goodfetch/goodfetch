@@ -192,6 +192,29 @@ pub const PRESET_SOURCES: [PresetSource; 2] = [
     },
 ];
 
+/// Settings combining into the analysis budget's derived concurrency figure and
+/// rendered-document limit rule (spec #2194; #3247, #3250), exposed here so
+/// core engine crates read them without naming the `foxhound` module (ADR 0087).
+#[derive(Clone, Copy)]
+pub struct AnalysisBudgetRule {
+    /// `crawl.analysis.budget_scope`.
+    pub scope: &'static Setting,
+    /// Value that enables upfront per-body budgeting (`"all_bodies"`).
+    pub all_bodies: &'static str,
+    /// `crawl.analysis.max_pending_bytes`.
+    pub max_pending_bytes: &'static Setting,
+    /// `network.max_body_size`.
+    pub max_body_size: &'static Setting,
+}
+
+/// The analysis budget rule shared between `config explain` and response limits.
+pub const ANALYSIS_BUDGET_RULE: AnalysisBudgetRule = AnalysisBudgetRule {
+    scope: &foxhound::crawl::CRAWL_ANALYSIS_BUDGET_SCOPE,
+    all_bodies: "all_bodies",
+    max_pending_bytes: &foxhound::crawl::CRAWL_ANALYSIS_MAX_PENDING_BYTES,
+    max_body_size: &response_limits::NETWORK_MAX_BODY_SIZE,
+};
+
 /// The operations of `product`'s catalog: Collie's own for Collie, every
 /// operation for Foxhound, which contains Collie.
 pub fn operations_of(product: Product) -> impl Iterator<Item = &'static Operation> {

@@ -156,6 +156,43 @@ pub(crate) enum AttemptPlan {
 }
 
 impl AttemptPlan {
+    /// How many bodies this plan holds at the same time (spec #2194; #3247,
+    /// #3249):
+    /// - `Race`: 2 (document-tier fetch and browser navigation run in parallel;
+    ///   `delivery/attempt/race.rs:48-154`);
+    /// - `ForcedWalled`: 0 (returns blocked without fetching);
+    /// - `Sample`, `ForcedProbe`, `ForcedSample`, and all single-document
+    ///   plans: 1 (`Sample` runs `on_http`, `light_sampled`, `browser_sample`,
+    ///   and optional `replays`/`aside` sequentially, closing each page before
+    ///   the next; `delivery/attempt.rs:1722-1975`).
+    #[must_use]
+    pub(crate) fn bodies_held_together(&self) -> u64 {
+        match self {
+            Self::ForcedWalled(_) => 0,
+            Self::Race(_) => 2,
+            Self::Sitemap
+            | Self::Syndication
+            | Self::On(_)
+            | Self::OnNoWallTest(_)
+            | Self::Replayed(_)
+            | Self::ForcedReplayed(_, _)
+            | Self::ForcedProbe(_)
+            | Self::ForcedSample(_)
+            | Self::Sample(_) => 1,
+        }
+    }
+
+    /// Whether this plan fetches multiple documents sequentially in one attempt
+    /// (so under `all_bodies` its single-body reservation stays held across
+    /// phases until the attempt ends).
+    #[must_use]
+    pub(crate) fn holds_reservation_across_phases(&self) -> bool {
+        matches!(
+            self,
+            Self::Sample(_) | Self::ForcedProbe(_) | Self::ForcedSample(_)
+        )
+    }
+
     /// The client the attempt's Session sends from, which its draw asks
     /// the pool for, its Label's HTTP sent `from` that client under
     /// `auto` (`fetch.http_from`): a sitemap's fetch is read by an HTTP

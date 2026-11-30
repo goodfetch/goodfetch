@@ -65,8 +65,8 @@ use goodfetch_protocol::foxhound::continuous::{
     CRAWL_CONTINUOUS, CRAWL_SYNDICATION_WEBSUB_MODE, WEBSUB_LISTENER_REQUIRED, WebSubMode,
 };
 use goodfetch_protocol::foxhound::crawl::{
-    CRAWL_KEEP_ALIVE, CRAWL_SERVE, CRAWL_START, CrawlStartParams, CrawlStarted, LabelDeclaration,
-    Seed,
+    CRAWL_ANALYSIS_BUDGET_SCOPE, CRAWL_ANALYSIS_MAX_PENDING_BYTES, CRAWL_KEEP_ALIVE, CRAWL_SERVE,
+    CRAWL_START, CrawlStartParams, CrawlStarted, LabelDeclaration, Seed,
 };
 use goodfetch_protocol::foxhound::frontier::{
     CRAWL_TRAP_LINKS_AVOID, Enqueued, PAYLOAD_SCHEMA_CHANGED,
@@ -77,12 +77,15 @@ use goodfetch_protocol::foxhound::settings::{
 };
 use goodfetch_protocol::http_listener::PUBLIC_URL as HTTP_LISTENER_PUBLIC_URL;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use goodfetch_protocol::response_limits::NETWORK_MAX_BODY_SIZE;
 use goodfetch_protocol::run::warning::PERSONAL_DATA_NOTICE as PERSONAL_DATA_WARNING;
 use goodfetch_protocol::run::{
     Lifecycle, RUN_NOT_FOUND, RunDetails, RunId, RunKind, RunParams, RunReport, RunStarted,
     RunWarning, StartInput, StartedAs,
 };
-use goodfetch_protocol::settings::{RunOrigin, SettingsLayer, TIMEOUT_RUN, WeakenedSetting};
+use goodfetch_protocol::settings::{
+    RunOrigin, SETTING_INVALID, SettingInvalidDetails, SettingsLayer, TIMEOUT_RUN, WeakenedSetting,
+};
 use goodfetch_protocol::site_preferences::{
     PERSONAL_DATA_KEYWORD, PERSONAL_DATA_NOTICE as PERSONAL_DATA_AUDIT, SITE_PREFERENCES_PURPOSE,
 };
@@ -823,6 +826,7 @@ async fn validate_crawl_config(
     CallError,
 > {
     check_websub_listener(settings.resolved())?;
+    check_analysis_budget(settings.resolved())?;
     let label_settings = goodfetch_fetch_tier::LabelSettings::of(&params.labels)?;
     check_label_session_settings(settings, &label_settings, context)?;
     servable::check(settings.resolved(), &label_settings)?;
@@ -1412,6 +1416,80 @@ fn check_websub_listener(resolved: &goodfetch_engine::settings::Resolved) -> Res
             &WEBSUB_LISTENER_REQUIRED,
             "`crawl.syndication.websub.mode: on` requires a public HTTP listener address (`http_listener.public_url`)",
             &serde_json::json!({}),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses `crawl.analysis.budget_scope: all_bodies` when
+/// `crawl.analysis.max_pending_bytes` is unset or smaller than
+/// `network.max_body_size`, naming both settings and their layers (spec #2194;
+/// #3247).
+fn check_analysis_budget(resolved: &goodfetch_engine::settings::Resolved) -> Result<(), CallError> {
+    if resolved.get::<&str>(&CRAWL_ANALYSIS_BUDGET_SCOPE) != "all_bodies" {
+        return Ok(());
+    }
+    let scope_layer = resolved
+        .effective(&CRAWL_ANALYSIS_BUDGET_SCOPE)
+        .map_or(SettingsLayer::Default, |effective| effective.layer);
+    let budget: Option<u64> = resolved.get(&CRAWL_ANALYSIS_MAX_PENDING_BYTES);
+    let budget_layer = resolved
+        .effective(&CRAWL_ANALYSIS_MAX_PENDING_BYTES)
+        .map_or(SettingsLayer::Default, |effective| effective.layer);
+    let Some(budget) = budget else {
+        let reason = format!(
+            "`{}` (`all_bodies`, set by `{}`) requires `{}` (unset by `{}`) to be set",
+            CRAWL_ANALYSIS_BUDGET_SCOPE.name,
+            scope_layer.as_str(),
+            CRAWL_ANALYSIS_MAX_PENDING_BYTES.name,
+            budget_layer.as_str(),
+        );
+        return Err(CallError::new(
+            &SETTING_INVALID,
+            reason.clone(),
+            &SettingInvalidDetails {
+                key: CRAWL_ANALYSIS_BUDGET_SCOPE.name.to_owned(),
+                layer: Some(scope_layer),
+                reason,
+                limit: None,
+                fix: Some(format!(
+                    "Set `{}` to at least `{}`, or leave `{}` at `waiting`.",
+                    CRAWL_ANALYSIS_MAX_PENDING_BYTES.name,
+                    NETWORK_MAX_BODY_SIZE.name,
+                    CRAWL_ANALYSIS_BUDGET_SCOPE.name,
+                )),
+            },
+        ));
+    };
+    let max_body: u64 = resolved.get(&NETWORK_MAX_BODY_SIZE);
+    let max_body_layer = resolved
+        .effective(&NETWORK_MAX_BODY_SIZE)
+        .map_or(SettingsLayer::Default, |effective| effective.layer);
+    if max_body > budget {
+        let reason = format!(
+            "`{}` (`all_bodies`, set by `{}`) cannot start while `{}` ({max_body} bytes, set by `{}`) is larger than `{}` ({budget} bytes, set by `{}`)",
+            CRAWL_ANALYSIS_BUDGET_SCOPE.name,
+            scope_layer.as_str(),
+            NETWORK_MAX_BODY_SIZE.name,
+            max_body_layer.as_str(),
+            CRAWL_ANALYSIS_MAX_PENDING_BYTES.name,
+            budget_layer.as_str(),
+        );
+        return Err(CallError::new(
+            &SETTING_INVALID,
+            reason.clone(),
+            &SettingInvalidDetails {
+                key: CRAWL_ANALYSIS_BUDGET_SCOPE.name.to_owned(),
+                layer: Some(scope_layer),
+                reason,
+                limit: None,
+                fix: Some(format!(
+                    "Lower `{}` to at most `{}` or raise `{}` to at least {max_body} bytes.",
+                    NETWORK_MAX_BODY_SIZE.name,
+                    CRAWL_ANALYSIS_MAX_PENDING_BYTES.name,
+                    CRAWL_ANALYSIS_MAX_PENDING_BYTES.name,
+                )),
+            },
         ));
     }
     Ok(())

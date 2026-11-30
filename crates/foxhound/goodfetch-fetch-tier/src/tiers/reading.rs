@@ -199,12 +199,25 @@ impl DocumentReader for BrowserReader {
                 return action;
             }
         }
-        self.learn(document, |read| {
-            read.not_document = None;
-            if document.own {
+        if document.own {
+            let guard = self
+                .hand_over
+                .attempt_bytes
+                .body_fetched(u64::try_from(body.len()).unwrap_or(u64::MAX));
+            let key = AttemptKey::from_hand_over(&self.hand_over);
+            let mut pages = lock(&self.served.pages);
+            if let Some(owned) = pages.by_attempt.get_mut(&key) {
+                owned.browser.insert(document.page_id.clone());
+                let read = pages.browser.entry(document.page_id.clone()).or_default();
+                read.not_document = None;
                 read.own = found;
+                pages.pending_bytes.insert(document.page_id.clone(), guard);
             }
-        });
+        } else {
+            self.learn(document, |read| {
+                read.not_document = None;
+            });
+        }
         match found {
             Some(Read {
                 encoding,

@@ -1695,7 +1695,7 @@ impl HopGate for ChainGate {
     }
 
     fn body_fetched(&self, bytes: u64) -> Option<PendingBytesGuard> {
-        Some(self.hand_over.attempt_bytes.hold(bytes))
+        Some(self.hand_over.attempt_bytes.body_fetched(bytes))
     }
 
     fn release_fetch_admission(&self) {

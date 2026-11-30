@@ -447,8 +447,14 @@ where
             // 0118 and 0138; #3246).
             drop(permit.take());
             gate.release_fetch_admission();
-            let body_guard =
-                gate.body_fetched(u64::try_from(fetched.body.len()).unwrap_or(u64::MAX));
+            let is_http_redirect = matches!(fetched.status, 301 | 302 | 303 | 307 | 308)
+                && !following.handled.contains(&fetched.status)
+                && fetched.headers.get("location").is_some();
+            let body_guard = if is_http_redirect {
+                None
+            } else {
+                gate.body_fetched(u64::try_from(fetched.body.len()).unwrap_or(u64::MAX))
+            };
             let next = match next_hop(&hop, &mut fetched, following, (owner, reading)).await? {
                 Step::Next(next) => {
                     drop(body_guard);

@@ -958,6 +958,24 @@ pub const CRAWL_ANALYSIS_MAX_PENDING_BYTES: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// What `crawl.analysis.max_pending_bytes` counts (spec #2194).
+pub const ANALYSIS_BUDGET_SCOPES: &[&str] = &["waiting", "all_bodies"];
+
+/// `crawl.analysis.budget_scope` (spec #2194).
+pub const CRAWL_ANALYSIS_BUDGET_SCOPE: Setting = Setting {
+    name: "crawl.analysis.budget_scope",
+    description: "What `crawl.analysis.max_pending_bytes` counts. `waiting` counts complete pages until their analysis and handler finish. `all_bodies` also counts every body from the moment the Run commits to fetching it, at `network.max_body_size` until its real size is known: the bodies kept then never pass the budget, at most budget ÷ `network.max_body_size` requests download at once, a hedge's second copy is sent only when the budget has room for it, and a rendered page's document obeys `network.max_body_size` too. A body a browser hands over is judged once the engine has it and is not counted before, whereas the engine's own HTTP client reads piece by piece and stops at the limit. `all_bodies` with a per-body limit larger than the budget, or with no budget, is refused when the crawl starts.",
+    kind: ValueKind::Choice(ANALYSIS_BUDGET_SCOPES),
+    default: waiting_scope,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// What a Spare page holds while it waits for its Session's next request
 /// (ADR 0143).
 pub const SPARE_PAGES: &[&str] = &["live", "blank"];
@@ -1037,6 +1055,10 @@ fn sixteen() -> Value {
 
 fn sixteen_mebibytes() -> Value {
     Value::from(DEFAULT_ANALYSIS_MAX_PENDING_BYTES)
+}
+
+fn waiting_scope() -> Value {
+    Value::String("waiting".to_owned())
 }
 
 fn no() -> Value {
@@ -1202,6 +1224,7 @@ pub const ENTRIES: Entries = Entries {
         CRAWL_DOMAIN_KEYS,
         CRAWL_DOMAIN_ORDER,
         CRAWL_ANALYSIS_MAX_PENDING_BYTES,
+        CRAWL_ANALYSIS_BUDGET_SCOPE,
         CRAWL_KEEP_ALIVE,
         CRAWL_BROWSER_PAGE_REUSE,
         CRAWL_BROWSER_SPARE_PAGE,

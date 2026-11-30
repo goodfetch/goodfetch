@@ -564,7 +564,15 @@ pub(super) async fn run_hand_over(
         hops,
         addresses: http.map(HttpTier::address_check),
         following: goodfetch_fetch_tier::Following::of(settings),
-        pending_bytes: goodfetch_fetch_tier::PendingBytes::for_run(run.browser.identity.metrics()),
+        pending_bytes: goodfetch_fetch_tier::PendingBytes::for_run_with(
+            run.browser.identity.metrics(),
+            goodfetch_fetch_tier::BudgetScope::parse(
+                settings
+                    .get::<&str>(&goodfetch_protocol::foxhound::crawl::CRAWL_ANALYSIS_BUDGET_SCOPE),
+            ),
+            settings.get(&goodfetch_protocol::foxhound::crawl::CRAWL_ANALYSIS_MAX_PENDING_BYTES),
+            settings.get(&goodfetch_protocol::response_limits::NETWORK_MAX_BODY_SIZE),
+        ),
     })
 }
 

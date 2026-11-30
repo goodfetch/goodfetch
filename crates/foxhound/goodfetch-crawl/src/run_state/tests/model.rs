@@ -2275,7 +2275,7 @@ proptest! {
                     BudgetStep::TryLease(room) => {
                         let before_pending = pending.read();
                         let before_in_flight = in_flight.len();
-                        let allowed = gate.max_leases(before_in_flight, room);
+                        let allowed = gate.max_leases(before_in_flight, room, 1);
                         if let Some(limit) = budget {
                             if before_pending >= limit {
                                 if before_pending == 0 && before_in_flight == 0 {
@@ -2363,4 +2363,130 @@ proptest! {
             Ok(())
         })?;
     }
+
+    /// Model test for #3247 / #3248 / #3249: under `all_bodies`, no Lease is
+    /// issued unless `pending + bodies * max_body_size <= budget`, hedges share
+    /// the exact same atomic counter, pending bytes never exceed `budget` at
+    /// any step, and once room for a body exists, the next Lease is issued.
+    /// Covers: setting:crawl.analysis.budget_scope, setting:crawl.analysis.max_pending_bytes
+    #[test]
+    fn analysis_budget_all_bodies_gate_safety_and_liveness(
+        max_body in 256_u64..=1_024,
+        budget_slots in 1_u64..=5,
+        steps in prop::collection::vec(
+            prop_oneof![
+                3 => (0_u64..=2, any::<bool>()).prop_map(|(bodies, keep)| AllBodiesStep::TryLease { bodies, keep }),
+                2 => (any::<Index>(), 0_u64..=1_024).prop_map(|(i, raw)| AllBodiesStep::DownloadComplete(i, raw)),
+                2 => any::<Index>().prop_map(AllBodiesStep::EndAttempt),
+                2 => Just(AllBodiesStep::TryHedge),
+                2 => any::<Index>().prop_map(AllBodiesStep::DropHedge),
+            ],
+            1..50,
+        ),
+    ) {
+        let budget = max_body * budget_slots;
+        let rt = Runtime::new().unwrap();
+        rt.block_on(async {
+            let pending = goodfetch_fetch_tier::PendingBytes::untracked_with(
+                goodfetch_fetch_tier::BudgetScope::AllBodies,
+                Some(budget),
+                max_body,
+            );
+            let gate = crate::run_state::AnalysisBudget::of(
+                goodfetch_fetch_tier::BudgetScope::AllBodies,
+                Some(budget),
+                max_body,
+                pending.clone(),
+            );
+            let mut in_flight: Vec<(
+                goodfetch_fetch_tier::AttemptBytes,
+                u64,
+                Vec<goodfetch_fetch_tier::PendingBytesGuard>,
+            )> = Vec::new();
+            let mut hedges: Vec<goodfetch_fetch_tier::HedgeBytesGuard> = Vec::new();
+
+            for step in steps {
+                match step {
+                    AllBodiesStep::TryLease { bodies, keep } => {
+                        let before = pending.read();
+                        let fits = before + bodies * max_body <= budget;
+                        prop_assert_eq!(
+                            gate.allows_plan(in_flight.len(), bodies),
+                            fits,
+                            "allows_plan mismatch at pending={}, bodies={}, max_body={}, budget={}",
+                            before,
+                            bodies,
+                            max_body,
+                            budget
+                        );
+                        let reserved = gate.try_reserve(bodies, keep);
+                        prop_assert_eq!(reserved.is_some(), fits);
+                        if let Some(attempt_bytes) = reserved {
+                            in_flight.push((attempt_bytes, bodies, Vec::new()));
+                        }
+                    }
+                    AllBodiesStep::DownloadComplete(idx, raw) => {
+                        if !in_flight.is_empty() {
+                            let i = idx.index(in_flight.len());
+                            if in_flight[i].1 > 0 {
+                                in_flight[i].1 -= 1;
+                                // Accepted bodies never exceed `network.max_body_size`.
+                                let actual = raw % (max_body + 1);
+                                let guard = in_flight[i].0.body_fetched(actual);
+                                in_flight[i].2.push(guard);
+                            }
+                        }
+                    }
+                    AllBodiesStep::EndAttempt(idx) => {
+                        if !in_flight.is_empty() {
+                            let i = idx.index(in_flight.len());
+                            let (attempt_bytes, _, guards) = in_flight.remove(i);
+                            drop(guards);
+                            attempt_bytes.release_all();
+                        }
+                    }
+                    AllBodiesStep::TryHedge => {
+                        let before = pending.read();
+                        let fits = before + max_body <= budget;
+                        let guard = pending.try_reserve_hedge();
+                        prop_assert_eq!(guard.is_some(), fits);
+                        if let Some(guard) = guard {
+                            hedges.push(guard);
+                        }
+                    }
+                    AllBodiesStep::DropHedge(idx) => {
+                        if !hedges.is_empty() {
+                            let i = idx.index(hedges.len());
+                            drop(hedges.remove(i));
+                        }
+                    }
+                }
+                let now = pending.read();
+                prop_assert!(
+                    now <= budget,
+                    "all_bodies safety violation: pending={} > budget={}",
+                    now,
+                    budget
+                );
+            }
+
+            // Liveness: dropping all attempts and hedges returns pending to 0
+            // and allows the next single-body Lease immediately.
+            in_flight.clear();
+            hedges.clear();
+            prop_assert_eq!(pending.read(), 0);
+            prop_assert!(pending.peak() <= budget);
+            prop_assert!(gate.allows_plan(0, 1));
+            Ok(())
+        })?;
+    }
+}
+
+#[derive(Clone, Debug)]
+enum AllBodiesStep {
+    TryLease { bodies: u64, keep: bool },
+    DownloadComplete(proptest::sample::Index, u64),
+    EndAttempt(proptest::sample::Index),
+    TryHedge,
+    DropHedge(proptest::sample::Index),
 }

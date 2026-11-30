@@ -126,6 +126,7 @@ impl On<'_> {
         // The loser is cancelled: the first request's connection closed as
         // its future dropped, and a navigation not yet sent is never sent.
         drop(cancel);
+        self.hand_over.attempt_bytes.release_unused_reservation();
         if !matches!(ended.won, Won::Navigation(..)) {
             navigation.close();
             if let Ok(Navigated::Opened(page_id, _)) = navigation.try_recv() {

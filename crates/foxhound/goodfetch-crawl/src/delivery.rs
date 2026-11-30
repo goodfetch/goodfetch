@@ -91,9 +91,9 @@ use goodfetch_engine::runs::Ending;
 use goodfetch_engine::runs::outcome::record_outcome;
 use goodfetch_engine::settings::{Resolved, RunSettings};
 use goodfetch_fetch_tier::{
-    ConditionalRevisit, ContentTypes, FetchAdmission, FetchTiers, HandOver, HopChecks, HttpFrom,
-    HttpTier, KeptResponsesConfig, LocalSource, ReservedSend, RunHandOver, RunTier, TierChoice,
-    UntouchedDemand, UntouchedReaders,
+    AttemptBytes, ConditionalRevisit, ContentTypes, FetchAdmission, FetchTiers, HandOver,
+    HopChecks, HttpFrom, HttpTier, KeptResponsesConfig, LocalSource, ReservedSend, RunHandOver,
+    RunTier, TierChoice, UntouchedDemand, UntouchedReaders,
 };
 use goodfetch_frontier::Bounds;
 use goodfetch_frontier::lastmod_trust::TrustThresholds;
@@ -116,9 +116,8 @@ use goodfetch_protocol::foxhound::continuous::{
     SITEMAP_NEWS_DEFAULT_MAX_MS, SITEMAP_NEWS_DEFAULT_MIN_MS,
 };
 use goodfetch_protocol::foxhound::crawl::{
-    ANALYSIS_HELD_SECONDS, CLIENT_GONE, CRAWL_ANALYSIS_MAX_PENDING_BYTES, CRAWL_CONTENT_TYPES,
-    CRAWL_KEEP_ALIVE, CrawlRequestHandled, HANDLER_LOST, LEASE_LOST, TIMEOUT_HANDLER,
-    WORK_ITEM_QUEUED, WORK_ITEM_RETRIED,
+    ANALYSIS_HELD_SECONDS, CLIENT_GONE, CRAWL_CONTENT_TYPES, CRAWL_KEEP_ALIVE, CrawlRequestHandled,
+    HANDLER_LOST, LEASE_LOST, TIMEOUT_HANDLER, WORK_ITEM_QUEUED, WORK_ITEM_RETRIED,
 };
 use goodfetch_protocol::foxhound::fetch::{
     DEFAULT_KEPT_RESPONSES_MAX_SIZE, FETCH_ENCODING, FETCH_KEPT_RESPONSES_MAX_SIZE,
@@ -1189,8 +1188,10 @@ async fn deliver(
     let Some((mut admission, mut state)) = opened(run, settings, choices, arrivals).await else {
         return;
     };
-    state.set_analysis_budget(AnalysisBudget::new(
-        settings.resolved().get(&CRAWL_ANALYSIS_MAX_PENDING_BYTES),
+    state.set_analysis_budget(AnalysisBudget::of(
+        handing.pending_bytes.scope(),
+        handing.pending_bytes.max_pending_bytes(),
+        handing.pending_bytes.max_body_size(),
         handing.pending_bytes.clone(),
     ));
     let held_seconds = run
@@ -1288,13 +1289,26 @@ async fn deliver(
         }
         let free = halt.is_none() && has_room(servers, read.policy);
         let in_flight_total = total_in_flight(servers, &state);
+        let needed_bodies = if state.undrawn() > 0 {
+            state.next_undrawn_bodies()
+        } else if fetching.races && state.analysis_budget().fits_when_empty(2) {
+            2
+        } else {
+            1
+        };
         let budget_held = if halt.is_none() && free && !starved {
-            if state.analysis_budget().allows_lease(in_flight_total) {
+            if state
+                .analysis_budget()
+                .allows_plan(in_flight_total, needed_bodies)
+            {
                 state.analysis_budget().disarm_wake();
                 false
             } else {
                 state.analysis_budget().arm_wake();
-                if state.analysis_budget().allows_lease(in_flight_total) {
+                if state
+                    .analysis_budget()
+                    .allows_plan(in_flight_total, needed_bodies)
+                {
                     state.analysis_budget().disarm_wake();
                     continue;
                 }
@@ -2052,10 +2066,11 @@ impl Fetching<'_> {
         &self,
         (run, of_run): (&std::sync::Arc<CrawlRun>, &std::sync::Arc<RunHandOver>),
         (leased, lease, watch): (&Leased, &WorkItemLease, &Watch),
-        (second_copies, fetch_admission, reserved_send): (
+        (second_copies, fetch_admission, reserved_send, attempt_bytes): (
             SecondCopies,
             FetchAdmission,
             ReservedSend,
+            AttemptBytes,
         ),
         site_files: Option<&HttpTier>,
         conditional_revisit: Option<ConditionalRevisit>,
@@ -2096,7 +2111,7 @@ impl Fetching<'_> {
             secret_headers: BTreeMap::new(),
             browser_stop: goodfetch_fetch_tier::BrowserStop::default(),
             browser_chain: goodfetch_fetch_tier::BrowserChain::default(),
-            attempt_bytes: of_run.pending_bytes.attempt(),
+            attempt_bytes,
         })
     }
 
@@ -2317,9 +2332,17 @@ async fn lease_to_servers(
             run.browser.governor.share().pass(WorkKind::Http);
             return Ok(());
         }
+        let bodies_per_lease = if undrawn > 0 {
+            pooled.state.next_undrawn_bodies()
+        } else if pooled.fetching.races && pooled.state.analysis_budget().fits_when_empty(2) {
+            2
+        } else {
+            1
+        };
         let room = pooled.state.analysis_budget().max_leases(
             in_flight_total,
             policy.handler_concurrency - server.in_flight,
+            bodies_per_lease,
         );
         if room == 0 {
             run.browser.governor.share().pass(WorkKind::Http);
@@ -2352,6 +2375,7 @@ async fn lease_to_servers(
                 chosen,
                 transport,
                 site_files,
+                attempt_bytes,
             } = drawn;
             let lease = run_leases.grant(
                 crate::lease::request_ref(&leased.crawl_request),
@@ -2380,7 +2404,7 @@ async fn lease_to_servers(
             let hand_over = fetching.hand_over(
                 (run, pooled.handing),
                 (&leased, &lease, &watch),
-                (copies, admission.clone(), reserved_send),
+                (copies, admission.clone(), reserved_send, attempt_bytes),
                 reader.as_ref(),
                 conditional_revisit,
             );

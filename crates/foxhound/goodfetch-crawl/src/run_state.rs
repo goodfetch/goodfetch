@@ -161,6 +161,10 @@ pub(crate) struct Drawn {
     /// and none is open, and the attempt's Session reads them from its own
     /// transport, which never happens to a pool that holds a login.
     pub(crate) site_files: Option<DrawnSession>,
+    /// Per-attempt byte ledger (holding the upfront `all_bodies` reservation
+    /// when `crawl.analysis.budget_scope` is `all_bodies`, or an unreserved
+    /// ledger under `waiting`; spec #2194).
+    pub(crate) attempt_bytes: goodfetch_fetch_tier::AttemptBytes,
 }
 
 /// What the Run's settings say of a draw, resolved as the Run opened, and
@@ -912,6 +916,14 @@ impl RunState {
         self.undrawn.len()
     }
 
+    /// How many bodies the next undrawn work item's plan holds together (or 1
+    /// when none is undrawn).
+    pub(crate) fn next_undrawn_bodies(&self) -> u64 {
+        self.undrawn
+            .front()
+            .map_or(1, |planned| chosen_bodies(&planned.chosen).0)
+    }
+
     /// The domain keys of the leased work items waiting for a Session of
     /// the pool, for `run.progress()`'s `session` waiting reason (ADR 0102;
     /// #1145).
@@ -1175,6 +1187,10 @@ impl RunState {
     /// Session of the transport to read them, one already open while there
     /// is one (#2422).
     fn draw(&mut self, drawing: &Drawing<'_>, planned: Planned) -> Result<Drawn, Box<Planned>> {
+        let (bodies, keep_reservation) = chosen_bodies(&planned.chosen);
+        let Some(attempt_bytes) = self.analysis_budget.try_reserve(bodies, keep_reservation) else {
+            return Err(Box::new(planned));
+        };
         let labels = drawing.labels;
         let (key, sends_from) = (&planned.key, planned.sends_from);
         let domain_key = planned.leased.waiting.key.as_str();
@@ -1192,6 +1208,7 @@ impl RunState {
                 place.is_some()
             });
         let Some(session) = session else {
+            attempt_bytes.release_all();
             return Err(Box::new(planned));
         };
         let place = place.map(HeldPlace::holding).unwrap_or_default();
@@ -1245,6 +1262,7 @@ impl RunState {
             chosen,
             transport,
             site_files,
+            attempt_bytes,
         })
     }
 
@@ -1337,6 +1355,20 @@ impl RunState {
     /// navigation.
     pub(crate) fn race_delay(&self, label: &str, domain_key: &str) -> Duration {
         self.latencies.delay(label, domain_key)
+    }
+}
+
+/// How many bodies an attempt's chosen plan holds together, and whether its
+/// reservation stays held across sequential phases (`Sample`, `ForcedProbe`,
+/// `ForcedSample`).
+fn chosen_bodies(chosen: &Chosen) -> (u64, bool) {
+    match chosen {
+        Chosen::Planned(plan) => (
+            plan.bodies_held_together(),
+            plan.holds_reservation_across_phases(),
+        ),
+        Chosen::Racing(AttemptPlan::Sample(_)) => (1, true),
+        Chosen::Racing(_) => (2, false),
     }
 }
 

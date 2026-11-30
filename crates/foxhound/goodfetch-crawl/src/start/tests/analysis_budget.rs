@@ -643,3 +643,350 @@ fn unset_max_pending_bytes_reproduces_today_behaviour() {
         Some((4_096 * 4) as f64)
     );
 }
+
+/// `crawl.analysis.budget_scope` defaults to `waiting`, is validated, layered,
+/// locked, explained (showing `"at most N requests download at once"` under
+/// `all_bodies`), and refuses invalid `all_bodies` combinations at crawl start
+/// naming both settings and their layers (#3247).
+///
+/// Covers: setting:crawl.analysis.budget_scope, setting:crawl.analysis.max_pending_bytes, operation:config.explain, operation:crawl.start, error:setting_invalid, error:setting_locked
+#[test]
+fn all_bodies_is_validated_layered_locked_explained_and_refuses_invalid_combinations() {
+    let env = TestEnv::new();
+    let (engine, _registry, _provider) = metered_site(|_| Page::html("<html></html>"));
+    let (
+        default_explain,
+        all_bodies_explain,
+        invalid_choice,
+        alone_at_defaults,
+        body_gt_budget,
+        unset_budget,
+    ) = crawl_on(
+        &engine,
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let default_explain = client
+                .call(
+                    "config.explain",
+                    json!({ "keys": ["crawl.analysis.budget_scope"] }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            let all_bodies_explain = client
+                .call(
+                    "config.explain",
+                    json!({
+                        "keys": ["crawl.analysis.budget_scope"],
+                        "settings": {
+                            "crawl": {
+                                "analysis": {
+                                    "budget_scope": "all_bodies",
+                                    "max_pending_bytes": 16_384,
+                                },
+                            },
+                            "network": { "max_body_size": 4_096 },
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            let invalid_choice = client
+                .call(
+                    "config.explain",
+                    json!({
+                        "keys": ["crawl.analysis.budget_scope"],
+                        "settings": {
+                            "crawl": { "analysis": { "budget_scope": "guessed" } },
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            let alone_at_defaults = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "all-bodies-defaults",
+                        "seeds": [{ "url": "https://shop.test/p1", "label": "page" }],
+                        "settings": {
+                            "crawl": { "analysis": { "budget_scope": "all_bodies" } },
+                        },
+                        "labels": { "page": {} },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            let body_gt_budget = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "all-bodies-body-gt-budget",
+                        "seeds": [{ "url": "https://shop.test/p1", "label": "page" }],
+                        "settings": {
+                            "crawl": {
+                                "analysis": {
+                                    "budget_scope": "all_bodies",
+                                    "max_pending_bytes": 4_096,
+                                },
+                            },
+                            "network": { "max_body_size": 8_192 },
+                        },
+                        "labels": { "page": {} },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            let unset_budget = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "all-bodies-unset-budget",
+                        "seeds": [{ "url": "https://shop.test/p1", "label": "page" }],
+                        "settings": {
+                            "crawl": {
+                                "analysis": {
+                                    "budget_scope": "all_bodies",
+                                    "max_pending_bytes": null,
+                                },
+                            },
+                        },
+                        "labels": { "page": {} },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            (
+                default_explain,
+                all_bodies_explain,
+                invalid_choice,
+                alone_at_defaults,
+                body_gt_budget,
+                unset_budget,
+            )
+        },
+    )
+    .0;
+
+    // Default value and note behavior.
+    let default_entry = &default_explain["result"]["settings"][0];
+    assert_eq!(default_entry["value"], json!("waiting"));
+    assert_eq!(default_entry["layer"], json!("default"));
+    assert!(default_entry.get("note").is_none());
+
+    let explained_entry = &all_bodies_explain["result"]["settings"][0];
+    assert_eq!(explained_entry["value"], json!("all_bodies"));
+    assert_eq!(explained_entry["layer"], json!("run"));
+    assert_eq!(
+        explained_entry["note"],
+        json!("at most 4 requests download at once"),
+        "{explained_entry}"
+    );
+
+    // Invalid choice value refused.
+    assert_eq!(
+        invalid_choice["error"]["data"]["code"],
+        json!("setting_invalid"),
+        "{invalid_choice}"
+    );
+
+    // Setting `all_bodies` alone at catalog defaults (64 MiB > 16 MiB) refused.
+    assert_eq!(
+        alone_at_defaults["error"]["data"]["code"],
+        json!("setting_invalid"),
+        "{alone_at_defaults}"
+    );
+    let msg_defaults = alone_at_defaults["error"]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        msg_defaults.contains("crawl.analysis.budget_scope")
+            && msg_defaults.contains("network.max_body_size")
+            && msg_defaults.contains("crawl.analysis.max_pending_bytes")
+            && msg_defaults.contains("run")
+            && msg_defaults.contains("default"),
+        "expected both settings and their layers in refusal: {msg_defaults}"
+    );
+
+    // Explicit `network.max_body_size` > `crawl.analysis.max_pending_bytes` refused.
+    assert_eq!(
+        body_gt_budget["error"]["data"]["code"],
+        json!("setting_invalid"),
+        "{body_gt_budget}"
+    );
+    let msg_gt = body_gt_budget["error"]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        msg_gt.contains("network.max_body_size")
+            && msg_gt.contains("crawl.analysis.max_pending_bytes")
+            && msg_gt.contains("run"),
+        "expected both settings and their layers in refusal: {msg_gt}"
+    );
+
+    // `all_bodies` with unset budget refused.
+    assert_eq!(
+        unset_budget["error"]["data"]["code"],
+        json!("setting_invalid"),
+        "{unset_budget}"
+    );
+    let msg_unset = unset_budget["error"]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        msg_unset.contains("crawl.analysis.budget_scope")
+            && msg_unset.contains("crawl.analysis.max_pending_bytes")
+            && msg_unset.contains("run"),
+        "expected both settings and their layers in refusal: {msg_unset}"
+    );
+
+    // Operator policy locks `crawl.analysis.budget_scope`.
+    let locked_env = TestEnv::new();
+    let policy_path = locked_env.home().join("1").join("operator-policy.toml");
+    std::fs::create_dir_all(policy_path.parent().expect("policy parent")).unwrap();
+    std::fs::write(
+        &policy_path,
+        "version = \"0.1\"\n\n[lock.crawl.analysis]\nbudget_scope = \"all_bodies\"\n",
+    )
+    .unwrap();
+    let (locked_engine, _locked_registry, _locked_provider) =
+        metered_site(|_| Page::html("<html></html>"));
+    let (locked_explain, locked_override) = crawl_on(
+        &locked_engine,
+        || dependencies(&locked_env, RunStateOptions::default()),
+        async |client| {
+            let explain = client
+                .call(
+                    "config.explain",
+                    json!({ "keys": ["crawl.analysis.budget_scope"] }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            let overridden = client
+                .call(
+                    "config.explain",
+                    json!({
+                        "keys": ["crawl.analysis.budget_scope"],
+                        "settings": {
+                            "crawl": { "analysis": { "budget_scope": "waiting" } },
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            (explain, overridden)
+        },
+    )
+    .0;
+
+    assert_eq!(
+        locked_explain["result"]["settings"][0]["value"],
+        json!("all_bodies")
+    );
+    assert_eq!(
+        locked_explain["result"]["settings"][0]["locked_by"],
+        json!("operator_policy")
+    );
+    assert_eq!(
+        locked_override["error"]["data"]["code"],
+        json!("setting_locked"),
+        "{locked_override}"
+    );
+}
+
+/// Under `all_bodies` with a budget of 4 × `network.max_body_size` and pages of
+/// `network.max_body_size`, at most 4 requests run at once while handlers hold,
+/// pending bytes never exceed the budget, and the peak reads at most the budget
+/// (#3247).
+///
+/// Covers: setting:crawl.analysis.budget_scope, setting:crawl.analysis.max_pending_bytes, operation:crawl.start
+#[test]
+fn all_bodies_bounds_pending_bytes_and_in_flight_requests_to_budget() {
+    let env = TestEnv::new();
+    let max_body: usize = 4_096;
+    let budget = (max_body * 4) as u64;
+    let body = html_of_size(max_body);
+    let body_for_site = body.clone();
+    let (engine, registry, _provider) = metered_site(move |_| Page::html(body_for_site.clone()));
+    let (max_concurrent, max_pending_seen, report) = crawl_on(
+        &engine,
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let seeds: Vec<_> = (1..=8)
+                .map(|i| json!({ "url": format!("https://shop.test/p{i}"), "label": "page" }))
+                .collect();
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "all-bodies-4x",
+                        "seeds": seeds,
+                        "settings": {
+                            "crawl": {
+                                "handler": { "concurrency": 16 },
+                                "analysis": {
+                                    "budget_scope": "all_bodies",
+                                    "max_pending_bytes": budget,
+                                },
+                            },
+                            "network": { "max_body_size": max_body },
+                        },
+                        "labels": { "page": {} },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert!(started["result"].is_object(), "{started}");
+
+            while client.handled.len() < 4 {
+                let message = client.next().await.expect("engine closed early");
+                let _ = client
+                    .dispatch_engine_message(message, &mut |_| Reply::Silent)
+                    .await;
+            }
+            // Wait on paused clock to verify no 5th Lease is issued while 4 hold.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let concurrent_while_held = client.handled.len();
+            let pending_while_held =
+                value_of(&registry, "goodfetch_crawl_analysis_pending_bytes_bytes").unwrap_or(0.0);
+
+            // Release all 4 held handlers and let the remaining 4 finish.
+            for id in client.silent.drain(..).collect::<Vec<_>>() {
+                client
+                    .send(&json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
+                    .await;
+            }
+            let report = client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "all-bodies-4x" }),
+                    &mut |_| Reply::Records(vec![json!({ "ok": true })]),
+                )
+                .await;
+            (concurrent_while_held, pending_while_held, report)
+        },
+    )
+    .0;
+
+    assert_eq!(
+        max_concurrent, 4,
+        "at most 4 requests may be active at budget = 4 * max_body_size"
+    );
+    assert!(
+        max_pending_seen <= budget as f64,
+        "pending bytes exceeded budget: {max_pending_seen} > {budget}"
+    );
+    assert_eq!(report["result"]["lifecycle"], json!("finished"), "{report}");
+    assert_eq!(
+        value_of(&registry, "goodfetch_crawl_analysis_pending_bytes_bytes"),
+        Some(0.0)
+    );
+    let peak = value_of(
+        &registry,
+        "goodfetch_crawl_analysis_pending_bytes_peak_bytes",
+    )
+    .expect("peak gauge recorded");
+    assert!(
+        peak <= budget as f64,
+        "peak metric must be at most budget ({budget}), got {peak}"
+    );
+}

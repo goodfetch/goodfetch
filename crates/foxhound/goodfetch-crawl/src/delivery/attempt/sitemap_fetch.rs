@@ -84,13 +84,20 @@ impl On<'_> {
                 let fetched = http.sitemap(&url, hand_over).await;
                 hand_over.fetch_admission.give_back();
                 match fetched {
-                    Ok(body) => match sitemap::read_file(url.as_str(), &body, limits) {
-                        Ok(document) => Answer::SourceRead(Box::new(
-                            crate::attempt_outcome::SourceDocument::Sitemap(document),
-                        )),
-                        Err(sitemap::Refusal::Unreadable(why)) => unreadable(url.as_str(), &why.0),
-                        Err(sitemap::Refusal::Limit(exceeded)) => failed(&exceeded.error()),
-                    },
+                    Ok(body) => {
+                        let _body_guard = hand_over
+                            .attempt_bytes
+                            .body_fetched(u64::try_from(body.len()).unwrap_or(u64::MAX));
+                        match sitemap::read_file(url.as_str(), &body, limits) {
+                            Ok(document) => Answer::SourceRead(Box::new(
+                                crate::attempt_outcome::SourceDocument::Sitemap(document),
+                            )),
+                            Err(sitemap::Refusal::Unreadable(why)) => {
+                                unreadable(url.as_str(), &why.0)
+                            }
+                            Err(sitemap::Refusal::Limit(exceeded)) => failed(&exceeded.error()),
+                        }
+                    }
                     Err(failure) => fetch_failed(&failure),
                 }
             } => answer,
@@ -133,6 +140,10 @@ impl On<'_> {
                 self.hand_over.fetch_admission.give_back();
                 match fetched {
                     Ok(SyndicationFetched::Modified { body, headers }) => {
+                        let _body_guard = self
+                            .hand_over
+                            .attempt_bytes
+                            .body_fetched(u64::try_from(body.len()).unwrap_or(u64::MAX));
                         match syndication::read_file(url.as_str(), &body, limits) {
                             Ok(document) => Answer::SourceRead(Box::new(
                                 crate::attempt_outcome::SourceDocument::Syndication {
@@ -146,9 +157,14 @@ impl On<'_> {
                             Err(sitemap::Refusal::Limit(exceeded)) => failed(&exceeded.error()),
                         }
                     }
-                    Ok(SyndicationFetched::NotModified { headers }) => Answer::SourceRead(Box::new(
-                        crate::attempt_outcome::SourceDocument::SyndicationUnchanged { headers },
-                    )),
+                    Ok(SyndicationFetched::NotModified { headers }) => {
+                        let _body_guard = self.hand_over.attempt_bytes.body_fetched(0);
+                        Answer::SourceRead(Box::new(
+                            crate::attempt_outcome::SourceDocument::SyndicationUnchanged {
+                                headers,
+                            },
+                        ))
+                    }
                     Err(failure) => fetch_failed(&failure),
                 }
             } => answer,

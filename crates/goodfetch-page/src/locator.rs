@@ -1,14 +1,20 @@
 //! Composed locator validation, script wrapping, and caller-surface rendering
-//! (ADRs 0079, 0085 and 0099). One canonical JS resolver (`locator/resolve.js`)
-//! serves the guard's check, live hiding, and locator page functions so every
-//! operation resolves composed chains identically in one page evaluation.
+//! (ADRs 0079, 0081, 0085 and 0099). One canonical JS resolver (`locator/resolve.js`)
+//! serves the guard's check, live hiding, discovery clicks, link reads, and
+//! locator page functions so every operation resolves composed chains
+//! identically in one page evaluation.
 
 use std::fmt::Write as _;
 
 use goodfetch_engine::CallError;
 use goodfetch_protocol::connection::Form;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
-use goodfetch_protocol::page::{Locator, LocatorQuery, LocatorRegex, LocatorStep, LocatorText};
+use goodfetch_protocol::page::{
+    Locator, LocatorQuery, LocatorRegex, LocatorStep, LocatorText, PATTERN_UNSUPPORTED,
+    PatternUnsupportedDetails,
+};
+
+use crate::url_pattern;
 
 /// Maximum nesting depth accepted for a composed locator chain.
 const MAX_DEPTH: usize = 32;
@@ -17,22 +23,23 @@ const MAX_DEPTH: usize = 32;
 const MAX_STEPS: usize = 256;
 
 /// Canonical JS resolver shared by `guard/check.js`, `hiding/hidden_by.js`,
-/// and `page_functions/targets.js`.
+/// `page_functions/targets.js`, `pages/discovery.rs`, and `trap_links/read.js`.
 pub(crate) const RESOLVE_JS: &str = include_str!("locator/resolve.js");
 
 /// Borrowed view of a locator's root selector and composed steps (no page ID),
-/// avoiding clones on the guard, wait, hiding, and page-function paths.
+/// avoiding clones on the guard, wait, hiding, link, and page-function paths.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct LocatorRef<'a> {
+pub struct LocatorRef<'a> {
     /// Root CSS selector.
-    pub(crate) selector: &'a str,
+    pub selector: &'a str,
     /// Ordered composition steps after `selector`.
-    pub(crate) steps: &'a [LocatorStep],
+    pub steps: &'a [LocatorStep],
 }
 
 impl<'a> LocatorRef<'a> {
     /// Borrows `locator`'s root selector and steps.
-    pub(crate) fn of(locator: &'a Locator) -> Self {
+    #[must_use]
+    pub fn of(locator: &'a Locator) -> Self {
         Self {
             selector: &locator.selector,
             steps: &locator.steps,
@@ -40,7 +47,8 @@ impl<'a> LocatorRef<'a> {
     }
 
     /// Borrows a plain selector with no composition steps.
-    pub(crate) const fn plain(selector: &'a str) -> Self {
+    #[must_use]
+    pub const fn plain(selector: &'a str) -> Self {
         Self {
             selector,
             steps: &[],
@@ -59,18 +67,31 @@ impl<'a> LocatorRef<'a> {
 /// Wraps a CDP `Runtime.callFunctionOn` function declaration `script` whose
 /// signature is `(arg, resolveLocator)` so CDP invokes it with one argument
 /// and the canonical `resolveLocator` helper injected.
-pub(crate) fn wrap_call_function(script: &str) -> String {
+#[must_use]
+pub fn wrap_call_function(script: &str) -> String {
     format!("function(arg) {{ return ({script})(arg, {RESOLVE_JS}); }}")
 }
 
-/// Validates structural bounds and regex flags of `locator` before sending it
-/// to a page.
+/// `invalid_params` for an unparsed CSS selector or invalid locator pattern.
+#[must_use]
+pub fn unparsed(selector: Option<&str>, message: &str) -> CallError {
+    let detail = match selector {
+        Some(selector) => format!("`{selector}` is no CSS selector the page parses: {message}"),
+        None => format!("invalid locator pattern: {message}"),
+    };
+    CallError::protocol(ProtocolFailure::InvalidParams, detail)
+}
+
+/// Validates structural bounds, regex syntax (ADR 0081), and regex flags of
+/// `locator` before sending it to a page.
 ///
 /// # Errors
 ///
 /// `invalid_params` when nesting exceeds [`MAX_DEPTH`], total steps exceed
-/// [`MAX_STEPS`], or a regex carries invalid or duplicate flags.
-pub(crate) fn validate(locator: LocatorRef<'_>) -> Result<(), CallError> {
+/// [`MAX_STEPS`], or a regex carries unsupported or duplicate flags;
+/// `pattern_unsupported` when a regex uses syntax outside the `regex` crate's
+/// subset (such as look-around or back-references).
+pub fn validate(locator: LocatorRef<'_>) -> Result<(), CallError> {
     let mut total_steps = 0;
     validate_query(locator, 0, &mut total_steps)
 }
@@ -127,14 +148,32 @@ fn validate_query(
 }
 
 fn validate_regex(regex: &LocatorRegex) -> Result<(), CallError> {
+    if let Err(error) = regex_syntax::Parser::new().parse(&regex.pattern) {
+        let (construct, description) = url_pattern::construct_of(&error);
+        return Err(CallError::new(
+            &PATTERN_UNSUPPORTED,
+            format!(
+                "the locator pattern {:?} uses {description}, which the engine cannot match",
+                regex.pattern
+            ),
+            &PatternUnsupportedDetails {
+                pattern: regex.pattern.clone(),
+                construct,
+                fix: "use a regular expression in the `regex` crate's syntax without look-around or back-references"
+                    .to_owned(),
+            },
+        ));
+    }
     if let Some(flags) = &regex.flags {
         let mut seen = [false; 128];
         for byte in flags.bytes() {
-            let allowed = matches!(byte, b'd' | b'g' | b'i' | b'm' | b's' | b'u' | b'v' | b'y');
+            let allowed = matches!(byte, b'i' | b'm' | b's' | b'u');
             if !allowed {
                 return Err(CallError::protocol(
                     ProtocolFailure::InvalidParams,
-                    format!("invalid regular expression flags `{flags}`"),
+                    format!(
+                        "unsupported regular expression flags `{flags}`: supported flags are `i`, `m`, `s`, `u`"
+                    ),
                 ));
             }
             if seen[usize::from(byte)] {
@@ -151,7 +190,8 @@ fn validate_regex(regex: &LocatorRegex) -> Result<(), CallError> {
 
 /// Renders `locator` (and optional `.nth(index)`) as code in the caller's
 /// `form` (ADR 0079 and ADR 0099).
-pub(crate) fn render(form: Form, locator: LocatorRef<'_>, nth: Option<usize>) -> String {
+#[must_use]
+pub fn render(form: Form, locator: LocatorRef<'_>, nth: Option<usize>) -> String {
     let mut out = String::new();
     write_chain(&mut out, form, locator);
     if let Some(index) = nth {
@@ -200,8 +240,20 @@ fn write_step(out: &mut String, form: Form, step: &LocatorStep) {
             write_chain(out, form, LocatorRef::of_query(locator));
             out.push(')');
         }
-        LocatorStep::First => out.push_str(".first()"),
-        LocatorStep::Last => out.push_str(".last()"),
+        LocatorStep::First => {
+            out.push_str(if form == Form::Python {
+                ".first"
+            } else {
+                ".first()"
+            });
+        }
+        LocatorStep::Last => {
+            out.push_str(if form == Form::Python {
+                ".last"
+            } else {
+                ".last()"
+            });
+        }
         LocatorStep::Nth { index } => {
             let _ = write!(out, ".nth({index})");
         }
@@ -364,7 +416,22 @@ mod tests {
     };
     use rstest::rstest;
 
-    use super::{LocatorRef, render, validate};
+    use super::{LocatorRef, MAX_STEPS, render, validate};
+
+    /// A locator renders as the code its caller's form writes, quotes and
+    /// escapes included, so an ambiguous target's matches read as that
+    /// caller's own code.
+    #[rstest]
+    #[case::typescript(Form::Typescript, "page.locator('a[title=\"it\\'s\"]').nth(1)")]
+    #[case::python(Form::Python, "page.locator(\"a[title=\\\"it's\\\"]\").nth(1)")]
+    #[case::rust(Form::Rust, "page.locator(\"a[title=\\\"it's\\\"]\").nth(1)")]
+    #[case::cli(Form::Cli, "page.locator(\"a[title=\\\"it's\\\"]\").nth(1)")]
+    fn a_target_renders_in_its_callers_form(#[case] form: Form, #[case] rendered: &str) {
+        assert_eq!(
+            render(form, LocatorRef::plain("a[title=\"it's\"]"), Some(1)),
+            rendered
+        );
+    }
 
     #[rstest]
     #[case::typescript_filter_nth(
@@ -418,6 +485,12 @@ mod tests {
         Some(0),
         "page.locator(\"li\").and_(page.locator(\".active\")).or_(page.locator(\"#alt\")).nth(0)"
     )]
+    #[case::python_first_last_properties(
+        Form::Python,
+        vec![LocatorStep::First, LocatorStep::Last],
+        None,
+        "page.locator(\"li\").first.last"
+    )]
     #[case::nested_locator_first_last_regex(
         Form::Typescript,
         vec![
@@ -454,15 +527,22 @@ mod tests {
         assert_eq!(render(form, LocatorRef::of(&locator), nth), expected);
     }
 
-    #[test]
-    fn validate_rejects_invalid_and_duplicate_regex_flags() {
-        let bad_flag = Locator {
+    #[rstest]
+    #[case::unknown_flag("z")]
+    #[case::duplicate_flag("ii")]
+    #[case::sticky_flag("y")]
+    #[case::global_flag("g")]
+    #[case::indices_flag("d")]
+    #[case::unicode_sets_flag("v")]
+    #[case::conflicting_uv("uv")]
+    fn validate_rejects_invalid_and_duplicate_regex_flags(#[case] flags: &str) {
+        let locator = Locator {
             page_id: PageId("p1".to_owned()),
             selector: "li".to_owned(),
             steps: vec![LocatorStep::Filter {
                 has_text: Some(LocatorText::Regex(LocatorRegex {
                     pattern: "abc".to_owned(),
-                    flags: Some("z".to_owned()),
+                    flags: Some(flags.to_owned()),
                 })),
                 has_not_text: None,
                 has: None,
@@ -470,15 +550,22 @@ mod tests {
                 visible: None,
             }],
         };
-        assert!(validate(LocatorRef::of(&bad_flag)).is_err());
+        let error = validate(LocatorRef::of(&locator)).unwrap_err();
+        assert_eq!(error.code(), "invalid_params");
+    }
 
-        let dup_flag = Locator {
+    #[rstest]
+    #[case::look_ahead("(?=abc)")]
+    #[case::back_reference("(a)\\1")]
+    #[case::invalid_syntax("[unclosed")]
+    fn validate_rejects_unsupported_regex_syntax(#[case] pattern: &str) {
+        let locator = Locator {
             page_id: PageId("p1".to_owned()),
             selector: "li".to_owned(),
             steps: vec![LocatorStep::Filter {
                 has_text: Some(LocatorText::Regex(LocatorRegex {
-                    pattern: "abc".to_owned(),
-                    flags: Some("ii".to_owned()),
+                    pattern: pattern.to_owned(),
+                    flags: Some("i".to_owned()),
                 })),
                 has_not_text: None,
                 has: None,
@@ -486,7 +573,8 @@ mod tests {
                 visible: None,
             }],
         };
-        assert!(validate(LocatorRef::of(&dup_flag)).is_err());
+        let error = validate(LocatorRef::of(&locator)).unwrap_err();
+        assert_eq!(error.code(), "pattern_unsupported");
     }
 
     #[test]
@@ -505,6 +593,25 @@ mod tests {
             selector: "div".to_owned(),
             steps: query.steps,
         };
-        assert!(validate(LocatorRef::of(&locator)).is_err());
+        let error = validate(LocatorRef::of(&locator)).unwrap_err();
+        assert_eq!(error.code(), "invalid_params");
+    }
+
+    #[test]
+    fn validate_enforces_max_steps_boundary() {
+        let at_limit = Locator {
+            page_id: PageId("p1".to_owned()),
+            selector: "li".to_owned(),
+            steps: vec![LocatorStep::First; MAX_STEPS],
+        };
+        assert!(validate(LocatorRef::of(&at_limit)).is_ok());
+
+        let over_limit = Locator {
+            page_id: PageId("p1".to_owned()),
+            selector: "li".to_owned(),
+            steps: vec![LocatorStep::First; MAX_STEPS + 1],
+        };
+        let error = validate(LocatorRef::of(&over_limit)).unwrap_err();
+        assert_eq!(error.code(), "invalid_params");
     }
 }

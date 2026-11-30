@@ -47,8 +47,8 @@ use crate::trace;
 const WALK: &str = include_str!("page_functions/walk.js");
 
 /// The finder of a locator's matches, a function the engine calls with the
-/// selector and whether the page function takes one match, which answers
-/// the thunk the walker calls.
+/// selector, composed steps, whether the page function takes one match, and
+/// `resolveLocator`, which answers the thunk the walker calls.
 const TARGETS: &str = include_str!("page_functions/targets.js");
 
 /// A scroll collection's step, a function the engine calls with the
@@ -304,11 +304,7 @@ pub(crate) fn answered(
         )
     })?;
     if let Some(Unparsed { selector, message }) = walked.unparsed {
-        let detail = match selector {
-            Some(selector) => format!("`{selector}` is no CSS selector the page parses: {message}"),
-            None => format!("invalid locator pattern: {message}"),
-        };
-        return Err(CallError::protocol(ProtocolFailure::InvalidParams, detail));
+        return Err(locator::unparsed(selector.as_deref(), &message));
     }
     if walked.missing.is_some() {
         return Ok(Evaluated { value: None });

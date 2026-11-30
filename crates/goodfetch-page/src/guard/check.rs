@@ -20,10 +20,8 @@ const CLICK_EVENTS: [&str; 5] = ["pointerdown", "mousedown", "pointerup", "mouse
 /// What a check looks at.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Target<'a> {
-    /// A CSS selector's one match.
-    Selector(&'a str),
-    /// A composed locator (root CSS selector plus ordered steps).
-    Composed(&'a str, &'a [LocatorStep]),
+    /// A locator (root CSS selector plus optional ordered steps).
+    Locator(&'a str, &'a [LocatorStep]),
     /// The element another engine script put in the world's registry of
     /// guard targets under this handle.
     Handle(u64),
@@ -49,8 +47,7 @@ pub(crate) fn argument(
         argument["human_scroll"] = json!(true);
     }
     match target {
-        Target::Selector(selector) => argument["selector"] = json!(selector),
-        Target::Composed(selector, steps) => {
+        Target::Locator(selector, steps) => {
             argument["selector"] = json!(selector);
             if !steps.is_empty() {
                 argument["steps"] = json!(steps);

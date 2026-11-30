@@ -62,7 +62,8 @@ use goodfetch_engine::{CallContext, CallError, GuardAnswer, ReadParams};
 use goodfetch_extractor::BuiltIn;
 use goodfetch_protocol::page::request::SecretHeader;
 use goodfetch_protocol::page::{
-    FormatsRequest, Navigated, PageFormats, PageId, PageResponse, SessionId, SitePreference,
+    FormatsRequest, Locator, Navigated, PageFormats, PageId, PageResponse, SessionId,
+    SitePreference,
 };
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::page_check::PageCheck;
@@ -331,13 +332,12 @@ pub trait BrowserPages: Send + Sync {
     /// classifies.
     fn classify(&self, response: &PageResponse, markup: &str) -> Option<Block>;
 
-    /// Clicks every element matching `selector` on the browser page `page_id`
-    /// in document order through the guard while aborting navigations, popups
-    /// and unsafe requests at interception (issue 1087).
+    /// Clicks every element matching `locator` on its browser page in document
+    /// order through the guard while aborting navigations, popups and unsafe
+    /// requests at interception (issue 1087).
     fn discover_links_by_clicking<'a>(
         &'a self,
-        _page_id: &'a PageId,
-        _selector: &'a str,
+        _locator: &'a Locator,
         _context: &'a CallContext,
     ) -> Opening<'a, Result<DiscoveredByClicking, CallError>> {
         Box::pin(async {

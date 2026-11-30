@@ -1,44 +1,10 @@
 // Canonical composed locator resolver (ADR 0085), shared by the guard's
-// check, live hiding, and locator page functions. Resolves a root CSS
-// selector (piercing open shadow roots) and an ordered chain of steps
-// (`filter`, `and`, `or`, `first`, `last`, `nth`, nested `locator`) in one
-// synchronous DOM pass.
+// check, live hiding, discovery clicks, link reads, and locator page
+// functions. Resolves a root CSS selector (piercing open shadow roots in
+// document order) and an ordered chain of steps (`filter`, `and`, `or`,
+// `first`, `last`, `nth`, nested `locator`) in one synchronous DOM pass.
 // oxlint-disable-next-line no-unused-vars -- composed into engine page scripts by Rust
 function resolveLocator(scope, selector, steps, shown) {
-  // oxlint-disable-next-line unicorn/consistent-function-scoping -- composed as one function expression by Rust
-  const queryCss = (root, css) => {
-    const found = [];
-    const seen = new Set();
-    const push = (element) => {
-      if (!seen.has(element)) {
-        seen.add(element);
-        found.push(element);
-      }
-    };
-    const visit = (node) => {
-      let matches;
-      try {
-        matches = node.querySelectorAll(css);
-      } catch (error) {
-        const thrown = new Error(String(error?.message ?? error));
-        thrown.goodfetchSelector = css;
-        throw thrown;
-      }
-      for (let index = 0; index < matches.length; index += 1) {
-        push(matches[index]);
-      }
-      const all = node.querySelectorAll("*");
-      for (let index = 0; index < all.length; index += 1) {
-        if (all[index].shadowRoot) visit(all[index].shadowRoot);
-      }
-    };
-    visit(root);
-    if (root instanceof Element && root.shadowRoot) {
-      visit(root.shadowRoot);
-    }
-    return found;
-  };
-
   // oxlint-disable-next-line unicorn/consistent-function-scoping -- composed as one function expression by Rust
   const ancestors = (node) => {
     const chain = [];
@@ -71,6 +37,44 @@ function resolveLocator(scope, selector, steps, shown) {
     return 0;
   };
 
+  const queryCss = (root, css) => {
+    const found = [];
+    const seen = new Set();
+    let pierced = false;
+    const push = (element) => {
+      if (!seen.has(element)) {
+        seen.add(element);
+        found.push(element);
+      }
+    };
+    const visit = (node) => {
+      let matches;
+      try {
+        matches = node.querySelectorAll(css);
+      } catch (error) {
+        const thrown = new Error(String(error?.message ?? error));
+        thrown.goodfetchSelector = css;
+        throw thrown;
+      }
+      for (let index = 0; index < matches.length; index += 1) {
+        push(matches[index]);
+      }
+      const all = node.querySelectorAll("*");
+      for (let index = 0; index < all.length; index += 1) {
+        if (all[index].shadowRoot) {
+          pierced = true;
+          visit(all[index].shadowRoot);
+        }
+      }
+    };
+    visit(root);
+    if (root instanceof Element && root.shadowRoot) {
+      pierced = true;
+      visit(root.shadowRoot);
+    }
+    return pierced && found.length > 1 ? found.toSorted(compareOrder) : found;
+  };
+
   // oxlint-disable-next-line unicorn/consistent-function-scoping -- composed as one function expression by Rust
   const normalizeText = (text) =>
     text
@@ -95,7 +99,16 @@ function resolveLocator(scope, selector, steps, shown) {
         parts.push(node.value ?? "");
         return;
       }
-      if (node.shadowRoot) collectText(node.shadowRoot, parts);
+      if (tag === "slot" && node.getRootNode() instanceof ShadowRoot) {
+        for (const assigned of node.assignedNodes({ flatten: true })) {
+          collectText(assigned, parts);
+        }
+        return;
+      }
+      if (node.shadowRoot) {
+        collectText(node.shadowRoot, parts);
+        return;
+      }
     }
     for (let child = node.firstChild; child; child = child.nextSibling) {
       collectText(child, parts);
@@ -113,15 +126,7 @@ function resolveLocator(scope, selector, steps, shown) {
       const needle = normalizeText(spec).toLowerCase();
       return (text) => text.toLowerCase().includes(needle);
     }
-    let regex;
-    try {
-      const flags = (spec.flags ?? "").replace(/[gy]/g, "");
-      regex = new RegExp(spec.pattern, flags);
-    } catch (error) {
-      const thrown = new Error(String(error?.message ?? error));
-      thrown.goodfetchRegex = spec.pattern;
-      throw thrown;
-    }
+    const regex = new RegExp(spec.pattern, spec.flags ?? "");
     return (text) => regex.test(text);
   };
 
@@ -131,6 +136,52 @@ function resolveLocator(scope, selector, steps, shown) {
       const box = element.getBoundingClientRect();
       return box.width > 0 && box.height > 0 && getComputedStyle(element).visibility === "visible";
     });
+
+  // Pre-validate every CSS selector and regex across the composed chain so
+  // malformed nested filters fail immediately even when `current` is empty
+  // or an earlier predicate short-circuits.
+  const prevalidate = (css, stepList) => {
+    const probe = document.createElement("div");
+    const checkCss = (candidate) => {
+      try {
+        probe.querySelectorAll(candidate);
+      } catch (error) {
+        const thrown = new Error(String(error?.message ?? error));
+        thrown.goodfetchSelector = candidate;
+        throw thrown;
+      }
+    };
+    const walk = (candidate, list) => {
+      checkCss(candidate);
+      if (!Array.isArray(list)) return;
+      for (const step of list) {
+        switch (step.kind) {
+          case "filter": {
+            if (step.has_text !== undefined) compileMatcher(step.has_text);
+            if (step.has_not_text !== undefined) compileMatcher(step.has_not_text);
+            if (step.has !== undefined) walk(step.has.selector, step.has.steps);
+            if (step.has_not !== undefined) walk(step.has_not.selector, step.has_not.steps);
+            break;
+          }
+          case "and":
+          case "or":
+          case "locator": {
+            walk(step.locator.selector, step.locator.steps);
+            break;
+          }
+          case "first":
+          case "last":
+          case "nth": {
+            break;
+          }
+          default: {
+            throw new Error(`unknown locator step kind: ${String(step.kind)}`);
+          }
+        }
+      }
+    };
+    walk(css, stepList);
+  };
 
   const evalQuery = (root, css, stepList) => {
     let current = queryCss(root, css);
@@ -207,5 +258,8 @@ function resolveLocator(scope, selector, steps, shown) {
     return current;
   };
 
+  if (Array.isArray(steps) && steps.length > 0) {
+    prevalidate(selector, steps);
+  }
   return evalQuery(scope, selector, steps);
 }

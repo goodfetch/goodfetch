@@ -1585,20 +1585,19 @@ impl BrowserPages for Opener {
 
     fn discover_links_by_clicking<'a>(
         &'a self,
-        page_id: &'a PageId,
-        selector: &'a str,
+        locator: &'a Locator,
         context: &'a CallContext,
     ) -> Opening<'a, Result<DiscoveredByClicking, CallError>> {
         Box::pin(async move {
             let (page, _) = self
                 .pages
                 .open(
-                    page_id,
+                    &locator.page_id,
                     |page| Ok(Some(page.driver.action_deadline().clone())),
                     Some(context),
                 )
                 .await?;
-            discovery::run(&self.pages.sessions, &page, page_id, selector, context).await
+            discovery::run(&self.pages.sessions, &page, locator, context).await
         })
     }
 }

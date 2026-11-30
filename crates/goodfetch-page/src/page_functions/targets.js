@@ -1,6 +1,7 @@
 // The matches of a locator's page function (ADR 0085), evaluated in the world
-// the page function runs in: the engine sends `(targets)(selector, one)`, whose
-// result the walker calls before the page function. Its CSS matches inside
+// the page function runs in: the engine sends
+// `(targets)(selector, steps, one, resolveLocator)`, whose result the walker
+// calls before the page function. Its CSS matches inside
 // open shadow roots too, as the guard's does. It answers the array of every
 // match, or for `one` the one match, as `target`; for `one`, `missing` with
 // the number of matches when they are not one; and `unparsed` for a selector

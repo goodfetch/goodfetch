@@ -141,25 +141,24 @@ pub(super) fn answer(
                 ElementState::Visible => Wait::Shown(Shown::Visible),
                 ElementState::Hidden => Wait::Shown(Shown::Hidden),
             };
-            Some(waited(
+            Some(waited_locator(
                 tiers,
                 page_id,
                 page,
                 operation,
-                params.locator.selector.clone(),
+                &params.locator,
                 wait,
             ))
         }
         name if name == LOCATOR_WAIT_FOR_COUNT.name => {
             let params: &WaitForCountParams = read(params)?;
-            let wait = Wait::Count(params.count);
-            Some(waited(
+            Some(waited_locator(
                 tiers,
                 page_id,
                 page,
                 operation,
-                params.locator.selector.clone(),
-                wait,
+                &params.locator,
+                Wait::Count(params.count),
             ))
         }
         name if name == PAGE_WAIT_FOR_URL.name => {
@@ -428,6 +427,35 @@ enum Wait {
     /// The one element visible, or hidden or absent, as the markup shows
     /// it: `visible` or `hidden`.
     Shown(Shown),
+}
+
+/// Serves a plain locator wait on the document tier, or validates and
+/// escalates/refuses a composed locator whose `steps` need the browser.
+fn waited_locator(
+    tiers: &FetchTiers,
+    page_id: &PageId,
+    page: Arc<ServedPage>,
+    operation: &'static str,
+    locator: &goodfetch_protocol::page::Locator,
+    wait: Wait,
+) -> Served {
+    if !locator.steps.is_empty() {
+        if let Err(error) =
+            goodfetch_page::locator::validate(goodfetch_page::locator::LocatorRef::of(locator))
+        {
+            return ready(Err(error));
+        }
+        drop(page);
+        return ready(Err(tiers.unserved(page_id, operation, true)));
+    }
+    waited(
+        tiers,
+        page_id,
+        page,
+        operation,
+        locator.selector.clone(),
+        wait,
+    )
 }
 
 /// The wait `wait` on the served page `page_id`, answered at once when the

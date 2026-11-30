@@ -30,7 +30,6 @@
 
 mod check;
 mod human;
-mod target;
 #[cfg(test)]
 mod tests;
 
@@ -504,13 +503,7 @@ async fn attempt(
             return Err(deadline_error(&request, last, budget.spent()));
         }
         let target = request.handle.map_or_else(
-            || {
-                if request.locator.steps.is_empty() {
-                    Target::Selector(request.locator.selector)
-                } else {
-                    Target::Composed(request.locator.selector, request.locator.steps)
-                }
-            },
+            || Target::Locator(request.locator.selector, request.locator.steps),
             Target::Handle,
         );
         let human_scroll = request.human_input.is_some()
@@ -638,7 +631,7 @@ async fn attempt(
             }
             Seen::Ready { .. } | Seen::Scrolled => return Err(mismatched(&seen)),
             Seen::Invalid { selector, message } => {
-                return Err(unparsed(selector.as_deref(), &message));
+                return Err(locator::unparsed(selector.as_deref(), &message));
             }
             Seen::Waiting {
                 step: Step::Visible,
@@ -941,15 +934,6 @@ async fn fill(page: &PageDriver, turn: &mut Turn, value: &str) -> Result<(), Cal
         .await
 }
 
-/// `invalid_params` for an unparsed CSS selector or invalid locator pattern.
-fn unparsed(selector: Option<&str>, message: &str) -> CallError {
-    let detail = match selector {
-        Some(selector) => format!("`{selector}` is no CSS selector the page parses: {message}"),
-        None => format!("invalid locator pattern: {message}"),
-    };
-    CallError::protocol(ProtocolFailure::InvalidParams, detail)
-}
-
 /// What the guard's fill of a picked value answered.
 #[derive(Deserialize)]
 struct ValueSet {
@@ -1148,7 +1132,7 @@ pub(crate) async fn wait(
                 return Err(mismatched(&value));
             }
             Seen::Invalid { selector, message } => {
-                return Err(unparsed(selector.as_deref(), &message));
+                return Err(locator::unparsed(selector.as_deref(), &message));
             }
             waiting @ Seen::Waiting { .. } => last = waiting,
         }

@@ -153,17 +153,42 @@ impl OnTask {
     }
 
     fn click_locator(&mut self, selector: &str, steps: &Value) -> Value {
+        self.call_locator("locator.click", selector, steps, &json!({}))
+    }
+
+    fn call_locator(
+        &mut self,
+        method: &str,
+        selector: &str,
+        steps: &Value,
+        extra: &Value,
+    ) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut params = json!({
+            "locator": {
+                "page_id": self.page,
+                "selector": selector,
+                "steps": steps,
+            }
+        });
+        if let Some(map) = extra.as_object() {
+            for (key, value) in map {
+                params[key] = value.clone();
+            }
+        }
+        self.engine.ask(id, method, &params)
+    }
+
+    fn evaluate_page(&mut self, function: &str) -> Value {
         let id = self.next_id;
         self.next_id += 1;
         self.engine.ask(
             id,
-            "locator.click",
+            "page.evaluate",
             &json!({
-                "locator": {
-                    "page_id": self.page,
-                    "selector": selector,
-                    "steps": steps,
-                }
+                "page_id": self.page,
+                "function": function,
             }),
         )
     }
@@ -511,7 +536,7 @@ fn a_composed_locator_clicks_the_matching_element() {
     );
 }
 
-/// Composed locator steps (`and`, `or`, `filter` with text/regex/has/has_not/visible,
+/// Composed locator steps (`and`, `or`, `filter` with text/regex/has/visible,
 /// `first`, `last`, negative `nth`, and nested `locator`) resolve in the engine as
 /// ADR 0085 specifies and click the target element (#2329).
 /// Covers: operation:locator.click
@@ -577,6 +602,252 @@ fn a_composed_locator_chain_resolves_and_clicks_the_target(
         (&clicked["result"], &verdict["outcome"]),
         (&json!({}), &json!("verified")),
         "clicked={clicked} verdict={verdict}"
+    );
+}
+
+/// Composed locators work across non-click operations (`locator.evaluate_all`,
+/// `locator.wait_for`, `locator.wait_for_count`), honor `filter.has_not`,
+/// pre-validate malformed nested selectors/regexes even when `current` is empty
+/// or short-circuited, preserve document order across open shadow roots, and
+/// collect `<slot>` text in slot order without unslotted light-DOM text (#2329).
+/// Covers: operation:locator.evaluate_all, operation:locator.wait_for, operation:locator.wait_for_count, operation:locator.click, error:pattern_unsupported
+#[test]
+fn composed_locators_cover_waits_evaluate_all_has_not_validation_and_shadow_dom() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let mut page = OnTask::open(
+        &env,
+        &cache,
+        &proving_ground,
+        "actionability/34",
+        Surface::SdkTypescript,
+        5_000,
+    );
+
+    assert_composed_waits_and_has_not(&mut page);
+    assert_composed_prevalidation_and_regex(&mut page);
+    assert_composed_shadow_dom_order_and_slots(&mut page);
+    page.finish();
+}
+
+fn assert_composed_waits_and_has_not(page: &mut OnTask) {
+    // filter.has_not + locator.evaluate_all excludes #second-a (which has .badge).
+    let has_not = page.call_locator(
+        "locator.evaluate_all",
+        "li",
+        &json!([
+            {
+                "kind": "filter",
+                "has_text": "Second",
+                "visible": true,
+                "has_not": { "selector": ".badge" },
+            }
+        ]),
+        &json!({ "function": "(els) => els.map((el) => el.id)" }),
+    );
+    assert_eq!(has_not["result"]["value"], json!(["second-b"]), "{has_not}");
+
+    // Composed locator.wait_for (visible) and locator.wait_for_count.
+    let waited = page.call_locator(
+        "locator.wait_for",
+        "li",
+        &json!([
+            {
+                "kind": "filter",
+                "has_text": "Second",
+                "has": { "selector": ".badge" },
+            }
+        ]),
+        &json!({ "state": "visible" }),
+    );
+    assert_eq!(waited["result"], json!({}), "{waited}");
+
+    let counted = page.call_locator(
+        "locator.wait_for_count",
+        "li",
+        &json!([{ "kind": "filter", "has_text": "Second", "visible": true }]),
+        &json!({ "count": { "min": 2, "max": 2 } }),
+    );
+    assert_eq!(counted["result"]["count"], json!(2), "{counted}");
+}
+
+fn assert_composed_prevalidation_and_regex(page: &mut OnTask) {
+    // F3: invalid nested CSS fails immediately with invalid_params even when
+    // current is empty or an earlier filter predicate short-circuits.
+    let empty_has_invalid = json!([{ "kind": "filter", "has": { "selector": "div >> span" } }]);
+    let short_circuit_has_not = json!([
+        {
+            "kind": "filter",
+            "has_text": "no-such-text",
+            "has_not": { "selector": "div >> span" },
+        }
+    ]);
+    let empty_nested_invalid =
+        json!([{ "kind": "locator", "locator": { "selector": "div >> span" } }]);
+    for (method, selector, steps, extra) in [
+        ("locator.click", "#absent", &empty_has_invalid, json!({})),
+        (
+            "locator.wait_for",
+            "#absent",
+            &empty_has_invalid,
+            json!({ "state": "detached" }),
+        ),
+        (
+            "locator.evaluate_all",
+            "#absent",
+            &empty_has_invalid,
+            json!({ "function": "(els) => els.length" }),
+        ),
+        (
+            "locator.evaluate_all",
+            "li",
+            &short_circuit_has_not,
+            json!({ "function": "(els) => els.length" }),
+        ),
+        (
+            "locator.evaluate_all",
+            "#absent",
+            &empty_nested_invalid,
+            json!({ "function": "(els) => els.length" }),
+        ),
+    ] {
+        let reply = page.call_locator(method, selector, steps, &extra);
+        assert_eq!(
+            reply["error"]["data"]["code"],
+            json!("invalid_params"),
+            "expected invalid_params for {method} on {selector} {steps}: {reply}"
+        );
+    }
+
+    // F4: ADR 0081 regex syntax & flag enforcement.
+    let lookaround = page.call_locator(
+        "locator.evaluate_all",
+        "li",
+        &json!([{ "kind": "filter", "has_text": { "pattern": "(?=Second)" } }]),
+        &json!({ "function": "(els) => els.length" }),
+    );
+    assert_eq!(
+        lookaround["error"]["data"]["code"],
+        json!("pattern_unsupported"),
+        "{lookaround}"
+    );
+    let sticky = page.call_locator(
+        "locator.evaluate_all",
+        "li",
+        &json!([{ "kind": "filter", "has_text": { "pattern": "Second", "flags": "y" } }]),
+        &json!({ "function": "(els) => els.length" }),
+    );
+    assert_eq!(
+        sticky["error"]["data"]["code"],
+        json!("invalid_params"),
+        "{sticky}"
+    );
+}
+
+fn assert_composed_shadow_dom_order_and_slots(page: &mut OnTask) {
+    // F7 & F8: shadow-DOM document order and <slot> text ordering without unslotted text.
+    let injected = page.evaluate_page(
+        r#"() => {
+            const wrap = document.createElement('div');
+            wrap.id = 'shadow-wrap';
+            const host = document.createElement('div');
+            host.id = 'sh-host';
+            const shadow = host.attachShadow({ mode: 'open' });
+            const inShadow = document.createElement('button');
+            inShadow.id = 'in-shadow';
+            inShadow.textContent = 'Shadow';
+            shadow.appendChild(inShadow);
+            const inLight = document.createElement('button');
+            inLight.id = 'in-light';
+            inLight.textContent = 'Light';
+            wrap.append(host, inLight);
+
+            const slotHost = document.createElement('div');
+            slotHost.id = 'slot-host';
+            const unslotted = document.createElement('span');
+            unslotted.textContent = 'UnslottedSecret';
+            const slotted = document.createElement('span');
+            slotted.slot = 'mid';
+            slotted.textContent = 'Middle';
+            slotHost.append(unslotted, slotted);
+            const slotShadow = slotHost.attachShadow({ mode: 'open' });
+            slotShadow.innerHTML = '<span>Prefix </span><slot name="mid">Fallback</slot><span> Suffix</span>';
+
+            document.body.append(wrap, slotHost);
+            return true;
+        }"#,
+    );
+    assert_eq!(injected["result"]["value"], json!(true), "{injected}");
+
+    let order = page.call_locator(
+        "locator.evaluate_all",
+        "#shadow-wrap",
+        &json!([{ "kind": "locator", "locator": { "selector": "button" } }]),
+        &json!({ "function": "(els) => els.map((el) => el.id)" }),
+    );
+    assert_eq!(
+        order["result"]["value"],
+        json!(["in-shadow", "in-light"]),
+        "{order}"
+    );
+
+    let first_direct = page.call_locator(
+        "locator.evaluate_all",
+        "#shadow-wrap button, #in-shadow",
+        &json!([{ "kind": "first" }]),
+        &json!({ "function": "(els) => els.map((el) => el.id)" }),
+    );
+    let first_via_or = page.call_locator(
+        "locator.evaluate_all",
+        "#absent",
+        &json!([
+            { "kind": "or", "locator": { "selector": "#shadow-wrap button, #in-shadow" } },
+            { "kind": "first" },
+        ]),
+        &json!({ "function": "(els) => els.map((el) => el.id)" }),
+    );
+    assert_eq!(
+        (
+            &first_direct["result"]["value"],
+            &first_via_or["result"]["value"]
+        ),
+        (&json!(["in-shadow"]), &json!(["in-shadow"])),
+        "direct={first_direct} or={first_via_or}"
+    );
+
+    let slot_ordered = page.call_locator(
+        "locator.evaluate_all",
+        "#slot-host",
+        &json!([{ "kind": "filter", "has_text": "Prefix Middle Suffix" }]),
+        &json!({ "function": "(els) => els.map((el) => el.id)" }),
+    );
+    assert_eq!(
+        slot_ordered["result"]["value"],
+        json!(["slot-host"]),
+        "{slot_ordered}"
+    );
+    let slot_unslotted = page.call_locator(
+        "locator.evaluate_all",
+        "#slot-host",
+        &json!([{ "kind": "filter", "has_text": "UnslottedSecret" }]),
+        &json!({ "function": "(els) => els.map((el) => el.id)" }),
+    );
+    assert_eq!(
+        slot_unslotted["result"]["value"],
+        json!([]),
+        "{slot_unslotted}"
+    );
+    let slot_fallback = page.call_locator(
+        "locator.evaluate_all",
+        "#slot-host",
+        &json!([{ "kind": "filter", "has_text": "Fallback" }]),
+        &json!({ "function": "(els) => els.map((el) => el.id)" }),
+    );
+    assert_eq!(
+        slot_fallback["result"]["value"],
+        json!([]),
+        "{slot_fallback}"
     );
 }
 

@@ -325,7 +325,7 @@ fn refused_text(error: &regex_syntax::ast::Error) -> &str {
 
 /// The construct of a regular expression the `regex` crate's parser
 /// refused, and how the message names it.
-fn construct_of(error: &regex_syntax::Error) -> (PatternConstruct, String) {
+pub(crate) fn construct_of(error: &regex_syntax::Error) -> (PatternConstruct, String) {
     match error {
         regex_syntax::Error::Parse(error) => match error.kind() {
             regex_syntax::ast::ErrorKind::UnsupportedLookAround => (

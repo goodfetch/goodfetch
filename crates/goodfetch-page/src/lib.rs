@@ -43,7 +43,7 @@ pub mod kept_tree;
 mod lending;
 #[cfg(test)]
 mod live_run;
-mod locator;
+pub mod locator;
 pub mod noindex;
 mod page_children;
 mod page_events;

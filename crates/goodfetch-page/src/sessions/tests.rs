@@ -590,7 +590,8 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
         // prompt the runner found on its document, still to be judged,
         // which belong to its browser-page part.
         let (sess, frame) = (&first.driver.session().0, first.driver.main_frame());
-        first.owner.worlds().keep_guard(sess, frame, 7, 0);
+        let (_, generation) = first.owner.worlds().guard(sess, frame);
+        first.owner.worlds().keep_guard(sess, frame, 7, generation);
         first.owner.consent_walls().detected();
         let before = *commands.borrow();
         let next = sessions

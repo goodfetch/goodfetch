@@ -65,7 +65,20 @@ impl Reads {
         let session = self.cdp.session().0.as_str();
         let worlds = self.cdp.worlds();
 
-        if let (Some(context), _) = worlds.guard(session, frame) {
+        let mut last_gone = None;
+        for _ in 0..2 {
+            let (kept, generation) = worlds.guard(session, frame);
+            let context = if let Some(context) = kept {
+                context
+            } else {
+                work.count(Row::PageReadCommands);
+                work.count(Row::PageReadDocumentWorlds);
+                let made = self.cdp.guard_world(frame).await?;
+                if worlds.keep_guard(session, frame, made, generation) {
+                    work.count(Row::PageReadWorldCreations);
+                }
+                made
+            };
             work.count(Row::PageReadCommands);
             match self
                 .cdp
@@ -75,24 +88,12 @@ impl Reads {
                 Ok(value) => return Ok(value.unwrap_or(None)),
                 Err(not_taken) if not_taken.context_gone() => {
                     worlds.forget_guard(session, frame, context);
+                    last_gone = Some(not_taken);
                 }
                 Err(not_taken) => return Err(not_taken),
             }
         }
-
-        let (_, generation) = worlds.guard(session, frame);
-        work.count(Row::PageReadCommands);
-        work.count(Row::PageReadDocumentWorlds);
-        let made = self.cdp.guard_world(frame).await?;
-        if worlds.keep_guard(session, frame, made, generation) {
-            work.count(Row::PageReadWorldCreations);
-        }
-        work.count(Row::PageReadCommands);
-        Ok(self
-            .cdp
-            .call_in_world(made, function, argument)
-            .await?
-            .unwrap_or(None))
+        Err(last_gone.expect("invariant: loop exits only after recording ContextGone"))
     }
 
     /// Calls `function` with `argument` in the guard's isolated world of the

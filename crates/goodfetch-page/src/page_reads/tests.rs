@@ -575,3 +575,126 @@ fn in_process_subframe_detach_drops_only_that_subframes_world() {
         connection.await;
     });
 }
+
+/// When `call_in_world` hits `ContextGone` after a concurrent reader has
+/// already refreshed the frame's world, `Reads::in_frame` reuses that
+/// refreshed world without sending a redundant `Page.createIsolatedWorld`.
+#[test]
+fn context_gone_reuses_concurrently_refreshed_world_without_recreating() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let cdp = CdpPage::of(&driver);
+        let reads = Reads::of(cdp.clone());
+        let mut browser = FakeBrowser::default();
+
+        // Seed context 1 in `PageWorlds`, then drop it in the browser while
+        // simulating a concurrent reader refreshing the cache with context 42
+        // as soon as the stale `call_in_world(1)` is sent.
+        assert_eq!(
+            drive(
+                &mut played,
+                &mut connection,
+                reads.in_frame(replay::FRAME, "function(){return 1;}", Value::Null),
+                &mut browser,
+            )
+            .await
+            .expect("initial read"),
+            Some(json!(1))
+        );
+        browser.dropped_contexts.insert(1);
+        let worlds = driver.worlds().clone();
+
+        let outcome = {
+            let read = reads.in_frame(replay::FRAME, "function(){return 2;}", Value::Null);
+            tokio::pin!(read);
+            let mut refreshed = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    outcome = &mut read => break outcome,
+                    () = &mut connection => panic!("scripted page connection ended early"),
+                    command = played.command() => {
+                        if !refreshed && command["method"] == "Runtime.callFunctionOn" {
+                            // Concurrent reader navigated and cached context 42 before
+                            // this read's `ContextGone` reply is processed.
+                            worlds.frame_navigated(replay::SESSION, replay::FRAME);
+                            let (_, generation) = worlds.guard(replay::SESSION, replay::FRAME);
+                            worlds.keep_guard(replay::SESSION, replay::FRAME, 42, generation);
+                            refreshed = true;
+                        }
+                        let reply = browser.handle(&command);
+                        played.send(&[reply]).await;
+                    }
+                }
+            }
+        };
+
+        assert_eq!(
+            outcome.expect("retry uses refreshed world"),
+            Some(json!(42))
+        );
+        assert_eq!(
+            browser.created.len(),
+            1,
+            "must not send a redundant Page.createIsolatedWorld: {:?}",
+            browser.created
+        );
+        assert_eq!(cdp.work().read(Row::PageReadDocumentWorlds), 1);
+        assert_eq!(cdp.work().read(Row::PageReadWorldCreations), 0);
+        assert_eq!(
+            driver.worlds().guard(replay::SESSION, replay::FRAME).0,
+            Some(42)
+        );
+
+        drop((reads, cdp, driver, played));
+        connection.await;
+    });
+}
+
+/// When the retry attempt in `Reads::in_frame` also hits `ContextGone`, the
+/// newly created dead context is forgotten rather than left cached.
+#[test]
+fn context_gone_on_retry_forgets_newly_created_world() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let reads = Reads::of(CdpPage::of(&driver));
+        let mut browser = FakeBrowser::default();
+
+        // First read caches context 1.
+        assert_eq!(
+            drive(
+                &mut played,
+                &mut connection,
+                reads.in_frame(replay::FRAME, "function(){return 1;}", Value::Null),
+                &mut browser,
+            )
+            .await
+            .expect("initial read"),
+            Some(json!(1))
+        );
+
+        // Drop both context 1 (kept) and context 2 (recreated on retry).
+        browser.dropped_contexts.insert(1);
+        browser.dropped_contexts.insert(2);
+
+        let err = drive(
+            &mut played,
+            &mut connection,
+            reads.in_frame(replay::FRAME, "function(){return 2;}", Value::Null),
+            &mut browser,
+        )
+        .await
+        .expect_err("retry ContextGone should propagate");
+        assert!(err.context_gone());
+        assert_eq!(
+            driver.worlds().guard(replay::SESSION, replay::FRAME).0,
+            None,
+            "dead retry context must not remain cached in PageWorlds"
+        );
+
+        drop((reads, driver, played));
+        connection.await;
+    });
+}

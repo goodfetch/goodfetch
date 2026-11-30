@@ -26,7 +26,7 @@ use url::Url;
 pub(crate) struct Overrides {
     pub(crate) url: Option<String>,
     pub(crate) method: Option<String>,
-    pub(crate) headers: Option<BTreeMap<String, String>>,
+    pub(crate) headers: Option<Vec<(String, String)>>,
     /// Headers whose values come from Secret placeholders, resolved at step 7
     /// only on their bound domains (ADR 0092, ticket #733).
     pub(crate) secret_headers: Option<BTreeMap<String, SecretHeader>>,
@@ -236,7 +236,7 @@ fn send_on_with(
     let headers = if signed.is_some() || additions.send_gpc_header {
         Some(added_entries(paused, additions.send_gpc_header, signed))
     } else {
-        paused.overrides.headers.as_ref().map(entries)
+        paused.overrides.headers.as_deref().map(ordered_entries)
     };
     // Step 8: the network.
     Ok(Sent::Continue(ContinueRequest {
@@ -301,6 +301,17 @@ fn added_entries(
 
 /// Headers as the browser takes them.
 pub(crate) fn entries(headers: &BTreeMap<String, String>) -> Vec<Header> {
+    headers
+        .iter()
+        .map(|(name, value)| Header {
+            name: name.clone(),
+            value: value.clone(),
+        })
+        .collect()
+}
+
+/// Ordered headers as the browser takes them.
+fn ordered_entries(headers: &[(String, String)]) -> Vec<Header> {
     headers
         .iter()
         .map(|(name, value)| Header {

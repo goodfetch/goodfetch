@@ -923,6 +923,12 @@ impl RequestLog {
         self.line_now(SERVICE_WORKER_REQUEST, request);
     }
 
+    /// Records a note of the engine's own named `name` with `data`, without
+    /// waiting, as [`Self::record_now`] records a line.
+    pub fn note_now(&self, name: &str, data: &impl Serialize) {
+        self.line_now(name, data);
+    }
+
     /// Records the line `name` with its `data` as [`Self::record_now`]
     /// says.
     fn line_now(&self, name: &str, data: &impl Serialize) {

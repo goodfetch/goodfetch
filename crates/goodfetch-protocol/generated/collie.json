@@ -23641,6 +23641,60 @@
       "description": "What a call past its deadline waited for, as `deadline_exceeded` names\nit: a value of a type both Products share, open as ADR 0099 has such\ntypes, so Foxhound adds its own (`goodfetch_protocol::foxhound`'s) and a\nreader keeps one it does not know. Each of Collie's values is an\nassociated constant.",
       "type": "string"
     },
+    "WaitingForAdmission": {
+      "description": "Payload of `governor.waiting_for_admission` (ADR 0040, FQ107): emitted when\na page-opening call waits on the Resource governor's admission under load so\nClients can distinguish governor throttling from a hang.",
+      "properties": {
+        "in_use": {
+          "arrived_in": "0.1",
+          "description": "Admissions of `work_kind` currently in use across the engine.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "level": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GovernorLevel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The Resource governor's current pressure level, once sampled."
+        },
+        "pressure_source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PressureSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "What holds the governor above `normal`, if any."
+        },
+        "target": {
+          "arrived_in": "0.1",
+          "description": "Current admission target for `work_kind`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "work_kind": {
+          "$ref": "#/$defs/WorkKind",
+          "arrived_in": "0.1",
+          "description": "The kind of work waiting for admission (such as `browser_page`)."
+        }
+      },
+      "required": [
+        "work_kind",
+        "in_use",
+        "target"
+      ],
+      "type": "object"
+    },
     "WallDomainDenied": {
       "description": "What `needs_you.deny_wall_domain` answers.",
       "properties": {
@@ -23977,6 +24031,26 @@
         "to"
       ],
       "type": "object"
+    },
+    "WorkKind": {
+      "description": "A kind of work the governor admits, each with its own floor and ceiling\n(ADR 0040).",
+      "oneOf": [
+        {
+          "const": "http",
+          "description": "An HTTP or discovered-API fetch, held mainly by CPU.",
+          "type": "string"
+        },
+        {
+          "const": "browser_page",
+          "description": "An open browser page, held mainly by memory.",
+          "type": "string"
+        },
+        {
+          "const": "model_call",
+          "description": "A model call, held mainly by its provider's rate limits.",
+          "type": "string"
+        }
+      ]
     },
     "World": {
       "description": "Where a page function runs (ADR 0085).",
@@ -26552,6 +26626,18 @@
     },
     {
       "arrived_in": "0.1",
+      "class": "telemetry",
+      "deprecated": null,
+      "description": "A call opening a browser page is waiting for the engine's Resource governor to admit it under load, so the Client can distinguish governor throttling from a hang (ADR 0040).",
+      "name": "governor.waiting_for_admission",
+      "payload": {
+        "$ref": "#/$defs/WaitingForAdmission"
+      },
+      "product": "collie",
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
       "class": "lossless",
       "deprecated": null,
       "description": "A Group member lost contact with its Lead Daemon or regained it (ADR 0055). Readiness on `/readyz` stays ready while the Lead Daemon is unreachable; live Runs keep spending held Slices until they need a new one.",
@@ -27244,6 +27330,7 @@
             "cache_file_opens",
             "cache_lookups",
             "calls",
+            "charset_refetches",
             "check_commands",
             "click_commands",
             "commands",
@@ -37703,7 +37790,7 @@
       "clearable": true,
       "default": null,
       "deprecated": null,
-      "description": "The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`.",
+      "description": "The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text; or `{ off: true }` to switch the Page check off, built-in detector included. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. With `{ off: true }`, no Page check runs, pages are delivered unchecked, `session.page_check` is listed in `weakened`, and a crawl's Verdict is `needs_review` with a reason naming this key. Set at a Run, a connection or a Session's own `settings`.",
       "fixed_for_run": false,
       "name": "session.page_check",
       "product": "collie",
@@ -37719,7 +37806,7 @@
       ],
       "value": {
         "additionalProperties": false,
-        "description": "What `session.page_check` holds (ADR 0092): the Session's login page\nand its expected page, each optional. Without a login page no page is\njudged a login page; without an expected page every other page passes.",
+        "description": "What `session.page_check` holds (ADR 0092; ADR 0023): the Session's login\npage and its expected page, each optional, or `off: true` to switch the\nPage check off (built-in detector included). Without a login page no page\nis judged a login page; without an expected page every other page passes.",
         "properties": {
           "expected_page": {
             "anyOf": [
@@ -37948,12 +38035,17 @@
             ],
             "arrived_in": "0.1",
             "description": "The page a site shows instead of the expected page once the\nSession's login is lost."
+          },
+          "off": {
+            "arrived_in": "0.1",
+            "description": "Switches the Page check off, built-in detector included (ADR 0023;\nissue 3107). Cannot be combined with `login_page` or `expected_page`.",
+            "type": "boolean"
           }
         },
         "type": "object"
       },
       "weakening": null,
-      "weakens": false
+      "weakens": true
     },
     {
       "arrived_in": "0.1",

@@ -640,7 +640,7 @@ impl Pages {
             read: browser_fetch::BodyRead::Whole,
             placeholders: None,
         };
-        let engine_page = self
+        let mut engine_page = self
             .sessions
             .engine_page(&page.session, &page.driver.value(), EngineWork::Request)
             .await
@@ -651,7 +651,8 @@ impl Pages {
                     RejudgeError::StepFailed(e.to_string())
                 }
             })?;
-        let fetched = browser_fetch::send(engine_page.driver(), &steps, &request).await;
+        let (driver, document_continued) = engine_page.fetch_parts();
+        let fetched = browser_fetch::send(driver, document_continued, &steps, &request).await;
         engine_page.close().await;
         let fetched = fetched
             .map_err(|e| RejudgeError::StepFailed(format!("refresh request failed: {e}")))?;

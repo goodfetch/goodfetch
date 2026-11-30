@@ -258,9 +258,11 @@ fn keeps_the_answer(depth: usize, limit: u64) -> bool {
     capture.on_response(
         &ObservedResponse {
             page_id: &page_id,
+            request_id: "req-1",
             url: "http://t.test/api",
             body_length: body.len(),
             status: 200,
+            status_text: "OK",
             headers: &headers,
             from_service_worker: false,
         },

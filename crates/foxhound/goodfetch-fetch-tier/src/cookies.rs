@@ -19,12 +19,14 @@ use std::sync::Arc;
 
 use crate::sync::Mutex;
 
-use cookie_store::{Cookie, CookieStore, RawCookie};
+use cookie_store::{Cookie, RawCookie};
+use goodfetch_engine::clock::Clock;
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::page::SessionId;
 use url::Url;
 
 use crate::driver::{Hop, Reuse, Sending, Sent, Transport};
+use crate::headers::Headers;
 
 /// The longest `Set-Cookie` value kept, in bytes: RFC 6265bis's limit on a
 /// cookie's name and value, which browsers apply.
@@ -34,14 +36,39 @@ const MAX_SIZE: usize = 4096;
 /// is of this order.
 const MAX_COOKIES: usize = 3000;
 
-/// One Session's cookie jar.
-#[derive(Default)]
-pub(crate) struct Jar(Mutex<CookieStore>);
+/// Uniquely identifies one stored cookie in a jar: `(domain, path, name)`.
+type CookieKey = (String, String, String);
 
+/// A stored cookie together with its expiry time (UTC nanoseconds since the
+/// Unix epoch), judged exclusively against the Run's [`Clock`] rather than
+/// `cookie_store`'s internal system clock (ADR 0059; issue 2537).
+struct Stored {
+    cookie: Cookie<'static>,
+    /// `None` for a session cookie; `Some(at)` for a persistent cookie whose
+    /// expiry is `at` (expired when `at <= now`).
+    expires_nanos: Option<i128>,
+}
+
+impl Stored {
+    fn is_expired(&self, now_nanos: i128) -> bool {
+        self.expires_nanos.is_some_and(|at| at <= now_nanos)
+    }
+}
+
+/// One Session's cookie jar, reading time solely through its [`Clock`].
+pub(crate) struct Jar {
+    clock: Clock,
+    cookies: Mutex<BTreeMap<CookieKey, Stored>>,
+}
+
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "Debug reports only the cookie count, never secrets or clock details (STYLE.md, secrets)"
+)]
 impl fmt::Debug for Jar {
     /// How many cookies it holds, never one of them (STYLE.md, secrets).
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let held = self.0.lock().iter_any().count();
+        let held = self.cookies.lock().len();
         formatter
             .debug_struct("Jar")
             .field("cookies", &held)
@@ -50,19 +77,28 @@ impl fmt::Debug for Jar {
 }
 
 impl Jar {
+    /// An empty jar reading time on `clock`.
+    pub(crate) fn new(clock: Clock) -> Self {
+        Self {
+            clock,
+            cookies: Mutex::new(BTreeMap::new()),
+        }
+    }
+
     /// The `Cookie` header a request to `url` carries: the jar's cookies
-    /// that match it, those of the longest path first, then by name; none
-    /// when none matches.
+    /// that match it and have not expired on [`Self::clock`], those of the
+    /// longest path first, then by name; none when none matches.
     pub(crate) fn cookie(&self, url: &Url) -> Option<String> {
-        let jar = self.0.lock();
+        let now = now_nanos(&self.clock);
+        let jar = self.cookies.lock();
         let mut matching: Vec<(usize, &str, &str)> = jar
-            .matches(url)
-            .into_iter()
-            .map(|cookie| {
+            .values()
+            .filter(|stored| !stored.is_expired(now) && stored.cookie.matches(url))
+            .map(|stored| {
                 (
-                    cookie.path().map_or(0, str::len),
-                    cookie.name(),
-                    cookie.value(),
+                    stored.cookie.path().map_or(0, str::len),
+                    stored.cookie.name(),
+                    stored.cookie.value(),
                 )
             })
             .collect();
@@ -76,22 +112,20 @@ impl Jar {
         (!pairs.is_empty()).then(|| pairs.join("; "))
     }
 
-    /// Keeps the cookies the answer from `url` sets in `headers`, names
-    /// in lowercase: one a browser would refuse is dropped.
-    pub(crate) fn keep(&self, url: &Url, headers: &[(String, String)]) {
-        let set = headers
-            .iter()
-            .filter(|(name, _)| name == "set-cookie")
-            .map(|(_, value)| value);
-        let mut jar = self.0.lock();
-        for value in set {
+    /// Keeps the cookies the answer from `url` sets in `headers`: one a
+    /// browser would refuse is dropped, and every `Max-Age` or `Expires`
+    /// check reads [`Self::clock`].
+    pub(crate) fn keep(&self, url: &Url, headers: &Headers) {
+        let now = now_nanos(&self.clock);
+        let mut jar = self.cookies.lock();
+        for value in headers.all("set-cookie") {
             if value.len() > MAX_SIZE {
                 continue;
             }
-            let Ok(mut cookie) = RawCookie::parse(value.as_str()) else {
+            let Ok(mut raw) = RawCookie::parse(value) else {
                 continue;
             };
-            if let Some(domain) = cookie.domain().map(|domain| {
+            if let Some(domain) = raw.domain().map(|domain| {
                 domain
                     .trim_start_matches('.')
                     .trim_end_matches('.')
@@ -105,62 +139,106 @@ impl Jar {
                 if host != Some(domain.as_str()) {
                     continue;
                 }
-                cookie.unset_domain();
+                raw.unset_domain();
             }
+            let expires_nanos = expiry_of(&raw, now);
+            // Strip Max-Age and Expires before handing to `cookie_store` so
+            // `try_from_raw_cookie` never reads the system clock for Max-Age.
+            raw.set_max_age(None);
+            raw.unset_expires();
             // A cookie the storage model refuses, such as one for another
             // domain, is no cookie.
-            let Ok(cookie) = Cookie::try_from_raw_cookie(&cookie, url) else {
+            let Ok(cookie) = Cookie::try_from_raw_cookie(&raw, url) else {
                 continue;
             };
-            if !cookie.is_expired() && !make_room(&mut jar, &cookie) {
+            let key = (
+                String::from(&cookie.domain),
+                cookie.path.to_string(),
+                cookie.name().to_owned(),
+            );
+            if expires_nanos.is_some_and(|at| at <= now) {
+                jar.remove(&key);
                 continue;
             }
-            let _ = jar.insert(cookie.into_owned(), url);
+            if !make_room(&mut jar, &key, now) {
+                continue;
+            }
+            jar.insert(
+                key,
+                Stored {
+                    cookie: cookie.into_owned(),
+                    expires_nanos,
+                },
+            );
         }
     }
 }
 
-/// Whether `jar` may take `cookie`: it holds it already, or holds fewer
-/// than [`MAX_COOKIES`] once those that expired are dropped, which a full
-/// jar does first.
-fn make_room(jar: &mut CookieStore, cookie: &Cookie<'_>) -> bool {
-    let domain = String::from(&cookie.domain);
-    if jar.contains_any(&domain, &cookie.path, cookie.name())
-        || jar.iter_any().count() < MAX_COOKIES
-    {
+/// Current wall time on `clock`, in UTC nanoseconds since the Unix epoch.
+fn now_nanos(clock: &Clock) -> i128 {
+    clock.timestamp().as_nanosecond()
+}
+
+/// Expiry time of `raw` on a clock at `now_nanos` (RFC 6265 §5.3 step 3):
+/// `Max-Age` takes precedence over `Expires`; neither means session-only.
+fn expiry_of(raw: &RawCookie<'_>, now_nanos: i128) -> Option<i128> {
+    if let Some(max_age) = raw.max_age() {
+        let delta = max_age.whole_nanoseconds();
+        return Some(if delta <= 0 {
+            i128::MIN
+        } else {
+            now_nanos.saturating_add(delta)
+        });
+    }
+    raw.expires_datetime()
+        .map(cookie_store::CookieExpiration::from)
+        .and_then(|expiration| match expiration {
+            cookie_store::CookieExpiration::AtUtc(at) => Some(at.unix_timestamp_nanos()),
+            cookie_store::CookieExpiration::SessionEnd => None,
+        })
+}
+
+/// Whether `jar` may take `key`: it holds it already, or holds fewer than
+/// [`MAX_COOKIES`] once those expired at `now_nanos` are dropped, which a
+/// full jar does first.
+fn make_room(jar: &mut BTreeMap<CookieKey, Stored>, key: &CookieKey, now_nanos: i128) -> bool {
+    if jar.contains_key(key) || jar.len() < MAX_COOKIES {
         return true;
     }
-    let expired: Vec<(String, String, String)> = jar
-        .iter_any()
-        .filter(|held| held.is_expired())
-        .map(|held| {
-            (
-                String::from(&held.domain),
-                held.path.to_string(),
-                held.name().to_owned(),
-            )
-        })
-        .collect();
-    for (domain, path, name) in &expired {
-        jar.remove(domain, path, name);
-    }
-    !expired.is_empty()
+    jar.retain(|_, stored| !stored.is_expired(now_nanos));
+    jar.len() < MAX_COOKIES
 }
 
 /// The jars of a Run's Sessions that send their HTTP themselves, each
 /// made at its Session's first hop and dropped as the Session retires.
-#[derive(Debug, Default)]
-pub(crate) struct Jars(Mutex<BTreeMap<SessionId, Arc<Jar>>>);
+#[derive(Debug)]
+pub(crate) struct Jars {
+    clock: Clock,
+    by_session: Mutex<BTreeMap<SessionId, Arc<Jar>>>,
+}
 
 impl Jars {
+    /// Empty jar table whose jars read time on `clock`.
+    pub(crate) fn new(clock: Clock) -> Self {
+        Self {
+            clock,
+            by_session: Mutex::new(BTreeMap::new()),
+        }
+    }
+
     /// The jar of `session`, empty at its first use.
     pub(crate) fn of(&self, session: &SessionId) -> Arc<Jar> {
-        Arc::clone(self.0.lock().entry(session.clone()).or_default())
+        Arc::clone(
+            self.by_session
+                .lock()
+                .entry(session.clone())
+                .or_insert_with(|| Arc::new(Jar::new(self.clock))),
+        )
     }
 
     /// Drops the jar of `session`, retired: its cookies end with it.
     pub(crate) fn forget(&self, session: &SessionId) {
-        self.0.lock().remove(session);
+        self.by_session.lock().remove(session);
     }
 }
 
@@ -189,12 +267,16 @@ impl Transport for WithJar {
         })
     }
 
-    fn presents(&self, url: &Url) -> Vec<(String, String)> {
+    fn presents(&self, url: &Url) -> Headers {
         let mut headers = self.transport.presents(url);
         if let Some(cookie) = self.jar.cookie(url) {
-            headers.push(("cookie".to_owned(), cookie));
+            headers.push("cookie", cookie);
         }
         headers
+    }
+
+    fn sign(&self, url: &Url) -> Option<goodfetch_engine::request_signing::SignedHeaders> {
+        self.transport.sign(url)
     }
 }
 

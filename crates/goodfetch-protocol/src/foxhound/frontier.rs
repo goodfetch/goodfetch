@@ -42,6 +42,7 @@ use crate::foxhound::crawl::Seed;
 use crate::jsonrpc::RequestId;
 use crate::open_value::UnknownValue;
 use crate::page::PageId;
+use crate::page::request::SecretHeader;
 use crate::run::RunId;
 
 mod links;
@@ -383,6 +384,16 @@ pub struct CrawlRequestEnqueueParams {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub headers: BTreeMap<String, String>,
+    /// Extra request headers whose values hold Secret placeholders (ADRs 0092
+    /// and 0104): resolved last at interception step 7, checked against the
+    /// request's URL on every hop that keeps them, and never exposed to Hooks,
+    /// routes, logs or a program's Fetch backend. `Authorization` is allowed
+    /// here only when its whole value is a Secret placeholder, optionally
+    /// after an auth scheme such as `Bearer `, and is dropped on every
+    /// cross-origin hop (ADR 0118).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub secret_headers: BTreeMap<String, SecretHeader>,
     /// The body it is sent with, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]

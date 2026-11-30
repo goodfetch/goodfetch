@@ -99,13 +99,14 @@ steps = []
 
 # Which of `sessions`' own modules may import which.
 [submodules.sessions]
+charset_refetch = []
 ends = ["life", "lifecycle"]
 index = []
 life = ["lifecycle"]
 lifecycle = []
 memory = ["life", "lifecycle"]
 robots_txt = []
-session_pages = ["life", "lifecycle", "robots_txt"]
+session_pages = ["charset_refetch", "life", "lifecycle", "robots_txt"]
 
 # Which of `pool`'s own modules may import which.
 [submodules.pool]

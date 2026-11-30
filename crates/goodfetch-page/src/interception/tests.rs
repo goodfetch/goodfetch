@@ -63,15 +63,19 @@ fn state_of(session: &SessionInterception, failure: Option<LeftFailure>) -> Page
         files: Mutex::new(None),
         own: Mutex::new(None),
         lists_on: false,
+        filter_lists_off: AtomicBool::new(false),
         lists_version: None,
         scriptlets: None,
         retrying: AtomicBool::new(false),
         navigation_cache_hit: AtomicBool::new(false),
         lists_blocked: std::sync::atomic::AtomicU64::new(0),
+        lists_blocked_wall: std::sync::atomic::AtomicU64::new(0),
+        removed_fields: std::sync::atomic::AtomicU16::new(0),
         learned: Arc::new(Learned::default()),
         hook_blocked: Mutex::new(Vec::new()),
         has_hook_blocks: AtomicBool::new(false),
         on_document: None,
+        charset_refetch: None,
         bodies: crate::page_events::PageBodies::default(),
         discovery: Mutex::new(None),
         caching: None,
@@ -344,7 +348,7 @@ fn an_identified_session_signs_a_request_in_place_of_the_signature_it_carried() 
 #[test]
 fn a_routes_headers_are_signed_in_place_of_the_requests() {
     let overrides = steps::Overrides {
-        headers: Some([("X-Route".to_owned(), "1".to_owned())].into()),
+        headers: Some(vec![("X-Route".to_owned(), "1".to_owned())]),
         ..steps::Overrides::default()
     };
 

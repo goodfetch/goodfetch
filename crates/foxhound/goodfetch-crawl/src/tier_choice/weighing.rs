@@ -19,11 +19,14 @@ use goodfetch_protocol::foxhound::crawl::PushedRecord;
 use icu_normalizer::ComposingNormalizerBorrowed;
 use serde_json::Value;
 
-/// What one run of a sample staged, as the weighing reads it.
+/// What one run of a sample staged, as the weighing reads it without
+/// cloning its Records (issue 1637).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StagedRun<'a> {
-    /// The Records it staged: those it pushed, then those its answer held.
-    pub(crate) records: &'a [PushedRecord],
+    /// The Records it pushed while its handler ran.
+    pub(crate) pushed: &'a [PushedRecord],
+    /// The Records its handler's answer held.
+    pub(crate) answered: &'a [PushedRecord],
     /// The Frontier identities of the requests it staged.
     pub(crate) enqueues: &'a BTreeSet<String>,
     /// The URL of the document it ended on, when it names one.
@@ -43,7 +46,8 @@ pub(crate) fn weigh(
     same_url(cheaper.ended_at, browser.ended_at)
         && same_encoding(cheaper.encoding, browser.encoding)
         && cheaper.enqueues == browser.enqueues
-        && canonical(cheaper.records, removed) == canonical(browser.records, removed)
+        && canonical(cheaper.pushed, cheaper.answered, removed)
+            == canonical(browser.pushed, browser.answered, removed)
 }
 
 /// Whether two runs read their documents alike (ADR 0119): names compare
@@ -69,10 +73,16 @@ fn same_url(cheaper: Option<&str>, browser: Option<&str>) -> bool {
     }
 }
 
-/// `records` as a multiset of canonical texts, sorted.
-fn canonical(records: &[PushedRecord], removed: &BTreeSet<String>) -> Vec<String> {
-    let mut texts: Vec<String> = records
+/// `pushed` and `answered` as a multiset of canonical texts, sorted,
+/// reading each slice in place without concatenating or cloning Records.
+fn canonical(
+    pushed: &[PushedRecord],
+    answered: &[PushedRecord],
+    removed: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut texts: Vec<String> = pushed
         .iter()
+        .chain(answered.iter())
         .map(|record| {
             let mut data = record.data.value();
             if let Value::Object(fields) = &mut data {

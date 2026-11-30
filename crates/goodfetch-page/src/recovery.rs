@@ -287,10 +287,12 @@ pub(crate) async fn detect(
     plan: DetectionPlan<'_>,
 ) -> Result<NavigationRead, CallError> {
     let (in_document, check_password): (Vec<&PageMatch>, bool) = match &judging.checking.declared {
+        Some(declared) if declared.check.off => (Vec::new(), false),
         Some(declared) => {
             let PageCheck {
                 login_page,
                 expected_page,
+                ..
             } = &declared.check;
             let matches = [login_page.as_ref(), expected_page.as_ref()]
                 .into_iter()
@@ -369,6 +371,12 @@ pub(crate) async fn judge_with_read(
     detected: NavigationRead,
 ) -> Result<(), CallError> {
     let verdict = match &judging.checking.declared {
+        Some(declared) if declared.check.off => {
+            if let Some(wall) = detected.read.wall.as_ref() {
+                observe_detected_wall(judging, response, wall).await;
+            }
+            Ok(())
+        }
         Some(declared) => by_page_check(judging, declared, response, detected).await,
         None => by_built_in(judging, response, detected).await,
     };
@@ -386,6 +394,7 @@ async fn by_page_check(
     let PageCheck {
         login_page,
         expected_page,
+        ..
     } = &declared.check;
     let mut asked = 0;
     let work = judging.run.identity.metrics().counted_work();

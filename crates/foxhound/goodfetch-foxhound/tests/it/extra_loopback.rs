@@ -451,3 +451,70 @@ fn a_crawl_whose_blocks_retire_sessions_drops_closed_local_transports_and_bounds
         "events={events:?}\nreport={report}"
     );
 }
+
+/// A crawl on the `light_browser` tier with `egress.local_addresses` set sends
+/// every upstream connection of the bridge from that address (issue 1657).
+///
+/// Covers: story:5-108, story:5-120, setting:egress.local_addresses, setting:fetch.tier
+#[test]
+#[expect(
+    clippy::doc_markdown,
+    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
+)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "sync test setup removes Chrome from the test's cache so forced light_browser runs directly"
+)]
+fn a_light_browser_crawl_sends_every_bridge_connection_from_the_sessions_local_address() {
+    let env = TestEnv::new();
+    let cache = goodfetch_test_support::browser_cache_with_lightpanda(&env)
+        .expect("Playwright's Chrome for Testing and the tests' Lightpanda are installed");
+    for entry in std::fs::read_dir(cache.join("browser")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().and_then(|name| name.to_str()) != Some("lightpanda") {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = attached_with(&env, None, |command| {
+        command.env(BROWSERS_PATH_VARIABLE, &cache);
+    });
+    let host = "tiers.test";
+    let settings = json!({
+        "fetch": { "tier": "light_browser", "light_browser": true },
+        "site_preferences": { "respect_robots_txt": false },
+        "network": { "resolve": { host: [proving_ground.address().ip().to_string()] } },
+        "egress": {
+            "private_ranges": [host],
+            "local_addresses": ["127.0.0.2"],
+        },
+    });
+    let seeds = [json!({
+        "url": proving_ground.url(host, "/tiers/scripted"),
+        "label": "page",
+    })];
+
+    let finished = crawl_with(
+        &mut engine,
+        "light-local-address",
+        &seeds,
+        &settings,
+        &mut |_, _| json!({ "result": { "records": [{ "dataset": "pages", "data": { "ok": true } }] } }),
+    );
+    let observations = proving_ground.observations().unwrap();
+    assert!(engine.finished());
+
+    let seen: Vec<IpAddr> = sources(&observations, |request| request.host.starts_with(host));
+    assert!(
+        !seen.is_empty(),
+        "expected bridge connections to {host}, got none"
+    );
+    assert_eq!(
+        (
+            &finished["result"]["lifecycle"],
+            seen.iter().copied().collect::<BTreeSet<_>>()
+        ),
+        (&json!("finished"), BTreeSet::from([ip("127.0.0.2")])),
+        "sources={seen:?}"
+    );
+}

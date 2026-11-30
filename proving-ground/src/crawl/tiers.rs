@@ -32,6 +32,11 @@
 //!   where the browser paints and `alpha 0` in a browser without pixels,
 //!   such as Lightpanda's light engine, so the light-browser tier's sample
 //!   differs from Chrome's there (ADR 0020).
+//! - `/cross-host-refused`: a page whose script fetches the Proving ground's
+//!   watched target on loopback (`http://<target>/cross-host`, a refused
+//!   cross-host address) and writes the outcome into `p.fetch-result`, so a
+//!   light-browser bridge test proves the fetch is refused with no
+//!   connection reaching the target while the page itself is served (#1776).
 //!
 //! - `/scroll/<n>`, `/cursor/<n>` and `/signed/<n>`: infinite lists, each
 //!   a shell whose script loads its items from a JSON API under `/api/`
@@ -139,6 +144,20 @@ context.fillStyle = "#000";
 context.fillRect(0, 0, 2, 2);
 document.querySelector(".painted").textContent = "alpha " + context.getImageData(0, 0, 1, 1).data[3];
 "##;
+
+/// The script of `/cross-host-refused`: fetches the watched target on loopback
+/// and writes the outcome into `p.fetch-result` (#1776).
+const CROSS_HOST_REFUSED_SCRIPT: &str = r#"const result = document.querySelector(".fetch-result");
+fetch(result.dataset.target)
+  .then((response) =>
+    response.text().then((body) => {
+      result.textContent = ("status " + response.status + " " + body.trim()).trim();
+    })
+  )
+  .catch(() => {
+    result.textContent = "refused";
+  });
+"#;
 
 /// The pages of the sample comparison's cases (spec #579): a listing whose
 /// links only its script adds, one that a script moves to a static
@@ -382,6 +401,31 @@ pub(super) fn respond(visit: &Visit<'_>, state: &State) -> Page {
     }
     if path == "/routes" {
         return Page::ok(document("routes", ROUTES));
+    }
+    if path == "/cross-host-refused" {
+        let target = visit
+            .observations
+            .network_fixtures()
+            .and_then(|fixtures| {
+                fixtures
+                    .get("target")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| {
+                let port = visit
+                    .request
+                    .authority
+                    .rsplit_once(':')
+                    .map_or("80", |(_, port)| port);
+                format!("127.0.0.1:{port}")
+            });
+        return Page::ok(document(
+            "cross-host-refused",
+            &format!(
+                "<h1>cross-host-refused</h1>\n<p class=\"fetch-result\" data-target=\"http://{target}/cross-host\"></p>\n<script>\n{CROSS_HOST_REFUSED_SCRIPT}</script>\n"
+            ),
+        ));
     }
     let scripted = |kind: &str, number: u64| match kind {
         "products" => Some(false),

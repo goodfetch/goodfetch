@@ -233,3 +233,58 @@ fn a_hook_declared_at_a_stage_this_reader_knows_reads() {
 
     assert_eq!(declared.stage, CrawlHookStage::BeforeRequest);
 }
+
+#[test]
+fn crawl_secret_headers_allow_authorization_placeholder_and_refuse_other_forbidden_headers() {
+    use super::is_allowed_crawl_secret_header;
+    use crate::page::request::SecretHeader;
+
+    let bearer = SecretHeader::Value {
+        placeholder: "api_token".to_owned(),
+        prefix: Some("Bearer ".to_owned()),
+    };
+    let bare = SecretHeader::Value {
+        placeholder: "api_token".to_owned(),
+        prefix: None,
+    };
+    let empty_prefix = SecretHeader::Value {
+        placeholder: "api_token".to_owned(),
+        prefix: Some(String::new()),
+    };
+    let bad_prefix = SecretHeader::Value {
+        placeholder: "api_token".to_owned(),
+        prefix: Some("Bearer literal ".to_owned()),
+    };
+    let no_space = SecretHeader::Value {
+        placeholder: "api_token".to_owned(),
+        prefix: Some("Bearer".to_owned()),
+    };
+    let basic = SecretHeader::Basic {
+        username: "user".to_owned(),
+        placeholder: "api_token".to_owned(),
+    };
+
+    assert!(is_allowed_crawl_secret_header("Authorization", &bearer));
+    assert!(is_allowed_crawl_secret_header("authorization", &bare));
+    assert!(is_allowed_crawl_secret_header(
+        "Authorization",
+        &empty_prefix
+    ));
+    assert!(is_allowed_crawl_secret_header("X-Api-Key", &bearer));
+    assert!(!is_allowed_crawl_secret_header(
+        "Authorization",
+        &bad_prefix
+    ));
+    assert!(!is_allowed_crawl_secret_header("Authorization", &no_space));
+    assert!(!is_allowed_crawl_secret_header("Authorization", &basic));
+    assert!(!is_allowed_crawl_secret_header("Cookie", &bare));
+    assert!(!is_allowed_crawl_secret_header("Host", &bare));
+    assert!(!is_allowed_crawl_secret_header(
+        "Proxy-Authorization",
+        &bearer
+    ));
+    assert!(!is_allowed_crawl_secret_header(
+        "X-HTTP-Method-Override",
+        &bare
+    ));
+}

@@ -5481,51 +5481,6 @@ class RequestId(RootModel[int | str]):
     """A request's id, which its reply carries back."""
 
 
-class RequestSeed(BaseModel):
-    """
-    One request a crawl starts from (ADR 0093): a URL, the Label that picks
-    its handler and its Payload, and how it is sent and identified.
-    """
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    body: HttpBody | None = None
-    """The body it is sent with, if any."""
-    forefront: bool | None = None
-    """
-    Whether it goes ahead of every request its domain holds pending,
-    whatever their priority, as Crawlee's `forefront` (ADR 0005): of two
-    such requests, the later goes first; `false` by default.
-    """
-    headers: dict[str, str] | None = None
-    """
-    Extra request headers sent with the request (ADR 0093). Forbidden
-    headers (`Host`, `Cookie`, `Authorization`, `Proxy-*`, method
-    overrides; ADR 0033) are refused with `header_forbidden`.
-    """
-    key: str | None = None
-    """
-    Its identity in the Frontier, declared by the program in place of
-    its method, its URL's key and its body's hash: a canonicalization
-    of the program's own, which always wins (ADR 0005).
-    """
-    label: str
-    """Its Label."""
-    method: HttpMethod | None = None
-    """The method it is sent with: `GET` by default."""
-    payload: Any | None = None
-    """The data the program attaches for its handler."""
-    priority: int | None = None
-    """
-    Its priority among the requests of its domain: higher goes first,
-    and a priority never orders requests of different domains (ADR
-    0004); 0 by default.
-    """
-    url: str
-    """Its URL."""
-
-
 class Resource(StrEnum):
     """A resource the governor can run out of (ADR 0122)."""
 
@@ -8741,6 +8696,20 @@ class WidenedPermission(BaseModel):
     """The new wider value."""
 
 
+class WorkKind(StrEnum):
+    """
+    A kind of work the governor admits, each with its own floor and ceiling
+    (ADR 0040).
+    """
+
+    http = "http"
+    """An HTTP or discovered-API fetch, held mainly by CPU."""
+    browser_page = "browser_page"
+    """An open browser page, held mainly by memory."""
+    model_call = "model_call"
+    """A model call, held mainly by its provider's rate limits."""
+
+
 class World(StrEnum):
     """Where a page function runs (ADR 0085)."""
 
@@ -11866,6 +11835,61 @@ class RefetchDomainRemoved(BaseModel):
     """
 
 
+class RequestSeed(BaseModel):
+    """
+    One request a crawl starts from (ADR 0093): a URL, the Label that picks
+    its handler and its Payload, and how it is sent and identified.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    body: HttpBody | None = None
+    """The body it is sent with, if any."""
+    forefront: bool | None = None
+    """
+    Whether it goes ahead of every request its domain holds pending,
+    whatever their priority, as Crawlee's `forefront` (ADR 0005): of two
+    such requests, the later goes first; `false` by default.
+    """
+    headers: dict[str, str] | None = None
+    """
+    Extra request headers sent with the request (ADR 0093). Forbidden
+    headers (`Host`, `Cookie`, `Authorization`, `Proxy-*`, method
+    overrides; ADR 0033) are refused with `header_forbidden`.
+    """
+    key: str | None = None
+    """
+    Its identity in the Frontier, declared by the program in place of
+    its method, its URL's key and its body's hash: a canonicalization
+    of the program's own, which always wins (ADR 0005).
+    """
+    label: str
+    """Its Label."""
+    method: HttpMethod | None = None
+    """The method it is sent with: `GET` by default."""
+    payload: Any | None = None
+    """The data the program attaches for its handler."""
+    priority: int | None = None
+    """
+    Its priority among the requests of its domain: higher goes first,
+    and a priority never orders requests of different domains (ADR
+    0004); 0 by default.
+    """
+    secret_headers: dict[str, SecretHeader] | None = None
+    """
+    Extra request headers whose values hold Secret placeholders (ADRs 0092
+    and 0104): resolved last at interception step 7, checked against the
+    request's URL on every hop that keeps them, and never exposed to Hooks,
+    routes, logs or a program's Fetch backend. `Authorization` is allowed
+    here only when its whole value is a Secret placeholder, optionally
+    after an auth scheme such as `Bearer `, and is dropped on every
+    cross-origin hop (ADR 0118).
+    """
+    url: str
+    """Its URL."""
+
+
 class ResponseOrigin1(BaseModel):
     """The Response cache (ADR 0046)."""
 
@@ -12987,6 +13011,28 @@ class WaitForFunctionParams(BaseModel):
     """
     world: World | None = None
     """Where it runs; the main world when absent."""
+
+
+class WaitingForAdmission(BaseModel):
+    """
+    Payload of `governor.waiting_for_admission` (ADR 0040, FQ107): emitted when
+    a page-opening call waits on the Resource governor's admission under load so
+    Clients can distinguish governor throttling from a hang.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    in_use: Annotated[int, Field(ge=0)]
+    """Admissions of `work_kind` currently in use across the engine."""
+    level: GovernorLevel | None = None
+    """The Resource governor's current pressure level, once sampled."""
+    pressure_source: PressureSource | None = None
+    """What holds the governor above `normal`, if any."""
+    target: Annotated[int, Field(ge=0)]
+    """Current admission target for `work_kind`."""
+    work_kind: WorkKind
+    """The kind of work waiting for admission (such as `browser_page`)."""
 
 
 class WebhookInvalidDetails(BaseModel):

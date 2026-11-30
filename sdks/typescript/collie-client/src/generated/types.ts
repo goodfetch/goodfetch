@@ -2571,6 +2571,14 @@ export type ValueInvalidReason =
   | "value_not_json"
   | "value_schema";
 /**
+ * A kind of work the governor admits, each with its own floor and ceiling
+ * (ADR 0040).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "WorkKind".
+ */
+export type WorkKind = "http" | "browser_page" | "model_call";
+/**
  * Why a call is no verified delivery.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -12228,6 +12236,18 @@ export interface RequestSeed {
    */
   priority?: number;
   /**
+   * Extra request headers whose values hold Secret placeholders (ADRs 0092
+   * and 0104): resolved last at interception step 7, checked against the
+   * request's URL on every hop that keeps them, and never exposed to Hooks,
+   * routes, logs or a program's Fetch backend. `Authorization` is allowed
+   * here only when its whole value is a Secret placeholder, optionally
+   * after an auth scheme such as `Bearer `, and is dropped on every
+   * cross-origin hop (ADR 0118).
+   */
+  secretHeaders?: {
+    [k: string]: SecretHeader;
+  };
+  /**
    * Its URL.
    */
   url: string;
@@ -15576,6 +15596,36 @@ export interface WaitForUrlParams {
    * absent. A change within the document waits for none.
    */
   waitUntil?: LoadState | null;
+}
+/**
+ * Payload of `governor.waiting_for_admission` (ADR 0040, FQ107): emitted when
+ * a page-opening call waits on the Resource governor's admission under load so
+ * Clients can distinguish governor throttling from a hang.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "WaitingForAdmission".
+ */
+export interface WaitingForAdmission {
+  /**
+   * Admissions of `work_kind` currently in use across the engine.
+   */
+  inUse: number;
+  /**
+   * The Resource governor's current pressure level, once sampled.
+   */
+  level?: GovernorLevel | null;
+  /**
+   * What holds the governor above `normal`, if any.
+   */
+  pressureSource?: PressureSource | null;
+  /**
+   * Current admission target for `work_kind`.
+   */
+  target: number;
+  /**
+   * The kind of work waiting for admission (such as `browser_page`).
+   */
+  workKind: WorkKind;
 }
 /**
  * What `needs_you.deny_wall_domain` answers.

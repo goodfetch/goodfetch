@@ -317,6 +317,7 @@ async fn session_ended(params: Value, context: CallContext) -> Result<Value, Cal
         _ => Opener::Pool {
             address_ordinal: None,
             proxy_kind: None,
+            local_cdp: None,
         },
     };
     let position = sessions

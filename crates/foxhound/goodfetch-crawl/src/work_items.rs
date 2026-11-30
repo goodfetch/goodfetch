@@ -41,6 +41,7 @@ use goodfetch_frontier::{
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::crawl::{CrawlRequest, Seed, SitemapSeed, SyndicationSeed};
 use goodfetch_protocol::foxhound::frontier::{Enqueued, HttpBody, HttpMethod, NotAddedReason};
+use goodfetch_protocol::foxhound::hook::is_allowed_crawl_secret_header;
 use goodfetch_protocol::foxhound::outcomes::{
     AttemptError, CrawlRequestOutcome, DatasetRecords, Ending, NotAddedAtCommit, NothingCommitted,
     OutcomeKind, OutcomeRequest, SkipReason,
@@ -53,6 +54,7 @@ use goodfetch_protocol::hook::{
     HEADER_FORBIDDEN, HeaderForbiddenDetails, is_forbidden_request_header,
 };
 use goodfetch_protocol::page::read::{TransformProvenance, UnreadField};
+use goodfetch_protocol::page::request::SecretHeader;
 use rusqlite::{Connection, OptionalExtension as _};
 use serde_json::{Map, Value};
 
@@ -69,6 +71,7 @@ pub(crate) const TABLES: RunStateTables = RunStateTables {
             url TEXT NOT NULL,
             method TEXT NOT NULL,
             headers TEXT,
+            secret_headers TEXT,
             body BLOB,
             label TEXT NOT NULL,
             depth INTEGER NOT NULL,
@@ -202,6 +205,9 @@ pub(crate) struct Leased {
     /// Optional initial revisit interval hint in milliseconds (e.g. from a
     /// sitemap `<changefreq>` when `revisit.site_hints.changefreq` is enabled).
     pub(crate) initial_interval_ms: Option<u64>,
+    /// Extra request headers carrying Secret placeholders from the seed or
+    /// enqueue (ADRs 0092 and 0104): placeholders only, never resolved values.
+    pub(crate) secret_headers: BTreeMap<String, SecretHeader>,
 }
 
 impl Leased {
@@ -409,6 +415,9 @@ pub(crate) struct Adding<'a> {
     pub(crate) method: &'a HttpMethod,
     /// Extra request headers sent with the request, if any.
     pub(crate) headers: Option<&'a BTreeMap<String, String>>,
+    /// Extra request headers carrying Secret placeholders, if any (ADRs 0092
+    /// and 0104).
+    pub(crate) secret_headers: Option<&'a BTreeMap<String, SecretHeader>>,
     /// The body it is sent with, if any.
     pub(crate) body: Option<&'a HttpBody>,
     /// Its Label.
@@ -427,7 +436,7 @@ pub(crate) struct Adding<'a> {
 }
 
 /// Whether `byte` is an RFC 9110 / RFC 7230 HTTP header name token byte (`tchar`).
-fn is_http_token_byte(byte: u8) -> bool {
+pub(crate) fn is_http_token_byte(byte: u8) -> bool {
     matches!(
         byte,
         b'!' | b'#'
@@ -477,6 +486,77 @@ pub(crate) fn check_request_headers(headers: &BTreeMap<String, String>) -> Resul
             ));
         }
         hostile_input::check_header_value(name, value).map_err(|invalid| invalid.error())?;
+    }
+    Ok(())
+}
+
+/// Checks `secret_headers` on a seed or enqueue (ADRs 0033, 0092 and 0104):
+/// refuses invalid HTTP header names, case-insensitive duplicates or overlap
+/// with `plain_headers` (`invalid_params`), CR/LF/NUL characters
+/// (`header_value_invalid`), and forbidden headers other than `Authorization`
+/// carrying a Secret placeholder optionally after an auth scheme
+/// (`header_forbidden`).
+///
+/// # Errors
+///
+/// `header_value_invalid`, `invalid_params`, or `header_forbidden`.
+pub(crate) fn check_request_secret_headers(
+    plain_headers: &BTreeMap<String, String>,
+    secret_headers: &BTreeMap<String, SecretHeader>,
+) -> Result<(), CallError> {
+    let mut seen: Vec<&str> = Vec::with_capacity(secret_headers.len());
+    for (name, header) in secret_headers {
+        hostile_input::check_header_value(name, name).map_err(|invalid| invalid.error())?;
+        if name.is_empty() || !name.bytes().all(is_http_token_byte) {
+            return Err(CallError::protocol(
+                goodfetch_protocol::jsonrpc::ProtocolFailure::InvalidParams,
+                format!("The header name `{name}` is not a valid HTTP header token."),
+            ));
+        }
+        if seen
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(name))
+        {
+            return Err(CallError::protocol(
+                goodfetch_protocol::jsonrpc::ProtocolFailure::InvalidParams,
+                format!("The header `{name}` is named twice in `secret_headers`."),
+            ));
+        }
+        if plain_headers
+            .keys()
+            .any(|plain| plain.eq_ignore_ascii_case(name))
+        {
+            return Err(CallError::protocol(
+                goodfetch_protocol::jsonrpc::ProtocolFailure::InvalidParams,
+                format!(
+                    "The header `{name}` cannot appear in both `headers` and `secret_headers`."
+                ),
+            ));
+        }
+        if !is_allowed_crawl_secret_header(name, header) {
+            return Err(CallError::new(
+                &HEADER_FORBIDDEN,
+                format!(
+                    "The header `{name}` is forbidden on a crawl request: only `Authorization` with a Secret placeholder value (optionally after an auth scheme such as `Bearer `) is allowed."
+                ),
+                &HeaderForbiddenDetails { name: name.clone() },
+            ));
+        }
+        match header {
+            SecretHeader::Value {
+                prefix: Some(prefix),
+                ..
+            } => {
+                hostile_input::check_header_value(name, prefix)
+                    .map_err(|invalid| invalid.error())?;
+            }
+            SecretHeader::Basic { username, .. } => {
+                hostile_input::check_header_value(name, username)
+                    .map_err(|invalid| invalid.error())?;
+            }
+            SecretHeader::Value { prefix: None, .. } => {}
+        }
+        seen.push(name);
     }
     Ok(())
 }
@@ -546,6 +626,7 @@ fn from_sitemap<'a>(adding: sitemap::Adding<'a>, hints: &SitemapHintPolicy) -> A
     Adding {
         method: &GET,
         headers: None,
+        secret_headers: None,
         body: None,
         label,
         payload: None,
@@ -613,6 +694,7 @@ pub(crate) fn check_seed(
     match &mut seed {
         Seed::Request(request) => {
             check_request_headers(&request.headers)?;
+            check_request_secret_headers(&request.headers, &request.secret_headers)?;
             let payload = request
                 .payload
                 .take()
@@ -869,6 +951,7 @@ pub(crate) fn admit_seeds(
             let adding = Adding {
                 method: &seed.method,
                 headers: (!seed.headers.is_empty()).then_some(&seed.headers),
+                secret_headers: (!seed.secret_headers.is_empty()).then_some(&seed.secret_headers),
                 body: seed.body.as_ref(),
                 label: &seed.label,
                 payload: checked.payload.as_ref(),
@@ -1184,6 +1267,7 @@ impl Coming<'_> {
             entering: self.entering.depth,
             method: self.adding.method.clone(),
             headers: self.adding.headers.cloned().unwrap_or_default(),
+            secret_headers: self.adding.secret_headers.cloned().unwrap_or_default(),
             body: self.adding.body.cloned(),
             label: self.adding.label.to_owned(),
             payload: self.adding.payload.cloned(),
@@ -1232,6 +1316,7 @@ pub(crate) struct Request {
     entering: u32,
     method: HttpMethod,
     headers: BTreeMap<String, String>,
+    secret_headers: BTreeMap<String, SecretHeader>,
     body: Option<HttpBody>,
     label: String,
     payload: Option<Arc<Payload>>,
@@ -1280,6 +1365,8 @@ impl Decided {
                     adding: Adding {
                         method: &request.method,
                         headers: (!request.headers.is_empty()).then_some(&request.headers),
+                        secret_headers: (!request.secret_headers.is_empty())
+                            .then_some(&request.secret_headers),
                         body: request.body.as_ref(),
                         label: &request.label,
                         payload: request.payload.as_ref(),
@@ -1555,17 +1642,24 @@ pub(crate) fn add(
         .map(serde_json::to_string)
         .transpose()
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    let secret_headers = adding
+        .secret_headers
+        .filter(|headers| !headers.is_empty())
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     let initial_interval_ms = adding
         .initial_interval_ms
         .map(|ms| i64::try_from(ms).unwrap_or(i64::MAX));
     let id: String = connection.prepare_cached("INSERT INTO work_items
-             (id, position, url, method, headers, body, label, depth, status, attempts, retried_from, lease_epoch, priority, forefront, domain_key, initial_interval_ms)
-         VALUES (CAST(?1 AS TEXT), ?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', 0, 0, 0, ?8, CASE WHEN ?9 THEN ?1 END, ?10, ?11)
+             (id, position, url, method, headers, secret_headers, body, label, depth, status, attempts, retried_from, lease_epoch, priority, forefront, domain_key, initial_interval_ms)
+         VALUES (CAST(?1 AS TEXT), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', 0, 0, 0, ?9, CASE WHEN ?10 THEN ?1 END, ?11, ?12)
          RETURNING id").and_then(|mut cached| cached.query_row((
             position,
             url.as_str(),
             adding.method.as_str(),
             headers.as_deref(),
+            secret_headers.as_deref(),
             adding.body.map(HttpBody::bytes),
             adding.label,
             adding.depth,
@@ -1748,7 +1842,7 @@ pub(crate) fn lease(connection: &Connection, ids: &[String]) -> rusqlite::Result
     let mut statement = connection.prepare_cached("UPDATE work_items SET status = 'leased', attempts = attempts + 1, lease_epoch = lease_epoch + 1
          WHERE id = ?1 AND status = 'pending'
          RETURNING id, url, label, attempts, lease_epoch, domain_key, priority, position,
-             forefront IS NOT NULL, method, body, attempts - retried_from, headers, initial_interval_ms")?;
+             forefront IS NOT NULL, method, body, attempts - retried_from, headers, initial_interval_ms, secret_headers")?;
     leased_rows(connection, &mut statement, ids)
 }
 
@@ -1758,7 +1852,7 @@ pub(crate) fn lease(connection: &Connection, ids: &[String]) -> rusqlite::Result
 pub(crate) fn leasable(connection: &Connection, ids: &[String]) -> rusqlite::Result<Vec<Leased>> {
     let mut statement = connection.prepare_cached(
         "SELECT id, url, label, attempts + 1, lease_epoch + 1, domain_key, priority, position,
-             forefront IS NOT NULL, method, body, attempts + 1 - retried_from, headers, initial_interval_ms
+             forefront IS NOT NULL, method, body, attempts + 1 - retried_from, headers, initial_interval_ms, secret_headers
          FROM work_items WHERE id = ?1 AND status = 'pending'",
     )?;
     leased_rows(connection, &mut statement, ids)
@@ -1793,7 +1887,7 @@ pub(crate) fn leasable_revisits(
     let mut statement = connection.prepare_cached(
         "SELECT w.id, w.url, w.label, w.attempts + 1, w.lease_epoch + 1, w.domain_key,
                 w.priority, w.position, w.forefront IS NOT NULL, w.method, w.body, 1, w.headers,
-                w.initial_interval_ms
+                w.initial_interval_ms, w.secret_headers
          FROM work_items w
          WHERE w.id = ?1 AND w.status IN ('succeeded', 'failed', 'unchanged')",
     )?;
@@ -1952,6 +2046,18 @@ fn leased_rows(
                     initial_interval_ms: row
                         .get::<_, Option<i64>>(13)?
                         .and_then(|v| u64::try_from(v).ok()),
+                    secret_headers: row
+                        .get::<_, Option<String>>(14)?
+                        .map(|json| serde_json::from_str(&json))
+                        .transpose()
+                        .map_err(|error| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                14,
+                                rusqlite::types::Type::Text,
+                                Box::new(error),
+                            )
+                        })?
+                        .unwrap_or_default(),
                 })
             })
             .optional()?;
@@ -3206,6 +3312,7 @@ pub(crate) fn install_domain_handoff(
         let adding = Adding {
             method: &item.method,
             headers: None,
+            secret_headers: None,
             body: item.body.as_ref(),
             label: &item.label,
             payload: payload_checked.as_ref(),

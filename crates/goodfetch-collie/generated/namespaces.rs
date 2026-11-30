@@ -152,6 +152,12 @@
         product: Product::Foxhound,
     },
     Namespace {
+        name: "crawl_request",
+        spelled: "crawl-request",
+        about: "Calls the catalog's `crawl_request` operations",
+        product: Product::Foxhound,
+    },
+    Namespace {
         name: "dataset",
         spelled: "dataset",
         about: "Calls the catalog's `dataset` operations",

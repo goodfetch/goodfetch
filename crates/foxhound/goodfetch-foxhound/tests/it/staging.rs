@@ -1,9 +1,13 @@
 //! What an attempt staged, on Foxhound's executable over stdio (spec
-//! #581's seam: the protocol; ADRs 0093 and 0103): the enqueues, the seeds
-//! added through the handler's `ctx.run` and the Key-value store writes
-//! made through it are staged with the attempt and commit with its Records,
-//! or are discarded with them, so a failed attempt leaves no stray link,
-//! seed or key, and the retried attempt's commit is the one that counts.
+//! #581's seam: the protocol; ADRs 0093, 0103 and 0106): the enqueues, the
+//! seeds added through the handler's `ctx.run`, the Records pushed through
+//! `crawl_request.push` and the Key-value store writes made through it are
+//! staged with the attempt and commit together, or are discarded together,
+//! so a failed attempt leaves no stray link, seed, Record or key, and the
+//! retried attempt's commit is the one that counts. Between `effect.open`
+//! and `effect.close` of an attempt, every call that would stage an output
+//! with that attempt fails with `effect_staging_refused`, and after
+//! `effect.close` the same calls stage and commit as before.
 #![expect(
     clippy::doc_markdown,
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
@@ -13,7 +17,7 @@ use goodfetch_test_client::HomeLayout;
 use goodfetch_test_support::{ProvingGround, TestEnv};
 use serde_json::{Value, json};
 
-use crate::frontier::{Inside, added, crawl_declaring, crawl_under};
+use crate::frontier::{Inside, added, crawl_declaring, crawl_under, enqueue_params};
 use crate::run_file;
 use crate::site::Site;
 
@@ -354,6 +358,289 @@ fn an_escalated_attempts_first_run_leaves_none_of_what_it_staged() {
                 ("browser".to_owned(), added("3", &from("browser"))),
             ],
             vec![feed.clone(), from("browser")],
+        )
+    );
+}
+
+/// Each committed Record the run file holds, in Dataset and number order.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+)]
+fn records(env: &TestEnv, run_id: &str) -> Vec<(String, Value)> {
+    run_file(env, run_id)
+        .prepare("SELECT dataset, data FROM records ORDER BY dataset, number")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                serde_json::from_str(&row.get::<_, String>(1)?).unwrap(),
+            ))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Opens a declared Effect `key` through the attempt `handle` gave and
+/// returns its Effect journal entry.
+fn open_effect(inside: &mut Inside<'_>, handle: &Value, key: &str) -> String {
+    let opened = inside.call(
+        "effect.open",
+        &json!({
+            "run_id": handle["run_id"],
+            "key": key,
+            "attempt": attempt_of(handle),
+        }),
+    );
+    assert_eq!(opened["result"]["answer"], json!("perform"), "{opened}");
+    opened["result"]["entry"].as_str().unwrap().to_owned()
+}
+
+/// Closes the declared Effect `entry` with `outcome` and returns its result.
+fn close_effect(inside: &mut Inside<'_>, handle: &Value, entry: &str, outcome: &Value) -> Value {
+    let closed = inside.call(
+        "effect.close",
+        &json!({
+            "run_id": handle["run_id"],
+            "entry": entry,
+            "outcome": outcome,
+        }),
+    );
+    closed["result"].clone()
+}
+
+/// The Error code, retryable flag and presence of `fix` on a refused reply.
+fn refused_in_effect(reply: &Value) -> Value {
+    let data = &reply["error"]["data"];
+    json!({
+        "code": data["code"],
+        "retryable": data["retryable"],
+        "has_fix": data["fix"].as_str().is_some_and(|fix| !fix.is_empty()),
+    })
+}
+
+/// Issues the four attempt-scoped staging calls — `crawl_request.enqueue`,
+/// `run.add_seed` naming the attempt, `crawl_request.push`, and
+/// `key_value_store.set` through the attempt — tagged with `suffix`.
+fn stage_four(site: &Site, inside: &mut Inside<'_>, handle: &Value, suffix: &str) -> Vec<Value> {
+    let run_id = &handle["run_id"];
+    let attempt = attempt_of(handle);
+    let enqueued = inside.call(
+        "crawl_request.enqueue",
+        &enqueue_params(handle, &site.page(&format!("/{suffix}-link")), "page"),
+    );
+    let seeded = inside.call(
+        "run.add_seed",
+        &json!({
+            "run_id": run_id,
+            "seed": { "url": site.page(&format!("/{suffix}-seed")), "label": "page" },
+            "attempt": attempt,
+        }),
+    );
+    let pushed = inside.call(
+        "crawl_request.push",
+        &json!({
+            "run_id": run_id,
+            "crawl_request_id": handle["crawl_request"]["id"],
+            "lease_epoch": handle["lease_epoch"],
+            "dataset": "pages",
+            "records": [{ "from": suffix }],
+        }),
+    );
+    let set = inside.call(
+        "key_value_store.set",
+        &json!({
+            "run_id": run_id,
+            "key": suffix,
+            "value": suffix,
+            "attempt": attempt,
+        }),
+    );
+    vec![enqueued, seeded, pushed, set]
+}
+
+/// Between `effect.open` and `effect.close` of an attempt on Foxhound's
+/// executable, `crawl_request.enqueue`, `run.add_seed` naming that attempt,
+/// `crawl_request.push` and `key_value_store.set` through the attempt each
+/// fail with `effect_staging_refused` (naming a `fix` and not retryable)
+/// and commit nothing; after `effect.close`, the same four calls stage and
+/// commit with the attempt as before (ADR 0106).
+///
+/// Covers: story:6-237, error:effect_staging_refused, operation:effect.open, operation:effect.close, operation:crawl_request.enqueue, operation:run.add_seed, operation:crawl_request.push, operation:key_value_store.set
+#[test]
+fn staging_inside_a_declared_effects_body_is_refused_and_commits_after_effect_close() {
+    let env = TestEnv::new();
+    let site = Site::start(&env);
+    let seed = site.page("/a");
+    let mut engine = site.engine(&env);
+    let mut inside_refusals = Vec::new();
+    let mut after_answers = Vec::new();
+    let mut closed_judged = Value::Null;
+    let mut handled = Vec::new();
+
+    crawl_under(
+        &mut engine,
+        "effect-staging",
+        &[json!({ "url": seed, "label": "page" })],
+        &json!({}),
+        &mut |inside, handle| {
+            handled.push(handle["crawl_request"]["url"].clone());
+            if handle["crawl_request"]["url"] != seed {
+                return json!({ "result": { "records": [] } });
+            }
+            let entry = open_effect(inside, handle, "order");
+            inside_refusals = stage_four(&site, inside, handle, "inside")
+                .iter()
+                .map(refused_in_effect)
+                .collect();
+            let closed = close_effect(
+                inside,
+                handle,
+                &entry,
+                &json!({ "ended": "returned", "output": { "order": 1 } }),
+            );
+            closed_judged = closed["judged"].clone();
+            after_answers = stage_four(&site, inside, handle, "after")
+                .iter()
+                .map(answer_of)
+                .collect();
+            json!({ "result": { "records": [] } })
+        },
+    );
+    assert!(engine.finished());
+
+    let refused = json!({
+        "code": "effect_staging_refused",
+        "retryable": false,
+        "has_fix": true,
+    });
+    assert_eq!(
+        (
+            closed_judged,
+            inside_refusals,
+            after_answers,
+            handled,
+            work_items(&env, "effect-staging"),
+            records(&env, "effect-staging"),
+            keys(&env, "effect-staging"),
+        ),
+        (
+            json!("done"),
+            vec![refused.clone(), refused.clone(), refused.clone(), refused],
+            vec![
+                added("2", &site.page("/after-link")),
+                added("3", &site.page("/after-seed")),
+                json!({}),
+                json!({}),
+            ],
+            vec![
+                json!(seed),
+                json!(site.page("/after-link")),
+                json!(site.page("/after-seed")),
+            ],
+            vec![
+                seed.clone(),
+                site.page("/after-link"),
+                site.page("/after-seed"),
+            ],
+            vec![("pages".to_owned(), json!({ "from": "after" }))],
+            vec![("after".to_owned(), "\"after\"".to_owned())],
+        )
+    );
+}
+
+/// Nested declared Effects keep attempt staging refused after the inner
+/// `effect.close` until the outer `effect.close` ends (including when the
+/// outer body threw), refusing `crawl_request.enqueue`,
+/// `key_value_store.set_bytes` and `key_value_store.delete` through the
+/// attempt while the outer body is open and leaving prior staged writes
+/// intact (ADR 0106).
+///
+/// Covers: story:6-237, error:effect_staging_refused, operation:effect.open, operation:effect.close, operation:crawl_request.enqueue, operation:key_value_store.set, operation:key_value_store.set_bytes, operation:key_value_store.delete
+#[test]
+fn nested_effect_keeps_staging_refused_until_outer_effect_closes() {
+    let env = TestEnv::new();
+    let site = Site::start(&env);
+    let seed = site.page("/a");
+    let mut engine = site.engine(&env);
+    let mut still_inside_refusals = Vec::new();
+    let mut outer_judged = Value::Null;
+    let mut after_enqueue = Value::Null;
+
+    crawl_under(
+        &mut engine,
+        "nested-effect",
+        &[json!({ "url": seed, "label": "page" })],
+        &json!({}),
+        &mut |inside, handle| {
+            if handle["crawl_request"]["url"] != seed {
+                return json!({ "result": { "records": [] } });
+            }
+            let run_id = &handle["run_id"];
+            let attempt = attempt_of(handle);
+            let before = inside.call(
+                "key_value_store.set",
+                &json!({ "run_id": run_id, "key": "kept", "value": "yes", "attempt": attempt }),
+            );
+            assert_eq!(answer_of(&before), json!({}));
+
+            let outer = open_effect(inside, handle, "outer");
+            let inner = open_effect(inside, handle, "inner");
+            let inner_closed =
+                close_effect(inside, handle, &inner, &json!({ "ended": "returned" }));
+            assert_eq!(inner_closed["judged"], json!("done"));
+
+            let enqueued = inside.call(
+                "crawl_request.enqueue",
+                &enqueue_params(handle, &site.page("/still-inside"), "page"),
+            );
+            let set_bytes = inside.call(
+                "key_value_store.set_bytes",
+                &json!({
+                    "run_id": run_id,
+                    "key": "blob",
+                    "content": "aGVsbG8=",
+                    "content_type": "text/plain",
+                    "attempt": attempt,
+                }),
+            );
+            let deleted = inside.call(
+                "key_value_store.delete",
+                &json!({ "run_id": run_id, "key": "kept", "attempt": attempt }),
+            );
+            still_inside_refusals = [enqueued, set_bytes, deleted]
+                .iter()
+                .map(refused_in_effect)
+                .collect();
+
+            let outer_closed = close_effect(inside, handle, &outer, &json!({ "ended": "threw" }));
+            outer_judged = outer_closed["judged"].clone();
+            after_enqueue = inside.enqueue(handle, &site.page("/after-nested"), "page", None);
+            json!({ "result": { "records": [] } })
+        },
+    );
+    assert!(engine.finished());
+
+    let refused = json!({
+        "code": "effect_staging_refused",
+        "retryable": false,
+        "has_fix": true,
+    });
+    assert_eq!(
+        (
+            outer_judged,
+            still_inside_refusals,
+            after_enqueue,
+            work_items(&env, "nested-effect"),
+            keys(&env, "nested-effect"),
+        ),
+        (
+            json!("dropped"),
+            vec![refused.clone(), refused.clone(), refused],
+            added("2", &site.page("/after-nested")),
+            vec![seed.clone(), site.page("/after-nested")],
+            vec![("kept".to_owned(), "\"yes\"".to_owned())],
         )
     );
 }

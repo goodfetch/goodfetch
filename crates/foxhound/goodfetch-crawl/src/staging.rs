@@ -514,6 +514,9 @@ impl Staging {
         // Its `earlier` goes with it, so the entry's own is the one left.
         let now = positions.staged();
         match self.entries().get_mut(&key) {
+            Some(entry) if entry.effects > 0 => {
+                return Ok(Some(Err(refused_in_effect(key.borrowed()))));
+            }
             Some(entry) => {
                 entry.admitted.push(admitted);
                 Arc::make_mut(&mut entry.staged).absorb(now);

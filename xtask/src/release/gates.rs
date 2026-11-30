@@ -17,6 +17,7 @@ use crate::check::Finding;
 use crate::git;
 use crate::github::{Api, List};
 use crate::issues::Label;
+use crate::known_failures;
 use crate::quarantine;
 
 /// What `xtask features report`'s `features.json` holds that the release
@@ -43,6 +44,17 @@ pub(super) fn release(root: &Path, report: &Path) -> Result<Vec<Finding>> {
             "quarantine-not-empty",
             quarantine::LIST,
             format!("{quarantined} quarantined tests hold every release until they leave the list (ADR 0064)"),
+        ));
+    }
+    let known = known_failures::read(root)?.len();
+    if known > 0 {
+        findings.push(Finding::new(
+            "known-failures-not-empty",
+            known_failures::MANIFEST,
+            format!(
+                "{known} known failure(s) in {} hold every release (including 0.1.0) until cleared (ADR 0135)",
+                known_failures::MANIFEST
+            ),
         ));
     }
     let shown = report.display().to_string();

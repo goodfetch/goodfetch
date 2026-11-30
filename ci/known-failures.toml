@@ -1,0 +1,18 @@
+# Known-failure ratchet (ADR 0135; spec #4185, issue 4199).
+#
+# Each `[[failure]]` entry freezes a pre-existing failure captured from an
+# owner-authorized diagnostic baseline and must provide:
+#   runner      = "<nextest|vitest|playwright|pytest|...>"
+#   id          = "<test or check id>"
+#   issue       = "#<tracking issue number>"
+#   recorded_at = "YYYY-MM-DD" (or RFC 3339 timestamp)
+#   reason      = "<why it is tracked here>"
+#
+# Monotonic ratchet (`xtask floor-guard`):
+# - Removals are allowed freely with no trailer.
+# - Additions or edits fail unless authorized by a
+#   `Quality-change: ci/known-failures.toml: <reason>` commit trailer.
+# - Malformed or unlinked entries always fail unconditionally.
+#
+# Release gate (`xtask release check`):
+# - Must be empty (zero entries) before 0.1.0 and every subsequent release.

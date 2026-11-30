@@ -50,9 +50,9 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_protocol::connection::Form;
-use goodfetch_protocol::page::{PageId, SessionId};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use goodfetch_protocol::page::{LocatorStep, PageId, SessionId};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::cdp::driver::PageDriver;
 use crate::cdp::{CdpPage, HidingEvent, HidingEvents, NotTaken};
@@ -504,14 +504,14 @@ impl PageHiding {
         order: u64,
     ) -> Result<WriteResult, NotTaken> {
         // Live hiding's own work: no call's read.
-        let Some(read) = Reads::of(CdpPage::of(&self.driver))
-            .in_frame(frame, COLLECT, Value::Null)
-            .await?
-        else {
-            return Ok(WriteResult::Cleared);
-        };
-        let Ok(read) = Collected::deserialize(&read) else {
-            return Ok(WriteResult::Cleared);
+        let read = match Reads::of(CdpPage::of(&self.driver))
+            .in_frame_typed::<_, Collected>(frame, COLLECT, ())
+            .await
+        {
+            Ok(Some(read)) => read,
+            Ok(None) => return Ok(WriteResult::Cleared),
+            Err(not_taken) if not_taken.is_unreadable() => return Ok(WriteResult::Cleared),
+            Err(not_taken) => return Err(not_taken),
         };
         if !(read.url.starts_with("http://") || read.url.starts_with("https://")) {
             return Ok(WriteResult::Cleared);
@@ -669,6 +669,13 @@ impl Hidden<'_> {
         form: Form,
         operation: &str,
     ) -> Result<bool, Unanswered> {
+        #[derive(Serialize)]
+        struct HiddenBy<'a> {
+            selector: &'a str,
+            rules: &'a [&'a str],
+            #[serde(skip_serializing_if = "<[_]>::is_empty")]
+            steps: &'a [LocatorStep],
+        }
         let live = match self.live {
             Some(page) => page.applied_rules().await,
             None => Arc::from([]),
@@ -682,12 +689,17 @@ impl Hidden<'_> {
             .map(|rule| rule.selector.as_str())
             .chain(runner.iter().map(String::as_str))
             .collect();
-        let mut arg = json!({ "selector": locator.selector, "rules": rules });
-        if !locator.steps.is_empty() {
-            arg["steps"] = json!(locator.steps);
-        }
-        let answered = turn.call(&HIDDEN_BY_SCRIPT, arg).await?;
-        let hiding: Vec<String> = Vec::deserialize(&answered).unwrap_or_default();
+        let hiding: Vec<String> = turn
+            .call_if_readable(
+                &HIDDEN_BY_SCRIPT,
+                &HiddenBy {
+                    selector: locator.selector,
+                    rules: &rules,
+                    steps: locator.steps,
+                },
+            )
+            .await?
+            .unwrap_or_default();
         if hiding.is_empty() {
             return Ok(false);
         }

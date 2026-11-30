@@ -129,9 +129,9 @@ fn judged(work: &goodfetch_counted_work::CountedWork) -> [u64; 4] {
     .map(|row| work.read(row))
 }
 
-/// Every command costs the encode of its frame and one send, and with the CDP
-/// command log off, its default, nothing goes to the Run trace's writer; a
-/// typed command's params serialized first are an encode of their own (X21);
+/// Every command costs one encode straight into its framed bytes, one send,
+/// and one decode of its answer straight into its typed returns, and with the
+/// CDP command log off, its default, nothing goes to the Run trace's writer;
 /// the page a Borrowed browser opens walks no memory, as the pool never
 /// measures it. The browser sends events, and no command is left in the
 /// connection's pending map with no caller waiting for it.
@@ -148,12 +148,9 @@ fn a_session_counts_each_commands_work() {
     assert!(commands > 0, "the Session sent no command");
     assert!(events > 0, "the browser sent no event");
     assert_eq!(work.read(Row::CdpPendingOrphans), 0);
-    let encodes = work.read(Row::CdpEncodes);
-    assert!(
-        encodes > commands && encodes <= 2 * commands,
-        "{encodes} encodes over {commands} commands"
-    );
+    assert_eq!(work.read(Row::CdpEncodes), commands);
     assert_eq!(work.read(Row::CdpSends), commands);
+    assert_eq!(work.read(Row::CdpDecodes), commands);
     assert_eq!(work.read(Row::CdpLogSendsOff), 0);
     assert_eq!((pages_opened, work.read(Row::PoolWalks)), (1, 0));
     assert_eq!(work.read(Row::CdpFileOpens), 0);
@@ -242,6 +239,7 @@ fn a_session_with_no_listener_formats_no_page_events_and_a_listener_counts_only_
 /// its limit.
 #[rstest]
 #[case::sends(Row::CdpSends, 2)]
+#[case::decodes(Row::CdpDecodes, 2)]
 #[case::log_sends(Row::CdpLogSendsOff, 1)]
 #[case::file_opens(Row::CdpFileOpens, 1)]
 #[case::page_events_no_listener(Row::PageEventsNoListener, 1)]

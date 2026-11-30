@@ -50,6 +50,7 @@ struct FakeBrowser {
     dropped_contexts: BTreeSet<i64>,
     dropped_objects: BTreeSet<String>,
     runtime_enabled: bool,
+    next_call_result: Option<Value>,
 }
 
 impl FakeBrowser {
@@ -142,6 +143,8 @@ impl FakeBrowser {
                 self.called.push((session.clone(), context));
                 if self.dropped_contexts.contains(&context) {
                     Self::error_reply(command, &session, "Cannot find context with specified id")
+                } else if let Some(reply) = self.next_call_result.take() {
+                    replay::answer(command, reply)
                 } else {
                     replay::answer(
                         command,
@@ -229,7 +232,7 @@ fn reads_reuse_world_in_document_and_recreate_after_cross_document_navigation() 
         let first = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 1;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 1;}", Value::Null),
             &mut browser,
         )
         .await
@@ -237,7 +240,7 @@ fn reads_reuse_world_in_document_and_recreate_after_cross_document_navigation() 
         let second = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 2;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 2;}", Value::Null),
             &mut browser,
         )
         .await
@@ -274,7 +277,7 @@ fn reads_reuse_world_in_document_and_recreate_after_cross_document_navigation() 
         let third = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 3;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 3;}", Value::Null),
             &mut browser,
         )
         .await
@@ -282,7 +285,7 @@ fn reads_reuse_world_in_document_and_recreate_after_cross_document_navigation() 
         let fourth = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 4;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 4;}", Value::Null),
             &mut browser,
         )
         .await
@@ -327,7 +330,7 @@ fn same_document_navigation_keeps_the_frames_world() {
         let first = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 1;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 1;}", Value::Null),
             &mut browser,
         )
         .await
@@ -347,7 +350,7 @@ fn same_document_navigation_keeps_the_frames_world() {
         let second = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 2;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 2;}", Value::Null),
             &mut browser,
         )
         .await
@@ -382,7 +385,7 @@ fn dropped_context_recreates_the_world_and_still_answers() {
         let first = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 1;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 1;}", Value::Null),
             &mut browser,
         )
         .await
@@ -395,7 +398,7 @@ fn dropped_context_recreates_the_world_and_still_answers() {
         let second = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 2;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 2;}", Value::Null),
             &mut browser,
         )
         .await
@@ -405,7 +408,7 @@ fn dropped_context_recreates_the_world_and_still_answers() {
         let third = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 3;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 3;}", Value::Null),
             &mut browser,
         )
         .await
@@ -455,7 +458,7 @@ impl Harness {
         drive(
             &mut self.played,
             &mut self.connection,
-            reads.in_frame(frame, "function(){return 1;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(frame, "function(){return 1;}", Value::Null),
             &mut self.browser,
         )
         .await
@@ -616,7 +619,11 @@ fn in_process_subframe_detach_drops_only_that_subframes_world() {
             drive(
                 &mut played,
                 &mut connection,
-                reads.in_frame(replay::FRAME, "function(){return 1;}", Value::Null),
+                reads.in_frame_typed::<_, Value>(
+                    replay::FRAME,
+                    "function(){return 1;}",
+                    Value::Null
+                ),
                 &mut browser,
             )
             .await
@@ -627,7 +634,11 @@ fn in_process_subframe_detach_drops_only_that_subframes_world() {
             drive(
                 &mut played,
                 &mut connection,
-                reads.in_frame("subframe-1", "function(){return 1;}", Value::Null),
+                reads.in_frame_typed::<_, Value>(
+                    "subframe-1",
+                    "function(){return 1;}",
+                    Value::Null
+                ),
                 &mut browser,
             )
             .await
@@ -663,7 +674,11 @@ fn in_process_subframe_detach_drops_only_that_subframes_world() {
             drive(
                 &mut played,
                 &mut connection,
-                reads.in_frame(replay::FRAME, "function(){return 2;}", Value::Null),
+                reads.in_frame_typed::<_, Value>(
+                    replay::FRAME,
+                    "function(){return 2;}",
+                    Value::Null
+                ),
                 &mut browser,
             )
             .await
@@ -696,7 +711,11 @@ fn context_gone_reuses_concurrently_refreshed_world_without_recreating() {
             drive(
                 &mut played,
                 &mut connection,
-                reads.in_frame(replay::FRAME, "function(){return 1;}", Value::Null),
+                reads.in_frame_typed::<_, Value>(
+                    replay::FRAME,
+                    "function(){return 1;}",
+                    Value::Null
+                ),
                 &mut browser,
             )
             .await
@@ -707,7 +726,11 @@ fn context_gone_reuses_concurrently_refreshed_world_without_recreating() {
         let worlds = driver.worlds().clone();
 
         let outcome = {
-            let read = reads.in_frame(replay::FRAME, "function(){return 2;}", Value::Null);
+            let read = reads.in_frame_typed::<_, Value>(
+                replay::FRAME,
+                "function(){return 2;}",
+                Value::Null,
+            );
             tokio::pin!(read);
             let mut refreshed = false;
             loop {
@@ -775,7 +798,11 @@ fn context_gone_on_retry_forgets_newly_created_world() {
             drive(
                 &mut played,
                 &mut connection,
-                reads.in_frame(replay::FRAME, "function(){return 1;}", Value::Null),
+                reads.in_frame_typed::<_, Value>(
+                    replay::FRAME,
+                    "function(){return 1;}",
+                    Value::Null
+                ),
                 &mut browser,
             )
             .await
@@ -790,7 +817,7 @@ fn context_gone_on_retry_forgets_newly_created_world() {
         let err = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 2;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 2;}", Value::Null),
             &mut browser,
         )
         .await
@@ -993,6 +1020,215 @@ fn isolated_evaluate_recovers_from_stale_walker_handle_and_reuses_reinstalled() 
         );
 
         drop((reads, cdp, driver, played));
+        connection.await;
+    });
+}
+
+/// Typed page reads (`in_frame_typed`, `in_page_typed`, `in_page_if_readable`)
+/// decode `result.value` straight from the CDP frame's bytes into the caller's
+/// type with one encode and one decode per CDP command, turning type
+/// mismatches into `is_unreadable()` on `in_frame_typed` and `Ok(None)` on
+/// `in_page_if_readable` (ADR 0140's C1, #2071).
+#[test]
+fn typed_page_reads_decode_once_and_classify_unreadable_shapes() {
+    use goodfetch_engine::sync::{AtomicU64, Ordering};
+
+    static DECODES: AtomicU64 = AtomicU64::new(0);
+    struct CountedNumber(i64);
+    impl<'de> serde::Deserialize<'de> for CountedNumber {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            DECODES.fetch_add(1, Ordering::Relaxed);
+            i64::deserialize(deserializer).map(Self)
+        }
+    }
+
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let cdp = CdpPage::of(&driver);
+        let reads = Reads::of(cdp.clone());
+        let mut browser = FakeBrowser::default();
+
+        // First read creates the guard world and decodes the i64 directly once.
+        DECODES.store(0, Ordering::Relaxed);
+        let number: Option<CountedNumber> = drive(
+            &mut played,
+            &mut connection,
+            reads.in_frame_typed(replay::FRAME, "function(){return 1;}", ()),
+            &mut browser,
+        )
+        .await
+        .expect("typed i64 read succeeds");
+        assert_eq!(number.map(|n| n.0), Some(1));
+        assert_eq!(DECODES.load(Ordering::Relaxed), 1);
+
+        // Mismatched shape returns `is_unreadable()` on `in_frame_typed`.
+        let err = drive(
+            &mut played,
+            &mut connection,
+            reads.in_frame_typed::<_, String>(replay::FRAME, "function(){return 1;}", ()),
+            &mut browser,
+        )
+        .await
+        .expect_err("number does not decode as String");
+        assert!(err.is_unreadable());
+
+        // `in_page_if_readable` maps a mismatched shape to `Ok(None)`.
+        let optional: Option<String> = drive(
+            &mut played,
+            &mut connection,
+            reads.in_page_if_readable("function(){return 1;}", (), "page.read"),
+            &mut browser,
+        )
+        .await
+        .expect("best-effort typed read turns unreadable shape into None");
+        assert_eq!(optional, None);
+
+        // `in_page_typed` propagates a mismatched shape as an internal error.
+        let strict = drive(
+            &mut played,
+            &mut connection,
+            reads.in_page_typed::<_, String>("function(){return 1;}", (), "page.read"),
+            &mut browser,
+        )
+        .await
+        .expect_err("strict typed read fails on mismatched shape");
+        assert_eq!(strict.code(), "internal_error");
+
+        // 1 world creation + 4 callFunctionOn commands = 5 commands, each
+        // encoded once, sent once, and decoded once.
+        assert_eq!(browser.created.len(), 1);
+        assert_eq!(browser.called.len(), 4);
+        assert_eq!(cdp.work().read(Row::PageReadCommands), 5);
+        assert_eq!(cdp.work().read(Row::CdpEncodes), 5);
+        assert_eq!(cdp.work().read(Row::CdpSends), 5);
+        assert_eq!(cdp.work().read(Row::CdpDecodes), 5);
+
+        drop((reads, cdp, driver, played));
+        connection.await;
+    });
+}
+
+/// Builds a `Runtime.callFunctionOn` reply that populates both `result.value`
+/// and `exceptionDetails`, as Chromium does for thrown primitives and rejected
+/// promises.
+fn exception_reply(id: i64, text: &str, value_type: &str, value: &Value) -> Value {
+    json!({
+        "result": { "type": value_type, "value": value },
+        "exceptionDetails": {
+            "exceptionId": id,
+            "text": text,
+            "lineNumber": 0,
+            "columnNumber": 0,
+        }
+    })
+}
+
+/// Thrown primitives (`throw "boom"`) and rejected promises
+/// (`Promise.reject({ code: 42 })`) arrive with BOTH `result.value` and
+/// `exceptionDetails`. Typed calls inspect `exceptionDetails` before decoding
+/// `result.value` into `R`, so `in_frame_typed` answers `Ok(None)` and
+/// `Turn::call_if_readable` / `Turn::call_typed` / `PageDriver::call_in_typed`
+/// surface the `Thrown` error text instead of `Failure::Unreadable`.
+#[test]
+fn typed_reads_preserve_thrown_exceptions_for_primitives_and_rejected_promises() {
+    use super::Turn;
+    use crate::errors::Unanswered;
+    use crate::gesture_order::GestureOrder;
+
+    let assert_failed_with = |err: Unanswered, expected: &str| match err {
+        Unanswered::Failed(call_err) => assert!(
+            call_err.message().contains(expected),
+            "expected `{expected}` in `{}`",
+            call_err.message()
+        ),
+        Unanswered::WorldGone => panic!("expected Failed(`{expected}`), got WorldGone"),
+    };
+    let thrown_string = || exception_reply(1, "Uncaught boom", "string", &json!("boom"));
+    let rejected_promise = || {
+        exception_reply(
+            2,
+            "Uncaught (in promise) timeout",
+            "object",
+            &json!({ "code": 42 }),
+        )
+    };
+
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let cdp = CdpPage::of(&driver);
+        let reads = Reads::of(cdp.clone());
+        let mut browser = FakeBrowser::default();
+
+        for reply in [thrown_string(), rejected_promise()] {
+            browser.next_call_result = Some(reply);
+            let answer: Option<i64> = drive(
+                &mut played,
+                &mut connection,
+                reads.in_frame_typed(replay::FRAME, "function(){throw 'boom';}", ()),
+                &mut browser,
+            )
+            .await
+            .expect("thrown exception answers None, not Unreadable");
+            assert_eq!(answer, None);
+        }
+
+        let (mut order, _asks) = GestureOrder::new();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        order.ask(tx);
+        let granted = rx.await.expect("gesture turn granted");
+        let mut turn = Turn::granted(
+            cdp.clone(),
+            driver.worlds().clone(),
+            "locator.click",
+            granted,
+        );
+
+        for (reply, expected) in [
+            (thrown_string(), "Uncaught boom"),
+            (rejected_promise(), "Uncaught (in promise) timeout"),
+        ] {
+            browser.next_call_result = Some(reply);
+            let err = drive(
+                &mut played,
+                &mut connection,
+                turn.call_if_readable::<_, i64>("function(){throw 'boom';}", &()),
+                &mut browser,
+            )
+            .await
+            .expect_err("call_if_readable must not swallow thrown exception");
+            assert_failed_with(err, expected);
+        }
+
+        browser.next_call_result = Some(thrown_string());
+        let err = drive(
+            &mut played,
+            &mut connection,
+            turn.call_typed::<_, i64>("function(){throw 'boom';}", &()),
+            &mut browser,
+        )
+        .await
+        .expect_err("call_typed preserves thrown primitive text");
+        assert_failed_with(err, "Uncaught boom");
+
+        browser.next_call_result = Some(rejected_promise());
+        let err = drive(
+            &mut played,
+            &mut connection,
+            driver.call_in_typed::<_, i64>(
+                driver.session(),
+                1,
+                "function(){return Promise.reject();}",
+                &(),
+            ),
+            &mut browser,
+        )
+        .await
+        .expect_err("call_in_typed preserves rejected promise text");
+        assert_failed_with(err, "Uncaught (in promise) timeout");
+
+        drop((turn, reads, cdp, driver, played));
         connection.await;
     });
 }

@@ -41,7 +41,7 @@ use goodfetch_counted_work::Row;
 use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::lease::LeaseCheck;
-use goodfetch_engine::runs::{Progress, RunSendWindow};
+use goodfetch_engine::runs::{PauseWatcher, Progress, RunSendWindow};
 use goodfetch_protocol::connection::{DEADLINE_EXCEEDED, DeadlineExceededDetails, Form};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::waits::{Count, ElementState};
@@ -49,6 +49,7 @@ use goodfetch_protocol::page::{TARGET_NOT_UNIQUE, TargetMatch, TargetNotUniqueDe
 use goodfetch_protocol::settings::SettingLimit;
 use secrecy::ExposeSecret as _;
 use serde::Deserialize;
+use tokio::time::Instant;
 
 use self::check::{CHECK, Seen, Step, Target};
 use crate::cdp::driver::PageDriver;
@@ -74,6 +75,11 @@ const SETTLED: &str = "function settled() {}";
 /// navigation that replaced the document, or the call's cancellation, is
 /// seen within it.
 const SLICE: Duration = Duration::from_secs(1);
+
+/// How long a check after the first may finish past the deadline before a hung
+/// page falls back to the last observation; strictly less than [`SLICE`] so it
+/// beats [`act`]'s outer timer.
+const CHECK_GRACE: Duration = Duration::from_millis(500);
 
 /// What an action does once its target is ready.
 pub(crate) enum Action {
@@ -241,6 +247,156 @@ async fn sleep_window(clock: &Clock, progress: Option<&Progress>, duration: Dura
     }
 }
 
+/// Tracks remaining unpaused time in an action's window (ADRs 0080 and 0092).
+struct ActionBudget {
+    clock: Clock,
+    remaining: Duration,
+    spent: Duration,
+    watcher: Option<PauseWatcher>,
+    paused: bool,
+    since: Instant,
+}
+
+impl ActionBudget {
+    fn new(clock: Clock, remaining: Duration, progress: Option<&Progress>) -> Self {
+        let mut watcher = progress.map(Progress::pause_watcher);
+        let paused = watcher.as_mut().is_some_and(PauseWatcher::is_paused);
+        Self {
+            since: clock.now(),
+            clock,
+            remaining,
+            spent: Duration::ZERO,
+            watcher,
+            paused,
+        }
+    }
+
+    fn sync(&mut self) {
+        let now = self.clock.now();
+        let delta = now.saturating_duration_since(self.since);
+        self.since = now;
+        if !self.paused {
+            self.spent = self.spent.saturating_add(delta);
+            self.remaining = self.remaining.saturating_sub(delta);
+        }
+        if let Some(watcher) = &mut self.watcher {
+            self.paused = watcher.is_paused();
+        }
+    }
+
+    fn remaining(&mut self) -> Duration {
+        self.sync();
+        self.remaining
+    }
+
+    fn spent(&mut self) -> Duration {
+        self.sync();
+        self.spent
+    }
+
+    /// Awaits `future` while deducting only unpaused time from the budget.
+    async fn track<F: Future>(&mut self, future: F) -> F::Output {
+        self.sync();
+        let mut future = std::pin::pin!(future);
+        loop {
+            match &mut self.watcher {
+                None => {
+                    let out = future.await;
+                    self.sync();
+                    return out;
+                }
+                Some(watcher) => {
+                    tokio::select! {
+                        biased;
+                        out = &mut future => {
+                            self.sync();
+                            return out;
+                        }
+                        alive = watcher.changed() => {
+                            self.sync();
+                            if !alive {
+                                self.watcher = None;
+                                self.paused = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Awaits `future` until it completes or the unpaused budget runs out.
+    async fn run_before_deadline<F: Future>(&mut self, future: F) -> Option<F::Output> {
+        self.sync();
+        if self.remaining.is_zero() {
+            return None;
+        }
+        let mut future = std::pin::pin!(future);
+        loop {
+            if self.paused {
+                let Some(watcher) = &mut self.watcher else {
+                    self.paused = false;
+                    continue;
+                };
+                tokio::select! {
+                    biased;
+                    out = &mut future => {
+                        self.sync();
+                        return Some(out);
+                    }
+                    alive = watcher.changed() => {
+                        self.sync();
+                        if !alive {
+                            self.watcher = None;
+                            self.paused = false;
+                        }
+                    }
+                }
+                continue;
+            }
+            if self.remaining.is_zero() {
+                return None;
+            }
+            let sleep = self.clock.sleep(self.remaining);
+            match &mut self.watcher {
+                None => {
+                    tokio::select! {
+                        biased;
+                        out = &mut future => {
+                            self.sync();
+                            return Some(out);
+                        }
+                        () = sleep => {
+                            self.sync();
+                            return None;
+                        }
+                    }
+                }
+                Some(watcher) => {
+                    tokio::select! {
+                        biased;
+                        out = &mut future => {
+                            self.sync();
+                            return Some(out);
+                        }
+                        () = sleep => {
+                            self.sync();
+                            return None;
+                        }
+                        alive = watcher.changed() => {
+                            self.sync();
+                            if !alive {
+                                self.watcher = None;
+                                self.paused = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Performs `request` on `page`, through the guard, timed by `clock`. The
 /// deadline holds however long the page takes to answer: an action whose
 /// page answers none of its checks, its main thread busy, or that never
@@ -308,13 +464,12 @@ async fn attempt(
     let page = &page.counting(request.action.commands(request.human_input.is_some()));
     let left = request.window.left();
     let progress = request.window.progress.clone();
-    let mut expired = std::pin::pin!(sleep_window(clock, progress.as_ref(), left));
+    let mut budget = ActionBudget::new(*clock, left, progress.as_ref());
     let mut last = Seen::waiting(Step::Attached, "the action waited its turn on the page");
-    let turn_guard = tokio::select! {
-        biased;
-        guard = request.owner.turn() => guard?,
-        () = &mut expired => return Err(deadline_error(&request, last, left)),
+    let Some(turn_guard) = budget.run_before_deadline(request.owner.turn()).await else {
+        return Err(deadline_error(&request, last, budget.spent()));
     };
+    let turn_guard = turn_guard?;
     let mut turn = Turn::granted(
         CdpPage::of(page),
         request.owner.worlds().clone(),
@@ -322,6 +477,7 @@ async fn attempt(
         turn_guard,
     );
     let mut human_scrolled = false;
+    let mut answered_any = false;
     // A scroll is made by the check that finds its target ready, so the
     // window is marked before the first check may make it.
     if matches!(request.action, Action::Scroll) {
@@ -331,9 +487,16 @@ async fn attempt(
         // The pointer is the turn's from the check that arms the listener
         // to the disarm, and lent between two checks to the Consent prompt
         // runner's clicks.
-        turn.lend_pointer().await;
-        if left.is_zero() {
-            return Err(deadline_error(&request, last, left));
+        if budget
+            .run_before_deadline(turn.lend_pointer())
+            .await
+            .is_none()
+        {
+            return Err(deadline_error(&request, last, budget.spent()));
+        }
+        let remaining = budget.remaining();
+        if remaining.is_zero() {
+            return Err(deadline_error(&request, last, budget.spent()));
         }
         let target = request
             .handle
@@ -341,19 +504,32 @@ async fn attempt(
         let human_scroll = request.human_input.is_some()
             && !human_scrolled
             && !matches!(request.action, Action::Scroll);
-        let argument =
-            check::argument(target, request.action.kind(), left.min(SLICE), human_scroll);
-        let check_result = tokio::select! {
-            biased;
-            res = turn.check(CHECK, argument) => res,
-            () = &mut expired => return Err(deadline_error(&request, last, left)),
+        let slice = remaining.min(SLICE);
+        let argument = check::argument(target, request.action.kind(), slice, human_scroll);
+        // Let the bounded slice finish so `check.js` returns its last
+        // observation; once a check has answered, a shorter grace timer beats
+        // `act`'s outer `left + SLICE` timer so a later hang preserves `last`.
+        let check_result = if answered_any {
+            let grace = remaining.saturating_add(CHECK_GRACE);
+            tokio::select! {
+                biased;
+                res = budget.track(turn.check(CHECK, argument)) => Some(res),
+                () = sleep_window(clock, progress.as_ref(), grace) => None,
+            }
+        } else {
+            Some(budget.track(turn.check(CHECK, argument)).await)
+        };
+        let Some(check_result) = check_result else {
+            return Err(deadline_error(&request, last, budget.spent()));
         };
         let seen = match check_result {
-            Ok(value) => Seen::read(&value).map_err(|error| unreadable(&value, &error))?,
+            Ok(value) => {
+                answered_any = true;
+                Seen::read(&value).map_err(|error| unreadable(&value, &error))?
+            }
             Err(Unanswered::WorldGone) => continue,
             Err(Unanswered::Failed(error)) => return Err(error),
         };
-        let step_end = clock.now() + left;
         match seen {
             Seen::Scroll {
                 dx,
@@ -361,18 +537,24 @@ async fn attempt(
                 width,
                 height,
             } => {
+                let remaining_after = budget.remaining();
+                if remaining_after.is_zero() {
+                    return Err(deadline_error(&request, last, budget.spent()));
+                }
+                let step_end = clock.now() + remaining_after;
                 human_scrolled = true;
                 if let Some(input) = &request.human_input {
                     request.sent.mark(request.operation).await?;
-                    human::scroll(
-                        page,
-                        &turn,
-                        input,
-                        (dx, dy),
-                        Viewport { width, height },
-                        (clock, step_end),
-                    )
-                    .await?;
+                    budget
+                        .track(human::scroll(
+                            page,
+                            &turn,
+                            input,
+                            (dx, dy),
+                            Viewport { width, height },
+                            (clock, step_end),
+                        ))
+                        .await?;
                 }
             }
             Seen::Armed {
@@ -381,15 +563,21 @@ async fn attempt(
                 width,
                 height,
             } => {
+                let remaining_after = budget.remaining();
+                if remaining_after.is_zero() {
+                    return Err(deadline_error(&request, last, budget.spent()));
+                }
+                let step_end = clock.now() + remaining_after;
                 let (target, viewport) = (Point { x, y }, Viewport { width, height });
-                match perform_pointer(
-                    page,
-                    &mut turn,
-                    &request,
-                    (target, viewport),
-                    (clock, step_end),
-                )
-                .await?
+                match budget
+                    .track(perform_pointer(
+                        page,
+                        &mut turn,
+                        &request,
+                        (target, viewport),
+                        (clock, step_end),
+                    ))
+                    .await?
                 {
                     PointerOutcome::Landed(watch) => {
                         drop(turn);
@@ -408,15 +596,21 @@ async fn attempt(
                 password,
                 ref frame_url,
             } => {
-                match perform_focused(
-                    page,
-                    &mut turn,
-                    &request,
-                    (set_value, password),
-                    frame_url,
-                    (clock, step_end),
-                )
-                .await?
+                let remaining_after = budget.remaining();
+                if remaining_after.is_zero() {
+                    return Err(deadline_error(&request, last, budget.spent()));
+                }
+                let step_end = clock.now() + remaining_after;
+                match budget
+                    .track(Box::pin(perform_focused(
+                        page,
+                        &mut turn,
+                        &request,
+                        (set_value, password),
+                        frame_url,
+                        (clock, step_end),
+                    )))
+                    .await?
                 {
                     FocusedOutcome::Done(acted) => return Ok(acted),
                     FocusedOutcome::Retry => {}
@@ -436,10 +630,18 @@ async fn attempt(
                 step: Step::Visible,
                 ..
             } => {
-                lift_hiding(&request, &mut turn).await?;
                 last = seen;
+                if budget.remaining().is_zero() {
+                    return Err(deadline_error(&request, last, budget.spent()));
+                }
+                budget.track(lift_hiding(&request, &mut turn)).await?;
             }
-            waiting @ Seen::Waiting { .. } => last = waiting,
+            waiting @ Seen::Waiting { .. } => {
+                last = waiting;
+                if budget.remaining().is_zero() {
+                    return Err(deadline_error(&request, last, budget.spent()));
+                }
+            }
         }
     }
 }

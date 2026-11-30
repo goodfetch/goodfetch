@@ -453,6 +453,30 @@
       "start_url": "http://30.actionability.test/"
     },
     {
+      "description": "Click the link wrapped over two lines once.",
+      "digest": "0109b5f7fdc775e8cee2da5be2fb8ab32ba549a52b4ad9b0b1d2186b6dc45b3e",
+      "family": "actionability",
+      "id": "actionability/31",
+      "kind": "act",
+      "start_url": "http://31.actionability.test/"
+    },
+    {
+      "description": "Click the button labelled Target once. Scrolling it to the centre of the viewport puts it under a sticky bar.",
+      "digest": "033fb9e37a759b65d044551ae78b7e137d069a0eb4fec163fe8954bba3281b6d",
+      "family": "actionability",
+      "id": "actionability/32",
+      "kind": "act",
+      "start_url": "http://32.actionability.test/"
+    },
+    {
+      "description": "Click the link once. Its bounding-box centre is covered, while its first content box is not.",
+      "digest": "9990d74d0158e1f86c52e3bfb3815f0d610d0eea42fcd8e69b4954d100937b18",
+      "family": "actionability",
+      "id": "actionability/33",
+      "kind": "act",
+      "start_url": "http://33.actionability.test/"
+    },
+    {
       "description": "Click the link Detail, which changes the page's route without loading a new page.",
       "digest": "5ed39e416fa3db774aa67169844d8289e217871c496122522f5b0df3174928c3",
       "family": "navigation",

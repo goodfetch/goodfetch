@@ -85,9 +85,18 @@ fn settings(proving_ground: &ProvingGround, more: &Value) -> Value {
     settings
 }
 
-/// Opens a page in the handler's Run, answering its ID.
+/// Opens a page in the handler's Run bound to `handle`'s attempt, answering its ID.
 fn new_page(inside: &mut Inside<'_>, handle: &Value) -> String {
-    let opened = inside.call("run.new_page", &json!({ "run_id": handle["run_id"] }));
+    let opened = inside.call(
+        "run.new_page",
+        &json!({
+            "run_id": handle["run_id"],
+            "attempt": {
+                "crawl_request_id": handle["crawl_request"]["id"],
+                "lease_epoch": handle["lease_epoch"],
+            },
+        }),
+    );
     opened["result"]["page_id"]
         .as_str()
         .unwrap_or_else(|| panic!("no page opened: {opened}"))
@@ -1463,18 +1472,18 @@ const EIGHT_DELAY_MILLISECONDS: u64 = 3_500;
 /// catalog's domain or the browser. An earlier crawl of the same user read
 /// each seed host's robots.txt ([`read_the_seed_hosts_robots_txt`]), so no
 /// seed's fetch waits one delay after that file's.
-/// Each is added once the handler before it opened its page in the Run, so
-/// each page takes the gate and lease of its own attempt, the one handed
-/// over last. Nothing renews a lease while its handler only holds its page,
-/// so the eight openings must fit in the first one's lease: a first seed's
-/// handler starts the Run's browser before them, and its page's navigation
-/// passes the Session's egress relay once, so that no `goto` of the eight
-/// waits for the browser's start or the relay's credentials, and the
-/// governor admits the eight attempts and their pages at once whatever the
-/// host's load ([`ADMITTED_WHATEVER_THE_LOAD`]). A request delivered again
-/// once its lease ended, before or after the eighth, opens no page.
+/// All eight seeds start together in `crawl.start` with no `run.add_seed`
+/// staging (#1603, #2288): only after all eight attempts have started does
+/// each handler open its page carrying its own `(crawl_request_id,
+/// lease_epoch)`, so each page takes its own attempt's navigation gate and
+/// lease. When earlier handlers finish and release their leases, later
+/// handlers' navigations are not withheld, and each waiting attempt's own
+/// lease is renewed while it waits for its permit. The governor admits the
+/// eight attempts and their pages at once whatever the host's load
+/// ([`ADMITTED_WHATEVER_THE_LOAD`]). A request delivered again once its lease
+/// ended opens no page.
 ///
-/// Covers: story:6-245, story:5-134, setting:politeness.domain.delay, setting:crawl.handler.concurrency, setting:timeout.handler, setting:crawl.keep_alive, operation:page.goto, operation:run.new_page, operation:run.add_seed
+/// Covers: story:6-245, story:5-134, setting:politeness.domain.delay, setting:crawl.handler.concurrency, setting:timeout.handler, operation:page.goto, operation:run.new_page
 #[test]
 fn eight_handlers_at_once_press_their_domain_one_delay_apart() {
     let env = TestEnv::new();
@@ -1483,17 +1492,19 @@ fn eight_handlers_at_once_press_their_domain_one_delay_apart() {
     let pages: Vec<String> = (1..=HANDLERS).map(|n| format!("/catalog/{n}")).collect();
     start_eight(&mut engine, &proving_ground);
 
-    let (mut handles, mut opened, mut answers) = (Vec::new(), Vec::new(), Vec::new());
-    // The requests delivered so far, the warm-up's first, and those
-    // delivered again.
-    let (mut requests, mut again) = (
-        vec![eight_seed(&proving_ground, 0)["url"].clone()],
-        Vec::new(),
-    );
+    let (mut handles, mut attempts, mut answers) = (Vec::new(), Vec::new(), Vec::new());
+    let mut opened: Vec<Option<Value>> = vec![None; HANDLERS];
+    let mut opened_count = 0usize;
+    let mut started = false;
+    // The requests delivered so far and those delivered again.
+    let (mut requests, mut again) = (Vec::new(), Vec::new());
     let report = loop {
         let message = engine.next().expect("the engine answers");
         let id = message["id"].as_str().unwrap_or_default().to_owned();
-        if message["method"] == "crawl_request.handle" {
+        if id == "start" {
+            assert!(message.get("result").is_some(), "{message}");
+            started = true;
+        } else if message["method"] == "crawl_request.handle" {
             let request = message["params"]["crawl_request"]["url"].clone();
             if requests.contains(&request) {
                 // Delivered again, its lease lost, whenever it comes: it
@@ -1506,35 +1517,23 @@ fn eight_handlers_at_once_press_their_domain_one_delay_apart() {
             }
             requests.push(request);
             handles.push(message["id"].clone());
-            engine.send(&json!({
-                "jsonrpc": "2.0", "id": format!("new-{}", handles.len() - 1),
-                "method": "run.new_page", "params": { "run_id": "eight" },
+            attempts.push(json!({
+                "crawl_request_id": message["params"]["crawl_request"]["id"],
+                "lease_epoch": message["params"]["lease_epoch"],
             }));
+            if handles.len() == HANDLERS {
+                open_all_eight_pages(&mut engine, &attempts);
+            }
         } else if id == "finish" {
             break message;
-        } else if id.starts_with("new-") {
-            opened.push(message["result"]["page_id"].clone());
-            if opened.len() < HANDLERS {
-                engine.send(&json!({
-                    "jsonrpc": "2.0", "id": "add", "method": "run.add_seed",
-                    "params": { "run_id": "eight", "seed": eight_seed(&proving_ground, opened.len() + 1) },
-                }));
-                continue;
+        } else if let Some(number) = id.strip_prefix("new-") {
+            let number: usize = number.parse().unwrap();
+            assert!(message.get("result").is_some(), "{message}");
+            opened[number] = Some(message["result"]["page_id"].clone());
+            opened_count += 1;
+            if opened_count == HANDLERS {
+                send_all_eight_gotos(&mut engine, &proving_ground, &opened, &pages);
             }
-            // Every handler holds its page: all go at once.
-            for (handler, page_id) in opened.iter().enumerate() {
-                engine.send(&json!({
-                    "jsonrpc": "2.0", "id": format!("goto-{handler}"), "method": "page.goto",
-                    "params": {
-                        "page_id": page_id,
-                        "url": proving_ground.url(CATALOG_HOST, &pages[handler]),
-                    },
-                }));
-            }
-            engine.send(&json!({
-                "jsonrpc": "2.0", "id": "finish", "method": "run.finish",
-                "params": { "run_id": "eight" },
-            }));
         } else if let Some(number) = id.strip_prefix("goto-") {
             let number: usize = number.parse().unwrap();
             answers.push(status_or_code(&message));
@@ -1543,6 +1542,7 @@ fn eight_handlers_at_once_press_their_domain_one_delay_apart() {
             }));
         }
     };
+    assert!(started);
     assert!(engine.finished());
 
     let mut targets: Vec<&str> = pages.iter().map(String::as_str).collect();
@@ -1629,8 +1629,8 @@ fn eight_seed(proving_ground: &ProvingGround, n: usize) -> Value {
     json!({ "url": seed_url(proving_ground, n), "label": "page" })
 }
 
-/// Starts the eight-handler crawl from its first seed, which [`warm_up`]
-/// handles, then adds the first of the eight.
+/// Starts the eight-handler crawl with all eight seeds at once, with no
+/// `run.add_seed` staging (#1603, #2288).
 fn start_eight(engine: &mut Attached, proving_ground: &ProvingGround) {
     read_the_seed_hosts_robots_txt(engine, proving_ground);
     let settings = settings(
@@ -1640,53 +1640,47 @@ fn start_eight(engine: &mut Attached, proving_ground: &ProvingGround) {
             // handler's wait for its permit.
             "timeout": { "handler": 15_000 },
             "politeness": { "domain": { "delay": EIGHT_DELAY_MILLISECONDS } },
-            // Kept alive until `run.finish`: it waits for each seed.
-            "crawl": { "handler": { "concurrency": HANDLERS }, "keep_alive": true },
+            "crawl": { "handler": { "concurrency": HANDLERS } },
         }),
     );
+    let seeds: Vec<Value> = (1..=HANDLERS)
+        .map(|n| eight_seed(proving_ground, n))
+        .collect();
     engine.send(&json!({
         "jsonrpc": "2.0", "id": "start", "method": "crawl.start",
-        "params": { "run_id": "eight", "seeds": [eight_seed(proving_ground, 0)], "settings": settings, "labels": { "page": {} } },
-    }));
-    warm_up(engine, proving_ground);
-    engine.send(&json!({
-        "jsonrpc": "2.0", "id": "add", "method": "run.add_seed",
-        "params": { "run_id": "eight", "seed": eight_seed(proving_ground, 1) },
+        "params": { "run_id": "eight", "seeds": seeds, "settings": settings, "labels": { "page": {} } },
     }));
 }
 
-/// Handles the eight-handler crawl's first seed: its handler opens a page,
-/// which starts the Run's browser, and goes to a page of another domain
-/// through the Session's egress relay, then answers.
-fn warm_up(engine: &mut Attached, proving_ground: &ProvingGround) {
-    let (mut started, mut handle, mut others) = (false, None, Vec::new());
-    while !started || handle.is_none() {
-        let message = engine.next().expect("the engine answers");
-        if message["method"] == "crawl_request.handle" {
-            handle = Some(message["id"].clone());
-        } else {
-            assert_eq!(message["id"], "start", "{message}");
-            assert!(message.get("result").is_some(), "{message}");
-            started = true;
-        }
+fn open_all_eight_pages(engine: &mut Attached, attempts: &[Value]) {
+    for (handler, attempt) in attempts.iter().enumerate() {
+        engine.send(&json!({
+            "jsonrpc": "2.0", "id": format!("new-{handler}"),
+            "method": "run.new_page",
+            "params": { "run_id": "eight", "attempt": attempt },
+        }));
+    }
+}
+
+fn send_all_eight_gotos(
+    engine: &mut Attached,
+    proving_ground: &ProvingGround,
+    opened: &[Option<Value>],
+    pages: &[String],
+) {
+    for (handler, page_id) in opened.iter().enumerate() {
+        engine.send(&json!({
+            "jsonrpc": "2.0", "id": format!("goto-{handler}"), "method": "page.goto",
+            "params": {
+                "page_id": page_id.as_ref().expect("every handler opened its page"),
+                "url": proving_ground.url(CATALOG_HOST, &pages[handler]),
+            },
+        }));
     }
     engine.send(&json!({
-        "jsonrpc": "2.0", "id": "warm-page", "method": "run.new_page",
+        "jsonrpc": "2.0", "id": "finish", "method": "run.finish",
         "params": { "run_id": "eight" },
     }));
-    let page_id = answer_to(engine, "warm-page", &mut others)["result"]["page_id"].clone();
-    engine.send(&json!({
-        "jsonrpc": "2.0", "id": "warm-goto", "method": "page.goto",
-        "params": { "page_id": page_id, "url": proving_ground.url("1.links.test", "/guide/") },
-    }));
-    let went = answer_to(engine, "warm-goto", &mut others);
-    engine.send(&json!({
-        "jsonrpc": "2.0", "id": handle, "result": {},
-    }));
-    assert_eq!(
-        (status_or_code(&went), others),
-        (json!(200), Vec::<Value>::new())
-    );
 }
 
 /// The status of a `goto`'s response, or the Error code that refused it.
@@ -2226,4 +2220,147 @@ fn a_browser_goto_to_a_refused_address_answers_egress_refused_and_proxied_sessio
         ),
         "private_refusal={private_refusal}\nproxied_answers={proxied_answers:?}"
     );
+}
+
+/// While a handler is live on a crawl Run, a page opened with its
+/// `(crawl_request_id, lease_epoch)` pair passes that attempt's navigation
+/// gate and Lease check, while a page opened in the same Run without the pair
+/// has neither; and once the attempt ends, opening a page with its stale pair
+/// fails closed with `attempt_ended` (#2288).
+///
+/// Covers: story:5-134, story:5-135, error:site_preferences_refused, error:attempt_ended, operation:run.new_page, operation:page.goto
+#[test]
+fn a_page_opened_without_attempt_during_a_handler_has_no_gate_or_lease_check() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+    let disallowed = proving_ground.url(ROBOTS_HOST, "/private/catalog/1");
+    let allowed = proving_ground.url(ROBOTS_HOST, "/catalog/1");
+    let run_settings = settings(&proving_ground, &json!({ "crawl": { "keep_alive": true } }));
+    let started = engine.call(
+        "start",
+        "crawl.start",
+        &json!({
+            "run_id": "attempt-pair",
+            "seeds": [{ "url": proving_ground.url(CATALOG_HOST, "/catalog/1"), "label": "page" }],
+            "settings": run_settings,
+            "labels": { "page": {} },
+        }),
+        &mut |_| None,
+    );
+    assert!(started.get("result").is_some(), "{started}");
+
+    // Wait for the handler request to arrive.
+    let (handle_id, handle_params) = loop {
+        let message = engine.next().expect("engine closed before handle");
+        if message["method"] == "crawl_request.handle" {
+            break (message["id"].clone(), message["params"].clone());
+        }
+    };
+    let attempt = json!({
+        "crawl_request_id": handle_params["crawl_request"]["id"],
+        "lease_epoch": handle_params["lease_epoch"],
+    });
+
+    // Open one page WITH the attempt pair and one page WITHOUT it in the same Run.
+    let handler_page = open_page_id(
+        &mut engine,
+        "handler-page",
+        &json!({ "run_id": "attempt-pair", "attempt": attempt }),
+    );
+    let program_page = open_page_id(
+        &mut engine,
+        "program-page",
+        &json!({ "run_id": "attempt-pair" }),
+    );
+
+    // While the handler runs: the handler page hits the navigation gate on the
+    // disallowed path, while the program page loads it ungated.
+    let handler_gated = engine.call(
+        "handler-goto-disallowed",
+        "page.goto",
+        &json!({ "page_id": handler_page, "url": disallowed }),
+        &mut |_| None,
+    );
+    let program_ungated = engine.call(
+        "program-goto-disallowed",
+        "page.goto",
+        &json!({ "page_id": program_page, "url": disallowed }),
+        &mut |_| None,
+    );
+
+    // Finish the handler so its attempt ends and releases its lease, while the
+    // Run stays alive under `keep_alive: true`.
+    engine.send(&json!({ "jsonrpc": "2.0", "id": handle_id, "result": {} }));
+    let stale_open = wait_until_attempt_rejected(&mut engine, "attempt-pair", &attempt);
+
+    // After the attempt ends: the handler page's navigation is withheld by its
+    // Lease check (`attempt_ended`), while the program page still navigates.
+    let handler_after_end = engine.call(
+        "handler-goto-after-end",
+        "page.goto",
+        &json!({ "page_id": handler_page, "url": allowed }),
+        &mut |_| None,
+    );
+    let program_after_end = engine.call(
+        "program-goto-after-end",
+        "page.goto",
+        &json!({ "page_id": program_page, "url": allowed }),
+        &mut |_| None,
+    );
+
+    let finished = engine.call(
+        "finish",
+        "run.finish",
+        &json!({ "run_id": "attempt-pair" }),
+        &mut |_| None,
+    );
+    assert!(engine.finished());
+
+    assert_eq!(
+        (
+            refusal(&handler_gated),
+            status_or_code(&program_ungated),
+            stale_open["error"]["data"]["code"].clone(),
+            handler_after_end["error"]["data"]["code"].clone(),
+            status_or_code(&program_after_end),
+            finished["result"]["lifecycle"].clone(),
+        ),
+        (
+            (
+                json!("site_preferences_refused"),
+                json!("robots_txt"),
+                json!(disallowed),
+            ),
+            json!(200),
+            json!("attempt_ended"),
+            json!("attempt_ended"),
+            json!(200),
+            json!("finished"),
+        ),
+        "handler_gated={handler_gated}\nprogram_ungated={program_ungated}\nstale_open={stale_open}\nhandler_after_end={handler_after_end}\nprogram_after_end={program_after_end}"
+    );
+}
+
+fn open_page_id(engine: &mut Attached, id: &str, params: &Value) -> String {
+    let reply = engine.call(id, "run.new_page", params, &mut |_| None);
+    reply["result"]["page_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no page opened for {id}: {reply}"))
+        .to_owned()
+}
+
+fn wait_until_attempt_rejected(engine: &mut Attached, run_id: &str, attempt: &Value) -> Value {
+    loop {
+        let reply = engine.call(
+            "stale-open",
+            "run.new_page",
+            &json!({ "run_id": run_id, "attempt": attempt }),
+            &mut |_| None,
+        );
+        if reply.get("error").is_some() {
+            return reply;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }

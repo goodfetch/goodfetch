@@ -110,7 +110,16 @@ fn open_popup_and_extra_page(inside: &mut Inside<'_>, handle: &Value, url: &str)
             "function": format!("() => {{ window.open({url:?}, '_blank'); return true; }}"),
         }),
     );
-    let extra = inside.call("run.new_page", &json!({ "run_id": handle["run_id"] }));
+    let extra = inside.call(
+        "run.new_page",
+        &json!({
+            "run_id": handle["run_id"],
+            "attempt": {
+                "crawl_request_id": handle["crawl_request"]["id"],
+                "lease_epoch": handle["lease_epoch"],
+            },
+        }),
+    );
     let extra_page_id = extra["result"]["page_id"].clone();
     assert!(extra_page_id.is_string(), "run.new_page failed: {extra}");
     let _ = inside.call(

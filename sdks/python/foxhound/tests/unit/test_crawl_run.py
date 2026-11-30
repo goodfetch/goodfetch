@@ -494,3 +494,280 @@ def test_names_a_handlers_own_exception_with_its_type_message_and_frames() -> No
         "exception_message": "no price on the page",
         "names_the_handler": True,
     }
+
+
+@pytest.mark.anyio
+async def test_handler_session_new_page_attaches_attempt_pair_async_and_sync() -> None:
+    """Async and sync handlers attach their attempt pair on `session.new_page`."""
+    import json
+
+    from anyio.abc import ByteStream
+
+    class _FakeEngine(ByteStream):
+        def __init__(self) -> None:
+            self._to_client_send, self._to_client_recv = (
+                anyio.create_memory_object_stream[bytes](64)
+            )
+            self._buf = bytearray()
+            self.new_page_params: list[dict[str, object]] = []
+            self.handled = anyio.Event()
+            self._answers = 0
+
+        async def _send_json(self, message: dict[str, object]) -> None:
+            await self._to_client_send.send(
+                (json.dumps(message) + "\n").encode("utf-8")
+            )
+
+        async def receive(self, max_bytes: int = 65536) -> bytes:
+            del max_bytes
+            return await self._to_client_recv.receive()
+
+        async def send(self, item: bytes) -> None:
+            self._buf.extend(item)
+            while b"\n" in self._buf:
+                line, _, rest = self._buf.partition(b"\n")
+                self._buf = bytearray(rest)
+                message = cast("dict[str, object]", json.loads(line.decode("utf-8")))
+                method = message.get("method")
+                msg_id = message.get("id")
+                if method == "hello":
+                    await self._send_json(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg_id,
+                            "result": {
+                                "protocol_version": "0.1",
+                                "engine_version": "0.1.0",
+                                "product": "foxhound",
+                                "resolved_settings": [],
+                            },
+                        }
+                    )
+                elif method == "crawl.start":
+                    await self._send_json(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg_id,
+                            "result": {
+                                "run_id": "run-attempt",
+                                "lifecycle": "running",
+                                "needs": "foxhound",
+                                "started_as": "new",
+                                "seeds": [],
+                            },
+                        }
+                    )
+                    for req_id, epoch in (("req-a", 1), ("req-b", 2)):
+                        await self._send_json(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": f"handle-{req_id}",
+                                "method": "crawl_request.handle",
+                                "params": {
+                                    "run_id": "run-attempt",
+                                    "crawl_request": {
+                                        "id": req_id,
+                                        "url": f"https://shop.test/{req_id}",
+                                        "label": "page",
+                                        "method": "GET",
+                                    },
+                                    "attempt": 1,
+                                    "lease_epoch": epoch,
+                                    "page_id": f"page-{req_id}",
+                                    "session": {"id": "session-1"},
+                                    "tier": "browser",
+                                },
+                            }
+                        )
+                elif method == "session.new_page":
+                    params = cast("dict[str, object]", message["params"])
+                    self.new_page_params.append(params)
+                    await self._send_json(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg_id,
+                            "result": {
+                                "page_id": f"opened-{len(self.new_page_params)}",
+                                "session_id": params["session_id"],
+                            },
+                        }
+                    )
+                elif method == "run.abort":
+                    await self._send_json(
+                        {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+                    )
+                elif method is None and isinstance(msg_id, str):
+                    self._answers += 1
+                    if self._answers == 2:
+                        self.handled.set()
+
+        async def send_eof(self) -> None:
+            await self._to_client_send.aclose()
+
+        async def aclose(self) -> None:
+            await self._to_client_send.aclose()
+            await self._to_client_recv.aclose()
+
+    engine = _FakeEngine()
+    crawl = AsyncCrawl()
+    page = crawl.label("page")
+
+    @crawl.handle(page)
+    async def open_extra(context: AsyncCrawlContext[None]) -> None:
+        await context.page.session.new_page()
+
+    foxhound = await async_connect_over(engine)
+    run = await foxhound.start_crawl(
+        crawl, seeds=[seed("https://shop.test/req-a", page)], run_id="run-attempt"
+    )
+    with anyio.fail_after(WAIT_SECONDS):
+        await engine.handled.wait()
+    await run.close()
+    await foxhound.close()
+
+    seen = {
+        (
+            cast("dict[str, object]", p["attempt"])["crawl_request_id"],
+            cast("dict[str, object]", p["attempt"])["lease_epoch"],
+        )
+        for p in engine.new_page_params
+    }
+    assert seen == {("req-a", 1), ("req-b", 2)}
+
+
+def test_sync_handler_session_new_page_attaches_attempt_pair() -> None:
+    """Sync handlers on worker threads attach their attempt on `session.new_page`."""
+    import json
+
+    from anyio.abc import ByteStream
+
+    class _SyncFakeEngine(ByteStream):
+        def __init__(self) -> None:
+            self._to_client_send, self._to_client_recv = (
+                anyio.create_memory_object_stream[bytes](64)
+            )
+            self._buf = bytearray()
+            self.new_page_params: list[dict[str, object]] = []
+            self.done = threading.Event()
+            self._answers = 0
+
+        async def _send_json(self, message: dict[str, object]) -> None:
+            await self._to_client_send.send(
+                (json.dumps(message) + "\n").encode("utf-8")
+            )
+
+        async def receive(self, max_bytes: int = 65536) -> bytes:
+            del max_bytes
+            return await self._to_client_recv.receive()
+
+        async def send(self, item: bytes) -> None:
+            self._buf.extend(item)
+            while b"\n" in self._buf:
+                line, _, rest = self._buf.partition(b"\n")
+                self._buf = bytearray(rest)
+                message = cast("dict[str, object]", json.loads(line.decode("utf-8")))
+                method = message.get("method")
+                msg_id = message.get("id")
+                if method == "hello":
+                    await self._send_json(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg_id,
+                            "result": {
+                                "protocol_version": "0.1",
+                                "engine_version": "0.1.0",
+                                "product": "foxhound",
+                                "resolved_settings": [],
+                            },
+                        }
+                    )
+                elif method == "crawl.start":
+                    await self._send_json(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg_id,
+                            "result": {
+                                "run_id": "run-sync-attempt",
+                                "lifecycle": "running",
+                                "needs": "foxhound",
+                                "started_as": "new",
+                                "seeds": [],
+                            },
+                        }
+                    )
+                    for req_id, epoch in (("req-1", 3), ("req-2", 4)):
+                        await self._send_json(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": f"handle-{req_id}",
+                                "method": "crawl_request.handle",
+                                "params": {
+                                    "run_id": "run-sync-attempt",
+                                    "crawl_request": {
+                                        "id": req_id,
+                                        "url": f"https://shop.test/{req_id}",
+                                        "label": "page",
+                                        "method": "GET",
+                                    },
+                                    "attempt": 1,
+                                    "lease_epoch": epoch,
+                                    "page_id": f"page-{req_id}",
+                                    "session": {"id": "session-1"},
+                                    "tier": "browser",
+                                },
+                            }
+                        )
+                elif method == "session.new_page":
+                    params = cast("dict[str, object]", message["params"])
+                    self.new_page_params.append(params)
+                    await self._send_json(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg_id,
+                            "result": {
+                                "page_id": f"opened-{len(self.new_page_params)}",
+                                "session_id": params["session_id"],
+                            },
+                        }
+                    )
+                elif method == "run.abort":
+                    await self._send_json(
+                        {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+                    )
+                elif method is None and isinstance(msg_id, str):
+                    self._answers += 1
+                    if self._answers == 2:
+                        self.done.set()
+
+        async def send_eof(self) -> None:
+            await self._to_client_send.aclose()
+
+        async def aclose(self) -> None:
+            await self._to_client_send.aclose()
+            await self._to_client_recv.aclose()
+
+    engine = _SyncFakeEngine()
+    crawl = Crawl()
+    page = crawl.label("page")
+
+    @crawl.handle(page)
+    def open_extra(context: CrawlContext[None]) -> None:
+        context.page.session.new_page()
+
+    with connect_over(engine) as foxhound:
+        run = foxhound.start_crawl(
+            crawl,
+            seeds=[seed("https://shop.test/req-1", page)],
+            run_id="run-sync-attempt",
+        )
+        assert engine.done.wait(timeout=WAIT_SECONDS)
+        run.close()
+
+    seen = {
+        (
+            cast("dict[str, object]", p["attempt"])["crawl_request_id"],
+            cast("dict[str, object]", p["attempt"])["lease_epoch"],
+        )
+        for p in engine.new_page_params
+    }
+    assert seen == {("req-1", 3), ("req-2", 4)}

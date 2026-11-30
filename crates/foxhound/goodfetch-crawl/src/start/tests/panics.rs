@@ -12,7 +12,9 @@ use goodfetch_test_support::TestEnv;
 use rstest::rstest;
 use serde_json::{Value, json};
 
-use super::{PANICS, Reply, crawl, dependencies, page_of, run_file, work_items};
+use super::{
+    PANICS, Reply, crawl, crawl_on, dependencies, engine_with, page_of, run_file, tiers, work_items,
+};
 
 /// A crawl of one domain, one work item at a time, whose second seed's
 /// attempts panic: the third seed's request still goes, at once after the
@@ -124,5 +126,126 @@ fn an_attempt_that_panics_ends_failed_and_gives_back_what_it_held(
             Duration::ZERO,
         ),
         "{report}"
+    );
+}
+
+/// Stopping a Run abruptly (`run.abort`) while a page is served must leave
+/// zero entries in [`goodfetch_fetch_tier::FetchTiers`]'s tables (#2288).
+#[test]
+fn a_run_stopped_while_a_page_is_served_leaves_no_table_entry() {
+    let env = TestEnv::new();
+    let fetch_tiers = tiers();
+    let engine = engine_with(fetch_tiers.clone());
+
+    let (during, report) = crawl_on(
+        &engine,
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "labels": { "page": {} },
+                        "run_id": "abort-served",
+                        "seeds": [{ "url": "https://shop.test/page/1", "label": "page" }],
+                        "settings": { "crawl": { "handler": { "concurrency": 1 } } },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            // Wait until the handler request arrives so the served page is live.
+            while client.handled.is_empty() {
+                let message = client
+                    .next()
+                    .await
+                    .expect("engine closed before delivering handler request");
+                let _ = client
+                    .dispatch_engine_message(message, &mut |_| Reply::Silent)
+                    .await;
+            }
+            let during = fetch_tiers.table_counts();
+            let report = client
+                .call(
+                    "run.abort",
+                    json!({ "run_id": "abort-served" }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            (during, report)
+        },
+    )
+    .0;
+
+    assert_eq!(
+        during.open, 1,
+        "page must be served before abort: {during:?}"
+    );
+    assert_eq!(
+        during.handed, 1,
+        "attempt must be live before abort: {during:?}"
+    );
+    assert_eq!(
+        during.by_attempt, 1,
+        "attempt ownership must be live before abort: {during:?}"
+    );
+    assert_eq!(report["result"]["lifecycle"], json!("stopped"), "{report}");
+    assert_eq!(
+        report["result"]["stop_reason"]["kind"],
+        json!("abort"),
+        "{report}"
+    );
+    let after = fetch_tiers.table_counts();
+    assert!(
+        after.is_empty(),
+        "stopping a Run while a page is served must leave zero table entries, got {after:?}"
+    );
+}
+
+/// An attempt that panics leaves zero entries in
+/// [`goodfetch_fetch_tier::FetchTiers`]'s tables (#2288).
+#[test]
+fn an_attempt_that_panics_leaves_no_table_entry() {
+    let env = TestEnv::new();
+    let fetch_tiers = tiers();
+    let engine = engine_with(fetch_tiers.clone());
+
+    let report = crawl_on(
+        &engine,
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "labels": { "page": {} },
+                        "run_id": "panic-table",
+                        "seeds": [{ "url": format!("https://shop.test{PANICS}"), "label": "page" }],
+                        "settings": {
+                            "crawl": {
+                                "handler": { "concurrency": 1 },
+                                "retry": { "engine_panicked": false },
+                            },
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "panic-table" }),
+                    &mut |_| Reply::Silent,
+                )
+                .await
+        },
+    )
+    .0;
+
+    assert_eq!(report["result"]["lifecycle"], json!("finished"), "{report}");
+    assert_eq!(report["result"]["requests"]["failed"], json!(1), "{report}");
+    let after = fetch_tiers.table_counts();
+    assert!(
+        after.is_empty(),
+        "a panicking attempt must leave zero table entries, got {after:?}"
     );
 }

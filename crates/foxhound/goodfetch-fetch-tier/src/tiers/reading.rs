@@ -28,7 +28,7 @@ use goodfetch_page::BrowserRun;
 use goodfetch_page::page_value::{DocumentReader, ReadDocument, Reading};
 use url::Url;
 
-use super::{Served, lock};
+use super::{AttemptKey, Served, lock};
 use crate::chain::{self, Stop};
 use crate::charset::{self, Read, Source};
 use crate::content_types::{Accepts, declared, is_document, typed};
@@ -83,9 +83,15 @@ impl std::fmt::Debug for BrowserReader {
 }
 
 impl BrowserReader {
-    /// Changes what the page `document` is on learned, as `change` says.
+    /// Changes what the page `document` is on learned, as `change` says, while
+    /// its owning attempt is still live.
     fn learn(&self, document: &ReadDocument<'_>, change: impl FnOnce(&mut BrowserRead)) {
+        let key = AttemptKey::from_hand_over(&self.hand_over);
         let mut pages = lock(&self.served.pages);
+        let Some(owned) = pages.by_attempt.get_mut(&key) else {
+            return;
+        };
+        owned.browser.insert(document.page_id.clone());
         change(pages.browser.entry(document.page_id.clone()).or_default());
     }
 

@@ -126,7 +126,7 @@ use crate::page_owner::PageOwners;
 use crate::page_reads;
 use crate::page_value::{
     BrowserPages, BrowserSampleFacts, CosmeticSelectors, DiscoveredByClicking, EngineFetch,
-    EngineFetched, FetchedBody, HandlerPages, HeldPlace, Opening, OwnFetch, PageValue,
+    EngineFetched, FetchedBody, HandlerPages, HeldPlace, Opening, OwnFetch, PageOpening, PageValue,
     PooledSession, ProgramPages, ServedFormatsAhead,
 };
 use crate::placeholders::{HeaderPlaceholders, Placeholders};
@@ -760,6 +760,7 @@ fn with_session_handlers(
                         &params.session_id,
                         &params.settings,
                         &HeldPlace::default(),
+                        PageOpening::from_attempt(params.attempt.as_ref()),
                         &context,
                     ))
                     .await?;
@@ -1033,6 +1034,7 @@ async fn open_default_page(
     let opened = Box::pin(pages.sessions.new_default_page(
         &params.run_id,
         &params.settings,
+        params.attempt.as_ref(),
         &context,
     ))
     .await?;
@@ -1341,10 +1343,12 @@ impl BrowserPages for Opener {
             // Boxed: opening holds a live Run's lookup and a browser
             // context's opening (clippy's `large_futures`, reached on
             // Windows too).
+            let opening = PageOpening::own(own.attempt);
             let opened = Box::pin(self.pages.sessions.new_pool_page(
                 run_id,
                 pooled,
                 own.page_reuse,
+                opening,
                 context,
             ))
             .await?;
@@ -1361,7 +1365,10 @@ impl BrowserPages for Opener {
             if let Some(reader) = page.driver.reader() {
                 reader.expect_own();
             }
-            let own_secret_headers = self.pages.product.own_secret_headers(run_id, &page.session);
+            let own_secret_headers =
+                self.pages
+                    .product
+                    .own_secret_headers(run_id, &page.session, opening);
             let own_placeholders = if own_secret_headers.is_empty() {
                 None
             } else {
@@ -1431,12 +1438,18 @@ impl BrowserPages for Opener {
         &'a self,
         run_id: &'a RunId,
         pooled: &'a PooledSession,
+        attempt: Option<&'a goodfetch_protocol::page::PageAttempt>,
         context: &'a CallContext,
     ) -> Opening<'a, Result<(), CallError>> {
         Box::pin(async move {
-            Box::pin(self.pages.sessions.pool_session(run_id, pooled, context))
-                .await
-                .map(|_| ())
+            Box::pin(self.pages.sessions.pool_session(
+                run_id,
+                pooled,
+                PageOpening::own(attempt),
+                context,
+            ))
+            .await
+            .map(|_| ())
         })
     }
 
@@ -1545,7 +1558,7 @@ impl BrowserPages for Opener {
             let session = self
                 .pages
                 .sessions
-                .pool_session(run_id, pooled, context)
+                .pool_session(run_id, pooled, PageOpening::Program, context)
                 .await?;
             let (run, own) = self.pages.sessions.own_settings(&session)?;
             let side = self.pages.sessions.interception_of(&session)?;

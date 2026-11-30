@@ -147,7 +147,7 @@ use crate::interception::{HeldBrowser, Interception, Lookups, RunPowers, Session
 use crate::page_events;
 use crate::page_functions::Injections;
 use crate::page_owner::{PageOwner, PageOwners};
-use crate::page_value::{HandlerPages, HeldPlace, PageValue, PooledSession};
+use crate::page_value::{HandlerPages, HeldPlace, PageOpening, PageValue, PooledSession};
 use crate::pool::{BrowserPlacement, InBrowser, LocalFailure, Placement, Pool, Seat};
 use crate::proxy::{self, Opening, SessionProxy};
 use crate::recovery::{Checking, Declared};
@@ -1379,6 +1379,7 @@ impl Sessions {
         &self,
         run_id: &RunId,
         settings: &Map<String, Value>,
+        attempt: Option<&goodfetch_protocol::page::PageAttempt>,
         context: &CallContext,
     ) -> Result<PageOpened, CallError> {
         let run = live(run_id, context).await?;
@@ -1423,7 +1424,14 @@ impl Sessions {
             ));
         }
         let session = session_id(run.identity.id(), position);
-        Box::pin(self.new_page(&session, settings, &HeldPlace::default(), context)).await
+        Box::pin(self.new_page(
+            &session,
+            settings,
+            &HeldPlace::default(),
+            PageOpening::from_attempt(attempt),
+            context,
+        ))
+        .await
     }
 
     /// Opens the default Session of `run`, or a Session its crawl's Session
@@ -1706,9 +1714,10 @@ impl Sessions {
         session: &SessionId,
         settings: &Map<String, Value>,
         held: &HeldPlace,
+        opening: PageOpening<'_>,
         context: &CallContext,
     ) -> Result<PageOpened, CallError> {
-        self.new_page_with_reuse(session, settings, held, false, context)
+        self.new_page_with_reuse(session, settings, held, false, opening, context)
             .await
     }
 
@@ -1721,6 +1730,7 @@ impl Sessions {
         settings: &Map<String, Value>,
         held: &HeldPlace,
         reuse_spare: bool,
+        opening: PageOpening<'_>,
         context: &CallContext,
     ) -> Result<PageOpened, CallError> {
         let open = self.session(session, context).await?;
@@ -1734,11 +1744,17 @@ impl Sessions {
         if let Some(proxy) = &open.proxy {
             proxy.warn_if_outlived(&run.warnings, session).await;
         }
-        let value = self.handler_pages.value(run.identity.id(), session);
+        let value = self
+            .handler_pages
+            .value(run.identity.id(), session, opening);
         lease_holds(&value)?;
         if reuse_spare {
-            let reader = self.handler_pages.reader(run.identity.id(), session);
-            let observer = self.handler_pages.observer(run.identity.id(), session);
+            let reader = self
+                .handler_pages
+                .reader(run.identity.id(), session, opening);
+            let observer = self
+                .handler_pages
+                .observer(run.identity.id(), session, opening);
             if let Some(page) = self
                 .try_take_spare_page(session, &open, &value, reader, observer)
                 .await?
@@ -1770,13 +1786,18 @@ impl Sessions {
         let driver = driver
             .with_value(value, run.identity.clock())
             .with_progress(run.progress.clone(), run.identity.clock())
-            .with_reader(self.handler_pages.reader(run.identity.id(), session));
+            .with_reader(
+                self.handler_pages
+                    .reader(run.identity.id(), session, opening),
+            );
         let open_session = Arc::clone(&open);
         // Its set-up is the rest of its opening (ADR 0140's C7).
         let page = counted_as_opening(
             run.identity.metrics().counted_work(),
             self.adopt(session_pages::Adopting {
-                observer: self.handler_pages.observer(run.identity.id(), session),
+                observer: self
+                    .handler_pages
+                    .observer(run.identity.id(), session, opening),
                 settings,
                 open,
                 driver,
@@ -1965,7 +1986,9 @@ impl Sessions {
         open.life.call().await?;
         let run = Arc::clone(&open.run);
         let settings = page_settings(&Map::new(), &run, context)?;
-        let value = self.handler_pages.value(run.identity.id(), session);
+        let value = self
+            .handler_pages
+            .value(run.identity.id(), session, PageOpening::Program);
         lease_holds(&value)?;
         let admission = self
             .admit_browser_page(&run, &value, context.events(), &open.evicting_spares)
@@ -1978,12 +2001,20 @@ impl Sessions {
         let driver = driver
             .with_value(value, run.identity.clock())
             .with_progress(run.progress.clone(), run.identity.clock())
-            .with_reader(self.handler_pages.reader(run.identity.id(), session));
+            .with_reader(self.handler_pages.reader(
+                run.identity.id(),
+                session,
+                PageOpening::Program,
+            ));
         let open_session = Arc::clone(&open);
         let page = counted_as_opening(
             run.identity.metrics().counted_work(),
             self.adopt(session_pages::Adopting {
-                observer: self.handler_pages.observer(run.identity.id(), session),
+                observer: self.handler_pages.observer(
+                    run.identity.id(),
+                    session,
+                    PageOpening::Program,
+                ),
                 settings,
                 open,
                 driver,
@@ -2419,14 +2450,16 @@ impl Sessions {
         run_id: &RunId,
         pooled: &PooledSession,
         reuse_spare: bool,
+        opening: PageOpening<'_>,
         context: &CallContext,
     ) -> Result<PageOpened, CallError> {
-        let session = self.pool_session(run_id, pooled, context).await?;
+        let session = self.pool_session(run_id, pooled, opening, context).await?;
         Box::pin(self.new_page_with_reuse(
             &session,
             &Map::new(),
             &pooled.place,
             reuse_spare,
+            opening,
             context,
         ))
         .await
@@ -2454,11 +2487,14 @@ impl Sessions {
         &self,
         run_id: &RunId,
         pooled: &PooledSession,
+        opening: PageOpening<'_>,
         context: &CallContext,
     ) -> Result<SessionId, CallError> {
         let run = live(run_id, context).await?;
         let named = named_source(&run, pooled.source.clone(), context);
-        let own = self.handler_pages.session_settings(run_id, &pooled.id);
+        let own = self
+            .handler_pages
+            .session_settings(run_id, &pooled.id, opening);
         let (identity, emulation) = session_plans(&own, &run.identity, named.as_ref(), context)?;
         let source = opening_source(
             &run,

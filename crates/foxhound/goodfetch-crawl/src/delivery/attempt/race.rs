@@ -64,8 +64,6 @@ impl On<'_> {
         };
         let started = run.browser.identity.clock().now();
         let (request, hand_over) = self.effective_request(self.hand_over).await;
-        // The navigation's page takes the attempt's value as it opens.
-        let handed_over = tiers.hand_over(Arc::clone(&hand_over));
         let fetching = first.client(tiers, http);
         // Provenance names the tier that sent the first request (#2421).
         let sent_on = fetching.sent_on(FetchTier::Http);
@@ -150,7 +148,6 @@ impl On<'_> {
         let (answer, by_first) = self
             .after_race(&first, (tiers, sent_on, tiering.blocking_off), ended)
             .await;
-        drop(handed_over);
         let from_transport = by_first && first.sends_from == SendsFrom::Transport;
         let latency = latency.map(|latency| (raced.clone(), latency));
         (answer, (latency, from_transport))

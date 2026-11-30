@@ -62,7 +62,7 @@ use goodfetch_engine::{CallContext, CallError, GuardAnswer, ReadParams};
 use goodfetch_extractor::BuiltIn;
 use goodfetch_protocol::page::request::SecretHeader;
 use goodfetch_protocol::page::{
-    FormatsRequest, HtmlKind, Navigated, PageFormats, PageId, PageResponse, SessionId,
+    FormatsRequest, HtmlKind, Locator, Navigated, PageFormats, PageId, PageResponse, SessionId,
     SitePreference,
 };
 use goodfetch_protocol::run::RunId;
@@ -506,13 +506,12 @@ pub trait BrowserPages: Send + Sync {
     /// classifies.
     fn classify(&self, response: &PageResponse, markup: &str) -> Option<Block>;
 
-    /// Clicks every element matching `selector` on the browser page `page_id`
-    /// in document order through the guard while aborting navigations, popups
-    /// and unsafe requests at interception (issue 1087).
+    /// Clicks every element matching `locator` on its browser page in document
+    /// order through the guard while aborting navigations, popups and unsafe
+    /// requests at interception (issue 1087).
     fn discover_links_by_clicking<'a>(
         &'a self,
-        _page_id: &'a PageId,
-        _selector: &'a str,
+        _locator: &'a Locator,
         _context: &'a CallContext,
     ) -> Opening<'a, Result<DiscoveredByClicking, CallError>> {
         Box::pin(async {
@@ -756,6 +755,11 @@ pub enum NavigationKind {
     /// (ADR 0104): judged as a Hook's rewrite against scope, domain policy,
     /// robots.txt and Site preferences.
     RouteRewrite,
+    /// The first main-frame request of a crawl request's own document fetch
+    /// (ADRs 0086 and 0093): its Frontier admission already took its Permit
+    /// and reserved its start, so the gate checks site preferences and paces
+    /// its send without double-taking a start (#1621).
+    OwnDocument,
     /// A redirect or refresh-stub hop of a crawl request's own document fetch
     /// (ADR 0118): judged against scope, domain policy, duplicate visits,
     /// robots.txt, Site preferences, and Politeness.
@@ -851,6 +855,9 @@ pub type Admission<'a> = Pin<Box<dyn Future<Output = Result<Permit, Refusal>> + 
 /// The boxed future [`NavigationGate::sending`] answers.
 pub type Sending<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
+/// The boxed future [`NavigationGate::answered`] answers.
+pub type Answered<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
 /// A 3xx response on a crawl request's own main-frame navigation, paused
 /// before the browser follows it (ADR 0118).
 #[derive(Clone, Copy, Debug)]
@@ -905,6 +912,12 @@ pub trait NavigationGate: Debug + Send + Sync {
     /// send, never from its admission). The page waits for it before it
     /// acts on the request's next event.
     fn sending<'a>(&'a self, url: &'a str) -> Sending<'a>;
+
+    /// Hears that a request to `url` it admitted answered `latency` after it
+    /// was sent, for `politeness.domain.adaptive_delay` (#1621).
+    fn answered<'a>(&'a self, _url: &'a str, _latency: std::time::Duration) -> Answered<'a> {
+        Box::pin(std::future::ready(()))
+    }
 
     /// Judges the document a main-frame navigation's response carries, for
     /// a signal the response itself sends (aipref's `Content-Usage` header,

@@ -1411,10 +1411,7 @@ impl Subject {
             run_id: RunId::parse("model").unwrap(),
             crawl_request_id: leased.crawl_request.id.clone(),
             lease_epoch: leased.lease_epoch,
-            locator: Locator {
-                page_id: PageId("model".to_owned()),
-                selector: "a".to_owned(),
-            },
+            locator: Locator::new(PageId("model".to_owned()), "a"),
             label: "page".to_owned(),
             payload: None,
             payloads: None,
@@ -1575,13 +1572,8 @@ impl Subject {
             let _clock = self.runtime.enter();
             match how {
                 How::Commit => {
-                    match lease.committing(&crawl.writer, &Masks::new(), Vec::new(), ended_at()) {
-                        Ok(commit) => Ending::Commit {
-                            commit,
-                            refused: Box::new(|refused| {
-                                panic!("the model pushes no Record: {refused:?}")
-                            }),
-                        },
+                    match lease.committing(&crawl.writer, &Masks::new(), ended_at()) {
+                        Ok(commit) => Ending::Commit(commit),
                         Err(CommitError::LeaseLost) => {
                             if !settled {
                                 // No job ran: its work item stays leased.
@@ -1632,7 +1624,7 @@ impl Subject {
         let (ended, again) = match written.answer.ended {
             Ended::Committed(committed) => {
                 let _clock = self.runtime.enter();
-                let committed = lease.committed(Ok(Some(Ok(committed)))).unwrap();
+                let committed = lease.committed(Ok(Some(committed))).unwrap();
                 // The model reads every page it leases back from the file.
                 crawl.state.added(committed.keyed, written.commits);
                 (true, Again::Not)

@@ -38,14 +38,12 @@ fn records_match(cheaper: &[Value], browser: &[Value], removed: &[&str]) -> bool
     weigh(
         &StagedRun {
             pushed: &cheaper,
-            answered: &[],
             enqueues: &none,
             ended_at: Some(PAGE),
             encoding: Some("UTF-8"),
         },
         &StagedRun {
             pushed: &browser,
-            answered: &[],
             enqueues: &none,
             ended_at: Some(PAGE),
             encoding: Some("UTF-8"),
@@ -115,7 +113,6 @@ fn enqueues_match_as_sets_of_frontier_identities(
     let (cheaper, browser) = (identities(cheaper), identities(browser));
     let staged = |enqueues| StagedRun {
         pushed: &[],
-        answered: &[],
         enqueues,
         ended_at: Some(PAGE),
         encoding: None,
@@ -150,7 +147,6 @@ fn a_browser_run_on_another_url_or_in_another_encoding_never_matches(
     let none = BTreeSet::new();
     let staged = |ended_at, encoding| StagedRun {
         pushed: &same,
-        answered: &[],
         enqueues: &none,
         ended_at,
         encoding,
@@ -164,34 +160,6 @@ fn a_browser_run_on_another_url_or_in_another_encoding_never_matches(
         matched
     );
 }
-
-/// Pushed and answered Records combine as one multiset without copying them
-/// into a combined vector (issue 1637).
-#[test]
-fn pushed_and_answered_records_combine_as_one_multiset() {
-    let pushed = records(&[json!({ "n": 1 })]);
-    let answered = records(&[json!({ "n": 2 })]);
-    let combined = records(&[json!({ "n": 2 }), json!({ "n": 1 })]);
-    let none = BTreeSet::new();
-    assert!(weigh(
-        &StagedRun {
-            pushed: &pushed,
-            answered: &answered,
-            enqueues: &none,
-            ended_at: Some(PAGE),
-            encoding: Some("UTF-8"),
-        },
-        &StagedRun {
-            pushed: &[],
-            answered: &combined,
-            enqueues: &none,
-            ended_at: Some(PAGE),
-            encoding: Some("UTF-8"),
-        },
-        &none,
-    ));
-}
-
 /// Reference canonicalization built through `serde_json::Value` and
 /// `serde_json_canonicalizer::to_string`, used only in tests to verify the
 /// streaming zero-copy canonicalizer matches RFC 8785 byte-for-byte.
@@ -305,14 +273,12 @@ fn deeply_nested_records_weigh_without_recursion_limit_failure() {
     assert!(weigh(
         &StagedRun {
             pushed: &rec_a,
-            answered: &[],
             enqueues: &none,
             ended_at: Some(PAGE),
             encoding: Some("UTF-8"),
         },
         &StagedRun {
             pushed: &rec_b,
-            answered: &[],
             enqueues: &none,
             ended_at: Some(PAGE),
             encoding: Some("UTF-8"),
@@ -336,14 +302,12 @@ fn records_in_different_datasets_do_not_match() {
     assert!(!weigh(
         &StagedRun {
             pushed: &a,
-            answered: &[],
             enqueues: &none,
             ended_at: Some(PAGE),
             encoding: Some("UTF-8"),
         },
         &StagedRun {
             pushed: &b,
-            answered: &[],
             enqueues: &none,
             ended_at: Some(PAGE),
             encoding: Some("UTF-8"),

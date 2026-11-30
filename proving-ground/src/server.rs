@@ -44,7 +44,9 @@ use crate::certificates;
 use crate::client_hello::ClientHello;
 use crate::clock;
 use crate::exchange::{self, Reply};
+use crate::interface::ServeLine;
 use crate::model::{self, Ending};
+use crate::network_fixture::NetworkFixtures;
 use crate::observation::{self, Observations};
 use crate::online::Online;
 use crate::push::{self, EventStream, Push};
@@ -52,6 +54,7 @@ use crate::raw;
 use crate::raw_site::{self, RawSite};
 use crate::site::{Pems, Site};
 use crate::tap::{Tap, Wire};
+use crate::version;
 
 /// The largest request body the server reads, a submission to the oracle
 /// included; a larger one is refused (STYLE.md: every buffer is bounded).
@@ -144,22 +147,40 @@ impl Server {
         })
     }
 
-    /// The site it serves.
-    pub(crate) fn site(&self) -> &Site {
-        &self.site
-    }
-
-    /// What the server observes, which the network fixtures record into
-    /// too.
-    pub(crate) fn observations(&self) -> Arc<Observations> {
-        Arc::clone(&self.observations)
-    }
-
-    /// The TLS configuration of the `https://` proxy among the network
-    /// fixtures: its leaf the authority's, HTTP/1.1 alone, as a forward
-    /// proxy speaks.
-    pub(crate) fn proxy_tls(&self) -> Arc<ServerConfig> {
-        Arc::clone(&self.tls.http1)
+    /// Binds the network fixtures beside the server, wires the facilitator
+    /// URL and fixture addresses into the site and observations, and builds
+    /// the `serve` output line.
+    pub(crate) async fn bind_fixtures(
+        &self,
+        reached: SocketAddr,
+        seed: u64,
+        network: serde_json::Value,
+    ) -> Result<(NetworkFixtures, ServeLine)> {
+        let (chain, facilitator) = self.site.payment_fixtures();
+        let fixtures = NetworkFixtures::bind(
+            reached.ip(),
+            seed,
+            Arc::clone(&self.observations),
+            Arc::clone(&self.tls.http1),
+            chain,
+            facilitator,
+        )
+        .await?;
+        let addresses = fixtures.report()?;
+        self.site.set_facilitator_url(addresses.facilitator.clone());
+        self.observations.set_network_fixtures(
+            serde_json::to_value(&addresses).context("reporting the network fixtures")?,
+        );
+        let line = ServeLine {
+            address: reached,
+            version: version::VERSION.to_owned(),
+            seed,
+            hosts: self.site.host_names().map(str::to_owned).collect(),
+            certificate_authority: self.site.certificate_authority().to_owned(),
+            fixtures: addresses,
+            network,
+        };
+        Ok((fixtures, line))
     }
 
     /// The bound address.

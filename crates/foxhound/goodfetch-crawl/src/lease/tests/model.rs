@@ -35,7 +35,7 @@ use goodfetch_engine::lease::LeaseCheck as _;
 use goodfetch_engine::mask::Masks;
 use goodfetch_engine::run_state::{Durability, RunState, RunStateOptions, Syncing};
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
-use goodfetch_protocol::foxhound::crawl::{PushedRecord, RequestSeed, Seed};
+use goodfetch_protocol::foxhound::crawl::{RequestSeed, Seed};
 use goodfetch_protocol::foxhound::dataset::{DatasetDeclaration, RecordData};
 use goodfetch_protocol::foxhound::frontier::HttpMethod;
 use goodfetch_test_support::{CapturedLog, CrashKind, CrashVfs, TestEnv, after_crash, model_trace};
@@ -652,12 +652,27 @@ fn commit(
     (index, count): (Pick, u8),
 ) -> bool {
     let attempt = &model.attempts[index.index(model.attempts.len())];
-    let records = (0..count)
-        .map(|number| PushedRecord {
-            dataset: "pages".to_owned(),
-            data: RecordData::of(&record(attempt, number)).unwrap(),
-        })
-        .collect();
+    if count > 0 {
+        let datasets = goodfetch_dataset::Datasets::declare(&[DatasetDeclaration {
+            name: "pages".to_owned(),
+            schema: None,
+            key: Vec::new(),
+        }])
+        .unwrap();
+        let records: Vec<RecordData> = (0..count)
+            .map(|number| RecordData::of(&record(attempt, number)).unwrap())
+            .collect();
+        let checked = datasets
+            .check_pushed(
+                "pages",
+                records,
+                &goodfetch_counted_work::CountedWork::default(),
+            )
+            .unwrap();
+        let _ = subject
+            .staging
+            .push(&leased.crawl_request.id, leased.lease_epoch, checked);
+    }
     let link = format!(
         "https://shop.test/link/{}-{}",
         attempt.item + 1,
@@ -683,7 +698,7 @@ fn commit(
     let (state, masks) = (subject.state().clone(), Masks::new());
     let committing = {
         let _clock = subject.runtime.enter();
-        lease.committing(&state, &masks, records, ended_at())
+        lease.committing(&state, &masks, ended_at())
     };
     match committing {
         Err(CommitError::LeaseLost) => false,
@@ -697,10 +712,7 @@ fn commit(
                 claim_judgement: None,
                 discovered_feeds: None,
                 warc_files: Vec::new(),
-                ending: Ending::Commit {
-                    commit,
-                    refused: Box::new(|refused| panic!("a Record was refused: {refused:?}")),
-                },
+                ending: Ending::Commit(commit),
             };
             let written = subject
                 .runtime
@@ -708,7 +720,7 @@ fn commit(
             match written.map(|written| written.ended) {
                 Ok(Ended::Committed(committed)) => {
                     let _clock = subject.runtime.enter();
-                    lease.committed(Ok(Some(Ok(committed)))).unwrap();
+                    lease.committed(Ok(Some(committed))).unwrap();
                     true
                 }
                 Ok(Ended::LeaseLost) => false,

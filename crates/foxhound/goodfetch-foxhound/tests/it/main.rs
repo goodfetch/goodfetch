@@ -261,6 +261,7 @@ mod tier_race;
 mod trap_links;
 mod unbuilt_settings;
 mod url_fragments;
+mod url_identity;
 mod use_signals;
 mod waiting;
 mod warc;

@@ -191,7 +191,7 @@ fn the_tables_calls(runs: &mut Vec<Run>) -> impl FnMut(&mut Inside<'_>, &Value) 
         }
         runs.push((handle["tier"].clone(), answered));
         failed.map_or_else(
-            || json!({ "result": { "records": [] } }),
+            || json!({ "result": {} }),
             |error| json!({ "error": error }),
         )
     }
@@ -383,7 +383,7 @@ fn a_script_rendered_page_never_ends_as_an_empty_success_on_http(
                 answer.as_str().unwrap().to_owned(),
             ));
             waited.get("error").map_or_else(
-                || json!({ "result": { "records": [] } }),
+                || json!({ "result": {} }),
                 |error| json!({ "error": error }),
             )
         },
@@ -447,7 +447,7 @@ fn every_page_formats_the_same_markdown_on_its_tier_as_the_oracle_holds(#[case] 
             );
             let url = handle["crawl_request"]["url"].clone();
             records.push(json!({ "id": path_of(&url), "markdown": read["result"]["markdown"] }));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let ended = ended(&mut engine, &run_id);
@@ -512,7 +512,7 @@ fn a_cosmetic_rule_takes_an_ad_out_of_a_handlers_formats_on_its_tier(#[case] tie
                 markdown.contains("An ad's text"),
                 html.contains("ad-slot"),
             ));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let ended = ended(&mut engine, &run_id);
@@ -594,7 +594,7 @@ fn a_labels_content_extractor_reads_its_pages_main_content(#[case] tier: &str) {
                 markdown.contains("Braided polyester is the usual choice for single-line kites"),
                 markdown.contains("/images/line.jpg"),
             ));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let ended = ended(&mut engine, &run_id);
@@ -745,7 +745,7 @@ fn every_format_of_a_handlers_page_matches_the_oracle_on_its_tier(
             let mut record = recording(inside, &handle["page_id"]);
             record.insert("id".to_owned(), path_of(&handle["crawl_request"]["url"]));
             records.push(Value::Object(record));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let ended = ended(&mut engine, &run_id);
@@ -857,7 +857,7 @@ fn a_pages_fields_read_the_same_on_a_label_forced_to_http_and_on_one_forced_to_b
                 ),
                 answer.get("result").cloned().unwrap_or(answer),
             );
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let ended = ended(&mut engine, run_id);
@@ -912,7 +912,7 @@ fn a_raw_call_naming_a_served_page_is_a_line_of_its_runs_trace() {
                 "_meta": { "raw": true },
             }),
         );
-        json!({ "result": { "records": [] } })
+        json!({ "result": {} })
     });
     assert!(engine.finished());
 

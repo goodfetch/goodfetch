@@ -160,7 +160,7 @@ impl CompiledUntil {
             Self::Visible { selector } => {
                 let wait = Wait {
                     operation: PAGE_PAUSE.name,
-                    selector,
+                    locator: crate::locator::LocatorRef::plain(selector),
                     awaited: Awaited::State(ElementState::Visible),
                     window: Some(Window {
                         limit: page.action_timeout.0.clone(),
@@ -197,7 +197,7 @@ impl CompiledUntil {
             Self::Visible { selector } => {
                 let wait = Wait {
                     operation: PAGE_PAUSE.name,
-                    selector,
+                    locator: crate::locator::LocatorRef::plain(selector),
                     awaited: Awaited::State(ElementState::Visible),
                     window: None,
                     form,

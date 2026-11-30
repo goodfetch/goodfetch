@@ -22,7 +22,7 @@ use super::{exported, the_span};
 use crate::clock::Clock;
 use crate::forward::ToOwner;
 use crate::home::Home;
-use crate::runs::Forwarder as _;
+use crate::runs::{ForwardDeadline, ForwardedCall, Forwarder as _};
 use crate::settings::{Settings, SettingsFiles};
 use crate::tasks::{BlockingPolicy, TaskOwner};
 use crate::transport::Network;
@@ -77,11 +77,12 @@ fn forwarded_read(env: &TestEnv, raw: bool) -> Value {
             serde_json::from_str::<Value>(&line).unwrap()
         };
         let reading = forwarder
-            .read(
+            .forward(
                 &owner,
                 Product::Collie,
                 "run.progress",
                 json!({ "run_id": "elsewhere" }),
+                ForwardDeadline::Default,
                 &tasks,
             )
             .instrument(tracing::info_span!(SERVING));
@@ -93,7 +94,7 @@ fn forwarded_read(env: &TestEnv, raw: bool) -> Value {
             }
         };
         let (read, answer) = tokio::join!(answering, reading);
-        assert_eq!(answer, Some(Ok(json!({ "read": true }))));
+        assert_eq!(answer, ForwardedCall::Answered(Ok(json!({ "read": true }))));
         read
     })
 }

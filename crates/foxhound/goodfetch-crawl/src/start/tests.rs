@@ -123,6 +123,8 @@ pub(crate) struct Client {
     /// What came while a handler's call from inside its attempt waited for
     /// its reply, read next.
     early: std::collections::VecDeque<Value>,
+    /// Sequence counter for `crawl_request.push` calls sent by the test helper.
+    pushes: usize,
 }
 
 impl Client {
@@ -141,6 +143,7 @@ impl Client {
             late: None,
             replies: Vec::new(),
             early: std::collections::VecDeque::new(),
+            pushes: 0,
         }
     }
 
@@ -196,6 +199,48 @@ impl Client {
         }
     }
 
+    /// Pushes `records` into `dataset` for the attempt described by `params`
+    /// via `crawl_request.push`, buffering any interleaved engine messages in
+    /// `self.early`. Returns `false` if the engine closed the connection before
+    /// replying (e.g. a Daemon finished draining).
+    async fn push_records(&mut self, params: &Value, dataset: &str, records: Vec<Value>) -> bool {
+        if records.is_empty() {
+            return true;
+        }
+        self.pushes += 1;
+        let id = format!("push-{}", self.pushes);
+        let mut line = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "crawl_request.push",
+            "params": {
+                "run_id": params["run_id"],
+                "crawl_request_id": params["crawl_request"]["id"],
+                "lease_epoch": params["lease_epoch"],
+                "dataset": dataset,
+                "records": records,
+            },
+        }))
+        .unwrap();
+        line.push(b'\n');
+        if self.writer.write_all(&line).await.is_err() {
+            return false;
+        }
+        loop {
+            let Some(message) = self.read().await else {
+                return false;
+            };
+            if message["id"] == json!(id) {
+                assert!(
+                    message.get("result").is_some(),
+                    "crawl_request.push failed: {message}"
+                );
+                return true;
+            }
+            self.early.push_back(message);
+        }
+    }
+
     /// Handles an engine-initiated request or cancel notification, returning
     /// `None` when handled or `Some(message)` when `message` is a reply to a
     /// client call.
@@ -209,17 +254,9 @@ impl Client {
         }
         if message.get("method").and_then(Value::as_str) == Some("$/cancel") {
             let cancelled = &message["params"]["id"];
-            if let Some(records) = self.late.clone()
-                && self.silent.contains(cancelled)
-            {
-                let records: Vec<Value> = records
-                    .into_iter()
-                    .map(|data| json!({ "dataset": "pages", "data": data }))
-                    .collect();
-                self.send(
-                    &json!({ "jsonrpc": "2.0", "id": cancelled, "result": { "records": records } }),
-                )
-                .await;
+            if self.late.is_some() && self.silent.contains(cancelled) {
+                self.send(&json!({ "jsonrpc": "2.0", "id": cancelled, "result": {} }))
+                    .await;
             }
             None
         } else if message.get("method").and_then(Value::as_str) == Some("crawl_request.handle") {
@@ -227,12 +264,13 @@ impl Client {
             let reply = self.answering(handler(&message["params"])).await;
             match reply {
                 Reply::Records(records) => {
-                    let records: Vec<Value> = records
-                        .into_iter()
-                        .map(|data| json!({ "dataset": "pages", "data": data }))
-                        .collect();
-                    self.send(&json!({ "jsonrpc": "2.0", "id": message["id"], "result": { "records": records } }))
-                        .await;
+                    if self
+                        .push_records(&message["params"], "pages", records)
+                        .await
+                    {
+                        self.send(&json!({ "jsonrpc": "2.0", "id": message["id"], "result": {} }))
+                            .await;
+                    }
                 }
                 reply @ (Reply::Fails(..) | Reply::FailsWith(..) | Reply::Blocked(_)) => {
                     self.failing(&message["id"], reply).await;
@@ -241,7 +279,13 @@ impl Client {
                     self.send(&json!({ "jsonrpc": "2.0", "id": message["id"], "result": { "skipped": { "message": text } } }))
                         .await;
                 }
-                Reply::Silent => self.silent.push(message["id"].clone()),
+                Reply::Silent => {
+                    if let Some(records) = self.late.clone() {
+                        self.push_records(&message["params"], "pages", records)
+                            .await;
+                    }
+                    self.silent.push(message["id"].clone());
+                }
                 Reply::Calls(..) | Reply::After(..) => {
                     unreachable!("invariant: the calls were sent and the waits waited above")
                 }
@@ -806,12 +850,22 @@ pub(super) async fn paused_after_its_first_page(
     let run_id = start["run_id"].as_str().unwrap().to_owned();
     client.call("crawl.start", start, &mut first_only).await;
     loop {
+        while !client.handled.iter().any(|p| page_of(p).ends_with("/1")) {
+            let message = client
+                .next()
+                .await
+                .expect("the engine closed before delivering page 1");
+            let _ = client
+                .dispatch_engine_message(message, &mut first_only)
+                .await;
+        }
         let paused = client
             .call("run.pause", json!({ "run_id": run_id }), &mut first_only)
             .await;
         if records(&run_file(env, &run_id)).len() == 1 {
             return paused;
         }
+        client.handled.clear();
         client
             .call("run.resume", json!({ "run_id": run_id }), &mut first_only)
             .await;
@@ -989,15 +1043,27 @@ fn a_handler_that_never_answers_loses_its_lease_and_its_late_answer_commits_noth
                 )
                 .await;
             let mut handler = |params: &Value| match params["attempt"].as_u64() {
-                Some(1) => Reply::Silent,
+                Some(1) => Reply::Calls(
+                    vec![(
+                        "crawl_request.push",
+                        json!({
+                            "run_id": params["run_id"],
+                            "crawl_request_id": params["crawl_request"]["id"],
+                            "lease_epoch": params["lease_epoch"],
+                            "dataset": "pages",
+                            "records": [{ "answer": "late" }],
+                        }),
+                    )],
+                    Box::new(Reply::Silent),
+                ),
                 _ => Reply::Records(vec![json!({ "answer": "on time" })]),
             };
             let started = client.call("run.finish", json!({ "run_id": "hung" }), &mut handler);
             let report = started.await;
             let late = client.silent[0].clone();
             client
-            .send(&json!({ "jsonrpc": "2.0", "id": late, "result": { "records": [{ "dataset": "pages", "data": { "answer": "late" } }] } }))
-            .await;
+                .send(&json!({ "jsonrpc": "2.0", "id": late, "result": {} }))
+                .await;
             report
         },
     );

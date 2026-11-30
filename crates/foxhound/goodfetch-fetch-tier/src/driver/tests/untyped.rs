@@ -26,7 +26,8 @@ use url::Url;
 
 use crate::content_types::Accepts;
 use crate::driver::{
-    Body, FetchBounds, Fetched, Hop, OwnDocument, Reuse, Sending, Sent, Transport, fetch_accepting,
+    Body, FetchBounds, FetchOptions, Fetched, Hop, OwnDocument, Reuse, Sending, Sent, Transport,
+    fetch_with,
 };
 
 /// A PDF's opening, which the sniffer names `application/pdf`, padded past
@@ -109,9 +110,18 @@ async fn fetched(transport: &Untyped) -> Result<Fetched, goodfetch_engine::CallE
         encoding: None,
         readers: None,
     };
-    fetch_accepting(transport, &hop, &bounds, &clock, Some(own))
-        .await
-        .map_err(crate::driver::FetchFailure::into_error)
+    fetch_with(
+        transport,
+        &hop,
+        &bounds,
+        &clock,
+        FetchOptions {
+            own: Some(own),
+            ..FetchOptions::default()
+        },
+    )
+    .await
+    .map_err(crate::driver::FetchFailure::into_error)
 }
 
 /// The judgment of a fetch: its type when refused, and its body's length.

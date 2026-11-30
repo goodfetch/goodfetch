@@ -67,7 +67,7 @@ fn crawl_routes(label: &Value, run_id: &str) -> (Vec<Handled>, usize, Vec<String
                 handle["tier"].clone(),
                 view["result"]["value"].clone(),
             ));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let outcomes = engine.call(

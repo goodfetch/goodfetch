@@ -18,7 +18,7 @@ use goodfetch_engine::mask::Masks;
 use goodfetch_engine::run_state::{Durability, RunState, RunStateOptions, RunStateTables, Syncing};
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_fetch_tier::{HttpFrom, TierChoice};
-use goodfetch_protocol::foxhound::crawl::{PushedRecord, RequestSeed, Seed};
+use goodfetch_protocol::foxhound::crawl::{RequestSeed, Seed};
 use goodfetch_protocol::foxhound::dataset::{DatasetDeclaration, RecordData};
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::frontier::HttpMethod;
@@ -182,18 +182,27 @@ fn noted(lessons: &goodfetch_frontier::Invariants, leased: &Leased, signature: u
     lessons.note(lesson);
 }
 
-/// `leased`'s outcome under `lease`: one Record committed.
-fn committing(
-    state: &RunState,
-    (leased, lease): &(Leased, WorkItemLease),
-    lessons: &goodfetch_frontier::Invariants,
-    signature: u8,
-) -> Outcome {
-    noted(lessons, leased, signature);
-    let records = vec![PushedRecord {
-        dataset: "pages".to_owned(),
-        data: RecordData::of(&json!({ "page": leased.crawl_request.id })).unwrap(),
-    }];
+/// `leased`'s outcome under `lease`: one Record staged and committed.
+fn committing(pages: &Pages, (leased, lease): &(Leased, WorkItemLease), signature: u8) -> Outcome {
+    noted(&pages.lessons, leased, signature);
+    let datasets = goodfetch_dataset::Datasets::declare(&[DatasetDeclaration {
+        name: "pages".to_owned(),
+        schema: None,
+        key: Vec::new(),
+    }])
+    .unwrap();
+    let checked = datasets
+        .check_pushed(
+            "pages",
+            vec![RecordData::of(&json!({ "page": leased.crawl_request.id })).unwrap()],
+            &goodfetch_counted_work::CountedWork::default(),
+        )
+        .unwrap();
+    pages
+        .staging
+        .push(&leased.crawl_request.id, leased.lease_epoch, checked)
+        .unwrap()
+        .unwrap();
     Outcome {
         scored: goodfetch_session_pool::Changes::default(),
         chosen: None,
@@ -202,12 +211,11 @@ fn committing(
         claim_judgement: None,
         discovered_feeds: None,
         warc_files: Vec::new(),
-        ending: Ending::Commit {
-            commit: lease
-                .committing(state, &Masks::new(), records, ended_at())
+        ending: Ending::Commit(
+            lease
+                .committing(&pages.state, &Masks::new(), ended_at())
                 .unwrap(),
-            refused: Box::new(|refused| panic!("a Record was refused: {refused:?}")),
-        },
+        ),
     }
 }
 
@@ -249,7 +257,7 @@ fn an_outcome_whose_learning_fails_still_commits() {
     let env = TestEnv::new();
     goodfetch_test_support::runtime().block_on(async {
         let pages = pages(&env, true).await;
-        let outcome = committing(&pages.state, &pages.leased[0], &pages.lessons, 1);
+        let outcome = committing(&pages, &pages.leased[0], 1);
 
         let written = pages
             .state
@@ -354,8 +362,8 @@ fn one_pages_failing_outcome_rolls_back_alone() {
                 Err(rusqlite::Error::InvalidQuery)
             })
             .unwrap();
-        let first = committing(&pages.state, &pages.leased[0], &pages.lessons, 1);
-        let second = committing(&pages.state, &pages.leased[1], &pages.lessons, 2);
+        let first = committing(&pages, &pages.leased[0], 1);
+        let second = committing(&pages, &pages.leased[1], 2);
 
         let first = pages
             .state
@@ -622,13 +630,13 @@ fn a_chosen_tier_rides_the_run_state_batch_with_zero_page_waits_and_no_extra_tra
     let (queued_waits, queued_txs, sealed_txs) =
         goodfetch_test_support::runtime().block_on(async {
             let pages = batch_pages(&env, &work).await;
-            let mut first = committing(&pages.state, &pages.leased[0], &pages.lessons, 1);
+            let mut first = committing(&pages, &pages.leased[0], 1);
             first.chosen = Some((
                 "page".to_owned(),
                 "shop.test".to_owned(),
                 learn_http_unit("page", NOW),
             ));
-            let mut second = committing(&pages.state, &pages.leased[1], &pages.lessons, 2);
+            let mut second = committing(&pages, &pages.leased[1], 2);
             second.chosen = Some((
                 "detail".to_owned(),
                 "shop.test".to_owned(),

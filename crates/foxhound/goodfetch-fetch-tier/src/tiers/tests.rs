@@ -754,6 +754,7 @@ mod replayed_tests {
             politeness: None,
             crawl_delays: None,
             domain_delay: Duration::ZERO,
+            domain_concurrency: None,
             adaptive_delay: false,
             pace: Pace::of(&resolved),
             site_preferences: SitePreferences::of(&resolved),
@@ -989,7 +990,7 @@ mod replayed_tests {
             pattern: "**/api/big*".to_owned(),
         };
         let waiter = calls::replayed::arm(
-            &tiers,
+            &tiers.served,
             &page_id,
             &page,
             (
@@ -1009,7 +1010,7 @@ mod replayed_tests {
 
         let page = tiers.served_page(&page_id).expect("served page open");
         let body_err = calls::body(
-            &tiers,
+            &tiers.served,
             &page_id,
             page,
             RESPONSE_BODY.name,

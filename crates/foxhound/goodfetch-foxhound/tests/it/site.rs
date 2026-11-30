@@ -73,6 +73,156 @@ pub(crate) fn path_of(url: &Value) -> &str {
         .unwrap_or_default()
 }
 
+/// A test JSON-RPC client connection (`Attached` or `DaemonClient`).
+pub(crate) trait JsonRpcClient {
+    fn send_message(&mut self, message: &Value);
+    fn next_message(&mut self) -> Option<Value>;
+}
+
+impl JsonRpcClient for Attached {
+    fn send_message(&mut self, message: &Value) {
+        self.send(message);
+    }
+
+    fn next_message(&mut self) -> Option<Value> {
+        self.next()
+    }
+}
+
+impl JsonRpcClient for goodfetch_test_client::DaemonClient {
+    fn send_message(&mut self, message: &Value) {
+        self.send(message);
+    }
+
+    fn next_message(&mut self) -> Option<Value> {
+        self.next()
+    }
+}
+
+fn send_push(
+    client: &mut dyn JsonRpcClient,
+    handle: &Value,
+    push_id: &str,
+    dataset: &str,
+    data: Value,
+    mut on_interleaved: impl FnMut(Value),
+) {
+    let records = Value::Array(vec![data]);
+    client.send_message(&json!({
+        "jsonrpc": "2.0",
+        "id": push_id,
+        "method": "crawl_request.push",
+        "params": {
+            "run_id": handle["run_id"],
+            "crawl_request_id": handle["crawl_request"]["id"],
+            "lease_epoch": handle["lease_epoch"],
+            "dataset": dataset,
+            "records": records,
+        },
+    }));
+    loop {
+        let message = client
+            .next_message()
+            .expect("the engine closed before crawl_request.push replied");
+        if message["id"] == push_id && message.get("method").is_none() {
+            assert!(message.get("result").is_some(), "push failed: {message}");
+            break;
+        }
+        on_interleaved(message);
+    }
+}
+
+/// Context handed to a handler callback inside [`call_handling`], letting it
+/// push Records via `crawl_request.push` while buffering any interleaved
+/// messages from the engine.
+pub(crate) struct HandlerContext<'a> {
+    client: &'a mut dyn JsonRpcClient,
+    queued: &'a mut std::collections::VecDeque<Value>,
+    pushes: &'a mut u32,
+}
+
+impl HandlerContext<'_> {
+    /// Pushes `data` into `dataset` for `handle` via `crawl_request.push` and
+    /// asserts that the push succeeded.
+    pub(crate) fn push(&mut self, handle: &Value, dataset: &str, data: Value) {
+        *self.pushes += 1;
+        let id = format!("push-{}", self.pushes);
+        send_push(self.client, handle, &id, dataset, data, |message| {
+            self.queued.push_back(message);
+        });
+    }
+}
+
+/// Calls `method` on `client` under `id` with `params`, passing each
+/// `crawl_request.handle` or `crawl_hook.handle` to `handler` with a
+/// [`HandlerContext`] for `crawl_request.push` calls, and returns `id`'s reply.
+pub(crate) fn call_handling(
+    client: &mut impl JsonRpcClient,
+    id: impl Into<Value>,
+    method: &str,
+    params: &Value,
+    handler: &mut impl FnMut(&mut HandlerContext<'_>, &Value) -> Option<Value>,
+) -> Value {
+    let id = id.into();
+    client.send_message(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+    let mut queued = std::collections::VecDeque::new();
+    let mut pushes = 0;
+    loop {
+        let message = queued.pop_front().unwrap_or_else(|| {
+            client
+                .next_message()
+                .expect("the engine closed before replying")
+        });
+        let is_handler = matches!(
+            message.get("method").and_then(Value::as_str),
+            Some("crawl_request.handle" | "crawl_hook.handle")
+        );
+        if is_handler {
+            let mut context = HandlerContext {
+                client,
+                queued: &mut queued,
+                pushes: &mut pushes,
+            };
+            if let Some(mut reply) = handler(&mut context, &message["params"]) {
+                reply["jsonrpc"] = json!("2.0");
+                reply["id"] = message["id"].clone();
+                client.send_message(&reply);
+            }
+        } else if message["id"] == id && message.get("method").is_none() {
+            return message;
+        }
+    }
+}
+
+/// Pushes `data` into `dataset` for the `crawl_request.handle` message
+/// `request` on `engine` via `crawl_request.push`, buffers any interleaved
+/// messages into `interleaved`, asserts the push succeeded, and replies `{}` to
+/// `request`.
+pub(crate) fn push_and_reply(
+    engine: &mut Attached,
+    request: &Value,
+    push_id: &str,
+    dataset: &str,
+    data: Value,
+    interleaved: &mut Vec<Value>,
+) {
+    send_push(
+        engine,
+        &request["params"],
+        push_id,
+        dataset,
+        data,
+        |message| {
+            interleaved.push(message);
+        },
+    );
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": request["id"],
+        "result": {},
+    }));
+}
+
 /// The HTML of the page the engine fetched for the request `handle`
 /// hands over, as the site sent it: what a handler reads its links from,
 /// sending nothing of its own.

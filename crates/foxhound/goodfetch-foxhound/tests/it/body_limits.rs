@@ -143,7 +143,7 @@ fn every_body_past_a_limit_fails_its_request_and_its_page_request_on_the_http_ti
                     answer["error"]["data"]["setting"].clone(),
                 ));
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let ended = ended(&mut engine, "body-limits");
@@ -223,7 +223,7 @@ fn a_browsers_navigation_to_a_host_whose_tdmrep_file_is_too_deep_is_refused() {
                 "page.goto",
                 &json!({ "page_id": handle["page_id"], "url": target }),
             );
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -296,7 +296,7 @@ fn the_runs_json_depth_decides_what_its_tdmrep_read_refuses(
         &[json!({ "url": url, "label": "page" })],
         &json!({ "page": { "settings": { "crawl": { "content_types": ["application/json"] } } } }),
         &settings,
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     let ended = ended(&mut engine, "json-depth");
     assert!(engine.finished());

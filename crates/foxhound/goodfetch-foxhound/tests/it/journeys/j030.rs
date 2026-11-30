@@ -92,10 +92,11 @@ fn cli() {
                 .map(|path| json!({ "url": proving_ground.url("access.test", path), "label": "page" }))
                 .collect();
             let engine = engine.as_mut().expect("the engine runs");
-            let finished = crawl_with(engine, "from-chosen", &seeds, &settings, &mut |_, handle| {
+            let finished = crawl_with(engine, "from-chosen", &seeds, &settings, &mut |inside, handle| {
                 let url = handle["crawl_request"]["url"].clone();
                 targets.push(url.to_string());
-                json!({ "result": { "records": [{ "dataset": "pages", "data": { "url": url } }] } })
+                inside.push(handle, "pages", json!({ "url": url }));
+                json!({ "result": {} })
             });
             report = finished["result"].clone();
             assert!(!report.is_null(), "{finished}");

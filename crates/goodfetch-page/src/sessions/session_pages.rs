@@ -379,7 +379,7 @@ impl Sessions {
             return Err(self.closed_session(session));
         }
         let life = PageLife::new(page.clone(), driver.value().lease().cloned(), routed);
-        let page_check = open.checking(driver.value().page_check());
+        let page_check = open.checking(driver.value().page_check())?;
         let human_input = match &open.human_input {
             Some(plan) => Some(plan.for_page(run.entropy.fork().await)),
             None => None,
@@ -635,17 +635,13 @@ impl Sessions {
                     return true;
                 }
                 if announce_popup {
-                    opener_events.publish(
-                        PageEventName::Popup,
-                        &PAGE_POPUP,
-                        &PagePopup {
-                            page_id: opener_id,
-                            popup: PageOpened {
-                                page_id: popup,
-                                session_id: session.clone(),
-                            },
+                    opener_events.publish(PageEventName::Popup, &PAGE_POPUP, || PagePopup {
+                        page_id: opener_id,
+                        popup: PageOpened {
+                            page_id: popup,
+                            session_id: session.clone(),
                         },
-                    );
+                    });
                 }
                 true
             }
@@ -798,11 +794,12 @@ impl Sessions {
         let Some(session) = self.index.session(&page.session) else {
             return Err(page_closed(page_id));
         };
+        let page_check = session.checking(value.page_check())?;
         let next = next_page_id(&mut state);
         let owner = page.owner.for_request(&next);
         let renamed = OpenPage {
             owner: owner.clone(),
-            page_check: session.checking(value.page_check()),
+            page_check,
             ..page.clone()
         };
         if !self.index.renamed(page_id, next.clone(), renamed) {
@@ -840,18 +837,17 @@ fn opening_number(page: &PageId) -> Option<u64> {
 impl Session {
     /// How its pages are judged: by `page_check`, the one a page's value
     /// carries from its crawl request's Label, when given (ADR 0093), else
-    /// by its Page check, when it declares one; and its shared login state
-    /// for ADR 0006's built-in detector (ticket #2447), marked held on a
-    /// Borrowed browser and otherwise promoted once a filled password field
-    /// reaches a document outside a login path.
-    fn checking(&self, page_check: Option<&PageCheck>) -> Arc<Checking> {
+    /// by the Session's own Page check compiled once when the Session opened
+    /// (ADR 0140's C4); and its shared login state for ADR 0006's built-in
+    /// detector (ticket #2447), marked held on a Borrowed browser and
+    /// otherwise promoted once a filled password field reaches a document
+    /// outside a login path.
+    fn checking(&self, page_check: Option<&PageCheck>) -> Result<Arc<Checking>, CallError> {
         let login = self.pages.login_for_page(self.held_frames.is_some());
-        Arc::new(Checking {
-            declared: page_check.map_or_else(
-                || Declared::of(&self.run.identity, &self.settings),
-                |check| Some(Declared::label(check)),
-            ),
-            login,
-        })
+        let declared = match page_check {
+            Some(check) => Some(Arc::new(Declared::label(check)?)),
+            None => self.page_check.clone(),
+        };
+        Ok(Arc::new(Checking { declared, login }))
     }
 }

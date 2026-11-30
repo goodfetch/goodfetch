@@ -30,11 +30,10 @@
 
 mod check;
 mod human;
-mod target;
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use goodfetch_counted_work::Row;
@@ -57,9 +56,13 @@ use crate::cdp::{CdpPage, ExecutionContextId, KeyPress, TargetSession, keys};
 use crate::errors::Unanswered;
 use crate::hiding::Hidden;
 use crate::human_input::{PageHumanInput, Point, Viewport};
+use crate::locator::{self, LocatorRef};
 use crate::page_owner::PageOwner;
 use crate::page_reads::Turn;
 use crate::placeholders::{BoundSecret, PendingCodePause, ResolvedSecret};
+
+/// The check and arm script with the canonical composed-locator resolver bound.
+static CHECK_SCRIPT: LazyLock<String> = LazyLock::new(|| locator::wrap_call_function(CHECK));
 
 /// The disarm, which says where the gesture landed.
 const DISARM: &str = include_str!("guard/disarm.js");
@@ -172,10 +175,10 @@ impl Window {
 pub(crate) struct Request<'a> {
     /// The operation, such as `locator.click`.
     pub(crate) operation: &'static str,
-    /// The locator's CSS selector.
-    pub(crate) selector: &'a str,
+    /// The locator (root CSS selector and optional composed steps).
+    pub(crate) locator: LocatorRef<'a>,
     /// Optional target handle in the guard world's registry; when set, `check.js`
-    /// acts on that handle instead of querying `selector` (issue 1087).
+    /// acts on that handle instead of querying `locator` (issue 1087).
     pub(crate) handle: Option<u64>,
     /// What it does.
     pub(crate) action: Action,
@@ -423,8 +426,9 @@ pub(crate) async fn act(
     request: Request<'_>,
     clock: &Clock,
 ) -> Result<Acted, CallError> {
+    locator::validate(request.locator)?;
     let asked = Asked {
-        selector: request.selector,
+        locator: request.locator,
         form: request.form,
         limit: request.window.limit.clone(),
     };
@@ -498,9 +502,10 @@ async fn attempt(
         if remaining.is_zero() {
             return Err(deadline_error(&request, last, budget.spent()));
         }
-        let target = request
-            .handle
-            .map_or(Target::Selector(request.selector), Target::Handle);
+        let target = request.handle.map_or_else(
+            || Target::Locator(request.locator.selector, request.locator.steps),
+            Target::Handle,
+        );
         let human_scroll = request.human_input.is_some()
             && !human_scrolled
             && !matches!(request.action, Action::Scroll);
@@ -513,20 +518,25 @@ async fn attempt(
             let grace = remaining.saturating_add(CHECK_GRACE);
             tokio::select! {
                 biased;
-                res = budget.track(turn.check(CHECK, argument)) => Some(res),
+                res = budget.track(turn.check_typed::<_, Seen>(&CHECK_SCRIPT, &argument)) => Some(res),
                 () = sleep_window(clock, progress.as_ref(), grace) => None,
             }
         } else {
-            Some(budget.track(turn.check(CHECK, argument)).await)
+            Some(
+                budget
+                    .track(turn.check_typed::<_, Seen>(&CHECK_SCRIPT, &argument))
+                    .await,
+            )
         };
         let Some(check_result) = check_result else {
             return Err(deadline_error(&request, last, budget.spent()));
         };
         let seen = match check_result {
-            Ok(value) => {
+            Ok(Some(seen)) => {
                 answered_any = true;
-                Seen::read(&value).map_err(|error| unreadable(&value, &error))?
+                seen
             }
+            Ok(None) => return Err(no_value()),
             Err(Unanswered::WorldGone) => continue,
             Err(Unanswered::Failed(error)) => return Err(error),
         };
@@ -625,7 +635,9 @@ async fn attempt(
                 return Ok(Acted::default());
             }
             Seen::Ready { .. } | Seen::Scrolled => return Err(mismatched(&seen)),
-            Seen::Invalid { message } => return Err(unparsed(request.selector, &message)),
+            Seen::Invalid { selector, message } => {
+                return Err(locator::unparsed(selector.as_deref(), &message));
+            }
             Seen::Waiting {
                 step: Step::Visible,
                 ..
@@ -649,7 +661,7 @@ async fn attempt(
 /// Builds the deadline-exceeded error for `request` once its window expires.
 fn deadline_error(request: &Request<'_>, last: Seen, spent: Duration) -> CallError {
     let asked = Asked {
-        selector: request.selector,
+        locator: request.locator,
         form: request.form,
         limit: request.window.limit.clone(),
     };
@@ -660,7 +672,7 @@ fn deadline_error(request: &Request<'_>, last: Seen, spent: Duration) -> CallErr
 async fn lift_hiding(request: &Request<'_>, turn: &mut Turn) -> Result<(), CallError> {
     match request
         .hiding
-        .lift(turn, request.selector, request.operation)
+        .lift(turn, request.locator, request.form, request.operation)
         .await
     {
         Ok(_) | Err(Unanswered::WorldGone) => Ok(()),
@@ -846,16 +858,16 @@ pub(crate) async fn check_element(
 ) -> Readiness {
     let argument = check::argument(Target::Handle(element.handle), "pointer", slice, false);
     page.work().count(Row::ActionScriptSends);
-    let Ok(value) = page
+    let Ok(Some(seen)) = page
         .counting(Row::ActionCheckCommands)
-        .call_in(element.session, element.context, CHECK, argument)
+        .call_in_typed::<_, Seen>(element.session, element.context, &CHECK_SCRIPT, &argument)
         .await
     else {
         return Readiness::Gone;
     };
-    match Seen::read(&value) {
-        Ok(Seen::Armed { x, y, .. }) => Readiness::Ready { x, y },
-        Ok(Seen::Waiting { .. }) => Readiness::Waiting,
+    match seen {
+        Seen::Armed { x, y, .. } => Readiness::Ready { x, y },
+        Seen::Waiting { .. } => Readiness::Waiting,
         _ => Readiness::Gone,
     }
 }
@@ -865,17 +877,11 @@ pub(crate) async fn check_element(
 /// landed, since nothing was left to cancel it.
 pub(crate) async fn landed_on(page: &PageDriver, element: &Element<'_>) -> bool {
     match page
-        .call_in(
-            element.session,
-            element.context,
-            DISARM,
-            serde_json::Value::Null,
-        )
+        .call_in_typed::<_, Landed>(element.session, element.context, DISARM, &())
         .await
     {
-        Ok(value) => matches!(Landed::deserialize(&value), Ok(Landed::Landed)),
-        Err(Unanswered::WorldGone) => true,
-        Err(Unanswered::Failed(_)) => false,
+        Ok(Some(Landed::Landed)) | Err(Unanswered::WorldGone) => true,
+        Ok(_) | Err(Unanswered::Failed(_)) => false,
     }
 }
 
@@ -885,7 +891,10 @@ pub(crate) async fn landed_on(page: &PageDriver, element: &Element<'_>) -> bool 
 /// request to navigate, so those arrive before this answer (Playwright's
 /// input epilogue). A document gone with the input sent them already.
 async fn settled(turn: &mut Turn) -> Result<(), CallError> {
-    match turn.call(SETTLED, serde_json::Value::Null).await {
+    match turn
+        .call_typed::<_, serde::de::IgnoredAny>(SETTLED, &())
+        .await
+    {
         Ok(_) | Err(Unanswered::WorldGone) => Ok(()),
         Err(Unanswered::Failed(error)) => Err(error),
     }
@@ -906,8 +915,9 @@ async fn click(
 /// Where the gesture just sent landed; a document gone with it means it
 /// landed, since nothing was left to cancel it.
 async fn landed(turn: &mut Turn) -> Result<Landed, CallError> {
-    match turn.call(DISARM, serde_json::Value::Null).await {
-        Ok(value) => Landed::deserialize(&value).map_err(|error| unreadable(&value, &error)),
+    match turn.call_typed::<_, Landed>(DISARM, &()).await {
+        Ok(Some(landed)) => Ok(landed),
+        Ok(None) => Err(no_value()),
         Err(Unanswered::WorldGone) => Ok(Landed::Landed),
         Err(Unanswered::Failed(error)) => Err(error),
     }
@@ -927,15 +937,6 @@ async fn fill(page: &PageDriver, turn: &mut Turn, value: &str) -> Result<(), Cal
         .await
 }
 
-/// `invalid_params` for `selector`, which the page does not parse as CSS,
-/// saying so in its `message`.
-fn unparsed(selector: &str, message: &str) -> CallError {
-    CallError::protocol(
-        ProtocolFailure::InvalidParams,
-        format!("`{selector}` is no CSS selector the page parses: {message}"),
-    )
-}
-
 /// What the guard's fill of a picked value answered.
 #[derive(Deserialize)]
 struct ValueSet {
@@ -953,12 +954,13 @@ struct ValueSet {
 /// `invalid_params` for a value the input does not take, which keeps its
 /// own.
 async fn set_picked(turn: &mut Turn, value: &str) -> Result<bool, CallError> {
-    let answer = match turn.call(SET_VALUE, serde_json::json!(value)).await {
-        Ok(answer) => answer,
+    let answer = match turn.call_typed::<_, ValueSet>(SET_VALUE, &value).await {
+        Ok(Some(answer)) => answer,
+        Ok(None) => return Err(no_value()),
         Err(Unanswered::WorldGone) => return Ok(false),
         Err(Unanswered::Failed(error)) => return Err(error),
     };
-    match ValueSet::deserialize(&answer).map_err(|error| unreadable(&answer, &error))? {
+    match answer {
         ValueSet { set: true, .. } => Ok(true),
         ValueSet { gone: true, .. } => Ok(false),
         ValueSet { .. } => Err(CallError::protocol(
@@ -978,12 +980,11 @@ fn mismatched(seen: &impl std::fmt::Debug) -> CallError {
     )
 }
 
-/// The guard's script answered `value`, which does not read as what it
-/// returns.
-fn unreadable(value: &serde_json::Value, error: &serde_json::Error) -> CallError {
+/// The guard's script answered no value where it always returns one.
+fn no_value() -> CallError {
     CallError::protocol(
         ProtocolFailure::InternalError,
-        format!("the guard's script answered {value}, which does not read: {error}"),
+        "the guard's script answered no value",
     )
 }
 
@@ -1009,8 +1010,8 @@ pub(crate) enum Awaited {
 pub(crate) struct Wait<'a> {
     /// The operation, such as `locator.wait_for`.
     pub(crate) operation: &'static str,
-    /// The locator's CSS selector.
-    pub(crate) selector: &'a str,
+    /// The locator (root CSS selector and optional composed steps).
+    pub(crate) locator: LocatorRef<'a>,
     /// What it waits for.
     pub(crate) awaited: Awaited,
     /// How long it may wait: its call's own `timeout`, else
@@ -1041,6 +1042,7 @@ pub(crate) async fn wait(
     wait: Wait<'_>,
     clock: &Clock,
 ) -> Result<Waited, CallError> {
+    locator::validate(wait.locator)?;
     let window_left = wait.window.as_ref().map(Window::left);
     let window_progress = wait.window.as_ref().and_then(|w| w.progress.clone());
     let mut expired = std::pin::pin!(async {
@@ -1070,30 +1072,36 @@ pub(crate) async fn wait(
             && let Some(window) = wait.window
         {
             let asked = Asked {
-                selector: wait.selector,
+                locator: wait.locator,
                 form: wait.form,
                 limit: window.limit,
             };
             return Err(at_deadline(asked, last, window.duration));
         }
-        let argument = check::wait_argument(wait.selector, step.as_str(), bounds, slice);
+        let argument = check::wait_argument(
+            wait.locator.selector,
+            wait.locator.steps,
+            step.as_str(),
+            bounds,
+            slice,
+        );
         // Each of a wait's checks makes the guard's world again, a command of
         // its own (X11).
         page.work().count(Row::ActionScriptSends);
         let checked = tokio::select! {
             biased;
-            res = checking.in_page(CHECK, argument, wait.operation) => res?,
+            res = checking.in_page_typed::<_, Seen>(&CHECK_SCRIPT, argument, wait.operation) => res?,
             () = &mut expired => {
                 let window = wait.window.expect("invariant: expired fires only with a window");
                 let asked = Asked {
-                    selector: wait.selector,
+                    locator: wait.locator,
                     form: wait.form,
                     limit: window.limit,
                 };
                 return Err(at_deadline(asked, last, window.duration));
             }
         };
-        let Some(value) = checked else {
+        let Some(seen) = checked else {
             // The document went, or is not yet: checked again in the next.
             tokio::select! {
                 biased;
@@ -1101,7 +1109,7 @@ pub(crate) async fn wait(
                 () = &mut expired => {
                     let window = wait.window.expect("invariant: expired fires only with a window");
                     let asked = Asked {
-                        selector: wait.selector,
+                        locator: wait.locator,
                         form: wait.form,
                         limit: window.limit,
                     };
@@ -1110,23 +1118,26 @@ pub(crate) async fn wait(
             }
             continue;
         };
-        match Seen::read(&value).map_err(|error| unreadable(&value, &error))? {
+        match seen {
             Seen::Ready { count } => {
                 return match (wait.awaited, count) {
                     (Awaited::State(_), _) => Ok(Waited::State),
                     (Awaited::Count(_), Some(count)) => Ok(Waited::Count(count)),
                     (Awaited::Count(_), None) => Err(CallError::protocol(
                         ProtocolFailure::InternalError,
-                        format!(
-                            "the guard's script answered {value} to a count wait, with no count"
-                        ),
+                        "the guard's script answered ready to a count wait, with no count",
                     )),
                 };
             }
-            Seen::Armed { .. } | Seen::Scroll { .. } | Seen::Focused { .. } | Seen::Scrolled => {
-                return Err(mismatched(&value));
+            seen @ (Seen::Armed { .. }
+            | Seen::Scroll { .. }
+            | Seen::Focused { .. }
+            | Seen::Scrolled) => {
+                return Err(mismatched(&seen));
             }
-            Seen::Invalid { message } => return Err(unparsed(wait.selector, &message)),
+            Seen::Invalid { selector, message } => {
+                return Err(locator::unparsed(selector.as_deref(), &message));
+            }
             waiting @ Seen::Waiting { .. } => last = waiting,
         }
     }
@@ -1136,11 +1147,11 @@ pub(crate) async fn wait(
 /// it checks again.
 const RECHECK: Duration = Duration::from_millis(20);
 
-/// What a call at its deadline asked: its locator's selector, the
-/// Client's form and the setting whose time passed. The call's handler
-/// heads the error with its operation.
+/// What a call at its deadline asked: its locator, the Client's form and the
+/// setting whose time passed. The call's handler heads the error with its
+/// operation.
 struct Asked<'a> {
-    selector: &'a str,
+    locator: LocatorRef<'a>,
     form: Form,
     limit: SettingLimit,
 }
@@ -1149,7 +1160,7 @@ struct Asked<'a> {
 /// `last` its last observation.
 fn at_deadline(asked: Asked<'_>, last: Seen, elapsed: Duration) -> CallError {
     let elapsed = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-    let target = target::render(asked.form, asked.selector, None);
+    let target = locator::render(asked.form, asked.locator, None);
     let limit = asked.limit;
     let (step, observed, matches) = match last {
         Seen::Waiting {
@@ -1174,7 +1185,7 @@ fn at_deadline(asked: Asked<'_>, last: Seen, elapsed: Duration) -> CallError {
             .enumerate()
             .map(|(index, element)| TargetMatch {
                 element,
-                locator: target::render(asked.form, asked.selector, Some(index)),
+                locator: locator::render(asked.form, asked.locator, Some(index)),
             })
             .collect();
         let listed = matches

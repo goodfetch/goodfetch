@@ -42,7 +42,7 @@ use goodfetch_protocol::settings::TIMEOUT_WAIT;
 use tokio::sync::oneshot;
 use url::Url;
 
-use super::super::{FetchTiers, Replayed, ServedPage, Waiter, lock};
+use super::super::{Replayed, Served, ServedPage, Waiter, lock};
 use super::{encoded, page_response, ready, sent};
 use crate::discovered_api::Replay;
 use crate::kept_responses::KeptResponses;
@@ -124,7 +124,7 @@ enum Step {
     reason = "the param's three states as the protocol carries them (ADR 0080): absent, `null` or a duration"
 )]
 pub(in crate::tiers) fn arm(
-    tiers: &FetchTiers,
+    tiers: &Arc<Served>,
     page_id: &PageId,
     page: &ServedPage,
     (operation, kind): (&'static str, WaitKind),
@@ -140,16 +140,8 @@ pub(in crate::tiers) fn arm(
         Err(unsupported) => return ready(Err(unsupported.into())),
     };
     let (answer, answered) = oneshot::channel();
-    {
-        let mut pages = lock(&tiers.served.pages);
-        let Some(replaying) = pages.replays.get_mut(page_id) else {
-            drop(pages);
-            return ready(Err(tiers.unserved(page_id, operation, true)));
-        };
-        replaying
-            .waiters
-            .retain(|waiter| !waiter.answer.is_closed());
-        replaying.waiters.push(Waiter { pattern, answer });
+    if !tiers.arm_waiter(page_id, Waiter { pattern, answer }) {
+        return ready(Err(tiers.unserved(page_id, operation, true)));
     }
     let deadline = match timeout {
         Some(timeout) => timeout.map(Duration::from_millis),
@@ -161,7 +153,7 @@ pub(in crate::tiers) fn arm(
             .map(|settings| settings.resolved().get::<Duration>(&TIMEOUT_WAIT)),
     };
     let clock = page.document.run.identity.clock();
-    let tiers = tiers.clone();
+    let tiers = Arc::clone(tiers);
     let page_id = page_id.clone();
     Box::pin(async move {
         let waited = async {
@@ -189,19 +181,14 @@ pub(in crate::tiers) fn arm(
 /// Replays the calls of the plan of the served page `page_id` for the
 /// document it reached at `document`, while a wait is armed; the waits none
 /// answers are told so, and escalate.
-pub(super) async fn replay(tiers: &FetchTiers, page_id: &PageId, document: &Url) {
-    let Some((plan, kept, cursor)) =
-        lock(&tiers.served.pages)
-            .replays
-            .get(page_id)
-            .map(|replaying| {
-                (
-                    replaying.plan.clone(),
-                    replaying.kept.clone(),
-                    Arc::clone(&replaying.cursor),
-                )
-            })
-    else {
+pub(super) async fn replay(tiers: &Served, page_id: &PageId, document: &Url) {
+    let Some((plan, kept, cursor)) = lock(&tiers.pages).replays.get(page_id).map(|replaying| {
+        (
+            replaying.plan.clone(),
+            replaying.kept.clone(),
+            Arc::clone(&replaying.cursor),
+        )
+    }) else {
         return;
     };
     let Some(run) = tiers
@@ -213,7 +200,7 @@ pub(super) async fn replay(tiers: &FetchTiers, page_id: &PageId, document: &Url)
     let limits = Limits::of_run(run.identity.settings());
     let mut guard = cursor.lock().await;
     guard.reset(plan.replay(document));
-    while armed(tiers, page_id) {
+    while tiers.has_armed_waiters(page_id) {
         match step_one(tiers, page_id, &run, &limits, kept.as_ref(), &mut guard).await {
             Step::Continued => {}
             Step::Done | Step::Broken | Step::Failed(_) | Step::Closed => break,
@@ -221,14 +208,14 @@ pub(super) async fn replay(tiers: &FetchTiers, page_id: &PageId, document: &Url)
     }
     drop(guard);
     // The waits left: told none came, so they escalate.
-    tell(tiers, page_id, None, &Replayed::NoneCame);
+    tiers.tell_waiters(page_id, None, &Replayed::NoneCame);
 }
 
 /// Answers `crawl_request.kept_response` on the `discovered_api` page
 /// `page_id` from its replayed calls, lazily advancing the current document's
 /// replay cursor until a kept response matches `pattern`.
 pub(in crate::tiers) async fn kept_response(
-    tiers: &FetchTiers,
+    tiers: &Served,
     page_id: &PageId,
     pattern: &UrlPattern,
 ) -> Result<PageResponse, CallError> {
@@ -260,7 +247,7 @@ pub(in crate::tiers) async fn kept_response(
 /// `page_id`, stepping the current document's replay cursor to its end and
 /// returning the kept responses matching `filter` in arrival order.
 pub(in crate::tiers) async fn kept_responses(
-    tiers: &FetchTiers,
+    tiers: &Served,
     page_id: &PageId,
     filter: Option<&UrlPattern>,
 ) -> Result<Vec<PageResponse>, CallError> {
@@ -292,12 +279,12 @@ struct KeptReplay {
 }
 
 fn resolve_kept_replay(
-    tiers: &FetchTiers,
+    tiers: &Served,
     page_id: &PageId,
     operation: &'static str,
 ) -> Result<KeptReplay, CallError> {
     let resolved = {
-        let pages = lock(&tiers.served.pages);
+        let pages = lock(&tiers.pages);
         let page = pages.open.get(page_id);
         match page {
             Some(page) if page.escalated.is_some() => Err(page.escalated),
@@ -325,7 +312,7 @@ fn resolve_kept_replay(
 /// Replays one call from `cursor`, feeding `kept` (when present) and any
 /// matching armed `wait_for_*` waiters.
 async fn step_one(
-    tiers: &FetchTiers,
+    tiers: &Served,
     page_id: &PageId,
     run: &Arc<BrowserRun>,
     limits: &Limits,
@@ -368,7 +355,7 @@ async fn step_one(
         Err(error) if error.code() == EGRESS_REFUSED.name => {
             // An egress refusal ends the replay without answering any wait or
             // escalating past the policy.
-            tell(tiers, page_id, None, &Replayed::Refused(error.clone()));
+            tiers.tell_waiters(page_id, None, &Replayed::Refused(error.clone()));
             cursor.state = CursorState::Failed(error.clone());
             return Step::Failed(error);
         }
@@ -379,8 +366,7 @@ async fn step_one(
         match parse_json(call.as_str(), &fetched.body, limits) {
             Ok(json) => Some(json),
             Err(JsonFailure::Limit(limit)) => {
-                tell(
-                    tiers,
+                tiers.tell_waiters(
                     page_id,
                     Some(call.as_str()),
                     &Replayed::PastALimit(limit.clone()),
@@ -431,7 +417,7 @@ fn finish_call_failure(cursor: &mut ReplayCursor) -> Step {
 /// Records `fetched` on `kept` (when set), stores its body in `page.bodies`
 /// when a `wait_for_*` waiter needs it, and notifies all matching waiters.
 async fn deliver_replayed(
-    tiers: &FetchTiers,
+    tiers: &Served,
     page_id: &PageId,
     run: &Arc<BrowserRun>,
     kept: Option<&KeptResponses>,
@@ -447,7 +433,7 @@ async fn deliver_replayed(
     let url = response.url.clone();
     // Store directly in `page.bodies` when no `KeptResponses` collector owns
     // body capping, or when an armed `wait_for_*` waiter matches this call.
-    if kept.is_none() || matches_waiter(tiers, page_id, &url) {
+    if kept.is_none() || tiers.matches_waiter(page_id, &url) {
         let Ok(stored) = run.files.store_body(fetched.body.clone()).await else {
             return false;
         };
@@ -489,57 +475,6 @@ async fn deliver_replayed(
         },
         response,
     };
-    tell(
-        tiers,
-        page_id,
-        Some(&url),
-        &Replayed::Answered(Box::new(exchange)),
-    );
+    tiers.tell_waiters(page_id, Some(&url), &Replayed::Answered(Box::new(exchange)));
     true
-}
-
-/// Whether any live armed waiter on `page_id` matches `url`.
-fn matches_waiter(tiers: &FetchTiers, page_id: &PageId, url: &str) -> bool {
-    lock(&tiers.served.pages)
-        .replays
-        .get(page_id)
-        .is_some_and(|replaying| {
-            replaying
-                .waiters
-                .iter()
-                .any(|waiter| !waiter.answer.is_closed() && waiter.pattern.matches(url))
-        })
-}
-
-/// Whether a wait is armed on the served page `page_id`.
-fn armed(tiers: &FetchTiers, page_id: &PageId) -> bool {
-    lock(&tiers.served.pages)
-        .replays
-        .get(page_id)
-        .is_some_and(|replaying| {
-            replaying
-                .waiters
-                .iter()
-                .any(|waiter| !waiter.answer.is_closed())
-        })
-}
-
-/// Tells every wait armed on the served page `page_id` matching `url` (or all
-/// armed waits when `url` is `None`) what came of the replay.
-fn tell(tiers: &FetchTiers, page_id: &PageId, url: Option<&str>, replayed: &Replayed) {
-    let mut pages = lock(&tiers.served.pages);
-    let Some(replaying) = pages.replays.get_mut(page_id) else {
-        return;
-    };
-    let (matched, waiting): (Vec<Waiter>, Vec<Waiter>) = match url {
-        Some(url) => replaying
-            .waiters
-            .drain(..)
-            .partition(|waiter| waiter.pattern.matches(url)),
-        None => (std::mem::take(&mut replaying.waiters), Vec::new()),
-    };
-    replaying.waiters = waiting;
-    for waiter in matched {
-        let _ = waiter.answer.send(replayed.clone());
-    }
 }

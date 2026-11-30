@@ -56,15 +56,17 @@ pub(crate) fn crawled(
         &mut |_| None,
     );
     assert_eq!(started["result"]["run_id"], json!(run_id), "{started}");
-    let finished = engine.call(
+    let finished = crate::site::call_handling(
+        engine,
         "finish",
         "run.finish",
         &json!({ "run_id": run_id }),
-        &mut |params| {
+        &mut |ctx, params| {
             let url = params["crawl_request"]["url"].as_str().unwrap();
             let page: u64 = url.rsplit('/').next().unwrap().parse().unwrap();
             let data = if page == pages { unicode() } else { book(page) };
-            Some(json!({ "result": { "records": [{ "dataset": "books", "data": data }] } }))
+            ctx.push(params, "books", data);
+            Some(json!({ "result": {} }))
         },
     );
     assert_eq!(

@@ -564,7 +564,7 @@ async fn talk(
 
 /// Answers the handler request `handle` with no Record.
 async fn answer(writer: &mut ConnectionWriter, handle: &Value) {
-    let reply = json!({ "jsonrpc": "2.0", "id": handle["id"], "result": { "records": [] } });
+    let reply = json!({ "jsonrpc": "2.0", "id": handle["id"], "result": {} });
     send(writer, &reply.to_string()).await;
 }
 

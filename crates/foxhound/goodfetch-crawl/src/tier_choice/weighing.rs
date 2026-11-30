@@ -29,8 +29,6 @@ use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess,
 pub(crate) struct StagedRun<'a> {
     /// The Records it pushed while its handler ran.
     pub(crate) pushed: &'a [PushedRecord],
-    /// The Records its handler's answer held.
-    pub(crate) answered: &'a [PushedRecord],
     /// The Frontier identities of the requests it staged.
     pub(crate) enqueues: &'a BTreeSet<String>,
     /// The URL of the document it ended on, when it names one.
@@ -50,8 +48,7 @@ pub(crate) fn weigh(
     same_url(cheaper.ended_at, browser.ended_at)
         && same_encoding(cheaper.encoding, browser.encoding)
         && cheaper.enqueues == browser.enqueues
-        && canonical(cheaper.pushed, cheaper.answered, removed)
-            == canonical(browser.pushed, browser.answered, removed)
+        && canonical(cheaper.pushed, removed) == canonical(browser.pushed, removed)
 }
 
 /// Whether two runs read their documents alike (ADR 0119): names compare
@@ -77,17 +74,12 @@ fn same_url(cheaper: Option<&str>, browser: Option<&str>) -> bool {
     }
 }
 
-/// `pushed` and `answered` as a multiset of canonical RFC 8785 byte texts,
-/// sorted, reading each Record's raw JSON in place without parsing into
-/// `serde_json::Value` or cloning Records (issue 2384).
-fn canonical(
-    pushed: &[PushedRecord],
-    answered: &[PushedRecord],
-    removed: &BTreeSet<String>,
-) -> Vec<Vec<u8>> {
+/// `pushed` as a multiset of canonical RFC 8785 byte texts, sorted, reading
+/// each Record's raw JSON in place without parsing into `serde_json::Value`
+/// or cloning Records (issue 2384).
+fn canonical(pushed: &[PushedRecord], removed: &BTreeSet<String>) -> Vec<Vec<u8>> {
     let mut texts: Vec<Vec<u8>> = pushed
         .iter()
-        .chain(answered.iter())
         .map(|record| canonical_record(record, removed))
         .collect();
     texts.sort_unstable();

@@ -100,12 +100,12 @@ fn read_the_list(kind: &'static str) -> impl FnMut(&mut Inside<'_>, &Value) -> V
             .get("result")
             .map(|result| result["response"].clone())
         else {
-            return json!({ "result": { "records": [] } });
+            return json!({ "result": {} });
         };
         let mut items = Vec::new();
         for (id, _, _) in armed.iter().skip(1) {
             let Some(response) = replies[id].get("result").map(|result| &result["response"]) else {
-                return json!({ "result": { "records": [] } });
+                return json!({ "result": {} });
             };
             let read = inside.call(
                 "response.body",
@@ -132,7 +132,7 @@ fn read_the_list(kind: &'static str) -> impl FnMut(&mut Inside<'_>, &Value) -> V
             }),
         );
         assert!(reply.get("result").is_some(), "{reply}");
-        json!({ "result": { "records": [] } })
+        json!({ "result": {} })
     }
 }
 
@@ -319,7 +319,7 @@ fn read_the_second_call(inside: &mut Inside<'_>, handle: &Value) -> Value {
         }),
     );
     assert!(reply.get("result").is_some(), "{reply}");
-    json!({ "result": { "records": [] } })
+    json!({ "result": {} })
 }
 
 /// A replayed call whose answer nests past `network.max_json_depth` answers
@@ -879,12 +879,12 @@ mod linux {
             .get("result")
             .map(|result| result["response"].clone())
         else {
-            return json!({ "result": { "records": [] } });
+            return json!({ "result": {} });
         };
         let mut items = Vec::new();
         for id in ["finished-0", "finished-1"] {
             let Some(response) = replies[id].get("result").map(|result| &result["response"]) else {
-                return json!({ "result": { "records": [] } });
+                return json!({ "result": {} });
             };
             let read = inside.call(
                 "response.body",
@@ -905,7 +905,7 @@ mod linux {
             }),
         );
         assert!(reply.get("result").is_some(), "{reply}");
-        json!({ "result": { "records": [] } })
+        json!({ "result": {} })
     }
 
     #[ignore = "run as a child by discovered_api::linux::a_refused_replayed_call_on_discovered_api_answers_no_wait_and_reports_the_refusal"]
@@ -1287,7 +1287,7 @@ fn under_a_forced_discovered_api_the_network_wait_row_is_served_or_refused() {
                 .or_default()
                 .push((handle["tier"].clone(), answer));
             failed.map_or_else(
-                || json!({ "result": { "records": [] } }),
+                || json!({ "result": {} }),
                 |error| json!({ "error": error }),
             )
         },
@@ -1343,7 +1343,7 @@ fn push_item_sample(inside: &mut Inside<'_>, handle: &Value) -> Value {
         }),
     );
     assert!(pushed.get("result").is_some(), "{pushed}");
-    json!({ "result": { "records": [] } })
+    json!({ "result": {} })
 }
 
 fn auto_network_wait_step(
@@ -1486,7 +1486,7 @@ fn under_auto_unanswered_network_waits_on_discovered_api_escalate_once_to_the_br
                 .or_default()
                 .push((handle["tier"].clone(), answer));
             failed.map_or_else(
-                || json!({ "result": { "records": [] } }),
+                || json!({ "result": {} }),
                 |error| json!({ "error": error }),
             )
         },

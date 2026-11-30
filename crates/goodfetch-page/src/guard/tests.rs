@@ -51,7 +51,9 @@ fn every_step_the_check_script_waits_on_reads_as_the_guards() {
         .copied()
         .filter(|step| {
             !matches!(
-                Seen::read(&json!({ "state": "waiting", "step": step, "observed": "" })),
+                serde_json::from_value::<Seen>(
+                    json!({ "state": "waiting", "step": step, "observed": "" })
+                ),
                 Ok(Seen::Waiting { step: read, .. }) if read.as_str() == *step
             )
         })
@@ -63,7 +65,9 @@ fn every_step_the_check_script_waits_on_reads_as_the_guards() {
 /// The guard reads a step the script does not name as no step at all.
 #[test]
 fn a_step_the_guard_does_not_know_does_not_read() {
-    let seen = Seen::read(&json!({ "state": "waiting", "step": "shown", "observed": "" }));
+    let seen = serde_json::from_value::<Seen>(
+        json!({ "state": "waiting", "step": "shown", "observed": "" }),
+    );
 
     assert!(seen.is_err());
 }
@@ -235,7 +239,7 @@ fn click_request<'a>(
 ) -> Request<'a> {
     Request {
         operation: "locator.click",
-        selector: "#target",
+        locator: crate::locator::LocatorRef::plain("#target"),
         handle: None,
         action: Action::Click,
         window: Window {

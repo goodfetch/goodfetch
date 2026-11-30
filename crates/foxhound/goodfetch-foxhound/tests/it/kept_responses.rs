@@ -206,7 +206,7 @@ fn a_label_keeping_responses_reads_page_json_and_service_worker_responses_with_n
                     sw_seen.push((suffix.to_owned(), from_sw, body));
                 }
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -384,7 +384,7 @@ fn kept_response_past_max_size_raises_body_unavailable_and_unkept_label_raises_r
                 unkept_list_error =
                     Some(inside.call("crawl_request.kept_responses", &base)["error"].clone());
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -534,7 +534,7 @@ fn discovered_api_answers_kept_responses_on_the_scrolling_feed_with_one_page_and
                 }),
             );
             assert!(pushed.get("result").is_some(), "{pushed}");
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -636,7 +636,7 @@ fn discovered_api_enforces_kept_responses_max_size_on_replayed_calls() {
                         .clone(),
                 );
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());

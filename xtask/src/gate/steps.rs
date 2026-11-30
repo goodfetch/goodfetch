@@ -72,6 +72,29 @@ pub(crate) enum Step {
     CodegenTests,
 }
 
+/// Explicit ordered execution stages of `just pre-merge` (spec #4186, #4202):
+/// any failure in an earlier stage halts execution before starting heavier
+/// stages (while keeping full keep-going within `pre-filter` and
+/// `quick-and-lint`, and `fail-fast = false` in `T3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Stage {
+    PreFilter,
+    CrossCompile,
+    QuickAndLint,
+    T2Integration,
+}
+
+impl Stage {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::PreFilter => "pre-filter",
+            Self::CrossCompile => "cross-compile",
+            Self::QuickAndLint => "quick-and-lint",
+            Self::T2Integration => "t2-integration",
+        }
+    }
+}
+
 /// What a step's result depends on, besides the gate's own inputs.
 #[derive(Clone, Copy)]
 pub(crate) enum Reach {
@@ -94,23 +117,20 @@ pub(crate) enum Reach {
 }
 
 impl Step {
-    /// Every step, in the order `ci/pre-merge.sh` starts them.
+    /// Every step, in strict ordered stage sequence (`pre-filter` ->
+    /// `cross-compile` -> `quick-and-lint` -> `t2-integration`; spec #4186,
+    /// #4202).
     pub(crate) const ALL: [Self; 30] = [
+        // Stage 1: pre-filter
         Self::Dco,
         Self::CommitMessages,
         Self::FloorGuard,
         Self::CommitLeaks,
         Self::Audit,
         Self::Notices,
-        Self::Perf,
-        Self::Counts,
-        Self::Linux,
-        Self::Visual,
-        Self::Tlc,
-        Self::Miri,
-        Self::Loom,
-        Self::Simulation,
+        // Stage 2: cross-compile
         Self::CrossCompile,
+        // Stage 3: quick-and-lint
         Self::Lint,
         Self::FeatureCombinations,
         Self::SemverChecks,
@@ -119,14 +139,59 @@ impl Step {
         Self::Proofs,
         Self::Msrv,
         Self::Quick,
-        Self::PreMerge,
-        Self::Stress,
         Self::JourneysTasks,
         Self::FeaturesTests,
-        Self::Kennel,
         Self::CodegenTests,
+        // Stage 4: t2-integration
+        Self::Perf,
+        Self::Counts,
+        Self::Linux,
+        Self::Visual,
+        Self::Tlc,
+        Self::Miri,
+        Self::Loom,
+        Self::Simulation,
+        Self::PreMerge,
+        Self::Stress,
+        Self::Kennel,
         Self::Windows,
     ];
+
+    /// The ordered gate stage this step belongs to (#4202).
+    pub(crate) const fn stage(self) -> Stage {
+        match self {
+            Self::Dco
+            | Self::CommitMessages
+            | Self::FloorGuard
+            | Self::CommitLeaks
+            | Self::Audit
+            | Self::Notices => Stage::PreFilter,
+            Self::CrossCompile => Stage::CrossCompile,
+            Self::Lint
+            | Self::FeatureCombinations
+            | Self::SemverChecks
+            | Self::DeslopPlease
+            | Self::FuzzCheck
+            | Self::Proofs
+            | Self::Msrv
+            | Self::Quick
+            | Self::JourneysTasks
+            | Self::FeaturesTests
+            | Self::CodegenTests => Stage::QuickAndLint,
+            Self::Perf
+            | Self::Counts
+            | Self::Linux
+            | Self::Visual
+            | Self::Tlc
+            | Self::Miri
+            | Self::Loom
+            | Self::Simulation
+            | Self::PreMerge
+            | Self::Stress
+            | Self::Kennel
+            | Self::Windows => Stage::T2Integration,
+        }
+    }
 
     /// The step's name in the plan, the record and `ci/pre-merge.sh`.
     pub(crate) const fn name(self) -> &'static str {
@@ -428,6 +493,7 @@ impl Owner {
 pub(crate) struct Entry {
     pub(crate) name: &'static str,
     pub(crate) kind: Kind,
+    pub(crate) stage: Stage,
     pub(crate) owner: Owner,
     /// The `just` arguments it runs.
     pub(crate) just: Vec<&'static str>,
@@ -440,9 +506,10 @@ const LINT_DOCUMENTS: &str = "lint-documents";
 /// The entries `form` runs, in their order.
 pub(crate) fn entries(form: Form) -> Vec<Entry> {
     // A command is part of a hosted step: the documents' lint is lint's.
-    let command = |name| Entry {
+    let command = |name, stage| Entry {
         name,
         kind: Kind::Command,
+        stage,
         owner: Owner::Hosted,
         just: vec![name],
     };
@@ -457,12 +524,13 @@ pub(crate) fn entries(form: Form) -> Vec<Entry> {
             } else {
                 Kind::Step
             },
+            stage: step.stage(),
             owner: Owner::of(step),
             just: just(step, form),
         });
     }
     if form == Form::Docs {
-        entries.push(command(LINT_DOCUMENTS));
+        entries.push(command(LINT_DOCUMENTS, Stage::QuickAndLint));
     }
     entries
 }
@@ -524,14 +592,16 @@ fn just(step: Step, form: Form) -> Vec<&'static str> {
 
 /// The list as `ci/pre-merge.sh` reads it, through `ci/output-value.sh`:
 /// a `steps=` line of the entries' names in order, then each entry's
-/// `<name>.kind=` (`step`, `beside` or `command`), `<name>.owner=`
-/// (`local`, `hosted` or `gate-host`) and `<name>.just=` lines.
+/// `<name>.kind=` (`step`, `beside`, `after` or `command`), `<name>.stage=`
+/// (`pre-filter`, `cross-compile`, `quick-and-lint` or `t2-integration`),
+/// `<name>.owner=` (`local`, `hosted` or `gate-host`) and `<name>.just=` lines.
 pub(crate) fn render(form: Form) -> String {
     let entries = entries(form);
     let names: Vec<&str> = entries.iter().map(|entry| entry.name).collect();
     let mut text = format!("steps={}\n", names.join(" "));
     for entry in &entries {
         let _ = writeln!(text, "{}.kind={}", entry.name, entry.kind.name());
+        let _ = writeln!(text, "{}.stage={}", entry.name, entry.stage.name());
         let _ = writeln!(text, "{}.owner={}", entry.name, entry.owner.name());
         let _ = writeln!(text, "{}.just={}", entry.name, entry.just.join(" "));
     }

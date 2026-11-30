@@ -88,6 +88,10 @@ pub(super) struct Evidence {
     /// snapshots, whose unreferenced snapshots cargo-insta judges only
     /// once every test passed.
     pub(super) unjudged: BTreeSet<String>,
+    /// Whether the step was halted early by the `t2-integration` circuit
+    /// breaker (#4202): when `true`, only crates that actually executed and
+    /// passed in full in `junit` are recorded green; unrun crates remain red.
+    pub(super) halted: bool,
 }
 
 /// What a failed step's evidence says of its members.
@@ -110,7 +114,7 @@ impl Evidence {
             .filter(|member| self.crates.contains(*member))
             .cloned()
             .collect();
-        match attribute(&crates, &self.junit, self.stress.as_ref()) {
+        match attribute(&crates, &self.junit, self.stress.as_ref(), self.halted) {
             Attribution::Passed {
                 crates: passed,
                 clean,
@@ -171,6 +175,7 @@ fn attribute(
     crates: &BTreeSet<String>,
     junit: &[PathBuf],
     stress: Option<&StressEvidence>,
+    halted: bool,
 ) -> Attribution {
     let runs = match tally(junit) {
         Ok(runs) => runs,
@@ -181,8 +186,15 @@ fn attribute(
         .filter(|(_, runs)| runs.failed > 0)
         .map(|(test, _)| crate_of(test).to_owned())
         .collect();
+    let executed: BTreeSet<String> = runs
+        .iter()
+        .filter(|(_, runs)| runs.passed > 0 || runs.failed > 0)
+        .map(|(test, _)| crate_of(test).to_owned())
+        .collect();
     // A stress run's crates are judged by its selection; the Quick suite's
-    // by its failing tests, of which there must be one.
+    // by its failing tests, of which there must be one (unless halted early
+    // by the circuit breaker on an infrastructure fault after earlier green
+    // crates finished).
     let (failing, clean) = if let Some(stress) = stress {
         if let Err(why) = red_commands_accounted_for(&stress.red_commands, &failed) {
             return Attribution::Unattributed(why);
@@ -197,7 +209,7 @@ fn attribute(
             }
         }
     } else {
-        if failed.is_empty() {
+        if failed.is_empty() && !halted {
             return Attribution::Unattributed(
                 "no nextest test failed in it, so the failure was elsewhere".to_owned(),
             );
@@ -209,8 +221,19 @@ fn attribute(
             "a failing test is of {stranger}, a crate the step did not run"
         ));
     }
+    let passed = if halted {
+        // Only crates that actually completed with passing tests in the
+        // partial JUnit set may be recorded green; unrun crates stay red.
+        executed
+            .intersection(crates)
+            .filter(|krate| !failing.contains(*krate))
+            .cloned()
+            .collect()
+    } else {
+        crates.difference(&failing).cloned().collect()
+    };
     Attribution::Passed {
-        crates: crates.difference(&failing).cloned().collect(),
+        crates: passed,
         clean,
     }
 }

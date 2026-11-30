@@ -33,7 +33,6 @@ struct Plan {
     previous: String,
     head: String,
     head_members: BTreeSet<String>,
-    stress_base: String,
     steps: BTreeMap<String, (String, String)>,
     covered: BTreeSet<String>,
     why: BTreeMap<String, String>,
@@ -121,7 +120,6 @@ fn parse(outcome: &Outcome) -> Plan {
         previous: String::new(),
         head: String::new(),
         head_members: BTreeSet::new(),
-        stress_base: String::new(),
         steps: BTreeMap::new(),
         covered: BTreeSet::new(),
         why: BTreeMap::new(),
@@ -140,7 +138,6 @@ fn parse(outcome: &Outcome) -> Plan {
                 "unowned" => {}
                 _ => panic!("an unexpected plan line: {line:?}"),
             },
-            Some(("stress", "base")) => value.clone_into(&mut plan.stress_base),
             Some((step, "action")) if value == "covered" => {
                 plan.covered.insert(step.to_owned());
             }
@@ -3410,31 +3407,29 @@ pub(crate) fn quick_merges_since_a_full_gate() -> (Workspace, tempfile::TempDir,
     (workspace, folder, records, full_gate)
 }
 
-/// The pull request gated again after a fix reuses what its first run left,
-/// and its stress run still starts where `main`'s last full gate ended: the
-/// tests it added before its first run are new since that head, whatever that
-/// run found, so a record on a head `main` does not hold moves nothing.
+/// Cumulative `stress.base` walkback is retired (spec #4186, #4205): re-gating
+/// a PR after a fix reuses earlier results without walking `stress` back to an
+/// older full gate on `main`.
 #[test]
 fn a_run_on_the_pull_requests_own_earlier_head_is_not_where_its_stress_run_starts() {
-    let (workspace, _folder, records, full_gate) = quick_merges_since_a_full_gate();
+    let (workspace, _folder, records, _full_gate) = quick_merges_since_a_full_gate();
     let first = plan(&workspace, &records);
     record_plan(&workspace, &records, &first, &["stress"]);
     workspace.write("docs/fix.md", b"# A fix\n");
     commit_all(&workspace, "Fix what the first gate found");
 
-    let second = plan(&workspace, &records);
+    let second = planned(&workspace, &records, "CI=", &[]);
 
-    assert_eq!(second.previous, first.head);
-    assert_eq!(first.stress_base, full_gate);
-    assert_eq!(second.stress_base, full_gate);
+    assert_eq!(parse(&second).previous, first.head);
+    assert!(
+        !second.stdout.contains("stress.base="),
+        "cumulative stress.base walkback must be retired:\n{}",
+        second.stdout
+    );
 }
 
-/// A full gate covers the tests up to its head only when its stress run
-/// passed. A pull request whose full gate left its stress run red, or was
-/// stopped before that run ended, and which then merged on the quick gate
-/// after a fix, leaves a record on a head `main` holds: the next full gate's
-/// stress run starts at the full gate before it, whose stress run passed, and
-/// so covers that pull request's tests too.
+/// Cumulative `stress.base` walkback is retired (spec #4186, #4205): an earlier
+/// red or incomplete full gate on `main` never widens the next PR's stress base.
 #[rstest::rstest]
 #[case::red(Some("fail"))]
 #[case::never_ended(None)]
@@ -3442,7 +3437,7 @@ fn a_full_gate_whose_stress_run_did_not_pass_is_not_where_the_next_stress_run_st
     #[case] stress: Option<&str>,
 ) {
     let (workspace, _folder, records) = gated_repository(&[]);
-    let passed = full_gate_merged(&workspace, &records);
+    let _passed = full_gate_merged(&workspace, &records);
     pull_request_adding_a_test(
         &workspace,
         "gated-red",
@@ -3465,15 +3460,13 @@ fn a_full_gate_whose_stress_run_did_not_pass_is_not_where_the_next_stress_run_st
         "crates/goodfetch-conformance/src/lib.rs",
     );
 
-    let next = plan(&workspace, &records);
+    let next = planned(&workspace, &records, "CI=", &[]);
 
-    assert_eq!(next.stress_base, passed);
+    assert!(!next.stdout.contains("stress.base="), "{}", next.stdout);
 }
 
-/// A change no test reads takes no stress run at its own merge (`xtask
-/// affected`'s `gate=docs` or `gate=quick`), so one merged since the last full
-/// gate leaves the next stress run nothing to cover: it compares its head with
-/// the change's base, as before, whose saved listings it can then read.
+/// With cumulative `stress.base` retired (#4205), the plan never emits a
+/// cumulative `stress.base=` override after docs-only merges either.
 #[test]
 fn with_nothing_a_test_reads_merged_since_the_last_full_gate_the_stress_run_keeps_its_base() {
     let (workspace, _folder, records) = gated_repository(&[]);
@@ -3486,52 +3479,46 @@ fn with_nothing_a_test_reads_merged_since_the_last_full_gate_the_stress_run_keep
         "crates/goodfetch-conformance/src/lib.rs",
     );
 
-    let next = plan(&workspace, &records);
+    let next = planned(&workspace, &records, "CI=", &[]);
 
-    assert_eq!(next.stress_base, "-");
+    assert!(!next.stdout.contains("stress.base="), "{}", next.stdout);
 }
 
-/// With no record of a full gate on a head `main` holds, as before the first
-/// one or once the gate's records are gone, the stress run compares its head
-/// with the change's base, as it did before #2455.
+/// With no record of a full gate on a head `main` holds, the stress run keeps
+/// the PR's own base without emitting `stress.base=`.
 #[test]
 fn with_no_full_gate_recorded_the_stress_run_keeps_its_base() {
     let (workspace, _folder, records, _) = quick_merges_since_a_full_gate();
     std::fs::remove_dir_all(&records).unwrap();
 
-    let next = plan(&workspace, &records);
+    let next = planned(&workspace, &records, "CI=", &[]);
 
-    assert_eq!(next.previous, "none");
-    assert_eq!(next.stress_base, "-");
+    assert_eq!(parse(&next).previous, "none");
+    assert!(!next.stdout.contains("stress.base="), "{}", next.stdout);
 }
 
-/// What the plan's log says when no record shows where the last full gate's
-/// stress run ended.
+/// What the retired walkback log used to print.
 const NO_FULL_GATE_RECORDED: &str =
     "no record of an earlier full gate whose stress run passed is on the base's history";
 
-/// That stress run leaves out the tests merged on the quick gate since the
-/// last full gate, while `just merge` starts its count of quick merges again
-/// at this gate: the plan's log says so, since `stress.base=-` alone does not
-/// tell it from a base nothing a test reads merged on.
+/// With cumulative `stress.base` walkback retired (#4205), the plan no longer
+/// emits walkback warnings about unrelated quick merges on `main`.
 #[test]
-fn with_no_full_gate_recorded_the_plans_log_says_the_stress_run_leaves_the_quick_merges_tests_out()
-{
+fn with_no_full_gate_recorded_the_plans_log_emits_no_stress_base_walkback_note() {
     let (workspace, _folder, records, _) = quick_merges_since_a_full_gate();
     std::fs::remove_dir_all(&records).unwrap();
 
     let next = planned(&workspace, &records, "CI=", &[]);
 
     assert!(
-        next.stderr.contains(NO_FULL_GATE_RECORDED),
+        !next.stderr.contains(NO_FULL_GATE_RECORDED),
         "{}",
         next.stderr
     );
 }
 
-/// With the last full gate recorded and nothing a test reads merged since, the
-/// stress run keeps the change's base and leaves no test out: the plan's log
-/// does not say it does.
+/// With cumulative `stress.base` walkback retired (#4205), the plan emits no
+/// `stress.base=` line and no walkback log note.
 #[test]
 fn with_a_full_gate_recorded_the_plans_log_does_not_say_the_stress_run_leaves_tests_out() {
     let (workspace, _folder, records) = gated_repository(&[]);
@@ -3546,7 +3533,7 @@ fn with_a_full_gate_recorded_the_plans_log_does_not_say_the_stress_run_leaves_te
 
     let next = planned(&workspace, &records, "CI=", &[]);
 
-    assert_eq!(parse(&next).stress_base, "-");
+    assert!(!next.stdout.contains("stress.base="), "{}", next.stdout);
     assert!(
         !next.stderr.contains(NO_FULL_GATE_RECORDED),
         "{}",
@@ -3554,18 +3541,19 @@ fn with_a_full_gate_recorded_the_plans_log_does_not_say_the_stress_run_leaves_te
     );
 }
 
-/// A run on `main` itself, as the backstop's full run is, gates no change: its
-/// head is its own base, each merge it holds was judged by its own gate, and
-/// its stress run selects nothing (ADR 0135's amendment of 2026-11-09). The
-/// last full gate moves nothing there.
+/// A run on `main` itself emits no `stress.base=` line.
 #[test]
 fn a_run_on_main_itself_keeps_the_stress_runs_base() {
     let (workspace, _folder, records, _) = quick_merges_since_a_full_gate();
     workspace.git(&["switch", "--quiet", "--detach", "main"]);
 
-    let on_main = plan_with(&workspace, &records, "CI=", &["--full"]);
+    let on_main = planned(&workspace, &records, "CI=", &["--full"]);
 
-    assert_eq!(on_main.stress_base, "-");
+    assert!(
+        !on_main.stdout.contains("stress.base="),
+        "{}",
+        on_main.stdout
+    );
 }
 
 /// The runs the comparison says have no record, `""` for the whole folder.
@@ -3791,5 +3779,60 @@ fn only_a_full_run_is_compared() {
         compared.stderr.contains("is not a full run"),
         "{}",
         compared.stderr
+    );
+}
+
+/// After a `t2-integration` circuit-breaker halt (`--halted`), every crate
+/// that completed passing in the collected JUnit XML persists its HMAC-signed
+/// green record and is reused on the next gate plan, while failing and unrun
+/// crates stay red and are rerun (#4202).
+#[test]
+fn halted_circuit_breaker_persists_completed_green_crates_and_reuses_them() {
+    let (workspace, folder, records) = gated_repository(&[]);
+    let first = plan(&workspace, &records);
+
+    // Partial JUnit collected before the circuit breaker halted:
+    // `goodfetch-frontier` passed in full, `goodfetch-engine` failed, and
+    // `goodfetch-sink-s3` did not run before the halt.
+    let junit_path = folder.path().join("t2-junit/chunk-1.xml");
+    std::fs::create_dir_all(junit_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &junit_path,
+        nextest_junit(
+            &[
+                ("goodfetch-frontier::it", "frontier_ok", true),
+                ("goodfetch-engine::it", "engine_boom", false),
+            ],
+            true,
+        ),
+    )
+    .unwrap();
+
+    record_with(
+        &workspace,
+        &records,
+        &first.head,
+        "pre-merge",
+        &["--junit", junit_path.to_str().unwrap(), "--halted"],
+    );
+
+    // Next plan on the same tree must reuse `goodfetch-frontier` (completed
+    // green before halt) and rerun `goodfetch-engine` (failed) and
+    // `goodfetch-sink-s3` (unrun before halt).
+    let second = plan(&workspace, &records);
+    let rerun = members(&second, "pre-merge");
+    assert_eq!(
+        action(&second, "pre-merge").0,
+        "part",
+        "{}",
+        second.why["pre-merge"]
+    );
+    assert!(
+        !rerun.contains("goodfetch-frontier"),
+        "completed green crate must be reused: {rerun:?}"
+    );
+    assert!(
+        rerun.contains("goodfetch-engine") && rerun.contains("goodfetch-sink-s3"),
+        "failing and unrun crates must be rerun: {rerun:?}"
     );
 }

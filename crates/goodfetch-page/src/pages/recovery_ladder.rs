@@ -706,23 +706,18 @@ impl Pages {
                     from_service_worker: false,
                     request_id: format!("recovery-{}", page_id.0),
                 };
-                return match recovery::judge(
-                    &arrival::judging(page, page_id, destination, self.blocks.as_ref()),
-                    &response,
-                )
-                .await
-                {
-                    Ok(()) => Ok(Navigated {
-                        response: Some(response),
-                    }),
-                    Err(e) => Err(RejudgeError::StepFailed(e.to_string())),
-                };
+                return self
+                    .detect_and_judge_recovered(page, page_id, destination, response, false)
+                    .await;
             }
             destination
         } else {
             destination
         };
-        let arrived = page
+        let page_navigation::NavigationArrived {
+            arrived,
+            read_encoding,
+        } = page
             .life
             .call(
                 PageEvent::Goto,
@@ -755,12 +750,38 @@ impl Pages {
         if let Ok(page_events) = self.events(page_id) {
             page_events.judged(&response.request_id);
         }
-        match recovery::judge(
-            &arrival::judging(page, page_id, reload_target, self.blocks.as_ref()),
+        self.detect_and_judge_recovered(page, page_id, reload_target, response, read_encoding)
+            .await
+    }
+
+    async fn detect_and_judge_recovered(
+        &self,
+        page: &OpenPage,
+        page_id: &PageId,
+        destination: Destination<'_>,
+        mut response: PageResponse,
+        read_encoding: bool,
+    ) -> Result<Navigated, RejudgeError> {
+        let judging = arrival::judging(page, page_id, destination, self.blocks.as_ref());
+        let mut detected = Box::pin(recovery::detect(
+            &judging,
             &response,
-        )
+            recovery::DetectionPlan {
+                markers: &[],
+                check_consent: crate::interception::ConsentHandling::of(&page.run.identity)
+                    != crate::interception::ConsentHandling::Off,
+                read_encoding,
+            },
+        ))
         .await
-        {
+        .map_err(|error| RejudgeError::StepFailed(error.to_string()))?;
+        if read_encoding {
+            response.encoding = detected.take_encoding();
+        }
+        if detected.consent_detected() {
+            page.owner.consent_walls().detected();
+        }
+        match Box::pin(recovery::judge_with_read(&judging, &response, detected)).await {
             Ok(()) => Ok(Navigated {
                 response: Some(response),
             }),

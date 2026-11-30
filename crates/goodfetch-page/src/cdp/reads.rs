@@ -17,6 +17,7 @@ use super::paused::NotTaken;
 use super::runtime_values::returned;
 use crate::errors::Call;
 use crate::page_functions::Returned;
+use crate::page_worlds::PageWorlds;
 
 /// A page's document as it stands, serialized once.
 pub(crate) struct SerializedDocument {
@@ -63,6 +64,12 @@ impl CdpPage {
     /// The page's main frame.
     pub(crate) fn main_frame(&self) -> &str {
         self.page.main_frame()
+    }
+
+    /// The isolated worlds registry for this page and its out-of-process
+    /// frames.
+    pub(crate) fn worlds(&self) -> &PageWorlds {
+        self.page.worlds()
     }
 
     /// The Error code `not_taken` raises from `call`, naming how the

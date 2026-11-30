@@ -286,11 +286,11 @@ fn a_planted_encode_adds_one_a_command() {
     );
 }
 
-/// Each engine read in a frame sends two commands, its isolated world's
-/// creation and its call, and makes its world again even in a document it
-/// read before (X10), once its Page's owner answered its one ask (ADR
-/// 0146): every command sent while the program read is a read's, and two
-/// reads ran in each of the three documents.
+/// Each engine read in a frame sends one command, its call in the kept
+/// isolated world of that frame's document, making no world once the
+/// document's navigation already made it, once its Page's owner answered
+/// its one ask (ADR 0146): every command sent while the program read is a
+/// read's, and two reads ran in each of the three documents.
 #[test]
 fn each_read_counts_its_commands_its_world_and_its_ask() {
     let counted = run(None);
@@ -298,12 +298,7 @@ fn each_read_counts_its_commands_its_world_and_its_ask() {
     assert_eq!((counted.reads, counted.documents), (6, 3));
     assert_eq!(
         READ_ROWS.map(|row| counted.count(row)),
-        [
-            2 * counted.reads,
-            counted.reads,
-            counted.reads,
-            counted.reads
-        ]
+        [counted.reads, 0, 0, counted.reads]
     );
     assert_eq!(counted.read_commands, counted.count(Row::PageReadCommands));
 }
@@ -326,31 +321,31 @@ fn each_serialization_counts_its_two_commands() {
     );
 }
 
-/// A `page.read` sends two commands, its isolated world's creation and its
-/// one call, whatever number of fields it holds (ADR 0147): the program
-/// reads one field and twenty in each of the three documents, and C2's
+/// A `page.read` sends one command, its call in the kept isolated world,
+/// whatever number of fields it holds (ADR 0147): the program reads one
+/// field and twenty in each of the three documents, and C2's
 /// `read_commands` counts every command the browser read meanwhile.
 #[test]
-fn a_fields_read_sends_the_same_two_commands_at_one_field_and_at_twenty() {
+fn a_fields_read_sends_the_same_one_command_at_one_field_and_at_twenty() {
     let counted = run(None);
 
     assert_eq!(counted.field_reads, 6);
-    assert_eq!(counted.field_rows, BTreeMap::from([(1, 6), (20, 6)]));
+    assert_eq!(counted.field_rows, BTreeMap::from([(1, 3), (20, 3)]));
     assert_eq!(counted.field_read_commands, counted.field_rows);
     assert_eq!(
         counted.count(Row::PageFieldReadCommands),
-        2 * counted.field_reads
+        counted.field_reads
     );
 }
 
-/// A plant runs once per command the browser reads, two per `page.read`.
+/// A plant runs once per command the browser reads, one per `page.read`.
 #[test]
-fn a_planted_unit_adds_two_a_fields_read() {
+fn a_planted_unit_adds_one_a_fields_read() {
     let counted = run(Some(Row::PageFieldReadCommands));
 
     assert_eq!(
         counted.count(Row::PageFieldReadCommands),
-        4 * counted.field_reads
+        2 * counted.field_reads
     );
 }
 
@@ -365,19 +360,19 @@ fn a_planted_unit_adds_two_a_serialization() {
     );
 }
 
-/// A plant runs once per command the browser reads, two per read, so each of
-/// C2's rows gains two units a read.
+/// A plant runs once per command the browser reads, one per read, so each of
+/// C2's rows gains one unit a read.
 #[rstest]
-#[case::commands(Row::PageReadCommands, 2)]
-#[case::world_creations(Row::PageReadWorldCreations, 1)]
-#[case::document_worlds(Row::PageReadDocumentWorlds, 1)]
+#[case::commands(Row::PageReadCommands, 1)]
+#[case::world_creations(Row::PageReadWorldCreations, 0)]
+#[case::document_worlds(Row::PageReadDocumentWorlds, 0)]
 #[case::owner_round_trips(Row::PageReadOwnerRoundTrips, 1)]
-fn a_planted_unit_adds_two_a_read(#[case] row: Row, #[case] per_read: u64) {
+fn a_planted_unit_adds_one_a_read(#[case] row: Row, #[case] per_read: u64) {
     let counted = run(Some(row));
 
     assert_eq!(
         counted.count(row),
-        (per_read + 2) * counted.reads,
+        (per_read + 1) * counted.reads,
         "{}",
         row.name()
     );
@@ -569,12 +564,12 @@ fn a_planted_unit_adds_one_to_an_intercepted_requests_row_a_command(#[case] row:
     assert_eq!(work.read(row), unplanted + commands, "{}", row.name());
 }
 
-/// With no Page check, each navigation's document is read once for its Block
-/// markers, once by the built-in detector for a password field (a Borrowed
-/// browser's Session may hold a login) and once for the Consent prompt
-/// runner's first pass, after the runner started in it: four detection
-/// reads. It compiles nothing, and the built-in detector writes one
-/// Provenance entry; the Consent page's prompt writes one more.
+/// With no Page check, each navigation runs at most two detection reads:
+/// the Consent prompt runner's start per document, and one composed read
+/// covering Block markers, the built-in detector, Consent first-pass
+/// detection, and `document.characterSet` (ADR 0140's C4, #3239). It
+/// compiles nothing, and the built-in detector writes one Provenance entry;
+/// the Consent page's prompt writes one more.
 #[test]
 fn each_navigation_counts_its_judgements_reads_and_entries() {
     let Counted {
@@ -582,13 +577,12 @@ fn each_navigation_counts_its_judgements_reads_and_entries() {
     } = run(None);
 
     assert_eq!(navigations, 3);
-    assert_eq!(judged(&work), [4 * navigations, 0, 0, navigations + 1]);
+    assert_eq!(judged(&work), [2 * navigations, 0, 0, navigations + 1]);
 }
 
-/// A Page check reads the document for its expected page's element in place
-/// of the built-in detector's read, and compiles its login page's glob at each
-/// judgement; the built-in detector writes no entry then, so only the
-/// prompt's is left.
+/// A Page check runs inside the same composed read in place of the built-in
+/// detector, and compiles its login page's glob at each judgement; the
+/// built-in detector writes no entry then, so only the prompt's is left.
 #[test]
 fn a_page_check_reads_in_the_detectors_place_and_compiles_its_glob_at_each_navigation() {
     let settings = match page_check() {
@@ -600,7 +594,37 @@ fn a_page_check_reads_in_the_detectors_place_and_compiles_its_glob_at_each_navig
         navigations, work, ..
     } = run_with(settings, None);
 
-    assert_eq!(judged(&work), [4 * navigations, navigations, 0, 1]);
+    assert_eq!(judged(&work), [2 * navigations, navigations, 0, 1]);
+}
+
+/// A navigation reads `document.characterSet` inside its composed detection
+/// read with no separate `Runtime.evaluate` call (ADR 0140's C4, #3239).
+#[test]
+fn a_navigation_reads_document_encoding_without_runtime_evaluate() {
+    let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let settings = Map::from_iter([(BROWSER_CDP_COMMAND_LOG.name.to_owned(), json!(true))]);
+
+    let Counted {
+        navigations,
+        encodings,
+        ..
+    } = run_at(
+        home.path(),
+        (Browsers::Borrowed, Viewer::Off),
+        settings,
+        None,
+    );
+
+    assert_eq!(navigations, 3);
+    assert_eq!(
+        encodings,
+        vec![Some("UTF-8".to_owned()); usize::try_from(navigations).unwrap_or(0)]
+    );
+    let methods = logged_methods(home.path()).expect("the command log was written");
+    assert!(
+        !methods.iter().any(|method| method == "Runtime.evaluate"),
+        "a navigation must not send Runtime.evaluate for document encoding: {methods:?}"
+    );
 }
 
 /// A plant adds one unit of its navigation row per command the browser reads.
@@ -797,9 +821,10 @@ fn stealth_with_human_input_on_counts_on_its_own_c3_action_kind() {
 
 /// With `browser.block_classification` off, no navigation reads its document
 /// for Block markers: `C4.detection_reads` counts zero on a fresh pool Session
-/// with `consent.handling: "off"` (against one per navigation when on), and
-/// drops by one per navigation on a Borrowed browser Session (`3 * navigations`
-/// instead of `4 * navigations`) (ADR 0138, ADR 0140, #857).
+/// with `consent.handling: "off"` (against one per navigation when on), while
+/// a Borrowed browser Session still runs its composed read for the built-in
+/// detector and Consent first-pass (`2 * navigations`) (ADR 0138, ADR 0140,
+/// #857, #3239).
 ///
 /// Covers: setting:browser.block_classification
 #[test]
@@ -836,7 +861,7 @@ fn browser_block_classification_off_makes_no_block_detection_reads() {
     assert_eq!(
         judged(&borrowed_off.work),
         [
-            3 * borrowed_off.navigations,
+            2 * borrowed_off.navigations,
             0,
             0,
             borrowed_off.navigations + 1

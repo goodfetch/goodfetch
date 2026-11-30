@@ -3025,6 +3025,7 @@ dependencies = [
  "proptest",
  "regex",
  "tempfile",
+ "trybuild",
 ]
 
 [[package]]

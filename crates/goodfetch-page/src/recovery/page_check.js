@@ -1,15 +1,33 @@
-// What the Page check reads of the main frame's document (ADRs 0006 and
-// 0092), called in the guard's isolated world, which no page script
-// reaches: whether each of `matches`, a CSS selector, an XPath expression
-// or a text, finds anything, `null` for a selector or an expression the
-// document refuses; and whether the document shows one password field that
-// takes no new password, the built-in detector's sign of a login form; and
-// the `content` of each robots `meta` element, which says whether the
-// document is marked `noindex` (ADR 0035). A
-// text matches the body's text with runs of white space read as one space.
+// What a navigation's composed detection read reads of the main frame's
+// document (ADRs 0006, 0035, 0048, 0052, 0092, 0119, 0140), called in the
+// guard's isolated world, which no page script reaches:
+// - `markers`: which of `argument.markers` (each lowercase) the document's
+//   serialization holds, read lowercased so the markup never leaves the page;
+// - `found`: whether each of `argument.matches` (CSS, XPath, text) finds
+//   anything, `null` for one the document refuses;
+// - `password`: whether the document shows one visible password field that
+//   takes no new password, the built-in detector's sign of a login form;
+// - `robots`: the `content` of each robots `meta` element (`noindex`);
+// - `wall`: Wall detection result when `argument.wall_rules` is provided;
+// - `consent`: where the Consent prompt runner's first pass stands when
+//   `argument.check_consent` is true (`"none"` otherwise);
+// - `encoding`: `document.characterSet` when `argument.read_encoding` is true.
+// A text matches the body's text with runs of white space read as one space.
 // eslint-disable-next-line no-unused-vars -- `Runtime.callFunctionOn` calls it
 function pageCheck(argument) {
-  const body = document.body === null ? "" : document.body.innerText.replace(/\s+/g, " ");
+  const wantedMarkers = Array.isArray(argument.markers) ? argument.markers : [];
+  const markers =
+    wantedMarkers.length === 0
+      ? []
+      : (() => {
+          const root = document.documentElement;
+          const markup = root === null ? "" : root.outerHTML.toLowerCase();
+          return wantedMarkers.filter((marker) => markup.includes(marker));
+        })();
+  const matches = Array.isArray(argument.matches) ? argument.matches : [];
+  const needsBody = matches.some((match) => match.kind === "text");
+  const body =
+    !needsBody || document.body === null ? "" : document.body.innerText.replace(/\s+/g, " ");
   const found = (match) => {
     try {
       switch (match.kind) {
@@ -34,9 +52,18 @@ function pageCheck(argument) {
       return null;
     }
   };
-  const passwords = [...document.querySelectorAll("input[type=password]")];
-  const password = passwords.length === 1 ? passwords[0] : null;
-  const box = password === null ? null : password.getBoundingClientRect();
+  let hasPassword = false;
+  if (argument.check_password !== false) {
+    const passwords = [...document.querySelectorAll("input[type=password]")];
+    const password = passwords.length === 1 ? passwords[0] : null;
+    const box = password === null ? null : password.getBoundingClientRect();
+    hasPassword =
+      password !== null &&
+      box.width > 0 &&
+      box.height > 0 &&
+      getComputedStyle(password).visibility === "visible" &&
+      password.autocomplete !== "new-password";
+  }
 
   // Composed Wall detection (ADR 0052; ticket #757) inside recovery's one read.
   const wall = (() => {
@@ -122,17 +149,20 @@ function pageCheck(argument) {
     };
   })();
 
+  const consent = argument.check_consent
+    ? (globalThis[Symbol.for("goodfetch.consent")]?.detecting() ?? "none")
+    : "none";
+  const encoding = argument.read_encoding ? document.characterSet || null : null;
+
   return {
-    found: argument.matches.map(found),
-    password:
-      password !== null &&
-      box.width > 0 &&
-      box.height > 0 &&
-      getComputedStyle(password).visibility === "visible" &&
-      password.autocomplete !== "new-password",
+    markers,
+    found: matches.map(found),
+    password: hasPassword,
     robots: [...document.querySelectorAll("meta[name]")]
       .filter((meta) => meta.name.toLowerCase() === "robots")
       .map((meta) => meta.content),
     wall,
+    consent,
+    encoding,
   };
 }

@@ -101,16 +101,17 @@ fn cells() -> [Cell; 11] {
             removes: &[],
             counts_none_of: &[],
         },
-        // With `browser.block_classification` off, no navigation reads the
-        // document for Block markers (#857): its detection read and CDP
-        // command go on every navigation.
+        // With `browser.block_classification` off on a fresh pool Session
+        // with `consent.handling: "off"`, no navigation reads the document for
+        // Block markers (#857, #3239): no detection read runs and its CDP
+        // commands go on every navigation.
         Cell {
             name: "block_classification_off",
-            browsers: session::Browsers::Borrowed,
+            browsers: session::Browsers::Pool,
             viewer: session::Viewer::Off,
-            settings: json!({ "browser": { "block_classification": false } }),
+            settings: json!({ "browser": { "block_classification": false }, "consent": { "handling": "off" } }),
             removes: &[Row::NavigationDetectionReads, Row::CdpSends],
-            counts_none_of: &[],
+            counts_none_of: &[Row::NavigationDetectionReads],
         },
         Cell {
             name: FILTER_LISTS_OFF,
@@ -393,6 +394,19 @@ fn requests_sent(cell: &Counted, default_refused: u64) {
     );
 }
 
+/// Every `page.goto` on a Borrowed browser cell returns the document encoding
+/// read inside the composed detection read (#3239).
+fn encodings_read(name: &str, session: &session::Counted) {
+    assert!(
+        session
+            .encodings
+            .iter()
+            .all(|encoding| encoding.as_deref() == Some("UTF-8")),
+        "the cell {name} missed document encoding: {:?}",
+        session.encodings
+    );
+}
+
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
@@ -454,6 +468,7 @@ fn main() {
             "the cell {} navigated nowhere",
             cell.name
         );
+        encodings_read(cell.name, session);
         assert_eq!(
             session.frames > 0,
             cell.viewer == session::Viewer::On,

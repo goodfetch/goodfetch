@@ -376,6 +376,8 @@ pub(crate) struct Counted {
     pub(crate) frames: u64,
     /// Its Counted work.
     pub(crate) work: CountedWork,
+    /// The `response.encoding` each `page.goto` returned (Borrowed browser).
+    pub(crate) encodings: Vec<Option<String>>,
     /// What [`READ_ROWS`], [`SERIALIZATION_ROWS`], [`FIELD_READ_ROWS`] and
     /// [`ACTION_ROWS`] counted while the program read.
     during_reads: BTreeMap<&'static str, u64>,
@@ -857,18 +859,27 @@ fn called(params: &Value, document: &str) -> (Value, Vec<Value>) {
     if WAITED.contains(&argument["action"].as_str().unwrap_or_default()) {
         return (value(json!({ "state": "ready" })), Vec::new());
     }
+    let consent = document == CONSENT_PAGE;
     if function.contains("function pageCheck(") {
         let matches = argument["matches"].as_array().map_or(0, Vec::len);
         let found = vec![true; matches];
+        let stands = if argument["check_consent"] == json!(true) && consent {
+            "settled"
+        } else {
+            "none"
+        };
+        let encoding = (argument["read_encoding"] == json!(true)).then_some("UTF-8");
         return (
-            value(json!({ "found": found, "password": false, "robots": [] })),
+            value(json!({
+                "markers": [],
+                "found": found,
+                "password": false,
+                "robots": [],
+                "consent": stands,
+                "encoding": encoding,
+            })),
             Vec::new(),
         );
-    }
-    let consent = document == CONSENT_PAGE;
-    if function.starts_with("function detecting(") {
-        let stands = if consent { "settled" } else { "none" };
-        return (value(json!(stands)), Vec::new());
     }
     if function.starts_with("function start(") {
         let context = params["executionContextId"].clone();
@@ -1610,9 +1621,10 @@ async fn program(
     (heard, work): (&Heard, &CountedWork),
     (during_reads, by_fields): (&mut BTreeMap<&'static str, u64>, &mut ByFields),
     watch: Option<oneshot::Sender<Watch>>,
-) -> (BTreeMap<&'static str, u64>, u64) {
+) -> (BTreeMap<&'static str, u64>, u64, Vec<Option<String>>) {
     client.start_run(settings).await;
     let mut attempts = BTreeMap::new();
+    let mut encodings = Vec::new();
     if browsers == Browsers::Pool {
         // Every page opens in the one Session `pooled` names.
         for url in PAGES {
@@ -1634,7 +1646,7 @@ async fn program(
                 )
                 .await;
         }
-        return (attempts, 1);
+        return (attempts, 1, encodings);
     }
     let session = client
         .call(
@@ -1677,12 +1689,17 @@ async fn program(
         quiet(&heard.units, work).await;
     }
     for url in PAGES {
-        client
+        let navigated = client
             .call(
                 "page.goto",
                 &json!({ "page_id": opened["page_id"], "url": url }),
             )
             .await;
+        encodings.push(
+            navigated["response"]["encoding"]
+                .as_str()
+                .map(str::to_owned),
+        );
         quiet(&heard.units, work).await;
         on_page(
             client,
@@ -1692,7 +1709,7 @@ async fn program(
         )
         .await;
     }
-    (attempts, 1)
+    (attempts, 1, encodings)
 }
 
 /// What [`FIELD_READ_ROWS`] counted and the commands the browser read over
@@ -2087,7 +2104,7 @@ pub(crate) fn counted(
         .enable_all()
         .build()
         .expect("invariant: the runtime starts");
-    let ((attempts, sessions_opened), frames) = runtime.block_on(async {
+    let ((attempts, sessions_opened, encodings), frames) = runtime.block_on(async {
         let (listener, cdp_url) = devtools_listener().await;
         let (daemon_listener, dialer) = in_memory_daemon(SOCKET);
         let (live_view_listener, live_view_dialer) = in_memory_daemon("b2-daemon-address");
@@ -2149,14 +2166,8 @@ pub(crate) fn counted(
         serializations: reading.serializations.load(Ordering::Relaxed),
         serialization_commands: reading.serialization_commands.load(Ordering::Relaxed),
         field_reads: reading.field_reads.load(Ordering::Relaxed),
-        field_read_commands: by_fields
-            .iter()
-            .map(|(count, (_, commands))| (*count, *commands))
-            .collect(),
-        field_rows: by_fields
-            .into_iter()
-            .map(|(count, (rows, _))| (count, rows))
-            .collect(),
+        field_read_commands: by_fields.iter().map(|(c, (_, n))| (*c, *n)).collect(),
+        field_rows: by_fields.into_iter().map(|(c, (r, _))| (c, r)).collect(),
         pages_opened: heard.pages.load(Ordering::Relaxed),
         sessions_opened,
         requests,
@@ -2167,6 +2178,7 @@ pub(crate) fn counted(
         signed: heard.units.signed.load(Ordering::Relaxed),
         frames,
         work,
+        encodings,
         during_reads,
     }
 }

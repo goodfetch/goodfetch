@@ -1,0 +1,13 @@
+error[E0308]: mismatched types
+ --> tests/ui/parsed_html/from_str.rs:6:30
+  |
+6 |     let _ = ParsedHtml::from("<p>uncounted</p>");
+  |             ---------------- ^^^^^^^^^^^^^^^^^^ expected `ParsedHtml`, found `&str`
+  |             |
+  |             arguments to this function are incorrect
+  |
+note: associated function defined here
+ --> $RUST/core/src/convert/mod.rs
+  |
+  |     fn from(value: T) -> Self;
+  |        ^^^^

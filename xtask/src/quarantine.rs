@@ -307,38 +307,44 @@ pub(crate) enum Command {
     },
 }
 
-/// Stratified quarantine exit verification requirement (ADR 0064, `#4214`):
+/// Stratified quarantine exit verification tier (ADR 0064, `#4214`):
 /// lightweight tests require `200` consecutive clean passes; heavy
 /// (`browser`/`container`/E2E) tests require `50` consecutive clean passes
 /// inside a `T3` window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ExitRequirement {
-    pub(crate) runs: u32,
-    pub(crate) window: &'static str,
-    pub(crate) heavy: bool,
+pub(crate) enum ExitTier {
+    Lightweight,
+    HeavyT3,
 }
 
-pub(crate) const EXIT_RUNS_LIGHTWEIGHT: u32 = 200;
-pub(crate) const EXIT_RUNS_HEAVY_T3: u32 = 50;
+impl ExitTier {
+    /// Required consecutive passing runs to exit `quarantine.toml`.
+    pub(crate) const fn runs(self) -> u32 {
+        match self {
+            Self::Lightweight => 200,
+            Self::HeavyT3 => 50,
+        }
+    }
 
-pub(crate) fn exit_requirement(
-    runner: Runner,
-    test: &TestId,
-    test_file: Option<&str>,
-) -> ExitRequirement {
-    let heavy = crate::runners::is_heavy_test(runner, test, test_file);
-    if heavy {
-        ExitRequirement {
-            runs: EXIT_RUNS_HEAVY_T3,
-            window: "t3",
-            heavy: true,
+    /// Gate window in which quarantine exit verification runs.
+    pub(crate) const fn window(self) -> &'static str {
+        match self {
+            Self::Lightweight => "t2",
+            Self::HeavyT3 => "t3",
         }
+    }
+
+    /// Whether this tier belongs to heavy (`browser`/`container`/E2E) tests.
+    pub(crate) const fn is_heavy(self) -> bool {
+        matches!(self, Self::HeavyT3)
+    }
+}
+
+pub(crate) fn exit_tier(runner: Runner, test: &TestId, test_file: Option<&str>) -> ExitTier {
+    if crate::runners::is_heavy_test(runner, test, test_file) {
+        ExitTier::HeavyT3
     } else {
-        ExitRequirement {
-            runs: EXIT_RUNS_LIGHTWEIGHT,
-            window: "t2",
-            heavy: false,
-        }
+        ExitTier::Lightweight
     }
 }
 
@@ -387,14 +393,14 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         }
         Command::ExitPlan { runner, id, file } => {
             let test = TestId::parse(runner, &id)?;
-            let req = exit_requirement(runner, &test, file.as_deref());
+            let tier = exit_tier(runner, &test, file.as_deref());
             output::line(&format!(
                 "runner={}\nid={}\nheavy={}\nwindow={}\nrequired_runs={}",
                 runner.name(),
                 test.as_str(),
-                req.heavy,
-                req.window,
-                req.runs
+                tier.is_heavy(),
+                tier.window(),
+                tier.runs()
             ));
             Ok(ExitCode::SUCCESS)
         }
@@ -485,26 +491,29 @@ mod tests {
             "goodfetch-engine::it audit_chain::verifies_hashes",
         )
         .unwrap();
-        let light_req = exit_requirement(Runner::Nextest, &light, None);
-        assert_eq!(light_req.runs, 200);
-        assert_eq!(light_req.window, "t2");
-        assert!(!light_req.heavy);
+        let light_tier = exit_tier(Runner::Nextest, &light, None);
+        assert_eq!(light_tier, ExitTier::Lightweight);
+        assert_eq!(light_tier.runs(), 200);
+        assert_eq!(light_tier.window(), "t2");
+        assert!(!light_tier.is_heavy());
 
         let heavy_browser = TestId::parse(
             Runner::Nextest,
             "goodfetch-collie::it browser_pool::restarts_dead_tab",
         )
         .unwrap();
-        let heavy_req = exit_requirement(Runner::Nextest, &heavy_browser, None);
-        assert_eq!(heavy_req.runs, 50);
-        assert_eq!(heavy_req.window, "t3");
-        assert!(heavy_req.heavy);
+        let heavy_tier = exit_tier(Runner::Nextest, &heavy_browser, None);
+        assert_eq!(heavy_tier, ExitTier::HeavyT3);
+        assert_eq!(heavy_tier.runs(), 50);
+        assert_eq!(heavy_tier.window(), "t3");
+        assert!(heavy_tier.is_heavy());
 
         let heavy_playwright =
             TestId::parse(Runner::Playwright, "journeys/j003.spec.ts > crawls page").unwrap();
-        let pw_req = exit_requirement(Runner::Playwright, &heavy_playwright, None);
-        assert_eq!(pw_req.runs, 50);
-        assert_eq!(pw_req.window, "t3");
-        assert!(pw_req.heavy);
+        let pw_tier = exit_tier(Runner::Playwright, &heavy_playwright, None);
+        assert_eq!(pw_tier, ExitTier::HeavyT3);
+        assert_eq!(pw_tier.runs(), 50);
+        assert_eq!(pw_tier.window(), "t3");
+        assert!(pw_tier.is_heavy());
     }
 }

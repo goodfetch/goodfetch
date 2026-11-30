@@ -47,7 +47,7 @@ if [[ -z $records ]]; then
   fi
 fi
 
-xtask_bin=${GOODFETCH_XTASK_BIN:-target/debug/xtask}
+xtask_bin=${GOODFETCH_XTASK_BIN:-${CARGO_TARGET_DIR:-target}/debug/xtask}
 if [[ -x $xtask_bin && -z ${GOODFETCH_T3_SHELL_ONLY:-} ]]; then
   case "$cmd" in
     status)
@@ -81,6 +81,19 @@ read_field() {
 
 write_state() {
   local last_commit=$1 last_at=$2 merges=$3 last_mode=$4 tmp
+  if [[ -n $last_commit && ! $last_commit =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+    echo "error: invalid commit SHA for T3 state: $last_commit" >&2
+    exit 2
+  fi
+  if [[ -n $last_mode ]]; then
+    case "$last_mode" in
+      quiet-window | disjoint-cores) ;;
+      *)
+        echo "error: invalid mode for T3 state: $last_mode" >&2
+        exit 2
+        ;;
+    esac
+  fi
   mkdir -p "$records"
   tmp="$state_file.tmp.$$"
   local commit_json="null" at_json="null" mode_json="null"

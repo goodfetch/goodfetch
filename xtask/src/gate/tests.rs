@@ -2669,30 +2669,36 @@ fn t3_merge_debt_increments_alerts_at_threshold_and_resets_on_green() {
     assert_eq!(reloaded.merges_since_last_green, 0);
 }
 
+#[cfg(unix)]
 #[test]
 fn t3_preflight_fails_closed_on_low_disk_and_held_quiet_share_lock() {
-    let dir = tempfile::tempdir().unwrap();
-    let lock_path = dir.path().join("goodfetch-bench-host.lock");
-    let host = super::host::HostCapacity {
-        os: super::host::HostOs::Linux,
-        total_cpus: 32,
-        total_memory_gib: 128,
-        systemd_user_cgroup_v2: true,
-    };
+    use std::path::Path;
+    use std::process::Command;
 
-    // Low disk (< 65 GB) fails closed.
-    let low_disk = super::t3::check_preflight(
-        super::t3::T3Mode::QuietWindow,
-        64,
-        super::host::DEFAULT_MIN_FREE_GB,
-        &lock_path,
-        false,
-        host,
-        None,
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let script = repo_root.join("ci/t3-run.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let lock_path = dir.path().join("goodfetch-bench-host.lock");
+
+    // Low disk (setting floor to an unreachable 999999 GB) fails closed.
+    let low_disk = Command::new(&script)
+        .args(["--dry-run", "--records"])
+        .arg(&records)
+        .current_dir(repo_root)
+        .env("GOODFETCH_GATE_MIN_FREE_GB", "999999")
+        .env("GOODFETCH_QUIET_SHARE_LOCK", &lock_path)
+        .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
+        .output()
+        .unwrap();
+    assert!(!low_disk.status.success(), "low disk must fail closed");
+    let low_disk_stderr = String::from_utf8_lossy(&low_disk.stderr);
+    assert!(
+        low_disk_stderr.contains("999999 GB"),
+        "expected free-disk refusal: {low_disk_stderr}"
     );
-    let low_disk_err = format!("{:#}", low_disk.unwrap_err());
-    assert!(low_disk_err.contains("64 GB"), "{low_disk_err}");
-    assert!(low_disk_err.contains("65 GB"), "{low_disk_err}");
 
     // Held quiet-share lock fails closed with holder metadata.
     let holder_path = dir.path().join("goodfetch-bench-host.lock.holder");
@@ -2706,53 +2712,68 @@ fn t3_preflight_fails_closed_on_low_disk_and_held_quiet_share_lock() {
         .unwrap();
     lock_file.lock().unwrap();
 
-    let held = super::t3::check_preflight(
-        super::t3::T3Mode::DisjointCores,
-        120,
-        super::host::DEFAULT_MIN_FREE_GB,
-        &lock_path,
-        false,
-        host,
-        None,
+    let held = Command::new(&script)
+        .args(["--mode", "disjoint-cores", "--dry-run", "--records"])
+        .arg(&records)
+        .current_dir(repo_root)
+        .env("GOODFETCH_GATE_MIN_FREE_GB", "1")
+        .env("GOODFETCH_QUIET_SHARE_LOCK", &lock_path)
+        .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
+        .output()
+        .unwrap();
+    assert!(!held.status.success(), "held lock must fail closed");
+    let held_stderr = String::from_utf8_lossy(&held.stderr);
+    assert!(
+        held_stderr.contains("quiet-share") && held_stderr.contains("bench-run"),
+        "expected quiet-share refusal with holder metadata: {held_stderr}"
     );
-    let held_err = format!("{:#}", held.unwrap_err());
-    assert!(held_err.contains("quiet-share"), "{held_err}");
-    assert!(held_err.contains("bench-run"), "{held_err}");
     drop(lock_file);
 
-    // Passing preflight in both modes preserves fail_fast = false and proper resource caps.
-    let quiet = super::t3::check_preflight(
-        super::t3::T3Mode::QuietWindow,
-        120,
-        super::host::DEFAULT_MIN_FREE_GB,
-        &lock_path,
-        false,
-        host,
-        None,
-    )
-    .unwrap();
-    assert!(!quiet.fail_fast);
-    assert!(quiet.phases.contains(&"counts-deep"));
-    assert!(quiet.phases.contains(&"perf"));
-    assert!(quiet.phases.contains(&"daemon-soak"));
-    assert!(quiet.phases.contains(&"fuzz-32"));
+    // Passing dry-run in both modes verifies fail-fast=false and mode phase/resource splits.
+    let quiet = Command::new(&script)
+        .args(["--mode", "quiet-window", "--dry-run", "--records"])
+        .arg(&records)
+        .current_dir(repo_root)
+        .env("GOODFETCH_GATE_MIN_FREE_GB", "1")
+        .env("GOODFETCH_QUIET_SHARE_LOCK", &lock_path)
+        .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
+        .output()
+        .unwrap();
+    let quiet_stdout = String::from_utf8_lossy(&quiet.stdout);
+    let quiet_stderr = String::from_utf8_lossy(&quiet.stderr);
+    assert!(
+        quiet.status.success(),
+        "quiet-window dry-run failed:\n{quiet_stdout}\n{quiet_stderr}"
+    );
+    assert!(quiet_stdout.contains("fail-fast=false"), "{quiet_stdout}");
+    assert!(quiet_stdout.contains("counts-deep"), "{quiet_stdout}");
+    assert!(quiet_stdout.contains("perf"), "{quiet_stdout}");
+    assert!(quiet_stdout.contains("daemon-soak"), "{quiet_stdout}");
+    assert!(quiet_stdout.contains("fuzz-32"), "{quiet_stdout}");
 
-    let disjoint = super::t3::check_preflight(
-        super::t3::T3Mode::DisjointCores,
-        120,
-        super::host::DEFAULT_MIN_FREE_GB,
-        &lock_path,
-        false,
-        host,
-        None,
-    )
-    .unwrap();
-    assert!(!disjoint.fail_fast);
-    assert_eq!(disjoint.budget.allocated_cpus, 16);
-    assert_eq!(disjoint.budget.memory_high_gib, 64);
-    assert!(!disjoint.phases.contains(&"counts-deep"));
-    assert!(!disjoint.phases.contains(&"perf"));
-    assert!(!disjoint.phases.contains(&"daemon-soak"));
-    assert!(disjoint.phases.contains(&"nextest-t3"));
-    assert!(disjoint.phases.contains(&"fuzz-32"));
+    let disjoint = Command::new(&script)
+        .args(["--mode", "disjoint-cores", "--dry-run", "--records"])
+        .arg(&records)
+        .current_dir(repo_root)
+        .env("GOODFETCH_GATE_MIN_FREE_GB", "1")
+        .env("GOODFETCH_QUIET_SHARE_LOCK", &lock_path)
+        .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
+        .output()
+        .unwrap();
+    let disjoint_stdout = String::from_utf8_lossy(&disjoint.stdout);
+    let disjoint_stderr = String::from_utf8_lossy(&disjoint.stderr);
+    assert!(
+        disjoint.status.success(),
+        "disjoint-cores dry-run failed:\n{disjoint_stdout}\n{disjoint_stderr}"
+    );
+    assert!(
+        disjoint_stdout.contains("fail-fast=false, cores=16, memory_high=64G"),
+        "{disjoint_stdout}"
+    );
+    assert!(
+        !disjoint_stdout.contains("counts-deep") && !disjoint_stdout.contains("daemon-soak"),
+        "disjoint-cores must exclude metrology phases: {disjoint_stdout}"
+    );
+    assert!(disjoint_stdout.contains("nextest-t3"), "{disjoint_stdout}");
+    assert!(disjoint_stdout.contains("fuzz-32"), "{disjoint_stdout}");
 }

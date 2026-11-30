@@ -74,42 +74,49 @@ impl SwarmConfig {
     }
 
     /// Deterministically derives a non-empty [`FaultKind`] subset from `seed`
-    /// (Groce et al., ISSTA '12 Swarm Testing). Calling this twice with the
-    /// same `seed` always produces the exact same subset.
+    /// (Groce et al., ISSTA '12 Swarm Testing) while keeping recovery pairs
+    /// coupled (`Partition` iff `Heal`, and `Crash` only with `Restart`).
+    /// Calling this twice with the same `seed` always produces the exact same
+    /// subset.
     #[must_use]
     pub fn from_seed(seed: u64) -> Self {
         let mut entropy = seeded(seed ^ SWARM_DOMAIN_TAG);
         let mut active_faults = BTreeSet::new();
-        for kind in FaultKind::ALL {
-            if entropy.next_u64() & 1 == 1 {
-                active_faults.insert(kind);
+        if entropy.next_u64() & 1 == 1 {
+            active_faults.insert(FaultKind::Partition);
+            active_faults.insert(FaultKind::Heal);
+        }
+        match entropy.next_u64() % 3 {
+            0 => {}
+            1 => {
+                active_faults.insert(FaultKind::Restart);
+            }
+            _ => {
+                active_faults.insert(FaultKind::Crash);
+                active_faults.insert(FaultKind::Restart);
             }
         }
+        if entropy.next_u64() & 1 == 1 {
+            active_faults.insert(FaultKind::Latency);
+        }
         if active_faults.is_empty() {
-            let pick = usize::try_from(entropy.next_u64() % (FaultKind::ALL.len() as u64))
-                .expect("invariant: remainder fits in FaultKind::ALL.len()");
-            active_faults.insert(FaultKind::ALL[pick]);
+            match entropy.next_u64() % 3 {
+                0 => {
+                    active_faults.insert(FaultKind::Partition);
+                    active_faults.insert(FaultKind::Heal);
+                }
+                1 => {
+                    active_faults.insert(FaultKind::Restart);
+                }
+                _ => {
+                    active_faults.insert(FaultKind::Latency);
+                }
+            }
         }
         Self {
             seed,
             active_faults,
             swarm_enabled: true,
-        }
-    }
-
-    /// Reads `GOODFETCH_SWARM_T3`: when set to `1`, activates Swarm Testing
-    /// for `seed`; otherwise keeps all fault kinds active (`T1`/`T2` default).
-    #[must_use]
-    pub fn from_env(seed: u64) -> Self {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test harness reads its own T3 swarm toggle (ADR 0060)"
-        )]
-        let enabled = std::env::var(SWARM_T3_VARIABLE).is_ok_and(|value| value.trim() == "1");
-        if enabled {
-            Self::from_seed(seed)
-        } else {
-            Self::all(seed)
         }
     }
 
@@ -183,6 +190,28 @@ mod tests {
             subsets.iter().any(|set| set.len() < FaultKind::ALL.len()),
             "expected at least one seed to disable some fault kinds"
         );
+    }
+
+    #[test]
+    fn swarm_testing_couples_recovery_pairs_across_all_seeds() {
+        for seed in 1..=256 {
+            let cfg = SwarmConfig::from_seed(seed);
+            assert!(
+                !cfg.active_faults().is_empty(),
+                "seed {seed} produced an empty fault subset"
+            );
+            assert_eq!(
+                cfg.allows_kind(FaultKind::Partition),
+                cfg.allows_kind(FaultKind::Heal),
+                "seed {seed} broke Partition/Heal pairing: {:?}",
+                cfg.active_faults()
+            );
+            assert!(
+                !cfg.allows_kind(FaultKind::Crash) || cfg.allows_kind(FaultKind::Restart),
+                "seed {seed} enabled Crash without Restart: {:?}",
+                cfg.active_faults()
+            );
+        }
     }
 
     #[test]

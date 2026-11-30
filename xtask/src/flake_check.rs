@@ -194,6 +194,34 @@ pub(crate) fn run_once(
     entropy_seed: u64,
     iteration: u32,
 ) -> Result<i32> {
+    run_once_with_tools(
+        runner,
+        test,
+        root,
+        cargo,
+        cargo_profile,
+        order_seed,
+        entropy_seed,
+        iteration,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-iteration runner inputs are distinct values from bisect/run()"
+)]
+pub(crate) fn run_once_with_tools(
+    runner: Runner,
+    test: &TestId,
+    root: &Path,
+    cargo: &std::ffi::OsStr,
+    cargo_profile: Option<&str>,
+    order_seed: u64,
+    entropy_seed: u64,
+    iteration: u32,
+    test_tools: Option<&Path>,
+) -> Result<i32> {
     let mut command = build_command(runner, test, cargo, cargo_profile, order_seed);
     command
         .current_dir(root)
@@ -201,6 +229,9 @@ pub(crate) fn run_once(
         .env("GOODFETCH_TEST_SEED", entropy_seed.to_string())
         .env("GOODFETCH_FLAKE_CHECK_ITERATION", iteration.to_string())
         .env("GOODFETCH_TEST_SUITE", "pre-merge");
+    if let Some(manifest) = test_tools {
+        command.env("GOODFETCH_TEST_TOOLS", manifest);
+    }
     let status = command.status().with_context(|| {
         format!(
             "running {} for `{test}` (iteration {iteration})",

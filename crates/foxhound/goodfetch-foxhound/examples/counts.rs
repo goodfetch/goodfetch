@@ -209,8 +209,8 @@ use goodfetch_test_support::callgrind;
 use plants::{Counted as PlantOn, politeness_plant, run_state_plant};
 use scenarios::{
     AfterStart, BARRIER_CALLS, Escalation, Frontier, Handler, Navigation, Options, Origins, PAGES,
-    Plant, TierMode, body_bytes, committed_key_values, crawl_with, entries, page_analysis_plant,
-    page_zero_bytes, run_trace_plant, tier_choices_chosen,
+    Plant, Recording, TierMode, body_bytes, committed_key_values, crawl_with, entries,
+    page_analysis_plant, page_zero_bytes, run_trace_plant, tier_choices_chosen,
 };
 use serde_json::{Map, Value, json};
 
@@ -826,6 +826,28 @@ fn escalating_403() -> Cell {
     }
 }
 
+/// B1's Response recording replay cell (ADR 0105, ADR 0140 `F1.file_opens`,
+/// #1024): replays the fixture's site from a WARC 1.1 recording opened and
+/// indexed once at Run start, answering every page from memory with zero file
+/// opens, zero network requests and zero Politeness work.
+const RECORDING_REPLAY_CELL: &str = "recording_replay";
+
+fn recording_replay() -> Cell {
+    Cell {
+        name: RECORDING_REPLAY_CELL,
+        settings: scoped(json!({})),
+        frontier: None,
+        removes: &[
+            Row::PolitenessRunTransactions,
+            Row::PolitenessOriginTransactions,
+            Row::RobotsReads,
+        ],
+        removes_syncs: false,
+        handler: false,
+        limit: false,
+    }
+}
+
 /// The cell `name` of the Durability level `level`, on the fixture's own
 /// site, which syncs less than the default cell when `removes_syncs`.
 fn durability(name: &'static str, level: &str, removes_syncs: bool) -> Cell {
@@ -1239,6 +1261,7 @@ fn cells() -> Vec<Cell> {
     cells.extend(switched_off().into_iter().chain([
         varying_parameter(),
         escalating_403(),
+        recording_replay(),
         auto_tier(),
         light_browser(),
     ]));
@@ -1441,6 +1464,11 @@ fn crawl(
             } else {
                 Escalation::None
             },
+            recording: if cell.name == RECORDING_REPLAY_CELL {
+                Recording::Replay
+            } else {
+                Recording::Live
+            },
             tier_mode: if cell.name == AUTO_TIER_CELL {
                 TierMode::Auto
             } else {
@@ -1448,7 +1476,7 @@ fn crawl(
             },
         },
     );
-    assert_cell_invariants(cell, home.path(), crawled.handled);
+    assert_cell_postconditions(cell, home.path(), &crawled);
     Crawl {
         crawled,
         work,
@@ -1462,7 +1490,7 @@ fn crawl(
     }
 }
 
-fn assert_cell_invariants(cell: &Cell, home: &Path, handled: u64) {
+fn assert_cell_postconditions(cell: &Cell, home: &Path, crawled: &scenarios::Crawled) {
     if cell.name == AUTO_TIER_CELL {
         let (sampled, compared, forced) = tier_choices_chosen(home);
         assert!(
@@ -1472,7 +1500,7 @@ fn assert_cell_invariants(cell: &Cell, home: &Path, handled: u64) {
     }
     if cell.name == KEY_VALUE_WRITES_CELL {
         let committed = committed_key_values(home);
-        let expected = usize::try_from(handled).expect("invariant: a dozen pages");
+        let expected = usize::try_from(crawled.handled).expect("invariant: a dozen pages");
         assert_eq!(
             committed, expected,
             "key_value_writes must commit every attempt's staged Key-value write"
@@ -1579,6 +1607,45 @@ fn expected_body_bytes(cell: &Cell) -> u64 {
     }
 }
 
+/// Verifies that B1's `recording_replay` cell answered every page from the
+/// WARC index with zero live requests, zero file opens and zero Politeness
+/// work (ADR 0105, ADR 0140 `F1.file_opens`, #1024).
+fn assert_recording_replay(
+    crawled: &scenarios::Crawled,
+    work: &CountedWork,
+    planted: Option<&str>,
+) {
+    assert_eq!(
+        crawled.body_bytes, 0,
+        "the replaying cell must not read bodies from the live site"
+    );
+    assert_eq!(
+        crawled.requests, 0,
+        "the replaying cell must send zero requests to the live site"
+    );
+    if planted.is_none() {
+        assert_eq!(
+            work.read(Row::PageFileOpens),
+            0,
+            "replaying a recording must open zero files per page (`F1.file_opens`)"
+        );
+        for row in [
+            Row::PolitenessTransactions,
+            Row::PolitenessOpens,
+            Row::PolitenessDelegations,
+            Row::PolitenessRunTransactions,
+            Row::PolitenessOriginTransactions,
+        ] {
+            assert_eq!(
+                work.read(row),
+                0,
+                "replaying a recording must do zero {} work",
+                row.name()
+            );
+        }
+    }
+}
+
 /// Runs `cell`, and each outcome's prepares when `planted` asks for no other row
 /// and nothing traces it.
 fn run(cell: &Cell, planted: Option<&str>, watched: Watched) -> Counted {
@@ -1606,12 +1673,16 @@ fn run(cell: &Cell, planted: Option<&str>, watched: Watched) -> Counted {
                 || (work.read(Row::ChargeStatements) > 0 && work.read(Row::ChargeOpens) > 0),
             "the crawl charged nothing against its Limit"
         );
-        assert_eq!(
-            crawled.body_bytes,
-            expected_body_bytes(cell),
-            "the site sends each body once per pass from each of its origins (cell={})",
-            cell.name
-        );
+        if cell.name == RECORDING_REPLAY_CELL {
+            assert_recording_replay(&crawled, &work, planted);
+        } else {
+            assert_eq!(
+                crawled.body_bytes,
+                expected_body_bytes(cell),
+                "the site sends each body once per pass from each of its origins (cell={})",
+                cell.name
+            );
+        }
         let pages = pages_of(cell, PAGES.len());
         assert!(
             cell.name != CONTINUOUS_SPILLED_CELL || work.read(Row::RevisitsDueWindowReads) > 0,

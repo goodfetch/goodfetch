@@ -188,18 +188,29 @@ fn send_refusal_reader(reader: &mut DaemonClient, id: &str, after: &Value) {
     }));
 }
 
+fn flush_refusal_reader(reader: &mut DaemonClient) -> Value {
+    reader.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "sync-reader",
+        "method": "run.failed_requests",
+        "params": { "run_id": "refusals" },
+    }));
+    reader.next().expect("the Daemon closed before sync-reader")
+}
+
 fn add_page_seed(
     crawler: &mut DaemonClient,
     id: &str,
     url: &str,
     handler: &mut impl FnMut(&Value) -> Option<Value>,
 ) {
-    crawler.call_handling(
+    let added = crawler.call_handling(
         id,
         "run.add_seed",
         &json!({ "run_id": "refusals", "seed": { "url": url, "label": "page" } }),
         handler,
     );
+    assert_eq!(added["result"]["kind"], "added", "{added}");
 }
 
 fn start_refusals_crawl(
@@ -207,7 +218,7 @@ fn start_refusals_crawl(
     proving_ground: &ProvingGround,
     seeds: &[&str],
     handler: &mut impl FnMut(&Value) -> Option<Value>,
-) -> u64 {
+) -> (u64, Vec<(Value, Value, Value)>) {
     let seed_entries: Vec<Value> = seeds
         .iter()
         .map(|url| json!({ "url": url, "label": "page" }))
@@ -230,18 +241,25 @@ fn start_refusals_crawl(
         handler,
     );
     let mut next = 0u64;
-    let mut seen = 0usize;
-    while seen < seeds.len() {
+    let mut initial_outcomes = Vec::new();
+    while initial_outcomes.len() < seeds.len() {
         let page = crawler.call_handling(
             "initial",
             "run.outcomes",
             &json!({ "run_id": "refusals", "after": next }),
             handler,
         );
-        seen += page["result"]["outcomes"].as_array().unwrap().len();
+        for outcome in page["result"]["outcomes"].as_array().unwrap() {
+            initial_outcomes.push((
+                outcome["request"]["url"].clone(),
+                outcome["kind"].clone(),
+                outcome["reason"].clone(),
+            ));
+        }
         next = page["result"]["next"].as_u64().unwrap();
     }
-    next
+    initial_outcomes.sort_by(|left, right| left.0.as_str().cmp(&right.0.as_str()));
+    (next, initial_outcomes)
 }
 
 fn observed_refusal_requests(proving_ground: &ProvingGround) -> (Vec<String>, usize) {
@@ -287,27 +305,24 @@ fn a_live_outcomes_reader_follows_robots_txt_and_blocked_refusals_with_their_rea
         Some(json!({ "result": { "records": [] } }))
     };
 
-    let initial_next = start_refusals_crawl(
+    let (initial_next, initial_outcomes) = start_refusals_crawl(
         &mut crawler,
         &proving_ground,
         &[&initial_allowed, &earlier_disallowed],
         &mut handler,
     );
     send_refusal_reader(&mut reader, "live-robots", &json!("now"));
+    // Flush `reader` while the crawl is idle so `live-robots` is dispatched
+    // before `later_allowed` commits a post-`now` `succeeded` outcome that the
+    // refusal reader must skip.
+    let synced = flush_refusal_reader(&mut reader);
 
-    // Commit a succeeded outcome after `now`: the refusal reader must skip it,
-    // and completing its round-trip ensures `live-robots` is armed before the
-    // refusals are seeded.
     add_page_seed(&mut crawler, "add-allowed", &later_allowed, &mut handler);
     let succeeded = crawler.call_handling(
         "wait-allowed",
         "run.outcomes",
         &json!({ "run_id": "refusals", "kinds": ["succeeded"], "after": initial_next }),
         &mut handler,
-    );
-    assert_eq!(
-        succeeded["result"]["outcomes"][0]["request"]["url"],
-        json!(later_allowed),
     );
 
     add_page_seed(&mut crawler, "add-robots", &disallowed, &mut handler);
@@ -327,22 +342,17 @@ fn a_live_outcomes_reader_follows_robots_txt_and_blocked_refusals_with_their_rea
         &json!({ "run_id": "refusals" }),
         &mut handler,
     );
-    let tail = reader.call_handling(
-        "live-end",
-        "run.outcomes",
-        &json!({
-            "run_id": "refusals",
-            "kinds": ["skipped", "blocked"],
-            "after": blocked_page["result"]["next"],
-        }),
-        &mut |_| None,
-    );
+    send_refusal_reader(&mut reader, "live-end", &blocked_page["result"]["next"]);
+    let tail = reader.next().expect("the Daemon closed before ended page");
     let (policy_paths, blocked_hits) = observed_refusal_requests(&proving_ground);
     drop((crawler, reader));
     daemon.stop(&env).unwrap();
 
     assert_eq!(
         (
+            initial_outcomes,
+            &synced["id"],
+            &succeeded["result"]["outcomes"][0]["request"]["url"],
             live_refusal_page(&robots_page),
             live_refusal_page(&blocked_page),
             live_refusal_page(&tail),
@@ -352,6 +362,16 @@ fn a_live_outcomes_reader_follows_robots_txt_and_blocked_refusals_with_their_rea
             blocked_hits,
         ),
         (
+            vec![
+                (json!(initial_allowed), json!("succeeded"), Value::Null),
+                (
+                    json!(earlier_disallowed),
+                    json!("skipped"),
+                    json!("robots_txt"),
+                ),
+            ],
+            &json!("sync-reader"),
+            &json!(later_allowed),
             LiveRefusalPage::one(
                 "live-robots",
                 &disallowed,

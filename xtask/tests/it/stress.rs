@@ -13,9 +13,10 @@ use rstest::rstest;
 use crate::workspace::{Workspace, finding};
 
 /// How many times a new or changed test runs, and a test taken off the
-/// quarantine list (ADR 0064).
+/// quarantine list (ADR 0064, amended 2026-11-30: 200x lightweight / 50x heavy).
 const CHANGED: &str = "20";
 const UNQUARANTINED: &str = "200";
+const UNQUARANTINED_HEAVY: &str = "50";
 
 /// The base: the fixture committed, with each runner's installed packages.
 fn base() -> (Workspace, String) {
@@ -81,8 +82,16 @@ fn edit_each_runner(workspace: &Workspace) {
 }
 
 /// `xtask stress select`'s selection, as `(count, runner, test ID)`, sorted.
+/// Defaults to `--tier all` when `--tier` is not explicitly given so legacy
+/// 4-runner fixture assertions continue exercising every runner; tiered T2/T3
+/// tests pass `--tier t2` / `--tier t3` or invoke `xtask` directly.
 fn select(workspace: &Workspace, args: &[&str]) -> Vec<(String, String, String)> {
-    let outcome = workspace.xtask(&[&["stress", "select"], args].concat());
+    let mut full = vec!["stress", "select"];
+    if !args.contains(&"--tier") {
+        full.extend(["--tier", "all"]);
+    }
+    full.extend(args);
+    let outcome = workspace.xtask(&full);
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
     let mut selection: Vec<(String, String, String)> = outcome
         .stdout
@@ -138,7 +147,7 @@ fn change_selection() -> Vec<(String, String, String)> {
             "e2e/imports.spec.ts › imports › helper",
         ),
         selected(
-            UNQUARANTINED,
+            UNQUARANTINED_HEAVY,
             "playwright",
             "e2e/steady.spec.ts › steady › flaky",
         ),
@@ -1413,4 +1422,84 @@ fn repeat_runs_every_run_past_a_red_one() {
 
     assert_ne!(ran.code, Some(0), "{}", ran.output);
     assert_eq!(recipes.runs(), 3, "{}", ran.output);
+}
+
+/// Default synchronous `T2` `xtask stress select` (ADR 0064, amended
+/// 2026-11-30; spec #4186, #4205) selects strictly new/changed lightweight
+/// (`hermetic`) tests in the current PR diff, excludes heavy E2E/Playwright
+/// tests (deferring them to asynchronous `T3`), ignores unrelated earlier
+/// merged commits on `main`, and applies stratified quarantine exit (`200x`
+/// lightweight / `50x` heavy in `T3`).
+#[test]
+fn t2_stress_selects_only_lightweight_pr_diff_tests_and_defers_heavy_to_t3() {
+    let (workspace, _earlier_commit) = base();
+
+    // Commit an unrelated merged change on the base branch BEFORE the PR branches.
+    workspace.edit(
+        "src/steady.rs",
+        "fn unchanged() {}",
+        "fn unchanged() {}\n\n    #[test]\n    fn merged_before_pr() {}",
+    );
+    let pr_base = workspace.commit_all();
+
+    // Now make the current PR's change touching lightweight + heavy (Playwright E2E) tests.
+    change(&workspace);
+
+    // Default `xtask stress select --base <pr_base>` uses `--tier t2`:
+    // lightweight only, zero Playwright/E2E, and zero `merged_before_pr` from earlier commit.
+    let t2_outcome = workspace.xtask(&["stress", "select", "--base", &pr_base]);
+    assert_eq!(t2_outcome.code, 0, "{}", t2_outcome.stderr);
+    assert!(
+        t2_outcome.stderr.contains("deferred") && t2_outcome.stderr.contains("T3"),
+        "expected heavy deferral note in stderr:\n{}",
+        t2_outcome.stderr
+    );
+    let t2: Vec<(String, String, String)> = t2_outcome
+        .stdout
+        .lines()
+        .map(|line| {
+            let mut f = line.splitn(3, '\t').map(str::to_owned);
+            (f.next().unwrap(), f.next().unwrap(), f.next().unwrap())
+        })
+        .collect();
+    assert!(
+        t2.iter().all(|(_, runner, _)| runner != "playwright"),
+        "T2 stress must exclude heavy Playwright/E2E tests: {t2:?}"
+    );
+    assert!(
+        !t2.iter().any(|(_, _, id)| id.contains("merged_before_pr")),
+        "T2 stress must ignore unrelated earlier merged commits: {t2:?}"
+    );
+    assert!(
+        t2.contains(&selected(
+            CHANGED,
+            "nextest",
+            "stressed changed::tests::added"
+        )) && t2.contains(&selected(
+            UNQUARANTINED,
+            "nextest",
+            "stressed steady::tests::flaky"
+        )) && t2.contains(&selected(CHANGED, "vitest", "changed > added"))
+            && t2.contains(&selected(
+                CHANGED,
+                "pytest",
+                "tests/test_changed.py::test_added"
+            )),
+        "T2 stress must keep lightweight PR diff tests: {t2:?}"
+    );
+
+    // Asynchronous `--tier t3` selects ONLY heavy tests, with 50x quarantine exit.
+    let t3 = select(&workspace, &["--base", &pr_base, "--tier", "t3"]);
+    assert!(
+        !t3.is_empty() && t3.iter().all(|(_, runner, _)| runner == "playwright"),
+        "T3 stress must select heavy Playwright/E2E tests: {t3:?}"
+    );
+    assert!(
+        t3.contains(&selected(
+            UNQUARANTINED_HEAVY,
+            "playwright",
+            "e2e/steady.spec.ts › steady › flaky"
+        )),
+        "heavy quarantine exit must be 50x in T3: {t3:?}"
+    );
 }

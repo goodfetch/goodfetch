@@ -48,9 +48,8 @@
 # suites, so a red one shows before hours of suites and stress runs (issue
 # 2040); the stress run of the new and changed tests
 # (`just stress`) runs after the Pre-merge suite, whose build its listings
-# reuse. In the full gate it takes the tests new and changed since the last
-# full gate's head, when a test reads what merged since (the plan's
-# `stress.base`), so those a quick merge added get their runs there.
+# reuse, scoped to the current PR's merge base (cumulative `stress.base`
+# walkback was retired in spec #4186 / #4205).
 #
 # A red step ends no form of the gate (ADR 0135's amendment of 2026-11-10):
 # every other step still runs, the steps beside to their own end, each step
@@ -354,25 +353,15 @@ os_services
 # is recorded once its whole step has ended (`just _gate-record`), for the
 # planned head only, which is `none` on a working tree with uncommitted
 # changes. Over what changed there is no plan, and every step runs in full.
-#
-# The plan also names the head the stress run compares this one with in
-# place of the change's base (`stress.base`, `-` for the change's base): the
-# head of the last full gate `main` holds, so the run covers the tests the
-# quick merges since then added or changed (ADR 0135's amendment of
-# 2026-11-10). `stress_base` is empty for the change's base, as `just
-# stress` takes it.
 plan=""
 previous=""
 planned=""
-stress_base=""
 if [[ -n $planning ]]; then
   [[ $form != preflight ]] || echo "Preflight: the full gate's units only the gate host runs, the counted rows and the stress run, recorded by the layer preflight in $records, so the full gate on the same tree reuses them (ADR 0135)."
   [[ $form != quick ]] || echo "The quick gate: no test reads this change, so perf, the Linux-only and visual tests, the Pre-merge suite, the stress run, TLC, the MSRV build, Miri, loom, the Simulation and the Windows build under Wine do not run (xtask affected's gate=quick, ADR 0135)."
   plan=$(just _gate-plan "$form" "$layer")
   previous=$(output_value previous "$plan")
   planned=$(output_value head "$plan")
-  stress_base=$(output_value stress.base "$plan")
-  [[ $stress_base != - ]] || stress_base=""
 fi
 # A step's action in the plan: `run` without one.
 action() {
@@ -572,8 +561,8 @@ pre_merge_suite_chunked() {
 # (`--shuffled-all`), and nextest over its crates; the stress
 # run takes the new and changed tests of the members the change since the
 # earlier run reaches, and each test that change changed, each running what
-# its count still owes after the clean passes the plan kept (#2233); new and
-# changed since the plan's `stress.base`, when it names one.
+# its count still owes after the clean passes the plan kept (#2233) against
+# the change's own merge base.
 run_part() {
   local part members=()
   case $1 in
@@ -589,7 +578,7 @@ run_part() {
     stress)
       part=$(output_value stress.members "$plan")
       read -ra members <<<"$part"
-      gated stress just stress "$stress_base" "$previous" "$records/$planned.earned" "" "${members[@]}"
+      gated stress just stress "" "$previous" "$records/$planned.earned" "" "${members[@]}"
       ;;
     quick)
       part=$(members_of "$1")
@@ -618,8 +607,7 @@ red_elsewhere() {
   went_red "$1 ($why)" 1
 }
 # A step on the host, as its plan has it: reused, run in part, or run in
-# full with its `just` command, the stress run's with the plan's
-# `stress.base` when it names one.
+# full with its `just` command.
 run_step() {
   local step=$1 planned_action
   shift
@@ -632,8 +620,6 @@ run_step() {
     run)
       if [[ $step == pre-merge ]]; then
         pre_merge_suite "$@"
-      elif [[ $step == stress && -n $stress_base ]]; then
-        gated stress just "$@" "$stress_base"
       else
         gated "$step" just "$@"
       fi

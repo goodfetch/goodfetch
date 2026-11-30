@@ -1289,12 +1289,12 @@ _repeat count *selection:
 # passes `merged`: every commit since `base` is on `main` already, each judged
 # by its own gate, so a test or member gone since is noted, not refused.
 #
-# `just merge`'s full gate passes as `base` the head of the last full gate
-# whose stress run passed, when a test reads what `main` gained since (the
-# plan's `stress.base`, `xtask gate plan`): the tests the quick merges since
-# then added or changed run here too, and the deleted tests, with the trailers
-# that accept them, are read from that head (ADR 0135's amendment of
-# 2026-11-10).
+# Tiered PR-scoped lightweight stress testing (ADR 0064, amended 2026-11-30;
+# spec #4186, #4205): defaults to `--tier t2` (lightweight hermetic tests of
+# the current PR diff against `git merge-base origin/main HEAD`, 20x
+# `--until-red`), deferring heavy browser/container/E2E tests to asynchronous
+# `T3` (`GOODFETCH_STRESS_TIER=t3`). Cumulative `stress.base` walkback is
+# retired.
 # Stresses new and changed tests: `just stress [base] [since] [earned] [merged] [within…]`.
 [positional-arguments]
 stress base="" since="" earned="" merged="" *within:
@@ -1303,6 +1303,7 @@ stress base="" since="" earned="" merged="" *within:
     shift 4
     base="{{ base }}"
     [[ -n "$base" ]] || base=$(git merge-base origin/main HEAD)
+    tier="${GOODFETCH_STRESS_TIER:-t2}"
     narrowing=()
     for member in "$@"; do narrowing+=(--within "$member"); done
     [[ -z "{{ since }}" ]] || narrowing+=(--since "{{ since }}")
@@ -1315,7 +1316,7 @@ stress base="" since="" earned="" merged="" *within:
     {{ just_executable() }} _test-tools
     export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
     selection=$(cargo run --quiet --bin xtask -- stress select --base "$base" \
-      --saved "$target/stress-listings" --cargo-profile {{ test_profile }} \
+      --tier "$tier" --saved "$target/stress-listings" --cargo-profile {{ test_profile }} \
       ${narrowing[@]+"${narrowing[@]}"})
     echo "Stressed tests (<count>, <runner>, <test ID>):"
     echo "$selection"
@@ -2424,9 +2425,8 @@ compiler-cache:
 # The full gate's units that only the gate host runs, on this worktree's HEAD
 # before `just merge` of a pull request that will take it (the 2026-11-13
 # retro: six of nine full gates failed on defects the branch could show
-# without the gate's lock): the counted rows and the stress run, planned and
-# recorded as the full gate's are, its stress run against the head of the
-# last full gate whose stress run passed (`xtask gate plan`'s `stress.base`).
+# without the gate's lock): the counted rows and the PR-scoped stress run,
+# planned and recorded as the full gate's are.
 # Each result goes into the record every worktree shares
 # (ci/gate-records.sh), by the layer `preflight`, so `just merge`'s full gate
 # on the same tree reuses it; a red step ends no step after it, and the end

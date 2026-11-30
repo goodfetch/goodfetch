@@ -18,7 +18,7 @@
 //!   and the `just` command of each step (`steps`), which `ci/pre-merge.sh`
 //!   follows.
 //! - **plan**: prints the `previous`, `head`, `members` and `unowned` lines,
-//!   the `stress.base` line, then each step's `<step>.action` (`run`, `part`,
+//!   then each step's `<step>.action` (`run`, `part`,
 //!   `reuse`, `covered` for the Quick suite and the codegen tests, whose
 //!   tests the Pre-merge suite's units hold, `left` for a step a hosted job
 //!   leaves to the layer that owns it, or the Release cell to its own steps,
@@ -27,9 +27,7 @@
 //!   `ci/pre-merge.sh` reads through `ci/output-value.sh` and follows; says
 //!   the same in words on stderr for the run's log, with the evidence that
 //!   reaches a member the selection misses; and writes the plan and the
-//!   carried results into the run's record. `stress.base` is where the stress
-//!   run's range starts when quick merges came since the last full gate: that
-//!   gate's head, so their tests get their runs (`earlier`).
+//!   carried results into the run's record.
 //! - **record**: appends a step's result to the run's record, only for the
 //!   planned head on a clean tree. A failed step run per member records
 //!   green each crate its nextest JUnit files show passed in full, and its
@@ -53,6 +51,10 @@
 //! - **quick**: whether `just quick` already passed with a key, and a run's
 //!   result, for the implementer's `just quick` and the pre-push hook
 //!   (`quick_runs`).
+//!
+//! Size: single CLI entry point for `xtask gate` dispatching across its
+//! submodules (`host`, `steps`, `plan`, `record`, `verify`, `circuit_breaker`,
+//! `attribution`, `compare`, `duplicates`, `shards`, `quick_runs`).
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs and blocking-process bans target async crates (STYLE.md)"
@@ -86,7 +88,7 @@ use anyhow::{Context as _, Result, bail};
 use crate::affected::{self, Job, Range, RepoPath, WorkspaceMembers};
 use crate::environment::Environment;
 use crate::{git, github, metadata, output};
-use earlier::{Previous, StressBase};
+use earlier::Previous;
 use evidence::RustInputs;
 use plan::{
     Action, GateRun, Head, Layer, LintReads, Outcome, Pin, Planned, Touched, UNOWNED, short, unit,
@@ -439,23 +441,8 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
         &touched,
     );
     let previous_head = previous.map(|record| record.head.as_str());
-    let stress_base = earlier::stress_base(root, &members_read, records, &head, &base, &key)?;
-    let machine = render(
-        previous_head,
-        stress_base.last_full_gate(),
-        &head,
-        &members,
-        &unowned,
-        &planned,
-    );
-    output::error(&plan_log(
-        records,
-        &earlier,
-        &hosted,
-        &planned,
-        &stress_base,
-        &beyond,
-    ));
+    let machine = render(previous_head, &head, &members, &unowned, &planned);
+    output::error(&plan_log(records, &earlier, &hosted, &planned, &beyond));
     output::line(machine.trim_end());
     if options.dry_run {
         return Ok(());
@@ -556,7 +543,6 @@ fn plan_log(
     previous: &Previous,
     hosted: &[GateRun],
     planned: &[Planned],
-    stress_base: &StressBase,
     beyond: &[String],
 ) -> String {
     let mut log = String::new();
@@ -584,7 +570,6 @@ fn plan_log(
         record.as_ref().map(|(head, file)| (*head, file.as_path())),
         planned,
     ));
-    log.push_str(&describe_stress_base(stress_base));
     if !beyond.is_empty() {
         log.push_str(
             "Evidence reaches these members, which `xtask affected` does not select (they rerun):\n",
@@ -629,7 +614,7 @@ fn plan_dirty(plan_file: &Path, form: steps::Form) -> Result<()> {
             })
         })
         .collect();
-    let machine = render(None, None, NO_HEAD, &BTreeSet::new(), &[], &planned);
+    let machine = render(None, NO_HEAD, &BTreeSet::new(), &[], &planned);
     output::line(machine.trim_end());
     Ok(())
 }
@@ -879,16 +864,13 @@ const NO_HEAD: &str = "none";
 
 /// The plan as `ci/pre-merge.sh` reads it, through `ci/output-value.sh`,
 /// and `xtask gate record` (`plan_value`): the `previous`, `head`, `members`
-/// and `unowned` lines; the `stress.base` line, the head the stress run
-/// compares this one with in place of the change's base
-/// ([`earlier::stress_base`]), `-` when it is the change's base; then each
-/// step's `<step>.action` (`run`, `part`, `reuse`, `covered`, `left` or `red`), `<step>.members` and
-/// `<step>.why` lines, with `<step>.earned`, the members that keep passes, for
-/// a step that counts them. A list is its items joined by spaces, `-` when it
-/// is empty; a value is one line.
+/// and `unowned` lines, then each step's `<step>.action` (`run`, `part`,
+/// `reuse`, `covered`, `left` or `red`), `<step>.members` and `<step>.why`
+/// lines, with `<step>.earned`, the members that keep passes, for a step that
+/// counts them. A list is its items joined by spaces, `-` when it is empty;
+/// a value is one line.
 fn render(
     previous: Option<&str>,
-    stress_base: Option<&str>,
     head: &str,
     members: &BTreeSet<String>,
     unowned: &[String],
@@ -916,7 +898,6 @@ fn render(
             unowned.join(" ")
         },
     );
-    line("stress.base", stress_base.unwrap_or("-"));
     for Planned {
         step,
         action,
@@ -960,21 +941,6 @@ fn plan_value<'a>(plan: &'a str, key: &str) -> Result<&'a str> {
         (Some(value), None) => Ok(value),
         (None, _) => bail!("the plan has no `{key}=` line"),
         (Some(_), Some(_)) => bail!("the plan has more than one `{key}=` line"),
-    }
-}
-
-/// The stress run's range in words, for the run's log: the last full gate's
-/// head when the range starts there, and what the range leaves out when no
-/// record says where that gate's stress run ended. Nothing when the change's
-/// base is the whole of it.
-fn describe_stress_base(stress_base: &StressBase) -> String {
-    match stress_base {
-        StressBase::LastFullGate(last_full_gate) => format!(
-            "The stress run compares the head with {}, the head of the last full gate whose stress run passed: a test reads what merged since.\n",
-            short(last_full_gate)
-        ),
-        StressBase::NoFullGateRecorded => "The stress run compares the head with its own base: no record of an earlier full gate whose stress run passed is on the base's history, so the tests merged on the quick gate since are not run their 20 times here.\n".to_owned(),
-        StressBase::RunOnTheBase | StressBase::NoTestReadsWhatMerged => String::new(),
     }
 }
 

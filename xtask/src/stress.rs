@@ -13,11 +13,11 @@
 //!   file that change (`--since` the earlier run's head) changed. A test with
 //!   clean passes the plan kept (`--earned`, #2233) runs what its count still
 //!   owes, so it has its whole count across those runs.
-//!   `just merge`'s full gate gives as the base the head of the last full
-//!   gate, when a test reads what merged since (`xtask gate plan`'s
-//!   `stress.base`): everything here reads its range from the base, so the
-//!   tests the quick merges since then added or changed are selected, and the
-//!   tests they deleted judged, with the change's own.
+//!   Stress runs are always scoped to the pull request's merge base (cumulative
+//!   `stress.base` walkback was retired in spec #4186 / #4205), tiered into
+//!   synchronous `T2` (`--tier t2`, lightweight PR-diff tests 20x) and
+//!   asynchronous `T3` (`--tier t3`, heavy browser/container/E2E/integration
+//!   tests), with stratified quarantine exit (`200` lightweight / `50` heavy).
 //!   A test the base lists and the head does not fails the selection,
 //!   unless a `Quality-change` trailer of the change names its ID (the
 //!   Floor; `deleted`).
@@ -53,8 +53,89 @@ use crate::runners::{Runner, TestId};
 /// How many times a new or changed test runs (ADR 0064).
 const CHANGED_RUNS: u32 = 20;
 
-/// How many times a test taken off the quarantine list runs (ADR 0064).
-const UNQUARANTINED_RUNS: u32 = 200;
+/// How many times a lightweight (`hermetic`) test taken off the quarantine
+/// list runs before exiting quarantine (ADR 0064, amended 2026-11-30).
+const UNQUARANTINED_LIGHTWEIGHT_RUNS: u32 = 200;
+
+/// How many times a heavy (`browser`/`container`/E2E) test taken off the
+/// quarantine list runs in a `T3` window (ADR 0064, amended 2026-11-30).
+const UNQUARANTINED_HEAVY_RUNS: u32 = 50;
+
+/// Cost tier for stress test selection (ADR 0064, amended 2026-11-30;
+/// spec #4186, #4205).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum StressTier {
+    /// Synchronous `T2` stress: strictly lightweight (`hermetic`, non-browser,
+    /// non-container, non-E2E) new/changed tests of the current PR diff.
+    #[default]
+    T2,
+    /// Asynchronous `T3` stress: heavy (`browser`, `container`, E2E, `lazyfs`,
+    /// `soak`, `journeys`) tests deferred out of synchronous `T2`.
+    T3,
+    /// Both lightweight and heavy tests (diagnostic / full cross-runner checks).
+    All,
+}
+
+impl StressTier {
+    fn includes(self, heavy: bool) -> bool {
+        match self {
+            Self::T2 => !heavy,
+            Self::T3 => heavy,
+            Self::All => true,
+        }
+    }
+}
+
+/// Classifies whether a test belongs to the heavy (`browser`, `container`,
+/// E2E, `lazyfs`, `soak`, `journeys`) tier deferred to asynchronous `T3`
+/// stress (#4205).
+pub(crate) fn is_heavy_test(runner: Runner, test: &TestId, test_file: Option<&str>) -> bool {
+    match runner {
+        Runner::Playwright => true,
+        Runner::Nextest => {
+            let name = test.nextest_name();
+            let binary = test.nextest_binary();
+            let heavy_name_prefix = [
+                "lazyfs::",
+                "soak::",
+                "journeys::",
+                "browser_",
+                "browsers::",
+                "background_traffic::",
+                "container::",
+                "docker::",
+                "launch::",
+                "proxy::",
+                "service_manager::",
+                "virtual_display::",
+            ]
+            .iter()
+            .any(|prefix| name.starts_with(prefix) || name.contains(&format!("::{prefix}")));
+            let heavy_binary = matches!(
+                binary,
+                "goodfetch-proving-ground::it" | "goodfetch-conformance::it"
+            );
+            let heavy_file = test_file.is_some_and(is_heavy_path);
+            heavy_name_prefix || heavy_binary || heavy_file
+        }
+        Runner::Vitest | Runner::Pytest => test_file.is_some_and(is_heavy_path),
+    }
+}
+
+fn is_heavy_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("/e2e/")
+        || lower.starts_with("e2e/")
+        || lower.contains("/browser/")
+        || lower.contains("/browsers/")
+        || lower.contains("/container/")
+        || lower.contains("/containers/")
+        || lower.contains("/integration/")
+        || lower.contains("/journeys/")
+        || lower.contains("/visual/")
+        || lower.contains("lazyfs")
+        || lower.contains("soak")
+}
 
 /// The file a runner's saved listing is written to, in its commit's folder.
 fn saved_file(runner: Runner) -> &'static str {
@@ -196,6 +277,60 @@ fn changed_since(root: &Path, commit: &str) -> Result<BTreeSet<String>> {
     .collect())
 }
 
+/// Evaluates the required stress count for a single listed test after
+/// applying quarantine exit stratification, tier filtering, and earned passes.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "selection inputs are distinct read-only sets from select()"
+)]
+fn owed_count(
+    runner: Runner,
+    listed: &Listed,
+    test_file: Option<&str>,
+    listed_in_the_change: &BTreeSet<(Runner, TestId)>,
+    listed_at_base: &BTreeSet<TestId>,
+    reached: &BTreeSet<TestId>,
+    changed: &BTreeSet<String>,
+    since: &BTreeSet<String>,
+    narrowing: Option<&Narrowing>,
+    tier: StressTier,
+    deferred_heavy: &mut usize,
+) -> Option<u32> {
+    let heavy = is_heavy_test(runner, &listed.test, test_file);
+    let unquarantined_runs = if heavy {
+        UNQUARANTINED_HEAVY_RUNS
+    } else {
+        UNQUARANTINED_LIGHTWEIGHT_RUNS
+    };
+    let pull_request = if listed_in_the_change.contains(&(runner, listed.test.clone())) {
+        Some(unquarantined_runs)
+    } else if !listed_at_base.contains(&listed.test)
+        || reached.contains(&listed.test)
+        || test_file.is_some_and(|file| changed.contains(file))
+    {
+        Some(CHANGED_RUNS)
+    } else {
+        None
+    }
+    .filter(|_| narrowing.is_none_or(|narrowing| narrowing.holds(&listed.location)));
+    let changed_since_earlier = test_file
+        .is_some_and(|file| since.contains(file))
+        .then_some(CHANGED_RUNS);
+    let count = pull_request.max(changed_since_earlier)?;
+    if !tier.includes(heavy) {
+        if heavy && tier == StressTier::T2 {
+            *deferred_heavy += 1;
+        }
+        return None;
+    }
+    let earned = narrowing
+        .and_then(|narrowing| narrowing.earned.get(listed.test.as_str()))
+        .copied()
+        .unwrap_or(0);
+    let owed = count.saturating_sub(earned);
+    (owed > 0).then_some(owed)
+}
+
 /// The tests the change from `base` to the workspace at `root` stresses,
 /// and those it deletes.
 fn select(
@@ -204,6 +339,7 @@ fn select(
     base: &str,
     saved: Option<&Path>,
     narrowing: Option<&Narrowing>,
+    tier: StressTier,
 ) -> Result<Selection> {
     let base = git::commit(root, base)?;
     let changed = changed_since(root, &base)?;
@@ -229,6 +365,7 @@ fn select(
     let root = canonical(root)?;
 
     let mut selection = Vec::new();
+    let mut deferred_heavy = 0usize;
     let mut head_listings = BTreeMap::new();
     for runner in Runner::ALL.into_iter().filter(|runner| lists(*runner)) {
         let head = listing::parse(runner, &root, &runners.output(runner, &root, None)?)?;
@@ -248,45 +385,37 @@ fn select(
             Runner::Nextest | Runner::Pytest => BTreeSet::new(),
         };
         let listed_at_base = &base_listings[&runner];
-        for Listed { test, location } in head {
-            if head_list.contains(&(runner, test.clone())) {
+        for listed in head {
+            if head_list.contains(&(runner, listed.test.clone())) {
                 continue;
             }
-            let test_file = file(&root, &packages, &location, &test);
-            let pull_request = if listed_in_the_change.contains(&(runner, test.clone())) {
-                Some(UNQUARANTINED_RUNS)
-            } else if !listed_at_base.contains(&test)
-                || reached.contains(&test)
-                || test_file
-                    .as_ref()
-                    .is_some_and(|file| changed.contains(file))
-            {
-                Some(CHANGED_RUNS)
-            } else {
-                None
-            }
-            .filter(|_| narrowing.is_none_or(|narrowing| narrowing.holds(&location)));
-            let changed_since_earlier = test_file
-                .as_ref()
-                .is_some_and(|file| since.contains(file))
-                .then_some(CHANGED_RUNS);
-            let Some(count) = pull_request.max(changed_since_earlier) else {
+            let test_file = file(&root, &packages, &listed.location, &listed.test);
+            let Some(owed) = owed_count(
+                runner,
+                &listed,
+                test_file.as_deref(),
+                &listed_in_the_change,
+                listed_at_base,
+                &reached,
+                &changed,
+                &since,
+                narrowing,
+                tier,
+                &mut deferred_heavy,
+            ) else {
                 continue;
             };
-            let earned = narrowing
-                .and_then(|narrowing| narrowing.earned.get(test.as_str()))
-                .copied()
-                .unwrap_or(0);
-            let owed = count.saturating_sub(earned);
-            if owed == 0 {
-                continue;
-            }
             selection.push(Selected {
                 count: owed,
                 runner,
-                test,
+                test: listed.test,
             });
         }
+    }
+    if deferred_heavy > 0 {
+        output::error(&format!(
+            "stress(t2): deferred {deferred_heavy} heavy (browser/container/E2E) test(s) to asynchronous T3 stress (ADR 0064)"
+        ));
     }
     let deleted = deleted::judge(&root, &base, &base_listings, &head_listings)?;
     Ok(Selection {
@@ -612,6 +741,10 @@ pub(crate) enum Command {
         /// does not fail the selection.
         #[arg(long, requires = "within")]
         merged: bool,
+        /// Cost tier to select (`t2` lightweight-only [default], `t3` heavy-only,
+        /// or `all`; ADR 0064, amended 2026-11-30).
+        #[arg(long, value_enum, default_value_t = StressTier::T2)]
+        tier: StressTier,
     },
     /// Saves each runner's listing of the workspace into `<out>/<HEAD's
     /// commit>/`, for the changes whose base it is.
@@ -635,6 +768,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             since,
             earned,
             merged,
+            tier,
         } => {
             let runners = Runners {
                 cargo: &environment.cargo,
@@ -653,7 +787,14 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
                     }),
                 })
             };
-            let selection = select(root, &runners, &base, saved.as_deref(), narrowing.as_ref())?;
+            let selection = select(
+                root,
+                &runners,
+                &base,
+                saved.as_deref(),
+                narrowing.as_ref(),
+                tier,
+            )?;
             // Stdout is the selection, which `just stress` reads.
             check::note_to(&selection.accepted, output::error);
             if merged {

@@ -7,6 +7,9 @@
 //! Each command's arguments and dispatch live in its module; this file names
 //! the commands and reads the environment. The `results` commands span the
 //! store's readers (`allure`, `ceiling`, `scan`), so their dispatch is here.
+//!
+//! Size: single CLI entry point listing every `xtask` subcommand and delegating
+//! all behavior to dedicated per-command modules.
 
 mod acceptance;
 mod advisories;

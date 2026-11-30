@@ -43,13 +43,14 @@ fn listed(workspace: &Workspace, form: &str) -> Vec<Listed> {
 /// runs the exercise audit after its suite. No full form runs the Quick
 /// suite, whose every test the Pre-merge suite runs (ADR 0135's amendment of
 /// 2026-11-22).
-const ALL_HOST_CALLS: [&str; 19] = [
+const ALL_HOST_CALLS: [&str; 20] = [
     "dco",
     "commit-messages",
     "floor-guard",
     "commit-leaks",
     "audit",
     "notices",
+    "cross-compile",
     "lint",
     "feature-combinations",
     "semver-checks",
@@ -66,13 +67,14 @@ const ALL_HOST_CALLS: [&str; 19] = [
 ];
 
 /// The calls `just pre-merge` alone makes on the host, in their order.
-const CHANGED_HOST_CALLS: [&str; 19] = [
+const CHANGED_HOST_CALLS: [&str; 20] = [
     "dco",
     "commit-messages",
     "floor-guard",
     "commit-leaks",
     "audit",
     "notices",
+    "cross-compile",
     "lint",
     "feature-combinations",
     "semver-checks",
@@ -120,13 +122,14 @@ const ALL_BESIDE_CALLS: [&str; 9] = [
 /// The calls `just pre-merge quick` makes, in their order: last, xtask's
 /// codegen tests, which run when the change reaches what only they check
 /// (issue 2892).
-const QUICK_CALLS: [&str; 10] = [
+const QUICK_CALLS: [&str; 11] = [
     "dco",
     "commit-messages",
     "floor-guard",
     "commit-leaks",
     "audit",
     "notices",
+    "cross-compile",
     "lint",
     "_suite quick all",
     "journeys-tasks --check",
@@ -495,7 +498,7 @@ fn the_quick_gate_follows_its_plan_and_records_each_step_it_runs() {
     let run = pre_merge(&workspace, &stand_in, &["quick"]);
 
     assert_eq!(run.code, Some(1), "{}", run.stderr);
-    let ran: Vec<&str> = QUICK_CALLS[..6]
+    let ran: Vec<&str> = QUICK_CALLS[..7]
         .iter()
         .copied()
         .chain([
@@ -525,6 +528,7 @@ fn the_quick_gate_follows_its_plan_and_records_each_step_it_runs() {
         "commit-leaks",
         "audit",
         "notices",
+        "cross-compile",
         "quick",
         "journeys-tasks",
     ]
@@ -546,7 +550,7 @@ fn a_hosted_job_runs_the_hosted_steps_and_leaves_the_others_to_their_layers(
 ) {
     let workspace = Workspace::from_fixture("empty");
     let stand_in = stand_in_just(&workspace);
-    let left: Vec<(&str, &str, &str, &str)> = QUICK_CALLS[..6]
+    let left: Vec<(&str, &str, &str, &str)> = QUICK_CALLS[..7]
         .iter()
         .map(|step| (*step, "left", "-", "the local layer owns it"))
         .collect();
@@ -671,13 +675,14 @@ fn a_red_check_leaves_every_other_check_of_the_quick_and_docs_forms_running(
 
 /// The steps a full gate records, in the order it records them: the host's
 /// as each ends, then the steps beside once it has waited for them.
-const RECORDED_STEPS: [&str; 27] = [
+const RECORDED_STEPS: [&str; 28] = [
     "dco",
     "commit-messages",
     "floor-guard",
     "commit-leaks",
     "audit",
     "notices",
+    "cross-compile",
     "lint",
     "feature-combinations",
     "semver-checks",
@@ -704,13 +709,14 @@ const RECORDED_STEPS: [&str; 27] = [
 /// A full gate's calls on the host when its Pre-merge suite's tests fail
 /// outright: a green gate's, without the exercise audit, which runs only
 /// after green tests or after nextest's tests alone failed (status 100).
-const HOST_CALLS_WITHOUT_THE_AUDIT: [&str; 18] = [
+const HOST_CALLS_WITHOUT_THE_AUDIT: [&str; 19] = [
     "dco",
     "commit-messages",
     "floor-guard",
     "commit-leaks",
     "audit",
     "notices",
+    "cross-compile",
     "lint",
     "feature-combinations",
     "semver-checks",
@@ -958,29 +964,29 @@ fn on_the_host(run: Run) -> Vec<String> {
 /// missing or doubled stops the gate at the step that needs it, rather than
 /// skipping or rerunning that step. `ran` counts the host's calls before it.
 #[rstest]
-#[case::no_action("lint.action=run\n", "", 6, "`lint.action=`")]
+#[case::no_action("lint.action=run\n", "", 7, "`lint.action=`")]
 #[case::its_action_twice(
     "lint.action=run\n",
     "lint.action=run\nlint.action=reuse\n",
-    6,
+    7,
     "`lint.action=`"
 )]
 #[case::no_members_for_a_part(
     "pre-merge.action=run\npre-merge.members=-\n",
     "pre-merge.action=part\n",
-    13,
+    14,
     "`pre-merge.members=`"
 )]
 #[case::no_reason_for_a_reuse(
     "lint.action=run\nlint.members=-\nlint.why=no earlier run\n",
     "lint.action=reuse\nlint.members=-\n",
-    6,
+    7,
     "`lint.why=`"
 )]
 #[case::no_members_for_a_part_of_the_stress_run(
     "stress.action=run\nstress.members=-\n",
     "stress.action=part\n",
-    15,
+    16,
     "`stress.members=`"
 )]
 #[case::no_action_for_a_step_beside("perf.action=run\n", "", 6, "`perf.action=`")]
@@ -1040,7 +1046,7 @@ fn a_plan_action_the_step_cannot_take_ends_the_gate_at_that_step(#[case] line: &
     assert_eq!(run.code, Some(1), "{}", run.stderr);
     assert_eq!(
         on_the_host(run),
-        calls_between(HOST_SETUP, &ALL_HOST_CALLS[..6], &["_skips-report"])
+        calls_between(HOST_SETUP, &ALL_HOST_CALLS[..7], &["_skips-report"])
     );
 }
 

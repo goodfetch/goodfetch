@@ -1363,7 +1363,10 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
                 None,
                 settings,
                 timeout,
-                ResumeSource::Start { redeclared: true },
+                ResumeSource::Start {
+                    redeclared: true,
+                    detached: false,
+                },
                 params.accept_plugin_change,
             )
             .await?;
@@ -1693,9 +1696,6 @@ async fn discard(params: RunParams, context: CallContext) -> Result<RunDiscarded
         .discard(run_id.clone())
         .await
         .map_err(|error| run_error(error, &context))?;
-    context.engine().response_cache().forget_run(&run_id).await.map_err(|error| {
-        internal(format!("the Run `{run_id}` was discarded, but the Response cache keeps what it fetched: {error}; `cache clear --run-id {run_id}` deletes it"))
-    })?;
     if let Err(error) = context
         .engine()
         .broadcast_erasure(ErasureTarget::Run {
@@ -1810,10 +1810,13 @@ pub enum ResumeSource {
     /// `run.resume`: runs `reopen_check` and restores any persisted recording.
     Resume,
     /// `run.start` or `crawl.start`: owns its own recording; skips
-    /// `reopen_check` only when `redeclared` is `true`.
+    /// `reopen_check` only when `redeclared` is `true`, and detaches the
+    /// resumed Run from its Connection when `detached` is `true`.
     Start {
         /// Whether this start redeclared what `reopen_check` guards.
         redeclared: bool,
+        /// Whether the resumed Run outlives the Connection that started it.
+        detached: bool,
     },
 }
 
@@ -1839,7 +1842,13 @@ pub async fn resume_run(
     source: ResumeSource,
     accept_plugin_change: Vec<String>,
 ) -> Result<RunStarted, CallError> {
-    let redeclared = matches!(source, ResumeSource::Start { redeclared: true });
+    let (redeclared, detached) = match source {
+        ResumeSource::Resume => (false, false),
+        ResumeSource::Start {
+            redeclared,
+            detached,
+        } => (redeclared, detached),
+    };
     let accepted_by = (!accept_plugin_change.is_empty()).then(|| RollbackBy {
         actor: if context.answers_as_a_person() {
             Actor::Person {
@@ -1862,6 +1871,7 @@ pub async fn resume_run(
             settings: Some(settings.clone()),
             retry_failed: false,
             redeclared,
+            detached,
             accept_plugin_change,
             accepted_by,
         })

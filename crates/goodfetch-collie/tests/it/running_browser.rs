@@ -37,8 +37,7 @@ use serde_json::{Value, json};
 
 use crate::COLLIE;
 use crate::page::{BROWSER_DEADLINE, opened};
-use crate::page_ends::call_in_flight;
-use crate::page_events::Exchange;
+use crate::page_events::{Exchange, call_in_flight};
 
 const PUBLIC: &str = "93.184.215.14";
 const SITE: &str = "site.test";

@@ -11,7 +11,7 @@ product = "foxhound"
 
 [suite]
 name = "fetch"
-version = "12"
+version = "13"
 
 [[capability]]
 name = "fetch.tier.http"
@@ -134,9 +134,10 @@ covers = ["story:6-43", "setting:storage.low_free"]
 id = "at-the-critical-storage-level-no-run-starts-and-nothing-held-is-lost"
 covers = ["story:6-43", "setting:storage.critical_free"]
 
-# The cache's upkeep (ADRs 0001 and 0046): what a discard, a verify and a
-# clear delete or report, each page's next crawl telling whether the cache
-# still holds it. The domain case clears `cache.test`, so it comes last.
+# The cache's upkeep (ADRs 0001 and 0046): what a discard, a verify, a
+# clear and a domain erasure delete or report, each page's next crawl telling
+# whether the cache still holds it. The domain clear case clears `cache.test`,
+# so it comes after the partition case.
 [[capability.case]]
 id = "discarding-a-run-deletes-its-cache-entries-and-no-other-runs"
 covers = ["operation:run.discard"]
@@ -152,3 +153,7 @@ covers = ["story:6-44", "operation:cache.clear", "operation:cache.stats"]
 [[capability.case]]
 id = "cache-clear-of-a-domain-leaves-the-other-domains-entries-served"
 covers = ["story:6-44", "operation:cache.clear"]
+
+[[capability.case]]
+id = "erasing-a-domain-deletes-its-entries-and-subdomains-and-leaves-no-canary"
+covers = ["story:6-45", "operation:run.erase"]

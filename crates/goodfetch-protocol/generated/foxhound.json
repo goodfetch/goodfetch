@@ -12481,7 +12481,7 @@
     },
     "Locator": {
       "additionalProperties": false,
-      "description": "A locator (ADR 0085): what an action looks for on a page, resolved\nagain at each use, never a handle on an element. This tracer's locators\nare CSS selectors. Whether it reaches inside a closed shadow root\ndepends on the browser (ADR 0121): a CSS selector reaches open roots\nonly today.",
+      "description": "A locator (ADR 0085): what an action looks for on a page, resolved\nagain at each use, never a handle on an element. Carries a root CSS\nselector (matching inside open shadow roots) and an optional ordered\nchain of composition steps resolved in one page read. Whether it reaches\ninside a closed shadow root depends on the browser (ADR 0121): a CSS\nselector reaches open roots only today.",
       "properties": {
         "page_id": {
           "$ref": "#/$defs/PageId",
@@ -12492,6 +12492,15 @@
           "arrived_in": "0.1",
           "description": "A CSS selector, which also matches inside open shadow roots.",
           "type": "string"
+        },
+        "steps": {
+          "arrived_in": "0.1",
+          "catalog_only": true,
+          "description": "Ordered composition steps applied after matching `selector` (ADR 0085).\nEmpty for a plain locator.",
+          "items": {
+            "$ref": "#/$defs/LocatorStep"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -12538,6 +12547,52 @@
       "required": [
         "locator",
         "function"
+      ],
+      "type": "object"
+    },
+    "LocatorQuery": {
+      "additionalProperties": false,
+      "description": "A page-independent locator chain used inside composed steps (`filter.has`,\n`filter.has_not`, `and`, `or`, and nested `locator` steps; ADR 0085).",
+      "properties": {
+        "selector": {
+          "arrived_in": "0.1",
+          "description": "A CSS selector, which also matches inside open shadow roots.",
+          "type": "string"
+        },
+        "steps": {
+          "arrived_in": "0.1",
+          "description": "Ordered composition steps applied after matching `selector`.",
+          "items": {
+            "$ref": "#/$defs/LocatorStep"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "selector"
+      ],
+      "type": "object"
+    },
+    "LocatorRegex": {
+      "additionalProperties": false,
+      "description": "A regular expression used in a locator text filter (ADR 0085).",
+      "properties": {
+        "flags": {
+          "arrived_in": "0.1",
+          "description": "Optional regular expression flags (such as `\"i\"`, `\"m\"`, `\"s\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pattern": {
+          "arrived_in": "0.1",
+          "description": "Regular expression source.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pattern"
       ],
       "type": "object"
     },
@@ -12622,6 +12677,203 @@
         "function"
       ],
       "type": "object"
+    },
+    "LocatorStep": {
+      "description": "One composition step in a locator chain (ADR 0085).",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Narrows matched elements by text, descendant locator, or visibility.",
+          "properties": {
+            "has": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LocatorQuery"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "arrived_in": "0.1",
+              "description": "Keeps elements that contain at least one match of this sub-locator."
+            },
+            "has_not": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LocatorQuery"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "arrived_in": "0.1",
+              "description": "Excludes elements that contain any match of this sub-locator."
+            },
+            "has_not_text": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LocatorText"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "arrived_in": "0.1",
+              "description": "Excludes elements whose normalized text matches."
+            },
+            "has_text": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LocatorText"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "arrived_in": "0.1",
+              "description": "Keeps elements whose normalized text matches."
+            },
+            "kind": {
+              "const": "filter",
+              "type": "string"
+            },
+            "visible": {
+              "arrived_in": "0.1",
+              "description": "When `true`, keeps only visible elements; when `false`, keeps only\nhidden elements.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Keeps only elements matched by both the current chain and `locator`.",
+          "properties": {
+            "kind": {
+              "const": "and",
+              "type": "string"
+            },
+            "locator": {
+              "$ref": "#/$defs/LocatorQuery",
+              "arrived_in": "0.1",
+              "description": "The other locator evaluated from the same scope."
+            }
+          },
+          "required": [
+            "kind",
+            "locator"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Matches elements from either the current chain or `locator`, in\ndocument order without duplicates.",
+          "properties": {
+            "kind": {
+              "const": "or",
+              "type": "string"
+            },
+            "locator": {
+              "$ref": "#/$defs/LocatorQuery",
+              "arrived_in": "0.1",
+              "description": "The alternative locator evaluated from the same scope."
+            }
+          },
+          "required": [
+            "kind",
+            "locator"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Picks the first matched element (index 0), or none if empty.",
+          "properties": {
+            "kind": {
+              "const": "first",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Picks the last matched element, or none if empty.",
+          "properties": {
+            "kind": {
+              "const": "last",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Picks the element at zero-based `index` (negative indices count from\nthe end, as in Playwright), or none if out of range.",
+          "properties": {
+            "index": {
+              "arrived_in": "0.1",
+              "description": "Zero-based index into the current matches; negative counts from the end.",
+              "format": "int64",
+              "type": "integer"
+            },
+            "kind": {
+              "const": "nth",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "index"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Evaluates a nested locator scoped under each currently matched element.",
+          "properties": {
+            "kind": {
+              "const": "locator",
+              "type": "string"
+            },
+            "locator": {
+              "$ref": "#/$defs/LocatorQuery",
+              "arrived_in": "0.1",
+              "description": "The nested locator chain evaluated within each matched element."
+            }
+          },
+          "required": [
+            "kind",
+            "locator"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "LocatorText": {
+      "anyOf": [
+        {
+          "description": "Substring matched case-insensitively after normalizing whitespace.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/LocatorRegex",
+          "description": "Regular expression matched against normalized element text."
+        }
+      ],
+      "description": "Text filter value in `filter({ has_text, has_not_text })` (ADR 0085):\neither a string (matched as a case-insensitive substring after whitespace\nnormalization) or a regular expression."
     },
     "LocatorWaitForFunctionParams": {
       "additionalProperties": false,

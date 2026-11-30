@@ -190,7 +190,7 @@ async fn click_one(
     let (limit, duration) = page.action_timeout.clone();
     let request = Request {
         operation: OPERATION,
-        selector,
+        locator: crate::locator::LocatorRef::plain(selector),
         handle: Some(handle),
         action: Action::Click,
         window: Window {

@@ -116,6 +116,7 @@ fn every_hand_made_page_loads_the_shared_effect_script() {
 #[case::wrapped_link("actionability/31", json!({ "event": "click", "target": "target", "trusted": true }))]
 #[case::sticky_bar("actionability/32", json!({ "event": "click", "target": "target", "trusted": true }))]
 #[case::covered_centre("actionability/33", json!({ "event": "click", "target": "target", "trusted": true }))]
+#[case::composed_locator("actionability/34", json!({ "event": "click", "target": "second-a", "trusted": true }))]
 #[case::spa("navigation/1", json!({ "event": "route", "target": "go", "trusted": true, "details": { "path": "/detail" } }))]
 #[case::history("navigation/2", json!({ "event": "back", "target": "page-a", "trusted": true }))]
 #[case::popup("navigation/3", json!({ "event": "click", "target": "confirm", "trusted": true, "details": { "window": "popup" } }))]

@@ -456,8 +456,11 @@ fn with_function_handlers(contribution: Contribution, pages: &Pages) -> Contribu
                     let expression = page_functions::on_locator(
                         &params.function,
                         params.arg.as_ref(),
-                        (&params.locator.selector, Matches::All),
-                    );
+                        (
+                            crate::locator::LocatorRef::of(&params.locator),
+                            Matches::All,
+                        ),
+                    )?;
                     pages
                         .evaluate(
                             &params.locator.page_id,
@@ -618,7 +621,7 @@ async fn gesture(
     let (limit, duration) = page.action_timeout.clone();
     let request = Request {
         operation,
-        selector: &locator.selector,
+        locator: crate::locator::LocatorRef::of(locator),
         handle: None,
         action,
         window: Window {

@@ -24,6 +24,7 @@ use goodfetch_protocol::page::{Locator, PageId};
 use super::{Pages, in_call, pattern_of};
 use crate::cdp::CdpPage;
 use crate::guard::{self, Awaited, Wait, Waited, Window};
+use crate::locator::LocatorRef;
 use crate::page_events::WaitDeadline;
 use crate::page_functions::{self, Injection, Matches};
 use crate::page_reads;
@@ -177,8 +178,8 @@ fn with_checking_handlers(contribution: Contribution, pages: &Pages) -> Contribu
                         let expression = page_functions::on_locator(
                             &params.function,
                             params.arg.as_ref(),
-                            (&params.locator.selector, Matches::One),
-                        );
+                            (LocatorRef::of(&params.locator), Matches::One),
+                        )?;
                         let wait = FunctionWait {
                             page_id: &params.locator.page_id,
                             expression: &expression,
@@ -380,7 +381,7 @@ impl Pages {
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         let wait = Wait {
             operation,
-            selector: &locator.selector,
+            locator: LocatorRef::of(&locator),
             awaited,
             window: deadline.deadline().map(|deadline| Window {
                 limit: deadline.limit().clone(),

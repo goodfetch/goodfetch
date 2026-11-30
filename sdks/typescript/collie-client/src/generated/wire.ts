@@ -135,7 +135,9 @@ export type CollieWireType =
   | "ListField"
   | "Locator"
   | "LocatorEvaluateAllParams"
+  | "LocatorQuery"
   | "LocatorScrollCollectParams"
+  | "LocatorStep"
   | "LocatorWaitForFunctionParams"
   | "LocatorWaitForParams"
   | "LoggedOutDetails"
@@ -473,9 +475,11 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "LimitRaiseRefusedDetails": { fields: { "usage_kind": "usageKind" } },
     "LimitUsage": { fields: { "limit": ["limit", { type: "Limit" }], "managed_major": "managedMajor", "period_started_at": ["periodStartedAt", "time"], "resets_at": ["resetsAt", "time"] } },
     "ListField": { fields: { "list": ["list", { type: "ValueField" }] } },
-    "Locator": { fields: { "page_id": "pageId" } },
+    "Locator": { fields: { "page_id": "pageId", "steps": ["steps", { items: { type: "LocatorStep" } }] } },
     "LocatorEvaluateAllParams": { fields: { "locator": ["locator", { type: "Locator" }] } },
+    "LocatorQuery": { fields: { "steps": ["steps", { items: { type: "LocatorStep" } }] } },
     "LocatorScrollCollectParams": { fields: { "idle_steps": "idleSteps", "locator": ["locator", { type: "Locator" }], "max_rows": "maxRows", "step_wait": "stepWait" } },
+    "LocatorStep": { fields: { "has": ["has", { type: "LocatorQuery" }], "has_not": ["hasNot", { type: "LocatorQuery" }], "has_not_text": "hasNotText", "has_text": "hasText", "locator": ["locator", { type: "LocatorQuery" }] } },
     "LocatorWaitForFunctionParams": { fields: { "locator": ["locator", { type: "Locator" }], "polling_interval": "pollingInterval" } },
     "LocatorWaitForParams": { fields: { "locator": ["locator", { type: "Locator" }] } },
     "LoggedOutDetails": { fields: { "judged_by": "judgedBy", "login_error": "loginError" } },

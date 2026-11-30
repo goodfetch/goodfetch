@@ -7,25 +7,19 @@
 // the page does not parse. Its answers have no prototype, so a page's
 // `Object.prototype` cannot answer for them.
 // eslint-disable-next-line no-unused-vars -- the engine's expression calls it
-function targets(selector, one) {
+function targets(selector, steps, one, resolveLocator) {
   return () => {
-    const found = [];
-    const visit = (root) => {
-      const matches = root.querySelectorAll(selector);
-      for (let index = 0; index < matches.length; index += 1) {
-        found[found.length] = matches[index];
-      }
-      const all = root.querySelectorAll("*");
-      for (let index = 0; index < all.length; index += 1) {
-        if (all[index].shadowRoot) {
-          visit(all[index].shadowRoot);
-        }
-      }
-    };
+    let found;
     try {
-      visit(document);
+      found = resolveLocator(document, selector, steps);
     } catch (error) {
-      return { __proto__: null, unparsed: { selector, message: String(error?.message) } };
+      return {
+        __proto__: null,
+        unparsed: {
+          selector: error?.goodfetchSelector ?? null,
+          message: String(error?.message ?? error),
+        },
+      };
     }
     if (!one) {
       return { __proto__: null, target: found };

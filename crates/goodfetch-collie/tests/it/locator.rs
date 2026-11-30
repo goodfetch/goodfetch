@@ -152,6 +152,22 @@ impl OnTask {
         self.engine.ask(id, method, &params)
     }
 
+    fn click_locator(&mut self, selector: &str, steps: &Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.engine.ask(
+            id,
+            "locator.click",
+            &json!({
+                "locator": {
+                    "page_id": self.page,
+                    "selector": selector,
+                    "steps": steps,
+                }
+            }),
+        )
+    }
+
     /// Finishes the Run and stops the engine.
     fn finish(mut self) {
         let id = self.next_id;
@@ -458,6 +474,267 @@ fn a_click_with_no_animation_running_checks_and_arms_in_one_round_trip() {
         ),
         (&json!({}), Some(&4), Some(&5), Some(&3), None),
         "{counts:?}"
+    );
+}
+
+/// A composed locator built as `locator('li').filter({ hasText: 'Second' }).nth(0)`
+/// crosses the wire and clicks the matching item on a Proving ground page (#2329).
+/// Covers: operation:locator.click
+#[test]
+fn a_composed_locator_clicks_the_matching_element() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let mut page = OnTask::open(
+        &env,
+        &cache,
+        &proving_ground,
+        "actionability/34",
+        Surface::SdkTypescript,
+        10_000,
+    );
+
+    let clicked = page.click_locator(
+        "li",
+        &json!([
+            { "kind": "filter", "has_text": "Second" },
+            { "kind": "nth", "index": 0 },
+        ]),
+    );
+    let verdict = outcome(&proving_ground, "actionability/34", ToolStatus::Success);
+    page.finish();
+
+    assert_eq!(
+        (&clicked["result"], &verdict["outcome"]),
+        (&json!({}), &json!("verified")),
+        "clicked={clicked} verdict={verdict}"
+    );
+}
+
+/// Composed locator steps (`and`, `or`, `filter` with text/regex/has/has_not/visible,
+/// `first`, `last`, negative `nth`, and nested `locator`) resolve in the engine as
+/// ADR 0085 specifies and click the target element (#2329).
+/// Covers: operation:locator.click
+#[rstest]
+#[case::and("li", json!([{ "kind": "and", "locator": { "selector": ".active" } }]))]
+#[case::or_fallback("#missing", json!([{ "kind": "or", "locator": { "selector": "#second-a" } }]))]
+#[case::or_document_order(
+    "#second-b",
+    json!([
+        { "kind": "or", "locator": { "selector": "#second-a" } },
+        { "kind": "first" },
+    ])
+)]
+#[case::filter_has("li", json!([{ "kind": "filter", "has": { "selector": ".badge" } }]))]
+#[case::filter_regex_has_not_text_and_visible(
+    "li",
+    json!([
+        {
+            "kind": "filter",
+            "has_text": { "pattern": "^second", "flags": "i" },
+            "has_not_text": "hidden",
+            "visible": true,
+        },
+        { "kind": "first" },
+    ])
+)]
+#[case::nested_locator_and_last(
+    "#items",
+    json!([
+        { "kind": "locator", "locator": { "selector": "li" } },
+        { "kind": "filter", "has": { "selector": ".badge" } },
+        { "kind": "last" },
+    ])
+)]
+#[case::negative_nth(
+    "li",
+    json!([
+        { "kind": "filter", "has_text": "Second", "visible": true },
+        { "kind": "nth", "index": -2 },
+    ])
+)]
+fn a_composed_locator_chain_resolves_and_clicks_the_target(
+    #[case] selector: &str,
+    #[case] steps: Value,
+) {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let mut page = OnTask::open(
+        &env,
+        &cache,
+        &proving_ground,
+        "actionability/34",
+        Surface::SdkTypescript,
+        10_000,
+    );
+
+    let clicked = page.click_locator(selector, &steps);
+    let verdict = outcome(&proving_ground, "actionability/34", ToolStatus::Success);
+    page.finish();
+
+    assert_eq!(
+        (&clicked["result"], &verdict["outcome"]),
+        (&json!({}), &json!("verified")),
+        "clicked={clicked} verdict={verdict}"
+    );
+}
+
+/// A composed locator chain that still matches two elements at the deadline
+/// raises `target_not_unique`, rendering the composed locator and each match's
+/// `.nth(i)` locator in the caller's surface form (#2329).
+/// Covers: error:target_not_unique, operation:locator.click
+#[rstest]
+#[case::or_typescript(
+    Surface::SdkTypescript,
+    "#second-a",
+    json!([{ "kind": "or", "locator": { "selector": "#second-b" } }]),
+    "page.locator('#second-a').or(page.locator('#second-b'))",
+    [
+        "page.locator('#second-a').or(page.locator('#second-b')).nth(0)",
+        "page.locator('#second-a').or(page.locator('#second-b')).nth(1)",
+    ]
+)]
+#[case::or_python(
+    Surface::SdkPython,
+    "#second-a",
+    json!([{ "kind": "or", "locator": { "selector": "#second-b" } }]),
+    "page.locator(\"#second-a\").or_(page.locator(\"#second-b\"))",
+    [
+        "page.locator(\"#second-a\").or_(page.locator(\"#second-b\")).nth(0)",
+        "page.locator(\"#second-a\").or_(page.locator(\"#second-b\")).nth(1)",
+    ]
+)]
+#[case::filter_typescript(
+    Surface::SdkTypescript,
+    "li",
+    json!([{ "kind": "filter", "has_text": "Second", "visible": true }]),
+    "page.locator('li').filter({ hasText: 'Second', visible: true })",
+    [
+        "page.locator('li').filter({ hasText: 'Second', visible: true }).nth(0)",
+        "page.locator('li').filter({ hasText: 'Second', visible: true }).nth(1)",
+    ]
+)]
+#[case::filter_python(
+    Surface::SdkPython,
+    "li",
+    json!([{ "kind": "filter", "has_text": "Second", "visible": true }]),
+    "page.locator(\"li\").filter(has_text=\"Second\", visible=True)",
+    [
+        "page.locator(\"li\").filter(has_text=\"Second\", visible=True).nth(0)",
+        "page.locator(\"li\").filter(has_text=\"Second\", visible=True).nth(1)",
+    ]
+)]
+fn a_composed_locator_matching_two_elements_raises_target_not_unique(
+    #[case] surface: Surface,
+    #[case] selector: &str,
+    #[case] steps: Value,
+    #[case] expected_target: &str,
+    #[case] expected_locators: [&str; 2],
+) {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let mut page = OnTask::open(
+        &env,
+        &cache,
+        &proving_ground,
+        "actionability/34",
+        surface,
+        500,
+    );
+
+    let clicked = page.click_locator(selector, &steps);
+    page.finish();
+
+    let details: TargetNotUniqueDetails = serde_json::from_value(clicked["error"]["data"].clone())
+        .unwrap_or_else(|error| panic!("{error}: {clicked}"));
+    assert_eq!(
+        (
+            &clicked["error"]["data"]["code"],
+            details.target.as_str(),
+            details
+                .matches
+                .iter()
+                .map(|found| found.locator.as_str())
+                .collect::<Vec<_>>(),
+            details.matches.len(),
+        ),
+        (
+            &json!("target_not_unique"),
+            expected_target,
+            expected_locators.to_vec(),
+            2,
+        ),
+        "{clicked}"
+    );
+}
+
+/// A composed locator resolves in one page evaluation per check: the counted
+/// CDP commands of a composed click match a plain locator click's (#2329).
+/// Covers: operation:locator.click
+#[test]
+fn a_composed_locator_click_sends_the_same_cdp_commands_as_a_plain_locator() {
+    let run_click = |composed: bool| -> BTreeMap<String, usize> {
+        let env = TestEnv::new();
+        let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+        let cache = browser_cache(&env).unwrap();
+        let mut settings = Map::new();
+        settings.insert("live_view".to_owned(), json!({ "hiding": "off" }));
+        settings.insert("consent".to_owned(), json!({ "handling": "detect" }));
+        settings.insert(
+            "session".to_owned(),
+            json!({ "page_check": { "login_page": { "kind": "glob", "pattern": "**/login" } } }),
+        );
+        settings.insert("browser".to_owned(), json!({ "cdp_command_log": true }));
+        let mut page = OnTask::open_with(
+            &env,
+            &cache,
+            &proving_ground,
+            "actionability/34",
+            Surface::SdkTypescript,
+            10_000,
+            &settings,
+        );
+        let clicked = if composed {
+            page.click_locator(
+                "li",
+                &json!([
+                    {
+                        "kind": "filter",
+                        "has_text": "Second",
+                        "has": { "selector": ".badge" },
+                        "visible": true,
+                    },
+                    { "kind": "and", "locator": { "selector": ".active" } },
+                    { "kind": "nth", "index": 0 },
+                ]),
+            )
+        } else {
+            page.act(Step::Click("#second-a"))
+        };
+        assert_eq!(clicked["result"], json!({}), "{clicked}");
+        page.finish();
+        traced_counts(&env)
+    };
+
+    let plain = run_click(false);
+    let composed = run_click(true);
+
+    assert_eq!(
+        (
+            composed.get("Page.createIsolatedWorld"),
+            composed.get("Runtime.callFunctionOn"),
+            composed.get("Input.dispatchMouseEvent"),
+            composed.get("Runtime.enable"),
+        ),
+        (
+            plain.get("Page.createIsolatedWorld"),
+            plain.get("Runtime.callFunctionOn"),
+            plain.get("Input.dispatchMouseEvent"),
+            plain.get("Runtime.enable"),
+        ),
+        "plain={plain:?} composed={composed:?}"
     );
 }
 

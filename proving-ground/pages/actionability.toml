@@ -600,3 +600,22 @@ target.addEventListener('click', async event => {
 cover.addEventListener('click', event => post({ event: 'click', target: 'cover', trusted: event.isTrusted }));
 document.body.dataset.ready = 'true';
 </script></body></html>'''
+
+# Composed locators (#2329): a list with repeated text, nested badges,
+# hidden items, and an alternative button for filter, and, or, first, last, nth.
+
+[[tasks]]
+name = "composed-locator"
+kind = "act"
+description = "Click the first list item whose text contains Second once."
+effects = [{ event = "click", target = "second-a", trusted = true }]
+[tasks.pages]
+"/" = '''<!doctype html><html lang="en"><body style="margin:24px;font:16px/28px sans-serif"><output id="done"></output><ul id="items"><li id="first" class="item">First</li><li id="second-a" class="item active"><span>Second</span> <em class="badge">pick</em></li><li id="second-b" class="item"><span>Second</span></li><li id="hidden-second" class="item" style="display:none">Second hidden</li></ul><button id="alt-btn" class="alt">Alternative</button><script src="/effects.js"></script><script>
+for (const el of document.querySelectorAll('#items li, #alt-btn')) {
+  el.addEventListener('click', async event => {
+    await post({ event: 'click', target: el.id, trusted: event.isTrusted });
+    if (el.id === 'second-a') done();
+  });
+}
+document.body.dataset.ready = 'true';
+</script></body></html>'''

@@ -533,6 +533,80 @@ export type KnownCertificateFailure =
  */
 export type Claim = "done" | "gave_up" | (string & {});
 /**
+ * One composition step in a locator chain (ADR 0085).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorStep".
+ */
+export type LocatorStep =
+  | {
+      /**
+       * Keeps elements that contain at least one match of this sub-locator.
+       */
+      has?: LocatorQuery | null;
+      /**
+       * Excludes elements that contain any match of this sub-locator.
+       */
+      hasNot?: LocatorQuery | null;
+      /**
+       * Excludes elements whose normalized text matches.
+       */
+      hasNotText?: LocatorText | null;
+      /**
+       * Keeps elements whose normalized text matches.
+       */
+      hasText?: LocatorText | null;
+      kind: "filter";
+      /**
+       * When `true`, keeps only visible elements; when `false`, keeps only
+       * hidden elements.
+       */
+      visible?: boolean | null;
+    }
+  | {
+      kind: "and";
+      /**
+       * The other locator evaluated from the same scope.
+       */
+      locator: LocatorQuery;
+    }
+  | {
+      kind: "or";
+      /**
+       * The alternative locator evaluated from the same scope.
+       */
+      locator: LocatorQuery;
+    }
+  | {
+      kind: "first";
+    }
+  | {
+      kind: "last";
+    }
+  | {
+      /**
+       * Zero-based index into the current matches; negative counts from the end.
+       */
+      index: number;
+      kind: "nth";
+    }
+  | {
+      kind: "locator";
+      /**
+       * The nested locator chain evaluated within each matched element.
+       */
+      locator: LocatorQuery;
+    };
+/**
+ * Text filter value in `filter({ has_text, has_not_text })` (ADR 0085):
+ * either a string (matched as a case-insensitive substring after whitespace
+ * normalization) or a regular expression.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorText".
+ */
+export type LocatorText = string | LocatorRegex;
+/**
  * Whether a Run's results cover everything in its scope (ADRs 0005 and
  * 0029).
  *
@@ -4260,10 +4334,11 @@ export interface ClickParams {
 }
 /**
  * A locator (ADR 0085): what an action looks for on a page, resolved
- * again at each use, never a handle on an element. This tracer's locators
- * are CSS selectors. Whether it reaches inside a closed shadow root
- * depends on the browser (ADR 0121): a CSS selector reaches open roots
- * only today.
+ * again at each use, never a handle on an element. Carries a root CSS
+ * selector (matching inside open shadow roots) and an optional ordered
+ * chain of composition steps resolved in one page read. Whether it reaches
+ * inside a closed shadow root depends on the browser (ADR 0121): a CSS
+ * selector reaches open roots only today.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Locator".
@@ -4277,6 +4352,44 @@ export interface Locator {
    * A CSS selector, which also matches inside open shadow roots.
    */
   selector: string;
+  /**
+   * Ordered composition steps applied after matching `selector` (ADR 0085).
+   * Empty for a plain locator.
+   */
+  steps?: LocatorStep[];
+}
+/**
+ * A page-independent locator chain used inside composed steps (`filter.has`,
+ * `filter.has_not`, `and`, `or`, and nested `locator` steps; ADR 0085).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorQuery".
+ */
+export interface LocatorQuery {
+  /**
+   * A CSS selector, which also matches inside open shadow roots.
+   */
+  selector: string;
+  /**
+   * Ordered composition steps applied after matching `selector`.
+   */
+  steps?: LocatorStep[];
+}
+/**
+ * A regular expression used in a locator text filter (ADR 0085).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorRegex".
+ */
+export interface LocatorRegex {
+  /**
+   * Optional regular expression flags (such as `"i"`, `"m"`, `"s"`).
+   */
+  flags?: string | null;
+  /**
+   * Regular expression source.
+   */
+  pattern: string;
 }
 /**
  * What `code.read` sends a Code source Plugin or SDK handler.

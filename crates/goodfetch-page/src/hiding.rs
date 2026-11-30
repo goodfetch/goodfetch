@@ -35,7 +35,7 @@ mod sheets;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, LazyLock, Weak};
 
 use crate::sync::AsyncMutex as Mutex;
 use goodfetch_clean_up_rules::cosmetic::{CssRule, PageRules};
@@ -43,6 +43,7 @@ use goodfetch_clean_up_rules::hiding;
 use goodfetch_engine::CallError;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_trace::RunTrace;
+use goodfetch_protocol::connection::Form;
 use goodfetch_protocol::page::{PageId, SessionId};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -51,6 +52,7 @@ use crate::cdp::driver::PageDriver;
 use crate::cdp::{CdpPage, HidingEvent, HidingEvents, NotTaken};
 use crate::errors::Unanswered;
 use crate::interception::{Cosmetic, PageCleanUp};
+use crate::locator::{self, LocatorRef};
 use crate::page_reads::{Reads, Turn};
 use crate::trace::provenance;
 
@@ -61,8 +63,9 @@ pub(crate) use self::sheets::Sheets;
 /// The read of a frame's URL, classes and IDs.
 const COLLECT: &str = include_str!("hiding/collect.js");
 
-/// The read of which rules hide a target.
-const HIDDEN_BY: &str = include_str!("hiding/hidden_by.js");
+/// The read of which rules hide a target, with the canonical locator resolver bound.
+static HIDDEN_BY_SCRIPT: LazyLock<String> =
+    LazyLock::new(|| locator::wrap_call_function(include_str!("hiding/hidden_by.js")));
 
 /// The longest live hiding waits in a new document for the Consent prompt
 /// runner's first pass to end: past autoconsent's own 3 s fallback to the
@@ -459,7 +462,8 @@ impl Hidden<'_> {
     pub(crate) async fn lift(
         &self,
         turn: &mut Turn,
-        selector: &str,
+        locator: LocatorRef<'_>,
+        form: Form,
         operation: &str,
     ) -> Result<bool, Unanswered> {
         let live = match self.live {
@@ -475,17 +479,24 @@ impl Hidden<'_> {
             .map(|rule| rule.selector.as_str())
             .chain(runner.iter().map(String::as_str))
             .collect();
-        let answered = turn
-            .call(HIDDEN_BY, json!({ "selector": selector, "rules": rules }))
-            .await?;
+        let mut arg = json!({ "selector": locator.selector, "rules": rules });
+        if !locator.steps.is_empty() {
+            arg["steps"] = json!(locator.steps);
+        }
+        let answered = turn.call(&HIDDEN_BY_SCRIPT, arg).await?;
         let hiding: Vec<String> = Vec::deserialize(&answered).unwrap_or_default();
         if hiding.is_empty() {
             return Ok(false);
         }
+        let target = if locator.steps.is_empty() {
+            locator.selector.to_owned()
+        } else {
+            locator::render(form, locator, None)
+        };
         if let Some(page) = self.live
             && live.iter().any(|rule| hiding.contains(&rule.selector))
         {
-            page.lift_rules(&live, &hiding, (selector, operation)).await;
+            page.lift_rules(&live, &hiding, (&target, operation)).await;
         }
         let runner: Vec<String> = runner
             .into_iter()
@@ -506,7 +517,7 @@ impl Hidden<'_> {
                         // A prompt the Consent prompt runner hid names no list.
                         "list": "consent",
                         "operation": operation,
-                        "target": selector,
+                        "target": target,
                     }),
                 )
                 .await;

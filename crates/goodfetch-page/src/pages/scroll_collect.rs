@@ -192,8 +192,8 @@ impl Pages {
             expression: page_functions::scroll_collect(
                 &params.function,
                 params.arg.as_ref(),
-                &params.locator.selector,
-            ),
+                crate::locator::LocatorRef::of(&params.locator),
+            )?,
             world,
             form,
             for_model: context.surface().acts_for_model(),

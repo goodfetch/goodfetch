@@ -12,12 +12,16 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use goodfetch_runtime::{Threads, named};
-use goodfetch_test_support::{LOOPBACK_PORT_0, ServeLine, UNSHAPED, serve_arguments};
-use http::Request;
-use http_body_util::{BodyExt, Empty};
+use goodfetch_test_support::{
+    LOOPBACK_PORT_0, OBSERVATIONS_RESET_ROUTE, ROUTES, ServeLine, UNSHAPED, serve_arguments,
+};
+use http::{Method, Request};
+use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 #[expect(
     clippy::disallowed_types,
     reason = "connects directly to local loopback proving-ground HTTP fixture server"
@@ -142,6 +146,22 @@ impl ProvingGroundHandle {
     ///
     /// Returns [`MicroError`] on connection, HTTP protocol, or timeout failure.
     pub fn http_get(&self, host: Option<&str>, path: &str) -> Result<(u16, Vec<u8>), MicroError> {
+        self.http_request(Method::GET, host, path, None, Vec::new())
+    }
+
+    /// Performs an HTTP/1.1 request with an optional body against this Proving ground.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError`] on connection, HTTP protocol, or timeout failure.
+    pub fn http_request(
+        &self,
+        method: Method,
+        host: Option<&str>,
+        path: &str,
+        content_type: Option<&str>,
+        body: Vec<u8>,
+    ) -> Result<(u16, Vec<u8>), MicroError> {
         let runtime = named(Threads {
             workers: NonZeroUsize::new(1),
             blocking: NonZeroUsize::new(1).expect("invariant: 1 is non-zero"),
@@ -150,7 +170,72 @@ impl ProvingGroundHandle {
             brick: "proving-ground".to_owned(),
             detail: format!("failed to build HTTP client runtime: {err}"),
         })?;
-        runtime.block_on(http_get_async(self.address, host, path))
+        runtime.block_on(http_request_async(
+            self.address,
+            method,
+            host,
+            path,
+            content_type,
+            body,
+        ))
+    }
+
+    /// Resets per-attempt Proving ground observations and mutable site state
+    /// (`POST /observations/reset`) so attempt `t-1` can never leak into attempt `t`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError`] if the reset endpoint returns a non-2xx status or fails.
+    pub fn reset_observations(&self) -> Result<(), MicroError> {
+        let (status, body) = self.http_request(
+            Method::POST,
+            None,
+            OBSERVATIONS_RESET_ROUTE,
+            None,
+            Vec::new(),
+        )?;
+        if status != 204 && status != 200 {
+            let detail = String::from_utf8_lossy(&body);
+            return Err(MicroError::WorkerFailed {
+                brick: "proving-ground".to_owned(),
+                detail: format!(
+                    "POST `{OBSERVATIONS_RESET_ROUTE}` returned HTTP {status}: {detail}"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Fetches the current `GET /observations` JSON document from the Proving ground.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError`] on HTTP or JSON decoding failure.
+    pub fn observations(&self) -> Result<Value, MicroError> {
+        self.get_json(ROUTES.observations)
+    }
+
+    /// Posts a JSON payload to a Proving ground control endpoint (such as `POST /oracle`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError`] on serialization, HTTP, or response decoding failure.
+    pub fn post_json<B: Serialize, R: DeserializeOwned>(
+        &self,
+        path: &str,
+        payload: &B,
+    ) -> Result<(u16, R), MicroError> {
+        let bytes = serde_json::to_vec(payload).map_err(|source| MicroError::Json {
+            context: format!("encoding JSON body for `{path}`"),
+            source,
+        })?;
+        let (status, resp) =
+            self.http_request(Method::POST, None, path, Some("application/json"), bytes)?;
+        let decoded = serde_json::from_slice(&resp).map_err(|source| MicroError::Json {
+            context: format!("decoding JSON response from `{path}` (HTTP {status})"),
+            source,
+        })?;
+        Ok((status, decoded))
     }
 
     /// Fetches and deserializes a JSON control endpoint (such as `/corpus-answers/<n>`).
@@ -224,14 +309,25 @@ fn terminate_child(child: &mut Child) {
     let _ = child.wait();
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "connects directly to the local proving-ground loopback HTTP fixture server (ADR 0060)"
-)]
 async fn http_get_async(
     address: SocketAddr,
     host: Option<&str>,
     path: &str,
+) -> Result<(u16, Vec<u8>), MicroError> {
+    http_request_async(address, Method::GET, host, path, None, Vec::new()).await
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "connects directly to the local proving-ground loopback HTTP fixture server (ADR 0060)"
+)]
+async fn http_request_async(
+    address: SocketAddr,
+    method: Method,
+    host: Option<&str>,
+    path: &str,
+    content_type: Option<&str>,
+    body: Vec<u8>,
 ) -> Result<(u16, Vec<u8>), MicroError> {
     let stream = tokio::time::timeout(Duration::from_secs(15), TcpStream::connect(address))
         .await
@@ -256,16 +352,22 @@ async fn http_get_async(
         || address.to_string(),
         |h| format!("{h}:{}", address.port()),
     );
-    let req = Request::builder()
-        .method("GET")
+    let mut builder = Request::builder()
+        .method(method.clone())
         .uri(path)
         .header(http::header::HOST, host_header)
-        .header(http::header::CONNECTION, "close")
-        .body(Empty::<Bytes>::new())
-        .map_err(|err| MicroError::WorkerFailed {
-            brick: "proving-ground".to_owned(),
-            detail: format!("building GET `{path}` request failed: {err}"),
-        })?;
+        .header(http::header::CONTENT_LENGTH, body.len())
+        .header(http::header::CONNECTION, "close");
+    if let Some(ct) = content_type {
+        builder = builder.header(http::header::CONTENT_TYPE, ct);
+    }
+    let req =
+        builder
+            .body(Full::new(Bytes::from(body)))
+            .map_err(|err| MicroError::WorkerFailed {
+                brick: "proving-ground".to_owned(),
+                detail: format!("building {method} `{path}` request failed: {err}"),
+            })?;
 
     let response_fut = async {
         let response = sender
@@ -273,7 +375,7 @@ async fn http_get_async(
             .await
             .map_err(|err| MicroError::WorkerFailed {
                 brick: "proving-ground".to_owned(),
-                detail: format!("sending GET `{path}` failed: {err}"),
+                detail: format!("sending {method} `{path}` failed: {err}"),
             })?;
         let status = response.status().as_u16();
         let bytes = response
@@ -282,7 +384,7 @@ async fn http_get_async(
             .await
             .map_err(|err| MicroError::WorkerFailed {
                 brick: "proving-ground".to_owned(),
-                detail: format!("reading GET `{path}` response body failed: {err}"),
+                detail: format!("reading {method} `{path}` response body failed: {err}"),
             })?
             .to_bytes()
             .to_vec();

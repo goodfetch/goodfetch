@@ -487,6 +487,16 @@ impl Observations {
         }
     }
 
+    /// Clears all recorded requests, effects, reports, verdicts, findings,
+    /// handshakes, and connection records for a fresh attempt while keeping
+    /// the served host table and bound network fixture addresses intact.
+    pub(crate) fn reset(&self) {
+        *self.state() = State::default();
+        self.record.reset();
+        *self.time_step.lock() = 0;
+        self.limited_hold.send_replace(false);
+    }
+
     /// Sets whether the `limited` proxy holds each request it counts until
     /// it is released, so a harness that sends two at once knows they meet
     /// there, however late the second arrives.

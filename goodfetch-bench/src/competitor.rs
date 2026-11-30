@@ -1,0 +1,986 @@
+//! Declarative cross-platform `competitor.toml` contract and registry discovery
+//! for Layer 3 competitive benchmarking (spec #4144, ticket #4172).
+//!
+//! Every competitor (including first-party Foxhound and Collie adapters, external
+//! `--tier core` competitors, and the 5 ecosystem scaffolds) lives in a
+//! self-contained directory containing a `competitor.toml` manifest with
+//! OS-aware structured argv commands (zero POSIX/bash shell wrappers), explicit
+//! 2-axis profile mappings (`Base | Peak` x `Default | Matched`), and an explicit
+//! per-scenario capability matrix with verified `NotSupported` reasons.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "goodfetch-bench reads competitor manifests and probes local toolchains synchronously (STYLE.md)"
+)]
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Canonical filename of every competitor manifest.
+pub const COMPETITOR_MANIFEST_FILE: &str = "competitor.toml";
+
+/// Shell binaries rejected in structured `build_cmd` and `run_cmd` argv lists
+/// so adapters stay native across Linux, macOS, and Windows with zero POSIX
+/// shell assumptions.
+const FORBIDDEN_SHELL_WRAPPERS: [&str; 10] = [
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "fish",
+    "cmd",
+    "cmd.exe",
+    "powershell",
+    "pwsh",
+];
+
+/// Supported competitor ecosystems matching the 5 copy-ready scaffolds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Ecosystem {
+    /// Compiled Rust binary or Cargo crate.
+    Rust,
+    /// Node.js / TypeScript runtime adapter.
+    Node,
+    /// Python / `uv` runtime adapter.
+    Python,
+    /// Compiled Go binary adapter.
+    Go,
+    /// Local HTTP server + client bridge adapter.
+    Http,
+}
+
+impl Ecosystem {
+    /// Stable kebab-case ecosystem label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::Node => "node",
+            Self::Python => "python",
+            Self::Go => "go",
+            Self::Http => "http",
+        }
+    }
+}
+
+/// Competitive campaign tier membership.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CompetitorTier {
+    /// Core roster run by default in `--tier core` (< 20 min on quiet CCX53).
+    Core,
+    /// Optional extended competitor run under `--tier full`.
+    #[default]
+    Full,
+    /// Copy-ready ecosystem scaffold template verified by `validate`.
+    Scaffold,
+}
+
+/// Symmetric adapter execution lifecycle (eliminating legacy bug D).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LifecycleKind {
+    /// Fresh `HostBackend` scope per trial: `run_cmd --spec <json> --out <json>`.
+    Cold,
+    /// One persistent `HostBackend` scope per block: `run_cmd --warm` speaking
+    /// stdin/stdout NDJSON (`ready` -> `run` -> `done` -> `quit`).
+    Warm,
+}
+
+impl LifecycleKind {
+    /// Stable kebab-case lifecycle label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Cold => "cold",
+            Self::Warm => "warm",
+        }
+    }
+}
+
+/// Compile/build axis of the orthogonal 2-axis competitive matrix.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    clap::ValueEnum,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum CompileAxis {
+    /// Zero PGO, zero symbol ordering, each tool's default shipped allocator.
+    Base,
+    /// Strictly held-out PGO and each competitor's best documented allocator/tuning.
+    Peak,
+}
+
+impl CompileAxis {
+    /// Stable kebab-case label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Base => "base",
+            Self::Peak => "peak",
+        }
+    }
+}
+
+/// Guarantee/feature-parity axis of the orthogonal 2-axis competitive matrix.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    clap::ValueEnum,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum GuaranteeAxis {
+    /// Out-of-the-box product defaults (linked to Layer 2 ablation).
+    Default,
+    /// Feature-matched configuration across competing tools.
+    Matched,
+}
+
+impl GuaranteeAxis {
+    /// Stable kebab-case label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Matched => "matched",
+        }
+    }
+}
+
+/// Standing classification of a competitor profile row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RowClass {
+    /// Eligible for primary Standings rankings (e.g. Spider `jemalloc`/`mimalloc` under `Peak`).
+    #[default]
+    Main,
+    /// Reported beside main rows without entering primary Standings.
+    Supplementary,
+}
+
+/// PGO policy declared for a 2-axis profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PgoPolicy {
+    /// No profile-guided optimization.
+    #[default]
+    None,
+    /// Strictly held-out PGO training workload disjoint from Layer 3 scenarios.
+    HeldOut,
+}
+
+/// Target operating system selector for resolving structured argv commands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TargetOs {
+    Linux,
+    Macos,
+    Windows,
+}
+
+impl TargetOs {
+    /// Active compilation target OS.
+    #[must_use]
+    pub const fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::Macos
+        } else if cfg!(target_os = "windows") {
+            Self::Windows
+        } else {
+            Self::Linux
+        }
+    }
+
+    /// Executable suffix for this OS (`".exe"` on Windows, `""` otherwise).
+    #[must_use]
+    pub const fn exe_suffix(self) -> &'static str {
+        match self {
+            Self::Windows => ".exe",
+            Self::Linux | Self::Macos => "",
+        }
+    }
+
+    /// Stable kebab-case OS name.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::Macos => "macos",
+            Self::Windows => "windows",
+        }
+    }
+}
+
+/// Structured OS-aware argv command with zero POSIX shell assumptions.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OsCommand {
+    /// Default structured argv list (`[program, arg1, ...]`).
+    #[serde(default)]
+    pub default: Vec<String>,
+    /// Optional Linux-specific argv override.
+    #[serde(default)]
+    pub linux: Option<Vec<String>>,
+    /// Optional macOS-specific argv override.
+    #[serde(default)]
+    pub macos: Option<Vec<String>>,
+    /// Optional Windows-specific argv override.
+    #[serde(default)]
+    pub windows: Option<Vec<String>>,
+    /// Optional working directory relative to the competitor directory (`{dir}` or `{workspace}` allowed).
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// Extra environment variables injected when executing the command.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+impl OsCommand {
+    /// Resolves the raw argv slice for `os`, falling back to `default`.
+    #[must_use]
+    pub fn argv_for(&self, os: TargetOs) -> &[String] {
+        let override_cmd = match os {
+            TargetOs::Linux => self.linux.as_deref(),
+            TargetOs::Macos => self.macos.as_deref(),
+            TargetOs::Windows => self.windows.as_deref(),
+        };
+        override_cmd.unwrap_or(&self.default)
+    }
+
+    /// Resolves placeholders (`{dir}`, `{workspace}`, `{exe_suffix}`, `{target_dir}`)
+    /// across argv tokens for `os` without invoking any shell.
+    #[must_use]
+    pub fn resolve_argv(
+        &self,
+        os: TargetOs,
+        competitor_dir: &Path,
+        workspace_root: &Path,
+    ) -> Vec<String> {
+        self.argv_for(os)
+            .iter()
+            .map(|token| substitute_tokens(token, os, competitor_dir, workspace_root))
+            .collect()
+    }
+
+    /// Resolves the working directory for this command (defaulting to `competitor_dir`).
+    #[must_use]
+    pub fn resolve_cwd(
+        &self,
+        os: TargetOs,
+        competitor_dir: &Path,
+        workspace_root: &Path,
+    ) -> PathBuf {
+        match &self.cwd {
+            Some(raw) => {
+                let expanded = substitute_tokens(raw, os, competitor_dir, workspace_root);
+                let path = PathBuf::from(expanded);
+                if path.is_absolute() {
+                    path
+                } else {
+                    competitor_dir.join(path)
+                }
+            }
+            None => competitor_dir.to_path_buf(),
+        }
+    }
+
+    /// Resolves environment variable values with safe token substitution.
+    #[must_use]
+    pub fn resolve_env(
+        &self,
+        os: TargetOs,
+        competitor_dir: &Path,
+        workspace_root: &Path,
+    ) -> BTreeMap<String, String> {
+        self.env
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    substitute_tokens(v, os, competitor_dir, workspace_root),
+                )
+            })
+            .collect()
+    }
+}
+
+/// Configuration for one `(CompileAxis, GuaranteeAxis)` cell in `competitor.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileMapping {
+    /// Declared allocator (for example `system`, `mimalloc`, `jemalloc`, `v8`, `cpython`, `go-runtime`).
+    pub allocator: String,
+    /// Standing classification (`main` or `supplementary`).
+    #[serde(default)]
+    pub row_class: RowClass,
+    /// PGO policy (`none` for `Base`; `none` or `held-out` for `Peak`).
+    #[serde(default)]
+    pub pgo: PgoPolicy,
+    /// Whether linker symbol ordering is enabled (must be `false` for `Base`).
+    #[serde(default)]
+    pub symbol_ordering: bool,
+    /// Extra structured arguments appended to `build_cmd` for this profile.
+    #[serde(default)]
+    pub build_args: Vec<String>,
+    /// Extra structured arguments appended to `run_cmd` for this profile.
+    #[serde(default)]
+    pub run_args: Vec<String>,
+    /// Environment variables applied for this profile.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Optional human disclosure explaining allocator or tuning choices.
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+/// Orthogonal 2-axis profile mappings (`Base | Peak` x `Default | Matched`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TwoAxisProfiles {
+    /// Opt-in `Base x Default` profile.
+    #[serde(default)]
+    pub base_default: Option<ProfileMapping>,
+    /// Required `Base x Matched` profile (zero PGO/ordering, default shipped allocator).
+    pub base_matched: ProfileMapping,
+    /// Optional `Peak x Default` profile (required for first-party Products).
+    #[serde(default)]
+    pub peak_default: Option<ProfileMapping>,
+    /// Required `Peak x Matched` profile (best documented allocator/tuning promoted to `Main`).
+    pub peak_matched: ProfileMapping,
+}
+
+impl TwoAxisProfiles {
+    /// Looks up the profile mapping for `(compile, guarantee)`.
+    #[must_use]
+    pub fn get(&self, compile: CompileAxis, guarantee: GuaranteeAxis) -> Option<&ProfileMapping> {
+        match (compile, guarantee) {
+            (CompileAxis::Base, GuaranteeAxis::Default) => self.base_default.as_ref(),
+            (CompileAxis::Base, GuaranteeAxis::Matched) => Some(&self.base_matched),
+            (CompileAxis::Peak, GuaranteeAxis::Default) => self.peak_default.as_ref(),
+            (CompileAxis::Peak, GuaranteeAxis::Matched) => Some(&self.peak_matched),
+        }
+    }
+}
+
+/// Declared behavioral guarantee verified by `just bench validate`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeclaredGuarantee {
+    /// Must fetch `/robots.txt` and never fetch `/sites/*/private`.
+    RespectsRobotsTxt,
+    /// Must complete static HTTP scenarios without launching a browser.
+    NoBrowserOnHttp,
+    /// Must execute page JavaScript to discover dynamically injected links.
+    ExecutesJavaScript,
+    /// Must extract non-empty page title and main content matching oracle answers.
+    ExtractsMainContent,
+}
+
+/// Per-scenario capability declaration in `competitor.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScenarioCapability {
+    /// Whether this competitor supports the scenario.
+    pub supported: bool,
+    /// Mandatory verified reason whenever `supported = false`.
+    #[serde(default)]
+    pub not_supported_reason: Option<String>,
+    /// Behavioral guarantees enforced during `validate` when `supported = true`.
+    #[serde(default)]
+    pub guarantees: Vec<DeclaredGuarantee>,
+    /// Optional maximum supported concurrency for this scenario.
+    #[serde(default)]
+    pub max_concurrency: Option<u32>,
+}
+
+/// Complete declarative `competitor.toml` manifest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompetitorManifest {
+    /// Canonical lowercase kebab-case slug (matches directory name).
+    pub name: String,
+    /// Human-readable display name for reports and Standings.
+    pub display_name: String,
+    /// Runtime ecosystem (`rust`, `node`, `python`, `go`, `http`).
+    pub ecosystem: Ecosystem,
+    /// Campaign tier (`core`, `full`, or `scaffold`).
+    #[serde(default)]
+    pub tier: CompetitorTier,
+    /// Pinned upstream version or workspace version.
+    pub version: String,
+    /// Path to pinned lockfile relative to competitor directory (or `"stdlib"` when zero external deps).
+    pub lockfile: String,
+    /// SPDX license expression (AGPL/GPL tools remain isolated external processes).
+    pub license: String,
+    /// Optional upstream homepage or repository URL.
+    #[serde(default)]
+    pub homepage: Option<String>,
+    /// Supported lifecycles (must include at least one of `cold` / `warm`).
+    pub lifecycles: Vec<LifecycleKind>,
+    /// Structured OS-aware build command (optional for pure interpreted adapters).
+    #[serde(default)]
+    pub build_cmd: OsCommand,
+    /// Structured OS-aware run command (required for active OS).
+    pub run_cmd: OsCommand,
+    /// Orthogonal 2-axis profile mappings.
+    pub profiles: TwoAxisProfiles,
+    /// Explicit per-scenario capability matrix.
+    pub scenarios: BTreeMap<String, ScenarioCapability>,
+}
+
+/// A loaded competitor manifest paired with its on-disk directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedCompetitor {
+    /// Parsed and validated manifest.
+    pub manifest: CompetitorManifest,
+    /// Directory containing `competitor.toml`.
+    pub dir: PathBuf,
+    /// Workspace root resolved for placeholder expansion.
+    pub workspace_root: PathBuf,
+}
+
+/// Typed errors for loading and validating `competitor.toml` manifests.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum ManifestError {
+    /// Reading a manifest file failed.
+    #[error("reading competitor manifest `{}`: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    /// Parsing TOML failed.
+    #[error("parsing competitor manifest `{}`: {source}", path.display())]
+    Toml {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
+    /// One or more schema or contract invariants failed.
+    #[error("invalid competitor manifest `{}`: {}", path.display(), violations.join("; "))]
+    Validation {
+        path: PathBuf,
+        violations: Vec<String>,
+    },
+    /// Competitor could not be found in the registry.
+    #[error("competitor `{name}` not found under `{}`", registry_dir.display())]
+    NotFound { name: String, registry_dir: PathBuf },
+}
+
+/// Loads and validates `<dir>/competitor.toml`.
+///
+/// # Errors
+///
+/// Returns [`ManifestError`] on I/O, TOML syntax, or schema-contract failure.
+pub fn load_competitor_dir(
+    dir: &Path,
+    workspace_root: &Path,
+) -> Result<LoadedCompetitor, ManifestError> {
+    let manifest_path = dir.join(COMPETITOR_MANIFEST_FILE);
+    let raw = std::fs::read_to_string(&manifest_path).map_err(|source| ManifestError::Io {
+        path: manifest_path.clone(),
+        source,
+    })?;
+    let manifest: CompetitorManifest =
+        toml::from_str(&raw).map_err(|source| ManifestError::Toml {
+            path: manifest_path.clone(),
+            source,
+        })?;
+    validate_manifest(&manifest, dir, workspace_root).map_err(|violations| {
+        ManifestError::Validation {
+            path: manifest_path,
+            violations,
+        }
+    })?;
+    Ok(LoadedCompetitor {
+        manifest,
+        dir: dir.to_path_buf(),
+        workspace_root: workspace_root.to_path_buf(),
+    })
+}
+
+/// Validates all static invariants of `manifest` without executing external binaries.
+///
+/// # Errors
+///
+/// Returns a non-empty list of contract violations when invalid.
+pub fn validate_manifest(
+    manifest: &CompetitorManifest,
+    dir: &Path,
+    workspace_root: &Path,
+) -> Result<(), Vec<String>> {
+    let mut violations = Vec::new();
+
+    if manifest.name.is_empty()
+        || !manifest
+            .name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        violations.push(format!(
+            "name `{}` must be non-empty lowercase ASCII kebab-case",
+            manifest.name
+        ));
+    }
+    if manifest.display_name.trim().is_empty() {
+        violations.push("display_name must not be empty".to_owned());
+    }
+    if manifest.version.trim().is_empty() {
+        violations.push("version must be pinned and non-empty".to_owned());
+    }
+    if manifest.license.trim().is_empty() {
+        violations.push("license must be a non-empty SPDX expression".to_owned());
+    }
+    if manifest.lockfile.trim().is_empty() {
+        violations.push("lockfile must be a relative path or `stdlib`".to_owned());
+    } else if manifest.lockfile != "stdlib" {
+        let lock_path = resolve_relative_or_workspace(&manifest.lockfile, dir, workspace_root);
+        if !lock_path.is_file() {
+            violations.push(format!(
+                "declared lockfile `{}` does not exist at `{}`",
+                manifest.lockfile,
+                lock_path.display()
+            ));
+        }
+    }
+
+    if manifest.lifecycles.is_empty() {
+        violations.push("lifecycles must declare at least one of `cold` or `warm`".to_owned());
+    }
+
+    check_os_command("build_cmd", &manifest.build_cmd, false, &mut violations);
+    check_os_command("run_cmd", &manifest.run_cmd, true, &mut violations);
+
+    validate_profile(
+        "profiles.base_matched",
+        CompileAxis::Base,
+        &manifest.profiles.base_matched,
+        &mut violations,
+    );
+    if let Some(base_default) = &manifest.profiles.base_default {
+        validate_profile(
+            "profiles.base_default",
+            CompileAxis::Base,
+            base_default,
+            &mut violations,
+        );
+    }
+    validate_profile(
+        "profiles.peak_matched",
+        CompileAxis::Peak,
+        &manifest.profiles.peak_matched,
+        &mut violations,
+    );
+    if let Some(peak_default) = &manifest.profiles.peak_default {
+        validate_profile(
+            "profiles.peak_default",
+            CompileAxis::Peak,
+            peak_default,
+            &mut violations,
+        );
+    }
+
+    if manifest.scenarios.is_empty() {
+        violations.push("scenarios capability matrix must not be empty".to_owned());
+    }
+    let mut supported_count = 0usize;
+    for (scenario, cap) in &manifest.scenarios {
+        if cap.supported {
+            supported_count += 1;
+            if cap.not_supported_reason.is_some() {
+                violations.push(format!(
+                    "scenarios.{scenario}: `not_supported_reason` must be omitted when supported = true"
+                ));
+            }
+        } else {
+            let reason_missing = cap
+                .not_supported_reason
+                .as_deref()
+                .is_none_or(|r| r.trim().is_empty());
+            if reason_missing {
+                violations.push(format!(
+                    "scenarios.{scenario}: `not_supported_reason` is mandatory when supported = false"
+                ));
+            }
+        }
+    }
+    if supported_count == 0 {
+        violations.push("scenarios must mark at least one scenario as supported = true".to_owned());
+    }
+
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
+}
+
+fn check_os_command(
+    field: &str,
+    cmd: &OsCommand,
+    must_be_non_empty: bool,
+    violations: &mut Vec<String>,
+) {
+    let variants: [(&str, Option<&[String]>); 4] = [
+        ("default", Some(cmd.default.as_slice())),
+        ("linux", cmd.linux.as_deref()),
+        ("macos", cmd.macos.as_deref()),
+        ("windows", cmd.windows.as_deref()),
+    ];
+    for (variant, maybe_argv) in variants {
+        let Some(argv) = maybe_argv else {
+            continue;
+        };
+        if let Some(program) = argv.first() {
+            if program.trim().is_empty() {
+                violations.push(format!("{field}.{variant}[0] executable must not be empty"));
+            }
+            if is_shell_wrapper(program) {
+                violations.push(format!(
+                    "{field}.{variant}[0] `{program}` uses a shell wrapper; structured OS-native argv is required"
+                ));
+            }
+        }
+    }
+    if must_be_non_empty {
+        for os in [TargetOs::Linux, TargetOs::Macos, TargetOs::Windows] {
+            if cmd.argv_for(os).is_empty() {
+                violations.push(format!(
+                    "{field} resolves to an empty argv on `{}`",
+                    os.label()
+                ));
+            }
+        }
+    }
+}
+
+fn validate_profile(
+    label: &str,
+    axis: CompileAxis,
+    profile: &ProfileMapping,
+    violations: &mut Vec<String>,
+) {
+    if profile.allocator.trim().is_empty() {
+        violations.push(format!("{label}.allocator must be declared and non-empty"));
+    }
+    if axis == CompileAxis::Base {
+        if profile.pgo != PgoPolicy::None {
+            violations.push(format!(
+                "{label}.pgo must be `none` on Base compile axis (SPEC CPU 2017 fairness)"
+            ));
+        }
+        if profile.symbol_ordering {
+            violations.push(format!(
+                "{label}.symbol_ordering must be `false` on Base compile axis"
+            ));
+        }
+    }
+}
+
+/// Returns `true` when `program` invokes a POSIX or Windows shell interpreter.
+#[must_use]
+pub fn is_shell_wrapper(program: &str) -> bool {
+    let base = Path::new(program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    FORBIDDEN_SHELL_WRAPPERS.contains(&base.as_str())
+}
+
+/// Discovers all valid competitor directories under `registry_dir` sorted by name.
+///
+/// # Errors
+///
+/// Returns [`ManifestError`] if reading the directory or validating any manifest fails.
+pub fn discover_competitors(
+    registry_dir: &Path,
+    workspace_root: &Path,
+) -> Result<Vec<LoadedCompetitor>, ManifestError> {
+    if !registry_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut dirs = Vec::new();
+    let entries = std::fs::read_dir(registry_dir).map_err(|source| ManifestError::Io {
+        path: registry_dir.to_path_buf(),
+        source,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| ManifestError::Io {
+            path: registry_dir.to_path_buf(),
+            source,
+        })?;
+        let path = entry.path();
+        if path.is_dir() && path.join(COMPETITOR_MANIFEST_FILE).is_file() {
+            dirs.push(path);
+        }
+    }
+    dirs.sort();
+    let mut loaded = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        loaded.push(load_competitor_dir(&dir, workspace_root)?);
+    }
+    Ok(loaded)
+}
+
+/// Resolves a competitor by `name` inside `registry_dir` (or checks `scaffolds_dir`
+/// when `name` matches an ecosystem scaffold).
+///
+/// # Errors
+///
+/// Returns [`ManifestError`] if no matching directory exists or the manifest is invalid.
+pub fn resolve_competitor(
+    name: &str,
+    registry_dir: &Path,
+    scaffolds_dir: &Path,
+    workspace_root: &Path,
+) -> Result<LoadedCompetitor, ManifestError> {
+    let direct = registry_dir.join(name);
+    if direct.join(COMPETITOR_MANIFEST_FILE).is_file() {
+        return load_competitor_dir(&direct, workspace_root);
+    }
+    let scaffold = scaffolds_dir.join(name);
+    if scaffold.join(COMPETITOR_MANIFEST_FILE).is_file() {
+        return load_competitor_dir(&scaffold, workspace_root);
+    }
+    Err(ManifestError::NotFound {
+        name: name.to_owned(),
+        registry_dir: registry_dir.to_path_buf(),
+    })
+}
+
+/// Default workspace root discovered from `CARGO_MANIFEST_DIR` or current working directory.
+#[must_use]
+pub fn default_workspace_root() -> PathBuf {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if let Some(parent) = manifest_dir.parent()
+        && parent.join("Cargo.toml").is_file()
+    {
+        return parent.to_path_buf();
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Default Layer 3 competitor registry directory (`<workspace>/goodfetch-bench/competitors`).
+#[must_use]
+pub fn default_registry_dir(workspace_root: &Path) -> PathBuf {
+    workspace_root.join("goodfetch-bench").join("competitors")
+}
+
+/// Default Layer 3 ecosystem scaffolds directory (`<workspace>/goodfetch-bench/scaffolds`).
+#[must_use]
+pub fn default_scaffolds_dir(workspace_root: &Path) -> PathBuf {
+    workspace_root.join("goodfetch-bench").join("scaffolds")
+}
+
+/// Resolves an executable name on `PATH` across Linux, macOS, and Windows (handling `PATHEXT`).
+#[must_use]
+pub fn resolve_executable_on_path(program: &str) -> Option<PathBuf> {
+    let candidate = Path::new(program);
+    if candidate.is_absolute()
+        || program.contains(std::path::MAIN_SEPARATOR)
+        || program.contains('/')
+    {
+        return candidate.is_file().then(|| candidate.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    let exts: Vec<String> = if cfg!(windows) {
+        std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".to_owned())
+            .split(';')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    } else {
+        vec![String::new()]
+    };
+
+    for dir in std::env::split_paths(&path_var) {
+        let direct = dir.join(program);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        for ext in &exts {
+            if !ext.is_empty() {
+                let with_ext = dir.join(format!("{program}{ext}"));
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_relative_or_workspace(raw: &str, dir: &Path, workspace_root: &Path) -> PathBuf {
+    let expanded = substitute_tokens(raw, TargetOs::current(), dir, workspace_root);
+    let path = PathBuf::from(expanded);
+    if path.is_absolute() {
+        path
+    } else {
+        dir.join(path)
+    }
+}
+
+fn substitute_tokens(
+    raw: &str,
+    os: TargetOs,
+    competitor_dir: &Path,
+    workspace_root: &Path,
+) -> String {
+    let target_dir = workspace_root.join("target");
+    raw.replace("{dir}", &competitor_dir.to_string_lossy())
+        .replace("{workspace}", &workspace_root.to_string_lossy())
+        .replace("{target_dir}", &target_dir.to_string_lossy())
+        .replace("{exe_suffix}", os.exe_suffix())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_manifest() -> CompetitorManifest {
+        let mut scenarios = BTreeMap::new();
+        scenarios.insert(
+            "raw".to_owned(),
+            ScenarioCapability {
+                supported: true,
+                not_supported_reason: None,
+                guarantees: vec![DeclaredGuarantee::NoBrowserOnHttp],
+                max_concurrency: Some(64),
+            },
+        );
+        scenarios.insert(
+            "rendered".to_owned(),
+            ScenarioCapability {
+                supported: false,
+                not_supported_reason: Some("HTTP-only client without JS engine".to_owned()),
+                guarantees: Vec::new(),
+                max_concurrency: None,
+            },
+        );
+        CompetitorManifest {
+            name: "sample-http".to_owned(),
+            display_name: "Sample HTTP".to_owned(),
+            ecosystem: Ecosystem::Python,
+            tier: CompetitorTier::Scaffold,
+            version: "1.0.0".to_owned(),
+            lockfile: "stdlib".to_owned(),
+            license: "MIT".to_owned(),
+            homepage: None,
+            lifecycles: vec![LifecycleKind::Cold, LifecycleKind::Warm],
+            build_cmd: OsCommand::default(),
+            run_cmd: OsCommand {
+                default: vec!["python3".to_owned(), "{dir}/adapter.py".to_owned()],
+                windows: Some(vec!["python".to_owned(), "{dir}/adapter.py".to_owned()]),
+                ..OsCommand::default()
+            },
+            profiles: TwoAxisProfiles {
+                base_default: None,
+                base_matched: ProfileMapping {
+                    allocator: "cpython".to_owned(),
+                    row_class: RowClass::Main,
+                    pgo: PgoPolicy::None,
+                    symbol_ordering: false,
+                    build_args: Vec::new(),
+                    run_args: Vec::new(),
+                    env: BTreeMap::new(),
+                    notes: None,
+                },
+                peak_default: None,
+                peak_matched: ProfileMapping {
+                    allocator: "cpython".to_owned(),
+                    row_class: RowClass::Main,
+                    pgo: PgoPolicy::None,
+                    symbol_ordering: false,
+                    build_args: Vec::new(),
+                    run_args: Vec::new(),
+                    env: BTreeMap::new(),
+                    notes: None,
+                },
+            },
+            scenarios,
+        }
+    }
+
+    #[test]
+    fn valid_manifest_passes_and_resolves_os_overrides() {
+        let m = sample_manifest();
+        let dir = Path::new("/tmp/comp");
+        let ws = Path::new("/tmp/ws");
+        assert!(validate_manifest(&m, dir, ws).is_ok());
+        assert_eq!(
+            m.run_cmd.resolve_argv(TargetOs::Linux, dir, ws),
+            vec!["python3", "/tmp/comp/adapter.py"]
+        );
+        assert_eq!(
+            m.run_cmd.resolve_argv(TargetOs::Windows, dir, ws),
+            vec!["python", "/tmp/comp/adapter.py"]
+        );
+    }
+
+    #[test]
+    fn rejects_shell_wrapper_in_run_or_build_cmd() {
+        let mut m = sample_manifest();
+        m.run_cmd.default = vec!["bash".to_owned(), "-c".to_owned(), "echo hi".to_owned()];
+        let err = validate_manifest(&m, Path::new("."), Path::new(".")).unwrap_err();
+        assert!(
+            err.iter().any(|e| e.contains("shell wrapper")),
+            "expected shell wrapper rejection, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_scenario_without_reason() {
+        let mut m = sample_manifest();
+        m.scenarios.insert(
+            "polite".to_owned(),
+            ScenarioCapability {
+                supported: false,
+                not_supported_reason: None,
+                guarantees: Vec::new(),
+                max_concurrency: None,
+            },
+        );
+        let err = validate_manifest(&m, Path::new("."), Path::new(".")).unwrap_err();
+        assert!(
+            err.iter().any(|e| e.contains("not_supported_reason")),
+            "expected not_supported_reason rejection, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_pgo_or_symbol_ordering_on_base_axis() {
+        let mut m = sample_manifest();
+        m.profiles.base_matched.pgo = PgoPolicy::HeldOut;
+        m.profiles.base_matched.symbol_ordering = true;
+        let err = validate_manifest(&m, Path::new("."), Path::new(".")).unwrap_err();
+        assert!(err.iter().any(|e| e.contains("pgo must be `none`")));
+        assert!(
+            err.iter()
+                .any(|e| e.contains("symbol_ordering must be `false`"))
+        );
+    }
+}

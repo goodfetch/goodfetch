@@ -7,8 +7,10 @@
 //! error semantics.
 
 pub mod ablation;
+pub mod adapter;
 pub mod backend;
 pub mod bricks;
+pub mod competitor;
 pub mod extraction;
 pub mod gate;
 pub mod identity;
@@ -23,6 +25,7 @@ pub mod session;
 pub mod telemetry;
 pub mod types;
 pub mod valgrind;
+pub mod validate;
 pub mod workloads;
 
 pub use ablation::{

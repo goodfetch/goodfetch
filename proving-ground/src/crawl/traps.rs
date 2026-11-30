@@ -67,6 +67,14 @@ pub(super) struct State {
     flagged: Mutex<BTreeSet<(String, IpAddr)>>,
 }
 
+impl State {
+    pub(super) fn reset(&self) {
+        self.fetched.lock().clear();
+        self.traps.reset();
+        self.flagged.lock().clear();
+    }
+}
+
 fn item_id(number: u64) -> String {
     format!("I-{number:04}")
 }

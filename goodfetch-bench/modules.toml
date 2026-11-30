@@ -13,8 +13,10 @@ ablation = [
     "types",
     "valgrind",
 ]
+adapter = ["backend", "competitor", "platform", "types"]
 backend = ["identity", "types"]
 bricks = ["schema", "telemetry", "workloads"]
+competitor = []
 extraction = [
     "backend",
     "identity",
@@ -60,5 +62,14 @@ schema = ["identity", "types"]
 session = ["backend", "gate", "identity", "lock", "platform", "schema", "types"]
 telemetry = ["schema", "types"]
 types = []
+validate = [
+    "adapter",
+    "backend",
+    "competitor",
+    "proving_ground",
+    "schema",
+    "session",
+    "types",
+]
 valgrind = ["schema", "types"]
 workloads = ["schema"]

@@ -20,6 +20,7 @@ use goodfetch_bench::ablation::{
     AblationProduct, AblationRequest, run_ablation, run_ablation_worker,
 };
 use goodfetch_bench::bricks::{BrickRunOptions, all_bricks, resolve_target};
+use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis};
 use goodfetch_bench::extraction::{
     DEFAULT_CORPUS_SEED, DEFAULT_PAGES_PER_TEMPLATE, ExtractionRequest, run_extraction,
 };
@@ -28,6 +29,7 @@ use goodfetch_bench::runner::{MicroRunRequest, run_micro};
 use goodfetch_bench::schema::{MeasurementMode, TrialMode};
 use goodfetch_bench::types::{ExecutionClass, PageCacheMode};
 use goodfetch_bench::valgrind::ValgrindPolicy;
+use goodfetch_bench::validate::{ValidateRequest, validate_competitor};
 use goodfetch_engine::heap::Counting;
 use goodfetch_protocol::settings::BROWSERS_PATH_VARIABLE;
 
@@ -58,6 +60,8 @@ enum Command {
     OpenLoop(OpenLoopArgs),
     /// Run Layer 2 feature-by-feature ablation over Foxhound or Collie minimal cores.
     Ablation(AblationArgs),
+    /// Validate a competitor manifest, build, smoke execution, oracle, and zero orphan processes (Layer 3).
+    Validate(ValidateArgs),
     /// Internal isolated worker process spawned by `HostBackend` / Valgrind / `samply`.
     #[command(name = "__worker", hide = true)]
     Worker(WorkerArgs),
@@ -352,6 +356,39 @@ struct WorkerArgs {
     scale: Option<u64>,
 }
 
+#[derive(Args)]
+struct ValidateArgs {
+    /// Competitor slug (or ecosystem scaffold name: rust, node, python, go, http).
+    target: String,
+    /// Optional explicit directory containing `competitor.toml`.
+    #[arg(long)]
+    dir: Option<PathBuf>,
+    /// Optional registry directory override.
+    #[arg(long)]
+    registry: Option<PathBuf>,
+    /// Number of smoke pages per crawl scenario.
+    #[arg(long, default_value_t = 5)]
+    smoke_pages: u64,
+    /// Per-trial timeout in seconds.
+    #[arg(long, default_value_t = 30)]
+    timeout_secs: u64,
+    /// Compile axis profile to validate (`base` or `peak`).
+    #[arg(long, value_enum, default_value_t = CompileAxis::Base)]
+    compile_axis: CompileAxis,
+    /// Guarantee axis profile to validate (`default` or `matched`).
+    #[arg(long, value_enum, default_value_t = GuaranteeAxis::Matched)]
+    guarantee_axis: GuaranteeAxis,
+    /// Restrict validation to a single scenario name.
+    #[arg(long)]
+    scenario: Option<String>,
+    /// Optional explicit `goodfetch-proving-ground` binary path.
+    #[arg(long, hide = true)]
+    proving_ground_bin: Option<PathBuf>,
+    /// Write the JSON validation report to this path.
+    #[arg(long)]
+    json: Option<PathBuf>,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
@@ -359,9 +396,60 @@ fn main() -> ExitCode {
         Command::Extraction(args) => run_extraction_cli(args),
         Command::OpenLoop(args) => run_open_loop_cli(args),
         Command::Ablation(args) => run_ablation_cli(args),
+        Command::Validate(args) => run_validate_cli(args),
         Command::Worker(args) => run_worker_cli(&args),
         Command::AblationWorker(args) => run_ablation_worker_cli(&args),
         Command::AblationAttachedEngine(args) => run_ablation_attached_engine_cli(&args),
+    }
+}
+
+fn run_validate_cli(args: ValidateArgs) -> ExitCode {
+    let mut req = ValidateRequest::for_target(args.target);
+    req.explicit_dir = args.dir;
+    req.registry_dir = args.registry;
+    req.smoke_pages = args.smoke_pages;
+    req.trial_timeout = std::time::Duration::from_secs(args.timeout_secs.max(1));
+    req.compile_axis = args.compile_axis;
+    req.guarantee_axis = args.guarantee_axis;
+    req.scenario_filter = args.scenario;
+    req.proving_ground_bin = args.proving_ground_bin;
+
+    match validate_competitor(&req) {
+        Ok(report) => {
+            if let Some(path) = &args.json {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(json) => {
+                        if let Err(err) = std::fs::write(path, json) {
+                            eprintln!("error: writing `{}`: {err}", path.display());
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("error: serializing validate report: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else if let Ok(json) = serde_json::to_string_pretty(&report) {
+                println!("{json}");
+            }
+            if report.passed {
+                ExitCode::SUCCESS
+            } else {
+                for v in &report.violations {
+                    eprintln!("violation: {v}");
+                }
+                for sc in &report.scenarios {
+                    for v in &sc.violations {
+                        eprintln!("violation [{}/{}]: {v}", sc.scenario, sc.lifecycle.label());
+                    }
+                }
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
 

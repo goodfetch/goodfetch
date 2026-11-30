@@ -282,6 +282,12 @@ impl Default for State {
     }
 }
 
+impl State {
+    pub(super) fn reset(&self) {
+        *self.tokens.lock() = Tokens::default();
+    }
+}
+
 #[derive(Default)]
 struct Tokens {
     issued: u64,

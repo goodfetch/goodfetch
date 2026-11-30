@@ -258,6 +258,17 @@ impl Families {
         }
     }
 
+    /// Resets per-attempt crawl family state (traps, limits, facets, tiers,
+    /// statuses, rungs) so attempt `t-1` never leaks into attempt `t`.
+    pub(crate) fn reset(&self) {
+        self.statuses.reset();
+        self.traps.reset();
+        self.limits.reset();
+        self.facets.reset();
+        self.tiers.reset();
+        self.rungs.reset();
+    }
+
     /// Answers a request to a Crawl family's host name; `None` when the host
     /// is another family's.
     pub(crate) fn respond(
@@ -469,6 +480,11 @@ fn numbered(id: &str, prefix: &str, digits: usize, last: u64) -> Option<u64> {
 struct Counts(Mutex<BTreeMap<String, u64>>);
 
 impl Counts {
+    /// Clears all per-host counts.
+    fn reset(&self) {
+        self.0.lock().clear();
+    }
+
     /// Adds one to `host`'s count and returns the new count.
     fn add(&self, host: &str) -> u64 {
         let mut counts = self.0.lock();

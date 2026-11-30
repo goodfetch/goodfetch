@@ -1274,11 +1274,10 @@ enum Navigating {
 }
 
 /// A page [`Opener`] opened whose navigation has not answered yet: dropped
-/// so, as when its opening is cancelled, it closes on a task of its Run,
-/// its navigation with it.
+/// so, as when its opening is cancelled, it closes on a task of its Session's
+/// owner (ADR 0143, ADR 0146), its navigation with it.
 struct ClosingOnDrop {
     sessions: Sessions,
-    run: Arc<BrowserRun>,
     page_id: Option<PageId>,
 }
 
@@ -1294,12 +1293,7 @@ impl Drop for ClosingOnDrop {
         let Some(page_id) = self.page_id.take() else {
             return;
         };
-        let sessions = self.sessions.clone();
-        self.run.identity.spawn(async move {
-            if let Err(error) = sessions.close_page(&page_id, false).await {
-                tracing::debug!(%error, page_id = %page_id.0, "a cancelled handler's browser page was closed already");
-            }
-        });
+        self.sessions.close_page_detached(&page_id);
     }
 }
 
@@ -1307,6 +1301,9 @@ impl Drop for ClosingOnDrop {
 /// handed out by `BrowserPages::fetch` until the caller reads or aborts it
 /// (issue 1632).
 struct EnginePendingBody {
+    sessions: crate::sessions::Sessions,
+    session: SessionId,
+    reuse: crate::page_value::ReleaseOptions,
     engine_page: Option<crate::sessions::EnginePage>,
     pending: Option<browser_fetch::PendingBody>,
 }
@@ -1327,17 +1324,26 @@ impl crate::page_value::PendingBodyDriver for EnginePendingBody {
                     "the browser closed the request's page",
                 ));
             };
-            let result = {
+            let result = crate::cdp::driver::counted_as_hop(async {
                 let (driver, document_continued) = engine_page.fetch_parts();
                 pending.read(driver, document_continued).await
-            };
-            engine_page.close().await;
-            result.map(|body| match body {
-                browser_fetch::Body::Whole(bytes) => FetchedBody::Whole(bytes),
-                browser_fetch::Body::Cut { received, expected } => {
-                    FetchedBody::Cut { received, expected }
-                }
             })
+            .await;
+            match result {
+                Ok(browser_fetch::Body::Whole(bytes)) => {
+                    self.sessions
+                        .release_hop_page(&self.session, engine_page, self.reuse);
+                    Ok(FetchedBody::Whole(bytes))
+                }
+                Ok(browser_fetch::Body::Cut { received, expected }) => {
+                    engine_page.close().await;
+                    Ok(FetchedBody::Cut { received, expected })
+                }
+                Err(error) => {
+                    engine_page.close().await;
+                    Err(error)
+                }
+            }
         })
     }
 
@@ -1376,15 +1382,19 @@ impl BrowserPages for Opener {
             // Boxed: opening holds a live Run's lookup and a browser
             // context's opening (clippy's `large_futures`, reached on
             // Windows too).
-            let opened =
-                Box::pin(self.pages.sessions.new_pool_page(run_id, pooled, context)).await?;
+            let opened = Box::pin(self.pages.sessions.new_pool_page(
+                run_id,
+                pooled,
+                own.page_reuse,
+                context,
+            ))
+            .await?;
             let page_id = opened.page_id;
             let page = self.pages.sessions.page(&page_id).await?;
             // Dropped before its navigation answered (or on setup error), the
             // page closes and releases its governor permit.
             let closing = ClosingOnDrop {
                 sessions: self.pages.sessions.clone(),
-                run: Arc::clone(&page.run),
                 page_id: Some(page_id.clone()),
             };
             // The document its navigation reaches is its crawl request's
@@ -1472,11 +1482,17 @@ impl BrowserPages for Opener {
     }
 
     fn close<'a>(&'a self, page_id: &'a PageId) -> Opening<'a, ()> {
-        Box::pin(async move {
-            if let Err(error) = self.pages.sessions.close_page(page_id, false).await {
-                tracing::debug!(%error, page_id = %page_id.0, "a handler's browser page was closed already");
-            }
-        })
+        self.pages.sessions.close_page_detached(page_id);
+        Box::pin(std::future::ready(()))
+    }
+
+    fn release<'a>(
+        &'a self,
+        page_id: &'a PageId,
+        options: crate::page_value::ReleaseOptions,
+    ) -> Opening<'a, ()> {
+        self.pages.sessions.release_pool_page(page_id, options);
+        Box::pin(std::future::ready(()))
     }
 
     fn document_request<'a>(
@@ -1596,16 +1612,19 @@ impl BrowserPages for Opener {
                 read: browser_fetch::BodyRead::Whole,
                 placeholders: None,
             };
-            // A cancelled fetch closes the engine's page as it drops.
+            // A cancelled fetch closes the engine's page as it drops; a clean
+            // hop returns it to the Session's kept hop pages under `page_reuse`
+            // (ADR 0143; #3266).
             let mut engine_page = self
                 .pages
                 .sessions
-                .engine_page(&session, &value, EngineWork::Request)
+                .hop_engine_page(&session, &value, request.reuse.reuse)
                 .await?;
-            let opened = {
-                let (driver, document_continued) = engine_page.fetch_parts();
-                browser_fetch::open(driver, document_continued, &steps, &sent).await
-            };
+            let opened = crate::cdp::driver::counted_as_hop(async {
+                let (driver, document_continued, isolated) = engine_page.hop_fetch_parts();
+                browser_fetch::open(driver, document_continued, isolated, &steps, &sent).await
+            })
+            .await;
             let opened = match opened {
                 Ok(opened) => opened,
                 Err(error) => {
@@ -1615,10 +1634,17 @@ impl BrowserPages for Opener {
             };
             let (response, body, forwarded) = match opened {
                 browser_fetch::Opened::Ready { fetched, forwarded } => {
-                    engine_page.close().await;
                     let body = match fetched.body {
-                        browser_fetch::Body::Whole(bytes) => FetchedBody::Whole(bytes),
+                        browser_fetch::Body::Whole(bytes) => {
+                            self.pages.sessions.release_hop_page(
+                                &session,
+                                engine_page,
+                                request.reuse,
+                            );
+                            FetchedBody::Whole(bytes)
+                        }
                         browser_fetch::Body::Cut { received, expected } => {
+                            engine_page.close().await;
                             FetchedBody::Cut { received, expected }
                         }
                     };
@@ -1632,6 +1658,9 @@ impl BrowserPages for Opener {
                     response,
                     FetchedBody::Pending(crate::page_value::PendingBody::new(Box::new(
                         EnginePendingBody {
+                            sessions: self.pages.sessions.clone(),
+                            session,
+                            reuse: request.reuse,
                             engine_page: Some(engine_page),
                             pending: Some(*pending),
                         },
@@ -2339,7 +2368,7 @@ impl Pages {
         // says, beside the call, never before it (ADR 0086).
         if let Some(reader) = sessions::robots_txt::Reader::of(
             &self.sessions,
-            &params.page_id,
+            page.owner.request_part().page_id.subscribe(),
             &page.session,
             &page.driver.value(),
             (&page.run, page.owner.tasks()),

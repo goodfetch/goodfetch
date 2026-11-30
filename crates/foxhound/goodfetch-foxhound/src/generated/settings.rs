@@ -286,6 +286,62 @@ pub mod crawl {
         }
     }
 
+    /// The `crawl.browser.*` settings.
+    pub mod browser {
+
+        /// Whether a crawl releases a healthy browser page back to its Session as a Spare page so the Session's next request navigates it instead of opening a new page target: on by default (ADR 0143). Off opens and closes one page target per request.
+        ///
+        /// `crawl.browser.page_reuse`.
+        pub const PAGE_REUSE: crate::settings::Setting<bool> = crate::settings::Setting::new(
+            "crawl.browser.page_reuse",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+
+        /// What a Spare page holds while it waits for its Session's next request (ADR 0143). `live`, the default, keeps the last document loaded and closes the page if that document starts a main-frame navigation on its own; `blank` navigates it to `about:blank` at release.
+        ///
+        /// `crawl.browser.spare_page`.
+        pub const SPARE_PAGE: crate::settings::Setting<SparePage> = crate::settings::Setting::new(
+            "crawl.browser.spare_page",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+
+        /// How long a Spare page waits with no request before closing: 30 s by default (ADR 0143). Unset (`null`), it stays open until its Session retires, its browser is recycled, or the Resource governor closes it.
+        ///
+        /// `crawl.browser.spare_page_idle`. `None` clears it.
+        pub const SPARE_PAGE_IDLE: crate::settings::Setting<Option<::std::time::Duration>> =
+            crate::settings::Setting::new(
+                "crawl.browser.spare_page_idle",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
+
+        /// A word a setting of this module takes, as the catalog spells it.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum SparePage {
+            /// `live`.
+            Live,
+            /// `blank`.
+            Blank,
+        }
+
+        impl ::goodfetch_protocol::catalog::SettingWord for SparePage {
+            fn word(&self) -> &'static str {
+                match self {
+                    Self::Live => "live",
+                    Self::Blank => "blank",
+                }
+            }
+        }
+    }
+
     /// The `crawl.continuous.*` settings.
     pub mod continuous {
 

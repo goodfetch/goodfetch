@@ -67,12 +67,14 @@ use goodfetch_page::document_request::{DocumentRequest, Unread};
 use goodfetch_page::page_value::{
     BrowserPages, BrowserSampleFacts, CosmeticSelectors, DiscoveredByClicking, HandlerPages,
     KeptFrom, KeptTree, Observer, OwnFetch, PageValue, PooledSession, ProgramPages, Reader,
-    RemovedFields, RemovedFieldsSlot, ServedDocument, ServedFormatsAhead,
+    ReleaseOptions, RemovedFields, RemovedFieldsSlot, ServedDocument, ServedFormatsAhead,
+    SparePageMode,
 };
 use goodfetch_protocol::browser_cache::PinnedBy;
 use goodfetch_protocol::catalog::{Product, Setting};
 use goodfetch_protocol::connection::CLOSED;
 use goodfetch_protocol::foxhound::crawl::{
+    CRAWL_BROWSER_PAGE_REUSE, CRAWL_BROWSER_SPARE_PAGE, CRAWL_BROWSER_SPARE_PAGE_IDLE,
     CRAWL_CONTENT_TYPES, CRAWL_HANDLE_STATUSES, CRAWL_START, CrawlRequest,
 };
 use goodfetch_protocol::foxhound::fetch::{
@@ -186,6 +188,40 @@ pub(super) struct LightPage {
     session: Arc<LightSession>,
     /// Held until `close_light` finishes closing the target in Lightpanda.
     _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// Whether `crawl.browser.page_reuse` is enabled for `run` (ADR 0143).
+fn page_reuse_enabled(run: &RunIdentity) -> bool {
+    run.settings()
+        .is_none_or(|settings| settings.resolved().get::<bool>(&CRAWL_BROWSER_PAGE_REUSE))
+}
+
+/// Computes [`ReleaseOptions`] from `run`'s `crawl.browser.*` settings and
+/// whether the attempt ended cleanly (ADR 0143; #2182).
+fn release_options(run: &RunIdentity, healthy: bool) -> ReleaseOptions {
+    let Some(settings) = run.settings() else {
+        return ReleaseOptions {
+            healthy,
+            ..ReleaseOptions::default()
+        };
+    };
+    release_options_from_resolved(settings.resolved(), healthy)
+}
+
+/// Computes [`ReleaseOptions`] from a resolved settings snapshot (ADR 0143).
+fn release_options_from_resolved(resolved: &Resolved, healthy: bool) -> ReleaseOptions {
+    let reuse = resolved.get::<bool>(&CRAWL_BROWSER_PAGE_REUSE);
+    let spare_page = match resolved.get::<&str>(&CRAWL_BROWSER_SPARE_PAGE) {
+        "blank" => SparePageMode::Blank,
+        _ => SparePageMode::Live,
+    };
+    let idle_timeout = resolved.get::<Option<Duration>>(&CRAWL_BROWSER_SPARE_PAGE_IDLE);
+    ReleaseOptions {
+        reuse,
+        healthy,
+        spare_page,
+        idle_timeout,
+    }
 }
 
 /// The `goodfetch-page` Session ID backing a crawl pool Session's Lightpanda
@@ -1670,6 +1706,7 @@ impl FetchTiers {
             value: PageValue::new(Admitted, Lease::new(Arc::clone(hand_over))),
             context: context.clone(),
             egress: http.egress.clone(),
+            reuse: release_options(run, true),
         });
         // The browser decodes what it fetches, which the Response cache
         // never stores, so it answers none of its hops.
@@ -2923,6 +2960,7 @@ impl FetchTiers {
             body: request.body.as_ref().map(HttpBody::bytes),
             bypass_cache,
             filter_lists_off,
+            page_reuse: page_reuse_enabled(&hand_over.run().identity),
         };
         let opened = OPENING
             .scope(
@@ -3125,6 +3163,30 @@ impl FetchTiers {
         let held_light = lock(&self.served.light_pages).remove(page_id);
         if let Some(pages) = self.served.browser.get() {
             pages.close(page_id).await;
+        }
+        drop(held_light);
+    }
+
+    /// Releases the browser page `page_id` back to its Session as a Spare page
+    /// when `crawl.browser.page_reuse` is on and `healthy` is true, otherwise
+    /// closes it (ADR 0143; #2182). Lightpanda pages always close.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future may leave the page open, until its Run ends.
+    pub async fn release_browser(&self, run: &RunIdentity, page_id: &PageId, healthy: bool) {
+        if let Some(read) = lock(&self.served.pages).browser.remove(page_id)
+            && let Some((kept, _)) = read.kept_responses
+        {
+            kept.end();
+        }
+        let held_light = lock(&self.served.light_pages).remove(page_id);
+        if let Some(pages) = self.served.browser.get() {
+            if held_light.is_some() {
+                pages.close(page_id).await;
+            } else {
+                pages.release(page_id, release_options(run, healthy)).await;
+            }
         }
         drop(held_light);
     }

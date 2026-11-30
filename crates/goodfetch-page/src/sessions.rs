@@ -43,12 +43,14 @@
 
 mod charset_refetch;
 mod ends;
+mod hop;
 mod index;
 mod life;
 pub(crate) mod lifecycle;
 mod memory;
 pub(crate) mod robots_txt;
 mod session_pages;
+mod spare;
 #[cfg(test)]
 mod tests;
 
@@ -308,6 +310,9 @@ struct RunSessions {
     borrowed_contexts: BTreeMap<String, u32>,
     /// Cursory's human-like input shapes loaded once per Run (ADR 0035, 0140).
     human_input: Arc<OnceCell<human_input::Plan>>,
+    /// In-flight Spare-page eviction count shared across the Run's Sessions
+    /// so async closes do not trigger over-eviction (ADR 0143; #2182).
+    evicting_spares: EvictingSpares,
 }
 
 /// One Session this engine holds: opening, open, or crashed.
@@ -317,6 +322,12 @@ struct Session {
     owner: TaskOwner,
     /// Its pages, which it holds until it ends.
     pages: HeldPages,
+    /// Spare browser pages held between crawl requests (ADR 0143; #2182).
+    spares: spare::SessionSpares,
+    /// Kept hidden browser-fetch hop pages held between HTTP hops (ADR 0143; #3266).
+    hop_pages: hop::SessionHopPages,
+    /// Its Run's shared in-flight Spare-page eviction count.
+    evicting_spares: EvictingSpares,
     run: Arc<BrowserRun>,
     position: u32,
     /// Its seat in its Run's browser pool.
@@ -587,9 +598,90 @@ pub(crate) struct OpenPageInner {
     pub(crate) always_logged_in: bool,
     /// Its admission of the governor's `browser_page` kind, given back once
     /// the page leaves and no call holds it.
-    _admission: Arc<Permit>,
+    admission: Arc<Permit>,
     /// Its place among its browser's open pages, left at the same moment.
     in_browser: Arc<InBrowser>,
+    /// Number of popups opened by this page that are currently open (ADR 0143).
+    #[expect(
+        clippy::disallowed_types,
+        reason = "per-page open-popup count, never locked or held across `.await` (ADR 0060)"
+    )]
+    open_popups: Arc<std::sync::atomic::AtomicU32>,
+    /// When this page is a popup, decrements its opener's `open_popups` on drop.
+    _popup_of: Option<Arc<PopupOfOpener>>,
+}
+
+/// Decrements a page's active popup count when a popup it opened closes.
+pub(super) struct PopupOfOpener(
+    #[expect(
+        clippy::disallowed_types,
+        reason = "per-page open-popup count decremented on drop, never locked (ADR 0060)"
+    )]
+    Arc<std::sync::atomic::AtomicU32>,
+);
+
+impl Drop for PopupOfOpener {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "per-page open-popup count, never locked or held across `.await` (ADR 0060)"
+)]
+pub(super) fn new_popup_counter() -> Arc<std::sync::atomic::AtomicU32> {
+    Arc::new(std::sync::atomic::AtomicU32::new(0))
+}
+
+/// Shared counter tracking how many Spare-page evictions of a Run are
+/// currently closing asynchronously before their governor `Permit` drops.
+#[derive(Clone, Default)]
+pub(super) struct EvictingSpares(
+    #[expect(
+        clippy::disallowed_types,
+        reason = "single per-Run atomic in-flight eviction count, never locked or held across `.await` (ADR 0060)"
+    )]
+    Arc<std::sync::atomic::AtomicU32>,
+);
+
+impl EvictingSpares {
+    pub(super) fn count(&self) -> u32 {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn begin(&self) -> EvictingGuard {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        EvictingGuard(self.clone())
+    }
+}
+
+/// Decrements [`EvictingSpares`] once the evicted Spare page's `Permit` drops.
+pub(super) struct EvictingGuard(EvictingSpares);
+
+impl Drop for EvictingGuard {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Whether a governor sample's `(level, source)` represents memory pressure
+/// (`Memory` or `HostMemory` at `Pressure` or `Critical`, ADR 0143).
+pub(super) fn is_memory_pressure(
+    level: goodfetch_protocol::governor::GovernorLevel,
+    source: Option<goodfetch_protocol::governor::PressureSource>,
+) -> bool {
+    matches!(
+        level,
+        goodfetch_protocol::governor::GovernorLevel::Pressure
+            | goodfetch_protocol::governor::GovernorLevel::Critical
+    ) && matches!(
+        source,
+        Some(
+            goodfetch_protocol::governor::PressureSource::Memory
+                | goodfetch_protocol::governor::PressureSource::HostMemory
+        )
+    )
 }
 
 impl OpenPage {
@@ -605,6 +697,23 @@ impl OpenPage {
             page_check,
             ..(*self.0).clone()
         }))
+    }
+
+    /// Its governor `browser_page` admission.
+    pub(super) fn admission(&self) -> &Permit {
+        &self.admission
+    }
+
+    /// Whether any popup opened by this page is still open.
+    pub(super) fn has_open_popup(&self) -> bool {
+        self.open_popups.load(std::sync::atomic::Ordering::Acquire) > 0
+    }
+
+    /// Records one popup opened by this page until the returned guard drops.
+    pub(super) fn track_popup(&self) -> Arc<PopupOfOpener> {
+        self.open_popups
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Arc::new(PopupOfOpener(Arc::clone(&self.open_popups)))
     }
 }
 
@@ -768,76 +877,89 @@ fn lease_holds(value: &PageValue) -> Result<(), CallError> {
     }
 }
 
-/// Admits a `BrowserPage` permit from `run`'s Resource governor (ADR 0040):
-/// fast-paths when capacity is free, otherwise names the wait on the lease
-/// without renewing it, logs at `info`, emits `governor.waiting_for_admission`
-/// so Clients can distinguish governor throttling from a hang (FQ107), and
-/// re-checks the lease once admitted.
-pub(super) async fn admit_browser_page(
-    run: &BrowserRun,
-    value: &PageValue,
-    events: &goodfetch_engine::events::Events,
-) -> Result<goodfetch_engine::governor::Permit, CallError> {
-    if let Some(permit) = run.governor.share().try_admit(WorkKind::BrowserPage) {
-        return Ok(permit);
-    }
-    let cancel = run.identity.owner().child_token();
-    let stopped = || {
-        CallError::new(
-            &RUN_NOT_FOUND,
-            format!(
-                "The Run `{}` stopped while waiting for Resource governor admission.",
-                run.identity.id()
-            ),
-            &RunDetails {
-                run_id: run.identity.id().clone(),
-                path: None,
-            },
-        )
-    };
-    // Wait out the governor's initial startup sample (`system_info().is_none()`
-    // and `target == 0`) before announcing a pressure wait. Once the first
-    // sample arrives, a `target == 0` under `floor = 0` memory pressure still
-    // announces `waiting_for_admission`.
-    if run.governor.system_info().is_none()
-        && run.governor.share().usage(WorkKind::BrowserPage).1 == 0
-    {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(stopped()),
-            () = run.governor.share().turn(WorkKind::BrowserPage) => {}
-            () = run.governor.wait_for_first_sample() => {}
-        }
+impl Sessions {
+    /// Admits a `BrowserPage` permit from `run`'s Resource governor (ADR 0040):
+    /// fast-paths when capacity is free, otherwise evicts the Run's oldest Spare
+    /// page if one exists (`session_waited`, ADR 0143), names the wait on the
+    /// lease without renewing it, logs at `info`, emits
+    /// `governor.waiting_for_admission` so Clients can distinguish governor
+    /// throttling from a hang (FQ107), and re-checks the lease once admitted.
+    pub(in crate::sessions) async fn admit_browser_page(
+        &self,
+        run: &BrowserRun,
+        value: &PageValue,
+        events: &goodfetch_engine::events::Events,
+        evicting: &EvictingSpares,
+    ) -> Result<goodfetch_engine::governor::Permit, CallError> {
         if let Some(permit) = run.governor.share().try_admit(WorkKind::BrowserPage) {
             return Ok(permit);
         }
+        // Evict the Run's oldest Spare page (if any) so another Session waiting
+        // for a browser page gets its place once that Spare page finishes
+        // closing (ADR 0143; #2182).
+        let _ = self.evict_oldest_spare(
+            run.identity.id(),
+            spare::SpareCloseReason::SessionWaited,
+            evicting,
+        );
+        let cancel = run.identity.owner().child_token();
+        let stopped = || {
+            CallError::new(
+                &RUN_NOT_FOUND,
+                format!(
+                    "The Run `{}` stopped while waiting for Resource governor admission.",
+                    run.identity.id()
+                ),
+                &RunDetails {
+                    run_id: run.identity.id().clone(),
+                    path: None,
+                },
+            )
+        };
+        // Wait out the governor's initial startup sample (`system_info().is_none()`
+        // and `target == 0`) before announcing a pressure wait. Once the first
+        // sample arrives, a `target == 0` under `floor = 0` memory pressure still
+        // announces `waiting_for_admission`.
+        if run.governor.system_info().is_none()
+            && run.governor.share().usage(WorkKind::BrowserPage).1 == 0
+        {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(stopped()),
+                () = run.governor.share().turn(WorkKind::BrowserPage) => {}
+                () = run.governor.wait_for_first_sample() => {}
+            }
+            if let Some(permit) = run.governor.share().try_admit(WorkKind::BrowserPage) {
+                return Ok(permit);
+            }
+        }
+        let _waiting = value
+            .lease()
+            .map(|lease| lease.admission_wait(WorkKind::BrowserPage));
+        let info = run.governor.waiting_info(WorkKind::BrowserPage);
+        tracing::info!(
+            run_id = %run.identity.id(),
+            work_kind = %info.work_kind.as_str(),
+            level = ?info.level,
+            in_use = info.in_use,
+            target = info.target,
+            "waiting for Resource governor admission to open a browser page"
+        );
+        events
+            .publish(
+                &goodfetch_protocol::governor::WAITING_FOR_ADMISSION,
+                Some(run.identity.id().as_str()),
+                &info,
+            )
+            .await;
+        let permit = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(stopped()),
+            permit = run.governor.share().admit(WorkKind::BrowserPage) => permit,
+        };
+        lease_holds(value)?;
+        Ok(permit)
     }
-    let _waiting = value
-        .lease()
-        .map(|lease| lease.admission_wait(WorkKind::BrowserPage));
-    let info = run.governor.waiting_info(WorkKind::BrowserPage);
-    tracing::info!(
-        run_id = %run.identity.id(),
-        work_kind = %info.work_kind.as_str(),
-        level = ?info.level,
-        in_use = info.in_use,
-        target = info.target,
-        "waiting for Resource governor admission to open a browser page"
-    );
-    events
-        .publish(
-            &goodfetch_protocol::governor::WAITING_FOR_ADMISSION,
-            Some(run.identity.id().as_str()),
-            &info,
-        )
-        .await;
-    let permit = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(stopped()),
-        permit = run.governor.share().admit(WorkKind::BrowserPage) => permit,
-    };
-    lease_holds(value)?;
-    Ok(permit)
 }
 
 /// What the engine opens a page of its own in a Session for
@@ -871,6 +993,9 @@ pub(crate) struct EnginePage {
     /// teardown must stop Blink's parser and block paused subresources before
     /// `Target.closeTarget` detaches `Fetch` (issue 1636).
     document_continued: bool,
+    /// Whether `CdpPage::isolate_opening` has already run on this page
+    /// (ADR 0143; #3266).
+    isolated: bool,
 }
 
 impl EnginePage {
@@ -885,6 +1010,16 @@ impl EnginePage {
         (&self.driver, &mut self.document_continued)
     }
 
+    /// Its driver, document-continued flag, and whether `isolate_opening` has
+    /// already run on this kept hop page (ADR 0143; #3266).
+    pub(crate) fn hop_fetch_parts(&mut self) -> (&PageDriver, &mut bool, &mut bool) {
+        (
+            &self.driver,
+            &mut self.document_continued,
+            &mut self.isolated,
+        )
+    }
+
     /// Closes it now, stopping subresources first if a document was handed to
     /// Blink.
     pub(crate) async fn close(mut self) {
@@ -896,6 +1031,21 @@ impl EnginePage {
             }
             self.driver.close().await;
             drop(in_browser);
+        }
+    }
+
+    /// Closes it off the caller's path on its Session's owner.
+    pub(crate) fn close_detached(mut self) {
+        if let Some(in_browser) = self.in_browser.take() {
+            let driver = self.driver.clone();
+            let stop = self.document_continued;
+            self.owner.spawn(async move {
+                if stop {
+                    crate::cdp::CdpPage::of(&driver).stop_subresources().await;
+                }
+                driver.close().await;
+                drop(in_browser);
+            });
         }
     }
 
@@ -1163,6 +1313,9 @@ impl Sessions {
             });
             let open = Arc::new(Session {
                 pages: HeldPages::owned(owner.state_owner()),
+                spares: spare::SessionSpares::owned(owner.state_owner()),
+                hop_pages: hop::SessionHopPages::owned(owner.state_owner()),
+                evicting_spares: runs.evicting_spares.clone(),
                 owner,
                 run: Arc::clone(&run),
                 position,
@@ -1529,16 +1682,20 @@ impl Sessions {
         } else {
             None
         };
-        let borrowed_browser_key = {
+        let (borrowed_browser_key, evicting_spares) = {
             let mut state = self.state.lock().await;
-            reached(&mut state, &run.identity)?;
-            match borrowed {
+            let evicting_spares = reached(&mut state, &run.identity)?.evicting_spares.clone();
+            let key = match borrowed {
                 Some(target) => Some(state.claim_borrowed_browser(run.identity.id(), target)?),
                 None => None,
-            }
+            };
+            (key, evicting_spares)
         };
         let held = Arc::new(Session {
             pages: HeldPages::owned(owner.state_owner()),
+            spares: spare::SessionSpares::owned(owner.state_owner()),
+            hop_pages: hop::SessionHopPages::owned(owner.state_owner()),
+            evicting_spares,
             owner,
             run: Arc::clone(run),
             position,
@@ -1616,10 +1773,19 @@ impl Sessions {
         held: &HeldPlace,
         context: &CallContext,
     ) -> Result<PageOpened, CallError> {
-        self.open_page(session, settings, held, PageRole::Interactive, context)
-            .await
+        self.open_page(
+            session,
+            settings,
+            held,
+            PageRole::Interactive,
+            false,
+            context,
+        )
+        .await
     }
 
+    /// Opens a page in `session`, reusing a Spare page held by `session` first
+    /// when `reuse_spare` is true (ADR 0143; #2182).
     #[tracing::instrument(name = "page", level = "debug", skip_all, fields(session_id = %session.0, page_id = tracing::field::Empty))]
     async fn open_page(
         &self,
@@ -1627,6 +1793,7 @@ impl Sessions {
         settings: &Map<String, Value>,
         held: &HeldPlace,
         role: PageRole,
+        reuse_spare: bool,
         context: &CallContext,
     ) -> Result<PageOpened, CallError> {
         let open = self.session(session, context).await?;
@@ -1642,9 +1809,30 @@ impl Sessions {
         }
         let value = self.handler_pages.value(run.identity.id(), session);
         lease_holds(&value)?;
+        if reuse_spare {
+            let reader = self.handler_pages.reader(run.identity.id(), session);
+            let observer = self.handler_pages.observer(run.identity.id(), session);
+            if let Some(page) = self
+                .try_take_spare_page(session, &open, &value, reader, observer)
+                .await?
+            {
+                // The Spare page already holds its governor admission; drop
+                // any extra pre-admitted permit carried in `held`.
+                drop(held.take());
+                tracing::Span::current().record("page_id", page.0.as_str());
+                mark_egress(&open, session).await;
+                return Ok(PageOpened {
+                    page_id: page,
+                    session_id: session.clone(),
+                });
+            }
+        }
         let admission = match held.take() {
             Some(held) => held,
-            None => admit_browser_page(&run, &value, context.events()).await?,
+            None => {
+                self.admit_browser_page(&run, &value, context.events(), &open.evicting_spares)
+                    .await?
+            }
         };
         let visibility = match role {
             PageRole::Interactive => Visibility::Visible,
@@ -1672,6 +1860,7 @@ impl Sessions {
                 in_browser,
                 admission,
                 events: context.events().clone(),
+                popup_of: None,
             }),
         )
         .await?;
@@ -1767,9 +1956,13 @@ impl Sessions {
                 Some((&self.approvals, context)),
                 (None, None, &SessionEmulation::borrowed()),
             );
+            let state_owner = owner.state_owner();
             let open = Arc::new(Session {
                 owner,
                 pages: HeldPages::default(),
+                spares: spare::SessionSpares::owned(state_owner.clone()),
+                hop_pages: hop::SessionHopPages::owned(state_owner),
+                evicting_spares: runs.evicting_spares.clone(),
                 run: Arc::clone(&run),
                 position,
                 seat,
@@ -1851,7 +2044,9 @@ impl Sessions {
         let settings = page_settings(&Map::new(), &run, context)?;
         let value = self.handler_pages.value(run.identity.id(), session);
         lease_holds(&value)?;
-        let admission = admit_browser_page(&run, &value, context.events()).await?;
+        let admission = self
+            .admit_browser_page(&run, &value, context.events(), &open.evicting_spares)
+            .await?;
         let (driver, in_browser) = match open.seat.attach_existing_page_on(browser, target_id).await
         {
             Ok(opened) => opened,
@@ -1872,6 +2067,7 @@ impl Sessions {
                 in_browser,
                 admission,
                 events: context.events().clone(),
+                popup_of: None,
             }),
         )
         .await?;
@@ -2299,6 +2495,7 @@ impl Sessions {
         &self,
         run_id: &RunId,
         pooled: &PooledSession,
+        reuse_spare: bool,
         context: &CallContext,
     ) -> Result<PageOpened, CallError> {
         let session = self.pool_session(run_id, pooled, context).await?;
@@ -2307,6 +2504,7 @@ impl Sessions {
             &Map::new(),
             &pooled.place,
             PageRole::Pool,
+            reuse_spare,
             context,
         ))
         .await
@@ -2514,12 +2712,41 @@ impl Sessions {
                 effect => self.page_ended(&open.run, &page.life, effect).await,
             }
         }
+        // Drain every Spare page and kept hop page of the Session before
+        // disposing its browser context so none is accepted after retirement
+        // starts and each Spare records `session_retired` (ADR 0143; #2182, #3266).
+        let spares = open.spares.end();
+        for spare in &spares {
+            spare::record_spare_close(
+                &open.run,
+                &spare.page.session,
+                &spare.last_page_id,
+                spare::SpareCloseReason::SessionRetired,
+            );
+            spare::close_spare_parts(spare);
+            let _ = spare.page.life.end(ending);
+        }
+        let hop_pages = open.hop_pages.end();
+        for kept in hop_pages {
+            hop::cancel_kept_hop(&kept);
+            if kept.document_continued {
+                crate::cdp::CdpPage::of(&kept.driver)
+                    .stop_subresources()
+                    .await;
+            }
+            kept.driver.close().await;
+            drop(kept);
+        }
         open.seat.close().await;
         for page in &closing {
             // The context's disposal destroyed each target: the close the
             // engine sent is confirmed (P29).
             let effect = page.life.end(&Ending::Destroyed)?;
             self.page_ended(&open.run, &page.life, effect).await;
+        }
+        for spare in spares {
+            let _ = spare.page.life.end(&Ending::Destroyed);
+            drop(spare);
         }
         if crashed {
             open.owner.stop().await;
@@ -2690,6 +2917,7 @@ impl Sessions {
             in_browser: Some(in_browser),
             owner: TaskStarter::clone(&open.owner),
             document_continued: false,
+            isolated: false,
         })
     }
 
@@ -2820,6 +3048,7 @@ impl Sessions {
         }
         let recorded = recorded_sessions(run, context).await?;
         let (pool, losses) = self.new_pool(run, context);
+        let evicting_spares = EvictingSpares::default();
         let mut runs = RunSessions {
             pool: pool.clone(),
             last: 0,
@@ -2828,6 +3057,7 @@ impl Sessions {
             pooled: BTreeMap::new(),
             borrowed_contexts: BTreeMap::new(),
             human_input: Arc::new(OnceCell::new()),
+            evicting_spares: evicting_spares.clone(),
         };
         let mut reopened = Vec::new();
         for entry in recorded {
@@ -2842,7 +3072,7 @@ impl Sessions {
             let settings = recorded_settings(&entry.settings, run, context)?;
             reopened.push(
                 reopened_session(
-                    (run, &pool, &runs.human_input),
+                    (run, &pool, &runs.human_input, &evicting_spares),
                     entry.position,
                     entry.seed,
                     settings,
@@ -2882,6 +3112,7 @@ impl Sessions {
         self.follow_losses(&run.identity, losses);
         self.leave_with(run);
         self.end_pages_past_their_cap(run);
+        self.watch_spares(run, &pool, evicting_spares);
         Ok(())
     }
 
@@ -2935,6 +3166,14 @@ impl Sessions {
             // kept meanwhile is among them.
             for (_, open) in &ended {
                 sessions.page_owners.close(&open.pages.end());
+                for spare in open.spares.end() {
+                    spare::close_spare_parts(&spare);
+                    drop(spare);
+                }
+                for kept in open.hop_pages.end() {
+                    hop::cancel_kept_hop(&kept);
+                    drop(kept);
+                }
                 open.interception.close();
             }
             // Their owners, cancelled with the Run's, are waited for here,
@@ -3536,7 +3775,12 @@ fn recorded_settings(
     reason = "reopens a recorded Session across source, state import, egress, identity, and pool seating"
 )]
 async fn reopened_session(
-    (run, pool, human_cell): (&Arc<BrowserRun>, &Pool, &OnceCell<human_input::Plan>),
+    (run, pool, human_cell, evicting_spares): (
+        &Arc<BrowserRun>,
+        &Pool,
+        &OnceCell<human_input::Plan>,
+        &EvictingSpares,
+    ),
     position: u32,
     seed: IdentitySeed,
     settings: Values,
@@ -3666,6 +3910,9 @@ async fn reopened_session(
     warn_gpc(run, &session, gpc).await;
     Ok(Session {
         pages: HeldPages::owned(owner.state_owner()),
+        spares: spare::SessionSpares::owned(owner.state_owner()),
+        hop_pages: hop::SessionHopPages::owned(owner.state_owner()),
+        evicting_spares: evicting_spares.clone(),
         owner,
         run: Arc::clone(run),
         position,

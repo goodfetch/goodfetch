@@ -115,6 +115,50 @@ pub struct OwnFetch<'a> {
     /// Label that learned blocking off (ADR 0047; issue 1637). The
     /// never-block list and `browser.block_resources` stay.
     pub filter_lists_off: bool,
+    /// Whether this opening may reuse a Spare page held by its Session
+    /// (`crawl.browser.page_reuse`, ADR 0143; #2182). When `false`, a fresh
+    /// page target is opened.
+    pub page_reuse: bool,
+}
+
+/// What a Spare page holds while waiting for its Session's next request
+/// (`crawl.browser.spare_page`, ADR 0143).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SparePageMode {
+    /// Keep the last document loaded and close the page if that document
+    /// starts a main-frame navigation on its own.
+    #[default]
+    Live,
+    /// Navigate the page to `about:blank` at release.
+    Blank,
+}
+
+/// Options Foxhound passes through [`BrowserPages::release`] from the Run's
+/// `crawl.browser.*` settings and attempt outcome (ADRs 0087 and 0143; #2182).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleaseOptions {
+    /// `crawl.browser.page_reuse`: when `false`, the page closes instead of
+    /// becoming a Spare page.
+    pub reuse: bool,
+    /// Whether the attempt ended cleanly (no error, deadline, Block, or failed
+    /// handler). When `false`, the page closes.
+    pub healthy: bool,
+    /// `crawl.browser.spare_page`: `live` (default) or `blank`.
+    pub spare_page: SparePageMode,
+    /// `crawl.browser.spare_page_idle`: idle close timeout (30 s by default;
+    /// `None` keeps the Spare page until Session retirement or another close).
+    pub idle_timeout: Option<std::time::Duration>,
+}
+
+impl Default for ReleaseOptions {
+    fn default() -> Self {
+        Self {
+            reuse: true,
+            healthy: true,
+            spare_page: SparePageMode::Live,
+            idle_timeout: Some(std::time::Duration::from_secs(30)),
+        }
+    }
 }
 
 /// The `page.formats` fields ADR 0047's extraction-side removal took content
@@ -359,8 +403,18 @@ pub trait BrowserPages: Send + Sync {
         Box::pin(std::future::ready(Ok(())))
     }
 
-    /// Closes the page `page_id`, unless it is closed already.
+    /// Closes the page `page_id`, unless it is closed already. The target's
+    /// close runs off the caller's path on a task of the Session's owner,
+    /// which the Session's retirement and the Run's end wait for (ADR 0143).
     fn close<'a>(&'a self, page_id: &'a PageId) -> Opening<'a, ()>;
+
+    /// Releases the page `page_id` back to its Session as a Spare page when
+    /// `options.reuse` and `options.healthy` hold and the page is in a healthy
+    /// state, otherwise closes it (ADR 0143; #2182). Release work runs off
+    /// the caller's path on a child task of the Page's owner.
+    fn release<'a>(&'a self, page_id: &'a PageId, _options: ReleaseOptions) -> Opening<'a, ()> {
+        self.close(page_id)
+    }
 
     /// The request a Session's browser sends for a document (ADR 0021),
     /// for a tier of `run` that sends a Session's HTTP without one: read
@@ -573,6 +627,9 @@ pub struct EngineFetch {
     pub headers: Vec<(String, String)>,
     /// Its body, if any.
     pub body: Option<bytes::Bytes>,
+    /// How the Session's kept hop page is reused and released (`crawl.browser.*`;
+    /// ADR 0143; #3266).
+    pub reuse: ReleaseOptions,
 }
 
 /// What [`BrowserPages::fetch`] answers: the response head and its body,
@@ -972,6 +1029,18 @@ impl PageValue {
         Self {
             gate: Some(Arc::new(gate)),
             lease: Some(Arc::new(lease)),
+            page_check: None,
+            extractor: None,
+        }
+    }
+
+    /// A value carrying only a [`NavigationGate`] (used by a live Spare page
+    /// to refuse self-started navigations without holding any attempt's lease,
+    /// ADR 0143).
+    pub(crate) fn gate_only(gate: impl NavigationGate + 'static) -> Self {
+        Self {
+            gate: Some(Arc::new(gate)),
+            lease: None,
             page_check: None,
             extractor: None,
         }

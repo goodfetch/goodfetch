@@ -513,7 +513,7 @@ fn a_clean_relayed_pool_session_primes_auth_once_and_pauses_nothing() {
         ..
     } = run_in(Browsers::Pool, settings, None);
 
-    assert_eq!((sessions_opened, pages_opened), (1, 3));
+    assert_eq!((sessions_opened, pages_opened), (1, 1));
     assert_eq!((requests, paused, refused, fulfilled), (18, 0, 0, 0));
     assert_eq!(
         [
@@ -862,16 +862,29 @@ fn a_planted_unit_adds_one_to_a_navigation_row_a_command(#[case] row: Row) {
     assert_eq!(work.read(row), unplanted + commands, "{}", row.name());
 }
 
-/// In the browser pool (C7), the three pages open one after another in one
-/// Session of the pool, in the one browser it launched: memory is judged on
-/// governor samples, so opening a page walks no browser processes.
+/// In the browser pool (C7), the three pages run in one Session of the pool
+/// with page reuse on (`spare_page: live`), reusing one target across all three
+/// requests: memory is judged on governor samples, so opening a page walks no
+/// browser processes.
 #[test]
 fn a_pool_page_walks_no_browsers_memory_when_opening() {
     let Counted {
-        pages_opened, work, ..
+        pages_opened,
+        pages_released,
+        work,
+        ..
     } = run_in(Browsers::Pool, Map::new(), None);
 
-    assert_eq!((pages_opened, work.read(Row::PoolWalks)), (3, 0));
+    assert_eq!(
+        (
+            pages_opened,
+            pages_released,
+            work.read(Row::PoolWalks),
+            work.read(Row::RunnerRegistrations),
+            work.read(Row::PageReleaseCommands),
+        ),
+        (1, 3, 0, 1, 0)
+    );
 }
 
 /// A page's opening awaits each of its commands in turn (C7): its target's
@@ -887,21 +900,92 @@ fn a_borrowed_pages_opening_counts_each_command_it_awaits() {
         pages_opened, work, ..
     } = run(None);
 
-    assert_eq!((pages_opened, work.read(Row::PageOpeningCommands)), (1, 12));
+    assert_eq!(
+        (
+            pages_opened,
+            work.read(Row::PageOpeningCommands),
+            work.read(Row::RunnerRegistrations),
+        ),
+        (1, 12, 1)
+    );
 }
 
 /// A pool page of the headless browser takes its window's identity too
-/// (`Emulation.setUserAgentOverride`), one command more; the Session's
-/// browser context was made as the Session opened, before its first page.
+/// (`Emulation.setUserAgentOverride`), one command more; with page reuse on,
+/// all three pages share one target (13 opening commands, 1 runner
+/// registration, 0 release commands); with reuse off, each opens its own
+/// target (3 * 13 opening commands, 3 runner registrations); with
+/// `spare_page: blank`, each release sends one `Page.navigate("about:blank")`
+/// (`C7.release_commands` = 3 over 3 releases).
 #[test]
 fn a_pool_pages_opening_counts_its_windows_identity_too() {
-    let Counted {
-        pages_opened, work, ..
-    } = run_in(Browsers::Pool, Map::new(), None);
-
+    let reused = run_in(Browsers::Pool, Map::new(), None);
     assert_eq!(
-        (pages_opened, work.read(Row::PageOpeningCommands)),
-        (3, 3 * 13)
+        (
+            reused.pages_opened,
+            reused.pages_released,
+            reused.work.read(Row::PageOpeningCommands),
+            reused.work.read(Row::RunnerRegistrations),
+            reused.work.read(Row::PageReleaseCommands),
+        ),
+        (1, 3, 13, 1, 0)
+    );
+
+    let hops = run_in(Browsers::PoolHops, Map::new(), None);
+    assert_eq!(
+        (
+            hops.pages_opened,
+            hops.pages_released,
+            hops.hops,
+            hops.work.read(Row::PageOpeningCommands),
+            hops.work.read(Row::RunnerRegistrations),
+            hops.work.read(Row::PageReleaseCommands),
+            hops.count(Row::HopPagesOpened),
+            hops.count(Row::HopCommands),
+            hops.count(Row::HopPauses),
+        ),
+        (1, 3, 2, 13, 1, 0, 0, 8, 4)
+    );
+
+    let off = run_in(Browsers::PoolReuseOff, Map::new(), None);
+    assert_eq!(
+        (
+            off.pages_opened,
+            off.pages_released,
+            off.work.read(Row::PageOpeningCommands),
+            off.work.read(Row::RunnerRegistrations),
+            off.work.read(Row::PageReleaseCommands),
+        ),
+        (3, 3, 3 * 13, 3, 0)
+    );
+
+    let blank = run_in(Browsers::PoolSpareBlank, Map::new(), None);
+    assert_eq!(
+        (
+            blank.pages_opened,
+            blank.pages_released,
+            blank.work.read(Row::PageOpeningCommands),
+            blank.work.read(Row::RunnerRegistrations),
+            blank.work.read(Row::PageReleaseCommands),
+        ),
+        (1, 3, 13, 1, 3)
+    );
+}
+
+/// A plant adds one unit of `C7.runner_registrations` or `C7.release_commands`
+/// per command the browser reads.
+#[rstest]
+#[case::runner_registrations(Row::RunnerRegistrations)]
+#[case::release_commands(Row::PageReleaseCommands)]
+#[case::hop_pages_opened(Row::HopPagesOpened)]
+#[case::hop_commands(Row::HopCommands)]
+#[case::hop_pauses(Row::HopPauses)]
+fn a_planted_unit_adds_one_c7_reuse_row_a_command(#[case] row: Row) {
+    let unplanted = run_in(Browsers::Pool, Map::new(), None);
+    let planted = run_in(Browsers::Pool, Map::new(), Some(row));
+    assert_eq!(
+        planted.work.read(row),
+        unplanted.work.read(row) + planted.commands
     );
 }
 
@@ -964,12 +1048,13 @@ fn pool_launch_counts_zero_cache_digests_with_matching_record_and_one_under_ever
 /// `/favicon.ico` fetches, while headful, stealth, and interactive Borrowed
 /// pages stay visible (#2100).
 #[rstest]
-#[case::pool_headless_standard(Browsers::Pool, Map::new(), 3, 3)]
-#[case::pool_headless_identified(Browsers::Pool, session::identified(), 3, 3)]
+#[case::pool_headless_standard(Browsers::Pool, Map::new(), 1, 1)]
+#[case::pool_headless_reuse_off(Browsers::PoolReuseOff, Map::new(), 3, 3)]
+#[case::pool_headless_identified(Browsers::Pool, session::identified(), 1, 1)]
 #[case::pool_headful(
     Browsers::Pool,
     Map::from_iter([("browser".to_owned(), json!({ "headless": false }))]),
-    3,
+    1,
     0
 )]
 #[case::pool_stealth_headless(
@@ -985,7 +1070,7 @@ fn pool_launch_counts_zero_cache_digests_with_matching_record_and_one_under_ever
         ),
         ("egress".to_owned(), json!({ "offline": true })),
     ]),
-    3,
+    1,
     0
 )]
 #[case::interactive_borrowed(Browsers::Borrowed, Map::new(), 1, 0)]
@@ -1061,7 +1146,7 @@ fn stealth_with_human_input_off_keeps_standard_c3_action_figures() {
             Row::ActionHumanInputCommands,
         ]
         .map(|row| counted.count(row)),
-        [10, 4, 8, 0]
+        [10, 8, 8, 0]
     );
 }
 

@@ -2818,6 +2818,10 @@ impl On<'_> {
     /// [`On::browser`], answering also the encoding the browser read the
     /// request's own document in, its `document.characterSet`; its page's
     /// JSON calls are captured into `capture`, when given.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "runs one browser attempt through open, tier provenance, revisit/handle, and Spare release"
+    )]
     async fn browser_run(
         &self,
         tiers: &FetchTiers,
@@ -2921,7 +2925,10 @@ impl On<'_> {
         drop(handed_over);
         let ended_at = tiers.browser_ended_at(&page_id);
         let sample_facts = tiers.browser_sample_facts(&page_id).await;
-        tiers.close_browser(&page_id).await;
+        let healthy = matches!(answer, Answer::Handled(_));
+        tiers
+            .release_browser(&run.browser.identity, &page_id, healthy)
+            .await;
         BrowserRun {
             answer,
             encoding: encoding.map(|encoding| encoding.encoding),

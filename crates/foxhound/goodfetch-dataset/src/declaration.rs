@@ -8,11 +8,12 @@
 //! SHA-256 of its JSON with keys in order, which a resume compares.
 //!
 //! A pushed Record names a declared Dataset, else `dataset_unknown`; it is
-//! a JSON object that fits its Dataset's schema and, for a Dataset with a
-//! key and no schema, holds every field of the key, else `record_invalid`
-//! names it by its position among the Records pushed together, or the
-//! first by its position in the answer, and each issue by its path, a JSON
-//! Pointer into the Record
+//! a JSON object with no top-level field starting with `#` (those names are
+//! reserved for the engine, such as an Export's `#wall` marker) that fits
+//! its Dataset's schema and, for a Dataset with a key and no schema, holds
+//! every field of the key, else `record_invalid` names it by its position
+//! among the Records pushed together, or the first by its position in the
+//! answer, and each issue by its path, a JSON Pointer into the Record
 //! (ADR 0147). Each
 //! schema's validator is built once, with the Datasets, as the crawl starts
 //! or resumes, and a Record's check builds none (ADR 0138); a reader of its
@@ -309,9 +310,10 @@ impl Datasets {
     ///
     /// The first failing Record's: `dataset_unknown` when the crawl does not
     /// declare its Dataset; `record_invalid`, naming its position in
-    /// `records` and each issue's path, when it is no JSON object, does not
-    /// fit its Dataset's schema, or lacks a field of the key of a Dataset
-    /// with no schema.
+    /// `records` and each issue's path, when it is no JSON object, has a
+    /// top-level field whose name starts with `#` (reserved for the engine),
+    /// does not fit its Dataset's schema, or lacks a field of the key of a
+    /// Dataset with no schema.
     pub fn check(
         &self,
         records: Vec<PushedRecord>,
@@ -641,30 +643,47 @@ fn issues(
             message: "is no JSON object".to_owned(),
         }];
     };
-    match &declaration.schema {
-        Some(_) => {
-            let Some(validator) = validator else {
-                return Vec::new();
-            };
-            work.count(Row::RecordValidations);
-            validator
-                .iter_errors(&data)
-                .map(|error| RecordIssue {
-                    path: error.instance_path().to_string(),
-                    message: error.to_string(),
-                })
-                .collect()
-        }
+    let mut found: Vec<RecordIssue> = match &declaration.schema {
+        Some(_) => match validator {
+            Some(validator) => {
+                work.count(Row::RecordValidations);
+                validator
+                    .iter_errors(&data)
+                    .map(|error| RecordIssue {
+                        path: error.instance_path().to_string(),
+                        message: error.to_string(),
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        },
         None => declaration
             .key
             .iter()
             .filter(|field| !object.contains_key(field.as_str()))
             .map(|field| RecordIssue {
-                path: format!("/{}", field.replace('~', "~0").replace('/', "~1")),
+                path: pointer(field),
                 message: format!("the key's field `{field}` is missing"),
             })
             .collect(),
-    }
+    };
+    found.extend(
+        object
+            .keys()
+            .filter(|field| field.starts_with('#'))
+            .map(|field| RecordIssue {
+                path: pointer(field),
+                message: format!(
+                    "the field `{field}` starts with `#`, which is reserved for the engine"
+                ),
+            }),
+    );
+    found
+}
+
+/// The JSON Pointer (RFC 6901) of a top-level field named `field`.
+fn pointer(field: &str) -> String {
+    format!("/{}", field.replace('~', "~0").replace('/', "~1"))
 }
 
 fn described(issues: &[RecordIssue]) -> String {

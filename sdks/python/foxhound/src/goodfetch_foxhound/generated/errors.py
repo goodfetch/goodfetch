@@ -13,7 +13,7 @@ from goodfetch_collie_client.generated.errors import PageError, ProgramError, Re
 from goodfetch_collie_client.goodfetch_error import BaseGoodfetchError, ErrorClass, ErrorFields, retry_after_of
 from goodfetch_collie_client.caller import details_of
 from goodfetch_collie_client.generated.models import RunDetails
-from .models import BrowserRequiredDetails, CrawlNotImportableDetails, DatasetDuplicateDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails
+from .models import BrowserRequiredDetails, CrawlNotImportableDetails, DatasetDuplicateDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails
 
 
 class AttemptEndedError(BaseGoodfetchError):
@@ -292,7 +292,7 @@ class QueryMemoryExceededError(ProgramError):
 
 
 class RecordInvalidError(ProgramError):
-    """A Record is no JSON object, fails its Dataset's JSON Schema, or lacks a field of its Dataset's key, so it was not staged. The details name the Dataset and each such Record by its position, from 0, among the Records pushed together, or the first such Record by its position among those of the handler's answer, with each of its issues by its path, a JSON Pointer into the Record. An SDK reading `run.records` raises it too when its native parser rejects a Record the engine committed, naming that Record by its `number` and ending the read. Caught in the handler, the attempt keeps its other outputs; escaping it, the request ends `failed` and is not retried, since the same Record fails the same way."""
+    """A Record is no JSON object, has a top-level field whose name starts with `#` (reserved for the engine), fails its Dataset's JSON Schema, or lacks a field of its Dataset's key, so it was not staged. The details name the Dataset and each such Record by its position, from 0, among the Records pushed together, or the first such Record by its position among those of the handler's answer, with each of its issues by its path, a JSON Pointer into the Record. An SDK reading `run.records` raises it too when its native parser rejects a Record the engine committed, naming that Record by its `number` and ending the read. Caught in the handler, the attempt keeps its other outputs; escaping it, the request ends `failed` and is not retried, since the same Record fails the same way."""
 
     typed_details: RecordInvalidDetails | None
     """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
@@ -337,6 +337,18 @@ class ResponseUnavailableError(PageError):
         super().__init__(message, code="response_unavailable", group="page", retryable=True, **fields)
         self.retry_after = retry_after_of(self.details)
         self.typed_details = details_of(ResponseUnavailableDetails, self.details)
+
+
+class ResponsesNotKeptError(ProgramError):
+    """The handler called `keptResponse` or `keptResponses` on a crawl request whose Label keeps no responses (`fetch.kept_responses.urls` is empty). Set `fetch.kept_responses.urls` on the Label or the Run."""
+
+    typed_details: ResponsesNotKeptDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="responses_not_kept", group="program", retryable=False, **fields)
+        self.typed_details = details_of(ResponsesNotKeptDetails, self.details)
 
 
 class RetryRequestedError(PageError):
@@ -458,6 +470,7 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "response_not_document": ResponseNotDocumentError,
     "response_not_ok": ResponseNotOKError,
     "response_unavailable": ResponseUnavailableError,
+    "responses_not_kept": ResponsesNotKeptError,
     "retry_requested": RetryRequestedError,
     "run_not_continuous": RunNotContinuousError,
     "sample_crawl_refused": SampleCrawlRefusedError,

@@ -153,12 +153,13 @@ pub(crate) fn check_and_arm(count: usize) -> usize {
         let (_, ready, ()) = tokio::join!(
             driver.run(),
             async {
+                let check_script = goodfetch_page::locator::wrap_call_function(check::CHECK);
                 let mut ready = 0;
                 for _ in 0..count {
                     let command = world::call(
-                        check::CHECK,
+                        &check_script,
                         check::argument(
-                            check::Target::Selector("#target"),
+                            check::Target::Locator("#target", &[]),
                             "pointer",
                             SLICE,
                             false,

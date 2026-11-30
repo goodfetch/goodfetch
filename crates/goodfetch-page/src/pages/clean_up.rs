@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 
 use crate::cdp::SerializedDocument;
 use crate::interception::Cosmetic;
+use crate::page_value::RemovedFields;
 
 /// What one `page.formats` call's rules did, as Provenance records it.
 pub(super) struct FormatsRead {
@@ -35,6 +36,9 @@ pub(super) struct FormatsRead {
     version: Option<String>,
     removed: Vec<Removed>,
     removed_text: usize,
+    /// The `PageFormats` fields affected when `removed` is non-empty
+    /// (issue 1637).
+    removed_fields: RemovedFields,
     /// What the removal took of the main content's text; none when it took
     /// nothing.
     share: Option<Share>,
@@ -76,6 +80,11 @@ impl ShareMeasure {
 }
 
 impl FormatsRead {
+    /// The `PageFormats` fields ADR 0047's removal took elements out of.
+    pub(super) fn removed_fields(&self) -> RemovedFields {
+        self.removed_fields
+    }
+
     /// Its Provenance entry, for the page `page_id` of the Session
     /// `session_id`, when it has one.
     pub(super) fn entry(&self, page_id: &PageId, session_id: Option<&SessionId>) -> Value {
@@ -218,11 +227,17 @@ pub(super) fn read(
         learning: false,
     })
     .runs(Reader::CleanUp);
+    let removed_fields = if removed.is_empty() {
+        RemovedFields::EMPTY
+    } else {
+        RemovedFields::of_request(&request)
+    };
     let read = cleaned_up.then(|| FormatsRead {
         url: document.url.clone(),
         version: cosmetic.map(|cosmetic| cosmetic.version.clone()),
         removed,
         removed_text,
+        removed_fields,
         share,
         measure,
     });

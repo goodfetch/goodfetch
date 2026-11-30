@@ -57,10 +57,17 @@ struct Member {
     reserved: [u32; 3],
     /// How many of its `browser_page` admissions are held by Spare pages.
     spare_browser_pages: u32,
+    /// How many `browser_page` places this Run owes for a lowered target.
+    owed_for_target: u32,
     /// Waiting Runs this Run owes a `browser_page` place to, in turn order.
     owed_browser_pages: VecDeque<u64>,
+    /// How many `browser_page` places this Run owed after the last
+    /// recomputation, so `owed` wakes its holder only when that count rises.
+    notified_owed: u32,
     /// Woken when an admission of each kind is set aside for it.
     turns: [Arc<Notify>; 3],
+    /// Woken when what this Run owes rises.
+    owed: Arc<Notify>,
 }
 
 impl Member {
@@ -76,7 +83,8 @@ impl Member {
     }
 
     fn owed_browser_pages(&self) -> u32 {
-        u32::try_from(self.owed_browser_pages.len()).unwrap_or(u32::MAX)
+        self.owed_for_target
+            .saturating_add(u32::try_from(self.owed_browser_pages.len()).unwrap_or(u32::MAX))
     }
 }
 
@@ -180,8 +188,11 @@ impl Shares {
                 in_use: [0; 3],
                 reserved: [0; 3],
                 spare_browser_pages: 0,
+                owed_for_target: 0,
                 owed_browser_pages: VecDeque::new(),
+                notified_owed: 0,
                 turns: [(); 3].map(|()| Arc::new(Notify::new())),
+                owed: Arc::new(Notify::new()),
             },
         );
         RunShare {
@@ -380,58 +391,81 @@ impl State {
         self.recompute_owed();
     }
 
-    /// Recomputes how many `browser_page` places each Run owes to the Runs
-    /// that wait (ADR 0143). Waiting Runs are served in turn order; among Runs
-    /// that may owe one, a Run with a remaining Spare page owes first, then
-    /// the one holding the most remaining places, with ties broken by turn.
+    /// Picks the Run that owes the next `browser_page` place among those for
+    /// which `eligible(run, remaining_in_use)` holds: a Run with a remaining
+    /// Spare page first, then the one holding the most remaining places, with
+    /// ties broken by turn starting at `after`.
+    fn pick_debtor(&self, after: u64, eligible: impl Fn(u64, u32) -> bool) -> Option<u64> {
+        self.runs
+            .iter()
+            .filter_map(|(&run, member)| {
+                let owed = member.owed_browser_pages();
+                let remaining_in_use = member.in_use[BROWSER_PAGE].saturating_sub(owed);
+                if !eligible(run, remaining_in_use) {
+                    return None;
+                }
+                let has_spare = member.spare_browser_pages.saturating_sub(owed) > 0;
+                Some((
+                    (has_spare, remaining_in_use, Reverse(turn_key(run, after))),
+                    run,
+                ))
+            })
+            .max_by_key(|&(rank, _)| rank)
+            .map(|(_, run)| run)
+    }
+
+    /// Recomputes how many `browser_page` places each Run owes for a lowered
+    /// target and to the Runs that wait (ADR 0143). Any excess above the
+    /// target is owed first, then waiting Runs are served in turn order; in
+    /// both, a Run with a remaining Spare page owes first, then the one
+    /// holding the most remaining places, with ties broken by turn.
     fn recompute_owed(&mut self) {
         for member in self.runs.values_mut() {
+            member.owed_for_target = 0;
             member.owed_browser_pages.clear();
         }
-        let kind = &self.kinds[BROWSER_PAGE];
-        if kind.waiting.is_empty() {
-            return;
-        }
-        let target = kind.target;
-        let after = kind.last.map_or(0, |last| last + 1);
-        for &waiter in kind
-            .waiting
-            .range(after..)
-            .chain(kind.waiting.range(..after))
-        {
-            let Some(waiter_in_use) = self.runs.get(&waiter).and_then(|member| {
-                let eligible = member.reserved[BROWSER_PAGE] == 0
-                    && member.below_cap(BROWSER_PAGE, target)
-                    && member.spare_browser_pages == 0;
-                eligible.then_some(member.in_use[BROWSER_PAGE])
-            }) else {
-                continue;
+        let target = self.kinds[BROWSER_PAGE].target;
+        let excess = self.kinds[BROWSER_PAGE].in_use.saturating_sub(target);
+        let after = self.kinds[BROWSER_PAGE].last.map_or(0, |last| last + 1);
+        for _ in 0..excess {
+            let Some(debtor) = self.pick_debtor(after, |_, remaining_in_use| remaining_in_use > 0)
+            else {
+                break;
             };
-            let debtor = self
-                .runs
-                .iter()
-                .filter_map(|(&run, member)| {
-                    if run == waiter {
-                        return None;
-                    }
-                    let owed = member.owed_browser_pages();
-                    let remaining_in_use = member.in_use[BROWSER_PAGE].saturating_sub(owed);
-                    if !may_owe(remaining_in_use, waiter_in_use) {
-                        return None;
-                    }
-                    let has_spare = member.spare_browser_pages.saturating_sub(owed) > 0;
-                    Some((
-                        (has_spare, remaining_in_use, Reverse(turn_key(run, after))),
-                        run,
-                    ))
-                })
-                .max_by_key(|&(rank, _)| rank)
-                .map(|(_, run)| run);
-            if let Some(debtor) = debtor
-                && let Some(member) = self.runs.get_mut(&debtor)
-            {
-                member.owed_browser_pages.push_back(waiter);
+            if let Some(member) = self.runs.get_mut(&debtor) {
+                member.owed_for_target += 1;
             }
+        }
+        if !self.kinds[BROWSER_PAGE].waiting.is_empty() {
+            for &waiter in self.kinds[BROWSER_PAGE]
+                .waiting
+                .range(after..)
+                .chain(self.kinds[BROWSER_PAGE].waiting.range(..after))
+            {
+                let Some(waiter_in_use) = self.runs.get(&waiter).and_then(|member| {
+                    let eligible = member.reserved[BROWSER_PAGE] == 0
+                        && member.below_cap(BROWSER_PAGE, target)
+                        && member.spare_browser_pages == 0;
+                    eligible.then_some(member.in_use[BROWSER_PAGE])
+                }) else {
+                    continue;
+                };
+                let debtor = self.pick_debtor(after, |run, remaining_in_use| {
+                    run != waiter && may_owe(remaining_in_use, waiter_in_use)
+                });
+                if let Some(debtor) = debtor
+                    && let Some(member) = self.runs.get_mut(&debtor)
+                {
+                    member.owed_browser_pages.push_back(waiter);
+                }
+            }
+        }
+        for member in self.runs.values_mut() {
+            let owed = member.owed_browser_pages();
+            if owed > member.notified_owed {
+                member.owed.notify_one();
+            }
+            member.notified_owed = owed;
         }
     }
 }
@@ -460,6 +494,14 @@ impl RunShare {
         self.shares.state().pass(self.run, index(kind));
     }
 
+    /// Current engine-wide `(in_use, target)` counts for `kind`.
+    #[must_use]
+    pub fn usage(&self, kind: WorkKind) -> (u32, u32) {
+        let state = self.shares.state();
+        let entry = &state.kinds[index(kind)];
+        (entry.in_use, entry.target)
+    }
+
     /// Whether the Run waits for its turn for `kind`: a try found none, and
     /// none was set aside for it since.
     pub fn waits(&self, kind: WorkKind) -> bool {
@@ -479,6 +521,24 @@ impl RunShare {
             .runs
             .get(&self.run)
             .map_or(0, Member::owed_browser_pages)
+    }
+
+    /// Answers once the number of `browser_page` places the Run owes rises,
+    /// whether for a waiting Run or a lowered target (ADR 0143).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future loses nothing: a wake recorded meanwhile stays for
+    /// the next call, and [`RunShare::owes`] still answers the current count.
+    pub async fn owes_more(&self) {
+        let notify = {
+            let state = self.shares.state();
+            match state.runs.get(&self.run) {
+                Some(member) => Arc::clone(&member.owed),
+                None => return,
+            }
+        };
+        notify.notified().await;
     }
 
     /// Answers once an admission of `kind` was set aside for the Run, after

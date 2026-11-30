@@ -6,16 +6,18 @@
 //! `PageOwner::reads`), one round trip; the Page's own work, its
 //! navigations' judgements and its parts' reads, reads as the owner's own.
 
+use std::sync::Arc;
+
 use goodfetch_counted_work::Row;
 use goodfetch_engine::CallError;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
-use goodfetch_protocol::page::functions::World;
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::cdp::{CdpPage, NotTaken, SerializedDocument};
 use crate::errors::{Call, Unanswered};
 use crate::gesture_order::GestureTurn;
-use crate::page_functions::Returned;
+use crate::page_functions::{self, Prepared, Returned};
 use crate::page_worlds::PageWorlds;
 
 /// The engine's reads of one Page's frames: the locator waits' checks,
@@ -55,11 +57,11 @@ impl Reads {
     /// # Errors
     ///
     /// When the frame or its document went.
-    pub(crate) async fn in_frame(
+    pub(crate) async fn in_frame<A: Serialize + Sync>(
         &self,
         frame: &str,
         function: &str,
-        argument: Value,
+        argument: A,
     ) -> Result<Option<Value>, NotTaken> {
         let work = self.cdp.work();
         let session = self.cdp.session().0.as_str();
@@ -80,11 +82,7 @@ impl Reads {
                 made
             };
             work.count(Row::PageReadCommands);
-            match self
-                .cdp
-                .call_in_world(context, function, argument.clone())
-                .await
-            {
+            match self.cdp.call_in_world(context, function, &argument).await {
                 Ok(value) => return Ok(value.unwrap_or(None)),
                 Err(not_taken) if not_taken.context_gone() => {
                     worlds.forget_guard(session, frame, context);
@@ -98,17 +96,17 @@ impl Reads {
 
     /// Calls `function` with `argument` in the guard's isolated world of the
     /// page's main frame, outside any gesture's turn, as
-    /// [`in_frame`](Self::in_frame) does: the locator waits' checks. A
-    /// document gone or not there yet, or a function that throws, answers
-    /// none.
+    /// [`in_frame`](Self::in_frame) does: the locator waits' checks and a
+    /// navigation's composed detection read. A document gone or not there
+    /// yet, or a function that throws, answers none.
     ///
     /// # Errors
     ///
     /// The browser's failure as the code of the operation `operation`.
-    pub(crate) async fn in_page(
+    pub(crate) async fn in_page<A: Serialize + Sync>(
         &self,
         function: &str,
-        argument: Value,
+        argument: A,
         operation: &'static str,
     ) -> Result<Option<Value>, CallError> {
         match self
@@ -123,38 +121,148 @@ impl Reads {
                 .await),
         }
     }
+
+    /// Evaluates a prepared page function `prepared` in the main frame of
+    /// this page: in the main world via `Runtime.evaluate`, or in the
+    /// page-functions isolated world kept per frame and document in
+    /// [`PageWorlds`], with its result walker installed once per context
+    /// and called by handle (`Runtime.callFunctionOn`).
+    ///
+    /// # Errors
+    ///
+    /// The browser's failure as the code of the operation `operation`.
+    pub(crate) async fn evaluate(
+        &self,
+        prepared: &Prepared,
+        operation: &'static str,
+    ) -> Result<Returned, CallError> {
+        evaluate(&self.cdp, prepared, operation).await
+    }
 }
 
-/// Evaluates `expression`, a page function's, in the main frame of the page
-/// `cdp` drives: in its main world, or in the page functions' isolated
-/// world, made or found by its name; its promise awaited and its value
-/// answered by value, outside any gesture's turn (ADR 0085), for as long as
-/// it takes, as Playwright's `evaluate` has no timeout. A document replaced
-/// under it is tried once more in the next one.
+/// Evaluates `prepared`, a prepared page function, in the main frame of the
+/// page `cdp` drives: in its main world (`Runtime.evaluate`), or in the page
+/// functions' isolated world kept per frame and document in [`PageWorlds`]
+/// with its result walker installed once per context and invoked by
+/// remote-object handle (`Runtime.callFunctionOn`), outside any gesture's
+/// turn (ADR 0085), for as long as it takes, as Playwright's `evaluate` has
+/// no timeout. A document replaced under it is tried once more in the next
+/// one.
 ///
 /// # Errors
 ///
 /// The browser's failure as the code of the operation `operation`.
-pub(crate) async fn evaluate(
+async fn evaluate(
     cdp: &CdpPage,
-    expression: &str,
-    world: World,
+    prepared: &Prepared,
     operation: &'static str,
 ) -> Result<Returned, CallError> {
     let call = &Call::Action { operation };
-    let mut tries = 2;
-    loop {
-        tries -= 1;
-        let context = match world {
-            World::Main => None,
-            World::Isolated => Some(cdp.page_function_world(call).await?),
+    match prepared {
+        Prepared::Main(expression) => {
+            let mut tries = 2;
+            loop {
+                tries -= 1;
+                match cdp.evaluate(expression).await {
+                    Ok(returned) => return Ok(returned),
+                    Err(not_taken) if not_taken.context_gone() && tries > 0 => {}
+                    Err(not_taken) => return Err(cdp.raised(call, &not_taken).await),
+                }
+            }
+        }
+        Prepared::Isolated(call_on_handle) => evaluate_isolated(cdp, call_on_handle, call).await,
+    }
+}
+
+/// Runs an isolated-world page function `call_on_handle` in the main frame's
+/// kept page-functions world, creating the world and installing the walker
+/// bundle at most once per frame and document and counting C2's work
+/// (ADR 0140).
+async fn evaluate_isolated(
+    cdp: &CdpPage,
+    call_on_handle: &str,
+    call: &Call,
+) -> Result<Returned, CallError> {
+    let work = cdp.work();
+    let session = cdp.session().0.as_str();
+    let frame = cdp.main_frame();
+    let worlds = cdp.worlds();
+
+    for attempt in 0..2 {
+        let (kept_context, kept_walker, generation) = worlds.page_function(session, frame);
+        let context = if let Some(context) = kept_context {
+            context
+        } else {
+            work.count(Row::PageReadCommands);
+            work.count(Row::PageReadDocumentWorlds);
+            let made = match cdp.page_function_world().await {
+                Ok(made) => made,
+                Err(not_taken) if not_taken.context_gone() && attempt == 0 => continue,
+                Err(not_taken) => return Err(cdp.raised(call, &not_taken).await),
+            };
+            if worlds.keep_page_function_world(session, frame, made, generation) {
+                work.count(Row::PageReadWorldCreations);
+            }
+            made
         };
-        match cdp.evaluate(expression, context).await {
+        let walker = if let Some(walker) = kept_walker {
+            walker
+        } else {
+            work.count(Row::PageReadCommands);
+            match cdp
+                .install_page_function_walker(context, page_functions::walker_installer())
+                .await
+            {
+                Ok(Ok(Some(object_id))) => {
+                    let handle: Arc<str> = Arc::from(object_id);
+                    worlds.keep_page_function_walker(
+                        session,
+                        frame,
+                        context,
+                        Arc::clone(&handle),
+                        generation,
+                    );
+                    handle
+                }
+                Ok(Ok(None)) => {
+                    return Err(CallError::protocol(
+                        ProtocolFailure::InternalError,
+                        "the browser returned no remote-object handle for the page-function walker",
+                    ));
+                }
+                Ok(Err(thrown)) => {
+                    return Err(CallError::protocol(
+                        ProtocolFailure::InternalError,
+                        format!(
+                            "installing the page-function walker threw in the page: {}",
+                            thrown.0
+                        ),
+                    ));
+                }
+                Err(not_taken) if not_taken.context_gone() => {
+                    worlds.forget_page_function(session, frame, context);
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(cdp.raised(call, &not_taken).await);
+                }
+                Err(not_taken) => return Err(cdp.raised(call, &not_taken).await),
+            }
+        };
+        work.count(Row::PageReadCommands);
+        match cdp.call_page_function(&walker, call_on_handle).await {
             Ok(returned) => return Ok(returned),
-            Err(not_taken) if not_taken.context_gone() && tries > 0 => {}
+            Err(not_taken) if not_taken.context_gone() => {
+                worlds.forget_page_function(session, frame, context);
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(cdp.raised(call, &not_taken).await);
+            }
             Err(not_taken) => return Err(cdp.raised(call, &not_taken).await),
         }
     }
+    unreachable!("invariant: loop always returns within two attempts")
 }
 
 /// The document of the page `cdp` drives as the DOM holds it now,
@@ -289,7 +397,7 @@ impl Turn {
         argument: Value,
         context: i64,
     ) -> Result<Value, Unanswered> {
-        match self.cdp.call_in_world(context, function, argument).await {
+        match self.cdp.call_in_world(context, function, &argument).await {
             Ok(Ok(value)) => Ok(value.unwrap_or(Value::Null)),
             Ok(Err(thrown)) => Err(Unanswered::Failed(CallError::protocol(
                 ProtocolFailure::InternalError,

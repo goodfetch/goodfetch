@@ -12,6 +12,10 @@ git commit -s
 
 This adds a `Signed-off-by: Your Name <you@example.com>` line, which certifies that you wrote the change or have the right to submit it under the repository's licence, `MIT OR Apache-2.0`. The sign-off must name the commit's author. A pull request with an unsigned commit cannot merge: the supply-chain job checks every commit it adds but merges (`just dco` checks yours since `origin/main`).
 
+## No solving logic
+
+The framework accepts no logic that solves a site's challenges: no scripted challenge steps, no puzzle solving, no code that computes the sensor data a bot-detection script expects, and no adapter to a solving service (ADR 0150). The Challenge solver Plugin kind, the Human pause, block detection and the typed stop `challenge_unsolved` are the framework's whole part. Maintainers close a pull request that adds such logic and point to this rule. Describe challenge handling as consistency, privacy, testing and authorised automation, never as a way past a site's defences (`wording.toml`).
+
 ## Write Conventional Commits
 
 Each commit's subject is a [Conventional Commit](https://www.conventionalcommits.org/en/v1.0.0/), `<type>[(<scope>)][!]: <description>`, so that `xtask release` can write `CHANGELOG.md` from them with git-cliff ([`cliff.toml`](cliff.toml)):

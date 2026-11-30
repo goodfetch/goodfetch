@@ -16,11 +16,6 @@ pub(crate) const START: &str = "function start({ binding, answering }) { const r
 /// Gives the runner the engine's answer to one of its requests.
 pub(crate) const ANSWER: &str = "function answer({ id, value }) { return globalThis[Symbol.for(\"goodfetch.consent\")]?.answer(id, value) ?? false; }";
 
-/// Where the document's first detection pass stands: `settled` once it
-/// ended, `detecting` while it acts on a prompt or the page shows one a rule
-/// or the heuristics would detect, `none` otherwise.
-pub(crate) const DETECTING: &str = "function detecting() { return globalThis[Symbol.for(\"goodfetch.consent\")]?.detecting() ?? \"none\"; }";
-
 /// Starts the runner's detection again, on a route change of a single-page
 /// app.
 pub(crate) const RESTART: &str = "function restart() { return globalThis[Symbol.for(\"goodfetch.consent\")]?.restart() ?? \"absent\"; }";

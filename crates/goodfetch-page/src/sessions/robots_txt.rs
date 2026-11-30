@@ -9,8 +9,9 @@
 //! allowed it, naming the group and the rule that decided. The groups are
 //! those area 5's selection picks for Foxhound's product token, with no
 //! operator token, since a Collie Run takes none; a robots.txt answered
-//! `4xx` has no rules, and one answered `429` or `5xx`, or not at all,
-//! disallows everything, as RFC 9309 §2.3.1 reads them. The reading gates,
+//! `4xx` or still redirecting past five redirects has no rules, and one
+//! answered `429` or `5xx`, or not at all, disallows everything, as RFC
+//! 9309 §2.3.1 reads them. The reading gates,
 //! delays and counts nothing: it starts once the document's response
 //! arrived, as a task of the page's owner, and the Run's own copy fetches each
 //! origin's file once, through the page's Session as `page.request` sends
@@ -49,6 +50,7 @@ use crate::trace;
 /// How many redirects a robots.txt fetch follows: RFC 9309 §2.3.1.2's
 /// least.
 const REDIRECTS: u32 = 5;
+const _: () = assert!(REDIRECTS as usize == robots_txt::MAX_REDIRECTS);
 
 /// Where the documents of one page a program opened are read for
 /// robots.txt: its Session, its value, its Run and the Run's identity that
@@ -157,7 +159,7 @@ impl Reader {
     ) -> Result<Answer, NotRead> {
         // A navigation call cancelled meanwhile closes the engine's page as
         // it drops.
-        let engine_page = self
+        let mut engine_page = self
             .sessions
             .engine_page(&self.session, &self.value, EngineWork::ArrivingDocument)
             .await
@@ -173,9 +175,19 @@ impl Reader {
             read: browser_fetch::BodyRead::Streamed,
             placeholders: None,
         };
-        let fetched = browser_fetch::send(engine_page.driver(), steps, &request).await;
+        let (driver, document_continued) = engine_page.fetch_parts();
+        let fetched = browser_fetch::send(driver, document_continued, steps, &request).await;
         engine_page.close().await;
         let failed = match fetched {
+            Ok(fetched) if (300..400).contains(&fetched.response.status) => {
+                // A 3xx that `browser_fetch::send` did not follow named no
+                // `Location` (or is a non-redirect 3xx), not the five-redirect
+                // limit; treat it as unreachable rather than unavailable.
+                return Ok(Answer::Unreachable(format!(
+                    "answered {}",
+                    fetched.response.status
+                )));
+            }
             Ok(fetched) => match fetched.body {
                 Body::Whole(bytes) => {
                     return Ok(Answer::Response {
@@ -190,6 +202,15 @@ impl Reader {
                 // listed as a miss and reads as no rules (ADR 0105).
                 return Ok(Answer::Response {
                     status: 404,
+                    body: Vec::new(),
+                });
+            }
+            Err(error) if error.code() == goodfetch_protocol::page::TOO_MANY_REDIRECTS.name => {
+                // Still redirecting after five redirects: unavailable, as a
+                // 3xx past the redirect limit gives no rules (RFC 9309
+                // §2.3.1.2; ADR 0086).
+                return Ok(Answer::Response {
+                    status: 302,
                     body: Vec::new(),
                 });
             }
@@ -252,6 +273,11 @@ impl Reading<'_> {
             Ok(Fetched::NotFound(status)) => {
                 entry["file"] = json!("not_found");
                 entry["status"] = json!(status);
+                entry["allowed"] = json!(true);
+            }
+            Ok(Fetched::Unavailable(reason)) => {
+                entry["file"] = json!("unavailable");
+                entry["reason"] = json!(reason);
                 entry["allowed"] = json!(true);
             }
             Ok(Fetched::Unreachable(reason)) => {

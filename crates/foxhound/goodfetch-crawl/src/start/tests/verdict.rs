@@ -298,3 +298,105 @@ fn an_unwritten_crawl_with_nothing_switched_off_does_not_claim_verified() {
         "{report}"
     );
 }
+
+/// Issue 3107: a crawl with `session.page_check: { off: true }` delivers its
+/// pages unchecked, lists `session.page_check` in `weakened`, and ends
+/// `needs_review` with a reason naming `session.page_check`.
+///
+/// Covers: story:11-128, setting:session.page_check
+#[test]
+fn a_crawl_with_page_check_off_delivers_unchecked_and_needs_review_naming_the_key() {
+    let report = finished_with(
+        "unchecked-pages",
+        &json!({ "session": { "page_check": { "off": true } } }),
+    );
+
+    assert_eq!(
+        (
+            &report["lifecycle"],
+            &report["requests"]["succeeded"],
+            &report["verdict"],
+            reasons(&report),
+            weakened(&report),
+        ),
+        (
+            &json!("finished"),
+            &json!(2),
+            &json!("needs_review"),
+            vec!["session.page_check"],
+            vec!["session.page_check"],
+        ),
+        "{report}"
+    );
+}
+
+/// Issue 3107: combining `off: true` with `login_page` or `expected_page` on
+/// `session.page_check` is refused as `setting_invalid`.
+///
+/// Covers: setting:session.page_check
+#[test]
+fn page_check_off_cannot_be_combined_with_matchers() {
+    let env = TestEnv::new();
+    let reply = crawl(
+        || default_dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "invalid-page-check",
+                        "seeds": seeds(1),
+                        "settings": {
+                            "session": {
+                                "page_check": {
+                                    "off": true,
+                                    "expected_page": { "kind": "text", "text": "ok" },
+                                }
+                            }
+                        },
+                        "labels": { "page": {} },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await
+        },
+    );
+    assert_eq!(
+        reply["error"]["data"]["code"],
+        json!("setting_invalid"),
+        "{reply}"
+    );
+}
+
+/// Issue 3107: a crawl whose end cannot be written with `session.page_check`
+/// off still reports `needs_review` naming `session.page_check` and
+/// `end_not_written`, and a `rejected` Verdict stays `rejected` while adding
+/// the `session.page_check` reason.
+#[test]
+fn page_check_off_preserves_rejected_verdict_and_applies_without_run_state() {
+    use goodfetch_engine::runs::ReportPart as _;
+    use goodfetch_protocol::run::{RunKind, RunReport, Verdict};
+    use goodfetch_protocol::settings::{SettingsLayer, WeakenedSetting};
+
+    let mut report: RunReport =
+        serde_json::from_value(finished_with("rejected-unchecked", &json!({}))).unwrap();
+    report.verdict = Verdict::Rejected;
+    report.weakened.push(WeakenedSetting {
+        key: "session.page_check".to_owned(),
+        value: json!({ "off": true }),
+        layer: SettingsLayer::Run,
+        origin: None,
+        preset: None,
+    });
+    crate::report::CrawlParts.fill_without_state(RunKind::Crawl, &mut report);
+
+    assert_eq!(report.verdict, Verdict::Rejected);
+    assert!(
+        report
+            .verdict_reasons
+            .iter()
+            .any(|reason| reason.code == "session.page_check"),
+        "{:?}",
+        report.verdict_reasons
+    );
+}

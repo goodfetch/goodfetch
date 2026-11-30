@@ -418,7 +418,7 @@ impl goodfetch_fetch_tier::Transport for ScriptedSite {
         if hop.url.path() == "/robots.txt" {
             let sent = goodfetch_fetch_tier::Sent {
                 status: 404,
-                headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
+                headers: [("content-type", "text/plain")].into_iter().collect(),
                 body: Box::new(goodfetch_memory_site::Whole::new("not found")),
                 reused: false,
                 decoded: false,
@@ -432,11 +432,11 @@ impl goodfetch_fetch_tier::Transport for ScriptedSite {
         self.recorded
             .lock()
             .unwrap()
-            .push((hop.url.to_string(), hop.headers.clone()));
+            .push((hop.url.to_string(), hop.headers.as_pairs().to_vec()));
         let (status, headers, body) = (self.respond)(hop);
         let sent = goodfetch_fetch_tier::Sent {
             status,
-            headers,
+            headers: headers.into_iter().collect(),
             body: Box::new(goodfetch_memory_site::Whole::new(body)),
             reused: false,
             decoded: false,
@@ -490,11 +490,7 @@ fn conditional_get_304_ends_unchanged_with_zero_parses_and_change_runs_handler()
             let current = v_resp.load(std::sync::atomic::Ordering::SeqCst);
             let etag = format!("\"v{current}\"");
             let lm = "Mon, 05 Jan 2026 08:00:00 GMT".to_owned();
-            let inm = hop
-                .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("if-none-match"))
-                .map(|(_, v)| v.as_str());
+            let inm = hop.headers.get("if-none-match");
             if inm == Some(etag.as_str()) {
                 return (
                     304,

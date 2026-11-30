@@ -651,16 +651,7 @@ impl CodeFree {
         params: &CrawlRequestHandleParams,
         fetched_at: SystemTime,
     ) -> Result<(CrawlRequestHandled, FieldsRead), CallError> {
-        let Some(page_id) = &params.page_id else {
-            return Err(CallError::new(
-                &CLOSED,
-                format!(
-                    "Crawl request `{}` was given no page, so a code-free crawl has nothing to read.",
-                    params.crawl_request.id
-                ),
-                &(),
-            ));
-        };
+        let page_id = &params.page_id;
         match &self.handles {
             Handles::Extraction(handling) => {
                 self.extracted(handling, params, page_id, fetched_at).await
@@ -729,6 +720,7 @@ impl CodeFree {
                     ),
                 }],
                 skipped: None,
+                expected_records: None,
             },
             read,
         ))
@@ -779,6 +771,7 @@ impl CodeFree {
             CrawlRequestHandled {
                 records,
                 skipped: None,
+                expected_records: None,
             },
             read,
         ))
@@ -797,10 +790,7 @@ impl CodeFree {
                 run_id: params.run_id.clone(),
                 crawl_request_id: params.crawl_request.id.clone(),
                 lease_epoch: params.lease_epoch,
-                locator: Locator {
-                    page_id: page_id.clone(),
-                    selector: rule.links.clone(),
-                },
+                locator: Locator::new(page_id.clone(), rule.links.clone()),
                 label: rule.label.clone(),
                 payload: None,
                 payloads: None,
@@ -858,6 +848,7 @@ fn nothing() -> (CrawlRequestHandled, FieldsRead) {
         CrawlRequestHandled {
             records: Vec::new(),
             skipped: None,
+            expected_records: None,
         },
         FieldsRead::default(),
     )

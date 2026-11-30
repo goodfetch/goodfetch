@@ -2,10 +2,13 @@
 //! give back admissions of each kind under the governor's targets.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use goodfetch_protocol::governor::WorkKind::{BrowserPage, Http, ModelCall};
+use goodfetch_protocol::governor::{GovernorLevel, PressureSource};
 
 use super::Shares;
+use crate::governor::controller::{Bounds, Controller, Limits, Reading};
 
 #[test]
 fn a_run_takes_admissions_up_to_its_kinds_target() {
@@ -758,4 +761,238 @@ fn a_run_leaving_while_a_place_is_owed_to_it_clears_what_was_owed_and_hands_on_w
         (cleared_before_drop, handed_on_after_set_aside),
         ((1, 0), (true, 0, 0))
     );
+}
+
+#[test]
+fn a_lowered_target_is_owed_back_until_the_run_drops_the_difference() {
+    let shares = Shares::new([1, 4, 1]);
+    let run = shares.join(100);
+    let mut held: Vec<_> = (0..4)
+        .map(|_| run.try_admit(BrowserPage).unwrap())
+        .collect();
+
+    shares.set_targets([1, 2, 1]);
+    let after_lower = run.owes();
+
+    drop(held.pop());
+    let after_one_drop = run.owes();
+
+    drop(held.pop());
+    let after_two_drops = run.owes();
+
+    assert_eq!((after_lower, after_one_drop, after_two_drops), (2, 1, 0));
+    drop(held);
+}
+
+#[test]
+fn a_target_halved_by_cpu_pressure_is_owed_back_until_the_difference_drops() {
+    let shares = Shares::new([4, 4, 4]);
+    let run = shares.join(100);
+    let mut held: Vec<_> = (0..4)
+        .map(|_| run.try_admit(BrowserPage).unwrap())
+        .collect();
+    let _http: Vec<_> = (0..4).map(|_| run.try_admit(Http).unwrap()).collect();
+    let _model: Vec<_> = (0..4).map(|_| run.try_admit(ModelCall).unwrap()).collect();
+
+    let limits = Limits {
+        bounds: [
+            Bounds {
+                floor: 1,
+                ceiling: 4,
+            },
+            Bounds {
+                floor: 1,
+                ceiling: 4,
+            },
+            Bounds {
+                floor: 1,
+                ceiling: 4,
+            },
+        ],
+        pressure: 85,
+        critical: 95,
+        last_resort_after: Duration::from_secs(60),
+    };
+    let reading = Reading {
+        at: Duration::from_secs(1),
+        allowance: 1 << 30,
+        used: 0,
+        host: GovernorLevel::Normal,
+        cpu_busy: 90,
+        tokio_busy: 0,
+        in_use: shares.in_use(),
+    };
+    let decision = Controller::new().step(&limits, &reading);
+    assert_eq!(
+        (decision.level, decision.source, decision.admits),
+        (
+            GovernorLevel::Pressure,
+            Some(PressureSource::Cpu),
+            [2, 2, 2]
+        )
+    );
+
+    shares.set_targets(decision.admits);
+    let after_lower = run.owes();
+
+    drop(held.pop());
+    drop(held.pop());
+
+    assert_eq!((after_lower, run.owes()), (2, 0));
+    drop(held);
+}
+
+#[test]
+fn a_lowered_target_is_owed_by_spare_first_then_most_held_and_turn() {
+    let spare_then_most = {
+        let shares = Shares::new([1, 8, 1]);
+        let (x, y) = (shares.join(100), shares.join(100));
+        let _held_x: Vec<_> = (0..5).map(|_| x.try_admit(BrowserPage).unwrap()).collect();
+        let held_y: Vec<_> = (0..3).map(|_| y.try_admit(BrowserPage).unwrap()).collect();
+        held_y[0].set_spare(true);
+        held_y[1].set_spare(true);
+
+        shares.set_targets([1, 5, 1]);
+        let result = (x.owes(), y.owes());
+        drop(held_y);
+        result
+    };
+
+    let tie_broken_by_turn = {
+        let shares = Shares::new([1, 4, 1]);
+        let (first, second) = (shares.join(100), shares.join(100));
+        let _first_held: Vec<_> = (0..2)
+            .map(|_| first.try_admit(BrowserPage).unwrap())
+            .collect();
+        let _second_held: Vec<_> = (0..2)
+            .map(|_| second.try_admit(BrowserPage).unwrap())
+            .collect();
+
+        // Last admitted was `second`, so turn starts at `first`.
+        shares.set_targets([1, 3, 1]);
+        (first.owes(), second.owes())
+    };
+
+    let other_kinds_owe_nothing = {
+        let shares = Shares::new([4, 4, 4]);
+        let run = shares.join(100);
+        let _http: Vec<_> = (0..4).map(|_| run.try_admit(Http).unwrap()).collect();
+        let _model: Vec<_> = (0..4).map(|_| run.try_admit(ModelCall).unwrap()).collect();
+
+        shares.set_targets([1, 4, 1]);
+        run.owes()
+    };
+
+    assert_eq!(
+        (spare_then_most, tie_broken_by_turn, other_kinds_owe_nothing),
+        ((1, 2), (1, 0), 0)
+    );
+}
+
+#[test]
+fn owes_more_wakes_when_a_run_owes_more_from_a_waiter_or_a_lowered_target() {
+    goodfetch_test_support::runtime().block_on(owes_more_wakes());
+}
+
+async fn owes_more_wakes() {
+    let shares = Shares::new([1, 4, 1]);
+    let (a, b) = (shares.join(100), shares.join(100));
+    let mut held_a: Vec<_> = (0..4)
+        .map(|_| {
+            let permit = a.try_admit(BrowserPage).unwrap();
+            permit.set_spare(true);
+            permit
+        })
+        .collect();
+
+    // Pending while nothing is owed.
+    let wake = a.owes_more();
+    tokio::pin!(wake);
+    let stayed_pending_at_zero = tokio::select! {
+        biased;
+        () = &mut wake => false,
+        () = tokio::task::yield_now() => true,
+    };
+
+    // Wakes when a waiting Run makes `a` owe 0 -> 1.
+    assert!(b.try_admit(BrowserPage).is_none());
+    wake.await;
+    let after_waiter = a.owes();
+
+    // Does not wake when a repeated try leaves what `a` owes unchanged.
+    let wake_again = a.owes_more();
+    tokio::pin!(wake_again);
+    assert!(b.try_admit(BrowserPage).is_none());
+    let stayed_pending_when_unchanged = tokio::select! {
+        biased;
+        () = &mut wake_again => false,
+        () = tokio::task::yield_now() => true,
+    };
+
+    // Wakes when a lowered target raises what `a` owes from 1 -> 3.
+    shares.set_targets([1, 2, 1]);
+    wake_again.await;
+    let after_lower = a.owes();
+
+    // Dropping a permit lowers what `a` owes (3 -> 2) and does not wake it.
+    drop(held_a.pop());
+    let wake_after_drop = a.owes_more();
+    tokio::pin!(wake_after_drop);
+    let stayed_pending_after_drop = tokio::select! {
+        biased;
+        () = &mut wake_after_drop => false,
+        () = tokio::task::yield_now() => true,
+    };
+
+    assert_eq!(
+        (
+            stayed_pending_at_zero,
+            after_waiter,
+            stayed_pending_when_unchanged,
+            after_lower,
+            stayed_pending_after_drop,
+            a.owes(),
+        ),
+        (true, 1, true, 3, true, 2)
+    );
+    drop(held_a);
+}
+
+#[test]
+fn owes_more_is_cancel_safe() {
+    fn assert_send<T: Send>(_: &T) {}
+
+    goodfetch_test_support::runtime().block_on(async {
+        let shares = Shares::new([1, 4, 1]);
+        let run = shares.join(100);
+        let _held: Vec<_> = (0..4)
+            .map(|_| run.try_admit(BrowserPage).unwrap())
+            .collect();
+
+        let pending_before_cancel = {
+            let wake = run.owes_more();
+            assert_send(&wake);
+            tokio::pin!(wake);
+            let waited = tokio::select! {
+                biased;
+                () = &mut wake => false,
+                () = tokio::task::yield_now() => true,
+            };
+            // Lower the target while `wake` is registered, then drop `wake`
+            // without polling it again.
+            shares.set_targets([1, 2, 1]);
+            waited
+        };
+
+        let woke_after_drop = tokio::select! {
+            biased;
+            () = run.owes_more() => true,
+            () = tokio::task::yield_now() => false,
+        };
+
+        assert_eq!(
+            (pending_before_cancel, woke_after_drop, run.owes()),
+            (true, true, 2)
+        );
+    });
 }

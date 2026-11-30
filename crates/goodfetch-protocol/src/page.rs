@@ -65,6 +65,7 @@ pub mod functions;
 pub mod identity;
 pub mod input;
 pub mod lend;
+mod locator;
 pub mod pause;
 pub mod proxy;
 pub mod read;
@@ -781,21 +782,7 @@ pub const BROWSER_HOST_UNREACHABLE: ErrorCodeDefinition = ErrorCodeDefinition {
     arrived_in: ARRIVED_IN,
 };
 
-/// A locator (ADR 0085): what an action looks for on a page, resolved
-/// again at each use, never a handle on an element. This tracer's locators
-/// are CSS selectors. Whether it reaches inside a closed shadow root
-/// depends on the browser (ADR 0121): a CSS selector reaches open roots
-/// only today.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Locator {
-    /// The page it looks on.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub page_id: PageId,
-    /// A CSS selector, which also matches inside open shadow roots.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub selector: String,
-}
+pub use self::locator::{Locator, LocatorQuery, LocatorRegex, LocatorStep, LocatorText};
 
 /// What `locator.click` takes: the locator whose element it clicks.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

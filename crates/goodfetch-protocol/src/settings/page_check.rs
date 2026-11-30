@@ -55,9 +55,10 @@ pub enum PageMatch {
     },
 }
 
-/// What `session.page_check` holds (ADR 0092): the Session's login page
-/// and its expected page, each optional. Without a login page no page is
-/// judged a login page; without an expected page every other page passes.
+/// What `session.page_check` holds (ADR 0092; ADR 0023): the Session's login
+/// page and its expected page, each optional, or `off: true` to switch the
+/// Page check off (built-in detector included). Without a login page no page
+/// is judged a login page; without an expected page every other page passes.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PageCheck {
@@ -70,6 +71,11 @@ pub struct PageCheck {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub expected_page: Option<PageMatch>,
+    /// Switches the Page check off, built-in detector included (ADR 0023;
+    /// issue 3107). Cannot be combined with `login_page` or `expected_page`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub off: bool,
 }
 
 impl crate::catalog::SettingJson for PageCheck {
@@ -82,13 +88,18 @@ impl crate::catalog::SettingJson for PageCheck {
 pub const PAGE_CHECK_SHAPE: ValueShape = ValueShape {
     name: "PageCheck",
     check: |value| {
-        serde_json::from_value::<PageCheck>(value.clone())
-            .map(drop)
-            .map_err(|error| {
-                format!(
-                    "expected a Page check, `login_page` and `expected_page` each a page match of one `kind`: {error}"
-                )
-            })
+        let check = serde_json::from_value::<PageCheck>(value.clone()).map_err(|error| {
+            format!(
+                "expected a Page check, `login_page` and `expected_page` each a page match of one `kind`, or `off: true`: {error}"
+            )
+        })?;
+        if check.off && (check.login_page.is_some() || check.expected_page.is_some()) {
+            return Err(
+                "a Page check with `off: true` cannot also set `login_page` or `expected_page`"
+                    .to_owned(),
+            );
+        }
+        Ok(())
     },
     schema: || {
         let schema = SchemaSettings::draft2020_12()
@@ -116,6 +127,7 @@ pub const PAGE_CHECK_SHAPE: ValueShape = ValueShape {
                 "login_page": { "kind": "regex", "pattern": "/login$" },
                 "expected_page": { "kind": "text", "text": "Your reports" },
             }),
+            json!({ "off": true }),
         ]
     },
 };

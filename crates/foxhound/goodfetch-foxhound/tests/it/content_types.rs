@@ -125,26 +125,26 @@ fn the_built_in_content_types_skip_every_file_before_its_handler(#[case] tier: &
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let mut engine = engine(&env);
     let run_id = format!("files-{tier}");
-    let mut paths = vec![
+    let paths = [
         "/files",
         "/files/report.pdf",
         "/files/archive.zip",
         "/files/data.json",
         "/files/missing.csv",
         "/files/untyped-document",
+        "/endless/pdf",
     ];
-    let mut seeds: Vec<Value> = paths
+    let seeds: Vec<Value> = paths
         .iter()
-        .map(|path| json!({ "url": proving_ground.url(FILES, path), "label": "page" }))
+        .map(|path| {
+            let host = if *path == "/endless/pdf" {
+                "fetch-edge.test"
+            } else {
+                FILES
+            };
+            json!({ "url": proving_ground.url(host, path), "label": "page" })
+        })
         .collect();
-    // Browser-fetch, which a Session that may move sends through, reads a
-    // body whole before it hands its head over.
-    if tier != "auto" {
-        paths.push("/endless/pdf");
-        seeds.push(
-            json!({ "url": proving_ground.url("fetch-edge.test", "/endless/pdf"), "label": "page" }),
-        );
-    }
 
     let mut handled = Vec::new();
     let finished = crawl_declaring(

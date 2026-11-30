@@ -639,3 +639,19 @@ reason = "`governor.browser.recycle_pages` requires at least 1 (`ValueKind::Coun
 [[announced]]
 entry = "foxhound settings governor.browser.recycle_pages"
 reason = "`governor.browser.recycle_pages` requires at least 1 (`ValueKind::CountFromOne`, ADR 0143, issue 3242): `0` retired fresh browsers before opening a page; unset (`null`) turns page-count recycling off."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound/generated CrawlRequestHandleParams"
+reason = "`crawl_request.handle` requires `tier` and `pageId` on every handler call (issue 2511): both fields are no longer optional."
+
+[[announced]]
+entry = "collie settings session.page_check"
+reason = "`session.page_check` gains `{ off: true }` to switch the Page check off (built-in detector included), which weakens the run (ADR 0023, issue 3107)."
+
+[[announced]]
+entry = "foxhound settings session.page_check"
+reason = "`session.page_check` gains `{ off: true }` to switch the Page check off (built-in detector included), which weakens the run and sets a crawl's Verdict to `needs_review` (ADRs 0023 and 0029, issue 3107)."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound/generated InFlightPhase"
+reason = "`InFlightPhase` gains `\"waiting_for_admission\"` to name a handler waiting on the Resource governor for a browser page in `run.progress` (ADR 0040, issue 1627): a switch over every phase gains that member."

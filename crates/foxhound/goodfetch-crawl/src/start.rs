@@ -592,6 +592,7 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
     let [add_seed, add_seeds] = seeding::handlers(&crawls);
     let [read_links, enqueue_links, enqueue_links_by_clicking] =
         enqueue::links::handlers(&crawls, &tiers);
+    let [kept_response, kept_responses] = crate::kept_responses::handlers(&crawls, &tiers);
     // A per-page feature switched off is recorded once per Run (ADR 0138).
     let contribution = SWITCHED_OFF_FEATURES.into_iter().fold(
         Contribution::new("goodfetch-crawl"),
@@ -618,6 +619,8 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
         .with_handler(read_links)
         .with_handler(enqueue_links)
         .with_handler(enqueue_links_by_clicking)
+        .with_handler(kept_response)
+        .with_handler(kept_responses)
         .with_handler(add_seed)
         .with_handler(add_seeds)
         .with_handler(read_outcomes)
@@ -1308,7 +1311,7 @@ async fn check_fetch_tiers(
     labels: &goodfetch_fetch_tier::LabelSettings,
     context: &CallContext,
 ) -> Result<(), CallError> {
-    FetchTiers::check(settings, labels)?;
+    FetchTiers::check(settings, labels, context)?;
     FetchTiers::check_backend_capabilities(
         settings,
         context.engine().home(),

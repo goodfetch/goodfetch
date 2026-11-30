@@ -744,6 +744,7 @@ fn answer(
             serde_json::to_value(CrawlRequestHandled {
                 records: Vec::new(),
                 skipped: Some(HandlerSkip { message }),
+                expected_records: None,
             })
             .expect("invariant: a skip's answer serializes"),
         ),

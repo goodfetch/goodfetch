@@ -258,9 +258,11 @@ fn keeps_the_answer(depth: usize, limit: u64) -> bool {
     capture.on_response(
         &ObservedResponse {
             page_id: &page_id,
+            request_id: "req-1",
             url: "http://t.test/api",
             body_length: body.len(),
             status: 200,
+            status_text: "OK",
             headers: &headers,
             from_service_worker: false,
         },
@@ -326,6 +328,237 @@ fn a_call_captured_without_its_answer_still_counts() {
         [
             "http://t.test/api/cursor/7",
             "http://t.test/api/cursor/7?after=k9",
+        ]
+    );
+}
+
+/// Replaying a page-number or cursor plan preserves the raw percent-encoding
+/// and `+` characters of every unchanged or document-mapped query parameter
+/// (`%20` never becomes `+`, `%2f` stays `%2f`, `%7e` stays `%7e`, ADR 0120).
+///
+/// Covers: story:6-211
+#[test]
+fn replayed_queries_keep_percent_encoding_and_plus_unchanged() {
+    let numbered = [
+        call(
+            "http://t.test/api/list/1?q=caf%C3%A9&sp=a%20b&plus=c+d&slash=e%2ff&tilde=%7e&page=1",
+            json!({ "items": ["a"] }),
+        ),
+        call(
+            "http://t.test/api/list/1?q=caf%C3%A9&sp=a%20b&plus=c+d&slash=e%2ff&tilde=%7e&page=2",
+            json!({ "items": ["b"] }),
+        ),
+    ];
+    let page_plan = infer(
+        &url("http://t.test/list/1?q=caf%C3%A9&sp=a%20b&plus=c+d&slash=e%2ff&tilde=%7e"),
+        &numbered,
+    )
+    .unwrap();
+    let page_asked = replayed(
+        &page_plan,
+        "http://t.test/list/2?q=%C3%BC&sp=m%20n&plus=p+q&slash=r%2fs&tilde=%7e",
+        &|at| {
+            Some(if at.ends_with("page=1") {
+                json!({ "items": ["x"] })
+            } else {
+                json!({ "items": [] })
+            })
+        },
+    );
+
+    let cursored = [
+        call(
+            "http://t.test/api/cursor/1?sp=a%20b&plus=c+d&slash=e%2ff&tilde=%7e",
+            json!({ "items": ["a"], "next": "k1" }),
+        ),
+        call(
+            "http://t.test/api/cursor/1?sp=a%20b&plus=c+d&slash=e%2ff&tilde=%7e&after=k1",
+            json!({ "items": ["b"], "next": null }),
+        ),
+    ];
+    let cursor_plan = infer(
+        &url("http://t.test/cursor/1?sp=a%20b&plus=c+d&slash=e%2ff&tilde=%7e"),
+        &cursored,
+    )
+    .unwrap();
+    let cursor_asked = replayed(
+        &cursor_plan,
+        "http://t.test/cursor/2?sp=m%20n&plus=p+q&slash=r%2fs&tilde=%7e",
+        &|at| {
+            Some(if at.contains("after=") {
+                json!({ "items": ["y"], "next": null })
+            } else {
+                json!({ "items": ["x"], "next": "z 1&2" })
+            })
+        },
+    );
+
+    assert_eq!(
+        (page_asked, cursor_asked),
+        (
+            vec![
+                "http://t.test/api/list/2?q=%C3%BC&sp=m%20n&plus=p+q&slash=r%2fs&tilde=%7e&page=1"
+                    .to_owned(),
+                "http://t.test/api/list/2?q=%C3%BC&sp=m%20n&plus=p+q&slash=r%2fs&tilde=%7e&page=2"
+                    .to_owned(),
+            ],
+            vec![
+                "http://t.test/api/cursor/2?sp=m%20n&plus=p+q&slash=r%2fs&tilde=%7e".to_owned(),
+                "http://t.test/api/cursor/2?sp=m%20n&plus=p+q&slash=r%2fs&tilde=%7e&after=z%201%262"
+                    .to_owned(),
+            ],
+        )
+    );
+}
+
+/// Percent-encoded and `+`-bearing pagination and cursor parameter names
+/// (`page%5Bnumber%5D`, `next+page`, `page%5Bcursor%5D`) infer and replay
+/// cleanly without looping, duplicating the cursor parameter, or corrupting
+/// untouched parameters, and protect `own_query` when the document carries the
+/// same parameter name.
+///
+/// Covers: story:6-211
+#[test]
+fn encoded_and_plus_pagination_and_cursor_parameter_names_replay_cleanly() {
+    // 1. Percent-encoded page-number param name (`page%5Bnumber%5D`), with
+    //    the document also carrying `page%5Bnumber%5D` (must not overwrite).
+    let bracket_numbered = [
+        call(
+            "http://t.test/api/items/1?sp=a%20b&page%5Bnumber%5D=1",
+            json!({ "items": ["a"] }),
+        ),
+        call(
+            "http://t.test/api/items/1?sp=a%20b&page%5Bnumber%5D=2",
+            json!({ "items": ["b"] }),
+        ),
+    ];
+    let bracket_plan = infer(
+        &url("http://t.test/items/1?sp=a%20b&page%5Bnumber%5D=1"),
+        &bracket_numbered,
+    )
+    .unwrap();
+    let bracket_asked = replayed(
+        &bracket_plan,
+        "http://t.test/items/2?sp=m%20n&page%5Bnumber%5D=9",
+        &|at| {
+            Some(if at.ends_with("page%5Bnumber%5D=1") {
+                json!({ "items": ["x"] })
+            } else {
+                json!({ "items": [] })
+            })
+        },
+    );
+
+    // 2. `+`-bearing page-number param name (`next+page`).
+    let plus_numbered = [
+        call(
+            "http://t.test/api/feed/1?slash=e%2ff&next+page=1",
+            json!({ "items": ["a"] }),
+        ),
+        call(
+            "http://t.test/api/feed/1?slash=e%2ff&next+page=2",
+            json!({ "items": ["b"] }),
+        ),
+    ];
+    let plus_plan = infer(&url("http://t.test/feed/1?slash=e%2ff"), &plus_numbered).unwrap();
+    let plus_asked = replayed(&plus_plan, "http://t.test/feed/2?slash=r%2fs", &|at| {
+        Some(if at.ends_with("next+page=1") {
+            json!({ "items": ["x"] })
+        } else {
+            json!({ "items": [] })
+        })
+    });
+
+    // 3. Percent-encoded cursor param name (`page%5Bcursor%5D`) with a cursor
+    //    value containing spaces/special characters, replayed across 3 calls so
+    //    the previous cursor entry must be replaced rather than duplicated.
+    let encoded_cursored = [
+        call(
+            "http://t.test/api/cursor/1?sp=a%20b",
+            json!({ "items": ["a"], "next": "k 1/2" }),
+        ),
+        call(
+            "http://t.test/api/cursor/1?sp=a%20b&page%5Bcursor%5D=k+1%2F2",
+            json!({ "items": ["b"], "next": "k 2/2" }),
+        ),
+        call(
+            "http://t.test/api/cursor/1?sp=a%20b&page%5Bcursor%5D=k+2%2F2",
+            json!({ "items": ["c"], "next": null }),
+        ),
+    ];
+    let cursor_plan = infer(&url("http://t.test/cursor/1?sp=a%20b"), &encoded_cursored).unwrap();
+    let cursor_asked = replayed(&cursor_plan, "http://t.test/cursor/2?sp=m%20n", &|at| {
+        Some(match at {
+            "http://t.test/api/cursor/2?sp=m%20n" => json!({ "items": ["x"], "next": "z 1&2" }),
+            "http://t.test/api/cursor/2?sp=m%20n&page%5Bcursor%5D=z%201%262" => {
+                json!({ "items": ["y"], "next": "z 3" })
+            }
+            _ => json!({ "items": ["z"], "next": null }),
+        })
+    });
+
+    assert_eq!(
+        (bracket_asked, plus_asked, cursor_asked),
+        (
+            vec![
+                "http://t.test/api/items/2?sp=m%20n&page%5Bnumber%5D=1".to_owned(),
+                "http://t.test/api/items/2?sp=m%20n&page%5Bnumber%5D=2".to_owned(),
+            ],
+            vec![
+                "http://t.test/api/feed/2?slash=r%2fs&next+page=1".to_owned(),
+                "http://t.test/api/feed/2?slash=r%2fs&next+page=2".to_owned(),
+            ],
+            vec![
+                "http://t.test/api/cursor/2?sp=m%20n".to_owned(),
+                "http://t.test/api/cursor/2?sp=m%20n&page%5Bcursor%5D=z%201%262".to_owned(),
+                "http://t.test/api/cursor/2?sp=m%20n&page%5Bcursor%5D=z%203".to_owned(),
+            ],
+        )
+    );
+}
+
+/// When a sample document encodes query parameters with `%20` or lowercase hex
+/// (`?q=hello%20world&filter%5btag%5d=a%2fb`) and its script constructs API
+/// calls with `URLSearchParams` (`+` for spaces, uppercase hex), replay still
+/// recognizes the matching parameters and substitutes the next document's raw
+/// encoded values untouched (ADR 0120).
+///
+/// Covers: story:6-211
+#[test]
+fn url_search_params_encoding_differences_still_map_document_parameters() {
+    let calls = [
+        call(
+            "http://t.test/api/search?q=hello+world&filter%5Btag%5D=a%2Fb&keep=x%7ey&page=1",
+            json!({ "items": ["a"] }),
+        ),
+        call(
+            "http://t.test/api/search?q=hello+world&filter%5Btag%5D=a%2Fb&keep=x%7ey&page=2",
+            json!({ "items": ["b"] }),
+        ),
+    ];
+    let plan = infer(
+        &url("http://t.test/search?q=hello%20world&filter%5btag%5d=a%2fb"),
+        &calls,
+    )
+    .unwrap();
+
+    let asked = replayed(
+        &plan,
+        "http://t.test/search?q=foo%20bar&filter%5btag%5d=c%2fd",
+        &|at| {
+            Some(if at.ends_with("page=1") {
+                json!({ "items": ["x"] })
+            } else {
+                json!({ "items": [] })
+            })
+        },
+    );
+
+    assert_eq!(
+        asked,
+        [
+            "http://t.test/api/search?q=foo%20bar&filter%5Btag%5D=c%2fd&keep=x%7ey&page=1",
+            "http://t.test/api/search?q=foo%20bar&filter%5Btag%5D=c%2fd&keep=x%7ey&page=2",
         ]
     );
 }

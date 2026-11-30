@@ -399,3 +399,275 @@ fn kept_response_past_max_size_raises_body_unavailable_and_unkept_label_raises_r
         &read_trace(&env, run_id),
     );
 }
+
+/// Arms `page.wait_for_response` and calls `crawl_request.kept_response`
+/// concurrently for `**/api/feed/1` so both are answered from the single
+/// replayed call on `discovered_api`, returning `(wait_status, kept_reply)`.
+fn wait_and_kept_feed(inside: &mut Inside<'_>, handle: &Value) -> (Value, Value) {
+    let rpc = inside.engine();
+    rpc.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "wait-feed",
+        "method": "page.wait_for_response",
+        "params": {
+            "page_id": handle["page_id"],
+            "url": { "kind": "glob", "pattern": "**/api/feed/1" },
+            "timeout": 15_000,
+        },
+    }));
+    rpc.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "kept-feed",
+        "method": "crawl_request.kept_response",
+        "params": {
+            "run_id": handle["run_id"],
+            "crawl_request_id": handle["crawl_request"]["id"],
+            "lease_epoch": handle["lease_epoch"],
+            "url": { "kind": "glob", "pattern": "**/api/feed/1" },
+            "timeout": 15_000,
+        },
+    }));
+    let mut replies = std::collections::BTreeMap::new();
+    while replies.len() < 2 {
+        let reply = rpc.next().unwrap();
+        let id = reply["id"].as_str().unwrap_or_default().to_owned();
+        replies.insert(id, reply);
+    }
+    let waited_status = replies["wait-feed"]["result"]["response"]["status"].clone();
+    (waited_status, replies.remove("kept-feed").unwrap())
+}
+
+/// Kept-response conformance cases on the Proving ground's scrolling page
+/// (`rendered.test/feed`, ADR 0110, issue 1659): under `fetch.tier: auto` a
+/// Label keeping `**/api/feed/*` learns `discovered_api` from its samples, and
+/// on the learned request `waitForResponse`, `keptResponse` and
+/// `keptResponses` are answered from `discovered_api`'s single replayed call
+/// with readable body and matching Records, while the Proving ground receives
+/// the page and the API call once each (no reload).
+///
+/// Covers: story:6-261, story:5-141, setting:fetch.tier, setting:fetch.kept_responses.urls, operation:crawl_request.kept_response, operation:crawl_request.kept_responses, operation:page.wait_for_response, operation:response.body
+#[test]
+fn discovered_api_answers_kept_responses_on_the_scrolling_feed_with_one_page_and_one_call() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    let seeds: Vec<Value> = (1..=4)
+        .map(|n| {
+            json!({
+                "url": proving_ground.url("rendered.test", &format!("/feed?n={n}")),
+                "label": "feed",
+            })
+        })
+        .collect();
+    let mut fourth_tier: Option<Value> = None;
+    let mut fourth_items: Option<usize> = None;
+    let mut fourth_listed: Option<Vec<String>> = None;
+    let mut fourth_waited_status: Option<Value> = None;
+    let mut arrivals_before_fourth: Option<usize> = None;
+
+    let finished = crawl_declaring(
+        &mut engine,
+        "kept-discovered-auto",
+        &seeds,
+        &json!({
+            "feed": {
+                "settings": { "fetch": { "kept_responses": { "urls": ["**/api/feed/*"] } } }
+            }
+        }),
+        &settings(
+            &proving_ground,
+            &json!({
+                "fetch": { "tier": "auto", "http_from": "browser" },
+                "politeness": { "domain": { "concurrency": 1, "delay": 0 } },
+                "site_preferences": { "respect_robots_txt": false },
+            }),
+        ),
+        &mut |inside, handle| {
+            let url = handle["crawl_request"]["url"].as_str().unwrap_or_default();
+            let kept = if url.ends_with("/feed?n=4") {
+                if arrivals_before_fourth.is_none() {
+                    let seen = arrivals(&proving_ground, "rendered.test");
+                    arrivals_before_fourth =
+                        seen.iter().rposition(|(target, _)| target == "/feed?n=4");
+                }
+                let (waited_status, kept) = wait_and_kept_feed(inside, handle);
+                fourth_waited_status = Some(waited_status);
+                kept
+            } else {
+                inside.call(
+                    "crawl_request.kept_response",
+                    &json!({
+                        "run_id": handle["run_id"],
+                        "crawl_request_id": handle["crawl_request"]["id"],
+                        "lease_epoch": handle["lease_epoch"],
+                        "url": { "kind": "glob", "pattern": "**/api/feed/1" },
+                        "timeout": 15_000,
+                    }),
+                )
+            };
+            let Some(response) = kept.get("result") else {
+                return json!({ "error": kept["error"] });
+            };
+            let body_reply = inside.call(
+                "response.body",
+                &json!({ "page_id": handle["page_id"], "request_id": response["request_id"] }),
+            );
+            let path = body_reply["result"]["path"]
+                .as_str()
+                .unwrap_or_else(|| panic!("body failed on {}: {body_reply}", handle["tier"]));
+            let body: Value = serde_json::from_slice(&body_of(path)).unwrap();
+            let items = body["items"].as_array().unwrap().clone();
+            if url.ends_with("/feed?n=4") {
+                fourth_tier = Some(handle["tier"].clone());
+                fourth_items = Some(items.len());
+                fourth_listed = Some(list_kept_urls(inside, handle));
+            }
+            let pushed = inside.call(
+                "crawl_request.push",
+                &json!({
+                    "run_id": handle["run_id"],
+                    "crawl_request_id": handle["crawl_request"]["id"],
+                    "lease_epoch": handle["lease_epoch"],
+                    "dataset": "pages",
+                    "records": [{ "url": url, "items": items }],
+                }),
+            );
+            assert!(pushed.get("result").is_some(), "{pushed}");
+            json!({ "result": {} })
+        },
+    );
+    assert!(engine.finished());
+    assert_eq!(
+        finished["result"]["lifecycle"],
+        json!("finished"),
+        "{finished}"
+    );
+
+    let after_third: Vec<String> = arrivals(&proving_ground, "rendered.test")
+        [arrivals_before_fourth.expect("fourth request ran")..]
+        .iter()
+        .map(|(target, _)| target.clone())
+        .collect();
+    assert_eq!(
+        (
+            fourth_tier,
+            fourth_waited_status,
+            fourth_items,
+            fourth_listed.as_deref().map(<[String]>::len),
+            after_third,
+        ),
+        (
+            Some(json!("discovered_api")),
+            Some(json!(200)),
+            Some(6),
+            Some(1),
+            vec!["/feed?n=4".to_owned(), "/api/feed/1".to_owned()],
+        )
+    );
+}
+
+/// On a forced `discovered_api` tier, a replayed kept response past
+/// `fetch.kept_responses.max_size` is still listed in `kept_responses`,
+/// raises `body_unavailable` naming `fetch.kept_responses.max_size`, and
+/// records `crawl.kept_response_body_dropped` in the Run trace (ADR 0110).
+///
+/// Covers: story:6-261, story:5-141, setting:fetch.tier, setting:fetch.kept_responses.max_size, error:body_unavailable, operation:crawl_request.kept_response, operation:crawl_request.kept_responses, operation:response.body
+#[test]
+fn discovered_api_enforces_kept_responses_max_size_on_replayed_calls() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+    let capped_seeds = [
+        json!({ "url": proving_ground.url("rendered.test", "/feed?cap=1"), "label": "capped_feed" }),
+        json!({ "url": proving_ground.url("rendered.test", "/feed?cap=2"), "label": "capped_feed" }),
+    ];
+    let mut second_tier: Option<Value> = None;
+    let mut second_listed: Option<Vec<String>> = None;
+    let mut second_body_error: Option<Value> = None;
+    let run_id = "kept-discovered-capped";
+    let finished = crawl_declaring(
+        &mut engine,
+        run_id,
+        &capped_seeds,
+        &json!({
+            "capped_feed": {
+                "settings": {
+                    "fetch": {
+                        "tier": "discovered_api",
+                        "kept_responses": {
+                            "urls": ["**/api/feed/*"],
+                            "max_size": 4
+                        }
+                    }
+                }
+            }
+        }),
+        &settings(
+            &proving_ground,
+            &json!({
+                "consent": { "handling": "off" },
+                "politeness": { "domain": { "concurrency": 1, "delay": 0 } },
+                "site_preferences": { "respect_robots_txt": false },
+            }),
+        ),
+        &mut |inside, handle| {
+            let url = handle["crawl_request"]["url"].as_str().unwrap_or_default();
+            let kept = inside.call(
+                "crawl_request.kept_response",
+                &json!({
+                    "run_id": handle["run_id"],
+                    "crawl_request_id": handle["crawl_request"]["id"],
+                    "lease_epoch": handle["lease_epoch"],
+                    "url": { "kind": "glob", "pattern": "**/api/feed/1" },
+                    "timeout": 15_000,
+                }),
+            );
+            let response = &kept["result"];
+            assert_eq!(response["status"], json!(200), "{kept}");
+            if url.ends_with("/feed?cap=2") {
+                second_tier = Some(handle["tier"].clone());
+                second_listed = Some(list_kept_urls(inside, handle));
+                second_body_error = Some(
+                    inside.call(
+                        "response.body",
+                        &json!({ "page_id": handle["page_id"], "request_id": response["request_id"] }),
+                    )["error"]
+                        .clone(),
+                );
+            }
+            json!({ "result": {} })
+        },
+    );
+    assert!(engine.finished());
+    assert_eq!(
+        finished["result"]["lifecycle"],
+        json!("finished"),
+        "{finished}"
+    );
+    assert_eq!(second_tier, Some(json!("discovered_api")));
+    assert_eq!(second_listed.as_deref().map(<[String]>::len), Some(1));
+    let body_err = second_body_error.expect("capped body error on discovered_api");
+    assert_eq!(
+        body_err["data"]["code"],
+        json!("body_unavailable"),
+        "{body_err}"
+    );
+    assert!(
+        body_err["data"]["fix"]
+            .as_str()
+            .unwrap_or("")
+            .contains("fetch.kept_responses.max_size"),
+        "{body_err}"
+    );
+    let trace_text = read_trace(&env, run_id);
+    assert!(
+        trace_text.lines().any(|line| {
+            serde_json::from_str::<Value>(line).is_ok_and(|entry| {
+                entry["event"] == "crawl.kept_response_body_dropped"
+                    && entry["data"]["setting"] == "fetch.kept_responses.max_size"
+            })
+        }),
+        "expected crawl.kept_response_body_dropped in {trace_text}"
+    );
+}

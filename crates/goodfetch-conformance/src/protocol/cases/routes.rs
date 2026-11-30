@@ -1105,19 +1105,33 @@ fn response_cache_order(
     checks: &mut Checks,
 ) -> Result<(), Gone> {
     let settings = json!({ "cache": { "mode": "revalidate" } });
-    let rewrite_to = site.named_url(CACHE_HOST, "/asset/route-rewrite-to.js");
-
-    // Run 1: populate the Response cache across plain, routed, rewritten and fulfilled assets.
-    let run1 = "conformance-route-response-cache-1";
-    let Some(page1) = page(connection, site, run1, &settings, checks)? else {
-        return finish_run(connection, run1);
+    let Some(seen_first) = populate_routed_cache(connection, site, &settings, checks)? else {
+        return Ok(());
     };
-    let to = rewrite_to.clone();
-    let mut routes1 = Routes::new(move |params| {
+    verify_routed_cache_hits(connection, site, &settings, seen_first, checks)?;
+    verify_fulfill_before_cache(connection, site, &settings, checks)
+}
+
+/// First Run of [`response_cache_order`]: populates plain, routed and
+/// rewritten subresources while proving a route's `fulfill` never hits the
+/// site. Returns how many times the routed subresource handler ran.
+fn populate_routed_cache(
+    connection: &mut Connection,
+    site: &Site,
+    settings: &Value,
+    checks: &mut Checks,
+) -> Result<Option<usize>, Gone> {
+    let run_id = "conformance-route-response-cache-1";
+    let Some(opened) = page(connection, site, run_id, settings, checks)? else {
+        finish_run(connection, run_id)?;
+        return Ok(None);
+    };
+    let rewrite_to = site.named_url(CACHE_HOST, "/asset/route-rewrite-to.js");
+    let mut handler = Routes::new(move |params| {
         let url = params["request"]["url"].as_str().unwrap_or_default();
         if url.ends_with("/asset/route-rewrite-from.js") {
             vec![
-                Act::Call(ROUTE_CONTINUE.name, json!({ "url": to })),
+                Act::Call(ROUTE_CONTINUE.name, json!({ "url": rewrite_to })),
                 Act::End,
             ]
         } else if url.ends_with("/asset/route-fulfill-only.js") {
@@ -1137,46 +1151,46 @@ fn response_cache_order(
         Routes::route(
             connection,
             PAGE_ROUTE.name,
-            &json!({ "page_id": page1.page_id, "url": glob(pattern) }),
+            &json!({ "page_id": opened.page_id, "url": glob(pattern) }),
         )?;
     }
-    let plain1 = load_cache_page(
-        &mut routes1,
+    let plain = load_cache_page(
+        &mut handler,
         connection,
         site,
-        &page1,
+        &opened,
         "route-cache-plain",
         "first unrouted cache load",
         checks,
     )?;
-    let routed1 = load_cache_page(
-        &mut routes1,
+    let with_route = load_cache_page(
+        &mut handler,
         connection,
         site,
-        &page1,
+        &opened,
         "route-cache-routed",
         "first routed cache load",
         checks,
     )?;
-    let rewrite1 = load_cache_page(
-        &mut routes1,
+    let rewritten = load_cache_page(
+        &mut handler,
         connection,
         site,
-        &page1,
+        &opened,
         "route-rewrite-from",
         "first rewritten subresource load",
         checks,
     )?;
-    let fulfill1 = load_cache_page(
-        &mut routes1,
+    let fulfilled = load_cache_page(
+        &mut handler,
         connection,
         site,
-        &page1,
+        &opened,
         "route-fulfill-only",
         "fulfilled subresource load",
         checks,
     )?;
-    let routed_seen_first = routes1
+    let seen_routed = handler
         .handled
         .iter()
         .filter(|params| {
@@ -1185,105 +1199,125 @@ fn response_cache_order(
                 .is_some_and(|url| url.ends_with("/asset/route-cache-routed.js"))
         })
         .count();
-    finish_run(connection, run1)?;
-
+    finish_run(connection, run_id)?;
     checks.check(
         "first Run populates plain, routed and rewritten assets while fulfill never hits the site",
-        plain1 == json!("1")
-            && routed1 == json!("1")
-            && rewrite1 == json!("1")
-            && fulfill1 == json!("fulfilled")
+        plain == json!("1")
+            && with_route == json!("1")
+            && rewritten == json!("1")
+            && fulfilled == json!("fulfilled")
             && received(site, CACHE_HOST, "/asset/route-rewrite-to.js") == 1
             && received(site, CACHE_HOST, "/asset/route-rewrite-from.js") == 0
             && received(site, CACHE_HOST, "/asset/route-fulfill-only.js") == 0,
     );
+    Ok(Some(seen_routed))
+}
 
-    // Run 2: fresh browser context (empty browser HTTP cache) proves the Response cache itself.
-    let run2 = "conformance-route-response-cache-2";
-    let Some(page2) = page(connection, site, run2, &settings, checks)? else {
-        return finish_run(connection, run2);
+/// Second Run of [`response_cache_order`]: a fresh browser context (empty
+/// browser HTTP cache) proves Response cache hits with and without a route,
+/// caching under the rewritten URL, and that an earlier `fulfill` stored
+/// nothing.
+fn verify_routed_cache_hits(
+    connection: &mut Connection,
+    site: &Site,
+    settings: &Value,
+    seen_first: usize,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let run_id = "conformance-route-response-cache-2";
+    let Some(opened) = page(connection, site, run_id, settings, checks)? else {
+        return finish_run(connection, run_id);
     };
-    let mut routes2 = Routes::new(|_| vec![Act::End]);
+    let mut handler = Routes::new(|_| vec![Act::End]);
     Routes::route(
         connection,
         PAGE_ROUTE.name,
-        &json!({ "page_id": page2.page_id, "url": glob("**/asset/route-cache-routed.js") }),
+        &json!({ "page_id": opened.page_id, "url": glob("**/asset/route-cache-routed.js") }),
     )?;
-    let plain2 = load_cache_page(
-        &mut routes2,
+    let plain = load_cache_page(
+        &mut handler,
         connection,
         site,
-        &page2,
+        &opened,
         "route-cache-plain",
         "second unrouted cache load",
         checks,
     )?;
-    let routed2 = load_cache_page(
-        &mut routes2,
+    let with_route = load_cache_page(
+        &mut handler,
         connection,
         site,
-        &page2,
+        &opened,
         "route-cache-routed",
         "second routed cache load",
         checks,
     )?;
-    let rewrite_to2 = load_cache_page(
-        &mut routes2,
+    let rewrite_target = load_cache_page(
+        &mut handler,
         connection,
         site,
-        &page2,
+        &opened,
         "route-rewrite-to",
         "direct load of rewritten URL",
         checks,
     )?;
-    let rewrite_from2 = load_cache_page(
-        &mut routes2,
+    let rewrite_origin = load_cache_page(
+        &mut handler,
         connection,
         site,
-        &page2,
+        &opened,
         "route-rewrite-from",
         "unrouted load of original URL",
         checks,
     )?;
-    let fulfill2 = load_cache_page(
-        &mut routes2,
+    let after_fulfill = load_cache_page(
+        &mut handler,
         connection,
         site,
-        &page2,
+        &opened,
         "route-fulfill-only",
         "unrouted load after earlier fulfill",
         checks,
     )?;
-    let routed_seen_second = routes2.handled_count();
-    finish_run(connection, run2)?;
-
+    let seen_second = handler.handled_count();
+    finish_run(connection, run_id)?;
     checks.check(
         "with cache.mode on, the subresource is served from the Response cache with a route as without one, and the route sees both loads",
-        plain2 == json!("1")
-            && routed2 == json!("1")
+        plain == json!("1")
+            && with_route == json!("1")
             && received(site, CACHE_HOST, "/asset/route-cache-plain.js") == 1
             && received(site, CACHE_HOST, "/asset/route-cache-routed.js") == 1
-            && routed_seen_first == 1
-            && routed_seen_second == 1,
+            && seen_first == 1
+            && seen_second == 1,
     );
     checks.check(
         "the rewritten URL is cached under the rewritten URL, not the original",
-        rewrite_to2 == json!("1")
+        rewrite_target == json!("1")
             && received(site, CACHE_HOST, "/asset/route-rewrite-to.js") == 1
-            && rewrite_from2 == json!("1")
+            && rewrite_origin == json!("1")
             && received(site, CACHE_HOST, "/asset/route-rewrite-from.js") == 1,
     );
     checks.check(
         "a route's fulfill never populated the Response cache",
-        fulfill2 == json!("1") && received(site, CACHE_HOST, "/asset/route-fulfill-only.js") == 1,
+        after_fulfill == json!("1")
+            && received(site, CACHE_HOST, "/asset/route-fulfill-only.js") == 1,
     );
+    Ok(())
+}
 
-    // Run 3: step 2's fulfill still answers before step 5's now-cached entry.
-    let run3 = "conformance-route-response-cache-3";
-    let Some(page3) = page(connection, site, run3, &settings, checks)? else {
-        return finish_run(connection, run3);
+/// Third Run of [`response_cache_order`]: proves step 2's `fulfill` answers
+/// before step 5's now-cached entry and never hits the network.
+fn verify_fulfill_before_cache(
+    connection: &mut Connection,
+    site: &Site,
+    settings: &Value,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let run_id = "conformance-route-response-cache-3";
+    let Some(opened) = page(connection, site, run_id, settings, checks)? else {
+        return finish_run(connection, run_id);
     };
-    let mut routes3 = Routes::new(|_| {
+    let mut handler = Routes::new(|_| {
         vec![
             Act::Call(ROUTE_FULFILL.name, fulfill_script("fulfilled-over-cache")),
             Act::End,
@@ -1292,22 +1326,21 @@ fn response_cache_order(
     Routes::route(
         connection,
         PAGE_ROUTE.name,
-        &json!({ "page_id": page3.page_id, "url": glob("**/asset/route-fulfill-only.js") }),
+        &json!({ "page_id": opened.page_id, "url": glob("**/asset/route-fulfill-only.js") }),
     )?;
-    let fulfill3 = load_cache_page(
-        &mut routes3,
+    let over_cache = load_cache_page(
+        &mut handler,
         connection,
         site,
-        &page3,
+        &opened,
         "route-fulfill-only",
         "fulfilled load over cached asset",
         checks,
     )?;
-    finish_run(connection, run3)?;
-
+    finish_run(connection, run_id)?;
     checks.check(
         "step 2 fulfill answers before step 5's cached entry and never reaches the network",
-        fulfill3 == json!("fulfilled-over-cache")
+        over_cache == json!("fulfilled-over-cache")
             && received(site, CACHE_HOST, "/asset/route-fulfill-only.js") == 1,
     );
     Ok(())

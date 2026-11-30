@@ -1138,11 +1138,14 @@ fn b2_rows() -> String {
         ("C7.opening_commands", "B2", None, "12"),
         ("C7.contexts_created", "B2", Some("1"), "1"),
         ("C7.page_tasks", "B2", None, "11"),
+        ("C7.relay_auth_pages", "B2", Some("1"), "1"),
+        ("C7.cache_digests", "B2", Some("0"), "0"),
         ("C4.detection_reads", "B2", Some("1"), "4"),
         ("C4.compilations", "B2", Some("0"), "1"),
         ("C4.script_compilations", "B2", Some("0"), "after #1583"),
         ("C4.provenance_entries", "B2", Some("1"), "1.334"),
-        ("C5.fetch_messages_no_rule", "B2", Some("0"), "3.25"),
+        ("C5.fetch_messages_no_rule", "B2", Some("0"), "0"),
+        ("C5.pauses_at_defaults", "B2", None, "1.5"),
         ("C5.spawns", "B2", Some("0"), "0"),
         ("C5.file_opens", "B2", Some("0"), "2"),
         ("C5.matches", "B2", Some("1"), "after #1583"),
@@ -1197,7 +1200,10 @@ fn b2_benchmark(planted: &str, extra: u64) -> String {
         ("C7.opening_commands", 12),
         ("C7.contexts_created", 0),
         ("C7.page_tasks", 11),
-        ("C5.fetch_messages_no_rule", 13),
+        ("C7.relay_auth_pages", 1),
+        ("C7.cache_digests", 0),
+        ("C5.fetch_messages_no_rule", 0),
+        ("C5.pauses_at_defaults", 6),
         ("C5.spawns", 0),
         ("C5.file_opens", 4),
         ("C5.matches", 4),
@@ -1226,7 +1232,7 @@ fn b2_benchmark(planted: &str, extra: u64) -> String {
     format!(
         "#!/bin/sh\nplant=$2\n\
          planted() {{ if [ \"$1\" = \"$plant\" ] && [ \"$1\" = {planted} ]; then echo {extra}; else echo 0; fi; }}\n\
-         echo '{{\"cell\":\"default\",\"units\":{{\"commands\":20,\"reads\":4,\"documents\":2,\"serializations\":2,\"field_reads\":4,\"pages_opened\":1,\"no_listener_pages\":1,\"sessions_opened\":1,\"requests\":4,\"pauses\":6,\"refusals\":2,\"checks\":1,\"click_attempts\":1,\"fill_attempts\":1,\"press_attempts\":1,\"attempts\":3,\"navigations\":3,\"events\":10,\"frames\":2}},\"counts\":{{{counts}}}}}'\n"
+         echo '{{\"cell\":\"default\",\"units\":{{\"commands\":20,\"reads\":4,\"documents\":2,\"serializations\":2,\"field_reads\":4,\"pages_opened\":1,\"no_listener_pages\":1,\"sessions_opened\":1,\"launches\":1,\"requests\":4,\"no_rule_requests\":4,\"default_requests\":4,\"pauses\":6,\"refusals\":2,\"checks\":1,\"click_attempts\":1,\"fill_attempts\":1,\"press_attempts\":1,\"attempts\":3,\"navigations\":3,\"events\":10,\"frames\":2}},\"counts\":{{{counts}}}}}'\n"
     )
 }
 

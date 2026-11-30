@@ -238,7 +238,8 @@ clean_up = ["store"]
 copy = ["artifact", "store"]
 extract = []
 platform = ["artifact"]
-runtime = ["artifact", "extract", "store"]
+record = ["artifact"]
+runtime = ["artifact", "extract", "record", "store"]
 store = []
 
 # Which of `local_addresses`' own modules may import which.

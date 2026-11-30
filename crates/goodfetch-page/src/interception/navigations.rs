@@ -63,7 +63,7 @@ impl Pending {
     }
 
     /// The Session's pages that are still held.
-    fn pages(&self) -> Vec<Arc<PageState>> {
+    pub(super) fn pages(&self) -> Vec<Arc<PageState>> {
         lock(&self.0).iter().filter_map(Weak::upgrade).collect()
     }
 

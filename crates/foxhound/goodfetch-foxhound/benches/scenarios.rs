@@ -2026,7 +2026,7 @@ impl XpathRead {
             let answer = json!({
                 "jsonrpc": "2.0",
                 "id": self.reading[key],
-                "result": { "records": [] },
+                "result": {},
             });
             send(writer, &encode(&answer)).await;
             self.answered += 1;
@@ -2087,7 +2087,7 @@ impl Waits {
         {
             assert!(message.get("result").is_some(), "{message}");
             let (request, _) = &self.waiting[key];
-            let answer = json!({ "jsonrpc": "2.0", "id": request, "result": { "records": [] } });
+            let answer = json!({ "jsonrpc": "2.0", "id": request, "result": {} });
             send(writer, &answer.to_string()).await;
             self.answered += 1;
         } else {
@@ -2186,7 +2186,7 @@ impl Reference {
             let answer = json!({
                 "jsonrpc": "2.0",
                 "id": self.handling[key]["request"],
-                "result": { "records": [] },
+                "result": {},
             });
             send(writer, &encode(&answer)).await;
             self.answered += 1;

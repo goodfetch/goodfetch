@@ -47,8 +47,14 @@ trait Peer {
     fn next(&mut self) -> Option<Value>;
 
     /// Reads on until the engine sends a `crawl_request.handle` request,
-    /// keeping every other message in `kept`.
+    /// among `kept` or what comes, keeping every other message in `kept`.
     fn request(&mut self, kept: &mut Vec<Value>) -> Value {
+        if let Some(place) = kept
+            .iter()
+            .position(|message| message["method"] == "crawl_request.handle")
+        {
+            return kept.remove(place);
+        }
         loop {
             let message = self.next().expect("the engine closed before its request");
             if message["method"] == "crawl_request.handle" {
@@ -58,18 +64,38 @@ trait Peer {
         }
     }
 
-    /// Answers `request` with one Record naming its URL.
-    fn answer(&mut self, request: &Value) {
-        let url = &request["params"]["crawl_request"]["url"];
+    /// Pushes one Record naming `request`'s URL via `crawl_request.push` and
+    /// replies `{}`.
+    fn answer(&mut self, request: &Value, kept: &mut Vec<Value>) {
+        let params = &request["params"];
+        let url = &params["crawl_request"]["url"];
+        let push_id = format!("push-{}", request["id"]);
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "id": push_id,
+            "method": "crawl_request.push",
+            "params": {
+                "run_id": params["run_id"],
+                "crawl_request_id": params["crawl_request"]["id"],
+                "lease_epoch": params["lease_epoch"],
+                "dataset": "pages",
+                "records": [{ "url": url }],
+            },
+        }));
+        let pushed = self.reply(&push_id, kept);
+        assert!(pushed.get("result").is_some(), "{pushed}");
         self.send(&json!({
             "jsonrpc": "2.0", "id": request["id"],
-            "result": { "records": [{ "dataset": "pages", "data": { "url": url } }] },
+            "result": {},
         }));
     }
 
     /// Reads on until the reply to `id`, among `kept` or what comes.
     fn reply(&mut self, id: &str, kept: &mut Vec<Value>) -> Value {
-        if let Some(place) = kept.iter().position(|message| message["id"] == id) {
+        if let Some(place) = kept
+            .iter()
+            .position(|message| message["id"] == id && message.get("method").is_none())
+        {
             return kept.remove(place);
         }
         loop {
@@ -77,6 +103,7 @@ trait Peer {
             if message["id"] == id && message.get("method").is_none() {
                 return message;
             }
+            kept.push(message);
         }
     }
 }
@@ -214,12 +241,12 @@ fn a_handler_process_on_the_private_endpoint_leases_work_items_from_the_same_run
     let mut handler_process_kept = Vec::new();
     let second = handler_process.request(&mut handler_process_kept);
 
-    engine.answer(&first);
+    engine.answer(&first, &mut kept);
     let third = engine.request(&mut kept);
-    handler_process.answer(&second);
+    handler_process.answer(&second, &mut handler_process_kept);
     let fourth = handler_process.request(&mut handler_process_kept);
-    engine.answer(&third);
-    handler_process.answer(&fourth);
+    engine.answer(&third, &mut kept);
+    handler_process.answer(&fourth, &mut handler_process_kept);
     let served = handler_process.reply("serve", &mut handler_process_kept);
     engine.send(&json!({ "jsonrpc": "2.0", "id": "finish", "method": "run.finish", "params": { "run_id": "shared" } }));
     let finished = engine.reply("finish", &mut kept);
@@ -260,9 +287,9 @@ fn a_handler_process_whose_connection_ends_leaves_its_attempt_client_gone_retrie
     let lost = handler_process.request(&mut Vec::new());
 
     drop(handler_process);
-    engine.answer(&first);
+    engine.answer(&first, &mut kept);
     let retried = engine.request(&mut kept);
-    engine.answer(&retried);
+    engine.answer(&retried, &mut kept);
     engine.send(&json!({ "jsonrpc": "2.0", "id": "finish", "method": "run.finish", "params": { "run_id": "dropped" } }));
     let finished = engine.reply("finish", &mut kept);
     let exited = engine.finished();

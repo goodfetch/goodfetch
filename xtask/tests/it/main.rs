@@ -45,6 +45,8 @@ mod compiler_cache;
 mod containment;
 #[cfg(unix)]
 mod counts;
+#[cfg(unix)]
+mod cross_compile;
 mod dco;
 mod deny_products;
 mod dependency_direction;

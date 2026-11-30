@@ -964,6 +964,10 @@ _Avoid_: performance budget (for a contract), budget (alone), SLA
 The written record of Goodfetch's quality bar: the rules every change keeps, the limits that fail a merge, the figures that may only improve and the exceptions that expire.
 _Avoid_: constraints file, quality gate (for the record), CONSTRAINTS.md
 
+**Known-failure ratchet**:
+The version-controlled manifest (`ci/known-failures.toml`) that freezes pre-existing failures captured from an owner-authorized diagnostic baseline, each linked to a tracking issue, under a monotonic ratchet enforced by `xtask floor-guard` (removals allowed freely; additions refused without an explicit owner-authorized `Quality-change` trailer) and cleared to zero before `0.1.0` (`xtask release check`).
+_Avoid_: allowlist (for failing tests), xfail list, ignore list
+
 **Quick suite**:
 The tests and checks of Goodfetch that run in-process, on what a change touches or on everything, run after every edit.
 _Avoid_: unit suite, smoke tests, fast tests

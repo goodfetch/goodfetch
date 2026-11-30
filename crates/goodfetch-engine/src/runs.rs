@@ -513,6 +513,9 @@ pub struct Resume {
     /// so its kind's [`Driving::reopen_check`] is not run: a start's
     /// resume, or `run.retry_failed` after one.
     pub redeclared: bool,
+    /// Whether the resumed Run outlives the Connection that resumed it
+    /// (ADR 0102): its start checked that nothing in the program serves it.
+    pub detached: bool,
     /// Third-party Plugins whose changed digest this resume accepts (ADR 0033).
     pub accept_plugin_change: Vec<String>,
     /// Who asked to accept any third-party Plugin digest change on resume,

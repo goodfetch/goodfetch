@@ -44,9 +44,8 @@ if [[ "${1:-}" == in-container ]]; then
   packages=(--workspace)
   [[ $# -eq 0 ]] || packages=()
   for package in "$@"; do packages+=(-p "$package"); done
-  # The Visual Studio 17 manifest's CRT 14.44 (14.44.35220) and the
-  # Windows 11 SDK 10.0.26100 (10.0.26100.18), as read on 2026-11-18.
-  export XWIN_VERSION=17 XWIN_CRT_VERSION=14.44.17.14 XWIN_SDK_VERSION=10.0.26100
+  # shellcheck source=ci/windows/xwin-env.sh
+  source "$root/ci/windows/xwin-env.sh"
   eval "$(cargo xwin env --target "$target")"
   echo "$(wine --version), $(cargo xwin --version), CRT $XWIN_CRT_VERSION, SDK $XWIN_SDK_VERSION"
   status=0

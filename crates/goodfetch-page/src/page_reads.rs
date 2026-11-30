@@ -41,15 +41,16 @@ impl Reads {
     }
 
     /// Calls `function`, a JavaScript function's source, with `argument` in
-    /// the guard's isolated world of the frame `frame`'s document, made or
-    /// found by its name, outside any gesture's turn: the reads engine
-    /// scripts make of a frame, such as live hiding's (ADR 0047). A
-    /// function that throws answers none.
+    /// the guard's isolated world of the frame `frame`'s document, made on
+    /// the frame's first read in that document and kept in [`PageWorlds`]
+    /// until `Page.frameNavigated` or detach, outside any gesture's turn:
+    /// the reads engine scripts make of a frame, such as live hiding's
+    /// (ADR 0047). A function that throws answers none. If Chromium dropped
+    /// the kept context, the world is made again and the read still answers.
     ///
     /// The one way an engine read reaches a frame, so it counts C2's work
-    /// (ADR 0140): each command it sends, and the world it makes, which,
-    /// with no registry of each frame's document yet, it makes on every read
-    /// and so counts as one past its document's first (X10).
+    /// (ADR 0140): each command it sends, each document's world creation,
+    /// and any creation past a document's first.
     ///
     /// # Errors
     ///
@@ -61,14 +62,31 @@ impl Reads {
         argument: Value,
     ) -> Result<Option<Value>, NotTaken> {
         let work = self.cdp.work();
-        for row in [
-            Row::PageReadCommands,
-            Row::PageReadDocumentWorlds,
-            Row::PageReadWorldCreations,
-        ] {
-            work.count(row);
+        let session = self.cdp.session().0.as_str();
+        let worlds = self.cdp.worlds();
+
+        if let (Some(context), _) = worlds.guard(session, frame) {
+            work.count(Row::PageReadCommands);
+            match self
+                .cdp
+                .call_in_world(context, function, argument.clone())
+                .await
+            {
+                Ok(value) => return Ok(value.unwrap_or(None)),
+                Err(not_taken) if not_taken.context_gone() => {
+                    worlds.forget_guard(session, frame, context);
+                }
+                Err(not_taken) => return Err(not_taken),
+            }
         }
+
+        let (_, generation) = worlds.guard(session, frame);
+        work.count(Row::PageReadCommands);
+        work.count(Row::PageReadDocumentWorlds);
         let made = self.cdp.guard_world(frame).await?;
+        if worlds.keep_guard(session, frame, made, generation) {
+            work.count(Row::PageReadWorldCreations);
+        }
         work.count(Row::PageReadCommands);
         Ok(self
             .cdp
@@ -246,12 +264,15 @@ impl Turn {
     /// The context of the guard's world in the page's main frame, the one
     /// the Page keeps, or made and kept now, on first use in its document.
     async fn guard_world(&self) -> Result<i64, Unanswered> {
-        if let Some(context) = self.worlds.guard() {
+        let session = self.cdp.session().0.as_str();
+        let frame = self.cdp.main_frame();
+        let (kept, generation) = self.worlds.guard(session, frame);
+        if let Some(context) = kept {
             return Ok(context);
         }
-        match self.cdp.guard_world(self.cdp.main_frame()).await {
+        match self.cdp.guard_world(frame).await {
             Ok(context) => {
-                self.worlds.keep_guard(context);
+                self.worlds.keep_guard(session, frame, context, generation);
                 Ok(context)
             }
             Err(not_taken) => Err(self.unanswered(&not_taken).await),
@@ -277,7 +298,11 @@ impl Turn {
                 let unanswered = self.unanswered(&not_taken).await;
                 if matches!(unanswered, Unanswered::WorldGone) {
                     // Another command may have made the next document's.
-                    self.worlds.forget_guard(context);
+                    self.worlds.forget_guard(
+                        self.cdp.session().0.as_str(),
+                        self.cdp.main_frame(),
+                        context,
+                    );
                 }
                 Err(unanswered)
             }
@@ -294,3 +319,6 @@ impl Turn {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

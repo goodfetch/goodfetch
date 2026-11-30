@@ -407,8 +407,7 @@ rows! {
     /// `C2.commands`: a CDP command an engine read in a frame sends.
     PageReadCommands => "C2.commands", "page_read", "commands";
     /// `C2.world_creations`: a `Page.createIsolatedWorld` an engine read
-    /// sends past its document's first. The driver keeps no registry of each
-    /// frame's document yet, so every read's creation counts (X10).
+    /// sends past its document's first.
     PageReadWorldCreations => "C2.world_creations", "page_read", "world_creations";
     /// `C2.document_worlds`: a `Page.createIsolatedWorld` an engine read
     /// sends, held per document and frame read.

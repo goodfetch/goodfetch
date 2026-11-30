@@ -1,0 +1,577 @@
+//! Tests for per-frame isolated world caching and invalidation in [`Reads`].
+
+use std::collections::BTreeSet;
+
+use goodfetch_counted_work::Row;
+use serde_json::{Value, json};
+
+use crate::cdp::driver::replay::{self, Played};
+use crate::cdp::{CdpPage, TargetSession};
+use crate::live_run::{Served, played_page};
+
+use super::Reads;
+
+/// Runs `work` beside `connection`, driving `played` with `browser` on each
+/// incoming CDP command.
+async fn drive<T>(
+    played: &mut Played,
+    connection: &mut Served,
+    work: impl Future<Output = T>,
+    browser: &mut FakeBrowser,
+) -> T {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            outcome = &mut work => return outcome,
+            () = &mut *connection => panic!("scripted page connection ended early"),
+            command = played.command() => {
+                let reply = browser.handle(&command);
+                played.send(&[reply]).await;
+            }
+        }
+    }
+}
+
+/// Minimal scripted browser tracking isolated world creations and calls.
+#[derive(Default)]
+struct FakeBrowser {
+    next_context: i64,
+    created: Vec<(String, String)>,
+    called: Vec<(String, i64)>,
+    dropped_contexts: BTreeSet<i64>,
+    runtime_enabled: bool,
+}
+
+impl FakeBrowser {
+    fn handle(&mut self, command: &Value) -> Value {
+        let method = command["method"].as_str().unwrap_or_default();
+        let session = command["sessionId"].as_str().unwrap_or_default().to_owned();
+        match method {
+            "Runtime.enable" => {
+                self.runtime_enabled = true;
+                replay::answer(command, json!({}))
+            }
+            "Page.createIsolatedWorld" => {
+                self.next_context += 1;
+                let frame = command["params"]["frameId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                self.created.push((session, frame));
+                replay::answer(command, json!({ "executionContextId": self.next_context }))
+            }
+            "Runtime.callFunctionOn" => {
+                let context = command["params"]["executionContextId"]
+                    .as_i64()
+                    .expect("executionContextId");
+                self.called.push((session.clone(), context));
+                if self.dropped_contexts.contains(&context) {
+                    json!({
+                        "id": command["id"],
+                        "sessionId": session,
+                        "error": {
+                            "code": -32000,
+                            "message": "Cannot find context with specified id"
+                        }
+                    })
+                } else {
+                    replay::answer(
+                        command,
+                        json!({ "result": { "type": "number", "value": context } }),
+                    )
+                }
+            }
+            _ => replay::answer(command, json!({})),
+        }
+    }
+}
+
+/// Builds a `Page.frameNavigated` event for `frame` on `session`.
+fn frame_navigated(session: &str, frame: &str, url: &str) -> Value {
+    json!({
+        "method": "Page.frameNavigated",
+        "sessionId": session,
+        "params": {
+            "frame": {
+                "id": frame,
+                "loaderId": url,
+                "url": url,
+                "domainAndRegistry": "",
+                "securityOrigin": "http://192.0.2.1",
+                "mimeType": "text/html",
+                "adFrameStatus": { "adFrameType": "none" },
+                "secureContextType": "InsecureScheme",
+                "crossOriginIsolatedContextType": "NotIsolated",
+                "gatedAPIFeatures": [],
+            },
+            "type": "Navigation"
+        }
+    })
+}
+
+/// Builds a `Page.navigatedWithinDocument` event for `frame` on `session`.
+fn navigated_within_document(session: &str, frame: &str, url: &str) -> Value {
+    json!({
+        "method": "Page.navigatedWithinDocument",
+        "sessionId": session,
+        "params": {
+            "frameId": frame,
+            "url": url,
+            "navigationType": "sameDocument"
+        }
+    })
+}
+
+/// Builds a `Page.frameDetached` event for `frame` on `session`.
+fn frame_detached(session: &str, frame: &str) -> Value {
+    json!({
+        "method": "Page.frameDetached",
+        "sessionId": session,
+        "params": {
+            "frameId": frame,
+            "reason": "remove"
+        }
+    })
+}
+
+/// Builds a `Target.detachedFromTarget` event on `parent_session` for `child_session`.
+fn detached_from_target(parent_session: &str, child_session: &str) -> Value {
+    json!({
+        "method": "Target.detachedFromTarget",
+        "sessionId": parent_session,
+        "params": {
+            "sessionId": child_session
+        }
+    })
+}
+
+/// A read creates the frame's isolated world once per document, reuses it
+/// for later reads in the same document, and makes it once more after a
+/// cross-document `Page.frameNavigated`, never calling `Runtime.enable`.
+#[test]
+fn reads_reuse_world_in_document_and_recreate_after_cross_document_navigation() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let mut events = driver.events();
+        let cdp = CdpPage::of(&driver);
+        let reads = Reads::of(cdp.clone());
+        let mut browser = FakeBrowser::default();
+
+        let first = drive(
+            &mut played,
+            &mut connection,
+            reads.in_frame(replay::FRAME, "function(){return 1;}", Value::Null),
+            &mut browser,
+        )
+        .await
+        .expect("first read succeeds");
+        let second = drive(
+            &mut played,
+            &mut connection,
+            reads.in_frame(replay::FRAME, "function(){return 2;}", Value::Null),
+            &mut browser,
+        )
+        .await
+        .expect("second read succeeds");
+
+        assert_eq!(first, Some(json!(1)));
+        assert_eq!(second, Some(json!(1)));
+        assert_eq!(
+            browser.created,
+            vec![(replay::SESSION.to_owned(), replay::FRAME.to_owned())]
+        );
+        assert_eq!(
+            browser.called,
+            vec![
+                (replay::SESSION.to_owned(), 1),
+                (replay::SESSION.to_owned(), 1),
+            ]
+        );
+        assert_eq!(cdp.work().read(Row::PageReadDocumentWorlds), 1);
+        assert_eq!(cdp.work().read(Row::PageReadWorldCreations), 0);
+        assert_eq!(cdp.work().read(Row::PageReadCommands), 3);
+
+        // Cross-document navigation drops the frame's world before handing on the event.
+        played
+            .send(&[frame_navigated(
+                replay::SESSION,
+                replay::FRAME,
+                "http://192.0.2.1/second",
+            )])
+            .await;
+        let received = drive(&mut played, &mut connection, events.next(), &mut browser).await;
+        assert!(received.is_some(), "Page.frameNavigated delivered");
+
+        let third = drive(
+            &mut played,
+            &mut connection,
+            reads.in_frame(replay::FRAME, "function(){return 3;}", Value::Null),
+            &mut browser,
+        )
+        .await
+        .expect("third read succeeds");
+        let fourth = drive(
+            &mut played,
+            &mut connection,
+            reads.in_frame(replay::FRAME, "function(){return 4;}", Value::Null),
+            &mut browser,
+        )
+        .await
+        .expect("fourth read succeeds");
+
+        assert_eq!(third, Some(json!(2)));
+        assert_eq!(fourth, Some(json!(2)));
+        assert_eq!(browser.created.len(), 2, "created: {:?}", browser.created);
+        assert_eq!(
+            browser.called,
+            vec![
+                (replay::SESSION.to_owned(), 1),
+                (replay::SESSION.to_owned(), 1),
+                (replay::SESSION.to_owned(), 2),
+                (replay::SESSION.to_owned(), 2),
+            ]
+        );
+        assert_eq!(cdp.work().read(Row::PageReadDocumentWorlds), 2);
+        assert_eq!(cdp.work().read(Row::PageReadWorldCreations), 0);
+        assert!(
+            !browser.runtime_enabled,
+            "Runtime.enable must never be called"
+        );
+
+        drop((events, reads, cdp, driver, played));
+        connection.await;
+    });
+}
+
+/// A same-document navigation (`Page.navigatedWithinDocument`) keeps the
+/// frame's world so the next read sends no `Page.createIsolatedWorld`.
+#[test]
+fn same_document_navigation_keeps_the_frames_world() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let mut events = driver.events();
+        let cdp = CdpPage::of(&driver);
+        let reads = Reads::of(cdp.clone());
+        let mut browser = FakeBrowser::default();
+
+        let first = drive(
+            &mut played,
+            &mut connection,
+            reads.in_frame(replay::FRAME, "function(){return 1;}", Value::Null),
+            &mut browser,
+        )
+        .await
+        .expect("first read succeeds");
+        assert_eq!(first, Some(json!(1)));
+
+        played
+            .send(&[navigated_within_document(
+                replay::SESSION,
+                replay::FRAME,
+                "http://192.0.2.1/first#section",
+            )])
+            .await;
+        let received = drive(&mut played, &mut connection, events.next(), &mut browser).await;
+        assert!(received.is_some(), "Page.navigatedWithinDocument delivered");
+
+        let second = drive(
+            &mut played,
+            &mut connection,
+            reads.in_frame(replay::FRAME, "function(){return 2;}", Value::Null),
+            &mut browser,
+        )
+        .await
+        .expect("second read succeeds");
+
+        assert_eq!(second, Some(json!(1)));
+        assert_eq!(browser.created.len(), 1);
+        assert_eq!(
+            browser.called,
+            vec![
+                (replay::SESSION.to_owned(), 1),
+                (replay::SESSION.to_owned(), 1),
+            ]
+        );
+
+        drop((events, reads, cdp, driver, played));
+        connection.await;
+    });
+}
+
+/// When Chromium has dropped a kept context (`ContextGone`), the read makes
+/// the world again and still answers, and later reads reuse the new context.
+#[test]
+fn dropped_context_recreates_the_world_and_still_answers() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let cdp = CdpPage::of(&driver);
+        let reads = Reads::of(cdp.clone());
+        let mut browser = FakeBrowser::default();
+
+        let first = drive(
+            &mut played,
+            &mut connection,
+            reads.in_frame(replay::FRAME, "function(){return 1;}", Value::Null),
+            &mut browser,
+        )
+        .await
+        .expect("first read succeeds");
+        assert_eq!(first, Some(json!(1)));
+
+        // Simulate Chromium dropping execution context 1 without a navigation event.
+        browser.dropped_contexts.insert(1);
+
+        let second = drive(
+            &mut played,
+            &mut connection,
+            reads.in_frame(replay::FRAME, "function(){return 2;}", Value::Null),
+            &mut browser,
+        )
+        .await
+        .expect("second read recreates world and answers");
+        assert_eq!(second, Some(json!(2)));
+
+        let third = drive(
+            &mut played,
+            &mut connection,
+            reads.in_frame(replay::FRAME, "function(){return 3;}", Value::Null),
+            &mut browser,
+        )
+        .await
+        .expect("third read reuses recreated world");
+        assert_eq!(third, Some(json!(2)));
+
+        assert_eq!(browser.created.len(), 2);
+        assert_eq!(
+            browser.called,
+            vec![
+                (replay::SESSION.to_owned(), 1),
+                (replay::SESSION.to_owned(), 1), // failed with ContextGone
+                (replay::SESSION.to_owned(), 2), // retried in recreated world
+                (replay::SESSION.to_owned(), 2), // reused on third read
+            ]
+        );
+        // Recreating a dropped world within the same document counts as past the document's first.
+        assert_eq!(cdp.work().read(Row::PageReadDocumentWorlds), 2);
+        assert_eq!(cdp.work().read(Row::PageReadWorldCreations), 1);
+
+        drop((reads, cdp, driver, played));
+        connection.await;
+    });
+}
+
+/// Test harness bundling the played connection and scripted browser.
+struct Harness {
+    played: Played,
+    connection: Served,
+    browser: FakeBrowser,
+}
+
+impl Harness {
+    fn new() -> (crate::cdp::driver::PageDriver, Self) {
+        let (driver, played, connection) = played_page();
+        (
+            driver,
+            Self {
+                played,
+                connection,
+                browser: FakeBrowser::default(),
+            },
+        )
+    }
+
+    async fn read(&mut self, reads: &Reads, frame: &str) -> Option<Value> {
+        drive(
+            &mut self.played,
+            &mut self.connection,
+            reads.in_frame(frame, "function(){return 1;}", Value::Null),
+            &mut self.browser,
+        )
+        .await
+        .expect("read succeeds")
+    }
+
+    async fn deliver(&mut self, event: Value, sub: &mut goodfetch_cdp::Subscription) {
+        self.played.send(&[event]).await;
+        assert!(
+            drive(
+                &mut self.played,
+                &mut self.connection,
+                sub.next(),
+                &mut self.browser
+            )
+            .await
+            .is_some()
+        );
+    }
+
+    async fn finish(self) {
+        drop(self.played);
+        self.connection.await;
+    }
+}
+
+/// Out-of-process frames each hold their own isolated world in the registry:
+/// navigating or detaching one drops only its own world without touching the
+/// main frame or sibling out-of-process frames.
+#[test]
+fn out_of_process_frames_each_hold_their_own_world_and_drop_independently() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut harness) = Harness::new();
+        let mut page_events = driver.events();
+        let first_child = driver.on_child(TargetSession("oopif-first".to_owned()));
+        let second_child = driver.on_child(TargetSession("oopif-second".to_owned()));
+        let mut first_child_events = first_child.events();
+
+        let main_reads = Reads::of(CdpPage::of(&driver));
+        let first_reads = Reads::of(CdpPage::of(&first_child));
+        let second_reads = Reads::of(CdpPage::of(&second_child));
+
+        // First read in each frame creates its own world: 1 (main), 2 (first), 3 (second).
+        assert_eq!(
+            harness.read(&main_reads, replay::FRAME).await,
+            Some(json!(1))
+        );
+        assert_eq!(
+            harness.read(&first_reads, "frame-first").await,
+            Some(json!(2))
+        );
+        assert_eq!(
+            harness.read(&second_reads, "frame-second").await,
+            Some(json!(3))
+        );
+        assert_eq!(harness.browser.created.len(), 3);
+
+        // Second read in each reuses its own world with no new creations.
+        assert_eq!(
+            harness.read(&main_reads, replay::FRAME).await,
+            Some(json!(1))
+        );
+        assert_eq!(
+            harness.read(&first_reads, "frame-first").await,
+            Some(json!(2))
+        );
+        assert_eq!(
+            harness.read(&second_reads, "frame-second").await,
+            Some(json!(3))
+        );
+        assert_eq!(harness.browser.created.len(), 3);
+
+        // Navigate first child: only it recreates its world (4); main (1) and second (3) stay.
+        let nav = frame_navigated("oopif-first", "frame-first", "http://192.0.2.1/next");
+        harness.deliver(nav, &mut first_child_events).await;
+        assert_eq!(
+            harness.read(&first_reads, "frame-first").await,
+            Some(json!(4))
+        );
+        assert_eq!(
+            harness.read(&main_reads, replay::FRAME).await,
+            Some(json!(1))
+        );
+        assert_eq!(
+            harness.read(&second_reads, "frame-second").await,
+            Some(json!(3))
+        );
+        assert_eq!(harness.browser.created.len(), 4);
+
+        // Detach second child target: only its entry is dropped; main (1) and first (4) stay.
+        let detach = detached_from_target(replay::SESSION, "oopif-second");
+        harness.deliver(detach, &mut page_events).await;
+        assert_eq!(
+            driver.worlds().guard("oopif-second", "frame-second").0,
+            None
+        );
+        assert_eq!(
+            driver.worlds().guard(replay::SESSION, replay::FRAME).0,
+            Some(1)
+        );
+        assert_eq!(
+            driver.worlds().guard("oopif-first", "frame-first").0,
+            Some(4)
+        );
+
+        drop((
+            first_child_events,
+            page_events,
+            main_reads,
+            first_reads,
+            second_reads,
+            first_child,
+            second_child,
+            driver,
+        ));
+        harness.finish().await;
+    });
+}
+
+/// Detaching an in-process subframe (`Page.frameDetached`) drops only that
+/// subframe's world while keeping the main frame's world intact.
+#[test]
+fn in_process_subframe_detach_drops_only_that_subframes_world() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let mut events = driver.events();
+        let reads = Reads::of(CdpPage::of(&driver));
+        let mut browser = FakeBrowser::default();
+
+        assert_eq!(
+            drive(
+                &mut played,
+                &mut connection,
+                reads.in_frame(replay::FRAME, "function(){return 1;}", Value::Null),
+                &mut browser,
+            )
+            .await
+            .expect("main read"),
+            Some(json!(1))
+        );
+        assert_eq!(
+            drive(
+                &mut played,
+                &mut connection,
+                reads.in_frame("subframe-1", "function(){return 1;}", Value::Null),
+                &mut browser,
+            )
+            .await
+            .expect("subframe read"),
+            Some(json!(2))
+        );
+
+        played
+            .send(&[frame_detached(replay::SESSION, "subframe-1")])
+            .await;
+        assert!(
+            drive(&mut played, &mut connection, events.next(), &mut browser)
+                .await
+                .is_some()
+        );
+
+        assert_eq!(driver.worlds().guard(replay::SESSION, "subframe-1").0, None);
+        assert_eq!(
+            driver.worlds().guard(replay::SESSION, replay::FRAME).0,
+            Some(1)
+        );
+        // Main frame read still reuses context 1 with no new world creation.
+        assert_eq!(
+            drive(
+                &mut played,
+                &mut connection,
+                reads.in_frame(replay::FRAME, "function(){return 2;}", Value::Null),
+                &mut browser,
+            )
+            .await
+            .expect("main read after subframe detach"),
+            Some(json!(1))
+        );
+        assert_eq!(browser.created.len(), 2);
+
+        drop((events, reads, driver, played));
+        connection.await;
+    });
+}

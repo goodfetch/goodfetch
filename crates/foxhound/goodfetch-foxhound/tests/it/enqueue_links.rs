@@ -475,3 +475,96 @@ fn enqueue_links_resolves_against_the_documents_base_url(
         (&json!("finished"), expected, &json!([]))
     );
 }
+
+/// On a forced `http` tier, composed locators with non-empty `steps` are never
+/// silently stripped down to their root selector: `locator.wait_for`,
+/// `locator.wait_for_count`, `crawl_request.links`, and
+/// `crawl_request.enqueue_links` all refuse with `browser_required`, and an
+/// invalid regex in `steps` fails immediately with `pattern_unsupported` (#2329).
+///
+/// Covers: operation:locator.wait_for, operation:locator.wait_for_count, operation:crawl_request.links, operation:crawl_request.enqueue_links, error:browser_required, error:pattern_unsupported
+#[test]
+fn composed_locators_refuse_on_forced_http_tier_instead_of_dropping_steps() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let seeds = [json!({ "url": proving_ground.url("links.test", "/answers/"), "label": "index" })];
+    let mut engine = crate::site::engine_on(&env, &proving_ground);
+
+    let mut codes = Vec::new();
+    let report = crawl_declaring(
+        &mut engine,
+        "composed-http-refusal",
+        &seeds,
+        &json!({ "index": {}, "page": {} }),
+        &served(&proving_ground, &["links.test"]),
+        &mut |inside: &mut Inside<'_>, handle: &Value| {
+            let composed = json!({
+                "page_id": handle["page_id"],
+                "selector": "a",
+                "steps": [{ "kind": "filter", "has_text": "First" }],
+            });
+            let bad_regex = json!({
+                "page_id": handle["page_id"],
+                "selector": "a",
+                "steps": [{ "kind": "filter", "has_text": { "pattern": "(?=First)" } }],
+            });
+            let calls = [
+                ("locator.wait_for", json!({ "locator": composed })),
+                (
+                    "locator.wait_for_count",
+                    json!({ "locator": composed, "count": { "min": 1 } }),
+                ),
+                (
+                    "crawl_request.links",
+                    json!({
+                        "run_id": handle["run_id"],
+                        "crawl_request_id": handle["crawl_request"]["id"],
+                        "lease_epoch": handle["lease_epoch"],
+                        "locator": composed,
+                    }),
+                ),
+                (
+                    "crawl_request.enqueue_links",
+                    json!({
+                        "run_id": handle["run_id"],
+                        "crawl_request_id": handle["crawl_request"]["id"],
+                        "lease_epoch": handle["lease_epoch"],
+                        "locator": composed,
+                        "label": "page",
+                    }),
+                ),
+                ("locator.wait_for", json!({ "locator": bad_regex })),
+                (
+                    "crawl_request.links",
+                    json!({
+                        "run_id": handle["run_id"],
+                        "crawl_request_id": handle["crawl_request"]["id"],
+                        "lease_epoch": handle["lease_epoch"],
+                        "locator": bad_regex,
+                    }),
+                ),
+            ];
+            for (method, params) in calls {
+                let reply = inside.call(method, &params);
+                codes.push(reply["error"]["data"]["code"].clone());
+            }
+            json!({ "result": { "records": [] } })
+        },
+    );
+    assert!(engine.finished());
+
+    assert_eq!(
+        (&report["result"]["lifecycle"], codes),
+        (
+            &json!("finished"),
+            vec![
+                json!("browser_required"),
+                json!("browser_required"),
+                json!("browser_required"),
+                json!("browser_required"),
+                json!("pattern_unsupported"),
+                json!("pattern_unsupported"),
+            ]
+        )
+    );
+}

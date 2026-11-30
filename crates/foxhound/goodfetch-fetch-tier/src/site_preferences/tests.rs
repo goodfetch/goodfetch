@@ -1,0 +1,289 @@
+//! Cancel-safety tests for [`SitePreferences::read_robots_txt`] through its
+//! public interface.
+
+use std::future::Future;
+use std::pin::pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
+
+use goodfetch_engine::clock::Clock;
+use goodfetch_engine::entropy::Entropy;
+use goodfetch_engine::home::{Home, RunStateLocation};
+use goodfetch_engine::politeness::PolitenessOptions;
+use goodfetch_engine::robots_txt::{Answer, Copied, Copies, Fetch, Fetched};
+use goodfetch_engine::run_state::RunStateOptions;
+use goodfetch_engine::runs::RunParts;
+use goodfetch_engine::secrets::Keychain;
+use goodfetch_engine::tasks::BlockingPolicy;
+use goodfetch_engine::transport::{self, Network};
+use goodfetch_engine::{
+    CallContext, CallError, Channel, Composition, Contribution, Dependencies, Engine, Handler,
+    Identity,
+};
+use goodfetch_protocol::catalog::{
+    Operation, OperationClass, OperationKind, PROTOCOL_VERSION, Product, Reach, Stability,
+    schema_of,
+};
+use goodfetch_protocol::connection::ProductVersion;
+use goodfetch_protocol::home::RUN_TRACE_PROVENANCE;
+use goodfetch_protocol::run::RunId;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+use url::Url;
+
+use super::{RobotsTxtCopies, SitePreferences};
+
+static CAPTURE_RUN: Operation = Operation {
+    name: "test.capture_run",
+    description: "Test-only run capture",
+    class: OperationClass::Read,
+    kind: OperationKind::RoundTrip,
+    reach: Reach::AllSurfaces,
+    params: schema_of::<Value>,
+    result: schema_of::<Value>,
+    events: &[],
+    cancellable: true,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: PROTOCOL_VERSION,
+};
+
+struct LiveRun {
+    parts: RunParts,
+    _env: goodfetch_test_support::TestEnv,
+    writer: goodfetch_engine::transport::ConnectionWriter,
+    lines: tokio::io::Lines<tokio::io::BufReader<goodfetch_engine::transport::ConnectionReader>>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl LiveRun {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture runs an in-memory engine task on the test runtime"
+    )]
+    #[expect(
+        clippy::disallowed_types,
+        reason = "test fixture captures RunParts once across a oneshot channel"
+    )]
+    async fn start() -> Self {
+        let env = goodfetch_test_support::TestEnv::new();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let slot = Arc::new(std::sync::Mutex::new(Some(tx)));
+        let capture = Contribution::new("test").with_handler(Handler::new(
+            &CAPTURE_RUN,
+            move |_: Value, context: CallContext| {
+                let slot = Arc::clone(&slot);
+                async move {
+                    let parts = context
+                        .runs()
+                        .live(RunId::parse("cancel-run").unwrap())
+                        .await
+                        .expect("live run");
+                    if let Some(tx) = slot.lock().unwrap().take() {
+                        let _ = tx.send(parts);
+                    }
+                    Ok::<Value, CallError>(json!({ "ok": true }))
+                }
+            },
+        ));
+        let identity = Identity {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse("1.4.0").unwrap(),
+            channel: Channel::CratesIo,
+        };
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(capture);
+        let engine = Engine::new(identity, &composition).unwrap();
+        let dependencies = Dependencies {
+            environment: std::collections::BTreeMap::new(),
+            keychain: Keychain::absent(),
+            home: Home::new(env.home().to_path_buf()),
+            clock: Clock::system(),
+            entropy: Entropy::seeded(1),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: PolitenessOptions::default(),
+        };
+        let (network, dialer) = transport::in_memory();
+        let server = tokio::spawn(async move {
+            engine
+                .run_attached(Network::InMemory(network), dependencies)
+                .await
+                .unwrap();
+        });
+
+        let (reader, mut writer) = dialer.connect().await.unwrap().split();
+        let mut lines = tokio::io::BufReader::new(reader).lines();
+        for msg in [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "hello",
+                "params": {
+                    "protocol_version": "0.1",
+                    "surface": "rust",
+                    "needs": "foxhound",
+                    "product_version": "1.4.0",
+                },
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "run.start",
+                "params": { "run_id": "cancel-run" },
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "test.capture_run",
+                "params": {},
+            }),
+        ] {
+            let mut bytes = serde_json::to_vec(&msg).unwrap();
+            bytes.push(b'\n');
+            writer.write_all(&bytes).await.unwrap();
+            writer.flush().await.unwrap();
+            let line = lines.next_line().await.unwrap().unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert!(reply.get("result").is_some(), "{reply}");
+        }
+        let parts = rx.await.unwrap();
+        Self {
+            parts,
+            _env: env,
+            writer,
+            lines,
+            server,
+        }
+    }
+
+    async fn finish(mut self) {
+        drop(self.parts);
+        let mut bytes = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "run.finish",
+            "params": { "run_id": "cancel-run" },
+        }))
+        .unwrap();
+        bytes.push(b'\n');
+        self.writer.write_all(&bytes).await.unwrap();
+        self.writer.flush().await.unwrap();
+        let line = self.lines.next_line().await.unwrap().unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert!(reply.get("result").is_some(), "{reply}");
+        drop(self.writer);
+        drop(self.lines);
+        self.server.await.unwrap();
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test reads the Run's Provenance file to verify written entries"
+)]
+fn robots_txt_provenance_count(run_folder: &std::path::Path) -> usize {
+    let path = run_folder.join(RUN_TRACE_PROVENANCE);
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return 0;
+    };
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| entry["action"] == json!("robots_txt"))
+        .count()
+}
+
+/// A [`Copies`] double whose [`Copies::copy`] resolves synchronously on the
+/// first poll to `Fetched::Unavailable`, so a single poll of
+/// [`SitePreferences::read_robots_txt`] advances directly into
+/// `trace.provenance(...).await`.
+#[derive(Debug)]
+struct ReadyUnavailable;
+
+impl Copies for ReadyUnavailable {
+    fn copy<'a>(&'a self, _location: &'a Url, _fetch: Fetch<'a>) -> Copied<'a> {
+        Box::pin(std::future::ready(Arc::new(Fetched::Unavailable(
+            "still redirecting after the 5-redirect limit".to_owned(),
+        ))))
+    }
+}
+
+/// Dropping [`SitePreferences::read_robots_txt`] while its `unavailable`
+/// Provenance write is still pending unmarks the origin so a subsequent read
+/// still records it, whereas a completed read keeps the origin marked and
+/// avoids duplicates.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives a single poll and drop on the test runtime"
+)]
+#[tokio::test]
+async fn dropping_read_robots_txt_mid_provenance_unmarks_origin_for_next_read() {
+    let live = LiveRun::start().await;
+    assert!(live.parts.trace.logs_provenance());
+    let preferences = SitePreferences::of(live.parts.identity.settings().unwrap().resolved());
+    let copies = RobotsTxtCopies::of(&live.parts.identity, &live.parts.own_robots_txt);
+    copies.share(|| Arc::new(ReadyUnavailable));
+    let url = Url::parse("https://redirecting.example.test/page").unwrap();
+
+    // Poll once: `ReadyUnavailable` resolves immediately, `read_robots_txt`
+    // marks the origin and suspends inside `trace.provenance(...).await`.
+    // Dropping the future then must unmark the origin.
+    {
+        let mut first =
+            pin!(
+                preferences.read_robots_txt(&copies, &live.parts.trace, &url, |_| async {
+                    Answer::Response {
+                        status: 302,
+                        body: Vec::new(),
+                    }
+                },)
+            );
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            matches!(first.as_mut().poll(&mut cx), Poll::Pending),
+            "first poll should suspend inside trace.provenance"
+        );
+    }
+
+    // Flush the trace writer actor in FIFO order before checking the file.
+    live.parts
+        .trace
+        .provenance(json!({ "action": "after_drop" }))
+        .await
+        .unwrap();
+    let count_after_drop = robots_txt_provenance_count(live.parts.identity.folder());
+
+    // A second read must still record the unavailable Provenance entry because
+    // dropping the first future unmarked the origin.
+    let second = preferences
+        .read_robots_txt(&copies, &live.parts.trace, &url, |_| async {
+            Answer::Response {
+                status: 302,
+                body: Vec::new(),
+            }
+        })
+        .await;
+    assert!(second.is_some());
+    let count_after_second = robots_txt_provenance_count(live.parts.identity.folder());
+    assert_eq!(count_after_second, count_after_drop + 1);
+
+    // Once the second read completes, the origin stays marked so a third read
+    // does not write another duplicate entry.
+    let third = preferences
+        .read_robots_txt(&copies, &live.parts.trace, &url, |_| async {
+            Answer::Response {
+                status: 302,
+                body: Vec::new(),
+            }
+        })
+        .await;
+    assert!(third.is_some());
+    let count_after_third = robots_txt_provenance_count(live.parts.identity.folder());
+    assert_eq!(count_after_third, count_after_second);
+
+    live.finish().await;
+}

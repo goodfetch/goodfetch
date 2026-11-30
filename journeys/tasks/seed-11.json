@@ -477,6 +477,14 @@
       "start_url": "http://33.actionability.test/"
     },
     {
+      "description": "Click the first list item whose text contains Second once.",
+      "digest": "959277c93c0ad7535cf039dc7a191f5acb399325b3976ee462640285b542083e",
+      "family": "actionability",
+      "id": "actionability/34",
+      "kind": "act",
+      "start_url": "http://34.actionability.test/"
+    },
+    {
       "description": "Click the link Detail, which changes the page's route without loading a new page.",
       "digest": "5ed39e416fa3db774aa67169844d8289e217871c496122522f5b0df3174928c3",
       "family": "navigation",

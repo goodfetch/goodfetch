@@ -742,7 +742,6 @@ fn answer(
     match (ending, outcome) {
         (Some(Ending::Skipped(message)), _) => call.answer(
             serde_json::to_value(CrawlRequestHandled {
-                records: Vec::new(),
                 skipped: Some(HandlerSkip { message }),
                 expected_records: None,
             })

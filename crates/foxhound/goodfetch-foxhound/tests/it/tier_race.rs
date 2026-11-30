@@ -163,7 +163,7 @@ fn browser_fetch_that_passes_first_wins_and_its_navigation_is_cancelled_both_cou
                 inside.enqueue(handle, &next, "list", None);
             }
             seen.push((url, handle["tier"].clone()));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let ended = outcomes(&mut engine, "won-by-fetch");
@@ -276,7 +276,7 @@ fn under_learned_a_race_of_a_label_on_http_sends_its_first_request_from_the_tran
                 inside.enqueue(handle, &held, "list", None);
             }
             seen.push((url, handle["tier"].clone()));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let ended = outcomes(&mut engine, "raced-from-transport");
@@ -390,7 +390,7 @@ fn a_navigation_wins_when_browser_fetch_fails_the_page_check() {
                 inside.enqueue(handle, &blog, "blog", None);
             }
             seen.push((url, handle["tier"].clone()));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let ended = outcomes(&mut engine, "won-by-navigation");
@@ -465,10 +465,10 @@ fn race_escalating(
         &mut |inside: &mut Inside<'_>, handle: &Value| {
             if handle["crawl_request"]["url"] == learn.as_str() {
                 inside.enqueue(handle, &blog, "blog", None);
-                return json!({ "result": { "records": [] } });
+                return json!({ "result": {} });
             }
             if handle["crawl_request"]["label"] != "blog" {
-                return json!({ "result": { "records": [] } });
+                return json!({ "result": {} });
             }
             let tier = handle["tier"].as_str().unwrap().to_owned();
             let enqueued =
@@ -503,7 +503,8 @@ fn race_escalating(
             if fails_in_browser && tier == "browser" {
                 json!({ "error": { "code": -32003, "message": "my bug", "data": { "code": "handler_failed", "retryable": false } } })
             } else {
-                json!({ "result": { "records": [{ "dataset": "pages", "data": { "tier": tier } }] } })
+                inside.push(handle, "pages", json!({ "tier": tier }));
+                json!({ "result": {} })
             }
         },
     );
@@ -698,7 +699,7 @@ fn an_attempt_aborted_while_its_races_browser_fetch_page_is_handled_leaves_no_pa
             &mut |_| None,
         );
         engine.send(&json!({
-            "jsonrpc": "2.0", "id": message["id"], "result": { "records": [] },
+            "jsonrpc": "2.0", "id": message["id"], "result": {},
         }));
     };
     let aborted = engine.call(
@@ -809,7 +810,7 @@ fn a_saved_identity_pool_sends_from_the_browser_on_proving_ground_and_refuses_tr
                 handle["crawl_request"]["url"].as_str().unwrap().to_owned(),
                 handle["tier"].clone(),
             ));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());

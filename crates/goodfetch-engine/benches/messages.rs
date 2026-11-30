@@ -6,10 +6,12 @@
 //! asks of them. Each outcome the path has is in it: small params
 //! (`engine.info`), large params (a `route.fulfill` body), and a Plugin's
 //! messages and events: a call whose handler sends the program a handler
-//! request (`plugin_record.handle`), reads a large Record from its reply,
-//! publishes an event and logs a line. The Plugin's entries are stand-ins
-//! of this file, shaped as a crawl's are: the engine names none of
-//! Foxhound's (ADR 0099). A body stored in a Run and read back by
+//! request (`plugin_record.handle`), receives a large Record via
+//! `plugin_record.push` (shaped as `crawl_request.push`), reads the empty
+//! reply to `plugin_record.handle`, publishes an event and logs a line. The
+//! Plugin's entries are stand-ins of this file, shaped as a crawl's are: the
+//! engine names none of Foxhound's (ADR 0099). A body stored in a Run and read
+//! back by
 //! `page.body` under the Client's credits sends its `$/chunk`s too, and
 //! `run.finish` ends its Run while the Client still reads its events. The
 //! scenario runs on either carriage (ADR 0049): an Attached engine's
@@ -113,12 +115,13 @@ pub(crate) const SMALL_PARAMS: Traffic = Traffic {
     bodies: 0,
 };
 
-/// [`MESSAGES`] messages of large params: half of them calls with a large
-/// body, half a Plugin's calls and replies with a large Record.
+/// [`MESSAGES`] messages of large params: calls with a large body and a
+/// Plugin's calls, `plugin_record.push` requests carrying a large Record, and
+/// empty handler replies (`large + 3 * plugin == MESSAGES`).
 pub(crate) const LARGE_PARAMS: Traffic = Traffic {
     small: 0,
-    large: MESSAGES / 2,
-    plugin: MESSAGES / 4,
+    large: MESSAGES - 3 * (MESSAGES / 5),
+    plugin: MESSAGES / 5,
     bodies: 0,
 };
 
@@ -129,8 +132,9 @@ pub(crate) struct Traffic {
     pub(crate) small: usize,
     /// `route.fulfill` calls with a large body.
     pub(crate) large: usize,
-    /// Calls that each send a handler request, read its reply with a large
-    /// Record, publish an event and log a line: two messages in each.
+    /// Calls that each send a handler request, receive a `plugin_record.push`
+    /// carrying a large Record and an empty reply, publish an event and log a
+    /// line: three messages in each.
     pub(crate) plugin: usize,
     /// Bodies, each stored in a Run of its own by a call, then read by
     /// `page.body` under one `$/credit` for its [`BODY_CHUNKS`] chunks, and
@@ -147,14 +151,14 @@ impl Traffic {
 
     /// The messages the Client sends, what opens and ends the run included.
     pub(crate) const fn incoming(self) -> usize {
-        Self::OPENING + self.small + self.large + 2 * self.plugin + 4 * self.bodies + Self::CLOSING
+        Self::OPENING + self.small + self.large + 3 * self.plugin + 4 * self.bodies + Self::CLOSING
     }
 
-    /// The requests among them: `hello`, `events.subscribe` and each call,
-    /// every one with params; a `$/credit` and a reply to a handler request
-    /// are none.
+    /// The requests among them: `hello`, `events.subscribe` and each call
+    /// (including `plugin_record.push`), every one with params; a `$/credit`
+    /// and a reply to a handler request are none.
     pub(crate) const fn requests(self) -> usize {
-        2 + self.small + self.large + self.plugin + 3 * self.bodies
+        2 + self.small + self.large + 2 * self.plugin + 3 * self.bodies
     }
 
     /// The answers the Client waits for before it ends the subscription:
@@ -169,6 +173,11 @@ impl Traffic {
     /// [`Self::bodies`] past its store's.
     const fn first_body(self) -> usize {
         2 + self.small + self.large + self.plugin
+    }
+
+    /// The ID of the first `plugin_record.push` call, past all body calls.
+    const fn first_push(self) -> usize {
+        self.first_body() + 3 * self.bodies
     }
 }
 
@@ -335,12 +344,36 @@ const PLUGIN_HANDLE: HandlerRequest = HandlerRequest {
     arrived_in: PROTOCOL_VERSION,
 };
 
-/// What the program's handler answers: the Records it pushed, or its skip.
+/// The Plugin's push call, shaped as `crawl_request.push` is: takes a
+/// large Record in its params.
+const PLUGIN_PUSH: Operation = Operation {
+    name: "plugin_record.push",
+    description: "Accepts pushed Records for an attempt.",
+    ..PLUGIN_CALL
+};
+
+/// What `plugin_record.push` takes: shaped as `crawl_request.push`'s params.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PushParams {
+    #[expect(dead_code, reason = "read off the wire, as a push's run ID is")]
+    run_id: String,
+    #[expect(dead_code, reason = "read off the wire, as a push's work item ID is")]
+    crawl_request_id: String,
+    #[expect(dead_code, reason = "read off the wire, as a push's lease epoch is")]
+    lease_epoch: u64,
+    #[expect(
+        dead_code,
+        reason = "read off the wire, as a pushed Record's Dataset is"
+    )]
+    dataset: String,
+    records: Vec<Value>,
+}
+
+/// What the program's handler answers: empty, or its skip.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Handled {
-    #[serde(default)]
-    records: Vec<Pushed>,
     #[serde(default)]
     #[expect(
         dead_code,
@@ -349,26 +382,17 @@ struct Handled {
     skipped: Option<Value>,
 }
 
-/// One Record a handler pushed into a Dataset.
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Pushed {
-    #[expect(
-        dead_code,
-        reason = "read off the wire, as a pushed Record's Dataset is"
-    )]
-    dataset: String,
-    #[expect(dead_code, reason = "read off the wire, as a pushed Record's data is")]
-    data: Value,
+/// Accepts pushed Records, as `crawl_request.push` does.
+async fn plugin_push(params: PushParams, _context: CallContext) -> Result<Value, CallError> {
+    Ok(json!({ "pushed": params.records.len() }))
 }
 
-/// A call of a Plugin: its handler request, the Record its reply carries,
-/// its event and its log line.
+/// A call of a Plugin: its handler request, its event and its log line.
 async fn plugin_call(params: Value, context: CallContext) -> Result<Value, CallError> {
     let failed = |error: goodfetch_engine::client::ClientRequestError| {
         CallError::protocol(ProtocolFailure::InternalError, error.to_string())
     };
-    let handled: Handled = context
+    let _handled: Handled = context
         .client()
         .send(&PLUGIN_HANDLE, &params)
         .await
@@ -376,13 +400,12 @@ async fn plugin_call(params: Value, context: CallContext) -> Result<Value, CallE
         .answer()
         .await
         .map_err(failed)?;
-    let records = handled.records.len();
     context
         .events()
-        .publish(&RUN_CHECKPOINTING, None, &json!({ "records": records }))
+        .publish(&RUN_CHECKPOINTING, None, &json!({ "records": 1 }))
         .await;
-    tracing::info!(records, "a Plugin's call was handled");
-    Ok(json!({ "records": records }))
+    tracing::info!(records = 1, "a Plugin's call was handled");
+    Ok(json!({ "records": 1 }))
 }
 
 /// The Plugin's call that keeps a page body, as a crawl's fetch does: it
@@ -525,6 +548,7 @@ fn composition(plant: Option<Plant>) -> Composition {
     let stand_ins = Contribution::new("b3-stand-ins")
         .with_handler(Handler::new(&ROUTE_FULFILL, fulfill))
         .with_handler(Handler::new(&PLUGIN_CALL, plugin_call))
+        .with_handler(Handler::new(&PLUGIN_PUSH, plugin_push))
         .with_handler(Handler::new(&PLUGIN_STORE_BODY, store_body))
         .with_handler(Handler::new(&STAND_IN_RUN_RECORDS, stand_in_run_records).streaming())
         .with_http_records_operation(&STAND_IN_RUN_RECORDS);
@@ -653,10 +677,11 @@ fn body_lines(traffic: Traffic, id: usize, result: &Value) -> Option<Vec<u8>> {
     })
 }
 
-/// The reply to the handler request `id`: a large Record.
-fn handled_line(id: usize, text: &str) -> Vec<u8> {
+/// The `plugin_record.push` carrying a large Record followed by the empty
+/// reply to the handler request `handle_id`.
+fn push_and_handled_lines(push_id: usize, handle_id: usize, text: &str) -> Vec<u8> {
     format!(
-        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"records\":[{{\"dataset\":\"default\",\"data\":{{\"url\":\"https://example.test/\",\"text\":\"{text}\"}}}}]}}}}\n"
+        "{{\"jsonrpc\":\"2.0\",\"id\":{push_id},\"method\":\"plugin_record.push\",\"params\":{{\"run_id\":\"b3-run\",\"crawl_request_id\":\"req-{handle_id}\",\"lease_epoch\":1,\"dataset\":\"default\",\"records\":[{{\"url\":\"https://example.test/\",\"text\":\"{text}\"}}]}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":{handle_id},\"result\":{{}}}}\n"
     )
     .into_bytes()
 }
@@ -1008,7 +1033,11 @@ async fn client(
             } else if start.contains(r#""method":"$/log""#) {
                 sent.log_lines += 1;
             } else if start.contains(r#""method":"plugin_record.handle""#) {
-                reply(&replies, handled_line(sent.handler_requests, &text));
+                let push_id = traffic.first_push() + sent.handler_requests;
+                reply(
+                    &replies,
+                    push_and_handled_lines(push_id, sent.handler_requests, &text),
+                );
                 sent.handler_requests += 1;
             // Only a run that stores bodies looks for their chunks, so the
             // Valgrind targets' Client does what it did before them.

@@ -331,7 +331,7 @@ fn served_counting(connection: &mut Connection, id: i64) -> Result<(Value, usize
         }
         if is(&message, CRAWL_REQUEST_HANDLE) {
             handled += 1;
-            connection.reply(&message["id"], &json!({ "records": [] }))?;
+            connection.reply(&message["id"], &json!({}))?;
         }
     }
 }

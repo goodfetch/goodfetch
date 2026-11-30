@@ -215,7 +215,7 @@ pub const DATASET_KEY_INVALID: ErrorCodeDefinition = ErrorCodeDefinition {
 /// A Record that does not hold for its Dataset (ADRs 0082 and 0103).
 pub const RECORD_INVALID: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "record_invalid",
-    description: "A Record is no JSON object, has a top-level field whose name starts with `#` (reserved for the engine), fails its Dataset's JSON Schema, or lacks a field of its Dataset's key, so it was not staged. The details name the Dataset and each such Record by its position, from 0, among the Records pushed together, or the first such Record by its position among those of the handler's answer, with each of its issues by its path, a JSON Pointer into the Record. An SDK reading `run.records` raises it too when its native parser rejects a Record the engine committed, naming that Record by its `number` and ending the read. Caught in the handler, the attempt keeps its other outputs; escaping it, the request ends `failed` and is not retried, since the same Record fails the same way.",
+    description: "A Record is no JSON object, has a top-level field whose name starts with `#` (reserved for the engine), fails its Dataset's JSON Schema, or lacks a field of its Dataset's key, so it was not staged. The details name the Dataset and each such Record by its position, from 0, among the Records pushed together, with each of its issues by its path, a JSON Pointer into the Record. An SDK reading `run.records` raises it too when its native parser rejects a Record the engine committed, naming that Record by its `number` and ending the read. Caught in the handler, the attempt keeps its other outputs; escaping it, the request ends `failed` and is not retried, since the same Record fails the same way.",
     group: ErrorGroup::Program,
     retryable: false,
     exit_code: None,
@@ -297,7 +297,7 @@ pub struct RecordInvalidDetails {
     pub records: Vec<InvalidRecord>,
     /// The Record's number in its Dataset when an SDK reading it from
     /// `run.records` could not parse it, which `records` then holds at
-    /// position 0; absent when a push or a handler's answer is refused.
+    /// position 0; absent when a push is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub number: Option<u64>,
@@ -307,8 +307,7 @@ pub struct RecordInvalidDetails {
 /// names it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct InvalidRecord {
-    /// Its position, from 0, among the Records pushed together, or among
-    /// those of the handler's answer.
+    /// Its position, from 0, among the Records pushed together.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub position: u64,
     /// Each way it does not hold, at least one.

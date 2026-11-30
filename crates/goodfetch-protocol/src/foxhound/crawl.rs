@@ -480,24 +480,22 @@ pub struct HandlerSkip {
     pub message: String,
 }
 
-/// What a handler answers once its attempt returned: the outputs it staged,
-/// which commit once, under the attempt's lease (ADR 0003), or its skip.
+/// What a handler answers once its attempt returned: its skip, or its
+/// declared expected Record total (ADR 0020); Records reach the engine
+/// through `crawl_request.push` (ADR 0103) and commit once with the
+/// attempt under its lease (ADR 0003).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CrawlRequestHandled {
-    /// The Records it pushed, in order.
-    #[serde(default)]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub records: Vec<PushedRecord>,
     /// Its handler's skip: the request ends `skipped` with the reason
     /// `handler`, and the attempt's Records are discarded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub skipped: Option<HandlerSkip>,
     /// The total number of Records this page declared, when the handler read
-    /// one (ADR 0020): when the Records the attempt staged (pushed plus
-    /// `records`) do not match it on a learned tier, the Label's tier choice
-    /// on the domain is invalidated so the next request samples again.
+    /// one (ADR 0020): when the Records the attempt pushed do not match it on
+    /// a learned tier, the Label's tier choice on the domain is invalidated so
+    /// the next request samples again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub expected_records: Option<u64>,
@@ -563,7 +561,7 @@ pub const CRAWL_SERVE: Operation = Operation {
 /// `crawl_request.handle`.
 pub const CRAWL_REQUEST_HANDLE: HandlerRequest = HandlerRequest {
     name: "crawl_request.handle",
-    description: "Asks the program's handler to process one attempt of a work item under its lease. Its answer carries the Records the attempt staged, committed once while the lease holds, or the handler's skip, which ends the request `skipped`; a failure, or no answer before the lease ends, commits nothing, and the work item is retried under the Run's policy, while a failure with the Error code `blocked` ends it `blocked` with the Block cause its details name. A failure with the Error code `call_cancelled` by the program with nothing closed (details `{\"by\": \"program\"}`) gives the request back, the program's own stop (ADR 0093): it returns to pending with no attempt counted and is delivered again. When the lease ends first, the engine sends `$/cancel` for the request; an answer that still comes is a late commit, refused with `lease_lost`.",
+    description: "Asks the program's handler to process one attempt of a work item under its lease. Records pushed through `crawl_request.push` during the attempt commit once when the handler returns while the lease holds, unless its answer carries a skip, which ends the request `skipped` and discards them; a failure, or no answer before the lease ends, commits nothing, and the work item is retried under the Run's policy, while a failure with the Error code `blocked` ends it `blocked` with the Block cause its details name. A failure with the Error code `call_cancelled` by the program with nothing closed (details `{\"by\": \"program\"}`) gives the request back, the program's own stop (ADR 0093): it returns to pending with no attempt counted and is delivered again. When the lease ends first, the engine sends `$/cancel` for the request; an answer that still comes is a late commit, refused with `lease_lost`.",
     params: schema_of::<CrawlRequestHandleParams>,
     result: schema_of::<CrawlRequestHandled>,
     stability: Stability::Experimental,

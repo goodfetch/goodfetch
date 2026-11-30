@@ -138,7 +138,7 @@ fn a_handlers_goto_robots_txt_disallows_is_refused_before_it_leaves() {
             for url in [&disallowed, &allowed] {
                 answers.push(inside.call("page.goto", &json!({ "page_id": page_id, "url": url })));
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -219,7 +219,7 @@ fn a_disallowed_request_answers_nothing_and_a_disallowed_click_leaves_the_page()
                 "page.evaluate",
                 &json!({ "page_id": page_id, "function": "() => location.pathname" }),
             ));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -421,7 +421,7 @@ fn every_navigation_of_a_handlers_pages_takes_a_permit_of_its_domain() {
             {
                 std::thread::sleep(Duration::from_millis(100));
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -542,7 +542,7 @@ fn a_navigation_slow_to_reach_its_site_takes_the_next_ones_permit_no_sooner() {
                 ),
             ];
             failed = steps_on_the_page(inside, &page_id, steps);
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -623,11 +623,11 @@ fn a_handler_waiting_for_a_permit_is_not_timed_out_and_its_wait_is_named() {
                     warmed = true;
                     warm_up_the_browser(inside, handle);
                 }
-                return json!({ "result": { "records": [] } });
+                return json!({ "result": {} });
             }
             handled += 1;
             if handled > 1 {
-                return json!({ "result": { "records": [] } });
+                return json!({ "result": {} });
             }
             let page_id = new_page(inside, handle);
             let url = proving_ground.url(ROBOTS_HOST, "/catalog/3");
@@ -664,7 +664,7 @@ fn a_handler_waiting_for_a_permit_is_not_timed_out_and_its_wait_is_named() {
             if went.is_none() {
                 went = Some(answer_to(engine, "goto", &mut others));
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -785,7 +785,7 @@ fn reloaded_under_a_service_worker(navigations: &str) -> ((Taken, Taken), usize,
             let reloaded = inside.call("page.reload", &json!({ "page_id": page_id }));
             reload = Some((before, taken(&env, SERVICE_WORKER_KEY)));
             assert_eq!(reloaded["result"]["response"]["status"], 200, "{reloaded}");
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -884,7 +884,7 @@ fn token_refusals(run_id: &str, more: &Value) -> Vec<bool> {
                     }
                 });
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -1018,7 +1018,7 @@ fn with_robots_txt_not_respected_a_handlers_goto_is_not_refused() {
                 let went = inside.call("page.goto", &json!({ "page_id": page_id, "url": url }));
                 statuses.push(went["result"]["response"]["status"].clone());
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -1073,7 +1073,7 @@ fn goto_declaring(host: &str, path: &str, site_preferences: &Value) -> (Value, V
                 }),
             )["result"]["value"]
                 .clone();
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -1215,7 +1215,7 @@ fn on_the_served_page(
                 }),
             );
             blank = json!(counted["result"]["count"] == json!(0));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -1319,7 +1319,7 @@ fn a_handlers_goto_to_a_host_whose_declared_signals_refuse_the_purpose_is_never_
                 handle["page_id"].clone()
             };
             went = inside.call("page.goto", &json!({ "page_id": page_id, "url": target }));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -1371,7 +1371,7 @@ fn with_use_signals_not_honoured_a_handlers_goto_reads_no_signal_file(
                 handle["page_id"].clone()
             };
             went = inside.call("page.goto", &json!({ "page_id": page_id, "url": target }));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -1500,7 +1500,7 @@ fn eight_handlers_at_once_press_their_domain_one_delay_apart() {
                 // opens no page, and the assertion names it.
                 again.push(request);
                 engine.send(&json!({
-                    "jsonrpc": "2.0", "id": message["id"], "result": { "records": [] },
+                    "jsonrpc": "2.0", "id": message["id"], "result": {},
                 }));
                 continue;
             }
@@ -1539,7 +1539,7 @@ fn eight_handlers_at_once_press_their_domain_one_delay_apart() {
             let number: usize = number.parse().unwrap();
             answers.push(status_or_code(&message));
             engine.send(&json!({
-                "jsonrpc": "2.0", "id": handles[number], "result": { "records": [] },
+                "jsonrpc": "2.0", "id": handles[number], "result": {},
             }));
         }
     };
@@ -1619,7 +1619,7 @@ fn read_the_seed_hosts_robots_txt(engine: &mut Attached, proving_ground: &Provin
             proving_ground,
             &json!({ "politeness": { "domain": { "delay": 0 } } }),
         ),
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     assert_eq!(report["result"]["lifecycle"], "finished", "{report}");
 }
@@ -1681,7 +1681,7 @@ fn warm_up(engine: &mut Attached, proving_ground: &ProvingGround) {
     }));
     let went = answer_to(engine, "warm-goto", &mut others);
     engine.send(&json!({
-        "jsonrpc": "2.0", "id": handle, "result": { "records": [] },
+        "jsonrpc": "2.0", "id": handle, "result": {},
     }));
     assert_eq!(
         (status_or_code(&went), others),
@@ -1769,7 +1769,7 @@ fn a_handlers_page_past_its_work_items_lease_sends_nothing_more() {
                 warm_up_the_browser(inside, handle);
             }
             if handle["crawl_request"]["url"] != leased_seed {
-                return json!({ "result": { "records": [] } });
+                return json!({ "result": {} });
             }
             let first = new_page(inside, handle);
             before = Some(inside.call(
@@ -1788,10 +1788,10 @@ fn a_handlers_page_past_its_work_items_lease_sends_nothing_more() {
                 .filter(|other| other["method"] == "crawl_request.handle")
             {
                 engine.send(&json!({
-                    "jsonrpc": "2.0", "id": delivered["id"], "result": { "records": [] },
+                    "jsonrpc": "2.0", "id": delivered["id"], "result": {},
                 }));
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     engine.send(&json!({
@@ -1994,7 +1994,7 @@ fn a_handlers_navigations_after_a_slow_robots_txt_wait_its_crawl_delay_from_its_
         &mut |inside, handle| {
             let pages = [new_page(inside, handle), new_page(inside, handle)];
             statuses = goto_at_once(inside, &pages, &urls);
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -2105,7 +2105,7 @@ fn a_handlers_navigations_through_a_fresh_egress_relay_leave_the_delay_apart() {
                 let went = inside.call("page.goto", &json!({ "page_id": page_id, "url": url }));
                 statuses.push(went["result"]["response"]["status"].clone());
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -2169,7 +2169,7 @@ fn a_browser_goto_to_a_refused_address_answers_egress_refused_and_proxied_sessio
                 "page.goto",
                 &json!({ "page_id": page_id, "url": refused_url }),
             );
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
 
@@ -2193,7 +2193,7 @@ fn a_browser_goto_to_a_refused_address_answers_egress_refused_and_proxied_sessio
                 proxied_answers
                     .push(inside.call("page.goto", &json!({ "page_id": page_id, "url": url })));
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());

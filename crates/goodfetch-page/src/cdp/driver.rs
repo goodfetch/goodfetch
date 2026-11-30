@@ -1999,6 +1999,21 @@ impl PageDriver {
         }
     }
 
+    /// Tells the page's navigation gate that a request to `url` it
+    /// admitted answered `latency` after it was sent
+    /// ([`page_value::NavigationGate::answered`]); nothing on a page with no
+    /// gate.
+    pub(crate) async fn answered(&self, url: &str, latency: Duration) {
+        if let Some(gate) = self.value().gate() {
+            gate.answered(url, latency).await;
+        }
+    }
+
+    /// The Run's clock attached to this page when carrying a value.
+    pub(crate) fn clock(&self) -> Option<Clock> {
+        self.waits.as_ref().map(|waits| waits.clock())
+    }
+
     /// A Permit for one hop of a navigation through its Session's proxy,
     /// once the proxy's limits admit it (ADRs 0053 and 0088); none on a
     /// page without a proxy, and for a hop to `url` that `proxy.bypass`

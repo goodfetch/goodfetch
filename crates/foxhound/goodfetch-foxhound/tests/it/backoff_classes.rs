@@ -277,7 +277,7 @@ fn crawled(engine: &mut Attached, params: &Value) -> Value {
             .expect("the engine closed before the Run ended");
         if message["method"] == "crawl_request.handle" {
             engine.send(&json!({
-                "jsonrpc": "2.0", "id": message["id"], "result": { "records": [] },
+                "jsonrpc": "2.0", "id": message["id"], "result": {},
             }));
         } else if message["id"] == "start" {
             assert_eq!(message["result"]["run_id"], run_id, "{message}");
@@ -479,7 +479,7 @@ fn crawled_until_held(engine: &mut Attached, params: &Value, file: &Path, key: &
             .expect("the engine closed before the Run ended");
         if message["method"] == "crawl_request.handle" {
             engine.send(&json!({
-                "jsonrpc": "2.0", "id": message["id"], "result": { "records": [] },
+                "jsonrpc": "2.0", "id": message["id"], "result": {},
             }));
         }
     };
@@ -672,7 +672,7 @@ fn crawl_through_proxy(
             engine.send(&json!({
                 "jsonrpc": "2.0",
                 "id": message["id"],
-                "result": { "records": [] },
+                "result": {},
             }));
         } else if message["id"] == "start" {
             assert_eq!(message["result"]["run_id"], run_id, "{message}");

@@ -111,10 +111,23 @@ fn killed_during_b(env: &TestEnv, site: &Site, settings: &Value, barrier: bool) 
                 "key_value_store.get",
                 &key_params("progress", Some(handle)),
             );
-            let mut reply = record_the_page(handle);
-            reply["jsonrpc"] = json!("2.0");
-            reply["id"] = message["id"].clone();
-            engine.send(&reply);
+            called(
+                &mut engine,
+                "push-a",
+                "crawl_request.push",
+                &json!({
+                    "run_id": handle["run_id"],
+                    "crawl_request_id": handle["crawl_request"]["id"],
+                    "lease_epoch": handle["lease_epoch"],
+                    "dataset": "pages",
+                    "records": [{ "page": handle["crawl_request"]["url"] }],
+                }),
+            );
+            engine.send(&json!({
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "result": {},
+            }));
             continue;
         }
         if barrier {
@@ -182,9 +195,9 @@ fn an_attempts_staged_values_commit_with_the_batch_that_carries_its_outcome(
         RUN_ID,
         &seeds(&site),
         &at(level),
-        &mut |_, handle| {
+        &mut |inside, handle| {
             handled.push(handle["crawl_request"]["url"].clone());
-            record_the_page(handle)
+            record_the_page(inside, handle)
         },
     );
     assert!(resuming.finished());
@@ -243,7 +256,7 @@ fn a_set_outside_an_attempt_is_answered_once_it_is_written_at_every_level(
                 inside.call("key_value_store.set", &setting("cursor", &json!(7), None));
                 written = keys(&env, RUN_ID);
             }
-            record_the_page(handle)
+            record_the_page(inside, handle)
         },
     );
     assert!(engine.finished());

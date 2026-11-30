@@ -119,7 +119,7 @@ fn a_crawls_datasets_list_their_schema_key_and_committed_dropped_and_rejected_co
             if n == 1 {
                 push(inside, handle, "notes", &json!({ "text": "one" }));
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let ended = engine.call(
@@ -197,7 +197,7 @@ fn paging_by_key_under_concurrent_commits_never_repeats_or_skips_a_record() {
                 book["rank"] = json!(rank(n) / 2);
             }
             push(inside, handle, "books", &book);
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -259,7 +259,7 @@ fn filters_sorts_and_columns_run_in_the_engine() {
             for book in &books {
                 push(inside, handle, "books", book);
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let mut page = |params: Value| {

@@ -49,6 +49,8 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::browser_cache::{
     BrowserChoice, BrowserSource, Pins, Platform, browser_source,
 };
+use goodfetch_engine::clock::Clock;
+use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::dns::{Dns, HostMapping, ResolverConfiguration};
 use goodfetch_engine::governor::{BrowserUse, GovernedBrowser, PageHold, footprint_of};
 use goodfetch_engine::home::Home;
@@ -58,7 +60,7 @@ use goodfetch_engine::runs::outcome::record_panicked;
 use goodfetch_engine::settings::{RunSettings, Values};
 use goodfetch_engine::tasks::TaskStarter;
 use goodfetch_engine::tls::{CertificateExceptions, ClientCertificates, PinBook, Trust};
-use goodfetch_protocol::connection::PanicEnded;
+use goodfetch_protocol::connection::{PanicEnded, WaitedFor};
 use goodfetch_protocol::egress::EGRESS_LOCAL_ADDRESSES;
 use goodfetch_protocol::tls::{TLS_ACCEPT_INVALID_CERTS, TLS_CLIENT_CERTIFICATES, TLS_TRUSTED_CAS};
 use tokio::sync::{OnceCell, mpsc, oneshot};
@@ -999,6 +1001,18 @@ impl Pool {
         self.settle(&mut browsers, number);
     }
 
+    /// As [`Self::leave`], for `Drop` clean-up that must not double-panic
+    /// while unwinding.
+    fn leave_on_drop(&self, number: u64, seat: u64) {
+        let Some(mut browsers) = self.shared.browsers.lock_on_drop() else {
+            return;
+        };
+        if let Some(pooled) = browsers.list.get_mut(&number) {
+            pooled.seated.remove(&seat);
+        }
+        self.settle(&mut browsers, number);
+    }
+
     /// Acts on what changed in the browser `number`: once recycled with no
     /// open, held or opening page it closes, on a task of the pool's Run,
     /// which waits for the browser's owner's stop; with none it waits to be
@@ -1294,13 +1308,83 @@ struct SeatShared {
     tasks: TaskStarter,
 }
 
+/// The remaining `timeout.navigation` budget for opening a page as a whole
+/// (ADR 0080, #2683): bounds making or moving the Session's browser context
+/// (including recycle carry-over), creating and preparing the target, and
+/// taking it into the Session, while excluding browser launch/connection
+/// (`timeout.launch`, #2813).
+#[derive(Clone)]
+pub(crate) struct OpenBudget {
+    deadline: Deadline,
+    clock: Clock,
+    spent: Duration,
+}
+
+impl OpenBudget {
+    /// Starts a fresh budget for `deadline` on `clock`.
+    pub(crate) fn new(deadline: Deadline, clock: Clock) -> Self {
+        Self {
+            deadline,
+            clock,
+            spent: Duration::ZERO,
+        }
+    }
+
+    /// Runs `work` within the remaining budget, charging its elapsed time
+    /// against `timeout.navigation`.
+    ///
+    /// # Errors
+    ///
+    /// `deadline_exceeded` naming `timeout.navigation` and
+    /// `WaitedFor::BROWSER_ANSWER` once the non-launch opening time reaches
+    /// the deadline.
+    pub(crate) async fn within<T>(
+        &mut self,
+        work: impl Future<Output = T>,
+    ) -> Result<T, CallError> {
+        let limit = self.deadline.duration();
+        let Some(left) = limit.checked_sub(self.spent).filter(|d| !d.is_zero()) else {
+            return Err(self.deadline.exceeded(WaitedFor::BROWSER_ANSWER, limit));
+        };
+        let started = self.clock.now();
+        let answer = tokio::select! {
+            biased;
+            answer = work => Ok(answer),
+            () = self.clock.sleep_until(started + left) => {
+                self.spent = limit;
+                Err(self.deadline.exceeded(WaitedFor::BROWSER_ANSWER, limit))
+            }
+        }?;
+        self.spent = self.spent.saturating_add(self.clock.now() - started);
+        Ok(answer)
+    }
+}
+
+/// Runs `work` under `budget` when one is active, or directly otherwise.
+async fn within_budget<T>(
+    budget: Option<&mut OpenBudget>,
+    work: impl Future<Output = T>,
+) -> Result<T, CallError> {
+    let work = Box::pin(work);
+    match budget {
+        Some(budget) => budget.within(work).await,
+        None => Ok(work.await),
+    }
+}
+
+/// What a seat's place actor answers for [`PlaceCommand::Seated`].
+type SeatedAnswer = Result<((u64, Driver, Opening), Option<OpenBudget>), CallError>;
+
 /// What a seat's place actor is asked, each with where its answer goes.
 enum PlaceCommand {
     /// Seat it where it is in no browser; for a page it `opens`, judge its
-    /// browser, and move it first when [`rules::leaves`] says so.
+    /// browser, and move it first when [`rules::leaves`] says so. When
+    /// `budget` is `Some`, non-launch seating work is bounded by it and
+    /// cancelled immediately if the budget expires or the caller drops.
     Seated {
         opens: Option<Opens>,
-        answer: oneshot::Sender<Result<(u64, Driver, Opening), CallError>>,
+        budget: Option<OpenBudget>,
+        answer: oneshot::Sender<SeatedAnswer>,
     },
     /// Whether it is seated in the browser of this number now.
     IsIn(u64, oneshot::Sender<bool>),
@@ -1364,11 +1448,14 @@ impl Seat {
 
     /// Opens a page of the Session in its browser, of `visibility`,
     /// unless that one is recycled, in which case the Session moves first.
+    /// Non-launch seating work and target creation/preparation share `budget`.
     pub(crate) async fn new_page(
         &self,
         visibility: Visibility,
+        budget: &mut OpenBudget,
     ) -> Result<(PageDriver, InBrowser), CallError> {
-        self.page_seated(Opens::ProgramPage, visibility).await
+        self.page_seated(Opens::ProgramPage, visibility, budget)
+            .await
     }
 
     /// Opens a page the engine drives itself, which counts toward its
@@ -1378,11 +1465,13 @@ impl Seat {
     /// document wrote it, so the page opens beside it, in a browser that is
     /// not closing, and the Session's next page moves it. Hidden, so Chromium
     /// asks no site for the icon of the document it loads (ticket #1608).
+    /// Non-launch seating work and target creation/preparation share `budget`.
     pub(crate) async fn new_engine_page(
         &self,
         races: bool,
+        budget: &mut OpenBudget,
     ) -> Result<(PageDriver, InBrowser), CallError> {
-        self.page_seated(Opens::EnginePage { races }, Visibility::Hidden)
+        self.page_seated(Opens::EnginePage { races }, Visibility::Hidden, budget)
             .await
     }
 
@@ -1392,11 +1481,14 @@ impl Seat {
         &self,
         opens: Opens,
         visibility: Visibility,
+        budget: &mut OpenBudget,
     ) -> Result<(PageDriver, InBrowser), CallError> {
-        let (number, driver, opening) = self.shared.seated(Some(opens)).await?;
+        let (number, driver, opening) = self.shared.seated_for_page(opens, budget).await?;
         let in_browser = self.shared.pool.page_opening(number, self.shared.number);
         drop(opening);
-        let page = driver.new_page(visibility).await?;
+        let page = budget
+            .within(Box::pin(driver.new_page(visibility)))
+            .await??;
         self.shared.read(&page);
         Ok((page, in_browser))
     }
@@ -1585,16 +1677,87 @@ impl Seat {
     }
 }
 
+/// Cleans up a launched browser placement if seating or leaving fails or is
+/// cancelled (e.g. on page-open timeout or caller drop): removes the seat
+/// from the browser's `seated` set and disposes its browser context if one
+/// was already created.
+struct SeatingGuard {
+    pool: Pool,
+    number: u64,
+    seat: u64,
+    driver: Option<Driver>,
+    tasks: TaskStarter,
+}
+
+impl SeatingGuard {
+    fn arm(pool: Pool, number: u64, seat: u64, driver: Driver, tasks: TaskStarter) -> Self {
+        Self {
+            pool,
+            number,
+            seat,
+            driver: Some(driver),
+            tasks,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.driver = None;
+    }
+}
+
+impl Drop for SeatingGuard {
+    fn drop(&mut self) {
+        let Some(driver) = self.driver.take() else {
+            return;
+        };
+        self.pool.leave_on_drop(self.number, self.seat);
+        if driver.has_context() {
+            self.tasks.spawn(async move {
+                driver.close().await;
+            });
+        }
+    }
+}
+
 impl SeatShared {
     /// Asks its place actor for the browser it is seated in, as
     /// [`PlaceCommand::Seated`] says.
     async fn seated(&self, opens: Option<Opens>) -> Result<(u64, Driver, Opening), CallError> {
         let (answer, answered) = oneshot::channel();
         self.place
-            .send(PlaceCommand::Seated { opens, answer })
+            .send(PlaceCommand::Seated {
+                opens,
+                budget: None,
+                answer,
+            })
             .await
             .map_err(|_| self.place_ended())?;
-        answered.await.map_err(|_| self.place_ended())?
+        let (seated, _) = answered.await.map_err(|_| self.place_ended())??;
+        Ok(seated)
+    }
+
+    /// As [`Self::seated`], for opening a page under `budget`: non-launch
+    /// seating work spends `budget`, and `keep_place` cancels the work if
+    /// `budget` expires or this future is dropped.
+    async fn seated_for_page(
+        &self,
+        opens: Opens,
+        budget: &mut OpenBudget,
+    ) -> Result<(u64, Driver, Opening), CallError> {
+        let (answer, answered) = oneshot::channel();
+        self.place
+            .send(PlaceCommand::Seated {
+                opens: Some(opens),
+                budget: Some(budget.clone()),
+                answer,
+            })
+            .await
+            .map_err(|_| self.place_ended())?;
+        let (seated, returned_budget) = answered.await.map_err(|_| self.place_ended())??;
+        if let Some(returned) = returned_budget {
+            *budget = returned;
+        }
+        Ok(seated)
     }
 
     /// The failure of an ask its place actor never answered: the actor
@@ -1681,10 +1844,27 @@ async fn keep_place(
             PlaceCommand::Seated { answer, .. } if place.lost.is_some() => {
                 let _ = answer.send(Err(crate::errors::browser_crashed(None)));
             }
-            PlaceCommand::Seated { opens, answer } => {
-                let seated = seat.seated_moving(&mut place, opens).await;
-                // An asker that left drops what it asked for.
-                let _ = answer.send(seated);
+            PlaceCommand::Seated {
+                opens,
+                budget,
+                mut answer,
+            } => {
+                if let Some(mut budget) = budget {
+                    let seated = tokio::select! {
+                        biased;
+                        () = answer.closed() => None,
+                        seated = seat.seated_moving(&mut place, opens, Some(&mut budget)) => {
+                            Some(seated.map(|seated| (seated, Some(budget))))
+                        }
+                    };
+                    if let Some(seated) = seated {
+                        let _ = answer.send(seated);
+                    }
+                } else {
+                    let seated = seat.seated_moving(&mut place, opens, None).await;
+                    // An asker that left drops what it asked for.
+                    let _ = answer.send(seated.map(|seated| (seated, None)));
+                }
             }
             PlaceCommand::IsIn(number, answer) => {
                 let seated = place.at.as_ref().is_some_and(|(at, _)| *at == number);
@@ -1708,7 +1888,7 @@ async fn keep_place(
                     place.carried = Carried::default();
                     seat.pool.leave(number, seat.number);
                 } else if here {
-                    seat.leave(&mut place).await;
+                    let _ = seat.leave(&mut place, None).await;
                 }
                 let _ = answer.send(());
             }
@@ -1728,29 +1908,33 @@ impl SeatShared {
         self: &Arc<Self>,
         place: &mut Place,
         opens: Option<Opens>,
+        mut budget: Option<&mut OpenBudget>,
     ) -> Result<(u64, Driver, Opening), CallError> {
         loop {
-            let (number, driver, opening) = self.seated_in(place).await?;
+            let (number, driver, opening) = self.seated_in(place, budget.as_deref_mut()).await?;
             if driver.browser_lost() {
                 return Err(crate::errors::browser_crashed(None));
             }
             let Some(opens) = opens.filter(|_| self.borrowed.is_none()) else {
                 return Ok((number, driver, opening));
             };
-            if !rules::leaves(opens, self.pool.judged(number).await) {
+            let judged = within_budget(budget.as_deref_mut(), self.pool.judged(number)).await?;
+            if !rules::leaves(opens, judged) {
                 return Ok((number, driver, opening));
             }
             drop(opening);
-            self.leave(place).await;
+            self.leave(place, budget.as_deref_mut()).await?;
         }
     }
 
     /// The browser the Session is seated in and its driver there, seating
     /// it with what it carries when it is in none; the browser is not idle
-    /// while the [`Opening`] lives.
+    /// while the [`Opening`] lives. Bringing up the browser itself stays
+    /// under `timeout.launch` (#2813) and does not spend `budget`.
     async fn seated_in(
         self: &Arc<Self>,
         place: &mut Place,
+        budget: Option<&mut OpenBudget>,
     ) -> Result<(u64, Driver, Opening), CallError> {
         if let Some((number, driver)) = &place.at {
             if !driver.browser_lost() {
@@ -1769,7 +1953,8 @@ impl SeatShared {
                     SessionEmulation::borrowed(),
                     self.borrowed_context.clone(),
                 ));
-                driver.open().await?;
+                let connected = driver.connect().await?;
+                within_budget(budget, driver.open_context(&connected)).await??;
                 place.at = Some((BORROWED, Arc::clone(&driver)));
                 self.pool.follow_borrowed(self.number, borrowed);
                 return Ok((BORROWED, driver, self.pool.opening(BORROWED)));
@@ -1788,7 +1973,8 @@ impl SeatShared {
                 SessionEmulation::borrowed(),
                 self.borrowed_context.clone(),
             ));
-            driver.open().await?;
+            let connected = driver.connect().await?;
+            within_budget(budget, driver.open_context(&connected)).await??;
             place.at = Some((BORROWED, Arc::clone(&driver)));
             self.pool.follow_borrowed(self.number, active);
             return Ok((BORROWED, driver, self.pool.opening(BORROWED)));
@@ -1800,14 +1986,23 @@ impl SeatShared {
             self.emulation.clone(),
             None,
         ));
-        let opened = match driver.open().await {
-            Ok(()) => driver.restore(&place.carried).await,
-            Err(error) => Err(error),
-        };
-        if let Err(error) = opened {
-            self.pool.leave(number, self.number);
-            return Err(error);
-        }
+        let mut seating = SeatingGuard::arm(
+            self.pool.clone(),
+            number,
+            self.number,
+            Arc::clone(&driver),
+            self.tasks.clone(),
+        );
+        // Browser launch/bring-up stays under `timeout.launch` (ADR 0080,
+        // #2813) and does not spend `timeout.navigation`.
+        let connected = driver.connect().await?;
+        let carried = &place.carried;
+        within_budget(budget, async {
+            driver.open_context(&connected).await?;
+            driver.restore(carried).await
+        })
+        .await??;
+        seating.disarm();
         place.carried = Carried::default();
         place.at = Some((number, Arc::clone(&driver)));
         self.pool.govern(number);
@@ -1818,23 +2013,42 @@ impl SeatShared {
     /// The Session leaves its browser, recycled, taking its cookies and
     /// storage along; its context stays while it holds pages it opened
     /// there.
-    async fn leave(&self, place: &mut Place) {
-        let Some((number, driver)) = place.at.take() else {
-            return;
+    async fn leave(
+        &self,
+        place: &mut Place,
+        mut budget: Option<&mut OpenBudget>,
+    ) -> Result<(), CallError> {
+        let Some((number, driver)) = place.at.as_ref().map(|(n, d)| (*n, Arc::clone(d))) else {
+            return Ok(());
         };
-        place.carried = match driver.capture(&self.origins).await {
-            Ok(carried) => carried,
-            Err(error) => {
-                tracing::warn!(%error, "a Session's cookies and storage are not carried over");
-                Carried::default()
-            }
-        };
+        // Capture while `place.at` is still intact so expiry or cancellation
+        // during capture leaves the seat consistent.
+        let carried =
+            match within_budget(budget.as_deref_mut(), driver.capture(&self.origins)).await? {
+                Ok(carried) => carried,
+                Err(error) => {
+                    tracing::warn!(%error, "a Session's cookies and storage are not carried over");
+                    Carried::default()
+                }
+            };
+        place.at = None;
+        place.carried = carried;
         if self.pool.has_pages(number, self.number) {
             place.left.push((number, driver));
-        } else {
-            driver.close().await;
+            self.pool.leave(number, self.number);
+            return Ok(());
         }
+        let mut leaving = SeatingGuard::arm(
+            self.pool.clone(),
+            number,
+            self.number,
+            Arc::clone(&driver),
+            self.tasks.clone(),
+        );
+        within_budget(budget, driver.close()).await?;
+        leaving.disarm();
         self.pool.leave(number, self.number);
+        Ok(())
     }
 }
 

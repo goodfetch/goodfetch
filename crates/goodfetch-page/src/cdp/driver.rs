@@ -79,7 +79,7 @@ use goodfetch_protocol::settings::{
 use tokio::sync::{OnceCell, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::sync::AsyncMutex as Mutex;
+use crate::sync::{AsyncMutex as Mutex, Mutex as SyncMutex};
 
 pub(crate) use self::carry::{CookieOp, Origins};
 pub(crate) use self::ending::{ENDING_KNOWN_WITHIN, Lost};
@@ -262,6 +262,19 @@ struct BrowserState {
     /// browser as crashed, so its connection's end reads as a crash
     /// whatever its exit (ADR 0148).
     panicked: CancellationToken,
+    /// The browser's task starter, which runs cleanup commands spawned on
+    /// drop (such as closing a cancelled target or context); `None` only on
+    /// an in-process test [`Browser::played`].
+    tasks: Option<TaskStarter>,
+}
+
+impl BrowserState {
+    fn with_tasks(tasks: TaskStarter) -> Self {
+        Self {
+            tasks: Some(tasks),
+            ..Self::default()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -791,11 +804,12 @@ impl BorrowedBrowser {
                 label,
             } => (owner, BorrowedOrigin::Relayed { connection, label }),
         };
+        let state = Arc::new(BrowserState::with_tasks(TaskStarter::clone(&owner)));
         Self {
             run,
             source,
             owner,
-            state: Arc::default(),
+            state,
             exit: watch::channel(None).1,
             connected: OnceCell::new(),
         }
@@ -998,6 +1012,7 @@ impl LocalBrowser {
         (gpc, profile): (bool, Option<crate::profile_directory::ProfileDirectory>),
     ) -> Self {
         let owner = run.identity.owner().child();
+        let state = Arc::new(BrowserState::with_tasks(TaskStarter::clone(&owner)));
         Self {
             run,
             launcher,
@@ -1006,7 +1021,7 @@ impl LocalBrowser {
             number,
             window,
             owner,
-            state: Arc::default(),
+            state,
             launched: OnceCell::new(),
             released: Mutex::new(None),
             authority,
@@ -1067,6 +1082,18 @@ impl LocalBrowser {
             Some(browser) => browser.root_fell_behind.cancelled().await,
             None => std::future::pending().await,
         }
+    }
+
+    /// How many hidden pages are still tracked on this browser.
+    #[cfg(test)]
+    pub(crate) fn hidden_count(&self) -> usize {
+        self.state.hidden.count()
+    }
+
+    /// How many in-flight own attaches are tracked on this browser.
+    #[cfg(test)]
+    pub(crate) fn attaching_count(&self) -> usize {
+        self.state.popups.attaching_count()
     }
 }
 
@@ -1210,7 +1237,164 @@ pub(crate) struct SessionDriver<B> {
     explicit_non_default_context: bool,
     /// The pages it opened in a Borrowed browser's default context, which
     /// its close closes.
-    opened: Mutex<Vec<target::TargetID>>,
+    opened: SyncMutex<Vec<target::TargetID>>,
+}
+
+/// Disposes a freshly created browser context if `context_in` fails or is
+/// dropped before storing it in `SessionDriver::context`.
+struct OpeningContext {
+    browser: Browser,
+    context_id: Option<browser::BrowserContextID>,
+}
+
+impl OpeningContext {
+    fn arm(browser: &Browser, context_id: browser::BrowserContextID) -> Self {
+        Self {
+            browser: browser.clone(),
+            context_id: Some(context_id),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.context_id = None;
+    }
+
+    async fn dispose_now(&mut self) {
+        let Some(browser_context_id) = self.context_id.clone() else {
+            return;
+        };
+        let _ = self
+            .browser
+            .try_send(
+                None,
+                &target::DisposeBrowserContextParams { browser_context_id },
+            )
+            .await;
+        self.context_id = None;
+    }
+}
+
+impl Drop for OpeningContext {
+    fn drop(&mut self) {
+        let Some(browser_context_id) = self.context_id.take() else {
+            return;
+        };
+        if let Some(tasks) = self.browser.state.tasks.clone() {
+            let browser = self.browser.clone();
+            tasks.spawn(async move {
+                let _ = browser
+                    .try_send(
+                        None,
+                        &target::DisposeBrowserContextParams { browser_context_id },
+                    )
+                    .await;
+            });
+        }
+    }
+}
+
+/// Closes a freshly created page target and removes its `HiddenPages` /
+/// default-context / own-session tracking if `SessionDriver::new_page_in`
+/// fails or is dropped before returning a `PageDriver`.
+struct OpeningTarget<'a> {
+    browser: Browser,
+    context: browser::BrowserContextID,
+    target_id: Option<target::TargetID>,
+    session: Option<TargetSession>,
+    opened: Option<&'a SyncMutex<Vec<target::TargetID>>>,
+    hidden: bool,
+}
+
+impl<'a> OpeningTarget<'a> {
+    fn arm(
+        browser: &Browser,
+        context: &browser::BrowserContextID,
+        target_id: target::TargetID,
+        opened: &'a SyncMutex<Vec<target::TargetID>>,
+        uses_default_context: bool,
+        visibility: Visibility,
+    ) -> Self {
+        let hidden = !uses_default_context && visibility == Visibility::Hidden;
+        let opened = if uses_default_context {
+            opened.lock().push(target_id.clone());
+            Some(opened)
+        } else {
+            if hidden {
+                browser.state.hidden.opened(context, &target_id);
+            }
+            None
+        };
+        Self {
+            browser: browser.clone(),
+            context: context.clone(),
+            target_id: Some(target_id),
+            session: None,
+            opened,
+            hidden,
+        }
+    }
+
+    fn attached(&mut self, session: &TargetSession) {
+        self.session = Some(session.clone());
+    }
+
+    fn disarm(&mut self) {
+        self.target_id = None;
+        self.session = None;
+    }
+
+    fn forget_tracking(&mut self, target_id: &target::TargetID) {
+        if self.hidden {
+            self.browser
+                .state
+                .hidden
+                .closed_on_drop(&self.context, target_id);
+        }
+        if let Some(session) = self.session.take() {
+            self.browser.state.popups.forget_on_drop(&session);
+        }
+        if let Some(opened) = self.opened
+            && let Some(mut targets) = opened.lock_on_drop()
+            && let Some(pos) = targets.iter().rposition(|id| id == target_id)
+        {
+            targets.remove(pos);
+        }
+    }
+
+    async fn close_now(&mut self) {
+        let Some(target_id) = self.target_id.clone() else {
+            return;
+        };
+        self.forget_tracking(&target_id);
+        if let Err(failure) = self
+            .browser
+            .send_unleased(None, &target::CloseTargetParams { target_id })
+            .await
+        {
+            tracing::debug!(%failure, "a page that did not open was gone already");
+        }
+        self.target_id = None;
+    }
+}
+
+impl Drop for OpeningTarget<'_> {
+    fn drop(&mut self) {
+        let Some(target_id) = self.target_id.take() else {
+            return;
+        };
+        self.forget_tracking(&target_id);
+        if let Some(tasks) = self.browser.state.tasks.clone() {
+            let browser = self.browser.clone();
+            tasks.spawn(async move {
+                if let Err(failure) = browser
+                    .send_unleased(None, &target::CloseTargetParams { target_id })
+                    .await
+                {
+                    tracing::debug!(%failure, "a page that did not open was gone already");
+                }
+            });
+        }
+    }
 }
 
 impl SessionDriver<Behind> {
@@ -1249,16 +1433,33 @@ impl<B: Connect> SessionDriver<B> {
             emulation,
             context,
             explicit_non_default_context,
-            opened: Mutex::new(Vec::new()),
+            opened: SyncMutex::new(Vec::new()),
         }
+    }
+
+    /// Connects to (or launches) the browser behind this Session, under
+    /// `timeout.launch` (ADR 0080, #2813).
+    pub(crate) async fn connect(&self) -> Result<Browser, CallError> {
+        self.browser.connect().await
+    }
+
+    /// Makes the Session's browser context in `browser`, which [`Self::connect`]
+    /// already brought up.
+    pub(crate) async fn open_context(&self, browser: &Browser) -> Result<(), CallError> {
+        self.context_in(browser).await.map(drop)
+    }
+
+    /// Whether the Session's browser context has already been created.
+    pub(crate) fn has_context(&self) -> bool {
+        self.context.get().is_some()
     }
 
     /// Makes the Session's browser context, connecting to its browser
     /// first: a missing build or a browser that does not start raises its
     /// code here.
     pub(crate) async fn open(&self) -> Result<(), CallError> {
-        let browser = self.browser.connect().await?;
-        self.context_in(&browser).await.map(drop)
+        let browser = self.connect().await?;
+        self.open_context(&browser).await
     }
 
     /// The Session's browser context in `browser`, made on first use; a
@@ -1320,20 +1521,15 @@ impl<B: Connect> SessionDriver<B> {
                     )
                     .await?;
                 browser.work.count(Row::ContextsCreated);
+                let mut guard = OpeningContext::arm(browser, created.browser_context_id.clone());
                 if let Err(error) = browser
                     .grant_permissions(&created.browser_context_id, &self.emulation, &opening)
                     .await
                 {
-                    let _ = browser
-                        .try_send(
-                            None,
-                            &target::DisposeBrowserContextParams {
-                                browser_context_id: created.browser_context_id,
-                            },
-                        )
-                        .await;
+                    guard.dispose_now().await;
                     return Err(error);
                 }
+                guard.disarm();
                 browser
                     .state
                     .emulations
@@ -1375,7 +1571,8 @@ impl<B: Connect> SessionDriver<B> {
         browser.state.service_workers.forget(context);
         if self.browser.uses_default_context() {
             browser.state.emulations.forget(context);
-            for target_id in std::mem::take(&mut *self.opened.lock().await) {
+            let opened = std::mem::take(&mut *self.opened.lock());
+            for target_id in opened {
                 if let Err(failure) = browser
                     .try_send(None, &target::CloseTargetParams { target_id })
                     .await
@@ -1461,34 +1658,33 @@ impl<B: Connect> SessionDriver<B> {
             .await?;
         // A page's main frame has its target's ID.
         let frame = created.target_id.clone();
-        if self.browser.uses_default_context() {
-            self.opened.lock().await.push(created.target_id.clone());
-        } else if visibility == Visibility::Hidden {
-            browser.state.hidden.opened(&context, &created.target_id);
-        }
-        let prepared = async {
-            let session = browser.attach_own(&created.target_id, &opening).await?;
-            prepare(&browser, &session, &self.emulation)
-                .await
-                .map(|()| session)
-        };
-        // A target the page never became is closed, so no tab is left
-        // outside the Session's pages and the governor's count.
-        let session = match prepared.await {
-            Ok(session) => session,
-            Err(error) => {
-                browser.state.hidden.closed(&context, &created.target_id);
-                if let Err(failure) = browser
-                    .send_unleased(
-                        None,
-                        &target::CloseTargetParams {
-                            target_id: created.target_id,
-                        },
-                    )
-                    .await
-                {
-                    tracing::debug!(%failure, "a page that did not open was gone already");
+        // A target the page never became is closed — whether preparation
+        // fails or this future is dropped on timeout — so no tab or hidden
+        // entry is left outside the Session's pages and the governor's count.
+        let mut target = OpeningTarget::arm(
+            &browser,
+            &context,
+            created.target_id.clone(),
+            &self.opened,
+            self.browser.uses_default_context(),
+            visibility,
+        );
+        let session = match browser.attach_own(&created.target_id, &opening).await {
+            Ok(session) => {
+                target.attached(&session);
+                match prepare(&browser, &session, &self.emulation).await {
+                    Ok(()) => {
+                        target.disarm();
+                        session
+                    }
+                    Err(error) => {
+                        target.close_now().await;
+                        return Err(error);
+                    }
                 }
+            }
+            Err(error) => {
+                target.close_now().await;
                 return Err(error);
             }
         };

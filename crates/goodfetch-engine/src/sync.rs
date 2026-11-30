@@ -124,6 +124,58 @@ impl fmt::Debug for OwnerSlot {
     }
 }
 
+struct WallOffsets {
+    next_id: u64,
+    offsets: std::collections::BTreeMap<u64, i64>,
+}
+
+fn wall_offsets() -> &'static std::sync::Mutex<WallOffsets> {
+    static TABLE: std::sync::OnceLock<std::sync::Mutex<WallOffsets>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::sync::Mutex::new(WallOffsets {
+            next_id: 1,
+            offsets: std::collections::BTreeMap::new(),
+        })
+    })
+}
+
+/// Allocates a wall-clock jump offset slot for a paused test [`crate::clock::Clock`]
+/// (ADR 0060).
+pub(crate) fn wall_offset_alloc() -> u64 {
+    let mut table = wall_offsets()
+        .lock()
+        .expect("invariant: wall-clock offset table lock is never poisoned");
+    let id = table.next_id;
+    table.next_id = table.next_id.saturating_add(1);
+    table.offsets.insert(id, 0);
+    id
+}
+
+/// Adds `delta_millis` (forward or backward) to a jumpable test clock's wall offset.
+pub(crate) fn wall_offset_add(id: u64, delta_millis: i64) {
+    let mut table = wall_offsets()
+        .lock()
+        .expect("invariant: wall-clock offset table lock is never poisoned");
+    if let Some(offset) = table.offsets.get_mut(&id) {
+        *offset = offset.saturating_add(delta_millis);
+    }
+}
+
+/// Reads the current signed millisecond offset for a jumpable test clock.
+pub(crate) fn wall_offset_get(id: u64) -> i64 {
+    let table = wall_offsets()
+        .lock()
+        .expect("invariant: wall-clock offset table lock is never poisoned");
+    table.offsets.get(&id).copied().unwrap_or(0)
+}
+
+/// Releases a jumpable test clock's wall-offset slot when its controller drops.
+pub(crate) fn wall_offset_free(id: u64) {
+    if let Ok(mut table) = wall_offsets().lock() {
+        table.offsets.remove(&id);
+    }
+}
+
 /// A mutual-exclusion lock that never reads on past an interrupted state
 /// (ADR 0148), loom's under `goodfetch_loom`.
 pub struct Mutex<T> {

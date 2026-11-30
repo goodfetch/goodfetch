@@ -377,7 +377,13 @@ fn injections(plan: &FaultPlan) -> Result<Vec<Injection>, String> {
                     peer: peer.clone(),
                     delay: Duration::from_millis(*milliseconds),
                 },
-                other => return Err(format!("the exchange injects no {other:?}")),
+                FaultPlanAction::Drop { peer } => Fault::Drop { peer: peer.clone() },
+                FaultPlanAction::JumpWall { milliseconds } => Fault::JumpWall {
+                    delta_millis: *milliseconds,
+                },
+                other @ FaultPlanAction::Operation(_) => {
+                    return Err(format!("the exchange injects no {other:?}"));
+                }
             };
             Ok(Injection {
                 at: Duration::from_millis(step.at),
@@ -484,4 +490,120 @@ fn a_committed_plan_replays_the_same_failure() {
             committed.display()
         )
     );
+}
+
+#[test]
+fn transport_packet_drop_fault_deterministically_loses_in_flight_message() {
+    let env = TestEnv::new();
+    let drop_fault = vec![Injection {
+        at: Duration::from_millis(0),
+        host: SERVER.to_owned(),
+        fault: Fault::Drop {
+            peer: CLIENT.to_owned(),
+        },
+    }];
+
+    let first = exchange(
+        env.seed(),
+        env.start_time(),
+        2,
+        Leak::None,
+        drop_fault.clone(),
+    )
+    .map(|_| ())
+    .expect_err("dropping the server's reply must time out the client");
+    let second = exchange(env.seed(), env.start_time(), 2, Leak::None, drop_fault)
+        .map(|_| ())
+        .expect_err("replaying the same seed and drop injection must fail identically");
+
+    assert_eq!(first, second);
+    assert!(
+        first.contains("acknowledged no message 0"),
+        "expected dropped acknowledgement timeout, got: {first}"
+    );
+}
+
+#[test]
+fn jump_wall_perturbs_only_the_target_hosts_wall_clock_reproducibly() {
+    let env = TestEnv::new();
+    let signed_delta_ms = |wall: SystemTime, start: SystemTime| -> i64 {
+        wall.duration_since(start).map_or_else(
+            |err| -i64::try_from(err.duration().as_millis()).unwrap_or(i64::MAX),
+            |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX),
+        )
+    };
+    let run_once = |seed: u64| -> (Vec<i64>, Vec<i64>, i64) {
+        let start = env.start_time();
+        let client_walls = Rc::new(RefCell::new(Vec::new()));
+        let server_walls = Rc::new(RefCell::new(Vec::new()));
+        let mut sim = Simulation::new(seed, start);
+
+        let sw = Rc::clone(&server_walls);
+        sim.host(SERVER, move |host| {
+            let sw = Rc::clone(&sw);
+            async move {
+                let clock = *host.clock();
+                for _ in 0..3 {
+                    sw.borrow_mut().push(signed_delta_ms(clock.wall(), start));
+                    clock.sleep(Duration::from_millis(50)).await;
+                }
+                Ok(())
+            }
+        });
+
+        let cw = Rc::clone(&client_walls);
+        sim.client(CLIENT, move |host| {
+            let cw = Rc::clone(&cw);
+            async move {
+                let clock = *host.clock();
+                let mono_start = clock.now();
+                for step in 0..3_u64 {
+                    cw.borrow_mut().push(signed_delta_ms(clock.wall(), start));
+                    clock.sleep(Duration::from_millis(50)).await;
+                    assert_eq!(
+                        clock.now().duration_since(mono_start),
+                        Duration::from_millis((step + 1) * 50),
+                        "monotonic clock must not jump on jump_wall"
+                    );
+                }
+                Ok(())
+            }
+        });
+
+        let injections = vec![
+            Injection {
+                at: Duration::from_millis(20),
+                host: CLIENT.to_owned(),
+                fault: Fault::JumpWall {
+                    delta_millis: 4_000,
+                },
+            },
+            Injection {
+                at: Duration::from_millis(75),
+                host: CLIENT.to_owned(),
+                fault: Fault::JumpWall {
+                    delta_millis: -9_000,
+                },
+            },
+        ];
+        sim.run_injecting(injections).unwrap();
+        let final_offset = sim.wall_offset_millis(CLIENT).unwrap();
+        (
+            client_walls.borrow().clone(),
+            server_walls.borrow().clone(),
+            final_offset,
+        )
+    };
+
+    let first = run_once(env.seed());
+    let second = run_once(env.seed());
+    assert_eq!(
+        first, second,
+        "jump_wall simulation must replay deterministically"
+    );
+
+    let (client_walls, server_walls, final_offset) = first;
+    assert_eq!(final_offset, -5_000);
+    assert_eq!(client_walls, vec![0, 4_050, -4_900]);
+    assert_eq!(server_walls, vec![0, 50, 100]);
 }

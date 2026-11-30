@@ -4040,6 +4040,7 @@ dependencies = [
  "goodfetch-workspace-hack",
  "proptest",
  "proptest-state-machine",
+ "rusqlite",
  "serde",
  "tokio",
  "tracing",

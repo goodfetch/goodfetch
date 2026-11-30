@@ -3,15 +3,18 @@
 //! work runs inline.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use goodfetch_engine::clock::Clock;
+use goodfetch_engine::clock::{Clock, WallClockControl};
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 
+use crate::network::{DropRegistry, SharedDrops, with_active_drops};
 use crate::seeds::{SeedStreams, seeded};
 use crate::swarm::{FaultKind, SwarmConfig};
 
@@ -21,6 +24,8 @@ pub struct Simulation {
     start: SystemTime,
     seeds: SeedStreams,
     swarm: SwarmConfig,
+    wall_clocks: BTreeMap<String, Rc<WallClockControl>>,
+    drops: SharedDrops,
 }
 
 impl Simulation {
@@ -43,12 +48,48 @@ impl Simulation {
             .rng_seed(seeds.turmoil)
             .epoch(start)
             .build();
+        #[expect(
+            clippy::disallowed_types,
+            reason = "single-threaded simulation transport drop registry shared with Send copy tasks (ADR 0060)"
+        )]
+        let drops = Arc::new(std::sync::Mutex::new(DropRegistry::default()));
         Self {
             world,
             start,
             seeds,
             swarm,
+            wall_clocks: BTreeMap::new(),
+            drops,
         }
+    }
+
+    fn wall_control(&mut self, name: &str) -> Rc<WallClockControl> {
+        Rc::clone(self.wall_clocks.entry(name.to_owned()).or_insert_with(|| {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the Simulation is a test harness controlling host wall clocks (ADR 0060)"
+            )]
+            Rc::new(WallClockControl::new())
+        }))
+    }
+
+    /// Total outbound packets dropped at the `transport` seam during this
+    /// Simulation run.
+    #[must_use]
+    pub fn dropped_packets(&self) -> u64 {
+        self.drops
+            .lock()
+            .expect("invariant: simulation drop registry lock is never poisoned")
+            .dropped()
+    }
+
+    /// Cumulative wall-clock jump offset in milliseconds currently applied to
+    /// `host`, if that host was registered with this Simulation.
+    #[must_use]
+    pub fn wall_offset_millis(&self, host: &str) -> Option<i64> {
+        self.wall_clocks
+            .get(host)
+            .map(|control| control.offset_millis())
     }
 
     /// Active Swarm fault-subset configuration for this run.
@@ -74,12 +115,17 @@ impl Simulation {
     {
         let start = self.start;
         let stream = Rc::new(RefCell::new(self.seeds.host()));
+        let wall_control = self.wall_control(name);
         let boot = Rc::new(boot);
         self.world.host(name, move || {
-            let (stream, boot) = (Rc::clone(&stream), Rc::clone(&boot));
+            let (stream, wall_control, boot) = (
+                Rc::clone(&stream),
+                Rc::clone(&wall_control),
+                Rc::clone(&boot),
+            );
             async move {
                 let entropy = seeded(stream.borrow_mut().next_u64());
-                boot(Host::booted(start, entropy)).await
+                boot(Host::booted(start, entropy, &wall_control)).await
             }
         });
     }
@@ -93,9 +139,10 @@ impl Simulation {
     {
         let start = self.start;
         let mut stream = self.seeds.host();
+        let wall_control = self.wall_control(name);
         self.world.client(name, async move {
             let entropy = seeded(stream.next_u64());
-            run(Host::booted(start, entropy)).await
+            run(Host::booted(start, entropy, &wall_control)).await
         });
     }
 
@@ -123,6 +170,20 @@ impl Simulation {
             Fault::Heal { peer } => self.world.repair(host, peer.as_str()),
             Fault::Latency { peer, delay } => {
                 self.world.set_link_latency(host, peer.as_str(), *delay);
+            }
+            Fault::Drop { peer } => {
+                let from = self.world.lookup(host);
+                let to = self.world.lookup(peer.as_str());
+                self.drops
+                    .lock()
+                    .expect("invariant: simulation drop registry lock is never poisoned")
+                    .schedule_drop(from, to);
+            }
+            Fault::JumpWall { delta_millis } => {
+                let control = self.wall_clocks.get(host).unwrap_or_else(|| {
+                    panic!("cannot inject JumpWall into unknown Simulation host `{host}`")
+                });
+                control.jump_wall(*delta_millis);
             }
         }
     }
@@ -170,7 +231,8 @@ impl Simulation {
     ///
     /// The first host's failure.
     pub fn step(&mut self) -> turmoil::Result<bool> {
-        self.world.step()
+        let drops = Arc::clone(&self.drops);
+        with_active_drops(&drops, || self.world.step())
     }
 
     /// Runs until every client is done.
@@ -180,7 +242,8 @@ impl Simulation {
     /// The first host's failure, or turmoil's when the run outlasts its
     /// duration.
     pub fn run(&mut self) -> turmoil::Result {
-        match self.world.run() {
+        let drops = Arc::clone(&self.drops);
+        match with_active_drops(&drops, || self.world.run()) {
             Ok(()) => Ok(()),
             Err(error) if self.swarm.is_swarm_enabled() => {
                 Err(format!("{}\ncause: {error}", self.swarm.failure_banner()).into())
@@ -190,10 +253,10 @@ impl Simulation {
     }
 }
 
-/// A fault turmoil injects into a host: the network's, and its process's.
-/// turmoil 0.7.2 cannot lose messages already in flight, and the paused
-/// Clock has no wall-time jump yet, so a Fault plan's `drop` and
-/// `jump_wall` have no fault here.
+/// A fault the Simulation injects into a host: process crashes/restarts,
+/// turmoil link partitions/heals/latency, deterministic outbound packet
+/// drops at the `transport` seam ([`Fault::Drop`]), and forward/backward
+/// wall-clock perturbations at the `Clock` seam ([`Fault::JumpWall`], ADR 0060).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fault {
     /// The host's process crashes: its tasks stop, and the connections it
@@ -220,6 +283,19 @@ pub enum Fault {
         /// The delay.
         delay: Duration,
     },
+    /// Drops the next outbound packet/chunk sent from the host to `peer` at
+    /// `goodfetch-simulation`'s `transport` adapter seam.
+    Drop {
+        /// The host on the link's other end.
+        peer: String,
+    },
+    /// Perturbs the host's wall clock by `delta_millis` milliseconds
+    /// (positive jumps forward, negative jumps backward) at the `Clock` seam
+    /// while leaving its monotonic clock untouched.
+    JumpWall {
+        /// Signed millisecond delta applied to the host's wall clock.
+        delta_millis: i64,
+    },
 }
 
 /// A fault to inject into a host at a moment of the Simulation.
@@ -242,13 +318,13 @@ pub struct Host {
 
 impl Host {
     /// Called on the host's runtime, where its paused Clock starts.
-    fn booted(start: SystemTime, entropy: Entropy) -> Self {
+    fn booted(start: SystemTime, entropy: Entropy, wall_control: &WallClockControl) -> Self {
         let since = turmoil::sim_elapsed().unwrap_or_default();
         #[expect(
             clippy::disallowed_methods,
             reason = "the Simulation is a test harness, whose hosts run on paused time (ADR 0060)"
         )]
-        let clock = Clock::paused(start + since);
+        let clock = Clock::paused_with_jump(start + since, wall_control);
         Self {
             clock,
             entropy,
@@ -282,6 +358,8 @@ impl Fault {
             Self::Partition { .. } => FaultKind::Partition,
             Self::Heal { .. } => FaultKind::Heal,
             Self::Latency { .. } => FaultKind::Latency,
+            Self::Drop { .. } => FaultKind::Drop,
+            Self::JumpWall { .. } => FaultKind::JumpWall,
         }
     }
 }

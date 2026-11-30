@@ -22,7 +22,55 @@ pub struct Clock(Source);
 #[derive(Clone, Copy, Debug)]
 enum Source {
     System,
-    Paused { wall: SystemTime, since: Instant },
+    Paused {
+        wall: SystemTime,
+        since: Instant,
+        /// Optional slot ID in the wall-clock jump table (ADR 0060); `None`
+        /// for plain [`Clock::paused`].
+        jump: Option<u64>,
+    },
+}
+
+/// Controller for deterministic forward and backward wall-clock jumps
+/// (`jump_wall`) on a paused [`Clock`] (ADRs 0059 and 0060). Monotonic time
+/// (`Clock::now`, `Clock::sleep`, `Clock::sleep_until`) is never perturbed.
+/// `disallowed-methods` refuses constructing one outside tests and bench
+/// targets.
+#[derive(Debug)]
+pub struct WallClockControl {
+    id: u64,
+}
+
+impl WallClockControl {
+    /// Creates a wall-clock jump controller starting with zero offset.
+    #[expect(
+        clippy::new_without_default,
+        reason = "WallClockControl::new is banned outside tests via disallowed-methods (ADR 0060)"
+    )]
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            id: crate::sync::wall_offset_alloc(),
+        }
+    }
+
+    /// Perturbs wall time by `delta_millis` milliseconds (positive jumps
+    /// forward, negative jumps backward) without affecting monotonic time.
+    pub fn jump_wall(&self, delta_millis: i64) {
+        crate::sync::wall_offset_add(self.id, delta_millis);
+    }
+
+    /// Cumulative wall-clock offset in milliseconds applied by this controller.
+    #[must_use]
+    pub fn offset_millis(&self) -> i64 {
+        crate::sync::wall_offset_get(self.id)
+    }
+}
+
+impl Drop for WallClockControl {
+    fn drop(&mut self) {
+        crate::sync::wall_offset_free(self.id);
+    }
 }
 
 impl Clock {
@@ -45,6 +93,26 @@ impl Clock {
         Self(Source::Paused {
             wall: start,
             since: monotonic(),
+            jump: None,
+        })
+    }
+
+    /// A paused test clock whose wall time also follows deterministic
+    /// forward/backward jumps injected through `control` (`jump_wall`, ADR
+    /// 0060), while its monotonic clock (`now`, `sleep`, `sleep_until`) stays
+    /// strictly monotonic. `disallowed-methods` refuses it outside tests and
+    /// bench targets.
+    ///
+    /// # Panics
+    ///
+    /// Off a Tokio runtime, as [`Self::paused`].
+    pub fn paused_with_jump(start: SystemTime, control: &WallClockControl) -> Self {
+        tokio::runtime::Handle::try_current()
+            .expect("invariant: a paused Clock is made on the runtime it runs on");
+        Self(Source::Paused {
+            wall: start,
+            since: monotonic(),
+            jump: Some(control.id),
         })
     }
 
@@ -56,7 +124,16 @@ impl Clock {
                 reason = "the Clock is the one reader of wall time (ADR 0059)"
             )]
             Source::System => SystemTime::now(),
-            Source::Paused { wall, since } => wall + monotonic().duration_since(since),
+            Source::Paused { wall, since, jump } => {
+                let base = wall + monotonic().duration_since(since);
+                let offset = jump.map_or(0, crate::sync::wall_offset_get);
+                if offset >= 0 {
+                    base + Duration::from_millis(offset.unsigned_abs())
+                } else {
+                    base.checked_sub(Duration::from_millis(offset.unsigned_abs()))
+                        .unwrap_or(SystemTime::UNIX_EPOCH)
+                }
+            }
         }
     }
 

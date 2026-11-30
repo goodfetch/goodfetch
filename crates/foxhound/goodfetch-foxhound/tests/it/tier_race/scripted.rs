@@ -42,8 +42,8 @@ use goodfetch_page::BrowserRun;
 use goodfetch_page::blocks::Block;
 use goodfetch_page::document_request::{DocumentRequest, Unread};
 use goodfetch_page::page_value::{
-    BrowserPages, EngineFetch, EngineFetched, FetchedBody, HandlerPages as _, Opening, OwnFetch,
-    PageValue, ServedFormatsAhead,
+    BrowserPages, CosmeticSelectors, EngineFetch, EngineFetched, FetchedBody, HandlerPages as _,
+    Opening, OwnFetch, PageValue, ServedFormatsAhead,
 };
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
@@ -272,6 +272,7 @@ impl BrowserPages for Scripted {
         _page_id: &'a PageId,
         _function: &'static str,
         _argument: Value,
+        _cosmetic: CosmeticSelectors,
         _operation: &'static str,
     ) -> Opening<'a, Result<Option<Value>, CallError>> {
         Box::pin(async { Ok(None) })
@@ -325,13 +326,12 @@ impl Transport for Plain {
             tokio::time::sleep(after).await;
             Ok(Sent {
                 status,
-                headers: vec![
-                    (
-                        "content-type".to_owned(),
-                        "text/html; charset=utf-8".to_owned(),
-                    ),
-                    ("content-length".to_owned(), html.len().to_string()),
-                ],
+                headers: [
+                    ("content-type", "text/html; charset=utf-8".to_owned()),
+                    ("content-length", html.len().to_string()),
+                ]
+                .into_iter()
+                .collect(),
                 body: Box::new(Whole::new(html)),
                 reused: false,
                 decoded: false,
@@ -403,6 +403,7 @@ fn labels() -> Value {
 fn start((seeds, labels): (&[Value], &Value), settings: &Value) -> Value {
     let mut racing = json!({
         "fetch": { "tier_race": true, "http_from": "browser", "sample": { "count": 1 } },
+        "consent": { "handling": "off" },
         "politeness": { "domain": { "concurrency": 2, "delay": 0 } },
         "crawl": { "handler": { "concurrency": 1 } },
         "network": { "resolve": { HOST: ["127.0.0.1"] } },
@@ -563,7 +564,7 @@ async fn talk(
 
 /// Answers the handler request `handle` with no Record.
 async fn answer(writer: &mut ConnectionWriter, handle: &Value) {
-    let reply = json!({ "jsonrpc": "2.0", "id": handle["id"], "result": { "records": [] } });
+    let reply = json!({ "jsonrpc": "2.0", "id": handle["id"], "result": {} });
     send(writer, &reply.to_string()).await;
 }
 
@@ -705,9 +706,10 @@ fn forced_site() -> Site {
     ])
 }
 
-/// The settings of a crawl forced onto `http`, with no tier race.
+/// The settings of a crawl forced onto `http`, with no tier race and no
+/// consent wall probe (`consent.handling: off`, issue 1638).
 fn forced() -> Value {
-    json!({ "fetch": { "tier": "http" } })
+    json!({ "fetch": { "tier": "http" }, "consent": { "handling": "off" } })
 }
 
 /// A crawl forced onto `http` asks its browser for the document request
@@ -757,6 +759,7 @@ fn code_free(seeds: &[Value], extraction: &Value) -> Value {
             "extraction": extraction,
             "settings": {
                 "fetch": { "tier": "http" },
+                "consent": { "handling": "off" },
                 "politeness": { "domain": { "delay": 0 } },
                 "network": { "resolve": { HOST: ["127.0.0.1"] } },
                 "egress": { "private_ranges": [HOST] },

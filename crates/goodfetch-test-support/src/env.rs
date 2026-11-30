@@ -447,6 +447,29 @@ impl TestEnv {
         command
     }
 
+    /// A command with the environment cleared, keeping `GOODFETCH_HOME` and
+    /// stripping every other `GOODFETCH_*` variable, run in the test's folder.
+    pub(crate) fn clean_command(&self, program: impl AsRef<OsStr>) -> std::process::Command {
+        let mut command = std::process::Command::new(program);
+        command.env_clear();
+        for (key, value) in &self.env {
+            if !key.starts_with("GOODFETCH_") || key == "GOODFETCH_HOME" {
+                command.env(key, value);
+            }
+        }
+        command.env("GOODFETCH_HOME", self.home());
+        command.current_dir(self.folder());
+        command
+    }
+
+    /// The cleared environment as `NAME=VALUE` assignments, for helpers that
+    /// pass the environment through `execve` or CLI flags.
+    pub(crate) fn env_assignments(&self) -> impl Iterator<Item = String> + '_ {
+        self.env
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+    }
+
     /// Starts `command` with the standard streams it sets, and records it,
     /// for a process whose output goes to a file, such as LazyFS's and
     /// Toxiproxy's.

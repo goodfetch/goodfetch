@@ -325,6 +325,90 @@ impl Attached {
         }));
     }
 
+    /// Waits for a governor sample that measured at least one browser process
+    /// (`memory.browsers > 0`), cancelling its subscription once received so
+    /// later `ask` calls see no leftover event notifications.
+    ///
+    /// # Panics
+    ///
+    /// When the engine closes before sending a matching sample or returns a
+    /// JSON-RPC error on `events.subscribe`.
+    pub fn wait_for_browser_sample(&mut self, id: &str) {
+        self.wait_for_system_info(id, 1, |event| {
+            event["data"]["memory"]["browsers"]
+                .as_u64()
+                .is_some_and(|browsers| browsers > 0)
+        });
+    }
+
+    /// Waits for `samples` fresh `engine.system_info` notifications, cancelling
+    /// its subscription once received so later calls see no leftover events.
+    ///
+    /// # Panics
+    ///
+    /// When the engine closes before sending `samples` notifications or
+    /// returns a JSON-RPC error on `events.subscribe`.
+    pub fn wait_for_governor_samples(&mut self, id: &str, samples: usize) {
+        self.wait_for_system_info(id, samples, |_| true);
+    }
+
+    /// Subscribes to `engine.system_info` events as `id`, waits for `samples`
+    /// events satisfying `matches`, and cancels the subscription before
+    /// returning.
+    fn wait_for_system_info(
+        &mut self,
+        id: &str,
+        samples: usize,
+        mut matches: impl FnMut(&Value) -> bool,
+    ) {
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": EVENTS_SUBSCRIBE.name,
+            "params": { "system_info": true },
+        }));
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "method": "$/credit",
+            "params": { "id": id, "credits": 1 },
+        }));
+        let mut seen = 0;
+        while seen < samples {
+            let message = self.next().expect("the engine sends the governor sample");
+            assert!(
+                message.get("error").is_none(),
+                "events.subscribe failed: {message}"
+            );
+            if message["method"] != "$/events" {
+                continue;
+            }
+            seen += message["params"]["events"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|event| event["event"] == "engine.system_info" && matches(event))
+                .count();
+            if seen < samples {
+                self.send(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/credit",
+                    "params": { "id": id, "credits": 1 },
+                }));
+            }
+        }
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "method": "$/cancel",
+            "params": { "id": id },
+        }));
+        loop {
+            let reply = self.next().expect("the engine answers the cancel");
+            if reply["id"] == json!(id) {
+                break;
+            }
+        }
+    }
+
     /// The engine's process ID, which names its log file.
     pub fn pid(&self) -> u32 {
         self.process.child().id()

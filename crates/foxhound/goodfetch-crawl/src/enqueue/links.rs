@@ -40,11 +40,11 @@ use goodfetch_engine::egress::Policy;
 use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_engine::staging::AttemptWrites as _;
 use goodfetch_engine::{CallContext, CallError, Handler};
-use goodfetch_fetch_tier::{FetchTiers, LinksUnread, ServedLinks};
+use goodfetch_fetch_tier::{FetchTiers, LinksUnread, LocatorRef, ServedLinks, render_locator};
 use goodfetch_frontier::payload::Payload;
 use goodfetch_frontier::trap_links::{self, Mark, Sight, Trap, Verdict};
 use goodfetch_frontier::{Narrowing, Patterns, Url, document_base, key_link, resolve_link};
-use goodfetch_protocol::connection::CLOSED;
+use goodfetch_protocol::connection::{CLOSED, Form};
 use goodfetch_protocol::foxhound::crawl::ATTEMPT_ENDED;
 use goodfetch_protocol::foxhound::frontier::{
     AbortedDiscoveryRequest, CRAWL_REQUEST_ENQUEUE_LINKS,
@@ -134,10 +134,11 @@ impl Attempt<'_> {
 async fn served(
     tiers: &FetchTiers,
     locator: &Locator,
+    operation: &'static str,
     work: &CountedWork,
 ) -> Result<(ServedLinks, Url), CallError> {
     let served = tiers
-        .links(&locator.page_id, &locator.selector, work)
+        .links(locator, operation, work)
         .await
         .ok_or_else(|| {
             CallError::new(
@@ -188,6 +189,7 @@ async fn links(
     let (served, base) = served(
         &tiers,
         &params.locator,
+        CRAWL_REQUEST_LINKS.name,
         run.browser.identity.metrics().counted_work(),
     )
     .await?;
@@ -211,7 +213,7 @@ async fn links(
 
 pub(crate) async fn enqueue_links(
     params: CrawlRequestEnqueueLinksParams,
-    _context: CallContext,
+    context: CallContext,
     crawls: Crawls,
     tiers: FetchTiers,
 ) -> Result<EnqueuedLinks, CallError> {
@@ -219,7 +221,7 @@ pub(crate) async fn enqueue_links(
         run_id: &params.run_id,
         key: AttemptKey::new(params.crawl_request_id.as_str(), params.lease_epoch),
     };
-    let (asking, _, batch) = prepared(&params, &crawls, &tiers).await?;
+    let (asking, _, batch) = prepared(&params, context.form(), &crawls, &tiers).await?;
     match asking.links(batch).await {
         Ok(Some(answered)) => answered,
         // The crawl ended with its attempts.
@@ -364,7 +366,7 @@ pub(crate) async fn defer_links(
         run_id: &params.run_id,
         key: AttemptKey::new(params.crawl_request_id.as_str(), params.lease_epoch),
     };
-    let (_, staging, batch) = prepared(params, crawls, tiers).await?;
+    let (_, staging, batch) = prepared(params, Form::Catalog, crawls, tiers).await?;
     match batch.defer(&staging) {
         Some(deferred) => deferred,
         None => Err(attempt.ended()),
@@ -379,6 +381,7 @@ pub(crate) async fn defer_links(
 /// run file (#2244).
 async fn prepared(
     params: &CrawlRequestEnqueueLinksParams,
+    form: Form,
     crawls: &Crawls,
     tiers: &FetchTiers,
 ) -> Result<(Asking, Staging, LinksBatch), CallError> {
@@ -412,8 +415,14 @@ async fn prepared(
         .map_err(CallError::from)?;
     let exclude = Patterns::cached(&work, Row::BatchCompilations, &params.exclude)
         .map_err(CallError::from)?;
-    let (served, base) = served(tiers, &params.locator, &work).await?;
-    payloads_fit(params, served.elements.len())?;
+    let (served, base) = served(
+        tiers,
+        &params.locator,
+        CRAWL_REQUEST_ENQUEUE_LINKS.name,
+        &work,
+    )
+    .await?;
+    payloads_fit(params, form, served.elements.len())?;
     // Each Payload is serialized once, the call's one for every link
     // shared by them all (#1896).
     let every = params
@@ -537,16 +546,26 @@ impl Reading<'_> {
 
 /// `invalid_params` when `params`'s `payloads` do not give one Payload for each
 /// of the `elements` its locator matches.
-fn payloads_fit(params: &CrawlRequestEnqueueLinksParams, elements: usize) -> Result<(), CallError> {
+fn payloads_fit(
+    params: &CrawlRequestEnqueueLinksParams,
+    form: Form,
+    elements: usize,
+) -> Result<(), CallError> {
     match &params.payloads {
-        Some(payloads) if payloads.len() != elements => Err(CallError::protocol(
-            ProtocolFailure::InvalidParams,
-            format!(
-                "`payloads` holds {} Payloads, but the locator `{}` matches {elements} elements: give one per element, in the order `crawl_request.links` read them.",
-                payloads.len(),
-                params.locator.selector,
-            ),
-        )),
+        Some(payloads) if payloads.len() != elements => {
+            let rendered = if params.locator.steps.is_empty() {
+                params.locator.selector.clone()
+            } else {
+                render_locator(form, LocatorRef::of(&params.locator), None)
+            };
+            Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!(
+                    "`payloads` holds {} Payloads, but the locator `{rendered}` matches {elements} elements: give one per element, in the order `crawl_request.links` read them.",
+                    payloads.len(),
+                ),
+            ))
+        }
         _ => Ok(()),
     }
 }

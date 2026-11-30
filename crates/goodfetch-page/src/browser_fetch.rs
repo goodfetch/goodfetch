@@ -121,16 +121,19 @@ fn short_of_its_length(method: Option<&str>, response: &PageResponse, bytes: usi
     short_of_declared(method, response.status, &response.headers, bytes)
 }
 
+/// The body of `response`, which broke off after `bytes`, decoded.
+fn cut_body(response: &PageResponse, bytes: &[u8]) -> Body {
+    let expected = declared_length(&response.headers);
+    Body::Cut {
+        received: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        expected,
+    }
+}
+
 /// `response`, whose body broke off after `bytes`, decoded.
 fn cut(response: PageResponse, bytes: &[u8]) -> Fetched {
-    let expected = declared_length(&response.headers);
-    Fetched {
-        response,
-        body: Body::Cut {
-            received: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-            expected,
-        },
-    }
+    let body = cut_body(&response, bytes);
+    Fetched { response, body }
 }
 
 /// One request, as its caller gives it.
@@ -192,6 +195,271 @@ pub(crate) enum Body {
     },
 }
 
+/// Outcome of [`open`]: either a complete response (from replay or a 3xx with
+/// `max_redirects: 0`) or a response paused at the browser's response stage
+/// whose body has not yet been read (issue 1632).
+pub(crate) enum Opened {
+    Ready {
+        fetched: Fetched,
+        forwarded: bool,
+    },
+    Paused {
+        response: PageResponse,
+        forwarded: bool,
+        pending: Box<PendingBody>,
+    },
+}
+
+/// A browser-fetch response paused at the CDP `Fetch` response stage, holding
+/// its event stream and paused request until its caller either reads the body
+/// whole or aborts it unread (issue 1632).
+pub(crate) struct PendingBody {
+    events: HopEvents,
+    paused: Option<PausedRequest>,
+    response: PageResponse,
+    raw_headers: Vec<(String, String)>,
+    network_id: Option<NetworkId>,
+    chain: Vec<String>,
+    request_url: String,
+    method: Option<String>,
+    limits: Limits,
+    relay_mark: Option<u64>,
+    from_the_network: bool,
+    recording_request: Option<CacheRequest>,
+    caching: Option<Arc<Caching>>,
+}
+
+impl PendingBody {
+    /// Whether `network_id` names this load.
+    fn ours(&self, network_id: &str) -> bool {
+        self.network_id.as_ref().map(NetworkId::as_str) == Some(network_id)
+    }
+
+    /// The paused request's ID, while the response is still paused unread.
+    pub(crate) fn paused_id(&self) -> Option<&PausedId> {
+        self.paused.as_ref().map(PausedRequest::id)
+    }
+
+    /// Reads the paused response body whole from the browser, verifies how the
+    /// load ended, and records it if recording.
+    pub(crate) async fn read(
+        mut self,
+        driver: &PageDriver,
+        document_continued: &mut bool,
+    ) -> Result<Body, CallError> {
+        let Some(paused) = self.paused.take() else {
+            return Err(network_error(
+                &self.request_url,
+                "the browser closed the request's page",
+            ));
+        };
+        let page = CdpPage::of(driver);
+        let Ok(bytes) = whole_body(driver, paused.id().as_str()).await else {
+            went(page.fail(paused.id(), AbortReason::Aborted).await);
+            return Err(self.limits.past_the_size(&self.response.url).error());
+        };
+        let mut headers = paused.response_headers_without(&SHOWN_AS_TEXT);
+        headers.push(Header {
+            name: "Content-Type".to_owned(),
+            value: "text/plain".to_owned(),
+        });
+        match page.continue_response_with(&paused, headers).await {
+            Ok(()) => {
+                *document_continued = true;
+            }
+            Err(failure) => {
+                tracing::debug!(%failure, "the response went before it was sent on");
+            }
+        }
+        self.wait_for_finish(driver, &page, document_continued, bytes)
+            .await
+    }
+
+    /// Follows `self.events` until `LoadingFinished`, `LoadingFailed`, or
+    /// target loss confirms how `bytes` ended.
+    async fn wait_for_finish(
+        &mut self,
+        driver: &PageDriver,
+        page: &CdpPage,
+        document_continued: &mut bool,
+        bytes: Vec<u8>,
+    ) -> Result<Body, CallError> {
+        let lost = driver.lost();
+        let mut lost = std::pin::pin!(lost);
+        loop {
+            tokio::select! {
+                _ = &mut lost => {
+                    *document_continued = false;
+                    return Err(network_error(&self.request_url, "the browser closed the request's page"));
+                }
+                event = self.events.next() => {
+                    let Some(event) = event else {
+                        *document_continued = false;
+                        return Err(network_error(&self.request_url, "the browser closed the request's page"));
+                    };
+                    if let Some(ended) = self.finish_event(driver, page, event, &bytes).await {
+                        return ended.map(|whole| if whole { Body::Whole(bytes) } else { cut_body(&self.response, &bytes) });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Handles one post-continue event; answers `Some(Ok(true))` when the body
+    /// finished whole within limits, `Some(Ok(false))` when cut, or `Some(Err)`
+    /// on failure.
+    async fn finish_event(
+        &mut self,
+        driver: &PageDriver,
+        page: &CdpPage,
+        event: HopEvent,
+        bytes: &[u8],
+    ) -> Option<Result<bool, CallError>> {
+        match event {
+            HopEvent::Paused(other) => {
+                went(page.fail(other.id(), AbortReason::BlockedByClient).await);
+                None
+            }
+            HopEvent::ResponseReceived {
+                network_id,
+                from_the_network,
+            } => {
+                if self.ours(&network_id) {
+                    self.from_the_network = from_the_network;
+                }
+                None
+            }
+            HopEvent::LoadingFinished {
+                network_id,
+                encoded,
+            } if self.ours(&network_id) => {
+                let raw_headers = std::mem::take(&mut self.raw_headers);
+                let is_cut = cut_though_finished(
+                    self.method.as_deref(),
+                    self.response.status,
+                    self.from_the_network,
+                    encoded,
+                );
+                record_hop(
+                    self.caching.as_ref(),
+                    &mut self.recording_request,
+                    self.response.status,
+                    raw_headers,
+                    bytes,
+                    is_cut,
+                )
+                .await;
+                if is_cut {
+                    return Some(Ok(false));
+                }
+                Some(within_limits(&self.limits, &self.response, bytes, encoded).map(|()| true))
+            }
+            HopEvent::LoadingFailed(failed) if self.ours(failed.network_id()) => {
+                let raw_headers = std::mem::take(&mut self.raw_headers);
+                let error = failed.error();
+                if cut_after_sent_on(&error) {
+                    record_hop(
+                        self.caching.as_ref(),
+                        &mut self.recording_request,
+                        self.response.status,
+                        raw_headers,
+                        bytes,
+                        true,
+                    )
+                    .await;
+                    return Some(Ok(false));
+                }
+                Some(Err(translate_network_failure(
+                    driver,
+                    &self.chain,
+                    &self.request_url,
+                    self.relay_mark,
+                    &error,
+                )))
+            }
+            HopEvent::AuthRequired(_)
+            | HopEvent::LoadingFinished { .. }
+            | HopEvent::LoadingFailed(_) => None,
+        }
+    }
+
+    /// Fails the paused response unread on `driver`.
+    pub(crate) async fn abort(mut self, driver: &PageDriver) {
+        if let Some(paused) = self.paused.take() {
+            went(
+                CdpPage::of(driver)
+                    .fail(paused.id(), AbortReason::Aborted)
+                    .await,
+            );
+        }
+    }
+}
+
+/// Sends `request` as the document load of `driver`'s page up to the response
+/// head, returning either an already-complete response (replay / 3xx with
+/// `max_redirects: 0`) or a paused response whose body has not yet been read
+/// (issue 1632).
+pub(crate) async fn open(
+    driver: &PageDriver,
+    document_continued: &mut bool,
+    sender: &EngineRequests,
+    request: &Request<'_>,
+) -> Result<Opened, CallError> {
+    let page = CdpPage::of(driver);
+    let mut events = page.hop_events();
+    page.isolate_opening().await?;
+    let outcome = Load::new((driver, &page, document_continued), sender, request, true)
+        .follow(&mut events)
+        .await?;
+    match outcome {
+        FollowOutcome::Ready(fetched) => {
+            let forwarded = is_forwarded(driver, &fetched.response);
+            Ok(Opened::Ready { fetched, forwarded })
+        }
+        FollowOutcome::PausedHead(head) => {
+            let PausedHead {
+                paused,
+                response,
+                raw_headers,
+                network_id,
+                chain,
+                relay_mark,
+                from_the_network,
+                recording_request,
+            } = *head;
+            let forwarded = is_forwarded(driver, &response);
+            let pending = Box::new(PendingBody {
+                events,
+                paused: Some(paused),
+                response: response.clone(),
+                raw_headers,
+                network_id,
+                chain,
+                request_url: request.url.to_owned(),
+                method: request.method.map(str::to_owned),
+                limits: request.limits,
+                relay_mark,
+                from_the_network,
+                recording_request,
+                caching: sender.caching().cloned(),
+            });
+            Ok(Opened::Paused {
+                response,
+                forwarded,
+                pending,
+            })
+        }
+    }
+}
+
+/// Whether `response` was forwarded by an HTTP/HTTPS proxy on `driver`.
+fn is_forwarded(driver: &PageDriver, response: &PageResponse) -> bool {
+    !response.from_service_worker
+        && driver
+            .proxy()
+            .is_some_and(|proxy| proxy.forwarded(&response.url))
+}
+
 /// Sends `request` as the document load of `driver`'s page, a page of the
 /// Session the engine opened for it, through `sender`, within the page's
 /// `timeout.navigation`.
@@ -212,19 +480,54 @@ pub(crate) enum Body {
 /// dropped.
 pub(crate) async fn send(
     driver: &PageDriver,
+    document_continued: &mut bool,
     sender: &EngineRequests,
     request: &Request<'_>,
 ) -> Result<Fetched, CallError> {
     let page = CdpPage::of(driver);
-    let events = page.hop_events();
+    let mut events = page.hop_events();
     page.isolate_opening().await?;
     // A wait for the navigation gate's permits counts against no timeout.
-    driver
+    let outcome = driver
         .within_navigation_deadline(
             WaitedFor::RESPONSE,
-            Load::new((driver, &page), sender, request).follow(events),
+            Load::new((driver, &page, document_continued), sender, request, false)
+                .follow(&mut events),
         )
-        .await?
+        .await??;
+    match outcome {
+        FollowOutcome::Ready(fetched) => Ok(fetched),
+        FollowOutcome::PausedHead(_) => {
+            unreachable!("invariant: send does not pause at response head")
+        }
+    }
+}
+
+/// State transferred from [`Load`] to [`PendingBody`] when paused at the
+/// response head (issue 1632).
+struct PausedHead {
+    paused: PausedRequest,
+    response: PageResponse,
+    raw_headers: Vec<(String, String)>,
+    network_id: Option<NetworkId>,
+    chain: Vec<String>,
+    relay_mark: Option<u64>,
+    from_the_network: bool,
+    recording_request: Option<CacheRequest>,
+}
+
+/// What [`Load::follow`] yields when it ends.
+enum FollowOutcome {
+    Ready(Fetched),
+    PausedHead(Box<PausedHead>),
+}
+
+/// Whether [`Load`] reads the response body whole or stops at the paused
+/// response head for [`open`] (issue 1632).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeadStop {
+    Whole,
+    AtHead,
 }
 
 /// The document load that carries one request, as it goes.
@@ -232,8 +535,14 @@ struct Load<'a> {
     driver: &'a PageDriver,
     /// The primitives the load's page sends and follows.
     page: &'a CdpPage,
+    /// Set once a document response is handed to Blink so `EnginePage`'s
+    /// teardown stops subresources before `Target.closeTarget` (issue 1636).
+    document_continued: &'a mut bool,
     sender: &'a EngineRequests,
     request: &'a Request<'a>,
+    /// Whether to return once the response head arrives, before reading the
+    /// body (`open`; issue 1632).
+    head_stop: HeadStop,
     /// The browser's ID of the load, once its first hop paused.
     network_id: Option<NetworkId>,
     /// The URL of each hop, the first included.
@@ -256,19 +565,29 @@ struct Load<'a> {
     recording_request: Option<CacheRequest>,
     /// Raw response header list of `answered`, for `mode: "record"` capture.
     recording_headers: Vec<(String, String)>,
+    /// Monotonic send instant of the active hop for `NavigationGate::answered`
+    /// (#1621).
+    sent_at: Option<tokio::time::Instant>,
 }
 
 impl<'a> Load<'a> {
     fn new(
-        (driver, page): (&'a PageDriver, &'a CdpPage),
+        (driver, page, document_continued): (&'a PageDriver, &'a CdpPage, &'a mut bool),
         sender: &'a EngineRequests,
         request: &'a Request<'a>,
+        pause_at_head: bool,
     ) -> Self {
         Self {
             driver,
             page,
+            document_continued,
             sender,
             request,
+            head_stop: if pause_at_head {
+                HeadStop::AtHead
+            } else {
+                HeadStop::Whole
+            },
             network_id: None,
             chain: Vec::new(),
             authenticated_proxy: false,
@@ -279,12 +598,13 @@ impl<'a> Load<'a> {
             permit: None,
             recording_request: None,
             recording_headers: Vec::new(),
+            sent_at: None,
         }
     }
 
-    /// Starts the load and follows it through `events` until its body
-    /// ended.
-    async fn follow(mut self, mut events: HopEvents) -> Result<Fetched, CallError> {
+    /// Starts the load and follows it through `events` until its body ended
+    /// (or its response head arrived when `pause_at_head` is set).
+    async fn follow(mut self, events: &mut HopEvents) -> Result<FollowOutcome, CallError> {
         let page = self.page;
         let navigate = page.load_document(self.request.url);
         let mut navigate = std::pin::pin!(navigate);
@@ -296,6 +616,7 @@ impl<'a> Load<'a> {
         loop {
             tokio::select! {
                 _ = &mut lost => {
+                    *self.document_continued = false;
                     return Err(network_error(self.request.url, "the browser closed the request's page"));
                 }
                 navigated = &mut navigate, if navigating => {
@@ -312,6 +633,7 @@ impl<'a> Load<'a> {
                 }
                 event = events.next() => {
                     let Some(event) = event else {
+                        *self.document_continued = false;
                         return Err(network_error(self.request.url, "the browser closed the request's page"));
                     };
                     if let Some(ended) = self.event(event).await {
@@ -324,7 +646,7 @@ impl<'a> Load<'a> {
 
     /// Acts on one of the page's events; answers the outcome once the load
     /// ends there.
-    async fn event(&mut self, event: HopEvent) -> Option<Result<Fetched, CallError>> {
+    async fn event(&mut self, event: HopEvent) -> Option<Result<FollowOutcome, CallError>> {
         match event {
             HopEvent::Paused(paused) => self.paused(paused).await,
             HopEvent::AuthRequired(challenge) => self.authenticate(challenge).await.map(Err),
@@ -355,14 +677,15 @@ impl<'a> Load<'a> {
                 self.record_hop(response.status, raw_headers, &bytes, is_cut)
                     .await;
                 if is_cut {
-                    return Some(Ok(cut(response, &bytes)));
+                    return Some(Ok(FollowOutcome::Ready(cut(response, &bytes))));
                 }
                 Some(
-                    self.within_limits(&response, &bytes, encoded)
-                        .map(|()| Fetched {
+                    within_limits(&self.request.limits, &response, &bytes, encoded).map(|()| {
+                        FollowOutcome::Ready(Fetched {
                             response,
                             body: Body::Whole(bytes),
-                        }),
+                        })
+                    }),
                 )
             }
             HopEvent::LoadingFailed(failed) if self.ours(failed.network_id()) => {
@@ -376,7 +699,7 @@ impl<'a> Load<'a> {
                     self.record_hop(status, raw_headers, &bytes_copy, true)
                         .await;
                 }
-                Some(self.failed(&error))
+                Some(self.failed(&error).map(FollowOutcome::Ready))
             }
             HopEvent::LoadingFailed(_) => None,
         }
@@ -389,7 +712,7 @@ impl<'a> Load<'a> {
 
     /// Acts on a paused request or response; answers the outcome once the
     /// load ends there.
-    async fn paused(&mut self, paused: PausedRequest) -> Option<Result<Fetched, CallError>> {
+    async fn paused(&mut self, paused: PausedRequest) -> Option<Result<FollowOutcome, CallError>> {
         let load = paused.loads_document()
             && paused.frame() == self.driver.main_frame()
             && (self.network_id.is_none() || paused.network_id() == self.network_id.as_ref());
@@ -444,7 +767,7 @@ impl<'a> Load<'a> {
                     .try_replay(&paused, &url, carries_body, &mut command)
                     .await
                 {
-                    return Some(replayed);
+                    return Some(replayed.map(FollowOutcome::Ready));
                 }
                 // Step 6: the page's navigation gate, for each hop.
                 let navigation = Navigation {
@@ -483,6 +806,12 @@ impl<'a> Load<'a> {
                     return Some(Err(refused));
                 }
                 self.capture_outgoing_request(&paused, &navigation, &command);
+                self.sent_at = self
+                    .driver
+                    .value()
+                    .gate()
+                    .and_then(|_| self.driver.clock())
+                    .map(|clock| clock.now());
                 went(self.page.continue_request(command).await);
                 // The gate that admitted it hears it leave (ADR 0086).
                 self.driver.sent(&navigation.url).await;
@@ -721,19 +1050,46 @@ impl<'a> Load<'a> {
 
     /// The caller's method, headers and body over what the browser sends
     /// with `paused`, the load's first hop.
+    ///
+    /// CDP delivers `paused.headers()` as an unordered JSON object; placing
+    /// the document headers in Chromium's wire order before appending the
+    /// caller's extra headers keeps the browser's real order (ADR 0021;
+    /// issue 2536).
     fn overrides(&self, paused: &PausedRequest) -> Overrides {
+        const DOCUMENT_ORDER: [&str; 6] = [
+            "sec-ch-ua",
+            "sec-ch-ua-mobile",
+            "sec-ch-ua-platform",
+            "upgrade-insecure-requests",
+            "user-agent",
+            "accept",
+        ];
         let headers = self.request.headers.map(|given| {
-            let mut headers: BTreeMap<String, String> = paused
-                .headers()
-                .iter()
-                .filter(|(name, _)| !given.keys().any(|set| set.eq_ignore_ascii_case(name)))
-                .map(|(name, value)| (name.to_owned(), value.to_owned()))
-                .collect();
-            headers.extend(
-                given
+            let mut paused_entries: Vec<(&str, &str)> = paused.headers().iter().collect();
+            paused_entries.sort_by_key(|(name, _)| {
+                DOCUMENT_ORDER
                     .iter()
-                    .map(|(name, value)| (name.clone(), value.clone())),
-            );
+                    .position(|known| known.eq_ignore_ascii_case(name))
+                    .unwrap_or(DOCUMENT_ORDER.len())
+            });
+            let mut headers = Vec::with_capacity(paused_entries.len() + given.len());
+            for (name, value) in &paused_entries {
+                if let Some((own_name, own_value)) =
+                    given.iter().find(|(set, _)| set.eq_ignore_ascii_case(name))
+                {
+                    headers.push((own_name.clone(), own_value.clone()));
+                } else {
+                    headers.push(((*name).to_owned(), (*value).to_owned()));
+                }
+            }
+            for (name, value) in given {
+                if !paused_entries
+                    .iter()
+                    .any(|(existing, _)| existing.eq_ignore_ascii_case(name))
+                {
+                    headers.push((name.clone(), value.clone()));
+                }
+            }
             headers
         });
         Overrides {
@@ -746,15 +1102,24 @@ impl<'a> Load<'a> {
     }
 
     /// Acts on the load's response at `paused`: a redirect is followed or
-    /// counted, a failure left to the browser to report, and any other read
-    /// whole and sent on as text.
-    async fn responded(&mut self, paused: PausedRequest) -> Option<Result<Fetched, CallError>> {
+    /// counted, a failure left to the browser to report, and any other either
+    /// paused for its caller (`pause_at_head`) or read and sent on as text.
+    async fn responded(
+        &mut self,
+        paused: PausedRequest,
+    ) -> Option<Result<FollowOutcome, CallError>> {
         if !paused.responded() {
+            self.sent_at = None;
             // The browser reports how it failed as the load fails.
             self.continue_as_it_came(paused.id()).await;
             return None;
         }
         let response = self.response_of(&paused);
+        if let (Some(sent), Some(clock)) = (self.sent_at.take(), self.driver.clock()) {
+            self.driver
+                .answered(&response.url, clock.now().duration_since(sent))
+                .await;
+        }
         let raw_headers = paused.response_header_list();
         let redirect = redirects(response.status) && response.headers.contains_key("location");
         if redirect {
@@ -763,10 +1128,10 @@ impl<'a> Load<'a> {
             let followed = u32::try_from(self.chain.len().saturating_sub(1)).unwrap_or(u32::MAX);
             if self.request.max_redirects == 0 {
                 self.fail(paused.id(), AbortReason::Aborted).await;
-                return Some(Ok(Fetched {
+                return Some(Ok(FollowOutcome::Ready(Fetched {
                     response,
                     body: Body::Whole(Vec::new()),
-                }));
+                })));
             }
             if followed >= self.request.max_redirects {
                 self.fail(paused.id(), AbortReason::Aborted).await;
@@ -780,6 +1145,18 @@ impl<'a> Load<'a> {
         {
             self.fail(paused.id(), AbortReason::Aborted).await;
             return Some(Err(exceeded));
+        }
+        if self.head_stop == HeadStop::AtHead {
+            return Some(Ok(FollowOutcome::PausedHead(Box::new(PausedHead {
+                paused,
+                response,
+                raw_headers,
+                network_id: self.network_id.take(),
+                chain: std::mem::take(&mut self.chain),
+                relay_mark: self.relay_mark,
+                from_the_network: self.from_the_network,
+                recording_request: self.recording_request.take(),
+            }))));
         }
         if self.request.read == BodyRead::Streamed {
             let read = streamed(
@@ -798,7 +1175,7 @@ impl<'a> Load<'a> {
                     let is_cut = short_of_its_length(self.request.method, &response, bytes.len());
                     self.record_hop(response.status, raw_headers, &bytes, is_cut)
                         .await;
-                    Ok(self.streamed_fetched(response, bytes))
+                    Ok(FollowOutcome::Ready(self.streamed_fetched(response, bytes)))
                 }
                 Err(error) => Err(error),
             };
@@ -815,8 +1192,13 @@ impl<'a> Load<'a> {
         });
         self.recording_headers = raw_headers;
         self.answered = Some((response, bytes));
-        if let Err(failure) = self.page.continue_response_with(&paused, headers).await {
-            tracing::debug!(%failure, "the response went before it was sent on");
+        match self.page.continue_response_with(&paused, headers).await {
+            Ok(()) => {
+                *self.document_continued = true;
+            }
+            Err(failure) => {
+                tracing::debug!(%failure, "the response went before it was sent on");
+            }
         }
         None
     }
@@ -850,26 +1232,13 @@ impl<'a> Load<'a> {
     fn failed(&mut self, error: &NetError) -> Result<Fetched, CallError> {
         match self.answered.take() {
             Some((response, bytes)) if cut_after_sent_on(error) => Ok(cut(response, &bytes)),
-            _ => {
-                let url = self.chain.last().map_or(self.request.url, String::as_str);
-                let relayed = self
-                    .driver
-                    .relay()
-                    .and_then(|relay| relay.net_error(url, error, self.relay_mark));
-                let error = relayed.as_ref().unwrap_or(error);
-                Err(self
-                    .driver
-                    .relay()
-                    .and_then(|relay| {
-                        Some(relay.take_refusal(url, Some(self.relay_mark?))?.error())
-                    })
-                    .or_else(|| {
-                        self.driver
-                            .proxy()
-                            .and_then(|proxy| proxy.failure(url, error))
-                    })
-                    .unwrap_or_else(|| network_error(url, error.name())))
-            }
+            _ => Err(translate_network_failure(
+                self.driver,
+                &self.chain,
+                self.request.url,
+                self.relay_mark,
+                error,
+            )),
         }
     }
 
@@ -902,26 +1271,6 @@ impl<'a> Load<'a> {
         }
     }
 
-    /// Judges `bytes`, the body of `response` the browser decoded, by the
-    /// Run's limits: its size, and its ratio to what it took on the wire,
-    /// its `Content-Length` when it declared one, else the browser's count
-    /// of encoded bytes, `encoded` (which a body read at the response stage
-    /// may leave at 0: no ratio is judged then).
-    fn within_limits(
-        &self,
-        response: &PageResponse,
-        bytes: &[u8],
-        encoded: f64,
-    ) -> Result<(), CallError> {
-        let decoded = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        let counted = encoded_bytes(encoded);
-        let received = declared_length(&response.headers).or(counted);
-        self.request
-            .limits
-            .judge_decoded(&response.url, decoded, received)
-            .map_err(|exceeded| exceeded.error())
-    }
-
     /// Captures the outgoing request for `mode: "record"` before it is sent on.
     fn capture_outgoing_request(
         &mut self,
@@ -951,31 +1300,15 @@ impl<'a> Load<'a> {
         body: &[u8],
         truncated: bool,
     ) {
-        let Some(request) = self.recording_request.take() else {
-            return;
-        };
-        let Some(caching) = self.sender.caching().filter(|c| c.recording()) else {
-            return;
-        };
-        let headers = if truncated {
-            headers
-        } else {
-            headers
-                .into_iter()
-                .filter(|(name, _)| {
-                    !name.eq_ignore_ascii_case("content-encoding")
-                        && !name.eq_ignore_ascii_case("content-length")
-                })
-                .collect()
-        };
-        caching
-            .record(
-                request,
-                ResponseHead { status, headers },
-                Bytes::copy_from_slice(body),
-                truncated,
-            )
-            .await;
+        record_hop(
+            self.sender.caching(),
+            &mut self.recording_request,
+            status,
+            headers,
+            body,
+            truncated,
+        )
+        .await;
     }
 
     /// `too_many_redirects` for the load's chain, past its count.
@@ -1024,6 +1357,12 @@ impl<'a> Load<'a> {
         // The load's hop leaves only now, with the credentials: its gate
         // hears that send too (ADR 0086).
         if challenged.credentials_given {
+            self.sent_at = self
+                .driver
+                .value()
+                .gate()
+                .and_then(|_| self.driver.clock())
+                .map(|clock| clock.now());
             self.driver.sent(challenge.url()).await;
         }
         challenged.refused
@@ -1050,6 +1389,82 @@ impl<'a> Load<'a> {
     async fn fail(&self, id: &PausedId, reason: AbortReason) {
         went(self.page.fail(id, reason).await);
     }
+}
+
+/// Translates a browser network failure `error` on `driver` into the
+/// engine's [`CallError`], consulting the egress relay and proxy first.
+fn translate_network_failure(
+    driver: &PageDriver,
+    chain: &[String],
+    request_url: &str,
+    relay_mark: Option<u64>,
+    error: &NetError,
+) -> CallError {
+    let url = chain.last().map_or(request_url, String::as_str);
+    let relayed = driver
+        .relay()
+        .and_then(|relay| relay.net_error(url, error, relay_mark));
+    let error = relayed.as_ref().unwrap_or(error);
+    driver
+        .relay()
+        .and_then(|relay| Some(relay.take_refusal(url, Some(relay_mark?))?.error()))
+        .or_else(|| driver.proxy().and_then(|proxy| proxy.failure(url, error)))
+        .unwrap_or_else(|| network_error(url, error.name()))
+}
+
+/// Judges `bytes`, the body of `response` the browser decoded, by the Run's
+/// `limits`: its size, and its ratio to what it took on the wire, its
+/// `Content-Length` when it declared one, else the browser's count of encoded
+/// bytes, `encoded` (which a body read at the response stage may leave at 0:
+/// no ratio is judged then).
+fn within_limits(
+    limits: &Limits,
+    response: &PageResponse,
+    bytes: &[u8],
+    encoded: f64,
+) -> Result<(), CallError> {
+    let decoded = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let counted = encoded_bytes(encoded);
+    let received = declared_length(&response.headers).or(counted);
+    limits
+        .judge_decoded(&response.url, decoded, received)
+        .map_err(|exceeded| exceeded.error())
+}
+
+/// Records one completed or cut hop when `caching` is in `mode: "record"`.
+async fn record_hop(
+    caching: Option<&Arc<Caching>>,
+    recording_request: &mut Option<CacheRequest>,
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: &[u8],
+    truncated: bool,
+) {
+    let Some(request) = recording_request.take() else {
+        return;
+    };
+    let Some(caching) = caching.filter(|c| c.recording()) else {
+        return;
+    };
+    let headers = if truncated {
+        headers
+    } else {
+        headers
+            .into_iter()
+            .filter(|(name, _)| {
+                !name.eq_ignore_ascii_case("content-encoding")
+                    && !name.eq_ignore_ascii_case("content-length")
+            })
+            .collect()
+    };
+    caching
+        .record(
+            request,
+            ResponseHead { status, headers },
+            Bytes::copy_from_slice(body),
+            truncated,
+        )
+        .await;
 }
 
 /// Logs a command for a paused request that went before it reached it.

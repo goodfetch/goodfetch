@@ -151,7 +151,7 @@ fn opened_through(
 /// the Proving ground serves no such proxy or no credentials.
 fn through_proxy(site: &Site, more: &Value, checks: &mut Checks) -> Option<(Value, String)> {
     let server = server(site, PROXY, checks)?;
-    let credentials = site.proxy_credentials();
+    let credentials = site.authenticated_proxy(PROXY).map(|(_, creds)| creds);
     checks.check(
         "the Proving ground gives the credentials its proxies take",
         credentials.is_some(),
@@ -180,8 +180,8 @@ fn answered(connection: &mut Connection, site: &Site, checks: &mut Checks) -> Re
         return Ok(());
     };
     let Some(password) = site
-        .proxy_credentials()
-        .map(|credentials| credentials.password.clone())
+        .authenticated_proxy(PROXY)
+        .map(|(_, credentials)| credentials.password.clone())
     else {
         return Ok(());
     };

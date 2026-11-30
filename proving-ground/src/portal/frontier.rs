@@ -56,7 +56,7 @@ pub(super) fn table_task(seed: u64) -> Spec {
             per order with the fields `id` and `price`. The table gains and loses rows \
             while it is paged: return every row that is there for the whole crawl, once \
             each.",
-        expected: expected(Table::new(seed).rows.into_iter().map(|row| row.item), 0),
+        expected: expected(Table::initial_items(seed), 0),
         signs_in: false,
     }
 }
@@ -331,6 +331,10 @@ pub(super) struct Table {
 }
 
 impl Table {
+    fn initial_items(seed: u64) -> impl Iterator<Item = Item> {
+        (1..=ROWS).rev().map(move |number| row(seed, number).item)
+    }
+
     pub(super) fn new(seed: u64) -> Self {
         let rows: Vec<Row> = (1..=ROWS).rev().map(|number| row(seed, number)).collect();
         Self {

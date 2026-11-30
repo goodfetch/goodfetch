@@ -8,7 +8,9 @@ use goodfetch_counted_work::{CountedWork, ParsedHtml, Row};
 use goodfetch_extractor::{canonical_url, is_canonical_link};
 use url::Url;
 
-/// The URL `html`'s head, or else its `headers` (names lower-cased), name
+use crate::headers::Headers;
+
+/// The URL `html`'s head, or else its `headers`, name
 /// as its canonical; `None` when they name none that parses. `html` is
 /// parsed for this call alone; a crawl request's own document is read
 /// once, by [`in_head`] on its untouched tree.
@@ -18,7 +20,7 @@ use url::Url;
 )]
 pub(crate) fn canonical(
     html: &str,
-    headers: &[(String, String)],
+    headers: &Headers,
     base: &Url,
     url: &Url,
     work: &CountedWork,
@@ -48,12 +50,11 @@ pub(crate) fn in_head(document: &ParsedHtml, link: &dom_query::Matcher, base: &U
 }
 
 /// The URL the first `Link` header field value with `rel="canonical"`
-/// among `headers` (names lower-cased) names, resolved against `url`.
-pub(crate) fn in_headers(headers: &[(String, String)], url: &Url) -> Option<Url> {
+/// among `headers` names, resolved against `url`.
+pub(crate) fn in_headers(headers: &Headers, url: &Url) -> Option<Url> {
     headers
-        .iter()
-        .filter(|(name, _)| name == "link")
-        .flat_map(|(_, value)| links(value))
+        .all("link")
+        .flat_map(links)
         .find_map(|(target, rel)| {
             is_canonical_link(rel)
                 .then(|| url.join(target).ok())

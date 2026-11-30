@@ -26,12 +26,11 @@ use crate::run::{
 };
 use crate::settings::{ExplainedSetting, WeakenedSetting};
 
-use super::crawl::RESPONSE_UNAVAILABLE;
 use super::frontier::{
     CRAWL_MAX_DEPTH, CRAWL_MAX_PATH_SEGMENTS, CRAWL_MAX_REQUESTS, CRAWL_MAX_SEGMENT_REPEATS,
     CRAWL_MAX_SITEMAP_NESTING, CRAWL_MAX_URL_LENGTH, CRAWL_PATH_BUDGETS,
 };
-use super::outcomes::DatasetRecords;
+use super::outcomes::{DatasetRecords, RESPONSE_UNAVAILABLE};
 use super::sink::GuaranteeClass;
 pub use super::sink::SinkStatus;
 

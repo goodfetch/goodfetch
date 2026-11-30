@@ -26,7 +26,7 @@ fn seed(site: &Site, path: &str) -> Value {
 /// The handler's answer for `params`'s page: a Record, the `blocked`
 /// failure with the cause its path names, or its own failure for a path
 /// naming `handler_failed`.
-fn answer(params: &Value) -> Value {
+fn answer(ctx: &mut crate::site::HandlerContext<'_>, params: &Value) -> Value {
     let url = params["crawl_request"]["url"].as_str().unwrap();
     if url.contains("handler_failed") {
         return json!({ "error": { "code": -32003, "message": "my bug", "data": {
@@ -36,13 +36,13 @@ fn answer(params: &Value) -> Value {
     let cause = ["payment_required", "consent_required"]
         .into_iter()
         .find(|cause| url.contains(cause));
-    match cause {
-        Some(cause) => json!({ "error": { "code": -32003, "message": "blocked", "data": {
+    if let Some(cause) = cause {
+        json!({ "error": { "code": -32003, "message": "blocked", "data": {
             "code": "blocked", "retryable": false, "cause": cause,
-        } } }),
-        None => {
-            json!({ "result": { "records": [{ "dataset": "pages", "data": { "url": url } }] } })
-        }
+        } } })
+    } else {
+        ctx.push(params, "pages", json!({ "url": url }));
+        json!({ "result": {} })
     }
 }
 
@@ -86,11 +86,12 @@ fn finished(
         &json!({ "run_id": run_id, "seeds": seeds, "settings": { "crawl": settings }, "labels": { "page": {} } }),
         &mut |_| None,
     );
-    let report = engine.call(
+    let report = crate::site::call_handling(
+        &mut engine,
         "finish",
         "run.finish",
         &json!({ "run_id": run_id }),
-        &mut |params| Some(answer(params)),
+        &mut |ctx, params| Some(answer(ctx, params)),
     );
     assert!(engine.finished());
     assert_eq!(report["result"]["lifecycle"], "finished", "{report}");

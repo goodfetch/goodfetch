@@ -201,10 +201,12 @@ impl Transport for Site {
         let body = page.unwrap_or_default();
         Box::pin(std::future::ready(Ok(Sent {
             status,
-            headers: vec![
-                ("content-type".to_owned(), content_type.to_owned()),
-                ("content-length".to_owned(), body.len().to_string()),
-            ],
+            headers: [
+                ("content-type", content_type.to_owned()),
+                ("content-length", body.len().to_string()),
+            ]
+            .into_iter()
+            .collect(),
             body: Box::new(Whole(Some(Bytes::from_static(body.as_bytes())))),
             reused: false,
             decoded: false,

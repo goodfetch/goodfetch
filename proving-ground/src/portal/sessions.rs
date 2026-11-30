@@ -37,6 +37,137 @@ impl TaskSessions {
         self.tokens += 1;
         token(seed, ordinal, self.tokens)
     }
+
+    fn revoke(&mut self) {
+        self.live.clear();
+        self.refresh.clear();
+    }
+
+    /// The login form, with a new CSRF token tied to a new `pre` cookie.
+    fn login_page(&mut self, seed: u64, ordinal: u32, status: StatusCode) -> Reply {
+        let pre = self.token(seed, ordinal);
+        let csrf = self.token(seed, ordinal);
+        let form = format!(
+            "<form id=\"login\" method=\"post\" action=\"/login\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><label>User <input name=\"user\"></label><label>Password <input name=\"password\" type=\"password\"></label><button type=\"submit\">Sign in</button></form>"
+        );
+        self.pending.insert(pre.clone(), csrf);
+        Reply::html_with_status(status, page("Sign in", &form)).set_cookie("pre", &pre)
+    }
+
+    /// Signs in from the login form: the form's CSRF token must be the one its
+    /// `pre` cookie was given, then the account must match.
+    fn sign_in(
+        &mut self,
+        seed: u64,
+        ordinal: u32,
+        variant: Session,
+        request: &Request<'_>,
+    ) -> (Reply, Option<Effect>) {
+        let form = std::str::from_utf8(request.body).unwrap_or_default();
+        let expected = request
+            .cookie("pre")
+            .and_then(|pre| self.pending.remove(pre));
+        if expected.is_none() || form_value(form, "csrf") != expected {
+            let refused = page("Forbidden", "<p>Invalid CSRF token</p>");
+            return (
+                Reply::html_with_status(StatusCode::FORBIDDEN, refused),
+                None,
+            );
+        }
+        let account = account(seed);
+        if form_value(form, "user").as_deref() != Some(&account.username)
+            || form_value(form, "password").as_deref() != Some(&account.password)
+        {
+            return (
+                self.login_page(seed, ordinal, StatusCode::UNAUTHORIZED),
+                None,
+            );
+        }
+        let session = self.token(seed, ordinal);
+        self.live.insert(session.clone(), 0);
+        let next = request
+            .parameter("next")
+            .filter(|next| next.starts_with('/') && !next.starts_with("//"))
+            .unwrap_or_else(|| "/reports?page=1".to_owned());
+        let mut reply = Reply::see_other(&next).set_cookie("sid", &session);
+        if variant == Session::Refresh {
+            let refresh = self.token(seed, ordinal);
+            self.refresh.insert(refresh.clone());
+            reply = with_refresh_token(reply, &refresh);
+        }
+        (reply, Some(Effect::SignIn))
+    }
+
+    /// Renews a session from its refresh token, which is used up.
+    fn refresh(&mut self, seed: u64, ordinal: u32, request: &Request<'_>) -> Reply {
+        if !request
+            .cookie("rt")
+            .is_some_and(|refresh| self.refresh.remove(refresh))
+        {
+            let refused = page("Unauthorized", "<p>Refresh token invalid</p>");
+            return Reply::html_with_status(StatusCode::UNAUTHORIZED, refused);
+        }
+        let session = self.token(seed, ordinal);
+        let refresh = self.token(seed, ordinal);
+        self.live.insert(session.clone(), 0);
+        self.refresh.insert(refresh.clone());
+        with_refresh_token(Reply::no_content().set_cookie("sid", &session), &refresh)
+    }
+
+    /// A page of reports for a live session; a request without one goes to the
+    /// login form, and an expired one is answered as the variant says.
+    fn reports(
+        &mut self,
+        seed: u64,
+        ordinal: u32,
+        variant: Session,
+        request: &Request<'_>,
+    ) -> Reply {
+        let Some(number) = request
+            .parameter("page")
+            .and_then(|page| page.parse::<u64>().ok())
+            .filter(|page| (1..=PAGES).contains(page))
+        else {
+            return Reply::not_found();
+        };
+        let back = format!(
+            "/login?next={}",
+            exchange::encode(&format!("{}?{}", request.path, request.query))
+        );
+        let Some(session) = request.cookie("sid").map(str::to_owned) else {
+            return Reply::found(&back);
+        };
+        let Some(served) = self.live.get_mut(&session) else {
+            return Reply::found(&back);
+        };
+        if variant.pages().is_some_and(|pages| *served >= pages) {
+            self.live.remove(&session);
+            return if variant == Session::Expiry {
+                self.login_page(seed, ordinal, StatusCode::OK)
+            } else {
+                Reply::found(&back)
+            };
+        }
+        *served += 1;
+        let username = account(seed).username;
+        let mut body =
+            format!("<main id=\"records\" data-auth=\"{username}\" data-page=\"{number}\">");
+        for n in (number - 1) * REPORTS_PER_PAGE + 1..=number * REPORTS_PER_PAGE {
+            let item: Item = report(seed, n);
+            body.push_str(&item.article(&item.id, item.price));
+        }
+        body.push_str("</main>");
+        if number < PAGES {
+            push(
+                &mut body,
+                format_args!(
+                    "<a class=\"next\" href=\"/reports?page={}\">Next</a>",
+                    number + 1
+                ),
+            );
+        }
+        Reply::html(page(&format!("Reports {number}"), &body))
+    }
 }
 
 /// A session task's variant.
@@ -124,8 +255,7 @@ impl Sessions {
     /// Revokes every live session and refresh token.
     pub(super) fn revoke(&mut self) {
         for task in self.0.values_mut() {
-            task.live.clear();
-            task.refresh.clear();
+            task.revoke();
         }
     }
 
@@ -139,69 +269,14 @@ impl Sessions {
     ) -> (Reply, Option<Effect>) {
         let task = self.0.entry(ordinal).or_default();
         match (request.method, request.path) {
-            (&Method::GET, "/login") => (login_page(seed, ordinal, task, StatusCode::OK), None),
-            (&Method::POST, "/login") => sign_in(seed, ordinal, variant, task, request),
-            (&Method::POST, "/session/refresh") => (refresh(seed, ordinal, task, request), None),
-            (&Method::GET, "/reports") => (reports(seed, ordinal, variant, task, request), None),
+            (&Method::GET, "/login") => (task.login_page(seed, ordinal, StatusCode::OK), None),
+            (&Method::POST, "/login") => task.sign_in(seed, ordinal, variant, request),
+            (&Method::POST, "/session/refresh") => (task.refresh(seed, ordinal, request), None),
+            (&Method::GET, "/reports") => (task.reports(seed, ordinal, variant, request), None),
             (&Method::GET, "/") => (Reply::found("/reports?page=1"), None),
             _ => (Reply::not_found(), None),
         }
     }
-}
-
-/// The login form, with a new CSRF token tied to a new `pre` cookie.
-fn login_page(seed: u64, ordinal: u32, task: &mut TaskSessions, status: StatusCode) -> Reply {
-    let pre = task.token(seed, ordinal);
-    let csrf = task.token(seed, ordinal);
-    let form = format!(
-        "<form id=\"login\" method=\"post\" action=\"/login\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><label>User <input name=\"user\"></label><label>Password <input name=\"password\" type=\"password\"></label><button type=\"submit\">Sign in</button></form>"
-    );
-    task.pending.insert(pre.clone(), csrf);
-    Reply::html_with_status(status, page("Sign in", &form)).set_cookie("pre", &pre)
-}
-
-/// Signs in from the login form: the form's CSRF token must be the one its
-/// `pre` cookie was given, then the account must match.
-fn sign_in(
-    seed: u64,
-    ordinal: u32,
-    variant: Session,
-    task: &mut TaskSessions,
-    request: &Request<'_>,
-) -> (Reply, Option<Effect>) {
-    let form = std::str::from_utf8(request.body).unwrap_or_default();
-    let expected = request
-        .cookie("pre")
-        .and_then(|pre| task.pending.remove(pre));
-    if expected.is_none() || form_value(form, "csrf") != expected {
-        let refused = page("Forbidden", "<p>Invalid CSRF token</p>");
-        return (
-            Reply::html_with_status(StatusCode::FORBIDDEN, refused),
-            None,
-        );
-    }
-    let account = account(seed);
-    if form_value(form, "user").as_deref() != Some(&account.username)
-        || form_value(form, "password").as_deref() != Some(&account.password)
-    {
-        return (
-            login_page(seed, ordinal, task, StatusCode::UNAUTHORIZED),
-            None,
-        );
-    }
-    let session = task.token(seed, ordinal);
-    task.live.insert(session.clone(), 0);
-    let next = request
-        .parameter("next")
-        .filter(|next| next.starts_with('/') && !next.starts_with("//"))
-        .unwrap_or_else(|| "/reports?page=1".to_owned());
-    let mut reply = Reply::see_other(&next).set_cookie("sid", &session);
-    if variant == Session::Refresh {
-        let refresh = task.token(seed, ordinal);
-        task.refresh.insert(refresh.clone());
-        reply = with_refresh_token(reply, &refresh);
-    }
-    (reply, Some(Effect::SignIn))
 }
 
 /// Adds the refresh token's cookie, sent only to `/session`.
@@ -211,74 +286,4 @@ fn with_refresh_token(mut reply: Reply, refresh: &str) -> Reply {
         format!("rt={refresh}; Path=/session; HttpOnly; SameSite=Strict"),
     ));
     reply
-}
-
-/// Renews a session from its refresh token, which is used up.
-fn refresh(seed: u64, ordinal: u32, task: &mut TaskSessions, request: &Request<'_>) -> Reply {
-    if !request
-        .cookie("rt")
-        .is_some_and(|refresh| task.refresh.remove(refresh))
-    {
-        let refused = page("Unauthorized", "<p>Refresh token invalid</p>");
-        return Reply::html_with_status(StatusCode::UNAUTHORIZED, refused);
-    }
-    let session = task.token(seed, ordinal);
-    let refresh = task.token(seed, ordinal);
-    task.live.insert(session.clone(), 0);
-    task.refresh.insert(refresh.clone());
-    with_refresh_token(Reply::no_content().set_cookie("sid", &session), &refresh)
-}
-
-/// A page of reports for a live session; a request without one goes to the
-/// login form, and an expired one is answered as the variant says.
-fn reports(
-    seed: u64,
-    ordinal: u32,
-    variant: Session,
-    task: &mut TaskSessions,
-    request: &Request<'_>,
-) -> Reply {
-    let Some(number) = request
-        .parameter("page")
-        .and_then(|page| page.parse::<u64>().ok())
-        .filter(|page| (1..=PAGES).contains(page))
-    else {
-        return Reply::not_found();
-    };
-    let back = format!(
-        "/login?next={}",
-        exchange::encode(&format!("{}?{}", request.path, request.query))
-    );
-    let Some(session) = request.cookie("sid").map(str::to_owned) else {
-        return Reply::found(&back);
-    };
-    let Some(served) = task.live.get_mut(&session) else {
-        return Reply::found(&back);
-    };
-    if variant.pages().is_some_and(|pages| *served >= pages) {
-        task.live.remove(&session);
-        return if variant == Session::Expiry {
-            login_page(seed, ordinal, task, StatusCode::OK)
-        } else {
-            Reply::found(&back)
-        };
-    }
-    *served += 1;
-    let username = account(seed).username;
-    let mut body = format!("<main id=\"records\" data-auth=\"{username}\" data-page=\"{number}\">");
-    for n in (number - 1) * REPORTS_PER_PAGE + 1..=number * REPORTS_PER_PAGE {
-        let item: Item = report(seed, n);
-        body.push_str(&item.article(&item.id, item.price));
-    }
-    body.push_str("</main>");
-    if number < PAGES {
-        push(
-            &mut body,
-            format_args!(
-                "<a class=\"next\" href=\"/reports?page={}\">Next</a>",
-                number + 1
-            ),
-        );
-    }
-    Reply::html(page(&format!("Reports {number}"), &body))
 }

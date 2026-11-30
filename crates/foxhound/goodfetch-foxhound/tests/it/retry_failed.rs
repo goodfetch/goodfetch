@@ -32,9 +32,25 @@ fn failure(code: &str, details: &Value) -> Value {
     json!({ "error": { "code": -32003, "message": code, "data": data } })
 }
 
-/// One Record of `pages` naming the request's URL.
-fn kept(request: &Value) -> Value {
-    json!({ "result": { "records": [{ "dataset": "pages", "data": { "url": request["url"] } }] } })
+/// Pushes one Record of `pages` naming `handle`'s request URL via
+/// `crawl_request.push` and answers `{}`.
+fn kept(engine: &mut Attached, handle: &Value) -> Value {
+    let request = &handle["crawl_request"];
+    let pushed = serve(
+        engine,
+        "push",
+        "crawl_request.push",
+        &json!({
+            "run_id": handle["run_id"],
+            "crawl_request_id": request["id"],
+            "lease_epoch": handle["lease_epoch"],
+            "dataset": "pages",
+            "records": [{ "url": request["url"] }],
+        }),
+        &mut |_, _| json!({}),
+    );
+    assert!(pushed.get("result").is_some(), "{pushed}");
+    json!({ "result": {} })
 }
 
 /// What a handler was handed: each request's ID, URL, Label and Payload,
@@ -196,7 +212,7 @@ fn retry_failed_re_admits_only_the_failures_with_their_identity_and_a_fresh_retr
                     &mut |_, _| json!({}),
                 );
                 assert_eq!(enqueued["result"]["kind"], json!("added"), "{enqueued}");
-                kept(request)
+                kept(engine, handle)
             }
             "/skipped" => {
                 json!({ "result": { "skipped": { "message": "out of season" } } })
@@ -239,9 +255,9 @@ fn retry_failed_re_admits_only_the_failures_with_their_identity_and_a_fresh_retr
     ));
 
     let mut third = Handed::default();
-    let (retried_blocked, last) = retry_and_finish(&mut engine, true, &mut |_, handle| {
+    let (retried_blocked, last) = retry_and_finish(&mut engine, true, &mut |engine, handle| {
         third.note(&handle["crawl_request"]);
-        kept(&handle["crawl_request"])
+        kept(engine, handle)
     });
     let nothing = serve(
         &mut engine,
@@ -368,13 +384,13 @@ fn retry_failed_re_admits_a_failure_into_a_crawl_still_running() {
     let site = Site::start(&env);
     let mut engine = site.engine(&env);
     let mut handed = Handed::default();
-    let mut handle = |_: &mut Attached, handle: &Value| {
+    let mut handle = |engine: &mut Attached, handle: &Value| {
         let request = &handle["crawl_request"];
         handed.note(request);
         if handed.0.len() == 1 {
             failure("handler_failed", &json!({}))
         } else {
-            kept(request)
+            kept(engine, handle)
         }
     };
     let start = json!({

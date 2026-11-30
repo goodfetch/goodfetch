@@ -1,15 +1,16 @@
-// What a person sees of each element `selector` matches (ADR 0035; the
-// Frontier's `trap_links`), called in the guard's isolated world of Collie's
-// page: the document's URL, base URL and encoding, and for each element, in
-// document order, its `href`, text and attributes, and the facts `judge`
-// decides from. `cosmetic` holds the selectors of the cosmetic rules live
-// hiding applies to the page (ADR 0047): an element one of them matches, or
-// one holding it, is reported `cosmetic`. `opening` holds the elements and
-// roles whose content a person opens to see, as `trap_links::opens` reads
-// them. A selector the page refuses throws.
+// What a person sees of each element `selector` (and optional composed `steps`)
+// matches (ADR 0035; the Frontier's `trap_links`), called in the guard's
+// isolated world of Collie's page: the document's URL, base URL and encoding,
+// and for each element, in document order, its `href`, text and attributes,
+// and the facts `judge` decides from. `cosmetic` holds the selectors of the
+// cosmetic rules live hiding applies to the page (ADR 0047): an element one
+// of them matches, or one holding it, is reported `cosmetic`. `opening` holds
+// the elements and roles whose content a person opens to see, as
+// `trap_links::opens` reads them. A selector or pattern the page refuses
+// returns `{ invalid }`.
 /* eslint-disable unicorn/consistent-function-scoping -- CDP sends the function alone */
 // eslint-disable-next-line no-unused-vars -- `Runtime.callFunctionOn` calls it
-function trapLinks({ selector, cosmetic, opening }) {
+function trapLinks({ selector, steps, cosmetic, opening }, resolveLocator) {
   // The element holding `element`, through the shadow root it sits in.
   const holder = (element) => {
     if (element.parentElement) return element.parentElement;
@@ -169,11 +170,22 @@ function trapLinks({ selector, cosmetic, opening }) {
       revealable: chain.some(opens),
     };
   };
+  let matched;
+  try {
+    matched = resolveLocator(document, selector, steps);
+  } catch (error) {
+    return {
+      invalid: {
+        selector: error?.goodfetchSelector ?? null,
+        message: String(error?.message ?? error),
+      },
+    };
+  }
   return {
     url: document.URL,
     baseUrl: document.baseURI,
     encoding: document.characterSet,
-    elements: Array.from(document.querySelectorAll(selector), (element) => ({
+    elements: matched.map((element) => ({
       href: element.getAttribute("href"),
       text: element.textContent || "",
       attributes: Array.from(element.attributes, (attribute) => [attribute.name, attribute.value]),

@@ -30,7 +30,8 @@ use super::{
     KEY, at, changed, file, latency_noted, milliseconds, pace, rule, send_taken, start_moved,
 };
 use crate::politeness::{
-    DomainRule, DomainState, Pace, Parts, TABLES, Wrote, settled_at_send, started_at_send,
+    DomainRule, DomainState, Pace, Parts, TABLES, Wrote, latency_measured, settle_late_send,
+    settled_at_send, start_paced, started_again, started_at_send,
 };
 
 fn adaptive(delay: u64, max: u64) -> Value {
@@ -921,4 +922,379 @@ async fn a_send_on_a_runs_own_politeness_waits_for_no_one_and_keeps_its_own_inst
         matches!(held, Taken::Wait(Some((until, Hold::Delay))) if until == at(10) + milliseconds(130)),
         "{held:?}"
     );
+}
+
+/// A hop or handler navigation on the attempt's own domain key spaces its
+/// start by `politeness.domain.delay`, any Crawl-delay up to
+/// `site_preferences.max_crawl_delay`, and, with
+/// `politeness.domain.adaptive_delay` on, the key's weighted mean latency
+/// capped at `politeness.backoff.max` (#1621).
+///
+/// Covers: story:6-247, setting:politeness.domain.adaptive_delay, setting:politeness.backoff.max
+#[rstest]
+#[case::adaptive_lengthens(adaptive(1_000, 5_000), &[3_000], None, 3_000)]
+#[case::adaptive_capped(adaptive(1_000, 5_000), &[10_000], None, 5_000)]
+#[case::crawl_delay_wins(adaptive(1_000, 5_000), &[2_000], Some(4_000), 4_000)]
+#[case::adaptive_off(delayed(1_000), &[3_000], None, 1_000)]
+fn a_paced_hop_start_honours_adaptive_delay_and_crawl_delay(
+    #[case] run: Value,
+    #[case] latencies: &[u64],
+    #[case] crawl_delay: Option<u64>,
+    #[case] expected_gap: u64,
+) {
+    let file = file();
+    for latency in latencies {
+        latency_noted(&file, KEY, milliseconds(*latency)).unwrap();
+    }
+    let pace = rule(run).pace;
+    let first = changed(&file, KEY, Parts::ALL, |state: &mut DomainState| {
+        state.start_paced(at(10), crawl_delay.map(milliseconds), pace, None)
+    })
+    .unwrap();
+    let second = changed(&file, KEY, Parts::ALL, |state: &mut DomainState| {
+        state.start_paced(
+            at(10) + milliseconds(50),
+            crawl_delay.map(milliseconds),
+            pace,
+            None,
+        )
+    })
+    .unwrap();
+
+    assert_eq!(
+        (first, second),
+        (at(10), at(10) + milliseconds(expected_gap))
+    );
+}
+
+/// Redirect hops and handler navigations on the attempt's own domain key
+/// draw tokens from the key's rate bucket (both admission and send buckets)
+/// so a redirect chain sends no more than the burst plus one hop per
+/// interval, and a late hop send recorded via `started_at_send(..., None)`
+/// shifts both buckets so the next hop and any concurrent crawl send count
+/// from the real send (#1621; ADR 0086).
+///
+/// Covers: story:6-248, setting:politeness.domain.rate, setting:politeness.domain.burst
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test runs on Tokio's paused clock and the test Clock (ADR 0059)"
+)]
+#[tokio::test(start_paused = true)]
+async fn paced_hop_starts_take_rate_tokens_and_shift_on_late_sends() {
+    let owner = TaskOwner::root(BlockingPolicy::Inline);
+    let clock = Clock::paused(at(10));
+    let politeness = Politeness::in_memory(&PolitenessOptions::default(), &owner).unwrap();
+    let thirty_per_minute = rule(rated(30, 1)).pace;
+    let rule_shared = SharedRule::new(rule(rated(30, 1)));
+    let holder = Holder {
+        run_id: "chain".to_owned(),
+        epoch: 1,
+        run_folder: PathBuf::from("chain"),
+        delegates: true,
+    };
+
+    // Hop 0 admitted and sent at t = 10s.
+    let Taken::Granted(first) = politeness
+        .take(KEY, &holder, rule_shared.clone(), at(10))
+        .await
+        .unwrap()
+    else {
+        panic!("hop 0 not granted");
+    };
+    settled_at_send(&politeness, KEY, clock, first.send_at().unwrap())
+        .await
+        .unwrap();
+
+    // Hop 1 arrives 50 ms later: must wait until t = 12s (interval = 2s).
+    let hop1 = start_paced(
+        &politeness,
+        KEY,
+        at(10) + milliseconds(50),
+        None,
+        thirty_per_minute,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(hop1, at(12));
+
+    // Hop 1 actually leaves 300 ms late (t = 12.3s): recording the hop send
+    // shifts both `theoretical_start` and `theoretical_send`.
+    tokio::time::advance(milliseconds(2_300)).await;
+    let hop1_sent = started_at_send(&politeness, KEY, clock, None)
+        .await
+        .unwrap();
+    assert_eq!(hop1_sent, None);
+
+    // A concurrent crawl request's own send at t = 12.35s sees the shifted send bucket.
+    tokio::time::advance(milliseconds(50)).await;
+    let concurrent_send = started_at_send(&politeness, KEY, clock, Some(thirty_per_minute))
+        .await
+        .unwrap();
+    assert_eq!(concurrent_send, Some(at(14) + milliseconds(300)));
+
+    // Hop 2 arrives at t = 12.35s: must wait a full 2s after Hop 1's real send (t = 14.3s).
+    let hop2 = start_paced(
+        &politeness,
+        KEY,
+        at(12) + milliseconds(350),
+        None,
+        thirty_per_minute,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(hop2, at(14) + milliseconds(300));
+
+    // Another run's admission at t = 14.5s sees Hop 2's token (next at 16.3s).
+    let other = politeness
+        .take(KEY, &holder, rule_shared, at(14) + milliseconds(500))
+        .await
+        .unwrap();
+    assert!(
+        matches!(other, Taken::Wait(Some((until, Hold::Delay))) if until == at(16) + milliseconds(300)),
+        "{other:?}"
+    );
+}
+
+/// A cross-domain hop recorded via `started_again` with a rated `Pace`
+/// advances the send bucket too, so a sharing crawl request's own send
+/// waits a full interval after it (#1621).
+///
+/// Covers: story:6-248, setting:politeness.domain.rate
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test runs on Tokio's paused clock and the test Clock (ADR 0059)"
+)]
+#[tokio::test(start_paused = true)]
+async fn a_rated_cross_domain_start_holds_the_next_send() {
+    let owner = TaskOwner::root(BlockingPolicy::Inline);
+    let clock = Clock::paused(at(10));
+    let politeness = Politeness::in_memory(&PolitenessOptions::default(), &owner).unwrap();
+    let pace = rule(rated(30, 1)).pace;
+
+    started_again(&politeness, KEY, at(10), Some(pace))
+        .await
+        .unwrap();
+    let waited = started_at_send(&politeness, KEY, clock, Some(pace))
+        .await
+        .unwrap();
+
+    assert_eq!(waited, Some(at(12)));
+}
+
+/// When a crawl request's own reserved send arrives late after another request
+/// already sent on the same key (for example after a slow browser launch under
+/// concurrency > 1), `settle_late_send` holds it until the delay and rate
+/// bucket allow it to send and advances both buckets without double-shifting
+/// (#1621).
+///
+/// Covers: story:6-247, story:6-248, setting:politeness.domain.adaptive_delay, setting:politeness.domain.rate
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test runs on Tokio's paused clock and the test Clock (ADR 0059)"
+)]
+#[tokio::test(start_paused = true)]
+async fn settle_late_send_waits_when_overtaken_under_delay_or_rate() {
+    let owner = TaskOwner::root(BlockingPolicy::Inline);
+    let clock = Clock::paused(at(10));
+    let politeness = Politeness::in_memory(&PolitenessOptions::default(), &owner).unwrap();
+    let pace = rule(rated(30, 1)).pace;
+    let rule_shared = SharedRule::new(rule(rated(30, 1)));
+    let holder = Holder {
+        run_id: "late".to_owned(),
+        epoch: 1,
+        run_folder: PathBuf::from("late"),
+        delegates: true,
+    };
+
+    // Request 1 reserved at t = 10s.
+    let Taken::Granted(first) = politeness
+        .take(KEY, &holder, rule_shared.clone(), at(10))
+        .await
+        .unwrap()
+    else {
+        panic!("first not granted");
+    };
+    let first_reserved = first.send_at().unwrap();
+    assert_eq!(first_reserved, at(10));
+
+    // Request 2 reserved and sent at t = 12s while Request 1 was still starting.
+    tokio::time::advance(milliseconds(2_000)).await;
+    let Taken::Granted(second) = politeness
+        .take(KEY, &holder, rule_shared.clone(), at(12))
+        .await
+        .unwrap()
+    else {
+        panic!("second not granted");
+    };
+    settled_at_send(&politeness, KEY, clock, second.send_at().unwrap())
+        .await
+        .unwrap();
+
+    // Request 1 arrives late at t = 12.1s: must wait until t = 14s.
+    tokio::time::advance(milliseconds(100)).await;
+    let wait = settle_late_send(&politeness, KEY, clock, first_reserved, pace)
+        .await
+        .unwrap();
+    assert_eq!(wait, Some(at(14)));
+
+    // At t = 14s Request 1 settles and advances buckets so Request 3 waits until t = 16s.
+    tokio::time::advance(milliseconds(1_900)).await;
+    let settled = settle_late_send(&politeness, KEY, clock, first_reserved, pace)
+        .await
+        .unwrap();
+    assert_eq!(settled, None);
+
+    let third = politeness
+        .take(KEY, &holder, rule_shared, at(14) + milliseconds(500))
+        .await
+        .unwrap();
+    assert!(
+        matches!(third, Taken::Wait(Some((until, Hold::Delay))) if until == at(16)),
+        "{third:?}"
+    );
+}
+
+/// Under `politeness.domain.burst > 1` and `concurrency > 1`, staggered
+/// concurrent grants all hold paid burst tokens: `settle_late_send` must
+/// neither falsely hold an earlier burst sibling behind later siblings nor
+/// double-charge rate tokens (#1621).
+///
+/// Covers: story:6-248, setting:politeness.domain.rate, setting:politeness.domain.burst
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test runs on Tokio's paused clock and the test Clock (ADR 0059)"
+)]
+#[tokio::test(start_paused = true)]
+async fn settle_late_send_does_not_hold_or_double_charge_concurrent_burst() {
+    let owner = TaskOwner::root(BlockingPolicy::Inline);
+    let clock = Clock::paused(at(10));
+    let politeness = Politeness::in_memory(&PolitenessOptions::default(), &owner).unwrap();
+    let settings = json!({
+        "politeness": {
+            "domain": {
+                "concurrency": 8,
+                "delay": 0,
+                "rate": 30,
+                "burst": 3,
+            }
+        }
+    });
+    let pace = rule(settings.clone()).pace;
+    let rule_shared = SharedRule::new(rule(settings));
+    let holder = Holder {
+        run_id: "burst".to_owned(),
+        epoch: 1,
+        run_folder: PathBuf::from("burst"),
+        delegates: true,
+    };
+
+    // Three concurrent burst grants at t = 10.000s, 10.001s, 10.002s.
+    let mut reserved = Vec::new();
+    for offset in 0_u64..3 {
+        if offset > 0 {
+            tokio::time::advance(milliseconds(1)).await;
+        }
+        let Taken::Granted(permit) = politeness
+            .take(
+                KEY,
+                &holder,
+                rule_shared.clone(),
+                at(10) + milliseconds(offset),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("burst request {offset} not granted");
+        };
+        let send_at = permit_send_at(&permit);
+        reserved.push((permit, send_at));
+    }
+
+    // All three settle slightly late via `settle_late_send`: none may wait or
+    // double-charge a token.
+    for (idx, (_permit, send_at)) in reserved.iter().enumerate() {
+        tokio::time::advance(milliseconds(1)).await;
+        let wait = settle_late_send(&politeness, KEY, clock, *send_at, pace)
+            .await
+            .unwrap();
+        assert_eq!(wait, None, "burst sibling {idx} must not be falsely held");
+    }
+
+    // A 4th request waits only until the first burst token refills (~12s),
+    // never 14s–18s from double-charging.
+    let fourth = politeness
+        .take(KEY, &holder, rule_shared, at(10) + milliseconds(10))
+        .await
+        .unwrap();
+    assert!(
+        matches!(fourth, Taken::Wait(Some((until, Hold::Delay))) if until == at(12)),
+        "expected refill at t=12s without double-charging, got {fourth:?}"
+    );
+}
+
+fn permit_send_at(permit: &goodfetch_engine::politeness::Permit) -> SystemTime {
+    permit.send_at().expect("in-memory grant reserves send_at")
+}
+
+/// On an own-key hop after a freshly fetched robots.txt on a domain key that
+/// already has slow recorded latency and a rate, `start_paced` applies both
+/// `politeness.domain.adaptive_delay` after the robots.txt fetch and the rate
+/// token in one Politeness step (#1621).
+///
+/// Covers: story:6-247, story:6-248, setting:politeness.domain.adaptive_delay, setting:politeness.domain.rate
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test runs on Tokio's paused clock and the test Clock (ADR 0059)"
+)]
+#[tokio::test(start_paused = true)]
+async fn start_paced_after_fresh_robots_txt_applies_adaptive_delay_and_rate_in_one_step() {
+    let owner = TaskOwner::root(BlockingPolicy::Inline);
+    let politeness = Politeness::in_memory(&PolitenessOptions::default(), &owner).unwrap();
+    let settings = json!({
+        "politeness": {
+            "domain": {
+                "delay": 0,
+                "adaptive_delay": true,
+                "rate": 60,
+                "burst": 2,
+            },
+            "backoff": { "max": 5_000 }
+        }
+    });
+    let pace = rule(settings).pace;
+
+    // Prior origin under the same domain key recorded 1500 ms latency.
+    latency_measured(&politeness, KEY, milliseconds(1_500))
+        .await
+        .unwrap();
+
+    // A redirect hop fetches a fresh robots.txt on a second origin at t = 10.0s.
+    let hop_start = start_paced(
+        &politeness,
+        KEY,
+        at(10) + milliseconds(100),
+        None,
+        pace,
+        Some(("https://b.example.com/robots.txt", Some(at(10)))),
+    )
+    .await
+    .unwrap();
+    // Adaptive delay (1500 ms) after robots.txt at t = 10s holds the hop until t = 11.5s,
+    // and takes a rate token in the same step.
+    assert_eq!(hop_start, at(11) + milliseconds(500));
+
+    // A second immediate hop sees the token taken at 11.5s + 1500ms adaptive delay = 13.0s.
+    let next_start = start_paced(
+        &politeness,
+        KEY,
+        at(11) + milliseconds(600),
+        None,
+        pace,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(next_start, at(13));
 }

@@ -23,7 +23,6 @@ use super::{Pages, gesture, in_call};
 use crate::cdp::CdpPage;
 use crate::guard::Action;
 use crate::page_functions::{self, Collected, Injection};
-use crate::page_reads;
 use crate::sessions::{OpenPage, PageEvent};
 
 mod kept;
@@ -55,8 +54,7 @@ pub(super) fn with_scroll_collect_handler(
 struct Collection<'a> {
     page: &'a OpenPage,
     locator: &'a Locator,
-    expression: String,
-    world: World,
+    prepared: page_functions::Prepared,
     form: Form,
     for_model: bool,
 }
@@ -68,15 +66,14 @@ impl Collection<'_> {
         let returns = self
             .page
             .life
-            .call(
-                PageEvent::read(self.for_model),
-                page_reads::evaluate(
-                    &CdpPage::of(&self.page.driver),
-                    &self.expression,
-                    self.world,
-                    operation,
-                ),
-            )
+            .call(PageEvent::read(self.for_model), async {
+                self.page
+                    .owner
+                    .reads(CdpPage::of(&self.page.driver))
+                    .await?
+                    .evaluate(&self.prepared, operation)
+                    .await
+            })
             .await?;
         page_functions::collected(page_functions::answered(returns, (self.form, operation))?)
     }
@@ -189,12 +186,12 @@ impl Pages {
         let collection = Collection {
             page: &page,
             locator: &params.locator,
-            expression: page_functions::scroll_collect(
+            prepared: page_functions::prepare_scroll_collect(
                 &params.function,
                 params.arg.as_ref(),
-                &params.locator.selector,
-            ),
-            world,
+                crate::locator::LocatorRef::of(&params.locator),
+                world,
+            )?,
             form,
             for_model: context.surface().acts_for_model(),
         };

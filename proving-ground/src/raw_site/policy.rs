@@ -95,6 +95,15 @@ const STALLED_ROBOTS_REST: &[u8] = b"# never sent\n";
 /// markup.
 pub(super) const MARKUP_HOST: &str = "markup.access-policy.test";
 
+/// The named host whose `/robots.txt` redirects six times (past RFC 9309's
+/// five-redirect limit), so the file is unavailable (no rules) and its
+/// pages are fetched.
+pub(super) const REDIRECTING_ROBOTS_HOST: &str = "redirecting-robots.access-policy.test";
+
+/// The named host whose `/robots.txt` redirects five times (within RFC
+/// 9309's limit) to a file disallowing `/private/`.
+pub(super) const FIVE_REDIRECTS_ROBOTS_HOST: &str = "five-redirects-robots.access-policy.test";
+
 /// The RSL license [`MARKUP_HOST`]'s pages 3, 4 and 5 name.
 const RSL_LICENSE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <rsl xmlns="https://rslstandard.org/rsl">
@@ -108,13 +117,15 @@ const RSL_LICENSE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 "#;
 
 /// The family's named hosts, which belong to no task.
-pub(super) const NAMED_HOSTS: [&str; 6] = [
+pub(super) const NAMED_HOSTS: [&str; 8] = [
     TOKENS_HOST,
     STAR_HOST,
     CRAWL_DELAY_HOST,
     SLOW_ROBOTS_HOST,
     STALLED_ROBOTS_HOST,
     MARKUP_HOST,
+    REDIRECTING_ROBOTS_HOST,
+    FIVE_REDIRECTS_ROBOTS_HOST,
 ];
 
 /// The robots.txt of [`CRAWL_DELAY_HOST`].
@@ -305,10 +316,35 @@ pub(super) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
         .collect()
 }
 
+/// The answer to `request` on [`REDIRECTING_ROBOTS_HOST`] (six redirects,
+/// past the limit) or [`FIVE_REDIRECTS_ROBOTS_HOST`] (five redirects,
+/// reaching a `Disallow: /private/` file).
+fn redirecting_robots(request: &Request, hops: u8, body: &str) -> Answer {
+    let redirect = |to: &str| Answer::Page(Page::text(302, "").with("location", to));
+    match request.path() {
+        "/robots.txt" => redirect("/robots/1"),
+        path if path.starts_with("/robots/") => match path["/robots/".len()..].parse::<u8>() {
+            Ok(hop) if hop < hops => redirect(&format!("/robots/{}", hop + 1)),
+            Ok(hop) if hop == hops => Answer::Page(Page::text(200, body)),
+            _ => Answer::Page(Page::text(404, "not found")),
+        },
+        path => Answer::Page(Page::html(
+            200,
+            format!("<!doctype html><title>{path}</title><p>A page at {path}.</p>"),
+        )),
+    }
+}
+
 /// The answer to `request` on `host`.
 pub(super) fn answer(seed: u64, host: &str, request: &Request) -> Answer {
     if host == MARKUP_HOST {
         return markup(request);
+    }
+    if host == REDIRECTING_ROBOTS_HOST {
+        return redirecting_robots(request, 6, "User-agent: *\nDisallow: /\n");
+    }
+    if host == FIVE_REDIRECTS_ROBOTS_HOST {
+        return redirecting_robots(request, 5, "User-agent: *\nDisallow: /private/\n");
     }
     if let Some(robots) = match host {
         TOKENS_HOST => Some(TOKENS),

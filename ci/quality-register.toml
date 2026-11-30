@@ -132,21 +132,12 @@ removed_by = "#1893"
 
 [[exception]]
 id = "X12"
-rules = ["C4.compilations", "C4.provenance_entries"]
+rules = ["C4.provenance_entries"]
 path = "C4"
-reason = "the Page check compiles its globs per judgment (`recovery.rs:182`); a Consent prompt's outcome writes a Provenance entry of its own beside the built-in detector's (`consent.rs:534`). `C4.detection_reads` left X12 with #3239 at its Contract (`≤ 2`, Today `2`: the Consent prompt runner's start per document and `recovery`'s one composed read)"
+reason = "a Consent prompt's outcome writes a Provenance entry of its own beside the built-in detector's (`consent.rs:604`). `C4.detection_reads` left X12 with #3239 at its Contract (`≤ 2`, Today `2`: the Consent prompt runner's start per document and `recovery`'s one composed read) and `C4.compilations` left X12 with #3240 at its Contract (`0`, Today `0`: Page check URL matchers compile once when their Session opens)"
 owner = "Jean-Baptiste Manillier"
 expires = "2027-01-30"
-removed_by = "#3240"
-
-[[exception]]
-id = "X17"
-rules = ["C7.pool_walks"]
-path = "C7"
-reason = "each page opened in the browser pool but a browser's first walks its browser again (`goodfetch-page/src/pool.rs:590`), which B2's pool cell reaches: `C7.pool_walks` reads 0.667 there, 2 walks for 3 pages (#2177; `E4.pool_walks` until ADR 0143); that walk is a blocking task per page opened (`pool.rs:586`, the audit #1882's E4-4); #1889 took E4's rows out, each at its contract"
-owner = "Jean-Baptiste Manillier"
-expires = "2027-01-30"
-removed_by = "#2179 of spec #2139"
+removed_by = "no ticket: `C4.detection_reads` (#3239) and `C4.compilations` (#3240) reached their Contracts; a Consent prompt's outcome entry (ADR 0048) stays beside the built-in detector's until the owner chooses a changed Contract at #1932 or at the notice 21 days before the date, as for X1"
 
 [[exception]]
 id = "X18"
@@ -167,33 +158,6 @@ expires = "2027-01-30"
 removed_by = "#1933"
 
 [[exception]]
-id = "X21"
-rules = ["C1.encodes"]
-path = "C1"
-reason = "a typed command's params are serialized to a `serde_json::Value` before the driver frames the command, two encodes of each (`goodfetch-cdp/src/connection.rs:282`, `:415`); found by B2's first measure (#1861's Decision 3)"
-owner = "Jean-Baptiste Manillier"
-expires = "2027-01-30"
-removed_by = "#2071"
-
-[[exception]]
-id = "X31"
-rules = ["work no row counts yet"]
-path = "C1"
-reason = "found by the audit #1884 (2026-11-03), case IDs as in its pull request: each answer is parsed into a `serde_json::Value` and walked again into its typed returns, and a read's caller converts it a third time (C1-1, `goodfetch-cdp/src/connection.rs:484`, `:357`, `goodfetch-page/src/recovery.rs:278`)"
-owner = "Jean-Baptiste Manillier"
-expires = "2027-01-30"
-removed_by = "#2071"
-
-[[exception]]
-id = "X32"
-rules = ["work no row counts yet"]
-path = "C2"
-reason = "found by the audit #1884 (2026-11-03): every read sends its whole function's source, copied twice in Rust first, the links read's 7,912 bytes among them (C2-1, `goodfetch-page/src/driver.rs:1522`, `driver/world.rs:18`); `Pages::read` copies the Session's lifted rules and the main frame's cosmetic rules on every read and sends each applied selector with it (C2-2, `goodfetch-page/src/hiding.rs:318`, `:326`, `pages.rs:967`); a page function's `evaluate` in the isolated world makes the world every time, and each `wait_for_function` interval sends `walk.js`'s 6,289 bytes again (C2-4, `driver.rs:1585`, `:1596`)"
-owner = "Jean-Baptiste Manillier"
-expires = "2027-01-30"
-removed_by = "#1892"
-
-[[exception]]
 id = "X33"
 rules = ["work no row counts yet"]
 path = "C3"
@@ -201,15 +165,6 @@ reason = "found by the audit #1884 (2026-11-03): the guard's world is cleared on
 owner = "Jean-Baptiste Manillier"
 expires = "2027-01-30"
 removed_by = "#1893"
-
-[[exception]]
-id = "X34"
-rules = ["work no row counts yet"]
-path = "C4"
-reason = "found by the audit #1884 (2026-11-03): each detection read and the Consent runner's start make a world of their own (C4-2, `driver.rs:1522`, `consent.rs:376`); the Consent runner adds its binding again in every document and spawns a task per frame navigation (C4-3, `consent.rs:394`, `:282`); live hiding refreshes each document 3 times, each with a world, a read and a rule lookup, spawning 4 tasks (C4-4, `hiding.rs:289`, `:302`, `:222`, `:247`); a domain whose Filter lists were learned off writes a second Provenance entry on every navigation (C4-5, `pages/blocking_off.rs:90`); the Block markers' list is rebuilt, sorted and encoded per navigation from a constant table (C4-6, `goodfetch-collie/src/block_detection.rs:93`). C4-1 left X34 with #3239 (`document.characterSet` is read inside `recovery`'s composed read with no separate `Runtime.evaluate`)"
-owner = "Jean-Baptiste Manillier"
-expires = "2027-01-30"
-removed_by = "#3240"
 
 [[exception]]
 id = "X35"
@@ -1130,9 +1085,8 @@ tier = "enforced"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
-today = { value = 2 }
+today = { value = 1 }
 tolerance = 0
-exception = "X21"
 checked_by = "`just counts --fast`"
 
 [[row]]
@@ -1216,6 +1170,34 @@ runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
 today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C1.decodes"
+path = "C1"
+family = "B2"
+unit = "commands"
+metric = "decodes of a CDP command's answer per command: the connection's driver reads only the envelope that routes a message, and the command's caller decodes its answer once, from the message's bytes, straight into its typed returns"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C1.page_events_no_listener"
+path = "C1"
+family = "B2"
+unit = "no_listener_pages"
+metric = "page events built and encoded per page with no `page.on` listener armed (#2374)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
 tolerance = 0
 checked_by = "`just counts --fast`"
 
@@ -1385,9 +1367,8 @@ tier = "enforced"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
-today = { value = 1 }
+today = { value = 0 }
 tolerance = 0
-exception = "X12"
 checked_by = "`just counts --fast`"
 
 [[row]]
@@ -1528,9 +1509,8 @@ tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
-today = { value = 0.667 }
+today = { value = 0 }
 tolerance = 0
-exception = "X17"
 checked_by = "`just counts --fast`"
 
 [[row]]
@@ -2541,7 +2521,7 @@ tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { text = "set by the same rule" }
-today = { not_run_yet = "#2294", note = "read in the code, not run: 17 with a window, 18 headless" }
+today = { not_run_yet = "#2294", note = "read in the code, not run: 19 with a window, 20 headless (+2 from `stop_subresources` before `Target.closeTarget`, #1636)" }
 tolerance = 0
 checked_by = "`just counts --fast`"
 

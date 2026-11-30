@@ -82,7 +82,7 @@ fn crawl_archive(settings: &Value) -> Crawled {
                     answers.push(answered(&inside.enqueue(handle, &href, "page", None)));
                 }
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let observations = proving_ground.observations().unwrap();
@@ -267,7 +267,7 @@ fn the_url_caps_refuse_a_long_url_a_deep_path_and_a_repeated_segment(
                 );
                 given.push(answered(&added["result"]));
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());

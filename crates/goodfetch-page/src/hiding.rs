@@ -34,8 +34,12 @@ mod documents;
 mod sheets;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
+
+use futures_util::StreamExt as _;
+use futures_util::stream::FuturesUnordered;
 
 use crate::sync::AsyncMutex as Mutex;
 use goodfetch_clean_up_rules::cosmetic::{CssRule, PageRules};
@@ -164,10 +168,42 @@ impl AppliedSnapshot {
     }
 }
 
+/// Snapshot of the document URL, classes, and IDs collected during a frame's
+/// last live-hiding refresh, used to skip redundant `PageRules::of` lookups
+/// and stylesheet rewrites when `load` sees an unchanged DOM (C4-4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CollectedKey {
+    url: String,
+    classes: Vec<String>,
+    ids: Vec<String>,
+}
+
+/// Cached per-frame cosmetic rules and the refresh snapshot that produced them.
+struct FrameRules {
+    order: u64,
+    collected: CollectedKey,
+    lifted_version: u64,
+    rules: Vec<CssRule>,
+}
+
+/// What [`PageHiding::write`] produced for one refresh.
+enum WriteResult {
+    /// Document's URL, classes, IDs, and Session lifted version matched the
+    /// last refresh: no rule lookup and no sheet write were needed.
+    Unchanged,
+    /// No cosmetic rules apply to this document (e.g. non-HTTP(S) URL).
+    Cleared,
+    /// Sheet written with `rules` for `collected`.
+    Written {
+        collected: CollectedKey,
+        rules: Vec<CssRule>,
+    },
+}
+
 /// The per-frame cosmetic rules and cached main-frame applied snapshot.
 #[derive(Default)]
 struct FramesState {
-    by_frame: BTreeMap<FrameId, (u64, Vec<CssRule>)>,
+    by_frame: BTreeMap<FrameId, FrameRules>,
     main_applied: Option<AppliedSnapshot>,
 }
 
@@ -308,56 +344,87 @@ impl PageHiding {
 }
 
 /// Reads the page's events until its target goes or the owner its tasks
-/// start on, the page's, is cancelled (ADR 0146), writing a frame's sheet
-/// again, as a task of its own, each time the frame commits a document or
-/// reaches its `DOMContentLoaded` or its `load`.
+/// start on, the page's, is cancelled (ADR 0146):
+/// - `FrameNavigated` resets the frame's document sheet (held until Consent's
+///   first pass settles) and schedules the `RUNNER_WAIT` release fallback
+///   inside this task (zero spawned tasks, no premature `collect.js` read
+///   before the DOM is parsed; C4-4).
+/// - `DOMContentLoaded` and `load` refresh the frame's sheet inside this task
+///   (zero per-event spawned tasks), coalescing back-to-back events per frame.
 async fn follow(mut events: HidingEvents, page: Arc<PageHiding>) {
     let owner = page.identity.owner().clone();
+    let mut in_flight: BTreeSet<FrameId> = BTreeSet::new();
+    let mut pending: BTreeSet<FrameId> = BTreeSet::new();
+    let mut refreshes: FuturesUnordered<Pin<Box<dyn Future<Output = FrameId> + Send>>> =
+        FuturesUnordered::new();
+    let mut timers: FuturesUnordered<Pin<Box<dyn Future<Output = ()> + Send>>> =
+        FuturesUnordered::new();
     loop {
-        let event = tokio::select! {
+        tokio::select! {
             () = owner.cancelled() => return,
-            event = events.next() => event,
-        };
-        let Some(event) = event else {
-            return;
-        };
-        let frame = match event {
-            HidingEvent::Navigated(navigated) => {
-                page.sheets
-                    .navigated(page.driver.session(), &navigated.frame, &navigated.loader);
-                let waited = Arc::clone(&page);
-                let (frame, loader) = (navigated.frame.clone(), navigated.loader);
-                page.identity.spawn(async move {
-                    // The Run's end does not wait out the runner's pass.
-                    let clock = waited.identity.clock();
-                    tokio::select! {
-                        () = waited.identity.owner().cancelled() => return,
-                        () = clock.sleep(RUNNER_WAIT) => {}
+            event = events.next() => {
+                let Some(event) = event else {
+                    return;
+                };
+                match event {
+                    HidingEvent::Navigated(navigated) => {
+                        page.navigated(&navigated.frame, &navigated.loader).await;
+                        let waited = Arc::clone(&page);
+                        let (frame, loader) = (navigated.frame, navigated.loader);
+                        timers.push(Box::pin(async move {
+                            waited.identity.clock().sleep(RUNNER_WAIT).await;
+                            let released = waited
+                                .sheets
+                                .release(waited.driver.session(), &frame, Some(&loader))
+                                .await;
+                            if let Err(failure) = released {
+                                tracing::debug!(%failure, "a document's live hiding did not start: its document went");
+                            }
+                        }));
                     }
-                    let released = waited
-                        .sheets
-                        .release(waited.driver.session(), &frame, Some(&loader))
-                        .await;
-                    if let Err(failure) = released {
-                        tracing::debug!(%failure, "a document's live hiding did not start: its document went");
+                    HidingEvent::Lifecycle { frame, name }
+                        if matches!(name.as_str(), "DOMContentLoaded" | "load") =>
+                    {
+                        if in_flight.insert(frame.clone()) {
+                            let p = Arc::clone(&page);
+                            refreshes.push(Box::pin(async move {
+                                p.refresh(&frame).await;
+                                frame
+                            }));
+                        } else {
+                            pending.insert(frame);
+                        }
                     }
-                });
-                navigated.frame
+                    HidingEvent::Lifecycle { .. } => {}
+                }
             }
-            HidingEvent::Lifecycle { frame, name }
-                if matches!(name.as_str(), "DOMContentLoaded" | "load") =>
-            {
-                frame
+            Some(frame) = refreshes.next(), if !refreshes.is_empty() => {
+                if pending.remove(&frame) {
+                    let p = Arc::clone(&page);
+                    refreshes.push(Box::pin(async move {
+                        p.refresh(&frame).await;
+                        frame
+                    }));
+                } else {
+                    in_flight.remove(&frame);
+                }
             }
-            HidingEvent::Lifecycle { .. } => continue,
-        };
-        let page = Arc::clone(&page);
-        let identity = page.identity.clone();
-        identity.spawn(async move { page.refresh(&frame).await });
+            Some(()) = timers.next(), if !timers.is_empty() => {}
+        }
     }
 }
 
 impl PageHiding {
+    /// Resets per-document hiding state when `frame` commits a new document.
+    async fn navigated(&self, frame: &FrameId, loader: &str) {
+        self.sheets.navigated(self.driver.session(), frame, loader);
+        let mut frames = self.frames.lock().await;
+        frames.by_frame.remove(frame);
+        if frame == self.driver.main_frame() {
+            frames.main_applied = None;
+        }
+    }
+
     /// Writes the sheet of `frame`'s document as the document stands, but
     /// for the rules lifted for the Session. Refreshes of one frame may run
     /// at once: the sheets send the last one begun, and the frame keeps its
@@ -365,20 +432,29 @@ impl PageHiding {
     async fn refresh(&self, frame: &FrameId) {
         let order = self.refreshes.fetch_add(1, Ordering::AcqRel);
         let (lifted_version, lifted) = self.session.lifted_snapshot();
-        let written = self.write(frame, &lifted, order).await;
+        let written = self.write(frame, &lifted, lifted_version, order).await;
         let mut frames = self.frames.lock().await;
         if frames
             .by_frame
             .get(frame)
-            .is_some_and(|(newest, _)| *newest > order)
+            .is_some_and(|existing| existing.order > order)
         {
             return;
         }
         match written {
-            Ok(Some(rules)) => {
-                frames.by_frame.insert(frame.clone(), (order, rules));
+            Ok(WriteResult::Unchanged) => return,
+            Ok(WriteResult::Written { collected, rules }) => {
+                frames.by_frame.insert(
+                    frame.clone(),
+                    FrameRules {
+                        order,
+                        collected,
+                        lifted_version,
+                        rules,
+                    },
+                );
             }
-            Ok(None) => {
+            Ok(WriteResult::Cleared) => {
                 frames.by_frame.remove(frame);
             }
             Err(failure) => {
@@ -388,9 +464,9 @@ impl PageHiding {
         }
         if frame == self.driver.main_frame() {
             frames.main_applied = match frames.by_frame.get(frame) {
-                Some((_, rules)) if self.session.lifted_version() == lifted_version => {
-                    Some(AppliedSnapshot::build(lifted_version, rules, &lifted))
-                }
+                Some(entry) if self.session.lifted_version() == lifted_version => Some(
+                    AppliedSnapshot::build(lifted_version, &entry.rules, &lifted),
+                ),
                 Some(_) => None,
                 None => Some(AppliedSnapshot::empty(self.session.lifted_version())),
             };
@@ -398,31 +474,54 @@ impl PageHiding {
     }
 
     /// Writes `frame`'s sheet as the refresh of `order` read it, and
-    /// answers the rules it holds; none for a document no rule applies to,
-    /// such as `about:blank`.
+    /// answers the rules it holds; skips `PageRules::of` and `sheets.set`
+    /// when the document's URL, classes, IDs, and Session lifted version are
+    /// unchanged from the previous refresh (C4-4).
     async fn write(
         &self,
         frame: &FrameId,
         lifted: &BTreeSet<String>,
+        lifted_version: u64,
         order: u64,
-    ) -> Result<Option<Vec<CssRule>>, NotTaken> {
+    ) -> Result<WriteResult, NotTaken> {
         // Live hiding's own work: no call's read.
         let Some(read) = Reads::of(CdpPage::of(&self.driver))
             .in_frame(frame, COLLECT, Value::Null)
             .await?
         else {
-            return Ok(None);
+            return Ok(WriteResult::Cleared);
         };
         let Ok(read) = Collected::deserialize(&read) else {
-            return Ok(None);
+            return Ok(WriteResult::Cleared);
         };
         if !(read.url.starts_with("http://") || read.url.starts_with("https://")) {
-            return Ok(None);
+            return Ok(WriteResult::Cleared);
         }
-        let classes: Vec<&str> = read.classes.iter().map(String::as_str).collect();
-        let ids: Vec<&str> = read.ids.iter().map(String::as_str).collect();
-        let rules = PageRules::of(&self.cosmetic.lists, &self.cosmetic.choices, &read.url)
-            .css_rules(&classes, &ids);
+        let collected = CollectedKey {
+            url: read.url,
+            classes: read.classes,
+            ids: read.ids,
+        };
+        let cached_rules = {
+            let frames = self.frames.lock().await;
+            match frames.by_frame.get(frame) {
+                Some(existing) if existing.collected == collected => {
+                    if existing.lifted_version == lifted_version {
+                        return Ok(WriteResult::Unchanged);
+                    }
+                    Some(existing.rules.clone())
+                }
+                _ => None,
+            }
+        };
+        let rules = if let Some(rules) = cached_rules {
+            rules
+        } else {
+            let classes: Vec<&str> = collected.classes.iter().map(String::as_str).collect();
+            let ids: Vec<&str> = collected.ids.iter().map(String::as_str).collect();
+            PageRules::of(&self.cosmetic.lists, &self.cosmetic.choices, &collected.url)
+                .css_rules(&classes, &ids)
+        };
         self.sheets
             .set(
                 (self.driver.session(), frame),
@@ -431,7 +530,7 @@ impl PageHiding {
                 Some(order),
             )
             .await?;
-        Ok(Some(rules))
+        Ok(WriteResult::Written { collected, rules })
     }
 
     /// Returns the cached main-frame unlifted rules and selectors, rebuilding
@@ -447,7 +546,7 @@ impl PageHiding {
         }
         let (version, lifted) = self.session.lifted_snapshot();
         let snapshot = match frames.by_frame.get(self.driver.main_frame()) {
-            Some((_, rules)) => AppliedSnapshot::build(version, rules, &lifted),
+            Some(entry) => AppliedSnapshot::build(version, &entry.rules, &lifted),
             None => AppliedSnapshot::empty(version),
         };
         let out = (Arc::clone(&snapshot.rules), Arc::clone(&snapshot.selectors));
@@ -679,6 +778,53 @@ mod tests {
         }
     }
 
+    async fn start_hiding_fixture(
+        live: &LiveRun,
+        driver: &crate::cdp::driver::PageDriver,
+        played: &mut Played,
+        sheet_writes: &mut usize,
+    ) -> (Hiding, Arc<Sheets>, PageId, SessionId) {
+        let lists = Arc::new(FilterLists::compile(&ListTexts {
+            ads: "example.test##.ad\nexample.test##.banner\n",
+            trackers: "",
+            annoyances: "",
+            unbreak: "",
+        }));
+        let clean_up = PageCleanUp {
+            cosmetic: Some(Cosmetic {
+                lists,
+                version: "test".to_owned(),
+                choices: Choices {
+                    ads: true,
+                    ..Choices::default()
+                },
+                hosts: Arc::new(HostCache::new(16)),
+            }),
+            live_hiding: "always".to_owned(),
+        };
+        let sheets = Arc::new(Sheets::new(driver, &live.run.identity));
+        let session = Arc::new(SessionHiding::default());
+        let page_id = PageId("page-1".to_owned());
+        let session_id = SessionId("session-1".to_owned());
+        let live_hiding = drive(
+            played,
+            sheet_writes,
+            PageHiding::start(
+                (&page_id, &session_id),
+                driver,
+                (&live.run.identity, &live.run.trace),
+                &clean_up,
+                &sheets,
+                &session,
+            ),
+        )
+        .await
+        .expect("PageHiding::start succeeds");
+        assert!(live_hiding.is_some());
+        let hiding = Hiding::new(live_hiding, Arc::clone(&sheets));
+        (hiding, sheets, page_id, session_id)
+    }
+
     /// `Hiding::applied` reuses the same `Arc<[String]>` across reads while
     /// the main frame's applied cosmetic rules are unchanged, and returns a
     /// new `Arc` excluding a lifted rule after `Hidden::lift` lifts it.
@@ -690,46 +836,9 @@ mod tests {
             let (driver, mut played, page_served) = played_page();
 
             let ((), (), ()) = tokio::join!(run_served, page_served, async move {
-                let lists = Arc::new(FilterLists::compile(&ListTexts {
-                    ads: "example.test##.ad\nexample.test##.banner\n",
-                    trackers: "",
-                    annoyances: "",
-                    unbreak: "",
-                }));
-                let clean_up = PageCleanUp {
-                    cosmetic: Some(Cosmetic {
-                        lists,
-                        version: "test".to_owned(),
-                        choices: Choices {
-                            ads: true,
-                            ..Choices::default()
-                        },
-                        hosts: Arc::new(HostCache::new(16)),
-                    }),
-                    live_hiding: "always".to_owned(),
-                };
-                let sheets = Arc::new(Sheets::new(&driver, &live.run.identity));
-                let session = Arc::new(SessionHiding::default());
-                let page_id = PageId("page-1".to_owned());
-                let session_id = SessionId("session-1".to_owned());
                 let mut sheet_writes = 0;
-
-                let live_hiding = drive(
-                    &mut played,
-                    &mut sheet_writes,
-                    PageHiding::start(
-                        (&page_id, &session_id),
-                        &driver,
-                        (&live.run.identity, &live.run.trace),
-                        &clean_up,
-                        &sheets,
-                        &session,
-                    ),
-                )
-                .await
-                .expect("PageHiding::start succeeds");
-                assert!(live_hiding.is_some());
-                let hiding = Hiding::new(live_hiding, Arc::clone(&sheets));
+                let (hiding, sheets, page_id, session_id) =
+                    start_hiding_fixture(&live, &driver, &mut played, &mut sheet_writes).await;
 
                 // Drive a main-frame refresh via DOMContentLoaded lifecycle event.
                 played
@@ -789,6 +898,115 @@ mod tests {
                 assert!(Arc::ptr_eq(&third, &fourth));
 
                 drop((turn, order, hiding, sheets, driver, played, live));
+            });
+        });
+    }
+
+    /// `FrameNavigated` does not run a premature `collect.js` refresh before
+    /// `DOMContentLoaded`, and a later `load` event with unchanged URL,
+    /// classes, and IDs reuses the kept guard world and skips rewriting the
+    /// sheet (ADR 0140's C4, case C4-4, #3240).
+    #[test]
+    fn frame_navigated_skips_premature_collect_and_unchanged_load_skips_rewrite() {
+        let env = TestEnv::new();
+        runtime().block_on(async {
+            let (live, run_served) = LiveRun::start(&env).await;
+            let (driver, mut played, page_served) = played_page();
+
+            let ((), (), ()) = tokio::join!(run_served, page_served, async move {
+                let mut sheet_writes = 0;
+                let (hiding, sheets, _page_id, _session_id) =
+                    start_hiding_fixture(&live, &driver, &mut played, &mut sheet_writes).await;
+
+                // 1. FrameNavigated alone must NOT trigger collect.js.
+                played
+                    .send(&[json!({
+                        "method": "Page.frameNavigated",
+                        "sessionId": replay::SESSION,
+                        "params": {
+                            "frame": {
+                                "id": replay::FRAME,
+                                "loaderId": "loader-nav",
+                                "url": "https://example.test/page",
+                                "domainAndRegistry": "example.test",
+                                "securityOrigin": "https://example.test",
+                                "mimeType": "text/html",
+                                "secureContextType": "Secure",
+                                "crossOriginIsolatedContextType": "NotIsolated",
+                                "gatedAPIFeatures": []
+                            },
+                            "type": "Navigation"
+                        }
+                    })])
+                    .await;
+                let unexpected =
+                    tokio::time::timeout(std::time::Duration::from_millis(40), played.command())
+                        .await;
+                assert!(
+                    unexpected.is_err(),
+                    "FrameNavigated must not trigger premature collect.js: {unexpected:?}"
+                );
+
+                // Release the sheet (as Consent's first pass settling does).
+                sheets
+                    .release(driver.session(), driver.main_frame(), None)
+                    .await
+                    .expect("sheet release");
+
+                // 2. DOMContentLoaded creates 1 guard world, runs 1 collect.js, writes 1 sheet.
+                played
+                    .send(&[json!({
+                        "method": "Page.lifecycleEvent",
+                        "sessionId": replay::SESSION,
+                        "params": {
+                            "frameId": replay::FRAME,
+                            "loaderId": "loader-nav",
+                            "name": "DOMContentLoaded",
+                            "timestamp": 1.0
+                        }
+                    })])
+                    .await;
+                let mut world_creations = 0usize;
+                let mut collect_calls = 0usize;
+                while sheet_writes < 1 {
+                    let command = played.command().await;
+                    match command["method"].as_str().unwrap_or_default() {
+                        "Page.createIsolatedWorld" => world_creations += 1,
+                        "Runtime.callFunctionOn" => collect_calls += 1,
+                        _ => {}
+                    }
+                    let reply = answer_cdp(&command, &mut sheet_writes);
+                    played.send(&[reply]).await;
+                }
+                assert_eq!((world_creations, collect_calls, sheet_writes), (1, 1, 1));
+
+                // 3. load with identical DOM reuses the guard world and writes no sheet.
+                played
+                    .send(&[json!({
+                        "method": "Page.lifecycleEvent",
+                        "sessionId": replay::SESSION,
+                        "params": {
+                            "frameId": replay::FRAME,
+                            "loaderId": "loader-nav",
+                            "name": "load",
+                            "timestamp": 2.0
+                        }
+                    })])
+                    .await;
+                let load_cmd = played.command().await;
+                assert_eq!(load_cmd["method"], json!("Runtime.callFunctionOn"));
+                let reply = answer_cdp(&load_cmd, &mut sheet_writes);
+                played.send(&[reply]).await;
+                let after_load =
+                    tokio::time::timeout(std::time::Duration::from_millis(40), played.command())
+                        .await;
+                assert!(
+                    after_load.is_err(),
+                    "unchanged load must not rewrite stylesheet: {after_load:?}"
+                );
+                assert_eq!((world_creations, sheet_writes), (1, 1));
+
+                drop((hiding, sheets, driver, played, live));
             });
         });
     }

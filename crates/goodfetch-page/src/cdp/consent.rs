@@ -9,9 +9,11 @@ use goodfetch_cdp::generated::{dom, page, runtime, target};
 use goodfetch_engine::CallError;
 use serde_json::Value;
 
+use super::driver::GUARD_WORLD;
 use super::followed::FrameNavigated;
 use super::paused::NotTaken;
 use super::{CdpPage, TargetSession};
+use crate::page_worlds::GuardAcquire;
 
 /// What the Consent prompt runner follows of one of a page's targets.
 pub(crate) enum ConsentEvent {
@@ -118,6 +120,46 @@ impl CdpPage {
             .opening_command(&page::EnableParams::default())
             .await
             .map(drop)
+    }
+
+    /// Returns the guard's isolated world in the current document of `frame`
+    /// on `session`, reusing the context kept in [`PageWorlds`] or coalescing
+    /// with any in-flight creation so `consent::begin`, `recovery::detect`,
+    /// live hiding, and guard reads share at most one `Page.createIsolatedWorld`
+    /// per `(session, frame)` document (ADR 0140's C4, case C4-2).
+    ///
+    /// # Errors
+    ///
+    /// When the frame or its document went.
+    pub(crate) async fn guard_world_on(
+        &self,
+        (session, frame): (&TargetSession, &str),
+    ) -> Result<i64, NotTaken> {
+        let worlds = self.page.worlds();
+        loop {
+            match worlds.acquire_guard(&session.0, frame) {
+                GuardAcquire::Ready(context) => return Ok(context),
+                GuardAcquire::Wait(waiter) => {
+                    if let Some(context) = waiter.wait().await {
+                        return Ok(context);
+                    }
+                }
+                GuardAcquire::Create(creator) => {
+                    let context = self.isolated_world((session, frame), GUARD_WORLD).await?;
+                    let _ = creator.finish(context);
+                    return Ok(context);
+                }
+            }
+        }
+    }
+
+    /// Forgets a stale guard world `context` kept for `frame` on `session`.
+    pub(crate) fn forget_guard_world_on(
+        &self,
+        (session, frame): (&TargetSession, &str),
+        context: i64,
+    ) {
+        self.page.worlds().forget_guard(&session.0, frame, context);
     }
 
     /// Makes the world `world` in the current document of `frame` on

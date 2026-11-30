@@ -598,10 +598,12 @@ fn each_navigation_counts_its_judgements_reads_and_entries() {
 }
 
 /// A Page check runs inside the same composed read in place of the built-in
-/// detector, and compiles its login page's glob at each judgement; the
-/// built-in detector writes no entry then, so only the prompt's is left.
+/// detector, and its URL matchers compile once when its Session opens, so
+/// each navigation compiles nothing (`C4.compilations == 0`, ADR 0140,
+/// #3240); the built-in detector writes no entry then, so only the prompt's
+/// is left.
 #[test]
-fn a_page_check_reads_in_the_detectors_place_and_compiles_its_glob_at_each_navigation() {
+fn a_page_check_reads_in_the_detectors_place_and_compiles_once_at_session_open() {
     let settings = match page_check() {
         Value::Object(settings) => settings,
         other => panic!("settings are an object, not {other}"),
@@ -611,7 +613,28 @@ fn a_page_check_reads_in_the_detectors_place_and_compiles_its_glob_at_each_navig
         navigations, work, ..
     } = run_with(settings, None);
 
-    assert_eq!(judged(&work), [2 * navigations, navigations, 0, 1]);
+    assert_eq!(judged(&work), [2 * navigations, 0, 0, 1]);
+}
+
+/// A Page check with a regex URL matcher compiles once when its Session
+/// opens too (`C4.compilations == 0`, ADR 0140, #3240).
+#[test]
+fn a_regex_page_check_compiles_once_at_session_open() {
+    let settings = Map::from_iter([(
+        "session".to_owned(),
+        json!({
+            "page_check": {
+                "login_page": { "kind": "regex", "pattern": "/login$" },
+                "expected_page": { "kind": "css", "selector": "main" },
+            }
+        }),
+    )]);
+
+    let Counted {
+        navigations, work, ..
+    } = run_with(settings, None);
+
+    assert_eq!(judged(&work), [2 * navigations, 0, 0, 1]);
 }
 
 /// A navigation reads `document.characterSet` inside its composed detection
@@ -641,6 +664,91 @@ fn a_navigation_reads_document_encoding_without_runtime_evaluate() {
     assert!(
         !methods.iter().any(|method| method == "Runtime.evaluate"),
         "a navigation must not send Runtime.evaluate for document encoding: {methods:?}"
+    );
+}
+
+/// Across a navigation's Consent prompt runner start, composed detection read,
+/// live hiding, and later guard reads, each document creates `GUARD_WORLD` at
+/// most once (`PageWorlds` single-flight sharing, ADR 0140's C4, case C4-2,
+/// #3240).
+#[test]
+fn each_navigation_creates_at_most_one_guard_world_across_consent_and_detection() {
+    let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let settings = Map::from_iter([(BROWSER_CDP_COMMAND_LOG.name.to_owned(), json!(true))]);
+
+    let Counted {
+        navigations,
+        isolated_world_creations,
+        ..
+    } = run_at(
+        home.path(),
+        (Browsers::Borrowed, Viewer::Off),
+        settings,
+        None,
+    );
+
+    let methods = logged_methods(home.path()).expect("the command log was written");
+    let total_world_creations = u64::try_from(
+        methods
+            .iter()
+            .filter(|method| method.as_str() == "Page.createIsolatedWorld")
+            .count(),
+    )
+    .expect("invariant: a few world creations");
+    let guard_world_creations = total_world_creations.saturating_sub(isolated_world_creations);
+    assert!(
+        guard_world_creations <= navigations,
+        "expected at most 1 guard world creation per navigation ({navigations}), got {guard_world_creations} (total={total_world_creations}, page_functions={isolated_world_creations})"
+    );
+}
+
+/// With `consent.handling: detect` the Consent prompt runner still starts and
+/// looks (`2 * navigations` detection reads and its outcome Provenance entry),
+/// whereas with `consent.handling: off` a navigation makes no start and no
+/// read of the runner (ADR 0048, #2434, #3240).
+#[test]
+fn consent_handling_detect_starts_and_looks_while_off_makes_no_start_or_read() {
+    let detect_home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let detect_settings = Map::from_iter([
+        (BROWSER_CDP_COMMAND_LOG.name.to_owned(), json!(true)),
+        ("consent".to_owned(), json!({ "handling": "detect" })),
+    ]);
+    let detect = run_at(
+        detect_home.path(),
+        (Browsers::Borrowed, Viewer::Off),
+        detect_settings,
+        None,
+    );
+    let detect_methods = logged_methods(detect_home.path()).expect("detect command log");
+    assert_eq!(
+        judged(&detect.work),
+        [2 * detect.navigations, 0, 0, detect.navigations + 1]
+    );
+    assert!(
+        detect_methods
+            .iter()
+            .any(|method| method == "Runtime.addBinding"),
+        "consent.handling: detect must still start the Consent prompt runner"
+    );
+
+    let off_home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let off_settings = Map::from_iter([
+        (BROWSER_CDP_COMMAND_LOG.name.to_owned(), json!(true)),
+        ("consent".to_owned(), json!({ "handling": "off" })),
+    ]);
+    let off = run_at(
+        off_home.path(),
+        (Browsers::Borrowed, Viewer::Off),
+        off_settings,
+        None,
+    );
+    let off_methods = logged_methods(off_home.path()).expect("off command log");
+    assert_eq!(judged(&off.work), [off.navigations, 0, 0, off.navigations]);
+    assert!(
+        !off_methods
+            .iter()
+            .any(|method| method == "Runtime.addBinding"),
+        "consent.handling: off must never start or bind the Consent prompt runner: {off_methods:?}"
     );
 }
 

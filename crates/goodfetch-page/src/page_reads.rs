@@ -18,7 +18,7 @@ use crate::cdp::{CdpPage, NotTaken, SerializedDocument};
 use crate::errors::{Call, Unanswered};
 use crate::gesture_order::GestureTurn;
 use crate::page_functions::{self, Prepared, Returned};
-use crate::page_worlds::PageWorlds;
+use crate::page_worlds::{GuardAcquire, PageWorlds};
 
 /// The engine's reads of one Page's frames: the locator waits' checks,
 /// `page.read`'s fields and a handler page's reads, granted by its owner,
@@ -69,17 +69,24 @@ impl Reads {
 
         let mut last_gone = None;
         for _ in 0..2 {
-            let (kept, generation) = worlds.guard(session, frame);
-            let context = if let Some(context) = kept {
-                context
-            } else {
-                work.count(Row::PageReadCommands);
-                work.count(Row::PageReadDocumentWorlds);
-                let made = self.cdp.guard_world(frame).await?;
-                if worlds.keep_guard(session, frame, made, generation) {
-                    work.count(Row::PageReadWorldCreations);
+            let context = loop {
+                match worlds.acquire_guard(session, frame) {
+                    GuardAcquire::Ready(context) => break context,
+                    GuardAcquire::Wait(waiter) => {
+                        if let Some(context) = waiter.wait().await {
+                            break context;
+                        }
+                    }
+                    GuardAcquire::Create(creator) => {
+                        work.count(Row::PageReadCommands);
+                        work.count(Row::PageReadDocumentWorlds);
+                        let made = self.cdp.guard_world(frame).await?;
+                        if creator.finish(made) {
+                            work.count(Row::PageReadWorldCreations);
+                        }
+                        break made;
+                    }
                 }
-                made
             };
             work.count(Row::PageReadCommands);
             match self.cdp.call_in_world(context, function, &argument).await {
@@ -375,16 +382,25 @@ impl Turn {
     async fn guard_world(&self) -> Result<i64, Unanswered> {
         let session = self.cdp.session().0.as_str();
         let frame = self.cdp.main_frame();
-        let (kept, generation) = self.worlds.guard(session, frame);
-        if let Some(context) = kept {
-            return Ok(context);
-        }
-        match self.cdp.guard_world(frame).await {
-            Ok(context) => {
-                self.worlds.keep_guard(session, frame, context, generation);
-                Ok(context)
+        loop {
+            match self.worlds.acquire_guard(session, frame) {
+                GuardAcquire::Ready(context) => return Ok(context),
+                GuardAcquire::Wait(waiter) => {
+                    if let Some(context) = waiter.wait().await {
+                        return Ok(context);
+                    }
+                }
+                GuardAcquire::Create(creator) => match self.cdp.guard_world(frame).await {
+                    Ok(context) => {
+                        let _ = creator.finish(context);
+                        return Ok(context);
+                    }
+                    Err(not_taken) => {
+                        drop(creator);
+                        return Err(self.unanswered(&not_taken).await);
+                    }
+                },
             }
-            Err(not_taken) => Err(self.unanswered(&not_taken).await),
         }
     }
 

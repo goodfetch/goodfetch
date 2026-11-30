@@ -148,7 +148,7 @@ use crate::page_owner::{PageOwner, PageOwners};
 use crate::page_value::{HandlerPages, HeldPlace, PageValue, PooledSession};
 use crate::pool::{BrowserPlacement, InBrowser, LocalFailure, Placement, Pool, Seat};
 use crate::proxy::{self, Opening, SessionProxy};
-use crate::recovery::Checking;
+use crate::recovery::{Checking, Declared};
 use crate::trace;
 
 /// What the page crate adds to every run file: each Session the Run opened,
@@ -323,6 +323,9 @@ struct Session {
     seat: Seat,
     /// Its own settings, which its pages take over the Run's.
     settings: Values,
+    /// Its compiled Page check (`session.page_check`), compiled once when the
+    /// Session opens so every page and navigation reuses it (ADR 0140's C4).
+    page_check: Option<Arc<Declared>>,
     /// Where it is, through its table.
     life: SessionLife,
     /// Its one proxy, if it has one.
@@ -1092,6 +1095,7 @@ impl Sessions {
                     last: carried.clone(),
                 }))
             });
+            let page_check = Declared::of(&run.identity, &settings)?.map(Arc::new);
             let open = Arc::new(Session {
                 pages: HeldPages::owned(owner.state_owner()),
                 owner,
@@ -1099,6 +1103,7 @@ impl Sessions {
                 position,
                 seat,
                 settings: settings.clone(),
+                page_check,
                 life: life.clone(),
                 proxy,
                 egress_marked: OnceCell::new(),
@@ -1466,6 +1471,7 @@ impl Sessions {
                 None => None,
             }
         };
+        let page_check = Declared::of(&run.identity, own)?.map(Arc::new);
         let held = Arc::new(Session {
             pages: HeldPages::owned(owner.state_owner()),
             owner,
@@ -1473,6 +1479,7 @@ impl Sessions {
             position,
             seat,
             settings: own.clone(),
+            page_check,
             life: SessionLife::new(session.clone(), attributes, SessionState::Open),
             proxy,
             egress_marked: OnceCell::new(),
@@ -1678,6 +1685,7 @@ impl Sessions {
                 Some((&self.approvals, context)),
                 (None, None, &SessionEmulation::borrowed()),
             );
+            let page_check = Declared::of(&run.identity, &settings)?.map(Arc::new);
             let open = Arc::new(Session {
                 owner,
                 pages: HeldPages::default(),
@@ -1685,6 +1693,7 @@ impl Sessions {
                 position,
                 seat,
                 settings,
+                page_check,
                 life: life.clone(),
                 proxy: None,
                 egress_marked: OnceCell::new(),
@@ -3562,6 +3571,10 @@ async fn reopened_session(
             named_source(run, None, context)
                 .and_then(|named| reimportable_source(&named.source, named.layer))
         });
+    let (page_check, reopen_failed) = match Declared::of(&run.identity, &settings) {
+        Ok(check) => (check.map(Arc::new), reopen_failed),
+        Err(error) => (None, reopen_failed.or(Some(error))),
+    };
     warn_gpc(run, &session, gpc).await;
     Ok(Session {
         pages: HeldPages::owned(owner.state_owner()),
@@ -3570,6 +3583,7 @@ async fn reopened_session(
         position,
         seat,
         settings,
+        page_check,
         life: SessionLife::new(session, attributes, SessionState::Open),
         proxy,
         egress_marked: OnceCell::new(),

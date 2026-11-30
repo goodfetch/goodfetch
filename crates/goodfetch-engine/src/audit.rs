@@ -73,6 +73,16 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How its commits reach the disk: as a synced per-user store's, but for its
 /// tables' commit, unsynced (#2117).
+///
+/// Safety invariant (D4, #4220): `sqlite_wal::enter` switches the new file to
+/// WAL mode and syncs page 1 before `opening: Synchronous::Off` runs
+/// `Schema::create` in a single `IMMEDIATE` transaction into the WAL. A power
+/// cut before the first entry can only drop, tear, or reorder unsynced WAL
+/// frames (or the unsynced `-wal` directory entry); SQLite's cumulative WAL
+/// frame checksums reject any partial transaction and reopen cleanly to the
+/// synced empty WAL database, where the next open recreates the schema
+/// idempotently with zero acknowledged entries lost. Proven across seeded
+/// `CrashVfs` power cuts in `audit::tests`.
 const DURABILITY: Durability = Durability {
     opening: Synchronous::Off,
     ..Durability::SYNCED
@@ -1055,9 +1065,23 @@ impl Store {
         Ok(through)
     }
 
+    /// Whether the store file does not yet exist on disk (or in a test VFS).
+    fn is_missing(&self) -> Result<bool, AuditError> {
+        if self.path.exists() {
+            return Ok(false);
+        }
+        if self.vfs.is_none() {
+            return Ok(true);
+        }
+        Ok(File::new(&self.path, self.vfs.as_deref())
+            .connect_existing(Access::ReadOnly)
+            .map_err(|error| self.failed(&error))?
+            .is_none())
+    }
+
     /// As [`AuditLog::verify`], on a connection of its own.
     fn verify(&self) -> Result<AuditVerified, AuditError> {
-        if !self.path.exists() {
+        if self.is_missing()? {
             let first_broken = self.read_head().map(|_| 1);
             return Ok(AuditVerified {
                 intact: first_broken.is_none(),

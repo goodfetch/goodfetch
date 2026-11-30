@@ -398,6 +398,128 @@ async fn recorded_entries_survive_a_power_cut_while_their_writer_holds_the_store
     assert_eq!(sequences, [1, 2, 3, 4]);
 }
 
+/// D4 empirical proof (#4220): an empty Audit log opened under
+/// `DURABILITY.opening = Synchronous::Off` and power-cut across seeded drop,
+/// tear, reorder, and unsynced-directory plans before any entry is recorded
+/// reopens cleanly, verifies empty, records its first entry, keeps both
+/// append-only triggers and the format row, and verifies intact.
+#[tokio::test]
+async fn an_empty_log_power_cut_before_its_first_entry_reopens_records_and_verifies_intact() {
+    use goodfetch_test_support::{CrashKind, CrashVfs, Landed, after_crash};
+
+    let env = TestEnv::in_memory();
+    let mut saw_none = false;
+    let mut saw_torn = false;
+    let mut saw_reordered = false;
+    let mut saw_unsynced_dir = false;
+
+    for seed in 0_u64..48 {
+        let home = Home::new(env.home().join(format!("seed-{seed}")));
+        let vfs = CrashVfs::register(
+            &env.unique_name(&format!("audit-empty-power-cut-{seed}")),
+            seed,
+        )
+        .unwrap();
+        let log = AuditLog::of(&home, Some(vfs.name().to_owned()), owner());
+        let path = log.path().to_string_lossy().into_owned();
+
+        // Open the fresh store (WAL switch + schema commit under DURABILITY.opening)
+        // and crash BEFORE any entry is recorded.
+        let _opened = log.store.open(true).unwrap();
+        let crash = vfs.crash(CrashKind::PowerCut);
+
+        if !crash.directories.is_empty() {
+            saw_unsynced_dir = true;
+        }
+        for file in &crash.files {
+            if file.path.ends_with("-wal") {
+                match &file.landed {
+                    Landed::None => saw_none = true,
+                    Landed::Torn { .. } => saw_torn = true,
+                    Landed::Reordered { .. } => saw_reordered = true,
+                    Landed::All => {}
+                }
+            }
+        }
+
+        // 1. Raw SQLite integrity check on the crashed empty store.
+        let connection = after_crash(&vfs, &path).unwrap_or_else(|error| {
+            panic!("seed {seed}: empty log damaged after power cut ({crash:?}): {error}")
+        });
+        drop(connection);
+
+        // 2. Reopen as a fresh AuditLog, verify empty, record first entry, verify intact.
+        let reopened = AuditLog::of(&home, Some(vfs.name().to_owned()), owner());
+        assert_eq!(
+            reopened.verify().unwrap_or_else(|error| panic!(
+                "seed {seed}: verify on reopened empty log failed ({crash:?}): {error}"
+            )),
+            AuditVerified {
+                intact: true,
+                entries: 0,
+                first_broken: None,
+            },
+            "seed {seed}: empty log must verify intact after power cut ({crash:?})"
+        );
+
+        let recorded = reopened
+            .record(
+                &origin(),
+                &SECRET_REFERENCE_USED,
+                json!({ "reference": "env:AFTER_EMPTY_CUT" }),
+                now(),
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!("seed {seed}: record after empty-log power cut failed ({crash:?}): {error}")
+            });
+        assert_eq!(recorded.sequence, 1, "seed {seed}");
+
+        assert_eq!(
+            reopened.verify().unwrap(),
+            AuditVerified {
+                intact: true,
+                entries: 1,
+                first_broken: None,
+            },
+            "seed {seed}: hash chain must verify intact after recording"
+        );
+
+        // 3. Schema integrity: format row and append-only triggers are present.
+        let checked = after_crash(&vfs, &path).unwrap();
+        let triggers: Vec<String> = checked
+            .prepare("SELECT name FROM sqlite_schema WHERE type = 'trigger' ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            triggers,
+            ["entries_never_deleted", "entries_never_updated"],
+            "seed {seed}: append-only triggers must exist"
+        );
+        let format_version: String = checked
+            .query_row(
+                "SELECT version FROM format WHERE name = ?1",
+                [goodfetch_protocol::formats::AUDIT_LOG.name],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            format_version,
+            goodfetch_protocol::formats::AUDIT_LOG.version.to_string(),
+            "seed {seed}"
+        );
+    }
+
+    assert!(
+        saw_none && saw_torn && saw_reordered && saw_unsynced_dir,
+        "seed sweep must exercise all power-cut loss modes on the unsynced opening WAL \
+         (none={saw_none}, torn={saw_torn}, reordered={saw_reordered}, dir={saw_unsynced_dir})"
+    );
+}
+
 /// An engine that makes a home's Audit log while another engine writes the
 /// new file records its entry once the other's write ends (#1773): its
 /// switch of the file to WAL waits, as SQLite answers that switch busy at

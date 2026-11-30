@@ -93,12 +93,13 @@ class Opened:
         self,
         event: str,
         data: object,
-        run: Callable[[Callable[[], Awaitable[None] | None]], Awaitable[None]],
+        run: Callable[[Callable[[], Awaitable[None] | None]], Awaitable[bool]],
     ) -> None:
         """Hands `event` to the listeners of the value it names, in order.
 
         After the value's `close`, it gets nothing more. One that throws is
-        removed alone and `failed` hears what it threw.
+        removed alone and `failed` hears what it threw. Stops once `run`
+        reports the call closed.
         """
         members = object_members(data) or {}
         value_id = members.get(self._id)
@@ -114,7 +115,8 @@ class Opened:
                 continue
             payload = result_of(own.payload, members)
             try:
-                await run(functools.partial(own.listener, payload))
+                if not await run(functools.partial(own.listener, payload)):
+                    return
             except (Exception, BaseGoodfetchError) as error:
                 listeners.pop(own, None)
                 self._failed(error, event)

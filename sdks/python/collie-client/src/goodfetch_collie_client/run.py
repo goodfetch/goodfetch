@@ -795,30 +795,44 @@ class _SyncHost(Generic[_Id]):
     ) -> Subscription:
         """Calls `listen` on the private loop with `listener` run on a worker thread."""
 
-        async def in_worker(heard: _Model) -> None:
-            await anyio.to_thread.run_sync(listener, heard)
-
-        async def listening() -> Subscription:
-            return listen(in_worker)
-
-        try:
-            subscription = self._loop.call(listening)
-        except LoopStopped:
+        def stopped() -> Subscription:
             # Its Connection closed the Run before stopping the loop.
             raise self._host.run.closed_error(operation) from None
-        loop = self._loop
 
-        async def closing() -> None:
-            subscription.close()
+        return _listen_on_loop(self._loop, listener, listen, on_stopped=stopped)
 
-        def close() -> None:
-            try:
-                loop.call(closing)
-            except LoopStopped:
-                # Its Connection closed the Run, and the listener with it.
-                return
 
-        return Subscription(close)
+def _listen_on_loop(
+    loop: PrivateLoop,
+    listener: Listener[_Model],
+    listen: Callable[[AsyncListener[_Model]], Subscription],
+    *,
+    on_stopped: Callable[[], Subscription],
+) -> Subscription:
+    """Calls `listen` on `loop` with `listener` run on a worker thread."""
+
+    async def in_worker(heard: _Model) -> None:
+        await anyio.to_thread.run_sync(listener, heard)
+
+    async def listening() -> Subscription:
+        return listen(in_worker)
+
+    try:
+        subscription = loop.call(listening)
+    except LoopStopped:
+        return on_stopped()
+
+    async def closing() -> None:
+        subscription.close()
+
+    def close() -> None:
+        try:
+            loop.call(closing)
+        except LoopStopped:
+            # Its Connection closed the Run, and the listener with it.
+            return
+
+    return Subscription(close)
 
 
 class _SyncOpenedEvents:
@@ -835,29 +849,12 @@ class _SyncOpenedEvents:
         listener: Listener[_Model],
     ) -> Subscription:
         """Registers `listener` on the private loop; it runs on a worker thread."""
-
-        async def in_worker(heard: _Model) -> None:
-            await anyio.to_thread.run_sync(listener, heard)
-
-        async def registering() -> Subscription:
-            return self._events.listen(event, payload, in_worker)
-
-        try:
-            subscription = self._loop.call(registering)
-        except LoopStopped:
-            return Subscription(lambda: None)
-        loop = self._loop
-
-        async def closing() -> None:
-            subscription.close()
-
-        def close() -> None:
-            try:
-                loop.call(closing)
-            except LoopStopped:
-                return
-
-        return Subscription(close)
+        return _listen_on_loop(
+            self._loop,
+            listener,
+            lambda in_worker: self._events.listen(event, payload, in_worker),
+            on_stopped=lambda: Subscription(lambda: None),
+        )
 
 
 _held: weakref.WeakKeyDictionary[AsyncRun, tuple[_AsyncHost[RunId], RunStarted]] = (

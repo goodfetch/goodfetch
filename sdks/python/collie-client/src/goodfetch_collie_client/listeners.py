@@ -431,11 +431,15 @@ class _Subscribed(Generic[_Model]):
                             return
                     elif opened is not None and opened.takes(event):
                         await opened.deliver(event, data, self._run_listener)
+                    if self._closed:
+                        return
                     if regranting.settle():
                         await self._grant(REGRANT)
 
-    async def _run_listener(self, call: Callable[[], Awaitable[None] | None]) -> None:
-        """Runs one listener under the stop scope so closing its value cancels it."""
+    async def _run_listener(self, call: Callable[[], Awaitable[None] | None]) -> bool:
+        """Runs one listener under the stop scope; false once the call closed."""
+        if self._closed:
+            return False
         scope, heard = anyio.CancelScope(), anyio.Event()
         self._hearing = (scope, heard)
         by = _heard_by.set(self)
@@ -448,12 +452,13 @@ class _Subscribed(Generic[_Model]):
             _heard_by.reset(by)
             self._hearing = None
             heard.set()
+        return not self._closed
 
     async def _heard(self, data: object) -> bool:
-        """Gives one event's payload to the listener; false once it threw."""
+        """Gives one event's payload to the listener; false once it threw or closed."""
         payload = result_of(self._listening.payload, object_members(data) or {})
         try:
-            await self._run_listener(
+            return await self._run_listener(
                 functools.partial(self._listening.listener, payload)
             )
         except (Exception, BaseGoodfetchError) as error:
@@ -461,7 +466,6 @@ class _Subscribed(Generic[_Model]):
             self.close()
             self._listening.failed(error)
             return False
-        return True
 
 
 def subscribe_published(

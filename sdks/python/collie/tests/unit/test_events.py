@@ -542,3 +542,89 @@ async def test_raises_a_thrown_web_socket_listeners_failure_from_the_pages_next_
     )
     assert refused.__cause__ is bug
     assert played.done() == Finished()
+
+
+@pytest.mark.covers("story:5-48", "story:11-62")
+@three_ways
+async def test_closing_a_web_socket_listeners_subscription_removes_only_that_listener(
+    way: Way,
+) -> None:
+    """Closing one `web_socket.on` Subscription stops it and leaves other listeners."""
+    collie, played = await collie_on(way, "page/web-socket.json")
+    run = await collie.start()
+    page = await run.new_page()
+    heard: list[str] = []
+
+    def on_web_socket(web_socket: "AsyncWebSocket") -> None:
+        name = web_socket.url[-1]
+        first_sub: Subscription | None = None
+        second_sub: Subscription | None = None
+
+        def first(frame: WebSocketFrame) -> None:
+            heard.append(f"{name} first {frame.payload}")
+            if frame.payload == "b1":
+                assert second_sub is not None
+                assert first_sub is not None
+                second_sub.close()
+                first_sub.close()
+
+        first_sub = web_socket.on("framereceived", first)
+        second_sub = web_socket.on(
+            "framereceived",
+            lambda frame: heard.append(f"{name} second {frame.payload}"),
+        )
+        web_socket.on(
+            "close",
+            lambda closed: heard.append(f"{name} closed {closed.web_socket_id}"),
+        )
+
+    subscription = page.on("websocket", on_web_socket)
+    expected = [
+        "a first a1",
+        "a second a1",
+        "b first b1",
+        "a closed ws-a",
+        "b closed ws-b",
+    ]
+    await until(
+        lambda: len(heard) == len(expected), "both WebSockets' remaining events"
+    )
+    subscription.close()
+    await run.finish()
+    await collie.close()
+
+    assert heard == expected
+    assert played.done() == Finished()
+
+
+@pytest.mark.covers("story:5-48", "story:11-62")
+@three_ways
+async def test_closing_page_web_socket_subscription_stops_remaining_sibling_listeners(
+    way: Way,
+) -> None:
+    """Closing `page.on("websocket")` inside a socket listener skips its siblings."""
+    collie, played = await collie_on(way, "page/web-socket.json")
+    run = await collie.start()
+    page = await run.new_page()
+    heard: list[str] = []
+    subscription: Subscription | None = None
+
+    def on_web_socket(web_socket: "AsyncWebSocket") -> None:
+        if web_socket.web_socket_id != "ws-b":
+            return
+
+        def first_close(_: object) -> None:
+            heard.append("first")
+            assert subscription is not None
+            subscription.close()
+
+        web_socket.on("close", first_close)
+        web_socket.on("close", lambda _: heard.append("second"))
+
+    subscription = page.on("websocket", on_web_socket)
+    await until(lambda: sent(played, "$/cancel"), "the websocket subscription's close")
+    await run.finish()
+    await collie.close()
+
+    assert heard == ["first"]
+    assert played.done() == Finished()

@@ -162,11 +162,12 @@ impl Disk {
         };
         let discarded = discard::discard_unclean(
             discarding,
-            self.run_id.as_str(),
+            &self.run_id,
             &self.folder,
             self.vfs.as_deref(),
             self.install.as_ref(),
             durability,
+            &self.response_cache,
         )
         .await
         .map_err(|error| UncleanDiscard {
@@ -182,15 +183,6 @@ impl Disk {
             if let Err(error) = self.index.erase(run_id.clone()).await {
                 tracing::warn!(%error, run_id = %run_id, "the discarded Run's Run index row was not marked erased");
             }
-            // No data from a discarded Run survives in the Response cache (ADR 0001).
-            self.response_cache
-                .forget_run(run_id)
-                .await
-                .map_err(|error| UncleanDiscard {
-                    run_id: self.run_id.clone(),
-                    folder: self.folder.clone(),
-                    error: discard::DiscardError::Io(error.to_string()),
-                })?;
         }
         Ok(discarded)
     }

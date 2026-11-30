@@ -4184,10 +4184,9 @@ impl Erasing {
                 .response_cache
                 .forget_run(&run_id)
                 .await
-                .map_err(|error| RunError::Unavailable {
+                .map_err(|error| RunError::Internal {
                     run_id: run_id.clone(),
-                    folder: folder.clone(),
-                    error: format!(
+                    message: format!(
                         "the Run `{run_id}` was discarded, but the Response cache keeps what it fetched: {error}; `cache clear --run-id {run_id}` deletes it"
                     ),
                 }),

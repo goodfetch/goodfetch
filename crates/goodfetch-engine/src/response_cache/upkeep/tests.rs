@@ -575,3 +575,56 @@ async fn erase_matching_streams_bodies_across_chunk_boundaries() {
     assert!(served(&cache, &ada(), "https://cache.test/other").await);
     assert_eq!(body_files(&env), [sha256("unrelated body content")]);
 }
+
+/// `erase_matching` guards URL-host matching with label-safe domain boundaries
+/// so a domain needle like `scope.test` erases `scope.test`, `sub.scope.test`,
+/// and cross-host body/query mentions without matching `not-scope.test`;
+/// dotted personal values (`jane.doe`) and bare numeric IDs (`2130706433`)
+/// erase their matching entries without touching `127.0.0.1`.
+#[tokio::test]
+async fn erase_matching_guards_url_host_boundaries_and_erases_dotted_values_and_mentions() {
+    let env = TestEnv::new();
+    let cache = cache(&env);
+
+    for (url, body) in [
+        ("https://scope.test/a", "domain body"),
+        ("https://sub.scope.test/b", "subdomain body"),
+        ("https://not-scope.test/page", "unrelated sister host"),
+        ("https://other.test/body-ref", "mentions scope.test in body"),
+        ("https://other.test/q?ref=scope.test", "query ref body"),
+        ("https://other.test/users/jane.doe", "dotted path body"),
+        ("https://other.test/profile", "hello jane.doe"),
+        ("https://127.0.0.1/local", "loopback body"),
+        ("https://other.test/id/2130706433", "numeric id body"),
+    ] {
+        kept(&cache, &ada(), url, body, "erase-guard").await;
+    }
+
+    let removed_domain = cache
+        .erase_matching(&run("erase-guard"), &["scope.test".to_owned()])
+        .await
+        .unwrap();
+    assert_eq!(removed_domain, 4);
+    assert!(!served(&cache, &ada(), "https://scope.test/a").await);
+    assert!(!served(&cache, &ada(), "https://sub.scope.test/b").await);
+    assert!(!served(&cache, &ada(), "https://other.test/body-ref").await);
+    assert!(!served(&cache, &ada(), "https://other.test/q?ref=scope.test").await);
+    assert!(served(&cache, &ada(), "https://not-scope.test/page").await);
+
+    let removed_dotted = cache
+        .erase_matching(&run("erase-guard"), &["jane.doe".to_owned()])
+        .await
+        .unwrap();
+    assert_eq!(removed_dotted, 2);
+    assert!(!served(&cache, &ada(), "https://other.test/users/jane.doe").await);
+    assert!(!served(&cache, &ada(), "https://other.test/profile").await);
+
+    let removed_numeric = cache
+        .erase_matching(&run("erase-guard"), &["2130706433".to_owned()])
+        .await
+        .unwrap();
+    assert_eq!(removed_numeric, 1);
+    assert!(!served(&cache, &ada(), "https://other.test/id/2130706433").await);
+    assert!(served(&cache, &ada(), "https://127.0.0.1/local").await);
+    assert!(served(&cache, &ada(), "https://not-scope.test/page").await);
+}

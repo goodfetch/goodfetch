@@ -228,16 +228,48 @@ fn response_cache_error(error: ResponseCacheError) -> CallError {
     }
 }
 
-/// If `criteria` is a value-only erasure naming a host or domain (a
-/// normalized host containing `.` or an IP address), returns its normalized
-/// [`host_name::key`] for domain-scoped Response cache clearing (ADR 0046).
+/// If `criteria` is a value-only erasure naming a host or domain (a raw value
+/// containing `.` or `:` whose normalized [`host_name::key`] contains `.` or
+/// parses as an IP address), returns its normalized key for domain-scoped
+/// Response cache clearing (ADR 0046). Requiring `.` or `:` in the raw value
+/// prevents bare integers like `"2130706433"` from being parsed as WHATWG IPv4
+/// addresses (`127.0.0.1`).
 fn domain_target(criteria: &MatchCriteria) -> Option<String> {
     if criteria.key.is_some() {
         return None;
     }
     let value = criteria.value.as_deref()?;
+    if !value.contains('.') && !value.contains(':') {
+        return None;
+    }
     let key = host_name::key(value)?;
     (key.contains('.') || key.parse::<std::net::IpAddr>().is_ok()).then_some(key)
+}
+
+/// Clears Response cache entries for a `run.erase` request: when `criteria`
+/// names a host or domain, clears that domain's entries across `CALLER`'s
+/// cache (ADR 0046), and always runs `erase_matching` on `run_id` so dotted
+/// personal values and cross-host body/header/query mentions are never
+/// skipped.
+async fn erase_response_cache(
+    cache: &goodfetch_engine::response_cache::ResponseCache,
+    run_id: &RunId,
+    criteria: &MatchCriteria,
+    needles: &[String],
+) -> Result<u64, ResponseCacheError> {
+    let mut entries = 0;
+    if let Some(domain) = domain_target(criteria) {
+        entries += cache
+            .clear(Clearing {
+                person: Some(CALLER.to_owned()),
+                domain: Some(domain),
+                ..Clearing::default()
+            })
+            .await?
+            .entries;
+    }
+    entries += cache.erase_matching(run_id, needles).await?;
+    Ok(entries)
 }
 
 async fn erase_run(params: RunEraseParams, context: CallContext) -> Result<RunErased, CallError> {
@@ -263,27 +295,15 @@ async fn erase_run(params: RunEraseParams, context: CallContext) -> Result<RunEr
         )
         .await
         .map_err(|error| run_error(error, &context))?;
-    let response_cache_entries = if let Some(domain) = domain_target(&criteria) {
-        context
-            .engine()
-            .response_cache()
-            .clear(Clearing {
-                person: Some(CALLER.to_owned()),
-                domain: Some(domain),
-                ..Clearing::default()
-            })
-            .await
-            .map_err(response_cache_error)?
-            .entries
-    } else {
-        let needles: Vec<String> = db_erased.value_needles.into_iter().collect();
-        context
-            .engine()
-            .response_cache()
-            .erase_matching(&params.run_id, &needles)
-            .await
-            .map_err(response_cache_error)?
-    };
+    let needles: Vec<String> = db_erased.value_needles.into_iter().collect();
+    let response_cache_entries = erase_response_cache(
+        context.engine().response_cache(),
+        &params.run_id,
+        &criteria,
+        &needles,
+    )
+    .await
+    .map_err(response_cache_error)?;
     record_audit(
         &context,
         &params.run_id,

@@ -22,6 +22,7 @@ use crate::canaries;
 use crate::protocol::cases::consent::walls::major_of;
 use crate::protocol::cases::reset::discard as discard_run;
 use crate::protocol::cases::routes::received;
+use crate::protocol::foxhound::RUN_ERASE;
 use crate::protocol::hello_as;
 use crate::protocol::target::EngineTarget;
 
@@ -501,7 +502,7 @@ pub(super) fn domain_erasure(
     if opened {
         let erased = asked(
             &mut person,
-            "run.erase",
+            RUN_ERASE,
             &json!({ "run_id": run_domain, "value": "SCOPE.TEST." }),
             checks,
         )?;

@@ -220,7 +220,9 @@ impl ResponseCache {
     }
 
     /// Deletes every cached entry belonging to the deleted Saved identity
-    /// partition `name` (ADRs 0046 and 0055).
+    /// partition `name` (ADRs 0046 and 0055), scoped to `person` when given.
+    /// Reserved names that never own a Saved identity partition (`public`,
+    /// `session:*`) are ignored so they never wipe unrelated partitions.
     ///
     /// # Errors
     ///
@@ -230,9 +232,17 @@ impl ResponseCache {
     ///
     /// Dropping the future stops waiting for completion; deletions already
     /// submitted to the cache store may still complete.
-    pub async fn forget_saved_identity(&self, name: &str) -> Result<(), ResponseCacheError> {
+    pub async fn forget_saved_identity(
+        &self,
+        name: &str,
+        person: Option<&str>,
+    ) -> Result<(), ResponseCacheError> {
+        let Some(partition) = partition::Keeper::SavedIdentity(name.to_owned()).partition() else {
+            return Ok(());
+        };
         let clearing = Clearing {
-            partition: Some(name.to_owned()),
+            person: person.map(str::to_owned),
+            partition: Some(partition),
             ..Clearing::default()
         };
         match self.clear(clearing).await {
@@ -429,7 +439,7 @@ impl CacheFile {
         let mut body_candidates = Vec::new();
         for (rowid, url, request_headers, response_headers, body_sha256) in rows {
             let matched_meta = needles.iter().any(|needle| {
-                url.contains(needle)
+                url_matches_needle(&url, needle)
                     || request_headers.contains(needle)
                     || response_headers.contains(needle)
             });
@@ -684,6 +694,35 @@ fn body_contains_streaming(path: &Path, needles: &[String]) -> Result<bool, Resp
             carry = keep;
         }
     }
+}
+
+/// Whether `url` matches `needle` during `run.erase`. When `needle` names a
+/// host or domain (contains `.` or `:` and parses via [`host_name::key`]),
+/// matching against the URL's host uses label-safe [`host_name::covering`] so
+/// `scope.test` never matches `not-scope.test`; non-host URL parts still use
+/// substring matching.
+fn url_matches_needle(url: &str, needle: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return url.contains(needle);
+    };
+    let host_matched = parsed.host_str().is_some_and(|host| {
+        if (needle.contains('.') || needle.contains(':'))
+            && let Some(target) = host_name::key(needle)
+        {
+            host_name::key(host)
+                .is_some_and(|h| host_name::covering(&h).any(|covered| covered == target))
+        } else {
+            host.contains(needle)
+        }
+    });
+    if host_matched {
+        return true;
+    }
+    parsed.username().contains(needle)
+        || parsed.password().is_some_and(|p| p.contains(needle))
+        || parsed.path().contains(needle)
+        || parsed.query().is_some_and(|q| q.contains(needle))
+        || parsed.fragment().is_some_and(|f| f.contains(needle))
 }
 
 /// A count SQLite answers, which is never negative.

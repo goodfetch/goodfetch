@@ -21038,6 +21038,32 @@
       ],
       "type": "object"
     },
+    "SelectorInvalidDetails": {
+      "description": "What `selector_invalid` details (ADR 0085): a selector passed to\n`locator()` that uses a Playwright selector engine, `>>` chain, or CSS\nextension outside CSS and XPath, with the method to use instead.",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "The method or syntax to use instead (e.g. `getByText`, `getByRole`,\n`filter({ hasText })`, or `nth()`).",
+          "type": "string"
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why the selector was rejected.",
+          "type": "string"
+        },
+        "selector": {
+          "arrived_in": "0.1",
+          "description": "The selector string as passed by the caller.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "selector",
+        "reason",
+        "fix"
+      ],
+      "type": "object"
+    },
     "SessionBoundToMachineDetails": {
       "description": "What `session_bound_to_machine` details.",
       "properties": {
@@ -27012,6 +27038,19 @@
       "group": "program",
       "json_rpc_class": -32001,
       "name": "secret_unbound",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A selector passed to `locator()` uses Playwright's other selector engines (`text=`, `role=`, `internal:`), a `>>` chain, or a Playwright CSS extension (`:has-text()`, `:visible`, `:nth-match()`), or is empty. `locator()` accepts standard CSS (including `:has()` and `:is()`) or XPath (`//`, `..`, `xpath=`); `fix` names the locator method to use instead.",
+      "details": {
+        "$ref": "#/$defs/SelectorInvalidDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "selector_invalid",
       "product": "collie",
       "retryable": false
     },

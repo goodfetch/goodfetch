@@ -4,16 +4,19 @@
 //! locator page functions so every operation resolves composed chains
 //! identically in one page evaluation.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 
 use goodfetch_engine::CallError;
 use goodfetch_protocol::connection::Form;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::{
     Locator, LocatorBy, LocatorQuery, LocatorRegex, LocatorStep, LocatorText, PATTERN_UNSUPPORTED,
-    PatternUnsupportedDetails,
+    PatternUnsupportedDetails, SELECTOR_INVALID, SelectorInvalidDetails,
 };
 
+use crate::sync::Mutex;
 use crate::url_pattern;
 
 /// Maximum nesting depth accepted for a composed locator chain.
@@ -21,6 +24,12 @@ const MAX_DEPTH: usize = 32;
 
 /// Maximum total composition steps across a locator tree.
 const MAX_STEPS: usize = 256;
+
+/// Maximum distinct selector texts kept in the selector validation cache
+/// (ADR 0140: each selector text is validated once rather than per page read).
+const MAX_CACHED_SELECTORS: usize = 4_096;
+
+static VALIDATED_SELECTORS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 /// Canonical JS resolver shared by `guard/check.js`, `hiding/hidden_by.js`,
 /// `page_functions/targets.js`, `pages/discovery.rs`, and `trap_links/read.js`.
@@ -121,6 +130,8 @@ fn validate_query(
             ));
         }
         validate_by(by)?;
+    } else {
+        validate_selector(locator.selector)?;
     }
     for step in locator.steps {
         *total_steps += 1;
@@ -160,6 +171,274 @@ fn validate_query(
         }
     }
     Ok(())
+}
+
+fn selector_invalid(
+    selector: &str,
+    reason: impl Into<String>,
+    fix: impl Into<String>,
+) -> CallError {
+    let reason = reason.into();
+    let fix = fix.into();
+    CallError::new(
+        &SELECTOR_INVALID,
+        format!("selector `{selector}` is not accepted: {reason}. {fix}"),
+        &SelectorInvalidDetails {
+            selector: selector.to_owned(),
+            reason,
+            fix,
+        },
+    )
+}
+
+/// Validates a CSS or XPath selector string against ADR 0085's selector rules,
+/// rejecting Playwright's other selector engines (`text=`, `role=`, `internal:`,
+/// etc.), `>>` chains, and Playwright CSS extensions (`:has-text()`, `:visible`,
+/// `:nth-match()`, etc.) with `selector_invalid`. Valid selector texts are
+/// cached so each distinct selector is validated once per engine (ADR 0140).
+fn validate_selector(selector: &str) -> Result<(), CallError> {
+    let cache = VALIDATED_SELECTORS.get_or_init(|| Mutex::new(HashSet::new()));
+    if cache.lock().contains(selector) {
+        return Ok(());
+    }
+    check_selector_rules(selector)?;
+    let mut guard = cache.lock();
+    if guard.len() >= MAX_CACHED_SELECTORS {
+        guard.clear();
+    }
+    guard.insert(selector.to_owned());
+    Ok(())
+}
+
+fn check_selector_rules(selector: &str) -> Result<(), CallError> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return Err(selector_invalid(
+            selector,
+            "the selector is empty",
+            "pass a CSS selector or an XPath expression (`//`, `..`, or `xpath=`) to `locator()`",
+        ));
+    }
+
+    // Check for `>>` chain combinator anywhere outside quotes and `[...]` brackets
+    // (Playwright lets `>>` chain any engines, even after XPath).
+    if has_playwright_chain(trimmed) {
+        return Err(selector_invalid(
+            selector,
+            "Playwright `>>` selector chains are not accepted",
+            "chain `.locator(...)`, `.filter(...)`, or `.nth()` calls instead of `>>`",
+        ));
+    }
+
+    // XPath forms accepted by ADR 0085: `//`, `..`, `xpath=`.
+    if trimmed.starts_with("//") || trimmed.starts_with("..") {
+        return Ok(());
+    }
+    if let Some(rest) = trimmed.strip_prefix("xpath=") {
+        if rest.trim().is_empty() {
+            return Err(selector_invalid(
+                selector,
+                "`xpath=` requires an XPath expression after the prefix",
+                "pass an XPath expression such as `xpath=//button` or `//button`",
+            ));
+        }
+        return Ok(());
+    }
+
+    // Playwright `internal:` engine (e.g., `internal:role=button`, `internal:text=...`).
+    if trimmed.starts_with("internal:") {
+        return Err(selector_invalid(
+            selector,
+            "Playwright's `internal:` selector engine is not accepted",
+            "use `getByRole`, `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`, `getByTitle`, `getByTestId`, or `filter()` instead",
+        ));
+    }
+
+    // Leading `<engine>=` prefix (Playwright's other selector engines).
+    if let Some(engine) = leading_engine_prefix(trimmed) {
+        let fix = match engine {
+            "text" => "use `getByText(...)` instead of `text=`",
+            "role" => "use `getByRole(...)` instead of `role=`",
+            "css" => "pass the CSS selector directly to `locator(...)` without the `css=` prefix",
+            "id" => "use a CSS ID selector (`#id` or `[id=\"...\"]`) with `locator(...)`",
+            "data-testid" | "data-test-id" | "data-test" => {
+                "use `getByTestId(...)` (configured by `locator.test_id_attribute`) instead"
+            }
+            "nth" => "use `.nth(...)` instead of `nth=`",
+            _ => {
+                "pass a standard CSS selector or XPath expression to `locator(...)`, or use a `getBy*` method"
+            }
+        };
+        return Err(selector_invalid(
+            selector,
+            format!("Playwright's `{engine}=` selector engine is not accepted"),
+            fix,
+        ));
+    }
+
+    // Playwright CSS pseudo-class extensions outside quotes and attribute brackets.
+    if let Some((ext, fix)) = find_playwright_css_extension(trimmed) {
+        return Err(selector_invalid(
+            selector,
+            format!("Playwright CSS extension `{ext}` is not standard CSS"),
+            fix,
+        ));
+    }
+
+    Ok(())
+}
+
+/// Returns the leading Playwright engine name when `selector` begins with
+/// `<ident>=` (ASCII letters, digits, `-`, `_`, starting with a letter or `_`).
+fn leading_engine_prefix(selector: &str) -> Option<&str> {
+    let bytes = selector.as_bytes();
+    let first = *bytes.first()?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    let mut index = 1;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'=' {
+            return Some(&selector[..index]);
+        }
+        if !(byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_') {
+            return None;
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Returns true when `selector` contains Playwright's `>>` chain combinator
+/// outside quoted strings and `[...]` attribute selectors.
+fn has_playwright_chain(selector: &str) -> bool {
+    let bytes = selector.as_bytes();
+    let mut index = 0;
+    let mut quote: Option<u8> = None;
+    let mut bracket_depth: usize = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if let Some(active) = quote {
+            if byte == b'\\' && index + 1 < bytes.len() {
+                index += 2;
+                continue;
+            }
+            if byte == active {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'"' | b'\'' => quote = Some(byte),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'>' if bracket_depth == 0 && index + 1 < bytes.len() && bytes[index + 1] == b'>' => {
+                return true;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Scans for Playwright's non-standard CSS pseudo-class extensions outside
+/// quoted strings and `[...]` attribute selectors.
+fn find_playwright_css_extension(selector: &str) -> Option<(&'static str, &'static str)> {
+    const FUNCTIONAL: &[(&str, &str)] = &[
+        (
+            ":has-text(",
+            "use `.filter({ hasText: ... })` instead of `:has-text()`",
+        ),
+        (
+            ":text-is(",
+            "use `getByText(..., { exact: true })` instead of `:text-is()`",
+        ),
+        (
+            ":text-matches(",
+            "use `getByText(/.../)` or `.filter({ hasText: /.../ })` instead of `:text-matches()`",
+        ),
+        (
+            ":text(",
+            "use `getByText(...)` or `.filter({ hasText: ... })` instead of `:text()`",
+        ),
+        (":nth-match(", "use `.nth(...)` instead of `:nth-match()`"),
+        (
+            ":light(",
+            "pass a standard CSS selector to `locator(...)` instead of `:light()`",
+        ),
+        (
+            ":left-of(",
+            "use standard CSS selectors with `locator(...)` and `.filter(...)` instead of `:left-of()`",
+        ),
+        (
+            ":right-of(",
+            "use standard CSS selectors with `locator(...)` and `.filter(...)` instead of `:right-of()`",
+        ),
+        (
+            ":above(",
+            "use standard CSS selectors with `locator(...)` and `.filter(...)` instead of `:above()`",
+        ),
+        (
+            ":below(",
+            "use standard CSS selectors with `locator(...)` and `.filter(...)` instead of `:below()`",
+        ),
+        (
+            ":near(",
+            "use standard CSS selectors with `locator(...)` and `.filter(...)` instead of `:near()`",
+        ),
+    ];
+    let bytes = selector.as_bytes();
+    let mut index = 0;
+    let mut quote: Option<u8> = None;
+    let mut bracket_depth: usize = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if let Some(active) = quote {
+            if byte == b'\\' && index + 1 < bytes.len() {
+                index += 2;
+                continue;
+            }
+            if byte == active {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'"' | b'\'' => quote = Some(byte),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b':' if bracket_depth == 0 => {
+                let tail = &selector[index..];
+                for &(prefix, fix) in FUNCTIONAL {
+                    if tail.len() >= prefix.len()
+                        && tail[..prefix.len()].eq_ignore_ascii_case(prefix)
+                    {
+                        return Some((prefix, fix));
+                    }
+                }
+                if tail.len() >= ":visible".len()
+                    && tail[..":visible".len()].eq_ignore_ascii_case(":visible")
+                {
+                    let next = bytes.get(index + ":visible".len()).copied();
+                    let continues_ident =
+                        next.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+                    if !continues_ident {
+                        return Some((
+                            ":visible",
+                            "use `.filter({ visible: true })` instead of `:visible`",
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
 }
 
 fn validate_by(by: &LocatorBy) -> Result<(), CallError> {
@@ -887,5 +1166,53 @@ mod tests {
         };
         let error = validate(LocatorRef::of(&over_limit)).unwrap_err();
         assert_eq!(error.code(), "invalid_params");
+    }
+
+    #[rstest]
+    #[case::text_engine("text=Save", "getByText")]
+    #[case::role_engine("role=button[name='Save']", "getByRole")]
+    #[case::internal_engine("internal:role=button", "getByRole")]
+    #[case::css_prefix("css=button.primary", "locator(")]
+    #[case::id_prefix("id=submit", "locator(")]
+    #[case::testid_prefix("data-testid=submit", "getByTestId")]
+    #[case::nth_prefix("nth=0", "nth(")]
+    #[case::chain_combinator("div >> button", ".locator(")]
+    #[case::chain_with_nth("li >> nth=1", ".locator(")]
+    #[case::has_text("button:has-text('Save')", "hasText")]
+    #[case::text_pseudo("button:text('Save')", "getByText")]
+    #[case::text_is_pseudo("button:text-is('Save')", "exact: true")]
+    #[case::visible_pseudo("button:visible", "visible: true")]
+    #[case::nth_match_pseudo(":nth-match(button, 1)", "nth(")]
+    #[case::light_pseudo("div:light(span)", "locator(")]
+    #[case::empty_selector("   ", "locator()")]
+    #[case::empty_xpath("xpath=", "xpath=")]
+    fn validate_rejects_playwright_selector_engines_chains_and_extensions(
+        #[case] selector: &str,
+        #[case] expected_fix_fragment: &str,
+    ) {
+        let error = validate(LocatorRef::plain(selector)).unwrap_err();
+        assert_eq!(error.code(), "selector_invalid", "selector={selector}");
+        let details = error.details().expect("selector_invalid carries details");
+        let fix = details["fix"].as_str().expect("fix string");
+        assert!(
+            fix.contains(expected_fix_fragment),
+            "expected fix for `{selector}` to mention `{expected_fix_fragment}`, got `{fix}`"
+        );
+    }
+
+    #[rstest]
+    #[case::standard_css("button.primary > span")]
+    #[case::standard_has("ul li:has(> .badge)")]
+    #[case::standard_is(":is(h1, h2).title")]
+    #[case::quoted_engine_in_attr("[data-expr=\"text=Save >> :has-text(x)\"]")]
+    #[case::quoted_single_in_attr("a[title='role=button >> :visible']")]
+    #[case::xpath_double_slash("//button[@id='save-btn']")]
+    #[case::xpath_parent("..")]
+    #[case::xpath_prefix("xpath=//div[text()='Save']")]
+    fn validate_accepts_standard_css_and_xpath(#[case] selector: &str) {
+        assert!(
+            validate(LocatorRef::plain(selector)).is_ok(),
+            "expected `{selector}` to be accepted"
+        );
     }
 }

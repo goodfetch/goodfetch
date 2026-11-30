@@ -7,7 +7,9 @@ use std::time::Duration;
 use goodfetch_protocol::journey::TaskId;
 use goodfetch_protocol::page::functions::LOCATOR_EVALUATE_ALL;
 use goodfetch_protocol::page::session::{RUN_NEW_SESSION, SESSION_NEW_PAGE};
-use goodfetch_protocol::page::{LOCATOR_CLICK, PAGE_GOTO, RUN_NEW_PAGE};
+use goodfetch_protocol::page::{
+    LOCATOR_CLICK, PAGE_GOTO, RUN_NEW_PAGE, SELECTOR_INVALID, SelectorInvalidDetails,
+};
 use goodfetch_protocol::result_document::OracleOutcome;
 use serde_json::{Value, json};
 
@@ -23,6 +25,7 @@ pub(crate) enum Case {
     ConstructorsMatchLikePlaywright,
     TestIdAttributeScopedToRunSessionAndPage,
     OpenShadowRootsAndXpath,
+    SelectorRulesRejectPlaywrightEngines,
 }
 
 impl Case {
@@ -34,6 +37,9 @@ impl Case {
             }
             "css-and-get-by-pierce-open-shadow-roots-while-xpath-does-not" => {
                 Self::OpenShadowRootsAndXpath
+            }
+            "playwright-selector-engines-and-extensions-fail-with-selector-invalid" => {
+                Self::SelectorRulesRejectPlaywrightEngines
             }
             _ => return None,
         })
@@ -53,6 +59,9 @@ impl Case {
                 test_id_attribute_scoping(connection, site, checks)
             }
             Self::OpenShadowRootsAndXpath => open_shadow_roots_and_xpath(connection, site, checks),
+            Self::SelectorRulesRejectPlaywrightEngines => {
+                selector_rules_reject_playwright_engines(connection, site, checks)
+            }
         }
     }
 }
@@ -464,6 +473,69 @@ fn open_shadow_roots_and_xpath(
                 let want: Vec<String> = expected.iter().map(|s| (*s).to_owned()).collect();
                 checks.check(format!("{label} (got {actual:?})"), actual == want);
             }
+        }
+    }
+    finish_run(connection, run_id)
+}
+
+fn selector_rules_reject_playwright_engines(
+    connection: &mut Connection,
+    site: &Site,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let (task, run_id) = ("actionability/35", "conformance-selector-invalid");
+    let Some(url) = site.start_url(task).map(str::to_owned) else {
+        checks.check(format!("the Proving ground serves `{task}`"), false);
+        return Ok(());
+    };
+    start_run(connection, site, run_id, &json!({}), checks)?;
+    if let Some(page) = new_page(connection, run_id, checks)? {
+        let page_id = json!(page.page_id);
+        if goto_locators(connection, &page_id, &url, checks)? {
+            let rejected: &[(&str, &str)] = &[
+                ("text=Save Draft", "getByText"),
+                ("button:has-text('Save')", "hasText"),
+                ("div >> button", ".locator("),
+                ("role=button[name='Save']", "getByRole"),
+                ("internal:role=button", "getByRole"),
+                ("button:visible", "visible: true"),
+                (":nth-match(button, 1)", "nth("),
+            ];
+            for &(selector, expected_fix) in rejected {
+                let click_reply = connection.call(
+                    LOCATOR_CLICK.name,
+                    &json!({ "locator": { "page_id": page_id, "selector": selector } }),
+                )?;
+                let data = &click_reply["error"]["data"];
+                let details = serde_json::from_value::<SelectorInvalidDetails>(data.clone()).ok();
+                checks.check(
+                    format!(
+                        "`locator.click` rejects `{selector}` with `{}` naming `{expected_fix}`",
+                        SELECTOR_INVALID.name
+                    ),
+                    data["code"] == SELECTOR_INVALID.name
+                        && details.as_ref().is_some_and(|d| {
+                            d.selector == selector && d.fix.contains(expected_fix)
+                        }),
+                );
+            }
+            // Standard CSS `:has()` and `:is()` remain accepted.
+            let accepted = eval_ids(
+                connection,
+                &json!({ "page_id": page_id, "selector": ":is(button#save-btn, a#docs-link)" }),
+            )?;
+            checks.check(
+                "standard CSS `:is()` is accepted",
+                accepted == vec!["save-btn", "docs-link"],
+            );
+            let has_accepted = eval_ids(
+                connection,
+                &json!({ "page_id": page_id, "selector": "div:has(> #text-hello)" }),
+            )?;
+            checks.check(
+                "standard CSS `:has()` is accepted",
+                has_accepted == vec!["text-wrap"],
+            );
         }
     }
     finish_run(connection, run_id)

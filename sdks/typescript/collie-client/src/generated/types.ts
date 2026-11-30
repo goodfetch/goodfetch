@@ -14780,6 +14780,24 @@ export interface SeedBatch {
   seeds?: Seed[];
 }
 /**
+ * What `selector_invalid` details (ADR 0085): a selector passed to
+ * `locator()` that uses a Playwright selector engine, `>>` chain, or CSS
+ * extension outside CSS and XPath, with the method to use instead.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SelectorInvalidDetails".
+ */
+export interface SelectorInvalidDetails {
+  /**
+   * Why the selector was rejected.
+   */
+  reason: string;
+  /**
+   * The selector string as passed by the caller.
+   */
+  selector: string;
+}
+/**
  * What `session_bound_to_machine` details.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema

@@ -4063,6 +4063,17 @@
       ]
     },
     {
+      "id": "error:selector_invalid",
+      "kind": "error",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:session_bound_to_machine",
       "kind": "error",
       "area": 3,

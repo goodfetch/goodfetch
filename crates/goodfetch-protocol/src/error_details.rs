@@ -202,6 +202,7 @@ details! {
     crate::page::PageCrashedDetails => ErrorCode::PAGE_CRASHED,
     crate::page::PatternUnsupportedDetails => ErrorCode::PATTERN_UNSUPPORTED,
     crate::page::ResponseTruncatedDetails => ErrorCode::RESPONSE_TRUNCATED,
+    crate::page::SelectorInvalidDetails => ErrorCode::SELECTOR_INVALID,
     crate::page::SitePreferencesRefusedDetails => ErrorCode::SITE_PREFERENCES_REFUSED,
     crate::page::TargetNotUniqueDetails => ErrorCode::TARGET_NOT_UNIQUE,
     crate::page::ai_work::NotVerifiedDetails => ErrorCode::NOT_VERIFIED,

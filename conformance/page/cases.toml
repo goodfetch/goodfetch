@@ -11,7 +11,7 @@ product = "collie"
 
 [suite]
 name = "page"
-version = "46"
+version = "47"
 
 [[capability]]
 name = "sessions.default"
@@ -404,6 +404,10 @@ covers = ["story:5-14", "setting:locator.test_id_attribute", "operation:run.new_
 [[capability.case]]
 id = "css-and-get-by-pierce-open-shadow-roots-while-xpath-does-not"
 covers = ["story:5-16", "operation:locator.evaluate_all"]
+
+[[capability.case]]
+id = "playwright-selector-engines-and-extensions-fail-with-selector-invalid"
+covers = ["story:5-13", "error:selector_invalid", "operation:locator.click", "operation:locator.evaluate_all"]
 
 [[capability]]
 name = "routes"

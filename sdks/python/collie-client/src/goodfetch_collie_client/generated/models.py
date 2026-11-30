@@ -6950,6 +6950,22 @@ class SeedsKept(BaseModel):
     """
 
 
+class SelectorInvalidDetails(BaseModel):
+    """
+    What `selector_invalid` details (ADR 0085): a selector passed to
+    `locator()` that uses a Playwright selector engine, `>>` chain, or CSS
+    extension outside CSS and XPath, with the method to use instead.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    reason: str
+    """Why the selector was rejected."""
+    selector: str
+    """The selector string as passed by the caller."""
+
+
 class SessionBoundToMachineDetails(BaseModel):
     """What `session_bound_to_machine` details."""
 

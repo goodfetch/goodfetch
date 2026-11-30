@@ -34036,6 +34036,32 @@
       ],
       "type": "object"
     },
+    "SelectorInvalidDetails": {
+      "description": "What `selector_invalid` details (ADR 0085): a selector passed to\n`locator()` that uses a Playwright selector engine, `>>` chain, or CSS\nextension outside CSS and XPath, with the method to use instead.",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "The method or syntax to use instead (e.g. `getByText`, `getByRole`,\n`filter({ hasText })`, or `nth()`).",
+          "type": "string"
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why the selector was rejected.",
+          "type": "string"
+        },
+        "selector": {
+          "arrived_in": "0.1",
+          "description": "The selector string as passed by the caller.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "selector",
+        "reason",
+        "fix"
+      ],
+      "type": "object"
+    },
     "ServiceManager": {
       "description": "The OS's service manager a Daemon is installed with (ADR 0024).",
       "oneOf": [

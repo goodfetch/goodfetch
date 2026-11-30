@@ -865,6 +865,33 @@ pub struct TargetNotUniqueDetails {
     pub elapsed: u64,
 }
 
+/// What `selector_invalid` details (ADR 0085): a selector passed to
+/// `locator()` that uses a Playwright selector engine, `>>` chain, or CSS
+/// extension outside CSS and XPath, with the method to use instead.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SelectorInvalidDetails {
+    /// The selector string as passed by the caller.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub selector: String,
+    /// Why the selector was rejected.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub reason: String,
+    /// The method or syntax to use instead (e.g. `getByText`, `getByRole`,
+    /// `filter({ hasText })`, or `nth()`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub fix: String,
+}
+
+/// A selector passed to `locator()` outside CSS and XPath (ADR 0085).
+pub const SELECTOR_INVALID: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "selector_invalid",
+    description: "A selector passed to `locator()` uses Playwright's other selector engines (`text=`, `role=`, `internal:`), a `>>` chain, or a Playwright CSS extension (`:has-text()`, `:visible`, `:nth-match()`), or is empty. `locator()` accepts standard CSS (including `:has()` and `:is()`) or XPath (`//`, `..`, `xpath=`); `fix` names the locator method to use instead.",
+    group: ErrorGroup::Program,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// A locator still matching several elements when its action's deadline
 /// passed (ADRs 0080 and 0085).
 pub const TARGET_NOT_UNIQUE: ErrorCodeDefinition = ErrorCodeDefinition {
@@ -2154,6 +2181,7 @@ pub const ENTRIES: Entries = Entries {
         BROWSER_HOST_OUTDATED,
         BROWSER_HOST_UNREACHABLE,
         TARGET_NOT_UNIQUE,
+        SELECTOR_INVALID,
         PATTERN_UNSUPPORTED,
         PAGE_HANDLER_FAILED,
         ROUTE_ALREADY_HANDLED,

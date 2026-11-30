@@ -390,33 +390,37 @@ fn rendered_document_limit_applies_only_under_all_bodies() {
 
     use crate::settings::{Layers, Values, resolve};
 
-    let mut waiting_layers = Layers::default();
-    waiting_layers.run = Values::read(
-        SettingsLayer::Run,
-        json!({ "network": { "max_body_size": 1_024 } })
-            .as_object()
-            .unwrap(),
-        Product::Foxhound,
-    )
-    .unwrap();
+    let waiting_layers = Layers {
+        run: Values::read(
+            SettingsLayer::Run,
+            json!({ "network": { "max_body_size": 1_024 } })
+                .as_object()
+                .unwrap(),
+            Product::Foxhound,
+        )
+        .unwrap(),
+        ..Layers::default()
+    };
     let waiting = resolve(&waiting_layers, Product::Foxhound, Product::Foxhound).unwrap();
     assert!(
         Limits::judge_rendered_document(Some(&waiting), URL, 4_096).is_ok(),
         "under `waiting`, a rendered document is not refused by network.max_body_size"
     );
 
-    let mut all_bodies_layers = Layers::default();
-    all_bodies_layers.run = Values::read(
-        SettingsLayer::Run,
-        json!({
-            "crawl": { "analysis": { "budget_scope": "all_bodies", "max_pending_bytes": 4_096 } },
-            "network": { "max_body_size": 1_024 },
-        })
-        .as_object()
+    let all_bodies_layers = Layers {
+        run: Values::read(
+            SettingsLayer::Run,
+            json!({
+                "crawl": { "analysis": { "budget_scope": "all_bodies", "max_pending_bytes": 4_096 } },
+                "network": { "max_body_size": 1_024 },
+            })
+            .as_object()
+            .unwrap(),
+            Product::Foxhound,
+        )
         .unwrap(),
-        Product::Foxhound,
-    )
-    .unwrap();
+        ..Layers::default()
+    };
     let all_bodies = resolve(&all_bodies_layers, Product::Foxhound, Product::Foxhound).unwrap();
     assert!(
         Limits::judge_rendered_document(Some(&all_bodies), URL, 1_024).is_ok(),

@@ -1,6 +1,18 @@
 //! Analysis pending-byte accounting and budget tests (spec #2194; #3244–#3249)
 //! through the engine's public interface over the in-memory network on the
 //! paused clock.
+#![expect(
+    clippy::cast_precision_loss,
+    reason = "small exact test byte counts compared against Prometheus f64 gauge values"
+)]
+#![expect(
+    clippy::too_many_lines,
+    reason = "end-to-end paused-clock crawl test scenarios"
+)]
+#![expect(
+    clippy::disallowed_types,
+    reason = "test transport fixtures coordinate mock responses on the test runtime"
+)]
 
 use goodfetch_engine::metrics::{METER, Metrics};
 use goodfetch_engine::run_state::RunStateOptions;
@@ -74,9 +86,7 @@ fn every_end_of_an_attempt_returns_its_pending_bytes_to_zero() {
     let body_len = body.len() as f64;
     let body_for_site = body.clone();
     let (engine, registry, _provider) = metered_site(move |url| {
-        if url.path() == PANICS {
-            panic!("test panic inside attempt fetch");
-        }
+        assert!(url.path() != PANICS, "test panic inside attempt fetch");
         Page::html(body_for_site.clone())
     });
 
@@ -438,7 +448,7 @@ fn past_max_pending_bytes_no_new_lease_is_issued_until_handlers_catch_up() {
                 .await;
             let held_count = client.handled.len();
             // Answer the 2 held handlers so pending bytes drops to 0.
-            let held_ids: Vec<Value> = client.silent.drain(..).collect();
+            let held_ids: Vec<Value> = std::mem::take(&mut client.silent);
             for id in held_ids {
                 client
                     .send(&json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
@@ -541,7 +551,7 @@ fn a_body_larger_than_max_pending_bytes_still_goes_through_when_idle() {
             tokio::task::yield_now().await;
             let during_first = client.handled.len();
             // Answer the first oversized page; once idle, the second must go through.
-            for id in client.silent.drain(..).collect::<Vec<_>>() {
+            for id in std::mem::take(&mut client.silent) {
                 client
                     .send(&json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
                     .await;
@@ -616,7 +626,7 @@ fn unset_max_pending_bytes_reproduces_today_behaviour() {
                     .await;
             }
             let concurrent = client.handled.len();
-            for id in client.silent.drain(..).collect::<Vec<_>>() {
+            for id in std::mem::take(&mut client.silent) {
                 client
                     .send(&json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
                     .await;
@@ -640,7 +650,7 @@ fn unset_max_pending_bytes_reproduces_today_behaviour() {
             &registry,
             "goodfetch_crawl_analysis_pending_bytes_peak_bytes"
         ),
-        Some((4_096 * 4) as f64)
+        Some(f64::from(4_096 * 4))
     );
 }
 
@@ -950,7 +960,7 @@ fn all_bodies_bounds_pending_bytes_and_in_flight_requests_to_budget() {
                 value_of(&registry, "goodfetch_crawl_analysis_pending_bytes_bytes").unwrap_or(0.0);
 
             // Release all 4 held handlers and let the remaining 4 finish.
-            for id in client.silent.drain(..).collect::<Vec<_>>() {
+            for id in std::mem::take(&mut client.silent) {
                 client
                     .send(&json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
                     .await;
@@ -1136,7 +1146,7 @@ fn all_bodies_download_completion_wakes_actor_before_any_attempt_ends() {
                 // 1st download completes (0.25 * max_body): 3 + 0.25 + 1 = 4.25 > 4.
                 let mut releasers = releasers.into_iter();
                 releasers.next().unwrap().send(()).unwrap();
-                while client.handled.len() < 1 {
+                while client.handled.is_empty() {
                     let msg = client.next().await.expect("engine closed early");
                     let _ = client
                         .dispatch_engine_message(msg, &mut |_| Reply::Silent)
@@ -1164,7 +1174,7 @@ fn all_bodies_download_completion_wakes_actor_before_any_attempt_ends() {
                 for tx in releasers {
                     let _ = tx.send(());
                 }
-                for id in client.silent.drain(..).collect::<Vec<_>>() {
+                for id in std::mem::take(&mut client.silent) {
                     client
                         .send(&json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
                         .await;

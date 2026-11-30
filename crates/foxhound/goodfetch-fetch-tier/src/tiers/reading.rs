@@ -95,6 +95,24 @@ impl BrowserReader {
         change(pages.browser.entry(document.page_id.clone()).or_default());
     }
 
+    /// Records the crawl request's own browser document read and binds its
+    /// pending-bytes guard to the page's owning attempt.
+    fn record_own_document(&self, document: &ReadDocument<'_>, body: &[u8], found: Option<Read>) {
+        let guard = self
+            .hand_over
+            .attempt_bytes
+            .body_fetched(u64::try_from(body.len()).unwrap_or(u64::MAX));
+        let key = AttemptKey::from_hand_over(&self.hand_over);
+        let mut pages = lock(&self.served.pages);
+        if let Some(owned) = pages.by_attempt.get_mut(&key) {
+            owned.browser.insert(document.page_id.clone());
+            let read = pages.browser.entry(document.page_id.clone()).or_default();
+            read.not_document = None;
+            read.own = found;
+            pages.pending_bytes.insert(document.page_id.clone(), guard);
+        }
+    }
+
     /// Turns a followable refresh directive on the crawl request's own document
     /// into [`Reading::Redirect`] (or [`Reading::Abort`] when `fetch.redirect.max`
     /// is exceeded, ADR 0118).
@@ -200,19 +218,7 @@ impl DocumentReader for BrowserReader {
             }
         }
         if document.own {
-            let guard = self
-                .hand_over
-                .attempt_bytes
-                .body_fetched(u64::try_from(body.len()).unwrap_or(u64::MAX));
-            let key = AttemptKey::from_hand_over(&self.hand_over);
-            let mut pages = lock(&self.served.pages);
-            if let Some(owned) = pages.by_attempt.get_mut(&key) {
-                owned.browser.insert(document.page_id.clone());
-                let read = pages.browser.entry(document.page_id.clone()).or_default();
-                read.not_document = None;
-                read.own = found;
-                pages.pending_bytes.insert(document.page_id.clone(), guard);
-            }
+            self.record_own_document(document, body, found);
         } else {
             self.learn(document, |read| {
                 read.not_document = None;

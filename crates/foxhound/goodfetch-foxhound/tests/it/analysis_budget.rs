@@ -61,6 +61,10 @@ fn config_explain_cli_shows_all_bodies_download_concurrency() {
 ///   naming both settings and their layers (#3247).
 ///
 /// Covers: setting:crawl.analysis.budget_scope, setting:crawl.analysis.max_pending_bytes, operation:crawl.start, operation:run.progress
+#[expect(
+    clippy::too_many_lines,
+    reason = "single Proving-ground integration test covering refusals, waiting oversized page, and all_bodies bound"
+)]
 #[test]
 fn proving_ground_waiting_and_all_bodies_bounds_and_refusals() {
     let env = TestEnv::new();
@@ -170,7 +174,9 @@ fn proving_ground_waiting_and_all_bodies_bounds_and_refusals() {
             }));
         } else if msg["method"] == "crawl_request.handle" {
             total_handled += 1;
-            if !released_first_batch {
+            if released_first_batch {
+                engine.send(&json!({ "jsonrpc": "2.0", "id": msg["id"], "result": {} }));
+            } else {
                 held.push(msg);
                 assert!(
                     held.len() <= 8,
@@ -186,8 +192,6 @@ fn proving_ground_waiting_and_all_bodies_bounds_and_refusals() {
                         }));
                     }
                 }
-            } else {
-                engine.send(&json!({ "jsonrpc": "2.0", "id": msg["id"], "result": {} }));
             }
         } else if msg["id"] == "finish-ab" {
             assert_eq!(msg["result"]["lifecycle"], json!("finished"), "{msg}");

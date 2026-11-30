@@ -96,6 +96,10 @@ pub(crate) enum Room {
 /// stops or no Connection serves it (`held`), else as the serving
 /// Connections' room (`free`), the governor (`starved`), the analysis byte
 /// budget (`budget_held`), and the Run's rate cap (`rate`) say.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "four independent admission-gate flags resolved in priority order"
+)]
 pub(crate) fn room(
     held: bool,
     free: bool,

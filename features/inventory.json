@@ -12164,7 +12164,7 @@
     {
       "id": "setting:crawl.analysis.budget_scope",
       "kind": "setting",
-      "area": null,
+      "area": 3,
       "milestone": null,
       "status": "active",
       "products": [
@@ -12174,7 +12174,7 @@
     {
       "id": "setting:crawl.analysis.max_pending_bytes",
       "kind": "setting",
-      "area": null,
+      "area": 3,
       "milestone": null,
       "status": "active",
       "products": [

@@ -815,6 +815,10 @@ fn test_hand_over(
     clippy::disallowed_methods,
     reason = "tokio::test builds a test runtime for the in-memory FetchTiers leak proof"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single integration-style unit test proving browser table and pending-bytes cleanup across normal, late-callback, and panic paths"
+)]
 #[tokio::test]
 async fn attempt_guard_drop_and_popups_leave_no_browser_table_entries() {
     use goodfetch_engine::lease::{LeaseCheck, LeaseEnded};
@@ -1075,6 +1079,10 @@ async fn page_opening_matches_exact_attempt_and_program_page_is_ungated() {
     clippy::disallowed_methods,
     reason = "tokio::test builds a test runtime for the in-memory fetch chain proof"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single test exercising a two-hop refresh chain and asserting HTTP admission usage during both fetches and both CPU-pool reads"
+)]
 #[tokio::test]
 async fn http_admission_is_given_back_before_analysis_and_reacquired_on_refresh_hop() {
     use goodfetch_counted_work::CountedWork;
@@ -1136,20 +1144,22 @@ async fn http_admission_is_given_back_before_analysis_and_reacquired_on_refresh_
     }
 
     let live = LiveRun::start().await;
-    let mut layers = goodfetch_engine::settings::Layers::default();
-    layers.run = goodfetch_engine::settings::Values::read(
-        goodfetch_protocol::settings::SettingsLayer::Run,
-        serde_json::json!({
-            "site_preferences": {
-                "respect_robots_txt": false,
-                "respect_use_signals": false,
-            }
-        })
-        .as_object()
+    let layers = goodfetch_engine::settings::Layers {
+        run: goodfetch_engine::settings::Values::read(
+            goodfetch_protocol::settings::SettingsLayer::Run,
+            serde_json::json!({
+                "site_preferences": {
+                    "respect_robots_txt": false,
+                    "respect_use_signals": false,
+                }
+            })
+            .as_object()
+            .unwrap(),
+            goodfetch_protocol::catalog::Product::Foxhound,
+        )
         .unwrap(),
-        goodfetch_protocol::catalog::Product::Foxhound,
-    )
-    .unwrap();
+        ..goodfetch_engine::settings::Layers::default()
+    };
     let (of_run, second_copies) = test_run_hand_over_with(&live, &layers).await;
     let governor = live.browser.governor.clone();
 

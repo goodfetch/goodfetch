@@ -2310,6 +2310,10 @@ fn attach_warc(
     (tiering, reader)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "single leasing pass coordinating analysis budget, governor admission, session draw, and attempt start"
+)]
 async fn lease_to_servers(
     run: &std::sync::Arc<CrawlRun>,
     run_leases: &Leases,

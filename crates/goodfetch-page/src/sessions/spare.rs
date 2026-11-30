@@ -697,6 +697,9 @@ impl Sessions {
                                             Some(guard),
                                         );
                                     }
+                                    for kept in open.hop_pages.take_all() {
+                                        sessions.close_kept_hop_page(&open, kept);
+                                    }
                                 }
                             }
                         }

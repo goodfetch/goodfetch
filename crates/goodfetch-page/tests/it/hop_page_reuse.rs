@@ -53,6 +53,8 @@ struct HopSpy {
     hidden_created: Arc<AtomicU64>,
     visible_created: Arc<AtomicU64>,
     targets_closed: Arc<AtomicU64>,
+    hidden_closed: Arc<AtomicU64>,
+    visible_closed: Arc<AtomicU64>,
     browsers_launched: Arc<AtomicU64>,
     blank_navigations: Arc<AtomicU64>,
     /// When true, the next `Fetch.continueRequest` on a hidden hop page fails
@@ -79,6 +81,50 @@ impl HopSpy {
 
     fn closed(&self) -> u64 {
         self.targets_closed.load(Ordering::SeqCst)
+    }
+
+    fn hidden_closed(&self) -> u64 {
+        self.hidden_closed.load(Ordering::SeqCst)
+    }
+
+    fn visible_closed(&self) -> u64 {
+        self.visible_closed.load(Ordering::SeqCst)
+    }
+
+    async fn wait_for_hidden_closes(&self, min: u64) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while self.hidden_closed() < min {
+            let notified = self.close_notify.notified();
+            if self.hidden_closed() >= min {
+                break;
+            }
+            tokio::time::timeout_at(deadline, notified)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "timed out waiting for {min} hidden closes (got {})",
+                        self.hidden_closed()
+                    )
+                });
+        }
+    }
+
+    async fn wait_for_visible_closes(&self, min: u64) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while self.visible_closed() < min {
+            let notified = self.close_notify.notified();
+            if self.visible_closed() >= min {
+                break;
+            }
+            tokio::time::timeout_at(deadline, notified)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "timed out waiting for {min} visible closes (got {})",
+                        self.visible_closed()
+                    )
+                });
+        }
     }
 
     fn blank_navigations(&self) -> u64 {
@@ -221,6 +267,11 @@ async fn spy_browser(mut wire: Wire, spy: HopSpy) {
                 if let Some(tid) = params["targetId"].as_str()
                     && !tid.starts_with("bg-")
                 {
+                    if tid.starts_with("hop-") {
+                        spy.hidden_closed.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        spy.visible_closed.fetch_add(1, Ordering::SeqCst);
+                    }
                     spy.targets_closed.fetch_add(1, Ordering::SeqCst);
                     spy.close_notify.notify_waiters();
                 }
@@ -647,6 +698,26 @@ impl FakeProc {
                 mib_val * 2 * mib / 1024,
                 mib_val * mib / 1024
             ),
+        );
+    }
+
+    fn set_memory_pressure(&self) {
+        let mib = 1_u64 << 20;
+        // 1.75 GiB of 2 GiB allowance = 85% (> default 75% pressure threshold).
+        self.write_file(
+            "self/smaps_rollup",
+            &format!(
+                "Rss: {} kB\nPss: {} kB\n",
+                1750 * mib / 1024,
+                1750 * mib / 1024
+            ),
+        );
+    }
+
+    fn set_cpu_ticks(&self, ticks: u64) {
+        self.write_file(
+            "self/stat",
+            &format!("1 (engine) S 1 1 1 0 -1 0 0 0 0 0 {ticks} 0 0 0\n"),
         );
     }
 
@@ -1180,6 +1251,324 @@ fn browser_recycle_closes_kept_hop_page_and_next_hop_opens_in_fresh_browser() {
             assert!(
                 spy.hidden_created() >= 2,
                 "fresh hop page opened on replacement browser"
+            );
+
+            client.close().await;
+        },
+    ));
+}
+
+async fn hello_and_start_runs(client: &mut Client, run_ids: &[&str]) {
+    client
+        .call(
+            "hello",
+            &json!({
+                "protocol_version": "0.1",
+                "surface": "rust",
+                "needs": "collie",
+                "product_version": "0.0.0",
+            }),
+        )
+        .await;
+    for run_id in run_ids {
+        client
+            .call(
+                "run.start",
+                &json!({ "run_id": run_id, "settings": base_settings() }),
+            )
+            .await;
+    }
+}
+
+/// `#3267` AC 1: a kept hop page holds NO `browser_page` admission. With the
+/// governor's browser-page count at 1 and one program page open, a hop still
+/// runs without waiting, its hop page is kept and reused, and a second Run
+/// waiting for a browser-page place closes none of Run A's kept hop pages.
+#[test]
+fn kept_hop_page_holds_no_browser_page_admission_and_survives_waiting_run() {
+    let env = TestEnv::new();
+    env.user_configuration(
+        "governor.browser_page.floor = 1\ngovernor.browser_page.ceiling = 1\ngovernor.sample_interval = 25\n",
+    );
+    let fake_proc = FakeProc::new(999_982);
+    let spy = HopSpy::default();
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(run_engine_with(
+        env.home(),
+        Metrics::none(),
+        Some(fake_proc.system()),
+        None,
+        Some(999_982),
+        spy,
+        |mut client, spy| async move {
+            let run_a = "run-a";
+            let run_b = "run-b";
+            hello_and_start_runs(&mut client, &[run_a, run_b]).await;
+
+            // Run A takes the governor's single browser-page admission with a program page.
+            let _prog = client
+                .call(
+                    "test.open_pool_page",
+                    &json!({ "run_id": run_a, "url": URL_A, "pooled": "a-prog" }),
+                )
+                .await;
+            assert_eq!(spy.visible_created(), 1);
+
+            // With all 1/1 browser_page places occupied, a hop still runs immediately
+            // and its hidden page is kept and reused by a second hop.
+            let h1 = tokio::time::timeout(
+                Duration::from_secs(3),
+                client.call(
+                    "test.fetch_pool_hop",
+                    &json!({ "run_id": run_a, "url": URL_A, "pooled": "a-hop", "page_reuse": true }),
+                ),
+            )
+            .await
+            .expect("hop 1 must not wait on browser_page admission");
+            assert_eq!(h1["status"], json!(200));
+            assert_eq!(spy.hidden_created(), 1);
+
+            let h2 = tokio::time::timeout(
+                Duration::from_secs(3),
+                client.call(
+                    "test.fetch_pool_hop",
+                    &json!({ "run_id": run_a, "url": URL_B, "pooled": "a-hop", "page_reuse": true }),
+                ),
+            )
+            .await
+            .expect("hop 2 reuses kept hop page with no admission wait");
+            assert_eq!(h2["status"], json!(200));
+            assert_eq!(spy.hidden_created(), 1, "kept hop page was kept and reused");
+            assert_eq!(spy.hidden_closed(), 0);
+
+            // Run B waits for a browser_page place: Run A's kept hop page holds no
+            // place to give back, so Run B's wait closes ZERO kept hop pages.
+            let b_wait = client
+                .start(
+                    "test.open_pool_page",
+                    &json!({ "run_id": run_b, "url": URL_C, "pooled": "b-0" }),
+                )
+                .await;
+            let b_early =
+                tokio::time::timeout(Duration::from_millis(120), client.answer(b_wait)).await;
+            assert!(
+                b_early.is_err(),
+                "Run B must wait while Run A holds the 1 browser_page place"
+            );
+            assert_eq!(
+                spy.hidden_closed(),
+                0,
+                "a waiting Run must close zero kept hop pages"
+            );
+
+            client.call("run.stop", &json!({ "run_id": run_b })).await;
+            let _ = client.answer(b_wait).await;
+            client.call("run.stop", &json!({ "run_id": run_a })).await;
+            client.close().await;
+        },
+    ));
+}
+
+/// `#3267` AC 2: a governor sample that finds memory at `pressure` (or
+/// `critical`) closes all kept hop pages of the Run, and hops releasing while
+/// memory stays under pressure close instead of being kept.
+#[test]
+fn memory_pressure_closes_kept_hop_pages_and_prevents_keeping_while_pressured() {
+    let env = TestEnv::new();
+    env.user_configuration(
+        "governor.browser_page.floor = 1\ngovernor.browser_page.ceiling = 4\ngovernor.sample_interval = 25\n",
+    );
+    let fake_proc = FakeProc::new(999_983);
+    let spy = HopSpy::default();
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(run_engine_with(
+        env.home(),
+        Metrics::none(),
+        Some(fake_proc.system()),
+        None,
+        Some(999_983),
+        spy,
+        |mut client, spy| async move {
+            client.start_run(base_settings()).await;
+
+            // Run 2 concurrent hops so the Session holds 2 kept hop pages.
+            spy.hold_hops.store(true, Ordering::SeqCst);
+            let h1 = client
+                .start(
+                    "test.fetch_pool_hop",
+                    &json!({ "run_id": RUN, "url": URL_A, "pooled": "s1", "page_reuse": true }),
+                )
+                .await;
+            let h2 = client
+                .start(
+                    "test.fetch_pool_hop",
+                    &json!({ "run_id": RUN, "url": URL_B, "pooled": "s1", "page_reuse": true }),
+                )
+                .await;
+            spy.wait_for_held(2).await;
+            spy.release_all_held();
+            let _ = client.answer(h1).await;
+            let _ = client.answer(h2).await;
+            assert_eq!(spy.hidden_created(), 2);
+            assert_eq!(spy.hidden_closed(), 0);
+
+            // Memory pressure sample closes BOTH kept hop pages.
+            fake_proc.set_memory_pressure();
+            spy.wait_for_hidden_closes(2).await;
+
+            // A hop sent while memory remains at pressure closes on release instead of keeping.
+            client
+                .call(
+                    "test.fetch_pool_hop",
+                    &json!({ "run_id": RUN, "url": URL_C, "pooled": "s1", "page_reuse": true }),
+                )
+                .await;
+            assert_eq!(spy.hidden_created(), 3);
+            spy.wait_for_hidden_closes(3).await;
+
+            // Once memory returns to normal, subsequent hops keep and reuse again.
+            fake_proc.set_normal_memory();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            client
+                .call(
+                    "test.fetch_pool_hop",
+                    &json!({ "run_id": RUN, "url": URL_A, "pooled": "s1", "page_reuse": true }),
+                )
+                .await;
+            client
+                .call(
+                    "test.fetch_pool_hop",
+                    &json!({ "run_id": RUN, "url": URL_B, "pooled": "s1", "page_reuse": true }),
+                )
+                .await;
+            assert_eq!(
+                spy.hidden_created(),
+                4,
+                "normal memory allows keeping hop pages again"
+            );
+            assert_eq!(spy.hidden_closed(), 3);
+
+            client.close().await;
+        },
+    ));
+}
+
+/// `#3267` AC 3: a governor sample at pressure from CPU lowers the
+/// `browser_page` target (closing excess program Spare pages as a positive
+/// control), but closes ZERO kept hop pages.
+#[test]
+fn cpu_pressure_closes_no_kept_hop_pages() {
+    let env = TestEnv::new();
+    env.user_configuration(
+        "governor.browser_page.floor = 1\ngovernor.browser_page.ceiling = 4\ngovernor.sample_interval = 200\n",
+    );
+    let fake_proc = FakeProc::new(999_984);
+    let spy = HopSpy::default();
+    let rt = goodfetch_runtime::multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(run_engine_with(
+        env.home(),
+        Metrics::none(),
+        Some(fake_proc.system()),
+        None,
+        Some(999_984),
+        spy,
+        |mut client, spy| async move {
+            client.start_run(base_settings()).await;
+
+            // Open and release 4 program Spare pages (positive control for CPU pressure).
+            let mut spares = Vec::new();
+            for i in 0..4 {
+                let p = client
+                    .call(
+                        "test.open_pool_page",
+                        &json!({ "run_id": RUN, "url": URL_A, "pooled": format!("sp-{i}") }),
+                    )
+                    .await["page_id"]
+                    .as_str()
+                    .expect("page")
+                    .to_owned();
+                spares.push(p);
+            }
+            for p in &spares {
+                client
+                    .call(
+                        "test.release_pool_page",
+                        &json!({ "page_id": p, "reuse": true, "healthy": true }),
+                    )
+                    .await;
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+
+            // Run 2 concurrent hops so 2 kept hop pages are held beside the 4 Spares.
+            spy.hold_hops.store(true, Ordering::SeqCst);
+            let h1 = client
+                .start(
+                    "test.fetch_pool_hop",
+                    &json!({ "run_id": RUN, "url": URL_A, "pooled": "hop-s", "page_reuse": true }),
+                )
+                .await;
+            let h2 = client
+                .start(
+                    "test.fetch_pool_hop",
+                    &json!({ "run_id": RUN, "url": URL_B, "pooled": "hop-s", "page_reuse": true }),
+                )
+                .await;
+            spy.wait_for_held(2).await;
+            spy.release_all_held();
+            let _ = client.answer(h1).await;
+            let _ = client.answer(h2).await;
+            assert_eq!(spy.hidden_created(), 2);
+            assert_eq!(spy.hidden_closed(), 0);
+            assert_eq!(spy.visible_closed(), 0);
+
+            // Spike CPU ticks across governor samples -> CPU pressure halves browser_page
+            // target (4 -> 2), closing 2 program Spare pages (positive control!),
+            // while closing ZERO kept hop pages!
+            fake_proc.set_cpu_ticks(10_000);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            fake_proc.set_cpu_ticks(30_000);
+            spy.wait_for_visible_closes(2).await;
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            assert_eq!(
+                spy.hidden_closed(),
+                0,
+                "CPU pressure must close ZERO kept hop pages (visible Spares closed={})",
+                spy.visible_closed()
+            );
+
+            // Both kept hop pages are still alive and serve 2 concurrent hops with 0 new opens.
+            spy.held_count.store(0, Ordering::SeqCst);
+            spy.hold_hops.store(true, Ordering::SeqCst);
+            let h3 = client
+                .start(
+                    "test.fetch_pool_hop",
+                    &json!({ "run_id": RUN, "url": URL_C, "pooled": "hop-s", "page_reuse": true }),
+                )
+                .await;
+            let h4 = client
+                .start(
+                    "test.fetch_pool_hop",
+                    &json!({ "run_id": RUN, "url": URL_A, "pooled": "hop-s", "page_reuse": true }),
+                )
+                .await;
+            spy.wait_for_held(2).await;
+            spy.release_all_held();
+            let _ = client.answer(h3).await;
+            let _ = client.answer(h4).await;
+            assert_eq!(
+                spy.hidden_created(),
+                2,
+                "both kept hop pages survived CPU pressure and were reused"
             );
 
             client.close().await;

@@ -23,6 +23,7 @@ use std::sync::atomic::Ordering;
 use goodfetch_counted_work::Row;
 use goodfetch_engine::CallError;
 use goodfetch_engine::tasks::TaskStarter;
+use goodfetch_protocol::governor::{GovernorLevel, PressureSource};
 use goodfetch_protocol::page::SessionId;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -114,8 +115,7 @@ impl SessionHopPages {
         taken
     }
 
-    /// Drains all kept hop pages (used when memory pressure hits in #3267).
-    #[expect(dead_code, reason = "wired by memory-pressure eviction in #3267")]
+    /// Drains all kept hop pages (e.g. on governor memory pressure; #3267).
     pub(super) fn take_all(&self) -> Vec<KeptHopPage> {
         std::mem::take(&mut self.held.lock().pages)
     }
@@ -204,8 +204,15 @@ impl Sessions {
             engine_page.close_detached();
             return;
         };
+        let (level, source) = *open.run.governor.share().sample_pressure().borrow();
+        let memory_pressured = matches!(level, GovernorLevel::Pressure | GovernorLevel::Critical)
+            && matches!(
+                source,
+                Some(PressureSource::Memory | PressureSource::HostMemory)
+            );
         let healthy = options.reuse
             && options.healthy
+            && !memory_pressured
             && engine_page.isolated
             && open.life.serves()
             && !engine_page.driver.is_lost()

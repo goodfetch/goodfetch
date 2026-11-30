@@ -60,7 +60,9 @@ use goodfetch_engine::governor::RunShare;
 use goodfetch_engine::ledger::{ChargeError, RunCharging, UnjournaledCharges};
 use goodfetch_engine::local_addresses::{SessionAddresses, Unavailable};
 use goodfetch_engine::run_state::{BatchRows, BatchWriter, RunStateError};
-use goodfetch_fetch_tier::{Choosing, HeldPlace, HttpFrom, PooledSession, RunTier, TierChoice};
+use goodfetch_fetch_tier::{
+    AttemptBytes, Choosing, HeldPlace, HttpFrom, PooledSession, RunTier, TierChoice,
+};
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::session_pool::ServingSession;
 use goodfetch_protocol::governor::WorkKind;
@@ -82,6 +84,7 @@ use revisits::RevisitTracker;
 
 pub(crate) mod admission;
 mod asks;
+mod budget;
 mod kept;
 mod revisits;
 mod stored;
@@ -91,6 +94,7 @@ pub(crate) mod teacher;
 pub(crate) use asks::{
     Asked, Asking, Escalated, Message, PartitionCommand, PermitAsk, Question, mailbox,
 };
+pub(crate) use budget::AnalysisBudget;
 pub(crate) use stored::{Opening, QueuedEnd, Ran, Stored, Unkeyed, Within};
 pub(crate) use tally::Tally;
 
@@ -159,6 +163,10 @@ pub(crate) struct Drawn {
     /// and none is open, and the attempt's Session reads them from its own
     /// transport, which never happens to a pool that holds a login.
     pub(crate) site_files: Option<DrawnSession>,
+    /// Per-attempt byte ledger (holding the upfront `all_bodies` reservation
+    /// when `crawl.analysis.budget_scope` is `all_bodies`, or an unreserved
+    /// ledger under `waiting`; spec #2194).
+    pub(crate) attempt_bytes: goodfetch_fetch_tier::AttemptBytes,
 }
 
 /// What the Run's settings say of a draw, resolved as the Run opened, and
@@ -399,6 +407,8 @@ pub(crate) struct RunState {
     /// Work items that already received one free sample-comparison
     /// re-admission after a transport refusal (#2419; ADR 0093; #1145).
     transport_refusals: BTreeSet<String>,
+    /// Per-Run pending-analysis byte budget gating Lease issuance (spec #2194).
+    analysis_budget: AnalysisBudget,
 }
 
 /// A claim queued with the run-state writer: answers the IDs it did not
@@ -429,6 +439,7 @@ impl RunState {
             undrawn: VecDeque::new(),
             escalations: BTreeMap::new(),
             transport_refusals: BTreeSet::new(),
+            analysis_budget: AnalysisBudget::unlimited(),
         }
     }
 
@@ -451,7 +462,18 @@ impl RunState {
             undrawn: VecDeque::new(),
             escalations: BTreeMap::new(),
             transport_refusals: BTreeSet::new(),
+            analysis_budget: AnalysisBudget::unlimited(),
         }
+    }
+
+    /// Installs the Run's pending-analysis byte budget on this Run state.
+    pub(crate) fn set_analysis_budget(&mut self, budget: AnalysisBudget) {
+        self.analysis_budget = budget;
+    }
+
+    /// The Run's pending-analysis byte budget.
+    pub(crate) fn analysis_budget(&self) -> &AnalysisBudget {
+        &self.analysis_budget
     }
 
     /// Records a transport-refusal sample-comparison re-admission for
@@ -845,6 +867,7 @@ impl RunState {
         charging: &RunCharging,
         charges: UnjournaledCharges,
         asked: Vec<(String, String)>,
+        mut reserved_bytes: Vec<AttemptBytes>,
         drawing: &Drawing<'_>,
     ) -> Result<Vec<Drawn>, StateError> {
         let leased = self.leasable(asked).await?;
@@ -861,7 +884,10 @@ impl RunState {
         let mut drawn = Vec::with_capacity(leased.len());
         for leased in leased {
             let planned = self.plan(drawing, leased);
-            match self.draw(drawing, planned) {
+            let attempt_bytes = reserved_bytes.pop().expect(
+                "invariant: caller pre-reserved one AttemptBytes per asked work item before claiming",
+            );
+            match self.draw(drawing, planned, attempt_bytes) {
                 Ok(one) => drawn.push(one),
                 Err(waits) => self.undrawn.push_back(*waits),
             }
@@ -869,19 +895,38 @@ impl RunState {
         Ok(drawn)
     }
 
+    /// Pre-reserves analysis budget slots for up to `room` undrawn work items
+    /// in queue order before calling [`redraw`](Self::redraw).
+    pub(crate) fn reserve_undrawn(&self, room: usize) -> Vec<AttemptBytes> {
+        let mut reserved = Vec::new();
+        for planned in self.undrawn.iter().take(room) {
+            let (bodies, keep) = chosen_bodies(&planned.chosen);
+            let Some(bytes) = self.analysis_budget.try_reserve(bodies, keep) else {
+                break;
+            };
+            reserved.push(bytes);
+        }
+        reserved
+    }
+
     /// Draws again, in the order they were leased, the Sessions of at most
-    /// `room` work items whose request waits for a Session of the browser
-    /// client to have room or for a browser-page place (#2178): those
-    /// drawn now, each still waiting kept in its turn.
-    pub(crate) fn redraw(&mut self, drawing: &Drawing<'_>, room: usize) -> Vec<Drawn> {
+    /// `reserved_bytes.len()` work items whose request waits for a Session of
+    /// the browser client to have room or for a browser-page place (#2178):
+    /// those drawn now, each still waiting kept in its turn.
+    pub(crate) fn redraw(
+        &mut self,
+        drawing: &Drawing<'_>,
+        reserved_bytes: Vec<AttemptBytes>,
+    ) -> Vec<Drawn> {
+        let mut reserved = reserved_bytes.into_iter();
         let mut drawn = Vec::new();
         let mut still = VecDeque::with_capacity(self.undrawn.len());
         while let Some(planned) = self.undrawn.pop_front() {
-            if drawn.len() == room {
+            let Some(attempt_bytes) = reserved.next() else {
                 still.push_back(planned);
                 continue;
-            }
-            match self.draw(drawing, planned) {
+            };
+            match self.draw(drawing, planned, attempt_bytes) {
                 Ok(one) => drawn.push(one),
                 Err(waits) => still.push_back(*waits),
             }
@@ -894,6 +939,14 @@ impl RunState {
     /// ([`redraw`](Self::redraw)).
     pub(crate) fn undrawn(&self) -> usize {
         self.undrawn.len()
+    }
+
+    /// How many bodies the next undrawn work item's plan holds together (or 1
+    /// when none is undrawn).
+    pub(crate) fn next_undrawn_bodies(&self) -> u64 {
+        self.undrawn
+            .front()
+            .map_or(1, |planned| chosen_bodies(&planned.chosen).0)
     }
 
     /// The domain keys of the leased work items waiting for a Session of
@@ -1102,7 +1155,10 @@ impl RunState {
             }),
             Some(Choosing::Engine) if keeps_fragment => Chosen::Planned(browser),
             Some(Choosing::Engine)
-                if drawing.races && !to_browser && drawing.hooks.lets_race(&request.label) =>
+                if drawing.races
+                    && !to_browser
+                    && drawing.hooks.lets_race(&request.label)
+                    && self.analysis_budget.fits_when_empty(2) =>
             {
                 Chosen::Racing(learned())
             }
@@ -1158,7 +1214,14 @@ impl RunState {
     /// Sessions all send from the browser draws, in the same draw, a
     /// Session of the transport to read them, one already open while there
     /// is one (#2422).
-    fn draw(&mut self, drawing: &Drawing<'_>, planned: Planned) -> Result<Drawn, Box<Planned>> {
+    fn draw(
+        &mut self,
+        drawing: &Drawing<'_>,
+        planned: Planned,
+        attempt_bytes: AttemptBytes,
+    ) -> Result<Drawn, Box<Planned>> {
+        let (bodies, keep_reservation) = chosen_bodies(&planned.chosen);
+        attempt_bytes.fit_plan(bodies, keep_reservation);
         let labels = drawing.labels;
         let (key, sends_from) = (&planned.key, planned.sends_from);
         let domain_key = planned.leased.waiting.key.as_str();
@@ -1176,6 +1239,7 @@ impl RunState {
                 place.is_some()
             });
         let Some(session) = session else {
+            attempt_bytes.release_all();
             return Err(Box::new(planned));
         };
         let place = place.map(HeldPlace::holding).unwrap_or_default();
@@ -1229,6 +1293,7 @@ impl RunState {
             chosen,
             transport,
             site_files,
+            attempt_bytes,
         })
     }
 
@@ -1321,6 +1386,20 @@ impl RunState {
     /// navigation.
     pub(crate) fn race_delay(&self, label: &str, domain_key: &str) -> Duration {
         self.latencies.delay(label, domain_key)
+    }
+}
+
+/// How many bodies an attempt's chosen plan holds together, and whether its
+/// reservation stays held across sequential phases (`Sample`, `ForcedProbe`,
+/// `ForcedSample`).
+fn chosen_bodies(chosen: &Chosen) -> (u64, bool) {
+    match chosen {
+        Chosen::Planned(plan) => (
+            plan.bodies_held_together(),
+            plan.holds_reservation_across_phases(),
+        ),
+        Chosen::Racing(AttemptPlan::Sample(_)) => (1, true),
+        Chosen::Racing(_) => (2, false),
     }
 }
 

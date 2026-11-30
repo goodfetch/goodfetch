@@ -129,6 +129,7 @@ use crate::driver::{
 use crate::expected_page::{self, Verdict};
 use crate::gate::{Admitted, ChainGate, EndedLease, Gate, HandOver, Lease, RobotsTxtFetch};
 use crate::light_browser::{LightBrowser, LightSession};
+use crate::pending_bytes::{AttemptBytes, PendingBytesGuard};
 use crate::proxied::SessionProxies;
 use crate::redundant::{OfRun, Redundant, Requester};
 use crate::transports::{
@@ -262,6 +263,7 @@ impl Served {
         {
             kept.end();
         }
+        pages.pending_bytes.remove(page_id);
         let use_signals = pages.use_signals.remove(page_id).unwrap_or_default();
         let page = Arc::unwrap_or_clone(pages.open.remove(page_id)?);
         let lookup = BorrowedAttemptKey::from_hand_over(&page.hand_over);
@@ -295,6 +297,7 @@ impl Served {
                 owned.browser.remove(page_id);
                 owned.light.remove(page_id);
             }
+            pages.pending_bytes.remove(page_id);
             pages
                 .browser
                 .remove(page_id)
@@ -383,6 +386,7 @@ impl Served {
                 pages.encodings.remove(&page_id);
                 pages.replays.remove(&page_id);
                 pages.use_signals.remove(&page_id);
+                pages.pending_bytes.remove(&page_id);
             }
             let stray_owners: Vec<PageId> = pages
                 .own_browser_owners
@@ -392,6 +396,7 @@ impl Served {
                 .collect();
             for page_id in stray_owners {
                 pages.own_browser_owners.remove(&page_id);
+                pages.pending_bytes.remove(&page_id);
                 if let Some(read) = pages.browser.remove(&page_id)
                     && let Some((kept, _)) = read.kept_responses
                 {
@@ -413,6 +418,7 @@ impl Served {
                 .map(|(page_id, _)| page_id.clone())
                 .collect();
             for page_id in stray_browser {
+                pages.pending_bytes.remove(&page_id);
                 if let Some(read) = pages.browser.remove(&page_id)
                     && let Some((kept, _)) = read.kept_responses
                 {
@@ -424,6 +430,7 @@ impl Served {
             kept.end();
         }
         let mut held_light = Vec::new();
+        let mut stray_light_ids = Vec::new();
         if let Some(mut light_pages) = self.light_pages.lock_on_drop() {
             let stray_light: Vec<PageId> = light_pages
                 .iter()
@@ -432,8 +439,16 @@ impl Served {
                 .collect();
             for page_id in stray_light {
                 if let Some(page) = light_pages.remove(&page_id) {
+                    stray_light_ids.push(page_id);
                     held_light.push(page);
                 }
+            }
+        }
+        if !stray_light_ids.is_empty()
+            && let Some(mut pages) = self.pages.lock_on_drop()
+        {
+            for page_id in &stray_light_ids {
+                pages.pending_bytes.remove(page_id);
             }
         }
         drop(held_light);
@@ -886,6 +901,7 @@ pub struct AttemptPages {
     served: Arc<Served>,
     key: AttemptKey,
     run: Arc<BrowserRun>,
+    attempt_bytes: AttemptBytes,
 }
 
 /// RAII guard returned by [`AttemptPages::scoped_hand_over`] that restores the
@@ -936,6 +952,7 @@ impl AttemptPages {
 impl Drop for AttemptPages {
     fn drop(&mut self) {
         self.served.reclaim_attempt(&self.key, &self.run);
+        self.attempt_bytes.release_all();
     }
 }
 
@@ -960,6 +977,8 @@ pub struct TableCounts {
     pub own_browser_owners: usize,
     /// Live replay plans in `Pages::replays`.
     pub replays: usize,
+    /// Live pending-bytes guards in `Pages::pending_bytes`.
+    pub pending_bytes: usize,
     /// Live Lightpanda pages in `Served::light_pages`.
     pub light_pages: usize,
 }
@@ -998,6 +1017,9 @@ struct Pages {
     /// The plan each `discovered_api` page replays its calls by, and the
     /// waits armed on it (ADR 0020).
     replays: BTreeMap<PageId, Replaying>,
+    /// The pending-analysis byte guard held by each open served page until it
+    /// closes or its attempt's [`AttemptPages`] guard drops (spec #2194).
+    pending_bytes: BTreeMap<PageId, PendingBytesGuard>,
 }
 
 impl Pages {
@@ -1012,8 +1034,15 @@ impl Pages {
             self.encodings.remove(page_id);
             self.replays.remove(page_id);
             self.use_signals.remove(page_id);
+            self.pending_bytes.remove(page_id);
         }
-        for page_id in owned.browser.iter().chain(owned.own_browser.iter()) {
+        for page_id in owned
+            .browser
+            .iter()
+            .chain(owned.own_browser.iter())
+            .chain(owned.light.iter())
+        {
+            self.pending_bytes.remove(page_id);
             if let Some(read) = self.browser.remove(page_id)
                 && let Some((kept, _)) = read.kept_responses
             {
@@ -1804,6 +1833,7 @@ impl FetchTiers {
     pub fn attempt_pages(&self, hand_over: Arc<HandOver>) -> AttemptPages {
         let key = AttemptKey::from_hand_over(&hand_over);
         let run = Arc::clone(hand_over.run());
+        let attempt_bytes = hand_over.attempt_bytes.clone();
         lock(&self.served.handed).insert(
             key.clone(),
             AttemptEntry {
@@ -1819,6 +1849,7 @@ impl FetchTiers {
             served: Arc::clone(&self.served),
             key,
             run,
+            attempt_bytes,
         }
     }
 
@@ -1827,7 +1858,17 @@ impl FetchTiers {
     #[must_use]
     pub fn table_counts(&self) -> TableCounts {
         let handed = lock(&self.served.handed).len();
-        let (by_attempt, open, links, use_signals, encodings, browser, own_browser_owners, replays) = {
+        let (
+            by_attempt,
+            open,
+            links,
+            use_signals,
+            encodings,
+            browser,
+            own_browser_owners,
+            replays,
+            pending_bytes,
+        ) = {
             let pages = lock(&self.served.pages);
             (
                 pages.by_attempt.len(),
@@ -1838,6 +1879,7 @@ impl FetchTiers {
                 pages.browser.len(),
                 pages.own_browser_owners.len(),
                 pages.replays.len(),
+                pages.pending_bytes.len(),
             )
         };
         let light_pages = lock(&self.served.light_pages).len();
@@ -1851,6 +1893,7 @@ impl FetchTiers {
             browser,
             own_browser_owners,
             replays,
+            pending_bytes,
             light_pages,
         }
     }
@@ -2288,6 +2331,7 @@ impl FetchTiers {
                                 trace: &run.trace,
                                 charging: &run.charging,
                                 governor: &run.governor,
+                                pending_bytes: &hand_over.of_run.pending_bytes,
                             },
                             (&hop, Some(own)),
                             requester,
@@ -2376,6 +2420,7 @@ impl FetchTiers {
             fetched,
             read: opened,
             redirects,
+            body_guard,
         }: Followed<Opened>,
         (hand_over, forced, ahead, deferred_cache): (
             &Arc<HandOver>,
@@ -2474,6 +2519,9 @@ impl FetchTiers {
             }),
         );
         pages.opened(&page_id, opened);
+        if let Some(guard) = body_guard {
+            pages.pending_bytes.insert(page_id.clone(), guard);
+        }
         let lookup = BorrowedAttemptKey::from_hand_over(hand_over);
         if let Some(owned) = pages.by_attempt.get_mut(lookup.as_lookup()) {
             owned.served.insert(page_id.clone());
@@ -3591,8 +3639,15 @@ impl FetchTiers {
 
     /// Computes the Page signature of an open browser page `page_id` for a
     /// Continuous crawl revisit (ADR 0139): reads the rendered document HTML
-    /// via [`BrowserPages::read`] and hashes it on `run`'s analysis pool.
-    /// Returns `None` if the page is closed or cannot be read.
+    /// via [`BrowserPages::read`], enforces `network.max_body_size` under
+    /// `crawl.analysis.budget_scope: all_bodies` (spec #2194; #3250), and
+    /// hashes it on `run`'s analysis pool. Returns `Ok(None)` if the page is
+    /// closed or cannot be read.
+    ///
+    /// # Errors
+    ///
+    /// `response_limit_exceeded` naming `network.max_body_size` when under
+    /// `all_bodies` and the rendered HTML exceeds `network.max_body_size`.
     ///
     /// # Cancel safety
     ///
@@ -3604,9 +3659,11 @@ impl FetchTiers {
         page_id: &PageId,
         url: &str,
         extractor: Option<goodfetch_extractor::BuiltIn>,
-    ) -> Option<[u8; 32]> {
-        let pages = self.served.browser.get()?;
-        let value = pages
+    ) -> Result<Option<[u8; 32]>, CallError> {
+        let Some(pages) = self.served.browser.get() else {
+            return Ok(None);
+        };
+        let Ok(Some(value)) = pages
             .read(
                 page_id,
                 "() => ({ html: document.documentElement ? document.documentElement.outerHTML : '', base: document.baseURI || location.href })",
@@ -3615,8 +3672,21 @@ impl FetchTiers {
                 "revisit.signature",
             )
             .await
-            .ok()??;
-        let html = value.get("html")?.as_str()?.to_owned();
+        else {
+            return Ok(None);
+        };
+        let Some(html) = value.get("html").and_then(serde_json::Value::as_str) else {
+            return Ok(None);
+        };
+        let html = html.to_owned();
+        let bytes = u64::try_from(html.len()).unwrap_or(u64::MAX);
+        goodfetch_engine::response_limits::Limits::judge_rendered_document(
+            run.settings()
+                .map(goodfetch_engine::settings::RunSettings::resolved),
+            url,
+            bytes,
+        )
+        .map_err(|exceeded| exceeded.error())?;
         let base_url = value
             .get("base")
             .and_then(serde_json::Value::as_str)
@@ -3640,7 +3710,7 @@ impl FetchTiers {
                 )
             })
             .await;
-        Some(signature)
+        Ok(Some(signature))
     }
 
     /// Closes the browser page `page_id` [`FetchTiers::browser`] opened.

@@ -733,7 +733,7 @@ impl ErrorCode {
 
     /// `response_limit_exceeded`, in the `page` group, not retryable.
     ///
-    /// A body or JSON the engine read from outside passed one of its limits, so the engine stopped reading it: more decoded bytes than `network.max_body_size`, more decoded bytes per received byte than `network.max_decompression_ratio` once past 1 MiB, or JSON nested deeper than `network.max_json_depth`. The details name the URL, the setting and its value; raise the setting for a site you trust.
+    /// A body, rendered document (under `crawl.analysis.budget_scope: all_bodies`) or JSON the engine read from outside passed one of its limits, so the engine stopped reading it: more decoded bytes than `network.max_body_size`, more decoded bytes per received byte than `network.max_decompression_ratio` once past 1 MiB, or JSON nested deeper than `network.max_json_depth`. The details name the URL, the setting and its value; raise the setting for a site you trust.
     pub const RESPONSE_LIMIT_EXCEEDED: Self = ErrorCode::from_static("response_limit_exceeded");
 
     /// `response_not_json`, in the `page` group, not retryable.

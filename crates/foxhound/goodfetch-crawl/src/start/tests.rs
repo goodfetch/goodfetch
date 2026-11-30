@@ -16,6 +16,7 @@
 )]
 
 mod admission;
+mod analysis_budget;
 mod blocking_client;
 mod continuous;
 mod detached;

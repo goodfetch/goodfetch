@@ -12173,6 +12173,26 @@
       ]
     },
     {
+      "id": "setting:crawl.analysis.budget_scope",
+      "kind": "setting",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:crawl.analysis.max_pending_bytes",
+      "kind": "setting",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "setting:crawl.browser.page_reuse",
       "kind": "setting",
       "area": 5,

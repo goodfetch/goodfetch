@@ -13346,6 +13346,12 @@ class ExplainedSetting(BaseModel):
     Recipe that declares it without exposing it, or the default for an
     honesty guarantee.
     """
+    note: str | None = None
+    """
+    Derived context for the effective value, when two settings combine into
+    a concrete figure (for example, `crawl.analysis.budget_scope: all_bodies`
+    reporting `at most N requests download at once`; spec #2194).
+    """
     origin: RunOrigin | None = None
     """For the run layer, where the value came from."""
     preset: SettingPreset | None = None

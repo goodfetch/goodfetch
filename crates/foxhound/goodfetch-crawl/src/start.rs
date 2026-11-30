@@ -823,6 +823,7 @@ async fn validate_crawl_config(
     CallError,
 > {
     check_websub_listener(settings.resolved())?;
+    check_analysis_budget(settings.resolved())?;
     let label_settings = goodfetch_fetch_tier::LabelSettings::of(&params.labels)?;
     check_label_session_settings(settings, &label_settings, context)?;
     servable::check(settings.resolved(), &label_settings)?;
@@ -1415,6 +1416,14 @@ fn check_websub_listener(resolved: &goodfetch_engine::settings::Resolved) -> Res
         ));
     }
     Ok(())
+}
+
+/// Refuses `crawl.analysis.budget_scope: all_bodies` when
+/// `crawl.analysis.max_pending_bytes` is unset or smaller than
+/// `network.max_body_size`, naming both settings and their layers (spec #2194;
+/// #3247).
+fn check_analysis_budget(resolved: &goodfetch_engine::settings::Resolved) -> Result<(), CallError> {
+    goodfetch_engine::response_limits::check_analysis_budget(resolved)
 }
 
 /// Marks a newly started keep-alive crawl `idle: true` before its delivery task

@@ -19,3 +19,9 @@ filter = "tasks::cpu_pool::loom_tests"   # the libtest filter that selects its l
 [[module]]
 crate = "goodfetch-collie-client"
 filter = "event_stream::opened::loom_tests"
+
+# A crawl Run's pending analysis byte counter and per-attempt guard release
+# (spec #2194; issue 3244).
+[[module]]
+crate = "goodfetch-fetch-tier"
+filter = "pending_bytes::loom_tests"

@@ -225,6 +225,79 @@ fn number(text: &str) -> Option<u64> {
         .flatten()
 }
 
+/// One raw `&`-separated query entry's value: absent (`?flag`) or present
+/// (`?k=v`, preserving raw percent-encoding and `+`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RawValue<'a> {
+    Bare,
+    Value(&'a str),
+}
+
+/// Raw `&`-separated query entries of `url`, keeping each entry's exact
+/// percent-encoding and `+` characters intact (ADR 0120).
+fn raw_query_entries(url: &Url) -> Vec<(&str, RawValue<'_>)> {
+    let Some(query) = url.query() else {
+        return Vec::new();
+    };
+    if query.is_empty() {
+        return Vec::new();
+    }
+    query
+        .split('&')
+        .map(|entry| match entry.split_once('=') {
+            Some((name, value)) => (name, RawValue::Value(value)),
+            None => (entry, RawValue::Bare),
+        })
+        .collect()
+}
+
+/// Joins raw query entries back into a query string without re-encoding
+/// existing percent-escapes or turning `%20` into `+`.
+fn format_raw_query<'a>(
+    entries: impl IntoIterator<Item = (&'a str, RawValue<'a>)>,
+) -> Option<String> {
+    let mut out = String::new();
+    let mut any = false;
+    for (name, value) in entries {
+        if any {
+            out.push('&');
+        }
+        any = true;
+        out.push_str(name);
+        if let RawValue::Value(value) = value {
+            out.push('=');
+            out.push_str(value);
+        }
+    }
+    any.then_some(out)
+}
+
+/// Percent-encodes a synthesized query value (such as a cursor read from a JSON
+/// response) using WHATWG query encoding (`%20` for space, never `+`), while
+/// leaving all other parameters on the URL untouched.
+fn encode_query_value(value: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_graphic()
+            && !matches!(byte, b'&' | b'=' | b'#' | b'%' | b'+' | b'"' | b'<' | b'>')
+        {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn raw_query_value<'a>(entries: &'a [(&'a str, RawValue<'a>)], name: &str) -> Option<RawValue<'a>> {
+    entries
+        .iter()
+        .find(|(entry_name, _)| *entry_name == name)
+        .map(|(_, value)| *value)
+}
+
 /// The parts of `url` a plan reads: its path segments and its query pairs.
 fn parts(url: &Url) -> (Vec<String>, Vec<(String, String)>) {
     (
@@ -495,44 +568,40 @@ impl Series {
             } => (None, Some(name.as_str())),
             Self::Cursor { param, .. } => (None, Some(param.as_str())),
         };
-        let (sample_segments, sample_query) = parts(sample);
-        let (document_segments, document_query) = parts(document);
-        let (segments, pairs) = parts(&first);
-        let segments: Vec<String> = segments
-            .into_iter()
+        let sample_segments: Vec<&str> = sample.path().split('/').collect();
+        let document_segments: Vec<&str> = document.path().split('/').collect();
+        let segments: Vec<String> = first
+            .path()
+            .split('/')
             .enumerate()
             .map(|(index, segment)| {
                 if Some(index) == own_segment || segment.is_empty() {
-                    return segment;
+                    return segment.to_owned();
                 }
                 sample_segments
                     .iter()
                     .position(|held| *held == segment)
                     .and_then(|position| document_segments.get(position))
-                    .cloned()
+                    .copied()
                     .unwrap_or(segment)
+                    .to_owned()
             })
             .collect();
-        let pairs: Vec<(String, String)> = pairs
-            .into_iter()
-            .map(|(name, value)| {
-                if Some(name.as_str()) == own_query {
+        let sample_query = raw_query_entries(sample);
+        let document_query = raw_query_entries(document);
+        let mapped_query =
+            format_raw_query(raw_query_entries(&first).into_iter().map(|(name, value)| {
+                if Some(name) == own_query {
                     return (name, value);
                 }
-                let mapped = query(&sample_query, &name)
-                    .filter(|held| **held == value)
-                    .and_then(|_| query(&document_query, &name))
-                    .cloned()
+                let mapped = raw_query_value(&sample_query, name)
+                    .filter(|held| *held == value)
+                    .and_then(|_| raw_query_value(&document_query, name))
                     .unwrap_or(value);
                 (name, mapped)
-            })
-            .collect();
+            }));
         first.set_path(&segments.join("/"));
-        if pairs.is_empty() {
-            first.set_query(None);
-        } else {
-            first.query_pairs_mut().clear().extend_pairs(pairs);
-        }
+        first.set_query(mapped_query.as_deref());
         let first = first.to_string();
         match self {
             Self::Once { .. } => Self::Once { first },
@@ -586,13 +655,14 @@ impl Replay {
                 .filter(|cursor| self.cursors.insert(cursor.clone()))
                 .map(|cursor| {
                     let mut next = asked.clone();
-                    let pairs: Vec<(String, String)> = asked
-                        .query_pairs()
-                        .filter(|(name, _)| name != param)
-                        .map(|(name, value)| (name.into_owned(), value.into_owned()))
-                        .chain([(param.clone(), cursor)])
-                        .collect();
-                    next.query_pairs_mut().clear().extend_pairs(pairs);
+                    let encoded_cursor = encode_query_value(&cursor);
+                    let query = format_raw_query(
+                        raw_query_entries(asked)
+                            .into_iter()
+                            .filter(|(name, _)| *name != param.as_str())
+                            .chain([(param.as_str(), RawValue::Value(encoded_cursor.as_str()))]),
+                    );
+                    next.set_query(query.as_deref());
                     next
                 }),
         };
@@ -620,20 +690,28 @@ fn following(asked: &Url, at: &Place) -> Option<Url> {
     let mut next = asked.clone();
     match at {
         Place::Query { name } => {
-            let pairs: Vec<(String, String)> = asked
-                .query_pairs()
+            let owned: Vec<(String, Option<String>)> = raw_query_entries(asked)
+                .into_iter()
                 .map(|(pair, value)| {
-                    let value = if pair == *name {
-                        number(&value)
-                            .and_then(|page| page.checked_add(1))
-                            .map_or_else(|| value.clone().into_owned(), |page| page.to_string())
-                    } else {
-                        value.into_owned()
+                    let value = match value {
+                        RawValue::Bare => None,
+                        RawValue::Value(raw) if pair == name.as_str() => Some(
+                            number(raw)
+                                .and_then(|page| page.checked_add(1))
+                                .map_or_else(|| raw.to_owned(), |page| page.to_string()),
+                        ),
+                        RawValue::Value(raw) => Some(raw.to_owned()),
                     };
-                    (pair.into_owned(), value)
+                    (pair.to_owned(), value)
                 })
                 .collect();
-            next.query_pairs_mut().clear().extend_pairs(pairs);
+            let query = format_raw_query(owned.iter().map(|(pair, value)| {
+                (
+                    pair.as_str(),
+                    value.as_deref().map_or(RawValue::Bare, RawValue::Value),
+                )
+            }));
+            next.set_query(query.as_deref());
         }
         Place::Segment { index } => {
             let mut segments: Vec<String> = asked.path().split('/').map(str::to_owned).collect();

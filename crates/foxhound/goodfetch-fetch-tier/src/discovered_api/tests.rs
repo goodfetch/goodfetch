@@ -331,3 +331,82 @@ fn a_call_captured_without_its_answer_still_counts() {
         ]
     );
 }
+
+/// Replaying a page-number or cursor plan preserves the raw percent-encoding
+/// and `+` characters of every unchanged or document-mapped query parameter
+/// (`%20` never becomes `+`, `%2f` stays `%2f`, `%7e` stays `%7e`, ADR 0120).
+///
+/// Covers: story:6-211
+#[test]
+fn replayed_queries_keep_percent_encoding_and_plus_unchanged() {
+    let numbered = [
+        call(
+            "http://t.test/api/list/1?q=caf%C3%A9&sp=a%20b&plus=c+d&slash=e%2ff&tilde=%7e&page=1",
+            json!({ "items": ["a"] }),
+        ),
+        call(
+            "http://t.test/api/list/1?q=caf%C3%A9&sp=a%20b&plus=c+d&slash=e%2ff&tilde=%7e&page=2",
+            json!({ "items": ["b"] }),
+        ),
+    ];
+    let page_plan = infer(
+        &url("http://t.test/list/1?q=caf%C3%A9&sp=a%20b&plus=c+d&slash=e%2ff&tilde=%7e"),
+        &numbered,
+    )
+    .unwrap();
+    let page_asked = replayed(
+        &page_plan,
+        "http://t.test/list/2?q=%C3%BC&sp=m%20n&plus=p+q&slash=r%2fs&tilde=%7e",
+        &|at| {
+            Some(if at.ends_with("page=1") {
+                json!({ "items": ["x"] })
+            } else {
+                json!({ "items": [] })
+            })
+        },
+    );
+
+    let cursored = [
+        call(
+            "http://t.test/api/cursor/1?sp=a%20b&plus=c+d&slash=e%2ff&tilde=%7e",
+            json!({ "items": ["a"], "next": "k1" }),
+        ),
+        call(
+            "http://t.test/api/cursor/1?sp=a%20b&plus=c+d&slash=e%2ff&tilde=%7e&after=k1",
+            json!({ "items": ["b"], "next": null }),
+        ),
+    ];
+    let cursor_plan = infer(
+        &url("http://t.test/cursor/1?sp=a%20b&plus=c+d&slash=e%2ff&tilde=%7e"),
+        &cursored,
+    )
+    .unwrap();
+    let cursor_asked = replayed(
+        &cursor_plan,
+        "http://t.test/cursor/2?sp=m%20n&plus=p+q&slash=r%2fs&tilde=%7e",
+        &|at| {
+            Some(if at.contains("after=") {
+                json!({ "items": ["y"], "next": null })
+            } else {
+                json!({ "items": ["x"], "next": "z 1&2" })
+            })
+        },
+    );
+
+    assert_eq!(
+        (page_asked, cursor_asked),
+        (
+            vec![
+                "http://t.test/api/list/2?q=%C3%BC&sp=m%20n&plus=p+q&slash=r%2fs&tilde=%7e&page=1"
+                    .to_owned(),
+                "http://t.test/api/list/2?q=%C3%BC&sp=m%20n&plus=p+q&slash=r%2fs&tilde=%7e&page=2"
+                    .to_owned(),
+            ],
+            vec![
+                "http://t.test/api/cursor/2?sp=m%20n&plus=p+q&slash=r%2fs&tilde=%7e".to_owned(),
+                "http://t.test/api/cursor/2?sp=m%20n&plus=p+q&slash=r%2fs&tilde=%7e&after=z%201%262"
+                    .to_owned(),
+            ],
+        )
+    );
+}

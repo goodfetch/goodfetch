@@ -30,6 +30,9 @@
 //! [`RECORDED_REQUEST_LIMIT`] requests are kept in detail; later ones are counted in
 //! `unrecorded_requests` and in their host's bytes, and at most
 //! [`FINDING_LIMIT`] findings, later ones counted in `unrecorded_findings`.
+//!
+//! Size: one concern — server-side observations of connections, requests,
+//! handshakes, bytes, reports and findings recorded into `GET /observations`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
@@ -743,6 +746,17 @@ impl Observations {
     }
 }
 
+/// Whether a request to a non-named host is a loopback URL-identity conformance
+/// target (`/url-identity/...` or `/api/url-identity/...`), which is observed
+/// while control routes (`/tasks`, `/observations`, `/oracle`, etc.) stay
+/// unobserved.
+fn is_observed_loopback_target(authority: &str, target: &str) -> bool {
+    host_name(authority)
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+        && (target.starts_with("/url-identity/") || target.starts_with("/api/url-identity/"))
+}
+
 /// A host name without its port or a trailing dot, in lowercase.
 pub(crate) fn host_name(authority: &str) -> String {
     let name = if let Some(rest) = authority.strip_prefix('[') {
@@ -849,7 +863,15 @@ impl Connection {
             self.decide_host(&mut state, &head.authority);
             state.tls.clone()
         };
-        let (host, task) = self.observations.served(&head.authority)?;
+        let owned_loopback;
+        let (host, task) = match self.observations.served(&head.authority) {
+            Some(served) => served,
+            None if is_observed_loopback_target(&head.authority, &head.target) => {
+                owned_loopback = host_name(&head.authority);
+                (owned_loopback.as_str(), &None)
+            }
+            None => return None,
+        };
         let stream = head.http2.as_ref().map_or(0, |http2| http2.stream);
         let arrived = self.observations.stopwatch.microseconds();
         let mut state = self.observations.state();

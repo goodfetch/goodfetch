@@ -12,12 +12,15 @@ use goodfetch_protocol::point_in_time;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::mask::Masks;
-use goodfetch_engine::run_state::{RunState, RunStateOptions, RunStateTables};
+use goodfetch_engine::run_state::{Durability, RunState, RunStateOptions, RunStateTables, Syncing};
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+use goodfetch_fetch_tier::{HttpFrom, TierChoice};
 use goodfetch_protocol::foxhound::crawl::{RequestSeed, Seed};
 use goodfetch_protocol::foxhound::dataset::{DatasetDeclaration, RecordData};
+use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::frontier::HttpMethod;
 use goodfetch_test_support::TestEnv;
 use rusqlite::Connection;
@@ -48,6 +51,7 @@ fn tables() -> Vec<RunStateTables> {
     vec![
         work_items::TABLES,
         crate::labels::TABLES,
+        crate::tier_choice::TABLES,
         goodfetch_dataset::TABLES,
         goodfetch_frontier::VISITED_TABLES,
         goodfetch_frontier::SCOPE_TABLES,
@@ -517,4 +521,190 @@ fn a_work_item_a_stopped_rule_had_ended_is_pending_again() {
             (Vec::new(), 10, Vec::new()),
         )
     );
+}
+
+/// Opens two leased pages on a `Durability::BATCH` run file counting work
+/// into `work`.
+async fn batch_pages(env: &TestEnv, work: &CountedWork) -> Pages {
+    let owner = TaskOwner::root(BlockingPolicy::Inline);
+    let state = RunState::open(
+        env.folder().join("run.sqlite"),
+        &RunStateOptions {
+            durability: Durability::BATCH,
+            work: work.clone(),
+            ..RunStateOptions::default()
+        },
+        tables(),
+        1,
+        &owner,
+    )
+    .await
+    .unwrap();
+    let datasets = goodfetch_dataset::Datasets::declare(&[DatasetDeclaration {
+        name: "pages".to_owned(),
+        schema: None,
+        key: Vec::new(),
+    }])
+    .unwrap();
+    let declared = datasets.clone();
+    let leased = state
+        .write(move |connection| {
+            declared.record(connection)?;
+            let invariants = fixture::within(connection, goodfetch_frontier::Scope::default())?;
+            work_items::admit_seeds(
+                connection,
+                &mut work_items::Positions::of(connection)?,
+                &invariants,
+                &goodfetch_engine::egress::Policy::new(&["*"], &[] as &[&str]).unwrap(),
+                &fixture::checked(
+                    &invariants,
+                    [seed("https://shop.test/1"), seed("https://shop.test/2")],
+                ),
+            )?;
+            work_items::lease(connection, &["1".to_owned(), "2".to_owned()])
+        })
+        .await
+        .unwrap();
+    state.seal().await.unwrap();
+    let lessons = teaching(&state, env).await;
+    let staging = Staging::default();
+    let granting = Leases::new(Clock::paused(env.start_time()), "outcome", 1)
+        .checking_against(datasets)
+        .staging_in(staging.clone());
+    let leased = leased
+        .into_iter()
+        .map(|item| {
+            let lease = granting.grant(
+                crate::lease::request_ref(&item.crawl_request),
+                item.lease_epoch,
+                Duration::from_secs(70),
+            );
+            (item, lease)
+        })
+        .collect();
+    Pages {
+        state,
+        owner,
+        staging,
+        leased,
+        lessons,
+    }
+}
+
+/// Learns `FetchTier::Http` for `label` on `shop.test` at `now` after three
+/// matched samples.
+fn learn_http_unit(label: &str, now: u64) -> crate::tier_choice::Unit {
+    use crate::tier_choice::{AttemptPlan, TierChoices, Weighed};
+
+    let mut choices = TierChoices::default();
+    let mut unit = None;
+    for page in 1..=3 {
+        let url = format!("https://shop.test/{label}/{page}");
+        let (AttemptPlan::Sample(sampled), _) =
+            choices.serve_attempt(label, "shop.test", &url, HttpFrom::Browser, now)
+        else {
+            panic!("expected sample for {url}");
+        };
+        unit = Some(
+            choices
+                .classify(&sampled, Weighed::Matched, false, now)
+                .clone(),
+        );
+    }
+    unit.expect("three samples produce a unit")
+}
+
+/// A learned tier choice carried by an attempt's `Outcome` rides the
+/// Run-state batch at `Durability::BATCH` with zero page waits and no
+/// separate transaction of its own, committing with the attempt's other
+/// writes when the batch seals (issue 2384; ADR 0142).
+///
+/// Covers: story:5-114
+#[test]
+fn a_chosen_tier_rides_the_run_state_batch_with_zero_page_waits_and_no_extra_transaction() {
+    use crate::tier_choice::{self, AttemptPlan};
+
+    const NOW: u64 = 1_790_000_000_000;
+    let env = TestEnv::new();
+    let work = CountedWork::default();
+    let (queued_waits, queued_txs, sealed_txs) =
+        goodfetch_test_support::runtime().block_on(async {
+            let pages = batch_pages(&env, &work).await;
+            let mut first = committing(&pages, &pages.leased[0], 1);
+            first.chosen = Some((
+                "page".to_owned(),
+                "shop.test".to_owned(),
+                learn_http_unit("page", NOW),
+            ));
+            let mut second = committing(&pages, &pages.leased[1], 2);
+            second.chosen = Some((
+                "detail".to_owned(),
+                "shop.test".to_owned(),
+                learn_http_unit("detail", NOW),
+            ));
+
+            let waits_before = work.read(Row::RunPageWaits);
+            let txs_before = work.read(Row::RunTransactions);
+            let syncing = Syncing::Attempt { ended: 1, bytes: 0 };
+            let w1 = pages
+                .state
+                .reserve()
+                .await
+                .unwrap()
+                .write_with(syncing, move |connection| first.write(connection));
+            let w2 = pages
+                .state
+                .reserve()
+                .await
+                .unwrap()
+                .write_with(syncing, move |connection| second.write(connection));
+            let (r1, r2) = tokio::join!(w1, w2);
+            assert!(
+                matches!(
+                    (&r1, &r2),
+                    (
+                        Ok(Written {
+                            ended: Ended::Committed(_),
+                            ..
+                        }),
+                        Ok(Written {
+                            ended: Ended::Committed(_),
+                            ..
+                        }),
+                    )
+                ),
+                "both outcomes must commit: {r1:?}, {r2:?}"
+            );
+            let queued_waits = work.read(Row::RunPageWaits) - waits_before;
+            let queued_txs = work.read(Row::RunTransactions) - txs_before;
+
+            pages.state.seal().await.unwrap();
+            let sealed_txs = work.read(Row::RunTransactions) - txs_before;
+            drop(pages.leased);
+            drop(pages.state);
+            pages.owner.wait().await;
+            (queued_waits, queued_txs, sealed_txs)
+        });
+
+    assert_eq!(
+        (queued_waits, queued_txs, sealed_txs),
+        (0, 0, 1),
+        "both outcomes and their tier_choices rows must ride one batch transaction with zero page waits"
+    );
+
+    let connection = Connection::open(env.folder().join("run.sqlite")).unwrap();
+    let mut read = tier_choice::read(&connection).unwrap();
+    for (label, url) in [
+        ("page", "https://shop.test/page/99"),
+        ("detail", "https://shop.test/detail/99"),
+    ] {
+        assert_eq!(
+            read.serve_attempt(label, "shop.test", url, HttpFrom::Browser, NOW)
+                .0,
+            AttemptPlan::On(TierChoice {
+                tier: FetchTier::Http,
+                forced: None,
+            })
+        );
+    }
 }

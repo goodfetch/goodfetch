@@ -9,7 +9,7 @@ use goodfetch_protocol::foxhound::dataset::RecordData;
 use rstest::rstest;
 use serde_json::{Value, json};
 
-use super::{StagedRun, weigh};
+use super::{StagedRun, canonical_record, weigh};
 
 const PAGE: &str = "http://tiers.test/products/1";
 
@@ -159,4 +159,171 @@ fn a_browser_run_on_another_url_or_in_another_encoding_never_matches(
         ),
         matched
     );
+}
+/// Reference canonicalization built through `serde_json::Value` and
+/// `serde_json_canonicalizer::to_string`, used only in tests to verify the
+/// streaming zero-copy canonicalizer matches RFC 8785 byte-for-byte.
+fn reference_canonical(record: &PushedRecord, removed: &BTreeSet<String>) -> String {
+    fn normalize_str(text: &str) -> String {
+        let composed = icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(text);
+        composed.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+    fn normalize_value(value: Value) -> Value {
+        match value {
+            Value::String(text) => Value::String(normalize_str(&text)),
+            Value::Array(items) => Value::Array(items.into_iter().map(normalize_value).collect()),
+            Value::Object(fields) => Value::Object(
+                fields
+                    .into_iter()
+                    .map(|(name, value)| (normalize_str(&name), normalize_value(value)))
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+
+    let mut data = record.data.value();
+    if let Value::Object(fields) = &mut data {
+        fields.retain(|name, _| !removed.contains(name));
+    }
+    let normalized = json!({
+        "dataset": record.dataset,
+        "data": normalize_value(data),
+    });
+    serde_json_canonicalizer::to_string(&normalized).unwrap()
+}
+
+/// Streaming zero-copy canonicalization matches the `Value` + RFC 8785
+/// reference byte-for-byte across UTF-16 key ordering (supplementary vs
+/// Private Use Area), numbers (`-0.0`, integer floats, scientific notation,
+/// 64-bit bounds), escapes, Unicode NFC/whitespace normalization, top-level
+/// vs nested removed fields, non-object data, and datasets (issue 2384).
+#[rstest]
+#[case::utf16_surrogate_sorts_before_bmp_private_use(
+    "pages",
+    r#"{"\uE000":1,"😀":2,"a":3}"#,
+    &[]
+)]
+#[case::numbers_and_primitives(
+    "pages",
+    r#"{"zero":0,"neg_zero":-0.0,"int_float":1.0,"big":1e21,"small":1e-7,"min_i64":-9223372036854775808,"max_u64":18446744073709551615,"flag":true,"none":null}"#,
+    &[]
+)]
+#[case::escapes_whitespace_and_nfc_keys_and_values(
+    "items",
+    "{\"  Cafe\\u0301\\t \":\"\\n Bench\\u000B\\u00A0chair \\\"quoted\\\"\\\\\",\"arr\":[\"  a  b  \",{\"\\u0008\":\"x\"}]}",
+    &[]
+)]
+#[case::removed_drops_only_top_level_field(
+    "pages",
+    r#"{"teaser":"Ad","title":"Bench","nested":{"teaser":"Keep me"}}"#,
+    &["teaser"]
+)]
+#[case::non_object_data_with_removed_set(
+    "pages",
+    r#"["  a  ", 1.0, {"k": "v"}]"#,
+    &["teaser"]
+)]
+fn streaming_canonical_matches_rfc8785_reference(
+    #[case] dataset: &str,
+    #[case] raw_json: &str,
+    #[case] removed: &[&str],
+) {
+    let record = PushedRecord {
+        dataset: dataset.to_owned(),
+        data: serde_json::from_str(raw_json).unwrap(),
+    };
+    let removed = identities(removed);
+    let actual = String::from_utf8(canonical_record(&record, &removed)).unwrap();
+    let expected = reference_canonical(&record, &removed);
+    assert_eq!(actual, expected);
+}
+
+/// Deeply nested Records past `serde_json`'s default 128-level recursion
+/// limit canonicalize and weigh without error (issue 2394, issue 2384).
+#[test]
+fn deeply_nested_records_weigh_without_recursion_limit_failure() {
+    let depth = 160;
+    let mut raw_a = String::new();
+    let mut raw_b = String::new();
+    for _ in 0..depth {
+        raw_a.push_str(r#"{"a":"#);
+        raw_b.push_str(r#"{"a":"#);
+    }
+    raw_a.push_str(r#""  Cafe\u0301  ""#);
+    raw_b.push_str("\"Caf\u{e9}\"");
+    for _ in 0..depth {
+        raw_a.push('}');
+        raw_b.push('}');
+    }
+    let parse_deep = |raw: &str| {
+        let mut de = serde_json::Deserializer::from_str(raw);
+        de.disable_recursion_limit();
+        <RecordData as serde::Deserialize>::deserialize(&mut de).unwrap()
+    };
+    let rec_a = [PushedRecord {
+        dataset: "pages".to_owned(),
+        data: parse_deep(&raw_a),
+    }];
+    let rec_b = [PushedRecord {
+        dataset: "pages".to_owned(),
+        data: parse_deep(&raw_b),
+    }];
+    let none = BTreeSet::new();
+    assert!(weigh(
+        &StagedRun {
+            pushed: &rec_a,
+            enqueues: &none,
+            ended_at: Some(PAGE),
+            encoding: Some("UTF-8"),
+        },
+        &StagedRun {
+            pushed: &rec_b,
+            enqueues: &none,
+            ended_at: Some(PAGE),
+            encoding: Some("UTF-8"),
+        },
+        &none,
+    ));
+}
+
+/// Records with identical data pushed to different Datasets do not match.
+#[test]
+fn records_in_different_datasets_do_not_match() {
+    let a = [PushedRecord {
+        dataset: "pages".to_owned(),
+        data: RecordData::of(&json!({ "title": "Bench" })).unwrap(),
+    }];
+    let b = [PushedRecord {
+        dataset: "items".to_owned(),
+        data: RecordData::of(&json!({ "title": "Bench" })).unwrap(),
+    }];
+    let none = BTreeSet::new();
+    assert!(!weigh(
+        &StagedRun {
+            pushed: &a,
+            enqueues: &none,
+            ended_at: Some(PAGE),
+            encoding: Some("UTF-8"),
+        },
+        &StagedRun {
+            pushed: &b,
+            enqueues: &none,
+            ended_at: Some(PAGE),
+            encoding: Some("UTF-8"),
+        },
+        &none,
+    ));
+}
+
+/// Distinct raw keys that normalize to the same string deduplicate cleanly
+/// without emitting duplicate object keys.
+#[test]
+fn duplicate_normalized_keys_keep_the_last_value() {
+    let record = PushedRecord {
+        dataset: "pages".to_owned(),
+        data: serde_json::from_str(r#"{"  a ": 1, "a": 2}"#).unwrap(),
+    };
+    let actual = String::from_utf8(canonical_record(&record, &BTreeSet::new())).unwrap();
+    assert_eq!(actual, r#"{"data":{"a":2},"dataset":"pages"}"#);
 }

@@ -26,6 +26,7 @@ import {
   type CollieOperationTypes,
   type KeyValueStoreAttempt,
   type PageId,
+  type PageResponse,
   type RecordingSaved,
   type RunProgress,
   type RunStarted,
@@ -34,6 +35,7 @@ import {
 } from "./generated/index.ts";
 import { FOLLOWED_VALUE, followed } from "./followed.ts";
 import { Page, Session } from "./generated/handles.ts";
+import { Response } from "./response.ts";
 import { runtimeMessage, spelledOperation, type OperationNames } from "./goodfetch-error.ts";
 import { collieWire } from "./generated/wire.ts";
 import type { HandleHost, Listener, Opens, Subscription } from "./handle.ts";
@@ -505,6 +507,13 @@ function signalled<Types extends Record<keyof Types, OperationTypes>>(
 }
 
 let pageIn: (run: Run, pageId: PageId, sessionId: SessionId, signal: AbortSignal) => Page;
+let responseIn: (
+  run: Run,
+  pageId: PageId,
+  sessionId: SessionId,
+  signal: AbortSignal,
+  response: PageResponse,
+) => Response;
 let openIn: (run: Run, operation: string) => void;
 let attemptStoreIn: (run: Run, attempt: KeyValueStoreAttempt, signal: AbortSignal) => KeyValueStore;
 
@@ -534,6 +543,21 @@ export function pageOf(run: Run, pageId: PageId, sessionId: SessionId, signal: A
 }
 
 /**
+ * Wraps `response`, a `PageResponse` belonging to `pageId` of `run` in
+ * `sessionId`, as a Collie `Response` whose body reads through that page's
+ * host (ADR 0110).
+ */
+export function responseOf(
+  run: Run,
+  pageId: PageId,
+  sessionId: SessionId,
+  signal: AbortSignal,
+  response: PageResponse,
+): Response {
+  return responseIn(run, pageId, sessionId, signal, response);
+}
+
+/**
  * Fails `operation` with `closed` once `run` is closed, as each of a Run's
  * own calls does: for a call a Product's Run type adds, such as a crawl's
  * `records()`.
@@ -548,7 +572,15 @@ export class Run extends RunMembers implements AsyncDisposable {
     openIn = (run, operation) => {
       ensureOpen(run.#scope, operation);
     };
-    pageIn = (run, pageId, sessionId, signal) => {
+    const pageHostIn = (
+      run: Run,
+      pageId: PageId,
+      sessionId: SessionId,
+      signal: AbortSignal,
+    ): {
+      readonly sessionHost: HandleHost<SessionId, CollieOperationTypes>;
+      readonly pageHost: HandleHost<PageId, CollieOperationTypes>;
+    } => {
       const sessionHost = hostIn(
         {
           connection: run.#host.connection,
@@ -567,7 +599,15 @@ export class Run extends RunMembers implements AsyncDisposable {
         valueIn(undefined),
         sessionId,
       );
-      return new Page(sessionHost.child(pageId), new Session(sessionHost));
+      return { sessionHost, pageHost: sessionHost.child(pageId) };
+    };
+    pageIn = (run, pageId, sessionId, signal) => {
+      const { sessionHost, pageHost } = pageHostIn(run, pageId, sessionId, signal);
+      return new Page(pageHost, new Session(sessionHost));
+    };
+    responseIn = (run, pageId, sessionId, signal, response) => {
+      const { pageHost } = pageHostIn(run, pageId, sessionId, signal);
+      return new Response(pageHost, response);
     };
     attemptStoreIn = (run, attempt, signal) =>
       new KeyValueStore(

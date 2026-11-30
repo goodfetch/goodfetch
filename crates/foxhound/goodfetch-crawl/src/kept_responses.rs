@@ -31,10 +31,15 @@ pub(crate) fn handlers(crawls: &Crawls, tiers: &FetchTiers) -> [Handler; 2] {
     ]
 }
 
+enum KeptTarget {
+    Browser(goodfetch_fetch_tier::KeptResponses),
+    DiscoveredApi,
+}
+
 struct ResolvedKept {
     live: crate::serving::LiveCrawl,
     active: crate::staging::ActivePage,
-    kept: goodfetch_fetch_tier::KeptResponses,
+    target: KeptTarget,
 }
 
 async fn resolve_kept(
@@ -54,16 +59,22 @@ async fn resolve_kept(
     if !active.keeps_responses {
         return Err(responses_not_kept(&active.label));
     }
-    if matches!(
-        active.tier,
-        FetchTier::Http | FetchTier::BrowserFetch | FetchTier::DiscoveredApi
-    ) {
-        return Err(tiers.unserved_call(&active.page_id, operation));
-    }
-    let kept = tiers
-        .browser_kept_responses(&active.page_id)
-        .ok_or_else(ended)?;
-    Ok(ResolvedKept { live, active, kept })
+    let target = match active.tier {
+        FetchTier::DiscoveredApi => KeptTarget::DiscoveredApi,
+        FetchTier::Browser | FetchTier::LightBrowser => KeptTarget::Browser(
+            tiers
+                .browser_kept_responses(&active.page_id)
+                .ok_or_else(ended)?,
+        ),
+        FetchTier::Http | FetchTier::BrowserFetch | _ => {
+            return Err(tiers.unserved_call(&active.page_id, operation));
+        }
+    };
+    Ok(ResolvedKept {
+        live,
+        active,
+        target,
+    })
 }
 
 async fn kept_response(
@@ -91,18 +102,49 @@ async fn kept_response(
     let clock = resolved.live.run.browser.identity.clock();
     let matcher_text = describe_kept_matcher(&params.url);
     let mut ended = resolved.active.ended;
-    resolved
-        .kept
-        .wait(
-            &pattern,
-            &matcher_text,
-            deadline.as_ref(),
-            &clock,
-            async move {
-                let _ = ended.wait_for(|done| *done).await;
-            },
-        )
-        .await
+    match resolved.target {
+        KeptTarget::Browser(kept) => {
+            kept.wait(
+                &pattern,
+                &matcher_text,
+                deadline.as_ref(),
+                &clock,
+                async move {
+                    let _ = ended.wait_for(|done| *done).await;
+                },
+            )
+            .await
+        }
+        KeptTarget::DiscoveredApi => {
+            let page_id = &resolved.active.page_id;
+            let replayed = tiers.replayed_kept_response(page_id, &pattern);
+            if let Some(limit) = deadline {
+                tokio::select! {
+                    biased;
+                    _ = ended.wait_for(|done| *done) => Err(attempt_ended(
+                        &params.run_id,
+                        &params.crawl_request_id,
+                        params.lease_epoch,
+                    )),
+                    answered = replayed => answered,
+                    () = clock.sleep(limit.duration()) => Err(tiers.unserved_wait(
+                        page_id,
+                        CRAWL_REQUEST_KEPT_RESPONSE.name,
+                    )),
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = ended.wait_for(|done| *done) => Err(attempt_ended(
+                        &params.run_id,
+                        &params.crawl_request_id,
+                        params.lease_epoch,
+                    )),
+                    answered = replayed => answered,
+                }
+            }
+        }
+    }
 }
 
 async fn kept_responses(
@@ -121,9 +163,22 @@ async fn kept_responses(
     )
     .await?;
     let filter = params.url.as_ref().map(compile_kept_matcher).transpose()?;
-    Ok(CrawlRequestKeptResponses {
-        responses: resolved.kept.list(filter.as_ref()),
-    })
+    let responses = match resolved.target {
+        KeptTarget::Browser(kept) => kept.list(filter.as_ref()),
+        KeptTarget::DiscoveredApi => {
+            let mut ended = resolved.active.ended;
+            tokio::select! {
+                biased;
+                _ = ended.wait_for(|done| *done) => return Err(attempt_ended(
+                    &params.run_id,
+                    &params.crawl_request_id,
+                    params.lease_epoch,
+                )),
+                answered = tiers.replayed_kept_responses(&resolved.active.page_id, filter.as_ref()) => answered?,
+            }
+        }
+    };
+    Ok(CrawlRequestKeptResponses { responses })
 }
 
 fn attempt_ended(

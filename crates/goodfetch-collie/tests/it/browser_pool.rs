@@ -398,6 +398,17 @@ const SEED_RICH_IDB: &str = r#"async () => {
     const emptyDb = await openDb("empty_v3", 3, () => {});
     emptyDb.close();
 
+    const emptyNameDb = await openDb("", 1, (conn) => {
+        conn.createObjectStore("kv");
+    });
+    await new Promise((resolve, reject) => {
+        const tx = emptyNameDb.transaction(["kv"], "readwrite");
+        tx.objectStore("kv").put("empty-name-val", "k");
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+    });
+    emptyNameDb.close();
+
     const db = await openDb("rich_db", 2, (conn) => {
         const articles = conn.createObjectStore("articles", { keyPath: "id" });
         articles.createIndex("by_slug", "slug", { unique: true });
@@ -407,6 +418,20 @@ const SEED_RICH_IDB: &str = r#"async () => {
         conn.createObjectStore("auto_seq", { autoIncrement: true });
         conn.createObjectStore("typed_kv");
     });
+    const singleCycle = {};
+    singleCycle.self = singleCycle;
+    const multiCycle = { x: 1 };
+    multiCycle.self = multiCycle;
+    const cycArr = [10];
+    cycArr.push(cycArr);
+    const cycMap = new Map();
+    cycMap.set("self", cycMap);
+    cycMap.set(cycMap, "key-self");
+    const cycSet = new Set();
+    cycSet.add(cycSet);
+    const sharedObj = { n: 7 };
+    const dag = { first: sharedObj, second: sharedObj };
+    const protoOwn = JSON.parse('{"__proto__":{"a":1},"b":2}');
     await new Promise((resolve, reject) => {
         const tx = db.transaction(["articles", "pairs", "auto_seq", "typed_kv"], "readwrite");
         tx.objectStore("articles").put({ id: "a1", slug: "hello", tags: ["rust", "idb"] });
@@ -430,6 +455,13 @@ const SEED_RICH_IDB: &str = r#"async () => {
             escaped: { "$gfIdbType": "user-data", nested: 1 },
         }, new Date(1700000001000));
         tx.objectStore("typed_kv").put(undefined, new Uint8Array([4, 5]));
+        tx.objectStore("typed_kv").put(singleCycle, "singleCycle");
+        tx.objectStore("typed_kv").put(multiCycle, "multiCycle");
+        tx.objectStore("typed_kv").put(cycArr, "cycArr");
+        tx.objectStore("typed_kv").put(cycMap, "cycMap");
+        tx.objectStore("typed_kv").put(cycSet, "cycSet");
+        tx.objectStore("typed_kv").put(dag, "dag");
+        tx.objectStore("typed_kv").put(protoOwn, "protoOwn");
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
     });
@@ -446,6 +478,13 @@ const VERIFY_RICH_IDB: &str = r#"async () => {
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => reject(req.error);
     });
+    const reqVal = (r) => new Promise((res, rej) => {
+        r.onsuccess = () => res(r.result);
+        r.onerror = () => rej(r.error);
+    });
+    const emptyNameDb = await openExisting("");
+    const emptyNameVal = await reqVal(emptyNameDb.transaction(["kv"], "readonly").objectStore("kv").get("k"));
+    emptyNameDb.close();
     const db = await openExisting("rich_db");
     const tx = db.transaction(["articles", "pairs", "auto_seq", "typed_kv"], "readwrite");
     const articles = tx.objectStore("articles");
@@ -462,11 +501,22 @@ const VERIFY_RICH_IDB: &str = r#"async () => {
         pairsKeyPath: pairs.keyPath,
         autoInc: autoSeq.autoIncrement,
     };
-    const reqVal = (r) => new Promise((res, rej) => {
-        r.onsuccess = () => res(r.result);
-        r.onerror = () => rej(r.error);
-    });
-    const [slugRec, tagRec, pairRec, nextAutoKey, rich, undefRec, undefKey] = await Promise.all([
+    const [
+        slugRec,
+        tagRec,
+        pairRec,
+        nextAutoKey,
+        rich,
+        undefRec,
+        undefKey,
+        singleCycle,
+        multiCycle,
+        cycArr,
+        cycMap,
+        cycSet,
+        dag,
+        protoOwn,
+    ] = await Promise.all([
         reqVal(bySlug.get("hello")),
         reqVal(byTag.get("idb")),
         reqVal(byPair.get(["p", 7])),
@@ -474,6 +524,13 @@ const VERIFY_RICH_IDB: &str = r#"async () => {
         reqVal(typedKv.get(new Date(1700000001000))),
         reqVal(typedKv.get(new Uint8Array([4, 5]))),
         reqVal(typedKv.getKey(new Uint8Array([4, 5]))),
+        reqVal(typedKv.get("singleCycle")),
+        reqVal(typedKv.get("multiCycle")),
+        reqVal(typedKv.get("cycArr")),
+        reqVal(typedKv.get("cycMap")),
+        reqVal(typedKv.get("cycSet")),
+        reqVal(typedKv.get("dag")),
+        reqVal(typedKv.get("protoOwn")),
     ]);
     db.close();
     const blobText = rich.blob instanceof Blob ? await rich.blob.text() : null;
@@ -481,6 +538,7 @@ const VERIFY_RICH_IDB: &str = r#"async () => {
         storagePrev,
         sessionLeftBehind,
         dbs,
+        emptyNameVal,
         schema,
         slugId: slugRec?.id,
         tagId: tagRec?.id,
@@ -502,6 +560,16 @@ const VERIFY_RICH_IDB: &str = r#"async () => {
         negZeroOk: Object.is(rich.negZero, -0),
         escaped: rich.escaped,
         undefRecOk: undefKey !== undefined && undefRec === undefined,
+        singleCycleOk: singleCycle.self === singleCycle,
+        multiCycleOk: multiCycle.x === 1 && multiCycle.self === multiCycle,
+        cycArrOk: Array.isArray(cycArr) && cycArr[0] === 10 && cycArr[1] === cycArr,
+        cycMapOk: cycMap instanceof Map && cycMap.get("self") === cycMap && cycMap.get(cycMap) === "key-self",
+        cycSetOk: cycSet instanceof Set && cycSet.has(cycSet),
+        dagSharedOk: dag.first === dag.second && dag.first.n === 7,
+        protoOwnOk: Object.prototype.hasOwnProperty.call(protoOwn, "__proto__")
+            && Object.getOwnPropertyDescriptor(protoOwn, "__proto__").value.a === 1
+            && protoOwn.a === undefined
+            && protoOwn.b === 2,
     };
 }"#;
 
@@ -572,7 +640,8 @@ fn a_recycled_browser_carries_indexed_db_schemas_and_types_while_leaving_session
             &json!({
                 "storagePrev": "seed",
                 "sessionLeftBehind": true,
-                "dbs": [["empty_v3", 3], ["rich_db", 2], ["storage", 1]],
+                "dbs": [["", 1], ["empty_v3", 3], ["rich_db", 2], ["storage", 1]],
+                "emptyNameVal": "empty-name-val",
                 "schema": {
                     "articlesKeyPath": "id",
                     "slugUnique": true,
@@ -600,6 +669,13 @@ fn a_recycled_browser_carries_indexed_db_schemas_and_types_while_leaving_session
                 "negZeroOk": true,
                 "escaped": { "$gfIdbType": "user-data", "nested": 1 },
                 "undefRecOk": true,
+                "singleCycleOk": true,
+                "multiCycleOk": true,
+                "cycArrOk": true,
+                "cycMapOk": true,
+                "cycSetOk": true,
+                "dagSharedOk": true,
+                "protoOwnOk": true,
             }),
         ),
         "seed={seed_written} verified={verified}"

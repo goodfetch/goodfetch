@@ -346,7 +346,13 @@ fn capture_reads_local_storage_and_indexed_db_in_one_origin_visit() {
                 vec![("mark".to_owned(), "first".to_owned())]
             )]
         );
-        assert_eq!(carried.indexed_db(), &[(ORIGIN.to_owned(), dbs)]);
+        assert_eq!(
+            carried.indexed_db(),
+            &[(
+                ORIGIN.to_owned(),
+                crate::cdp::carried::IndexedDbOrigin::Captured(dbs)
+            )]
+        );
         assert_eq!(
             methods,
             vec![
@@ -385,6 +391,11 @@ fn capture_failure_reading_indexed_db_returns_error_naming_the_origin() {
         }))
         .await;
         let error = result.expect_err("IndexedDB read exception must fail capture");
+        assert_eq!(
+            error.code(),
+            goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError.name(),
+            "expected InternalError code, got: {error:?}"
+        );
         assert!(
             error.message().contains(ORIGIN),
             "expected error to name origin {ORIGIN}, got: {}",
@@ -399,6 +410,157 @@ fn capture_failure_reading_indexed_db_returns_error_naming_the_origin() {
             methods.last().map(String::as_str),
             Some("Target.closeTarget"),
             "temporary storage target must still close on read failure: {methods:?}"
+        );
+    });
+}
+
+/// Drives `SessionDriver::restore` for `carried` against a played browser and
+/// returns the `(functionDeclaration, argument)` pairs sent to
+/// `Runtime.callFunctionOn`.
+async fn restore_calls(carried: &crate::cdp::carried::Carried) -> Vec<(String, Value)> {
+    let ((connection, driver), mut played) = replay::connected();
+    let browser = Browser::played(connection);
+    let session_driver = SessionDriver::new(
+        Played(browser.clone()),
+        SessionEgress::default(),
+        crate::emulation::SessionEmulation::default(),
+        None,
+    );
+    session_driver
+        .context
+        .set("context".to_owned())
+        .expect("invariant: the driver was just made");
+    let (_, result, calls) = tokio::join!(
+        driver.run(),
+        async {
+            let result = session_driver.restore(carried).await;
+            drop((session_driver, browser));
+            result
+        },
+        async {
+            let mut calls = Vec::new();
+            loop {
+                let command = played.command().await;
+                let method = command["method"]
+                    .as_str()
+                    .expect("a command names its method")
+                    .to_owned();
+                match method.as_str() {
+                    "Storage.setCookies" | "Fetch.enable" | "Page.enable" => {
+                        let answer = replay::answer(&command, json!({}));
+                        assert!(played.send(&[answer]).await, "the client left");
+                    }
+                    "Target.createTarget" => {
+                        let answer = replay::answer(&command, json!({ "targetId": FRAME }));
+                        assert!(played.send(&[answer]).await, "the client left");
+                    }
+                    "Target.attachToTarget" => {
+                        let answer = replay::answer(&command, json!({ "sessionId": SESSION }));
+                        assert!(played.send(&[answer]).await, "the client left");
+                    }
+                    "Page.navigate" => {
+                        let answer = replay::answer(
+                            &command,
+                            json!({ "frameId": FRAME, "loaderId": "loader-o" }),
+                        );
+                        assert!(
+                            played.send(&[committed_message(), answer]).await,
+                            "the client left"
+                        );
+                    }
+                    "Page.createIsolatedWorld" => {
+                        let answer = replay::answer(&command, json!({ "executionContextId": 7 }));
+                        assert!(played.send(&[answer]).await, "the client left");
+                    }
+                    "Runtime.callFunctionOn" => {
+                        let decl = command["params"]["functionDeclaration"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_owned();
+                        let arg = command["params"]["arguments"][0]["value"].clone();
+                        calls.push((decl, arg));
+                        let answer = replay::answer(
+                            &command,
+                            json!({ "result": { "type": "boolean", "value": true } }),
+                        );
+                        assert!(played.send(&[answer]).await, "the client left");
+                    }
+                    "Target.closeTarget" => {
+                        let answer = replay::answer(&command, json!({ "success": true }));
+                        assert!(played.send(&[answer]).await, "the client left");
+                        break;
+                    }
+                    other => panic!("unexpected CDP command during restore: {other}"),
+                }
+            }
+            drop(played);
+            calls
+        }
+    );
+    result.expect("restore succeeds");
+    calls
+}
+
+/// Restoring captured `IndexedDB` passes `encoded: true` to `WRITE_INDEXED_DB`,
+/// while restoring imported Playwright 1.64 `storageState` passes `encoded: false`
+/// so records containing literal `$gfIdbType` keys are never mis-decoded.
+#[test]
+fn restore_distinguishes_captured_and_playwright_indexed_db_encodings() {
+    runtime().block_on(async {
+        let captured_dbs = json!([{
+            "name": "app",
+            "version": 1,
+            "stores": [{
+                "name": "kv",
+                "autoIncrement": false,
+                "keyPath": null,
+                "indexes": [],
+                "records": [{ "key": "k1", "value": { "$gfIdbType": "undefined" } }],
+            }],
+        }]);
+        let captured = crate::cdp::carried::Carried::from_captured(
+            Vec::new(),
+            Vec::new(),
+            vec![(ORIGIN.to_owned(), captured_dbs.clone())],
+        );
+        let captured_calls = restore_calls(&captured).await;
+        assert_eq!(captured_calls.len(), 1);
+        assert_eq!(
+            captured_calls[0].1,
+            json!({ "encoded": true, "dbs": captured_dbs })
+        );
+
+        let playwright_dbs = json!([{
+            "name": "app",
+            "version": 1,
+            "stores": [{
+                "name": "kv",
+                "autoIncrement": false,
+                "keyPath": null,
+                "indexes": [],
+                "records": [
+                    { "key": "k1", "value": { "$gfIdbType": "undefined" } },
+                    { "key": "k2", "value": { "$gfIdbType": "map", "v": "not-an-array" } },
+                ],
+            }],
+        }]);
+        let storage_state = serde_json::to_vec(&json!({
+            "cookies": [],
+            "origins": [{
+                "origin": ORIGIN,
+                "localStorage": [],
+                "indexedDB": playwright_dbs,
+            }],
+        }))
+        .expect("storageState JSON encodes");
+        let imported =
+            crate::state_import::parse_storage_state(&storage_state).expect("storageState parses");
+        let carried_import = crate::cdp::carried::Carried::from_imported(imported);
+        let import_calls = restore_calls(&carried_import).await;
+        assert_eq!(import_calls.len(), 1);
+        assert_eq!(
+            import_calls[0].1,
+            json!({ "encoded": false, "dbs": playwright_dbs })
         );
     });
 }

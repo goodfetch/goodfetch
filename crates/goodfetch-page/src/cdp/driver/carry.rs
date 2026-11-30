@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use super::{Browser, Connect, GUARD_WORLD, PageDriver, SessionDriver, world};
-use crate::cdp::carried::Carried;
+use crate::cdp::carried::{Carried, IndexedDbOrigin};
 use crate::errors::Call;
 
 /// The origins whose documents a Session's pages loaded, which its pages'
@@ -159,6 +159,14 @@ const READ_ORIGIN_STORAGE: &str = r#"async () => {
     throw new Error("indexedDB.databases is unavailable");
   }
   const TAG = "$gfIdbType";
+  const setProp = (obj, k, val) => {
+    Object.defineProperty(obj, k, {
+      value: val,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  };
   const toBase64 = (bytes) => {
     let out = "";
     for (let i = 0; i < bytes.length; i += 0x8000) {
@@ -166,83 +174,156 @@ const READ_ORIGIN_STORAGE: &str = r#"async () => {
     }
     return btoa(out);
   };
-  const encodeValue = async (v) => {
-    if (v === undefined) return { [TAG]: "undefined" };
-    if (v === null || typeof v === "boolean" || typeof v === "string") return v;
-    if (typeof v === "number") {
-      if (Number.isNaN(v)) return { [TAG]: "number", v: "NaN" };
-      if (v === Infinity) return { [TAG]: "number", v: "Infinity" };
-      if (v === -Infinity) return { [TAG]: "number", v: "-Infinity" };
-      if (Object.is(v, -0)) return { [TAG]: "number", v: "-0" };
-      return v;
+  const collectShared = (root) => {
+    const visited = new Set();
+    const shared = new Map();
+    const stack = [root];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (cur === null || typeof cur !== "object") continue;
+      if (visited.has(cur)) {
+        if (!shared.has(cur)) shared.set(cur, shared.size);
+        continue;
+      }
+      visited.add(cur);
+      if (cur instanceof Map) {
+        for (const [k, val] of cur.entries()) {
+          stack.push(val);
+          stack.push(k);
+        }
+      } else if (cur instanceof Set) {
+        for (const item of cur.values()) stack.push(item);
+      } else if (Array.isArray(cur)) {
+        for (let i = cur.length - 1; i >= 0; i--) stack.push(cur[i]);
+      } else if (
+        !(cur instanceof Date) &&
+        !(cur instanceof RegExp) &&
+        !(cur instanceof ArrayBuffer) &&
+        !ArrayBuffer.isView(cur) &&
+        !(typeof File !== "undefined" && cur instanceof File) &&
+        !(typeof Blob !== "undefined" && cur instanceof Blob)
+      ) {
+        const keys = Object.keys(cur);
+        for (let i = keys.length - 1; i >= 0; i--) stack.push(cur[keys[i]]);
+      }
     }
-    if (typeof v === "bigint") return { [TAG]: "bigint", v: v.toString() };
-    if (v instanceof Date) {
-      const t = v.getTime();
-      return { [TAG]: "date", v: Number.isNaN(t) ? "NaN" : t };
-    }
-    if (v instanceof RegExp) return { [TAG]: "regexp", source: v.source, flags: v.flags };
-    if (v instanceof ArrayBuffer) return { [TAG]: "arraybuffer", v: toBase64(new Uint8Array(v)) };
-    if (ArrayBuffer.isView(v)) {
-      return {
-        [TAG]: "view",
-        ctor: v.constructor.name,
-        v: toBase64(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)),
-      };
-    }
-    if (typeof File !== "undefined" && v instanceof File) {
-      const buf = await v.arrayBuffer();
-      return {
-        [TAG]: "file",
-        name: v.name,
-        type: v.type,
-        lastModified: v.lastModified,
-        v: toBase64(new Uint8Array(buf)),
-      };
-    }
-    if (typeof Blob !== "undefined" && v instanceof Blob) {
-      const buf = await v.arrayBuffer();
-      return { [TAG]: "blob", type: v.type, v: toBase64(new Uint8Array(buf)) };
-    }
-    if (v instanceof Map) {
-      const entries = [];
-      for (const [k, val] of v.entries()) entries.push([await encodeValue(k), await encodeValue(val)]);
-      return { [TAG]: "map", v: entries };
-    }
-    if (v instanceof Set) {
-      const items = [];
-      for (const item of v.values()) items.push(await encodeValue(item));
-      return { [TAG]: "set", v: items };
-    }
-    if (Array.isArray(v)) {
-      const arr = [];
-      for (let i = 0; i < v.length; i++) arr.push(await encodeValue(v[i]));
-      return arr;
-    }
-    if (typeof v === "object") {
+    return shared;
+  };
+  const encodeRecord = (root) => {
+    const shared = collectShared(root);
+    const emitted = new Set();
+    const withId = (id, node) => {
+      if (id !== undefined) node.id = id;
+      return node;
+    };
+    const encodeValue = async (v) => {
+      if (v === undefined) return { [TAG]: "undefined" };
+      if (v === null || typeof v === "boolean" || typeof v === "string") return v;
+      if (typeof v === "number") {
+        if (Number.isNaN(v)) return { [TAG]: "number", v: "NaN" };
+        if (v === Infinity) return { [TAG]: "number", v: "Infinity" };
+        if (v === -Infinity) return { [TAG]: "number", v: "-Infinity" };
+        if (Object.is(v, -0)) return { [TAG]: "number", v: "-0" };
+        return v;
+      }
+      if (typeof v === "bigint") return { [TAG]: "bigint", v: v.toString() };
+      if (typeof v !== "object") return v;
+      const id = shared.get(v);
+      if (id !== undefined) {
+        if (emitted.has(id)) return { [TAG]: "ref", id };
+        emitted.add(id);
+      }
+      if (v instanceof Date) {
+        const t = v.getTime();
+        return withId(id, { [TAG]: "date", v: Number.isNaN(t) ? "NaN" : t });
+      }
+      if (v instanceof RegExp) return withId(id, { [TAG]: "regexp", source: v.source, flags: v.flags });
+      if (v instanceof ArrayBuffer) return withId(id, { [TAG]: "arraybuffer", v: toBase64(new Uint8Array(v)) });
+      if (ArrayBuffer.isView(v)) {
+        return withId(id, {
+          [TAG]: "view",
+          ctor: v.constructor.name,
+          v: toBase64(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)),
+        });
+      }
+      if (typeof File !== "undefined" && v instanceof File) {
+        const buf = await v.arrayBuffer();
+        return withId(id, {
+          [TAG]: "file",
+          name: v.name,
+          type: v.type,
+          lastModified: v.lastModified,
+          v: toBase64(new Uint8Array(buf)),
+        });
+      }
+      if (typeof Blob !== "undefined" && v instanceof Blob) {
+        const buf = await v.arrayBuffer();
+        return withId(id, { [TAG]: "blob", type: v.type, v: toBase64(new Uint8Array(buf)) });
+      }
+      if (v instanceof Map) {
+        const entries = [];
+        for (const [k, val] of v.entries()) entries.push([await encodeValue(k), await encodeValue(val)]);
+        return withId(id, { [TAG]: "map", v: entries });
+      }
+      if (v instanceof Set) {
+        const items = [];
+        for (const item of v.values()) items.push(await encodeValue(item));
+        return withId(id, { [TAG]: "set", v: items });
+      }
+      if (Array.isArray(v)) {
+        const arr = [];
+        for (let i = 0; i < v.length; i++) arr.push(await encodeValue(v[i]));
+        if (id !== undefined) return { [TAG]: "array", id, v: arr };
+        return arr;
+      }
       const keys = Object.keys(v);
-      if (Object.prototype.hasOwnProperty.call(v, TAG)) {
+      if (
+        id !== undefined ||
+        Object.prototype.hasOwnProperty.call(v, TAG) ||
+        Object.prototype.hasOwnProperty.call(v, "__proto__")
+      ) {
         const entries = [];
         for (const k of keys) entries.push([k, await encodeValue(v[k])]);
-        return { [TAG]: "object", v: entries };
+        return withId(id, { [TAG]: "object", v: entries });
       }
       const obj = {};
-      for (const k of keys) obj[k] = await encodeValue(v[k]);
+      for (const k of keys) setProp(obj, k, await encodeValue(v[k]));
       return obj;
-    }
-    return v;
+    };
+    return encodeValue(root);
   };
 
   const infos = await indexedDB.databases();
   const databases = [];
   for (const info of infos) {
-    if (!info || !info.name) continue;
+    if (!info || typeof info.name !== "string") continue;
+    let concurrentlyDeleted = false;
     const db = await new Promise((resolve, reject) => {
       const req = indexedDB.open(info.name);
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error || new Error("failed to open IndexedDB database " + info.name));
+      req.onupgradeneeded = (ev) => {
+        if (ev.oldVersion === 0) {
+          concurrentlyDeleted = true;
+          if (req.transaction) req.transaction.abort();
+        }
+      };
+      req.onsuccess = () => {
+        if (concurrentlyDeleted) {
+          req.result.close();
+          resolve(null);
+          return;
+        }
+        resolve(req.result);
+      };
+      req.onerror = () => {
+        if (concurrentlyDeleted) {
+          resolve(null);
+          return;
+        }
+        reject(req.error || new Error("failed to open IndexedDB database " + info.name));
+      };
       req.onblocked = () => reject(new Error("blocked opening IndexedDB database " + info.name));
     });
+    if (!db) continue;
     const rawStores = [];
     const dbName = db.name;
     const dbVersion = db.version;
@@ -300,8 +381,8 @@ const READ_ORIGIN_STORAGE: &str = r#"async () => {
     for (const s of rawStores) {
       const encodedRecords = [];
       for (const rec of s.records) {
-        const out = { value: await encodeValue(rec.value) };
-        if (rec.hasKey) out.key = await encodeValue(rec.key);
+        const out = { value: await encodeRecord(rec.value) };
+        if (rec.hasKey) out.key = await encodeRecord(rec.key);
         encodedRecords.push(out);
       }
       stores.push({
@@ -326,62 +407,100 @@ const READ_PAGE_STORAGE: &str = "() => { try { const o = location.origin; if (!o
 /// `localStorage`.
 const WRITE_STORAGE: &str = "(items) => { for (const [key, value] of items) localStorage.setItem(key, value); return true; }";
 
-/// The function that restores `IndexedDB` databases (both captured carry-over
-/// records with structured-clone type tags and plain Playwright 1.64
-/// `storageState` records) in an origin's isolated world.
-const WRITE_INDEXED_DB: &str = r#"async (dbs) => {
-  if (!Array.isArray(dbs)) return true;
+/// The function that restores `IndexedDB` databases in an origin's isolated
+/// world. Takes `{ encoded, dbs }`: when `encoded` is `true` (live-browser
+/// captured carry-over), record values and keys are decoded from `$gfIdbType`
+/// structured-clone envelopes; when `false` (Playwright 1.64 `storageState`),
+/// records are written verbatim without decoding.
+const WRITE_INDEXED_DB: &str = r#"async (payload) => {
+  const encoded = Boolean(payload && payload.encoded);
+  const dbs = payload && Array.isArray(payload.dbs) ? payload.dbs : null;
+  if (!dbs) return true;
   const TAG = "$gfIdbType";
-  const VIEWS = {
+  const VIEWS = Object.assign(Object.create(null), {
     Int8Array, Uint8Array, Uint8ClampedArray,
     Int16Array, Uint16Array, Int32Array, Uint32Array,
     Float32Array, Float64Array, BigInt64Array, BigUint64Array,
     DataView,
-  };
+  });
   if (typeof Float16Array !== "undefined") VIEWS.Float16Array = Float16Array;
+  const setProp = (obj, k, val) => {
+    Object.defineProperty(obj, k, {
+      value: val,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  };
   const fromBase64 = (b64) => {
     const bin = atob(b64);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     return bytes;
   };
-  const decodeValue = (v) => {
-    if (v === null || typeof v !== "object") return v;
-    if (Array.isArray(v)) return v.map(decodeValue);
-    if (Object.prototype.hasOwnProperty.call(v, TAG)) {
-      switch (v[TAG]) {
-        case "undefined": return undefined;
-        case "number":
-          if (v.v === "NaN") return NaN;
-          if (v.v === "Infinity") return Infinity;
-          if (v.v === "-Infinity") return -Infinity;
-          return -0;
-        case "bigint": return BigInt(v.v);
-        case "date": return new Date(v.v === "NaN" ? NaN : v.v);
-        case "regexp": return new RegExp(v.source, v.flags);
-        case "arraybuffer": return fromBase64(v.v).buffer;
-        case "view": {
-          const bytes = fromBase64(v.v);
-          if (v.ctor === "Uint8Array") return bytes;
-          const Ctor = VIEWS[v.ctor];
-          if (!Ctor) throw new Error("unsupported IndexedDB view type: " + v.ctor);
-          return new Ctor(bytes.buffer);
-        }
-        case "file": return new File([fromBase64(v.v)], v.name, { type: v.type, lastModified: v.lastModified });
-        case "blob": return new Blob([fromBase64(v.v)], { type: v.type });
-        case "map": return new Map(v.v.map(([k, val]) => [decodeValue(k), decodeValue(val)]));
-        case "set": return new Set(v.v.map(decodeValue));
-        case "object": {
-          const out = {};
-          for (const [k, val] of v.v) out[k] = decodeValue(val);
+  const decodeRecord = (root) => {
+    const refs = new Map();
+    const decodeValue = (v) => {
+      if (v === null || typeof v !== "object") return v;
+      if (Array.isArray(v)) return v.map(decodeValue);
+      if (Object.prototype.hasOwnProperty.call(v, TAG)) {
+        const reg = (out) => {
+          if (v.id !== undefined) refs.set(v.id, out);
           return out;
+        };
+        switch (v[TAG]) {
+          case "ref": {
+            if (!refs.has(v.id)) throw new Error("unresolved IndexedDB reference: " + v.id);
+            return refs.get(v.id);
+          }
+          case "undefined": return undefined;
+          case "number":
+            if (v.v === "NaN") return NaN;
+            if (v.v === "Infinity") return Infinity;
+            if (v.v === "-Infinity") return -Infinity;
+            return -0;
+          case "bigint": return BigInt(v.v);
+          case "date": return reg(new Date(v.v === "NaN" ? NaN : v.v));
+          case "regexp": return reg(new RegExp(v.source, v.flags));
+          case "arraybuffer": return reg(fromBase64(v.v).buffer);
+          case "view": {
+            const bytes = fromBase64(v.v);
+            if (v.ctor === "Uint8Array") return reg(bytes);
+            const Ctor = VIEWS[v.ctor];
+            if (!Ctor) throw new Error("unsupported IndexedDB view type: " + v.ctor);
+            return reg(new Ctor(bytes.buffer));
+          }
+          case "file": return reg(new File([fromBase64(v.v)], v.name, { type: v.type, lastModified: v.lastModified }));
+          case "blob": return reg(new Blob([fromBase64(v.v)], { type: v.type }));
+          case "map": {
+            const out = reg(new Map());
+            for (const [k, val] of v.v) out.set(decodeValue(k), decodeValue(val));
+            return out;
+          }
+          case "set": {
+            const out = reg(new Set());
+            for (const item of v.v) out.add(decodeValue(item));
+            return out;
+          }
+          case "array": {
+            const out = reg([]);
+            for (const item of v.v) out.push(decodeValue(item));
+            return out;
+          }
+          case "object": {
+            const out = reg({});
+            for (const [k, val] of v.v) setProp(out, k, decodeValue(val));
+            return out;
+          }
         }
       }
-    }
-    const obj = {};
-    for (const k of Object.keys(v)) obj[k] = decodeValue(v[k]);
-    return obj;
+      const obj = {};
+      for (const k of Object.keys(v)) setProp(obj, k, decodeValue(v[k]));
+      return obj;
+    };
+    return decodeValue(root);
   };
+  const restoreVal = (v) => (encoded ? decodeRecord(v) : v);
   for (const db of dbs) {
     await new Promise((resolve, reject) => {
       const req = indexedDB.open(db.name, db.version || 1);
@@ -411,9 +530,9 @@ const WRITE_INDEXED_DB: &str = r#"async (dbs) => {
             if (!conn.objectStoreNames.contains(store.name)) continue;
             const os = tx.objectStore(store.name);
             for (const rec of store.records || []) {
-              const val = decodeValue(rec.value);
+              const val = restoreVal(rec.value);
               if (os.keyPath === null && Object.prototype.hasOwnProperty.call(rec, "key") && rec.key !== undefined) {
-                os.put(val, decodeValue(rec.key));
+                os.put(val, restoreVal(rec.key));
               } else {
                 os.put(val);
               }
@@ -511,25 +630,17 @@ impl<B: Connect> SessionDriver<B> {
         let mut stored = Vec::new();
         let mut indexed_db = Vec::new();
         for origin in origins.list() {
-            let read = match on_origin(
+            let Some(mut values) = on_origin(
                 &browser,
                 context,
                 &origin,
                 &[(READ_ORIGIN_STORAGE, Value::Null)],
             )
-            .await
-            {
-                Ok(Some(mut values)) => values.pop().unwrap_or(Value::Null),
-                Ok(None) => continue,
-                Err(error) => {
-                    tracing::warn!(
-                        %origin,
-                        %error,
-                        "a Session's storage of this origin is not carried over"
-                    );
-                    return Err(error);
-                }
+            .await?
+            else {
+                continue;
             };
+            let read = values.pop().unwrap_or(Value::Null);
             if read.is_null() {
                 continue;
             }
@@ -578,11 +689,15 @@ impl<B: Connect> SessionDriver<B> {
                 .or_default()
                 .push((WRITE_STORAGE, json!(items)));
         }
-        for (origin, dbs) in carried.indexed_db() {
+        for (origin, idb) in carried.indexed_db() {
+            let payload = match idb {
+                IndexedDbOrigin::Captured(dbs) => json!({ "encoded": true, "dbs": dbs }),
+                IndexedDbOrigin::Playwright(dbs) => json!({ "encoded": false, "dbs": dbs }),
+            };
             by_origin
                 .entry(origin.as_str())
                 .or_default()
-                .push((WRITE_INDEXED_DB, dbs.clone()));
+                .push((WRITE_INDEXED_DB, payload));
         }
         for (origin, files) in carried.opfs() {
             by_origin

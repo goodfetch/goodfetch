@@ -261,7 +261,7 @@ impl PageDriver {
             spent: Duration::ZERO,
             value: super::RequestValue::new(PageValue::empty()),
             waits: None,
-            reader: None,
+            reader: Arc::new(watch::Sender::new(None)),
         })
     }
 

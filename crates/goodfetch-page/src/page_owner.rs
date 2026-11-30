@@ -179,7 +179,7 @@ impl PageRecovery {
         })
     }
 
-    fn reset(&self) {
+    pub(crate) fn reset(&self) {
         self.attempts.store(0, Ordering::Release);
         self.in_recovery.store(false, Ordering::Release);
     }
@@ -191,7 +191,7 @@ impl RequestPart {
     /// earlier request's listeners, dialog handlers and Routes end, its
     /// init scripts are removed, and the failure a route handler left and
     /// its pending navigation go.
-    fn replace_request(&self, next: PageId) {
+    pub(crate) fn replace_request(&self, next: PageId) {
         self.events.replace_request(&self.page_id, next);
         self.dialogs.replace_request();
         self.init_scripts.replace_request();
@@ -281,6 +281,20 @@ impl PageOwner {
     /// What belongs to the request its Page serves now.
     pub(crate) fn request_part(&self) -> &RequestPart {
         &self.parts.request
+    }
+
+    /// Clears the in-memory per-request state on release into `Spare`
+    /// (ADR 0143, ADR 0146): consent walls, listeners/waiters/bodies/observer,
+    /// dialog handlers, routes/failures/sample facts, recovery state, and any
+    /// pending wall-ask slot. Init scripts and `Runtime.disable` are handled
+    /// asynchronously on the release task so a browser failure closes the page.
+    pub(crate) fn clear_for_release(&self) {
+        self.consent_walls().new_document();
+        self.events().clear_for_release();
+        self.dialogs().replace_request();
+        self.interception().replace_request();
+        self.recovery().reset();
+        self.parts.request.wall_ask.clear();
     }
 
     /// Its Page's events.
@@ -483,6 +497,13 @@ impl PageOwners {
     /// The owner of the open Page `page_id`.
     pub(crate) fn get(&self, page_id: &PageId) -> Option<PageOwner> {
         self.held().get(page_id).cloned()
+    }
+
+    /// Removes `page_id` from the open-page index without closing its owner's
+    /// parts, used when releasing a page into `Spare` so `page_id` immediately
+    /// raises `closed` while the owner stays alive for reuse (ADR 0143).
+    pub(crate) fn take(&self, page_id: &PageId) -> Option<PageOwner> {
+        self.held().remove(page_id)
     }
 
     /// The events of the open Page `page_id`, or `closed`.

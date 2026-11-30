@@ -150,7 +150,7 @@ impl PageDriver {
             spent: Duration::ZERO,
             value: super::RequestValue::new(crate::page_value::PageValue::empty()),
             waits: None,
-            reader: None,
+            reader: Arc::new(watch::Sender::new(None)),
         }
     }
 

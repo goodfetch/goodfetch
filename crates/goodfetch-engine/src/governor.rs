@@ -341,6 +341,7 @@ impl HostGovernor {
     pub fn report(&self, info: &SystemInfo) {
         self.shares
             .set_targets(WorkKind::ALL.map(|kind| info.concurrency.of(kind).target));
+        self.shares.sampled(info.level, info.pressure_source);
     }
 
     /// A Session on the host joins with `share`, its Run's
@@ -474,7 +475,7 @@ impl Sampler {
                 },
             );
             self.shares.set_targets(decision.admits);
-            self.shares.sampled(decision.level);
+            self.shares.sampled(decision.level, decision.source);
             if decision.level == GovernorLevel::Critical {
                 for process in self.shares.browsers().shed_at_critical() {
                     tracing::info!(process, "memory is critical: the governor sheds a browser");

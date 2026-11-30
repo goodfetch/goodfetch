@@ -206,7 +206,13 @@ impl On<'_> {
                 )
                 .await;
                 let answer = self.handle(&page_id, FetchTier::Browser, response).await;
-                tiers.close_browser(&page_id).await;
+                tiers
+                    .release_browser(
+                        &run.browser.identity,
+                        &page_id,
+                        matches!(answer, Answer::Handled(_)),
+                    )
+                    .await;
                 (answer, false)
             }
         }

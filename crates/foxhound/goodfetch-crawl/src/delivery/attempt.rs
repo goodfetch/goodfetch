@@ -2925,7 +2925,13 @@ impl On<'_> {
         drop(handed_over);
         let ended_at = tiers.browser_ended_at(&page_id);
         let sample_facts = tiers.browser_sample_facts(&page_id).await;
-        tiers.close_browser(&page_id).await;
+        tiers
+            .release_browser(
+                &run.browser.identity,
+                &page_id,
+                matches!(answer, Answer::Handled(_)),
+            )
+            .await;
         BrowserRun {
             answer,
             encoding: encoding.map(|encoding| encoding.encoding),

@@ -658,16 +658,29 @@ fn a_planted_unit_adds_one_to_a_navigation_row_a_command(#[case] row: Row) {
     assert_eq!(work.read(row), unplanted + commands, "{}", row.name());
 }
 
-/// In the browser pool (C7), the three pages open one after another in one
-/// Session of the pool, in the one browser it launched: memory is judged on
-/// governor samples, so opening a page walks no browser processes.
+/// In the browser pool (C7), the three pages run in one Session of the pool
+/// with page reuse on (`spare_page: live`), reusing one target across all three
+/// requests: memory is judged on governor samples, so opening a page walks no
+/// browser processes.
 #[test]
 fn a_pool_page_walks_no_browsers_memory_when_opening() {
     let Counted {
-        pages_opened, work, ..
+        pages_opened,
+        pages_released,
+        work,
+        ..
     } = run_in(Browsers::Pool, Map::new(), None);
 
-    assert_eq!((pages_opened, work.read(Row::PoolWalks)), (3, 0));
+    assert_eq!(
+        (
+            pages_opened,
+            pages_released,
+            work.read(Row::PoolWalks),
+            work.read(Row::RunnerRegistrations),
+            work.read(Row::PageReleaseCommands),
+        ),
+        (1, 3, 0, 1, 0)
+    );
 }
 
 /// A page's opening awaits each of its commands in turn (C7): its target's
@@ -683,21 +696,73 @@ fn a_borrowed_pages_opening_counts_each_command_it_awaits() {
         pages_opened, work, ..
     } = run(None);
 
-    assert_eq!((pages_opened, work.read(Row::PageOpeningCommands)), (1, 12));
+    assert_eq!(
+        (
+            pages_opened,
+            work.read(Row::PageOpeningCommands),
+            work.read(Row::RunnerRegistrations),
+        ),
+        (1, 12, 1)
+    );
 }
 
 /// A pool page of the headless browser takes its window's identity too
-/// (`Emulation.setUserAgentOverride`), one command more; the Session's
-/// browser context was made as the Session opened, before its first page.
+/// (`Emulation.setUserAgentOverride`), one command more; with page reuse on,
+/// all three pages share one target (13 opening commands, 1 runner
+/// registration, 0 release commands); with reuse off, each opens its own
+/// target (3 * 13 opening commands, 3 runner registrations); with
+/// `spare_page: blank`, each release sends one `Page.navigate("about:blank")`
+/// (`C7.release_commands` = 3 over 3 releases).
 #[test]
 fn a_pool_pages_opening_counts_its_windows_identity_too() {
-    let Counted {
-        pages_opened, work, ..
-    } = run_in(Browsers::Pool, Map::new(), None);
-
+    let reused = run_in(Browsers::Pool, Map::new(), None);
     assert_eq!(
-        (pages_opened, work.read(Row::PageOpeningCommands)),
-        (3, 3 * 13)
+        (
+            reused.pages_opened,
+            reused.pages_released,
+            reused.work.read(Row::PageOpeningCommands),
+            reused.work.read(Row::RunnerRegistrations),
+            reused.work.read(Row::PageReleaseCommands),
+        ),
+        (1, 3, 13, 1, 0)
+    );
+
+    let off = run_in(Browsers::PoolReuseOff, Map::new(), None);
+    assert_eq!(
+        (
+            off.pages_opened,
+            off.pages_released,
+            off.work.read(Row::PageOpeningCommands),
+            off.work.read(Row::RunnerRegistrations),
+            off.work.read(Row::PageReleaseCommands),
+        ),
+        (3, 3, 3 * 13, 3, 0)
+    );
+
+    let blank = run_in(Browsers::PoolSpareBlank, Map::new(), None);
+    assert_eq!(
+        (
+            blank.pages_opened,
+            blank.pages_released,
+            blank.work.read(Row::PageOpeningCommands),
+            blank.work.read(Row::RunnerRegistrations),
+            blank.work.read(Row::PageReleaseCommands),
+        ),
+        (1, 3, 13, 1, 3)
+    );
+}
+
+/// A plant adds one unit of `C7.runner_registrations` or `C7.release_commands`
+/// per command the browser reads.
+#[rstest]
+#[case::runner_registrations(Row::RunnerRegistrations)]
+#[case::release_commands(Row::PageReleaseCommands)]
+fn a_planted_unit_adds_one_c7_reuse_row_a_command(#[case] row: Row) {
+    let unplanted = run_in(Browsers::Pool, Map::new(), None);
+    let planted = run_in(Browsers::Pool, Map::new(), Some(row));
+    assert_eq!(
+        planted.work.read(row),
+        unplanted.work.read(row) + planted.commands
     );
 }
 

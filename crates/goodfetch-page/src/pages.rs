@@ -1329,8 +1329,13 @@ impl BrowserPages for Opener {
             // Boxed: opening holds a live Run's lookup and a browser
             // context's opening (clippy's `large_futures`, reached on
             // Windows too).
-            let opened =
-                Box::pin(self.pages.sessions.new_pool_page(run_id, pooled, context)).await?;
+            let opened = Box::pin(self.pages.sessions.new_pool_page(
+                run_id,
+                pooled,
+                own.page_reuse,
+                context,
+            ))
+            .await?;
             let page_id = opened.page_id;
             let page = self.pages.sessions.page(&page_id).await?;
             // Dropped before its navigation answered (or on setup error), the
@@ -1425,6 +1430,15 @@ impl BrowserPages for Opener {
 
     fn close<'a>(&'a self, page_id: &'a PageId) -> Opening<'a, ()> {
         self.pages.sessions.close_page_detached(page_id);
+        Box::pin(std::future::ready(()))
+    }
+
+    fn release<'a>(
+        &'a self,
+        page_id: &'a PageId,
+        options: crate::page_value::ReleaseOptions,
+    ) -> Opening<'a, ()> {
+        self.pages.sessions.release_pool_page(page_id, options);
         Box::pin(std::future::ready(()))
     }
 
@@ -2287,7 +2301,7 @@ impl Pages {
         // says, beside the call, never before it (ADR 0086).
         if let Some(reader) = sessions::robots_txt::Reader::of(
             &self.sessions,
-            &params.page_id,
+            page.owner.request_part().page_id.subscribe(),
             &page.session,
             &page.driver.value(),
             (&page.run, page.owner.tasks()),

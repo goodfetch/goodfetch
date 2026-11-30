@@ -217,7 +217,7 @@ const LARGE: &str = "large_params";
 
 /// Every row with a counter. Adding one here, with its counter and its
 /// plant in the family's benchmark, is what gives a row its command.
-const ROWS: [Row; 153] = [
+const ROWS: [Row; 155] = [
     Row {
         name: "F1.parses",
         family: "B1",
@@ -603,6 +603,24 @@ const ROWS: [Row; 153] = [
         family: "B2",
         unit: "pages_opened",
         happens: true,
+        valgrind: None,
+    },
+    // Consent prompt runner registrations per page target created (ADR 0143;
+    // #2182): once per target, never re-registered on Spare-page reuse.
+    Row {
+        name: "C7.runner_registrations",
+        family: "B2",
+        unit: "pages_opened",
+        happens: true,
+        valgrind: None,
+    },
+    // CDP commands sent to release a page back to its Session as a Spare page
+    // (ADR 0143; #2182): 0 under `live`, 1 under `spare_page: blank`.
+    Row {
+        name: "C7.release_commands",
+        family: "B2",
+        unit: "pages_released",
+        happens: false,
         valgrind: None,
     },
     Row {

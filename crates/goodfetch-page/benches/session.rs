@@ -94,6 +94,7 @@ use goodfetch_engine::{
 use goodfetch_page::blocks::{Block, BlockClassifier};
 use goodfetch_page::page_value::{
     BrowserPages, HandlerPages, HeldPlace, Observer, OwnFetch, PageValue, PooledSession,
+    ReleaseOptions, SparePageMode,
 };
 use goodfetch_page::{Launcher, Party};
 use goodfetch_protocol::catalog::{
@@ -153,10 +154,16 @@ pub(crate) enum Browsers {
     /// WebSocket: one page, navigated to each of [`PAGES`] in turn.
     Borrowed,
     /// The Run's browser pool, whose launcher starts the scripted browser on
-    /// an in-memory pipe (C7): one page per document of [`PAGES`], each
-    /// opened, navigated and closed through `BrowserPages` in one Session
-    /// of the pool, as Foxhound's crawl opens its handlers' pages.
+    /// an in-memory pipe (C7): pages of [`PAGES`] opened and released through
+    /// `BrowserPages` in one Session with page reuse on (`spare_page: live`,
+    /// the default; ADR 0143).
     Pool,
+    /// Same pool Session with `crawl.browser.page_reuse: false`: one target
+    /// per document of [`PAGES`] (ADR 0143).
+    PoolReuseOff,
+    /// Same pool Session with `crawl.browser.page_reuse: true` and
+    /// `crawl.browser.spare_page: blank` (ADR 0143).
+    PoolSpareBlank,
 }
 
 /// Whether a person watches the Session through a Live view channel (C6):
@@ -377,6 +384,8 @@ pub(crate) struct Counted {
     pub(crate) field_rows: BTreeMap<usize, u64>,
     /// The pages the browser opened (`Target.createTarget`), each once.
     pub(crate) pages_opened: u64,
+    /// The pool pages released back to their Session (`BrowserPages::release`).
+    pub(crate) pages_released: u64,
     /// The Sessions the program opened its pages in, each once.
     pub(crate) sessions_opened: u64,
     /// The requests the browser paused, each once.
@@ -849,7 +858,7 @@ pub(crate) fn answered(
         "Page.navigate" => {
             let url = params["url"].as_str().unwrap_or_default();
             url.clone_into(&mut page.loader);
-            if url.starts_with(BUILDS_OWN) {
+            if url.starts_with(BUILDS_OWN) || url == "about:blank" {
                 return Ok((json!({ "frameId": FRAME }), Vec::new()));
             }
             (json!({ "frameId": FRAME, "loaderId": url }), Vec::new())
@@ -1038,7 +1047,7 @@ fn called(params: &Value, document: &str) -> (Value, Vec<Value>) {
 fn moved_on(method: &str, params: &Value, requests: &mut Requests, units: &Units) -> Vec<Value> {
     if method == "Page.navigate" {
         let url = params["url"].as_str().unwrap_or_default();
-        if url.starts_with(BUILDS_OWN) {
+        if url.starts_with(BUILDS_OWN) || url == "about:blank" {
             return Vec::new();
         }
         return requests.pause(url, "Document", url, units);
@@ -1388,7 +1397,10 @@ async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>) {
             let on_background = command["sessionId"]
                 .as_str()
                 .is_some_and(|session| attachments.background.contains(session));
-            if method == "Page.navigate" && !on_background {
+            if method == "Page.navigate"
+                && !on_background
+                && command["params"]["url"].as_str() != Some("about:blank")
+            {
                 counts.navigations.fetch_add(1, Ordering::Relaxed);
             }
             record_reading(method, &command["params"], &page, &counts);
@@ -1769,15 +1781,28 @@ async fn program(
     (heard, work): (&Heard, &CountedWork),
     (during_reads, by_fields): (&mut BTreeMap<&'static str, u64>, &mut ByFields),
     watch: Option<oneshot::Sender<Watch>>,
-) -> (BTreeMap<&'static str, u64>, u64, Vec<Option<String>>) {
+) -> (BTreeMap<&'static str, u64>, u64, u64, Vec<Option<String>>) {
     client.start_run(settings).await;
     let mut attempts = BTreeMap::new();
     let mut encodings = Vec::new();
-    if browsers == Browsers::Pool {
+    if matches!(
+        browsers,
+        Browsers::Pool | Browsers::PoolReuseOff | Browsers::PoolSpareBlank
+    ) {
+        let reuse = browsers != Browsers::PoolReuseOff;
+        let spare_page = if browsers == Browsers::PoolSpareBlank {
+            "blank"
+        } else {
+            "live"
+        };
         // Every page opens in the one Session `pooled` names.
+        let mut released = 0_u64;
         for url in PAGES {
             let opened = client
-                .call(OPEN_POOL_PAGE.name, &json!({ "run_id": RUN, "url": url }))
+                .call(
+                    OPEN_POOL_PAGE.name,
+                    &json!({ "run_id": RUN, "url": url, "page_reuse": reuse }),
+                )
                 .await;
             quiet(&heard.units, work).await;
             on_page(
@@ -1789,12 +1814,18 @@ async fn program(
             .await;
             client
                 .call(
-                    CLOSE_POOL_PAGE.name,
-                    &json!({ "page_id": opened["page_id"] }),
+                    RELEASE_POOL_PAGE.name,
+                    &json!({
+                        "page_id": opened["page_id"],
+                        "reuse": reuse,
+                        "spare_page": spare_page,
+                    }),
                 )
                 .await;
+            released += 1;
+            quiet(&heard.units, work).await;
         }
-        return (attempts, 1, encodings);
+        return (attempts, 1, released, encodings);
     }
     let session = client
         .call(
@@ -1857,7 +1888,7 @@ async fn program(
         )
         .await;
     }
-    (attempts, 1, encodings)
+    (attempts, 1, 0, encodings)
 }
 
 /// What [`FIELD_READ_ROWS`] counted and the commands the browser read over
@@ -2078,6 +2109,14 @@ const CLOSE_POOL_PAGE: Operation = Operation {
     ..OPEN_POOL_PAGE
 };
 
+/// Releases a page [`OPEN_POOL_PAGE`] opened back to its Session as a Spare
+/// page: `{ page_id, reuse, healthy, spare_page, idle_ms }`.
+const RELEASE_POOL_PAGE: Operation = Operation {
+    name: "test.release_pool_page",
+    description: "Releases a page of the Run's browser pool through BrowserPages.",
+    ..OPEN_POOL_PAGE
+};
+
 /// Retires a Session of the pool, `{ run_id, pooled }`, as the crawl's
 /// Session pool retires one, and answers the runtime's alive tasks once the
 /// retirement returned, before anything else runs: `{ alive }`.
@@ -2138,7 +2177,8 @@ impl HandlerPages for PoolPages {
 
 /// The program's operations on the browser pool's pages.
 fn pool_pages(pages: &PoolPages) -> Contribution {
-    let (opening, closing, retiring) = (pages.clone(), pages.clone(), pages.clone());
+    let (opening, closing, releasing, retiring) =
+        (pages.clone(), pages.clone(), pages.clone(), pages.clone());
     Contribution::new("test")
         .with_handler(Handler::new(
             &OPEN_POOL_PAGE,
@@ -2155,6 +2195,7 @@ fn pool_pages(pages: &PoolPages) -> Contribution {
                         body: None,
                         bypass_cache: false,
                         filter_lists_off: false,
+                        page_reuse: params["page_reuse"].as_bool().unwrap_or(true),
                     };
                     let pooled = pooled(params["pooled"].as_str().unwrap_or(POOLED));
                     let (page_id, _) = pages.open(&run_id, &pooled, own, &context).await?;
@@ -2169,6 +2210,38 @@ fn pool_pages(pages: &PoolPages) -> Contribution {
                 async move {
                     let page_id = PageId(params["page_id"].as_str().unwrap_or_default().to_owned());
                     pages.close(&page_id).await;
+                    Ok::<_, CallError>(json!({}))
+                }
+            },
+        ))
+        .with_handler(Handler::new(
+            &RELEASE_POOL_PAGE,
+            move |params: Value, _context: CallContext| {
+                let pages = releasing.pages();
+                async move {
+                    let page_id = PageId(params["page_id"].as_str().unwrap_or_default().to_owned());
+                    let reuse = params["reuse"].as_bool().unwrap_or(true);
+                    let healthy = params["healthy"].as_bool().unwrap_or(true);
+                    let spare_page = match params["spare_page"].as_str() {
+                        Some("blank") => SparePageMode::Blank,
+                        _ => SparePageMode::Live,
+                    };
+                    let idle_timeout = match params.get("idle_ms") {
+                        Some(Value::Null) => None,
+                        Some(value) => value.as_u64().map(Duration::from_millis),
+                        None => Some(Duration::from_secs(30)),
+                    };
+                    pages
+                        .release(
+                            &page_id,
+                            ReleaseOptions {
+                                reuse,
+                                healthy,
+                                spare_page,
+                                idle_timeout,
+                            },
+                        )
+                        .await;
                     Ok::<_, CallError>(json!({}))
                 }
             },
@@ -2278,54 +2351,57 @@ pub(crate) fn counted(
         .enable_all()
         .build()
         .expect("invariant: the runtime starts");
-    let ((attempts, sessions_opened, encodings), frames) = runtime.block_on(async {
-        let (listener, cdp_url) = devtools_listener().await;
-        let (daemon_listener, dialer) = in_memory_daemon(SOCKET);
-        let (live_view_listener, live_view_dialer) = in_memory_daemon("b2-daemon-address");
-        let served: std::pin::Pin<Box<dyn Future<Output = ()>>> = match browsers {
-            Browsers::Borrowed => Box::pin(browser_end(listener, heard.clone(), plant)),
-            Browsers::Pool => Box::pin(launched_ends(started, heard.clone(), plant)),
-        };
-        let (watch, watched) = oneshot::channel();
-        let watch = (viewer == Viewer::On).then_some(watch);
-        let (leave, left) = oneshot::channel();
-        let client = async {
-            let mut client = Client::connected(&dialer).await;
-            let driven = async {
-                let programmed = program(
-                    &mut client,
-                    (browsers, armed, &cdp_url, settings),
-                    (&heard, &work),
-                    (&mut during_reads, &mut by_fields),
-                    watch,
-                )
-                .await;
-                quiet(&heard.units, &work).await;
-                let _ = leave.send(());
-                programmed
+    let ((attempts, sessions_opened, pages_released, encodings), frames) =
+        runtime.block_on(async {
+            let (listener, cdp_url) = devtools_listener().await;
+            let (daemon_listener, dialer) = in_memory_daemon(SOCKET);
+            let (live_view_listener, live_view_dialer) = in_memory_daemon("b2-daemon-address");
+            let served: std::pin::Pin<Box<dyn Future<Output = ()>>> = match browsers {
+                Browsers::Borrowed => Box::pin(browser_end(listener, heard.clone(), plant)),
+                Browsers::Pool | Browsers::PoolReuseOff | Browsers::PoolSpareBlank => {
+                    Box::pin(launched_ends(started, heard.clone(), plant))
+                }
             };
-            let watching = view(&live_view_dialer, watched, left);
-            let (programmed, frames) = tokio::join!(driven, watching);
-            // The screencast stops once its viewer left.
-            quiet(&heard.units, &work).await;
-            client.close().await;
-            (programmed, frames)
-        };
-        let dependencies = dependencies(home);
-        let ran = async {
-            tokio::join!(
-                daemon(&engine, (daemon_listener, live_view_listener), dependencies),
-                client
-            )
-        };
-        tokio::pin!(ran);
-        // The pool's browsers are played until the engine is done with them.
-        let ((), programmed) = tokio::select! {
-            ran = &mut ran => ran,
-            () = served => ran.await,
-        };
-        programmed
-    });
+            let (watch, watched) = oneshot::channel();
+            let watch = (viewer == Viewer::On).then_some(watch);
+            let (leave, left) = oneshot::channel();
+            let client = async {
+                let mut client = Client::connected(&dialer).await;
+                let driven = async {
+                    let programmed = program(
+                        &mut client,
+                        (browsers, armed, &cdp_url, settings),
+                        (&heard, &work),
+                        (&mut during_reads, &mut by_fields),
+                        watch,
+                    )
+                    .await;
+                    quiet(&heard.units, &work).await;
+                    let _ = leave.send(());
+                    programmed
+                };
+                let watching = view(&live_view_dialer, watched, left);
+                let (programmed, frames) = tokio::join!(driven, watching);
+                // The screencast stops once its viewer left.
+                quiet(&heard.units, &work).await;
+                client.close().await;
+                (programmed, frames)
+            };
+            let dependencies = dependencies(home);
+            let ran = async {
+                tokio::join!(
+                    daemon(&engine, (daemon_listener, live_view_listener), dependencies),
+                    client
+                )
+            };
+            tokio::pin!(ran);
+            // The pool's browsers are played until the engine is done with them.
+            let ((), programmed) = tokio::select! {
+                ran = &mut ran => ran,
+                () = served => ran.await,
+            };
+            programmed
+        });
     let reading = &heard.reading;
     let [commands, requests, paused, refused] = heard.units.reading();
     Counted {
@@ -2347,6 +2423,7 @@ pub(crate) fn counted(
         field_read_commands: by_fields.iter().map(|(c, (_, n))| (*c, *n)).collect(),
         field_rows: by_fields.into_iter().map(|(c, (r, _))| (c, r)).collect(),
         pages_opened: heard.pages.load(Ordering::Relaxed),
+        pages_released,
         sessions_opened,
         requests,
         paused,

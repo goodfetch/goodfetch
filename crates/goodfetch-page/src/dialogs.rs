@@ -26,7 +26,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::sync::{Mutex, MutexGuard};
 
@@ -94,6 +94,8 @@ struct OfPage {
     handlers: Mutex<Vec<Arc<Handler>>>,
     /// The first failure a handler left for the page's next call.
     failure: Mutex<Option<CallError>>,
+    /// Number of dialogs currently open on this page (ADR 0143 health check).
+    open_dialogs: AtomicU32,
     closed: watch::Sender<bool>,
 }
 
@@ -156,6 +158,11 @@ impl PageDialogs {
             return None;
         }
         lock(&self.page.failure).take()
+    }
+
+    /// Whether this page currently has a JavaScript dialog open (ADR 0143).
+    pub(crate) fn has_open_dialog(&self) -> bool {
+        self.page.open_dialogs.load(Ordering::Acquire) > 0
     }
 
     /// The page goes: its handlers' subscriptions end.
@@ -264,6 +271,7 @@ impl Dialogs {
                 page_id,
                 handlers: Mutex::owned(Vec::new(), state_owner.clone()),
                 failure: Mutex::owned(None, state_owner),
+                open_dialogs: AtomicU32::new(0),
                 closed: watch::Sender::new(false),
             }),
         };
@@ -353,6 +361,17 @@ impl Reader {
     /// first, and answers the browser with the first answer, or the
     /// dialog's default.
     async fn answer_dialog(&self, opened: &OpenedDialog, events: &mut DialogEvents) {
+        struct OpenGuard<'a>(&'a AtomicU32);
+        impl Drop for OpenGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        self.dialogs
+            .page
+            .open_dialogs
+            .fetch_add(1, Ordering::AcqRel);
+        let _open = OpenGuard(&self.dialogs.page.open_dialogs);
         for handler in self.dialogs.latest_first() {
             match self.ask(&handler, opened, events).await {
                 Asked::Through => {}

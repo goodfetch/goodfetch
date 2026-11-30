@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::sync::{AtomicBool, Mutex, MutexGuard, Ordering};
 
-use goodfetch_protocol::governor::{GovernorLevel, WorkKind};
+use goodfetch_protocol::governor::{GovernorLevel, PressureSource, WorkKind};
 use tokio::sync::{Notify, watch};
 
 use super::browsers::{Browsers, GovernedBrowser};
@@ -26,6 +26,8 @@ pub(crate) struct Shares {
     browsers: Browsers,
     /// The level of each sample, sent at every sample.
     level: Arc<watch::Sender<GovernorLevel>>,
+    /// The level and pressure source of each sample, sent at every sample.
+    pressure: Arc<watch::Sender<(GovernorLevel, Option<PressureSource>)>>,
 }
 
 #[derive(Debug)]
@@ -148,6 +150,7 @@ impl Shares {
             })),
             browsers: Browsers::default(),
             level: Arc::new(watch::Sender::new(GovernorLevel::Normal)),
+            pressure: Arc::new(watch::Sender::new((GovernorLevel::Normal, None))),
         }
     }
 
@@ -169,6 +172,7 @@ impl Shares {
             )),
             browsers: Browsers::owned(owner),
             level: Arc::new(watch::Sender::new(GovernorLevel::Normal)),
+            pressure: Arc::new(watch::Sender::new((GovernorLevel::Normal, None))),
         }
     }
 
@@ -222,9 +226,10 @@ impl Shares {
         &self.browsers
     }
 
-    /// A sample found the governor at `level`.
-    pub(crate) fn sampled(&self, level: GovernorLevel) {
+    /// A sample found the governor at `level` from `source`.
+    pub(crate) fn sampled(&self, level: GovernorLevel, source: Option<PressureSource>) {
         self.level.send_replace(level);
+        self.pressure.send_replace((level, source));
     }
 }
 
@@ -523,6 +528,21 @@ impl RunShare {
             .map_or(0, Member::owed_browser_pages)
     }
 
+    /// How many `browser_page` places the Run owes split by cause (ADR 0143):
+    /// `(owed_for_lowered_target, owed_to_waiting_runs)`.
+    pub fn owes_detail(&self) -> (u32, u32) {
+        self.shares
+            .state()
+            .runs
+            .get(&self.run)
+            .map_or((0, 0), |member| {
+                (
+                    member.owed_for_target,
+                    u32::try_from(member.owed_browser_pages.len()).unwrap_or(u32::MAX),
+                )
+            })
+    }
+
     /// Answers once the number of `browser_page` places the Run owes rises,
     /// whether for a waiting Run or a lowered target (ADR 0143).
     ///
@@ -588,6 +608,13 @@ impl RunShare {
     /// their cap end (ADR 0040).
     pub fn samples(&self) -> watch::Receiver<GovernorLevel> {
         self.shares.level.subscribe()
+    }
+
+    /// The level and pressure source the governor found at each sample,
+    /// changing at every sample: distinguishes memory pressure from busy
+    /// CPU or Tokio workers (ADR 0143).
+    pub fn sample_pressure(&self) -> watch::Receiver<(GovernorLevel, Option<PressureSource>)> {
+        self.shares.pressure.subscribe()
     }
 
     /// What the last resort weighs of the Run: its browsers' memory at the

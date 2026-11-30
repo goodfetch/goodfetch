@@ -239,6 +239,10 @@ tokio::task_local! {
     /// turn, counts on `C7.opening_commands` (ADR 0140). Work the opening
     /// spawns, which it does not await, counts nothing there.
     static OPENING: ();
+
+    /// Set while a page releases to become a Spare page: each command sent
+    /// meanwhile counts on `C7.release_commands` (ADR 0143).
+    static RELEASING: ();
 }
 
 /// Runs `opening`, a page's opening, from its target's creation to its last
@@ -249,6 +253,12 @@ tokio::task_local! {
 pub(crate) async fn counted_as_opening<F: Future>(work: &CountedWork, opening: F) -> F::Output {
     let opening = Box::pin(OPENING.scope((), opening));
     tasks::counting_starts(work.clone(), Row::PageTasks, opening).await
+}
+
+/// Runs `releasing`, a page's release work to become a Spare page, counting
+/// each CDP command it sends on `C7.release_commands` (ADR 0143).
+pub(crate) async fn counted_as_releasing<F: Future>(releasing: F) -> F::Output {
+    Box::pin(RELEASING.scope((), releasing)).await
 }
 
 /// What is a browser's own, which its owner's value holds and every handle
@@ -322,7 +332,7 @@ impl PageDriver {
             spent: Duration::ZERO,
             value: RequestValue::new(PageValue::empty()),
             waits: None,
-            reader: None,
+            reader: Arc::new(watch::Sender::new(None)),
         }
     }
 }
@@ -461,6 +471,9 @@ impl Browser {
         }
         if OPENING.try_with(|()| ()).is_ok() {
             self.work.count(Row::PageOpeningCommands);
+        }
+        if RELEASING.try_with(|()| ()).is_ok() {
+            self.work.count(Row::PageReleaseCommands);
         }
     }
 
@@ -1556,7 +1569,7 @@ impl<B: Connect> SessionDriver<B> {
             spent: Duration::ZERO,
             value: RequestValue::new(PageValue::empty()),
             waits: None,
-            reader: None,
+            reader: Arc::new(watch::Sender::new(None)),
         })
     }
 
@@ -1585,7 +1598,7 @@ impl<B: Connect> SessionDriver<B> {
             spent: Duration::ZERO,
             value: RequestValue::new(PageValue::empty()),
             waits: None,
-            reader: None,
+            reader: Arc::new(watch::Sender::new(None)),
         })
     }
 }
@@ -1678,8 +1691,9 @@ pub(crate) struct PageDriver {
     /// page's.
     waits: Option<Arc<PermitWaits>>,
     /// The document reader Foxhound registered on it, no part of its
-    /// value: none on a program's page (ADR 0119).
-    reader: Option<page_value::Reader>,
+    /// value: none on a program's page (ADR 0119), replaced with its
+    /// request part on Spare-page reuse (ADR 0143).
+    reader: Arc<watch::Sender<Option<page_value::Reader>>>,
 }
 
 /// What a page carries for Foxhound for the request it serves now, which
@@ -1956,14 +1970,25 @@ impl PageDriver {
 
     /// The page reading its documents through `reader`, when one is
     /// registered.
-    pub(crate) fn with_reader(mut self, reader: Option<page_value::Reader>) -> Self {
-        self.reader = reader;
+    pub(crate) fn with_reader(self, reader: Option<page_value::Reader>) -> Self {
+        self.reader.send_replace(reader);
         self
     }
 
+    /// Replaces the document reader registered on the page (shared across all
+    /// driver clones, including interception's reader task, ADR 0143).
+    pub(crate) fn replace_reader(&self, reader: Option<page_value::Reader>) {
+        self.reader.send_replace(reader);
+    }
+
     /// The document reader registered on the page, if any.
-    pub(crate) fn reader(&self) -> Option<&page_value::Reader> {
-        self.reader.as_ref()
+    pub(crate) fn reader(&self) -> Option<page_value::Reader> {
+        self.reader.borrow().clone()
+    }
+
+    /// Whether the page's target or its browser connection has already ended.
+    pub(crate) fn is_lost(&self) -> bool {
+        self.browser.connection.is_closed() || self.page_reader.is_ended()
     }
 
     /// Asks the page's navigation gate to admit `navigation`, answering its
@@ -2139,6 +2164,25 @@ impl PageDriver {
                 Some(&self.session),
                 &page::CloseParams {},
                 &Call::Action { operation },
+            )
+            .await
+            .map(drop)
+    }
+
+    /// Navigates the page to `about:blank` during release (`spare_page: blank`,
+    /// ADR 0143), sending `Page.navigate` unleased so a released attempt's
+    /// ended lease does not withhold it.
+    pub(crate) async fn navigate_blank(&self) -> Result<(), Failure> {
+        self.browser
+            .send_unleased(
+                Some(&self.session),
+                &page::NavigateParams {
+                    url: "about:blank".to_owned(),
+                    referrer: None,
+                    transition_type: None,
+                    frame_id: None,
+                    referrer_policy: None,
+                },
             )
             .await
             .map(drop)

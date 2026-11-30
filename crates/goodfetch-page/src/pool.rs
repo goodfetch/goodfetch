@@ -194,6 +194,10 @@ struct Shared {
     browsers: SyncMutex<Browsers>,
     /// Where each browser that quit or crashed goes, for its Sessions.
     losses: mpsc::Sender<BrowserLoss>,
+    /// Bumped whenever any browser of the pool transitions out of `Serving`
+    /// (recycled, shed, or lost), so Spare pages sitting in that browser
+    /// close immediately and let it drain (ADR 0143; #2182).
+    recycled: tokio::sync::watch::Sender<u64>,
 }
 
 #[derive(Default)]
@@ -331,6 +335,7 @@ impl Pool {
                 dns: OnceCell::new(),
                 browsers,
                 losses,
+                recycled: tokio::sync::watch::Sender::new(0),
             }),
         };
         pool.follow_samples();
@@ -938,6 +943,7 @@ impl Pool {
             .metrics()
             .browser_recycled(why.as_str());
         pooled.stage = Stage::Retiring;
+        self.shared.recycled.send_modify(|n| *n += 1);
         self.settle(browsers, number);
     }
 
@@ -1052,6 +1058,7 @@ impl Pool {
             pool: self.clone(),
             number,
             seat,
+            holds: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         }
     }
 
@@ -1169,6 +1176,7 @@ impl Pool {
             );
             self.shared.run.identity.metrics().browser_recycled("shed");
             pooled.stage = Stage::Retiring;
+            self.shared.recycled.send_modify(|n| *n += 1);
         }
         self.settle(&mut browsers, number);
     }
@@ -1190,6 +1198,7 @@ impl Pool {
                 "a browser of the Run lost some of its own events: it opens no page any more"
             );
             pooled.stage = Stage::Retiring;
+            self.shared.recycled.send_modify(|n| *n += 1);
         }
         self.settle(&mut browsers, number);
     }
@@ -1210,8 +1219,14 @@ impl Pool {
             );
             self.shared.run.identity.metrics().browser_recycled("idle");
             pooled.stage = Stage::Retiring;
+            self.shared.recycled.send_modify(|n| *n += 1);
         }
         self.settle(&mut browsers, number);
+    }
+
+    /// Subscribes to browser recycle events in this pool (ADR 0143; #2182).
+    pub(crate) fn recycled(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.shared.recycled.subscribe()
     }
 
     /// Closes the browser `number`, each Session still seated in it taking
@@ -1262,12 +1277,52 @@ pub(crate) struct InBrowser {
     pool: Pool,
     number: u64,
     seat: u64,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "per-page active hold count, never locked or held across `.await` (ADR 0060)"
+    )]
+    holds: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl InBrowser {
     /// The number of the page's browser in its Run's pool.
     pub(crate) fn browser(&self) -> u64 {
         self.number
+    }
+
+    /// Whether a Human pause, Live view, or raw CDP attach currently holds
+    /// this page (ADR 0143: a held page closes on release instead of becoming
+    /// a Spare page).
+    pub(crate) fn is_held(&self) -> bool {
+        self.holds.load(std::sync::atomic::Ordering::Acquire) > 0
+    }
+
+    /// Whether the page's browser is being recycled or closed (no longer
+    /// `Serving`, ADR 0143; #2182). Always `false` for Borrowed browsers
+    /// (which are outside the pool and never recycled).
+    pub(crate) fn is_recycled(&self) -> bool {
+        if self.number == BORROWED {
+            return false;
+        }
+        lock(&self.pool.shared.browsers)
+            .list
+            .get(&self.number)
+            .is_none_or(|pooled| pooled.stage != Stage::Serving)
+    }
+
+    /// Counts one more request served on this page's browser (ADR 0143:
+    /// warm-up and `recycle_pages` count requests served on reused pages too).
+    pub(crate) fn record_request_served(&self) {
+        if self.number == BORROWED {
+            return;
+        }
+        let mut browsers = lock(&self.pool.shared.browsers);
+        if let Some(pooled) = browsers.list.get_mut(&self.number) {
+            let open_pages = pooled.open_pages();
+            pooled.usage.record_request(open_pages);
+            pooled.report();
+        }
+        self.pool.judge_pages(&mut browsers, self.number);
     }
 
     /// Holds the page's browser from being recycled or shed until the
@@ -1284,10 +1339,12 @@ impl InBrowser {
             }
             pooled.report();
         }
+        self.holds.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Hold {
             pool: self.pool.clone(),
             number: self.number,
             by,
+            page_holds: Arc::clone(&self.holds),
         }
     }
 }
@@ -1322,10 +1379,17 @@ pub(crate) struct Hold {
     pool: Pool,
     number: u64,
     by: PageHold,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "per-page active hold count decremented on drop, never locked (ADR 0060)"
+    )]
+    page_holds: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl Drop for Hold {
     fn drop(&mut self) {
+        self.page_holds
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         let Some(mut browsers) = self.pool.shared.browsers.lock_on_drop() else {
             return;
         };

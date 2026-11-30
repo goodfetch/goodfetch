@@ -107,6 +107,7 @@ lifecycle = []
 memory = ["life", "lifecycle"]
 robots_txt = []
 session_pages = ["charset_refetch", "life", "lifecycle", "robots_txt"]
+spare = ["life", "lifecycle", "session_pages"]
 
 # Which of `pool`'s own modules may import which.
 [submodules.pool]

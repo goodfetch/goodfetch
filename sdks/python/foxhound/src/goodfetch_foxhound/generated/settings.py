@@ -537,6 +537,28 @@ class ConnectionContentSettings(TypedDict):
     """
 
 
+class ConnectionCrawlBrowserSettings(TypedDict):
+    """The `crawl.browser` settings of `FoxhoundSettings`."""
+
+    page_reuse: NotRequired[bool]
+    """Whether a crawl releases a healthy browser page back to its Session as a Spare page so the Session's next request navigates it instead of opening a new page target: on by default (ADR 0143). Off opens and closes one page target per request.
+
+    `crawl.browser.page_reuse`.
+    """
+
+    spare_page: NotRequired[Literal["live", "blank"]]
+    """What a Spare page holds while it waits for its Session's next request (ADR 0143). `live`, the default, keeps the last document loaded and closes the page if that document starts a main-frame navigation on its own; `blank` navigates it to `about:blank` at release.
+
+    `crawl.browser.spare_page`.
+    """
+
+    spare_page_idle: NotRequired[timedelta | None]
+    """How long a Spare page waits with no request before closing: 30 s by default (ADR 0143). Unset (`null`), it stays open until its Session retires, its browser is recycled, or the Resource governor closes it.
+
+    `crawl.browser.spare_page_idle`.
+    """
+
+
 class ConnectionCrawlContinuousSettings(TypedDict):
     """The `crawl.continuous` settings of `FoxhoundSettings`."""
 
@@ -993,6 +1015,8 @@ class ConnectionCrawlTrapLinksSettings(TypedDict):
 
 class ConnectionCrawlSettings(TypedDict):
     """The `crawl` settings of `FoxhoundSettings`."""
+
+    browser: NotRequired[ConnectionCrawlBrowserSettings]
 
     content_types: NotRequired[list[str]]
     """The media types a Label's handler takes, each `type/subtype`, `type/*` or `*/*`, set for the Run or for one of its Labels, whose own list wins for its requests: `text/html` and `application/xhtml+xml` by default. A response that would reach the handler (a 2xx, or a status `crawl.handle_statuses` lists) of another type ends its request `skipped` with the reason `content_type` before its body is read, never retried. The type is the response's `Content-Type` essence, or, when it names none, the type the pinned Chromium's MIME sniffer gives its first 1,024 bytes; a response with neither a type nor a body is an empty HTML document. An accepted type that is not HTML or XHTML reaches the handler with its body in its response and a page holding no document, whose document calls fail with `response_not_document`. A handler's own navigations are not checked. A value that is no list of media ranges is refused with `setting_invalid` when the crawl starts.
@@ -3687,6 +3711,28 @@ class RunContentSettings(TypedDict):
     """
 
 
+class RunCrawlBrowserSettings(TypedDict):
+    """The `crawl.browser` settings of `CrawlSettings`."""
+
+    page_reuse: NotRequired[bool]
+    """Whether a crawl releases a healthy browser page back to its Session as a Spare page so the Session's next request navigates it instead of opening a new page target: on by default (ADR 0143). Off opens and closes one page target per request.
+
+    `crawl.browser.page_reuse`.
+    """
+
+    spare_page: NotRequired[Literal["live", "blank"]]
+    """What a Spare page holds while it waits for its Session's next request (ADR 0143). `live`, the default, keeps the last document loaded and closes the page if that document starts a main-frame navigation on its own; `blank` navigates it to `about:blank` at release.
+
+    `crawl.browser.spare_page`.
+    """
+
+    spare_page_idle: NotRequired[timedelta | None]
+    """How long a Spare page waits with no request before closing: 30 s by default (ADR 0143). Unset (`null`), it stays open until its Session retires, its browser is recycled, or the Resource governor closes it.
+
+    `crawl.browser.spare_page_idle`.
+    """
+
+
 class RunCrawlContinuousSettings(TypedDict):
     """The `crawl.continuous` settings of `CrawlSettings`."""
 
@@ -3899,6 +3945,8 @@ class RunCrawlTrapLinksSettings(TypedDict):
 
 class RunCrawlSettings(TypedDict):
     """The `crawl` settings of `CrawlSettings`."""
+
+    browser: NotRequired[RunCrawlBrowserSettings]
 
     content_types: NotRequired[list[str]]
     """The media types a Label's handler takes, each `type/subtype`, `type/*` or `*/*`, set for the Run or for one of its Labels, whose own list wins for its requests: `text/html` and `application/xhtml+xml` by default. A response that would reach the handler (a 2xx, or a status `crawl.handle_statuses` lists) of another type ends its request `skipped` with the reason `content_type` before its body is read, never retried. The type is the response's `Content-Type` essence, or, when it names none, the type the pinned Chromium's MIME sniffer gives its first 1,024 bytes; a response with neither a type nor a body is an empty HTML document. An accepted type that is not HTML or XHTML reaches the handler with its body in its response and a page holding no document, whose document calls fail with `response_not_document`. A handler's own navigations are not checked. A value that is no list of media ranges is refused with `setting_invalid` when the crawl starts.

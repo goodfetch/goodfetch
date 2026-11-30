@@ -89,7 +89,7 @@ const BLOCK_RESOURCES: &str = "block_resources";
 /// is matched or answered with a stand-in.
 const FILTER_LISTS_OFF: &str = "filter_lists_off";
 
-fn cells() -> [Cell; 11] {
+fn cells() -> [Cell; 13] {
     [
         // The cell with a viewer: a person watches its Session through a
         // Live view channel (C6).
@@ -167,8 +167,9 @@ fn cells() -> [Cell; 11] {
                 Row::NavigationProvenanceEntries,
                 Row::CdpSends,
                 Row::PageOpeningCommands,
+                Row::RunnerRegistrations,
             ],
-            counts_none_of: &[],
+            counts_none_of: &[Row::RunnerRegistrations],
         },
         // Navigations with a Page check: it compiles its glob and reads its
         // element, and the built-in detector's entry goes.
@@ -191,10 +192,32 @@ fn cells() -> [Cell; 11] {
             counts_none_of: &[],
         },
         // The same documents on pages of a browser pool (C7), as Foxhound's
-        // crawl opens them for its handlers.
+        // crawl opens and releases them for its handlers with page reuse on
+        // (`spare_page: live`, the default; ADR 0143).
         Cell {
             name: "pool",
             browsers: session::Browsers::Pool,
+            viewer: session::Viewer::Off,
+            settings: json!({}),
+            removes: &[],
+            counts_none_of: &[Row::PageReleaseCommands],
+        },
+        // Same pool Session with `crawl.browser.page_reuse: false`: one target
+        // opened per request (ADR 0143).
+        Cell {
+            name: "pool_reuse_off",
+            browsers: session::Browsers::PoolReuseOff,
+            viewer: session::Viewer::Off,
+            settings: json!({}),
+            removes: &[],
+            counts_none_of: &[Row::PageReleaseCommands],
+        },
+        // Same pool Session with `crawl.browser.spare_page: blank`: each
+        // release navigates to `about:blank` (`C7.release_commands` = 1;
+        // ADR 0143).
+        Cell {
+            name: "pool_spare_blank",
+            browsers: session::Browsers::PoolSpareBlank,
             viewer: session::Viewer::Off,
             settings: json!({}),
             removes: &[],
@@ -299,6 +322,7 @@ fn units(session: &session::Counted) -> Map<String, Value> {
         ("serializations".to_owned(), json!(session.serializations)),
         ("field_reads".to_owned(), json!(session.field_reads)),
         ("pages_opened".to_owned(), json!(session.pages_opened)),
+        ("pages_released".to_owned(), json!(session.pages_released)),
         ("sessions_opened".to_owned(), json!(session.sessions_opened)),
         ("requests".to_owned(), json!(session.requests)),
         ("pauses".to_owned(), json!(session.paused)),

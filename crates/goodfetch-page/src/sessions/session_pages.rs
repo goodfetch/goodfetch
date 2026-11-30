@@ -75,6 +75,8 @@ pub(super) struct Adopting {
     pub(super) observer: Option<Observer>,
     /// Its own settings: none for a popup, which takes its Session's.
     pub(super) settings: Values,
+    /// When adopting a popup, decrements its opener's `open_popups` count on drop.
+    pub(super) popup_of: Option<Arc<super::PopupOfOpener>>,
 }
 
 /// A page its Session is taking in, until it is kept: if its taking in
@@ -341,6 +343,7 @@ impl Sessions {
             events: stream,
             observer,
             settings,
+            popup_of,
         } = adopting;
         let run = Arc::clone(&open.run);
         let session = &super::session_id(run.identity.id(), open.position);
@@ -416,6 +419,8 @@ impl Sessions {
             always_logged_in: open.is_profile_directory || open.borrowed_source.is_some(),
             _admission: Arc::new(admission),
             in_browser: Arc::new(in_browser),
+            open_popups: super::new_popup_counter(),
+            _popup_of: popup_of,
         };
         // Its Session holds it before the index names it: a Session that
         // ended meanwhile, or ends now, takes it with its own pages.
@@ -482,8 +487,14 @@ impl Sessions {
         // A page a program opened reads robots.txt for each document its
         // main frame receives, beside its navigation, never before it (ADR
         // 0086).
-        let reader = robots_txt::Reader::of(self, page, session, &driver.value(), (run, starting))
-            .map(|reader| Arc::new(reader) as Arc<dyn OnDocument>);
+        let reader = robots_txt::Reader::of(
+            self,
+            taken_in.served.subscribe(),
+            session,
+            &driver.value(),
+            (run, starting),
+        )
+        .map(|reader| Arc::new(reader) as Arc<dyn OnDocument>);
         // A page with a document reader verifies chunked or coded documents on
         // the charset path with a single second GET (ADR 0118, D13, #1783).
         let refetch = driver.reader().is_some().then(|| {
@@ -516,7 +527,7 @@ impl Sessions {
         // one hiding sheet.
         let sheets = Arc::new(Sheets::new(driver, starting));
         let live = PageHiding::start(
-            (page, session),
+            (taken_in.served.subscribe(), session),
             driver,
             (starting, &run.trace),
             &held.clean_up,
@@ -528,7 +539,7 @@ impl Sessions {
         let consent = self
             .consent
             .start(
-                page,
+                taken_in.served.subscribe(),
                 (driver, pointer),
                 consent::RunPowers {
                     identity: starting.clone(),
@@ -597,11 +608,18 @@ impl Sessions {
             .and_then(|owner| owner.interception().discovery());
         let run = Arc::clone(&open.run);
         let opener_value = PageValue::clone(&opener.driver.value());
-        let Ok(admission) =
-            super::admit_browser_page(&run, &opener_value, opener_events.stream()).await
+        let Ok(admission) = self
+            .admit_browser_page(
+                &run,
+                &opener_value,
+                opener_events.stream(),
+                &open.evicting_spares,
+            )
+            .await
         else {
             return false;
         };
+        let popup_of = Some(opener.track_popup());
         let in_browser = open.seat.popup_in(opener.in_browser.browser(), &driver);
         let driver = driver
             .for_session(SessionEgress {
@@ -614,7 +632,7 @@ impl Sessions {
                 run.identity.clock(),
             )
             .with_progress(run.progress.clone(), run.identity.clock())
-            .with_reader(opener.driver.reader().map(Reader::for_page));
+            .with_reader(opener.driver.reader().as_ref().map(Reader::for_page));
         let adopted = self
             .adopt(Adopting {
                 open,
@@ -624,6 +642,7 @@ impl Sessions {
                 events: opener_events.stream().clone(),
                 observer: None,
                 settings: Values::default(),
+                popup_of,
             })
             .await;
         match adopted {
@@ -879,7 +898,7 @@ impl Sessions {
 
 /// The next Page ID `state` gives, a page's the engine opens or a request's
 /// a page serves next, in one order.
-fn next_page_id(state: &mut State) -> PageId {
+pub(super) fn next_page_id(state: &mut State) -> PageId {
     state.page_ids_given += 1;
     PageId(format!("page-{}", state.page_ids_given))
 }
@@ -896,7 +915,7 @@ impl Session {
     /// for ADR 0006's built-in detector (ticket #2447), marked held on a
     /// Borrowed browser and otherwise promoted once a filled password field
     /// reaches a document outside a login path.
-    fn checking(&self, page_check: Option<&PageCheck>) -> Arc<Checking> {
+    pub(super) fn checking(&self, page_check: Option<&PageCheck>) -> Arc<Checking> {
         let login = self.pages.login_for_page(self.held_frames.is_some());
         Arc::new(Checking {
             declared: page_check.map_or_else(

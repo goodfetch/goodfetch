@@ -44,8 +44,14 @@ impl IssueRef {
                     })?;
                     return Ok(Self(format!("#{parsed}")));
                 }
-                if let Some((_, tail)) = trimmed.split_once("/issues/")
-                    && trimmed.starts_with("https://github.com/")
+                if let Some((prefix, tail)) = trimmed.split_once("/issues/")
+                    && let Some(repo_slug) = prefix.strip_prefix("https://github.com/")
+                    && let Some((owner, repo)) = repo_slug.split_once('/')
+                    && !owner.is_empty()
+                    && !repo.is_empty()
+                    && !repo.contains('/')
+                    && !owner.chars().any(char::is_whitespace)
+                    && !repo.chars().any(char::is_whitespace)
                 {
                     let parsed: NonZeroU64 = tail.parse().with_context(|| {
                         format!("issue URL `{trimmed}` must end with a positive issue number")
@@ -309,47 +315,79 @@ reason = "Tracked upstream."
         );
     }
 
-    #[test]
-    fn rejects_malformed_unlinked_or_duplicate_entries() {
-        for bad in [
-            // Missing tracking issue
-            r#"
+    #[rstest::rstest]
+    #[case::unlinked_issue(
+        r#"
 [[failure]]
 runner = "nextest"
 id = "crate::test"
 issue = "TBD"
 recorded_at = "2026-11-30"
 reason = "unlinked"
-"#,
-            // Zero issue number
-            r##"
+"#
+    )]
+    #[case::zero_issue_number(
+        r##"
 [[failure]]
 runner = "nextest"
 id = "crate::test"
 issue = "#0"
 recorded_at = "2026-11-30"
 reason = "zero"
-"##,
-            // Empty reason
-            r##"
+"##
+    )]
+    #[case::github_url_missing_owner_and_repo(
+        r#"
+[[failure]]
+runner = "nextest"
+id = "crate::test"
+issue = "https://github.com/issues/1"
+recorded_at = "2026-11-30"
+reason = "missing owner and repo"
+"#
+    )]
+    #[case::github_url_missing_repo(
+        r#"
+[[failure]]
+runner = "nextest"
+id = "crate::test"
+issue = "https://github.com/only-owner/issues/1"
+recorded_at = "2026-11-30"
+reason = "missing repo"
+"#
+    )]
+    #[case::github_url_extra_path_segment(
+        r#"
+[[failure]]
+runner = "nextest"
+id = "crate::test"
+issue = "https://github.com/a/b/c/issues/1"
+recorded_at = "2026-11-30"
+reason = "extra path segment"
+"#
+    )]
+    #[case::empty_reason(
+        r##"
 [[failure]]
 runner = "nextest"
 id = "crate::test"
 issue = "#4201"
 recorded_at = "2026-11-30"
 reason = "   "
-"##,
-            // Malformed date
-            r##"
+"##
+    )]
+    #[case::malformed_date(
+        r##"
 [[failure]]
 runner = "nextest"
 id = "crate::test"
 issue = "#4201"
 recorded_at = "yesterday"
 reason = "bad date"
-"##,
-            // Duplicate (runner, id)
-            r##"
+"##
+    )]
+    #[case::duplicate_runner_and_id(
+        r##"
 [[failure]]
 runner = "nextest"
 id = "crate::dup"
@@ -363,10 +401,10 @@ id = "crate::dup"
 issue = "#4202"
 recorded_at = "2026-11-30"
 reason = "second"
-"##,
-        ] {
-            assert!(parse(bad).is_err(), "expected error for:\n{bad}");
-        }
+"##
+    )]
+    fn rejects_malformed_unlinked_or_duplicate_entries(#[case] bad: &str) {
+        assert!(parse(bad).is_err(), "expected error for:\n{bad}");
     }
 
     #[test]

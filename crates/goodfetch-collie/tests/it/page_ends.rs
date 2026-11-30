@@ -130,8 +130,6 @@ fn onto_a_page(
     (exchange, page.page_id.0, page.session_id.0)
 }
 
-/// Starts a page function on `page` that never settles, and waits until it
-/// runs: answers its request's ID.
 /// Reads until the engine's `$/log` says that a body read of the request
 /// `request_id` waits for its response to end, so the page's end now ends
 /// the read in flight.

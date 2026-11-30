@@ -54,33 +54,41 @@ fn run_cross_compile(workspace: &Path) -> std::process::Output {
         .current_dir(workspace)
         .env("GOODFETCH_CROSS_COMPILE_DIRECT", "1")
         .env("CARGO_TARGET_DIR", workspace.join("target"))
+        .env_remove("GOODFETCH_GATE_TIMING_FILE")
         .output()
         .expect("run ci/cross-compile.sh")
 }
 
-#[test]
-fn gate_steps_include_cross_compile_in_t1_and_full_forms_but_not_docs() {
+#[rstest]
+#[case::quick("quick")]
+#[case::batch("batch")]
+#[case::all("all")]
+#[case::changed("changed")]
+fn gate_steps_include_cross_compile_before_lint(#[case] form: &str) {
     let workspace = Workspace::from_fixture("empty");
 
-    for form in ["quick", "batch", "all", "changed"] {
-        let outcome = workspace.xtask(&["gate", "steps", "--form", form]);
-        assert_eq!(outcome.code, 0, "form {form}: {}", outcome.stderr);
-        let steps_raw = value(&outcome, "steps");
-        let steps: Vec<&str> = steps_raw.split(' ').collect();
-        let cross = steps
-            .iter()
-            .position(|step| *step == "cross-compile")
-            .unwrap_or_else(|| panic!("form {form} missing cross-compile: {steps:?}"));
-        let lint = steps
-            .iter()
-            .position(|step| *step == "lint")
-            .unwrap_or_else(|| panic!("form {form} missing lint: {steps:?}"));
-        assert!(
-            cross < lint,
-            "cross-compile must run before lint in form {form}: {steps:?}"
-        );
-        assert_eq!(value(&outcome, "cross-compile.just"), "cross-compile");
-    }
+    let outcome = workspace.xtask(&["gate", "steps", "--form", form]);
+    assert_eq!(outcome.code, 0, "form {form}: {}", outcome.stderr);
+    let steps_raw = value(&outcome, "steps");
+    let steps: Vec<&str> = steps_raw.split(' ').collect();
+    let cross = steps
+        .iter()
+        .position(|step| *step == "cross-compile")
+        .unwrap_or_else(|| panic!("form {form} missing cross-compile: {steps:?}"));
+    let lint = steps
+        .iter()
+        .position(|step| *step == "lint")
+        .unwrap_or_else(|| panic!("form {form} missing lint: {steps:?}"));
+    assert!(
+        cross < lint,
+        "cross-compile must run before lint in form {form}: {steps:?}"
+    );
+    assert_eq!(value(&outcome, "cross-compile.just"), "cross-compile");
+}
+
+#[test]
+fn gate_steps_omit_cross_compile_in_docs_form() {
+    let workspace = Workspace::from_fixture("empty");
 
     let docs = workspace.xtask(&["gate", "steps", "--form", "docs"]);
     assert_eq!(docs.code, 0, "{}", docs.stderr);

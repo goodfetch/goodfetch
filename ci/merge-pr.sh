@@ -114,19 +114,21 @@ pre_filter_seconds=0
 lock_wait_seconds=0
 lock_wait_started=""
 head=""
-gate=""
+gate="read-pr"
+verdict_epoch=""
 
 record_gate_timing() {
-  local exit_status=$1 ended_epoch request_to_verdict recorded_at gate_label head_label
+  local exit_status=$1 ended_epoch verdict_at request_to_verdict recorded_at gate_label head_label
   ended_epoch=$(date -u +%s)
   if [[ -n $lock_wait_started ]]; then
     lock_wait_seconds=$((lock_wait_seconds + ended_epoch - lock_wait_started))
     lock_wait_started=""
   fi
-  request_to_verdict=$((ended_epoch - request_started_epoch))
+  verdict_at=${verdict_epoch:-$ended_epoch}
+  request_to_verdict=$((verdict_at - request_started_epoch))
   ((request_to_verdict >= 0)) || request_to_verdict=0
   recorded_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  gate_label=${gate:-pre-filter}
+  gate_label=${gate:-read-pr}
   head_label=${head:-unknown}
   mkdir -p "$(dirname "$timings_file")" 2>/dev/null || true
   perl -MFcntl=:flock -e '
@@ -144,7 +146,6 @@ record_gate_timing() {
       return qq{"$s"};
     }
     my ($compile, $link, $compat) = (0, 0, 0);
-    my $saw_phase = 0;
     my @steps;
     if (-f $events && open my $efh, "<", $events) {
       while (my $line = <$efh>) {
@@ -168,7 +169,6 @@ record_gate_timing() {
             $compile += $dur;
           }
         } elsif ($kind eq "phase") {
-          $saw_phase = 1;
           if ($name eq "compile") {
             $compile += $dur;
           } elsif ($name eq "link") {
@@ -460,6 +460,7 @@ read_pull_request() {
 # local hooks fail immediately without stalling the merge queue.
 pre_lock_filter() {
   local check failed=() started_filter
+  gate="pre-filter"
   started_filter=$(date -u +%s)
   for check in dco commit-messages floor-guard commit-leaks; do
     if ! just "$check" "origin/$base" "$head"; then
@@ -475,8 +476,10 @@ pre_lock_filter() {
 
 # Before the lock and any wait, so a pull request the gate refuses is refused
 # at once and holds nothing.
+gate="read-pr"
 read_pull_request
 pre_lock_filter
+gate="prepare"
 
 # One worktree for every gate, locked and held by one gate at a time, reset
 # to the head it gates (ci/gate-worktree.sh).
@@ -526,8 +529,10 @@ if [[ -n $lock_wait_started ]]; then
 fi
 # Called as a command of its own, so `set -e` holds in its body.
 if [[ -n $waiting_for ]]; then
+  gate="read-pr"
   read_pull_request
   pre_lock_filter
+  gate="prepare"
 fi
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -762,6 +767,7 @@ set +m
 wait "$steps" || status=$?
 steps=""
 if ((status != 0)); then
+  verdict_epoch=$(date -u +%s)
   keep_failed_gate
   exit "$status"
 fi
@@ -771,6 +777,7 @@ fi
 # commit names every earlier run it reused, not only the nearest.
 if [[ $gate == all || $gate == quick ]]; then
   if ! verdict=$(cd "$worktree" && just _gate-verify "$gate" "$head"); then
+    verdict_epoch=$(date -u +%s)
     echo "error: the gate's verdict of $head did not hold; refusing to merge" >&2
     keep_failed_gate
     exit 1
@@ -780,6 +787,7 @@ if [[ $gate == all || $gate == quick ]]; then
     ran+=" reusing the green results of the gate runs on $origins for the steps the change since did not reach (ADR 0135),"
   fi
 fi
+verdict_epoch=$(date -u +%s)
 
 past=""
 [[ ${#cap[@]} -eq 0 ]] || past=" Merged past the merge cap: the owner passed --past-cap."

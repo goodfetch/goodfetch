@@ -2507,6 +2507,19 @@ fn merge_gate_records_structured_timing_telemetry_for_passed_and_failed_runs() {
         ],
     );
     assert_eq!(fail_run.code, Some(3));
+    std::fs::remove_file(stand_in.join("failing")).unwrap();
+
+    // 4. Prepare-stage failure (low disk space after pre-lock filter passed)
+    // must record `"gate": "prepare"`, not `"pre-filter"`.
+    let prepare_fail_run = merge(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_GATE_MIN_FREE_GB", "999999999"),
+            ("GOODFETCH_GATE_TIMINGS", &timings_arg),
+        ],
+    );
+    assert_eq!(prepare_fail_run.code, Some(1));
 
     let raw = std::fs::read_to_string(&timings_path).expect("timings JSONL written");
     let records: Vec<serde_json::Value> = raw
@@ -2514,8 +2527,9 @@ fn merge_gate_records_structured_timing_telemetry_for_passed_and_failed_runs() {
         .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str(line).expect("valid JSONL line"))
         .collect();
-    assert_eq!(records.len(), 3, "raw:\n{raw}");
+    assert_eq!(records.len(), 4, "raw:\n{raw}");
     assert_eq!(records[0]["outcome"], "pass");
+    assert_eq!(records[0]["gate"], "quick");
     assert_eq!(records[0]["compile_seconds"], 11);
     assert_eq!(records[0]["link_seconds"], 7);
     assert_eq!(records[0]["compat_check_seconds"], 13);
@@ -2523,13 +2537,16 @@ fn merge_gate_records_structured_timing_telemetry_for_passed_and_failed_runs() {
     assert_eq!(records[1]["outcome"], "fail");
     assert_eq!(records[1]["gate"], "pre-filter");
     assert_eq!(records[2]["outcome"], "fail");
+    assert_eq!(records[2]["gate"], "quick");
     assert_eq!(records[2]["exit_status"], 3);
+    assert_eq!(records[3]["outcome"], "fail");
+    assert_eq!(records[3]["gate"], "prepare");
 
     // Feed the emitted file directly into `xtask budgets --timings`.
     let report = workspace.xtask(&["budgets", "--timings", "gate-timings.jsonl"]);
     assert_eq!(report.code, 0, "{}", report.stderr);
     assert!(
-        report.stdout.contains("(3 runs, 2 failed)")
+        report.stdout.contains("(4 runs, 3 failed)")
             && report.stdout.contains("(1 runs, 0 failed)")
             && report.stdout.contains("gate-timing compat-check:")
             && report.stdout.contains("gate-timing step/lint:"),

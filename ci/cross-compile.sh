@@ -23,9 +23,8 @@ status=0
 failed=()
 
 run_subcheck() {
-  local name=$1 phase=compile t0 rc=0 elapsed
-  shift
-  [[ $name != host-tests ]] || phase="link"
+  local name=$1 phase=$2 t0 rc=0 elapsed
+  shift 2
   t0=$(date -u +%s)
   echo "== cross-compile[$name]: $*"
   "$@" || rc=$?
@@ -39,11 +38,14 @@ run_subcheck() {
   fi
 }
 
-# 1. Compile all workspace libs, bins, examples, and tests/it/ binaries on host.
-run_subcheck host-tests cargo test "${locked[@]}" --no-run --workspace
+# 1. Check all workspace targets on host first (attributed to compile_seconds),
+#    then build and link all workspace test binaries including tests/it/
+#    without executing them (attributed to link_seconds).
+run_subcheck host-check compile cargo check "${locked[@]}" --workspace --all-targets
+run_subcheck host-tests link cargo test "${locked[@]}" --no-run --workspace
 
 # 2. Check all workspace benchmark targets.
-run_subcheck benches cargo check "${locked[@]}" --workspace --benches
+run_subcheck benches compile cargo check "${locked[@]}" --workspace --benches
 
 # 3. Check Linux musl target (x86_64-unknown-linux-musl).
 musl_target=${GOODFETCH_CROSS_COMPILE_MUSL_TARGET:-x86_64-unknown-linux-musl}
@@ -57,10 +59,10 @@ if [[ -z "${GOODFETCH_CROSS_COMPILE_DIRECT:-}" && -x "$here/musl/cargo" && -f "$
 fi
 
 if [[ $use_musl_zig -eq 1 ]]; then
-  run_subcheck linux-musl "$here/musl/cargo" check "${locked[@]}" \
+  run_subcheck linux-musl compile "$here/musl/cargo" check "${locked[@]}" \
     --target "$musl_target" --workspace --all-targets
 else
-  run_subcheck linux-musl cargo check "${locked[@]}" \
+  run_subcheck linux-musl compile cargo check "${locked[@]}" \
     --target "$musl_target" --workspace --all-targets
 fi
 
@@ -91,6 +93,9 @@ if [[ $use_win_container -eq 1 ]]; then
     --volume "$win_cache_real:/root/.cache/cargo-xwin"
     --volume goodfetch-windows-cargo:/usr/local/cargo/registry
   )
+  if [[ "$here" != "$workspace"/* ]]; then
+    win_mounts+=(--volume "$here:$here:ro")
+  fi
   if git -C "$workspace" rev-parse --git-common-dir >/dev/null 2>&1; then
     common=$(git -C "$workspace" rev-parse --path-format=absolute --git-common-dir)
     [[ "$common" == "$workspace"/* ]] || win_mounts+=(--volume "$common:$common")
@@ -103,12 +108,12 @@ if [[ $use_win_container -eq 1 ]]; then
     --env CARGO_INCREMENTAL=0
   )
   [[ -z "${CARGO_BUILD_JOBS:-}" ]] || win_env+=(--env "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS")
-  run_subcheck windows "$engine" run --rm --init --platform linux/amd64 \
+  run_subcheck windows compile "$engine" run --rm --init --platform linux/amd64 \
     "${win_mounts[@]}" --workdir "$workspace" "${win_env[@]}" "$win_image" \
     bash -euo pipefail -c \
-    "export XWIN_VERSION=17 XWIN_CRT_VERSION=14.44.17.14 XWIN_SDK_VERSION=10.0.26100; eval \"\$(cargo xwin env --target $win_target)\"; cargo check ${locked[*]} --target $win_target --workspace --all-targets"
+    "source \"$here/windows/xwin-env.sh\"; eval \"\$(cargo xwin env --target $win_target)\"; cargo check ${locked[*]} --target $win_target --workspace --all-targets"
 else
-  run_subcheck windows cargo check "${locked[@]}" \
+  run_subcheck windows compile cargo check "${locked[@]}" \
     --target "$win_target" --workspace --all-targets
 fi
 
@@ -116,4 +121,4 @@ if [[ $status -ne 0 ]]; then
   echo "error: cross-compile failed in: ${failed[*]}" >&2
   exit "$status"
 fi
-echo "cross-compile: host-tests, benches, linux-musl ($musl_target), and windows ($win_target) passed."
+echo "cross-compile: host-check, host-tests, benches, linux-musl ($musl_target), and windows ($win_target) passed."

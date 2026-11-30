@@ -7,7 +7,7 @@
 //! - `compat-writer <format> <folder>` writes that format's `head/` corpus into `<folder>`.
 #![expect(
     clippy::print_stdout,
-    reason = "test-only corpus writer CLI lists supported formats on stdout"
+    reason = "test-only corpus writer CLI lists supported formats on stdout (ADR 0066)"
 )]
 
 mod support;

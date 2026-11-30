@@ -89,23 +89,24 @@ Budgets are the median (p50) of a job's last 20 runs in its own tier, on GitHub-
   - The check is `xtask budgets`. It reads each job's last 20 finished attempts in its own tier from the results store, reports both **all-attempts** and **passed-only** distributions side by side (eliminating survivor bias instead of silently dropping failed runs, [#4197](https://github.com/goodfetch/goodfetch/issues/4197)), compares their medians with this table, and opens or updates one issue per breached suite or job, listing the 20 durations. With `--timings <path>`, it summarizes structured JSONL telemetry emitted by `ci/merge-pr.sh` (`goodfetch-gate-timings.jsonl`) across all-attempts and passed-only runs separately (request-to-verdict, lock wait, pre-filter, compile, link, `compat check`, and per-step splits). A tier with no row here, or a row without the budget it needs, is noted as `missing-budget`. Its tests read this table, so rewording it fails them.
   - It never fails a run. While the repository is private, it runs as the last job of each manual-dispatch Release run (`release-suite.yml`'s `budgets`); it moves to the nightly tier once that is on. A run whose last job ends before its first starts is left out of a whole-run median and noted as `negative-span`.
   - The Quick suite's "tests ≤ 2 min" is not checked against the results store; local gate step splits are recorded by `ci/merge-pr.sh` (`T-A0`).
-- **Empirical `T-A0` / `T-A2` baseline on CCX53 (2026-11-30, commit `10a121ee7`, `D9` diagnostic `--full` without cumulative `stress 20x`):** measured on an idle 32-thread Hetzner CCX53 (`spec/4185`, [#4200](https://github.com/goodfetch/goodfetch/issues/4200)) to calibrate downstream `T1`/`T2` budgets:
+- **Empirical `T-A0` / `T-A2` baseline on CCX53 (2026-11-30, commit `10a121ee7`, `D9` diagnostic `--full` without cumulative `stress 20x`):** `n = 1` idle seed baseline measured on an idle 32-thread Hetzner CCX53 (`spec/4185`, [#4200](https://github.com/goodfetch/goodfetch/issues/4200)) to calibrate downstream `T1`/`T2` budgets (multi-run `p50`/`p95`/`max` all-attempts vs passed-only distributions accumulate post-merge in `goodfetch-gate-timings.jsonl` via `xtask budgets --timings`):
 
 | Gate phase / step | Outcome | Wall time (CCX53) | Breakdown / notes |
 |---|---|---|---|
+| **Seed summary (`n = 1`, idle host)** | **baseline** | **16,509 s (4 h 35 m 09 s)** | `lock_wait = 0 s`, `pre_filter = 5 s`, `compile = 2,173 s`, `link` (`host-tests` in `D9`) `= 180 s`, `compat_check = 15 s`; 27 step durations sum to `17,926 s` (`loom`/`miri`/`tlc`/`simulation` ran in parallel); **163** baseline failures frozen in `ci/known-failures.toml` (`#4257`–`#4263`) |
 | Pre-lock checks (`dco`, `commit-messages`, `floor-guard`, `commit-leaks`) | pass | 5 s total | 1 s + 1 s + 2 s + 1 s (run before `gate_worktree_lock`) |
 | Supply chain (`audit`, `notices`) | pass | 25 s total | 21 s + 4 s |
-| `cross-compile` (cold after merge) | pass | 425 s (7 m 05 s) | `host-tests` link 180 s, `benches` 75 s, `linux-musl` 95 s, `windows` 73 s |
+| `cross-compile` (cold after merge) | pass | 425 s (7 m 05 s) | `host-tests` 180 s (split into `host-check` compile + `host-tests` link post-`D9`), `benches` 75 s, `linux-musl` 95 s, `windows` 73 s |
 | `lint` (full workspace) | pass | 453 s (7 m 33 s) | `xtask-compat` **15 s** (down from ~25 m cold), `clippy` 109 s, `clippy-excluded` 144 s, `clippy-kennel` 93 s, `lint-drift` 111 s, `lint-types` 59 s, `lint-documents` 50 s |
-| Host verification (`proofs`, `journeys-tasks`, `features-tests`, `kennel`, `msrv`) | pass* | 488 s total | 42 s + 54 s + 35 s* + 160 s + 197 s (*`features-tests` fixed in place) |
+| Host verification (`proofs`, `journeys-tasks`, `features-tests`, `kennel`, `msrv`) | pass* | 488 s total | 42 s + 54 s + 35 s* + 160 s + 197 s (*`docs-samples.test.ts` Vitest listing fixed in place; 2 pre-existing unlisted `journeys-check` variants `j125`/`j115` frozen in `ci/known-failures.toml`, `#4263`) |
 | `feature-combinations` / `fuzz-check` | pass | 615 s / 1,479 s | Cold fuzz build dominates `fuzz-check` |
 | Formal checks (`loom`, `miri`, `tlc`) | pass | 468 s / 471 s / 476 s | Ran in parallel beside `simulation` |
 | `visual` / `linux` | pass | 33 s / 0 s | Containerized visual passed |
-| `pre-merge` (`_suite pre-merge all` + `features-audit`) | fail (baseline) | 1,948 s (32 m 28 s) | 20,108/20,253 nextest passed; 144 pre-existing failures + `features-audit` frozen in `ci/known-failures.toml` (`#4257`–`#4259`, `#4263`) |
+| `pre-merge` (`_suite pre-merge all` + `features-audit`) | fail (baseline) | 1,948 s (32 m 28 s) | 20,108/20,253 nextest passed; 144 nextest failures (`#4257`–`#4259`) + 1 `features-audit` (`#4263`) frozen in `ci/known-failures.toml` |
 | `simulation` | fail (baseline) | 2,266 s (37 m 46 s) | 36/39 passed; 3 fault-plan failures frozen (`#4260`) |
 | `semver-checks` | fail (baseline) | 410 s (6 m 50 s) | 10 unannounced breaks on `main` frozen (`#4261`) |
-| `counts` / `perf` | fail (baseline) | 384 s / 7,205 s | `B1-counts` panics + `size-limit` `ELOOP` frozen (`#4262`) |
-| `windows` (Wine) | fail (baseline) | 772 s (12 m 52 s) | Wine `goodfetch-filter-broker::it` list exit 53 frozen (`#4263`; Wine retirement in Spec 3 `#4187`) |
+| `counts` / `perf` | fail (baseline) | 384 s / 7,205 s | 1 `B1-counts` panic + 1 `size-limit` `ELOOP` frozen (`#4262`) |
+| `windows` (Wine) | fail (baseline) | 772 s (12 m 52 s) | 1 Wine `goodfetch-filter-broker::it` list exit 53 frozen (`#4263`; Wine retirement in Spec 3 `#4187`) |
 
 - **A stress run of new and changed tests, if the pull-request tier runs one, counts against the Pre-merge budget.** Shard it to fit; never lower its run count to meet a budget.
 

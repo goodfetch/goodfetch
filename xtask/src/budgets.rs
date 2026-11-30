@@ -334,7 +334,12 @@ fn whole_runs(
     let mut all_attempts = Vec::new();
     let mut passed_only = Vec::new();
     for (run, jobs) in runs.iter().filter(|(run, _)| run.attempt == 1) {
-        let jobs: Vec<&JobRun> = counted(tier, jobs).filter(|job| attempted(job)).collect();
+        let all_counted: Vec<&JobRun> = counted(tier, jobs).collect();
+        let jobs: Vec<&JobRun> = all_counted
+            .iter()
+            .copied()
+            .filter(|job| attempted(job))
+            .collect();
         let Some(first) = jobs.iter().filter_map(|job| job.started_at).min() else {
             continue;
         };
@@ -344,8 +349,8 @@ fn whole_runs(
                 .find(|job| job.job == name && succeeded(job))
                 .and_then(|job| job.completed_at),
             Whole::Group => {
-                if !jobs.is_empty() && jobs.iter().all(|job| succeeded(job)) {
-                    jobs.iter().filter_map(|job| job.completed_at).max()
+                if !all_counted.is_empty() && all_counted.iter().all(|job| succeeded(job)) {
+                    all_counted.iter().filter_map(|job| job.completed_at).max()
                 } else {
                     None
                 }

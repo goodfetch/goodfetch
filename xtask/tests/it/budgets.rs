@@ -515,6 +515,56 @@ fn failed_whole_suite_runs_are_preserved_in_all_attempts_distribution() {
     );
 }
 
+/// A Release run whose `plan` job succeeded while a downstream cell was
+/// `skipped` or still pending (`conclusion: null`) is not a passed whole-suite
+/// run and must stay out of `passed-only` (spec #4185, issue 4197).
+#[rstest]
+#[case::skipped_cell(json!("skipped"))]
+#[case::pending_cell(json!(null))]
+fn partial_or_in_progress_release_run_is_excluded_from_passed_only(#[case] cell_conclusion: Value) {
+    let attempts: Vec<Attempt> = (1..=20)
+        .map(|run| {
+            let start = started_at(run);
+            let jobs = if run <= 11 {
+                vec![
+                    named_job("plan", HOSTED, 1, start),
+                    with(
+                        named_job("linux-x64-gnu", HOSTED, 1, start),
+                        "conclusion",
+                        cell_conclusion.clone(),
+                    ),
+                ]
+            } else {
+                vec![
+                    named_job("plan", HOSTED, 1, start),
+                    named_job("linux-x64-gnu", HOSTED, 200, start),
+                ]
+            };
+            run_of(RELEASE_SUITE, "workflow_dispatch", run, jobs)
+        })
+        .collect();
+    let workspace = workspace_with(&attempts);
+    let github = github("[]");
+
+    let outcome = budgets(&workspace, &github);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert!(
+        outcome
+            .stdout
+            .contains("passed-only p50 3 h 20 min (p95 3 h 20 min) of 9 runs"),
+        "partial/pending Release runs must not enter passed-only:\n{}",
+        outcome.stdout
+    );
+    assert!(
+        markers(&github.writes())
+            .iter()
+            .any(|marker| marker.contains("time-budget suite Release")),
+        "expected Release suite breach issue when passed-only excludes partial runs: {:?}",
+        markers(&github.writes())
+    );
+}
+
 /// `xtask budgets --timings <jsonl>` summarizes local merge-gate timing
 /// telemetry across all-attempts and passed-only runs separately without
 /// needing a GitHub results store.

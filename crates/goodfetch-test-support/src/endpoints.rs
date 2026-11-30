@@ -12,10 +12,10 @@ mod runner;
 mod table;
 mod websocket;
 
-pub use connection::{ListenerAddress, ListenerTls};
+pub use connection::{ListenerAddress, ListenerTls, Observed};
 pub use runner::{
     AuditUnreadable, AuditVerifier, Endpoint, EndpointRunError, EndpointRunner, Failure, Hello,
-    Listener, Observed, Open, RowFailure,
+    Listener, Open, RowFailure,
 };
 pub(crate) use table::EndpointTable;
 pub use table::{Expected, ListenerKind, Rule};

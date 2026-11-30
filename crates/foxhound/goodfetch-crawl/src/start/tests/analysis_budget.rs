@@ -362,3 +362,284 @@ fn max_pending_bytes_is_validated_layered_locked_and_explained() {
         "{refused_locked}"
     );
 }
+
+/// Past `crawl.analysis.max_pending_bytes`, no new Lease is issued while
+/// fetched pages wait for analysis/handlers; `run.progress` reports
+/// `analysis_pending_bytes`, `goodfetch.crawl.analysis_held_seconds` counts
+/// time spent held, and releasing held handlers lets the remaining pages
+/// proceed (#3245).
+///
+/// Covers: setting:crawl.analysis.max_pending_bytes, operation:crawl.start, operation:run.progress
+#[test]
+fn past_max_pending_bytes_no_new_lease_is_issued_until_handlers_catch_up() {
+    let env = TestEnv::new();
+    let body = html_of_size(2_048);
+    let body_len = body.len() as u64;
+    let body_for_site = body.clone();
+    let (engine, registry, _provider) = metered_site(move |_| Page::html(body_for_site.clone()));
+
+    let (held_before_release, progress_while_held, report) = crawl_on(
+        &engine,
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "budget-gate-2",
+                        "seeds": [
+                            { "url": "https://shop.test/page/1", "label": "page" },
+                            { "url": "https://shop.test/page/2", "label": "page" },
+                        ],
+                        "settings": {
+                            "crawl": {
+                                "handler": { "concurrency": 4 },
+                                "analysis": { "max_pending_bytes": 3_072 },
+                            },
+                        },
+                        "labels": { "page": {} },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            while client.handled.len() < 2 {
+                let message = client.next().await.expect("engine closed early");
+                let _ = client
+                    .dispatch_engine_message(message, &mut |_| Reply::Silent)
+                    .await;
+            }
+            assert_eq!(
+                value_of(&registry, "goodfetch_crawl_analysis_pending_bytes_bytes"),
+                Some((body_len * 2) as f64)
+            );
+            // Add two more seeds while pending == 4096 >= 3072.
+            for url in ["https://shop.test/page/3", "https://shop.test/page/4"] {
+                let added = client
+                    .call(
+                        "run.add_seed",
+                        json!({
+                            "run_id": "budget-gate-2",
+                            "seed": { "url": url, "label": "page" },
+                        }),
+                        &mut |_| Reply::Silent,
+                    )
+                    .await;
+                assert!(added["result"].is_object(), "run.add_seed failed: {added}");
+            }
+            // Advance paused clock by 5 seconds while held back by budget.
+            tokio::time::advance(std::time::Duration::from_secs(5)).await;
+            tokio::task::yield_now().await;
+            let progress = client
+                .call(
+                    "run.progress",
+                    json!({ "run_id": "budget-gate-2" }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            let held_count = client.handled.len();
+            // Answer the 2 held handlers so pending bytes drops to 0.
+            let held_ids: Vec<Value> = client.silent.drain(..).collect();
+            for id in held_ids {
+                client
+                    .send(&json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
+                    .await;
+            }
+            let report = client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "budget-gate-2" }),
+                    &mut |_| Reply::Records(vec![json!({ "ok": true })]),
+                )
+                .await;
+            (held_count, progress, report)
+        },
+    )
+    .0;
+
+    assert_eq!(
+        held_before_release, 2,
+        "no 3rd or 4th Lease may be issued while pending bytes (4096) >= budget (3072)"
+    );
+    let waiting = progress_while_held["result"]["waiting"]
+        .as_array()
+        .expect("waiting array");
+    assert!(
+        waiting
+            .iter()
+            .any(|group| group["reason"] == json!("analysis_pending_bytes")),
+        "expected analysis_pending_bytes in waiting groups: {progress_while_held}"
+    );
+    assert_eq!(report["result"]["lifecycle"], json!("finished"), "{report}");
+    assert_eq!(
+        report["result"]["requests"]["succeeded"],
+        json!(4),
+        "{report}"
+    );
+    assert_eq!(
+        value_of(&registry, "goodfetch_crawl_analysis_pending_bytes_bytes"),
+        Some(0.0)
+    );
+    let held_secs = value_of(
+        &registry,
+        "goodfetch_crawl_analysis_held_seconds_seconds_total",
+    )
+    .or_else(|| value_of(&registry, "goodfetch_crawl_analysis_held_seconds_total"))
+    .unwrap_or(0.0);
+    assert!(
+        held_secs >= 5.0,
+        "expected analysis_held_seconds >= 5.0, got {held_secs} (metrics: {:?})",
+        registry
+            .gather()
+            .iter()
+            .map(prometheus::proto::MetricFamily::name)
+            .collect::<Vec<_>>()
+    );
+}
+
+/// Under `waiting`, a body larger than `crawl.analysis.max_pending_bytes` still
+/// goes through when nothing is pending and nothing is in flight (#3245).
+///
+/// Covers: setting:crawl.analysis.max_pending_bytes, operation:crawl.start
+#[test]
+fn a_body_larger_than_max_pending_bytes_still_goes_through_when_idle() {
+    let env = TestEnv::new();
+    let body = html_of_size(4_096);
+    let body_for_site = body.clone();
+    let (engine, registry, _provider) = metered_site(move |_| Page::html(body_for_site.clone()));
+
+    let (during_first, report) = crawl_on(
+        &engine,
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "oversized",
+                        "seeds": [
+                            { "url": "https://shop.test/big/1", "label": "page" },
+                            { "url": "https://shop.test/big/2", "label": "page" },
+                        ],
+                        "settings": {
+                            "crawl": {
+                                "handler": { "concurrency": 4 },
+                                "analysis": { "max_pending_bytes": 0 },
+                            },
+                        },
+                        "labels": { "page": {} },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            while client.handled.is_empty() {
+                let message = client.next().await.expect("engine closed early");
+                let _ = client
+                    .dispatch_engine_message(message, &mut |_| Reply::Silent)
+                    .await;
+            }
+            tokio::time::advance(std::time::Duration::from_millis(100)).await;
+            tokio::task::yield_now().await;
+            let during_first = client.handled.len();
+            // Answer the first oversized page; once idle, the second must go through.
+            for id in client.silent.drain(..).collect::<Vec<_>>() {
+                client
+                    .send(&json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
+                    .await;
+            }
+            let report = client
+                .call("run.finish", json!({ "run_id": "oversized" }), &mut |_| {
+                    Reply::Records(vec![json!({ "ok": true })])
+                })
+                .await;
+            (during_first, report)
+        },
+    )
+    .0;
+
+    assert_eq!(
+        during_first, 1,
+        "at budget=0 only one oversized page at a time may go through via stall bypass"
+    );
+    assert_eq!(report["result"]["lifecycle"], json!("finished"), "{report}");
+    assert_eq!(
+        report["result"]["requests"]["succeeded"],
+        json!(2),
+        "{report}"
+    );
+    assert_eq!(
+        value_of(&registry, "goodfetch_crawl_analysis_pending_bytes_bytes"),
+        Some(0.0)
+    );
+}
+
+/// Unsetting `crawl.analysis.max_pending_bytes` (`null`) reproduces today's
+/// handler-concurrency-only bound (#3244, #3245).
+///
+/// Covers: setting:crawl.analysis.max_pending_bytes, operation:crawl.start
+#[test]
+fn unset_max_pending_bytes_reproduces_today_behaviour() {
+    let env = TestEnv::new();
+    let body = html_of_size(4_096);
+    let body_for_site = body.clone();
+    let (engine, registry, _provider) = metered_site(move |_| Page::html(body_for_site.clone()));
+
+    let (concurrent, report) = crawl_on(
+        &engine,
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "unset-budget",
+                        "seeds": [
+                            { "url": "https://shop.test/p/1", "label": "page" },
+                            { "url": "https://shop.test/p/2", "label": "page" },
+                            { "url": "https://shop.test/p/3", "label": "page" },
+                            { "url": "https://shop.test/p/4", "label": "page" },
+                        ],
+                        "settings": {
+                            "crawl": {
+                                "handler": { "concurrency": 4 },
+                                "analysis": { "max_pending_bytes": null },
+                            },
+                        },
+                        "labels": { "page": {} },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            while client.handled.len() < 4 {
+                let message = client.next().await.expect("engine closed early");
+                let _ = client
+                    .dispatch_engine_message(message, &mut |_| Reply::Silent)
+                    .await;
+            }
+            let concurrent = client.handled.len();
+            for id in client.silent.drain(..).collect::<Vec<_>>() {
+                client
+                    .send(&json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
+                    .await;
+            }
+            let report = client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "unset-budget" }),
+                    &mut |_| Reply::Records(vec![json!({ "ok": true })]),
+                )
+                .await;
+            (concurrent, report)
+        },
+    )
+    .0;
+
+    assert_eq!(concurrent, 4);
+    assert_eq!(report["result"]["lifecycle"], json!("finished"), "{report}");
+    assert_eq!(
+        value_of(
+            &registry,
+            "goodfetch_crawl_analysis_pending_bytes_peak_bytes"
+        ),
+        Some((4_096 * 4) as f64)
+    );
+}

@@ -82,6 +82,7 @@ use revisits::RevisitTracker;
 
 pub(crate) mod admission;
 mod asks;
+mod budget;
 mod kept;
 mod revisits;
 mod stored;
@@ -91,6 +92,7 @@ pub(crate) mod teacher;
 pub(crate) use asks::{
     Asked, Asking, Escalated, Message, PartitionCommand, PermitAsk, Question, mailbox,
 };
+pub(crate) use budget::AnalysisBudget;
 pub(crate) use stored::{Opening, QueuedEnd, Ran, Stored, Unkeyed, Within};
 pub(crate) use tally::Tally;
 
@@ -399,6 +401,8 @@ pub(crate) struct RunState {
     /// Work items that already received one free sample-comparison
     /// re-admission after a transport refusal (#2419; ADR 0093; #1145).
     transport_refusals: BTreeSet<String>,
+    /// Per-Run pending-analysis byte budget gating Lease issuance (spec #2194).
+    analysis_budget: AnalysisBudget,
 }
 
 /// A claim queued with the run-state writer: answers the IDs it did not
@@ -429,6 +433,7 @@ impl RunState {
             undrawn: VecDeque::new(),
             escalations: BTreeMap::new(),
             transport_refusals: BTreeSet::new(),
+            analysis_budget: AnalysisBudget::unlimited(),
         }
     }
 
@@ -451,7 +456,18 @@ impl RunState {
             undrawn: VecDeque::new(),
             escalations: BTreeMap::new(),
             transport_refusals: BTreeSet::new(),
+            analysis_budget: AnalysisBudget::unlimited(),
         }
+    }
+
+    /// Installs the Run's pending-analysis byte budget on this Run state.
+    pub(crate) fn set_analysis_budget(&mut self, budget: AnalysisBudget) {
+        self.analysis_budget = budget;
+    }
+
+    /// The Run's pending-analysis byte budget.
+    pub(crate) fn analysis_budget(&self) -> &AnalysisBudget {
+        &self.analysis_budget
     }
 
     /// Records a transport-refusal sample-comparison re-admission for

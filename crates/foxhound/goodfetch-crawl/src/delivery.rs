@@ -116,8 +116,9 @@ use goodfetch_protocol::foxhound::continuous::{
     SITEMAP_NEWS_DEFAULT_MAX_MS, SITEMAP_NEWS_DEFAULT_MIN_MS,
 };
 use goodfetch_protocol::foxhound::crawl::{
-    CLIENT_GONE, CRAWL_CONTENT_TYPES, CRAWL_KEEP_ALIVE, CrawlRequestHandled, HANDLER_LOST,
-    LEASE_LOST, TIMEOUT_HANDLER, WORK_ITEM_QUEUED, WORK_ITEM_RETRIED,
+    ANALYSIS_HELD_SECONDS, CLIENT_GONE, CRAWL_ANALYSIS_MAX_PENDING_BYTES, CRAWL_CONTENT_TYPES,
+    CRAWL_KEEP_ALIVE, CrawlRequestHandled, HANDLER_LOST, LEASE_LOST, TIMEOUT_HANDLER,
+    WORK_ITEM_QUEUED, WORK_ITEM_RETRIED,
 };
 use goodfetch_protocol::foxhound::fetch::{
     DEFAULT_KEPT_RESPONSES_MAX_SIZE, FETCH_ENCODING, FETCH_KEPT_RESPONSES_MAX_SIZE,
@@ -165,8 +166,8 @@ use crate::partition::DomainHandoffSnapshot;
 use crate::policy::{CrawlPolicy, resumed_domain_policy};
 use crate::progress::{self, InFlight, Room, SharedInFlight};
 use crate::run_state::{
-    Asking, Chosen, Drawing, Drawn, DrawnSession, Local, Message, Opening, PartitionCommand,
-    PermitAsk, QueuedEnd, Ran, RunState, StateError, Stored, Unkeyed, Within,
+    AnalysisBudget, Asking, Chosen, Drawing, Drawn, DrawnSession, Local, Message, Opening,
+    PartitionCommand, PermitAsk, QueuedEnd, Ran, RunState, StateError, Stored, Unkeyed, Within,
 };
 use crate::serving::{Crawls, Opened, Server};
 use crate::tier_choice::{self, AttemptPlan, ForcedWallTest, Sampling, TierChoices, Unit};
@@ -1188,6 +1189,16 @@ async fn deliver(
     let Some((mut admission, mut state)) = opened(run, settings, choices, arrivals).await else {
         return;
     };
+    state.set_analysis_budget(AnalysisBudget::new(
+        settings.resolved().get(&CRAWL_ANALYSIS_MAX_PENDING_BYTES),
+        handing.pending_bytes.clone(),
+    ));
+    let held_seconds = run
+        .browser
+        .identity
+        .metrics()
+        .f64_counter(&ANALYSIS_HELD_SECONDS);
+    let mut held_since: Option<Instant> = None;
     let mut handoffs = PartitionHandoffs::open(
         &mut admission,
         std::mem::take(&mut arrivals.initial_held_domains),
@@ -1260,7 +1271,14 @@ async fn deliver(
             )
             .await
             {
-                Idled::Ended => return,
+                Idled::Ended => {
+                    flush_analysis_held(
+                        run.browser.identity.clock().now(),
+                        &mut held_since,
+                        &held_seconds,
+                    );
+                    return;
+                }
                 Idled::Again(reason) => {
                     halt = reason;
                     continue;
@@ -1269,19 +1287,54 @@ async fn deliver(
             }
         }
         let free = halt.is_none() && has_room(servers, read.policy);
+        let in_flight_total = total_in_flight(servers, &state);
+        let budget_held = if halt.is_none() && free && !starved {
+            if state.analysis_budget().allows_lease(in_flight_total) {
+                state.analysis_budget().disarm_wake();
+                false
+            } else {
+                state.analysis_budget().arm_wake();
+                if state.analysis_budget().allows_lease(in_flight_total) {
+                    state.analysis_budget().disarm_wake();
+                    continue;
+                }
+                true
+            }
+        } else {
+            state.analysis_budget().disarm_wake();
+            false
+        };
+        let now = run.browser.identity.clock().now();
+        flush_analysis_held(now, &mut held_since, &held_seconds);
+        if budget_held
+            && (state.undrawn() > 0 || admission.ready_at(now).is_some_and(|ready| ready <= now))
+        {
+            held_since = Some(now);
+        }
         let wake = wake_with_websub(
             run,
-            next_wake_at(run, &read, &admission, &state, free && !starved),
+            next_wake_at(
+                run,
+                &read,
+                &admission,
+                &state,
+                free && !starved && !budget_held,
+            ),
             websub.as_deref(),
         );
         let shown = (resolved, read.policy);
-        let room = [halt.is_some(), free, starved];
+        let room = [halt.is_some(), free, starved, budget_held];
         show(run, &mut admission, shown, servers, room, &state, in_flight).await;
         let settles = !settling.is_empty();
         let has_websub = websub.is_some();
         tokio::select! {
             biased;
             () = run.browser.identity.owner().cancelled() => {
+                flush_analysis_held(
+                    run.browser.identity.clock().now(),
+                    &mut held_since,
+                    &held_seconds,
+                );
                 pages.shutdown().await;
                 abandoned(&mut settling).await;
                 admission.close().await;
@@ -1312,6 +1365,7 @@ async fn deliver(
                     Box::pin(settled(run, read, state, servers, websub.as_deref(), ended)).await;
                 settling.push(settlement);
             }
+            () = state.analysis_budget().notified(), if budget_held => {}
             () = sleep_until(run.browser.identity.clock(), wake), if wake.is_some() => {}
             () = run.browser.governor.share().turn(WorkKind::Http), if free && starved => {}
             // With no attempt running, nothing else settles a Session of
@@ -1412,6 +1466,27 @@ async fn bring_source_forward_on_push(run: &CrawlRun, state: &mut RunState, work
     }
 }
 
+/// Total attempts currently in flight across all serving Connections plus any
+/// leased work items awaiting Session draw.
+fn total_in_flight(servers: &[Serving], state: &RunState) -> usize {
+    servers.iter().map(|server| server.in_flight).sum::<usize>() + state.undrawn()
+}
+
+/// Flushes elapsed time held back by the analysis byte budget into
+/// `goodfetch.crawl.analysis_held_seconds`.
+fn flush_analysis_held(
+    now: Instant,
+    held_since: &mut Option<Instant>,
+    held_seconds: &goodfetch_engine::metrics::F64Counter,
+) {
+    if let Some(since) = held_since.take() {
+        let elapsed = now.saturating_duration_since(since).as_secs_f64();
+        if elapsed > 0.0 {
+            held_seconds.add(elapsed);
+        }
+    }
+}
+
 /// Whether one of `servers` serves with fewer attempts in flight than
 /// `policy`'s handler concurrency.
 fn has_room(servers: &mut [Serving], policy: CrawlPolicy) -> bool {
@@ -1422,14 +1497,14 @@ fn has_room(servers: &mut [Serving], policy: CrawlPolicy) -> bool {
 
 /// Sets the crawl's live parts of its Run's progress (ADR 0102) as its
 /// `servers` stand, given whether it stops, whether a serving Connection
-/// has room and whether the governor starves it, with its admission's rate
-/// cap.
+/// has room, whether the governor starves it, and whether the analysis byte
+/// budget holds it, with its admission's rate cap.
 async fn show(
     run: &CrawlRun,
     admission: &mut Admission,
     (resolved, policy): (&Resolved, CrawlPolicy),
     servers: &mut [Serving],
-    [stopping, free, starved]: [bool; 3],
+    [stopping, free, starved, budget_held]: [bool; 4],
     state: &RunState,
     in_flight: &SharedInFlight,
 ) {
@@ -1437,7 +1512,7 @@ async fn show(
     let handlers = servers.iter().map(|server| server.in_flight).sum();
     let now = run.browser.identity.clock().now();
     let rate = admission.rate_held(now);
-    let room = progress::room(stopping || !serving, free, starved, rate);
+    let room = progress::room(stopping || !serving, free, starved, budget_held, rate);
     let concurrency = policy.handler_concurrency;
     let queued = admission.queued(now, HELD_DOMAINS);
     let waiting_for_session = state.undrawn_domains();
@@ -2229,6 +2304,7 @@ async fn lease_to_servers(
     servers: &mut [Serving],
     pages: &mut Pages,
 ) -> Result<(), StateError> {
+    let mut in_flight_total = total_in_flight(servers, pooled.state);
     for (place, server) in servers.iter_mut().enumerate() {
         if !server.serves() || server.in_flight >= policy.handler_concurrency {
             continue;
@@ -2241,12 +2317,20 @@ async fn lease_to_servers(
             run.browser.governor.share().pass(WorkKind::Http);
             return Ok(());
         }
-        let room = policy.handler_concurrency - server.in_flight;
+        let room = pooled.state.analysis_budget().max_leases(
+            in_flight_total,
+            policy.handler_concurrency - server.in_flight,
+        );
+        if room == 0 {
+            run.browser.governor.share().pass(WorkKind::Http);
+            return Ok(());
+        }
         let mut permits = http_admissions(run, room, undrawn);
         if permits.is_empty() {
             return Ok(());
         }
         let served = served(run, admission, permits.len(), &mut pooled).await?;
+        in_flight_total += served.len();
         let notices = pooled.state.pool().drain_notices();
         for rotated in notices.rotated {
             warn_rotated(run, rotated).await;

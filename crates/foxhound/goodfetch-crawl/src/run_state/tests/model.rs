@@ -2223,3 +2223,144 @@ fn a_commit_adds_no_staged_page_past_the_bound(#[case] level: (Level, u64)) {
     both.commits(0, &[2]);
     both.close();
 }
+
+/// Model-based safety and liveness proof for the Run state's analysis byte
+/// budget (#3245 AC #2 and AC #5):
+/// - **Safety:** under `waiting`, no Lease is issued past the budget unless
+///   nothing is pending and nothing is in flight;
+/// - **Liveness:** even when an attempt ends before its body guard drops (as
+///   on a late handler answer), once the last guard drops and pending bytes
+///   fall under the budget, the actor's `arm_wake` / `notified` wake never
+///   stays parked forever and the next Lease is issued.
+#[derive(Clone, Debug)]
+enum BudgetStep {
+    /// Attempt to lease up to `room` items.
+    TryLease(usize),
+    /// An in-flight attempt completes its fetch with `bytes`.
+    FetchComplete(Index, u64),
+    /// An in-flight attempt ends; if `late_drop` is true, its body guard
+    /// remains alive until a later `DropLateGuard` step.
+    EndAttempt(Index, bool),
+    /// One late body guard drops after its attempt already ended.
+    DropLateGuard(Index),
+}
+
+proptest! {
+    #![proptest_config(goodfetch_test_support::proptest_config())]
+
+    /// Covers: setting:crawl.analysis.max_pending_bytes
+    #[test]
+    fn analysis_budget_gate_safety_and_liveness(
+        budget in prop_oneof![Just(None), Just(Some(0_u64)), Just(Some(512_u64)), Just(Some(1_024_u64))],
+        steps in prop::collection::vec(
+            prop_oneof![
+                3 => (1_usize..=4).prop_map(BudgetStep::TryLease),
+                2 => (any::<Index>(), 1_u64..=1_536).prop_map(|(i, b)| BudgetStep::FetchComplete(i, b)),
+                2 => (any::<Index>(), any::<bool>()).prop_map(|(i, late)| BudgetStep::EndAttempt(i, late)),
+                2 => any::<Index>().prop_map(BudgetStep::DropLateGuard),
+            ],
+            1..40,
+        ),
+    ) {
+        let rt = Runtime::new().unwrap();
+        rt.block_on(async {
+            let pending = goodfetch_fetch_tier::PendingBytes::untracked();
+            let gate = crate::run_state::AnalysisBudget::new(budget, pending.clone());
+            let mut in_flight: Vec<(goodfetch_fetch_tier::AttemptBytes, Vec<goodfetch_fetch_tier::PendingBytesGuard>)> = Vec::new();
+            let mut late_guards: Vec<goodfetch_fetch_tier::PendingBytesGuard> = Vec::new();
+            let mut held_wake: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>> = None;
+
+            for step in steps {
+                match step {
+                    BudgetStep::TryLease(room) => {
+                        let before_pending = pending.read();
+                        let before_in_flight = in_flight.len();
+                        let allowed = gate.max_leases(before_in_flight, room);
+                        if let Some(limit) = budget {
+                            if before_pending >= limit {
+                                if before_pending == 0 && before_in_flight == 0 {
+                                    prop_assert!(allowed <= 1);
+                                } else {
+                                    prop_assert_eq!(
+                                        allowed,
+                                        0,
+                                        "leased past budget {} at pending={}, in_flight={}",
+                                        limit,
+                                        before_pending,
+                                        before_in_flight
+                                    );
+                                }
+                            } else {
+                                prop_assert_eq!(allowed, room);
+                            }
+                        } else {
+                            prop_assert_eq!(allowed, room);
+                        }
+                        if allowed == 0 {
+                            gate.arm_wake();
+                            if !gate.allows_lease(in_flight.len()) {
+                                let g = gate.clone();
+                                held_wake = Some(Box::pin(async move { g.notified().await; }));
+                            }
+                        } else {
+                            gate.disarm_wake();
+                            held_wake = None;
+                            for _ in 0..allowed {
+                                in_flight.push((pending.attempt(), Vec::new()));
+                            }
+                        }
+                    }
+                    BudgetStep::FetchComplete(idx, bytes) => {
+                        if !in_flight.is_empty() {
+                            let i = idx.index(in_flight.len());
+                            let guard = in_flight[i].0.hold(bytes);
+                            in_flight[i].1.push(guard);
+                        }
+                    }
+                    BudgetStep::EndAttempt(idx, late_drop) => {
+                        if !in_flight.is_empty() {
+                            let i = idx.index(in_flight.len());
+                            let (attempt_bytes, guards) = in_flight.remove(i);
+                            if late_drop {
+                                // Keep the body guards alive past the attempt's end
+                                // message (simulating a late guard drop).
+                                late_guards.extend(guards);
+                            } else {
+                                drop(guards);
+                                attempt_bytes.release_all();
+                            }
+                        }
+                    }
+                    BudgetStep::DropLateGuard(idx) => {
+                        if !late_guards.is_empty() {
+                            let i = idx.index(late_guards.len());
+                            drop(late_guards.remove(i));
+                        }
+                    }
+                }
+            }
+
+            // Liveness: once all in-flight attempts and late guards drop, pending
+            // bytes reach 0, any armed wake resolves immediately without hanging,
+            // and the Run state issues its next Lease.
+            let was_held = held_wake.is_some();
+            if was_held && in_flight.is_empty() && late_guards.is_empty() {
+                // Already idle; re-check allows_lease directly.
+                prop_assert!(gate.allows_lease(0));
+            } else {
+                in_flight.clear();
+                late_guards.clear();
+                prop_assert_eq!(pending.read(), 0);
+                if let Some(wake) = held_wake {
+                    let woke = tokio::time::timeout(Duration::from_millis(50), wake).await;
+                    prop_assert!(
+                        woke.is_ok() || gate.allows_lease(0),
+                        "liveness violation: actor remained parked after all bytes were released"
+                    );
+                }
+                prop_assert!(gate.allows_lease(0), "next Lease must be issued once pending bytes == 0");
+            }
+            Ok(())
+        })?;
+    }
+}

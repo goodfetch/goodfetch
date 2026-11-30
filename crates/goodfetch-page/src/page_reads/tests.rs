@@ -139,6 +139,9 @@ impl FakeBrowser {
                             "Cannot find context with specified id",
                         );
                     }
+                    if let Some(reply) = self.next_call_result.take() {
+                        return replay::answer(command, reply);
+                    }
                     return replay::answer(
                         command,
                         json!({
@@ -1263,7 +1266,7 @@ fn exception_reply(id: i64, text: &str, value_type: &str, value: &Value) -> Valu
 /// (`Promise.reject({ code: 42 })`) arrive with BOTH `result.value` and
 /// `exceptionDetails`. Typed calls inspect `exceptionDetails` before decoding
 /// `result.value` into `R`, so `in_frame_typed` answers `Ok(None)` and
-/// `Turn::call_if_readable` / `Turn::call_typed` / `PageDriver::call_in_typed`
+/// `Turn::call_if_readable` / `Turn::call_guard` / `PageDriver::call_in_typed`
 /// surface the `Thrown` error text instead of `Failure::Unreadable`.
 #[test]
 fn typed_reads_preserve_thrown_exceptions_for_primitives_and_rejected_promises() {

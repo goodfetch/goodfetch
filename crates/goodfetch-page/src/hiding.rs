@@ -887,10 +887,6 @@ mod tests {
     /// the main frame's applied cosmetic rules are unchanged, and returns a
     /// new `Arc` excluding a lifted rule after `Hidden::lift` lifts it.
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "end-to-end hiding Arc-sharing test exercising initial read, cache hit, lift, and re-read"
-    )]
     fn applied_shares_arc_across_reads_until_rule_is_lifted() {
         let env = TestEnv::new();
         runtime().block_on(async {

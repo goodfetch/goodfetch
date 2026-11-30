@@ -10,12 +10,12 @@ use goodfetch_protocol::page::Locator;
 
 use super::check::{self, CheckExtras, DRAG_SOURCE_EVENTS, Seen, Step, Target};
 use super::{
-    Acted, ActionBudget, Asked, CHECK_GRACE, CHECK_SCRIPT, Landed, Request, SLICE, at_deadline,
-    deadline_error, landed, lift_hiding, mismatched, no_value, settled, sleep_window,
+    Acted, ActionBudget, Asked, CheckOutcome, Landed, Request, SLICE, at_deadline, check_once,
+    deadline_error, landed, lift_hiding, lift_hiding_for, mismatched, settled,
 };
 use crate::cdp::CdpPage;
 use crate::cdp::driver::PageDriver;
-use crate::errors::{Call, Unanswered};
+use crate::errors::Call;
 use crate::locator::{self, LocatorRef};
 use crate::page_reads::Turn;
 
@@ -76,31 +76,20 @@ pub(super) async fn run(
                 ..CheckExtras::default()
             },
         );
-        let check_result = if answered_source {
-            let grace = remaining.saturating_add(CHECK_GRACE);
-            tokio::select! {
-                biased;
-                res = budget.track(turn.check_typed::<_, Seen>(&CHECK_SCRIPT, &argument)) => Some(res),
-                () = sleep_window(clock, progress.as_ref(), grace) => None,
+        let seen = match check_once(
+            &mut turn,
+            &argument,
+            budget,
+            (clock, progress.as_ref(), remaining),
+            &mut answered_source,
+        )
+        .await?
+        {
+            CheckOutcome::Seen(seen) => seen,
+            CheckOutcome::WorldGone => continue,
+            CheckOutcome::TimedOut => {
+                return Err(deadline_error(request, last_source, budget.spent()));
             }
-        } else {
-            Some(
-                budget
-                    .track(turn.check_typed::<_, Seen>(&CHECK_SCRIPT, &argument))
-                    .await,
-            )
-        };
-        let Some(check_result) = check_result else {
-            return Err(deadline_error(request, last_source, budget.spent()));
-        };
-        let seen = match check_result {
-            Ok(Some(seen)) => {
-                answered_source = true;
-                seen
-            }
-            Ok(None) => return Err(no_value()),
-            Err(Unanswered::WorldGone) => continue,
-            Err(Unanswered::Failed(error)) => return Err(error),
         };
         match seen {
             Seen::Armed { x, y, forced, .. } => {
@@ -110,11 +99,15 @@ pub(super) async fn run(
                 if forced {
                     break (x, y);
                 }
-                match budget.track(landed(&mut turn)).await? {
-                    Landed::Landed => break (x, y),
-                    Landed::Intercepted { observed } => {
+                match budget.track(landed(&mut turn)).await {
+                    Ok(Landed::Landed) => break (x, y),
+                    Ok(Landed::Intercepted { observed }) => {
                         let _ = cdp.pointer_up(x, y, &call).await;
                         last_source = Seen::waiting(Step::ReceivesEvents, observed);
+                    }
+                    Err(error) => {
+                        let _ = cdp.pointer_up(x, y, &call).await;
+                        return Err(error);
                     }
                 }
             }
@@ -142,8 +135,10 @@ pub(super) async fn run(
     };
 
     // Phase 2: while left button is held, wait for target, drag across steps,
-    // and release. On any failure before `pointer_up`, release at `(sx, sy)`.
+    // and release. On any failure before `pointer_up` succeeds, release at
+    // `(sx, sy)`.
     let target_ref = LocatorRef::of(target);
+    let mut released = false;
     let target_result = async {
         let mut last_target = Seen::waiting(Step::Attached, "the drag target was not checked yet");
         let mut answered_target = false;
@@ -164,36 +159,37 @@ pub(super) async fn run(
                     ..CheckExtras::default()
                 },
             );
-            let check_result = if answered_target {
-                let grace = remaining.saturating_add(CHECK_GRACE);
-                tokio::select! {
-                    biased;
-                    res = budget.track(turn.check_typed::<_, Seen>(&CHECK_SCRIPT, &argument)) => Some(res),
-                    () = sleep_window(clock, progress.as_ref(), grace) => None,
+            let seen = match check_once(
+                &mut turn,
+                &argument,
+                budget,
+                (clock, progress.as_ref(), remaining),
+                &mut answered_target,
+            )
+            .await?
+            {
+                CheckOutcome::Seen(seen) => seen,
+                CheckOutcome::WorldGone => continue,
+                CheckOutcome::TimedOut => {
+                    return Err(target_deadline(request, target_ref, last_target, budget));
                 }
-            } else {
-                Some(
-                    budget
-                        .track(turn.check_typed::<_, Seen>(&CHECK_SCRIPT, &argument))
-                        .await,
-                )
-            };
-            let Some(check_result) = check_result else {
-                return Err(target_deadline(request, target_ref, last_target, budget));
-            };
-            let seen = match check_result {
-                Ok(Some(seen)) => {
-                    answered_target = true;
-                    seen
-                }
-                Ok(None) => return Err(no_value()),
-                Err(Unanswered::WorldGone) => continue,
-                Err(Unanswered::Failed(error)) => return Err(error),
             };
             match seen {
                 Seen::Armed { x, y, .. } => break (x, y),
                 Seen::Invalid { selector, message } => {
                     return Err(locator::unparsed(selector.as_deref(), &message));
+                }
+                Seen::Waiting {
+                    step: Step::Visible,
+                    ..
+                } => {
+                    last_target = seen;
+                    if budget.remaining().is_zero() {
+                        return Err(target_deadline(request, target_ref, last_target, budget));
+                    }
+                    budget
+                        .track(lift_hiding_for(request, target_ref, &mut turn))
+                        .await?;
                 }
                 waiting @ Seen::Waiting { .. } => {
                     last_target = waiting;
@@ -211,6 +207,7 @@ pub(super) async fn run(
                 cdp.pointer_drag_to(mx, my, &call).await?;
             }
             cdp.pointer_up(tx, ty, &call).await?;
+            released = true;
             settled(&mut turn).await
         }))
         .await?;
@@ -225,7 +222,9 @@ pub(super) async fn run(
             Ok(Acted::default())
         }
         Err(error) => {
-            let _ = cdp.pointer_up(sx, sy, &call).await;
+            if !released {
+                let _ = cdp.pointer_up(sx, sy, &call).await;
+            }
             Err(error)
         }
     }

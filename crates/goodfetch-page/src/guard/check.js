@@ -139,14 +139,19 @@ async function check(
     return false;
   };
   const checkableKind = (element) => {
-    if (element.localName === "input" && element.type === "checkbox") return "checkbox";
-    if (element.localName === "input" && element.type === "radio") return "radio";
-    const role = (element.getAttribute("role") ?? "").trim().toLowerCase();
-    if (ARIA_CHECKABLE.includes(role)) return role === "radio" ? "radio" : "aria";
+    if (element.localName === "input" && element.type === "checkbox") return "native_checkbox";
+    if (element.localName === "input" && element.type === "radio") return "native_radio";
+    const raw = element.getAttribute("role");
+    if (!raw) return null;
+    for (const token of raw.trim().toLowerCase().split(/\s+/)) {
+      if (ARIA_CHECKABLE.includes(token)) {
+        return token === "radio" || token === "menuitemradio" ? "aria_radio" : "aria_checkbox";
+      }
+    }
     return null;
   };
   const isChecked = (element, kind) =>
-    kind === "checkbox" || kind === "radio"
+    kind === "native_checkbox" || kind === "native_radio"
       ? Boolean(element.checked)
       : element.getAttribute("aria-checked") === "true";
   const moving = (element) =>
@@ -261,7 +266,7 @@ async function check(
       if (checkKind === null) {
         return unsupported("a checkbox, radio button, or ARIA checkable control", control);
       }
-      if (action === "uncheck" && checkKind === "radio") {
+      if (action === "uncheck" && (checkKind === "native_radio" || checkKind === "aria_radio")) {
         return unsupported("a checkbox or switch (radio buttons cannot be unchecked)", control);
       }
     }
@@ -378,7 +383,7 @@ async function check(
       action === "text" ||
       action === "press_sequentially"
     ) {
-      const target = action === "text" ? element : control;
+      const target = action === "fill" || action === "clear" ? control : element;
       if (!force) {
         if (!shown(target)) return waiting("visible", `${describe(target)} is not visible`);
         if (disabled(control)) return waiting("enabled", `${describe(control)} is disabled`);

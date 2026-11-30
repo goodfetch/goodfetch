@@ -47,11 +47,18 @@ const OPENING_ROLES: &[&str] = &[
     "tabpanel",
 ];
 
-/// The argument [`READ`] reads the elements `selector` (and composed `steps`)
-/// match with, the elements and roles that open as [`opens`] reads them
-/// included, so both tiers read one list; the page adds `cosmetic`.
+/// The argument [`READ`] reads the elements `selector` (with optional `by`
+/// constructor, composed `steps`, and `test_id_attribute`) match with, the
+/// elements and roles that open as [`opens`] reads them included, so both
+/// tiers read one list; the page adds `cosmetic` (and `test_id_attribute` from
+/// the page's `locator.test_id_attribute` when omitted).
 #[must_use]
-pub fn read_params(selector: &str, by: Option<&LocatorBy>, steps: &[LocatorStep]) -> Value {
+pub fn read_params(
+    selector: &str,
+    by: Option<&LocatorBy>,
+    steps: &[LocatorStep],
+    test_id_attribute: Option<&str>,
+) -> Value {
     let mut params = json!({
         "selector": selector,
         "opening": { "elements": OPENING_ELEMENTS, "roles": OPENING_ROLES },
@@ -61,6 +68,11 @@ pub fn read_params(selector: &str, by: Option<&LocatorBy>, steps: &[LocatorStep]
     }
     if !steps.is_empty() {
         params["steps"] = json!(steps);
+    }
+    if let Some(attr) = test_id_attribute
+        && attr != goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE
+    {
+        params["test_id_attribute"] = json!(attr);
     }
     params
 }

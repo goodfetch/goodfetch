@@ -3045,7 +3045,6 @@ fn own_settings(
         ));
     }
     let values = not_locked(values, run, "Session", context)?;
-    validate_test_id_attribute(&values, context)?;
     Ok(values)
 }
 
@@ -3088,12 +3087,11 @@ fn not_locked(
     }
 }
 
-/// Reads a page's own `settings` (ADR 0083): `content.extractor`, the
-/// main-content step its formats read with, which it takes over its
-/// Session's and its Run's; `setting_locked` when the Run's layers lock
-/// it. Any other key is refused with `setting_not_applicable`, since no
-/// other setting takes effect on one page apart from its Session's yet,
-/// so none is ignored.
+/// Reads a page's own `settings` (ADR 0083): the page-scoped keys
+/// (`content.extractor`, `locator.test_id_attribute`, and `action.force`, per
+/// `setting_scopes`), which a page takes over its Session's and its Run's;
+/// `setting_locked` when the Run's layers lock one. Any other key is refused
+/// with `setting_not_applicable`, so none is silently ignored.
 fn page_settings(
     settings: &Map<String, Value>,
     run: &Arc<BrowserRun>,
@@ -3127,7 +3125,6 @@ fn page_settings(
         ));
     }
     let values = not_locked(values, run, "page", context)?;
-    validate_test_id_attribute(&values, context)?;
     Ok(values)
 }
 
@@ -3142,7 +3139,7 @@ pub(super) fn resolve_test_id_attribute(
         values
             .get(LOCATOR_TEST_ID_ATTRIBUTE.name)
             .and_then(Value::as_str)
-            .filter(|attr| is_valid_html_attribute(attr))
+            .filter(|attr| goodfetch_engine::settings::is_valid_html_attribute(attr))
     }
     let resolved = pick(page)
         .or_else(|| pick(session))
@@ -3150,7 +3147,7 @@ pub(super) fn resolve_test_id_attribute(
             identity
                 .settings()
                 .map(|settings| settings.resolved().get::<&str>(&LOCATOR_TEST_ID_ATTRIBUTE))
-                .filter(|attr| is_valid_html_attribute(attr))
+                .filter(|attr| goodfetch_engine::settings::is_valid_html_attribute(attr))
         })
         .unwrap_or(DEFAULT_TEST_ID_ATTRIBUTE);
     Arc::from(resolved)
@@ -3174,35 +3171,6 @@ pub(super) fn resolve_action_force(
                 .map(|settings| settings.resolved().get::<bool>(&ACTION_FORCE))
         })
         .unwrap_or(false)
-}
-
-fn is_valid_html_attribute(name: &str) -> bool {
-    !name.is_empty()
-        && !name.chars().any(|ch| {
-            ch.is_whitespace() || ch.is_control() || matches!(ch, '"' | '\'' | '>' | '/' | '=')
-        })
-}
-
-fn validate_test_id_attribute(values: &Values, context: &CallContext) -> Result<(), CallError> {
-    let Some(name) = values
-        .get(LOCATOR_TEST_ID_ATTRIBUTE.name)
-        .and_then(Value::as_str)
-    else {
-        return Ok(());
-    };
-    if is_valid_html_attribute(name) {
-        return Ok(());
-    }
-    Err(settings_error(
-        &SettingsError::Invalid {
-            key: LOCATOR_TEST_ID_ATTRIBUTE.name.to_owned(),
-            layer: Some(SettingsLayer::Run),
-            reason: format!(
-                "`{name}` is not a valid HTML attribute name: give a non-empty name without whitespace, quotes, `/`, `=`, `>`, or control characters"
-            ),
-        },
-        context,
-    ))
 }
 
 /// `values`, a Session's or a page's own settings, unless their

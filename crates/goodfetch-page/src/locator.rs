@@ -4,9 +4,7 @@
 //! locator page functions so every operation resolves composed chains
 //! identically in one page evaluation.
 
-use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::sync::OnceLock;
 
 use goodfetch_engine::CallError;
 use goodfetch_protocol::connection::Form;
@@ -16,7 +14,6 @@ use goodfetch_protocol::page::{
     PatternUnsupportedDetails, SELECTOR_INVALID, SelectorInvalidDetails,
 };
 
-use crate::sync::Mutex;
 use crate::url_pattern;
 
 /// Maximum nesting depth accepted for a composed locator chain.
@@ -24,12 +21,6 @@ const MAX_DEPTH: usize = 32;
 
 /// Maximum total composition steps across a locator tree.
 const MAX_STEPS: usize = 256;
-
-/// Maximum distinct selector texts kept in the selector validation cache
-/// (ADR 0140: each selector text is validated once rather than per page read).
-const MAX_CACHED_SELECTORS: usize = 4_096;
-
-static VALIDATED_SELECTORS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 /// Canonical JS resolver shared by `guard/check.js`, `hiding/hidden_by.js`,
 /// `page_functions/targets.js`, `pages/discovery.rs`, and `trap_links/read.js`.
@@ -87,23 +78,40 @@ pub fn wrap_call_function(script: &str) -> String {
     format!("function(arg) {{ return ({script})(arg, {RESOLVE_JS}); }}")
 }
 
-/// `invalid_params` for an unparsed CSS selector or invalid locator pattern.
+/// Whether `selector` uses one of ADR 0085's XPath prefixes (`//`, `..`, or
+/// `xpath=`) after trimming surrounding whitespace.
+#[must_use]
+pub fn is_xpath(selector: &str) -> bool {
+    let trimmed = selector.trim();
+    trimmed.starts_with("//") || trimmed.starts_with("..") || trimmed.starts_with("xpath=")
+}
+
+/// `invalid_params` for an unparsed CSS selector, XPath expression, or invalid
+/// locator pattern.
 #[must_use]
 pub fn unparsed(selector: Option<&str>, message: &str) -> CallError {
     let detail = match selector {
+        Some(selector) if is_xpath(selector) => {
+            format!("`{selector}` is no XPath expression the page parses: {message}")
+        }
         Some(selector) => format!("`{selector}` is no CSS selector the page parses: {message}"),
         None => format!("invalid locator pattern: {message}"),
     };
     CallError::protocol(ProtocolFailure::InvalidParams, detail)
 }
 
-/// Validates structural bounds, regex syntax (ADR 0081), and regex flags of
-/// `locator` before sending it to a page.
+/// Validates selector syntax (ADR 0085), structural bounds, regex syntax
+/// (ADR 0081), and regex flags of `locator` before sending it to a page.
 ///
 /// # Errors
 ///
-/// `invalid_params` when nesting exceeds [`MAX_DEPTH`], total steps exceed
-/// [`MAX_STEPS`], or a regex carries unsupported or duplicate flags;
+/// `selector_invalid` when a root or nested selector is empty, has an empty
+/// `xpath=` body, uses a `>>` chain, a non-CSS/XPath Playwright selector engine
+/// (`text=`, `role=`, `internal:`, etc.), or a Playwright CSS pseudo-class
+/// extension (`:has-text()`, `:visible`, `:nth-match()`, etc.);
+/// `invalid_params` when both `selector` and `by` are set, nesting exceeds
+/// [`MAX_DEPTH`], total steps exceed [`MAX_STEPS`], or a regex carries
+/// unsupported or duplicate flags;
 /// `pattern_unsupported` when a regex uses syntax outside the `regex` crate's
 /// subset (such as look-around or back-references).
 pub fn validate(locator: LocatorRef<'_>) -> Result<(), CallError> {
@@ -191,26 +199,12 @@ fn selector_invalid(
     )
 }
 
-/// Validates a CSS or XPath selector string against ADR 0085's selector rules,
-/// rejecting Playwright's other selector engines (`text=`, `role=`, `internal:`,
-/// etc.), `>>` chains, and Playwright CSS extensions (`:has-text()`, `:visible`,
-/// `:nth-match()`, etc.) with `selector_invalid`. Valid selector texts are
-/// cached so each distinct selector is validated once per engine (ADR 0140).
+/// Validates a CSS or XPath selector string against ADR 0085's selector rules
+/// via a direct zero-allocation scan, rejecting Playwright's other selector
+/// engines (`text=`, `role=`, `internal:`, etc.), `>>` chains, and Playwright
+/// CSS extensions (`:has-text()`, `:visible`, `:nth-match()`, etc.) with
+/// `selector_invalid`.
 fn validate_selector(selector: &str) -> Result<(), CallError> {
-    let cache = VALIDATED_SELECTORS.get_or_init(|| Mutex::new(HashSet::new()));
-    if cache.lock().contains(selector) {
-        return Ok(());
-    }
-    check_selector_rules(selector)?;
-    let mut guard = cache.lock();
-    if guard.len() >= MAX_CACHED_SELECTORS {
-        guard.clear();
-    }
-    guard.insert(selector.to_owned());
-    Ok(())
-}
-
-fn check_selector_rules(selector: &str) -> Result<(), CallError> {
     let trimmed = selector.trim();
     if trimmed.is_empty() {
         return Err(selector_invalid(
@@ -1200,12 +1194,24 @@ mod tests {
     #[case::quoted_engine_in_attr("[data-expr=\"text=Save >> :has-text(x)\"]")]
     #[case::quoted_single_in_attr("a[title='role=button >> :visible']")]
     #[case::xpath_double_slash("//button[@id='save-btn']")]
+    #[case::xpath_leading_space("  //button[@id='save-btn']")]
     #[case::xpath_parent("..")]
     #[case::xpath_prefix("xpath=//div[text()='Save']")]
+    #[case::xpath_prefix_leading_space(" xpath=//div[text()='Save']")]
     fn validate_accepts_standard_css_and_xpath(#[case] selector: &str) {
         assert!(
             validate(LocatorRef::plain(selector)).is_ok(),
             "expected `{selector}` to be accepted"
         );
+    }
+
+    #[test]
+    fn unparsed_names_xpath_or_css_accurately() {
+        let css = super::unparsed(Some("div["), "syntax error");
+        assert!(css.message().contains("no CSS selector"));
+        let xpath = super::unparsed(Some(" //div["), "invalid xpath");
+        assert!(xpath.message().contains("no XPath expression"));
+        let xpath_prefix = super::unparsed(Some("xpath=//div["), "invalid xpath");
+        assert!(xpath_prefix.message().contains("no XPath expression"));
     }
 }

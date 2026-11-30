@@ -43,11 +43,16 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
     return 0;
   };
 
-  const isXPath = (value) =>
-    typeof value === "string" &&
-    (value.startsWith("//") || value.startsWith("..") || value.startsWith("xpath="));
+  const isXPath = (value) => {
+    if (typeof value !== "string") return false;
+    const trimmed = value.trim();
+    return trimmed.startsWith("//") || trimmed.startsWith("..") || trimmed.startsWith("xpath=");
+  };
 
-  const xpathBody = (value) => (value.startsWith("xpath=") ? value.slice(6) : value);
+  const xpathBody = (value) => {
+    const trimmed = value.trim();
+    return trimmed.startsWith("xpath=") ? trimmed.slice(6) : trimmed;
+  };
 
   const queryXPath = (root, raw) => {
     const expr = xpathBody(raw);

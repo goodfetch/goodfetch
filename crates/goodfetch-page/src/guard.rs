@@ -224,6 +224,14 @@ impl Action {
         }
     }
 
+    /// Whether `action.force` / per-call `force` affects this action.
+    /// `focus` and `blur` take no `force` argument and run immediately without
+    /// actionability checks, so page-level `action.force` never marks them as
+    /// unguarded forced actions (ADR 0085).
+    pub(crate) const fn supports_force(&self) -> bool {
+        !matches!(self, Self::Focus | Self::Blur)
+    }
+
     /// Whether `check.js` itself mutates the page when the target is ready,
     /// so `sent.mark` must run before the first check.
     const fn mutates_in_check(&self) -> bool {
@@ -549,14 +557,16 @@ impl ActionBudget {
 ///
 /// # Cancel safety
 ///
-/// Dropping the future stops sending further input. Direct clicks, direct
-/// presses and the press-and-release burst of a human-like click are sent
-/// as one atomic CDP burst, leaving no key and no button down; multi-step
-/// human-like moves, wheel scrolling or typing stop after the last
-/// acknowledged step (leaving any typed prefix in the field), and dropping
-/// `PressAndHold` between `pointer_down` and `pointer_up` leaves the button
-/// down until the caller or page resets it. An interception listener armed
-/// for a gesture never sent removes itself at the next check, or after 10 s.
+/// Dropping the future stops sending further input. Direct clicks without
+/// `delay`, direct key presses without `delay`, and the press-and-release
+/// burst of a human-like click are sent as one atomic CDP burst, leaving no
+/// key and no button down. Multi-step human-like moves, wheel scrolling,
+/// `PressSequentially`, delayed `Click` and `Press`, `PressAndHold`, and
+/// `DragTo` `.await` between CDP steps (including between Down and Up
+/// events); dropping the future mid-gesture stops after the last acknowledged
+/// step and may leave a typed prefix in the field or a key/button held down
+/// until the caller or page resets it. An interception listener armed for a
+/// gesture never sent removes itself at the next check, or after 10 s.
 pub(crate) async fn act(
     page: &PageDriver,
     request: Request<'_>,
@@ -679,34 +689,20 @@ async fn attempt(
             request.test_id_attribute,
             extras,
         );
-        // Let the bounded slice finish so `check.js` returns its last
-        // observation; once a check has answered, a shorter grace timer beats
-        // `act`'s outer `left + SLICE` timer so a later hang preserves `last`.
-        let check_result = if answered_any {
-            let grace = remaining.saturating_add(CHECK_GRACE);
-            tokio::select! {
-                biased;
-                res = budget.track(turn.check_typed::<_, Seen>(&CHECK_SCRIPT, &argument)) => Some(res),
-                () = sleep_window(clock, progress.as_ref(), grace) => None,
+        let seen = match check_once(
+            &mut turn,
+            &argument,
+            &mut budget,
+            (clock, progress.as_ref(), remaining),
+            &mut answered_any,
+        )
+        .await?
+        {
+            CheckOutcome::Seen(seen) => seen,
+            CheckOutcome::WorldGone => continue,
+            CheckOutcome::TimedOut => {
+                return Err(deadline_error(&request, last, budget.spent()));
             }
-        } else {
-            Some(
-                budget
-                    .track(turn.check_typed::<_, Seen>(&CHECK_SCRIPT, &argument))
-                    .await,
-            )
-        };
-        let Some(check_result) = check_result else {
-            return Err(deadline_error(&request, last, budget.spent()));
-        };
-        let seen = match check_result {
-            Ok(Some(seen)) => {
-                answered_any = true;
-                seen
-            }
-            Ok(None) => return Err(no_value()),
-            Err(Unanswered::WorldGone) => continue,
-            Err(Unanswered::Failed(error)) => return Err(error),
         };
         match seen {
             Seen::Unsupported { accepts, found } => {
@@ -855,6 +851,54 @@ fn target_unsupported(action: &'static str, accepts: String, found: String) -> C
     )
 }
 
+/// Outcome of one guard `check.js` round trip with optional grace timeout.
+pub(super) enum CheckOutcome {
+    /// The check answered with a parsed [`Seen`].
+    Seen(Seen),
+    /// The execution context was destroyed (navigation); retry the loop.
+    WorldGone,
+    /// The grace timer expired before `check.js` answered.
+    TimedOut,
+}
+
+/// Runs one `check.js` check against `turn`, enforcing the grace timer once
+/// `answered` is `true` so a hanging follow-up check preserves the last seen
+/// waiting step.
+pub(super) async fn check_once(
+    turn: &mut Turn,
+    argument: &serde_json::Value,
+    budget: &mut ActionBudget,
+    (clock, progress, remaining): (&Clock, Option<&Progress>, Duration),
+    answered: &mut bool,
+) -> Result<CheckOutcome, CallError> {
+    let check_result = if *answered {
+        let grace = remaining.saturating_add(CHECK_GRACE);
+        tokio::select! {
+            biased;
+            res = budget.track(turn.check_typed::<_, Seen>(&CHECK_SCRIPT, argument)) => Some(res),
+            () = sleep_window(clock, progress, grace) => None,
+        }
+    } else {
+        Some(
+            budget
+                .track(turn.check_typed::<_, Seen>(&CHECK_SCRIPT, argument))
+                .await,
+        )
+    };
+    let Some(check_result) = check_result else {
+        return Ok(CheckOutcome::TimedOut);
+    };
+    match check_result {
+        Ok(Some(seen)) => {
+            *answered = true;
+            Ok(CheckOutcome::Seen(seen))
+        }
+        Ok(None) => Err(no_value()),
+        Err(Unanswered::WorldGone) => Ok(CheckOutcome::WorldGone),
+        Err(Unanswered::Failed(error)) => Err(error),
+    }
+}
+
 /// Builds the deadline-exceeded error for `request` once its window expires.
 fn deadline_error(request: &Request<'_>, last: Seen, spent: Duration) -> CallError {
     let asked = Asked {
@@ -867,11 +911,20 @@ fn deadline_error(request: &Request<'_>, last: Seen, spent: Duration) -> CallErr
 
 /// Lifts a live hiding rule hiding `request`'s target, ignoring a gone world.
 async fn lift_hiding(request: &Request<'_>, turn: &mut Turn) -> Result<(), CallError> {
+    lift_hiding_for(request, request.locator, turn).await
+}
+
+/// Lifts a live hiding rule hiding `locator`, ignoring a gone world.
+async fn lift_hiding_for(
+    request: &Request<'_>,
+    locator: LocatorRef<'_>,
+    turn: &mut Turn,
+) -> Result<(), CallError> {
     match request
         .hiding
         .lift(
             turn,
-            request.locator,
+            locator,
             request.test_id_attribute,
             request.form,
             request.operation,

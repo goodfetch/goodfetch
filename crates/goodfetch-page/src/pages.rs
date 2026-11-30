@@ -54,9 +54,9 @@ use goodfetch_engine::egress::{self, Navigator};
 use goodfetch_engine::hostile_input::check_headers;
 use goodfetch_engine::ledger::{ChargeError, Refusal as LedgerRefusal};
 use goodfetch_engine::response_limits::Limits;
-use goodfetch_engine::run::{limit_not_understood, limit_reached};
+use goodfetch_engine::run::{limit_not_understood, limit_reached, settings_error};
 use goodfetch_engine::run_identity::RunIdentity;
-use goodfetch_engine::settings::RunSettings;
+use goodfetch_engine::settings::{RunSettings, SettingsError};
 use goodfetch_engine::{
     CallContext, CallError, Contribution, Enclose, Guard, Handler, RunOfCall, named,
 };
@@ -91,13 +91,15 @@ use goodfetch_protocol::page::session_pages::{
     self, PageCloseParams, PageClosed, SESSION_ON, SESSION_PAGES, SessionEventName, SessionOnParams,
 };
 use goodfetch_protocol::page::{
-    Acted, FillParams, FormatsParams, FormatsRequest, GotoParams, LOCATOR_FILL, Locator,
-    LocatorBool, Navigated, NewPageParams, PAGE_FORMATS, PAGE_GO_BACK, PAGE_GO_FORWARD, PAGE_GOTO,
-    PAGE_RELOAD, PageFormats, PageId, PageOpened, PageParams, PageResponse, RUN_NEW_PAGE,
-    SessionId, WaitUntil,
+    ACTION_FORCE, Acted, DEFAULT_TEST_ID_ATTRIBUTE, FillParams, FormatsParams, FormatsRequest,
+    GotoParams, LOCATOR_FILL, Locator, LocatorBool, Navigated, NewPageParams, PAGE_FORMATS,
+    PAGE_GO_BACK, PAGE_GO_FORWARD, PAGE_GOTO, PAGE_RELOAD, PageFormats, PageId, PageOpened,
+    PageParams, PageResponse, RUN_NEW_PAGE, SessionId, WaitUntil,
 };
 use goodfetch_protocol::run::RunId;
-use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, SettingsLayer};
+use goodfetch_protocol::settings::{
+    SETTING_INVALID, SettingInvalidDetails, SettingLimit, SettingsLayer,
+};
 use goodfetch_protocol::usage::REQUESTS;
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -1588,14 +1590,16 @@ impl BrowserPages for Opener {
         cosmetic: CosmeticSelectors,
         operation: &'static str,
     ) -> Opening<'a, Result<Option<Value>, CallError>> {
-        /// Borrows the read's object fields and the page's applied cosmetic
-        /// selectors directly into CDP serialization with zero selector clones
-        /// (C2-2).
+        /// Borrows the read's object fields, the page's applied cosmetic
+        /// selectors, and any non-default `locator.test_id_attribute` directly
+        /// into CDP serialization with zero selector clones (C2-2).
         #[derive(Serialize)]
         struct WithCosmetic<'a> {
             #[serde(flatten)]
             argument: &'a Map<String, Value>,
             cosmetic: &'a [String],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            test_id_attribute: Option<&'a str>,
         }
 
         Box::pin(async move {
@@ -1603,12 +1607,16 @@ impl BrowserPages for Opener {
             match (cosmetic, argument) {
                 (CosmeticSelectors::Include, Value::Object(mut fields)) => {
                     fields.remove("cosmetic");
+                    let test_id_attribute = (!fields.contains_key("test_id_attribute")
+                        && page.test_id_attribute.as_ref() != DEFAULT_TEST_ID_ATTRIBUTE)
+                        .then_some(page.test_id_attribute.as_ref());
                     page.life
                         .call(PageEvent::Read, async {
                             let applied = page.owner.hiding().applied().await;
                             let argument = WithCosmetic {
                                 argument: &fields,
                                 cosmetic: &applied,
+                                test_id_attribute,
                             };
                             page.owner
                                 .reads(CdpPage::of(&page.driver))
@@ -2219,7 +2227,11 @@ impl Pages {
             )
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
-        let forced = force.unwrap_or(page.action_force);
+        let forced = if action.supports_force() {
+            resolve_call_force(&page, force, context)?
+        } else {
+            false
+        };
         let outcome = gesture(
             &page,
             operation,
@@ -3273,4 +3285,135 @@ async fn record_consent_pause_accepted(
             page.run.identity.clock().timestamp(),
         )
         .await;
+}
+
+/// Resolves whether a locator action runs under `force` (`action.force`, ADRs
+/// 0023, 0083 and 0085), enforcing any lower-layer lock and preventing a Client
+/// acting for a model from weakening `action.force` to `true` via a per-call
+/// override when the page's resolved layers keep it `false`.
+fn check_call_force(
+    effective: Option<&goodfetch_engine::settings::Effective>,
+    page_action_force: bool,
+    force: Option<bool>,
+    for_model: bool,
+) -> Result<bool, SettingsError> {
+    let Some(requested) = force else {
+        return Ok(page_action_force);
+    };
+    if let Some(effective) = effective
+        && let Some(layer) = effective.locked_by
+        && Value::Bool(requested) != effective.value
+    {
+        let limit = SettingLimit {
+            key: ACTION_FORCE.name.to_owned(),
+            value: effective.value.clone(),
+            layer,
+            origin: None,
+        };
+        return Err(SettingsError::Locked {
+            key: ACTION_FORCE.name.to_owned(),
+            layer: SettingsLayer::Run,
+            fix: format!(
+                "leave `force` out of the call: the `{}` layer locks `{}` to {} for the Run",
+                layer.as_str(),
+                ACTION_FORCE.name,
+                effective.value,
+            ),
+            limit,
+        });
+    }
+    if requested && for_model && !page_action_force {
+        let limit = SettingLimit {
+            key: ACTION_FORCE.name.to_owned(),
+            value: Value::Bool(page_action_force),
+            layer: effective.map_or(SettingsLayer::Default, |eff| eff.layer),
+            origin: effective.and_then(|eff| eff.origin),
+        };
+        return Err(SettingsError::Locked {
+            key: ACTION_FORCE.name.to_owned(),
+            layer: SettingsLayer::Run,
+            fix: format!(
+                "a Client acting for a model never sets `{}` to true via per-call `force`, which weakens the run, unless the layers below already give it: set it in the program's own code, in configuration or in an Operator policy",
+                ACTION_FORCE.name,
+            ),
+            limit,
+        });
+    }
+    Ok(requested)
+}
+
+fn resolve_call_force(
+    page: &OpenPage,
+    force: Option<bool>,
+    context: &CallContext,
+) -> Result<bool, CallError> {
+    let settings = page.run.identity.settings();
+    let effective = settings
+        .as_ref()
+        .and_then(|settings| settings.resolved().effective(&ACTION_FORCE));
+    check_call_force(
+        effective,
+        page.action_force,
+        force,
+        context.surface().acts_for_model(),
+    )
+    .map_err(|error| settings_error(&error, context))
+}
+
+#[cfg(test)]
+mod force_tests {
+    use goodfetch_engine::settings::{Effective, Layers, Policy, Values, resolve};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::page::ACTION_FORCE;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use serde_json::{Value, json};
+
+    use super::check_call_force;
+    use crate::guard::Action;
+
+    fn effective_with_policy(policy_force: bool, locked: bool) -> Effective {
+        let mut policy = Policy::default();
+        let Value::Object(table) = json!({ "action": { "force": policy_force } }) else {
+            unreachable!();
+        };
+        let values = Values::read(SettingsLayer::OperatorPolicy, &table, Product::Collie)
+            .expect("valid operator policy");
+        if locked {
+            policy.lock = values;
+        } else {
+            policy.settings = values;
+        }
+        let layers = Layers {
+            operator_policy: policy,
+            ..Layers::default()
+        };
+        let resolved = resolve(&layers, Product::Collie, Product::Collie).expect("resolve");
+        resolved
+            .effective(&ACTION_FORCE)
+            .expect("action.force effective")
+            .clone()
+    }
+
+    #[test]
+    fn per_call_force_respects_operator_lock_and_model_weakening_guard() {
+        let locked_false = effective_with_policy(false, true);
+        let err = check_call_force(Some(&locked_false), false, Some(true), false).unwrap_err();
+        assert_eq!(err.code(), "setting_locked");
+        assert!(!check_call_force(Some(&locked_false), false, Some(false), false).unwrap());
+
+        let unlocked_false = effective_with_policy(false, false);
+        assert!(check_call_force(Some(&unlocked_false), false, Some(true), false).unwrap());
+        let model_err =
+            check_call_force(Some(&unlocked_false), false, Some(true), true).unwrap_err();
+        assert_eq!(model_err.code(), "setting_locked");
+        assert!(check_call_force(Some(&unlocked_false), true, Some(true), true).unwrap());
+    }
+
+    #[test]
+    fn focus_and_blur_do_not_support_force() {
+        assert!(!Action::Focus.supports_force());
+        assert!(!Action::Blur.supports_force());
+        assert!(Action::ScrollIntoViewIfNeeded.supports_force());
+        assert!(Action::Hover.supports_force());
+    }
 }

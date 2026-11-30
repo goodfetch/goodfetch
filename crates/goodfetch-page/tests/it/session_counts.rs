@@ -816,6 +816,53 @@ fn pool_launch_counts_zero_cache_digests_with_matching_record_and_one_under_ever
     assert_eq!((launches, work.read(Row::CacheDigests)), (1, 1));
 }
 
+/// Foxhound browser-tier pool pages open hidden (`Target.createTarget` with
+/// `hidden: true`) when headless and non-stealth so Chromium skips
+/// `/favicon.ico` fetches, while headful, stealth, and interactive Borrowed
+/// pages stay visible (#2100).
+#[rstest]
+#[case::pool_headless_standard(Browsers::Pool, Map::new(), 3, 3)]
+#[case::pool_headless_identified(Browsers::Pool, session::identified(), 3, 3)]
+#[case::pool_headful(
+    Browsers::Pool,
+    Map::from_iter([("browser".to_owned(), json!({ "headless": false }))]),
+    3,
+    0
+)]
+#[case::pool_stealth_headless(
+    Browsers::Pool,
+    Map::from_iter([
+        (
+            "browser".to_owned(),
+            json!({ "access_mode": "stealth", "headless": true }),
+        ),
+        (
+            "stealth".to_owned(),
+            json!({ "human_input": false, "generated_identity": false }),
+        ),
+        ("egress".to_owned(), json!({ "offline": true })),
+    ]),
+    3,
+    0
+)]
+#[case::interactive_borrowed(Browsers::Borrowed, Map::new(), 1, 0)]
+fn pool_pages_open_hidden_when_headless_non_stealth_and_visible_otherwise(
+    #[case] browsers: Browsers,
+    #[case] settings: Map<String, Value>,
+    #[case] expected_pages: u64,
+    #[case] expected_hidden: u64,
+) {
+    let Counted {
+        pages_opened,
+        hidden_pages,
+        ..
+    } = run_in(browsers, settings, None);
+    assert_eq!(
+        (pages_opened, hidden_pages),
+        (expected_pages, expected_hidden)
+    );
+}
+
 /// A plant adds one browser context per command the browser reads.
 #[test]
 fn a_planted_unit_adds_one_context_a_command() {

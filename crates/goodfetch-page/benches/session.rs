@@ -387,6 +387,9 @@ pub(crate) struct Counted {
     pub(crate) field_rows: BTreeMap<usize, u64>,
     /// The pages the browser opened (`Target.createTarget`), each once.
     pub(crate) pages_opened: u64,
+    /// The non-background pages opened with `Target.createTarget { hidden: true }` (#2100).
+    #[cfg(test)]
+    pub(crate) hidden_pages: u64,
     /// The Sessions the program opened its pages in, each once.
     pub(crate) sessions_opened: u64,
     /// The browser launches the pool started, each once (0 on Borrowed cells).
@@ -1323,6 +1326,8 @@ struct Heard {
     units: Arc<Units>,
     /// The pages it opened, each once.
     pages: Arc<AtomicU64>,
+    /// The non-background pages opened with `hidden: true` (#2100).
+    hidden_pages: Arc<AtomicU64>,
     /// The pool browsers launched, each once.
     launches: Arc<AtomicU64>,
     /// The navigations it was asked for, each once.
@@ -1569,6 +1574,9 @@ async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>) {
                 attachments.background_next = background;
                 if !background {
                     counts.pages.fetch_add(1, Ordering::Relaxed);
+                    if command["params"]["hidden"] == json!(true) {
+                        counts.hidden_pages.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
             let on_background = command["sessionId"]
@@ -2601,6 +2609,8 @@ pub(crate) fn counted(
         field_read_commands: by_fields.iter().map(|(c, (_, n))| (*c, *n)).collect(),
         field_rows: by_fields.into_iter().map(|(c, (r, _))| (c, r)).collect(),
         pages_opened: heard.pages.load(Ordering::Relaxed),
+        #[cfg(test)]
+        hidden_pages: heard.hidden_pages.load(Ordering::Relaxed),
         sessions_opened,
         launches: heard.launches.load(Ordering::Relaxed),
         requests,

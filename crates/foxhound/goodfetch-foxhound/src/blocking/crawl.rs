@@ -12,6 +12,7 @@
 use std::fmt;
 use std::future::IntoFuture as _;
 use std::sync::Arc;
+use std::time::Duration;
 
 use goodfetch_collie_client::{Answer, BoxError, Error, Limits};
 use goodfetch_protocol::foxhound::export::ExportFormat;
@@ -19,6 +20,7 @@ use goodfetch_protocol::foxhound::frontier::{Enqueued, EnqueuedLinks, HttpMethod
 use goodfetch_protocol::foxhound::progress::CrawlRunProgress;
 use goodfetch_protocol::foxhound::rejections::RejectedRecord;
 use goodfetch_protocol::foxhound::report::{CrawlRunReport, RUN_REPORT_SO_FAR, RunReportSoFar};
+use goodfetch_protocol::page::route::UrlMatcher;
 use goodfetch_protocol::run::{RunFinishParams, RunId, RunParams, RunStopParams, Tags};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -439,10 +441,97 @@ impl<P> CrawlContext<P> {
         }
     }
 
+    /// Returns the first kept response of the crawl request's own page whose
+    /// URL matches `url`, in arrival order, waiting under `timeout.wait` for
+    /// one to arrive from the start of the request's navigation (redirects and
+    /// service workers included) until its attempt ends (ADRs 0110 and 0121).
+    /// The response's body is read with `response.body`, raising
+    /// `body_unavailable` naming `fetch.kept_responses.max_size` when it passed
+    /// the cap. On a Label that sets no `fetch.kept_responses.urls`, fails at
+    /// once with `responses_not_kept`. On `http` or `browser_fetch`, escalates
+    /// under `fetch.tier: auto` and fails with `browser_required` under a
+    /// forced tier. Past `timeout`, raises `deadline_exceeded` naming
+    /// `timeout.wait` and the matcher, with a fix naming
+    /// `fetch.kept_responses.urls`. Fails with `attempt_ended` once the attempt
+    /// ends.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn kept_response(&self, url: UrlMatcher) -> KeptResponse {
+        KeptResponse {
+            kept: self.inner.kept_response(url),
+            connection: self.blocking_connection(),
+        }
+    }
+
+    /// Lists the kept responses of the crawl request's own page kept so far,
+    /// optionally filtered by `url`, in arrival order and without waiting
+    /// (ADRs 0110 and 0121). Each response's body is read with `response.body`,
+    /// raising `body_unavailable` naming `fetch.kept_responses.max_size` when
+    /// it passed the cap. On a Label that sets no `fetch.kept_responses.urls`,
+    /// fails at once with `responses_not_kept`. On `http` or `browser_fetch`,
+    /// escalates under `fetch.tier: auto` and fails with `browser_required`
+    /// under a forced tier. Fails with `attempt_ended` once the attempt ends.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::CrawlContext::kept_responses`].
+    pub fn kept_responses(
+        &self,
+        url: Option<UrlMatcher>,
+    ) -> Result<Vec<blocking::Response>, Error> {
+        let responses = self
+            .blocking_connection()
+            .wait(self.inner.kept_responses(url))?;
+        Ok(responses
+            .into_iter()
+            .map(blocking::Response::from_async)
+            .collect())
+    }
+
     /// The attempt's connection, blocking, whose runtime the calls run on
     /// while the handler's thread waits.
     fn blocking_connection(&self) -> blocking::ClientConnection {
         blocking::ClientConnection::from(self.inner.connection().clone())
+    }
+}
+
+/// The wait for one kept response of a blocking handler's attempt
+/// (`crawl_request.kept_response`, ADR 0110), which `send()` sends.
+#[must_use = "a kept_response wait is sent only when `send()` is called"]
+#[derive(Debug)]
+pub struct KeptResponse {
+    kept: crate::KeptResponse,
+    connection: blocking::ClientConnection,
+}
+
+impl KeptResponse {
+    /// How long the wait may take, as [`crate::KeptResponse::timeout`].
+    pub fn timeout(self, duration: Duration) -> Self {
+        Self {
+            kept: self.kept.timeout(duration),
+            ..self
+        }
+    }
+
+    /// Waits with no per-call timeout, as [`crate::KeptResponse::no_timeout`].
+    pub fn no_timeout(self) -> Self {
+        Self {
+            kept: self.kept.no_timeout(),
+            ..self
+        }
+    }
+
+    /// Waits for the kept response and blocks the calling thread until it arrives.
+    ///
+    /// # Errors
+    ///
+    /// As awaiting [`crate::KeptResponse`].
+    pub fn send(self) -> Result<blocking::Response, Error> {
+        self.connection
+            .wait(self.kept.into_future())
+            .map(blocking::Response::from_async)
     }
 }
 

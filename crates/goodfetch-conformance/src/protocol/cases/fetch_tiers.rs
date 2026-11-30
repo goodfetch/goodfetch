@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use super::{Checks, Site};
 use crate::protocol::connection::{Connection, Gone};
 use crate::protocol::foxhound::{CRAWL_REQUEST_HANDLE, CRAWL_START};
-use crate::protocol::target::DEADLINE;
+use crate::protocol::target::{DEADLINE, EngineTarget};
 
 mod bounded;
 pub(super) mod cached;
@@ -67,6 +67,7 @@ pub(crate) enum Case {
     VerifyReportsATamperedBody,
     PartitionClearLeavesTheOthersServed,
     DomainClearLeavesTheOthersServed,
+    DomainErasureDeletesDomainAndSubdomains,
 }
 
 impl Case {
@@ -163,6 +164,9 @@ impl Case {
             "cache-clear-of-a-domain-leaves-the-other-domains-entries-served" => {
                 Some(Self::DomainClearLeavesTheOthersServed)
             }
+            "erasing-a-domain-deletes-its-entries-and-subdomains-and-leaves-no-canary" => {
+                Some(Self::DomainErasureDeletesDomainAndSubdomains)
+            }
             _ => None,
         }
     }
@@ -173,10 +177,11 @@ impl Case {
     pub(super) fn run(
         self,
         connection: &mut Connection,
-        home: Option<&str>,
+        target: &EngineTarget,
         site: &Site,
         checks: &mut Checks,
     ) -> Result<(), Gone> {
+        let home = target.environment.get("GOODFETCH_HOME").map(String::as_str);
         match self {
             Self::HttpTierHandsTheDocumentOnAPage => http_tier(connection, site, checks),
             Self::CutBodiesFailTheirAttempt => edge::cut_bodies(connection, site, checks),
@@ -223,6 +228,9 @@ impl Case {
             }
             Self::DomainClearLeavesTheOthersServed => {
                 upkeep::domain_clear(connection, site, checks)
+            }
+            Self::DomainErasureDeletesDomainAndSubdomains => {
+                upkeep::domain_erasure(connection, target, site, checks)
             }
         }
     }

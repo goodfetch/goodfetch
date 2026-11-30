@@ -36,6 +36,7 @@ use sha2::Sha256;
 use tokio::sync::watch;
 
 use crate::lowest_minor::{self, Opener};
+use crate::response_cache::{ResponseCache, ResponseCacheError};
 use crate::run_key::KeyError;
 use crate::run_state::RunStateError;
 use crate::sqlite_store::{
@@ -129,6 +130,9 @@ pub enum StoreError {
         /// Parse error message.
         message: String,
     },
+    /// Clearing the deleted Saved identity's Response cache partition failed.
+    #[error("could not clear the Saved identity's Response cache partition: {0}")]
+    ResponseCache(#[from] ResponseCacheError),
 }
 
 /// Metadata + opaque secret payload bytes to save into the store.
@@ -251,6 +255,7 @@ pub struct SavedIdentityStore {
     locked_out: Arc<watch::Sender<bool>>,
     changed: Arc<watch::Sender<u64>>,
     owner: Arc<TaskOwner>,
+    response_cache: Option<(ResponseCache, String)>,
 }
 
 impl SavedIdentityStore {
@@ -282,7 +287,36 @@ impl SavedIdentityStore {
             locked_out,
             changed,
             owner,
+            response_cache: None,
         }
+    }
+
+    /// Attaches the Response cache of the same major and the owning `person`
+    /// so deleting or expiring a Saved identity clears its cache partition
+    /// (ADR 0046).
+    #[must_use]
+    pub fn with_response_cache(
+        mut self,
+        response_cache: ResponseCache,
+        person: impl Into<String>,
+    ) -> Self {
+        self.response_cache = Some((response_cache, person.into()));
+        self
+    }
+
+    /// Clears the Response cache partition owned by the deleted Saved identity
+    /// `name`, if a Response cache is attached (ADR 0046). Reserved names that
+    /// never own a Saved identity partition (`public`, `session:*`) are
+    /// ignored; a cache of a format version this engine cannot read keeps its
+    /// entries with a warning.
+    async fn clear_cache_partition(&self, name: &str) -> Result<(), StoreError> {
+        let Some((cache, person)) = &self.response_cache else {
+            return Ok(());
+        };
+        cache
+            .forget_saved_identity(name, Some(person))
+            .await
+            .map_err(StoreError::ResponseCache)
     }
 
     /// Subscribes to store mutations (save, delete, prune) so background
@@ -420,7 +454,9 @@ impl SavedIdentityStore {
     /// # Cancel safety
     ///
     /// Not cancel-safe once the delete transaction is queued: dropping the
-    /// future may still delete expired rows without returning their names.
+    /// future may still delete expired rows without returning their names, and
+    /// dropping it after the delete commits may leave expired identities'
+    /// Response cache partitions un-cleared.
     pub async fn prune_expired(
         &self,
         now: SystemTime,
@@ -463,6 +499,15 @@ impl SavedIdentityStore {
             .await?;
         if !deleted.is_empty() {
             self.notify_changed();
+            for name in &deleted {
+                if let Err(error) = self.clear_cache_partition(name).await {
+                    tracing::warn!(
+                        saved_identity = %name,
+                        %error,
+                        "the expired Saved identity's Response cache partition was not cleared"
+                    );
+                }
+            }
         }
         Ok(deleted)
     }
@@ -593,16 +638,21 @@ impl SavedIdentityStore {
     ///
     /// # Errors
     ///
-    /// [`StoreError`] on SQLite, lock, or format failure.
+    /// [`StoreError`] on SQLite, lock, format, or Response cache failure
+    /// ([`StoreError::ResponseCache`] may be returned after the identity row
+    /// has already been deleted).
     ///
     /// # Cancel safety
     ///
     /// Not cancel-safe once the delete is queued on the writer: dropping the
-    /// future may still delete the row without returning whether it existed.
+    /// future may still delete the row without returning whether it existed,
+    /// and dropping it after the delete commits may leave the deleted
+    /// identity's Response cache partition un-cleared.
     pub async fn delete(&self, name: String) -> Result<bool, StoreError> {
         if !self.exists(&name).await? {
             return Ok(false);
         }
+        let partition = name.clone();
         let deleted = self
             .store
             .write(None, move |file, connection| {
@@ -622,6 +672,7 @@ impl SavedIdentityStore {
             .await?;
         if deleted {
             self.notify_changed();
+            self.clear_cache_partition(&partition).await?;
         }
         Ok(deleted)
     }

@@ -47,6 +47,7 @@ use crate::events::Events;
 use crate::governor::{Filesystem, Governor};
 use crate::ledger::{Charging, Refusal};
 use crate::mask::Scope;
+use crate::response_cache::ResponseCache;
 use crate::run_index::RunIndex;
 use crate::run_key::StoredKey;
 use crate::run_state::install::InstallDatabase;
@@ -122,6 +123,9 @@ pub(super) struct Disk {
     install: Option<Arc<InstallDatabase>>,
     /// The Run index, as this engine opened it.
     index: RunIndex,
+    /// The Response cache, whose entries for a crashed Run discarded at
+    /// Durability `off` are cleared too (ADRs 0001 and 0046).
+    response_cache: ResponseCache,
 }
 
 impl Disk {
@@ -158,11 +162,12 @@ impl Disk {
         };
         let discarded = discard::discard_unclean(
             discarding,
-            self.run_id.as_str(),
+            &self.run_id,
             &self.folder,
             self.vfs.as_deref(),
             self.install.as_ref(),
             durability,
+            &self.response_cache,
         )
         .await
         .map_err(|error| UncleanDiscard {
@@ -573,6 +578,7 @@ impl Registry {
             vfs: self.setup.run_state.vfs.clone(),
             install: self.setup.install.clone(),
             index: self.setup.engine.run_index().clone(),
+            response_cache: self.setup.engine.response_cache().clone(),
         }
     }
 

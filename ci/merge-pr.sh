@@ -464,12 +464,22 @@ read_pull_request() {
 # Pre-lock pre-filter (spec #4185, issue 4196): verifies sign-offs, commit
 # messages, floor-guard, and commit secret scans against the pull request head
 # before acquiring the exclusive merge worktree lock, so pushes that bypassed
-# local hooks fail immediately without stalling the merge queue.
+# local hooks fail immediately without stalling the merge queue. When the pull
+# request modifies `xtask/src/floor_guard/`, `floor-guard` is deferred from
+# `origin/main`'s pre-lock check to the merged gate worktree (where it still
+# runs unconditionally with the PR's updated rules).
 pre_lock_filter() {
-  local check failed=() started_filter
+  local check failed=() started_filter defer_floor_guard=false
   gate="pre-filter"
   started_filter=$(date -u +%s)
+  if [[ -n $(git diff --name-only "origin/$base...$head" -- xtask/src/floor_guard/) ]]; then
+    defer_floor_guard=true
+    echo "Pre-lock pre-filter: deferring \`floor-guard\` to the merged gate worktree because pull request #$number modifies \`xtask/src/floor_guard/\`"
+  fi
   for check in dco commit-messages floor-guard commit-leaks; do
+    if [[ $check == floor-guard && $defer_floor_guard == true ]]; then
+      continue
+    fi
     if ! just "$check" "origin/$base" "$head"; then
       failed+=("$check")
     fi

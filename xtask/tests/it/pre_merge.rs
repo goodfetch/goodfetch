@@ -2289,6 +2289,7 @@ fn pre_merge_wraps_t1_and_t2_in_linux_cgroup_v2_scope_with_12_cores_and_memory_h
     assert!(
         logged.contains("--user")
             && logged.contains("--scope")
+            && logged.contains("--slice=goodfetch-gate.slice")
             && logged.contains("AllowedCPUs=0-11")
             && logged.contains("MemoryAccounting=yes")
             && logged.contains("MemoryHigh=45G"),

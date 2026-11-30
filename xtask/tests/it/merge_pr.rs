@@ -2453,6 +2453,63 @@ fn pre_lock_filter_refuses_bad_commits_before_acquiring_the_merge_lock(#[case] f
     );
 }
 
+/// When a pull request modifies `xtask/src/floor_guard/`, `pre_lock_filter`
+/// defers `floor-guard` from `origin/main`'s older binary to the merged gate
+/// worktree while still running `dco`, `commit-messages`, and `commit-leaks`
+/// before acquiring the lock.
+#[test]
+fn pre_lock_filter_defers_floor_guard_when_pr_modifies_floor_guard_source() {
+    let (workspace, _) = pull_request();
+    workspace.write(
+        "xtask/src/floor_guard/rules.rs",
+        b"// updated floor-guard rule\n",
+    );
+    commit_all(&workspace, "Update floor-guard rule");
+    let head = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    workspace.git(&["update-ref", &format!("refs/pull/{NUMBER}/head"), &head]);
+    let stand_in = stand_ins(&workspace, &head);
+    // Even if origin/main's pre-filter `floor-guard` would fail, it must be
+    // deferred to the merged gate worktree rather than blocking pre-lock.
+    std::fs::write(stand_in.join("prefilter-fails"), "floor-guard\n").unwrap();
+
+    let run = merge(
+        &workspace,
+        &stand_in,
+        &[("GOODFETCH_GATE_MIN_FREE_GB", "0")],
+    );
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout
+            .contains("deferring `floor-guard` to the merged gate worktree"),
+        "expected floor-guard deferral note in stdout:\n{}",
+        run.stdout
+    );
+    assert!(
+        !run.calls
+            .iter()
+            .any(|call| call.starts_with("just floor-guard ")),
+        "pre-lock filter must not run origin/main's `just floor-guard`: {:?}",
+        run.calls
+    );
+    for required in ["dco", "commit-messages", "commit-leaks"] {
+        assert!(
+            run.calls
+                .iter()
+                .any(|call| call == &format!("just {required} origin/main {head}")),
+            "pre-lock filter must still run `{required}`: {:?}",
+            run.calls
+        );
+    }
+    assert!(
+        run.calls
+            .iter()
+            .any(|call| call.starts_with("just pre-merge ")),
+        "merged gate worktree must still run `just pre-merge`: {:?}",
+        run.calls
+    );
+}
+
 /// Gate timing telemetry (`T-A0`, spec #4185, issue 4197): every `ci/merge-pr.sh`
 /// invocation (passed, pre-filter rejected, and failed gate step) writes a
 /// structured JSONL record that `xtask budgets --timings` summarizes across

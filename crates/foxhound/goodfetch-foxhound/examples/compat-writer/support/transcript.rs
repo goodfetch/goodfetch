@@ -2,6 +2,11 @@
 //! messages of a transcript built from the protocol's own types, and the
 //! file that holds one side's, one message per line.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "a synchronous corpus writer that writes files (ADR 0066)"
+)]
+
 use std::path::Path;
 
 use goodfetch_protocol::jsonrpc::{

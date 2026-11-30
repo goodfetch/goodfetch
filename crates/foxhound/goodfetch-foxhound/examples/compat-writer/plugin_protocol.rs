@@ -7,16 +7,9 @@
 //! within it, one it does not have, and one it stops with `$/cancel` past
 //! its deadline, whose late result the Plugin still sends. `xtask compat
 //! write` runs it.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "a synchronous corpus writer that writes files (ADR 0066)"
-)]
-
-#[path = "support/transcript.rs"]
-mod transcript;
+use crate::support::transcript;
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::jsonrpc::{
@@ -44,12 +37,8 @@ const PUT: &str = "sample_store.put";
 /// A method of the sample kind the Plugin does not have.
 const DELETE: &str = "sample_store.delete";
 
-fn main() {
-    let output = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .expect("invariant: xtask compat passes the output folder"),
-    );
+pub(crate) fn run(output_dir: std::path::PathBuf) {
+    let output = output_dir;
     let late = RequestId::Text("put-late".to_owned());
     let fetch = RequestId::Text("fetch-0".to_owned());
     let engine = [

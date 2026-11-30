@@ -11,8 +11,6 @@
     reason = "a synchronous corpus writer that writes files (ADR 0066)"
 )]
 
-use std::path::PathBuf;
-
 use goodfetch_engine::warc::{
     RequestRecord, ResponseRecord, RevisitRecord, TRUNCATED_DISCONNECT, WRITER_VERSION, WarcInfo,
     Writer, sha256_digest,
@@ -25,12 +23,8 @@ const GET_URL: &str = "https://shop.test/book";
 const GET_RESPONSE_ID: &str = "urn:uuid:00000000-0000-4000-8000-000000000003";
 const GET_BODY: &[u8] = b"<!doctype html><h1>Book</h1>";
 
-fn main() {
-    let output = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .expect("invariant: xtask compat passes the output folder"),
-    );
+pub(crate) fn run(output_dir: std::path::PathBuf) {
+    let output = output_dir;
     std::fs::create_dir_all(&output).expect("invariant: output folder is created");
     std::fs::write(
         output.join("recording.warc"),

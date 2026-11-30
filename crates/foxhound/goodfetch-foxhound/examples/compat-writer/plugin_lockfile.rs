@@ -11,17 +11,11 @@
     reason = "a synchronous corpus writer that writes files (ADR 0066)"
 )]
 
-use std::path::PathBuf;
-
 use goodfetch_engine::plugin_lockfile::{read, text};
 use goodfetch_protocol::plugin::lockfile::{LockedPlugin, PluginLockfile};
 
-fn main() {
-    let output = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .expect("invariant: xtask compat passes the output folder"),
-    );
+pub(crate) fn run(output_dir: std::path::PathBuf) {
+    let output = output_dir;
     let mut lockfile = PluginLockfile::empty();
     for plugin in [
         LockedPlugin {

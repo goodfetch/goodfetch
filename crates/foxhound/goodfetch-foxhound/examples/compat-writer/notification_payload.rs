@@ -9,8 +9,6 @@
     reason = "a synchronous corpus writer that writes files (ADR 0066)"
 )]
 
-use std::path::PathBuf;
-
 use goodfetch_notification::message::{EventId, Message};
 use goodfetch_notification::webhook::{Payload, payload};
 use goodfetch_protocol::catalog::Product;
@@ -23,12 +21,8 @@ use url::Url;
 /// ADR 0059's test `Clock` start.
 const START: &str = "2026-01-05T09:00:00Z";
 
-fn main() {
-    let output = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .expect("invariant: xtask compat passes the output folder"),
-    );
+pub(crate) fn run(output_dir: std::path::PathBuf) {
+    let output = output_dir;
     let message = Message {
         event_id: EventId::new("evt_01JDQ8X2Y5").expect("invariant: an event ID"),
         event: NotificationEvent::RUN_FAILED,

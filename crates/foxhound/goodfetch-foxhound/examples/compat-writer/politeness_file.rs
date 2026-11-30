@@ -26,7 +26,7 @@
     reason = "a synchronous corpus writer that builds its runtime, writes files and runs on the test Clock (ADRs 0059 and 0066); its SQL statements are its own, on no Shared path (ADR 0140)"
 )]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
 use goodfetch_engine::clock::Clock;
@@ -48,8 +48,7 @@ use goodfetch_test_client::Hello;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader, Lines};
 
-#[path = "support/site.rs"]
-mod site;
+use crate::support::site;
 
 type Messages = Lines<BufReader<goodfetch_engine::transport::ConnectionReader>>;
 
@@ -273,12 +272,8 @@ fn crawl(run_id: &str, host: &str, politeness: &Value) -> Value {
     })
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let folder = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .ok_or("usage: compat-politeness-file <folder>")?,
-    );
+pub(crate) fn run(output_dir: std::path::PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    let folder = output_dir;
     let identity = Identity {
         product: Product::Foxhound,
         product_version: ProductVersion::parse("0.0.0")?,

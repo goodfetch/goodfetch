@@ -12,7 +12,7 @@
     reason = "a synchronous corpus writer that writes files (ADR 0066)"
 )]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use goodfetch_dataset::{Committing, Datasets, ExportOptions, TABLES, commit, write_export};
 use goodfetch_engine::mask::Masks;
@@ -29,12 +29,8 @@ use serde_json::{Map, Value, json};
 /// ADR 0059's test `Clock` start.
 const START: &str = "2026-01-05T09:00:00Z";
 
-fn main() {
-    let output = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .expect("invariant: xtask compat passes the output folder"),
-    );
+pub(crate) fn run(output_dir: std::path::PathBuf) {
+    let output = output_dir;
     let committed = committed();
     write(&output, &committed);
 }

@@ -7,15 +7,7 @@
 //! exchanges lead epochs with a message a former Lead Daemon would send,
 //! carrying epoch 3, which the other refuses with `lead_epoch_stale`.
 //! `xtask compat write` runs it.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "a synchronous corpus writer that writes files (ADR 0066)"
-)]
-
-#[path = "support/transcript.rs"]
-mod transcript;
-
-use std::path::PathBuf;
+use crate::support::transcript;
 
 use goodfetch_protocol::catalog::{ErrorGroup, Product};
 use goodfetch_protocol::connection::ProductVersion;
@@ -30,12 +22,8 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use transcript::{call, result, to_value, write};
 
-fn main() {
-    let output = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .expect("invariant: xtask compat passes the output folder"),
-    );
+pub(crate) fn run(output_dir: std::path::PathBuf) {
+    let output = output_dir;
     let current = LeadEpoch::new(4);
     let former = LeadEpoch::new(3);
     let connecting = [

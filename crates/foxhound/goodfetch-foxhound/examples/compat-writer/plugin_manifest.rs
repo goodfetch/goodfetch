@@ -12,7 +12,6 @@
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 
 use goodfetch_protocol::plugin::{
     Download, Grant, HookStageName, Limits, MANIFEST_VERSION, ManifestBrowser, ManifestModel,
@@ -21,12 +20,8 @@ use goodfetch_protocol::plugin::{
 };
 use serde_json::json;
 
-fn main() {
-    let output = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .expect("invariant: xtask compat passes the output folder"),
-    );
+pub(crate) fn run(output_dir: std::path::PathBuf) {
+    let output = output_dir;
     for (name, manifest) in [
         ("hook.json", hook()),
         ("model-provider.json", model_provider()),

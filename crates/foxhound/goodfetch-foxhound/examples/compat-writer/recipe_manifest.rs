@@ -8,8 +8,6 @@
     reason = "a synchronous corpus writer that writes files (ADR 0066)"
 )]
 
-use std::path::PathBuf;
-
 use goodfetch_engine::recipe::manifest;
 use goodfetch_engine::settings::Recipe;
 use goodfetch_protocol::catalog::Product;
@@ -57,12 +55,8 @@ product = "foxhound"
 crawl = "catalog.crawl.json"
 "#;
 
-fn main() {
-    let output = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .expect("invariant: xtask compat passes the output folder"),
-    );
+pub(crate) fn run(output_dir: std::path::PathBuf) {
+    let output = output_dir;
     for (name, text) in [
         (RECIPE_MANIFEST_FILE, PROGRAM),
         ("steps.toml", STEPS),

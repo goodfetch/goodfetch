@@ -9,10 +9,7 @@
     reason = "a synchronous corpus writer that writes files (ADR 0066)"
 )]
 
-#[path = "support/settings_corpus.rs"]
-mod settings_corpus;
-
-use std::path::PathBuf;
+use crate::support::settings_corpus;
 
 use goodfetch_engine::settings::operator_policy;
 use goodfetch_protocol::catalog::{Product, Setting, ValueKind};
@@ -34,12 +31,8 @@ fn group_member_key(setting: &Setting) -> bool {
     goodfetch_protocol::setting_scopes::group_member_sets(setting.name)
 }
 
-fn main() {
-    let output = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .expect("invariant: xtask compat passes the output folder"),
-    );
+pub(crate) fn run(output_dir: std::path::PathBuf) {
+    let output = output_dir;
     let mut text = settings_corpus::add_keys(
         settings_corpus::every_key(&[
             ("settings", any_key),

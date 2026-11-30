@@ -9,8 +9,6 @@
     reason = "a synchronous corpus writer that writes files (ADR 0066)"
 )]
 
-use std::path::PathBuf;
-
 use goodfetch_engine::home::Home;
 use goodfetch_engine::installed::InstalledList;
 use goodfetch_protocol::browser_cache::{ArtifactId, ArtifactKind};
@@ -22,12 +20,8 @@ use goodfetch_protocol::point_in_time;
 /// ADR 0059's test `Clock` start.
 const START: &str = "2026-01-05T09:00:00Z";
 
-fn main() {
-    let output = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .expect("invariant: xtask compat passes the output folder"),
-    );
+pub(crate) fn run(output_dir: std::path::PathBuf) {
+    let output = output_dir;
     let scratch = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
     let list = InstalledList::of(&Home::new(scratch.path().to_owned()));
     let start = point_in_time::from_rfc3339(START).expect("invariant: an RFC 3339 time");

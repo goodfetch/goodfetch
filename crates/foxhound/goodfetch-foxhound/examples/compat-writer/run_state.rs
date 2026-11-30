@@ -70,7 +70,7 @@
 )]
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
 use goodfetch_engine::clock::Clock;
@@ -100,8 +100,7 @@ use goodfetch_test_client::Hello;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
-#[path = "support/site.rs"]
-mod site;
+use crate::support::site;
 
 /// How long the site takes to answer, on the paused clock, which passes
 /// once the engine is idle: the crawl's pages arrive after `compat.learned`
@@ -1315,12 +1314,8 @@ fn tiers() -> goodfetch_fetch_tier::FetchTiers {
         .tiers()
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let folder = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .ok_or("usage: compat-run-state <folder>")?,
-    );
+pub(crate) fn run(output_dir: std::path::PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    let folder = output_dir;
     let version = ProductVersion::parse("0.0.0")?;
     let identity = Identity {
         product: Product::Foxhound,

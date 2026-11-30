@@ -88,12 +88,8 @@ fn limits() -> [Limit; 4] {
     ]
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let output = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .expect("invariant: xtask compat passes the output folder"),
-    );
+pub(crate) fn run(output_dir: std::path::PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    let output = output_dir;
     let scratch = tempfile::tempdir()?;
     let path = scratch.path().join("usage-ledger.sqlite");
     let ledger = Ledger::at(path.clone(), None);

@@ -14,7 +14,7 @@
 )]
 
 use goodfetch_protocol::point_in_time;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -280,12 +280,8 @@ fn dependencies(home: &Path) -> Dependencies {
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let folder = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .ok_or("usage: compat-run-index <folder>")?,
-    );
+pub(crate) fn run(output_dir: std::path::PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    let folder = output_dir;
     let version = ProductVersion::parse("0.0.0")?;
     let identity = Identity {
         product: Product::Collie,

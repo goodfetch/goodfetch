@@ -8,8 +8,6 @@
     reason = "a synchronous corpus writer that builds its runtime and writes files (ADR 0066)"
 )]
 
-use std::path::PathBuf;
-
 use goodfetch_engine::browser_cache::{
     BrowserCache, CacheLocation, PinnedArtifact, content_digest,
 };
@@ -24,12 +22,8 @@ use goodfetch_protocol::settings::SettingsLayer;
 /// ADR 0059's test `Clock` start.
 const START: &str = "2026-01-05T09:00:00Z";
 
-fn main() {
-    let output = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .expect("invariant: xtask compat passes the output folder"),
-    );
+pub(crate) fn run(output_dir: std::path::PathBuf) {
+    let output = output_dir;
     let scratch = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
     let cache = BrowserCache::new(
         &CacheLocation::new(scratch.path(), None),

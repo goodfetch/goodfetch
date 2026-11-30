@@ -8,8 +8,6 @@
     reason = "a synchronous corpus writer that writes a file (ADR 0066)"
 )]
 
-use std::path::PathBuf;
-
 use goodfetch_engine::session_bundle::document;
 use goodfetch_protocol::formats::SESSION_EXPORT;
 use goodfetch_protocol::page::proxy::ProxyKind;
@@ -18,12 +16,8 @@ use goodfetch_protocol::session_export::{
     SessionValue, StorageItem,
 };
 
-fn main() {
-    let output = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .expect("invariant: xtask compat passes the output folder"),
-    );
+pub(crate) fn run(output_dir: std::path::PathBuf) {
+    let output = output_dir;
     let export = SessionExport {
         format_version: SESSION_EXPORT.version,
         cookies: vec![

@@ -9,8 +9,6 @@
     reason = "a synchronous corpus writer that builds its runtime and writes files (ADR 0066)"
 )]
 
-use std::path::PathBuf;
-
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
@@ -62,12 +60,8 @@ fn dependencies(home: &std::path::Path) -> Dependencies {
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let folder = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .ok_or("usage: compat-protocol <folder>")?,
-    );
+pub(crate) fn run(output_dir: std::path::PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    let folder = output_dir;
     let identity = Identity {
         product: Product::Collie,
         product_version: ProductVersion::parse("0.0.0")?,

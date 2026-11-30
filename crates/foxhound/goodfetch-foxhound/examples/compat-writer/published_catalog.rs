@@ -9,7 +9,6 @@
 )]
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 use goodfetch_protocol::catalog::PROTOCOL_VERSION;
 use goodfetch_protocol::published_catalog::{
@@ -17,12 +16,8 @@ use goodfetch_protocol::published_catalog::{
 };
 use serde_json::json;
 
-fn main() {
-    let output = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .expect("invariant: xtask compat passes the output folder"),
-    );
+pub(crate) fn run(output_dir: std::path::PathBuf) {
+    let output = output_dir;
     let document = PublishedCatalog {
         format_version: PUBLISHED_CATALOG_VERSION,
         protocol_version: PROTOCOL_VERSION,

@@ -7,16 +7,10 @@
     reason = "a synchronous corpus writer that writes files (ADR 0066)"
 )]
 
-use std::path::PathBuf;
-
 use goodfetch_engine::politeness::store::PolitenessStore;
 
-fn main() {
-    let output = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .expect("invariant: xtask compat passes the output folder"),
-    );
+pub(crate) fn run(output_dir: std::path::PathBuf) {
+    let output = output_dir;
     let mut text = serde_json::to_string_pretty(&PolitenessStore::layout_description())
         .expect("invariant: the Politeness store layout serializes");
     text.push('\n');

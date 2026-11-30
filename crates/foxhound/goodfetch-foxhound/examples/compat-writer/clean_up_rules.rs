@@ -9,8 +9,6 @@
     reason = "a synchronous corpus writer that writes files (ADR 0066)"
 )]
 
-use std::path::PathBuf;
-
 use goodfetch_protocol::clean_up_rules::{
     CleanUpRulesManifest, MANIFEST_FILE, RulesLists, RulesSource,
 };
@@ -43,12 +41,8 @@ const LISTS: [(&str, &str); 4] = [
     ),
 ];
 
-fn main() {
-    let output = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .expect("invariant: xtask compat passes the output folder"),
-    );
+pub(crate) fn run(output_dir: std::path::PathBuf) {
+    let output = output_dir;
     let manifest = CleanUpRulesManifest {
         format_version: CLEAN_UP_RULES.version,
         source: RulesSource::Upstream,

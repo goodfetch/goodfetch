@@ -508,6 +508,7 @@ class AsyncFoxhound(AsyncConnection):
         Raises:
             ClosedError: The Connection is closed.
         """
+        self._connection.ensure_owner("open_crawl_run")
         self._connection.ensure_open("open_crawl_run")
         return AsyncCrawlRunView(self._connection, run_id)
 

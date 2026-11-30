@@ -122,6 +122,10 @@ class RunHost(Streams, Protocol):
         """Sends the raw call `operation`, its params and result as on the wire."""
         ...
 
+    def ensure_owner(self, operation: str | None = None) -> None:
+        """Raises unless the opener's process and event loop make the call."""
+        ...
+
     def reachable(self) -> bool:
         """Whether the Connection can still reach the engine."""
         ...
@@ -377,6 +381,7 @@ class _AsyncHost(Generic[_Id]):
             ClosedError: The Run, the value or a value above it is closed.
             ListenerFailedError: A listener of the value, or above it, threw.
         """
+        self._connection.ensure_owner(operation)
         self.run.ensure_open(operation)
         value = self._value
         if value is not None and value.is_closed():
@@ -503,6 +508,7 @@ class _AsyncHost(Generic[_Id]):
                 "invariant: a Run closes through its own close(), never its host's"
             )
             raise RuntimeError(message)
+        self._connection.ensure_owner(operation)
         waited = False
         while True:
             # What its Run or the value above it closed is closed with it,
@@ -1048,6 +1054,7 @@ class AsyncRun(AsyncRunMembers):
             ClosedError: The Run is closed; nothing is sent.
             RuntimeError: No asyncio or Trio loop runs on this thread.
         """
+        self._connection.ensure_owner(operation)
         self._scope.ensure_open(operation)
         reading = PagedReading(
             read,
@@ -1083,6 +1090,7 @@ class AsyncRun(AsyncRunMembers):
             ListenerFailedError: A listener of the Run, or of a value it
                 opened, threw; it is raised once the Run is closed.
         """
+        self._connection.ensure_owner("run.abort")
         warn_entry("run.abort", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         await self._closing.run(self._close, shield=True)
         self._scope.raise_failures_within(None)

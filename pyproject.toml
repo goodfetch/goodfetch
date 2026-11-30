@@ -39,6 +39,7 @@ dev = [
   "griffelib==2.4.1",
   "hypothesis>=6.170.15",
   "inline-snapshot>=0.36.1",
+  "ipykernel>=7.4.0",
   "mutmut>=3.8.1",
   "mypy>=2.4.0",
   # The spreadsheet library that opens D07's XLSX Export (issue 1679): a Rust

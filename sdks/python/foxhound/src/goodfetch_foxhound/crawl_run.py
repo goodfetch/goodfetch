@@ -1938,6 +1938,7 @@ class CrawlRuns:
             CrawlNotImportableError: `workers > 1` on a Crawl not defined at
                 module level; nothing is sent.
         """
+        self._connection.ensure_owner("crawl.start")
         handler_crawl = (
             None if isinstance(crawl, CrawlDeclaration | CrawlExtraction) else crawl
         )

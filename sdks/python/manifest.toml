@@ -3213,6 +3213,15 @@ form = "runtime"
 [[member]]
 package = "goodfetch_collie_client.connection"
 receiver = "ClientConnection"
+member = "ensure_owner"
+entry = "none"
+reason = "Raises `connection_forked` or `event_loop_mismatch` when another process or event loop calls a value of this Connection (ADRs 0078, 0081)."
+words = ["ensure", "owner"]
+form = "runtime"
+
+[[member]]
+package = "goodfetch_collie_client.connection"
+receiver = "ClientConnection"
 member = "worker_target"
 entry = "none"
 reason = "Describes the engine endpoint (Attached private endpoint, Daemon or remote) that extra worker processes connect to (ADR 0024)."

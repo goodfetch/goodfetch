@@ -2936,6 +2936,24 @@ product = "foxhound"
 status = "active"
 
 [[story]]
+id = 1124
+title = "As a developer in a notebook, I want the async client to run on the notebook's own loop and the sync client on a private thread that works inside a running loop, so that a cell can `await` a crawl (ADRs 0078, 0081; P05)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1125
+title = "As a developer behind a pre-fork server, I want a Connection used in a child process to fail `connection_forked` and a Python value used from another loop or thread to fail `event_loop_mismatch`, each with a `fix`, so that I connect in the child process (ADRs 0078, 0081; P05)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
 id = 1128
 title = "As a developer, I want a call's `timeout`, `limits` and `signal` to bound one request's crawl, so that a slow site cannot hold a request open past my timeout or Limits (ADRs 0080, 0102; P08)."
 milestone = "M2 Client surfaces"

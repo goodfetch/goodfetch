@@ -30,6 +30,7 @@ mod label_declaration;
 mod limits;
 mod live_seeds;
 mod logging;
+mod notebooks_and_forks;
 mod open_crawl_run;
 mod outcomes;
 mod politeness;

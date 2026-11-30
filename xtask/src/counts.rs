@@ -46,7 +46,7 @@ use crate::environment::{CALLGRIND_AT_ONCE_VARIABLE, Environment};
 use crate::output;
 use crate::perf::{self, Figure, Measured};
 use crate::products;
-use crate::register::manifest::{Limit, QualityRegister, Row as RegisterRow, Tier};
+use crate::register::manifest::{Limit, QualityRegister, Row as RegisterRow, Scaling, Tier};
 
 /// A benchmark family: the one target whose run reads every row it counts.
 struct Family {
@@ -179,6 +179,23 @@ enum UnderValgrind {
     Example,
 }
 
+/// Which B3 Valgrind transport cell a figure applies to: `stdio` (`default`
+/// and `log_off`) or `websocket` (`websocket`, `#3629`).
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ValgrindTransport {
+    Stdio,
+    WebSocket,
+}
+
+impl ValgrindTransport {
+    fn matches_cell(self, cell: &str) -> bool {
+        match self {
+            Self::Stdio => cell != "websocket",
+            Self::WebSocket => cell == "websocket",
+        }
+    }
+}
+
 /// A figure read under Valgrind, of one scenario of its family's benchmark.
 #[derive(Clone, Copy)]
 struct ValgrindFigure {
@@ -188,6 +205,8 @@ struct ValgrindFigure {
     figure: Figure,
     /// The `#[bench::…]`, its cell's suffix left out.
     scenario: &'static str,
+    /// Which transport cell(s) this row holds.
+    transport: ValgrindTransport,
 }
 
 const fn message_row(
@@ -205,6 +224,27 @@ const fn message_row(
             target,
             figure,
             scenario,
+            transport: ValgrindTransport::Stdio,
+        })),
+    }
+}
+
+const fn message_row_websocket(
+    name: &'static str,
+    target: &'static str,
+    figure: Figure,
+    scenario: &'static str,
+) -> Row {
+    Row {
+        name,
+        family: "B3",
+        unit: "messages",
+        happens: true,
+        valgrind: Some(UnderValgrind::Benchmark(ValgrindFigure {
+            target,
+            figure,
+            scenario,
+            transport: ValgrindTransport::WebSocket,
         })),
     }
 }
@@ -215,7 +255,7 @@ const LARGE: &str = "large_params";
 
 /// Every row with a counter. Adding one here, with its counter and its
 /// plant in the family's benchmark, is what gives a row its command.
-const ROWS: [Row; 153] = [
+const ROWS: [Row; 159] = [
     Row {
         name: "F1.parses",
         family: "B1",
@@ -754,6 +794,42 @@ const ROWS: [Row; 153] = [
     message_row("E1.bytes_allocated", "heap", Figure::TotalBytes, SMALL),
     message_row(
         "E1.bytes_allocated_large",
+        "heap",
+        Figure::TotalBytes,
+        LARGE,
+    ),
+    message_row_websocket(
+        "E1.instructions.websocket",
+        "instructions",
+        Figure::Instructions,
+        SMALL,
+    ),
+    message_row_websocket(
+        "E1.instructions_large.websocket",
+        "instructions",
+        Figure::Instructions,
+        LARGE,
+    ),
+    message_row_websocket(
+        "E1.allocations.websocket",
+        "heap",
+        Figure::TotalAllocations,
+        SMALL,
+    ),
+    message_row_websocket(
+        "E1.allocations_large.websocket",
+        "heap",
+        Figure::TotalAllocations,
+        LARGE,
+    ),
+    message_row_websocket(
+        "E1.bytes_allocated.websocket",
+        "heap",
+        Figure::TotalBytes,
+        SMALL,
+    ),
+    message_row_websocket(
+        "E1.bytes_allocated_large.websocket",
         "heap",
         Figure::TotalBytes,
         LARGE,
@@ -1452,6 +1528,14 @@ struct Cell {
     units: BTreeMap<String, u64>,
     /// Each row's whole count.
     counts: BTreeMap<String, u64>,
+    /// Optional baseline units `N1` from a shorter point on the same affine
+    /// curve `C(N) = a + b*N`, used with `baseline_counts` to evaluate
+    /// `Scaling::MarginalSlope` as `(C(N2) - C(N1)) / (N2 - N1)`.
+    #[serde(default)]
+    baseline_units: BTreeMap<String, u64>,
+    /// Optional baseline counts `C(N1)` paired with `baseline_units`.
+    #[serde(default)]
+    baseline_counts: BTreeMap<String, u64>,
     /// The files a counting VFS opened, whose syncs it counts: what
     /// `--strace` holds its syncs to.
     #[serde(default)]
@@ -1713,6 +1797,7 @@ fn valgrind_cells(
             units: BTreeMap::from([("messages".to_owned(), benchmark.units)]),
             counts: figures
                 .iter()
+                .filter(|(_, figure)| figure.transport.matches_cell(name))
                 .filter_map(|(row, figure)| {
                     let scenario = read(
                         figure.target,
@@ -1727,6 +1812,8 @@ fn valgrind_cells(
                     Some((row.name.to_owned(), scenario.saturating_sub(empty)))
                 })
                 .collect(),
+            baseline_units: BTreeMap::new(),
+            baseline_counts: BTreeMap::new(),
             vfs_files: Vec::new(),
             setup_syncs: 0,
         })
@@ -2042,94 +2129,144 @@ fn verdict(rows: &[&Row], cells: &[Cell], register: &QualityRegister) -> Result<
     let mut findings = Vec::new();
     for row in rows {
         for cell in cells {
-            let (reg_row, kind) = register
-                .resolve_counted(row.name)
-                .with_context(|| format!("the Quality register has no row {}", row.name))?;
-            let limit = reg_row
-                .limit_for(row.family, &cell.name, kind)
-                .with_context(|| format!("the Quality register has no limit for {}", row.name))?;
-            let (Some(count), Some(units)) = (cell.counts.get(row.name), cell.units.get(row.unit))
-            else {
-                findings.push(Finding::new(
-                    "row-not-counted",
-                    row.name,
-                    format!(
-                        "the cell `{}` printed no count or no {}",
-                        cell.name, row.unit
-                    ),
-                ));
-                continue;
-            };
-            if *units == 0 && !row.happens {
-                if *count == 0 {
-                    output::line(&format!(
-                        "{} [{}]: no {} in this cell",
-                        row.name, cell.name, row.unit
-                    ));
-                } else {
-                    findings.push(Finding::new(
-                        "over-limit",
-                        row.name,
-                        format!(
-                            "{count} with no {} in the cell `{}`, over its limit of {limit}",
-                            row.unit, cell.name
-                        ),
-                    ));
-                }
-                continue;
-            }
-            // A feature off may take the whole outcome away, which is what
-            // its cell shows.
-            if *units == 0 && cell.name != DEFAULT_CELL {
-                output::line(&format!("{} [{}]: no {}", row.name, cell.name, row.unit));
-                continue;
-            }
-            if *units == 0 || (row.happens && *count == 0 && cell.name == DEFAULT_CELL) {
-                findings.push(Finding::new(
-                    "work-not-done",
-                    row.name,
-                    format!(
-                        "the cell `{}` did none of the work it counts: {count} over {units} {}",
-                        cell.name, row.unit
-                    ),
-                ));
-                continue;
-            }
-            let figure = Limit::figure(*count, *units);
-            output::line(&format!(
-                "{} [{}]: {figure} per {}, limit {limit} ({count} over {units})",
-                row.name,
-                cell.name,
-                one_of(row.unit),
-            ));
-            let limit_held = if reg_row.tolerance > 0.0 {
-                limit.with_tolerance(reg_row.tolerance)
-            } else if row.valgrind.is_some()
-                || [
-                    CLEAN_UP_INSTRUCTIONS,
-                    SELECTOR_COMPILATION_INSTRUCTIONS,
-                    GENERIC_SET_INSTRUCTIONS,
-                ]
-                .contains(&row.name)
-            {
-                Limit::from_thousandths(perf::with_valgrind_tolerance(limit.thousandths()))
-            } else {
-                limit
-            };
-            if limit_held.exceeded_by(*count, *units) {
-                findings.push(Finding::new(
-                    "over-limit",
-                    row.name,
-                    format!(
-                        "{figure} per {} in the cell `{}`, over its limit of {limit}",
-                        one_of(row.unit),
-                        cell.name
-                    ),
-                ));
+            if let Some(finding) = verdict_for_cell(row, cell, register)? {
+                findings.push(finding);
             }
         }
     }
     Ok(findings)
+}
+
+/// Evaluates one `(row, cell)` pair against `register`, returning a finding if
+/// the cell fails or is missing counted work.
+fn verdict_for_cell(row: &Row, cell: &Cell, register: &QualityRegister) -> Result<Option<Finding>> {
+    if let Some(UnderValgrind::Benchmark(figure)) = row.valgrind
+        && !figure.transport.matches_cell(&cell.name)
+    {
+        return Ok(None);
+    }
+    let (reg_row, kind) = register
+        .resolve_counted(row.name)
+        .with_context(|| format!("the Quality register has no row {}", row.name))?;
+    let limit = reg_row
+        .limit_for(row.family, &cell.name, kind)
+        .with_context(|| format!("the Quality register has no limit for {}", row.name))?;
+    let (Some(count), Some(units)) = (cell.counts.get(row.name), cell.units.get(row.unit)) else {
+        return Ok(Some(Finding::new(
+            "row-not-counted",
+            row.name,
+            format!(
+                "the cell `{}` printed no count or no {}",
+                cell.name, row.unit
+            ),
+        )));
+    };
+    let affine_slope = affine_marginal_slope(reg_row, row, cell, *count, *units);
+    let (eval_count, eval_units) = match affine_slope {
+        Some((delta_count, delta_units, _, _)) => (delta_count, delta_units),
+        None => (*count, *units),
+    };
+    if eval_units == 0 && !row.happens {
+        if eval_count == 0 {
+            output::line(&format!(
+                "{} [{}]: no {} in this cell",
+                row.name, cell.name, row.unit
+            ));
+            return Ok(None);
+        }
+        return Ok(Some(Finding::new(
+            "over-limit",
+            row.name,
+            format!(
+                "{eval_count} with no {} in the cell `{}`, over its limit of {limit}",
+                row.unit, cell.name
+            ),
+        )));
+    }
+    // A feature off may take the whole outcome away, which is what its cell shows.
+    if eval_units == 0 && cell.name != DEFAULT_CELL {
+        output::line(&format!("{} [{}]: no {}", row.name, cell.name, row.unit));
+        return Ok(None);
+    }
+    if eval_units == 0 || (row.happens && eval_count == 0 && cell.name == DEFAULT_CELL) {
+        return Ok(Some(Finding::new(
+            "work-not-done",
+            row.name,
+            format!(
+                "the cell `{}` did none of the work it counts: {eval_count} over {eval_units} {}",
+                cell.name, row.unit
+            ),
+        )));
+    }
+    let figure = Limit::figure(eval_count, eval_units);
+    match affine_slope {
+        Some((delta_count, delta_units, base_count, base_units)) => {
+            output::line(&format!(
+                "{} [{}]: {figure} per {}, limit {limit} (marginal slope: {delta_count} over {delta_units}, from {base_count}/{base_units} to {count}/{units})",
+                row.name,
+                cell.name,
+                one_of(row.unit),
+            ));
+        }
+        None => {
+            output::line(&format!(
+                "{} [{}]: {figure} per {}, limit {limit} ({eval_count} over {eval_units})",
+                row.name,
+                cell.name,
+                one_of(row.unit),
+            ));
+        }
+    }
+    let limit_held = effective_limit(row, reg_row, limit);
+    if limit_held.exceeded_by(eval_count, eval_units) {
+        return Ok(Some(Finding::new(
+            "over-limit",
+            row.name,
+            format!(
+                "{figure} per {} in the cell `{}`, over its limit of {limit}",
+                one_of(row.unit),
+                cell.name
+            ),
+        )));
+    }
+    Ok(None)
+}
+
+fn affine_marginal_slope(
+    reg_row: &RegisterRow,
+    row: &Row,
+    cell: &Cell,
+    count: u64,
+    units: u64,
+) -> Option<(u64, u64, u64, u64)> {
+    if reg_row.scaling != Scaling::MarginalSlope {
+        return None;
+    }
+    let base_count = *cell.baseline_counts.get(row.name)?;
+    let base_units = *cell.baseline_units.get(row.unit)?;
+    (units > base_units).then_some((
+        count.saturating_sub(base_count),
+        units - base_units,
+        base_count,
+        base_units,
+    ))
+}
+
+fn effective_limit(row: &Row, reg_row: &RegisterRow, limit: Limit) -> Limit {
+    if reg_row.tolerance > 0.0 {
+        limit.with_tolerance(reg_row.tolerance)
+    } else if row.valgrind.is_some()
+        || [
+            CLEAN_UP_INSTRUCTIONS,
+            SELECTOR_COMPILATION_INSTRUCTIONS,
+            GENERIC_SET_INSTRUCTIONS,
+        ]
+        .contains(&row.name)
+    {
+        Limit::from_thousandths(perf::with_valgrind_tolerance(limit.thousandths()))
+    } else {
+        limit
+    }
 }
 
 #[cfg(test)]

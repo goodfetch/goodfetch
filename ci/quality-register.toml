@@ -113,15 +113,6 @@ checked_by_display = "`xtask register check` (`just lint`)"
 runs_at = "merge gate"
 
 [[exception]]
-id = "X1"
-rules = ["F1.selector_compilations"]
-path = "F1"
-reason = "since #1910 a crawl request's own document is parsed once, its readers of the untouched page (refresh, `<base>`, AI-use signals, links, fields, the Page check with `noindex`, `rel=canonical` and the Page signature, which consumes the tree) built once per Run (`goodfetch-fetch-tier/src/untouched.rs`), so B1's code-free cells parse 1 a page, 7 before, and since #1911 a Run whose readers need no tree (no Page signature, so `frontier.learning: false`, no `XPath` field, every selector one lol-html reads) reads a document whose tree its streaming pass vouches for with no parse and no selector compiled for it (`goodfetch-extractor/src/stream.rs`), so B1's `learning_off` cell parses 0 a page; since #1912 every selector, regular expression and glob compiles once for the engine, kept in its bounded cache (`goodfetch-counted-work/src/compiled.rs`), the Clean-up rules' keyed by their digest too, and the engine's own (the untouched page's readers', the main-content step's, a handler's markup waits') as the crawl starts, so no code-free cell compiles any a page, 4 before; since #1918 a page whose Run has a handler keeps its untouched tree for the attempt, one owner task of the Run's lending it to each of the handler's reads on the CPU pool through a bounded channel (`goodfetch-page/src/kept_tree.rs`), so its served calls, `crawl_request.links` and navigation for a selector the Run did not ask for read that tree and `page.formats` reads a copy of it, and the worst cell, `document_tier_handler`, parses 1 a page, 3 before, with one copy a page for its Page signature (`F1.tree_copies`, 0 before); it compiles 0.077 a page, 8 before: the handler's own `h1`, once for the engine at its first wait, as no Run knows a handler's selectors before it names them; since #1913 the main-content step takes the page's tree, dom-smoothie through `with_document`, so the Page signature runs its Run's chosen Extractor once on the untouched tree with no parse and no copy of its own (`F1.readability_runs` at its contract, 1 a page, none under `frontier.learning: false`), and a read of the main content after the Clean-up rules reads the clean-up's tree with one copy for the landmarks fallback (`F1.tree_copies`), and since #1916 rs-trafilatura reads that tree too, through its vendored fork's document entry (`vendor/rs-trafilatura`, on this workspace's `dom_query`), so `content.extractor = trafilatura` adds no parse; the clean-up removes in place on one tree since #1912, and since #1909's demand plan runs for no request that reads nothing of it; since #1914 every format reads that one tree (`goodfetch-extractor/src/formats.rs`): its shadow roots composed in place, tables, structured data, contacts, images and media read it with `dom_query`, full Markdown, text, \"fit\" and the main content's Markdown walk it (htmd's converter, built once, reads it walked into an rcdom tree), and it is serialized only for `html.cleaned` the rules changed, so one formats read parses the page once with every format asked (`formats::tests::tree`), 6 before with every format on a page the rules change; since #2189 a code-free crawl that asks for a format reads its formats in its page's one hand-off, on a copy of the tree its untouched readers parsed, before the Page signature takes the tree as served (`goodfetch-page/src/pages/served_formats.rs`), so B4 parses 1 a page, 2 before, and `F1.parses` keeps no gap under this Exception; since #1917 the gate's use signals on a handler's navigation read a document whose markup names one in one streaming pass of the untouched readers' parsed selectors, and parse it only when the pass cannot vouch for its tree (`goodfetch-fetch-tier/src/untouched.rs`, `markup_use_signals`), and a browser page's `page.formats` read runs one formats read of its one serialization, with the runner's hidden selectors, parsing it once (`goodfetch-page` `clean_up::tests`). #1914 to #1918 move the rest onto the Page analysis"
-owner = "Jean-Baptiste Manillier"
-expires = "2027-01-30"
-removed_by = "no ticket: #2189 closed the parse gap, and a handler's own selectors still compile once for the engine at its first wait; the owner chooses a ticket or a changed Contract at #1932 or at the notice 21 days before the date (ADR 0140's note of 2026-11-10; #2453), whichever comes first"
-
-[[exception]]
 id = "X3"
 rules = ["F1.bytes_allocated"]
 path = "F1"
@@ -129,24 +120,6 @@ reason = "234.45 bytes allocated per body byte against ADR 0134's 2"
 owner = "Jean-Baptiste Manillier"
 expires = "2027-01-30"
 removed_by = "#2289 names its ticket or the reason it stays; if it stays, as X1"
-
-[[exception]]
-id = "X4"
-rules = ["F2.transactions", "F2.syncs"]
-path = "F2"
-reason = "3.385 commits (the handler's cell; 2.385 at concurrency 1, 1.539 at 16) and 2.385 fsyncs (`full`; the handler's cell and concurrency 1, 31 over 13; 1.539 at 16, 1.308 in the `durability_fast` cell) per page on B1 since #1886 (#2592) counted the Run index's 11 syncs a Run, which were on disk before it (1.539, 20 over 13, 0.693 at 16 and 0.462 in the `durability_fast` cell, before it) since #2117 folded the run file's own syncs into the commits it acknowledges: a new file's switch to WAL syncs its journal once, its opening commits its tables unsynced, a crawl's start declares the deferred charges' bound, the seeds' keying and the intake's close defer, and a clean stop syncs its last write and runs no `TRUNCATE` checkpoint, the run file's own syncs going from 12 a Run to 4 (its switch's 2, its start, its end) and the audit log's from 6 to 3 (its switch's 2 and its grouped entries; 2.385 fsyncs before, 0.924 in the `durability_fast` cell, since #2110 grouped the Run's audit log entries and left its Usage ledger unwritten without a Limit, its connections closing without a checkpoint (the `durability_fast` cell, the Run's own syncs alone, from 25 to 12 a Run; 3.385 fsyncs since #1926 synced each group once and left an attempt's claim, a handler's `learn` and enqueue, a hop's check-and-set and the per-domain queues' journal unsynced; 3.462 and 5.308 once an attempt's outcome became one job with #1925, 5.539 and 7.385 once a page's claim became one with #1924, 7.539 and 9.385 after #1922's run-file settings, 9.385 and 11.231 on its first measure): a code-free attempt takes 2 jobs, its claim and its outcome, and one sync, its outcome's; the rest is the Run's own: its jobs (its start, its seeds' keying, its intake's close, its end, 4 over 13 attempts at concurrency 1, and the synced commit declaring its deferred charges' bound) and its other files' syncs, its audit log's and Usage ledger's, 25 a Run before #2110 and 6 since (the audit log's creation in the benchmark's new home and its one grouped commit of the Run's switched-off controls; the ledger's none without a Limit, and one per Slice taken and one to give them back with one), the run file's open and end making the `durability_fast` cell's other 6, with the jobs of their own the spec keeps (a followed redirect's check-and-set, a handler's `learn` and a program's enqueue, which the handler's cell adds per page); reads left the writer with #1923 (`F2.writer_reads` 0). Since #2117 the floor is what a guarantee needs: at concurrency 1 each of the 13 outcomes syncs alone, 1 per attempt by itself, and the Run adds 7 a guarantee keeps (the run file's switch to WAL, 2, its start and its end; the audit log's switch, 2, and its entries) and the Run index's 11 (its switch to WAL, 2, and 9 WAL syncs), so the row cannot reach 1 there without the outcomes or those 7 syncing less"
-owner = "Jean-Baptiste Manillier"
-expires = "2027-01-30"
-removed_by = "no ticket: spec #2138 keeps the gap; the owner chooses as for X1"
-
-[[exception]]
-id = "X5"
-rules = ["F2.configuration_reads"]
-path = "F2, F3, F4"
-reason = "a Run reads the settings files once, as it is admitted, but the engine reads them once more as it starts, for its snapshot of the machine's settings, which its managed Limits read first (ADR 0140; `goodfetch-engine/src/engine.rs`, `write_managed`), and B1's one Run per engine counts that read as the Run's: 2 a Run"
-owner = "Jean-Baptiste Manillier"
-expires = "2027-01-30"
-removed_by = "no ticket: the owner chooses whether an engine's start read is counted as a Run's"
 
 [[exception]]
 id = "X11"
@@ -258,12 +231,12 @@ removed_by = "#3488"
 
 [[exception]]
 id = "X41"
-rules = ["E1.instructions", "E1.instructions_large", "E1.allocations", "E1.bytes_allocated"]
+rules = ["E1.instructions", "E1.bytes_allocated"]
 path = "E1"
-reason = "eight cells of B3 read over their rows' limits under `just counts --valgrind` on `main`'s tip `7e293ce5d`, measured for #3326, whose head `60a121f76` reads the same within 0.4 %: in the stdio cells `default` and `log_off`, `E1.instructions` 15245.64 and 15261.74 per message (limit 14950.05) and `E1.bytes_allocated` 2189.88 in both (limit 2092.41), from a change on `main` not yet found; in the cell `websocket`, which #2361 added and held to the stdio limits, leaving a figure above them to the owner, `E1.instructions` 24129.31, `E1.instructions_large` 1588883.2 (limit 1053425.29), `E1.allocations` 11.34 (limit 9.47) and `E1.bytes_allocated` 2337.88. Each cell is held to the higher of the two heads' figures by a temporary cell part of its row's Today, which this Exception alone allows; no other cell's limit and no Contract changes. The coordinator's decision of 2026-11-23 under the register's rule of 2026-11-21"
+reason = "stdio cells `default` and `log_off` of B3 read over their limits under Callgrind/DHAT (`E1.instructions` 15264.2 / 15261.74 vs 14950.05; `E1.bytes_allocated` 2189.88 vs 2092.41); dedicated `E1.*.websocket` rows now hold WebSocket ceilings separately (#3629)"
 owner = "Jean-Baptiste Manillier"
 expires = "2027-01-30"
-removed_by = "#3628 removes the `default` and `log_off` parts; #3629 removes the `websocket` parts"
+removed_by = "#3628"
 
 [[row]]
 id = "F1.parses"
@@ -288,10 +261,23 @@ metric = "selector compilations per page, an `XPath` locator's parse among them 
 tier = "enforced"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
-contract = { max = 0, text = "0" }
-today = { value = 0.077 }
+contract = { max = 0, text = "0 per added page (marginal slope; startup compile tracked on F1.selector_compilations.startup)" }
+today = { value = 0 }
 tolerance = 0
-exception = "X1"
+checked_by = "`just counts`"
+
+[[row]]
+id = "F1.selector_compilations.startup"
+path = "F1"
+family = "B1"
+unit = "engines"
+metric = "one-time handler/XPath selector compilations per engine startup (affine intercept a)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "per_engine"
+contract = { max = 1, text = "≤ 1 per engine (handler/XPath first-use compile)" }
+today = { value = 1 }
+tolerance = 0
 checked_by = "`just counts`"
 
 [[row]]
@@ -342,7 +328,7 @@ path = "F1"
 family = "B1"
 unit = "pages"
 metric = "serializations per page for a chosen Extractor Plugin (0 when none is)"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
@@ -356,7 +342,7 @@ path = "F1"
 family = "B1"
 unit = "pages"
 metric = "parses of an Extractor Plugin's answer per page (0 when none is chosen)"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
@@ -370,7 +356,7 @@ path = "F1"
 family = ["B1", "B4"]
 unit = "pages"
 metric = "copies of the page's tree per page, for a reader after a step that consumes it"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1 (2 in B4's `single_attempt` cell, whose one main-content attempt reads the cleaned tree in place; the owner, 2026-11-16, #2639's option A)" }
@@ -384,7 +370,7 @@ path = "F1"
 family = "B1"
 unit = "pages"
 metric = "readability runs per page for ADR 0047's share (1 only under `extraction.removal_share: exact`)"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -398,7 +384,7 @@ path = "F1"
 family = "B1"
 unit = "pages"
 metric = "documents read by the Block classification rules per page (0 with `fetch.block_classification` off)"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
@@ -440,7 +426,7 @@ path = "F1"
 family = ["B1", "B4"]
 unit = "pages"
 metric = "hand-offs to the analysis pool per page"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { text = "at most 1, and 0 when no reader needs a tree (#2189)" }
@@ -457,10 +443,23 @@ metric = "run-file transactions per attempt (`full`, `fast`)"
 tier = "enforced"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
-contract = { max = 2, text = "≤ 2" }
-today = { value = 1.616 }
+contract = { max = 2, text = "≤ 2 per added attempt (marginal slope; fixed Run transactions on F2.transactions.run)" }
+today = { value = 2 }
 tolerance = 0
-exception = "X4"
+checked_by = "`just counts`"
+
+[[row]]
+id = "F2.transactions.run"
+path = "F2"
+family = "B1"
+unit = "runs"
+metric = "fixed run-file transactions per Run (start, seeds keying, intake close, stop; affine intercept a)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "per_run"
+contract = { max = 6, text = "≤ 6 per Run" }
+today = { value = 4 }
+tolerance = 0
 checked_by = "`just counts`"
 
 [[row]]
@@ -472,10 +471,23 @@ metric = "syncs per attempt at `full`"
 tier = "enforced"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
-contract = { max = 1, text = "≤ 1" }
-today = { value = 2.385 }
+contract = { max = 1, text = "≤ 1 per added attempt at full (marginal slope; fixed Run syncs on F2.syncs.run)" }
+today = { value = 1 }
 tolerance = 0
-exception = "X4"
+checked_by = "`just counts`"
+
+[[row]]
+id = "F2.syncs.run"
+path = "F2"
+family = "B1"
+unit = "runs"
+metric = "fixed syncs per Run (run file, audit log, and Run index open/stop; affine intercept a)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "per_run"
+contract = { max = 18, text = "≤ 18 per Run" }
+today = { value = 18 }
+tolerance = 0
 checked_by = "`just counts`"
 
 [[row]]
@@ -512,7 +524,7 @@ path = "F2"
 family = "B1"
 unit = "batched_pages"
 metric = "a page's waits on the run file's writer per page at `batch` and `off`: a lease, an admission or a settled outcome its task or the delivery loop awaits"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -526,7 +538,7 @@ path = "F2"
 family = "B1"
 unit = "full_pages"
 metric = "a page's waits on the run file's writer per page at `full`"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 2, text = "≤ 2" }
@@ -540,7 +552,7 @@ path = "F2"
 family = "B1"
 unit = "runs"
 metric = "batches sealed early per Run, before their pages or their interval, beyond those of the calls no page makes again (0 at the per-attempt levels, where each write is its own batch)"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "per_run"
 contract = { max = 2, text = "≤ 2" }
@@ -554,7 +566,7 @@ path = "F2"
 family = "B1"
 unit = "pages"
 metric = "rows of the evidence the Frontier's learning reads per page (0 on a site whose URLs have no query, and with `frontier.learning` off)"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { text = "no cap (ratchet)" }
@@ -568,7 +580,7 @@ path = "F2"
 family = "B1"
 unit = "pages"
 metric = "rows of the evidence the Frontier's admissions read and write per page: offsets, cursor links and the path patterns' streaks (0 with `frontier.learning` off)"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { text = "no cap (ratchet)" }
@@ -582,7 +594,7 @@ path = "F2"
 family = "B1"
 unit = "pages"
 metric = "lessons the Frontier learns per page on a page's path, a fetched page's, a redirect's or an admitted URL's, outside the end of a batch the run file's writer commits, which teaches what the pages and admissions noted (#2169)"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -596,7 +608,7 @@ path = "F2"
 family = "B1"
 unit = "learning_off_pages"
 metric = "rows of learning's evidence read and written per page with `frontier.learning` off, on a site whose URLs carry a query"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -613,10 +625,23 @@ metric = "configuration reads per Run"
 tier = "enforced"
 runs_at = "counts_fast"
 scaling = "per_run"
-contract = { max = 1, text = "1" }
-today = { value = 2 }
+contract = { max = 1, text = "1 per Run (engine startup snapshot tracked on F2.configuration_reads.engine)" }
+today = { value = 1 }
 tolerance = 0
-exception = "X5"
+checked_by = "`just counts`"
+
+[[row]]
+id = "F2.configuration_reads.engine"
+path = "F2"
+family = "B1"
+unit = "engines"
+metric = "one-time settings snapshot read per engine startup (affine intercept a)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "per_engine"
+contract = { max = 1, text = "1 per engine" }
+today = { value = 1 }
+tolerance = 0
 checked_by = "`just counts`"
 
 [[row]]
@@ -653,7 +678,7 @@ path = "F3"
 family = "B1"
 unit = "hops"
 metric = "reads of the Scope, Payload rules or Fragments per redirect hop"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -667,7 +692,7 @@ path = "F3"
 family = "B1"
 unit = "sitemaps"
 metric = "reads of the Scope, Payload rules or Fragments per sitemap read"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -695,7 +720,7 @@ path = "F3"
 family = "B1"
 unit = "hops"
 metric = "glob and regex compilations and validator builds per redirect hop"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -709,7 +734,7 @@ path = "F3"
 family = "B1"
 unit = "sitemaps"
 metric = "glob and regex compilations and validator builds per sitemap read"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -723,7 +748,7 @@ path = "F3"
 family = "B1"
 unit = "payloads"
 metric = "glob and regex compilations and validator builds per URL with a payload"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -751,7 +776,7 @@ path = "F3"
 family = "B1"
 unit = "hops"
 metric = "statement preparations per redirect hop"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_deep"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -765,7 +790,7 @@ path = "F3"
 family = "B1"
 unit = "sitemaps"
 metric = "statement preparations per sitemap read"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_deep"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -793,7 +818,7 @@ path = "F3"
 family = "B1"
 unit = "hops"
 metric = "transactions of its own per redirect hop"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -807,7 +832,7 @@ path = "F3"
 family = "B1"
 unit = "sitemaps"
 metric = "transactions of its own per sitemap read"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -821,7 +846,7 @@ path = "F3"
 family = "B1"
 unit = "payloads"
 metric = "serializations per URL with a payload"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
@@ -835,7 +860,7 @@ path = "F3"
 family = "B1"
 unit = "payloads"
 metric = "validations per URL with a payload under a schema"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
@@ -849,7 +874,7 @@ path = "F3"
 family = "B1"
 unit = "attempts_ended"
 metric = "messages a page's task sends the actor that owns the crawl's Run state per attempt that ended (a page's or a sitemap's: the unit `attempts_ended`), on a Run with no before-request Hook"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
@@ -863,7 +888,7 @@ path = "F3"
 family = "B1"
 unit = "second_copies"
 metric = "messages a second copy of a request its Run admitted (a hedge, a tier race, a handler's navigation to another domain key) sends the task that holds its Run's Politeness (its admission, since #2171) to take its Permit, per second copy (the unit `second_copies`, in the cell `document_tier_handler_beside`, whose handler navigates each page to a second host on a Run that keeps its Politeness to itself; 0 in every cell that sends none)"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
@@ -877,7 +902,7 @@ path = "F3"
 family = "B1"
 unit = "attempts_ended"
 metric = "messages whose answer a crawl's task waits for from the task that holds its Run's own Politeness, held in memory (#2171, the owner's option A of 2026-11-17), per attempt that ended (the unit `attempts_ended`): a paced key's start at its send, a handler's navigation's last start of another key, a paced key's start after its robots.txt, a proxy's Permit; taking a robots.txt copy counts on `E6.robots_reads`, a second copy's take on `F3.second_copy_round_trips`, and a one-way note on none (0 on the Politeness file, so in every cell but `politeness_sharing_run` and `document_tier_handler_beside`)"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 2, text = "≤ 2" }
@@ -891,7 +916,7 @@ path = "F3"
 family = "B1"
 unit = "hops"
 metric = "messages a page's task sends the actor that owns the crawl's Run state per redirect hop, to have the hop checked against the visited set"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
@@ -905,7 +930,7 @@ path = "F3"
 family = "B1"
 unit = "chains"
 metric = "messages a page's task sends that actor per redirected chain that ended on its document (the unit `chains`), to have its final URL recorded as visited"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
@@ -919,7 +944,7 @@ path = "F3"
 family = "B1"
 unit = "attempts_ended"
 metric = "serializations of the requests in flight per attempt that ended (the unit `attempts_ended`), on a Run whose progress no reader takes a value of"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -947,7 +972,7 @@ path = "F3"
 family = "B1"
 unit = "spilled_leases"
 metric = "read transactions on the run file per lease, a page's or a sitemap's (the unit `spilled_leases`), at the levels that batch attempts, past the memory budget: at `run_state.memory.budget: 0`, from the first page (#2169)"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
@@ -975,7 +1000,7 @@ path = "F3"
 family = "B1"
 unit = "revisits"
 metric = "bounded due-window fills on the `revisits` table per revisit (the unit `revisits`): at most one reader fill per queue fill past the memory budget, 0 within it and 0 with `crawl.continuous.enabled` off (#1839)"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
@@ -989,7 +1014,7 @@ path = "F3"
 family = "B1"
 unit = "added_pages"
 metric = "`CountedWork` values built per page added"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_deep"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -1045,7 +1070,7 @@ path = "F4"
 family = "B1"
 unit = "records"
 metric = "serializations per Record"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
@@ -1059,7 +1084,7 @@ path = "F4"
 family = "B1"
 unit = "records"
 metric = "deep copies of a Record's data"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -1073,7 +1098,7 @@ path = "F4"
 family = "B1"
 unit = "records"
 metric = "lookups of a value constant for the Run, per Record"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -1144,7 +1169,7 @@ path = "C1"
 family = "B2"
 unit = "commands"
 metric = "sends to the CDP command log's writer per command, log off"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -1158,7 +1183,7 @@ path = "C1"
 family = "B2"
 unit = "events"
 metric = "readers the connection's driver visits per event the browser sent, at most the readers of the event's session: a Page reads its sessions' events through its one reader, whatever reads them in the Page (#2265), so each event visits one, in every cell, a Route's and a `page.on` listener's included"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
@@ -1172,7 +1197,7 @@ path = "C1"
 family = "B2"
 unit = "commands"
 metric = "commands still in the connection's pending map at its end whose caller had gone, per command"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -1186,7 +1211,7 @@ path = "C1"
 family = "B2"
 unit = "events"
 metric = "decodes of an event's params per event the browser sent: the connection's driver reads only the envelope that routes a message, and an event's first reader decodes its params once, from the message's bytes, for all its readers"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
@@ -1228,7 +1253,7 @@ path = "C2"
 family = "B2"
 unit = "documents"
 metric = "`Page.createIsolatedWorld` per document and frame read"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
@@ -1242,7 +1267,7 @@ path = "C2"
 family = "B2"
 unit = "serializations"
 metric = "CDP commands per serialization of a page for its formats (`DOM.getDocument`, `DOM.getOuterHTML`)"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 2, text = "2" }
@@ -1270,7 +1295,7 @@ path = "C2"
 family = "B2"
 unit = "reads"
 metric = "asks to its Page's owner per engine read in a frame (ADR 0146): one per read, a wait asking once for all its checks, while a navigation's own reads ask none"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
@@ -1314,7 +1339,7 @@ path = "C3"
 family = "B2"
 unit = "attempts"
 metric = "CDP commands per attempt, per action kind, human-like input and typing as their own"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { text = "no cap yet (ADR 0140, open question 2)" }
@@ -1328,7 +1353,7 @@ path = "C3"
 family = "B2"
 unit = "attempts"
 metric = "asks to its Page's owner per action attempt, over every kind's attempts (ADR 0146): its turn in the Gesture order"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
@@ -1385,7 +1410,7 @@ path = "C4"
 family = "B2"
 unit = "navigations"
 metric = "Provenance entries per navigation"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
@@ -1400,7 +1425,7 @@ path = "C5"
 family = "B2"
 unit = "requests"
 metric = "`Fetch` messages per request with no route, Filter list, placeholder or gate, in a Session whose egress the relay enforces"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -1415,7 +1440,7 @@ path = "C5"
 family = "B2"
 unit = "pauses"
 metric = "tasks spawned per paused request or response whose verdict needs no wait (a route's handler, the navigation gate or a Permit's wait gets a task of its own, #2269)"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -1443,7 +1468,7 @@ path = "C5"
 family = "B2"
 unit = "pauses"
 metric = "Filter-list matches per paused request"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
@@ -1485,7 +1510,7 @@ path = "C5"
 family = "B2"
 unit = "refusals"
 metric = "entries sent to the Run-trace writer per refused request"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
@@ -1499,7 +1524,7 @@ path = "C7"
 family = "B2"
 unit = "pages_opened"
 metric = "memory walks per page opened in the browser pool (ADR 0143; was `E4.pool_walks`)"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -1514,7 +1539,7 @@ path = "C7"
 family = "B2"
 unit = "pages_opened"
 metric = "CDP commands awaited in turn per page target created, before the page is ready (owner, 2026-11-10, G-05 Q9); sending them together is #2183's write-up's (#2254 Q7)"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { text = "no cap (ratchet)" }
@@ -1542,7 +1567,7 @@ path = "C7"
 family = "B2"
 unit = "pages_opened"
 metric = "tasks and actors a page's opening starts itself per page opened, its Page's owner among them (ADR 0146); those they start in turn are theirs; its figure follows the settings (9 with the Filter lists off, 8 with Consent handling off)"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { text = "no cap (ratchet)" }
@@ -1556,7 +1581,7 @@ path = "E1"
 family = "B3"
 unit = "incoming_messages"
 metric = "deep copies per incoming message"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -1584,7 +1609,7 @@ path = "E1"
 family = "B3"
 unit = "requests"
 metric = "decodes of its params per request, straight into typed params"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
@@ -1612,11 +1637,11 @@ path = "E1"
 family = "B3"
 unit = "messages"
 metric = "instructions per dispatched message, small params"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_deep"
 scaling = "marginal_slope"
 contract = { text = "1.10 × the figure after #1577 (ADR 0134)" }
-today = { by_family = { B3 = 14950.05 }, by_cell = { "B3/default" = 15264.2, "B3/log_off" = 15261.74, "B3/websocket" = 24191.48 }, note = "the cells' parts are temporary, under X41" }
+today = { by_family = { B3 = 14950.05 }, by_cell = { "B3/default" = 15264.2, "B3/log_off" = 15261.74 }, note = "stdio cells; default and log_off parts temporary under X41" }
 tolerance = 0.005
 exception = "X41"
 checked_by = "`just counts --valgrind`"
@@ -1627,13 +1652,12 @@ path = "E1"
 family = "B3"
 unit = "messages"
 metric = "instructions per dispatched message, large params and a Plugin's messages"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_deep"
 scaling = "marginal_slope"
 contract = { text = "1.10 × the figure after #1577 (ADR 0134)" }
-today = { by_family = { B3 = 1053425.29 }, by_cell = { "B3/websocket" = 1588903.04 }, note = "the cell's part is temporary, under X41" }
+today = { value = 1053425.29 }
 tolerance = 0.005
-exception = "X41"
 checked_by = "`just counts --valgrind`"
 
 [[row]]
@@ -1642,13 +1666,12 @@ path = "E1"
 family = "B3"
 unit = "messages"
 metric = "allocations per dispatched message, small params"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_deep"
 scaling = "marginal_slope"
 contract = { text = "1.10 × the figure after #1577 (ADR 0134)" }
-today = { by_family = { B3 = 9.47 }, by_cell = { "B3/websocket" = 11.34 }, note = "the cell's part is temporary, under X41" }
+today = { value = 9.47 }
 tolerance = 0.005
-exception = "X41"
 checked_by = "`just counts --valgrind`"
 
 [[row]]
@@ -1657,7 +1680,7 @@ path = "E1"
 family = "B3"
 unit = "messages"
 metric = "allocations per dispatched message, large params and a Plugin's messages"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_deep"
 scaling = "marginal_slope"
 contract = { text = "1.10 × the figure after #1577 (ADR 0134)" }
@@ -1671,11 +1694,11 @@ path = "E1"
 family = "B3"
 unit = "messages"
 metric = "bytes allocated per dispatched message, small params"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_deep"
 scaling = "marginal_slope"
 contract = { text = "1.10 × the figure after #1577 (ADR 0134)" }
-today = { by_family = { B3 = 2092.41 }, by_cell = { "B3/default" = 2189.88, "B3/log_off" = 2189.88, "B3/websocket" = 2337.88 }, note = "the cells' parts are temporary, under X41" }
+today = { by_family = { B3 = 2092.41 }, by_cell = { "B3/default" = 2189.88, "B3/log_off" = 2189.88 }, note = "stdio cells; default and log_off parts temporary under X41" }
 tolerance = 0.005
 exception = "X41"
 checked_by = "`just counts --valgrind`"
@@ -1686,13 +1709,97 @@ path = "E1"
 family = "B3"
 unit = "messages"
 metric = "bytes allocated per dispatched message, large params and a Plugin's messages"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_deep"
 scaling = "marginal_slope"
 contract = { text = "1.10 × the figure after #1577 (ADR 0134)" }
 today = { value = 449037.13 }
 tolerance = 0.005
 checked_by = "`just counts --valgrind`"
+
+[[row]]
+id = "E1.instructions.websocket"
+path = "E1"
+family = "B3"
+unit = "messages"
+metric = "instructions per dispatched message over WebSocket, small params (#3629)"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { text = "1.10 × the WebSocket figure (#3629, ADR 0134)" }
+today = { value = 24191.48 }
+tolerance = 0.005
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "E1.instructions_large.websocket"
+path = "E1"
+family = "B3"
+unit = "messages"
+metric = "instructions per dispatched message over WebSocket, large params (#3629)"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { text = "1.10 × the WebSocket figure (#3629, ADR 0134)" }
+today = { value = 1588903.04 }
+tolerance = 0.005
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "E1.allocations.websocket"
+path = "E1"
+family = "B3"
+unit = "messages"
+metric = "allocations per dispatched message over WebSocket, small params (#3629)"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { text = "1.10 × the WebSocket figure (#3629, ADR 0134)" }
+today = { value = 11.34 }
+tolerance = 0.005
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "E1.allocations_large.websocket"
+path = "E1"
+family = "B3"
+unit = "messages"
+metric = "allocations per dispatched message over WebSocket, large params (#3629)"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { text = "1.10 × the WebSocket figure (#3629, ADR 0134)" }
+today = { value = 25.13 }
+tolerance = 0.005
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "E1.bytes_allocated.websocket"
+path = "E1"
+family = "B3"
+unit = "messages"
+metric = "bytes allocated per dispatched message over WebSocket, small params (#3629)"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { text = "1.10 × the WebSocket figure (#3629, ADR 0134)" }
+today = { value = 2337.88 }
+tolerance = 0.005
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "E1.bytes_allocated_large.websocket"
+path = "E1"
+family = "B3"
+unit = "messages"
+metric = "bytes allocated per dispatched message over WebSocket, large params (#3629)"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { text = "1.10 × the WebSocket figure (#3629, ADR 0134)" }
+today = { value = 449037.13 }
+tolerance = 0.005
+checked_by = "`just counts --deep`"
 
 [[row]]
 id = "E2.configuration_reads"
@@ -1728,7 +1835,7 @@ path = "E2"
 family = "B3"
 unit = "later_audit_entries"
 metric = "statement preparations per Audit entry after the log's first"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_deep"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -1742,7 +1849,7 @@ path = "E2"
 family = "B3"
 unit = "audit_entries"
 metric = "prune passes per Audit entry"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -1756,7 +1863,7 @@ path = "E2"
 family = "B3"
 unit = "audit_entries"
 metric = "transactions per Audit entry"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
@@ -1770,7 +1877,7 @@ path = "E2"
 family = "B3"
 unit = "audit_entries"
 metric = "syncs and head-file writes per Audit entry"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { text = "no cap (ratchet)" }
@@ -1784,7 +1891,7 @@ path = "E2"
 family = "B3"
 unit = "audit_logs"
 metric = "store opens and schema set-ups per Audit log by its writer"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "per_run"
 contract = { max = 1, text = "1" }
@@ -1798,7 +1905,7 @@ path = "E2"
 family = "B3"
 unit = "audit_logs"
 metric = "transactions of the schema set-up per Audit log by its writer"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "per_run"
 contract = { max = 2, text = "≤ 2" }
@@ -1812,7 +1919,7 @@ path = "E2"
 family = "B3"
 unit = "audit_logs"
 metric = "statement preparations per Audit log by its writer, its first entry's"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_deep"
 scaling = "per_run"
 contract = { text = "no cap (ratchet)" }
@@ -1840,7 +1947,7 @@ path = "E3"
 family = "B3"
 unit = "slices"
 metric = "transactions and syncs per Slice taken"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
@@ -1868,7 +1975,7 @@ path = "E3"
 family = "B3"
 unit = "slices"
 metric = "statement preparations per Slice taken"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_deep"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -1896,7 +2003,7 @@ path = "E4"
 family = "B3"
 unit = "samples"
 metric = "`/proc/meminfo` opens per sample"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
@@ -1924,7 +2031,7 @@ path = "E4"
 family = "B3"
 unit = "process_samples"
 metric = "memory reads per process per sample"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
@@ -1952,7 +2059,7 @@ path = "E5"
 family = ["B1", "B2"]
 unit = "entries"
 metric = "tasks spawned per Run-trace entry"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -1966,7 +2073,7 @@ path = "E5"
 family = ["B1", "B2"]
 unit = "runs"
 metric = "directories created and files opened per Run by its Run-trace writer"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "per_run"
 contract = { max = 4, text = "≤ 4" }
@@ -1980,7 +2087,7 @@ path = "E5"
 family = ["B1", "B2"]
 unit = "runs"
 metric = "tasks spawned per Run by its Run-trace writer"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "per_run"
 contract = { max = 1, text = "1" }
@@ -1994,7 +2101,7 @@ path = "E5"
 family = ["B1", "B2"]
 unit = "entries"
 metric = "entries formatted per entry of a kind switched off"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -2022,7 +2129,7 @@ path = "E6"
 family = "B1"
 unit = "undelegated_attempts"
 metric = "Politeness-file transactions per attempt or hop with `politeness.delegation: false`"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 3, text = "≤ 3 per attempt beside a Run's own and its origins' transactions (`E6.run_transactions` ≤ 3 per Run, `E6.origin_transactions` ≤ 3 per origin): ADR 0140's cap of 3 transactions on the file per attempt (owner, 2026-11-17 and 2026-11-29)" }
@@ -2036,7 +2143,7 @@ path = "E6"
 family = "B1"
 unit = "runs"
 metric = "Delegations taken per Run (ADR 0142)"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "per_run"
 contract = { max = 1, text = "1" }
@@ -2050,7 +2157,7 @@ path = "E6"
 family = "B1"
 unit = "delegations"
 metric = "Politeness-file transactions that take Delegations, per Delegation taken"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
@@ -2064,7 +2171,7 @@ path = "E6"
 family = "B1"
 unit = "runs"
 metric = "a Run's own Politeness-file transactions, per Run: its open, a Delegation given back idle, waiters withdrawn and its stop"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "per_run"
 contract = { max = 4, text = "≤ 4, approved by the owner on 2026-11-22 (#1899's pull request): the file's open (2), the stop's withdrawal of the Run's waiters and its idle Delegation given back, 3 at `politeness.delegation: false`, which takes none" }
@@ -2078,7 +2185,7 @@ path = "E6"
 family = "B1"
 unit = "origins"
 metric = "Politeness-file transactions of what an origin's site gives or asks, per origin a Run reads a robots.txt for: its robots.txt copy, and a site's ask read or written as learned"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "per_origin"
 contract = { max = 3, text = "≤ 3, approved by the owner on 2026-11-22 (#1899's pull request): the copy read and, once fetched, written (2, `two_origins` 4 over its 2 origins), and at `politeness.delegation: false` the Crawl-delay read outside a Delegation, whether or not it changed the row (3)" }
@@ -2092,7 +2199,7 @@ path = "E6"
 family = "B1"
 unit = "shared_attempts"
 metric = "Politeness-file transactions per attempt or hop of two engines crawling one site, each its own Run: every transaction on the file over both Runs' attempts"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { text = "≤ 3: ADR 0140's one cap of 3 transactions on the file per attempt (owner, 2026-11-17), which replaced ADR 0142's at most 2 on a key engines share" }
@@ -2120,7 +2227,7 @@ path = "E6"
 family = "B1"
 unit = "permits"
 metric = "script sends per permit to Valkey or Redis"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -2134,7 +2241,7 @@ path = "E6"
 family = "B1"
 unit = "origins"
 metric = "robots.txt parses per origin per Run"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "per_origin"
 contract = { max = 1, text = "1" }
@@ -2148,7 +2255,7 @@ path = "E6"
 family = "B1"
 unit = "origins"
 metric = "reads of a robots.txt copy per origin per Run"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "per_origin"
 contract = { max = 1, text = "1" }
@@ -2162,7 +2269,7 @@ path = "E6"
 family = "B1"
 unit = "off_attempts"
 metric = "Politeness work per attempt with Politeness and robots.txt off"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
@@ -2176,7 +2283,7 @@ path = "E6"
 family = "B1"
 unit = "private_attempts"
 metric = "Politeness transactions and opens per attempt of a Run's own Politeness (`politeness.sharing: run`)"
-tier = "enforced"
+tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }

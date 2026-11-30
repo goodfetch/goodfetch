@@ -668,6 +668,33 @@ fn escape_cell(text: &str) -> String {
     text.replace('|', "\\|").replace('\n', " ")
 }
 
+/// Opening marker of the generated Quality register tables region in
+/// `TESTING.md`.
+pub(crate) const TESTING_BEGIN: &str = "<!-- xtask codegen: begin, Quality register tables from ci/quality-register.toml (ADR 0140). Never edit by hand; run `xtask codegen`. -->";
+
+/// Closing marker of the generated Quality register tables region in
+/// `TESTING.md`.
+pub(crate) const TESTING_END: &str = "<!-- xtask codegen: end -->";
+
+/// Replaces the marked generated region in `current` with `register`'s
+/// rendered Markdown tables.
+pub(crate) fn render_testing(current: &str, register: &QualityRegister) -> Result<String> {
+    let Some(start) = current.find(TESTING_BEGIN) else {
+        bail!("{TESTING_FILE} is missing the Quality register codegen begin marker");
+    };
+    let Some(end_offset) = current[start..].find(TESTING_END) else {
+        bail!("{TESTING_FILE} is missing the Quality register codegen end marker");
+    };
+    let end = start + end_offset + TESTING_END.len();
+    let end = current[end..].strip_prefix('\n').map_or(end, |_| end + 1);
+    let tables = register.render_markdown();
+    Ok(format!(
+        "{}{TESTING_BEGIN}\n\n{tables}\n{TESTING_END}\n{}",
+        &current[..start],
+        &current[end..]
+    ))
+}
+
 /// Updates the `today` figure of `row_id` in `ci/quality-register.toml` text,
 /// preserving comments and formatting of every other line.
 pub(crate) fn update_row_today_value(

@@ -46,6 +46,9 @@ pub(crate) enum Command {
     /// Compares the coverage job's reports with the `coverage.project` row
     /// and keeps one issue on a fall (ADR 0072).
     Coverage(coverage::Arguments),
+    /// Regenerates `TESTING.md`'s Quality register tables from
+    /// `ci/quality-register.toml` (the Quality register subset of `xtask codegen`).
+    Render,
 }
 
 /// The folder holding ADR 0140, whose file name starts with `ADR_PREFIX`.
@@ -74,6 +77,15 @@ pub(crate) fn run(
     let today = match command {
         Command::Check { today } => today,
         Command::Coverage(arguments) => return coverage::run(arguments, environment),
+        Command::Render => {
+            let register = QualityRegister::read(&environment.root)?;
+            let testing_path = environment.root.join(TESTING_FILE);
+            let current = read(&testing_path)?;
+            let rendered = manifest::render_testing(&current, &register)?;
+            std::fs::write(&testing_path, rendered)
+                .with_context(|| format!("writing {}", testing_path.display()))?;
+            return Ok(ExitCode::SUCCESS);
+        }
     };
     let today = today.unwrap_or_else(|| {
         jiff::Timestamp::now()

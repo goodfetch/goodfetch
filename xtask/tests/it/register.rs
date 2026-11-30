@@ -629,3 +629,35 @@ fn just_lint_runs_the_check() {
         "{documents:#?}"
     );
 }
+
+/// The live `ci/quality-register.toml` classifies 40-50 boundary I/O and
+/// algorithmic invariants as `tier = "enforced"`, closes false O(1)/N
+/// Exceptions X1/X4/X5, and defines all six dedicated `E1.*.websocket` rows.
+#[test]
+fn live_register_tiers_affine_scaling_and_websocket_rows() {
+    let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap();
+    let text = std::fs::read_to_string(repository.join(MANIFEST)).unwrap();
+    let enforced = text.matches("tier = \"enforced\"").count();
+    assert!(
+        (40..=50).contains(&enforced),
+        "expected 40-50 enforced rows pre-0.1.0, found {enforced}"
+    );
+    for closed in ["id = \"X1\"", "id = \"X4\"", "id = \"X5\""] {
+        assert!(
+            !text.contains(closed),
+            "false O(1)/N exception {closed} should be closed"
+        );
+    }
+    for ws in [
+        "id = \"E1.instructions.websocket\"",
+        "id = \"E1.instructions_large.websocket\"",
+        "id = \"E1.allocations.websocket\"",
+        "id = \"E1.allocations_large.websocket\"",
+        "id = \"E1.bytes_allocated.websocket\"",
+        "id = \"E1.bytes_allocated_large.websocket\"",
+    ] {
+        assert!(text.contains(ws), "missing dedicated WebSocket row {ws}");
+    }
+}

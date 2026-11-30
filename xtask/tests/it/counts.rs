@@ -401,7 +401,10 @@ fn a_valgrind_counter_whose_row_the_register_lacks_fails_naming_it() {
 
     assert_eq!(
         outcome.findings(),
-        vec![finding("counter-without-row", "E1.instructions")],
+        vec![
+            finding("counter-without-row", "E1.instructions"),
+            finding("counter-without-row", "E1.instructions.websocket"),
+        ],
         "{}\n{}",
         outcome.stdout,
         outcome.stderr
@@ -463,6 +466,12 @@ fn b3_register() -> String {
         ("E1.allocations_large", "5000"),
         ("E1.bytes_allocated", "1000"),
         ("E1.bytes_allocated_large", "5000"),
+        ("E1.instructions.websocket", "1000"),
+        ("E1.instructions_large.websocket", "5000"),
+        ("E1.allocations.websocket", "1000"),
+        ("E1.allocations_large.websocket", "5000"),
+        ("E1.bytes_allocated.websocket", "1000"),
+        ("E1.bytes_allocated_large.websocket", "5000"),
     ] {
         out.push_str(&row_toml(
             id,
@@ -651,8 +660,32 @@ fn valgrind_workspace(script: &str) -> (Workspace, std::path::PathBuf) {
 #[rstest]
 #[case::at_its_limit(1000, 5000, 0, &[])]
 #[case::within_its_tolerance(1005, 5025, 0, &[])]
-#[case::small_over_its_tolerance(1006, 5000, 1, &["E1.instructions", "E1.allocations", "E1.bytes_allocated"])]
-#[case::large_over_its_tolerance(1000, 5026, 1, &["E1.instructions_large", "E1.allocations_large", "E1.bytes_allocated_large"])]
+#[case::small_over_its_tolerance(
+    1006,
+    5000,
+    1,
+    &[
+        "E1.instructions",
+        "E1.allocations",
+        "E1.bytes_allocated",
+        "E1.instructions.websocket",
+        "E1.allocations.websocket",
+        "E1.bytes_allocated.websocket",
+    ]
+)]
+#[case::large_over_its_tolerance(
+    1000,
+    5026,
+    1,
+    &[
+        "E1.instructions_large",
+        "E1.allocations_large",
+        "E1.bytes_allocated_large",
+        "E1.instructions_large.websocket",
+        "E1.allocations_large.websocket",
+        "E1.bytes_allocated_large.websocket",
+    ]
+)]
 fn a_valgrind_row_is_read_from_its_benchmark_within_its_tolerance(
     #[case] small: u64,
     #[case] large: u64,
@@ -667,15 +700,23 @@ fn a_valgrind_row_is_read_from_its_benchmark_within_its_tolerance(
     );
 
     assert_eq!(outcome.code, code, "{}\n{}", outcome.stdout, outcome.stderr);
-    for cell in ["log_off", "websocket"] {
-        assert!(
-            outcome
-                .stdout
-                .contains(&format!("E1.instructions [{cell}]: ")),
-            "{}",
-            outcome.stdout
-        );
-    }
+    assert!(
+        outcome.stdout.contains("E1.instructions [log_off]: "),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
+        outcome
+            .stdout
+            .contains("E1.instructions.websocket [websocket]: "),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
+        !outcome.stdout.contains("E1.instructions [websocket]: "),
+        "stdio row must not be evaluated against websocket cell:\n{}",
+        outcome.stdout
+    );
     let mut found = outcome.findings();
     found.dedup();
     assert_eq!(
@@ -2189,5 +2230,95 @@ fn under_strace_the_callgrind_cap_reaches_the_benchmark() {
         "{}\n{}",
         outcome.stdout,
         outcome.stderr
+    );
+}
+
+/// Affine marginal-slope rows (`scaling = "marginal_slope"`) evaluate
+/// `(C(N2) - C(N1)) / (N2 - N1)` when the benchmark reports baseline counts
+/// and units: a fixed startup intercept `a` does not cause false failures,
+/// while a slope `b` over the limit fails cleanly.
+#[rstest]
+#[case::fixed_intercept_passes(1, 1, 5, 13, 0, &[])]
+#[case::slope_over_limit_fails(1, 9, 5, 13, 1, &["F1.selector_compilations"])]
+fn marginal_slope_separates_fixed_intercept_from_per_unit_slope(
+    #[case] base_count: u64,
+    #[case] full_count: u64,
+    #[case] base_pages: u64,
+    #[case] full_pages: u64,
+    #[case] code: i32,
+    #[case] over: &[&str],
+) {
+    let workspace = Workspace::from_fixture("empty");
+    let manifest = format!(
+        "version = 1\n\n{}",
+        rows_toml(&[("F1.selector_compilations", "B1", Some("0"), "0")])
+    );
+    workspace.write(MANIFEST, manifest.as_bytes());
+    let script = format!(
+        "#!/bin/sh\necho '{{\"cell\":\"default\",\"units\":{{\"pages\":{full_pages}}},\"counts\":{{\"F1.selector_compilations\":{full_count}}},\"baseline_units\":{{\"pages\":{base_pages}}},\"baseline_counts\":{{\"F1.selector_compilations\":{base_count}}}}}'\n"
+    );
+    let path = executable_script(&workspace, "benchmark.sh", &script);
+    let executable = format!("B1={}", path.display());
+
+    let outcome = workspace.xtask(&[
+        "counts",
+        "--row",
+        "F1.selector_compilations",
+        "--executable",
+        &executable,
+    ]);
+
+    assert_eq!(
+        (outcome.code, outcome.findings()),
+        (
+            code,
+            over.iter()
+                .map(|row| finding("over-limit", row))
+                .collect::<Vec<_>>()
+        ),
+        "{}\n{}",
+        outcome.stdout,
+        outcome.stderr
+    );
+    assert!(
+        outcome.stdout.contains("marginal slope:"),
+        "{}",
+        outcome.stdout
+    );
+}
+
+/// Dedicated `E1.*.websocket` rows hold the `websocket` cell to its own
+/// ceiling independently from the `stdio` (`default`, `log_off`) ceiling.
+#[test]
+fn dedicated_websocket_ceilings_are_checked_independently_from_stdio() {
+    let (workspace, cargo) = valgrind_workspace(&stand_in_cargo(1500, 5000, 0));
+    let base = b3_register();
+    let register = base.replace(
+        "id = \"E1.instructions.websocket\"\npath = \"E1\"\nfamily = \"B3\"\nunit = \"units\"\nmetric = \"test metric\"\ntier = \"telemetry\"\nruns_at = \"counts_fast\"\nscaling = \"marginal_slope\"\ncontract = { text = \"1.10 × the figure after #1577 (ADR 0134)\" }\ntoday = { value = 1000 }",
+        "id = \"E1.instructions.websocket\"\npath = \"E1\"\nfamily = \"B3\"\nunit = \"units\"\nmetric = \"test metric\"\ntier = \"telemetry\"\nruns_at = \"counts_fast\"\nscaling = \"marginal_slope\"\ncontract = { text = \"1.10 × the figure after #1577 (ADR 0134)\" }\ntoday = { value = 2000 }",
+    );
+    assert_ne!(register, base, "replacement must update websocket ceiling");
+    workspace.write(MANIFEST, register.as_bytes());
+
+    let outcome = workspace.xtask_with_env(
+        &[
+            "counts",
+            "--family",
+            "B3",
+            "--valgrind",
+            "--row",
+            "E1.instructions",
+        ],
+        &[("CARGO", cargo.as_os_str())],
+    );
+
+    assert_eq!(outcome.code, 1, "{}\n{}", outcome.stdout, outcome.stderr);
+    let mut found = outcome.findings();
+    found.dedup();
+    assert_eq!(
+        found,
+        vec![finding("over-limit", "E1.instructions")],
+        "only stdio E1.instructions should fail when websocket ceiling is 2000:\n{}",
+        outcome.stdout
     );
 }

@@ -28,14 +28,50 @@ use std::sync::Arc;
 use compiled::Compiled;
 use sync::Count;
 
-/// A tree of an HTML document, parsed by [`CountedWork::parse_html`]: its
-/// name for a signature, as `dom_query::Document` is refused outside this
-/// crate (`clippy.toml`, ADR 0140).
+/// A tree of an HTML document, parsed by [`CountedWork::parse_html`] (ADR 0140).
+///
+/// A type of its own with no `From` implementation, so callers outside
+/// `goodfetch-counted-work` cannot parse HTML uncounted through `From`,
+/// `.into()`, or `fragment` (ADR 0138).
 #[expect(
     clippy::disallowed_types,
-    reason = "the one name other crates' signatures hold a parsed tree under (ADR 0140)"
+    reason = "the one newtype other crates hold a parsed tree under (ADR 0140)"
 )]
-pub type ParsedHtml = dom_query::Document;
+#[derive(Default)]
+pub struct ParsedHtml(dom_query::Document);
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "the one newtype other crates hold a parsed tree under (ADR 0140)"
+)]
+impl ParsedHtml {
+    /// Hands out the inner tree by value for a library entry that consumes it
+    /// (such as `dom-smoothie` or `rs-trafilatura`).
+    #[must_use]
+    pub fn into_inner(self) -> dom_query::Document {
+        self.0
+    }
+
+    /// Re-wraps a tree returned by a library that took one by value through
+    /// [`Self::into_inner`]. Refused by `clippy.toml`'s `disallowed-methods`
+    /// so no caller can wrap an uncounted parse without an explicit `#[expect]`.
+    #[must_use]
+    pub fn from_document(document: dom_query::Document) -> Self {
+        Self(document)
+    }
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "the one newtype other crates hold a parsed tree under (ADR 0140)"
+)]
+impl std::ops::Deref for ParsedHtml {
+    type Target = dom_query::Document;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 /// Declares [`Row`] from one table, a line per row: its variant, its name in
 /// the Quality register, its Shared path and its work. Every list of rows
@@ -547,7 +583,7 @@ impl CountedWork {
     #[must_use]
     pub fn parse_html(&self, row: Row, html: &str) -> ParsedHtml {
         self.count(row);
-        html::parse_html(html)
+        ParsedHtml(html::parse_html(html))
     }
 
     /// A copy of the tree `tree`, counted on `row`: the one function a parsed
@@ -555,7 +591,7 @@ impl CountedWork {
     #[must_use]
     pub fn copy_tree(&self, row: Row, tree: &ParsedHtml) -> ParsedHtml {
         self.count(row);
-        tree.clone()
+        ParsedHtml(tree.0.clone())
     }
 
     /// `selector` compiled, counted on `row`, none when it is no selector: the

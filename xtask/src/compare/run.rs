@@ -21,7 +21,7 @@ use crate::output;
 use crate::rss::crawl::serve;
 use crate::rss::page_cache;
 
-use self::machine::{load, machine, quiet};
+use self::machine::{load, machine, quiet, transparent_huge_pages};
 use self::preflight::{Probe, Under};
 use self::redo::{asks, merge, merge_counted, merge_growth, merge_sizes};
 use self::watch::{Retried, Watch, retried, watched};
@@ -31,12 +31,14 @@ use super::matrix::{
 };
 use super::trial::{self, Counted, Outcome, Ruled, callgrind_missing, strace_missing};
 use super::trials::{
-    AUTO_RUNS, AutoRun, CONCURRENCY, CRAWLBERG_VERSION, CRAWLEE_RS_COMMIT, CRAWLEE_VERSION,
-    CollieScenario, Comparison, CountedCell, CountedRun, Declared, FASTCRW_VERSION, GROWTH_PAGES,
-    GrowthCell, INSTRUCTION_RUNS, Measured, OPENSPIDER_COMMIT, PAGESIFT_VERSION,
-    PLAYWRIGHT_VERSION, QUIET_LOAD, RULE_RUNS, Redone, RuledRun, SCRAPY_PLAYWRIGHT_VERSION,
-    SCRAPY_VERSION, SITE_PAGES, SIZE_CONCURRENCIES, SIZES, SPIDER_VERSION, STATISTIC,
-    STRACE_QUIET_LOAD, SizesCell, Started, StoppedPoint, StoppedRun, Trial,
+    AUTO_RUNS, AutoRun, BuildDisclosure, CONCURRENCY, CRAWLBERG_VERSION, CRAWLEE_RS_COMMIT,
+    CRAWLEE_VERSION, CollieScenario, Comparison, CountedCell, CountedRun,
+    DEFAULT_ALLOCATOR_DISCLOSURE, DEFAULT_PGO_TRAINING_WORKLOADS, Declared, FASTCRW_VERSION,
+    GROWTH_PAGES, GrowthCell, INSTRUCTION_RUNS, Measured, OPENSPIDER_COMMIT, OptimizationStatus,
+    PAGESIFT_VERSION, PLAYWRIGHT_VERSION, PgoStatus, QUIET_LOAD, RULE_RUNS, Redone, RuledRun,
+    SCRAPY_PLAYWRIGHT_VERSION, SCRAPY_VERSION, SITE_PAGES, SIZE_CONCURRENCIES, SIZES,
+    SPIDER_VERSION, STATISTIC, STRACE_QUIET_LOAD, SizesCell, Started, StoppedPoint, StoppedRun,
+    Trial,
 };
 
 mod collie;
@@ -821,6 +823,33 @@ fn declared(options: &Options) -> Declared {
         scenarios: options.scenarios.clone(),
         cells: cell_names(options),
         command: options.command.clone(),
+        build_disclosure: build_disclosure(options),
+    }
+}
+
+/// Build and host optimization disclosure for this comparison run (#4149).
+fn build_disclosure(options: &Options) -> BuildDisclosure {
+    let release_linux = cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        && options
+            .command
+            .split_whitespace()
+            .nth(2)
+            .is_some_and(|profile| profile == "release");
+    let (pgo, symbol_ordering) = if release_linux {
+        (
+            PgoStatus::Enabled {
+                training_workloads: DEFAULT_PGO_TRAINING_WORKLOADS.to_owned(),
+            },
+            OptimizationStatus::Enabled,
+        )
+    } else {
+        (PgoStatus::Disabled, OptimizationStatus::Disabled)
+    };
+    BuildDisclosure {
+        pgo,
+        symbol_ordering,
+        allocator: DEFAULT_ALLOCATOR_DISCLOSURE.to_owned(),
+        transparent_huge_pages: transparent_huge_pages(),
     }
 }
 

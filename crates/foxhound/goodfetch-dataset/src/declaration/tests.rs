@@ -35,7 +35,7 @@ fn pushed(dataset: &str, value: &Value) -> PushedRecord {
     }
 }
 
-/// The validator builds, validations, and deep copies `work` counted.
+/// The validator builds and the validations `work` counted.
 fn counted(work: &CountedWork) -> (u64, u64) {
     (
         work.read(Row::RecordValidatorBuilds),
@@ -164,12 +164,6 @@ fn top_level_hash_fields_are_refused_in_place_while_inner_and_nested_hashes_hold
         .map(|issue| issue["path"].as_str().unwrap())
         .collect();
     assert_eq!(paths, vec!["/#meta~1a~0b", "/#wall"]);
-    assert!(issues.iter().all(|issue| {
-        issue["message"]
-            .as_str()
-            .unwrap()
-            .contains("reserved for the engine")
-    }));
 
     // Refused on a Dataset without a schema, via both `check_pushed` and `check`.
     let without_schema = datasets

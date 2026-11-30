@@ -17,10 +17,23 @@ name = "bench_tree_fixture"
 path = "src/bin/bench_tree_fixture.rs"
 
 [dependencies]
+adblock.workspace = true
+brotli.workspace = true
+brotli-decompressor.workspace = true
+bytes.workspace = true
 chacha20.workspace = true
 clap.workspace = true
+encoding_rs.workspace = true
+flate2.workspace = true
 goodfetch-counted-work.workspace = true
+goodfetch-encoding.workspace = true
+goodfetch-extractor.workspace = true
+goodfetch-protocol.workspace = true
 goodfetch-runtime.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

@@ -1,6 +1,8 @@
 //! Registry and dispatcher for all Layer 1 targetable atomic microbenchmark
 //! families and synthetic sync-vs-async calibration fixtures (spec #4142).
 
+pub mod http_fetch;
+pub mod parse_extract;
 pub mod synthetic;
 
 use std::collections::BTreeMap;
@@ -66,6 +68,8 @@ impl BrickSpec {
 pub fn all_bricks() -> Vec<&'static BrickSpec> {
     let mut bricks: Vec<&'static BrickSpec> = Vec::new();
     bricks.extend(synthetic::BRICKS.iter());
+    bricks.extend(http_fetch::BRICKS.iter());
+    bricks.extend(parse_extract::BRICKS.iter());
     bricks
 }
 

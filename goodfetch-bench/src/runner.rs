@@ -131,16 +131,7 @@ pub fn run_micro_with_backend(
         needs_wall,
     )?;
 
-    let build_profile = request.build_profile.clone().unwrap_or_else(|| {
-        if cfg!(debug_assertions) {
-            "dev".to_owned()
-        } else if request.mode == MeasurementMode::Counted {
-            "bench".to_owned()
-        } else {
-            "release".to_owned()
-        }
-    });
-
+    let build_profile = default_build_profile(request);
     let mut host_identity = build_run_identity(
         backend,
         &build_profile,
@@ -153,42 +144,15 @@ pub fn run_micro_with_backend(
         host_identity = host_identity.invalidated(HostFailureStatus::InvalidatedHost);
     }
 
-    let current_exe = std::env::current_exe().map_err(|source| MicroError::Io {
-        context: "resolving current goodfetch-bench executable path".to_owned(),
-        source,
-    })?;
-    let (counted_bin, counted_profile) = if needs_counted {
-        resolve_counted_worker(&current_exe, request)
-    } else {
-        (current_exe.clone(), build_profile.clone())
-    };
-    let wall_bin = request.wall_worker_bin.clone().unwrap_or(current_exe);
-
-    let pinned_cores = core_assignment
-        .as_ref()
-        .map(|a| a.tool_cores.clone())
-        .unwrap_or_default();
-
-    let mut trials = Vec::new();
-    for spec in &bricks {
-        if needs_counted {
-            trials.push(run_counted_brick(
-                spec,
-                &counted_bin,
-                request,
-                &counted_profile,
-            )?);
-        }
-        if needs_wall {
-            trials.push(run_wall_brick(
-                spec,
-                &wall_bin,
-                backend,
-                request,
-                &pinned_cores,
-            )?);
-        }
-    }
+    let trials = execute_brick_trials(
+        &bricks,
+        backend,
+        request,
+        &build_profile,
+        core_assignment.as_ref(),
+        needs_counted,
+        needs_wall,
+    )?;
 
     let workload = describe_bricks(&bricks, request.scale_override);
     let artifact = TrialArtifact {
@@ -209,6 +173,64 @@ pub fn run_micro_with_backend(
     }
 
     Ok(artifact)
+}
+
+fn default_build_profile(request: &MicroRunRequest) -> String {
+    request.build_profile.clone().unwrap_or_else(|| {
+        if cfg!(debug_assertions) {
+            "dev".to_owned()
+        } else if request.mode == MeasurementMode::Counted {
+            "bench".to_owned()
+        } else {
+            "release".to_owned()
+        }
+    })
+}
+
+fn execute_brick_trials(
+    bricks: &[&BrickSpec],
+    backend: &dyn HostBackend,
+    request: &MicroRunRequest,
+    build_profile: &str,
+    core_assignment: Option<&CoreAssignment>,
+    needs_counted: bool,
+    needs_wall: bool,
+) -> Result<Vec<BrickTrialRecord>, MicroError> {
+    let current_exe = std::env::current_exe().map_err(|source| MicroError::Io {
+        context: "resolving current goodfetch-bench executable path".to_owned(),
+        source,
+    })?;
+    let (counted_bin, counted_profile) = if needs_counted {
+        resolve_counted_worker(&current_exe, request)
+    } else {
+        (current_exe.clone(), build_profile.to_owned())
+    };
+    let wall_bin = request.wall_worker_bin.clone().unwrap_or(current_exe);
+    let pinned_cores = core_assignment
+        .map(|a| a.tool_cores.clone())
+        .unwrap_or_default();
+
+    let mut trials = Vec::new();
+    for spec in bricks {
+        if needs_counted {
+            trials.push(run_counted_brick(
+                spec,
+                &counted_bin,
+                request,
+                &counted_profile,
+            )?);
+        }
+        if needs_wall {
+            trials.push(run_wall_brick(
+                spec,
+                &wall_bin,
+                backend,
+                request,
+                &pinned_cores,
+            )?);
+        }
+    }
+    Ok(trials)
 }
 
 fn describe_bricks(

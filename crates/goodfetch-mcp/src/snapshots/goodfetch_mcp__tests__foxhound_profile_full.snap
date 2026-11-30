@@ -110,6 +110,20 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
     },
     {
       "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "crawl_request_id",
+        "lease_epoch",
+        "run_id",
+        "url"
+      ],
+      "name": "crawl_request_kept_responses",
+      "operation": "crawl_request.kept_responses"
+    },
+    {
+      "annotations": {
         "destructiveHint": false,
         "idempotentHint": true,
         "openWorldHint": true,
@@ -1479,5 +1493,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "usage.set"
     }
   ],
-  "tools_list_bytes": 309377
+  "tools_list_bytes": 316319
 }

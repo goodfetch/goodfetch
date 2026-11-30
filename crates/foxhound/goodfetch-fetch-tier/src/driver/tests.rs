@@ -83,12 +83,12 @@ proptest! {
         forwarded in any::<bool>(),
         other_headers in prop::collection::vec(("[a-z-]{1,12}", "[ -~]{0,16}"), 0..4),
     ) {
-        let mut headers: Vec<(String, String)> = other_headers
+        let mut headers: crate::headers::Headers = other_headers
             .into_iter()
             .filter(|(name, _)| name != "proxy-status")
             .collect();
         if let Some((value, _)) = &field {
-            headers.push(("proxy-status".to_owned(), value.clone()));
+            headers.push("proxy-status", value.clone());
         }
         let by_proxy = forwarded && field.as_ref().is_some_and(|(_, error)| *error);
 

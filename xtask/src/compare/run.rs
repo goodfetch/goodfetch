@@ -21,7 +21,7 @@ use crate::output;
 use crate::rss::crawl::serve;
 use crate::rss::page_cache;
 
-use self::machine::{load, machine, quiet};
+use self::machine::{load, machine, quiet, transparent_huge_pages};
 use self::preflight::{Probe, Under};
 use self::redo::{asks, merge, merge_counted, merge_growth, merge_sizes};
 use self::watch::{Retried, Watch, retried, watched};
@@ -31,12 +31,14 @@ use super::matrix::{
 };
 use super::trial::{self, Counted, Outcome, Ruled, callgrind_missing, strace_missing};
 use super::trials::{
-    AUTO_RUNS, AutoRun, CONCURRENCY, CRAWLBERG_VERSION, CRAWLEE_RS_COMMIT, CRAWLEE_VERSION,
-    CollieScenario, Comparison, CountedCell, CountedRun, Declared, FASTCRW_VERSION, GROWTH_PAGES,
-    GrowthCell, INSTRUCTION_RUNS, Measured, OPENSPIDER_COMMIT, PAGESIFT_VERSION,
-    PLAYWRIGHT_VERSION, QUIET_LOAD, RULE_RUNS, Redone, RuledRun, SCRAPY_PLAYWRIGHT_VERSION,
-    SCRAPY_VERSION, SITE_PAGES, SIZE_CONCURRENCIES, SIZES, SPIDER_VERSION, STATISTIC,
-    STRACE_QUIET_LOAD, SizesCell, Started, StoppedPoint, StoppedRun, Trial,
+    AUTO_RUNS, AutoRun, BuildDisclosure, CONCURRENCY, CRAWLBERG_VERSION, CRAWLEE_RS_COMMIT,
+    CRAWLEE_VERSION, CollieScenario, Comparison, CountedCell, CountedRun,
+    DEFAULT_ALLOCATOR_DISCLOSURE, DEFAULT_PGO_TRAINING_WORKLOADS, Declared, FASTCRW_VERSION,
+    GROWTH_PAGES, GrowthCell, INSTRUCTION_RUNS, Measured, OPENSPIDER_COMMIT, OptimizationStatus,
+    PAGESIFT_VERSION, PLAYWRIGHT_VERSION, PgoStatus, QUIET_LOAD, RULE_RUNS, Redone, RuledRun,
+    SCRAPY_PLAYWRIGHT_VERSION, SCRAPY_VERSION, SITE_PAGES, SIZE_CONCURRENCIES, SIZES,
+    SPIDER_VERSION, STATISTIC, STRACE_QUIET_LOAD, SizesCell, Started, StoppedPoint, StoppedRun,
+    Trial,
 };
 
 mod collie;
@@ -801,7 +803,7 @@ fn cell_names(options: &Options) -> Vec<String> {
         .collect()
 }
 
-fn declared(options: &Options) -> Declared {
+fn declared(options: &Options, profile_folder: &str) -> Declared {
     Declared {
         trials: options.trials,
         statistic: STATISTIC.to_owned(),
@@ -821,6 +823,66 @@ fn declared(options: &Options) -> Declared {
         scenarios: options.scenarios.clone(),
         cells: cell_names(options),
         command: options.command.clone(),
+        build_disclosure: build_disclosure(profile_folder),
+    }
+}
+
+/// Resolves PGO and symbol-ordering disclosure matching `ci/musl/cargo`
+/// (`GOODFETCH_PGO` = `off` / `generate=<dir>` / `use=<dir>` / unset).
+pub(super) fn resolve_pgo_disclosure(
+    is_linux_x86_64: bool,
+    profile_folder: &str,
+    goodfetch_pgo: Option<&str>,
+    has_order_file: impl Fn(&Path) -> bool,
+) -> (PgoStatus, OptimizationStatus) {
+    if !is_linux_x86_64 {
+        return (PgoStatus::Disabled, OptimizationStatus::Disabled);
+    }
+    let setting = goodfetch_pgo.unwrap_or("");
+    if setting == "off" || setting.starts_with("generate=") {
+        return (PgoStatus::Disabled, OptimizationStatus::Disabled);
+    }
+    if let Some(dir) = setting.strip_prefix("use=")
+        && !dir.is_empty()
+    {
+        let order = if has_order_file(Path::new(dir)) {
+            OptimizationStatus::Enabled
+        } else {
+            OptimizationStatus::Disabled
+        };
+        return (
+            PgoStatus::Enabled {
+                training_workloads: format!("custom PGO directory `{dir}`"),
+            },
+            order,
+        );
+    }
+    if setting.is_empty() && profile_folder == "release" {
+        (
+            PgoStatus::Enabled {
+                training_workloads: DEFAULT_PGO_TRAINING_WORKLOADS.to_owned(),
+            },
+            OptimizationStatus::Enabled,
+        )
+    } else {
+        (PgoStatus::Disabled, OptimizationStatus::Disabled)
+    }
+}
+
+/// Build and host optimization disclosure for this comparison run (#4149).
+fn build_disclosure(profile_folder: &str) -> BuildDisclosure {
+    let goodfetch_pgo = std::env::var("GOODFETCH_PGO").ok();
+    let (pgo, symbol_ordering) = resolve_pgo_disclosure(
+        cfg!(all(target_os = "linux", target_arch = "x86_64")),
+        profile_folder,
+        goodfetch_pgo.as_deref(),
+        |dir| dir.join("order.txt").is_file(),
+    );
+    BuildDisclosure {
+        pgo,
+        symbol_ordering,
+        allocator: DEFAULT_ALLOCATOR_DISCLOSURE.to_owned(),
+        transparent_huge_pages: transparent_huge_pages(),
     }
 }
 
@@ -1171,7 +1233,7 @@ pub(crate) fn run(
     let mut state = order_seed;
     preflown(executables, options)?;
     let mut comparison = Comparison {
-        declared: declared(options),
+        declared: declared(options, executables.profile_folder),
         machine,
         commit,
         order_seed,

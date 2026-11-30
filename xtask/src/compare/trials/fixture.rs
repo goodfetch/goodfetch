@@ -2,8 +2,8 @@
 //! and declarations, built without running a tool.
 
 use super::{
-    CollieScenario, Comparison, CountedCell, Declared, GrowthCell, Machine, Measured, SizesCell,
-    Started, Trial,
+    BuildDisclosure, CollieScenario, Comparison, CountedCell, Declared, GrowthCell, Machine,
+    Measured, SizesCell, Started, Trial,
 };
 use crate::compare::extracted::{ANSWERED_PAGES, Extracted};
 use crate::compare::matrix::{self, Cell, Scenario};
@@ -57,6 +57,7 @@ pub(crate) fn comparison(site_pages: u64, measured: impl Fn(&Cell, u32) -> Measu
             scenarios: Scenario::ALL.to_vec(),
             cells: Vec::new(),
             command: "just compare release".to_owned(),
+            build_disclosure: BuildDisclosure::default(),
         },
         machine: Machine {
             class: "local-controlled".to_owned(),

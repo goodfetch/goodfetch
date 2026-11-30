@@ -5,13 +5,7 @@
 // is answered once the handler's result settles; closing the Run stops
 // every attempt still running. `records(dataset)` reads a Dataset's
 // committed Records as the engine streams them, one per credit granted.
-import {
-  ClosedError,
-  GoodfetchError,
-  Run,
-  type CallOptions,
-  type Page,
-} from "@goodfetch/collie-client";
+import { ClosedError, GoodfetchError, Run, type CallOptions } from "@goodfetch/collie-client";
 import {
   collieOperations,
   type Caller,
@@ -66,11 +60,7 @@ import {
 } from "./crawl.ts";
 import { makeExport, type Export, type ExportOptions } from "./export.ts";
 import { openSeedStream } from "./seed-stream.ts";
-import {
-  HandlerFailedError,
-  RecordInvalidError,
-  ResponseNotDocumentError,
-} from "./generated/errors.ts";
+import { HandlerFailedError, RecordInvalidError } from "./generated/errors.ts";
 import {
   foxhoundOperations,
   type CrawlRequestEnqueueLinksParams,
@@ -804,9 +794,8 @@ export class CrawlRun extends Run {
     const attempt = { runId: this.id(), ...lease };
     const calls = this.#crawlHost.calls;
     const options: CallOptions = { signal };
-    const pageId = request.pageId ?? undefined;
-    const page =
-      pageId === undefined ? undefined : pageOf(this, pageId, request.session.id, signal);
+    const pageId = request.pageId;
+    const page = pageOf(this, pageId, request.session.id, signal);
     return {
       request: request.crawlRequest,
       run: {
@@ -833,15 +822,7 @@ export class CrawlRun extends Run {
             lease,
           ),
       },
-      get page(): Page {
-        if (page === undefined) {
-          throw new ResponseNotDocumentError(
-            `the crawl request ${request.crawlRequest.id}'s response is not a document, so its handler has no page`,
-            {},
-          );
-        }
-        return page;
-      },
+      page,
       async enqueue(url, label, ...rest) {
         warnEntry(foxhoundOperations, "crawl_request.enqueue");
         signal.throwIfAborted();
@@ -850,12 +831,11 @@ export class CrawlRun extends Run {
         const payload = payloadOf(label, given.payload);
         await checkPayload(label, payload.payload);
         // A relative URL resolves against the base URL of the page's document.
-        const on = pageId === undefined ? {} : { pageId };
         return calls.call(
           "crawl_request.enqueue",
           {
             ...attempt,
-            ...on,
+            pageId,
             url,
             label: name,
             ...payload,

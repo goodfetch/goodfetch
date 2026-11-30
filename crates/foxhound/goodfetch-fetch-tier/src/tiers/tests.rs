@@ -54,7 +54,7 @@ fn kept_count(sessions: &SessionTransports) -> usize {
 /// builds a new one.
 #[test]
 fn after_the_last_session_for_a_local_source_closes_its_transport_is_dropped_and_rebuilt() {
-    let sessions = SessionTransports::new(config(), None);
+    let sessions = SessionTransports::new(config(), None, None);
     let local = source(2);
 
     let first = sessions.of(&session("s1"), &local).unwrap().0;
@@ -75,7 +75,7 @@ fn after_the_last_session_for_a_local_source_closes_its_transport_is_dropped_and
 /// Session closes.
 #[test]
 fn a_local_source_keeps_its_transport_while_another_open_session_holds_it() {
-    let sessions = SessionTransports::new(config(), None);
+    let sessions = SessionTransports::new(config(), None, None);
     let local = source(3);
 
     let first = sessions.of(&session("s1"), &local).unwrap().0;
@@ -96,4 +96,242 @@ fn a_local_source_keeps_its_transport_while_another_open_session_holds_it() {
 
     let fresh = sessions.of(&session("s4"), &local).unwrap().0;
     assert!(!Arc::ptr_eq(&first, &fresh));
+}
+
+fn raw_header(raw: &str, name: &str) -> Option<String> {
+    raw.lines().skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case(name)
+            .then(|| value.trim().to_owned())
+    })
+}
+
+/// Builds a minimal [`super::HttpTier`] against loopback with a browser
+/// transport identity for Session-level locale/header tests.
+fn loopback_browser_run_tier(
+    resolved: &goodfetch_engine::settings::Resolved,
+) -> (super::HttpTier, crate::driver::FetchBounds) {
+    use goodfetch_engine::browser_cache::BuildPlatform;
+    use goodfetch_page::document_request::DocumentRequest;
+
+    use super::{HttpTier, Jars};
+    use crate::chain::Following;
+    use crate::driver::{FetchBounds, Transport};
+    use crate::redundant::Redundant;
+    use crate::transports::{Reqwest, TransportIdentity};
+
+    let bounds = FetchBounds::of(resolved);
+    let mut cfg = config();
+    cfg.egress = Policy::new(&["*"], &[] as &[&str])
+        .unwrap()
+        .with_private_ranges(&["127.0.0.1"])
+        .unwrap();
+    let doc = DocumentRequest::of_build("141.0.7390.54-linux64", BuildPlatform::LinuxX64).unwrap();
+    let presents = Some(TransportIdentity::Browser(doc));
+    let reqwest = Reqwest::new(cfg.clone())
+        .unwrap()
+        .presenting(presents.clone());
+    let addresses = reqwest.address_check();
+    let bridge_upstream = reqwest.bridge_upstream();
+    let base: Arc<dyn Transport> = Arc::new(reqwest);
+    let run_tier = HttpTier {
+        transport: Arc::clone(&base),
+        uncached: Arc::clone(&base),
+        site_transport: base,
+        backend: None,
+        egress: cfg.egress.clone(),
+        addresses,
+        bridge_upstream,
+        bounds: bounds.clone(),
+        redundant: Arc::new(Redundant::owned(
+            resolved,
+            goodfetch_engine::sync::StateOwner::new(|| {}),
+        )),
+        following: Following::of(resolved),
+        sessions: Arc::new(SessionTransports::new(cfg, presents, None)),
+        jars: Arc::new(Jars::new(Clock::system())),
+        proxies: None,
+        session_proxy: None,
+        caching: None,
+        jar: None,
+        warc: None,
+    };
+    (run_tier, bounds)
+}
+
+/// Two Sessions of one Run bound through [`HttpTier::of_session`] with
+/// different `browser.locale` values each send their own `Accept-Language`
+/// over the wire (whether holding a Session-specific local address or sharing
+/// the Run's transport, and keeping per-Session cookies), while preserving
+/// the Run's browser `User-Agent` (ADR 0021; issue 2533).
+///
+/// Covers: story:5-121, setting:browser.locale
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test builds a test runtime for a local loopback HTTP fixture"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "loopback test fixture listener inspecting wire headers (ADR 0060)"
+)]
+#[tokio::test]
+async fn two_sessions_of_one_run_with_different_locales_present_their_own_accept_language() {
+    use goodfetch_engine::settings::{Layers, resolve};
+    use goodfetch_protocol::catalog::Product;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use url::Url;
+
+    use crate::driver::{Hop, fetch};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let resolved = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+    let (run_tier, bounds) = loopback_browser_run_tier(&resolved);
+
+    let french_id = session("s-fr");
+    let german_id = session("s-de");
+    let french = run_tier
+        .of_session(&french_id, None, Some(&source(1)), Some("fr-FR"))
+        .unwrap()
+        .keeping_cookies_of(&french_id);
+    let german = run_tier
+        .of_session(&german_id, None, None, Some("de-DE"))
+        .unwrap()
+        .keeping_cookies_of(&german_id);
+
+    let url = Url::parse(&format!("http://{addr}/page")).unwrap();
+    let hop = Hop::get(url);
+    let clock = Clock::system();
+    let server = async {
+        let mut captured = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0_u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+            captured.push(raw);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+        }
+        captured
+    };
+    let client = async {
+        let fr_res = fetch(french.transport.as_ref(), &hop, &bounds, &clock).await;
+        assert!(fr_res.is_ok(), "{fr_res:?}");
+        let de_res = fetch(german.transport.as_ref(), &hop, &bounds, &clock).await;
+        assert!(de_res.is_ok(), "{de_res:?}");
+    };
+    let (raw_requests, ()) = tokio::join!(server, client);
+    assert_eq!(
+        raw_header(&raw_requests[0], "accept-language").as_deref(),
+        Some("fr-FR")
+    );
+    assert_eq!(
+        raw_header(&raw_requests[1], "accept-language").as_deref(),
+        Some("de-DE")
+    );
+    assert_eq!(
+        raw_header(&raw_requests[0], "user-agent"),
+        raw_header(&raw_requests[1], "user-agent"),
+    );
+    assert!(
+        raw_header(&raw_requests[0], "user-agent")
+            .as_deref()
+            .is_some_and(|ua| ua.contains("Chrome/141."))
+    );
+}
+
+/// `BrowserChain` tracks the post-redirect method and body for `final_hop`
+/// (302 turns POST into bodiless GET; 307 keeps POST and body; refresh turns
+/// into bodiless GET) and keeps staged hops out of `redirects()` until
+/// committed on admission or `Duplicate` (ADR 0118, ADR 0120; issue 1604).
+///
+/// Covers: story:5-124, story:5-125
+#[test]
+fn browser_chain_tracks_post_redirect_method_body_and_commits_hops_only_on_admission() {
+    use bytes::Bytes;
+    use goodfetch_protocol::foxhound::frontier::HttpMethod;
+    use url::Url;
+
+    use crate::chain::Redirected;
+    use crate::gate::BrowserChain;
+
+    let chain = BrowserChain::default();
+    let post = HttpMethod::parse("POST").unwrap();
+    let body = Bytes::from_static(b"q=1");
+
+    // 1. POST -> 302 -> GET drops body and updates final_hop method to GET.
+    chain.start("https://site.test/start", &post, Some(body.clone()));
+    chain.stage_hop(
+        Redirected {
+            from: Url::parse("https://site.test/start").unwrap(),
+            to: Url::parse("https://site.test/target").unwrap(),
+            method: http::Method::POST,
+            body: Some(body.clone()),
+        },
+        http::Method::GET,
+        None,
+    );
+    // Staged hop is not visible in `redirects()` until admitted/committed.
+    assert!(chain.redirects().is_empty());
+    let pending = chain.take_pending().expect("staged hop present");
+    chain.commit_pending(pending);
+    assert_eq!(chain.redirects().len(), 1);
+    let final_302 = chain
+        .final_hop("req-1", "https://site.test/target")
+        .expect("valid URL");
+    assert_eq!(final_302.method.as_str(), "GET");
+    assert_eq!(final_302.body, None);
+
+    // 2. Discarding a staged hop (e.g., OutOfScope / RobotsTxt / Retry-After)
+    // leaves `redirects()` unchanged and preserves the prior method/body.
+    chain.stage_hop(
+        Redirected {
+            from: Url::parse("https://site.test/target").unwrap(),
+            to: Url::parse("https://other.test/blocked").unwrap(),
+            method: http::Method::GET,
+            body: None,
+        },
+        http::Method::GET,
+        None,
+    );
+    drop(chain.take_pending());
+    assert_eq!(chain.redirects().len(), 1);
+
+    // 3. POST -> 307 -> POST preserves method and body in `final_hop`.
+    chain.start("https://site.test/start", &post, Some(body.clone()));
+    chain.stage_hop(
+        Redirected {
+            from: Url::parse("https://site.test/start").unwrap(),
+            to: Url::parse("https://site.test/kept").unwrap(),
+            method: http::Method::POST,
+            body: Some(body.clone()),
+        },
+        http::Method::POST,
+        Some(body.clone()),
+    );
+    let pending = chain.take_pending().expect("staged 307 hop");
+    chain.commit_pending(pending);
+    let final_307 = chain
+        .final_hop("req-2", "https://site.test/kept")
+        .expect("valid URL");
+    assert_eq!(final_307.method.as_str(), "POST");
+    assert_eq!(final_307.body, Some(body));
+
+    // 4. Refresh stub transitions to bodiless GET upon admission.
+    chain.stage_refresh(
+        Url::parse("https://site.test/kept").unwrap(),
+        Url::parse("https://site.test/refreshed").unwrap(),
+    );
+    let pending = chain.take_pending().expect("staged refresh hop");
+    chain.commit_pending(pending);
+    let final_refresh = chain
+        .final_hop("req-2", "https://site.test/refreshed")
+        .expect("valid URL");
+    assert_eq!(final_refresh.method.as_str(), "GET");
+    assert_eq!(final_refresh.body, None);
 }

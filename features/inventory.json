@@ -295,6 +295,16 @@
       ]
     },
     {
+      "id": "command:crawl-request.kept-responses",
+      "kind": "command",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "command:crawl.start",
       "kind": "command",
       "area": 11,
@@ -3661,6 +3671,16 @@
       ]
     },
     {
+      "id": "error:responses_not_kept",
+      "kind": "error",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:retry_requested",
       "kind": "error",
       "area": 3,
@@ -4324,6 +4344,17 @@
     },
     {
       "id": "event:events.resync",
+      "kind": "event",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "event:governor.waiting_for_admission",
       "kind": "event",
       "area": 3,
       "milestone": null,
@@ -5673,6 +5704,26 @@
     },
     {
       "id": "operation:crawl_request.enqueue_links_by_clicking_elements",
+      "kind": "operation",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:crawl_request.kept_response",
+      "kind": "operation",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:crawl_request.kept_responses",
       "kind": "operation",
       "area": 6,
       "milestone": null,
@@ -13083,6 +13134,16 @@
       ]
     },
     {
+      "id": "setting:fetch.kept_responses.max_size",
+      "kind": "setting",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "setting:fetch.kept_responses.urls",
       "kind": "setting",
       "area": 6,
@@ -13565,6 +13626,16 @@
       "status": "active",
       "products": [
         "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:identified.contact",
+      "kind": "setting",
+      "area": 8,
+      "milestone": null,
+      "status": "active",
+      "products": [
         "foxhound"
       ]
     },

@@ -91,6 +91,14 @@ pub(crate) fn gate_refused(url: &str, refusal: &GateRefusal) -> CallError {
         ),
         GateRefusal::PastALimit(limit) => limit.error(),
         GateRefusal::Egress(refused) => refused.error(),
+        GateRefusal::Aborted { message } => CallError::new(
+            &NAVIGATION_FAILED,
+            message.clone(),
+            &NavigationFailedDetails {
+                url: Some(url.to_owned()),
+                error: Some("net::ERR_ABORTED".to_owned()),
+            },
+        ),
     }
 }
 

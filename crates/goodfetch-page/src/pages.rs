@@ -125,9 +125,9 @@ use crate::page_navigation::{self, Destination};
 use crate::page_owner::PageOwners;
 use crate::page_reads;
 use crate::page_value::{
-    BrowserPages, CosmeticSelectors, DiscoveredByClicking, EngineFetch, EngineFetched, FetchedBody,
-    HandlerPages, HeldPlace, Opening, OwnFetch, PageValue, PooledSession, ProgramPages,
-    ServedFormatsAhead,
+    BrowserPages, BrowserSampleFacts, CosmeticSelectors, DiscoveredByClicking, EngineFetch,
+    EngineFetched, FetchedBody, HandlerPages, HeldPlace, Opening, OwnFetch, PageValue,
+    PooledSession, ProgramPages, ServedFormatsAhead,
 };
 use crate::placeholders::{HeaderPlaceholders, Placeholders};
 use crate::proxy;
@@ -969,7 +969,7 @@ fn overrides(params: RouteOverridesParams) -> Overrides {
     Overrides {
         url: params.url,
         method: params.method,
-        headers: params.headers,
+        headers: params.headers.map(|headers| headers.into_iter().collect()),
         secret_headers: params.secret_headers,
         post_data: params.post_data,
     }
@@ -1259,6 +1259,67 @@ impl Drop for ClosingOnDrop {
     }
 }
 
+/// Owns the [`crate::sessions::EnginePage`] and paused [`browser_fetch::PendingBody`]
+/// handed out by `BrowserPages::fetch` until the caller reads or aborts it
+/// (issue 1632).
+struct EnginePendingBody {
+    engine_page: Option<crate::sessions::EnginePage>,
+    pending: Option<browser_fetch::PendingBody>,
+}
+
+impl crate::page_value::PendingBodyDriver for EnginePendingBody {
+    fn read(mut self: Box<Self>) -> Opening<'static, Result<FetchedBody, CallError>> {
+        Box::pin(async move {
+            let Some(mut engine_page) = self.engine_page.take() else {
+                return Err(crate::errors::network_error(
+                    "",
+                    "the browser closed the request's page",
+                ));
+            };
+            let Some(pending) = self.pending.take() else {
+                engine_page.close().await;
+                return Err(crate::errors::network_error(
+                    "",
+                    "the browser closed the request's page",
+                ));
+            };
+            let result = {
+                let (driver, document_continued) = engine_page.fetch_parts();
+                pending.read(driver, document_continued).await
+            };
+            engine_page.close().await;
+            result.map(|body| match body {
+                browser_fetch::Body::Whole(bytes) => FetchedBody::Whole(bytes),
+                browser_fetch::Body::Cut { received, expected } => {
+                    FetchedBody::Cut { received, expected }
+                }
+            })
+        })
+    }
+
+    fn abort(mut self: Box<Self>) -> Opening<'static, ()> {
+        Box::pin(async move {
+            if let Some(engine_page) = self.engine_page.take() {
+                if let Some(pending) = self.pending.take() {
+                    pending.abort(engine_page.driver()).await;
+                }
+                engine_page.close().await;
+            }
+        })
+    }
+}
+
+impl Drop for EnginePendingBody {
+    fn drop(&mut self) {
+        if let Some(engine_page) = self.engine_page.take()
+            && let Some(pending) = self.pending.take()
+            && let Some(paused_id) = pending.paused_id()
+        {
+            engine_page.close_failing(paused_id.clone());
+        }
+    }
+}
+
 impl BrowserPages for Opener {
     fn open<'a>(
         &'a self,
@@ -1307,6 +1368,9 @@ impl BrowserPages for Opener {
             // Its document is fetched with the crawl request's method and
             // body for as long as the navigation goes on, its request charged
             // at its admission already.
+            if own.filter_lists_off {
+                page.owner.interception().disable_lists();
+            }
             let sent = page.owner.interception().send_own(own, own_placeholders);
             if own.bypass_cache {
                 CdpPage::of(&page.driver).set_cache_disabled(true).await?;
@@ -1433,6 +1497,23 @@ impl BrowserPages for Opener {
         })
     }
 
+    fn sample_facts<'a>(&'a self, page_id: &'a PageId) -> Opening<'a, BrowserSampleFacts> {
+        Box::pin(async move {
+            let Ok(page) = self.pages.sessions.page(page_id).await else {
+                return BrowserSampleFacts::default();
+            };
+            page.owner.interception().sample_facts()
+        })
+    }
+
+    fn browser_available<'a>(
+        &'a self,
+        run: &'a BrowserRun,
+        context: &'a CallContext,
+    ) -> Opening<'a, bool> {
+        Box::pin(self.pages.sessions.browser_available(run, context))
+    }
+
     fn fetch<'a>(
         &'a self,
         run_id: &'a RunId,
@@ -1472,23 +1553,49 @@ impl BrowserPages for Opener {
                 placeholders: None,
             };
             // A cancelled fetch closes the engine's page as it drops.
-            let engine_page = self
+            let mut engine_page = self
                 .pages
                 .sessions
                 .engine_page(&session, &value, EngineWork::Request)
                 .await?;
-            let fetched = browser_fetch::send(engine_page.driver(), &steps, &sent).await;
-            let forwarded = fetched.as_ref().is_ok_and(|fetched| {
-                !fetched.response.from_service_worker
-                    && engine_page
-                        .driver()
-                        .proxy()
-                        .is_some_and(|proxy| proxy.forwarded(&fetched.response.url))
-            });
-            engine_page.close().await;
-            let fetched = fetched?;
-            let headers = fetched
-                .response
+            let opened = {
+                let (driver, document_continued) = engine_page.fetch_parts();
+                browser_fetch::open(driver, document_continued, &steps, &sent).await
+            };
+            let opened = match opened {
+                Ok(opened) => opened,
+                Err(error) => {
+                    engine_page.close().await;
+                    return Err(error);
+                }
+            };
+            let (response, body, forwarded) = match opened {
+                browser_fetch::Opened::Ready { fetched, forwarded } => {
+                    engine_page.close().await;
+                    let body = match fetched.body {
+                        browser_fetch::Body::Whole(bytes) => FetchedBody::Whole(bytes),
+                        browser_fetch::Body::Cut { received, expected } => {
+                            FetchedBody::Cut { received, expected }
+                        }
+                    };
+                    (fetched.response, body, forwarded)
+                }
+                browser_fetch::Opened::Paused {
+                    response,
+                    forwarded,
+                    pending,
+                } => (
+                    response,
+                    FetchedBody::Pending(crate::page_value::PendingBody::new(Box::new(
+                        EnginePendingBody {
+                            engine_page: Some(engine_page),
+                            pending: Some(*pending),
+                        },
+                    ))),
+                    forwarded,
+                ),
+            };
+            let headers = response
                 .headers
                 .iter()
                 .flat_map(|(name, values)| {
@@ -1498,15 +1605,10 @@ impl BrowserPages for Opener {
                 })
                 .collect();
             Ok(EngineFetched {
-                url: fetched.response.url,
-                status: fetched.response.status,
+                url: response.url,
+                status: response.status,
                 headers,
-                body: match fetched.body {
-                    browser_fetch::Body::Whole(bytes) => FetchedBody::Whole(bytes),
-                    browser_fetch::Body::Cut { received, expected } => {
-                        FetchedBody::Cut { received, expected }
-                    }
-                },
+                body,
                 forwarded,
             })
         })
@@ -2174,13 +2276,19 @@ impl Pages {
         }
         // A cancelled call closes the engine's page as it drops.
         // A command its lease check withheld ends the page (P31).
-        let engine_page = self
+        let mut engine_page = self
             .sessions
             .engine_page(&page.session, &page.driver.value(), EngineWork::Request)
             .await
             .map_err(|error| page.life.withheld(error))?;
-        let fetched =
-            browser_fetch::send(&engine_page.driver().having_spent(spent), &steps, &request).await;
+        let (driver, document_continued) = engine_page.fetch_parts();
+        let fetched = browser_fetch::send(
+            &driver.having_spent(spent),
+            document_continued,
+            &steps,
+            &request,
+        )
+        .await;
         engine_page.close().await;
         let fetched = fetched.map_err(|error| page.life.withheld(error))?;
         // A page a program opened records what the response's robots.txt
@@ -2693,68 +2801,9 @@ impl Pages {
         context: Option<&CallContext>,
     ) -> Result<PageFormats, CallError> {
         if let Some(served) = self.product.document(&params.page_id) {
-            let identity = &served.run.identity;
-            tracing::Span::current().record("run_id", identity.id().as_str());
-            let request = params.formats;
-            // Formats read ahead in the document's hand-off answer a call
-            // asking for them (issue 2189).
-            if let Some(ahead) = &served.formats
-                && let Some(formats) = ahead.answers(request)
-            {
-                if let Some(entry) = ahead.entry(&params.page_id) {
-                    trace::provenance(&served.run.trace, entry).await;
-                }
-                return Ok(formats.clone());
-            }
-            let document = SerializedDocument {
-                html: served.html.clone(),
-                url: served.url.clone(),
-                base_url: served.base_url.clone(),
-            };
-            let resolved = identity.settings().map(RunSettings::resolved);
-            let extractor = extractor::served(resolved, served.extractor);
-            let measure = clean_up::ShareMeasure::of(resolved);
-            // A request that reads nothing takes no cosmetic rule, so it
-            // loads no Filter list (#2573).
-            let cosmetic = if clean_up::reads_nothing(&request) {
-                None
-            } else {
-                self.interception
-                    .served_cosmetic(&interception_run(&served.run))
-                    .await
-            };
-            let work = identity.metrics().counted_work().clone();
-            let read = move |kept: Option<&ParsedHtml>| {
-                clean_up::read(
-                    (&document, kept),
-                    Serialization::Served,
-                    request,
-                    (extractor.extractor(), measure),
-                    (cosmetic.as_ref(), &[]),
-                    &work,
-                )
-            };
-            // A page whose handler's reads keep its untouched tree reads a
-            // copy of it, on its owner (ADR 0138); any other parses it.
-            let (formats, read) = match &served.tree {
-                // A request that reads nothing of the page needs no tree
-                // and no blocking thread (issue 2189).
-                _ if clean_up::reads_nothing(&request) => read(None),
-                // Its tree is gone only as its Run stops, or after a read
-                // of it panicked.
-                Some(tree) => tree
-                    .read(move |kept| read(Some(kept)))
-                    .await
-                    .ok_or_else(|| sessions::page_closed(&params.page_id))?,
-                None => {
-                    let counted = identity.metrics().counted_work();
-                    identity.owner().analysis(counted, move || read(None)).await
-                }
-            };
-            if let Some(read) = read {
-                trace::provenance(&served.run.trace, read.entry(&params.page_id, None)).await;
-            }
-            return Ok(formats);
+            return self
+                .served_formats(&params.page_id, params.formats, &served)
+                .await;
         }
         let deadline = |page: &OpenPage| page.driver.navigation_deadline(None);
         let (page, _) = self.open(&params.page_id, deadline, context).await?;
@@ -2796,10 +2845,86 @@ impl Pages {
             })
             .await;
         if let Some(read) = read {
+            page.owner
+                .interception()
+                .record_removed_fields(read.removed_fields());
             record_formats_provenance(&page, read.entry(&params.page_id, Some(&page.session)))
                 .await;
         }
         plugin_extractor::answered(&page.run, plugin.as_deref(), request, formats, raw).await
+    }
+
+    /// Reads `request` from a fetch-tier `served` document, using any
+    /// pre-computed formats ahead and recording removed fields and Provenance.
+    async fn served_formats(
+        &self,
+        page_id: &PageId,
+        request: FormatsRequest,
+        served: &crate::page_value::ServedDocument,
+    ) -> Result<PageFormats, CallError> {
+        let identity = &served.run.identity;
+        tracing::Span::current().record("run_id", identity.id().as_str());
+        // Formats read ahead in the document's hand-off answer a call
+        // asking for them (issue 2189).
+        if let Some(ahead) = &served.formats
+            && let Some(formats) = ahead.answers(request)
+        {
+            served.removed_fields.record(ahead.removed_fields());
+            if let Some(entry) = ahead.entry(page_id) {
+                trace::provenance(&served.run.trace, entry).await;
+            }
+            return Ok(formats.clone());
+        }
+        let document = SerializedDocument {
+            html: served.html.clone(),
+            url: served.url.clone(),
+            base_url: served.base_url.clone(),
+        };
+        let resolved = identity.settings().map(RunSettings::resolved);
+        let extractor = extractor::served(resolved, served.extractor);
+        let measure = clean_up::ShareMeasure::of(resolved);
+        // A request that reads nothing takes no cosmetic rule, so it
+        // loads no Filter list (#2573).
+        let cosmetic = if clean_up::reads_nothing(&request) {
+            None
+        } else {
+            self.interception
+                .served_cosmetic(&interception_run(&served.run))
+                .await
+        };
+        let work = identity.metrics().counted_work().clone();
+        let read = move |kept: Option<&ParsedHtml>| {
+            clean_up::read(
+                (&document, kept),
+                Serialization::Served,
+                request,
+                (extractor.extractor(), measure),
+                (cosmetic.as_ref(), &[]),
+                &work,
+            )
+        };
+        // A page whose handler's reads keep its untouched tree reads a
+        // copy of it, on its owner (ADR 0138); any other parses it.
+        let (formats, read) = match &served.tree {
+            // A request that reads nothing of the page needs no tree
+            // and no blocking thread (issue 2189).
+            _ if clean_up::reads_nothing(&request) => read(None),
+            // Its tree is gone only as its Run stops, or after a read
+            // of it panicked.
+            Some(tree) => tree
+                .read(move |kept| read(Some(kept)))
+                .await
+                .ok_or_else(|| sessions::page_closed(page_id))?,
+            None => {
+                let counted = identity.metrics().counted_work();
+                identity.owner().analysis(counted, move || read(None)).await
+            }
+        };
+        if let Some(read) = read {
+            served.removed_fields.record(read.removed_fields());
+            trace::provenance(&served.run.trace, read.entry(page_id, None)).await;
+        }
+        Ok(formats)
     }
 
     /// The fields `params` declares, read from the browser page's document

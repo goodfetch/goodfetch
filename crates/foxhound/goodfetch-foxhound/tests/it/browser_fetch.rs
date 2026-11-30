@@ -261,28 +261,82 @@ fn requests_for(proving_ground: &ProvingGround, host: &str, target: &str) -> usi
         .count()
 }
 
+/// The HTTPS URL of `ordinal.content-coding.test/page` on `proving_ground`.
+fn coding_url(proving_ground: &ProvingGround, ordinal: u64) -> String {
+    proving_ground
+        .url(&format!("{ordinal}.content-coding.test"), "/page")
+        .replacen("http://", "https://", 1)
+}
+
+/// Checks that every `content-coding` page decoded or failed as Chrome does
+/// over HTTPS, and that `http` and `browser` asked for the same codings
+/// including `br` and `zstd`.
+fn assert_content_codings(
+    proving_ground: &ProvingGround,
+    texts: &BTreeMap<String, Value>,
+    failed: &BTreeMap<String, (Value, Value, Value)>,
+) {
+    let decoding_failed = (
+        json!("navigation_failed"),
+        json!("net::ERR_CONTENT_DECODING_FAILED"),
+        Value::Null,
+    );
+    for ordinal in 1..=11 {
+        let url = coding_url(proving_ground, ordinal);
+        if [1, 2, 6, 7].contains(&ordinal) {
+            assert_eq!(failed.get(&url), Some(&decoding_failed), "{url}");
+        } else {
+            let text = texts
+                .get(&url)
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("{url} not served: {failed:?}"));
+            assert!(
+                text.contains(&format!(
+                    "Content coding page {ordinal}, decoded once and as labelled."
+                )),
+                "{url}: {text}"
+            );
+        }
+    }
+    assert_eq!(failed.len(), 4, "{failed:?}");
+    let sampled: Vec<Vec<Value>> = [3, 4, 5, 8, 9, 10, 11]
+        .into_iter()
+        .map(|ordinal| accept_encodings(proving_ground, &format!("{ordinal}.content-coding.test")))
+        .filter(|asked| asked.len() >= 2)
+        .collect();
+    assert!(
+        !sampled.is_empty()
+            && sampled.iter().all(|asked| {
+                asked.iter().all(|coding| coding == &asked[0])
+                    && asked[0]
+                        .as_str()
+                        .is_some_and(|value| value.contains("br") && value.contains("zstd"))
+            }),
+        "on `http` as on `browser`, with `br` and `zstd`: {sampled:?}"
+    );
+}
+
 /// The transport conformance gate (pitfall H13's acceptance test) on
 /// browser-fetch, the `http` tier of a Session that may move: each content
-/// coding page decodes as the browser decodes it, the text served to the
-/// handler, or fails with `navigation_failed` naming
-/// `net::ERR_CONTENT_DECODING_FAILED`, a body compressed twice and labelled
-/// once included; the browser asks for its own codings, as its own
-/// navigation does; a `page.request` asking for no redirect gets the 301
-/// as it came, nothing sent to its `Location`; and a page answering after
-/// 8 s ends at a 1 s `timeout.first_byte` with `deadline_exceeded` naming
-/// it.
+/// coding page, fetched over `https://` with the Proving ground's authority
+/// trusted through `tls.trusted_cas`, decodes as the browser decodes it,
+/// `br` and `zstd` included, the text served to the handler, or fails with
+/// `navigation_failed` naming `net::ERR_CONTENT_DECODING_FAILED`, a body
+/// compressed twice and labelled once included; the browser asks for its
+/// own codings, as its own navigation does; a `page.request` asking for no
+/// redirect gets the 301 as it came, nothing sent to its `Location`; and a
+/// page answering after 8 s ends at a 1 s `timeout.first_byte` with
+/// `deadline_exceeded` naming it.
 ///
-/// **Over plain HTTP:** the browser cannot trust the Proving ground's
-/// authority, so the pages are fetched over `http://`, where Chrome asks
-/// for and decodes only `gzip` and `deflate`: the `br` and `zstd` pages
-/// fail there as Chrome's own navigation fails them, which the browser
-/// tier would too.
-///
-/// Covers: story:5-121, story:5-128
+/// Covers: story:5-121, story:5-128, setting:tls.trusted_cas
 #[test]
 fn browser_fetch_passes_the_transport_conformance_gate() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    env.user_configuration(&format!(
+        "tls.trusted_cas.\"content-coding.test\" = ['{}']\n",
+        proving_ground.description().ca.display()
+    ));
     let mut engine = engine(&env);
     let mut settings = settings(&proving_ground, "auto");
     settings["site_preferences"] = json!({ "respect_robots_txt": false });
@@ -292,12 +346,7 @@ fn browser_fetch_passes_the_transport_conformance_gate() {
     let mut texts = BTreeMap::new();
     let mut redirected = None;
     let seeds: Vec<Value> = (1..=11)
-        .map(|ordinal| {
-            json!({
-                "url": proving_ground.url(&format!("{ordinal}.content-coding.test"), "/page"),
-                "label": "page",
-            })
-        })
+        .map(|ordinal| json!({ "url": coding_url(&proving_ground, ordinal), "label": "page" }))
         .collect();
     let finished = crawl_declaring(
         &mut engine,
@@ -347,36 +396,7 @@ fn browser_fetch_passes_the_transport_conformance_gate() {
     let timed_out = failures(&mut engine, "slow");
     assert!(engine.finished());
 
-    let decoding_failed = (
-        json!("navigation_failed"),
-        json!("net::ERR_CONTENT_DECODING_FAILED"),
-        Value::Null,
-    );
-    for ordinal in 1..=11 {
-        let url = proving_ground.url(&format!("{ordinal}.content-coding.test"), "/page");
-        // 3, 10 and 11 hold `br` or `zstd`, which Chrome decodes over
-        // HTTPS only.
-        if [1, 2, 3, 6, 7, 10, 11].contains(&ordinal) {
-            assert_eq!(failed.get(&url), Some(&decoding_failed), "{url}");
-        } else {
-            let text = texts
-                .get(&url)
-                .and_then(Value::as_str)
-                .unwrap_or_else(|| panic!("{url} not served: {failed:?}"));
-            assert!(
-                text.contains(&format!(
-                    "Content coding page {ordinal}, decoded once and as labelled."
-                )),
-                "{url}: {text}"
-            );
-        }
-    }
-    assert_eq!(failed.len(), 7, "{failed:?}");
-    let asked = accept_encodings(&proving_ground, "8.content-coding.test");
-    assert!(
-        asked.len() >= 2 && asked.iter().all(|coding| coding == &asked[0]),
-        "on `http` as on `browser`: {asked:?}"
-    );
+    assert_content_codings(&proving_ground, &texts, &failed);
     assert_eq!(redirected, Some((json!(301), true, 0)));
     assert_eq!(
         timed_out.get(&slow_url),
@@ -660,5 +680,220 @@ fn a_body_cut_once_the_browser_read_it_fails_each_attempt_on_the_browser_tiers(#
         sent,
         Vec::<(&String, usize)>::new(),
         "requests other than two"
+    );
+}
+
+/// Under `fetch.tier: auto` with `fetch.http_from: browser`, browser-fetch
+/// hands a response's head over before reading its body so `crawl.content_types`
+/// skips a refused type (`fetch-edge.test/endless/pdf`) promptly with bounded
+/// bytes read, while an accepted HTML page's body reaches the handler whole
+/// (issue 1632).
+///
+/// Covers: story:6-264, setting:crawl.content_types, setting:fetch.tier, setting:fetch.http_from
+#[test]
+fn browser_fetch_skips_an_endless_refused_type_before_reading_its_body() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+    let mut settings = settings(&proving_ground, "auto");
+    settings["site_preferences"] = json!({ "respect_robots_txt": false });
+    settings["crawl"] = json!({ "retry": { "max": 0 } });
+    settings["politeness"] = json!({ "domain": { "delay": 0 } });
+    settings["timeout"] = json!({ "navigation": 8_000 });
+    let endless_url = proving_ground.url("fetch-edge.test", "/endless/pdf");
+    let accepted_url = proving_ground.url(HOST, "/corpus/article?n=1");
+
+    let mut handled: BTreeMap<String, String> = BTreeMap::new();
+    let finished = crawl_declaring(
+        &mut engine,
+        "endless-pdf",
+        &[
+            json!({ "url": endless_url, "label": "page" }),
+            json!({ "url": accepted_url, "label": "page" }),
+        ],
+        &json!({ "page": {} }),
+        &settings,
+        &mut |inside, handle| {
+            let url = handle["crawl_request"]["url"].as_str().unwrap().to_owned();
+            if handle["tier"] == "http" {
+                let read = inside.call(
+                    "page.formats",
+                    &json!({ "page_id": handle["page_id"], "formats": { "markdown": true } }),
+                );
+                let text = read["result"]["markdown"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                handled.insert(url, text);
+            }
+            json!({ "result": { "records": [] } })
+        },
+    );
+    let outcomes = engine.call(
+        "outcomes",
+        "run.outcomes",
+        &json!({ "run_id": "endless-pdf" }),
+        &mut |_| None,
+    );
+    assert!(engine.finished());
+
+    assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
+    let by_url: BTreeMap<String, Value> = outcomes["result"]["outcomes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no outcomes: {outcomes}"))
+        .iter()
+        .map(|outcome| {
+            (
+                outcome["request"]["url"].as_str().unwrap().to_owned(),
+                json!([
+                    outcome["kind"],
+                    outcome["reason"],
+                    outcome["error"]["code"],
+                    outcome["attempts"],
+                ]),
+            )
+        })
+        .collect();
+    assert_eq!(
+        by_url.get(&endless_url),
+        Some(&json!(["skipped", "content_type", null, 1])),
+        "{by_url:?}"
+    );
+    assert_eq!(
+        by_url.get(&accepted_url),
+        Some(&json!(["succeeded", null, null, 1])),
+        "{by_url:?}"
+    );
+    assert!(
+        !handled.contains_key(&endless_url),
+        "endless PDF must never reach the handler"
+    );
+    let accepted_text = handled
+        .get(&accepted_url)
+        .expect("accepted HTML page reached the http handler");
+    assert!(
+        !accepted_text.is_empty(),
+        "accepted HTML page body reached the handler whole"
+    );
+    let sent_bytes: Vec<u64> = proving_ground
+        .received_requests()
+        .unwrap()
+        .of_the_case()
+        .filter(|request| {
+            request.host.starts_with("fetch-edge.test") && request.target == "/endless/pdf"
+        })
+        .filter_map(|request| {
+            request
+                .delivery
+                .as_ref()
+                .and_then(|delivery| delivery["body_sent"].as_u64())
+        })
+        .collect();
+    assert!(
+        sent_bytes.iter().all(|&bytes| bytes < 16 * 1024 * 1024),
+        "endless PDF body bytes sent must be bounded, got {sent_bytes:?}"
+    );
+}
+
+/// On the `browser` tier, when Foxhound's document reader supplies a sniffed
+/// UTF-8 charset at the interception (#1783, D13):
+/// - a plain `Content-Length` document cut before its length fails with
+///   `response_truncated` without sending a second GET;
+/// - a chunked or content-coded cut document is told cut by a single second
+///   GET, failing `response_truncated`;
+/// - whole charset-sniffed documents reach the handler with UTF-8 decoded
+///   (`café`), with 0 extra GETs on plain `Content-Length` and 1 on chunked or
+///   gzip;
+/// - documents outside the charset path (declaring `charset=utf-8`, cut or
+///   whole) send no second GET; and
+/// - every second GET charges `requests` through `ledger::charging`.
+///
+/// Covers: story:5-126, error:response_truncated
+#[test]
+fn a_charset_sniffed_late_cut_fails_on_the_browser_tier() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine_silent_for(&env, LATE_CUTS_CRAWLED);
+    let mut settings = settings(&proving_ground, "browser");
+    settings["site_preferences"] = json!({ "respect_robots_txt": false });
+    settings["crawl"] = json!({ "retry": { "max": 0 } });
+    settings["politeness"] = json!({ "domain": { "delay": 0 } });
+
+    let cases: [(&str, bool, usize); 8] = [
+        ("/cut/late/charset/content-length", false, 1),
+        ("/cut/late/charset/chunked", false, 2),
+        ("/cut/late/charset/gzip-content-length", false, 2),
+        ("/charset/content-length", true, 1),
+        ("/charset/chunked", true, 2),
+        ("/charset/gzip-content-length", true, 2),
+        ("/cut/late/chunked", false, 1),
+        ("/target", true, 1),
+    ];
+    let seeds: Vec<Value> = cases
+        .iter()
+        .map(|(path, _, _)| {
+            json!({ "url": proving_ground.url("fetch-edge.test", path), "label": "page" })
+        })
+        .collect();
+
+    let mut texts = BTreeMap::new();
+    let finished = crawl_declaring(
+        &mut engine,
+        "charset-late-cuts",
+        &seeds,
+        &json!({ "page": {} }),
+        &settings,
+        &mut |inside, handle| {
+            let url = handle["crawl_request"]["url"].as_str().unwrap().to_owned();
+            let read = inside.call(
+                "page.formats",
+                &json!({ "page_id": handle["page_id"], "formats": { "markdown": true } }),
+            );
+            texts.insert(
+                url,
+                read["result"]["markdown"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            );
+            json!({ "result": { "records": [] } })
+        },
+    );
+    let outcomes = ended(&mut engine, "charset-late-cuts");
+    assert!(engine.finished());
+
+    assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
+    for (path, succeeds, expected_gets) in cases {
+        let url = proving_ground.url("fetch-edge.test", path);
+        let expected_outcome = if succeeds {
+            json!(["succeeded", null, 1])
+        } else {
+            json!(["failed", "response_truncated", 1])
+        };
+        assert_eq!(
+            outcomes.get(&url),
+            Some(&expected_outcome),
+            "{path}: {outcomes:?}"
+        );
+        if succeeds && path.starts_with("/charset/") {
+            let text = texts.get(&url).expect("whole charset page reached handler");
+            assert!(text.contains("café"), "{path} should decode UTF-8: {text}");
+        } else if !succeeds {
+            assert!(
+                !texts.contains_key(&url),
+                "cut {path} must not reach handler"
+            );
+        }
+        assert_eq!(
+            requests_for(&proving_ground, "fetch-edge.test", path),
+            expected_gets,
+            "{path}: expected {expected_gets} GET(s)"
+        );
+    }
+    // 8 crawl navigations + 4 charset verification GETs (chunked & gzip, cut & whole).
+    assert_eq!(
+        finished["result"]["usage"]["requests"],
+        json!(12),
+        "charset verification GETs must charge usage through ledger::charging: {finished}"
     );
 }

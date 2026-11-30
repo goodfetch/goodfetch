@@ -217,10 +217,17 @@ impl CdpPage {
             )
             .await?
             .outer_html;
-        let url = root.document_url.unwrap_or_default();
+        let url = match root.document_url {
+            Some(url) if !url.is_empty() => url,
+            _ => self.document_url(call).await.unwrap_or_default(),
+        };
+        let base_url = match root.base_url {
+            Some(base) if !base.is_empty() => base,
+            _ => url.clone(),
+        };
         Ok(SerializedDocument {
             html: ByteString::from(html),
-            base_url: root.base_url.unwrap_or_else(|| url.clone()),
+            base_url,
             url,
         })
     }

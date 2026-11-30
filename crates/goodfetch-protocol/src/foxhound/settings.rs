@@ -7,10 +7,7 @@
 
 use serde_json::{Value, json};
 
-use crate::catalog::{
-    Authority, Entries, ProtocolVersion, Setting, SharedType, SharedTypeValue, ValueKind,
-    WeakeningDirection,
-};
+use crate::catalog::{Authority, Entries, ProtocolVersion, Setting, ValueKind, WeakeningDirection};
 use crate::foxhound::fetch::FETCH_HTTP_FROM;
 use crate::foxhound::frontier::CRAWL_TRAP_LINKS_AVOID;
 pub use crate::politeness::POLITENESS_WEAKENED;
@@ -492,14 +489,9 @@ pub const FETCH_BLOCK_CLASSIFICATION: Setting = Setting {
 };
 
 /// The Audit log kind of a Run that switched off a costly per-page feature
-/// that is on by default (ADR 0138), which Foxhound's composition records
-/// once per run per key.
-pub const FEATURE_SWITCHED_OFF: SharedTypeValue = SharedTypeValue {
-    shared_type: SharedType::AuditKind,
-    name: "feature_switched_off",
-    description: "A run switched off a per-page feature that is on by default, `provenance.log`, `dataset.records`, `fetch.block_classification`, `crawl.trap_links.avoid` or the browser-fetch of `fetch.http_from` (its value `transport`), once per run per key, with the key, its value, its built-in default and the layer that set it (ADR 0138): no page of the run does that feature's work.",
-    arrived_in: ARRIVED_IN,
-};
+/// that is on by default (ADR 0138): shared with Collie's
+/// `browser.block_classification` and re-exported here for Foxhound callers.
+pub use crate::audit::FEATURE_SWITCHED_OFF;
 
 /// The per-page features [`FEATURE_SWITCHED_OFF`] records switched off
 /// (ADR 0138).
@@ -546,5 +538,5 @@ pub const ENTRIES: Entries = Entries {
         FETCH_BLOCK_CLASSIFICATION,
     ],
     hook_stages: &[],
-    shared_type_values: &[FEATURE_SWITCHED_OFF],
+    shared_type_values: &[],
 };

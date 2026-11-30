@@ -11539,6 +11539,17 @@
       ]
     },
     {
+      "id": "setting:browser.block_classification",
+      "kind": "setting",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "setting:browser.block_resources",
       "kind": "setting",
       "area": 5,

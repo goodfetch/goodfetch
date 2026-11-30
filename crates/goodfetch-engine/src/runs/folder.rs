@@ -515,10 +515,7 @@ pub(super) fn machine_identity(path: &Path, drawn: &str) -> io::Result<String> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let folder = path
-        .parent()
-        .filter(|folder| !folder.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let folder = durable::parent_folder(path);
     durable::create_folder(folder)?;
     match std::fs::OpenOptions::new()
         .write(true)

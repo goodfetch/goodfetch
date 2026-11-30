@@ -353,8 +353,8 @@ struct Temporary {
 
 impl Temporary {
     fn create(destination: &Path, nonce: u64) -> Result<Self, WriteError> {
-        let folder = destination.parent().unwrap_or(Path::new("."));
-        std::fs::create_dir_all(folder).map_err(|error| storage(&error, "make its folder"))?;
+        let folder = durable::parent_folder(destination);
+        durable::create_folder(folder).map_err(|error| storage(&error, "make its folder"))?;
         let name = destination
             .file_name()
             .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
@@ -378,11 +378,8 @@ impl Temporary {
         std::fs::rename(&self.path, destination)
             .map_err(|error| storage(&error, "rename it into place"))?;
         self.persisted = true;
-        let folder = destination
-            .parent()
-            .filter(|folder| !folder.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        durable::sync_folder(folder).map_err(|error| storage(&error, "sync its folder"))?;
+        durable::sync_folder(durable::parent_folder(destination))
+            .map_err(|error| storage(&error, "sync its folder"))?;
         Ok(())
     }
 }

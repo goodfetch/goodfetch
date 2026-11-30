@@ -57,6 +57,9 @@ Decided in [ADR 0060](../adr/0060-distributed-and-crash-behaviour-is-simulated-o
 - **Kill real processes at seeded moments** chosen from observed protocol events: `kill -9` on Linux and macOS, `TerminateProcess` on Windows, for engines, Clients, sink processes and Script sandbox workers.
   - To prove an Attached engine dies with its Client, not with its stdin, start it through a stand-in parent whose pipes the test holds (`/bin/sh -c '"$@"; exit $?'`, `cmd /d /c` on Windows), kill the stand-in, and wait for the engine's stdout to close (Collie's `tests/it/parent_death.rs`).
 - **Power-cut the real binary with LazyFS on Linux:** mount the run folder and the Goodfetch home through it, kill, clear its cache, resume, check as above. Name the test module `lazyfs` in the crate's `tests/it`: nextest's profiles leave `lazyfs::` integration tests out, and the Release suite's `linux-x64-gnu` cell runs them (`ci/release/cell.sh lazyfs`, on the LazyFS `ci/host/lazyfs.sh` builds before the deny); `just lazyfs-test` runs them locally.
+- **Assert `fullfsync` on macOS**, which no tool can observe reaching the drive.
+- **Cut off engines and partition Group members with Toxiproxy**, reached through each engine's `resolve` mapping. Give each engine's listeners a loopback address of their own (`resolve` maps names, not ports). Keep Valkey's durations short.
+- **Run ADR 0055's Kubernetes path on `kind`.**
 
 #### `CrashVfs` vs `LazyFS` coverage matrix
 
@@ -65,14 +68,11 @@ Decided in [ADR 0060](../adr/0060-distributed-and-crash-behaviour-is-simulated-o
 | Dimension / Surface | `CrashVfs` (`goodfetch-test-support`) | `LazyFS` (`just lazyfs-test`) |
 |---|---|---|
 | Platforms & suites | All OSes (Linux, macOS, Windows); Quick, Pre-merge, Release, Nightly | Linux x64 only (FUSE3); Release suite (`ci/release/cell.sh lazyfs`) and local `just lazyfs-test` |
-| Determinism & replay | Fully deterministic from `GOODFETCH_TEST_SEED`; seeded drop, tear, reorder, and directory-entry rollback | Real-binary OS process + FUSE page cache (`kill` + `clear_cache()` + remount) |
-| SQLite stores (`run_state`, `audit`, `ledger`, `politeness`, `run_index`, `checkpoint`, `lease`, `schedule`, `frontier`, `sink`) | Proves torn/dropped/reordered writes, empty-log opening windows (`audit::tests`, D4), full-disk (`SQLITE_FULL`), and I/O errors (`SQLITE_IOERR`) | Proves real compiled `collie` binary + real OS SQLite WAL durability for Run-state (`full` and `fast` durability) |
-| Durable renamed files (Audit head, Checkpoint, user configuration) | Direct file/directory helpers (`write_file`, `sync_file`, `rename_file`, `unlink_file`, `sync_dir`) prove missing `fsync(parent_dir)` fails on `PowerCut` | Proves real-binary file-sync durability across `clear_cache()` for Audit log + head (`goodfetch-engine/tests/it/lazyfs.rs`), Run-state, Checkpoint (`run.checkpoint` + `run.resume`), and user configuration (`goodfetch-collie/tests/it/lazyfs.rs`) |
+| Determinism & replay | Fully deterministic from `GOODFETCH_TEST_SEED`; seeded drop, tear, reorder, and directory-entry rollback | Real-binary OS process + FUSE page cache (`kill` + `clear_cache()` + remount), plus in-process `AuditLog` clear-cache check |
+| SQLite stores (`run_state`, `audit`, `ledger`, `politeness`, `run_index`, `checkpoint`, `lease`, `schedule`, `frontier`, `sink`) | Proves torn/dropped/reordered writes, empty-log opening windows (`audit::tests`, D4), full-disk (`SQLITE_FULL`), and I/O errors (`SQLITE_IOERR`) | Proves real compiled `collie` binary + real OS SQLite WAL durability for Run-state (`full` and `fast` durability) and Audit log (`goodfetch-collie/tests/it/lazyfs.rs`) |
+| Durable renamed files (Audit head, Checkpoint, user configuration) | Direct file/directory helpers (`write_file`, `sync_file`, `rename_file`, `unlink_file`, `sync_dir`) prove missing `fsync(parent_dir)` fails on `PowerCut` | Proves real-binary `kill()` + `clear_cache()` durability for Audit log + head, Run-state, Checkpoint (`run.checkpoint` + `run.resume`), and user configuration (`goodfetch-collie/tests/it/lazyfs.rs`), alongside the in-process `AuditLog` clear-cache check (`goodfetch-engine/tests/it/lazyfs.rs`) |
 | Parent-directory `fsync` (`create`, `rename`, `unlink`, ALICE OSDI '14) | **Covered:** per-parent-directory unsynced journals drop/revert on `PowerCut` unless `sync_dir` (or SQLite `UNIXFILE_DIRSYNC`) ran | **Not modeled by LazyFS 0.3.1** (passes renames straight through to backing folder without directory-sync fault injection); covered by `CrashVfs` + `goodfetch_engine::durable` error-propagation tests |
 | Durability error propagation (Rebello et al. ATC '20) | `IoFault::Error` / `IoFault::Full` at any indexed SQLite VFS op; `goodfetch_engine::durable::tests` proves `sync_folder`, `replace`, and `create_folder` surface real OS directory-sync errors | Real kernel error propagation through FUSE |
-- **Assert `fullfsync` on macOS**, which no tool can observe reaching the drive.
-- **Cut off engines and partition Group members with Toxiproxy**, reached through each engine's `resolve` mapping. Give each engine's listeners a loopback address of their own (`resolve` maps names, not ports). Keep Valkey's durations short.
-- **Run ADR 0055's Kubernetes path on `kind`.**
 
 ### Where the pieces live
 

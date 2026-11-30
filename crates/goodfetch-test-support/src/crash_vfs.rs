@@ -625,6 +625,8 @@ impl Disk {
     fn crash(&mut self, kind: CrashKind) -> Crash {
         // Land unsynced file bytes in deterministic path order before resolving
         // directory mutations, so existing file seeds remain deterministic.
+        // Include inodes referenced only in `directory.unsynced` (`DirChange::Create`)
+        // so a resurrected file never survives a power cut with unlanded writes.
         let mut path_for_inode: BTreeMap<InodeId, String> = BTreeMap::new();
         for (dir, directory) in &self.directories {
             for (name, inode) in &directory.current {
@@ -636,6 +638,13 @@ impl Disk {
                 path_for_inode
                     .entry(*inode)
                     .or_insert_with(|| join_path(dir, name));
+            }
+            for change in &directory.unsynced {
+                if let DirChange::Create { name, inode } = change {
+                    path_for_inode
+                        .entry(*inode)
+                        .or_insert_with(|| join_path(dir, name));
+                }
             }
         }
         let mut ordered_inodes: Vec<(String, InodeId)> = path_for_inode

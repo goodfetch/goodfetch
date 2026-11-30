@@ -5,6 +5,8 @@
 
 use std::io;
 
+use rstest::rstest;
+
 use super::{create_folder, ignore_unsupported_dir_sync, replace, sync_folder};
 
 #[test]
@@ -83,22 +85,21 @@ fn sync_folder_treats_unsupported_special_file_einval_as_ok() {
         .expect("documented unsupported EINVAL on special files must not fail sync_folder");
 }
 
-#[test]
-fn dir_sync_filter_accepts_unsupported_kinds_and_propagates_real_io_errors() {
-    ignore_unsupported_dir_sync(Ok(())).unwrap();
-    ignore_unsupported_dir_sync(Err(io::Error::new(io::ErrorKind::InvalidInput, "EINVAL")))
-        .unwrap();
-    ignore_unsupported_dir_sync(Err(io::Error::new(io::ErrorKind::Unsupported, "ENOTSUP")))
-        .unwrap();
+#[rstest]
+#[case::ok(Ok(()))]
+#[case::einval(Err(io::Error::new(io::ErrorKind::InvalidInput, "EINVAL")))]
+#[case::enotsup(Err(io::Error::new(io::ErrorKind::Unsupported, "ENOTSUP")))]
+fn dir_sync_filter_accepts_ok_and_unsupported_kinds(#[case] input: io::Result<()>) {
+    ignore_unsupported_dir_sync(input).unwrap();
+}
 
-    for kind in [
-        io::ErrorKind::PermissionDenied,
-        io::ErrorKind::StorageFull,
-        io::ErrorKind::ReadOnlyFilesystem,
-        io::ErrorKind::Other,
-    ] {
-        let error = ignore_unsupported_dir_sync(Err(io::Error::new(kind, "real durability error")))
-            .expect_err("real durability error must propagate");
-        assert_eq!(error.kind(), kind);
-    }
+#[rstest]
+#[case::permission_denied(io::ErrorKind::PermissionDenied)]
+#[case::storage_full(io::ErrorKind::StorageFull)]
+#[case::read_only_filesystem(io::ErrorKind::ReadOnlyFilesystem)]
+#[case::other(io::ErrorKind::Other)]
+fn dir_sync_filter_propagates_real_io_errors(#[case] kind: io::ErrorKind) {
+    let error = ignore_unsupported_dir_sync(Err(io::Error::new(kind, "real durability error")))
+        .expect_err("real durability error must propagate");
+    assert_eq!(error.kind(), kind);
 }

@@ -4,7 +4,6 @@
 //! et al. OSDI '14).
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use chacha20::ChaCha20Rng;
 
@@ -136,32 +135,43 @@ pub(super) fn draw_landed_dir(stream: &mut ChaCha20Rng, count: usize) -> LandedD
     }
 }
 
-/// Splits `path` into its normalized parent directory and entry name.
+/// Whether `character` is a Unix or Windows path separator.
+fn is_separator(character: char) -> bool {
+    matches!(character, '/' | '\\')
+}
+
+/// Whether `prefix` is a two-character Windows drive specifier such as `C:`.
+fn is_windows_drive(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Splits `path` into its normalized parent directory and entry name,
+/// handling both Unix (`/`) and Windows (`\`) separators on every OS.
 pub(super) fn split_parent(path: &str) -> (String, String) {
-    let trimmed = if path == "/" {
-        path
-    } else {
-        path.trim_end_matches('/')
-    };
-    let path_ref = Path::new(trimmed);
-    let parent = path_ref
-        .parent()
-        .map(|parent| normalize_dir(&parent.to_string_lossy()))
-        .unwrap_or_default();
-    let name = path_ref.file_name().map_or_else(
-        || trimmed.to_owned(),
-        |name| name.to_string_lossy().into_owned(),
-    );
-    (parent, name)
+    let trimmed = strip_trailing_separators(path);
+    match trimmed.rfind(is_separator) {
+        None => (String::new(), trimmed.to_owned()),
+        Some(0) => (trimmed[..1].to_owned(), trimmed[1..].to_owned()),
+        Some(index) => {
+            let raw_parent = &trimmed[..index];
+            let name = trimmed[index + 1..].to_owned();
+            let parent = if is_windows_drive(raw_parent) {
+                trimmed[..=index].to_owned()
+            } else {
+                normalize_dir(raw_parent)
+            };
+            (parent, name)
+        }
+    }
 }
 
 /// Normalizes a parent directory path so `"."` and `""` name the same root
-/// working directory and trailing slashes do not create distinct directories.
+/// working directory and trailing Unix or Windows separators do not create
+/// distinct directory keys (while preserving `/` and Windows drive roots such
+/// as `C:\`).
 pub(super) fn normalize_dir(dir: &str) -> String {
-    if dir == "/" {
-        return "/".to_owned();
-    }
-    let trimmed = dir.trim_end_matches('/');
+    let trimmed = strip_trailing_separators(dir);
     if trimmed.is_empty() || trimmed == "." {
         String::new()
     } else {
@@ -169,13 +179,29 @@ pub(super) fn normalize_dir(dir: &str) -> String {
     }
 }
 
-/// Reconstructs a normalized display path from parent directory and entry name.
+/// Strips trailing `/` and `\` while preserving a root prefix (`/`, `\`, `C:\`, `C:/`).
+fn strip_trailing_separators(path: &str) -> &str {
+    let stripped = path.trim_end_matches(is_separator);
+    if stripped.is_empty() && !path.is_empty() {
+        // Pure root separator(s): preserve the first separator.
+        &path[..1]
+    } else if is_windows_drive(stripped) && stripped.len() < path.len() {
+        // Windows drive root (`C:\` or `C:/`): preserve one trailing separator.
+        &path[..=stripped.len()]
+    } else {
+        stripped
+    }
+}
+
+/// Reconstructs a path from its normalized parent directory and entry name,
+/// preserving Windows `\` separators when `dir` uses them.
 pub(super) fn join_path(dir: &str, name: &str) -> String {
     if dir.is_empty() {
         name.to_owned()
-    } else if dir == "/" {
-        format!("/{name}")
+    } else if dir.ends_with(is_separator) {
+        format!("{dir}{name}")
     } else {
-        format!("{dir}/{name}")
+        let separator = if dir.contains('\\') { '\\' } else { '/' };
+        format!("{dir}{separator}{name}")
     }
 }

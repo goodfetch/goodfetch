@@ -108,3 +108,60 @@ fn without_a_committed_protocol_the_check_passes() {
         outcome.stderr
     );
 }
+
+#[test]
+fn send_raw_unknown_method_fails() {
+    let workspace = Workspace::from_fixture("chromium-protocol");
+    workspace.edit(
+        "crates/goodfetch-page/src/driver.rs",
+        r#"send_raw("Browser.close", None, serde_json::json!({}))"#,
+        r#"send_raw("Page.nonExistent", None, serde_json::json!({}))"#,
+    );
+
+    let outcome = check(&workspace);
+
+    assert_eq!(outcome.code, 1, "{}{}", outcome.stdout, outcome.stderr);
+    assert!(
+        outcome
+            .findings()
+            .contains(&finding("method-missing", "Page.nonExistent")),
+        "expected method-missing for Page.nonExistent, got {:?}",
+        outcome.findings()
+    );
+}
+
+#[test]
+fn send_raw_unknown_parameter_key_fails() {
+    let workspace = Workspace::from_fixture("chromium-protocol");
+    workspace.edit(
+        "crates/goodfetch-page/src/driver.rs",
+        r#"send_raw("Browser.close", None, serde_json::json!({}))"#,
+        r#"send_raw("Page.navigate", None, serde_json::json!({ "url": "https://example.test", "bogusParam": true }))"#,
+    );
+
+    let outcome = check(&workspace);
+
+    assert_eq!(outcome.code, 1, "{}{}", outcome.stdout, outcome.stderr);
+    assert_eq!(
+        outcome.findings(),
+        [finding("parameter-missing", "Page.navigate bogusParam")]
+    );
+}
+
+#[test]
+fn raw_unknown_cdp_event_reference_fails() {
+    let workspace = Workspace::from_fixture("chromium-protocol");
+    workspace.edit(
+        "crates/goodfetch-page/src/driver.rs",
+        "connection.subscribe::<Navigated>();",
+        "connection.subscribe::<Navigated>();\n    let _ev = \"Page.nonExistentEvent\";",
+    );
+
+    let outcome = check(&workspace);
+
+    assert_eq!(outcome.code, 1, "{}{}", outcome.stdout, outcome.stderr);
+    assert_eq!(
+        outcome.findings(),
+        [finding("event-missing", "Page.nonExistentEvent")]
+    );
+}

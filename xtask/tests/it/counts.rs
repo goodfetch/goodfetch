@@ -2060,7 +2060,6 @@ fn under_strace_the_callgrind_cap_reaches_the_benchmark() {
 /// `C1.page_events_no_listener` passes at 0 across no-listener pages (and skips
 /// `route_and_listener` whose `no_listener_pages` unit is 0), fails under
 /// `--plant C1.page_events_no_listener`, and passes `--prove` (#2374).
-/// Covers: story:5-48
 #[test]
 fn page_events_no_listener_row_passes_at_zero_and_is_proved_by_its_plant() {
     let workspace = Workspace::from_fixture("empty");

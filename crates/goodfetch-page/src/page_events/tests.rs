@@ -1106,10 +1106,78 @@ fn human_pause_withholds_model_load_state_and_url_waits_until_release() {
     });
 }
 
+/// Two `Network.requestWillBeSent` events for a single redirected request: the
+/// initial hop to `from_url` and the redirected hop to `to_url` carrying its
+/// 302 `redirectResponse`.
+fn redirect_events(frame_id: &str, request_id: &str, from_url: &str, to_url: &str) -> [Value; 2] {
+    [
+        event(
+            "Network.requestWillBeSent",
+            json!({
+                "requestId": request_id,
+                "loaderId": request_id,
+                "documentURL": from_url,
+                "request": {
+                    "url": from_url,
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "High",
+                    "referrerPolicy": "strict-origin-when-cross-origin",
+                },
+                "timestamp": 1.15,
+                "wallTime": 1.15,
+                "initiator": { "type": "other" },
+                "redirectHasExtraInfo": false,
+                "type": "Fetch",
+                "frameId": frame_id,
+            }),
+        ),
+        event(
+            "Network.requestWillBeSent",
+            json!({
+                "requestId": request_id,
+                "loaderId": request_id,
+                "documentURL": from_url,
+                "request": {
+                    "url": to_url,
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "High",
+                    "referrerPolicy": "strict-origin-when-cross-origin",
+                },
+                "timestamp": 1.16,
+                "wallTime": 1.16,
+                "initiator": { "type": "other" },
+                "redirectHasExtraInfo": false,
+                "redirectResponse": {
+                    "url": from_url,
+                    "status": 302,
+                    "statusText": "Found",
+                    "headers": { "location": to_url },
+                    "mimeType": "text/html",
+                    "charset": "utf-8",
+                    "connectionReused": false,
+                    "connectionId": 1.0,
+                    "encodedDataLength": 0.0,
+                    "securityState": "neutral",
+                },
+                "type": "Fetch",
+                "frameId": frame_id,
+            }),
+        ),
+    ]
+}
+
 /// Every network, WebSocket, lifecycle, console, and uncaught-exception CDP
-/// event a page can fire.
+/// event a page can fire (including a redirect hop).
 fn all_page_cdp_events(frame_id: &str, request_id: &str, url: &str) -> Vec<Value> {
     let [sent, response, finished] = network_events(request_id, url, &json!({}), 100.0);
+    let [redirect_from, redirect_to] = redirect_events(
+        frame_id,
+        &format!("{request_id}-redirect"),
+        &format!("{url}/old"),
+        &format!("{url}/new"),
+    );
     vec![
         sent,
         response,
@@ -1123,6 +1191,8 @@ fn all_page_cdp_events(frame_id: &str, request_id: &str, url: &str) -> Vec<Value
             }),
         ),
         finished,
+        redirect_from,
+        redirect_to,
         event(
             "Network.requestWillBeSent",
             json!({
@@ -1210,8 +1280,9 @@ fn all_page_cdp_events(frame_id: &str, request_id: &str, url: &str) -> Vec<Value
 }
 
 /// A page with no `page.on` listener formats and encodes no page event across
-/// every network, WebSocket, lifecycle, console, exception, close, and popup
-/// event (ADR 0140's `C1.page_events_no_listener`, #2374).
+/// every network (including redirects), WebSocket, lifecycle, console,
+/// exception, close, and popup event (ADR 0140's `C1.page_events_no_listener`,
+/// #2374).
 /// Covers: story:5-48
 #[test]
 fn a_page_with_no_listener_formats_and_encodes_no_page_event() {
@@ -1233,12 +1304,25 @@ fn a_page_with_no_listener_formats_and_encodes_no_page_event() {
         let ran = async {
             let mut batch = all_page_cdp_events(replay::FRAME, "req-1", "https://example.test/");
             batch.push(main_frame_navigated("req-1", "https://example.test/"));
+            batch.push(lifecycle_event(
+                replay::FRAME,
+                "req-1",
+                "DOMContentLoaded",
+                1.8,
+            ));
             assert!(played.send(&batch).await);
-            // Wait until the trailing main-frame navigation is processed so
-            // every event before it has passed through `take_in`.
-            let mut document = events.shared.document.subscribe();
-            document
-                .wait_for(|doc| doc.generation() >= 1)
+            // Wait until the trailing main-frame navigation reaches
+            // DOMContentLoaded so every event before it has passed through
+            // `take_in`.
+            let deadline = events
+                .wait_deadline(Some(Some(30_000)))
+                .expect("invariant: thirty seconds is a valid wait");
+            events
+                .wait_for_url(
+                    UrlPattern::glob("https://example.test/").expect("invariant: valid glob"),
+                    LoadState::DomContentLoaded,
+                    deadline,
+                )
                 .await
                 .expect("document advances");
 
@@ -1301,6 +1385,12 @@ fn a_page_with_one_listener_formats_and_counts_only_its_listened_events() {
 
             let mut first = all_page_cdp_events(replay::FRAME, "req-1", "https://example.test/1");
             first.push(main_frame_navigated("req-1", "https://example.test/1"));
+            first.push(lifecycle_event(
+                replay::FRAME,
+                "req-1",
+                "DOMContentLoaded",
+                1.8,
+            ));
             assert!(played.send(&first).await);
 
             let heard = console
@@ -1308,9 +1398,15 @@ fn a_page_with_one_listener_formats_and_counts_only_its_listened_events() {
                 .await
                 .expect("console listener receives log");
             assert_eq!(heard["text"], "unheard console line");
-            let mut document = events.shared.document.subscribe();
-            document
-                .wait_for(|doc| doc.generation() >= 1)
+            let deadline = events
+                .wait_deadline(Some(Some(30_000)))
+                .expect("invariant: thirty seconds is a valid wait");
+            events
+                .wait_for_url(
+                    UrlPattern::glob("https://example.test/1").expect("invariant: valid glob"),
+                    LoadState::DomContentLoaded,
+                    deadline,
+                )
                 .await
                 .expect("first document advances");
 
@@ -1322,14 +1418,102 @@ fn a_page_with_one_listener_formats_and_counts_only_its_listened_events() {
             drop(console);
             let mut second = all_page_cdp_events(replay::FRAME, "req-2", "https://example.test/2");
             second.push(main_frame_navigated("req-2", "https://example.test/2"));
+            second.push(lifecycle_event(
+                replay::FRAME,
+                "req-2",
+                "DOMContentLoaded",
+                1.8,
+            ));
             assert!(played.send(&second).await);
-            document
-                .wait_for(|doc| doc.generation() >= 2)
+            let deadline = events
+                .wait_deadline(Some(Some(30_000)))
+                .expect("invariant: thirty seconds is a valid wait");
+            events
+                .wait_for_url(
+                    UrlPattern::glob("https://example.test/2").expect("invariant: valid glob"),
+                    LoadState::DomContentLoaded,
+                    deadline,
+                )
                 .await
                 .expect("second document advances");
 
             assert_eq!(work.read(Row::PageEventsNoListener), formatted_before + 1);
             assert_eq!(work.read(Row::MessageEncodes), encodes_before + 1);
+        };
+
+        tokio::select! {
+            biased;
+            () = ran => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// On a redirect hop with only a `request_finished` listener armed (no
+/// `response` listener, observer, or waiter), only the prior hop's
+/// `request_finished` event is formatted and encoded (#2374).
+/// Covers: story:5-48
+#[test]
+fn redirect_hop_with_request_finished_listener_only_emits_prior_hop() {
+    use goodfetch_counted_work::Row;
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-redirect".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+        let work = live.run.identity.metrics().counted_work().clone();
+        let encodes_before = work.read(Row::MessageEncodes);
+        let formatted_before = work.read(Row::PageEventsNoListener);
+
+        let ran = async {
+            let mut finished = events.listen(PageEventName::RequestFinished, false);
+            let [first_hop, second_hop] = redirect_events(
+                replay::FRAME,
+                "req-redir",
+                "https://example.test/from",
+                "https://example.test/to",
+            );
+            assert!(
+                played
+                    .send(&[
+                        first_hop,
+                        second_hop,
+                        main_frame_navigated("loader-redir", "https://example.test/done"),
+                        lifecycle_event(replay::FRAME, "loader-redir", "DOMContentLoaded", 1.8),
+                    ])
+                    .await
+            );
+
+            let heard = finished
+                .heard()
+                .await
+                .expect("request_finished listener receives prior hop");
+            assert_eq!(heard["url"], "https://example.test/from");
+            assert_eq!(heard["request_id"], "req-redir");
+
+            let deadline = events
+                .wait_deadline(Some(Some(30_000)))
+                .expect("invariant: thirty seconds is a valid wait");
+            events
+                .wait_for_url(
+                    UrlPattern::glob("https://example.test/done").expect("invariant: valid glob"),
+                    LoadState::DomContentLoaded,
+                    deadline,
+                )
+                .await
+                .expect("document advances");
+
+            assert_eq!(work.read(Row::PageEventsNoListener), formatted_before + 1);
+            assert_eq!(work.read(Row::MessageEncodes), encodes_before + 1);
+            let (extra, ended) = finished.taken();
+            assert!(extra.is_empty(), "no extra event emitted: {extra:?}");
+            assert!(!ended);
         };
 
         tokio::select! {

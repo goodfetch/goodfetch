@@ -3370,6 +3370,33 @@
       "read_only": true
     },
     {
+      "description": "Lists the kept responses of the crawl request's own page kept so far, optionally filtered by `url`, in arrival order and without waiting (ADRs 0110 and 0121). Each response's body is read with `response.body`, raising `body_unavailable` naming `fetch.kept_responses.max_size` when it passed the cap. On a Label that sets no `fetch.kept_responses.urls`, fails at once with `responses_not_kept`. On `http` or `browser_fetch`, escalates under `fetch.tier: auto` and fails with `browser_required` under a forced tier. Fails with `attempt_ended` once the attempt ends.",
+      "name": "crawl_request_kept_responses",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "crawl_request_id": {
+            "description": "The ID of the crawl request whose attempt lists the responses.",
+            "type": "string"
+          },
+          "lease_epoch": {
+            "description": "The attempt's lease epoch, as `crawl_request.handle` gave it.",
+            "type": "integer"
+          },
+          "run_id": {
+            "description": "The crawl's Run."
+          },
+          "url": {
+            "default": null,
+            "description": "Optional URL matcher; when absent, every kept response so far is\nreturned."
+          }
+        },
+        "required": ["crawl_request_id", "lease_epoch", "run_id"],
+        "type": "object"
+      },
+      "read_only": true
+    },
+    {
       "description": "Starts a crawl from its seeds, and answers once its Run is started. The engine then leases each work item to the program's handler as a `crawl_request.handle` request, and the crawl's Run finishes once every work item is done, or, with `crawl.keep_alive`, once `run.finish` lets it and every work item is done. A Run ID works as `run.start`'s.",
       "name": "crawl_start",
       "operation_class": "idempotent_write",

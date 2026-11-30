@@ -132,7 +132,7 @@ pub const QUERY_MEMORY_EXCEEDED: ErrorCode = ErrorCode::from_static("query_memor
 
 /// `record_invalid`, in the `program` group, not retryable.
 ///
-/// A Record is no JSON object, fails its Dataset's JSON Schema, or lacks a field of its Dataset's key, so it was not staged. The details name the Dataset and each such Record by its position, from 0, among the Records pushed together, or the first such Record by its position among those of the handler's answer, with each of its issues by its path, a JSON Pointer into the Record. An SDK reading `run.records` raises it too when its native parser rejects a Record the engine committed, naming that Record by its `number` and ending the read. Caught in the handler, the attempt keeps its other outputs; escaping it, the request ends `failed` and is not retried, since the same Record fails the same way.
+/// A Record is no JSON object, has a top-level field whose name starts with `#` (reserved for the engine), fails its Dataset's JSON Schema, or lacks a field of its Dataset's key, so it was not staged. The details name the Dataset and each such Record by its position, from 0, among the Records pushed together, with each of its issues by its path, a JSON Pointer into the Record. An SDK reading `run.records` raises it too when its native parser rejects a Record the engine committed, naming that Record by its `number` and ending the read. Caught in the handler, the attempt keeps its other outputs; escaping it, the request ends `failed` and is not retried, since the same Record fails the same way.
 pub const RECORD_INVALID: ErrorCode = ErrorCode::from_static("record_invalid");
 
 /// `response_not_document`, in the `program` group, not retryable.
@@ -149,6 +149,11 @@ pub const RESPONSE_NOT_OK: ErrorCode = ErrorCode::from_static("response_not_ok")
 ///
 /// The site is failing for now: its 5xx or 408 response stayed after the retries ran out, or its `Retry-After` asked for a time further away than `politeness.retry_after.max`, so nothing is sent to its domain before then and nothing waits for it. A request whose start could not be recorded for its domain's Politeness is held unsent with it too, since its delay could not be kept. The details name the response's `status` (`null` for a request held unsent), the time the site asked for as `retry_after` when it asked, and a `fix`. `run.retry_failed` re-admits the request once the site is back.
 pub const RESPONSE_UNAVAILABLE: ErrorCode = ErrorCode::from_static("response_unavailable");
+
+/// `responses_not_kept`, in the `program` group, not retryable.
+///
+/// The handler called `keptResponse` or `keptResponses` on a crawl request whose Label keeps no responses (`fetch.kept_responses.urls` is empty). Set `fetch.kept_responses.urls` on the Label or the Run.
+pub const RESPONSES_NOT_KEPT: ErrorCode = ErrorCode::from_static("responses_not_kept");
 
 /// `retry_requested`, in the `page` group, retryable.
 ///
@@ -196,4 +201,4 @@ pub const STAGING_FULL: ErrorCode = ErrorCode::from_static("staging_full");
 pub const WEBSUB_LISTENER_REQUIRED: ErrorCode = ErrorCode::from_static("websub_listener_required");
 
 /// Every Error code only Foxhound's catalog carries, in the catalog's order.
-pub const ALL: &[ErrorCode] = &[ATTEMPT_ENDED, BROWSER_REQUIRED, CLIENT_GONE, CRAWL_NOT_IMPORTABLE, DATASET_DUPLICATE, DATASET_KEY_INVALID, DATASET_UNKNOWN, EFFECT_STAGING_REFUSED, FETCH_BACKEND_UNAVAILABLE, FETCH_HANDLER_FAILED, HANDLER_FAILED, HANDLER_LOST, HOOK_INEFFECTIVE, HOOK_UNDECLARED, HOOK_UNKNOWN, LABEL_DUPLICATE, LABEL_UNHANDLED, LABEL_UNKNOWN, LEASE_LOST, PARTITIONS_EXCEED_GROUP_MEMBERS, PARTITIONS_NEED_GROUP, PAYLOAD_INVALID, PAYLOAD_SCHEMA_CHANGED, QUERY_FAILED, QUERY_INVALID, QUERY_MEMORY_EXCEEDED, RECORD_INVALID, RESPONSE_NOT_DOCUMENT, RESPONSE_NOT_OK, RESPONSE_UNAVAILABLE, RETRY_REQUESTED, RUN_NOT_CONTINUOUS, SAMPLE_CRAWL_REFUSED, SHEET_CAPACITY_EXCEEDED, SINK_GUARANTEE_UNMET, SINK_HANDLER_FAILED, SINK_UNAVAILABLE, STAGING_FULL, WEBSUB_LISTENER_REQUIRED];
+pub const ALL: &[ErrorCode] = &[ATTEMPT_ENDED, BROWSER_REQUIRED, CLIENT_GONE, CRAWL_NOT_IMPORTABLE, DATASET_DUPLICATE, DATASET_KEY_INVALID, DATASET_UNKNOWN, EFFECT_STAGING_REFUSED, FETCH_BACKEND_UNAVAILABLE, FETCH_HANDLER_FAILED, HANDLER_FAILED, HANDLER_LOST, HOOK_INEFFECTIVE, HOOK_UNDECLARED, HOOK_UNKNOWN, LABEL_DUPLICATE, LABEL_UNHANDLED, LABEL_UNKNOWN, LEASE_LOST, PARTITIONS_EXCEED_GROUP_MEMBERS, PARTITIONS_NEED_GROUP, PAYLOAD_INVALID, PAYLOAD_SCHEMA_CHANGED, QUERY_FAILED, QUERY_INVALID, QUERY_MEMORY_EXCEEDED, RECORD_INVALID, RESPONSE_NOT_DOCUMENT, RESPONSE_NOT_OK, RESPONSE_UNAVAILABLE, RESPONSES_NOT_KEPT, RETRY_REQUESTED, RUN_NOT_CONTINUOUS, SAMPLE_CRAWL_REFUSED, SHEET_CAPACITY_EXCEEDED, SINK_GUARANTEE_UNMET, SINK_HANDLER_FAILED, SINK_UNAVAILABLE, STAGING_FULL, WEBSUB_LISTENER_REQUIRED];

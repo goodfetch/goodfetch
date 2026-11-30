@@ -93,8 +93,32 @@
             },
             "attempt": 1,
             "lease_epoch": 1,
+            "page_id": "page-1",
             "session": { "id": "session-1", "proxy_tier": "none", "revalidate": false },
             "tier": "http"
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "page.read",
+        "params": {
+          "page_id": "page-1",
+          "fields": {
+            "title": { "locator": { "kind": "css", "selector": "h1" } }
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32001,
+          "message": "the crawl request 1's response is not a document, so its handler has no page",
+          "data": {
+            "code": "response_not_document",
+            "retryable": false
           }
         }
       }

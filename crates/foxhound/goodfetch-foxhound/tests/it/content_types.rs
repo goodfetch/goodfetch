@@ -125,26 +125,26 @@ fn the_built_in_content_types_skip_every_file_before_its_handler(#[case] tier: &
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let mut engine = engine(&env);
     let run_id = format!("files-{tier}");
-    let mut paths = vec![
+    let paths = [
         "/files",
         "/files/report.pdf",
         "/files/archive.zip",
         "/files/data.json",
         "/files/missing.csv",
         "/files/untyped-document",
+        "/endless/pdf",
     ];
-    let mut seeds: Vec<Value> = paths
+    let seeds: Vec<Value> = paths
         .iter()
-        .map(|path| json!({ "url": proving_ground.url(FILES, path), "label": "page" }))
+        .map(|path| {
+            let host = if *path == "/endless/pdf" {
+                "fetch-edge.test"
+            } else {
+                FILES
+            };
+            json!({ "url": proving_ground.url(host, path), "label": "page" })
+        })
         .collect();
-    // Browser-fetch, which a Session that may move sends through, reads a
-    // body whole before it hands its head over.
-    if tier != "auto" {
-        paths.push("/endless/pdf");
-        seeds.push(
-            json!({ "url": proving_ground.url("fetch-edge.test", "/endless/pdf"), "label": "page" }),
-        );
-    }
 
     let mut handled = Vec::new();
     let finished = crawl_declaring(
@@ -159,7 +159,7 @@ fn the_built_in_content_types_skip_every_file_before_its_handler(#[case] tier: &
         ),
         &mut |_: &mut Inside<'_>, handle: &Value| {
             handled.push(handle["crawl_request"]["url"].clone());
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let ended = ended(&mut engine, &run_id);
@@ -228,7 +228,7 @@ fn an_accepted_pdf_reaches_its_handler_with_its_bytes_and_no_document(#[case] ti
                 &json!({ "locator": { "page_id": handle["page_id"], "selector": "body" } }),
             );
             seen.push((handle["tier"].clone(), response, read, formats, waited));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let ended = ended(&mut engine, &run_id);
@@ -316,7 +316,7 @@ fn a_handlers_own_goto_to_a_pdf_answers_its_response_and_body_and_no_document(#[
                 &json!({ "page_id": page_id, "formats": { "markdown": true } }),
             );
             seen.push((went, read, formats, back, again));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -441,7 +441,7 @@ fn provenance_names_each_documents_encoding_and_where_it_came_from() {
         &seeds,
         &Value::Object(labels),
         &on(&proving_ground, "auto", &json!({})),
-        &mut |_: &mut Inside<'_>, _: &Value| json!({ "result": { "records": [] } }),
+        &mut |_: &mut Inside<'_>, _: &Value| json!({ "result": {} }),
     );
     assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
     let forced = json!({ "settings": { "fetch": { "encoding": "shift_jis" } } });
@@ -453,7 +453,7 @@ fn provenance_names_each_documents_encoding_and_where_it_came_from() {
         ],
         &json!({ "forced": forced }),
         &on(&proving_ground, "http", &json!({})),
-        &mut |_: &mut Inside<'_>, _: &Value| json!({ "result": { "records": [] } }),
+        &mut |_: &mut Inside<'_>, _: &Value| json!({ "result": {} }),
     );
     assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
     assert!(engine.finished());

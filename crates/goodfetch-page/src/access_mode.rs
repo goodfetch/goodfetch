@@ -40,7 +40,7 @@ use goodfetch_protocol::page::{BROWSER_HEADLESS, BROWSER_HEADLESS_SHELL};
 use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::settings::session_source::{BrowserName, SessionSource};
 use goodfetch_protocol::settings::{
-    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SettingsLayer,
+    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SESSION_SOURCE, SettingsLayer,
 };
 use serde_json::Value;
 
@@ -302,10 +302,44 @@ impl SessionIdentityPlan {
 /// Secret reference of its key, resolved once when the Session opens, the
 /// layer that set it, and where a site reads the key directory.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct SigningPlan {
+pub struct SigningPlan {
     pub(crate) key: SecretReference,
     pub(crate) layer: SettingsLayer,
     pub(crate) agent: String,
+}
+
+/// Resolves a Run's Access mode and Web Bot Auth signing plan from its
+/// Run-level `settings` using the canonical Session resolution rules (ADRs
+/// 0021, 0045 and 0083; issue 2497).
+///
+/// Returns `Ok(Some(plan))` when the Run's Sessions open `identified`,
+/// `Ok(None)` otherwise (including on a Borrowed browser, which stays
+/// `standard`).
+///
+/// # Errors
+///
+/// The same [`CallError`] opening a Session with `settings` would raise:
+/// `setting_invalid` for `browser.access_mode` beside a masking
+/// `stealth.fingerprint_method` in one layer or an `identified` Run missing
+/// `identified.signing_key` / `identified.signature_agent`, and
+/// `setting_not_applicable` for `identified` on an identity-carrying
+/// `session.source`.
+pub fn run_signing_plan(
+    settings: &Resolved,
+    context: &CallContext,
+) -> Result<Option<SigningPlan>, CallError> {
+    let source = settings.effective(&SESSION_SOURCE).and_then(|effective| {
+        serde_json::from_value::<SessionSource>(effective.value.clone()).ok()
+    });
+    let own = Values::default();
+    let session_settings = SessionSettings::new(&own, Some(settings));
+    let plan = resolve(
+        &session_settings,
+        source.as_ref(),
+        BrowserFamily::of(source.as_ref()),
+    )
+    .map_err(|refusal| refusal.call_error(context))?;
+    Ok(plan.signing)
 }
 
 /// The operating system this engine runs on, as `stealth.identity.os`

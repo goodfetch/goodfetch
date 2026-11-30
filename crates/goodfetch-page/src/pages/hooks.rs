@@ -288,19 +288,19 @@ impl HookPageCallBack {
                 format!("the params of `page.evaluate` cannot be read: {error}"),
             )
         })?;
-        let expression = page_functions::expression(&parsed.function, parsed.arg.as_ref());
+        let prepared =
+            page_functions::prepare(&parsed.function, parsed.arg.as_ref(), World::Isolated);
         let returns = self
             .page
             .life
-            .call(
-                PageEvent::Read,
-                page_reads::evaluate(
-                    &CdpPage::of(&self.page.driver),
-                    &expression,
-                    World::Isolated,
-                    "page.evaluate",
-                ),
-            )
+            .call(PageEvent::Read, async {
+                self.page
+                    .owner
+                    .reads(CdpPage::of(&self.page.driver))
+                    .await?
+                    .evaluate(&prepared, "page.evaluate")
+                    .await
+            })
             .await?;
         let evaluated = page_functions::answered(returns, (Form::Rust, "page.evaluate"))?;
         serde_json::to_value(evaluated).map_err(|error| {

@@ -209,7 +209,8 @@ use goodfetch_test_support::callgrind;
 use plants::{Counted as PlantOn, politeness_plant, run_state_plant};
 use scenarios::{
     AfterStart, BARRIER_CALLS, Escalation, Frontier, Handler, Navigation, Options, Origins, PAGES,
-    Plant, Recording, body_bytes, crawl_with, entries, page_analysis_plant, run_trace_plant,
+    Plant, Recording, TierMode, body_bytes, committed_key_values, crawl_with, entries,
+    page_analysis_plant, run_trace_plant, tier_choices_chosen,
 };
 use serde_json::{Map, Value, json};
 
@@ -414,12 +415,19 @@ const BESIDE_CELL: &str = "document_tier_handler_beside";
 /// [`HANDLED_CELL`] does, 1 over its pages (issue 2713).
 const XPATH_CELL: &str = "document_tier_xpath_read";
 
+/// The handler's cell whose handler stages a `key_value_store.set` per
+/// attempt, reads back its own staged value, and reads an untouched key
+/// through the run file's read-only connections, holding `F2.transactions`,
+/// `F2.prepares`, `F2.writer_reads`, `F2.batches`, and `F2.page_waits` with
+/// Key-value writes in B1 (issue 2386, moved from 791).
+const KEY_VALUE_WRITES_CELL: &str = "key_value_writes";
+
 /// The handler that serves the pages of the handler's cell `cell`.
 fn handler_of(cell: &Cell) -> Handler {
-    if cell.name == XPATH_CELL {
-        Handler::XpathRead
-    } else {
-        Handler::Waits
+    match cell.name {
+        XPATH_CELL => Handler::XpathRead,
+        KEY_VALUE_WRITES_CELL => Handler::KeyValueWrites,
+        _ => Handler::Waits,
     }
 }
 
@@ -742,6 +750,43 @@ fn scoped(mut settings: Value) -> Value {
 /// outcome transaction (issue 1137).
 const ESCALATING_403_CELL: &str = "escalating_403";
 
+/// The cell whose crawl leaves `fetch.tier` unset (`auto`) with an in-memory
+/// scripted browser stand-in, so `F2.transactions` and `F2.prepares` cover
+/// the default tier-choice path without starting a browser or opening a
+/// socket (issue 2513).
+const AUTO_TIER_CELL: &str = "auto_tier";
+
+fn auto_tier() -> Cell {
+    Cell {
+        name: AUTO_TIER_CELL,
+        settings: json!({}),
+        frontier: None,
+        removes: &[],
+        removes_syncs: false,
+        handler: false,
+        limit: false,
+    }
+}
+
+/// The cell whose crawl serves each page from its document on `light_browser`
+/// (`fetch.tier: light_browser`, `fetch.light_browser: true`) through the
+/// handler that runs served waits on its heading, keeping `F1.parses` and
+/// `F1.selector_compilations` on B1 to the page's one analysis (issues 936
+/// and 1653).
+const LIGHT_BROWSER_CELL: &str = "light_browser";
+
+fn light_browser() -> Cell {
+    Cell {
+        name: LIGHT_BROWSER_CELL,
+        settings: json!({ "fetch": { "tier": "light_browser", "light_browser": true } }),
+        frontier: None,
+        removes: &[],
+        removes_syncs: false,
+        handler: true,
+        limit: false,
+    }
+}
+
 /// The cell [`ESCALATING_403_CELL`]: B1's fixture with a 403 that escalates
 /// across two configured `list` proxy kinds (`datacenter` -> `isp`) so
 /// `F2.transactions`, `F2.writer_reads` and `F2.prepares` are held across a
@@ -929,9 +974,10 @@ fn beside() -> Cell {
     }
 }
 
-/// A handler's cell `name` at the default settings: [`HANDLED_CELL`], or
+/// A handler's cell `name` at the default settings: [`HANDLED_CELL`],
 /// [`XPATH_CELL`], whose handler reads each page's heading by an `XPath`
-/// locator.
+/// locator, or [`KEY_VALUE_WRITES_CELL`], whose handler stages and reads
+/// Key-value writes per attempt.
 fn handled(name: &'static str) -> Cell {
     Cell {
         name,
@@ -1111,6 +1157,7 @@ fn cells() -> Vec<Cell> {
         handled(HANDLED_CELL),
         beside(),
         handled(XPATH_CELL),
+        handled(KEY_VALUE_WRITES_CELL),
         Cell {
             name: "scope_globs_off",
             settings: json!({}),
@@ -1194,6 +1241,8 @@ fn cells() -> Vec<Cell> {
         varying_parameter(),
         escalating_403(),
         recording_replay(),
+        auto_tier(),
+        light_browser(),
     ]));
     cells
 }
@@ -1380,8 +1429,14 @@ fn crawl(
             } else {
                 Recording::Live
             },
+            tier_mode: if cell.name == AUTO_TIER_CELL {
+                TierMode::Auto
+            } else {
+                TierMode::ForcedHttp
+            },
         },
     );
+    assert_cell_postconditions(cell, home.path(), &crawled);
     Crawl {
         crawled,
         work,
@@ -1392,6 +1447,24 @@ fn crawl(
         vfs_files: vfs.files().into_iter().chain(setup.files()).collect(),
         setup_syncs: setup.syncs(),
         entries: entries(home.path()),
+    }
+}
+
+fn assert_cell_postconditions(cell: &Cell, home: &Path, crawled: &scenarios::Crawled) {
+    if cell.name == AUTO_TIER_CELL {
+        let (sampled, compared, forced) = tier_choices_chosen(home);
+        assert!(
+            sampled > 0 && compared > 0 && forced == 0,
+            "auto_tier must let the engine choose tiers (sampled={sampled}, compared={compared}, forced={forced})"
+        );
+    }
+    if cell.name == KEY_VALUE_WRITES_CELL {
+        let committed = committed_key_values(home);
+        let expected = usize::try_from(crawled.handled).expect("invariant: a dozen pages");
+        assert_eq!(
+            committed, expected,
+            "key_value_writes must commit every attempt's staged Key-value write"
+        );
     }
 }
 

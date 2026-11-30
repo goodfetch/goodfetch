@@ -198,10 +198,9 @@ impl HttpTier {
         let hop = Hop {
             url: hub.clone(),
             method: http::Method::POST,
-            headers: vec![(
-                "content-type".to_owned(),
-                "application/x-www-form-urlencoded".to_owned(),
-            )],
+            headers: [("content-type", "application/x-www-form-urlencoded")]
+                .into_iter()
+                .collect(),
             body: Some(Bytes::from(form_body)),
             read: false,
         };
@@ -234,11 +233,10 @@ impl HttpTier {
         let mut hop = Hop::get(url.clone());
         if let Some(cond) = conditional {
             if let Some(etag) = &cond.etag {
-                hop.headers.push(("if-none-match".to_owned(), etag.clone()));
+                hop.headers.push("if-none-match", etag.clone());
             }
             if let Some(last_modified) = &cond.last_modified {
-                hop.headers
-                    .push(("if-modified-since".to_owned(), last_modified.clone()));
+                hop.headers.push("if-modified-since", last_modified.clone());
             }
         }
         let fetched = match follow(
@@ -280,7 +278,7 @@ impl HttpTier {
         if (200..300).contains(&status) {
             return Ok(SyndicationFetched::Modified {
                 body: fetched.body,
-                headers: SourceHeaders::from_pairs(&fetched.headers),
+                headers: SourceHeaders::from_pairs(fetched.headers.as_pairs()),
             });
         }
         let details = serde_json::json!({ "url": fetched.url.as_str(), "status": status });

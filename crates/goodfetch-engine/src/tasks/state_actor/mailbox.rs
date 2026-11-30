@@ -61,6 +61,15 @@ impl<S> Mailbox<S> {
             ended: &self.ended,
         })
     }
+
+    /// Queues `work` without waiting for a slot or an answer: whether the
+    /// mailbox took it.
+    pub(super) fn try_send<F>(&self, work: F) -> bool
+    where
+        F: FnOnce(&mut S) + Send + 'static,
+    {
+        self.jobs.try_send(Box::new(work)).is_ok()
+    }
 }
 
 impl<S> Clone for Mailbox<S> {

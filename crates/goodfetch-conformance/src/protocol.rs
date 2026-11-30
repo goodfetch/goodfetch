@@ -28,11 +28,10 @@ mod target;
 
 use goodfetch_protocol::case_log::CaseLogEntry;
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::connection::{HELLO, HelloParams, HelloResult, Surface};
+use goodfetch_protocol::connection::{HelloResult, Surface};
 use goodfetch_protocol::daemon::STOP;
 use goodfetch_protocol::result_document::{
-    Blocking, CaseCheck, ConformanceDocument, ConformanceHeader, Evidence, Suite, Target,
-    TargetIdentity,
+    Blocking, CaseCheck, ConformanceDocument, ConformanceHeader, Suite, Target, TargetIdentity,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -40,12 +39,12 @@ use serde_json::{Value, json};
 use self::cases::{Case, Checks, Site};
 use self::connection::{Connection, Gone};
 pub use self::fabricated::{FabricatedHelloError, FabricatedHelloOutcome, send_fabricated_hello};
-pub use self::gateway::{
-    GatewayAddress, GatewayAddressError, GatewaySuite, GatewaySuiteError, GatewayTarget,
-    run_gateway_suite,
+pub use self::gateway::{GatewaySuite, GatewaySuiteError, run_gateway_suite};
+pub use self::plugin::{PluginSuite, PluginSuiteError, run_plugin_suite};
+pub use self::target::{
+    EngineMode, EngineTarget, GatewayAddress, GatewayAddressError, GatewayTarget, PluginTarget,
+    StartError,
 };
-pub use self::plugin::{PluginSuite, PluginSuiteError, PluginTarget, run_plugin_suite};
-pub use self::target::{EngineMode, EngineTarget, StartError};
 use crate::case_list::{CaseList, DeclaredCapability, DeclaredCase};
 use crate::host::{RUNTIME, platform};
 use crate::proving_ground::{ProvingGround, ProvingGroundError, TaskList};
@@ -479,8 +478,6 @@ struct SuiteRun {
     reached: Site,
     connection: Connection,
     hello: HelloResult,
-    /// What `hello` exchanged, which the `hello` case's evidence opens with.
-    opening: Vec<Value>,
     /// Why the Connection is gone, after which no case runs.
     gone: Option<Gone>,
     log: Vec<CaseLogEntry>,
@@ -503,12 +500,7 @@ impl SuiteRun {
         // proxies, which a case's Session reads through the `env:` Secret
         // provider, as a program's own environment would hold it.
         let mut target = target.clone();
-        if let Some(credentials) = reached.proxy_credentials() {
-            target.environment.insert(
-                PROXY_PASSWORD_VARIABLE.to_owned(),
-                credentials.password.clone(),
-            );
-        }
+        reached.apply_proxy_env(&mut target);
         let mut connection = Connection::new(target::Started::start(&target)?);
         let hello = match hello(&mut connection, product) {
             Ok(hello) => hello,
@@ -523,13 +515,12 @@ impl SuiteRun {
                 return Err(refused);
             }
         };
-        let opening = connection.take_exchanged();
+        connection.save_opening();
         Ok(Self {
             target,
             reached,
             connection,
             hello,
-            opening,
             gone: None,
             log: Vec::new(),
         })
@@ -551,7 +542,6 @@ impl SuiteRun {
             &mut checks,
         );
         checks.checks.extend(self.reached.take_unread());
-        checks.checks.extend(self.connection.take_unanswered());
         if let Err(why) = ran {
             checks.checks.push(CaseCheck {
                 name: format!("the target answers the case's calls ({why})"),
@@ -559,10 +549,10 @@ impl SuiteRun {
             });
             self.gone = Some(why);
         }
-        let mut messages = self.connection.take_exchanged();
-        if case == Case::Hello {
-            messages.splice(0..0, self.opening.iter().cloned());
-        }
+        let (unanswered, evidence) = self
+            .connection
+            .finish_case(case == Case::Hello, checks.oracle_answers);
+        checks.checks.extend(unanswered);
         self.log.push(CaseLogEntry {
             case: declared.id.clone(),
             capability: capability.to_owned(),
@@ -572,11 +562,7 @@ impl SuiteRun {
             platform: platform(),
             runtime: RUNTIME.to_owned(),
             checks: checks.checks,
-            evidence: Evidence {
-                messages,
-                oracle_answers: checks.oracle_answers,
-                ..Evidence::default()
-            },
+            evidence,
         });
     }
 
@@ -643,17 +629,12 @@ pub(crate) fn hello_as(
     product: Product,
     surface: Surface,
 ) -> Result<HelloResult, ProtocolSuiteError> {
-    let params = HelloParams {
-        needs: Some(product),
-        ..connection.hello_params(surface)
-    };
-    let params = serde_json::to_value(params).expect("invariant: `hello` serializes");
     let unanswered = |why: Gone| ProtocolSuiteError::HelloUnanswered {
         reason: why.to_string(),
     };
-    let id = connection.request(HELLO, &params).map_err(unanswered)?;
-    connection.set_for_model(surface.acts_for_model());
-    let answer = connection.first_answer(id).map_err(unanswered)?.message;
+    let answer = connection
+        .send_hello(product, surface)
+        .map_err(unanswered)?;
     if let Some(error) = answer.get("error") {
         return Err(ProtocolSuiteError::HelloRefused {
             error: error.clone(),

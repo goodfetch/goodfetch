@@ -99,8 +99,8 @@ use goodfetch_engine::run_trace::RequestLog;
 use goodfetch_frontier::DomainKeys;
 use goodfetch_page::BrowserRun;
 use goodfetch_page::page_value::{
-    Admission, DocumentJudgment, DocumentResponse, Navigation, NavigationGate, Permit, Refusal,
-    Sending,
+    Admission, Answered, DocumentJudgment, DocumentResponse, Navigation, NavigationGate,
+    NavigationKind, Permit, RedirectAction, RedirectJudgment, RedirectResponse, Refusal, Sending,
 };
 use goodfetch_protocol::effect::EffectAttempt;
 use goodfetch_protocol::foxhound::crawl::{
@@ -112,14 +112,16 @@ use goodfetch_protocol::settings::page_check::PageCheck;
 use serde_json::json;
 use url::Url;
 
-use crate::chain::{Gating, HopGate, Skip, Stop};
+use crate::chain::{self, Following, Gating, HopGate, Next, Redirected, Skip, Stop};
 use crate::content_types::ContentTypes;
 use crate::discovered_api::Capture;
-use crate::driver::{Hop, judged};
+use crate::driver::Hop;
+use crate::headers::Headers;
 use crate::site_preferences::{
     self, AfterRobotsTxt, Reading, RefusedBy, Request, RobotsTxtCopies, SitePreferences,
 };
 use crate::transports::AddressCheck;
+use crate::transports::judged;
 use crate::use_signals::UseSignals;
 
 /// Fetches a site file at a location for a Run, a robots.txt or an AI-use
@@ -209,6 +211,13 @@ pub struct HandOver {
     /// makes, for the `discovered_api` tier's plan (ADR 0020); none on
     /// any other run ([`HandOver::capturing`]).
     pub capture: Option<Capture>,
+    /// Kept-responses configuration compiled once for this request's scope
+    /// (ADRs 0110 and 0140); `None` when `fetch.kept_responses.urls` is empty.
+    pub kept_config: Option<crate::kept_responses::KeptResponsesConfig>,
+    /// Kept responses collected on this attempt's own page for the handler's
+    /// `keptResponse` / `keptResponses` (ADRs 0110 and 0121); created fresh
+    /// per `browser` or `light_browser` navigation from `kept_config`.
+    pub kept_responses: Option<crate::kept_responses::KeptResponses>,
     /// How the attempt fetches a site file, a robots.txt or an AI-use
     /// signal file, when the copy its Run reads has none: from the own
     /// HTTP transport of a Session of the Run's pool, never from a browser
@@ -225,6 +234,14 @@ pub struct HandOver {
     /// Hooks (ADRs 0092 and 0104), bound and checked at every hop.
     pub secret_headers:
         std::collections::BTreeMap<String, goodfetch_protocol::page::request::SecretHeader>,
+    /// Crawl-level stop reason recorded when the browser tier's navigation
+    /// gate refuses a crawl request's own document fetch (such as a route
+    /// rewrite leaving scope or hitting robots.txt, ADR 0104).
+    pub browser_stop: BrowserStop,
+    /// Redirect hops followed by a crawl request's own browser navigation
+    /// (ADR 0118), enforcing `fetch.redirect.max` and reporting hops to the
+    /// Frontier.
+    pub browser_chain: BrowserChain,
 }
 
 /// A redirect hop of a crawl request, as the actor that owns its crawl's
@@ -257,6 +274,11 @@ pub trait HopChecks: Send + Sync {
     /// on.
     fn check(&self, hop: ChainHop) -> HopAnswer<'_>;
 
+    /// Where `hop` leads its request when rewritten by a route or Hook,
+    /// judged against the Run's scope and domain policy without checking
+    /// duplicate visits (`goodfetch_frontier::rewrite`, ADR 0104).
+    fn rewrite(&self, hop: ChainHop) -> HopAnswer<'_>;
+
     /// Records `hop`'s URL, its chain's final one, under its key as
     /// visited, as the Frontier does (`goodfetch_frontier::redirect_reached`):
     /// `Duplicate` when another request holds the key by now, else
@@ -287,6 +309,9 @@ pub struct RunHandOver {
     /// `politeness.domain.adaptive_delay`: on, each hop's latency is
     /// recorded for its domain key, for every sharing run.
     pub adaptive_delay: bool,
+    /// `politeness.domain.concurrency`: when `Some(1)` on a Run's own
+    /// in-memory Politeness, no other request can overtake a reserved send.
+    pub domain_concurrency: Option<u64>,
     /// The Run's delay between starts and its rate: the crawl request's
     /// own send waits for its delay after its domain's last send and for
     /// a token of its domain's sends, every sharing run's together.
@@ -309,6 +334,164 @@ pub struct RunHandOver {
     /// its robots.txt is read; `None` without the tier, the URL alone then
     /// judged.
     pub addresses: Option<AddressCheck>,
+    /// Redirect and refresh-following settings compiled once at crawl start
+    /// (ADRs 0118 and 0138).
+    pub following: Following,
+}
+
+/// Crawl-level stop reason recorded when the browser tier's navigation gate
+/// refuses a crawl request's own document fetch (ADRs 0104 and 0118). Clones
+/// share the cell; the first recorded stop wins until taken.
+#[derive(Clone, Debug, Default)]
+pub struct BrowserStop(Arc<crate::sync::Mutex<Option<Stop>>>);
+
+impl BrowserStop {
+    /// Records `stop` if none is already recorded.
+    pub fn record(&self, stop: Stop) {
+        self.0.lock().get_or_insert(stop);
+    }
+
+    /// Takes the recorded stop reason, if any.
+    #[must_use]
+    pub fn take(&self) -> Option<Stop> {
+        self.0.lock().take()
+    }
+}
+
+/// One redirect or refresh hop proposed by [`Gate::judge_redirect`] or
+/// `BrowserReader::follow_refresh`, held until [`Gate::admit`] accepts it
+/// (or refuses it as [`SkipReason::Duplicate`], ADR 0120).
+#[derive(Debug)]
+pub(crate) struct PendingHop {
+    redirected: Redirected,
+    next_method: http::Method,
+    next_body: Option<Bytes>,
+}
+
+#[derive(Debug, Default)]
+struct BrowserChainState {
+    first_url: String,
+    current_method: http::Method,
+    current_body: Option<Bytes>,
+    pending: Option<PendingHop>,
+    redirects: Vec<Redirected>,
+}
+
+/// Redirect chain state shared across the interception callbacks of one
+/// browser crawl navigation (ADR 0118).
+#[derive(Clone, Debug, Default)]
+pub struct BrowserChain(Arc<crate::sync::Mutex<BrowserChainState>>);
+
+impl BrowserChain {
+    /// Resets the chain for a new browser navigation starting at `first_url`
+    /// with `method` and `body`.
+    pub fn start(&self, first_url: &str, method: &HttpMethod, body: Option<Bytes>) {
+        let mut state = self.0.lock();
+        first_url.clone_into(&mut state.first_url);
+        state.current_method =
+            http::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(http::Method::GET);
+        state.current_body = body;
+        state.pending = None;
+        state.redirects.clear();
+    }
+
+    /// Checks whether `max` redirects have already been followed, without
+    /// recording a new hop yet.
+    ///
+    /// # Errors
+    ///
+    /// `too_many_redirects` carrying `RedirectLimit::Setting` for
+    /// `fetch.redirect.max` when `max` redirects were already followed.
+    pub(crate) fn check_limit(&self, from: &Url, max: u32) -> Result<(), CallError> {
+        let state = self.0.lock();
+        if state.redirects.len() >= usize::try_from(max).unwrap_or(usize::MAX) {
+            let hops: Vec<String> = state
+                .redirects
+                .iter()
+                .map(|hop| hop.to.to_string())
+                .collect();
+            let first = if state.first_url.is_empty() {
+                from.as_str()
+            } else {
+                state.first_url.as_str()
+            };
+            return Err(chain::too_many_redirects(first, hops, max));
+        }
+        Ok(())
+    }
+
+    /// The request body currently carried by the chain's active hop, if any.
+    pub(crate) fn current_body(&self) -> Option<Bytes> {
+        self.0.lock().current_body.clone()
+    }
+
+    /// Stages a redirect hop whose `Retry-After` and limit checks passed,
+    /// awaiting [`Gate::admit`] before it enters [`Self::redirects`].
+    pub(crate) fn stage_hop(
+        &self,
+        redirected: Redirected,
+        next_method: http::Method,
+        next_body: Option<Bytes>,
+    ) {
+        self.0.lock().pending = Some(PendingHop {
+            redirected,
+            next_method,
+            next_body,
+        });
+    }
+
+    /// Stages a refresh-stub hop from `from` to `to`, turning the next hop
+    /// into a body-less `GET` (ADR 0118).
+    pub(crate) fn stage_refresh(&self, from: Url, to: Url) {
+        let mut state = self.0.lock();
+        let redirected = Redirected {
+            from,
+            to,
+            method: state.current_method.clone(),
+            body: state.current_body.clone(),
+        };
+        state.pending = Some(PendingHop {
+            redirected,
+            next_method: http::Method::GET,
+            next_body: None,
+        });
+    }
+
+    /// Takes the staged hop awaiting gate admission, if any.
+    pub(crate) fn take_pending(&self) -> Option<PendingHop> {
+        self.0.lock().pending.take()
+    }
+
+    /// Commits a staged hop after gate admission (or `Duplicate` refusal,
+    /// ADR 0120), advancing the chain's current method and body.
+    pub(crate) fn commit_pending(&self, pending: PendingHop) {
+        let mut state = self.0.lock();
+        state.redirects.push(pending.redirected);
+        state.current_method = pending.next_method;
+        state.current_body = pending.next_body;
+    }
+
+    /// Snapshots the redirect hops followed during this navigation.
+    #[must_use]
+    pub fn redirects(&self) -> Arc<[Redirected]> {
+        Arc::from(self.0.lock().redirects.as_slice())
+    }
+
+    /// Builds the final [`ChainHop`] for [`HopChecks::reached`] using the
+    /// chain's post-redirect method and body when `final_url` parses as a URL.
+    #[must_use]
+    pub fn final_hop(&self, crawl_request: &str, final_url: &str) -> Option<ChainHop> {
+        let url = Url::parse(final_url).ok()?;
+        let state = self.0.lock();
+        let method =
+            HttpMethod::parse(state.current_method.as_str()).unwrap_or_else(|_| HttpMethod::get());
+        Some(ChainHop {
+            crawl_request: crawl_request.to_owned(),
+            url,
+            method,
+            body: state.current_body.clone(),
+        })
+    }
 }
 
 /// The HTTP admission the Resource governor gave an attempt (ADR 0040),
@@ -403,6 +586,25 @@ impl HandOver {
         }
     }
 
+    /// A copy of this hand-over with a fresh per-navigation [`KeptResponses`]
+    /// collector built from [`HandOver::kept_config`] (ADR 0110).
+    #[must_use]
+    pub fn with_fresh_kept_responses(&self) -> Self {
+        let kept_responses = self.kept_config.as_ref().map(|config| {
+            crate::kept_responses::KeptResponses::new(
+                self.crawl_request.clone(),
+                config.clone(),
+                Some(goodfetch_engine::run_trace::RequestLog::new(
+                    &self.run().trace,
+                )),
+            )
+        });
+        Self {
+            kept_responses,
+            ..self.clone()
+        }
+    }
+
     /// Fetches `location`, a robots.txt or an AI-use signal file, with
     /// [`HandOver::site_files`]; unreachable without it.
     pub async fn site_file(&self, location: Url) -> robots_txt::Answer {
@@ -488,9 +690,13 @@ impl HandOver {
     /// later of it and the start already recorded is kept. A `lead` send
     /// first waits for its delay after the key's last send and, in a rated
     /// run, for a token of the key's sends, renewing the lease meanwhile.
-    /// On a Politeness held in memory, the attempt's first `lead` send
-    /// instead waits for the moment its grant reserved with both taken, and
-    /// its send is noted without waiting on the store (#2171).
+    /// On a Politeness held in memory (or a Delegated key), the attempt's
+    /// first `lead` send instead waits for the moment its grant reserved
+    /// with both taken and notes its true send without waiting on the store
+    /// (#2171), escalating to a synchronous `settle_late_send` check only
+    /// when a concurrent or shared request could have overtaken the
+    /// reservation (material lateness past `pace.overtake_threshold()`, and
+    /// never on `politeness.sharing: run` with `concurrency == 1`).
     ///
     /// # Errors
     ///
@@ -499,30 +705,64 @@ impl HandOver {
     /// Politeness stopped: the request's caller then
     /// sends nothing, so no request reaches a site with its start unrecorded
     /// and its delay unchecked (#2321).
-    async fn sent(&self, url: &str, lead: bool) -> Result<(), CallError> {
+    pub(crate) async fn sent(&self, url: &str, lead: bool) -> Result<(), CallError> {
         let of_run = &self.of_run;
         let Some(politeness) = &of_run.politeness else {
             return Ok(());
         };
         let run = &of_run.run.identity;
         let key = of_run.keys.key(url);
-        if let Some(send_at) = lead.then(|| self.reserved_send.take()).flatten() {
+        let late_reserved = if let Some(send_at) = lead.then(|| self.reserved_send.take()).flatten()
+        {
             if let Ok(wait) = send_at.duration_since(run.clock().wall())
                 && !wait.is_zero()
             {
                 let _waiting = self.lease.permit_wait(url);
                 run.clock().sleep(wait).await;
             }
-            return goodfetch_frontier::settled_at_send(politeness, &key, run.clock(), send_at)
-                .await
-                .map_err(|error| {
-                    tracing::warn!(%error, run_id = %run.id(), "a request's start at its send was not recorded: it is not sent");
-                    unrecorded(url, &error)
-                });
-        }
+            let can_be_overtaken =
+                !(politeness.held_in_memory() && of_run.domain_concurrency == Some(1));
+            let late = run
+                .clock()
+                .wall()
+                .duration_since(send_at)
+                .unwrap_or_default();
+            if can_be_overtaken
+                && of_run
+                    .pace
+                    .overtake_threshold()
+                    .is_some_and(|threshold| late >= threshold)
+            {
+                Some(send_at)
+            } else {
+                return goodfetch_frontier::settled_at_send(politeness, &key, run.clock(), send_at)
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!(%error, run_id = %run.id(), "a request's start at its send was not recorded: it is not sent");
+                        unrecorded(url, &error)
+                    });
+            }
+        } else {
+            None
+        };
         let pace = lead.then_some(of_run.pace);
         loop {
-            match goodfetch_frontier::started_at_send(politeness, &key, run.clock(), pace).await {
+            let attempt = match late_reserved {
+                Some(send_at) => {
+                    goodfetch_frontier::settle_late_send(
+                        politeness,
+                        &key,
+                        run.clock(),
+                        send_at,
+                        of_run.pace,
+                    )
+                    .await
+                }
+                None => {
+                    goodfetch_frontier::started_at_send(politeness, &key, run.clock(), pace).await
+                }
+            };
+            match attempt {
                 Ok(Some(until)) => {
                     let _waiting = self.lease.permit_wait(url);
                     if let Ok(wait) = until.duration_since(run.clock().wall()) {
@@ -583,10 +823,16 @@ impl RunHandOver {
     /// Records `hop`'s `latency` for its domain key, for every run sharing
     /// it, while the Run's adaptive delay is on.
     pub(crate) async fn answered(&self, hop: &Hop, latency: Duration) {
+        self.answered_url(hop.url.as_str(), latency).await;
+    }
+
+    /// Records the `latency` of a response from `url` for its domain key, for
+    /// every run sharing it, while the Run's adaptive delay is on (#1621).
+    pub(crate) async fn answered_url(&self, url: &str, latency: Duration) {
         let Some(politeness) = self.politeness.as_ref().filter(|_| self.adaptive_delay) else {
             return;
         };
-        let key = self.keys.key(hop.url.as_str());
+        let key = self.keys.key(url);
         if let Err(error) = goodfetch_frontier::latency_measured(politeness, &key, latency).await {
             tracing::warn!(%error, run_id = %self.run.identity.id(), "a response's latency was not recorded for its domain");
         }
@@ -665,6 +911,10 @@ impl LeaseCheck for Lease {
         self.0.lease.permit_wait(url)
     }
 
+    fn admission_wait(&self, kind: goodfetch_protocol::governor::WorkKind) -> PermitWait {
+        self.0.lease.admission_wait(kind)
+    }
+
     fn enclosing(&self) -> Option<Enclosing> {
         self.0.lease.enclosing()
     }
@@ -677,14 +927,58 @@ impl LeaseCheck for Lease {
 impl NavigationGate for Gate {
     fn admit<'a>(&'a self, navigation: &'a Navigation) -> Admission<'a> {
         Box::pin(async move {
+            let pending = (navigation.kind == NavigationKind::OwnRedirect)
+                .then(|| self.0.browser_chain.take_pending())
+                .flatten();
             match Url::parse(&navigation.url) {
                 Ok(url) if matches!(url.scheme(), "http" | "https") => {
-                    self.0
-                        .of_run
-                        .address_check(&url)
-                        .await
-                        .map_err(Refusal::Egress)?;
-                    self.admitted(&url).await.map_err(refusal)
+                    if navigation.kind == NavigationKind::RouteRewrite {
+                        self.check_hop(&url, &navigation.method, None, true)
+                            .await
+                            .map_err(|(refusal, _)| refusal)?;
+                    } else if navigation.kind == NavigationKind::OwnRedirect {
+                        let body = pending.as_ref().and_then(|hop| hop.next_body.clone());
+                        if let Err((refusal, duplicate)) =
+                            self.check_hop(&url, &navigation.method, body, false).await
+                        {
+                            // A redirect that reaches a key already admitted for
+                            // another request still counts as evidence (ADR 0120).
+                            if duplicate && let Some(hop) = pending {
+                                self.0.browser_chain.commit_pending(hop);
+                            }
+                            return Err(refusal);
+                        }
+                    }
+                    if let Err(refused) = self.0.of_run.address_check(&url).await {
+                        self.0.browser_stop.record(Stop::Skipped(Skip {
+                            reason: SkipReason::DomainPolicy,
+                            message: format!(
+                                "A navigation to `{url}` is refused by the Run's egress policy: {refused}."
+                            ),
+                        }));
+                        return Err(Refusal::Egress(refused));
+                    }
+                    let own_document = navigation.kind == NavigationKind::OwnDocument;
+                    match self.admitted_for(&url, own_document).await {
+                        Ok(permit) => {
+                            if own_document
+                                && self.0.of_run.keys.key(url.as_str()) == self.0.domain_key
+                                && let Err(error) = self.0.sent(url.as_str(), true).await
+                            {
+                                let message = error.message().to_owned();
+                                self.0.browser_stop.record(Stop::failed(error));
+                                return Err(Refusal::Aborted { message });
+                            }
+                            if let Some(hop) = pending {
+                                self.0.browser_chain.commit_pending(hop);
+                            }
+                            Ok(permit)
+                        }
+                        Err(not_allowed) => {
+                            self.record_site_preference_stop(&url, &not_allowed);
+                            Err(refusal(not_allowed))
+                        }
+                    }
                 }
                 _ => Ok(Permit::unlimited()),
             }
@@ -710,6 +1004,17 @@ impl NavigationGate for Gate {
         })
     }
 
+    /// Records the response's send-to-answer `latency` for its domain key, for
+    /// every run sharing it, while `politeness.domain.adaptive_delay` is on
+    /// (#1621).
+    fn answered<'a>(&'a self, url: &'a str, latency: Duration) -> Answered<'a> {
+        Box::pin(async move {
+            if Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) {
+                self.0.of_run.answered_url(url, latency).await;
+            }
+        })
+    }
+
     /// Refuses with `use_signals` a document whose response's AI-use
     /// signals refuse the Run's Purpose, while the Run honours them
     /// (ADRs 0016, 0045, 0086 and 0093): its headers, its markup, and the
@@ -720,7 +1025,7 @@ impl NavigationGate for Gate {
             if !of_run.site_preferences.honours_use_signals() {
                 return Ok(());
             }
-            let signals = UseSignals::of(response.headers);
+            let signals = UseSignals::of_pairs(response.headers);
             let signals = match Url::parse(response.url) {
                 Ok(url) => {
                     // The markup's signals are ASCII: a document in another
@@ -744,13 +1049,189 @@ impl NavigationGate for Gate {
                     self.0.site_file(location)
                 })
                 .await
-                .map_err(refusal)
+                .map_err(|refused| {
+                    let not_allowed = site_preferences::NotAllowed::from(refused);
+                    if let Ok(url) = Url::parse(response.url) {
+                        self.record_site_preference_stop(&url, &not_allowed);
+                    }
+                    refusal(not_allowed)
+                })
         })
     }
 
     /// Only while the Run honours AI-use signals, whose `<meta>` it reads.
     fn reads_document_body(&self) -> bool {
         self.0.of_run.site_preferences.honours_use_signals()
+    }
+
+    /// Judges a 3xx response on the crawl request's own browser navigation
+    /// (ADR 0118): enforces `crawl.handle_statuses`, unfollowed 3xx
+    /// (`response_not_ok`), `fetch.redirect.max`, and 3xx `Retry-After`.
+    fn judge_redirect<'a>(&'a self, response: &'a RedirectResponse<'a>) -> RedirectJudgment<'a> {
+        Box::pin(async move {
+            let following = &self.0.of_run.following;
+            if following.handled.contains(&response.status) {
+                return RedirectAction::Handle;
+            }
+            let Ok(url) = Url::parse(response.url) else {
+                return RedirectAction::Follow;
+            };
+            let method =
+                http::Method::from_bytes(response.method.as_bytes()).unwrap_or(http::Method::GET);
+            let location = response
+                .headers
+                .iter()
+                .find(|(name, _)| name == "location")
+                .map(|(_, value)| value.as_str());
+            let hop = Hop {
+                url: url.clone(),
+                method: method.clone(),
+                headers: Headers::new(),
+                body: self.0.browser_chain.current_body(),
+                read: true,
+            };
+            let next = match chain::next_redirect(&hop, response.status, location) {
+                Next::Follow(next) => next,
+                Next::Answer => return RedirectAction::Handle,
+                Next::NotOk(reason) => {
+                    let error = chain::not_ok_error(response.url, response.status, &reason);
+                    let message = error.message().to_owned();
+                    self.0.browser_stop.record(Stop::failed(error));
+                    return RedirectAction::Abort(message);
+                }
+            };
+            if let Err(error) = self.0.browser_chain.check_limit(&url, following.max) {
+                let message = error.message().to_owned();
+                self.0.browser_stop.record(Stop::failed(error));
+                return RedirectAction::Abort(message);
+            }
+            let retry_after_header = response
+                .headers
+                .iter()
+                .find(|(name, _)| name == "retry-after")
+                .map(|(_, value)| value.as_str());
+            let date_header = response
+                .headers
+                .iter()
+                .find(|(name, _)| name == "date")
+                .map(|(_, value)| value.as_str());
+            let clock = self.0.run().identity.clock();
+            match chain::retry_after_of(
+                response.url,
+                response.status,
+                retry_after_header,
+                date_header,
+                following,
+                &clock,
+            ) {
+                Ok(chain::Asked::Nothing) => {}
+                Ok(chain::Asked::Unparsable(value)) => {
+                    self.0
+                        .unparsable_retry_after(response.url, response.status, value)
+                        .await;
+                }
+                Ok(chain::Asked::Until(until)) => {
+                    self.0.wait_until(next.url.as_str(), until).await;
+                }
+                Err(stop) => {
+                    let message = format!(
+                        "{} answered a {} whose `Retry-After` is past `politeness.retry_after.max`.",
+                        response.url, response.status
+                    );
+                    self.0.browser_stop.record(stop);
+                    return RedirectAction::Abort(message);
+                }
+            }
+            self.0.browser_chain.stage_hop(
+                Redirected {
+                    from: url,
+                    to: next.url,
+                    method: hop.method,
+                    body: hop.body,
+                },
+                next.method,
+                next.body,
+            );
+            RedirectAction::Follow
+        })
+    }
+}
+
+impl Gate {
+    /// Checks a redirect hop or route rewrite of a crawl request's own browser
+    /// navigation against scope, domain policy, and (for redirects) duplicate
+    /// visits via [`HopChecks`] (ADRs 0104, 0118, 0120 and 0142;
+    /// `F3.hop_round_trips` <= 1 per hop). Returns `Err((refusal, is_duplicate))`.
+    async fn check_hop(
+        &self,
+        url: &Url,
+        method: &str,
+        body: Option<Bytes>,
+        rewrite: bool,
+    ) -> Result<(), (Refusal, bool)> {
+        let hop = ChainHop {
+            crawl_request: self.0.crawl_request.clone(),
+            url: url.clone(),
+            method: HttpMethod::parse(method).unwrap_or_else(|_| HttpMethod::get()),
+            body,
+        };
+        let run = &self.0.run().identity;
+        let judged = if rewrite {
+            self.0.of_run.hops.rewrite(hop).await
+        } else {
+            self.0.of_run.hops.check(hop).await
+        }
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, run_id = %run.id(), "a browser navigation hop was not checked by the Frontier");
+            goodfetch_frontier::Hop::Follow
+        });
+        let label = if rewrite { "route rewrite" } else { "redirect" };
+        let skipped = match judged {
+            goodfetch_frontier::Hop::OutOfScope => Some((
+                SkipReason::OutOfScope,
+                format!("A {label} to `{url}` leaves the crawl's scope."),
+            )),
+            goodfetch_frontier::Hop::DomainPolicy => Some((
+                SkipReason::DomainPolicy,
+                format!("A {label} to `{url}` goes to a host the Run's domain policy refuses."),
+            )),
+            goodfetch_frontier::Hop::Duplicate if !rewrite => Some((
+                SkipReason::Duplicate,
+                format!("A {label} to `{url}` reaches a URL already admitted for another request."),
+            )),
+            goodfetch_frontier::Hop::Follow | goodfetch_frontier::Hop::Duplicate => None,
+        };
+        if let Some((reason, message)) = skipped {
+            let duplicate = reason == SkipReason::Duplicate;
+            self.0.browser_stop.record(Stop::Skipped(Skip {
+                reason,
+                message: message.clone(),
+            }));
+            return Err((Refusal::Aborted { message }, duplicate));
+        }
+        Ok(())
+    }
+
+    fn record_site_preference_stop(&self, url: &Url, not_allowed: &site_preferences::NotAllowed) {
+        match not_allowed {
+            site_preferences::NotAllowed::Refused(refused)
+                if refused.by == RefusedBy::UnreachableRobotsTxt =>
+            {
+                self.0.browser_stop.record(Stop::RobotsTxtUnreachable {
+                    message: refused.message.clone(),
+                    on_own_domain: self.0.of_run.keys.key(url.as_str()) == self.0.domain_key,
+                });
+            }
+            site_preferences::NotAllowed::Refused(refused) => {
+                self.0.browser_stop.record(Stop::Skipped(Skip {
+                    reason: refused.by.skip_reason(),
+                    message: refused.message.clone(),
+                }));
+            }
+            site_preferences::NotAllowed::PastALimit(limit) => {
+                self.0.browser_stop.record(Stop::failed(limit.error()));
+            }
+        }
     }
 }
 
@@ -771,6 +1252,17 @@ impl Gate {
     /// Admits a request to `url`, or refuses it by the site's preferences
     /// ([`SitePreferences::judged`]).
     pub(crate) async fn admitted(&self, url: &Url) -> Result<Permit, site_preferences::NotAllowed> {
+        self.admitted_for(url, false).await
+    }
+
+    /// Admits a request to `url`, skipping a fresh own-key start/token when
+    /// `own_document` is `true` because Frontier admission already took the
+    /// crawl request's Permit and reserved its start (#1621).
+    async fn admitted_for(
+        &self,
+        url: &Url,
+        own_document: bool,
+    ) -> Result<Permit, site_preferences::NotAllowed> {
         let hand_over = &self.0.of_run;
         let run = &hand_over.run.identity;
         let preferences = &hand_over.site_preferences;
@@ -803,9 +1295,13 @@ impl Gate {
             .await?;
         if !replaying {
             let crawl_delay = allowed.crawl_delay.unwrap_or_default();
-            let start = self
-                .start(&key, own, before, reading.as_ref(), crawl_delay)
-                .await;
+            let start = if own_document && own {
+                self.start_after_robots_txt(&key, reading.as_ref(), crawl_delay)
+                    .await
+            } else {
+                self.start(&key, own, before, reading.as_ref(), crawl_delay)
+                    .await
+            };
             if let Some(wait) =
                 start.and_then(|start| start.duration_since(run.clock().wall()).ok())
             {
@@ -820,16 +1316,40 @@ impl Gate {
         Ok(permit)
     }
 
+    /// The post-robots.txt start for a request of `key` whose admission already
+    /// handled its own permit/rate (`OwnDocument` or another domain key whose
+    /// `beside` Permit spaced it), or when no Politeness is open.
+    async fn start_after_robots_txt(
+        &self,
+        key: &str,
+        read: Option<&Reading>,
+        crawl_delay: Duration,
+    ) -> Option<SystemTime> {
+        let hand_over = &self.0.of_run;
+        let spacing = hand_over.domain_delay.max(crawl_delay);
+        match read?
+            .start_after(
+                hand_over.politeness.as_ref(),
+                &hand_over.run.identity,
+                key,
+                spacing,
+            )
+            .await
+        {
+            AfterRobotsTxt::At(start) => Some(start),
+            AfterRobotsTxt::Kept => None,
+        }
+    }
+
     /// When a request of `key` admitted now starts, taken for every run
     /// sharing the domain at once, so that two handlers' requests never
-    /// read the same last start and go together (ADR 0086): after the
-    /// robots.txt it `read`, while the fetch of it is less than the delay
-    /// before, the delay between starts and the Crawl-delay after that
-    /// fetch's response arrived and after the last start
-    /// ([`Reading::start_after`]); else, on the attempt's own key, the
-    /// same after the last start; on another key, whose Permit its
-    /// domain's rule already spaced, the Crawl-delay after the start
-    /// `before` it.
+    /// read the same last start and go together (ADR 0086): on the attempt's
+    /// own key, paced by post-robots.txt spacing, delay, Crawl-delay,
+    /// adaptive delay and rate in one Politeness step (`start_paced`, #1621);
+    /// on another key, whose Permit its domain's rule already spaced, after
+    /// any fresh robots.txt fetch ([`Reading::start_after`]) or the
+    /// Crawl-delay after the start `before` it, advancing the send bucket
+    /// when rated.
     async fn start(
         &self,
         key: &str,
@@ -840,33 +1360,57 @@ impl Gate {
     ) -> Option<SystemTime> {
         let hand_over = &self.0.of_run;
         let run = &hand_over.run.identity;
-        let spacing = hand_over.domain_delay.max(crawl_delay);
-        if let Some(read) = read
-            && let AfterRobotsTxt::At(start) = read
-                .start_after(hand_over.politeness.as_ref(), run, key, spacing)
-                .await
-        {
+        if own {
+            let Some(politeness) = hand_over.politeness.as_ref() else {
+                return self.start_after_robots_txt(key, read, crawl_delay).await;
+            };
+            let wall = run.clock().wall();
+            let crawl = (!crawl_delay.is_zero()).then_some(crawl_delay);
+            let robots_txt = read.map(|read| (read.location().as_str(), read.fetched()));
+            return goodfetch_frontier::start_paced(
+                politeness,
+                key,
+                wall,
+                crawl,
+                hand_over.pace,
+                robots_txt,
+            )
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(%error, run_id = %run.id(), "a handler's navigation start was not taken");
+            })
+            .ok()
+            .or_else(|| {
+                let spacing = hand_over.domain_delay.max(crawl_delay);
+                (!spacing.is_zero())
+                    .then(|| {
+                        read.and_then(Reading::fetched)
+                            .map(|fetched| fetched + spacing)
+                    })
+                    .flatten()
+            });
+        }
+        if let Some(start) = self.start_after_robots_txt(key, read, crawl_delay).await {
+            if hand_over.pace.is_rated()
+                && let Some(politeness) = hand_over.politeness.as_ref()
+                && let Err(error) =
+                    goodfetch_frontier::started_again(politeness, key, start, Some(hand_over.pace))
+                        .await
+            {
+                tracing::warn!(%error, run_id = %run.id(), "a handler's navigation start after robots.txt was not recorded");
+            }
             return Some(start);
         }
         // No run shares the domain, and no last start is known: the request
         // goes once its robots.txt's spacing passed.
         let politeness = hand_over.politeness.as_ref()?;
         let wall = run.clock().wall();
-        // The start its spacing runs from, when it takes its start at once.
-        let after = own.then(|| wall.checked_sub(spacing).unwrap_or(wall));
-        if let Some(after) = after {
-            return goodfetch_frontier::start_after(politeness, key, after, spacing)
-                .await
-                .inspect_err(|error| {
-                    tracing::warn!(%error, run_id = %run.id(), "a handler's navigation start was not taken");
-                })
-                .ok();
-        }
         let start = before
             .map(|before| before + crawl_delay)
             .filter(|start| *start > wall);
+        let pace = hand_over.pace.is_rated().then_some(hand_over.pace);
         if let Err(error) =
-            goodfetch_frontier::started_again(politeness, key, start.unwrap_or(wall)).await
+            goodfetch_frontier::started_again(politeness, key, start.unwrap_or(wall), pace).await
         {
             tracing::warn!(%error, run_id = %run.id(), "a handler's navigation start was not recorded");
         }
@@ -912,12 +1456,15 @@ impl Gate {
         let run = &hand_over.run.identity;
         let reading = hand_over
             .site_preferences
-            .read_robots_txt(&hand_over.robots_txt, url, |location| {
-                self.0.site_file(location)
-            })
+            .read_robots_txt(
+                &hand_over.robots_txt,
+                &hand_over.run.trace,
+                url,
+                |location| self.0.site_file(location),
+            )
             .await?;
         if let (Some(at), Some(politeness)) = (reading.fetched(), &hand_over.politeness)
-            && let Err(error) = goodfetch_frontier::started_again(politeness, key, at).await
+            && let Err(error) = goodfetch_frontier::started_again(politeness, key, at, None).await
         {
             tracing::warn!(%error, run_id = %run.id(), "a robots.txt fetch's start was not recorded");
         }

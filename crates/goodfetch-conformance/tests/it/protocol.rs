@@ -327,13 +327,15 @@ fn the_suite_runs_unchanged_against_collies_attached_engine_and_daemon(
 }
 
 /// The fetch suite's cases, in their order.
-const FETCH_CASES: [&str; 31] = [
+const FETCH_CASES: [&str; 34] = [
     "a-request-fetched-over-http-hands-its-handler-the-document-on-a-page",
     "a-cut-body-fails-its-attempt-with-response-truncated-and-never-reaches-the-handler",
+    "an-http2-cut-body-fails-its-attempt-with-response-truncated-and-never-reaches-the-handler",
     "a-body-its-connections-close-delimits-reaches-the-handler-whole",
     "a-request-the-site-never-processed-is-sent-once-more-and-counted-nowhere",
     "a-redirect-loop-fails-with-too-many-redirects-at-a-cost-of-fetch-redirect-max-and-one-requests",
     "each-redirect-status-sends-its-next-hop-with-the-method-and-body-fetch-specifies",
+    "an-authorization-header-is-dropped-across-origins-and-kept-on-the-same-origin",
     "a-3xx-fetch-does-not-follow-fails-with-response-not-ok-unless-crawl-handle-statuses-lists-it",
     "each-redirect-hop-goes-through-the-navigation-gate",
     "a-redirect-to-an-admitted-key-or-out-of-scope-ends-skipped",
@@ -356,6 +358,7 @@ const FETCH_CASES: [&str; 31] = [
     "cache-verify-reports-an-entry-whose-body-was-tampered-with",
     "cache-clear-of-a-partition-leaves-the-other-entries-served",
     "cache-clear-of-a-domain-leaves-the-other-domains-entries-served",
+    "erasing-a-domain-deletes-its-entries-and-subdomains-and-leaves-no-canary",
     "a-replaying-crawl-visits-the-same-pages-and-commits-the-same-records-with-the-proving-ground-receiving-nothing",
     "a-replaying-crawl-takes-no-politeness-delay-or-backoff-leaves-shared-politeness-unchanged-and-reads-robots-txt-from-the-file",
     "a-crawl-request-the-recording-lacks-ends-as-response-not-recorded-and-is-listed-in-the-report",
@@ -382,10 +385,12 @@ const FETCH_CASES: [&str; 31] = [
 /// while what is held is served, and at `critical` no Run starts and
 /// what is held is served under `replay` once the level clears. A
 /// discarded Run's entries leave and no other Run's, `cache.verify` lists
-/// an entry whose body file was changed, and `cache.clear` of a partition
-/// or a domain deletes only what its filters keep.
+/// an entry whose body file was changed, `cache.clear` of a partition or a
+/// domain deletes only what its filters keep, and `run.erase` of a domain
+/// deletes that domain's and its subdomains' entries while non-subdomain
+/// hosts and other domains stay served.
 ///
-/// Covers: story:5-124, story:5-125, story:5-126, story:5-127, story:5-128, story:6-249, story:6-307, story:6-36, story:6-37, story:6-38, story:6-42, story:6-43, story:6-44, story:6-52, story:6-53
+/// Covers: story:5-124, story:5-125, story:5-126, story:5-127, story:5-128, story:5-139, story:6-249, story:6-307, story:6-36, story:6-37, story:6-38, story:6-42, story:6-43, story:6-44, story:6-45, story:6-52, story:6-53
 #[test]
 fn the_fetch_suite_is_proved_against_foxhounds_attached_engine() {
     let env = TestEnv::new();

@@ -43,12 +43,7 @@ pub(super) async fn relay(client: TcpStream, source: SocketAddr, proxy: &Proxy, 
         return;
     };
     let observations = &context.observations;
-    let connection = observations.connection_record().accepted(
-        observations.stamp(),
-        proxy.name,
-        source,
-        listening,
-    );
+    let connection = observations.record_accepted(proxy.name, source, listening);
     let request = RelayRequest {
         proxy: proxy.name,
         kind: proxy.kind,
@@ -177,18 +172,11 @@ impl Exchange<'_> {
             return;
         };
         let observations = &context.observations;
-        let record = observations.connection_record();
-        let relay = record.relay(
-            observations.stamp(),
-            request,
-            Some(address),
-            Some(side),
-            Outcome::Relayed,
-        );
+        let relay = observations.record_relay(request, Some(address), Some(side), Outcome::Relayed);
         let Ok(mut upstream) = socket.connect(address).await else {
             self.write(&reply(CONNECTION_REFUSED)).await;
             let bytes = carried(self.received, self.sent, (0, 0));
-            record.ended(relay, Outcome::ConnectionRefused, bytes);
+            observations.record_relay_ended(relay, Outcome::ConnectionRefused, bytes);
             return;
         };
         self.write(&reply(SUCCEEDED)).await;
@@ -196,7 +184,7 @@ impl Exchange<'_> {
             .await
             .unwrap_or_default();
         let bytes = carried(self.received, self.sent, copied);
-        record.ended(relay, Outcome::Relayed, bytes);
+        observations.record_relay_ended(relay, Outcome::Relayed, bytes);
     }
 
     /// Refuses the relay with `answer`, `destination` the address the target
@@ -211,10 +199,9 @@ impl Exchange<'_> {
         destination: Option<SocketAddr>,
     ) {
         let observations = &self.context.observations;
-        let record = observations.connection_record();
-        let relay = record.relay(observations.stamp(), request, destination, None, outcome);
+        let relay = observations.record_relay(request, destination, None, outcome);
         self.write(answer).await;
-        record.ended(relay, outcome, carried(self.received, self.sent, (0, 0)));
+        observations.record_relay_ended(relay, outcome, carried(self.received, self.sent, (0, 0)));
     }
 
     /// Writes `bytes`, counting them once they went.

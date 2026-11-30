@@ -170,7 +170,7 @@ pub(super) fn history_across_sites(
     checks: &mut Checks,
 ) -> Result<(), Gone> {
     let run_id = "conformance-history-across-sites";
-    let first = site.page_url.clone();
+    let first = site.catalog_url().map(ToOwned::to_owned);
     let second = url_on(site, "navigation/2", "/");
     let third = url_on(site, "statuses/1", "/errors/404");
     if let (Some(page), Some(first), Some(second), Some(third)) = (
@@ -355,8 +355,7 @@ pub(super) fn unresolved_name(
         .proxy("down")
         .and_then(|down| down.parse::<std::net::SocketAddr>().ok())
         .and_then(|down| {
-            site.page_url
-                .as_deref()
+            site.catalog_url()
                 .and_then(|url| url_on_port(url, down.port()))
         });
     checks.check(
@@ -418,7 +417,7 @@ pub(super) fn superseded(
 ) -> Result<(), Gone> {
     let run_id = "conformance-superseded";
     let held = site.start_url("pacing/1").map(ToOwned::to_owned);
-    let next = site.page_url.clone();
+    let next = site.catalog_url().map(ToOwned::to_owned);
     let (Some(page), Some(held), Some(next)) = (
         open(connection, site, run_id, &[&held, &next], checks)?,
         &held,
@@ -429,14 +428,13 @@ pub(super) fn superseded(
         }
         return Ok(());
     };
-    let slowed = site.proving_ground.set_time_step(SLOW_STEP).is_ok();
-    checks.check("the Proving ground holds its pacing pages' answers", slowed);
-    let first = connection.request(PAGE_GOTO.name, &json!({ "page_id": page, "url": held }))?;
-    pause(SUPERSEDING_DELAY);
-    let second = connection.request(PAGE_GOTO.name, &json!({ "page_id": page, "url": next }))?;
-    let answers = connection.both(first, second);
-    let restored = site.proving_ground.set_time_step(0).is_ok();
-    checks.check("the Proving ground's time step is set back", restored);
+    let answers = site.with_time_step(SLOW_STEP, None, checks, || {
+        let first = connection.request(PAGE_GOTO.name, &json!({ "page_id": page, "url": held }))?;
+        pause(SUPERSEDING_DELAY);
+        let second =
+            connection.request(PAGE_GOTO.name, &json!({ "page_id": page, "url": next }))?;
+        connection.both(first, second)
+    });
     let (first, second) = answers?;
     let data = &first["error"]["data"];
     checks.check(
@@ -648,17 +646,9 @@ fn check_held_deadline(
 ) -> Result<(), Gone> {
     let mut params = extra.clone();
     params["timeout"] = json!(SHORT_NAVIGATION_TIMEOUT);
-    let slowed = site.proving_ground.set_time_step(SLOW_STEP).is_ok();
-    checks.check(
-        format!("the Proving ground holds its pacing pages' answers for `{method}`"),
-        slowed,
-    );
-    let answer = call(connection, method, page, &params);
-    let restored = site.proving_ground.set_time_step(0).is_ok();
-    checks.check(
-        format!("the Proving ground's time step is set back after `{method}`"),
-        restored,
-    );
+    let answer = site.with_time_step(SLOW_STEP, Some(method), checks, || {
+        call(connection, method, page, &params)
+    });
     let data = &answer?["error"]["data"];
     checks.check(
         format!(

@@ -142,11 +142,10 @@ fn answered_after(
                     let Some(((_, index), id)) = due.pop_first() else {
                         continue;
                     };
-                    let (url, _, answered) = &mut came[index];
+                    let (_, _, answered) = &mut came[index];
                     *answered = Some(Instant::now());
-                    let records = json!([{ "dataset": "pages", "data": { "page": url } }]);
                     client
-                        .send(&json!({ "jsonrpc": "2.0", "id": id, "result": { "records": records } }))
+                        .send(&json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
                         .await;
                     continue;
                 };

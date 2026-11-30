@@ -45,7 +45,7 @@ fn run_code_free(
     checks: &mut Checks,
 ) -> Result<Value, Gone> {
     let (mode, path) = recording;
-    let mut resolved = site.mapped(settings, connection.acts_for_model());
+    let mut resolved = site.mapped(settings, connection);
     if mode == "replay" {
         resolved["network"]["resolve"] = json!({});
     }

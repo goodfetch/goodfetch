@@ -1,13 +1,15 @@
 //! Tests for per-frame isolated world caching and invalidation in [`Reads`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use goodfetch_counted_work::Row;
+use goodfetch_protocol::page::functions::World;
 use serde_json::{Value, json};
 
 use crate::cdp::driver::replay::{self, Played};
 use crate::cdp::{CdpPage, TargetSession};
 use crate::live_run::{Served, played_page};
+use crate::page_functions::{self, Returned};
 
 use super::Reads;
 
@@ -33,17 +35,36 @@ async fn drive<T>(
     }
 }
 
-/// Minimal scripted browser tracking isolated world creations and calls.
+/// Minimal scripted browser tracking isolated world creations, walker
+/// installations, and handle/context calls.
 #[derive(Default)]
 struct FakeBrowser {
     next_context: i64,
+    next_walker: u64,
     created: Vec<(String, String)>,
+    created_worlds: Vec<(String, String, String)>,
     called: Vec<(String, i64)>,
+    walker_installs: Vec<(String, i64)>,
+    walker_handles: BTreeMap<String, i64>,
+    handle_calls: Vec<(String, String, String)>,
     dropped_contexts: BTreeSet<i64>,
+    dropped_objects: BTreeSet<String>,
     runtime_enabled: bool,
+    next_call_result: Option<Value>,
 }
 
 impl FakeBrowser {
+    fn error_reply(command: &Value, session: &str, message: &str) -> Value {
+        json!({
+            "id": command["id"],
+            "sessionId": session,
+            "error": {
+                "code": -32000,
+                "message": message
+            }
+        })
+    }
+
     fn handle(&mut self, command: &Value) -> Value {
         let method = command["method"].as_str().unwrap_or_default();
         let session = command["sessionId"].as_str().unwrap_or_default().to_owned();
@@ -58,23 +79,72 @@ impl FakeBrowser {
                     .as_str()
                     .unwrap_or_default()
                     .to_owned();
-                self.created.push((session, frame));
+                let world_name = command["params"]["worldName"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                self.created.push((session.clone(), frame.clone()));
+                self.created_worlds.push((session, frame, world_name));
                 replay::answer(command, json!({ "executionContextId": self.next_context }))
             }
             "Runtime.callFunctionOn" => {
+                if let Some(object_id) = command["params"]["objectId"].as_str() {
+                    let function = command["params"]["functionDeclaration"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    self.handle_calls
+                        .push((session.clone(), object_id.to_owned(), function));
+                    if self.dropped_objects.contains(object_id) {
+                        return Self::error_reply(
+                            command,
+                            &session,
+                            "Could not find object with given id",
+                        );
+                    }
+                    let context = self.walker_handles.get(object_id).copied();
+                    if context.is_some_and(|ctx| self.dropped_contexts.contains(&ctx)) {
+                        return Self::error_reply(
+                            command,
+                            &session,
+                            "Cannot find context with specified id",
+                        );
+                    }
+                    return replay::answer(
+                        command,
+                        json!({
+                            "result": {
+                                "type": "object",
+                                "value": { "value": context.unwrap_or(0) }
+                            }
+                        }),
+                    );
+                }
                 let context = command["params"]["executionContextId"]
                     .as_i64()
                     .expect("executionContextId");
+                if command["params"]["returnByValue"] == json!(false) {
+                    self.walker_installs.push((session.clone(), context));
+                    if self.dropped_contexts.contains(&context) {
+                        return Self::error_reply(
+                            command,
+                            &session,
+                            "Cannot find context with specified id",
+                        );
+                    }
+                    self.next_walker += 1;
+                    let object_id = format!("walker-{}", self.next_walker);
+                    self.walker_handles.insert(object_id.clone(), context);
+                    return replay::answer(
+                        command,
+                        json!({ "result": { "type": "object", "objectId": object_id } }),
+                    );
+                }
                 self.called.push((session.clone(), context));
                 if self.dropped_contexts.contains(&context) {
-                    json!({
-                        "id": command["id"],
-                        "sessionId": session,
-                        "error": {
-                            "code": -32000,
-                            "message": "Cannot find context with specified id"
-                        }
-                    })
+                    Self::error_reply(command, &session, "Cannot find context with specified id")
+                } else if let Some(reply) = self.next_call_result.take() {
+                    replay::answer(command, reply)
                 } else {
                     replay::answer(
                         command,
@@ -162,7 +232,7 @@ fn reads_reuse_world_in_document_and_recreate_after_cross_document_navigation() 
         let first = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 1;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 1;}", Value::Null),
             &mut browser,
         )
         .await
@@ -170,7 +240,7 @@ fn reads_reuse_world_in_document_and_recreate_after_cross_document_navigation() 
         let second = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 2;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 2;}", Value::Null),
             &mut browser,
         )
         .await
@@ -207,7 +277,7 @@ fn reads_reuse_world_in_document_and_recreate_after_cross_document_navigation() 
         let third = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 3;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 3;}", Value::Null),
             &mut browser,
         )
         .await
@@ -215,7 +285,7 @@ fn reads_reuse_world_in_document_and_recreate_after_cross_document_navigation() 
         let fourth = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 4;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 4;}", Value::Null),
             &mut browser,
         )
         .await
@@ -260,7 +330,7 @@ fn same_document_navigation_keeps_the_frames_world() {
         let first = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 1;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 1;}", Value::Null),
             &mut browser,
         )
         .await
@@ -280,7 +350,7 @@ fn same_document_navigation_keeps_the_frames_world() {
         let second = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 2;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 2;}", Value::Null),
             &mut browser,
         )
         .await
@@ -315,7 +385,7 @@ fn dropped_context_recreates_the_world_and_still_answers() {
         let first = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 1;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 1;}", Value::Null),
             &mut browser,
         )
         .await
@@ -328,7 +398,7 @@ fn dropped_context_recreates_the_world_and_still_answers() {
         let second = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 2;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 2;}", Value::Null),
             &mut browser,
         )
         .await
@@ -338,7 +408,7 @@ fn dropped_context_recreates_the_world_and_still_answers() {
         let third = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 3;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 3;}", Value::Null),
             &mut browser,
         )
         .await
@@ -388,11 +458,27 @@ impl Harness {
         drive(
             &mut self.played,
             &mut self.connection,
-            reads.in_frame(frame, "function(){return 1;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(frame, "function(){return 1;}", Value::Null),
             &mut self.browser,
         )
         .await
         .expect("read succeeds")
+    }
+
+    async fn eval_isolated(
+        &mut self,
+        cdp: &CdpPage,
+        prepared: &page_functions::Prepared,
+    ) -> Returned {
+        let reads = Reads::of(cdp.clone());
+        drive(
+            &mut self.played,
+            &mut self.connection,
+            reads.evaluate(prepared, "page.evaluate"),
+            &mut self.browser,
+        )
+        .await
+        .expect("isolated evaluate succeeds")
     }
 
     async fn deliver(&mut self, event: Value, sub: &mut goodfetch_cdp::Subscription) {
@@ -483,16 +569,25 @@ fn out_of_process_frames_each_hold_their_own_world_and_drop_independently() {
         let detach = detached_from_target(replay::SESSION, "oopif-second");
         harness.deliver(detach, &mut page_events).await;
         assert_eq!(
-            driver.worlds().guard("oopif-second", "frame-second").0,
-            None
+            driver
+                .worlds()
+                .get_or_create_guard("oopif-second", "frame-second", || async { Err(()) })
+                .await,
+            Err(())
         );
         assert_eq!(
-            driver.worlds().guard(replay::SESSION, replay::FRAME).0,
-            Some(1)
+            driver
+                .worlds()
+                .get_or_create_guard(replay::SESSION, replay::FRAME, || async { Err(()) })
+                .await,
+            Ok((1, false))
         );
         assert_eq!(
-            driver.worlds().guard("oopif-first", "frame-first").0,
-            Some(4)
+            driver
+                .worlds()
+                .get_or_create_guard("oopif-first", "frame-first", || async { Err(()) })
+                .await,
+            Ok((4, false))
         );
 
         drop((
@@ -524,7 +619,11 @@ fn in_process_subframe_detach_drops_only_that_subframes_world() {
             drive(
                 &mut played,
                 &mut connection,
-                reads.in_frame(replay::FRAME, "function(){return 1;}", Value::Null),
+                reads.in_frame_typed::<_, Value>(
+                    replay::FRAME,
+                    "function(){return 1;}",
+                    Value::Null
+                ),
                 &mut browser,
             )
             .await
@@ -535,7 +634,11 @@ fn in_process_subframe_detach_drops_only_that_subframes_world() {
             drive(
                 &mut played,
                 &mut connection,
-                reads.in_frame("subframe-1", "function(){return 1;}", Value::Null),
+                reads.in_frame_typed::<_, Value>(
+                    "subframe-1",
+                    "function(){return 1;}",
+                    Value::Null
+                ),
                 &mut browser,
             )
             .await
@@ -552,17 +655,30 @@ fn in_process_subframe_detach_drops_only_that_subframes_world() {
                 .is_some()
         );
 
-        assert_eq!(driver.worlds().guard(replay::SESSION, "subframe-1").0, None);
         assert_eq!(
-            driver.worlds().guard(replay::SESSION, replay::FRAME).0,
-            Some(1)
+            driver
+                .worlds()
+                .get_or_create_guard(replay::SESSION, "subframe-1", || async { Err(()) })
+                .await,
+            Err(())
+        );
+        assert_eq!(
+            driver
+                .worlds()
+                .get_or_create_guard(replay::SESSION, replay::FRAME, || async { Err(()) })
+                .await,
+            Ok((1, false))
         );
         // Main frame read still reuses context 1 with no new world creation.
         assert_eq!(
             drive(
                 &mut played,
                 &mut connection,
-                reads.in_frame(replay::FRAME, "function(){return 2;}", Value::Null),
+                reads.in_frame_typed::<_, Value>(
+                    replay::FRAME,
+                    "function(){return 2;}",
+                    Value::Null
+                ),
                 &mut browser,
             )
             .await
@@ -595,7 +711,11 @@ fn context_gone_reuses_concurrently_refreshed_world_without_recreating() {
             drive(
                 &mut played,
                 &mut connection,
-                reads.in_frame(replay::FRAME, "function(){return 1;}", Value::Null),
+                reads.in_frame_typed::<_, Value>(
+                    replay::FRAME,
+                    "function(){return 1;}",
+                    Value::Null
+                ),
                 &mut browser,
             )
             .await
@@ -606,7 +726,11 @@ fn context_gone_reuses_concurrently_refreshed_world_without_recreating() {
         let worlds = driver.worlds().clone();
 
         let outcome = {
-            let read = reads.in_frame(replay::FRAME, "function(){return 2;}", Value::Null);
+            let read = reads.in_frame_typed::<_, Value>(
+                replay::FRAME,
+                "function(){return 2;}",
+                Value::Null,
+            );
             tokio::pin!(read);
             let mut refreshed = false;
             loop {
@@ -619,8 +743,12 @@ fn context_gone_reuses_concurrently_refreshed_world_without_recreating() {
                             // Concurrent reader navigated and cached context 42 before
                             // this read's `ContextGone` reply is processed.
                             worlds.frame_navigated(replay::SESSION, replay::FRAME);
-                            let (_, generation) = worlds.guard(replay::SESSION, replay::FRAME);
-                            worlds.keep_guard(replay::SESSION, replay::FRAME, 42, generation);
+                            let seeded = worlds
+                                .get_or_create_guard(replay::SESSION, replay::FRAME, || async {
+                                    Ok::<_, ()>(42)
+                                })
+                                .await;
+                            assert_eq!(seeded, Ok((42, false)));
                             refreshed = true;
                         }
                         let reply = browser.handle(&command);
@@ -643,8 +771,11 @@ fn context_gone_reuses_concurrently_refreshed_world_without_recreating() {
         assert_eq!(cdp.work().read(Row::PageReadDocumentWorlds), 1);
         assert_eq!(cdp.work().read(Row::PageReadWorldCreations), 0);
         assert_eq!(
-            driver.worlds().guard(replay::SESSION, replay::FRAME).0,
-            Some(42)
+            driver
+                .worlds()
+                .get_or_create_guard(replay::SESSION, replay::FRAME, || async { Err(()) })
+                .await,
+            Ok((42, false))
         );
 
         drop((reads, cdp, driver, played));
@@ -667,7 +798,11 @@ fn context_gone_on_retry_forgets_newly_created_world() {
             drive(
                 &mut played,
                 &mut connection,
-                reads.in_frame(replay::FRAME, "function(){return 1;}", Value::Null),
+                reads.in_frame_typed::<_, Value>(
+                    replay::FRAME,
+                    "function(){return 1;}",
+                    Value::Null
+                ),
                 &mut browser,
             )
             .await
@@ -682,19 +817,418 @@ fn context_gone_on_retry_forgets_newly_created_world() {
         let err = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 2;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 2;}", Value::Null),
             &mut browser,
         )
         .await
         .expect_err("retry ContextGone should propagate");
         assert!(err.context_gone());
         assert_eq!(
-            driver.worlds().guard(replay::SESSION, replay::FRAME).0,
-            None,
+            driver
+                .worlds()
+                .get_or_create_guard(replay::SESSION, replay::FRAME, || async { Err(()) })
+                .await,
+            Err(()),
             "dead retry context must not remain cached in PageWorlds"
         );
 
         drop((reads, driver, played));
+        connection.await;
+    });
+}
+
+/// Isolated-world page functions create `"goodfetch-page-functions"` once per
+/// frame and document, install the result walker once per context, invoke it
+/// by remote-object handle on every subsequent call (without resending
+/// `walk.js`), keep both across same-document navigations, and drop both on
+/// cross-document `Page.frameNavigated` without enabling `Runtime`.
+#[test]
+fn isolated_evaluate_reuses_world_and_walker_handle_per_document() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut harness) = Harness::new();
+        let mut events = driver.events();
+        let cdp = CdpPage::of(&driver);
+        let prepared = page_functions::prepare("() => 1", None, World::Isolated);
+
+        let first = harness.eval_isolated(&cdp, &prepared).await;
+        let second = harness.eval_isolated(&cdp, &prepared).await;
+        assert!(matches!(first, Returned::Walked(v) if v == json!({ "value": 1 })));
+        assert!(matches!(second, Returned::Walked(v) if v == json!({ "value": 1 })));
+        assert_eq!(harness.browser.created_worlds.len(), 1);
+        assert_eq!(
+            harness.browser.created_worlds[0].2,
+            "goodfetch-page-functions"
+        );
+        assert_eq!(
+            harness.browser.walker_installs,
+            vec![(replay::SESSION.to_owned(), 1)]
+        );
+        assert_eq!(harness.browser.handle_calls.len(), 2);
+        assert!(harness.browser.handle_calls.iter().all(
+            |(_, handle, body)| handle == "walker-1" && !body.contains("async function walk(")
+        ));
+        assert_eq!(cdp.work().read(Row::PageReadDocumentWorlds), 1);
+        assert_eq!(cdp.work().read(Row::PageReadWorldCreations), 0);
+
+        // Same-document navigation preserves both the world and walker handle.
+        let same_doc = navigated_within_document(
+            replay::SESSION,
+            replay::FRAME,
+            "http://192.0.2.1/first#hash",
+        );
+        harness.deliver(same_doc, &mut events).await;
+        let third = harness.eval_isolated(&cdp, &prepared).await;
+        assert!(matches!(third, Returned::Walked(v) if v == json!({ "value": 1 })));
+        assert_eq!(harness.browser.created_worlds.len(), 1);
+        assert_eq!(harness.browser.walker_installs.len(), 1);
+        assert_eq!(harness.browser.handle_calls.len(), 3);
+
+        // Cross-document navigation drops both context and walker so the next
+        // document (including a reused page's new document) starts clean.
+        let cross_doc = frame_navigated(replay::SESSION, replay::FRAME, "http://192.0.2.1/second");
+        harness.deliver(cross_doc, &mut events).await;
+        let fourth = harness.eval_isolated(&cdp, &prepared).await;
+        let fifth = harness.eval_isolated(&cdp, &prepared).await;
+        assert!(matches!(fourth, Returned::Walked(v) if v == json!({ "value": 2 })));
+        assert!(matches!(fifth, Returned::Walked(v) if v == json!({ "value": 2 })));
+        assert_eq!(harness.browser.created_worlds.len(), 2);
+        assert_eq!(harness.browser.walker_installs.len(), 2);
+        assert_eq!(harness.browser.handle_calls[3].1, "walker-2");
+        assert_eq!(harness.browser.handle_calls[4].1, "walker-2");
+        assert_eq!(cdp.work().read(Row::PageReadDocumentWorlds), 2);
+        assert_eq!(cdp.work().read(Row::PageReadWorldCreations), 0);
+        assert!(!harness.browser.runtime_enabled);
+
+        drop((events, cdp, driver));
+        harness.finish().await;
+    });
+}
+
+/// When Chromium drops the kept page-functions context (`ContextGone`),
+/// isolated `evaluate` forgets both context and walker, recreates the world
+/// and reinstalls the walker once, and still answers; later calls reuse the
+/// recreated handle.
+#[test]
+fn isolated_evaluate_recovers_from_dropped_context_and_reuses_new_walker() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let cdp = CdpPage::of(&driver);
+        let reads = Reads::of(cdp.clone());
+        let mut browser = FakeBrowser::default();
+
+        let prepared = page_functions::prepare("() => 1", None, World::Isolated);
+        let first = drive(
+            &mut played,
+            &mut connection,
+            reads.evaluate(&prepared, "page.evaluate"),
+            &mut browser,
+        )
+        .await
+        .expect("first evaluate");
+        assert!(matches!(first, Returned::Walked(v) if v == json!({ "value": 1 })));
+
+        browser.dropped_contexts.insert(1);
+
+        let second = drive(
+            &mut played,
+            &mut connection,
+            reads.evaluate(&prepared, "page.evaluate"),
+            &mut browser,
+        )
+        .await
+        .expect("recovers after ContextGone");
+        let third = drive(
+            &mut played,
+            &mut connection,
+            reads.evaluate(&prepared, "page.evaluate"),
+            &mut browser,
+        )
+        .await
+        .expect("reuses recreated walker");
+
+        assert!(matches!(second, Returned::Walked(v) if v == json!({ "value": 2 })));
+        assert!(matches!(third, Returned::Walked(v) if v == json!({ "value": 2 })));
+        assert_eq!(browser.created_worlds.len(), 2);
+        assert_eq!(browser.walker_installs.len(), 2);
+        assert_eq!(cdp.work().read(Row::PageReadDocumentWorlds), 2);
+        assert_eq!(cdp.work().read(Row::PageReadWorldCreations), 1);
+
+        drop((reads, cdp, driver, played));
+        connection.await;
+    });
+}
+
+/// When V8 drops a remote-object walker handle while its execution context
+/// still exists (`"Could not find object with given id"`), isolated
+/// `evaluate` classifies it as `ContextGone`, forgets the stale walker
+/// handle instead of poisoning `PageWorlds`, reinstalls the walker, and
+/// succeeds on retry.
+#[test]
+fn isolated_evaluate_recovers_from_stale_walker_handle_and_reuses_reinstalled() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let cdp = CdpPage::of(&driver);
+        let reads = Reads::of(cdp.clone());
+        let mut browser = FakeBrowser::default();
+
+        let prepared = page_functions::prepare("() => 1", None, World::Isolated);
+        let first = drive(
+            &mut played,
+            &mut connection,
+            reads.evaluate(&prepared, "page.evaluate"),
+            &mut browser,
+        )
+        .await
+        .expect("first evaluate");
+        assert!(matches!(first, Returned::Walked(v) if v == json!({ "value": 1 })));
+        assert_eq!(browser.handle_calls[0].1, "walker-1");
+
+        // Drop only the remote object handle, leaving execution context 1 alive.
+        browser.dropped_objects.insert("walker-1".to_owned());
+
+        let second = drive(
+            &mut played,
+            &mut connection,
+            reads.evaluate(&prepared, "page.evaluate"),
+            &mut browser,
+        )
+        .await
+        .expect("recovers after stale walker objectId");
+        let third = drive(
+            &mut played,
+            &mut connection,
+            reads.evaluate(&prepared, "page.evaluate"),
+            &mut browser,
+        )
+        .await
+        .expect("reuses reinstalled walker");
+
+        assert!(matches!(second, Returned::Walked(v) if v == json!({ "value": 2 })));
+        assert!(matches!(third, Returned::Walked(v) if v == json!({ "value": 2 })));
+        assert_eq!(browser.created_worlds.len(), 2);
+        assert_eq!(browser.walker_installs.len(), 2);
+        assert_eq!(
+            browser
+                .handle_calls
+                .iter()
+                .map(|(_, handle, _)| handle.as_str())
+                .collect::<Vec<_>>(),
+            vec!["walker-1", "walker-1", "walker-2", "walker-2"]
+        );
+
+        drop((reads, cdp, driver, played));
+        connection.await;
+    });
+}
+
+/// Typed page reads (`in_frame_typed`, `in_page_typed`, `in_page_if_readable`)
+/// decode `result.value` straight from the CDP frame's bytes into the caller's
+/// type with one encode and one decode per CDP command, turning type
+/// mismatches into `is_unreadable()` on `in_frame_typed` and `Ok(None)` on
+/// `in_page_if_readable` (ADR 0140's C1, #2071).
+#[test]
+fn typed_page_reads_decode_once_and_classify_unreadable_shapes() {
+    use goodfetch_engine::sync::{AtomicU64, Ordering};
+
+    static DECODES: AtomicU64 = AtomicU64::new(0);
+    struct CountedNumber(i64);
+    impl<'de> serde::Deserialize<'de> for CountedNumber {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            DECODES.fetch_add(1, Ordering::Relaxed);
+            i64::deserialize(deserializer).map(Self)
+        }
+    }
+
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let cdp = CdpPage::of(&driver);
+        let reads = Reads::of(cdp.clone());
+        let mut browser = FakeBrowser::default();
+
+        // First read creates the guard world and decodes the i64 directly once.
+        DECODES.store(0, Ordering::Relaxed);
+        let number: Option<CountedNumber> = drive(
+            &mut played,
+            &mut connection,
+            reads.in_frame_typed(replay::FRAME, "function(){return 1;}", ()),
+            &mut browser,
+        )
+        .await
+        .expect("typed i64 read succeeds");
+        assert_eq!(number.map(|n| n.0), Some(1));
+        assert_eq!(DECODES.load(Ordering::Relaxed), 1);
+
+        // Mismatched shape returns `is_unreadable()` on `in_frame_typed`.
+        let err = drive(
+            &mut played,
+            &mut connection,
+            reads.in_frame_typed::<_, String>(replay::FRAME, "function(){return 1;}", ()),
+            &mut browser,
+        )
+        .await
+        .expect_err("number does not decode as String");
+        assert!(err.is_unreadable());
+
+        // `in_page_if_readable` maps a mismatched shape to `Ok(None)`.
+        let optional: Option<String> = drive(
+            &mut played,
+            &mut connection,
+            reads.in_page_if_readable("function(){return 1;}", (), "page.read"),
+            &mut browser,
+        )
+        .await
+        .expect("best-effort typed read turns unreadable shape into None");
+        assert_eq!(optional, None);
+
+        // `in_page_typed` propagates a mismatched shape as an internal error.
+        let strict = drive(
+            &mut played,
+            &mut connection,
+            reads.in_page_typed::<_, String>("function(){return 1;}", (), "page.read"),
+            &mut browser,
+        )
+        .await
+        .expect_err("strict typed read fails on mismatched shape");
+        assert_eq!(strict.code(), "internal_error");
+
+        // 1 world creation + 4 callFunctionOn commands = 5 commands, each
+        // encoded once, sent once, and decoded once.
+        assert_eq!(browser.created.len(), 1);
+        assert_eq!(browser.called.len(), 4);
+        assert_eq!(cdp.work().read(Row::PageReadCommands), 5);
+        assert_eq!(cdp.work().read(Row::CdpEncodes), 5);
+        assert_eq!(cdp.work().read(Row::CdpSends), 5);
+        assert_eq!(cdp.work().read(Row::CdpDecodes), 5);
+
+        drop((reads, cdp, driver, played));
+        connection.await;
+    });
+}
+
+/// Builds a `Runtime.callFunctionOn` reply that populates both `result.value`
+/// and `exceptionDetails`, as Chromium does for thrown primitives and rejected
+/// promises.
+fn exception_reply(id: i64, text: &str, value_type: &str, value: &Value) -> Value {
+    json!({
+        "result": { "type": value_type, "value": value },
+        "exceptionDetails": {
+            "exceptionId": id,
+            "text": text,
+            "lineNumber": 0,
+            "columnNumber": 0,
+        }
+    })
+}
+
+/// Thrown primitives (`throw "boom"`) and rejected promises
+/// (`Promise.reject({ code: 42 })`) arrive with BOTH `result.value` and
+/// `exceptionDetails`. Typed calls inspect `exceptionDetails` before decoding
+/// `result.value` into `R`, so `in_frame_typed` answers `Ok(None)` and
+/// `Turn::call_if_readable` / `Turn::call_typed` / `PageDriver::call_in_typed`
+/// surface the `Thrown` error text instead of `Failure::Unreadable`.
+#[test]
+fn typed_reads_preserve_thrown_exceptions_for_primitives_and_rejected_promises() {
+    use super::Turn;
+    use crate::errors::Unanswered;
+    use crate::gesture_order::GestureOrder;
+
+    let assert_failed_with = |err: Unanswered, expected: &str| match err {
+        Unanswered::Failed(call_err) => assert!(
+            call_err.message().contains(expected),
+            "expected `{expected}` in `{}`",
+            call_err.message()
+        ),
+        Unanswered::WorldGone => panic!("expected Failed(`{expected}`), got WorldGone"),
+    };
+    let thrown_string = || exception_reply(1, "Uncaught boom", "string", &json!("boom"));
+    let rejected_promise = || {
+        exception_reply(
+            2,
+            "Uncaught (in promise) timeout",
+            "object",
+            &json!({ "code": 42 }),
+        )
+    };
+
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let cdp = CdpPage::of(&driver);
+        let reads = Reads::of(cdp.clone());
+        let mut browser = FakeBrowser::default();
+
+        for reply in [thrown_string(), rejected_promise()] {
+            browser.next_call_result = Some(reply);
+            let answer: Option<i64> = drive(
+                &mut played,
+                &mut connection,
+                reads.in_frame_typed(replay::FRAME, "function(){throw 'boom';}", ()),
+                &mut browser,
+            )
+            .await
+            .expect("thrown exception answers None, not Unreadable");
+            assert_eq!(answer, None);
+        }
+
+        let (mut order, _asks) = GestureOrder::new();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        order.ask(tx);
+        let granted = rx.await.expect("gesture turn granted");
+        let mut turn = Turn::granted(
+            cdp.clone(),
+            driver.worlds().clone(),
+            "locator.click",
+            granted,
+        );
+
+        for (reply, expected) in [
+            (thrown_string(), "Uncaught boom"),
+            (rejected_promise(), "Uncaught (in promise) timeout"),
+        ] {
+            browser.next_call_result = Some(reply);
+            let err = drive(
+                &mut played,
+                &mut connection,
+                turn.call_if_readable::<_, i64>("function(){throw 'boom';}", &()),
+                &mut browser,
+            )
+            .await
+            .expect_err("call_if_readable must not swallow thrown exception");
+            assert_failed_with(err, expected);
+        }
+
+        browser.next_call_result = Some(thrown_string());
+        let err = drive(
+            &mut played,
+            &mut connection,
+            turn.call_typed::<_, i64>("function(){throw 'boom';}", &()),
+            &mut browser,
+        )
+        .await
+        .expect_err("call_typed preserves thrown primitive text");
+        assert_failed_with(err, "Uncaught boom");
+
+        browser.next_call_result = Some(rejected_promise());
+        let err = drive(
+            &mut played,
+            &mut connection,
+            driver.call_in_typed::<_, i64>(
+                driver.session(),
+                1,
+                "function(){return Promise.reject();}",
+                &(),
+            ),
+            &mut browser,
+        )
+        .await
+        .expect_err("call_in_typed preserves rejected promise text");
+        assert_failed_with(err, "Uncaught (in promise) timeout");
+
+        drop((turn, reads, cdp, driver, played));
         connection.await;
     });
 }

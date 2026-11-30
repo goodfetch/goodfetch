@@ -89,12 +89,16 @@ set -euo pipefail
 # Runs a step's command between the lines that say when it started and
 # ended, in UTC, and returns its exit status.
 timed() {
-  local step=$1 status=0 started
+  local step=$1 status=0 started elapsed
   shift
   started=$(date -u +%s)
   echo "Gate step $step: started at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   "$@" || status=$?
-  echo "Gate step $step: ended at $(date -u +%Y-%m-%dT%H:%M:%SZ) after $(($(date -u +%s) - started)) s, exit status $status"
+  elapsed=$(($(date -u +%s) - started))
+  echo "Gate step $step: ended at $(date -u +%Y-%m-%dT%H:%M:%SZ) after $elapsed s, exit status $status"
+  if [[ -n ${GOODFETCH_GATE_TIMING_FILE:-} ]]; then
+    printf 'step\t%s\t%s\t%s\n' "$step" "$elapsed" "$status" >>"$GOODFETCH_GATE_TIMING_FILE" || true
+  fi
   return "$status"
 }
 

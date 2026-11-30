@@ -43,7 +43,7 @@ pub(super) fn start_with_mode(
     mode: &str,
     path: &Path,
 ) -> Result<Value, Gone> {
-    let mut settings = site.mapped(settings, connection.acts_for_model());
+    let mut settings = site.mapped(settings, connection);
     if mode == "replay" {
         settings["network"]["resolve"] = json!({});
     }
@@ -221,8 +221,8 @@ pub(super) fn record_redacts_and_masks_canaries(
     site: &Site,
     checks: &mut Checks,
 ) -> Result<(), Gone> {
-    let cookie_canary = site.proving_ground.plant_canary("session_cookie").ok();
-    let token_canary = site.proving_ground.plant_canary("endpoint_token").ok();
+    let cookie_canary = site.plant_canary("session_cookie").ok();
+    let token_canary = site.plant_canary("endpoint_token").ok();
     let (Some(cookie_canary), Some(token_canary)) = (cookie_canary, token_canary) else {
         checks.check(
             "Proving ground plants session_cookie and endpoint_token canaries",
@@ -294,7 +294,7 @@ pub(super) fn record_redacts_and_masks_canaries(
         )?;
     }
     let finished = finish_report(&mut secret_conn, run_id)?;
-    connection.keep(secret_conn.take_exchanged());
+    connection.absorb(&mut secret_conn);
     secret_conn.close();
     checks.check(
         "record Run finishes",
@@ -495,7 +495,7 @@ pub(super) fn record_cache_and_kill_resume(
 
     // Seed cache with Run 1 (`cache.mode: replay`, no recording).
     let run1 = "conformance-rec-cache-seed";
-    let settings1 = site.mapped(&cache_settings, connection.acts_for_model());
+    let settings1 = site.mapped(&cache_settings, connection);
     let id1 = connection.request(
         RUN_START.name,
         &json!({ "run_id": run1, "settings": settings1 }),
@@ -533,7 +533,7 @@ pub(super) fn record_cache_and_kill_resume(
     // without hitting the Proving ground.
     let before_cache_hit = total_received(site);
     let run3 = "conformance-rec-cache-stored";
-    let settings3 = site.mapped(&cache_settings, connection.acts_for_model());
+    let settings3 = site.mapped(&cache_settings, connection);
     let id3 = connection.request(
         RUN_START.name,
         &json!({ "run_id": run3, "settings": settings3 }),
@@ -586,7 +586,7 @@ fn verify_kill_and_resume(
     if let Some(p_half1) = new_page(&mut other, resume_id, checks)? {
         let _ = other.goto(&p_half1, &half1_url)?;
     }
-    connection.keep(other.take_exchanged());
+    connection.absorb(&mut other);
     checks.check("second engine is killed mid-recording", other.kill());
 
     // Resume on primary engine with same run_id and recording path.

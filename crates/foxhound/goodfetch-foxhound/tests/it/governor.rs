@@ -2,6 +2,10 @@
 //! Seam 1; ADR 0040): two crawls of one engine take each attempt's HTTP
 //! admission from its governor, whose fixed cap holds both, and what one
 //! gives back goes to the other in turn.
+#![expect(
+    clippy::doc_markdown,
+    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
+)]
 
 use goodfetch_test_client::Attached;
 use goodfetch_test_support::{ProvingGround, TestEnv};
@@ -43,7 +47,7 @@ fn start(engine: &mut Attached, site: &Site, run_id: &str, hosts: &[&str]) {
             "settings": { "crawl": { "handler": { "concurrency": 3 } } },
             "labels": { "page": {} },
         }),
-        &mut |_| Some(json!({ "result": { "records": [] } })),
+        &mut |_| Some(json!({ "result": {} })),
     );
     assert!(started.get("result").is_some(), "{started}");
 }
@@ -55,7 +59,7 @@ fn progress(engine: &mut Attached, run_id: &str) -> Value {
         "progress",
         "run.progress",
         &json!({ "run_id": run_id }),
-        &mut |_| Some(json!({ "result": { "records": [] } })),
+        &mut |_| Some(json!({ "result": {} })),
     )["result"]
         .clone()
 }
@@ -132,7 +136,7 @@ fn runs(flying: &[(String, String)]) -> Vec<String> {
 
 fn answer(engine: &mut Attached, held: Vec<Value>) {
     for request in held {
-        engine.send(&json!({ "jsonrpc": "2.0", "id": request["id"], "result": { "records": [] } }));
+        engine.send(&json!({ "jsonrpc": "2.0", "id": request["id"], "result": {} }));
     }
 }
 
@@ -327,4 +331,329 @@ fn a_fetched_page_holds_no_http_admission_while_it_is_handled() {
     let flying = in_flight(&mut engine, (&[("analysed", 2)], 2), 2);
     assert!(engine.finished());
     assert!(flying.is_empty(), "{flying:?}");
+}
+
+/// Polls `run.progress` on `run_id` until an `in_flight` entry reaches `phase`,
+/// ignoring incoming notifications and other replies.
+fn wait_for_in_flight_phase(engine: &mut Attached, run_id: &str, phase: &str) -> Value {
+    let mut params = json!({ "run_id": run_id });
+    loop {
+        engine.send(&json!({
+            "jsonrpc": "2.0",
+            "id": "phase-progress",
+            "method": "run.progress",
+            "params": params,
+        }));
+        let progress = loop {
+            let message = engine.next().expect("engine closed before progress");
+            if message["id"] == "phase-progress" {
+                break message["result"].clone();
+            }
+        };
+        if let Some(entry) = progress["in_flight"]
+            .as_array()
+            .and_then(|entries| entries.iter().find(|entry| entry["phase"] == phase))
+        {
+            return entry.clone();
+        }
+        assert_eq!(
+            progress["last"], false,
+            "crawl ended before {phase}: {progress}"
+        );
+        params["after"] = progress["position"].clone();
+    }
+}
+
+/// Under forced `governor.pressure` (`governor.browser_page.floor = 1`), a
+/// crawl handler that holds its own browser page and asks `run.new_page` for a
+/// second page keeps counting the wait against its lease (preventing deadlock),
+/// shows `waiting_for_admission` in `run.progress`, and ends `handler_lost`
+/// whose details name `waiting_for_admission` and `browser_page` (ADR 0040).
+///
+/// Covers: setting:governor.pressure, setting:governor.browser_page.floor, error:handler_lost, operation:run.progress, event:governor.waiting_for_admission
+#[test]
+fn a_handler_waiting_for_governor_admission_is_named_in_progress_and_handler_lost() {
+    let env = TestEnv::new();
+    env.user_configuration(
+        "governor.pressure = 0\ngovernor.browser_page.floor = 1\ngovernor.sample_interval = 100\n",
+    );
+    let proving_ground = ProvingGround::start(&env, 1627).unwrap();
+    let mut engine = crate::fetch_tiers::engine(&env);
+    let url = proving_ground.url("catalog.test", "/catalog/1");
+
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "start",
+        "method": "crawl.start",
+        "params": {
+            "run_id": "handler-adm",
+            "seeds": [{ "url": url, "label": "page" }],
+            "settings": settings(&proving_ground, &json!({
+                "fetch": { "tier": "browser" },
+                "crawl": { "retry": { "max": 0 } },
+                "timeout": { "handler": 500 },
+            })),
+            "labels": { "page": {} },
+        },
+    }));
+
+    // Wait for the handler request (page 1 holds the governor's 1 floor permit).
+    loop {
+        let message = engine.next().expect("engine closed before handle");
+        if message["method"] == "crawl_request.handle" {
+            break;
+        }
+        if message["id"] == "start" {
+            assert!(message.get("result").is_some(), "{message}");
+        }
+    }
+
+    // Ask for a second browser page while still holding the first.
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "second-page",
+        "method": "run.new_page",
+        "params": { "run_id": "handler-adm" },
+    }));
+
+    let waiting = wait_for_in_flight_phase(&mut engine, "handler-adm", "waiting_for_admission");
+    assert_eq!(
+        waiting["phase"],
+        json!("waiting_for_admission"),
+        "{waiting}"
+    );
+
+    // Wait for the crawl to finish once the lease expires during the wait.
+    let mut params = json!({ "run_id": "handler-adm" });
+    loop {
+        engine.send(&json!({
+            "jsonrpc": "2.0",
+            "id": "wait-done",
+            "method": "run.progress",
+            "params": params,
+        }));
+        let progress = loop {
+            let message = engine.next().expect("engine closed before finish");
+            if message["id"] == "wait-done" {
+                break message["result"].clone();
+            }
+        };
+        if progress["last"] == json!(true) {
+            break;
+        }
+        params["after"] = progress["position"].clone();
+    }
+
+    let outcomes = engine.call(
+        "outcomes",
+        "run.outcomes",
+        &json!({ "run_id": "handler-adm" }),
+        &mut |_| None,
+    );
+    assert!(engine.finished());
+
+    let outcome = &outcomes["result"]["outcomes"][0];
+    assert_eq!(outcome["kind"], json!("failed"), "{outcome}");
+    assert_eq!(outcome["error"]["code"], json!("handler_lost"), "{outcome}");
+    assert_eq!(
+        outcome["error"]["details"]["reason"],
+        json!("waiting_for_admission"),
+        "{outcome}"
+    );
+    assert_eq!(
+        outcome["error"]["details"]["work_kind"],
+        json!("browser_page"),
+        "{outcome}"
+    );
+    assert!(
+        outcome["error"]["details"]["fix"]
+            .as_str()
+            .unwrap_or("")
+            .contains("governor.browser_page.floor"),
+        "{outcome}"
+    );
+}
+
+/// Under forced `governor.pressure` (`governor.browser_page.floor = 1`), a
+/// Client's own `run.new_page` held by the Resource governor emits
+/// `governor.waiting_for_admission` within the Client's first deadline and
+/// proceeds once the first page closes (ADR 0040, FQ107).
+///
+/// Covers: setting:governor.pressure, setting:governor.browser_page.floor, event:governor.waiting_for_admission, operation:run.new_page
+#[test]
+fn a_client_new_page_waiting_for_governor_admission_emits_waiting_event_before_deadline() {
+    let env = TestEnv::new();
+    env.user_configuration(
+        "governor.pressure = 0\ngovernor.browser_page.floor = 1\ngovernor.sample_interval = 100\n",
+    );
+    let mut engine = crate::fetch_tiers::engine(&env);
+
+    // Subscribe to Run events (default params, no `system_info: true` required).
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "sub",
+        "method": "events.subscribe",
+        "params": {},
+    }));
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "$/credit",
+        "params": { "id": "sub", "credits": 100 },
+    }));
+
+    let started = engine.call("run-start", "run.start", &json!({}), &mut |_| None);
+    let run_id = started["result"]["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("run.start failed: {started}"))
+        .to_owned();
+
+    // First page takes the floor's 1 `browser_page` admission.
+    let first = engine.call(
+        "page-1",
+        "run.new_page",
+        &json!({ "run_id": run_id }),
+        &mut |_| None,
+    );
+    let page_1 = first["result"]["page_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("first run.new_page failed: {first}"))
+        .to_owned();
+
+    // Ask for a second page asynchronously; the governor holds it and emits
+    // `governor.waiting_for_admission` before the Client's deadline.
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "page-2",
+        "method": "run.new_page",
+        "params": { "run_id": run_id },
+    }));
+
+    let waiting_event = loop {
+        let message = engine
+            .next()
+            .expect("engine closed before governor.waiting_for_admission");
+        if message["method"] == "$/events"
+            && let Some(found) = message["params"]["events"].as_array().and_then(|events| {
+                events
+                    .iter()
+                    .find(|event| event["event"] == "governor.waiting_for_admission")
+            })
+        {
+            break found.clone();
+        }
+    };
+    assert_eq!(
+        waiting_event["data"]["work_kind"],
+        json!("browser_page"),
+        "{waiting_event}"
+    );
+    assert_eq!(waiting_event["data"]["target"], json!(1), "{waiting_event}");
+    assert_eq!(waiting_event["data"]["in_use"], json!(1), "{waiting_event}");
+
+    // Closing page 1 releases its permit so page 2 completes immediately.
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "close-1",
+        "method": "page.close",
+        "params": { "page_id": page_1 },
+    }));
+    let page_2 = loop {
+        let message = engine.next().expect("engine closed before page-2");
+        if message["id"] == "page-2" {
+            break message["result"]["page_id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("page-2 failed: {message}"))
+                .to_owned();
+        }
+    };
+    let _ = engine.call(
+        "close-2",
+        "page.close",
+        &json!({ "page_id": page_2 }),
+        &mut |_| None,
+    );
+    let _ = engine.call(
+        "finish",
+        "run.finish",
+        &json!({ "run_id": run_id }),
+        &mut |_| None,
+    );
+    assert!(engine.finished());
+}
+
+/// Under forced `governor.pressure` with `governor.browser_page.floor = 0`
+/// (where memory pressure drives `target == 0`), a Client's `run.new_page`
+/// still emits `governor.waiting_for_admission` rather than silently looping
+/// on the startup guard (ADR 0040, FQ107).
+///
+/// Covers: setting:governor.pressure, setting:governor.browser_page.floor, event:governor.waiting_for_admission, operation:run.new_page
+#[test]
+fn a_client_new_page_waiting_under_floor_zero_pressure_emits_waiting_event() {
+    let env = TestEnv::new();
+    env.user_configuration(
+        "governor.pressure = 0\ngovernor.browser_page.floor = 0\ngovernor.sample_interval = 100\n",
+    );
+    let mut engine = crate::fetch_tiers::engine(&env);
+
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "sub",
+        "method": "events.subscribe",
+        "params": {},
+    }));
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "$/credit",
+        "params": { "id": "sub", "credits": 100 },
+    }));
+
+    let started = engine.call("run-start", "run.start", &json!({}), &mut |_| None);
+    let run_id = started["result"]["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("run.start failed: {started}"))
+        .to_owned();
+
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "page-floor-zero",
+        "method": "run.new_page",
+        "params": { "run_id": run_id },
+    }));
+
+    let waiting_event = loop {
+        let message = engine
+            .next()
+            .expect("engine closed before governor.waiting_for_admission");
+        if message["method"] == "$/events"
+            && let Some(found) = message["params"]["events"].as_array().and_then(|events| {
+                events
+                    .iter()
+                    .find(|event| event["event"] == "governor.waiting_for_admission")
+            })
+        {
+            break found.clone();
+        }
+    };
+    assert_eq!(
+        waiting_event["data"]["work_kind"],
+        json!("browser_page"),
+        "{waiting_event}"
+    );
+    assert_eq!(waiting_event["data"]["target"], json!(0), "{waiting_event}");
+    assert_eq!(waiting_event["data"]["in_use"], json!(0), "{waiting_event}");
+
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "stop",
+        "method": "run.stop",
+        "params": { "run_id": run_id },
+    }));
+    loop {
+        let message = engine.next().expect("engine closed before run.stop reply");
+        if message["id"] == "stop" {
+            assert!(message.get("result").is_some(), "{message}");
+            break;
+        }
+    }
+    assert!(engine.finished());
 }

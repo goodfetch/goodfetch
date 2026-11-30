@@ -37,24 +37,24 @@ use crate::proxy;
 /// (`markers`, empty when `browser.block_classification` is off, when the
 /// Session's proxy answered, or when no rule inspects documents of the
 /// response's status).
-pub(crate) struct BlockPlan<'a> {
+pub(crate) struct BlockPlan {
     pub(crate) party: proxy::Party,
-    pub(crate) markers: Vec<&'a str>,
+    pub(crate) markers: &'static [&'static str],
 }
 
 /// Plans block detection for `response` on the page `driver` drives in `run`
 /// without reading the document itself; `recovery`'s composed detection read
 /// reads `markers` alongside every other navigation detector (ADR 0140's C4).
-pub(crate) fn plan<'a>(
+pub(crate) fn plan(
     run: &BrowserRun,
     driver: &PageDriver,
-    blocks: &'a dyn BlockClassifier,
+    blocks: &dyn BlockClassifier,
     response: &PageResponse,
-) -> BlockPlan<'a> {
+) -> BlockPlan {
     if !blocks::enabled(&run.identity) {
         return BlockPlan {
             party: proxy::Party::Site,
-            markers: Vec::new(),
+            markers: &[],
         };
     }
     // Who answered, by the proxy-or-site rule: the Session's proxy's own
@@ -68,7 +68,7 @@ pub(crate) fn plan<'a>(
         proxy::party(proxy.response(&response.url, proxy_status))
     });
     let markers = match party {
-        proxy::Party::Proxy => Vec::new(),
+        proxy::Party::Proxy => &[][..],
         proxy::Party::Site => blocks.markers(response.status),
     };
     BlockPlan { party, markers }
@@ -90,6 +90,9 @@ pub(crate) fn classify(
     }
     // The markers found, each on a line of its own, read as the document
     // reads for a classifier that looks for markers alone.
+    if holding.is_empty() {
+        return blocks.classify(response, party, "");
+    }
     blocks.classify(response, party, &holding.join("\n"))
 }
 

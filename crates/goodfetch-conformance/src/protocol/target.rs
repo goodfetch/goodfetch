@@ -32,6 +32,7 @@
 )]
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::{self, BufRead as _, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs as _};
 #[cfg(unix)]
@@ -44,17 +45,15 @@ use std::time::Duration;
 
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
-use secrecy::ExposeSecret as _;
+use secrecy::{ExposeSecret as _, SecretString};
 use tungstenite::client::IntoClientRequest as _;
 use tungstenite::{Message, WebSocket};
+use url::{Host, Url};
 
 use goodfetch_protocol::daemon::{DaemonEndpoint, DaemonRuntimeFile};
 use goodfetch_protocol::executables::is_smart_app_control_os_error;
 use goodfetch_protocol::page::browser_host::BrowserHostReady;
-use goodfetch_protocol::plugin;
-
-use super::gateway::GatewayTarget;
-use super::plugin::PluginTarget;
+use goodfetch_protocol::plugin::{self, PluginManifest};
 
 /// How long the harness waits for each line the target writes, for the
 /// Daemon to be ready and for the target to exit once the suite ends.
@@ -83,6 +82,128 @@ pub struct EngineTarget {
     pub environment: BTreeMap<String, String>,
     /// The folder it runs in.
     pub folder: PathBuf,
+}
+
+/// A process Plugin: an executable taken by path, started with these
+/// arguments and exactly this environment, to which the harness adds the
+/// plugin protocol's cookie, and held to its approved manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginTarget {
+    /// The manifest approved for it, which its `hello` must match.
+    pub manifest: PluginManifest,
+    /// The executable.
+    pub executable: PathBuf,
+    /// Its arguments.
+    pub arguments: Vec<String>,
+    /// The environment it runs with.
+    pub environment: BTreeMap<String, String>,
+    /// The folder it runs in.
+    pub folder: PathBuf,
+}
+
+/// A gateway, reached by address.
+#[derive(Clone, Debug)]
+pub struct GatewayTarget {
+    /// Its name in the result document, such as `goodfetch-stub-gateway`.
+    pub name: String,
+    /// Where it is.
+    pub address: GatewayAddress,
+    /// The token a program presents in its `hello`, which only that
+    /// `hello` carries and its `Debug` never shows.
+    pub token: SecretString,
+    /// The certificates (DER) its TLS may chain to besides Mozilla's roots,
+    /// such as a staging gateway's private authority; none for most.
+    pub trusted_certificates: Vec<Vec<u8>>,
+}
+
+/// A gateway's address: its `http` or `https` origin, such as
+/// `https://gateway.example` or `http://127.0.0.1:4100`, under whose path
+/// its WebSocket sits at `protocol`, `ws` or `wss` as the scheme says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GatewayAddress(Url);
+
+/// Text that is no gateway's address.
+#[derive(Debug, thiserror::Error)]
+#[error("`{text}` is no gateway's address: {reason}")]
+pub struct GatewayAddressError {
+    text: String,
+    reason: String,
+}
+
+impl GatewayAddress {
+    /// Reads `text`, an `http` or `https` URL with a host, and no
+    /// credentials, query or fragment.
+    ///
+    /// # Errors
+    ///
+    /// When `text` is no such URL.
+    pub fn parse(text: &str) -> Result<Self, GatewayAddressError> {
+        let refused = |reason: &str| GatewayAddressError {
+            text: text.to_owned(),
+            reason: reason.to_owned(),
+        };
+        let mut url = Url::parse(text).map_err(|error| refused(&error.to_string()))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(refused("its scheme is neither `http` nor `https`"));
+        }
+        if url.host().is_none() {
+            return Err(refused("it names no host"));
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(refused("it carries credentials: the token goes in `hello`"));
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err(refused("it carries a query or a fragment"));
+        }
+        if !url.path().ends_with('/') {
+            let path = format!("{}/", url.path());
+            url.set_path(&path);
+        }
+        Ok(Self(url))
+    }
+
+    /// Whether the gateway speaks TLS.
+    fn is_tls(&self) -> bool {
+        self.0.scheme() == "https"
+    }
+
+    /// Its host, as a name or an address to connect to.
+    fn host(&self) -> String {
+        match self
+            .0
+            .host()
+            .expect("invariant: a read gateway address names a host")
+        {
+            Host::Domain(name) => name.to_owned(),
+            Host::Ipv4(address) => address.to_string(),
+            Host::Ipv6(address) => address.to_string(),
+        }
+    }
+
+    /// Its port, the scheme's own when it names none.
+    fn port(&self) -> u16 {
+        self.0
+            .port_or_known_default()
+            .expect("invariant: `http` and `https` have known ports")
+    }
+
+    /// The URL of its WebSocket.
+    fn websocket(&self) -> Url {
+        let mut websocket = self
+            .0
+            .join("protocol")
+            .expect("invariant: `protocol` joins any gateway address");
+        websocket
+            .set_scheme(if self.is_tls() { "wss" } else { "ws" })
+            .expect("invariant: `ws` and `wss` replace `http` and `https`");
+        websocket
+    }
+}
+
+impl fmt::Display for GatewayAddress {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.0.as_str())
+    }
 }
 
 impl EngineTarget {
@@ -794,8 +915,42 @@ mod tests {
     use rstest::rstest;
     use secrecy::SecretString;
 
-    use super::Started;
-    use crate::protocol::gateway::{GatewayAddress, GatewayTarget};
+    use super::{GatewayAddress, GatewayTarget, Started};
+
+    #[rstest]
+    #[case::an_https_origin("https://gateway.example", "wss://gateway.example/protocol", 443)]
+    #[case::an_http_origin_with_a_port(
+        "http://127.0.0.1:4100",
+        "ws://127.0.0.1:4100/protocol",
+        4100
+    )]
+    #[case::a_trailing_slash("http://127.0.0.1:4100/", "ws://127.0.0.1:4100/protocol", 4100)]
+    #[case::a_path(
+        "https://cloud.example/gateway",
+        "wss://cloud.example/gateway/protocol",
+        443
+    )]
+    fn a_gateways_address_gives_its_websocket_and_port(
+        #[case] address: &str,
+        #[case] websocket: &str,
+        #[case] port: u16,
+    ) {
+        let address = GatewayAddress::parse(address).unwrap();
+
+        assert_eq!(
+            (address.websocket().as_str(), address.port()),
+            (websocket, port)
+        );
+    }
+
+    #[rstest]
+    #[case::another_scheme("ftp://gateway.example")]
+    #[case::credentials("https://user:secret@gateway.example")]
+    #[case::a_query("https://gateway.example/?token=1")]
+    #[case::no_url("gateway.example:443")]
+    fn text_that_is_no_gateways_address_is_refused(#[case] address: &str) {
+        assert!(GatewayAddress::parse(address).is_err());
+    }
 
     /// A gateway that takes the TCP connection and never answers its
     /// handshake, which the kernel's backlog accepts without the listener's

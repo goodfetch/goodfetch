@@ -15,6 +15,7 @@
 //! `trap_link` (ADR 0035, owner decision O26).
 
 use goodfetch_engine::run_state::RunStateTables;
+use goodfetch_protocol::page::LocatorStep;
 use rusqlite::{Connection, OptionalExtension as _};
 use serde_json::{Value, json};
 
@@ -46,15 +47,19 @@ const OPENING_ROLES: &[&str] = &[
     "tabpanel",
 ];
 
-/// The argument [`READ`] reads the elements `selector` matches with, the
-/// elements and roles that open as [`opens`] reads them included, so both
-/// tiers read one list; the page adds `cosmetic`.
+/// The argument [`READ`] reads the elements `selector` (and composed `steps`)
+/// match with, the elements and roles that open as [`opens`] reads them
+/// included, so both tiers read one list; the page adds `cosmetic`.
 #[must_use]
-pub fn read_params(selector: &str) -> Value {
-    json!({
+pub fn read_params(selector: &str, steps: &[LocatorStep]) -> Value {
+    let mut params = json!({
         "selector": selector,
         "opening": { "elements": OPENING_ELEMENTS, "roles": OPENING_ROLES },
-    })
+    });
+    if !steps.is_empty() {
+        params["steps"] = json!(steps);
+    }
+    params
 }
 
 /// Whether the element `name`, lower-cased, with `attributes`, holds what

@@ -417,3 +417,193 @@ fn run_ending_before_it_starts_is_left_out_of_the_group_median() {
         (1..=10).rev().collect::<Vec<u64>>()
     );
 }
+
+/// Failed jobs are preserved in the all-attempts distribution alongside
+/// passed-only instead of being silently dropped (survivor bias, spec #4185).
+#[test]
+fn failed_jobs_are_included_in_all_attempts_and_reported_beside_passed_only() {
+    let attempts: Vec<Attempt> = (1..=20)
+        .map(|run| {
+            let mut job = named_job(
+                "linux-x64-gnu",
+                HOSTED,
+                if run <= 11 { 55 } else { 30 },
+                started_at(run),
+            );
+            if run <= 11 {
+                job = with(job, "conclusion", json!("failure"));
+            }
+            run_of(RELEASE_SUITE, "workflow_dispatch", run, vec![job])
+        })
+        .collect();
+    let workspace = workspace_with(&attempts);
+    let github = github("[]");
+
+    let outcome = budgets(&workspace, &github);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert!(
+        outcome
+            .stdout
+            .contains("all-attempts p50 55 min (p95 55 min) of 20 runs (11 failed)")
+            && outcome
+                .stdout
+                .contains("passed-only p50 30 min (p95 30 min) of 9 runs"),
+        "stdout must show separate all-attempts and passed-only distributions:\n{}",
+        outcome.stdout
+    );
+    let writes = github.writes();
+    assert_eq!(writes.len(), 1);
+    let job_issue = writes
+        .iter()
+        .find(|req| {
+            json_body(req)["body"]
+                .as_str()
+                .unwrap()
+                .contains("time-budget job release-suite.yml linux-x64-gnu")
+        })
+        .expect("job budget issue opened because all-attempts p50 exceeded budget");
+    let body = json_body(job_issue)["body"].as_str().unwrap().to_owned();
+    assert!(body.contains("All attempts"), "{body}");
+    assert!(body.contains("Passed only"), "{body}");
+    assert!(body.contains("| failure |"), "{body}");
+    assert_eq!(listed_runs(&body), (1..=20).rev().collect::<Vec<u64>>());
+}
+
+/// Failed whole-suite attempts (where `all green` never ran) are preserved in
+/// all-attempts latency instead of being silently dropped.
+#[test]
+fn failed_whole_suite_runs_are_preserved_in_all_attempts_distribution() {
+    let attempts: Vec<Attempt> = (1..=20)
+        .map(|run| {
+            let start = started_at(run);
+            let jobs = if run <= 11 {
+                vec![with(
+                    named_job("pre-merge build", HOSTED, 25, start),
+                    "conclusion",
+                    json!("failure"),
+                )]
+            } else {
+                vec![
+                    named_job("pre-merge build", HOSTED, 8, start),
+                    named_job("all green", HOSTED, 4, &later(start, 8)),
+                ]
+            };
+            run_of(PULL_REQUEST, "pull_request", run, jobs)
+        })
+        .collect();
+    let workspace = workspace_with(&attempts);
+    let github = github("[]");
+
+    let outcome = budgets(&workspace, &github);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert!(
+        outcome
+            .stdout
+            .contains("over time-budget suite Pre-merge: all-attempts p50 25 min")
+            && outcome.stdout.contains("passed-only p50 12 min"),
+        "failed suite runs must appear in all-attempts:\n{}",
+        outcome.stdout
+    );
+    assert!(
+        markers(&github.writes())
+            .iter()
+            .any(|marker| marker.contains("time-budget suite Pre-merge")),
+        "expected suite issue: {:?}",
+        markers(&github.writes())
+    );
+}
+
+/// A Release run whose `plan` job succeeded while a downstream cell was
+/// `skipped` or still pending (`conclusion: null`) is not a passed whole-suite
+/// run and must stay out of `passed-only` (spec #4185, issue 4197).
+#[rstest]
+#[case::skipped_cell(json!("skipped"))]
+#[case::pending_cell(json!(null))]
+fn partial_or_in_progress_release_run_is_excluded_from_passed_only(#[case] cell_conclusion: Value) {
+    let attempts: Vec<Attempt> = (1..=20)
+        .map(|run| {
+            let start = started_at(run);
+            let jobs = if run <= 11 {
+                vec![
+                    named_job("plan", HOSTED, 1, start),
+                    with(
+                        named_job("linux-x64-gnu", HOSTED, 1, start),
+                        "conclusion",
+                        cell_conclusion.clone(),
+                    ),
+                ]
+            } else {
+                vec![
+                    named_job("plan", HOSTED, 1, start),
+                    named_job("linux-x64-gnu", HOSTED, 200, start),
+                ]
+            };
+            run_of(RELEASE_SUITE, "workflow_dispatch", run, jobs)
+        })
+        .collect();
+    let workspace = workspace_with(&attempts);
+    let github = github("[]");
+
+    let outcome = budgets(&workspace, &github);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert!(
+        outcome
+            .stdout
+            .contains("passed-only p50 3 h 20 min (p95 3 h 20 min) of 9 runs"),
+        "partial/pending Release runs must not enter passed-only:\n{}",
+        outcome.stdout
+    );
+    assert!(
+        markers(&github.writes())
+            .iter()
+            .any(|marker| marker.contains("time-budget suite Release")),
+        "expected Release suite breach issue when passed-only excludes partial runs: {:?}",
+        markers(&github.writes())
+    );
+}
+
+/// `xtask budgets --timings <jsonl>` summarizes local merge-gate timing
+/// telemetry across all-attempts and passed-only runs separately without
+/// needing a GitHub results store.
+#[test]
+fn timings_flag_reports_all_attempts_and_passed_only_distributions_without_a_store() {
+    let workspace = Workspace::from_fixture("empty");
+    let jsonl = concat!(
+        r#"{"recorded_at":"2026-11-30T04:00:00Z","pr":101,"head":"aaa111","gate":"quick","outcome":"pass","exit_status":0,"pre_filter_seconds":2,"lock_wait_seconds":5,"compile_seconds":20,"link_seconds":10,"compat_check_seconds":15,"request_to_verdict_seconds":60,"steps":[{"name":"cross-compile","duration_seconds":20,"exit_status":0},{"name":"lint","duration_seconds":35,"exit_status":0}]}"#,
+        "\n",
+        r#"{"recorded_at":"2026-11-30T04:10:00Z","pr":102,"head":"bbb222","gate":"quick","outcome":"fail","exit_status":1,"pre_filter_seconds":3,"lock_wait_seconds":180,"compile_seconds":25,"link_seconds":12,"compat_check_seconds":18,"request_to_verdict_seconds":300,"steps":[{"name":"cross-compile","duration_seconds":25,"exit_status":0},{"name":"lint","duration_seconds":90,"exit_status":1}]}"#,
+        "\n",
+        r#"{"recorded_at":"2026-11-30T04:20:00Z","pr":103,"head":"ccc333","gate":"pre-filter","outcome":"fail","exit_status":1,"pre_filter_seconds":4,"lock_wait_seconds":0,"compile_seconds":0,"link_seconds":0,"compat_check_seconds":0,"request_to_verdict_seconds":4,"steps":[]}"#,
+        "\n",
+    );
+    workspace.write("timings.jsonl", jsonl.as_bytes());
+
+    let outcome = workspace.xtask(&["budgets", "--timings", "timings.jsonl"]);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert!(
+        outcome.stdout.contains(
+            "gate-timing request-to-verdict: all-attempts p50 1 min p95 5 min max 5 min (3 runs, 2 failed) | passed-only p50 1 min p95 1 min max 1 min (1 runs, 0 failed)"
+        ),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
+        outcome.stdout.contains(
+            "gate-timing lock-wait: all-attempts p50 5 s p95 3 min max 3 min (3 runs, 2 failed) | passed-only p50 5 s p95 5 s max 5 s (1 runs, 0 failed)"
+        ),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
+        outcome.stdout.contains("gate-timing compat-check:")
+            && outcome.stdout.contains("gate-timing compile:")
+            && outcome.stdout.contains("gate-timing link:")
+            && outcome.stdout.contains("gate-timing step/lint:"),
+        "{}",
+        outcome.stdout
+    );
+}

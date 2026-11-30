@@ -1075,12 +1075,14 @@ pub fn serve_pipe_loop(
         }
         let broker_ref = Arc::clone(&broker);
         let stop_ref = Arc::clone(stop_flag);
+        let client_counter = Arc::clone(&active_clients);
         let pipe_raw = pipe as usize;
-        if std::thread::spawn(move || {
-            handle_pipe_client(pipe_raw as HANDLE, &broker_ref, &stop_ref);
-            active_clients.fetch_sub(1, Ordering::AcqRel);
-        })
-        .is_err()
+        if std::thread::Builder::new()
+            .spawn(move || {
+                handle_pipe_client(pipe_raw as HANDLE, &broker_ref, &stop_ref);
+                client_counter.fetch_sub(1, Ordering::AcqRel);
+            })
+            .is_err()
         {
             active_clients.fetch_sub(1, Ordering::AcqRel);
             // SAFETY: closes pipe if thread spawn failed.

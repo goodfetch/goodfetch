@@ -66,6 +66,7 @@ fn a_shape_of_the_protocol_goes_as_its_json() {
                     selector: "#login".to_owned(),
                 }),
                 expected_page: None,
+                off: false,
             },
         )
         .set(

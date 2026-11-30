@@ -55,6 +55,7 @@ fn leased(n: u64, domains: u64) -> Leased {
         revisit_row: None,
         revisit_previous_outcome: None,
         initial_interval_ms: None,
+        secret_headers: std::collections::BTreeMap::new(),
     }
 }
 

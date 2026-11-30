@@ -11,11 +11,10 @@ use std::collections::BTreeMap;
 
 use goodfetch_protocol::case_log::CaseLogEntry;
 use goodfetch_protocol::result_document::{
-    CapabilityFacts, CaseEntry, CaseFacts, ConformanceDocument, ConformanceHeader,
+    CapabilityFacts, CaseEntry, CaseFacts, ConformanceDocument, ConformanceHeader, OracleAnswer,
 };
 
 use crate::case_list::CaseList;
-use crate::proving_ground::inconclusive_vendors;
 
 /// Reads a case log: one JSON entry per line, blank lines skipped.
 ///
@@ -128,6 +127,30 @@ pub fn write_document(
         })
         .collect();
     Ok(ConformanceDocument::new(header, capabilities))
+}
+
+/// The vendors whose verdict an online copy's oracle judged by in
+/// `answers` was inconclusive, each as `<vendor> (<reason>)`: the vendor
+/// could not say, being unreachable or out of quota, so the case neither
+/// passes nor fails (ADR 0064). An answer that carries no verdict, or a
+/// verdict that passed or failed, names none.
+fn inconclusive_vendors(answers: &[OracleAnswer]) -> Vec<String> {
+    answers
+        .iter()
+        .filter_map(|answer| {
+            let verdict = answer.details.get("verdict")?;
+            if verdict.get("outcome")?.as_str()? != "inconclusive" {
+                return None;
+            }
+            let vendor = verdict.get("vendor")?.as_str()?;
+            Some(
+                match verdict.get("reason").and_then(|reason| reason.as_str()) {
+                    Some(reason) => format!("{vendor} ({reason})"),
+                    None => vendor.to_owned(),
+                },
+            )
+        })
+        .collect()
 }
 
 /// Why a case log could not become a document.

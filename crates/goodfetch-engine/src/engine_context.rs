@@ -282,6 +282,17 @@ pub(crate) fn host_zone(environment: &BTreeMap<OsString, OsString>) -> String {
     "UTC".to_owned()
 }
 
+/// The host's `LANG` environment variable as read once from the engine's
+/// environment map (ADR 0059), when set and valid UTF-8.
+pub(crate) fn host_lang(environment: &BTreeMap<OsString, OsString>) -> Option<String> {
+    environment
+        .get(OsStr::new("LANG"))
+        .and_then(|value| value.to_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
 /// The user's folders a Plugin's confinement denies paths under (ADR
 /// 0033), from the engine's environment map: the home folder, `HOME` on
 /// macOS and Linux, `USERPROFILE` on Windows, with `APPDATA` and
@@ -570,6 +581,8 @@ pub(crate) struct Host {
     pub(crate) person: String,
     /// The host's time zone ([`host_zone`]).
     pub(crate) zone: String,
+    /// The host's `LANG` environment variable ([`host_lang`]).
+    pub(crate) lang: Option<String>,
     /// Whether the host names a display server ([`has_display`]).
     pub(crate) display: bool,
     /// The handlers' own stream of the engine's entropy.
@@ -658,29 +671,26 @@ impl Stores {
             })
             .collect();
         let cache_folder = home.response_cache(version);
+        let response_cache = ResponseCache::of(
+            cache_folder.clone(),
+            vfs.clone(),
+            Arc::clone(&connections),
+            work,
+        )
+        .watching(governor.sample(cache_folder), governor.storage());
         Self {
             known_certificates: KnownCertificates::of(home, vfs.clone(), Arc::clone(&connections)),
-            response_cache: ResponseCache::of(
-                cache_folder.clone(),
-                vfs.clone(),
-                Arc::clone(&connections),
-                work,
-            )
-            .watching(governor.sample(cache_folder), governor.storage()),
-            recordings: Recordings::owned(owner.state_owner()),
-            run_index: RunIndex::of(
-                home.run_index(version),
-                version,
-                vfs.clone(),
-                Arc::clone(&connections),
-            ),
             saved_identities: SavedIdentityStore::of(
                 home.saved_identities(version),
                 home.saved_identities_lock(version),
                 version,
                 vfs.clone(),
-                connections,
-            ),
+                Arc::clone(&connections),
+            )
+            .with_response_cache(response_cache.clone(), CALLER),
+            response_cache,
+            recordings: Recordings::owned(owner.state_owner()),
+            run_index: RunIndex::of(home.run_index(version), version, vfs.clone(), connections),
             ledger: Ledger::at(home.usage_ledger(), vfs),
             owner,
             contributed,
@@ -737,6 +747,7 @@ struct HeldPeerLink {
 struct Held {
     person: String,
     zone: String,
+    lang: Option<String>,
     display: bool,
     entropy: Mutex<Entropy>,
     places: Option<Arc<Places>>,
@@ -801,6 +812,7 @@ impl EngineContext {
         let Host {
             person,
             zone,
+            lang,
             display,
             entropy,
             places,
@@ -833,6 +845,7 @@ impl EngineContext {
             held: Arc::new(Held {
                 person,
                 zone,
+                lang,
                 display,
                 entropy: Mutex::owned(entropy, engine_owner.clone()),
                 places: places.map(Arc::new),
@@ -865,6 +878,13 @@ impl EngineContext {
                 http_listener_origin: OnceLock::new(),
             }),
         }
+    }
+
+    /// The host's `LANG` environment variable as captured at engine start
+    /// (ADR 0059), when set.
+    #[must_use]
+    pub fn host_lang(&self) -> Option<&str> {
+        self.held.lang.as_deref()
     }
 
     /// The engine's `WebSub` callback registry shared with the HTTP listener

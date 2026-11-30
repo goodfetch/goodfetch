@@ -798,10 +798,11 @@ class AsyncPage(AsyncHandle):
 
     def locator(self, selector: str) -> AsyncLocator:
         """A locator (ADR 0085): what an action looks for on a page, resolved
-        again at each use, never a handle on an element. This tracer's locators
-        are CSS selectors. Whether it reaches inside a closed shadow root
-        depends on the browser (ADR 0121): a CSS selector reaches open roots
-        only today.
+        again at each use, never a handle on an element. Carries a root CSS
+        selector (matching inside open shadow roots) and an optional ordered
+        chain of composition steps resolved in one page read. Whether it reaches
+        inside a closed shadow root depends on the browser (ADR 0121): a CSS
+        selector reaches open roots only today.
 
         Built without a call (ADR 0099).
         """
@@ -1756,10 +1757,11 @@ class Page(Handle):
 
     def locator(self, selector: str) -> Locator:
         """A locator (ADR 0085): what an action looks for on a page, resolved
-        again at each use, never a handle on an element. This tracer's locators
-        are CSS selectors. Whether it reaches inside a closed shadow root
-        depends on the browser (ADR 0121): a CSS selector reaches open roots
-        only today.
+        again at each use, never a handle on an element. Carries a root CSS
+        selector (matching inside open shadow roots) and an optional ordered
+        chain of composition steps resolved in one page read. Whether it reaches
+        inside a closed shadow root depends on the browser (ADR 0121): a CSS
+        selector reaches open roots only today.
 
         Built without a call (ADR 0099).
         """

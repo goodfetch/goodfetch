@@ -10,8 +10,7 @@ use serde_json::Value;
 use tungstenite::handshake::client::generate_key;
 use tungstenite::{Error, HandshakeError, Message};
 
-use super::connection::{Connection, ListenerAddress, ListenerTls, is_closed, is_silent};
-use super::runner::Observed;
+use super::connection::{Connection, ListenerAddress, ListenerTls, Observed, is_closed, is_silent};
 
 /// A WebSocket handshake.
 pub(super) struct Handshake<'a> {

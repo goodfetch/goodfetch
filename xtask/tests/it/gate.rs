@@ -539,21 +539,23 @@ const SHUFFLED: [&str; 4] = [
 #[case::ci_backstop("ci/gate-backstop.sh", &[], false)]
 #[case::ci_backstop_switch("ci/gate-backstop.state", &[], false)]
 #[case::ci_read_by_a_step_every_run_reruns("ci/gitleaks.toml", &[], false)]
+#[case::ci_known_failures("ci/known-failures.toml", &[], false)]
 #[case::ci_proof("ci/proofs/msrv/Cargo.toml", &[], false)]
 #[case::ci_perf("ci/perf.sh", &["counts", "perf"], false)]
 #[case::ci_linux("ci/linux.sh", &["linux"], false)]
 #[case::ci_visual("ci/visual/run.sh", &["visual"], false)]
 #[case::ci_container(
     "ci/container.sh",
-    &["counts", "linux", "perf", "visual", "windows"],
+    &["counts", "cross-compile", "linux", "perf", "visual", "windows"],
     false
 )]
 #[case::ci_msrv("ci/msrv.sh", &["msrv"], false)]
 #[case::ci_miri("ci/miri.toml", &["miri"], false)]
 #[case::ci_loom("ci/loom.toml", &["loom"], false)]
 #[case::ci_windows("ci/windows.sh", &["windows"], false)]
-#[case::ci_windows_image("ci/windows/Containerfile", &["windows"], false)]
-#[case::ci_windows_skips("ci/windows/skips.toml", &["windows"], false)]
+#[case::ci_windows_image("ci/windows/Containerfile", &["cross-compile", "windows"], false)]
+#[case::ci_windows_skips("ci/windows/skips.toml", &["cross-compile", "windows"], false)]
+#[case::ci_windows_xwin_env("ci/windows/xwin-env.sh", &["cross-compile", "windows"], false)]
 fn a_gate_input_the_map_names_reaches_only_the_steps_that_read_it(
     #[case] path: &str,
     #[case] steps: &[&str],
@@ -1163,13 +1165,14 @@ const HOSTED_OWNED: [&str; 4] = ["lint", "quick", "journeys-tasks", "codegen-tes
 
 /// The quick form's steps (`xtask gate steps --form quick`): the plan lists
 /// every step, and `ci/pre-merge.sh quick` runs these.
-const QUICK_FORM: [&str; 10] = [
+const QUICK_FORM: [&str; 11] = [
     "dco",
     "commit-messages",
     "floor-guard",
     "commit-leaks",
     "audit",
     "notices",
+    "cross-compile",
     "lint",
     "quick",
     "journeys-tasks",
@@ -1445,13 +1448,14 @@ const HOSTED_OWNED_FULL: [&str; 8] = [
 /// Linux runner and `ci/linux.sh` skips on the Linux gate host, and the
 /// steps no 4-vCPU hosted job finishes within ADR 0061's 30-minute cap
 /// (#3382), and the Simulation, built under a cfg of its own (issue 359).
-const RUN_BY_THE_FULL_GATE: [&str; 17] = [
+const RUN_BY_THE_FULL_GATE: [&str; 18] = [
     "dco",
     "commit-messages",
     "floor-guard",
     "commit-leaks",
     "audit",
     "notices",
+    "cross-compile",
     "perf",
     "linux",
     "tlc",

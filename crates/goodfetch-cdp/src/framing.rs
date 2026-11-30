@@ -262,8 +262,9 @@ fn assert_names(named: Option<u64>, message: &[u8], limit: usize) {
 }
 
 /// `message` as the pipe carries it: its JSON, then a NUL.
-pub(crate) fn frame(message: &serde_json::Value) -> Vec<u8> {
-    let mut bytes = serde_json::to_vec(message).expect("invariant: a JSON value serializes");
+pub(crate) fn frame<T: serde::Serialize + ?Sized>(message: &T) -> Vec<u8> {
+    let mut bytes =
+        serde_json::to_vec(message).expect("invariant: a CDP message serializes to JSON");
     bytes.push(0);
     bytes
 }

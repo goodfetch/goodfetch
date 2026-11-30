@@ -54,7 +54,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_clean_up_rules::consent::{self as bundle, Runner, World};
-use goodfetch_counted_work::{CountedWork, Row};
+use goodfetch_counted_work::Row;
 use goodfetch_engine::audit::{AuditLog, Origin};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::run_identity::RunIdentity;
@@ -71,7 +71,7 @@ use tokio::sync::OnceCell;
 use crate::sync::AsyncMutex as Mutex;
 
 use self::frames::{Frame, Frames};
-use self::messages::{ANSWER, Action, BINDING, DETECTING, Message, Outcome, RESTART, START};
+use self::messages::{ANSWER, Action, BINDING, Message, Outcome, RESTART, START};
 use crate::cdp::driver::{GUARD_WORLD, PageDriver};
 use crate::cdp::{CdpPage, ConsentEvent, ConsentEvents, NotTaken, TargetSession};
 use crate::consent_walls::{Approval, Wall, Walls};
@@ -80,7 +80,6 @@ use crate::guard::{self, Element, Readiness};
 use crate::hiding::{Part, Sheets};
 use crate::interception::{ConsentHandling, domain_key};
 use crate::page_children::{Child, ChildKind, OnChild};
-use crate::page_reads::Reads;
 use crate::trace::provenance;
 
 /// How long the runner's click may wait for its target to be ready.
@@ -223,22 +222,6 @@ impl Consent {
             })
         }))
     }
-}
-
-/// Whether the runner's first pass on the main document of the page `driver`
-/// drives found a prompt, ended or not, as the runner answers in its world:
-/// a vendor's, a pre-hide rule's or one the heuristics know, or one the page
-/// shows now that its pass would find. The read is one of its navigation's
-/// detection reads, counted on `work` (ADR 0140's C4).
-pub(crate) async fn first_pass_found(driver: &PageDriver, work: &CountedWork) -> bool {
-    work.count(Row::NavigationDetectionReads);
-    matches!(
-        // A navigation's detection read, the Page's own work: no call's.
-        Reads::of(CdpPage::of(driver))
-            .in_frame(driver.main_frame(), DETECTING, Value::Null)
-            .await,
-        Ok(Some(Value::String(stands))) if stands != "none"
-    )
 }
 
 /// One page's runner: its driver, its frames, its hiding sheets, whether

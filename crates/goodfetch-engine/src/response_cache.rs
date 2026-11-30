@@ -340,7 +340,7 @@ pub struct ResponseCache {
     /// retrying in the background, pausing cache reads so erased entries are
     /// never served before sync completes (ADRs 0046 and 0055).
     erasure_sync_pending: Arc<AtomicBool>,
-    /// Where a flush of the hits' uses runs.
+    /// Where upkeep's blocking body scans run (`erase_run`, `verify`).
     owner: Arc<TaskOwner>,
     bounds: Bounds,
     /// The governor's samples of the filesystem holding the cache; none
@@ -377,6 +377,36 @@ struct CacheFile {
 struct Uses {
     pending: Vec<Use>,
     flushing: bool,
+}
+
+/// Clears `uses.flushing` on drop unless disarmed right before
+/// `CacheFile::flush` takes `uses`: handles full/closed mailboxes,
+/// missing-index skips, open/`BEGIN IMMEDIATE` errors, and dropped unexecuted
+/// jobs without stomping on a later hit's flush.
+struct FlushGuard {
+    store: Option<Arc<KeptStore<CacheFile>>>,
+}
+
+impl FlushGuard {
+    fn new(store: &Arc<KeptStore<CacheFile>>) -> Self {
+        Self {
+            store: Some(Arc::clone(store)),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.store = None;
+    }
+}
+
+impl Drop for FlushGuard {
+    fn drop(&mut self) {
+        if let Some(store) = self.store.take()
+            && !std::thread::panicking()
+        {
+            store.file().uses.lock().flushing = false;
+        }
+    }
 }
 
 /// A hit's use of an entry, which makes it the most recently used.
@@ -827,18 +857,19 @@ impl ResponseCache {
     /// without starting a task per hit (`C5.spawns`, ADR 0140).
     fn flush_uses(&self) {
         let cache = self.clone();
-        let queued = self.store.try_write(
-            |file, connection| {
-                sqlite_store::immediate(connection, |connection| file.flush(connection))
-                    .map_err(|error| file.failed(&error))
+        let mut guard = FlushGuard::new(&self.store);
+        let _ = self.store.try_write(
+            move |file, connection| {
+                sqlite_store::immediate(connection, |connection| {
+                    guard.disarm();
+                    file.flush(connection)
+                })
+                .map_err(|error| file.failed(&error))
             },
             move |flushed| {
                 cache.settled(flushed);
             },
         );
-        if !queued {
-            self.store.file().uses.lock().flushing = false;
-        }
     }
 
     /// `answer`'s value; none for an error, which is logged, and after

@@ -62,9 +62,12 @@ impl<S: Default + Send + 'static> StateActor<S> {
     }
 
     /// Starts the actor now if it is not running and may start, so later
-    /// jobs on a Shared path pay no actor start (ADR 0140).
+    /// jobs on a Shared path pay no actor start (ADR 0140). Does nothing
+    /// outside a Tokio runtime.
     pub(crate) fn start(&self) {
-        let _ = self.mailbox();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let _ = self.mailbox();
+        }
     }
 
     /// Queues `work` to run on the actor's state without waiting for an

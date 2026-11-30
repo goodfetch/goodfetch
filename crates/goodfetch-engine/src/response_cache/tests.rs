@@ -25,12 +25,17 @@ use bytes::Bytes;
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::formats::Compatibility;
 use goodfetch_protocol::page::SessionId;
+use goodfetch_protocol::response_cache::CacheMode;
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::storage::StorageLevel;
 use goodfetch_test_support::TestEnv;
 use rusqlite::Connection;
 
-use super::{Bounds, CacheRequest, Hit, Keeper, Lookup, Partition, ResponseCache, ResponseHead};
+use super::{
+    Bounds, CacheRequest, Caching, Hit, Keeper, Lookup, Partition, ResponseCache, ResponseHead,
+    ResponseSource,
+};
+use crate::clock::Clock;
 use crate::governor::{Filesystem, Governor, StorageSample};
 use crate::tasks::{BlockingPolicy, TaskOwner};
 
@@ -1380,8 +1385,9 @@ async fn a_warmed_caches_store_and_hit_flush_start_no_task() {
     .await;
 
     assert_eq!(spawns.read(Row::InterceptedSpawns), 0);
-    // A round-trip write orders after the queued use flush on the writer actor.
-    stored(&cache, &get("/after-flush", &[])).await;
+    // A round-trip write that does not call `CacheFile::flush` orders after
+    // the queued use flush on the writer actor.
+    cache.store.write(Some(()), |_, _| Ok(())).await.unwrap();
     let connection = Connection::open(folder(&env).join("index.sqlite")).unwrap();
     let used_at: String = connection
         .query_row(
@@ -1394,4 +1400,89 @@ async fn a_warmed_caches_store_and_hit_flush_start_no_task() {
         goodfetch_protocol::point_in_time::from_rfc3339(&used_at).unwrap(),
         at(20)
     );
+}
+
+/// `uses.flushing` returns to `false` whenever `flush_uses` does not reach
+/// `CacheFile::flush` — missing index skip, `open` failure, or stopped
+/// writer — so later hits still flush `used_at`.
+#[tokio::test]
+async fn flush_uses_clears_flushing_on_skip_open_error_and_stopped_writer() {
+    // 1. Missing index (`kept.is_none() && !file.exists()`): skipped without creating the file.
+    let missing_env = TestEnv::new();
+    let missing_cache = cache(&missing_env);
+    missing_cache.store.file().uses.lock().flushing = true;
+    missing_cache.flush_uses();
+    missing_cache
+        .store
+        .write(Some(()), |_, _| Ok(()))
+        .await
+        .unwrap();
+    assert!(!missing_cache.store.file().uses.lock().flushing);
+    assert!(!folder(&missing_env).join("index.sqlite").exists());
+
+    // After recovery, a stored entry's hit still schedules and flushes `used_at`.
+    let request = get("/after-skip", &[]);
+    stored(&missing_cache, &request).await;
+    assert!(matches!(
+        missing_cache.lookup(&ada(), &request, at(15)).await,
+        Lookup::Fresh(_)
+    ));
+    missing_cache
+        .store
+        .write(Some(()), |_, _| Ok(()))
+        .await
+        .unwrap();
+    let connection = Connection::open(folder(&missing_env).join("index.sqlite")).unwrap();
+    let used_at: String = connection
+        .query_row(
+            "SELECT used_at FROM entries WHERE url = ?1",
+            [request.url.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        goodfetch_protocol::point_in_time::from_rfc3339(&used_at).unwrap(),
+        at(15)
+    );
+
+    // 2. `open` failure (`index.sqlite` exists as a directory, so `open` fails before `flush`).
+    let open_err_env = TestEnv::new();
+    std::fs::create_dir_all(folder(&open_err_env).join("index.sqlite")).unwrap();
+    let open_err_cache = cache(&open_err_env);
+    open_err_cache.store.file().uses.lock().flushing = true;
+    open_err_cache.flush_uses();
+    let _ = open_err_cache.store.write(None, |_, _| Ok(())).await;
+    assert!(!open_err_cache.store.file().uses.lock().flushing);
+
+    // 3. Closed/stopped writer (`try_write` returns `false`).
+    let stopped_env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let stopped_cache = ResponseCache::of(
+        folder(&stopped_env),
+        None,
+        Arc::clone(&owner),
+        CountedWork::default(),
+    );
+    owner.stop().await;
+    stopped_cache.store.file().uses.lock().flushing = true;
+    stopped_cache.flush_uses();
+    assert!(!stopped_cache.store.file().uses.lock().flushing);
+}
+
+/// Synchronous `Caching::of` with a caching mode does not panic when called
+/// outside a Tokio runtime.
+#[test]
+fn caching_of_outside_a_tokio_runtime_does_not_panic() {
+    let env = TestEnv::new();
+    let cache = cache(&env);
+    for mode in [CacheMode::Revalidate, CacheMode::Replay] {
+        let source = ResponseSource::of(&cache, mode);
+        let caching = Caching::of(
+            source,
+            "ada",
+            RunId::parse("sync-setup").unwrap(),
+            Clock::system(),
+        );
+        assert!(caching.is_some());
+    }
 }

@@ -48,29 +48,14 @@ impl Reads {
     /// the frame's first read in that document and kept in [`PageWorlds`]
     /// until `Page.frameNavigated` or detach, outside any gesture's turn:
     /// the reads engine scripts make of a frame, such as live hiding's
-    /// (ADR 0047). A function that throws answers none. If Chromium dropped
-    /// the kept context, the world is made again and the read still answers.
+    /// (ADR 0047). Decodes `result.value` straight into `R` from the CDP
+    /// frame's bytes with no intermediate `serde_json::Value` (ADR 0140's C1).
+    /// A function that throws answers none. If Chromium dropped the kept
+    /// context, the world is made again and the read still answers.
     ///
     /// The one way an engine read reaches a frame, so it counts C2's work
     /// (ADR 0140): each command it sends, each document's world creation,
     /// and any creation past a document's first.
-    ///
-    /// # Errors
-    ///
-    /// When the frame or its document went.
-    #[cfg(test)]
-    pub(crate) async fn in_frame<A: Serialize + Sync>(
-        &self,
-        frame: &str,
-        function: &str,
-        argument: A,
-    ) -> Result<Option<Value>, NotTaken> {
-        self.in_frame_typed(frame, function, argument).await
-    }
-
-    /// As [`in_frame`](Self::in_frame), decoding `result.value` straight into
-    /// `R` from the CDP frame's bytes with no intermediate `serde_json::Value`
-    /// (ADR 0140's C1).
     ///
     /// # Errors
     ///
@@ -119,9 +104,9 @@ impl Reads {
 
     /// Calls `function` with `argument` in the guard's isolated world of the
     /// page's main frame, outside any gesture's turn, as
-    /// [`in_frame`](Self::in_frame) does: the locator waits' checks and a
-    /// navigation's composed detection read. A document gone or not there
-    /// yet, or a function that throws, answers none.
+    /// [`in_frame_typed`](Self::in_frame_typed) does: the locator waits'
+    /// checks and a navigation's composed detection read. A document gone or
+    /// not there yet, or a function that throws, answers none.
     ///
     /// # Errors
     ///

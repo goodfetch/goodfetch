@@ -218,8 +218,8 @@ pub struct Driver<R, W> {
     frame_limit: usize,
     /// The bytes each subscriber may leave untaken: [`EVENT_BYTES`].
     event_bytes: usize,
-    /// Where each command's encode and send are counted (ADR 0140's C1): the
-    /// one seam every command crosses.
+    /// Where each command's send, each error answer's decode, and each
+    /// event's work are counted (ADR 0140's C1 and C5).
     work: CountedWork,
 }
 
@@ -822,7 +822,10 @@ fn dispatch(
         .id
         .and_then(|id| serde_json::from_str::<u64>(id.get()).ok())
     {
-        let Some(Pending { method, answer, .. }) = pending.remove(&id) else {
+        let Some(Pending { method, answer, .. }) = pending
+            .remove(&id)
+            .filter(|entry| !entry.answer.is_closed())
+        else {
             tracing::debug!(
                 id,
                 "the browser answered a command no caller waits for, and the answer is dropped"
@@ -875,7 +878,7 @@ fn answered(
     if let Some(error) = envelope.error {
         work.count(Row::CdpDecodes);
         let (code, message) = error_parts(error);
-        return Err(Failure::refused_parts(method, code, &message));
+        return Err(Failure::refused_parts(method, code, message));
     }
     Ok(envelope.result.map_or_else(
         || Bytes::from_static(b"null"),

@@ -68,7 +68,7 @@ goodfetch_cdp = ["cdp"]
 
 # Which of the CDP module's driver's own modules may import which.
 [submodules."cdp::driver"]
-carry = ["typed_world", "world"]
+carry = ["world"]
 cdp_response = []
 emulation = []
 ending = ["navigation"]
@@ -80,8 +80,7 @@ page_reader = ["carry"]
 permit_waits = []
 popups = ["page_reader"]
 service_workers = ["identity", "page_reader", "popups"]
-targets = ["typed_world"]
-typed_world = []
+targets = ["world"]
 world = []
 
 # Which of `interception`'s own modules may import which.

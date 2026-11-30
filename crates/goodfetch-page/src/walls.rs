@@ -463,14 +463,14 @@ async fn classify_reloaded_block(
         Vec::new()
     } else {
         #[derive(serde::Serialize)]
-        struct MarkersArg<'a> {
+        struct MarkersArgument<'a> {
             markers: &'a [&'a str],
         }
         work.count(goodfetch_counted_work::Row::NavigationDetectionReads);
         Reads::of(CdpPage::of(driver))
             .in_page_if_readable::<_, Vec<String>>(
                 BLOCK_MARKERS_READ,
-                &MarkersArg { markers: &markers },
+                &MarkersArgument { markers: &markers },
                 "wall.refetch_block_check",
             )
             .await

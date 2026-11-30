@@ -164,15 +164,6 @@ impl Seen {
             matches: Vec::new(),
         }
     }
-
-    /// The check's answer, `value`, as what it saw.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by benches/scenarios.rs and guard::tests")
-    )]
-    pub(crate) fn read(value: &Value) -> Result<Self, serde_json::Error> {
-        Self::deserialize(value)
-    }
 }
 
 /// A condition the check waits on, by the name `check.js` gives it: a step

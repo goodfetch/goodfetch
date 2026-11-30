@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::CdpPage;
-use super::driver::{GUARD_WORLD, typed_world};
+use super::driver::{GUARD_WORLD, world};
 use super::functions::{call_walker, evaluation, install_walker, page_function_world};
 use super::paused::NotTaken;
 use super::runtime_values::{called_returned, returned};
@@ -114,9 +114,7 @@ impl CdpPage {
     ) -> Result<Result<Option<R>, Thrown>, NotTaken> {
         let called = self
             .page
-            .command(&typed_world::call_typed::<_, R>(
-                function, argument, context,
-            ))
+            .command(&world::call_typed::<_, R>(function, argument, context))
             .await?;
         Ok(match called.exception_details {
             Some(thrown) => Err(Thrown(thrown.text)),

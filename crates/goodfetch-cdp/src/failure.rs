@@ -126,9 +126,10 @@ impl Failure {
     pub(crate) fn refused_parts(
         method: impl Into<Cow<'static, str>>,
         code: i64,
-        message: &str,
+        message: impl Into<String>,
     ) -> Self {
         let method = method.into();
+        let message = message.into();
         let refusal = REFUSALS
             .iter()
             .find(|(text, _)| message.starts_with(text))
@@ -137,7 +138,7 @@ impl Failure {
             tracing::warn!(
                 method = method.as_ref(),
                 code,
-                message,
+                message = message.as_str(),
                 "an unrecognized refusal of the browser's"
             );
         }
@@ -147,20 +148,6 @@ impl Failure {
             code,
             message: PartyText::new(message),
         }
-    }
-
-    /// The failure an error object of the browser's answer to `method` is.
-    #[cfg(test)]
-    pub(crate) fn refused(method: impl Into<Cow<'static, str>>, error: &serde_json::Value) -> Self {
-        let code = error
-            .get("code")
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or_default();
-        let message = error
-            .get("message")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        Self::refused_parts(method, code, message)
     }
 }
 

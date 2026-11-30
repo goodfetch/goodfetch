@@ -90,6 +90,10 @@ pub(crate) mod steps;
 )]
 pub(crate) mod terminate;
 #[path = "../src/cdp/driver/world.rs"]
+#[expect(
+    dead_code,
+    reason = "the scenario uses call_typed as the guard does, never the untyped call"
+)]
 mod world;
 
 use std::sync::Arc;
@@ -155,7 +159,7 @@ pub(crate) fn check_and_arm(count: usize) -> usize {
             async {
                 let mut ready = 0;
                 for _ in 0..count {
-                    let command = world::call(
+                    let command = world::call_typed::<_, check::Seen>(
                         check::CHECK,
                         check::argument(
                             check::Target::Selector("#target"),
@@ -169,7 +173,9 @@ pub(crate) fn check_and_arm(count: usize) -> usize {
                         .send(None, &command, Duration::from_secs(30))
                         .await
                         .expect("invariant: the browser end answers every check");
-                    let seen = check::Seen::read(&returned.result.value.unwrap_or_default())
+                    let seen = returned
+                        .result
+                        .value
                         .expect("invariant: the browser end answers a ready target");
                     if matches!(seen, check::Seen::Armed { .. }) {
                         ready += 1;

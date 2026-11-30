@@ -284,7 +284,7 @@ async fn settle_capture(capture: &DiscoveryCapture, saw_history: bool, clock: &C
 
 async fn collect(page: &OpenPage, selector: &str) -> Result<Collected, CallError> {
     #[derive(Serialize)]
-    struct SelectorArg<'a> {
+    struct SelectorArgument<'a> {
         selector: &'a str,
     }
     page.life
@@ -294,7 +294,7 @@ async fn collect(page: &OpenPage, selector: &str) -> Result<Collected, CallError
                 .await?
                 .in_page_typed::<_, Collected>(
                     COLLECT_HANDLES,
-                    &SelectorArg { selector },
+                    &SelectorArgument { selector },
                     OPERATION,
                 )
                 .await
@@ -310,7 +310,7 @@ async fn collect(page: &OpenPage, selector: &str) -> Result<Collected, CallError
 
 async fn read_and_restore_href(page: &OpenPage, original: &str) -> Option<String> {
     #[derive(Serialize)]
-    struct OriginalArg<'a> {
+    struct OriginalArgument<'a> {
         original: &'a str,
     }
     page.life
@@ -320,7 +320,7 @@ async fn read_and_restore_href(page: &OpenPage, original: &str) -> Option<String
                 .await?
                 .in_page_if_readable::<_, String>(
                     READ_AND_RESTORE_HREF,
-                    &OriginalArg { original },
+                    &OriginalArgument { original },
                     OPERATION,
                 )
                 .await
@@ -332,7 +332,7 @@ async fn read_and_restore_href(page: &OpenPage, original: &str) -> Option<String
 
 async fn clear_handles(page: &OpenPage, handles: &[u64]) {
     #[derive(Serialize)]
-    struct HandlesArg<'a> {
+    struct HandlesArgument<'a> {
         handles: &'a [u64],
     }
     if handles.is_empty() {
@@ -346,7 +346,7 @@ async fn clear_handles(page: &OpenPage, handles: &[u64]) {
                 .await?
                 .in_page_if_readable::<_, serde::de::IgnoredAny>(
                     CLEAR_HANDLES,
-                    &HandlesArg { handles },
+                    &HandlesArgument { handles },
                     OPERATION,
                 )
                 .await

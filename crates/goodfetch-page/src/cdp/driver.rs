@@ -49,7 +49,6 @@ mod popups;
 pub(crate) mod replay;
 mod service_workers;
 mod targets;
-pub(crate) mod typed_world;
 pub(crate) mod world;
 
 use std::borrow::Cow;
@@ -276,6 +275,12 @@ impl Browser {
     /// A browser no Run holds, over `connection`, under the timeouts'
     /// declared defaults, as a test plays one in process.
     fn played(connection: Connection) -> Self {
+        Self::played_on(connection, CountedWork::default())
+    }
+
+    /// As [`Self::played`], sharing `work` with the played connection so
+    /// `PageDriver::work` sees CDP-layer counts alongside page-layer counts.
+    fn played_on(connection: Connection, work: CountedWork) -> Self {
         Self {
             connection,
             exit: watch::channel(None).1,
@@ -296,7 +301,7 @@ impl Browser {
                 action: Deadline::declared(&TIMEOUT_ACTION),
                 close: Deadline::declared(&TIMEOUT_CLOSE),
             }),
-            work: CountedWork::default(),
+            work,
         }
     }
 }
@@ -308,7 +313,12 @@ impl PageDriver {
     /// `connection`, as a test plays one in process: its reader is read
     /// once the test runs [`PageDriver::reading`].
     pub(crate) fn played(connection: Connection) -> Self {
-        let browser = Browser::played(connection);
+        Self::played_on(connection, CountedWork::default())
+    }
+
+    /// As [`Self::played`], sharing `work` with the played connection.
+    pub(crate) fn played_on(connection: Connection, work: CountedWork) -> Self {
+        let browser = Browser::played_on(connection, work);
         let session = TargetSession(replay::SESSION.to_owned());
         Self {
             page_reader: PageReader::new(&browser.connection, &session),

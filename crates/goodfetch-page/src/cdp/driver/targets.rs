@@ -9,7 +9,7 @@ use goodfetch_cdp::{Command, Failure, Refusal, SessionId as TargetSession, Subsc
 use goodfetch_engine::CallError;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 
-use super::{PageDriver, UNBOUNDED, typed_world};
+use super::{PageDriver, UNBOUNDED, world};
 use crate::errors::Unanswered;
 
 impl PageDriver {
@@ -77,7 +77,7 @@ impl PageDriver {
             .browser
             .try_send(
                 Some(session),
-                &typed_world::call_typed::<_, R>(function, argument, context),
+                &world::call_typed::<_, R>(function, argument, context),
             )
             .await
         {

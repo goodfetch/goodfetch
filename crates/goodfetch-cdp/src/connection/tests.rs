@@ -1120,6 +1120,100 @@ fn an_unwaited_answer_is_dropped_without_decoding() {
     assert_eq!(work.read(Row::CdpDecodes), 1);
 }
 
+/// CDP error objects read `code` and `message` directly without allocating a
+/// `serde_json::Value`: missing or non-matching fields fall back cleanly,
+/// escaped strings unescape, and duplicate keys keep the last occurrence.
+#[rstest]
+#[case::empty_object("{}", 0, Refusal::Unrecognized)]
+#[case::non_integer_code(r#"{"code":"bad","message":"Target closed"}"#, 0, Refusal::TargetGone)]
+#[case::non_string_message(r#"{"code":-32000,"message":42}"#, -32000, Refusal::Unrecognized)]
+#[case::escaped_message(
+    r#"{"code":-32000,"message":"Target\u0020closed"}"#,
+    -32000,
+    Refusal::TargetGone
+)]
+#[case::duplicate_keys_keep_last(
+    r#"{"code":-1,"code":-32000,"message":"first","message":"Target closed"}"#,
+    -32000,
+    Refusal::TargetGone
+)]
+#[case::extra_fields_skipped(
+    r#"{"data":{"nested":[1,2]},"code":-32000,"message":"Execution context was destroyed."}"#,
+    -32000,
+    Refusal::ContextGone
+)]
+fn error_answers_parse_edge_cases_and_keep_last_duplicate_key(
+    #[case] error_json: &str,
+    #[case] expected_code: i64,
+    #[case] expected_refusal: Refusal,
+) {
+    let (connection, driver, mut browser) = connected();
+    runtime().block_on(async {
+        let (_, outcome) = tokio::join!(driver.run(), async {
+            let (outcome, ()) = tokio::join!(
+                connection.send(None, &GetVersionParams {}, TIMEOUT),
+                async {
+                    let command = browser.received().await;
+                    let id = command["id"].as_u64().unwrap();
+                    let mut raw = format!(r#"{{"id":{id},"error":{error_json}}}"#).into_bytes();
+                    raw.push(0);
+                    browser.stream.write_all(&raw).await.unwrap();
+                }
+            );
+            drop((connection, browser));
+            outcome
+        });
+        assert!(
+            matches!(
+                outcome,
+                Err(Failure::Refused { code, refusal, .. })
+                    if code == expected_code && refusal == expected_refusal
+            ),
+            "{outcome:?}"
+        );
+    });
+}
+
+/// An error answer arriving after its caller already dropped its wait is
+/// dropped before decoding or counting `Row::CdpDecodes`.
+#[test]
+fn a_dropped_callers_error_answer_is_not_decoded() {
+    let work = CountedWork::default();
+    let (connection, driver, mut browser) = connected_on(&work);
+    runtime().block_on(async {
+        tokio::join!(driver.run(), async {
+            for _ in 0..16 {
+                let waiting = connection.start(None, &GetVersionParams {}, TIMEOUT);
+                let command = browser.received().await;
+                drop(waiting);
+                browser
+                    .send(&json!({
+                        "id": command["id"],
+                        "error": { "code": -32000, "message": "Target closed" },
+                    }))
+                    .await;
+            }
+            // Flush the driver with one live command so every prior error frame
+            // has been read and dispatched before we assert counts.
+            let (ok, ()) = tokio::join!(
+                connection.send(None, &GetVersionParams {}, TIMEOUT),
+                async {
+                    let command = browser.received().await;
+                    browser
+                        .send(&json!({ "id": command["id"], "result": version() }))
+                        .await;
+                }
+            );
+            ok.unwrap();
+            drop((connection, browser));
+        });
+    });
+
+    assert_eq!(work.read(Row::CdpEncodes), 17);
+    assert_eq!(work.read(Row::CdpSends), 17);
+    assert_eq!(work.read(Row::CdpDecodes), 1);
+}
+
 /// C1's seam (ADR 0140): a typed command's params serialize once straight
 /// into the framed bytes and its answer decodes once straight into
 /// `C::Returns`, with no intermediate `serde_json::Value`.

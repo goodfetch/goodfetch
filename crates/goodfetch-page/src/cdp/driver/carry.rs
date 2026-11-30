@@ -28,7 +28,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{Browser, Connect, GUARD_WORLD, PageDriver, SessionDriver, typed_world, world};
+use super::{Browser, Connect, GUARD_WORLD, PageDriver, SessionDriver, world};
 use crate::cdp::carried::Carried;
 use crate::errors::Call;
 
@@ -560,7 +560,7 @@ impl PageDriver {
             .browser
             .try_send(
                 Some(&self.session),
-                &typed_world::call_typed::<_, OriginStorage>(
+                &world::call_typed::<_, OriginStorage>(
                     READ_PAGE_STORAGE,
                     (),
                     world.execution_context_id,

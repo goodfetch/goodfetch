@@ -97,3 +97,9 @@ A level unfolds into its preset's keys at the layer that set it: a key set at th
 `run_state.memory.budget`, 64 MiB by default, is the most memory the Run's Frontier, Leases and changes not yet written may hold. Past it, or under memory pressure, state already written leaves memory and is read back from the run file; 0 keeps the Frontier in the run file. A budget of 0 with `run_state.batch.pages`, `.interval` and `.bytes` all `none` is refused, since nothing would ever leave memory.
 
 At every level a clean stop (`run.pause`, an abort, a migration) writes and syncs everything, so a paused Run resumes. The run report's `weakened` names `off`, and each preset key whose value weakens the Run; `config explain` gives each key's value and the layer that set it. The Audit log and the Usage ledger sync at every level.
+
+## Browser recycling
+
+A browser is recycled for memory growth only after its warm-up (`governor.browser.warm_up_pages`, 32 requests since its open pages last reached a new high-water mark), when its footprint passes `governor.browser.memory_growth` percent of its warm-up size (200 by default; unset turns growth recycling off), with at most `governor.browser.recycle_at_once` browsers of a Run draining for growth or request count at once (1 by default). `governor.browser.recycle_pages` is unset by default, and `governor.browser.memory_cap` is an absolute cap only, checked during warm-up as well (ADR 0143).
+
+The earlier memory rule — recycling a browser once its footprint passed twice its size after one page — was a defect corrected here: it recycled healthy browsers that merely filled to their normal share of concurrent pages. No setting reproduces it exactly; the nearest settings are `governor.browser.memory_growth: 100` and `governor.browser.warm_up_pages: 1`.

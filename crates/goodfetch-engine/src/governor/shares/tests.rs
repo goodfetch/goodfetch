@@ -473,16 +473,16 @@ fn of_runs_holding_the_same_spare_state_the_one_holding_the_most_owes() {
     let with_spare = {
         let shares = Shares::new([1, 6, 1]);
         let (first, second, waiting) = (shares.join(100), shares.join(100), shares.join(100));
-        let _held_second: Vec<_> = (0..2)
+        let _held_first: Vec<_> = (0..2)
             .map(|_| {
-                let permit = second.try_admit(BrowserPage).unwrap();
+                let permit = first.try_admit(BrowserPage).unwrap();
                 permit.set_spare(true);
                 permit
             })
             .collect();
-        let _held_first: Vec<_> = (0..4)
+        let _held_second: Vec<_> = (0..4)
             .map(|_| {
-                let permit = first.try_admit(BrowserPage).unwrap();
+                let permit = second.try_admit(BrowserPage).unwrap();
                 permit.set_spare(true);
                 permit
             })
@@ -494,17 +494,17 @@ fn of_runs_holding_the_same_spare_state_the_one_holding_the_most_owes() {
     let without_spare = {
         let shares = Shares::new([1, 6, 1]);
         let (first, second, waiting) = (shares.join(100), shares.join(100), shares.join(100));
-        let _held_second: Vec<_> = (0..2)
-            .map(|_| second.try_admit(BrowserPage).unwrap())
-            .collect();
-        let _held_first: Vec<_> = (0..4)
+        let _held_first: Vec<_> = (0..2)
             .map(|_| first.try_admit(BrowserPage).unwrap())
+            .collect();
+        let _held_second: Vec<_> = (0..4)
+            .map(|_| second.try_admit(BrowserPage).unwrap())
             .collect();
         assert!(waiting.try_admit(BrowserPage).is_none());
         (first.owes(), second.owes())
     };
 
-    assert_eq!((with_spare, without_spare), ((1, 0), (1, 0)));
+    assert_eq!((with_spare, without_spare), ((0, 1), (0, 1)));
 }
 
 #[test]
@@ -529,24 +529,24 @@ fn when_several_runs_wait_the_one_whose_turn_it_is_is_served_first() {
         (x.owes(), y.owes())
     };
 
-    let spare_spoken_for = {
-        let shares = Shares::new([1, 8, 1]);
-        let (a, b, c, d) = (
-            shares.join(100),
-            shares.join(100),
-            shares.join(100),
-            shares.join(100),
-        );
-        let held_a: Vec<_> = (0..4).map(|_| a.try_admit(BrowserPage).unwrap()).collect();
-        held_a[0].set_spare(true);
-        let _held_b: Vec<_> = (0..4).map(|_| b.try_admit(BrowserPage).unwrap()).collect();
-        assert!(c.try_admit(BrowserPage).is_none());
-        assert!(d.try_admit(BrowserPage).is_none());
-        (a.owes(), b.owes())
-    };
+    assert_eq!((y_first, z_first), ((2, 0), (1, 0)));
+}
 
-    assert_eq!(
-        (y_first, z_first, spare_spoken_for),
-        ((2, 0), (1, 0), (1, 1))
+#[test]
+fn a_run_holding_one_spare_page_has_spare_priority_for_only_one_waiter() {
+    let shares = Shares::new([1, 8, 1]);
+    let (a, b, c, d) = (
+        shares.join(100),
+        shares.join(100),
+        shares.join(100),
+        shares.join(100),
     );
+    let held_a: Vec<_> = (0..3).map(|_| a.try_admit(BrowserPage).unwrap()).collect();
+    held_a[0].set_spare(true);
+    let _held_b: Vec<_> = (0..5).map(|_| b.try_admit(BrowserPage).unwrap()).collect();
+    assert!(c.try_admit(BrowserPage).is_none());
+    assert!(d.try_admit(BrowserPage).is_none());
+
+    assert_eq!((a.owes(), b.owes()), (1, 1));
+    drop(held_a);
 }

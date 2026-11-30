@@ -461,6 +461,19 @@ impl Sessions {
                 Self::close_spare_page(open, spare, reason, None);
                 continue;
             }
+            if (value.gate().is_some() || reader.is_some() || observer.is_some())
+                && spare_ref
+                    .page
+                    .owner
+                    .interception()
+                    .ensure_fetch()
+                    .await
+                    .is_err()
+            {
+                let spare = pending.spare.take().expect("invariant: spare held");
+                Self::close_spare_page(open, spare, None, None);
+                continue;
+            }
             let next = {
                 let mut state = self.state.lock().await;
                 super::session_pages::next_page_id(&mut state)
@@ -472,11 +485,9 @@ impl Sessions {
                 continue;
             }
             let owner = spare.page.owner.for_request(&next);
-            let renamed = OpenPage {
-                owner: owner.clone(),
-                page_check: Arc::clone(&page_check),
-                ..spare.page.clone()
-            };
+            let renamed = spare
+                .page
+                .for_next_request(owner.clone(), Arc::clone(&page_check));
             owner.request_part().replace_request(next.clone());
             owner.events().replace_observer(observer.clone());
             spare

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Cargo for the static musl build (ADR 0024's note of 2026-11-06): a `build`
-# or `test` runs through cargo-zigbuild, so Zig compiles the C and C++ code
+# Cargo for the static musl build (ADR 0024's note of 2026-11-06): a `build`,
+# `check` or `test` runs through cargo-zigbuild, so Zig compiles the C and C++ code
 # (DuckDB, BoringSSL) against musl and links the executable, at the versions
 # ci/musl/toolchain.sh pins; any other command is Cargo's own. The musl
 # target's linker is ci/musl/link-cc, which links each executable as a
@@ -126,7 +126,7 @@ while [[ $# -gt 0 && "$1" == -* ]]; do
   shift
 done
 case "${1:-}" in
-  build | test)
+  build | check | test)
     if [[ ! -x "$musl_toolchain/bin/cargo-zigbuild" || ! -x "$musl_toolchain/zig/zig" ]]; then
       echo "error: the musl toolchain of ci/musl/toolchain.sh is not installed in $musl_toolchain: run \`just musl-toolchain\`" >&2
       exit 2

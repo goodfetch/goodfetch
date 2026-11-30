@@ -243,6 +243,15 @@ impl PageBodies {
         self.0.strong_count() > 0
     }
 
+    /// Whether a response observer is attached at page open (so CDP `Fetch`
+    /// must stay enabled upfront to stage pre-renderer wire bytes; ADRs 0118,
+    /// 0119, #1895).
+    pub(crate) fn has_response_observers(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|shared| lock(&shared.state).observing.is_some())
+    }
+
     /// Whether any armed waiter, response observer or response/finished
     /// listener on the page wants the response body of `url`.
     pub(crate) fn wants_response_body(&self, url: &str) -> bool {

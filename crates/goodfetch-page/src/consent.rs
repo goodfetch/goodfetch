@@ -682,6 +682,7 @@ async fn click(shared: &Shared, frame: &Frame, handle: u64) -> bool {
     let driver = &shared.driver;
     let element = Element {
         session: &frame.session,
+        frame: &frame.id,
         context: frame.context,
         handle,
     };

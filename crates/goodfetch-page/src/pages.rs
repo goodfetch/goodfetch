@@ -547,11 +547,23 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
                 &PAGE_ON,
                 move |params: PageOnParams, context: CallContext| {
                     let for_model = context.surface().acts_for_model();
+                    let needs_fetch = matches!(
+                        params.event,
+                        goodfetch_protocol::page::events::PageEventName::Response
+                            | goodfetch_protocol::page::events::PageEventName::RequestFinished
+                    );
+                    let owner = needs_fetch
+                        .then(|| listening.get(&params.page_id))
+                        .flatten();
                     let listened = listening
                         .events(&params.page_id)
                         .map(|events| events.listen(params.event, for_model));
                     async move {
-                        listened?.serve(context.stream()).await?;
+                        let listened = listened?;
+                        if let Some(owner) = owner {
+                            owner.interception().ensure_fetch().await?;
+                        }
+                        listened.serve(context.stream()).await?;
                         Ok::<PageOnEnded, CallError>(PageOnEnded {})
                     }
                 },
@@ -562,6 +574,7 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             &PAGE_WAIT_FOR_REQUEST_FINISHED,
             move |params: WaitForRequestFinishedParams, context: CallContext| {
                 let for_model = context.surface().acts_for_model();
+                let owner = waiting.get(&params.page_id);
                 let armed = waiting.events(&params.page_id).and_then(|events| {
                     let pattern = params.url.as_ref().map(pattern_of).transpose()?;
                     let deadline = events.wait_deadline(params.timeout)?;
@@ -575,7 +588,13 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
                 let pages = finishing.clone();
                 in_call(
                     (PAGE_WAIT_FOR_REQUEST_FINISHED.name, context.form()),
-                    async move { pages.waited(&params.page_id, armed?, &context).await },
+                    async move {
+                        let armed = armed?;
+                        if let Some(owner) = owner {
+                            owner.interception().ensure_fetch().await?;
+                        }
+                        pages.waited(&params.page_id, armed, &context).await
+                    },
                 )
             },
         ))
@@ -814,7 +833,8 @@ fn with_route_handlers(
         .with_handler(Handler::new(
             &PAGE_ROUTE,
             move |params: PageRouteParams, context: CallContext| {
-                let armed = owners.get(&params.page_id).map_or_else(
+                let owner = owners.get(&params.page_id);
+                let armed = owner.as_ref().map_or_else(
                     || Err(sessions::page_closed(&params.page_id)),
                     |owner| {
                         Interception::arm(
@@ -825,25 +845,46 @@ fn with_route_handlers(
                         )
                     },
                 );
-                async move { armed?.ended().await }
+                async move {
+                    let armed = armed?;
+                    if let Some(owner) = owner {
+                        owner.interception().ensure_fetch().await?;
+                    }
+                    armed.ended().await
+                }
             },
         ))
         .with_handler(Handler::new(
             &SESSION_ROUTE,
             move |params: SessionRouteParams, context: CallContext| {
-                let armed = sessions
-                    .interception_of(&params.session_id)
-                    .and_then(|session| {
+                let session = sessions.interception_of(&params.session_id);
+                let armed = session.as_ref().map_or_else(
+                    |error| Err(error.clone()),
+                    |session| {
                         Interception::arm(
-                            Scope::Session(&session),
+                            Scope::Session(session),
                             &params.url,
                             context.client(),
                             context.id(),
                         )
-                    });
-                async move { armed?.ended().await }
+                    },
+                );
+                async move {
+                    let armed = armed?;
+                    if let Ok(session) = session {
+                        session.ensure_fetch_all().await?;
+                    }
+                    armed.ended().await
+                }
             },
         ));
+    with_route_answer_handlers(contribution, interception)
+}
+
+fn with_route_answer_handlers(
+    contribution: Contribution,
+    interception: &Interception,
+) -> Contribution {
     let (continuing, falling_back, fulfilling, aborting, fetching) = (
         interception.clone(),
         interception.clone(),
@@ -1947,6 +1988,7 @@ impl Pages {
                 target,
             )
             .await?;
+            page.owner.interception().ensure_fetch_if_wanted().await?;
         }
         let navigated = page
             .life
@@ -2527,6 +2569,7 @@ impl Pages {
         self.consent_verdict(page_id, &page, false, context).await?;
         self.judge_unjudged(&page, page_id, None, context).await?;
         self.wall_ask_verdict(page_id, &page, context).await?;
+        page.owner.interception().ensure_fetch_if_wanted().await?;
         Ok(page)
     }
 

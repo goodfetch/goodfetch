@@ -8,7 +8,14 @@ use std::path::Path;
 
 use rstest::rstest;
 
-use super::host::{REMOVED_BY_THE_GATE, step_variables, worktree};
+use super::circuit_breaker::{
+    self, BreakerDecision, BreakerInput, InfraFault, MAX_FAILING_PACKAGES, MAX_NEW_FAILING_TESTS,
+    TripReason,
+};
+use super::host::{
+    BudgetOverrides, CONCURRENCY_VARIABLES, DEFAULT_GATE_CORES, DEFAULT_MIN_FREE_GB, HostCapacity,
+    HostOs, IsolationMode, check_quiet_share_lock, compute_budget, step_variables, worktree,
+};
 use super::plan::{
     Action, Earlier, EarnedPasses, GateRun, Head, Layer, LintReads, MAX_AGE, Outcome, Pin, Planned,
     Touched, UNOWNED, gate_input, hosted_fingerprint, narrowed, plan, unit,
@@ -202,7 +209,7 @@ const ALWAYS: [&str; 14] = [
 
 #[test]
 fn a_variable_only_the_launcher_reads_is_not_one_of_the_steps() {
-    let launched = "CARGO_INCREMENTAL=0\nGOODFETCH_GATE_FULL=1\nGOODFETCH_GATE_KEY=/keys/gate.key\nGOODFETCH_GATE_MIN_FREE_GB=60\nGOODFETCH_GATE_RECORDS=/records\nGOODFETCH_GATE_LAYER=backstop\nGOODFETCH_LAZYFS=/lazyfs\nGOODFETCH_PERF_PULL_REQUEST=/merge-gate/target/perf-pull-request.json\nGOODFETCH_QUICK_BASE=origin/spec\nGOODFETCH_STEPS_DIR=/steps\nGOODFETCH_STEP=lint";
+    let launched = "CARGO_INCREMENTAL=0\nGOODFETCH_GATE_CGROUP=auto\nGOODFETCH_GATE_CORES=12\nGOODFETCH_GATE_CPUS=0-11\nGOODFETCH_GATE_FAIL_FAST=1\nGOODFETCH_GATE_FULL=1\nGOODFETCH_GATE_IN_CGROUP=1\nGOODFETCH_GATE_KEY=/keys/gate.key\nGOODFETCH_GATE_MEMORY_HIGH_GB=45\nGOODFETCH_GATE_MIN_FREE_GB=65\nGOODFETCH_GATE_RECORDS=/records\nGOODFETCH_GATE_LAYER=backstop\nGOODFETCH_GATE_T2_CHUNK_SIZE=1\nGOODFETCH_GATE_TIMING_FILE=/tmp/timings.tsv\nGOODFETCH_LAZYFS=/lazyfs\nGOODFETCH_PERF_PULL_REQUEST=/merge-gate/target/perf-pull-request.json\nGOODFETCH_QUICK_BASE=origin/spec\nGOODFETCH_QUIET_SHARE_LOCK=/locks/bench.lock\nGOODFETCH_QUIET_SHARE_LOCK_HELD=1\nGOODFETCH_RESULTS_DIR=/vol/results\nGOODFETCH_STEPS_DIR=/steps\nGOODFETCH_STEP=lint";
 
     assert_eq!(
         step_variables(launched, Path::new("/merge-gate")),
@@ -266,27 +273,124 @@ fn a_path_outside_the_worktree_stays_as_it_is(#[case] variables: &str) {
     );
 }
 
-/// The fingerprint may leave a variable out as removed only while
-/// `ci/pre-merge.sh` does remove it before its steps: one the script kept
-/// would reach them, and a result under another value of it would be reused.
-/// Read from the repository's own script, whose loop names those it removes.
+/// The fingerprint leaves `CONCURRENCY_VARIABLES` out so dynamic thread/job
+/// sizing across gate budgets never busts incremental reuse, and `ci/pre-merge.sh`
+/// must never unconditionally `unset` them (spec #4186, #4201).
 #[test]
-fn every_variable_the_fingerprint_leaves_out_as_removed_is_one_the_gate_removes() {
+fn concurrency_variables_are_left_out_of_fingerprint_and_exported_by_gate_host() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("xtask sits in the repository");
-    let script = std::fs::read_to_string(root.join("ci/pre-merge.sh")).expect("the repository's");
-    let removed: Vec<&str> = script
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("for variable in "))
-        .filter_map(|rest| rest.strip_suffix("; do"))
-        .filter(|names| !names.contains("GOODFETCH_"))
-        .flat_map(str::split_whitespace)
-        .collect();
+    let pre_merge =
+        std::fs::read_to_string(root.join("ci/pre-merge.sh")).expect("the repository's");
+    let gate_host =
+        std::fs::read_to_string(root.join("ci/gate-host.sh")).expect("the repository's");
 
-    for variable in REMOVED_BY_THE_GATE {
-        assert!(removed.contains(&variable), "{variable}: {removed:?}");
+    assert!(
+        !pre_merge.contains("unset \"$variable\"")
+            && !pre_merge.contains("unset NEXTEST_TEST_THREADS"),
+        "ci/pre-merge.sh must not blindly unset concurrency variables"
+    );
+    for variable in CONCURRENCY_VARIABLES {
+        let export_line = format!("export {variable}=");
+        assert!(
+            gate_host.contains(&export_line),
+            "ci/gate-host.sh must dynamically export `{variable}`"
+        );
     }
+}
+
+#[test]
+fn dynamic_budget_reserves_12_cores_on_linux_ccx53_and_falls_back_on_macos_and_windows() {
+    assert_eq!(DEFAULT_GATE_CORES, 12);
+    assert_eq!(DEFAULT_MIN_FREE_GB, 65);
+
+    let linux_ccx53 = compute_budget(
+        HostCapacity {
+            os: HostOs::Linux,
+            total_cpus: 32,
+            total_memory_gib: 122,
+            systemd_user_cgroup_v2: true,
+        },
+        BudgetOverrides::default(),
+    );
+    assert_eq!(linux_ccx53.allocated_cpus, 12);
+    assert_eq!(linux_ccx53.allowed_cpus_spec, "0-11");
+    assert_eq!(linux_ccx53.memory_high_gib, 45);
+    assert_eq!(linux_ccx53.nextest_test_threads, 12);
+    assert_eq!(linux_ccx53.cargo_build_jobs, 12);
+    assert_eq!(
+        linux_ccx53.isolation,
+        IsolationMode::LinuxCgroupV2 {
+            allowed_cpus: "0-11".to_owned(),
+            memory_high_gib: 45,
+        }
+    );
+
+    let ram_bounded = compute_budget(
+        HostCapacity {
+            os: HostOs::Linux,
+            total_cpus: 16,
+            total_memory_gib: 16,
+            systemd_user_cgroup_v2: true,
+        },
+        BudgetOverrides::default(),
+    );
+    assert_eq!(ram_bounded.allocated_cpus, 12);
+    assert_eq!(ram_bounded.memory_high_gib, 12);
+    assert_eq!(ram_bounded.nextest_test_threads, 6);
+    assert_eq!(ram_bounded.cargo_build_jobs, 6);
+
+    for os in [HostOs::MacOs, HostOs::Windows] {
+        let fallback = compute_budget(
+            HostCapacity {
+                os,
+                total_cpus: 16,
+                total_memory_gib: 32,
+                systemd_user_cgroup_v2: false,
+            },
+            BudgetOverrides::default(),
+        );
+        assert_eq!(fallback.allocated_cpus, 12);
+        assert_eq!(fallback.nextest_test_threads, 12);
+        assert_eq!(fallback.cargo_build_jobs, 12);
+        assert!(
+            matches!(
+                fallback.isolation,
+                IsolationMode::ExplicitCapsFallback { .. }
+            ),
+            "expected explicit cap fallback on {os:?}, got {:?}",
+            fallback.isolation
+        );
+    }
+}
+
+#[test]
+fn quiet_share_lock_check_fails_closed_when_held_and_passes_after_release() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let lock_path = dir.path().join("goodfetch-bench-host.lock");
+    let holder_path = dir.path().join("goodfetch-bench-host.lock.holder");
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .expect("open lock");
+    file.try_lock().expect("acquire lock");
+    std::fs::write(&holder_path, "pid=4242 owner=bench-strict-exclusive\n").expect("write holder");
+
+    let err = check_quiet_share_lock(&lock_path).expect_err("must fail closed while held");
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("bench-strict-exclusive"),
+        "expected holder diagnostic in `{message}`"
+    );
+
+    drop(file);
+    let _ = std::fs::remove_file(&holder_path);
+    check_quiet_share_lock(&lock_path).expect("passes once released");
 }
 
 /// The Pre-merge suite's selection of a member holds every Quick test of
@@ -1306,7 +1410,8 @@ const BESIDE_STEPS: [&str; 8] = [
 #[case::preflight(Form::Preflight)]
 fn each_entry_has_the_owner_the_table_of_owning_layers_names(#[case] form: Form) {
     const GATE_HOST: [&str; 3] = ["perf", "counts", "stress"];
-    const TOO_LONG_FOR_A_HOSTED_JOB: [&str; 8] = [
+    const TOO_LONG_FOR_A_HOSTED_JOB: [&str; 9] = [
+        "cross-compile",
         "windows",
         "tlc",
         "fuzz-check",
@@ -1388,19 +1493,23 @@ fn the_whole_changes_checks_end_the_full_gate_before_any_step_beside(#[case] for
     assert!(last_check < first_beside, "{last_check:?} {first_beside:?}");
 }
 
-/// A step beside the host's that started after lint, the first of the
-/// host's steps that takes minutes, would wait behind it: each starts
-/// before it, after the checks of the whole change.
+/// Under stage-level fail-fast (spec #4186, #4202), `beside` steps belong to
+/// `t2-integration` and start only after `pre-filter`, `cross-compile`, and
+/// `quick-and-lint` have passed, and before `pre-merge`.
 #[rstest]
 #[case::all(Form::All)]
 #[case::changed(Form::Changed)]
-fn the_steps_beside_are_these_and_start_before_lint(#[case] form: Form) {
+fn the_steps_beside_are_these_and_start_after_lint_before_pre_merge(#[case] form: Form) {
     let list = entries(form);
     let beside: Vec<&str> = list
         .iter()
         .filter(|entry| entry.kind == Kind::Beside)
         .map(|entry| entry.name)
         .collect();
+    let first_beside = BESIDE_STEPS
+        .map(|step| position(form, step))
+        .into_iter()
+        .min();
     let last_beside = BESIDE_STEPS
         .map(|step| position(form, step))
         .into_iter()
@@ -1408,9 +1517,215 @@ fn the_steps_beside_are_these_and_start_before_lint(#[case] form: Form) {
 
     assert_eq!(beside, BESIDE_STEPS);
     assert!(
-        last_beside < Some(position(form, "lint")),
-        "{last_beside:?}"
+        Some(position(form, "lint")) < first_beside,
+        "beside steps must not start before quick-and-lint finishes: {first_beside:?}"
     );
+    assert!(
+        last_beside < Some(position(form, "pre-merge")),
+        "beside steps must start before pre-merge in t2-integration: {last_beside:?}"
+    );
+}
+
+#[test]
+fn steps_are_strictly_ordered_by_stage() {
+    let stages: Vec<super::steps::Stage> = Step::ALL.into_iter().map(Step::stage).collect();
+    for pair in stages.windows(2) {
+        assert!(
+            pair[0] <= pair[1],
+            "Step::ALL must be monotonically ordered by stage: {:?} > {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+    let rendered = steps::render(Form::All);
+    assert!(rendered.contains("dco.stage=pre-filter"));
+    assert!(rendered.contains("cross-compile.stage=cross-compile"));
+    assert!(rendered.contains("lint.stage=quick-and-lint"));
+    assert!(rendered.contains("pre-merge.stage=t2-integration"));
+}
+
+fn make_breaker_junit(cases: &[(&str, &str, bool)]) -> String {
+    use std::fmt::Write as _;
+    let mut body = String::from(r#"<?xml version="1.0" encoding="UTF-8"?><testsuites>"#);
+    for (suite, name, failed) in cases {
+        let _ = write!(
+            body,
+            r#"<testsuite name="{suite}" tests="1" failures="{}">"#,
+            usize::from(*failed)
+        );
+        if *failed {
+            let _ = write!(
+                body,
+                r#"<testcase classname="{suite}" name="{name}"><failure message="boom"/></testcase>"#
+            );
+        } else {
+            let _ = write!(body, r#"<testcase classname="{suite}" name="{name}"/>"#);
+        }
+        body.push_str("</testsuite>");
+    }
+    body.push_str("</testsuites>");
+    body
+}
+
+#[test]
+fn circuit_breaker_thresholds_and_known_failures_exclusion() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let known = crate::known_failures::parse(
+        r##"
+[[failure]]
+runner = "nextest"
+id = "crate-a::it known_fail_1"
+issue = "#4199"
+recorded_at = "2026-11-30"
+reason = "baseline"
+
+[[failure]]
+runner = "nextest"
+id = "crate-k::it known_fail_2"
+issue = "#4199"
+recorded_at = "2026-11-30"
+reason = "baseline"
+"##,
+    )
+    .expect("parse known failures");
+
+    // 15 new failures across 2 crates + 2 known failures -> Continue.
+    let mut cases: Vec<(String, String, bool)> = (0..15)
+        .map(|i| {
+            let suite = if i < 10 { "crate-a::it" } else { "crate-b::it" };
+            (suite.to_owned(), format!("new_fail_{i}"), true)
+        })
+        .collect();
+    cases.push(("crate-a::it".to_owned(), "known_fail_1".to_owned(), true));
+    cases.push(("crate-k::it".to_owned(), "known_fail_2".to_owned(), true));
+    let refs15: Vec<(&str, &str, bool)> = cases
+        .iter()
+        .map(|(s, n, f)| (s.as_str(), n.as_str(), *f))
+        .collect();
+    let xml15 = dir.path().join("fifteen.xml");
+    std::fs::write(&xml15, make_breaker_junit(&refs15)).unwrap();
+
+    let decision15 = circuit_breaker::evaluate(&BreakerInput {
+        junit_files: std::slice::from_ref(&xml15),
+        known_failures: &known,
+        min_free_gb: DEFAULT_MIN_FREE_GB,
+        free_disk_gb: Some(120),
+        ..BreakerInput::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        decision15,
+        BreakerDecision::Continue {
+            new_failures: 15,
+            known_excluded: 2,
+            ..
+        }
+    ));
+
+    // 16th new failure -> Trips TooManyNewFailures (> 15).
+    cases.push(("crate-a::it".to_owned(), "new_fail_15".to_owned(), true));
+    let refs16: Vec<(&str, &str, bool)> = cases
+        .iter()
+        .map(|(s, n, f)| (s.as_str(), n.as_str(), *f))
+        .collect();
+    let xml16 = dir.path().join("sixteen.xml");
+    std::fs::write(&xml16, make_breaker_junit(&refs16)).unwrap();
+    let decision16 = circuit_breaker::evaluate(&BreakerInput {
+        junit_files: std::slice::from_ref(&xml16),
+        known_failures: &known,
+        min_free_gb: DEFAULT_MIN_FREE_GB,
+        free_disk_gb: Some(120),
+        ..BreakerInput::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        decision16,
+        BreakerDecision::Tripped {
+            reason: TripReason::TooManyNewFailures {
+                new_failures: 16,
+                known_excluded: 2,
+                limit: MAX_NEW_FAILING_TESTS,
+            },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn circuit_breaker_trips_on_three_packages_and_infra_faults() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let xml3 = dir.path().join("three_pkgs.xml");
+    std::fs::write(
+        &xml3,
+        make_breaker_junit(&[
+            ("crate-a::it", "t1", true),
+            ("crate-b::it", "t2", true),
+            ("crate-c::it", "t3", true),
+        ]),
+    )
+    .unwrap();
+    let decision3 = circuit_breaker::evaluate(&BreakerInput {
+        junit_files: std::slice::from_ref(&xml3),
+        min_free_gb: DEFAULT_MIN_FREE_GB,
+        free_disk_gb: Some(120),
+        ..BreakerInput::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        decision3,
+        BreakerDecision::Tripped {
+            reason: TripReason::TooManyFailingPackages {
+                limit: MAX_FAILING_PACKAGES,
+                ..
+            },
+            ..
+        }
+    ));
+
+    let oom = circuit_breaker::evaluate(&BreakerInput {
+        exit_statuses: &[137],
+        min_free_gb: DEFAULT_MIN_FREE_GB,
+        ..BreakerInput::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        oom,
+        BreakerDecision::Tripped {
+            reason: TripReason::InfrastructureFault(InfraFault::OomOrSigkill { exit_status: 137 }),
+            ..
+        }
+    ));
+
+    let low_disk = circuit_breaker::evaluate(&BreakerInput {
+        free_disk_gb: Some(42),
+        min_free_gb: DEFAULT_MIN_FREE_GB,
+        ..BreakerInput::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        low_disk,
+        BreakerDecision::Tripped {
+            reason: TripReason::InfrastructureFault(InfraFault::LowDiskSpace {
+                free_gb: 42,
+                min_free_gb: 65,
+            }),
+            ..
+        }
+    ));
+
+    let docker_down = circuit_breaker::evaluate(&BreakerInput {
+        log_text: Some("error: Cannot connect to the Docker daemon at unix:///var/run/docker.sock"),
+        min_free_gb: DEFAULT_MIN_FREE_GB,
+        ..BreakerInput::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        docker_down,
+        BreakerDecision::Tripped {
+            reason: TripReason::InfrastructureFault(InfraFault::ServiceDown { .. }),
+            ..
+        }
+    ));
 }
 
 /// The Windows tests under Wine start each Proving ground within a 30 s
@@ -1441,7 +1756,7 @@ fn a_plan_reads_back_each_steps_action_members_and_reason() {
     };
     let plan = planned(Some(&record), &touched_since_earlier(touched));
 
-    let text = render(Some(EARLIER), None, "head", &members(), &[], &plan);
+    let text = render(Some(EARLIER), "head", &members(), &[], &plan);
 
     assert_eq!(plan_value(&text, "previous").unwrap(), EARLIER);
     assert_eq!(plan_value(&text, "head").unwrap(), "head");
@@ -1482,7 +1797,7 @@ fn a_reason_over_several_lines_stays_on_its_key_line() {
         earned: BTreeMap::new(),
     }];
 
-    let text = render(None, None, "head", &BTreeSet::new(), &[], &plan);
+    let text = render(None, "head", &BTreeSet::new(), &[], &plan);
 
     assert_eq!(
         plan_value(&text, "lint.why").unwrap(),
@@ -1854,8 +2169,7 @@ fn the_batch_form_runs_the_quick_forms_steps_and_the_pre_merge_suite() {
     let names: Vec<&str> = batch.iter().map(|entry| entry.name).collect();
 
     let mut expected = quick.clone();
-    let after_quick = quick.iter().position(|name| *name == "quick").unwrap() + 1;
-    expected.insert(after_quick, "pre-merge");
+    expected.push("pre-merge");
     assert_eq!(names, expected);
     let pre_merge = batch
         .iter()
@@ -2056,4 +2370,118 @@ fn a_red_hosted_pre_merge_unit_makes_the_quick_gate_red() {
             action(&plan, step)
         );
     }
+}
+
+#[test]
+fn circuit_breaker_matches_known_failures_by_runner_and_canonical_id_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let xml = dir.path().join("nextest-ci.xml");
+    std::fs::write(
+        &xml,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="2" failures="2">
+  <testsuite name="crate-a::it" tests="1" failures="1">
+    <testcase classname="crate-a::it" name="shared_name"><failure message="boom"/></testcase>
+  </testsuite>
+  <testsuite name="crate-b::it" tests="1" failures="1">
+    <testcase classname="crate-b::it" name="other"><failure message="boom"/></testcase>
+  </testsuite>
+</testsuites>"#,
+    )
+    .unwrap();
+
+    let known = crate::known_failures::parse(
+        r#"
+[[failure]]
+runner = "vitest"
+id = "crate-a::it shared_name"
+issue = 4257
+recorded_at = 2026-11-30
+reason = "wrong runner"
+
+[[failure]]
+runner = "nextest"
+id = "shared_name"
+issue = 4257
+recorded_at = 2026-11-30
+reason = "bare short name must not match"
+
+[[failure]]
+runner = "nextest"
+id = "crate-b::it other"
+issue = 4257
+recorded_at = 2026-11-30
+reason = "exact runner + canonical id"
+"#,
+    )
+    .unwrap();
+
+    let decision = super::circuit_breaker::evaluate(&super::circuit_breaker::BreakerInput {
+        junit_files: &[xml],
+        known_failures: &known,
+        exit_statuses: &[100],
+        free_disk_gb: Some(100),
+        min_free_gb: 65,
+        log_text: None,
+        explicit_infra_fault: None,
+    })
+    .unwrap();
+
+    match decision {
+        super::circuit_breaker::BreakerDecision::Continue {
+            new_failures,
+            known_excluded,
+            failing_packages,
+        } => {
+            assert_eq!(new_failures, 1);
+            assert_eq!(known_excluded, 1);
+            assert!(failing_packages.contains("crate-a"));
+            assert!(!failing_packages.contains("crate-b"));
+        }
+        other @ super::circuit_breaker::BreakerDecision::Tripped { .. } => {
+            panic!("unexpected breaker decision: {other:?}")
+        }
+    }
+}
+
+#[test]
+fn circuit_breaker_trips_on_junit_embedded_infra_fault() {
+    let dir = tempfile::tempdir().unwrap();
+    let xml = dir.path().join("nextest-ci.xml");
+    std::fs::write(
+        &xml,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="1" failures="1">
+  <testsuite name="goodfetch-sink::it" tests="1" failures="1">
+    <testcase classname="goodfetch-sink::it" name="postgres::connects">
+      <failure message="Cannot connect to the Docker daemon">daemon down</failure>
+    </testcase>
+  </testsuite>
+</testsuites>"#,
+    )
+    .unwrap();
+
+    let decision = super::circuit_breaker::evaluate(&super::circuit_breaker::BreakerInput {
+        junit_files: &[xml],
+        known_failures: &[],
+        exit_statuses: &[100],
+        free_disk_gb: Some(100),
+        min_free_gb: 65,
+        log_text: None,
+        explicit_infra_fault: None,
+    })
+    .unwrap();
+
+    assert!(
+        matches!(
+            decision,
+            super::circuit_breaker::BreakerDecision::Tripped {
+                reason: super::circuit_breaker::TripReason::InfrastructureFault(
+                    super::circuit_breaker::InfraFault::ServiceDown { .. }
+                ),
+                ..
+            }
+        ),
+        "expected infra fault trip from JUnit failure message: {decision:?}"
+    );
 }

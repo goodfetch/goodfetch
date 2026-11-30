@@ -726,7 +726,7 @@ impl Peering {
         let write_result = self
             .run_blocking(move || {
                 if let Some(parent) = write_path.parent() {
-                    let _ = durable::create_folder(parent);
+                    durable::create_folder(parent)?;
                 }
                 write_token_file(&write_path, write_token.expose_secret())
             })

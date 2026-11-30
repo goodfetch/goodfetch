@@ -23,6 +23,9 @@ pub(crate) struct Mutex<T> {
 /// An atomic byte count for subscription quotas (ADR 0060).
 pub(crate) type AtomicUsize = std::sync::atomic::AtomicUsize;
 
+/// An atomic sequence counter for outgoing CDP command IDs (ADR 0060).
+pub(crate) type AtomicU64 = std::sync::atomic::AtomicU64;
+
 pub(crate) use std::sync::atomic::Ordering;
 
 impl<T> Mutex<T> {

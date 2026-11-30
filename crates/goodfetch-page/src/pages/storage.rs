@@ -273,16 +273,15 @@ async fn run_web_storage(
     } else {
         "page.session_storage"
     };
-    let value = crate::page_reads::Reads::of(crate::cdp::CdpPage::of(driver))
-        .in_page(WEB_STORAGE_OP, payload, operation)
+    crate::page_reads::Reads::of(crate::cdp::CdpPage::of(driver))
+        .in_page_typed::<_, PageStorageResult>(WEB_STORAGE_OP, payload, operation)
         .await?
-        .unwrap_or(serde_json::Value::Null);
-    serde_json::from_value(value).map_err(|error| {
-        CallError::protocol(
-            ProtocolFailure::InternalError,
-            format!("unexpected web storage result: {error}"),
-        )
-    })
+        .ok_or_else(|| {
+            CallError::protocol(
+                ProtocolFailure::InternalError,
+                "unexpected web storage result: missing value",
+            )
+        })
 }
 
 fn validate_new_cookie(

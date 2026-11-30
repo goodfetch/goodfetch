@@ -35,16 +35,6 @@ impl UrlPattern {
         Self::glob_compiled(glob, uncounted)
     }
 
-    /// [`Self::glob`], compiled through `work`'s counted function on `row`
-    /// (ADR 0140).
-    pub(crate) fn counted_glob(
-        work: &CountedWork,
-        row: Row,
-        glob: &str,
-    ) -> Result<Self, UnsupportedPattern> {
-        Self::glob_compiled(glob, |source| work.compile_regex(row, source))
-    }
-
     /// [`Self::glob`], its expression from the engine's cache, compiled and
     /// counted on `row` only when the cache does not keep it (ADR 0140).
     ///
@@ -94,16 +84,6 @@ impl UrlPattern {
     /// back-reference or any other construct outside that syntax.
     pub fn regex(source: &str) -> Result<Self, UnsupportedPattern> {
         Self::regex_compiled(source, uncounted)
-    }
-
-    /// [`Self::regex`], compiled through `work`'s counted function on `row`
-    /// (ADR 0140).
-    pub(crate) fn counted_regex(
-        work: &CountedWork,
-        row: Row,
-        source: &str,
-    ) -> Result<Self, UnsupportedPattern> {
-        Self::regex_compiled(source, |source| work.compile_regex(row, source))
     }
 
     /// [`Self::regex`], compiled by `compile`.

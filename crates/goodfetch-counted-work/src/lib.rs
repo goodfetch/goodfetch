@@ -297,6 +297,15 @@ rows! {
     /// `C1.event_decodes`: a decode of an event's params from the
     /// browser's message, by its reader or by the connection's driver.
     CdpEventDecodes => "C1.event_decodes", "cdp_command", "event_decodes";
+    /// `C1.decodes`: a decode of a command's answer from the browser's
+    /// message, straight into its typed returns (or a `Value` for a raw
+    /// command).
+    CdpDecodes => "C1.decodes", "cdp_command", "decodes";
+    /// `C1.page_events_no_listener`: a page event built and encoded for a
+    /// `page.on` listener, which happens only when a call listens to that
+    /// event: on a page with no listener armed, none is formatted (ADR 0140,
+    /// #2374).
+    PageEventsNoListener => "C1.page_events_no_listener", "cdp_command", "page_events_no_listener";
     /// `C3.script_sends`: a send of `check.js`'s source for a guard's check.
     ActionScriptSends => "C3.script_sends", "action", "script_sends";
     /// `C3.check_commands`: a CDP command a guard's check sent.

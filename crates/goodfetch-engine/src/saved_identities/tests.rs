@@ -672,6 +672,105 @@ async fn pruning_expired_saved_identities_clears_their_response_cache_partitions
     assert!(after_hits.is_empty(), "canary remained: {after_hits:?}");
 }
 
+#[tokio::test]
+async fn deleting_saved_identity_stays_retryable_when_response_cache_clear_fails() {
+    use bytes::Bytes;
+    use goodfetch_counted_work::CountedWork;
+
+    use crate::engine_context::CALLER;
+    use crate::response_cache::{
+        CacheRequest, Keeper, Lookup, Partition, ResponseCache, ResponseHead,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = product(1, 0);
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let cache_dir = home.response_cache(&version);
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::write(cache_dir.join("index.sqlite"), b"not a sqlite database").unwrap();
+
+    let cache = ResponseCache::of(
+        cache_dir.clone(),
+        None,
+        Arc::clone(&owner),
+        CountedWork::default(),
+    );
+    let store = SavedIdentityStore::of(
+        home.saved_identities(&version),
+        home.saved_identities_lock(&version),
+        &version,
+        None,
+        owner,
+    )
+    .with_response_cache(cache.clone(), CALLER);
+
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    store
+        .save(
+            sample_identity("retry-account", "tok"),
+            "secretfile:k".to_owned(),
+            kek("k"),
+            now,
+            Some(Duration::from_hours(720)),
+        )
+        .await
+        .unwrap();
+
+    // First delete fails on the broken cache index, leaves the Saved identity
+    // row in place so `identity.delete` stays retryable, and includes a
+    // recovery command in the error message.
+    let err = store.delete("retry-account".to_owned()).await.unwrap_err();
+    assert!(
+        matches!(err, StoreError::ResponseCache { ref name, .. } if name == "retry-account"),
+        "expected StoreError::ResponseCache, got {err:?}"
+    );
+    let message = err.to_string();
+    assert!(
+        message.contains("cache clear --partition retry-account"),
+        "missing recovery command in error: {message}"
+    );
+    assert!(store.exists("retry-account").await.unwrap());
+
+    // Once the cache is healthy again, retrying `delete` clears the identity's
+    // cache partition and removes the identity row.
+    std::fs::remove_file(cache_dir.join("index.sqlite")).unwrap();
+    let request = CacheRequest::new(
+        "GET",
+        &"https://shop.test/account".parse().unwrap(),
+        &[("cookie".to_owned(), "sid=1".to_owned())],
+        Bytes::new(),
+    );
+    let head = ResponseHead {
+        status: 200,
+        headers: vec![("cache-control".to_owned(), "max-age=3600".to_owned())],
+    };
+    let part = Partition {
+        person: CALLER.to_owned(),
+        keeper: Some(Keeper::SavedIdentity("retry-account".to_owned())),
+        ..Partition::default()
+    };
+    assert!(
+        cache
+            .store(
+                &part,
+                &request,
+                &head,
+                Bytes::from_static(b"<html>retry-secret</html>"),
+                None,
+                now,
+            )
+            .await
+    );
+
+    assert!(store.delete("retry-account".to_owned()).await.unwrap());
+    assert!(!store.exists("retry-account").await.unwrap());
+    assert!(matches!(
+        cache.lookup(&part, &request, now).await,
+        Lookup::Miss
+    ));
+}
+
 fn walk(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];

@@ -628,3 +628,158 @@ async fn erase_matching_guards_url_host_boundaries_and_erases_dotted_values_and_
     assert!(served(&cache, &ada(), "https://127.0.0.1/local").await);
     assert!(served(&cache, &ada(), "https://not-scope.test/page").await);
 }
+
+/// Persisted `"host"` request headers (which `freshness::variant` always
+/// stores alongside `Vary`-named headers) use label-safe host matching during
+/// `erase_matching`, so erasing `"scope.test"` never erases same-Run entries
+/// whose stored `host` header is `"not-scope.test"` or `"not-scope.test:8443"`,
+/// while non-`host` headers mentioning `"scope.test"` are still erased.
+#[tokio::test]
+async fn erase_matching_respects_label_boundaries_in_persisted_host_request_headers() {
+    let env = TestEnv::new();
+    let cache = cache(&env);
+
+    let store_with_headers = |url: &str, req_headers: Vec<(String, String)>, vary: Option<&str>| {
+        let request = CacheRequest::new("GET", &url.parse().unwrap(), &req_headers, Bytes::new());
+        let mut resp_headers = vec![("cache-control".to_owned(), "max-age=3600".to_owned())];
+        if let Some(vary_header) = vary {
+            resp_headers.push(("vary".to_owned(), vary_header.to_owned()));
+        }
+        let head = ResponseHead {
+            status: 200,
+            headers: resp_headers,
+        };
+        (request, head)
+    };
+
+    let (req_domain, head_domain) = store_with_headers(
+        "https://scope.test/a",
+        vec![("host".to_owned(), "scope.test".to_owned())],
+        None,
+    );
+    let (req_sub_port, head_sub_port) = store_with_headers(
+        "https://sub.scope.test:8443/b",
+        vec![("host".to_owned(), "sub.scope.test:8443".to_owned())],
+        None,
+    );
+    let (req_not_scope, head_not_scope) = store_with_headers(
+        "https://not-scope.test/page",
+        vec![("host".to_owned(), "not-scope.test".to_owned())],
+        None,
+    );
+    let (req_not_scope_port, head_not_scope_port) = store_with_headers(
+        "https://not-scope.test:8443/page",
+        vec![("host".to_owned(), "not-scope.test:8443".to_owned())],
+        None,
+    );
+    let (req_vary_mention, head_vary_mention) = store_with_headers(
+        "https://other.test/ref",
+        vec![
+            ("host".to_owned(), "other.test".to_owned()),
+            ("x-origin-hint".to_owned(), "from scope.test".to_owned()),
+        ],
+        Some("x-origin-hint"),
+    );
+
+    for (request, head, body) in [
+        (&req_domain, &head_domain, "domain body"),
+        (&req_sub_port, &head_sub_port, "subdomain port body"),
+        (&req_not_scope, &head_not_scope, "suffix host body"),
+        (
+            &req_not_scope_port,
+            &head_not_scope_port,
+            "suffix host port body",
+        ),
+        (&req_vary_mention, &head_vary_mention, "vary mention body"),
+    ] {
+        assert!(
+            cache
+                .store(
+                    &ada(),
+                    request,
+                    head,
+                    Bytes::from(body),
+                    Some(&run("erase-host-hdr")),
+                    start(),
+                )
+                .await
+        );
+    }
+
+    let removed = cache
+        .erase_matching(&run("erase-host-hdr"), &["scope.test".to_owned()])
+        .await
+        .unwrap();
+    assert_eq!(removed, 3);
+
+    let after = start() + Duration::from_secs(60);
+    assert!(matches!(
+        cache.lookup(&ada(), &req_domain, after).await,
+        Lookup::Miss
+    ));
+    assert!(matches!(
+        cache.lookup(&ada(), &req_sub_port, after).await,
+        Lookup::Miss
+    ));
+    assert!(matches!(
+        cache.lookup(&ada(), &req_vary_mention, after).await,
+        Lookup::Miss
+    ));
+    assert!(matches!(
+        cache.lookup(&ada(), &req_not_scope, after).await,
+        Lookup::Fresh(_)
+    ));
+    assert!(matches!(
+        cache.lookup(&ada(), &req_not_scope_port, after).await,
+        Lookup::Fresh(_)
+    ));
+}
+
+/// Non-host needles (full URLs, `host/path`, `path?query`, `host:port`, and
+/// 2-/3-part dotted numeric shorthands like `127.1`, `1.2`, `10.1.2`) match
+/// URLs via substring without failing cross-component matches or coercing to
+/// WHATWG IPv4 addresses.
+#[tokio::test]
+async fn erase_matching_supports_full_urls_cross_component_needles_and_rejects_numeric_ipv4_shorthands()
+ {
+    let env = TestEnv::new();
+    let cache = cache(&env);
+
+    for (url, body) in [
+        ("https://shop.test/users/ada", "full url body"),
+        ("https://shop.test/orders/42", "host path body"),
+        ("https://shop.test/search?token=1", "path query body"),
+        ("https://shop.test:8443/admin", "host port body"),
+        ("https://127.0.0.1/local", "loopback body"),
+        ("https://1.0.0.2/ip", "two-part ipv4 target"),
+        ("https://10.1.0.2/ip", "three-part ipv4 target"),
+        ("https://other.test/v/127.1", "version 127.1 body"),
+    ] {
+        kept(&cache, &ada(), url, body, "erase-nonhost").await;
+    }
+
+    let removed = cache
+        .erase_matching(
+            &run("erase-nonhost"),
+            &[
+                "https://shop.test/users/ada".to_owned(),
+                "shop.test/orders/42".to_owned(),
+                "/search?token=1".to_owned(),
+                "shop.test:8443".to_owned(),
+                "127.1".to_owned(),
+                "1.2".to_owned(),
+                "10.1.2".to_owned(),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(removed, 5);
+    assert!(!served(&cache, &ada(), "https://shop.test/users/ada").await);
+    assert!(!served(&cache, &ada(), "https://shop.test/orders/42").await);
+    assert!(!served(&cache, &ada(), "https://shop.test/search?token=1").await);
+    assert!(!served(&cache, &ada(), "https://shop.test:8443/admin").await);
+    assert!(!served(&cache, &ada(), "https://other.test/v/127.1").await);
+    assert!(served(&cache, &ada(), "https://127.0.0.1/local").await);
+    assert!(served(&cache, &ada(), "https://1.0.0.2/ip").await);
+    assert!(served(&cache, &ada(), "https://10.1.0.2/ip").await);
+}

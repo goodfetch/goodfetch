@@ -228,22 +228,15 @@ fn response_cache_error(error: ResponseCacheError) -> CallError {
     }
 }
 
-/// If `criteria` is a value-only erasure naming a host or domain (a raw value
-/// containing `.` or `:` whose normalized [`host_name::key`] contains `.` or
-/// parses as an IP address), returns its normalized key for domain-scoped
-/// Response cache clearing (ADR 0046). Requiring `.` or `:` in the raw value
-/// prevents bare integers like `"2130706433"` from being parsed as WHATWG IPv4
-/// addresses (`127.0.0.1`).
+/// If `criteria` is a value-only erasure explicitly naming a host or domain
+/// ([`host_name::explicit_key`]), returns its normalized key for domain-scoped
+/// Response cache clearing (ADR 0046). Rejects single-label words and WHATWG
+/// IPv4 numeric shorthands (`2130706433`, `127.1`, `1.2`, `10.1.2`).
 fn domain_target(criteria: &MatchCriteria) -> Option<String> {
     if criteria.key.is_some() {
         return None;
     }
-    let value = criteria.value.as_deref()?;
-    if !value.contains('.') && !value.contains(':') {
-        return None;
-    }
-    let key = host_name::key(value)?;
-    (key.contains('.') || key.parse::<std::net::IpAddr>().is_ok()).then_some(key)
+    host_name::explicit_key(criteria.value.as_deref()?)
 }
 
 /// Clears Response cache entries for a `run.erase` request: when `criteria`

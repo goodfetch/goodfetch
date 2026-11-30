@@ -10,10 +10,12 @@
 //!
 //! The Run's Run index row is the registry's to mark erased. A Profile
 //! directory a Run uses in place and a Borrowed browser are outside the run
-//! folder, the person's own, and never touched (ADR 0056). No Response
-//! cache, compiled Clean-up rules or `filter_lists.extra` list is kept
-//! outside a run folder yet (ADRs 0046 and 0047): the ticket that keeps one
-//! deletes the discarded Run's entries here.
+//! folder, the person's own, and never touched (ADR 0056). The Run's
+//! Response cache entries are cleared via [`ResponseCache::forget_run`] (in
+//! [`discard_unclean`] and the registry's erase path, ADRs 0001 and 0046).
+//! No compiled Clean-up rules or `filter_lists.extra` list is kept outside a
+//! run folder yet (ADR 0047): the ticket that keeps one deletes the
+//! discarded Run's entries here.
 
 use std::io;
 use std::path::Path;

@@ -952,9 +952,10 @@ fn beside() -> Cell {
     }
 }
 
-/// A handler's cell `name` at the default settings: [`HANDLED_CELL`], or
+/// A handler's cell `name` at the default settings: [`HANDLED_CELL`],
 /// [`XPATH_CELL`], whose handler reads each page's heading by an `XPath`
-/// locator.
+/// locator, or [`KEY_VALUE_WRITES_CELL`], whose handler stages and reads
+/// Key-value writes per attempt.
 fn handled(name: &'static str) -> Cell {
     Cell {
         name,

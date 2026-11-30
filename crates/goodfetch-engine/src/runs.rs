@@ -4133,8 +4133,10 @@ struct Erased {
 }
 
 impl Erasing {
-    /// Erases the Run `run_id` in `folder` (ADRs 0001 and 0036): its state
-    /// under its writer lock, then its Run index row, marked *erased*.
+    /// Erases the Run `run_id` in `folder` (ADRs 0001, 0036 and 0046): its
+    /// state under its writer lock, then its Run index row (marked *erased*),
+    /// and finally its Response cache entries via
+    /// [`ResponseCache::forget_run`].
     async fn erase(mut self, run_id: RunId, folder: PathBuf) -> Erased {
         let discarding = discard::Discarding {
             owner: &self.owner,

@@ -130,9 +130,17 @@ pub enum StoreError {
         /// Parse error message.
         message: String,
     },
-    /// Clearing the deleted Saved identity's Response cache partition failed.
-    #[error("could not clear the Saved identity's Response cache partition: {0}")]
-    ResponseCache(#[from] ResponseCacheError),
+    /// Clearing the Saved identity's Response cache partition failed.
+    #[error(
+        "could not clear the Response cache partition for Saved identity `{name}`: {source}; retry `identity.delete` or run `cache clear --partition {name}`"
+    )]
+    ResponseCache {
+        /// Saved identity name whose Response cache partition could not be cleared.
+        name: String,
+        /// Underlying Response cache failure.
+        #[source]
+        source: ResponseCacheError,
+    },
 }
 
 /// Metadata + opaque secret payload bytes to save into the store.
@@ -316,7 +324,10 @@ impl SavedIdentityStore {
         cache
             .forget_saved_identity(name, Some(person))
             .await
-            .map_err(StoreError::ResponseCache)
+            .map_err(|source| StoreError::ResponseCache {
+                name: name.to_owned(),
+                source,
+            })
     }
 
     /// Subscribes to store mutations (save, delete, prune) so background
@@ -636,23 +647,27 @@ impl SavedIdentityStore {
     /// `true` if a row existed and was deleted. If the store does not exist
     /// yet, returns `false` without creating it.
     ///
+    /// Clears the identity's Response cache partition before committing the
+    /// SQLite deletion so a Response cache failure leaves the identity row in
+    /// place and retryable via `identity.delete` (without skipping deletion
+    /// audit logging once the delete succeeds).
+    ///
     /// # Errors
     ///
     /// [`StoreError`] on SQLite, lock, format, or Response cache failure
-    /// ([`StoreError::ResponseCache`] may be returned after the identity row
-    /// has already been deleted).
+    /// ([`StoreError::ResponseCache`] leaves the identity row intact so
+    /// retrying `identity.delete` retries cache clearing).
     ///
     /// # Cancel safety
     ///
-    /// Not cancel-safe once the delete is queued on the writer: dropping the
-    /// future may still delete the row without returning whether it existed,
-    /// and dropping it after the delete commits may leave the deleted
-    /// identity's Response cache partition un-cleared.
+    /// Not cancel-safe once cache clearing or the SQLite delete is queued on
+    /// its writer: dropping the future may clear the cache partition or delete
+    /// the row without returning whether it existed.
     pub async fn delete(&self, name: String) -> Result<bool, StoreError> {
         if !self.exists(&name).await? {
             return Ok(false);
         }
-        let partition = name.clone();
+        self.clear_cache_partition(&name).await?;
         let deleted = self
             .store
             .write(None, move |file, connection| {
@@ -672,7 +687,6 @@ impl SavedIdentityStore {
             .await?;
         if deleted {
             self.notify_changed();
-            self.clear_cache_partition(&partition).await?;
         }
         Ok(deleted)
     }

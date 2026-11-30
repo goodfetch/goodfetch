@@ -227,9 +227,16 @@ fn domain_target_matches_hosts_and_rejects_bare_integers_and_keyed_criteria() {
     );
     assert_eq!(domain_target(&val("::1")).as_deref(), Some("::1"));
     assert_eq!(domain_target(&val("[::1]")).as_deref(), Some("::1"));
-    // Bare numeric IDs must never parse as WHATWG IPv4 (2130706433 == 127.0.0.1).
+    // Bare and dotted numeric shorthands must never parse as WHATWG IPv4
+    // (e.g. 2130706433 == 127.0.0.1, 127.1 == 127.0.0.1, 10.1.2 == 10.1.0.2).
     assert_eq!(domain_target(&val("2130706433")), None);
     assert_eq!(domain_target(&val("0x7f000001")), None);
+    assert_eq!(domain_target(&val("127.1")), None);
+    assert_eq!(domain_target(&val("1.2")), None);
+    assert_eq!(domain_target(&val("10.1.2")), None);
+    assert_eq!(domain_target(&val("19.99")), None);
+    assert_eq!(domain_target(&val("0177.0.0.1")), None);
+    assert_eq!(domain_target(&val("0x7f.0.0.1")), None);
     assert_eq!(domain_target(&val("555.123.4567")), None);
     assert_eq!(domain_target(&val("ada@example.test")), None);
     // Keyed criteria are never domain-wide cache clears.

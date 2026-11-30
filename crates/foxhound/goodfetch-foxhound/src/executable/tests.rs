@@ -82,6 +82,24 @@ fn crawl_start(arguments: &[&str]) -> (Map<String, Value>, Flags) {
         "extraction": { "formats": { "markdown": true } },
     }))
 )]
+#[case::crawl_start_with_recording_path(
+    &["crawl", "start", "https://example.test/", "--run-id", "r1", "--recording", "fixtures/site.warc"],
+    ("crawl.start", json!({
+        "run_id": "r1",
+        "seeds": [{ "url": "https://example.test/", "label": "page" }],
+        "extraction": { "formats": { "markdown": true } },
+        "recording": { "mode": "replay", "path": "fixtures/site.warc" },
+    }))
+)]
+#[case::crawl_start_with_recording_json(
+    &["crawl", "start", "https://example.test/", "--run-id", "r1", "--recording", r#"{"mode":"record","path":"fixtures/site.warc"}"#],
+    ("crawl.start", json!({
+        "run_id": "r1",
+        "seeds": [{ "url": "https://example.test/", "label": "page" }],
+        "extraction": { "formats": { "markdown": true } },
+        "recording": { "mode": "record", "path": "fixtures/site.warc" },
+    }))
+)]
 fn foxhounds_executable_carries_the_crawl_commands_and_collies_does_not(
     #[case] arguments: &[&str],
     #[case] expected: (&str, Value),

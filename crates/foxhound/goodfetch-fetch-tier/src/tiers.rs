@@ -3345,13 +3345,13 @@ impl HttpTier {
     }
 
     /// The Session's engine HTTP transport, bypassing any Fetch backend while
-    /// keeping the Session's cookie jar (used by `page.request` inside a
-    /// declared Effect, ADR 0106).
+    /// keeping the Session's cookie jar and Response recording / cache (used by
+    /// `page.request` inside a declared Effect, ADR 0106).
     pub(crate) fn engine_transport(&self) -> Arc<dyn Transport> {
         let Some(backend) = &self.backend else {
             return Arc::clone(&self.transport);
         };
-        let fallback = backend.fallback();
+        let fallback = answering(self.caching.as_ref(), &backend.fallback());
         let with_jar: Arc<dyn Transport> = match &self.jar {
             Some(jar) => Arc::new(WithJar {
                 transport: fallback,
@@ -3360,6 +3360,20 @@ impl HttpTier {
             None => fallback,
         };
         wrap_warc_if_all(self.warc.as_ref(), with_jar)
+    }
+
+    /// The transport for site-level files (`robots.txt`, `/.well-known/tdmrep.json`,
+    /// RSL licenses): bypasses any Fetch backend plugin while still answering
+    /// from the Run's Response recording / cache and capturing under
+    /// `warc.content: all` (ADRs 0086, 0105 and 0122).
+    fn site_files_transport(&self) -> Arc<dyn Transport> {
+        match &self.backend {
+            None => Arc::clone(&self.transport),
+            Some(backend) => wrap_warc_if_all(
+                self.warc.as_ref(),
+                answering(self.caching.as_ref(), &backend.fallback()),
+            ),
+        }
     }
 
     /// The tier Provenance names for a document this tier fetched under
@@ -3451,11 +3465,12 @@ impl HttpTier {
     ///
     /// Dropping the future closes the fetch's connection.
     pub async fn robots_txt(&self, run: &RunIdentity, location: &Url) -> Answer {
+        let transport = self.site_files_transport();
         let mut url = location.clone();
         let mut redirects = 0;
         loop {
             let fetched = match fetch_start(
-                self.site_transport.as_ref(),
+                transport.as_ref(),
                 &Hop::get(url.clone()),
                 &self.bounds,
                 &run.clock(),

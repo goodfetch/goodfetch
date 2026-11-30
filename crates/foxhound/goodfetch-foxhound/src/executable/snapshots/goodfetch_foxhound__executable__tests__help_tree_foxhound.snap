@@ -2710,7 +2710,6 @@ Options:
       --partitions <PARTITIONS>      Partition count for a Partitioned crawl (ADR 0054): a positive integer or `"auto"` for one Partition per eligible Group member
       --color <WHEN>                 When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
       --project <PROJECT>            The project configuration the Client found, layer 3 (ADR 0083)
-      --recording <RECORDING>        The Response recording the crawl replays or records (ADR 0105)
       --run-id <RUN_ID>              The Run's ID, as `run.start` takes it
       --set <KEY=VALUE>              Sets a setting for this run, as `key=value`, the value read as JSON when it parses as JSON and as text otherwise, a duration as milliseconds or as `45s`, `2m` or `1h`; repeatable
       --settings <FILE|->            Reads settings for this run from a JSON object, nested by key, in FILE, or from standard input for `-`; `--set` beats it
@@ -2721,6 +2720,7 @@ Options:
       --fields <FILE|->              Reads named fields, each with its locator and its Value transform, as one JSON object by name in FILE, or from standard input for `-`; `--field` beats it
       --links <FOLLOW>               Which pages the crawl fetches beyond its seeds: every link its scope admits, its sites' sitemaps, or none; `scope` by default [possible values: scope, sitemap, none]
       --seeds-file <FILE|->          Reads more seeds from FILE, or from standard input for `-`, one per line: a URL, or a seed as JSON
+      --recording <PATH>             Replays a Response recording WARC file at PATH, or takes a Recording JSON object (ADR 0105)
       --follow                       Follows the Run's progress until it ends, and exits by how it ended; a first interrupt checkpoints the Run
       --require-verified             Exits 21 when the Run ended with a Verdict other than `verified`
       --json                         Prints the result as JSON

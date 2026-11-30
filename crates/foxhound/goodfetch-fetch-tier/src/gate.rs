@@ -421,6 +421,9 @@ impl HandOver {
     ///
     /// Dropping the future ends the wait; it holds nothing else.
     pub(crate) async fn wait_until(&self, url: &str, until: SystemTime) {
+        if self.of_run.replaying() {
+            return;
+        }
         let _waiting = self.lease.permit_wait(url);
         let clock = self.run().identity.clock();
         if let Ok(wait) = until.duration_since(clock.wall()) {
@@ -773,14 +776,17 @@ impl Gate {
         let preferences = &hand_over.site_preferences;
         let key = hand_over.keys.key(url.as_str());
         let own = key == self.0.domain_key;
+        let replaying = hand_over.replaying();
         // Only another key's start runs from this last start: the attempt's
-        // own key takes its start after the file's last one at once.
-        let before = if own {
+        // own key takes its start after the file's last one at once. Under
+        // replay, no request reaches a site so no Politeness permit or wait
+        // is taken (ADR 0105).
+        let before = if own || replaying {
             None
         } else {
             self.last_start(&key).await
         };
-        let permit = if own {
+        let permit = if own || replaying {
             Permit::unlimited()
         } else {
             self.beside(&key).await
@@ -795,12 +801,16 @@ impl Gate {
                 self.0.site_file(location)
             })
             .await?;
-        let crawl_delay = allowed.crawl_delay.unwrap_or_default();
-        let start = self
-            .start(&key, own, before, reading.as_ref(), crawl_delay)
-            .await;
-        if let Some(wait) = start.and_then(|start| start.duration_since(run.clock().wall()).ok()) {
-            run.clock().sleep(wait).await;
+        if !replaying {
+            let crawl_delay = allowed.crawl_delay.unwrap_or_default();
+            let start = self
+                .start(&key, own, before, reading.as_ref(), crawl_delay)
+                .await;
+            if let Some(wait) =
+                start.and_then(|start| start.duration_since(run.clock().wall()).ok())
+            {
+                run.clock().sleep(wait).await;
+            }
         }
         // Stamped before the request leaves, so their ways to the site take
         // no part in a gap here. A gap can still fall short of the delay by

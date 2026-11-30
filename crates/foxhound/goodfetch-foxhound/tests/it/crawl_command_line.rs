@@ -876,3 +876,113 @@ fn run_export_to_a_full_standard_output_stops_the_call_and_exits_14() {
         "{stderr}"
     );
 }
+
+/// `crawl start --recording <path>` replays a recorded Response recording
+/// offline at full speed (without waiting for Politeness delays or reaching
+/// the Proving ground) and commits the exact same Records as the live crawl
+/// (ADR 0105, #1024).
+///
+/// Covers: story:6-249, command:crawl.start, command:run.records, command:run.report
+#[test]
+fn crawl_start_recording_replays_a_recorded_crawl_offline() {
+    let env = TestEnv::new();
+    short_idle(&env);
+    let _daemon = start_home_daemon(&env);
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let settings = settings_file(&env, &proving_ground);
+    let url = proving_ground.start_url(CATALOG).unwrap();
+    let warc_path = env.folder().join("catalog.warc");
+    let record_arg = json!({
+        "mode": "record",
+        "path": warc_path.to_str().unwrap(),
+    })
+    .to_string();
+
+    let live = cli(&env, FOXHOUND)
+        .args(["crawl", "start", &url, "--run-id", "catalog-record"])
+        .args(["--format", "markdown", "--links", "scope"])
+        .args(["--recording", &record_arg])
+        .args(["--settings", settings.to_str().unwrap()])
+        .args(["--attached", "--follow", "--json"])
+        .json("RunId")
+        .unwrap();
+    assert_eq!(live.output.exit, Some(0), "{}", live.output);
+    let live_records = cli(&env, FOXHOUND)
+        .args([
+            "run",
+            "records",
+            "catalog-record",
+            "--dataset",
+            "pages",
+            "--json",
+        ])
+        .json_array("RecordRead")
+        .unwrap();
+    let live_pages: std::collections::BTreeMap<String, String> = live_records.documents[0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|read| {
+            let value = &read["record"]["value"];
+            (
+                value["url"].as_str().unwrap_or_default().to_owned(),
+                value["markdown"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    assert!(!live_pages.is_empty(), "live crawl must commit pages");
+
+    // Stop the Proving ground so any network attempt during replay fails.
+    drop(proving_ground);
+
+    let replayed = cli(&env, FOXHOUND)
+        .args(["crawl", "start", &url, "--run-id", "catalog-replay"])
+        .args(["--format", "markdown", "--links", "scope"])
+        .args(["--recording", warc_path.to_str().unwrap()])
+        .args(["--set", "fetch.tier=http"])
+        .args(["--set", "politeness.domain.delay=5s"])
+        .args(["--follow", "--json"])
+        .json("RunId")
+        .unwrap();
+    assert_eq!(replayed.output.exit, Some(0), "{}", replayed.output);
+
+    let replay_records = cli(&env, FOXHOUND)
+        .args([
+            "run",
+            "records",
+            "catalog-replay",
+            "--dataset",
+            "pages",
+            "--json",
+        ])
+        .json_array("RecordRead")
+        .unwrap();
+    let replay_pages: std::collections::BTreeMap<String, String> = replay_records.documents[0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|read| {
+            let value = &read["record"]["value"];
+            (
+                value["url"].as_str().unwrap_or_default().to_owned(),
+                value["markdown"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(replay_pages, live_pages);
+
+    let report = cli(&env, FOXHOUND)
+        .args(["run", "report", "catalog-replay", "--json"])
+        .json("RunReport")
+        .unwrap();
+    let recording = &report.documents[0]["recording"];
+    assert_eq!(recording["mode"], json!("replay"), "{}", report.output);
+    assert!(
+        recording
+            .get("misses")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty),
+        "expected zero misses: {}",
+        report.output
+    );
+}

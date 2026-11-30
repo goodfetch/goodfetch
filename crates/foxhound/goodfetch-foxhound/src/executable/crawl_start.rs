@@ -73,7 +73,7 @@ const OPERATION: &str = "crawl.start";
 /// `extraction` or a `declaration` refuses, and `hooks`, which only a program
 /// answering its Hooks' calls declares (ADR 0104), so its command offers no
 /// flag for either.
-const REPLACES: &[&str] = &[SEEDS, EXTRACTION, DECLARATION, DATASETS, HOOKS];
+const REPLACES: &[&str] = &[SEEDS, EXTRACTION, DECLARATION, DATASETS, HOOKS, RECORDING];
 
 /// Its help, in place of `crawl.start`'s, which tells of a handler's crawl.
 const ABOUT: &str = "Starts a code-free crawl of its seeds, the URLs given and those of `--seeds-file`, whose Records of the Dataset `pages` hold what its flags read from each page, and prints its Run ID";
@@ -83,6 +83,9 @@ const DATASETS: &str = "datasets";
 
 /// The param that declares a crawl's Hooks in code.
 const HOOKS: &str = "hooks";
+
+/// The param that names a Response recording (ADR 0105).
+const RECORDING: &str = "recording";
 
 /// How many bytes of the seeds file's seeds `crawl.start` carries at most:
 /// half the engine's message limit, the rest of its params' room.
@@ -170,6 +173,13 @@ fn args(command: Command, operation: &Operation) -> Command {
                 .value_name("FILE|-")
                 .value_parser(seeds_file)
                 .help("Reads more seeds from FILE, or from standard input for `-`, one per line: a URL, or a seed as JSON"),
+        )
+        .arg(
+            Arg::new(RECORDING)
+                .long(RECORDING)
+                .value_name("PATH")
+                .value_parser(recording)
+                .help("Replays a Response recording WARC file at PATH, or takes a Recording JSON object (ADR 0105)"),
         )
         .arg(
             Arg::new(FOLLOW)
@@ -315,6 +325,41 @@ fn read(source: &str) -> Result<String, String> {
     std::fs::read_to_string(source).map_err(|error| format!("`{source}` does not read: {error}"))
 }
 
+/// Reads `--recording`: a JSON object as the catalog's `Recording` value, or
+/// any other non-empty text as the path of a Response recording WARC file to
+/// replay (ADR 0105).
+fn recording(source: &str) -> Result<Value, String> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return Err("`--recording` needs a WARC path or a Recording JSON object".to_owned());
+    }
+    if let Ok(Value::Object(object)) = serde_json::from_str::<Value>(trimmed) {
+        return Ok(Value::Object(object));
+    }
+    Ok(json!({ "mode": "replay", "path": source }))
+}
+
+/// Resolves a relative `recording.path` against the caller's working directory
+/// so a Daemon (whose working directory is the Goodfetch home) opens the file
+/// the command line named (ADR 0105).
+fn resolve_recording_path(params: &mut Map<String, Value>) {
+    let Some(path) = params
+        .get_mut(RECORDING)
+        .and_then(Value::as_object_mut)
+        .and_then(|recording| recording.get_mut("path"))
+    else {
+        return;
+    };
+    let Some(raw) = path.as_str() else {
+        return;
+    };
+    if std::path::Path::new(raw).is_relative()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        *path = Value::from(cwd.join(raw).to_string_lossy().into_owned());
+    }
+}
+
 /// The seed of the code-free crawl's Label for `url`.
 fn url_seed(url: &str) -> Value {
     json!({ "url": url, "label": CODE_FREE_LABEL })
@@ -441,6 +486,9 @@ impl Flags {
         if let Some(declaration) = declaration {
             params.insert(DECLARATION.to_owned(), Value::Object(declaration));
         }
+        if let Some(recording) = matches.get_one::<Value>(RECORDING) {
+            params.insert(RECORDING.to_owned(), recording.clone());
+        }
         Self {
             follow: matches.get_flag(FOLLOW),
             require_verified: matches.get_flag(REQUIRE_VERIFIED),
@@ -529,7 +577,9 @@ fn run(
         let started = run_id.borrow().clone()?;
         Some(next_call(&RUN_STOP, json!({ "run_id": started })))
     };
-    let params = Value::Object(call.params().clone());
+    let mut params = call.params().clone();
+    resolve_recording_path(&mut params);
+    let params = Value::Object(params);
     let mut added = flags.added.iter().cloned();
     let command_call = CommandCall {
         method: call.operation().name,

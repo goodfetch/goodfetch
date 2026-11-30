@@ -26,6 +26,7 @@ mod bounded;
 pub(super) mod cached;
 mod chain;
 mod edge;
+pub(super) mod recording;
 mod upkeep;
 
 /// The task whose page the crawl fetches: labelled `gzip`.
@@ -65,6 +66,9 @@ pub(crate) enum Case {
     VerifyReportsATamperedBody,
     PartitionClearLeavesTheOthersServed,
     DomainClearLeavesTheOthersServed,
+    ReplaysProvingGroundCrawl,
+    PolitenessUnchangedAndRobotsFromFile,
+    MissingCrawlRequestNotRecorded,
 }
 
 impl Case {
@@ -155,6 +159,15 @@ impl Case {
             "cache-clear-of-a-domain-leaves-the-other-domains-entries-served" => {
                 Some(Self::DomainClearLeavesTheOthersServed)
             }
+            "a-replaying-crawl-visits-the-same-pages-and-commits-the-same-records-with-the-proving-ground-receiving-nothing" => {
+                Some(Self::ReplaysProvingGroundCrawl)
+            }
+            "a-replaying-crawl-takes-no-politeness-delay-or-backoff-leaves-shared-politeness-unchanged-and-reads-robots-txt-from-the-file" => {
+                Some(Self::PolitenessUnchangedAndRobotsFromFile)
+            }
+            "a-crawl-request-the-recording-lacks-ends-as-response-not-recorded-and-is-listed-in-the-report" => {
+                Some(Self::MissingCrawlRequestNotRecorded)
+            }
             _ => None,
         }
     }
@@ -209,6 +222,17 @@ impl Case {
             }
             Self::DomainClearLeavesTheOthersServed => {
                 upkeep::domain_clear(connection, site, checks)
+            }
+            Self::ReplaysProvingGroundCrawl => {
+                recording::replays_proving_ground_crawl(connection, home, site, checks)
+            }
+            Self::PolitenessUnchangedAndRobotsFromFile => {
+                recording::politeness_unchanged_and_robots_from_file(connection, home, site, checks)
+            }
+            Self::MissingCrawlRequestNotRecorded => {
+                recording::missing_request_fails_not_recorded_and_reports(
+                    connection, home, site, checks,
+                )
             }
         }
     }

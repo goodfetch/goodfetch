@@ -318,6 +318,9 @@ impl HopGate for SitemapHops<'_> {
 
     fn wait_until<'a>(&'a self, _hop: &'a Hop, until: std::time::SystemTime) -> Gating<'a, ()> {
         Box::pin(async move {
+            if self.0.of_run.replaying() {
+                return;
+            }
             let clock = self.0.run().identity.clock();
             if let Ok(wait) = until.duration_since(clock.wall()) {
                 clock.sleep(wait).await;

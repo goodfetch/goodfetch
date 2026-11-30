@@ -47,6 +47,7 @@ pub const BRICKS: [BrickSpec; 9] = [
         unit_label: "requests",
         default_scale: 256,
         adblock_seeded: false,
+        opt_in_scale: false,
         workspace_target: Some(WORKSPACE_TARGET),
         run: run_h1_reuse,
     },
@@ -57,6 +58,7 @@ pub const BRICKS: [BrickSpec; 9] = [
         unit_label: "requests",
         default_scale: 256,
         adblock_seeded: false,
+        opt_in_scale: false,
         workspace_target: Some(WORKSPACE_TARGET),
         run: run_h2_loopback,
     },
@@ -67,6 +69,7 @@ pub const BRICKS: [BrickSpec; 9] = [
         unit_label: "requests",
         default_scale: 128,
         adblock_seeded: false,
+        opt_in_scale: false,
         workspace_target: Some(WORKSPACE_TARGET),
         run: run_tls_h2_loopback,
     },
@@ -77,6 +80,7 @@ pub const BRICKS: [BrickSpec; 9] = [
         unit_label: "requests",
         default_scale: 256,
         adblock_seeded: false,
+        opt_in_scale: false,
         workspace_target: Some(WORKSPACE_TARGET),
         run: run_pool_scaling,
     },
@@ -87,6 +91,7 @@ pub const BRICKS: [BrickSpec; 9] = [
         unit_label: "documents",
         default_scale: 200,
         adblock_seeded: false,
+        opt_in_scale: false,
         workspace_target: Some(WORKSPACE_TARGET),
         run: run_decode_plain,
     },
@@ -97,6 +102,7 @@ pub const BRICKS: [BrickSpec; 9] = [
         unit_label: "documents",
         default_scale: 120,
         adblock_seeded: false,
+        opt_in_scale: false,
         workspace_target: Some(WORKSPACE_TARGET),
         run: run_decode_gzip,
     },
@@ -107,6 +113,7 @@ pub const BRICKS: [BrickSpec; 9] = [
         unit_label: "documents",
         default_scale: 120,
         adblock_seeded: false,
+        opt_in_scale: false,
         workspace_target: Some(WORKSPACE_TARGET),
         run: run_decode_br,
     },
@@ -117,6 +124,7 @@ pub const BRICKS: [BrickSpec; 9] = [
         unit_label: "documents",
         default_scale: 120,
         adblock_seeded: false,
+        opt_in_scale: false,
         workspace_target: Some(WORKSPACE_TARGET),
         run: run_decode_zstd,
     },
@@ -127,6 +135,7 @@ pub const BRICKS: [BrickSpec; 9] = [
         unit_label: "documents",
         default_scale: 120,
         adblock_seeded: false,
+        opt_in_scale: false,
         workspace_target: Some(WORKSPACE_TARGET),
         run: run_decode_odd_charsets,
     },
@@ -342,6 +351,34 @@ async fn drain_h2_batch(
     Ok((bytes_sum, records_sum))
 }
 
+async fn send_h2_request(
+    mut tx: http2::SendRequest<Full<Bytes>>,
+    host: String,
+    seq: u64,
+    simulate_tls_record_framing: bool,
+) -> Result<(u64, u64), String> {
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!(
+            "https://{host}{DEV_PATH_PREFIX}http-fetch/item-{seq}"
+        ))
+        .body(Full::new(Bytes::new()))
+        .expect("invariant: valid HTTP/2 request");
+    let resp = tx.send_request(req).await.map_err(|err| err.to_string())?;
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(|err| err.to_string())?
+        .to_bytes();
+    let records = if simulate_tls_record_framing {
+        u64::try_from(bytes.len().div_ceil(16_384)).unwrap_or(1)
+    } else {
+        0
+    };
+    Ok((u64::try_from(bytes.len()).unwrap_or(0), records))
+}
+
 fn run_h2_variant(
     case: &'static str,
     simulate_tls_record_framing: bool,
@@ -390,30 +427,12 @@ fn run_h2_variant(
         let mut tls_records = 0u64;
 
         for seq in 0..count {
-            let mut tx = sender.clone();
-            let host_cloned = host.clone();
-            inflight.spawn(async move {
-                let req = Request::builder()
-                    .method("GET")
-                    .uri(format!(
-                        "https://{host_cloned}{DEV_PATH_PREFIX}http-fetch/item-{seq}"
-                    ))
-                    .body(Full::new(Bytes::new()))
-                    .expect("invariant: valid HTTP/2 request");
-                let resp = tx.send_request(req).await.map_err(|err| err.to_string())?;
-                let bytes = resp
-                    .into_body()
-                    .collect()
-                    .await
-                    .map_err(|err| err.to_string())?
-                    .to_bytes();
-                let records = if simulate_tls_record_framing {
-                    u64::try_from(bytes.len().div_ceil(16_384)).unwrap_or(1)
-                } else {
-                    0
-                };
-                Ok::<(u64, u64), String>((u64::try_from(bytes.len()).unwrap_or(0), records))
-            });
+            inflight.spawn(send_h2_request(
+                sender.clone(),
+                host.clone(),
+                seq,
+                simulate_tls_record_framing,
+            ));
             let (b, r) = drain_h2_batch(case, &mut inflight, 15).await?;
             total_bytes = total_bytes.saturating_add(b);
             tls_records = tls_records.saturating_add(r);

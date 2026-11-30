@@ -1,8 +1,10 @@
 //! Registry and dispatcher for all Layer 1 targetable atomic microbenchmark
 //! families and synthetic sync-vs-async calibration fixtures (spec #4142).
 
+pub mod frontier;
 pub mod http_fetch;
 pub mod parse_extract;
+pub mod storage_sqlite;
 pub mod synthetic;
 
 use std::collections::BTreeMap;
@@ -34,6 +36,8 @@ pub struct BrickSpec {
     pub default_scale: u64,
     /// Whether this brick relies on `adblock` hash seeding (requires median-of-3 Callgrind).
     pub adblock_seeded: bool,
+    /// Opt-in heavy scale mode (excluded from whole-family sweeps unless named explicitly as `<family>/<case>`).
+    pub opt_in_scale: bool,
     /// Existing workspace crate bench/example target referenced or reused without `#[path]` duplication.
     pub workspace_target: Option<&'static str>,
     /// Execution entry point running inside the isolated worker process.
@@ -70,11 +74,16 @@ pub fn all_bricks() -> Vec<&'static BrickSpec> {
     bricks.extend(synthetic::BRICKS.iter());
     bricks.extend(http_fetch::BRICKS.iter());
     bricks.extend(parse_extract::BRICKS.iter());
+    bricks.extend(frontier::BRICKS.iter());
+    bricks.extend(storage_sqlite::BRICKS.iter());
     bricks
 }
 
 /// Resolves a CLI selector (`<family>` or `<family>/<case>`) to one or more
 /// matching [`BrickSpec`]s.
+///
+/// Whole-family selectors skip `opt_in_scale` cases (such as `frontier/spill-10m`);
+/// pass `<family>/<case>` explicitly to target an opt-in scale tier.
 ///
 /// # Errors
 ///
@@ -94,8 +103,10 @@ pub fn resolve_target(target: &str) -> Result<Vec<&'static BrickSpec>, MicroErro
         return Ok(matched);
     }
 
-    let matched: Vec<&'static BrickSpec> =
-        bricks.into_iter().filter(|b| b.family == target).collect();
+    let matched: Vec<&'static BrickSpec> = bricks
+        .into_iter()
+        .filter(|b| b.family == target && !b.opt_in_scale)
+        .collect();
     if matched.is_empty() {
         return Err(MicroError::UnknownTarget {
             target: target.to_owned(),

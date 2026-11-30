@@ -30,7 +30,7 @@ const SHARED_PATHS: [&str; 24] = [
 ];
 
 /// Every work a row of Counted work counts (ADR 0140).
-const WORKS: [&str; 109] = [
+const WORKS: [&str; 112] = [
     "acknowledgements",
     "actor_round_trips",
     "admission_evidence",
@@ -40,6 +40,7 @@ const WORKS: [&str; 109] = [
     "block_classifications",
     "builds",
     "cache_body_writes",
+    "cache_digests",
     "cache_file_opens",
     "cache_lookups",
     "calls",
@@ -96,6 +97,7 @@ const WORKS: [&str; 109] = [
     "page_tasks",
     "page_waits",
     "parses",
+    "pauses_at_defaults",
     "pending_orphans",
     "plugin_answer_parses",
     "plugin_serializations",
@@ -108,6 +110,7 @@ const WORKS: [&str; 109] = [
     "read_commands",
     "readability_runs",
     "reads",
+    "relay_auth_pages",
     "release_commands",
     "robots_parses",
     "robots_reads",

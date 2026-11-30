@@ -25,6 +25,7 @@
 //! method a step of one served page's life, from its fetch on the tier
 //! its Session takes to its close.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock, OnceLock};
@@ -257,12 +258,16 @@ impl Served {
         let mut pages = lock(&self.pages);
         pages.links.remove(page_id);
         pages.encodings.remove(page_id);
-        pages.replays.remove(page_id);
+        if let Some(replaying) = pages.replays.remove(page_id)
+            && let Some(kept) = replaying.kept
+        {
+            kept.end();
+        }
         pages.pending_bytes.remove(page_id);
         let use_signals = pages.use_signals.remove(page_id).unwrap_or_default();
         let page = Arc::unwrap_or_clone(pages.open.remove(page_id)?);
-        let key = AttemptKey::from_hand_over(&page.hand_over);
-        if let Some(owned) = pages.by_attempt.get_mut(&key) {
+        let lookup = BorrowedAttemptKey::from_hand_over(&page.hand_over);
+        if let Some(owned) = pages.by_attempt.get_mut(lookup.as_lookup()) {
             owned.served.remove(page_id);
         }
         Some(PageFacts {
@@ -305,7 +310,7 @@ impl Served {
 
     /// Reclaims every table entry owned by `key` when its [`AttemptPages`]
     /// guard drops (normally, on panic, or on abrupt Run stop).
-    fn reclaim_attempt(&self, key: &AttemptKey, run: Option<&Arc<BrowserRun>>) {
+    fn reclaim_attempt(&self, key: &AttemptKey, run: &Arc<BrowserRun>) {
         if let Some(mut handed) = self.handed.lock_on_drop() {
             handed.remove(key);
         }
@@ -334,9 +339,9 @@ impl Served {
             }
         }
         let browser_pages = self.browser.get().map(Arc::clone);
-        let can_spawn = run.is_some_and(|run| !run.identity.owner().is_cancelled())
-            && tokio::runtime::Handle::try_current().is_ok();
-        if let (Some(pages), Some(run)) = (browser_pages.filter(|_| can_spawn), run) {
+        let can_spawn =
+            !run.identity.owner().is_cancelled() && tokio::runtime::Handle::try_current().is_ok();
+        if let Some(pages) = browser_pages.filter(|_| can_spawn) {
             for page_id in owned.own_browser {
                 let pages = Arc::clone(&pages);
                 let light = held_light.remove(&page_id);
@@ -353,14 +358,14 @@ impl Served {
     /// crawl Run ends (safe to call from `Drop` during panic unwinding, ADR 0148).
     fn sweep_run(&self, run_id: &RunId) {
         if let Some(mut handed) = self.handed.lock_on_drop() {
-            handed.retain(|key, _| key.run_id != *run_id);
+            handed.retain(|key, _| !key.matches_run(run_id));
         }
         let mut kept_to_end = Vec::new();
         if let Some(mut pages) = self.pages.lock_on_drop() {
             let keys: Vec<AttemptKey> = pages
                 .by_attempt
                 .keys()
-                .filter(|key| key.run_id == *run_id)
+                .filter(|key| key.matches_run(run_id))
                 .cloned()
                 .collect();
             for key in keys {
@@ -385,7 +390,7 @@ impl Served {
             let stray_owners: Vec<PageId> = pages
                 .own_browser_owners
                 .iter()
-                .filter(|(_, key)| key.run_id == *run_id)
+                .filter(|(_, key)| key.matches_run(run_id))
                 .map(|(page_id, _)| page_id.clone())
                 .collect();
             for page_id in stray_owners {
@@ -635,23 +640,19 @@ impl Served {
         true
     }
 
-    /// Starts replaying the plan of `page_id` for `document` when at least one
-    /// wait is armed on it.
-    fn start_replay(
+    /// Reads the stored or capped body of a kept response on a
+    /// `discovered_api` page for `response.body`.
+    fn replayed_kept_body(
         &self,
         page_id: &PageId,
-        document: &Url,
-    ) -> Option<crate::discovered_api::Replay> {
-        lock(&self.pages)
+        request_id: &str,
+        run: &Arc<BrowserRun>,
+    ) -> Option<crate::kept_responses::KeptBodyFuture> {
+        let kept = lock(&self.pages)
             .replays
             .get(page_id)
-            .filter(|replaying| {
-                replaying
-                    .waiters
-                    .iter()
-                    .any(|waiter| !waiter.answer.is_closed())
-            })
-            .map(|replaying| replaying.plan.replay(document))
+            .and_then(|replaying| replaying.kept.clone())?;
+        kept.body(request_id, run)
     }
 
     /// Whether a wait is armed on the served page `page_id`.
@@ -664,6 +665,19 @@ impl Served {
                     .waiters
                     .iter()
                     .any(|waiter| !waiter.answer.is_closed())
+            })
+    }
+
+    /// Whether any live armed waiter on `page_id` matches `url`.
+    fn matches_waiter(&self, page_id: &PageId, url: &str) -> bool {
+        lock(&self.pages)
+            .replays
+            .get(page_id)
+            .is_some_and(|replaying| {
+                replaying
+                    .waiters
+                    .iter()
+                    .any(|waiter| !waiter.answer.is_closed() && waiter.pattern.matches(url))
             })
     }
 
@@ -688,67 +702,162 @@ impl Served {
     }
 }
 
-/// Key identifying one live crawl attempt in [`FetchTiers`].
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct AttemptKey {
-    run_id: RunId,
-    crawl_request_id: String,
+/// Borrowed lookup view for [`AttemptKey`] so read-path `BTreeMap` lookups
+/// allocate zero `String`s on Shared paths F1 and C7 (STYLE.md).
+pub(super) trait AttemptKeyLookup {
+    fn key_parts(&self) -> (&str, &str, u64);
+}
+
+impl PartialEq for dyn AttemptKeyLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn AttemptKeyLookup + '_ {}
+
+impl PartialOrd for dyn AttemptKeyLookup + '_ {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for dyn AttemptKeyLookup + '_ {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key_parts().cmp(&other.key_parts())
+    }
+}
+
+/// Borrowed attempt key used for zero-allocation lookups against
+/// `BTreeMap<AttemptKey, _>`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BorrowedAttemptKey<'a> {
+    run_id: &'a str,
+    crawl_request_id: &'a str,
     lease_epoch: u64,
+}
+
+impl<'a> BorrowedAttemptKey<'a> {
+    pub(super) fn from_hand_over(hand_over: &'a HandOver) -> Self {
+        Self {
+            run_id: hand_over.run().identity.id().as_str(),
+            crawl_request_id: hand_over.crawl_request.as_str(),
+            lease_epoch: hand_over.lease_epoch,
+        }
+    }
+
+    fn from_attempt(run_id: &'a RunId, attempt: &'a PageAttempt) -> Self {
+        Self {
+            run_id: run_id.as_str(),
+            crawl_request_id: attempt.crawl_request_id.as_str(),
+            lease_epoch: attempt.lease_epoch,
+        }
+    }
+
+    pub(super) fn as_lookup(&self) -> &(dyn AttemptKeyLookup + 'a) {
+        self
+    }
+}
+
+impl AttemptKeyLookup for BorrowedAttemptKey<'_> {
+    fn key_parts(&self) -> (&str, &str, u64) {
+        (self.run_id, self.crawl_request_id, self.lease_epoch)
+    }
+}
+
+/// Key identifying one live crawl attempt in [`FetchTiers`].
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct AttemptKey {
+    run_id: Arc<str>,
+    crawl_request_id: Arc<str>,
+    lease_epoch: u64,
+}
+
+impl Clone for AttemptKey {
+    fn clone(&self) -> Self {
+        Self {
+            run_id: Arc::clone(&self.run_id),
+            crawl_request_id: Arc::clone(&self.crawl_request_id),
+            lease_epoch: self.lease_epoch,
+        }
+    }
 }
 
 impl AttemptKey {
     pub(super) fn from_hand_over(hand_over: &HandOver) -> Self {
         Self {
-            run_id: hand_over.run().identity.id().clone(),
-            crawl_request_id: hand_over.crawl_request.clone(),
+            run_id: Arc::from(hand_over.run().identity.id().as_str()),
+            crawl_request_id: Arc::from(hand_over.crawl_request.as_str()),
             lease_epoch: hand_over.lease_epoch,
         }
     }
 
-    fn from_attempt(run_id: &RunId, attempt: &PageAttempt) -> Self {
-        Self {
-            run_id: run_id.clone(),
-            crawl_request_id: attempt.crawl_request_id.clone(),
-            lease_epoch: attempt.lease_epoch,
-        }
+    fn matches_run(&self, run_id: &RunId) -> bool {
+        self.run_id.as_ref() == run_id.as_str()
+    }
+}
+
+impl AttemptKeyLookup for AttemptKey {
+    fn key_parts(&self) -> (&str, &str, u64) {
+        (&self.run_id, &self.crawl_request_id, self.lease_epoch)
+    }
+}
+
+impl<'a> Borrow<dyn AttemptKeyLookup + 'a> for AttemptKey {
+    fn borrow(&self) -> &(dyn AttemptKeyLookup + 'a) {
+        self
     }
 }
 
 /// Live hand-over state for one crawl attempt.
 struct AttemptEntry {
     hand_over: Arc<HandOver>,
-    /// Active hand-over during `open_browser_session` or `browser_opening`,
-    /// carrying any fresh per-navigation `KeptResponses`.
-    own_hand_over: Option<Arc<HandOver>>,
+    /// Monotonic token counter for active [`OwnOpening`] guards on this attempt.
+    next_own_token: u64,
+    /// Active hand-overs during `open_browser_session` or `browser_opening`,
+    /// keyed by monotonic token so out-of-order drops during a tier race plus
+    /// escalation never clear a newer opening's `own_hand_over`.
+    own_hand_overs: Vec<(u64, Arc<HandOver>)>,
 }
 
-/// Scoped guard setting `own_hand_over` for one attempt while its own browser
-/// session or crawl page opens.
+/// Scoped guard registering an active `own_hand_over` for one attempt while its
+/// own browser session or crawl page opens.
 struct OwnOpening {
     served: Arc<Served>,
-    key: AttemptKey,
-    previous: Option<Arc<HandOver>>,
+    entry: Option<(AttemptKey, u64)>,
 }
 
 impl OwnOpening {
-    fn enter(served: &Arc<Served>, key: AttemptKey, hand_over: Arc<HandOver>) -> Self {
-        let previous = lock(&served.handed)
-            .get_mut(&key)
-            .and_then(|entry| entry.own_hand_over.replace(hand_over));
+    fn enter(
+        served: &Arc<Served>,
+        lookup: BorrowedAttemptKey<'_>,
+        hand_over: Arc<HandOver>,
+    ) -> Self {
+        let mut handed = lock(&served.handed);
+        let key = handed
+            .get_key_value(lookup.as_lookup())
+            .map(|(key, _)| key.clone());
+        let entry = key.and_then(|key| {
+            let slot = handed.get_mut(&key)?;
+            let token = slot.next_own_token;
+            slot.next_own_token += 1;
+            slot.own_hand_overs.push((token, hand_over));
+            Some((key, token))
+        });
         Self {
             served: Arc::clone(served),
-            key,
-            previous,
+            entry,
         }
     }
 }
 
 impl Drop for OwnOpening {
     fn drop(&mut self) {
-        if let Some(mut handed) = self.served.handed.lock_on_drop()
-            && let Some(entry) = handed.get_mut(&self.key)
+        if let Some((key, token)) = self.entry.take()
+            && let Some(mut handed) = self.served.handed.lock_on_drop()
+            && let Some(entry) = handed.get_mut(&key)
         {
-            entry.own_hand_over = self.previous.take();
+            entry.own_hand_overs.retain(|(active, _)| *active != token);
         }
     }
 }
@@ -783,20 +892,54 @@ pub struct AttemptPages {
     attempt_bytes: AttemptBytes,
 }
 
+/// RAII guard returned by [`AttemptPages::scoped_hand_over`] that restores the
+/// attempt's previous [`HandOver`] when dropped (safe on cancellation or panic
+/// unwinding, ADR 0148).
+#[must_use = "the attempt's previous hand-over is restored when this is dropped"]
+pub struct HandOverScope {
+    served: Arc<Served>,
+    key: AttemptKey,
+    previous: Option<Arc<HandOver>>,
+}
+
+impl Drop for HandOverScope {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take()
+            && let Some(mut handed) = self.served.handed.lock_on_drop()
+            && let Some(entry) = handed.get_mut(&self.key)
+        {
+            entry.hand_over = previous;
+        }
+    }
+}
+
 impl AttemptPages {
     /// Updates the attempt's live [`HandOver`] (for example, once
-    /// `before_request` Hooks add secret headers or sampling attaches
-    /// `capture`).
+    /// `before_request` Hooks add secret headers).
     pub fn update_hand_over(&self, hand_over: Arc<HandOver>) {
         if let Some(entry) = lock(&self.served.handed).get_mut(&self.key) {
             entry.hand_over = hand_over;
+        }
+    }
+
+    /// Replaces the attempt's live [`HandOver`] for the lifetime of the
+    /// returned guard (for example, attaching a browser-sample `Capture`),
+    /// restoring the previous [`HandOver`] on exit, cancellation, or panic.
+    pub fn scoped_hand_over(&self, hand_over: Arc<HandOver>) -> HandOverScope {
+        let previous = lock(&self.served.handed)
+            .get_mut(&self.key)
+            .map(|entry| std::mem::replace(&mut entry.hand_over, hand_over));
+        HandOverScope {
+            served: Arc::clone(&self.served),
+            key: self.key.clone(),
+            previous,
         }
     }
 }
 
 impl Drop for AttemptPages {
     fn drop(&mut self) {
-        self.served.reclaim_attempt(&self.key, Some(&self.run));
+        self.served.reclaim_attempt(&self.key, &self.run);
         self.attempt_bytes.release_all();
     }
 }
@@ -892,11 +1035,14 @@ impl Pages {
     }
 }
 
-/// The calls a `discovered_api` page replays, and the waits armed for
-/// them.
+/// The calls a `discovered_api` page replays, the waits armed for them, its
+/// kept-responses collector (when `fetch.kept_responses.urls` is set) and its
+/// current document's replay cursor.
 struct Replaying {
     plan: Plan,
     waiters: Vec<Waiter>,
+    kept: Option<crate::kept_responses::KeptResponses>,
+    cursor: Arc<crate::sync::AsyncMutex<calls::replayed::ReplayCursor>>,
 }
 
 /// A `page.wait_for_response` armed on a `discovered_api` page: answered
@@ -1672,7 +1818,8 @@ impl FetchTiers {
             key.clone(),
             AttemptEntry {
                 hand_over,
-                own_hand_over: None,
+                next_own_token: 0,
+                own_hand_overs: Vec::new(),
             },
         );
         lock(&self.served.pages)
@@ -2343,8 +2490,8 @@ impl FetchTiers {
         if let Some(guard) = body_guard {
             pages.pending_bytes.insert(page_id.clone(), guard);
         }
-        let key = AttemptKey::from_hand_over(hand_over);
-        if let Some(owned) = pages.by_attempt.get_mut(&key) {
+        let lookup = BorrowedAttemptKey::from_hand_over(hand_over);
+        if let Some(owned) = pages.by_attempt.get_mut(lookup.as_lookup()) {
             owned.served.insert(page_id.clone());
         }
         Ok(page_id)
@@ -2470,8 +2617,11 @@ impl FetchTiers {
                         _permit: permit,
                     },
                 );
-                let key = AttemptKey::from_hand_over(hand_over);
-                if let Some(owned) = lock(&self.served.pages).by_attempt.get_mut(&key) {
+                let lookup = BorrowedAttemptKey::from_hand_over(hand_over);
+                if let Some(owned) = lock(&self.served.pages)
+                    .by_attempt
+                    .get_mut(lookup.as_lookup())
+                {
                     owned.light.insert(page_id.clone());
                 }
                 Ok((page_id, navigated))
@@ -3063,18 +3213,39 @@ impl FetchTiers {
 
     /// Has the served page `page_id`, on `discovered_api`, replay the
     /// calls of `plan`, its Label's, for the documents its navigations
-    /// reach (ADR 0020).
+    /// reach (ADRs 0020 and 0110).
     pub fn replay_on(&self, page_id: &PageId, plan: Plan) {
         let mut pages = lock(&self.served.pages);
-        if pages.open.contains_key(page_id) {
-            pages.replays.insert(
-                page_id.clone(),
-                Replaying {
-                    plan,
-                    waiters: Vec::new(),
-                },
+        let Some(page) = pages.open.get(page_id) else {
+            return;
+        };
+        let kept = page.hand_over.kept_config.as_ref().map(|config| {
+            let kept = crate::kept_responses::KeptResponses::new(
+                page.hand_over.crawl_request.clone(),
+                config.clone(),
+                Some(goodfetch_engine::run_trace::RequestLog::new(
+                    &page.hand_over.run().trace,
+                )),
             );
-        }
+            kept.bind_page(page_id);
+            kept
+        });
+        let initial = Url::parse(&page.document.url)
+            .ok()
+            .map(|document| plan.replay(&document));
+        let cursor = Arc::new(crate::sync::AsyncMutex::owned(
+            calls::replayed::ReplayCursor::new(initial),
+            page.hand_over.run().identity.owner().state_owner(),
+        ));
+        pages.replays.insert(
+            page_id.clone(),
+            Replaying {
+                plan,
+                waiters: Vec::new(),
+                kept,
+                cursor,
+            },
+        );
     }
 
     /// Opens Collie's page on the browser tier for a handler of the live
@@ -3118,8 +3289,8 @@ impl FetchTiers {
     ) -> Result<(), CallError> {
         let run_id = hand_over.run().identity.id();
         let attempt = hand_over.attempt();
-        let key = AttemptKey::from_hand_over(hand_over);
-        let _opening = OwnOpening::enter(&self.served, key, Arc::clone(hand_over));
+        let lookup = BorrowedAttemptKey::from_hand_over(hand_over);
+        let _opening = OwnOpening::enter(&self.served, lookup, Arc::clone(hand_over));
         match self.served.browser.get() {
             Some(pages) => {
                 pages
@@ -3278,8 +3449,8 @@ impl FetchTiers {
         );
         let run_id = hand_over.run().identity.id();
         let attempt = hand_over.attempt();
-        let key = AttemptKey::from_hand_over(&hand_over);
-        let _opening = OwnOpening::enter(&self.served, key.clone(), Arc::clone(&hand_over));
+        let lookup = BorrowedAttemptKey::from_hand_over(&hand_over);
+        let _opening = OwnOpening::enter(&self.served, lookup, Arc::clone(&hand_over));
         let own = OwnFetch {
             url: &request.url,
             method: request.method.as_str(),
@@ -3299,7 +3470,13 @@ impl FetchTiers {
         }
         {
             let mut pages = lock(&self.served.pages);
-            if let Some(owned) = pages.by_attempt.get_mut(&key) {
+            let owner_key = pages
+                .by_attempt
+                .get_key_value(lookup.as_lookup())
+                .map(|(key, _)| key.clone());
+            if let (Some(key), Some(owned)) =
+                (owner_key, pages.by_attempt.get_mut(lookup.as_lookup()))
+            {
                 owned.own_browser.insert(opened.0.clone());
                 if let Some(kept) = &hand_over.kept_responses {
                     owned.browser.insert(opened.0.clone());
@@ -3534,6 +3711,60 @@ impl FetchTiers {
         self.served.unserved(page_id, call, false)
     }
 
+    /// As [`Self::unserved_call`], for a wait no replayed call answered.
+    pub fn unserved_wait(&self, page_id: &PageId, call: &'static str) -> CallError {
+        self.served.unserved(page_id, call, true)
+    }
+
+    /// Answers `crawl_request.kept_response` on the `discovered_api` page
+    /// `page_id` from its replayed calls (ADRs 0093 and 0110).
+    ///
+    /// # Errors
+    ///
+    /// `egress_refused` when a replayed call violates the Run's egress policy,
+    /// `response_limit_exceeded` when a replayed JSON body nests past
+    /// `network.max_json_depth`, `attempt_ended` (`escalated`) under `auto` or
+    /// `browser_required` under a forced tier when no replayed call matches
+    /// `pattern`, or `closed` once the page closes.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe: dropping the future stops waiting; any call already
+    /// replayed remains kept in the page's collector for later reads, and any
+    /// in-flight call is retried on the next read without skipping the rest of
+    /// its series.
+    pub async fn replayed_kept_response(
+        &self,
+        page_id: &PageId,
+        pattern: &goodfetch_page::url_pattern::UrlPattern,
+    ) -> Result<PageResponse, CallError> {
+        calls::replayed::kept_response(&self.served, page_id, pattern).await
+    }
+
+    /// Answers `crawl_request.kept_responses` on the `discovered_api` page
+    /// `page_id` from its replayed calls (ADRs 0093 and 0110).
+    ///
+    /// # Errors
+    ///
+    /// `egress_refused`, `response_limit_exceeded`, `attempt_ended`
+    /// (`escalated`) under `auto` or `browser_required` under a forced tier
+    /// when replay breaks or keeps no matching call, or `closed` once the page
+    /// closes.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe: dropping the future stops stepping the replay cursor;
+    /// calls already replayed remain kept in the page's collector, and any
+    /// in-flight call is retried on the next read without skipping the rest of
+    /// its series.
+    pub async fn replayed_kept_responses(
+        &self,
+        page_id: &PageId,
+        filter: Option<&goodfetch_page::url_pattern::UrlPattern>,
+    ) -> Result<Vec<PageResponse>, CallError> {
+        calls::replayed::kept_responses(&self.served, page_id, filter).await
+    }
+
     /// The served page `page_id`, while it is open.
     fn served_page(&self, page_id: &PageId) -> Option<Arc<ServedPage>> {
         self.served.served_page(page_id)
@@ -3548,10 +3779,10 @@ impl FetchTiers {
         attempt: &PageAttempt,
         own: bool,
     ) -> Option<Arc<HandOver>> {
-        let key = AttemptKey::from_attempt(run, attempt);
+        let lookup = BorrowedAttemptKey::from_attempt(run, attempt);
         let handed = lock(&self.served.handed);
-        let entry = handed.get(&key)?;
-        if own && let Some(own_hand_over) = &entry.own_hand_over {
+        let entry = handed.get(lookup.as_lookup())?;
+        if own && let Some((_, own_hand_over)) = entry.own_hand_overs.last() {
             return Some(Arc::clone(own_hand_over));
         }
         Some(Arc::clone(&entry.hand_over))

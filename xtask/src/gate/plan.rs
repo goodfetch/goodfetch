@@ -72,7 +72,7 @@ const fn read_by(path: &'static str, steps: &'static [Step]) -> Narrowed {
 /// recipe or script names such a file with a root-relative path. A step that
 /// reads one any other way, by a sibling's relative path or from xtask's code,
 /// is out of the guard's sight, so naming a folder here rests on what it holds.
-const NARROWED: [Narrowed; 42] = [
+const NARROWED: [Narrowed; 44] = [
     // xtask's own tests, with their fixtures. `just linux` runs some of them
     // on a host that is not Linux (ci/linux.sh).
     Narrowed {
@@ -94,6 +94,7 @@ const NARROWED: [Narrowed; 42] = [
     read_by(
         "ci/container.sh",
         &[
+            Step::CrossCompile,
             Step::Perf,
             Step::Counts,
             Step::Linux,
@@ -105,11 +106,13 @@ const NARROWED: [Narrowed; 42] = [
     read_by("ci/miri.toml", &[Step::Miri]),
     read_by("ci/loom.toml", &[Step::Loom]),
     read_by("ci/windows.sh", &[Step::Windows]),
-    read_by("ci/windows", &[Step::Windows]),
+    read_by("ci/windows", &[Step::CrossCompile, Step::Windows]),
+    read_by("ci/cross-compile.sh", &[Step::CrossCompile]),
     // What only the checks every run on another tree reruns read.
     read_by("ci/gitleaks.toml", &[]),
     read_by("ci/commit-leaks.sh", &[]),
     read_by("ci/commit-messages.toml", &[]),
+    read_by("ci/known-failures.toml", &[]),
     read_by("ci/audit.sh", &[]),
     read_by("ci/advisories.toml", &[]),
     read_by("ci/feature-combinations.sh", &[]),

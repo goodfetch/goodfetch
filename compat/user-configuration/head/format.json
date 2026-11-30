@@ -977,6 +977,13 @@
               "read_only": {
                 "description": "Whether a Run's Chromium launches only read the Browser cache: `false` by default. When on, a build with its pinned digest is launched with no use recorded, a build of the wrong digest is refused with `browser_not_installed` and left in place, and a missing build is never downloaded: `artifact_unavailable_offline` under `egress.offline`, `browser_not_installed` otherwise. The engine then writes no file of its own in the cache, its write check's included; the browser still writes in its build's files as it does at every launch. Each Product's testing kit turns it on, so a test leaves the caller's cache as it found it.",
                 "type": "boolean"
+              },
+              "verify": {
+                "description": "When a launch digests a held build's files in the Browser cache: `changed` by default, which walks the build's files and digests again only when a file's size, modification time, change time or identity differs from the last verified digest, a file was added or removed, or the digest record is missing or unreadable; `every_launch` digests every file at every launch. Set in user configuration or an Operator policy only.",
+                "enum": [
+                  "changed",
+                  "every_launch"
+                ]
               }
             },
             "type": "object"

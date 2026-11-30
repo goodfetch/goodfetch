@@ -699,6 +699,14 @@ impl Replay {
         self.end_series();
     }
 
+    /// Whether a failed or non-JSON answer to the call most recently handed
+    /// out ends its series cleanly rather than breaking the replay: true
+    /// after the first call of a page-number series, which probes `page + 1`
+    /// until the site answers empty or non-2xx (ADR 0020).
+    pub(crate) fn can_end_on_failure(&self) -> bool {
+        self.calls > 1 && matches!(self.series.get(self.at), Some(Series::PageNumber { .. }))
+    }
+
     fn end_series(&mut self) {
         self.at += 1;
         self.asked = None;

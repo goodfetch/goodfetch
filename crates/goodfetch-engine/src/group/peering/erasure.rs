@@ -169,7 +169,7 @@ impl Peering {
                 }
                 ErasureTarget::SavedIdentity { name } => {
                     cache
-                        .forget_saved_identity(name)
+                        .forget_saved_identity(name, None)
                         .await
                         .map_err(|error| internal(&error))?;
                 }

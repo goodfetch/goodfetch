@@ -2292,7 +2292,13 @@ fn a_page_opened_without_attempt_during_a_handler_has_no_gate_or_lease_check() {
     // Finish the handler so its attempt ends and releases its lease, while the
     // Run stays alive under `keep_alive: true`.
     engine.send(&json!({ "jsonrpc": "2.0", "id": handle_id, "result": {} }));
-    let stale_open = wait_until_attempt_rejected(&mut engine, "attempt-pair", &attempt);
+    wait_until_attempt_finished(&mut engine, "attempt-pair");
+    let stale_open = engine.call(
+        "stale-open",
+        "run.new_page",
+        &json!({ "run_id": "attempt-pair", "attempt": attempt }),
+        &mut |_| None,
+    );
 
     // After the attempt ends: the handler page's navigation is withheld by its
     // Lease check (`attempt_ended`), while the program page still navigates.
@@ -2350,17 +2356,29 @@ fn open_page_id(engine: &mut Attached, id: &str, params: &Value) -> String {
         .to_owned()
 }
 
-fn wait_until_attempt_rejected(engine: &mut Attached, run_id: &str, attempt: &Value) -> Value {
-    loop {
-        let reply = engine.call(
-            "stale-open",
-            "run.new_page",
-            &json!({ "run_id": run_id, "attempt": attempt }),
+fn wait_until_attempt_finished(engine: &mut Attached, run_id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for poll in 0.. {
+        let id = format!("attempt-ended-progress-{poll}");
+        let progress = engine.call(
+            &id,
+            "run.progress",
+            &json!({ "run_id": run_id }),
             &mut |_| None,
         );
-        if reply.get("error").is_some() {
-            return reply;
+        let in_flight = progress["result"]["in_flight"]
+            .as_array()
+            .map_or(0, Vec::len);
+        let succeeded = progress["result"]["requests"]["succeeded"]
+            .as_u64()
+            .unwrap_or(0);
+        if in_flight == 0 && succeeded >= 1 {
+            return;
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            Instant::now() < deadline,
+            "attempt did not finish within 10 s: {progress}"
+        );
+        std::thread::sleep(PROGRESS_POLL);
     }
 }

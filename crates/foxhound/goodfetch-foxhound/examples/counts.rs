@@ -209,8 +209,8 @@ use goodfetch_test_support::callgrind;
 use plants::{Counted as PlantOn, politeness_plant, run_state_plant};
 use scenarios::{
     AfterStart, BARRIER_CALLS, Escalation, Frontier, Handler, Navigation, Options, Origins, PAGES,
-    Plant, TierMode, body_bytes, crawl_with, entries, page_analysis_plant, run_trace_plant,
-    tier_choices_chosen,
+    Plant, TierMode, body_bytes, committed_key_values, crawl_with, entries, page_analysis_plant,
+    run_trace_plant, tier_choices_chosen,
 };
 use serde_json::{Map, Value, json};
 
@@ -415,12 +415,19 @@ const BESIDE_CELL: &str = "document_tier_handler_beside";
 /// [`HANDLED_CELL`] does, 1 over its pages (issue 2713).
 const XPATH_CELL: &str = "document_tier_xpath_read";
 
+/// The handler's cell whose handler stages a `key_value_store.set` per
+/// attempt, reads back its own staged value, and reads an untouched key
+/// through the run file's read-only connections, holding `F2.transactions`,
+/// `F2.prepares`, `F2.writer_reads`, `F2.batches`, and `F2.page_waits` with
+/// Key-value writes in B1 (issue 2386, moved from 791).
+const KEY_VALUE_WRITES_CELL: &str = "key_value_writes";
+
 /// The handler that serves the pages of the handler's cell `cell`.
 fn handler_of(cell: &Cell) -> Handler {
-    if cell.name == XPATH_CELL {
-        Handler::XpathRead
-    } else {
-        Handler::Waits
+    match cell.name {
+        XPATH_CELL => Handler::XpathRead,
+        KEY_VALUE_WRITES_CELL => Handler::KeyValueWrites,
+        _ => Handler::Waits,
     }
 }
 
@@ -965,9 +972,10 @@ fn beside() -> Cell {
     }
 }
 
-/// A handler's cell `name` at the default settings: [`HANDLED_CELL`], or
+/// A handler's cell `name` at the default settings: [`HANDLED_CELL`],
 /// [`XPATH_CELL`], whose handler reads each page's heading by an `XPath`
-/// locator.
+/// locator, or [`KEY_VALUE_WRITES_CELL`], whose handler stages and reads
+/// Key-value writes per attempt.
 fn handled(name: &'static str) -> Cell {
     Cell {
         name,
@@ -1147,6 +1155,7 @@ fn cells() -> Vec<Cell> {
         handled(HANDLED_CELL),
         beside(),
         handled(XPATH_CELL),
+        handled(KEY_VALUE_WRITES_CELL),
         Cell {
             name: "scope_globs_off",
             settings: json!({}),
@@ -1425,6 +1434,14 @@ fn crawl(
         assert!(
             sampled > 0 && compared > 0 && forced == 0,
             "auto_tier must let the engine choose tiers (sampled={sampled}, compared={compared}, forced={forced})"
+        );
+    }
+    if cell.name == KEY_VALUE_WRITES_CELL {
+        let committed = committed_key_values(home.path());
+        let expected = usize::try_from(crawled.handled).expect("invariant: a dozen pages");
+        assert_eq!(
+            committed, expected,
+            "key_value_writes must commit every attempt's staged Key-value write"
         );
     }
     Crawl {

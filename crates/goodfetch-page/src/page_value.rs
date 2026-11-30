@@ -121,15 +121,6 @@ impl<'a> PageOpening<'a> {
             None => Self::Program,
         }
     }
-
-    /// The attempt named by this opening, if any.
-    #[must_use]
-    pub fn attempt(self) -> Option<&'a PageAttempt> {
-        match self {
-            Self::Program => None,
-            Self::Handler(attempt) | Self::Own(attempt) => Some(attempt),
-        }
-    }
 }
 
 /// A crawl request's own document fetch, which the first navigation of

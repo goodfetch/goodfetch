@@ -130,7 +130,7 @@ pub(crate) fn unpack(checkpoint: &Connection, folder: &Path) -> Result<(), Carry
         }
         partial.as_file().sync_all()?;
         partial.persist(&target).map_err(|error| error.error)?;
-        sync_folder(files);
+        sync_folder(files)?;
     }
     Ok(())
 }

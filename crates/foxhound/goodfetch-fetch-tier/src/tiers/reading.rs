@@ -28,7 +28,7 @@ use goodfetch_page::BrowserRun;
 use goodfetch_page::page_value::{DocumentReader, ReadDocument, Reading};
 use url::Url;
 
-use super::{AttemptKey, Served, lock};
+use super::{BorrowedAttemptKey, Served, lock};
 use crate::chain::{self, Stop};
 use crate::charset::{self, Read, Source};
 use crate::content_types::{Accepts, declared, is_document, typed};
@@ -86,9 +86,9 @@ impl BrowserReader {
     /// Changes what the page `document` is on learned, as `change` says, while
     /// its owning attempt is still live.
     fn learn(&self, document: &ReadDocument<'_>, change: impl FnOnce(&mut BrowserRead)) {
-        let key = AttemptKey::from_hand_over(&self.hand_over);
+        let lookup = BorrowedAttemptKey::from_hand_over(&self.hand_over);
         let mut pages = lock(&self.served.pages);
-        let Some(owned) = pages.by_attempt.get_mut(&key) else {
+        let Some(owned) = pages.by_attempt.get_mut(lookup.as_lookup()) else {
             return;
         };
         owned.browser.insert(document.page_id.clone());
@@ -102,9 +102,9 @@ impl BrowserReader {
             .hand_over
             .attempt_bytes
             .body_fetched(u64::try_from(body.len()).unwrap_or(u64::MAX));
-        let key = AttemptKey::from_hand_over(&self.hand_over);
+        let lookup = BorrowedAttemptKey::from_hand_over(&self.hand_over);
         let mut pages = lock(&self.served.pages);
-        if let Some(owned) = pages.by_attempt.get_mut(&key) {
+        if let Some(owned) = pages.by_attempt.get_mut(lookup.as_lookup()) {
             owned.browser.insert(document.page_id.clone());
             let read = pages.browser.entry(document.page_id.clone()).or_default();
             read.not_document = None;

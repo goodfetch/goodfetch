@@ -2872,13 +2872,13 @@ impl On<'_> {
             return ended(answer);
         }
         let (request, base_hand_over) = self.effective_request(self.hand_over).await;
-        let hand_over = match capture {
+        let (hand_over, _capture_scope) = match capture {
             Some(capture) => {
                 let updated = Arc::new(base_hand_over.capturing(capture.clone()));
-                self.attempt_pages.update_hand_over(Arc::clone(&updated));
-                updated
+                let scope = self.attempt_pages.scoped_hand_over(Arc::clone(&updated));
+                (updated, Some(scope))
             }
-            None => base_hand_over,
+            None => (base_hand_over, None),
         };
         let (page_id, navigated) = match self
             .open_browser_page(tiers, &hand_over, &request, filter_lists_off)

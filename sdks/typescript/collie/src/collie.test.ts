@@ -290,12 +290,12 @@ function cappingEngine(
   timeouts: readonly unknown[] = [],
 ): {
   transport: { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> };
-  calls: { readonly id: unknown; readonly method: unknown }[];
+  calls: { readonly id: unknown; readonly method: unknown; readonly params: unknown }[];
   answer(id: unknown, result: unknown): void;
 } {
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
-  const calls: { readonly id: unknown; readonly method: unknown }[] = [];
+  const calls: { readonly id: unknown; readonly method: unknown; readonly params: unknown }[] = [];
   let replies: ReadableStreamDefaultController<Uint8Array> | undefined;
   const reply = (id: unknown, result: unknown): void =>
     replies?.enqueue(encoder.encode(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`));
@@ -323,7 +323,8 @@ function cappingEngine(
             timeouts,
           });
         } else {
-          calls.push({ id: message.id, method });
+          const params = "params" in message ? message.params : undefined;
+          calls.push({ id: message.id, method, params });
         }
       }
     },
@@ -442,7 +443,9 @@ describe("a Connection whose engine caps its calls in flight", () => {
       expect(engine.calls.map((call) => call.method)).toEqual(["run.start", "run.list"]);
     },
   );
+});
 
+describe("handler pages", () => {
   test("attaches the attempt pair to session.new_page opened from a handler page's session", async () => {
     const engine = cappingEngine(4, []);
     const collie = await connectOver(engine.transport);

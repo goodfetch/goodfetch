@@ -269,6 +269,29 @@ pub(crate) enum Command {
     /// the listed tests: each runner's name and its arguments in their
     /// order, `{"nextest": ["--", "--skip", "<test>"], "vitest": [], …}`.
     Exclude,
+    /// Produces a validated `[[test]]` quarantine entry linked to a
+    /// `flaky-test` issue using captured flake evidence (spec #4186, #4204),
+    /// optionally appending it directly to `quarantine.toml`.
+    Triage {
+        /// Runner owning the flaky test (`nextest`, `vitest`, `playwright`, `pytest`).
+        #[arg(long, value_enum)]
+        runner: Runner,
+        /// Test ID as the runner names it.
+        #[arg(long)]
+        id: String,
+        /// Open `flaky-test` GitHub issue number tracking the flake.
+        #[arg(long)]
+        issue: NonZeroU64,
+        /// Quarantine date (`YYYY-MM-DD`); defaults to today (UTC).
+        #[arg(long)]
+        date: Option<String>,
+        /// Optional flake-check pass/fail split and seed evidence to record as a comment.
+        #[arg(long)]
+        evidence: Option<String>,
+        /// Append the validated entry directly to `quarantine.toml`.
+        #[arg(long)]
+        write: bool,
+    },
 }
 
 pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCode> {
@@ -293,5 +316,99 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             );
             Ok(ExitCode::SUCCESS)
         }
+        Command::Triage {
+            runner,
+            id,
+            issue,
+            date,
+            evidence,
+            write,
+        } => {
+            let rendered =
+                render_triage_entry(runner, &id, issue, date.as_deref(), evidence.as_deref())?;
+            if write {
+                append_triage_entry(root, runner, &id, &rendered)?;
+                output::line(&format!(
+                    "appended validated quarantine entry for `{id}` ({}, issue #{issue}) to {LIST}",
+                    runner.name()
+                ));
+            } else {
+                output::line(rendered.trim_end());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
     }
+}
+
+/// Renders and validates a `quarantine.toml` `[[test]]` block linked to a
+/// `flaky-test` issue (#4204).
+fn render_triage_entry(
+    runner: Runner,
+    id: &str,
+    issue: NonZeroU64,
+    date: Option<&str>,
+    evidence: Option<&str>,
+) -> Result<String> {
+    let validated_id = TestId::parse(runner, id)?;
+    let day = match date {
+        Some(raw) => {
+            let parsed: jiff::civil::Date = raw
+                .trim()
+                .parse()
+                .with_context(|| format!("invalid date `{raw}`; expected YYYY-MM-DD"))?;
+            parsed.to_string()
+        }
+        None => jiff::Timestamp::now()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .date()
+            .to_string(),
+    };
+    let escaped_id = serde_json::to_string(validated_id.as_str())?;
+    let mut block = String::new();
+    if let Some(ev) = evidence
+        && !ev.trim().is_empty()
+    {
+        for line in ev.trim().lines() {
+            block.push_str("# Flake evidence: ");
+            block.push_str(line.trim());
+            block.push('\n');
+        }
+    }
+    let _ = std::fmt::Write::write_fmt(
+        &mut block,
+        format_args!(
+            "[[test]]\nrunner = \"{}\"\nid = {escaped_id}\nissue = {issue}\ndate = {day}\n",
+            runner.name()
+        ),
+    );
+    // Prove the emitted block parses cleanly under the canonical quarantine schema.
+    parse(&block).context("validating generated quarantine.toml entry")?;
+    Ok(block)
+}
+
+fn append_triage_entry(root: &Path, runner: Runner, id: &str, block: &str) -> Result<()> {
+    let path = root.join(LIST);
+    let existing = if path.exists() {
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?
+    } else {
+        String::new()
+    };
+    let entries = parse(&existing).with_context(|| format!("parsing {}", path.display()))?;
+    if entries
+        .iter()
+        .any(|entry| entry.runner == runner && entry.test.as_str() == id)
+    {
+        bail!("{LIST} already holds `{id}` ({})", runner.name());
+    }
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    if !updated.is_empty() {
+        updated.push('\n');
+    }
+    updated.push_str(block);
+    parse(&updated).context("validating updated quarantine.toml")?;
+    std::fs::write(&path, updated).with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
 }

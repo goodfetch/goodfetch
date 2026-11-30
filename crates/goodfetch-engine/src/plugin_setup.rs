@@ -394,7 +394,8 @@ fn write_atomic(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), CallError> {
         .map_err(|error| write_error(dest, &error, "syncing verified file"))?;
     temp.persist(dest)
         .map_err(|error| write_error(dest, &error.error, "installing verified file"))?;
-    crate::durable::sync_folder(parent);
+    crate::durable::sync_folder(parent)
+        .map_err(|error| write_error(parent, &error, "syncing installation folder"))?;
     Ok(())
 }
 

@@ -76,6 +76,18 @@ use crate::document_request::{DocumentRequest, Unread};
 pub use crate::kept_tree::{KeptFrom, KeptTree};
 use crate::url_pattern::UrlPattern;
 
+/// Whether [`BrowserPages::read`] attaches the main frame's active
+/// live-hiding cosmetic selectors to its `argument` object as `"cosmetic"`
+/// (ADR 0047).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CosmeticSelectors {
+    /// Do not read or attach cosmetic selectors.
+    Omit,
+    /// Attach the main frame's applied cosmetic selectors as
+    /// `argument.cosmetic` (empty array without live hiding).
+    Include,
+}
+
 /// A boxed future of [`BrowserPages`]'s.
 pub type Opening<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -423,11 +435,13 @@ pub trait BrowserPages: Send + Sync {
 
     /// Calls the page function `function`, a JavaScript function's source,
     /// in the guard's isolated world of the main frame of the page
-    /// `page_id` (ADR 0019), with `argument`, an object whose `cosmetic` the
-    /// engine sets to the selectors of the cosmetic rules the page's live
-    /// hiding applies now (ADR 0047), none without live hiding; answers its
-    /// value, none when its document went or the function threw. A failure
-    /// raises the code of the operation `operation`.
+    /// `page_id` (ADR 0019), with `argument`; when `cosmetic` is
+    /// [`CosmeticSelectors::Include`] and `argument` is an object, the engine
+    /// sets `cosmetic` to the selectors of the cosmetic rules the page's live
+    /// hiding applies now (ADR 0047), empty without live hiding, and when
+    /// [`CosmeticSelectors::Omit`] no cosmetic selectors are read or attached.
+    /// Answers its value, none when its document went or the function threw.
+    /// A failure raises the code of the operation `operation`.
     ///
     /// # Errors
     ///
@@ -441,6 +455,7 @@ pub trait BrowserPages: Send + Sync {
         page_id: &'a PageId,
         function: &'static str,
         argument: serde_json::Value,
+        cosmetic: CosmeticSelectors,
         operation: &'static str,
     ) -> Opening<'a, Result<Option<serde_json::Value>, CallError>>;
 

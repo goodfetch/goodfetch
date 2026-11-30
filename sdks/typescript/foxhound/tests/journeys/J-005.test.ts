@@ -1,11 +1,14 @@
 // J-005, "Resume a Crawl after the Daemon is killed, with no Record delivered
 // twice", on the `sdk-typescript` surface (ADRs 0063, 0069, 0075 and 0094;
-// spec #610, ticket #1511): starts the Daemon, runs a code-free catalog crawl
-// through `@goodfetch/foxhound` against it, reads Records as they arrive,
-// kills the Daemon with SIGKILL, starts a new Daemon, resumes by Run ID with
-// no Record delivered twice, and checks story 1088's resume refusals.
+// spec #610 ticket #1511 and spec #582 ticket #1063): starts the Daemon, runs
+// a code-free catalog crawl through `@goodfetch/foxhound` against it, reads
+// Records as they arrive, kills the Daemon with SIGKILL, starts a new Daemon,
+// resumes by Run ID with no Record delivered twice, checks story 1088's resume
+// refusals, checks that a third start reports `nothingDone: already_ended`,
+// checks `retryFailed()` on a catalog crawl, and checks `stop()` within
+// `timeout.close`.
 //
-// Covers: story:3-23, story:11-1088, row:RT-10, row:RT-11, row:durability-resume
+// Covers: story:3-23, story:6-306, story:11-1088, row:RT-10, row:RT-11, row:durability-resume
 import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -16,8 +19,10 @@ import {
   SettingNotApplicableError,
   seed,
   type CrawlExtraction,
+  type CrawlRequestOutcome,
   type CrawlRun,
   type CrawlSettings,
+  type PageRead,
 } from "@goodfetch/foxhound";
 import {
   failure,
@@ -144,6 +149,14 @@ function extractProducts(records: readonly RawRecord[]): ReadonlyArray<{
   return out;
 }
 
+function readStringField(values: PageRead["values"], field: string): string {
+  const value = values[field];
+  if (typeof value !== "string") {
+    throw new TypeError(`expected string field ${field}, got ${String(value)}`);
+  }
+  return value;
+}
+
 test(
   "J-005@sdk-typescript",
   {
@@ -151,6 +164,7 @@ test(
       "J-005",
       "sdk-typescript",
       "story:3-23",
+      "story:6-306",
       "story:11-1088",
       "row:RT-10",
       "row:RT-11",
@@ -421,6 +435,192 @@ test(
           }
           expect(scopeErr.typedDetails?.key).toBe("crawl.scope.include");
           expect(scopeErr.fix).toBe("a new Run");
+        },
+      );
+
+      await run.check(
+        "Starting the finished Crawl a third time under its Run ID reports `nothingDone: already_ended`",
+        async () => {
+          if (secondClient === undefined) throw new Error("second client not connected");
+          const start = await taskStartUrl(provingGround, "catalog/1");
+          const third = await secondClient.startCrawl(
+            { extraction: catalogExtraction() },
+            {
+              runId: RUN_ID,
+              seeds: [{ url: start, label: "page" }],
+              settings: crawlSettings(provingGround),
+            },
+          );
+          try {
+            expect(third.startedAs()).toBe("ended");
+            const thirdReport = await third.finish();
+            expect(thirdReport.lifecycle).toBe("finished");
+            expect(thirdReport.nothingDone).toEqual({
+              reason: "already_ended",
+              endedAt: thirdReport.endedAt,
+            });
+          } finally {
+            await third.close();
+          }
+        },
+      );
+
+      await run.check(
+        "`retryFailed()` re-admits only failed requests of a catalog crawl in the same Run and Dataset, answers how many, and commits no Record twice",
+        async () => {
+          if (secondClient === undefined) throw new Error("second client not connected");
+          interface CatalogProduct {
+            readonly id: string;
+            readonly name: string;
+            readonly price: string;
+          }
+
+          const start = await taskStartUrl(provingGround, "catalog/1");
+          const origin = new URL(start).origin;
+          const firstUrl = `${origin}/products/P-0001`;
+          const secondUrl = `${origin}/products/P-0002`;
+          const resolve: Record<string, readonly string[]> = {};
+          for (const [host, address] of Object.entries(provingGround.resolve)) {
+            resolve[host] = [address];
+          }
+          const buildSettings = (retryMax: number): CrawlSettings => ({
+            fetch: { tier: "http" },
+            politeness: { domain: { delay: 0 } },
+            crawl: {
+              handler: { concurrency: 1 },
+              retry: { max: retryMax },
+            },
+            network: { resolve },
+            egress: { privateRanges: Object.keys(resolve) },
+          });
+
+          let p1Calls = 0;
+          let p2Calls = 0;
+          let failSecondOnce = true;
+
+          const retryCrawl = new Crawl();
+          const product = retryCrawl.label("product");
+          const productsDs = retryCrawl.dataset<CatalogProduct>("products");
+          retryCrawl.handle(product, async (ctx) => {
+            const { values } = await ctx.page.read({
+              id: { locator: { kind: "css", selector: "article.product .id" } },
+              name: { locator: { kind: "css", selector: "article.product .name" } },
+              price: {
+                locator: { kind: "css", selector: "article.product .price" },
+                attribute: "data-price",
+              },
+            });
+            const id = readStringField(values, "id");
+            const name = readStringField(values, "name");
+            const price = readStringField(values, "price");
+            if (id === "P-0001") {
+              p1Calls += 1;
+            } else if (id === "P-0002") {
+              p2Calls += 1;
+              if (failSecondOnce) {
+                failSecondOnce = false;
+                throw new Error("transient failure on P-0002");
+              }
+            }
+            await ctx.push(productsDs, { id, name, price });
+          });
+
+          const retryRun = await secondClient.startCrawl(retryCrawl, {
+            runId: "j005-retry-failed",
+            seeds: [seed(firstUrl, product), seed(secondUrl, product)],
+            settings: buildSettings(0),
+          });
+          try {
+            const initialReport = await retryRun.finish();
+            expect(initialReport.lifecycle).toBe("finished");
+
+            const initialOutcomes: CrawlRequestOutcome[] = [];
+            for await (const outcome of retryRun.outcomes()) {
+              initialOutcomes.push(outcome);
+            }
+            const initialSucceededIds = new Set(
+              initialOutcomes.filter((o) => o.kind === "succeeded").map((o) => o.request.id),
+            );
+            const lastBeforePosition = initialOutcomes.at(-1)?.position ?? 0;
+            expect(initialSucceededIds.size).toBe(1);
+
+            const failedBefore = await retryRun.failedRequests();
+            expect(failedBefore).toHaveLength(1);
+            expect(failedBefore[0]?.request.url.endsWith("/products/P-0002")).toBe(true);
+            const failedIds = new Set(failedBefore.map((o) => o.request.id));
+
+            const readmitted = await retryRun.retryFailed({ settings: buildSettings(1) });
+            expect(readmitted).toBe(failedBefore.length);
+
+            const afterReport = await retryRun.finish();
+            expect(afterReport.lifecycle).toBe("finished");
+
+            const afterOutcomes: CrawlRequestOutcome[] = [];
+            for await (const outcome of retryRun.outcomes({ after: lastBeforePosition })) {
+              afterOutcomes.push(outcome);
+            }
+            const afterIds = new Set(afterOutcomes.map((o) => o.request.id));
+            const retriedSucceeded = new Set(
+              afterOutcomes.filter((o) => o.kind === "succeeded").map((o) => o.request.id),
+            );
+            for (const id of initialSucceededIds) {
+              expect(afterIds.has(id)).toBe(false);
+            }
+            expect(retriedSucceeded).toEqual(failedIds);
+            expect(p1Calls).toBe(1);
+            expect(p2Calls).toBe(2);
+
+            const records: CatalogProduct[] = [];
+            for await (const record of retryRun.records(productsDs)) {
+              records.push(record.value);
+            }
+            expect(records).toHaveLength(2);
+            expect(new Set(records.map((p) => p.id))).toEqual(new Set(["P-0001", "P-0002"]));
+            expect(await retryRun.failedRequests()).toEqual([]);
+            expect(await retryRun.retryFailed({ settings: buildSettings(1) })).toBe(0);
+          } finally {
+            await retryRun.close();
+          }
+        },
+      );
+
+      await run.check(
+        "`stop()` on an active catalog crawl returns a stopped Run report within `timeout.close`",
+        async () => {
+          if (secondClient === undefined) throw new Error("second client not connected");
+          const closeTimeoutMs = 5_000;
+          const start = await taskStartUrl(provingGround, "catalog/1");
+          const live = await secondClient.startCrawl(
+            { extraction: catalogExtraction() },
+            {
+              runId: "j005-stop-within-close",
+              seeds: [{ url: start, label: "page" }],
+              settings: {
+                ...crawlSettings(provingGround),
+                timeout: { close: closeTimeoutMs },
+              },
+            },
+          );
+          try {
+            let sawRecord = false;
+            for await (const record of live.records(pages)) {
+              void record;
+              sawRecord = true;
+              break;
+            }
+            expect(sawRecord).toBe(true);
+
+            const startedStop = performance.now();
+            const stopped = await live.stop();
+            const elapsedMs = performance.now() - startedStop;
+
+            expect(stopped.lifecycle).toBe("stopped");
+            expect(stopped.checkpoint).toBeDefined();
+            expect(stopped.checkpoint).not.toBeNull();
+            expect(elapsedMs).toBeLessThan(closeTimeoutMs);
+          } finally {
+            await live.close();
+          }
         },
       );
     } finally {

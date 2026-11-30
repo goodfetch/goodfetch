@@ -8,7 +8,7 @@
 //! until it finishes.
 #![expect(
     clippy::disallowed_methods,
-    reason = "the person's steps write the settings and fields files, read the Records as a process prints them and kill the Daemon"
+    reason = "the person's steps write the settings and fields files, read the Records as a process prints them, kill the Daemon and time stop() against timeout.close"
 )]
 
 use std::collections::BTreeSet;
@@ -483,7 +483,290 @@ async fn check_story_1088_refusals(
     assert_eq!(scope_details.fix, "a new Run");
 }
 
-/// Covers: story:3-23, story:11-1088, row:RT-10, row:RT-11, row:durability-resume
+async fn check_third_start_already_ended(
+    foxhound: &goodfetch_foxhound::Foxhound,
+    proving_ground: &goodfetch_test_support::ProvingGround,
+    extraction: &goodfetch_foxhound::CrawlExtraction,
+) {
+    use goodfetch_foxhound::{RunId, Seed, StartedAs};
+    use goodfetch_protocol::foxhound::crawl::CODE_FREE_LABEL;
+    use goodfetch_protocol::run::{Lifecycle, NothingDone};
+
+    let start = proving_ground.start_url("catalog/1").unwrap();
+    let settings = sdk_settings(proving_ground);
+    let third = foxhound
+        .start_crawl(extraction.clone(), [Seed::named(&start, CODE_FREE_LABEL)])
+        .run_id(&RunId::parse(RUN).unwrap())
+        .settings(settings)
+        .await
+        .unwrap();
+    assert_eq!(third.started_as(), StartedAs::Ended);
+    let report = third.finish().await.unwrap().into_inner();
+    assert_eq!(report.report.lifecycle, Lifecycle::Finished);
+    assert_eq!(
+        report.report.nothing_done,
+        Some(NothingDone::AlreadyEnded {
+            ended_at: report.report.ended_at,
+        })
+    );
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "sets up one catalog crawl, runs its initial pass with one failure, retries failed requests and verifies counts and Records"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "integration tests count handler invocations on the real runtime, not under loom"
+)]
+async fn check_retry_failed_on_catalog(
+    foxhound: &goodfetch_foxhound::Foxhound,
+    proving_ground: &goodfetch_test_support::ProvingGround,
+) {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use futures_util::TryStreamExt as _;
+    use goodfetch_foxhound::settings::{
+        Settings, crawl as crawl_settings, egress, fetch, network, politeness,
+    };
+    use goodfetch_foxhound::{
+        Crawl, CrawlContext, CrawlRequestOutcome, FieldLocator, FieldTransform, OutcomeKind,
+        PageField, RunId, Seed, ValueField,
+    };
+    use goodfetch_protocol::run::Lifecycle;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct CatalogProduct {
+        id: String,
+        name: String,
+        price: String,
+    }
+
+    let start_url = proving_ground.start_url("catalog/1").unwrap();
+    let origin = start_url
+        .split_once("/catalog")
+        .map_or(start_url.as_str(), |(base, _)| base);
+    let first_url = format!("{origin}/products/P-0001");
+    let second_url = format!("{origin}/products/P-0002");
+
+    let build_settings = |retry_max: u64| {
+        let resolve: BTreeMap<String, Vec<String>> = proving_ground
+            .description()
+            .resolve
+            .iter()
+            .map(|(host, address)| (host.clone(), vec![address.clone()]))
+            .collect();
+        let hosts: Vec<String> = resolve.keys().cloned().collect();
+        Settings::new()
+            .set(network::RESOLVE, resolve)
+            .set(egress::PRIVATE_RANGES, hosts)
+            .set(fetch::TIER, fetch::Tier::Http)
+            .set(politeness::domain::DELAY, Some(Duration::ZERO))
+            .set(crawl_settings::handler::CONCURRENCY, 1)
+            .set(crawl_settings::retry::MAX, retry_max)
+    };
+
+    let product_fields = || {
+        let value_field = |selector: &str, attribute: Option<&str>| {
+            PageField::Value(ValueField {
+                locator: FieldLocator::Css {
+                    selector: selector.to_owned(),
+                },
+                fallbacks: Vec::new(),
+                attribute: attribute.map(str::to_owned),
+                matched: None,
+                transform: FieldTransform::Text,
+            })
+        };
+        BTreeMap::from([
+            ("id".to_owned(), value_field("article.product .id", None)),
+            (
+                "name".to_owned(),
+                value_field("article.product .name", None),
+            ),
+            (
+                "price".to_owned(),
+                value_field("article.product .price", Some("data-price")),
+            ),
+        ])
+    };
+
+    let p1_calls = Arc::new(AtomicUsize::new(0));
+    let p2_calls = Arc::new(AtomicUsize::new(0));
+    let fail_second_once = Arc::new(AtomicBool::new(true));
+
+    let mut crawl = Crawl::new();
+    let product = crawl.label::<()>("product").unwrap();
+    let products_ds = crawl.dataset::<CatalogProduct>("products").unwrap();
+    let products_handle = products_ds.clone();
+    let p1_counter = Arc::clone(&p1_calls);
+    let p2_counter = Arc::clone(&p2_calls);
+    let fail_once = Arc::clone(&fail_second_once);
+    crawl
+        .handle(&product, move |ctx: CrawlContext<()>| {
+            let products_handle = products_handle.clone();
+            let p1_counter = Arc::clone(&p1_counter);
+            let p2_counter = Arc::clone(&p2_counter);
+            let fail_once = Arc::clone(&fail_once);
+            async move {
+                let read = ctx
+                    .page()?
+                    .read(product_fields())
+                    .typed::<CatalogProduct>()
+                    .await?;
+                if read.values.id == "P-0001" {
+                    p1_counter.fetch_add(1, Ordering::SeqCst);
+                } else if read.values.id == "P-0002" {
+                    p2_counter.fetch_add(1, Ordering::SeqCst);
+                    if fail_once.swap(false, Ordering::SeqCst) {
+                        return Err("transient failure on P-0002".into());
+                    }
+                }
+                ctx.push(&products_handle, &read.values).await?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    let run_id = RunId::parse("j005-retry-failed").unwrap();
+    let started = foxhound
+        .start_crawl(
+            &crawl,
+            [
+                Seed::new(&first_url, &product, ()),
+                Seed::new(&second_url, &product, ()),
+            ],
+        )
+        .run_id(&run_id)
+        .settings(build_settings(0))
+        .await
+        .unwrap();
+    let initial_report = crawl.serve(&started).await.unwrap();
+    assert_eq!(initial_report.report.lifecycle, Lifecycle::Finished);
+
+    let initial_outcomes: Vec<CrawlRequestOutcome> =
+        started.outcomes().try_collect().await.unwrap();
+    let initial_succeeded_ids: BTreeSet<String> = initial_outcomes
+        .iter()
+        .filter(|o| o.ending.kind() == OutcomeKind::Succeeded)
+        .map(|o| o.request.id.clone())
+        .collect();
+    let last_before_position = initial_outcomes.last().map_or(0, |o| o.position);
+    assert_eq!(initial_succeeded_ids.len(), 1, "{initial_outcomes:?}");
+
+    let failed_before = started.failed_requests().await.unwrap();
+    assert_eq!(failed_before.len(), 1, "{failed_before:?}");
+    assert!(
+        failed_before[0].request.url.ends_with("/products/P-0002"),
+        "{failed_before:?}"
+    );
+    let failed_ids: BTreeSet<String> = failed_before.iter().map(|o| o.request.id.clone()).collect();
+
+    let readmitted = started
+        .retry_failed()
+        .settings(build_settings(1))
+        .await
+        .unwrap();
+    assert_eq!(readmitted, failed_before.len() as u64);
+
+    let after_report = crawl.serve(&started).await.unwrap();
+    assert_eq!(after_report.report.lifecycle, Lifecycle::Finished);
+
+    let after_outcomes: Vec<CrawlRequestOutcome> = started
+        .outcomes()
+        .after(last_before_position)
+        .try_collect()
+        .await
+        .unwrap();
+    let after_ids: BTreeSet<String> = after_outcomes
+        .iter()
+        .map(|o| o.request.id.clone())
+        .collect();
+    let retried_succeeded: BTreeSet<String> = after_outcomes
+        .iter()
+        .filter(|o| o.ending.kind() == OutcomeKind::Succeeded)
+        .map(|o| o.request.id.clone())
+        .collect();
+    assert!(
+        initial_succeeded_ids.is_disjoint(&after_ids),
+        "already-succeeded requests must not be re-admitted: {after_ids:?}"
+    );
+    assert_eq!(retried_succeeded, failed_ids);
+    assert_eq!(p1_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(p2_calls.load(Ordering::SeqCst), 2);
+
+    let records: Vec<CatalogProduct> = started
+        .records(&products_ds)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|record| record.value)
+        .collect();
+    let record_ids: BTreeSet<&str> = records.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert_eq!(record_ids, BTreeSet::from(["P-0001", "P-0002"]));
+    let failed_after = started.failed_requests().await.unwrap();
+    assert!(failed_after.is_empty(), "{failed_after:?}");
+    assert_eq!(
+        started
+            .retry_failed()
+            .settings(build_settings(1))
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+async fn check_stop_within_timeout_close(
+    foxhound: &goodfetch_foxhound::Foxhound,
+    proving_ground: &goodfetch_test_support::ProvingGround,
+    extraction: &goodfetch_foxhound::CrawlExtraction,
+    pages: &goodfetch_foxhound::Dataset<Value>,
+) {
+    use std::time::{Duration, Instant};
+
+    use futures_util::TryStreamExt as _;
+    use goodfetch_foxhound::settings::timeout;
+    use goodfetch_foxhound::{RunId, Seed};
+    use goodfetch_protocol::foxhound::crawl::CODE_FREE_LABEL;
+    use goodfetch_protocol::run::Lifecycle;
+
+    let close_timeout = Duration::from_secs(5);
+    let start = proving_ground.start_url("catalog/1").unwrap();
+    let settings = sdk_settings(proving_ground).set(timeout::CLOSE, close_timeout);
+    let live = foxhound
+        .start_crawl(extraction.clone(), [Seed::named(&start, CODE_FREE_LABEL)])
+        .run_id(&RunId::parse("j005-stop-within-close").unwrap())
+        .settings(settings)
+        .await
+        .unwrap();
+
+    let mut stream = live.records(pages);
+    let first = stream.try_next().await.unwrap();
+    assert!(first.is_some(), "expected at least one Record before stop");
+    drop(stream);
+
+    let started_stop = Instant::now();
+    let stopped = live.stop().await.unwrap().into_inner();
+    let elapsed = started_stop.elapsed();
+
+    assert_eq!(stopped.report.lifecycle, Lifecycle::Stopped);
+    assert!(
+        stopped.report.checkpoint.is_some(),
+        "stop() must leave a resumable Checkpoint"
+    );
+    assert!(
+        elapsed < close_timeout,
+        "stop() took {elapsed:?}, exceeding timeout.close ({close_timeout:?})"
+    );
+}
+
+/// Covers: story:3-23, story:6-306, story:11-1088, row:RT-10, row:RT-11, row:durability-resume
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -684,6 +967,42 @@ fn sdk_rust() {
             let proving_ground = run.proving_ground().expect("J-005 has a Proving ground");
             let client = second_client.as_ref().expect("second client connected");
             runtime.block_on(check_story_1088_refusals(client, proving_ground));
+        },
+    );
+
+    run.check(
+        "Starting the finished Crawl a third time under its Run ID reports `nothingDone: already_ended`",
+        |run| {
+            let proving_ground = run.proving_ground().expect("J-005 has a Proving ground");
+            let client = second_client.as_ref().expect("second client connected");
+            runtime.block_on(check_third_start_already_ended(
+                client,
+                proving_ground,
+                &extraction,
+            ));
+        },
+    );
+
+    run.check(
+        "`retryFailed()` re-admits only failed requests of a catalog crawl in the same Run and Dataset, answers how many, and commits no Record twice",
+        |run| {
+            let proving_ground = run.proving_ground().expect("J-005 has a Proving ground");
+            let client = second_client.as_ref().expect("second client connected");
+            runtime.block_on(check_retry_failed_on_catalog(client, proving_ground));
+        },
+    );
+
+    run.check(
+        "`stop()` on an active catalog crawl returns a stopped Run report within `timeout.close`",
+        |run| {
+            let proving_ground = run.proving_ground().expect("J-005 has a Proving ground");
+            let client = second_client.as_ref().expect("second client connected");
+            runtime.block_on(check_stop_within_timeout_close(
+                client,
+                proving_ground,
+                &extraction,
+                &pages,
+            ));
         },
     );
 

@@ -1,10 +1,12 @@
-"""J-005 on the `sdk-python` surface (ADRs 0063, 0069, 0075 and 0094; issue 1511).
+"""J-005 on `sdk-python` (ADRs 0063, 0069, 0075 and 0094; issues 1511 and 1063).
 
 "Resume a Crawl after the Daemon is killed, with no Record delivered twice":
 starts the Daemon, runs a code-free catalog crawl through `goodfetch_foxhound`
 against it, reads Records as they arrive, kills the Daemon with SIGKILL, starts
-a new Daemon, resumes by Run ID with no Record delivered twice, and verifies
-story 1088's resume refusals.
+a new Daemon, resumes by Run ID with no Record delivered twice, verifies story
+1088's resume refusals, checks that a third start reports
+`nothingDone: already_ended`, checks `retry_failed()` on a catalog crawl, and
+checks `stop()` returns within `timeout.close`.
 """
 
 from __future__ import annotations
@@ -28,7 +30,12 @@ from goodfetch_collie_client.generated.errors import (
     RunConflictError,
     SettingNotApplicableError,
 )
-from goodfetch_collie_client.generated.models import Lifecycle, StartedAs, StartInput
+from goodfetch_collie_client.generated.models import (
+    Lifecycle,
+    PageField,
+    StartedAs,
+    StartInput,
+)
 from goodfetch_foxhound import (
     AsyncCrawl,
     AsyncCrawlContext,
@@ -39,11 +46,21 @@ from goodfetch_foxhound import (
 from goodfetch_foxhound.generated.errors import LabelUnknownError
 from goodfetch_foxhound.generated.models import RequestSeed
 from goodfetch_test_support import JourneyRun, journey
+from pydantic import BaseModel
 
 if TYPE_CHECKING:
     from goodfetch_foxhound import AsyncCrawlRun
     from goodfetch_foxhound.generated.settings import CrawlSettings
     from goodfetch_test_support import ProvingGround
+
+
+class CatalogProduct(BaseModel):
+    """One product from the Proving ground catalog."""
+
+    id: str
+    name: str
+    price: str
+
 
 RUN_ID = "catalog"
 BEFORE_THE_KILL = 3
@@ -143,6 +160,7 @@ def _extract_products(records: list[dict[str, Any]]) -> list[dict[str, str]]:
 
 @pytest.mark.covers(
     "story:3-23",
+    "story:6-306",
     "story:11-1088",
     "row:RT-10",
     "row:RT-11",
@@ -445,6 +463,218 @@ async def test_j005(run: JourneyRun) -> None:
             "a changed fixed key (`crawl.keep_url_fragment` or scope) fails with "
             "`setting_not_applicable`",
             check_story_1088,
+        )
+
+        async def check_third_start() -> None:
+            assert second_client is not None
+            start = await anyio.to_thread.run_sync(
+                proving_ground.start_url, "catalog/1"
+            )
+            third = await second_client.start_crawl(
+                extraction,
+                run_id=RUN_ID,
+                seeds=[RequestSeed(url=start, label="page")],
+                settings=_crawl_settings(proving_ground),
+            )
+            try:
+                assert third.started_as == StartedAs.ended
+                third_report = await third.finish()
+                assert third_report.lifecycle == Lifecycle.finished
+                assert third_report.nothing_done is not None
+                assert third_report.nothing_done.root.reason == "already_ended"
+                assert third_report.nothing_done.root.ended_at == third_report.ended_at
+            finally:
+                await third.close()
+
+        await run.check(
+            "Starting the finished Crawl a third time under its Run ID reports "
+            "`nothingDone: already_ended`",
+            check_third_start,
+        )
+
+        async def check_retry_failed() -> None:
+            assert second_client is not None
+            start = await anyio.to_thread.run_sync(
+                proving_ground.start_url, "catalog/1"
+            )
+            parts = urlsplit(start)
+            origin = f"{parts.scheme}://{parts.netloc}"
+            first_url = f"{origin}/products/P-0001"
+            second_url = f"{origin}/products/P-0002"
+            resolve = {
+                host: [address] for host, address in proving_ground.resolve.items()
+            }
+
+            def build_settings(retry_max: int) -> CrawlSettings:
+                return {
+                    "fetch": {"tier": "http"},
+                    "politeness": {"domain": {"delay": datetime.timedelta(0)}},
+                    "crawl": {
+                        "handler": {"concurrency": 1},
+                        "retry": {"max": retry_max},
+                    },
+                    "network": {"resolve": resolve},
+                    "egress": {"private_ranges": list(resolve)},
+                }
+
+            p1_calls = 0
+            p2_calls = 0
+            fail_second_once = True
+
+            retry_crawl = AsyncCrawl()
+            product = retry_crawl.label("product")
+            products_ds = retry_crawl.dataset("products", schema=CatalogProduct)
+
+            @retry_crawl.handle(product)
+            async def handle_product(ctx: AsyncCrawlContext[None]) -> None:
+                nonlocal p1_calls, p2_calls, fail_second_once
+                read = await ctx.page.read(
+                    {
+                        "id": PageField.model_validate(
+                            {
+                                "locator": {
+                                    "kind": "css",
+                                    "selector": "article.product .id",
+                                }
+                            }
+                        ),
+                        "name": PageField.model_validate(
+                            {
+                                "locator": {
+                                    "kind": "css",
+                                    "selector": "article.product .name",
+                                }
+                            }
+                        ),
+                        "price": PageField.model_validate(
+                            {
+                                "locator": {
+                                    "kind": "css",
+                                    "selector": "article.product .price",
+                                },
+                                "attribute": "data-price",
+                            }
+                        ),
+                    }
+                )
+                item_id = read.values.get("id")
+                name = read.values.get("name")
+                price = read.values.get("price")
+                assert isinstance(item_id, str)
+                assert isinstance(name, str)
+                assert isinstance(price, str)
+                if item_id == "P-0001":
+                    p1_calls += 1
+                elif item_id == "P-0002":
+                    p2_calls += 1
+                    if fail_second_once:
+                        fail_second_once = False
+                        msg = "transient failure on P-0002"
+                        raise RuntimeError(msg)
+                await ctx.push(
+                    products_ds, CatalogProduct(id=item_id, name=name, price=price)
+                )
+
+            retry_run = await second_client.start_crawl(
+                retry_crawl,
+                run_id="j005-retry-failed",
+                seeds=[seed(first_url, product), seed(second_url, product)],
+                settings=build_settings(0),
+            )
+            try:
+                initial_report = await retry_run.finish()
+                assert initial_report.lifecycle == Lifecycle.finished
+
+                initial_outcomes = [outcome async for outcome in retry_run.outcomes()]
+                initial_succeeded_ids = {
+                    o.root.request.id
+                    for o in initial_outcomes
+                    if o.root.kind == "succeeded"
+                }
+                last_before_position = (
+                    initial_outcomes[-1].root.position if initial_outcomes else 0
+                )
+                assert len(initial_succeeded_ids) == 1
+
+                failed_before = await retry_run.failed_requests()
+                assert len(failed_before) == 1
+                assert failed_before[0].root.request.url.endswith("/products/P-0002")
+                failed_ids = {o.root.request.id for o in failed_before}
+
+                readmitted = await retry_run.retry_failed(settings=build_settings(1))
+                assert readmitted == len(failed_before)
+
+                after_report = await retry_run.finish()
+                assert after_report.lifecycle == Lifecycle.finished
+
+                after_outcomes = [
+                    outcome
+                    async for outcome in retry_run.outcomes(after=last_before_position)
+                ]
+                after_ids = {o.root.request.id for o in after_outcomes}
+                retried_succeeded = {
+                    o.root.request.id
+                    for o in after_outcomes
+                    if o.root.kind == "succeeded"
+                }
+                assert initial_succeeded_ids.isdisjoint(after_ids)
+                assert retried_succeeded == failed_ids
+                assert p1_calls == 1
+                assert p2_calls == 2
+
+                records = [
+                    record.value async for record in retry_run.records(products_ds)
+                ]
+                assert len(records) == 2
+                assert {p.id for p in records} == {"P-0001", "P-0002"}
+                assert await retry_run.failed_requests() == []
+                assert await retry_run.retry_failed(settings=build_settings(1)) == 0
+            finally:
+                await retry_run.close()
+
+        await run.check(
+            "`retryFailed()` re-admits only failed requests of a catalog crawl in "
+            "the same Run and Dataset, answers how many, and commits no Record twice",
+            check_retry_failed,
+        )
+
+        async def check_stop_within_close() -> None:
+            assert second_client is not None
+            close_timeout_seconds = 5.0
+            start = await anyio.to_thread.run_sync(
+                proving_ground.start_url, "catalog/1"
+            )
+            stop_settings: CrawlSettings = {
+                **_crawl_settings(proving_ground),
+                "timeout": {"close": datetime.timedelta(seconds=close_timeout_seconds)},
+            }
+            live = await second_client.start_crawl(
+                extraction,
+                run_id="j005-stop-within-close",
+                seeds=[RequestSeed(url=start, label="page")],
+                settings=stop_settings,
+            )
+            try:
+                saw_record = False
+                async for _record in live.records(pages):
+                    saw_record = True
+                    break
+                assert saw_record
+
+                started_stop = time.monotonic()
+                stopped = await live.stop()
+                elapsed = time.monotonic() - started_stop
+
+                assert stopped.lifecycle == Lifecycle.stopped
+                assert stopped.checkpoint is not None
+                assert elapsed < close_timeout_seconds
+            finally:
+                await live.close()
+
+        await run.check(
+            "`stop()` on an active catalog crawl returns a stopped Run report "
+            "within `timeout.close`",
+            check_stop_within_close,
         )
     finally:
         if resumed_run is not None:

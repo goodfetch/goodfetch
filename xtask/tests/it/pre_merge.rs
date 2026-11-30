@@ -122,14 +122,13 @@ const ALL_BESIDE_CALLS: [&str; 9] = [
 /// The calls `just pre-merge quick` makes, in their order: last, xtask's
 /// codegen tests, which run when the change reaches what only they check
 /// (issue 2892).
-const QUICK_CALLS: [&str; 11] = [
+const QUICK_CALLS: [&str; 10] = [
     "dco",
     "commit-messages",
     "floor-guard",
     "commit-leaks",
     "audit",
     "notices",
-    "cross-compile",
     "lint",
     "_suite quick all",
     "journeys-tasks --check",
@@ -514,7 +513,7 @@ fn the_quick_gate_follows_its_plan_and_records_each_step_it_runs() {
     let run = pre_merge(&workspace, &stand_in, &["quick"]);
 
     assert_eq!(run.code, Some(1), "{}", run.stderr);
-    let ran: Vec<&str> = QUICK_CALLS[..7]
+    let ran: Vec<&str> = QUICK_CALLS[..6]
         .iter()
         .copied()
         .chain([
@@ -544,7 +543,6 @@ fn the_quick_gate_follows_its_plan_and_records_each_step_it_runs() {
         "commit-leaks",
         "audit",
         "notices",
-        "cross-compile",
         "quick",
         "journeys-tasks",
     ]
@@ -566,7 +564,7 @@ fn a_hosted_job_runs_the_hosted_steps_and_leaves_the_others_to_their_layers(
 ) {
     let workspace = Workspace::from_fixture("empty");
     let stand_in = stand_in_just(&workspace);
-    let left: Vec<(&str, &str, &str, &str)> = QUICK_CALLS[..7]
+    let left: Vec<(&str, &str, &str, &str)> = QUICK_CALLS[..6]
         .iter()
         .map(|step| (*step, "left", "-", "the local layer owns it"))
         .collect();

@@ -66,7 +66,7 @@ use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::settings::{CONSENT_DOMAINS, CONSENT_ON_WALL};
 use jiff::Timestamp;
 use serde_json::{Value, json};
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, watch};
 
 use crate::sync::AsyncMutex as Mutex;
 
@@ -145,7 +145,7 @@ impl Consent {
     /// The code of opening a page when the browser refuses a command.
     pub(crate) async fn start(
         &self,
-        page_id: &PageId,
+        page_id: watch::Receiver<PageId>,
         (driver, pointer): (&PageDriver, PointerAsks),
         run: RunPowers,
         sheets: &Arc<Sheets>,
@@ -194,12 +194,17 @@ impl Consent {
                 state_owner,
             ),
             sheets: Arc::clone(sheets),
-            page_id: page_id.clone(),
+            page_id,
             answering,
             ask_on_wall,
             approval,
             walls: walls.clone(),
         });
+        shared
+            .identity
+            .metrics()
+            .counted_work()
+            .count(Row::RunnerRegistrations);
         prepare(&shared, &shared.cdp).await?;
         shared
             .identity
@@ -251,7 +256,7 @@ struct Shared {
     runner: Arc<Runner>,
     frames: Mutex<Frames>,
     sheets: Arc<Sheets>,
-    page_id: PageId,
+    page_id: watch::Receiver<PageId>,
     answering: bool,
     ask_on_wall: bool,
     approval: Option<Approval>,
@@ -520,7 +525,7 @@ async fn document_url(shared: &Shared, frame: &Frame) -> Option<String> {
 async fn recorded(shared: &Shared, frame: &Frame, outcome: &Outcome) {
     let mut entry = json!({
         "action": "consent",
-        "page_id": shared.page_id,
+        "page_id": shared.page_id.borrow().clone(),
         "url": outcome.url,
         "answer": outcome.action,
         "rule": outcome.rule,

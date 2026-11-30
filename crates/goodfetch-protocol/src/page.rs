@@ -220,6 +220,22 @@ pub struct PageId(pub String);
 #[serde(transparent)]
 pub struct SessionId(pub String);
 
+/// The crawl attempt a page is opened for: a handler's
+/// `page.session().new_page()` or `run.new_page` naming its attempt
+/// (ADR 0087; ADR 0093). Only a crawl's Run has attempts.
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct PageAttempt {
+    /// The ID of the crawl request whose attempt opens the page.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub crawl_request_id: String,
+    /// The attempt's lease epoch, as `crawl_request.handle` gave it.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub lease_epoch: u64,
+}
+
 /// What `run.new_page` takes: the Run whose default Session opens the page,
 /// and the page's own settings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -236,6 +252,12 @@ pub struct NewPageParams {
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub settings: serde_json::Map<String, serde_json::Value>,
+    /// The crawl attempt whose handler opens the page: the page takes that
+    /// attempt's navigation gate and Lease check. Absent, the page is the
+    /// program's own, with neither (ADR 0087).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1", "catalog_only" = true))]
+    pub attempt: Option<PageAttempt>,
 }
 
 /// What `run.new_page` and `session.new_page` answer: the page, and the

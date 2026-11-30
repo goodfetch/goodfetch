@@ -23,7 +23,7 @@ use bytes::Bytes;
 use goodfetch_engine::CallContext;
 use goodfetch_engine::egress::{self, Judgment, Policy, RequestKind};
 use goodfetch_page::page_value::{
-    BrowserPages, EngineFetch, FetchedBody, PageValue, PooledSession,
+    BrowserPages, EngineFetch, FetchedBody, PageValue, PooledSession, ReleaseOptions,
 };
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::run::RunId;
@@ -43,6 +43,9 @@ pub(crate) struct BrowserFetch {
     /// The call whose Connection's Client its pages are reached from.
     pub(crate) context: CallContext,
     pub(crate) egress: Policy,
+    /// `crawl.browser.page_reuse`, `spare_page`, and `spare_page_idle` for the
+    /// Session's kept hop page (ADR 0143; #3266).
+    pub(crate) reuse: ReleaseOptions,
 }
 
 impl Transport for BrowserFetch {
@@ -76,6 +79,7 @@ impl Transport for BrowserFetch {
                     .map(|(name, value)| (name.to_owned(), value.to_owned()))
                     .collect(),
                 body: hop.body.clone(),
+                reuse: self.reuse,
             };
             let fetched = self
                 .pages

@@ -1383,6 +1383,13 @@ number = 5
 kind = "setting"
 prefix = "browser."
 
+# Area 5, Browser automation: Spare browser pages held by a Session between
+# crawl requests (ADR 0143; #2182).
+[[area]]
+number = 5
+kind = "setting"
+prefix = "crawl.browser."
+
 [[area]]
 number = 5
 kind = "setting"

@@ -14,6 +14,7 @@ use goodfetch_protocol::foxhound::crawl::{
 use goodfetch_protocol::foxhound::dataset::{
     CRAWL_REQUEST_PUSH, CrawlRequestPushParams, CrawlRequestPushed,
 };
+use goodfetch_protocol::page::PageAttempt;
 use goodfetch_protocol::page::route::UrlMatcher;
 use goodfetch_protocol::run::RunId;
 use serde::Serialize;
@@ -92,7 +93,14 @@ impl Attempt {
         crawl: CrawlId,
         declared: Arc<[String]>,
     ) -> Self {
-        let page = run.page_of(params.page_id.clone(), params.session.id.clone());
+        let page = run.page_of(
+            params.page_id.clone(),
+            params.session.id.clone(),
+            Some(PageAttempt {
+                crawl_request_id: params.crawl_request.id.clone(),
+                lease_epoch: params.lease_epoch,
+            }),
+        );
         Self {
             run: AttemptRun::new(
                 run,

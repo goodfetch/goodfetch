@@ -610,6 +610,12 @@ pub(crate) fn tiers() -> goodfetch_fetch_tier::FetchTiers {
 /// per-domain queues, the Session pool's and the Datasets' tables and the
 /// crawl's, fetching [`page`]'s site from memory.
 pub(crate) fn engine() -> Engine {
+    engine_with(tiers())
+}
+
+/// [`engine`], composed around the caller's [`goodfetch_fetch_tier::FetchTiers`]
+/// handle so tests can inspect [`goodfetch_fetch_tier::FetchTiers::table_counts`].
+pub(crate) fn engine_with(tiers: goodfetch_fetch_tier::FetchTiers) -> Engine {
     let identity = Identity {
         product: Product::Foxhound,
         product_version: ProductVersion::parse("1.4.0").unwrap(),
@@ -620,7 +626,7 @@ pub(crate) fn engine() -> Engine {
         .with(goodfetch_frontier::contribution())
         .with(goodfetch_session_pool::contribution())
         .with(goodfetch_dataset::contribution(crate::url_of))
-        .with(super::contribution(tiers(), goodfetch_sink::Sinks::new()));
+        .with(super::contribution(tiers, goodfetch_sink::Sinks::new()));
     Engine::new(identity, &composition).unwrap()
 }
 

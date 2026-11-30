@@ -1517,6 +1517,34 @@ tolerance = 0
 checked_by = "`just counts --fast`"
 
 [[row]]
+id = "C7.runner_registrations"
+path = "C7"
+family = "B2"
+unit = "pages_opened"
+metric = "Consent prompt runner registrations per page target created (0 with `consent.handling: off`, never re-registered on Spare-page reuse; ADR 0143)"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C7.release_commands"
+path = "C7"
+family = "B2"
+unit = "pages_released"
+metric = "CDP commands per page released back to its Session as a Spare page (0 under `live`, 1 under `spare_page: blank`, plus 1 per armed init script or `Runtime.disable` on the page and attached out-of-process frames; ADR 0143)"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0 (1 under `spare_page: blank`)" }
+today = { by_family = { B2 = 0 }, by_cell = { "B2/pool_spare_blank" = 1 } }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
 id = "C7.relay_auth_pages"
 path = "C7"
 family = "B2"
@@ -2491,12 +2519,12 @@ id = "C7.hop_pages_opened"
 path = "C7"
 family = "B2"
 unit = "hops"
-metric = "page targets created per browser-fetch hop; the Contract is set by ADR 0020's rule of 2026-11-10"
+metric = "page targets created per browser-fetch hop after a Session's first; the Contract is set by ADR 0020's rule of 2026-11-10"
 tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { text = "set by the rule of where `auto` sends its HTTP from" }
-today = { not_run_yet = "#2294", note = "read in the code, not run: 1" }
+today = { value = 0 }
 tolerance = 0
 checked_by = "`just counts --fast`"
 
@@ -2505,12 +2533,12 @@ id = "C7.hop_commands"
 path = "C7"
 family = "B2"
 unit = "hops"
-metric = "CDP commands sent per browser-fetch hop"
+metric = "CDP commands sent per browser-fetch hop after a Session's first"
 tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { text = "set by the same rule" }
-today = { not_run_yet = "#2294", note = "read in the code, not run: 19 with a window, 20 headless (+2 from `stop_subresources` before `Target.closeTarget`, #1636)" }
+today = { value = 4 }
 tolerance = 0
 checked_by = "`just counts --fast`"
 
@@ -2519,12 +2547,12 @@ id = "C7.hop_pauses"
 path = "C7"
 family = "B2"
 unit = "hops"
-metric = "`Fetch.requestPaused` events answered per browser-fetch hop"
+metric = "`Fetch.requestPaused` events answered per browser-fetch hop after a Session's first"
 tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { text = "set by the same rule" }
-today = { not_run_yet = "#2294", note = "read in the code, not run: 2" }
+today = { value = 2 }
 tolerance = 0
 checked_by = "`just counts --fast`"
 

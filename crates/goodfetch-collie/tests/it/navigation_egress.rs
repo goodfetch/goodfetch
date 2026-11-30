@@ -1043,6 +1043,9 @@ fn a_javascript_url_in_a_frame_whose_origin_the_policy_refuses_does_not_run() {
     );
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) use linux::PublicStandIn;
+
 /// Rebinding end to end on Chromium (ADR 0067, ticket 1628): Collie's
 /// executable and Chromium run in a `DnsNamespace` whose resolver is the
 /// Proving ground's DNS fixture. Each rebinding case of the SSRF table, as
@@ -1101,17 +1104,17 @@ mod linux {
     }
 
     /// A loopback HTTP server answering `200 OK` with `Connection: close` so
-    /// each navigation opens a fresh TCP connection through the egress relay.
-    struct PublicStandIn {
+    /// each navigation opens a fresh TCP connection.
+    pub(crate) struct PublicStandIn {
         address: SocketAddr,
-        port: u16,
+        pub(crate) port: u16,
         accepted: Arc<AtomicUsize>,
         stop: Arc<AtomicBool>,
         join: Option<thread::JoinHandle<()>>,
     }
 
     impl PublicStandIn {
-        fn start(address: Ipv4Addr) -> Self {
+        pub(crate) fn start(address: Ipv4Addr) -> Self {
             let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(address), 0)).unwrap();
             let bound = listener.local_addr().unwrap();
             let port = bound.port();
@@ -1159,7 +1162,7 @@ mod linux {
             }
         }
 
-        fn connections(&self) -> usize {
+        pub(crate) fn connections(&self) -> usize {
             self.accepted.load(Ordering::SeqCst)
         }
     }

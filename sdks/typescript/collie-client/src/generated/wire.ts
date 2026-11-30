@@ -172,6 +172,7 @@ export type CollieWireType =
   | "NotificationHandlerFailedDetails"
   | "NotificationPayload"
   | "NotificationSendParams"
+  | "PageAttempt"
   | "PageBodyParams"
   | "PageCloseParams"
   | "PageCrashedDetails"
@@ -507,8 +508,8 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "NeedsYouList": { fields: { "items": ["items", { items: { type: "NeedsYouItem" } }] } },
     "NeedsYouRemoveRefetchDomainParams": { fields: { "instead_of_star": "insteadOfStar" } },
     "NewCookie": { fields: { "expires": ["expires", "time"], "http_only": "httpOnly", "same_site": "sameSite" } },
-    "NewPageParams": { fields: { "run_id": "runId" } },
-    "NewSessionPageParams": { fields: { "session_id": "sessionId" } },
+    "NewPageParams": { fields: { "attempt": ["attempt", { type: "PageAttempt" }], "run_id": "runId" } },
+    "NewSessionPageParams": { fields: { "attempt": ["attempt", { type: "PageAttempt" }], "session_id": "sessionId" } },
     "NewSessionParams": { fields: { "run_id": "runId", "source": ["source", { type: "SessionSource" }] } },
     "NotInProductDetails": { fields: { "product_version": "productVersion" } },
     "NotUnderstoodLimit": { fields: { "period": ["period", { type: "Period" }], "usage_kind": "usageKind" } },
@@ -518,6 +519,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "NotificationHandlerFailedDetails": { fields: { "event_id": "eventId", "exception_message": "exceptionMessage", "exception_stack": "exceptionStack", "exception_type": "exceptionType" } },
     "NotificationPayload": { fields: { "data": ["data", { type: "NotificationData" }], "timestamp": ["timestamp", "time"] } },
     "NotificationSendParams": { fields: { "event_id": "eventId" } },
+    "PageAttempt": { fields: { "crawl_request_id": "crawlRequestId", "lease_epoch": "leaseEpoch" } },
     "PageBodyParams": { fields: { "run_id": "runId" } },
     "PageCloseParams": { fields: { "page_id": "pageId", "run_before_unload": "runBeforeUnload" } },
     "PageCrashedDetails": { fields: { "browser_exit": "browserExit" } },

@@ -175,6 +175,8 @@ Blocking internal invariants (`tier = "enforced"`). Historical per-row measureme
 | `C5.answers` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
 | `C5.compilations` | C5 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
 | `C7.contexts_created` | C7 | B2 | `per_run` | `counts_fast` | ≤ 1 | 1 | must not grow | 0 | — |
+| `C7.runner_registrations` | C7 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `C7.release_commands` | C7 | B2 | `marginal_slope` | `counts_fast` | 0 (1 under `spare_page: blank`) | B2 0, B2 pool_spare_blank 1 | must not grow | 0 | — |
 | `E1.encodes` | E1 | B3 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
 | `E1.store_reads` | E1 | B3 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
 | `E2.configuration_reads` | E2 | B3 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
@@ -310,9 +312,9 @@ Ratcheted and trend rows (`tier = "telemetry"`) tracked pre-`0.1.0`.
 | `C5.body_reads` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | not run yet (#1291) | must not grow | 0 | — |
 | `C5.charset_refetches` | C5 | B2 | `marginal_slope` | `counts_fast` | ≤ 1 | not run yet (#1783) | must not grow | 0 | — |
 | `C5.pauses_at_defaults` | C5 | B2 | `marginal_slope` | `counts_fast` | no cap: a Filter list is a rule, and this path's contract counts per paused request | 1.167 | must not grow | 0 | — |
-| `C7.hop_pages_opened` | C7 | B2 | `marginal_slope` | `counts_fast` | set by the rule of where `auto` sends its HTTP from | not run yet (#2294); read in the code, not run: 1 | must not grow | 0 | — |
-| `C7.hop_commands` | C7 | B2 | `marginal_slope` | `counts_fast` | set by the same rule | not run yet (#2294); read in the code, not run: 19 with a window, 20 headless (+2 from `stop_subresources` before `Target.closeTarget`, #1636) | must not grow | 0 | — |
-| `C7.hop_pauses` | C7 | B2 | `marginal_slope` | `counts_fast` | set by the same rule | not run yet (#2294); read in the code, not run: 2 | must not grow | 0 | — |
+| `C7.hop_pages_opened` | C7 | B2 | `marginal_slope` | `counts_fast` | set by the rule of where `auto` sends its HTTP from | 0 | must not grow | 0 | — |
+| `C7.hop_commands` | C7 | B2 | `marginal_slope` | `counts_fast` | set by the same rule | 4 | must not grow | 0 | — |
+| `C7.hop_pauses` | C7 | B2 | `marginal_slope` | `counts_fast` | set by the same rule | 2 | must not grow | 0 | — |
 | `E4.cpu_stat_opens` | E4 | B3 | `marginal_slope` | `counts_fast` | ≤ 1 | not run yet (#1306) | must not grow | 0 | — |
 | `F2.effect_syncs` | F2 | B1 | `marginal_slope` | `counts_fast` | 1 | not run yet (#1550) | must not grow | 0 | — |
 | `F5.messages_no_hook` | F5 | B1 | `marginal_slope` | `counts_fast` | 0 | not run yet (#1481) | must not grow | 0 | — |

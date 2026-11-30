@@ -640,3 +640,168 @@ fn named_sdk_handler_streams_route_reject_duplicates_and_fail_unavailable_on_dro
         connection.close().await.unwrap();
     });
 }
+
+async fn drive_page_of_peer(
+    lines: &mut tokio::io::Lines<
+        tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+    >,
+    writer: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+) -> Vec<(String, Value)> {
+    let mut recorded = Vec::new();
+    let mut next_page = 0_u32;
+    while let Some(line) = lines.next_line().await.unwrap() {
+        let message: Value = serde_json::from_str(&line).unwrap();
+        match message["method"].as_str() {
+            Some("hello") => {
+                writer.write_all(&reply(&line, &said())).await.unwrap();
+            }
+            Some("run.start") => {
+                writer
+                    .write_all(&reply(
+                        &line,
+                        &json!({
+                            "run_id": "run-attempt-collie",
+                            "lifecycle": "running",
+                            "needs": "collie",
+                            "started_as": "new",
+                        }),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            Some(method @ ("session.new_page" | "run.new_page")) => {
+                next_page += 1;
+                recorded.push((method.to_owned(), message["params"].clone()));
+                writer
+                    .write_all(&reply(
+                        &line,
+                        &json!({
+                            "page_id": format!("opened-{next_page}"),
+                            "session_id": "session-1",
+                        }),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            Some("page.close") => {
+                writer.write_all(&reply(&line, &json!({}))).await.unwrap();
+            }
+            Some("run.abort" | "run.finish") => {
+                writer
+                    .write_all(&reply(
+                        &line,
+                        &json!({
+                            "run_id": "run-attempt-collie",
+                            "lifecycle": "stopped",
+                            "verdict": "verified",
+                            "completeness": "complete",
+                            "started_at": "2026-01-01T00:00:00Z",
+                            "ended_at": "2026-01-01T00:00:00Z",
+                            "usage": {
+                                "model": {
+                                    "calls": 0,
+                                    "tokens": 0,
+                                    "input_tokens": 0,
+                                    "cache_read_tokens": 0,
+                                    "cache_write_tokens": 0,
+                                    "output_tokens": 0,
+                                    "reasoning_tokens": 0,
+                                    "price": null,
+                                },
+                                "browser_time": 0,
+                                "proxy_bytes": 0,
+                                "requests": 0,
+                            },
+                        }),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            _ => {}
+        }
+    }
+    recorded
+}
+
+/// `Run::page_of(..., Some(attempt))` binds the returned page's `Session` so
+/// `session().new_page()` attaches `(crawl_request_id, lease_epoch)` per
+/// attempt, while `Run::page_of(..., None)` and `Run::new_page()` omit
+/// `attempt` (#2288).
+#[test]
+fn page_of_attaches_attempt_pair_and_program_pages_omit_it() {
+    use goodfetch_protocol::page::{PageAttempt, PageId, SessionId};
+
+    let (network, mut lines, mut writer) = scripted();
+    let runtime = goodfetch_test_support::runtime();
+    let seen = runtime.block_on(async {
+        let peer = drive_page_of_peer(&mut lines, &mut writer);
+        let program = async {
+            let connection = open(&network, &Endpoint::InMemory).await;
+            let run = connection.start().await.unwrap();
+            let handler_a = run.page_of(
+                PageId("page-a".to_owned()),
+                SessionId("session-1".to_owned()),
+                Some(PageAttempt {
+                    crawl_request_id: "req-a".to_owned(),
+                    lease_epoch: 1,
+                }),
+            );
+            let handler_b = run.page_of(
+                PageId("page-b".to_owned()),
+                SessionId("session-1".to_owned()),
+                Some(PageAttempt {
+                    crawl_request_id: "req-b".to_owned(),
+                    lease_epoch: 2,
+                }),
+            );
+            let program_page = run.page_of(
+                PageId("page-p".to_owned()),
+                SessionId("session-1".to_owned()),
+                None,
+            );
+
+            let opened_a = handler_a.session().new_page().await.unwrap();
+            let opened_b = handler_b.session().new_page().await.unwrap();
+            let opened_program_session = program_page.session().new_page().await.unwrap();
+            let opened_program_run = run.new_page().await.unwrap();
+
+            connection.close().await.unwrap();
+            drop((
+                opened_a,
+                opened_b,
+                opened_program_session,
+                opened_program_run,
+                handler_a,
+                handler_b,
+                program_page,
+                run,
+            ));
+        };
+        let (recorded, ()) = tokio::join!(peer, program);
+        recorded
+    });
+
+    assert_eq!(seen.len(), 4, "{seen:?}");
+    assert_eq!(seen[0].0, "session.new_page");
+    assert_eq!(
+        seen[0].1["attempt"],
+        json!({ "crawl_request_id": "req-a", "lease_epoch": 1 })
+    );
+    assert_eq!(seen[1].0, "session.new_page");
+    assert_eq!(
+        seen[1].1["attempt"],
+        json!({ "crawl_request_id": "req-b", "lease_epoch": 2 })
+    );
+    assert_eq!(seen[2].0, "session.new_page");
+    assert!(
+        seen[2].1.get("attempt").is_none(),
+        "program page_of(None) must omit attempt: {}",
+        seen[2].1
+    );
+    assert_eq!(seen[3].0, "run.new_page");
+    assert!(
+        seen[3].1.get("attempt").is_none(),
+        "program run.new_page must omit attempt: {}",
+        seen[3].1
+    );
+}

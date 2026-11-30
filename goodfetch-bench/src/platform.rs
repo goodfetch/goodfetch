@@ -5,3 +5,4 @@
 //! `#[cfg(target_os = ...)]`.
 
 pub mod linux;
+pub mod macos;

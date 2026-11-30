@@ -72,7 +72,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures_util::stream::FuturesUnordered;
@@ -307,12 +307,12 @@ const ALLOWED_IMAGE: &str = "http://192.0.2.1/img/photo.gif";
 /// when `cache.mode` is `revalidate` or `replay` (ADR 0140, #796).
 const CACHED_SUBRESOURCE: &str = "http://192.0.2.1/js/cached.js";
 
-/// The guard's check and its disarm, as the engine sends them: the browser
-/// answers each by its source.
-const CHECK: &str = include_str!("../src/guard/check.js");
-static CHECK_SCRIPT: LazyLock<String> =
-    LazyLock::new(|| goodfetch_page::locator::wrap_call_function(CHECK));
-const DISARM: &str = include_str!("../src/guard/disarm.js");
+/// The guard's check, disarm, and set_value source markers, so the scripted
+/// browser verifies that none are sent outside the one-time per-document
+/// guard bundle evaluation (ADR 0140's C3, #1893).
+const CHECK_MARKER: &str = "async function check(";
+const DISARM_MARKER: &str = "function disarm(";
+const SET_VALUE_MARKER: &str = "function setValue(";
 
 /// The element each action of the program acts on, which the browser's
 /// answers make ready at once.
@@ -361,6 +361,14 @@ pub(crate) struct Counted {
     /// The `Runtime.callFunctionOn` commands carrying `walk.js`'s source:
     /// only the one-time installations, never a handle call (C2-4).
     pub(crate) walker_source_sends: u64,
+    /// One-time guard bundle evaluations (`Runtime.evaluate` with
+    /// `returnByValue: false`) in the guard world: one per document, never per
+    /// check or action (ADR 0140's C3, #1893).
+    pub(crate) guard_installs: u64,
+    /// Commands carrying `check.js`, `disarm.js`, or `set_value.js` source:
+    /// only the one-time guard bundle evaluations, never a check, disarm,
+    /// fill, or press call (#1893, C3-5).
+    pub(crate) guard_source_sends: u64,
     /// The serializations of the page the browser answered while the
     /// program read its formats, each one `DOM.getOuterHTML`.
     pub(crate) serializations: u64,
@@ -442,6 +450,10 @@ struct Reading {
     walker_installs: AtomicU64,
     /// `Runtime.callFunctionOn` calls carrying `walk.js`'s source.
     walker_source_sends: AtomicU64,
+    /// One-time guard bundle installations (`Runtime.evaluate` with `returnByValue: false`).
+    guard_installs: AtomicU64,
+    /// Commands carrying `check.js`, `disarm.js`, or `set_value.js` source.
+    guard_source_sends: AtomicU64,
     /// Whether the program reads a page's formats now.
     serializing: AtomicBool,
     /// The serializations answered while it read formats.
@@ -496,6 +508,7 @@ pub(crate) struct Page {
     loader: String,
     worlds: BTreeMap<u64, (String, String)>,
     walkers: BTreeMap<String, (String, String, u64)>,
+    guards: BTreeMap<String, (String, String, u64)>,
 }
 
 impl Page {
@@ -837,6 +850,20 @@ pub(crate) fn answered(
         "Runtime.callFunctionOn" => call_function_on(params, page)?,
         "Runtime.evaluate" => {
             gone(page, &params["contextId"])?;
+            if params["returnByValue"] == json!(false) {
+                let context = params["contextId"].as_u64().unwrap_or(0);
+                let (frame, loader) = page
+                    .worlds
+                    .get(&context)
+                    .cloned()
+                    .unwrap_or_else(|| (FRAME.to_owned(), page.loader.clone()));
+                let handle = format!("guard-{}", page.guards.len() + 1);
+                page.guards.insert(handle.clone(), (frame, loader, context));
+                return Ok((
+                    json!({ "result": { "type": "object", "objectId": handle } }),
+                    Vec::new(),
+                ));
+            }
             let expression = params["expression"].as_str().unwrap_or_default();
             if expression.contains("navigator.userAgentData") {
                 return Ok((
@@ -894,6 +921,27 @@ fn gone(page: &Page, context: &Value) -> Result<(), Value> {
 /// engine reads on an execution context.
 fn call_function_on(params: &Value, page: &mut Page) -> Result<(Value, Vec<Value>), Value> {
     if let Some(object_id) = params["objectId"].as_str() {
+        if page.guards.contains_key(object_id) {
+            gone_guard(page, object_id)?;
+            let function = params["functionDeclaration"].as_str().unwrap_or_default();
+            let argument = &params["arguments"][0]["value"];
+            let value = |value: Value| json!({ "result": { "type": "object", "value": value } });
+            if function.contains("this.check(") {
+                let state = match argument["action"].as_str() {
+                    Some("pointer") => json!({ "state": "armed", "x": 10.0, "y": 10.0 }),
+                    Some("fill" | "text") => json!({ "state": "focused" }),
+                    _ => json!({ "state": "ready" }),
+                };
+                return Ok((value(state), Vec::new()));
+            }
+            if function.contains("this.disarm(") {
+                return Ok((value(json!({ "state": "landed" })), Vec::new()));
+            }
+            if function.contains("this.setValue(") {
+                return Ok((value(json!({ "set": true, "gone": false })), Vec::new()));
+            }
+            return Ok((json!({ "result": { "type": "undefined" } }), Vec::new()));
+        }
         gone_walker(page, object_id)?;
         return Ok((
             json!({ "result": { "type": "object", "value": { "value": "ok" } } }),
@@ -919,6 +967,16 @@ fn call_function_on(params: &Value, page: &mut Page) -> Result<(Value, Vec<Value
     Ok(called(params, &page.loader))
 }
 
+/// The browser's error for a call on `object_id`, a guard bundle handle of a
+/// document `page` no longer shows: an earlier document's handle is gone.
+fn gone_guard(page: &Page, object_id: &str) -> Result<(), Value> {
+    let guard = page.guards.get(object_id);
+    if guard.is_none_or(|(_, loader, _)| *loader != page.loader) {
+        return Err(json!({ "code": -32000, "message": "Cannot find context with specified id" }));
+    }
+    Ok(())
+}
+
 /// The browser's error for a call on `object_id`, a walker handle of a
 /// document `page` no longer shows: an earlier document's handle is gone.
 fn gone_walker(page: &Page, object_id: &str) -> Result<(), Value> {
@@ -930,8 +988,7 @@ fn gone_walker(page: &Page, object_id: &str) -> Result<(), Value> {
 }
 
 /// What a function called in an isolated world of `document` answers, and
-/// the events it sends: the guard's check finds its target ready at once, its
-/// disarm says the gesture landed, a locator wait finds its state at once, the
+/// the events it sends: a locator wait finds its state at once, the
 /// Page check's read finds each match, the Consent prompt runner's bundle
 /// starts and, on the Consent page, reports its prompt hidden (left while it
 /// does not answer) and its first pass settled, `page.read`'s finds an
@@ -940,17 +997,6 @@ fn called(params: &Value, document: &str) -> (Value, Vec<Value>) {
     let function = params["functionDeclaration"].as_str().unwrap_or_default();
     let argument = &params["arguments"][0]["value"];
     let value = |value: Value| json!({ "result": { "type": "object", "value": value } });
-    if function == CHECK_SCRIPT.as_str() {
-        let state = match argument["action"].as_str() {
-            Some("pointer") => json!({ "state": "armed", "x": 10.0, "y": 10.0 }),
-            Some("fill" | "text") => json!({ "state": "focused" }),
-            _ => json!({ "state": "ready" }),
-        };
-        return (value(state), Vec::new());
-    }
-    if function == DISARM {
-        return (value(json!({ "state": "landed" })), Vec::new());
-    }
     if function == READ_FIELDS {
         let element = json!({ "tag": "p", "text": "read", "attributes": [] });
         let found: Vec<Value> = argument["fields"]
@@ -1319,17 +1365,40 @@ fn record_reading(method: &str, params: &Value, page: &Page, counts: &Heard) {
             .isolated_world_creations
             .fetch_add(1, Ordering::Relaxed);
     }
+    if method == "Runtime.evaluate" {
+        let expression = params["expression"].as_str().unwrap_or_default();
+        if expression.contains(CHECK_MARKER)
+            || expression.contains(DISARM_MARKER)
+            || expression.contains(SET_VALUE_MARKER)
+        {
+            reading.guard_source_sends.fetch_add(1, Ordering::Relaxed);
+            if params["returnByValue"] == json!(false) {
+                reading.guard_installs.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
     if method == "Runtime.callFunctionOn" {
         let function = params["functionDeclaration"].as_str().unwrap_or_default();
         if function.contains("async function walk(") {
             reading.walker_source_sends.fetch_add(1, Ordering::Relaxed);
         }
+        if function.contains(CHECK_MARKER)
+            || function.contains(DISARM_MARKER)
+            || function.contains(SET_VALUE_MARKER)
+        {
+            reading.guard_source_sends.fetch_add(1, Ordering::Relaxed);
+        }
+        let object_id = params["objectId"].as_str();
+        let is_guard_handle = object_id.is_some_and(|id| page.guards.contains_key(id));
         if params["returnByValue"] == json!(false) {
             reading.walker_installs.fetch_add(1, Ordering::Relaxed);
-        } else if params["objectId"].is_string() {
+        } else if object_id.is_some() && !is_guard_handle {
             reading.isolated_evaluates.fetch_add(1, Ordering::Relaxed);
         }
-        if function == CHECK_SCRIPT.as_str() && !reading.now.load(Ordering::Relaxed) {
+        if is_guard_handle
+            && function.contains("this.check(")
+            && !reading.now.load(Ordering::Relaxed)
+        {
             counts.checks.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1342,10 +1411,12 @@ fn record_reading(method: &str, params: &Value, page: &Page, counts: &Heard) {
                 .as_u64()
                 .and_then(|context| page.worlds.get(&context).cloned())
                 .or_else(|| {
-                    params["objectId"]
-                        .as_str()
-                        .and_then(|id| page.walkers.get(id))
-                        .map(|(frame, loader, _)| (frame.clone(), loader.clone()))
+                    params["objectId"].as_str().and_then(|id| {
+                        page.walkers
+                            .get(id)
+                            .or_else(|| page.guards.get(id))
+                            .map(|(frame, loader, _)| (frame.clone(), loader.clone()))
+                    })
                 });
             if let Some(document) = document {
                 reading
@@ -1886,11 +1957,27 @@ async fn on_page(
         &mut BTreeMap<&'static str, u64>,
     ),
 ) {
-    // First isolated `page.evaluate` in this document: creates the
-    // page-functions isolated world once for this document and installs the
-    // walker handle once for this context (C2-4).
+    // First isolated `page.evaluate` and first `locator.wait_for` in this
+    // document: create the page-functions world with its walker handle (C2-4)
+    // and evaluate the guard helper bundle once in the guard world (C3, #1893)
+    // before the steady-state read and action windows begin.
     evaluate_isolated(client, page_id).await;
+    let warmup_actions_before = ACTION_ROWS.map(|row| work.read(row));
+    let warmup_checks_before = heard.checks.load(Ordering::Relaxed);
+    client
+        .call(
+            "locator.wait_for",
+            &json!({
+                "locator": { "page_id": page_id, "selector": "body" },
+                "state": "attached",
+            }),
+        )
+        .await;
     quiet(&heard.units, work).await;
+    for (row, before) in ACTION_ROWS.into_iter().zip(warmup_actions_before) {
+        *during_reads.entry(row.name()).or_default() += work.read(row) - before;
+    }
+    heard.checks.store(warmup_checks_before, Ordering::Relaxed);
     let locator = json!({ "page_id": page_id, "selector": FIELD });
     let before = READ_ROWS.map(|row| work.read(row));
     let actions_before = ACTION_ROWS.map(|row| work.read(row));
@@ -2341,6 +2428,8 @@ pub(crate) fn counted(
         isolated_world_creations: reading.isolated_world_creations.load(Ordering::Relaxed),
         walker_installs: reading.walker_installs.load(Ordering::Relaxed),
         walker_source_sends: reading.walker_source_sends.load(Ordering::Relaxed),
+        guard_installs: reading.guard_installs.load(Ordering::Relaxed),
+        guard_source_sends: reading.guard_source_sends.load(Ordering::Relaxed),
         serializations: reading.serializations.load(Ordering::Relaxed),
         serialization_commands: reading.serialization_commands.load(Ordering::Relaxed),
         field_reads: reading.field_reads.load(Ordering::Relaxed),

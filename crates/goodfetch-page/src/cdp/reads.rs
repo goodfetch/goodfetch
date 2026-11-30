@@ -114,6 +114,82 @@ impl CdpPage {
         })
     }
 
+    /// Evaluates the guard helper bundle `expression` once in `context`
+    /// (`Runtime.evaluate`, `returnByValue: false`) and answers its
+    /// remote-object handle (`objectId`).
+    ///
+    /// # Errors
+    ///
+    /// When the world's document went, or the page's target.
+    pub(crate) async fn install_guard_bundle(
+        &self,
+        context: i64,
+        expression: &str,
+    ) -> Result<Result<Option<String>, Thrown>, NotTaken> {
+        let outcome = self
+            .page
+            .command(&world::evaluate_handle(expression, context))
+            .await?;
+        Ok(match outcome.exception_details {
+            Some(thrown) => Err(Thrown(thrown.text)),
+            None => Ok(outcome.result.object_id),
+        })
+    }
+
+    /// Invokes `function` on the kept remote-object handle `object_id` with
+    /// `argument`, returning its JSON value or what it threw.
+    ///
+    /// # Errors
+    ///
+    /// When the handle's document went, the handle is stale, or the page's target went.
+    pub(crate) async fn call_on_handle<A: Serialize + Sync>(
+        &self,
+        object_id: &str,
+        function: &str,
+        argument: &A,
+        await_promise: bool,
+    ) -> Result<Result<Option<Value>, Thrown>, NotTaken> {
+        let called = self
+            .page
+            .command(&world::call_handle(
+                object_id,
+                function,
+                argument,
+                await_promise,
+            ))
+            .await?;
+        Ok(match called.exception_details {
+            Some(thrown) => Err(Thrown(thrown.text)),
+            None => Ok(called.result.value),
+        })
+    }
+
+    /// Invokes the zero-argument `function` on the kept remote-object handle
+    /// `object_id`, returning its JSON value or what it threw.
+    ///
+    /// # Errors
+    ///
+    /// When the handle's document went, the handle is stale, or the page's target went.
+    pub(crate) async fn call_on_handle_no_args(
+        &self,
+        object_id: &str,
+        function: &str,
+        await_promise: bool,
+    ) -> Result<Result<Option<Value>, Thrown>, NotTaken> {
+        let called = self
+            .page
+            .command(&world::call_handle_no_args(
+                object_id,
+                function,
+                await_promise,
+            ))
+            .await?;
+        Ok(match called.exception_details {
+            Some(thrown) => Err(Thrown(thrown.text)),
+            None => Ok(called.result.value),
+        })
+    }
+
     /// Makes the page functions' world in the main frame's current
     /// document, or finds the one there: answers its context.
     ///

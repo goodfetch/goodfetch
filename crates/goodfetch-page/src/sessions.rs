@@ -493,9 +493,23 @@ const INTERCEPTION_ONLY: &str = "interception_only";
 /// through its egress relay.
 const EGRESS_RELAY: &str = "egress_relay";
 
-/// One page this engine holds: open, or crashed.
+/// One page this engine holds: open, or crashed. Shared behind an `Arc` so
+/// every page call's lookup bumps one reference count instead of cloning its
+/// fields (case C3-4).
 #[derive(Clone)]
-pub(crate) struct OpenPage {
+pub(crate) struct OpenPage(Arc<OpenPageInner>);
+
+impl std::ops::Deref for OpenPage {
+    type Target = OpenPageInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// The state of an [`OpenPage`].
+#[derive(Clone)]
+pub(crate) struct OpenPageInner {
     pub(crate) run: Arc<BrowserRun>,
     /// Its Session.
     pub(crate) session: SessionId,
@@ -538,6 +552,22 @@ pub(crate) struct OpenPage {
     _admission: Arc<Permit>,
     /// Its place among its browser's open pages, left at the same moment.
     in_browser: Arc<InBrowser>,
+}
+
+impl OpenPage {
+    pub(super) fn new(inner: OpenPageInner) -> Self {
+        Self(Arc::new(inner))
+    }
+
+    /// Returns a copy of this handle with `owner` and `page_check` replaced
+    /// for a reused page's next request.
+    pub(super) fn for_next_request(&self, owner: PageOwner, page_check: Arc<Checking>) -> Self {
+        Self(Arc::new(OpenPageInner {
+            owner,
+            page_check,
+            ..(*self.0).clone()
+        }))
+    }
 }
 
 impl OpenPage {

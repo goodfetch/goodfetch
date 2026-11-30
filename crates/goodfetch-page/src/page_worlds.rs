@@ -4,9 +4,10 @@
 //! entries without enabling `Runtime` (ADR 0019).
 //!
 //! Each `(session, frame)` holds independent slots for:
-//! - the guard's isolated world (`goodfetch-guard`), created on first engine
-//!   read in that frame's document (including a navigation's composed
-//!   detection read); and
+//! - the guard's isolated world (`goodfetch-guard`) along with the
+//!   remote-object handle of its installed guard bundle (`check`, `disarm`,
+//!   `setValue`, `settled`), created and installed once per frame and
+//!   document; and
 //! - the page-functions isolated world (`goodfetch-page-functions`) along with
 //!   the remote-object handle of its installed result walker (`walk.js`),
 //!   created and installed once per frame and document.
@@ -58,9 +59,15 @@ struct FrameWorld {
 struct GuardWorld {
     /// The execution context ID of the guard's isolated world once created.
     context: Option<i64>,
+    /// The `Runtime.RemoteObjectId` of the guard helper bundle installed in
+    /// `context`, cleared whenever `context` changes or is dropped.
+    bundle: Option<Arc<str>>,
     /// Whether a guard world has already been created in this frame's
     /// current document (cleared when the frame navigates or detaches).
     created_in_document: bool,
+    /// Whether the guard helper bundle has already been evaluated in this
+    /// frame's current document (cleared when the frame navigates or detaches).
+    bundle_installed_in_document: bool,
 }
 
 #[derive(Debug, Default)]
@@ -137,14 +144,116 @@ impl PageWorlds {
             return false;
         }
         let already_created = entry.guard.created_in_document;
-        entry.guard.context = Some(context);
+        if entry.guard.context != Some(context) {
+            entry.guard.context = Some(context);
+            entry.guard.bundle = None;
+        }
         entry.guard.created_in_document = true;
         already_created
     }
 
-    /// Forgets the guard's world `context` in `frame` on `session` (e.g.
-    /// after Chromium dropped it), unless another call has kept a newer
-    /// context since.
+    /// The guard's isolated world context and installed helper bundle handle
+    /// in `frame` on `session`, when kept, paired with that frame's current
+    /// generation token.
+    pub(crate) fn guard_bundle(
+        &self,
+        session: &str,
+        frame: &str,
+    ) -> (Option<i64>, Option<Arc<str>>, WorldGeneration) {
+        let mut state = self.0.lock();
+        let entry = state.entry_mut(session, frame);
+        (
+            entry.guard.context,
+            entry.guard.bundle.clone(),
+            entry.generation,
+        )
+    }
+
+    /// Keeps `bundle`, the remote-object handle of the installed guard helper
+    /// bundle, for `context` in `frame` on `session`, unless that frame
+    /// navigated/detached or `context` was replaced since `generation`.
+    ///
+    /// Returns `true` if the guard bundle had already been evaluated for this
+    /// frame's current document before this call (counted on
+    /// `C3.script_sends`).
+    pub(crate) fn keep_guard_bundle(
+        &self,
+        session: &str,
+        frame: &str,
+        context: i64,
+        bundle: Arc<str>,
+        generation: WorldGeneration,
+    ) -> bool {
+        let mut state = self.0.lock();
+        let Some(entry) = state
+            .sessions
+            .get_mut(session)
+            .and_then(|frames| frames.get_mut(frame))
+        else {
+            return false;
+        };
+        if entry.generation != generation || entry.guard.context != Some(context) {
+            return false;
+        }
+        let already_installed = entry.guard.bundle_installed_in_document;
+        entry.guard.bundle = Some(bundle);
+        entry.guard.bundle_installed_in_document = true;
+        already_installed
+    }
+
+    /// The kept guard bundle handle for an explicit guard world `context` in
+    /// `frame` on `session` (such as a Consent prompt runner element in any
+    /// frame), when one is kept for that exact context.
+    pub(crate) fn guard_bundle_for_context(
+        &self,
+        session: &str,
+        frame: &str,
+        context: i64,
+    ) -> (Option<Arc<str>>, WorldGeneration) {
+        let mut state = self.0.lock();
+        let entry = state.entry_mut(session, frame);
+        let bundle = (entry.guard.context == Some(context))
+            .then(|| entry.guard.bundle.clone())
+            .flatten();
+        (bundle, entry.generation)
+    }
+
+    /// Keeps `bundle` for an explicit guard world `context` in `frame` on
+    /// `session`, registering `context` if none was recorded yet for that
+    /// frame, unless the frame navigated or detached since `generation`.
+    ///
+    /// Returns `true` if a guard bundle had already been evaluated for this
+    /// frame's current document before this call.
+    pub(crate) fn keep_guard_bundle_for_context(
+        &self,
+        session: &str,
+        frame: &str,
+        context: i64,
+        bundle: Arc<str>,
+        generation: WorldGeneration,
+    ) -> bool {
+        let mut state = self.0.lock();
+        let Some(entry) = state
+            .sessions
+            .get_mut(session)
+            .and_then(|frames| frames.get_mut(frame))
+        else {
+            return false;
+        };
+        if entry.generation != generation {
+            return false;
+        }
+        let already_installed = entry.guard.bundle_installed_in_document;
+        entry.guard.context = Some(context);
+        entry.guard.bundle = Some(bundle);
+        entry.guard.created_in_document = true;
+        entry.guard.bundle_installed_in_document = true;
+        already_installed
+    }
+
+    /// Forgets the guard's world `context` and its bundle handle in `frame` on
+    /// `session` (e.g. after Chromium dropped it), unless another call has
+    /// kept a newer context since.
     pub(crate) fn forget_guard(&self, session: &str, frame: &str, context: i64) {
         let mut state = self.0.lock();
         if let Some(entry) = state
@@ -154,6 +263,7 @@ impl PageWorlds {
             && entry.guard.context == Some(context)
         {
             entry.guard.context = None;
+            entry.guard.bundle = None;
         }
     }
 

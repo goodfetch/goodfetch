@@ -180,16 +180,15 @@ fn each_event_visits_one_reader_of_the_connection_with_a_route_and_a_listener_on
 }
 
 /// On each of the two documents with actions, a click, two fills sent at
-/// once and a press each wait for one check, which sends one command and
-/// `check.js`'s source with it (X11). Each kind's commands: the click checks,
-/// moves, presses and releases the pointer and disarms; each fill checks and
-/// inserts its text, the second in its turn after the first, which costs it
-/// no command more; the press checks, sends its key down and up, and waits
-/// for the renderer.
-/// Each navigation's charset read makes the guard's world in its document
-/// before them, the earlier document's being gone, so no action makes it
-/// and no check finds it gone. The program's reads are waits whose checks
-/// count on these rows too, and are C2's: the figures leave them out.
+/// once and a press each wait for one check, which sends one command on the
+/// document's kept guard bundle handle (`objectId`) and sends no script
+/// source (`C3.script_sends == 0`, #1893). The guard bundle is evaluated
+/// once per document (three times across the three documents), and neither
+/// `check.js`, `disarm.js`, nor `set_value.js` is sent again. Each kind's
+/// commands: the click checks, moves, presses and releases the pointer and
+/// disarms; each fill checks and inserts its text, the second in its turn
+/// after the first, which costs it no command more; the press checks, sends
+/// its key down and up, and waits for the renderer.
 #[test]
 fn a_sessions_actions_count_each_check_and_their_commands_by_kind() {
     let counted = run(None);
@@ -200,8 +199,10 @@ fn a_sessions_actions_count_each_check_and_their_commands_by_kind() {
         BTreeMap::from([("click", 2), ("fill", 4), ("press", 2)])
     );
     assert_eq!(checks, 8);
-    assert_eq!(counted.count(Row::ActionScriptSends), checks);
+    assert_eq!(counted.count(Row::ActionScriptSends), 0);
     assert_eq!(counted.count(Row::ActionCheckCommands), checks);
+    assert_eq!(counted.guard_installs, counted.documents);
+    assert_eq!(counted.guard_source_sends, counted.guard_installs);
     assert_eq!(
         [
             Row::ActionClickCommands,
@@ -624,6 +625,7 @@ fn a_navigation_reads_document_encoding_without_runtime_evaluate() {
     let Counted {
         navigations,
         encodings,
+        guard_installs,
         ..
     } = run_at(
         home.path(),
@@ -633,14 +635,20 @@ fn a_navigation_reads_document_encoding_without_runtime_evaluate() {
     );
 
     assert_eq!(navigations, 3);
+    assert_eq!(guard_installs, navigations);
     assert_eq!(
         encodings,
         vec![Some("UTF-8".to_owned()); usize::try_from(navigations).unwrap_or(0)]
     );
     let methods = logged_methods(home.path()).expect("the command log was written");
-    assert!(
-        !methods.iter().any(|method| method == "Runtime.evaluate"),
-        "a navigation must not send Runtime.evaluate for document encoding: {methods:?}"
+    let evaluates = methods
+        .iter()
+        .filter(|method| method.as_str() == "Runtime.evaluate")
+        .count();
+    assert_eq!(
+        evaluates,
+        usize::try_from(guard_installs).unwrap_or(0),
+        "only the one-per-document guard bundle installations send Runtime.evaluate, never navigation encoding reads: {methods:?}"
     );
 }
 

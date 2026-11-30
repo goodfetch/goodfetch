@@ -414,18 +414,25 @@ fn encodings_read(name: &str, session: &session::Counted) {
 
 /// Isolated-world `page.evaluate` calls create one isolated world per
 /// document, install the walker once per context, and never resend `walk.js`
-/// on subsequent handle calls (C2-4, #3238).
+/// on subsequent handle calls (C2-4, #3238). Likewise, the guard bundle is
+/// evaluated once per document via `Runtime.evaluate` and invoked by handle
+/// on every wait check and action without resending `check.js`, `disarm.js`,
+/// or `set_value.js` (C3, #1893).
 fn isolated_evaluated(name: &str, session: &session::Counted) {
     assert!(
         session.isolated_evaluates > session.documents
             && session.isolated_world_creations == session.documents
             && session.walker_installs == session.documents
-            && session.walker_source_sends == session.walker_installs,
-        "the cell {name} ran {} isolated evaluates with {} world creations, {} walker installs and {} walker source sends over {} documents",
+            && session.walker_source_sends == session.walker_installs
+            && session.guard_installs == session.documents
+            && session.guard_source_sends == session.guard_installs,
+        "the cell {name} ran {} isolated evaluates with {} world creations, {} walker installs, {} walker source sends, {} guard installs and {} guard source sends over {} documents",
         session.isolated_evaluates,
         session.isolated_world_creations,
         session.walker_installs,
         session.walker_source_sends,
+        session.guard_installs,
+        session.guard_source_sends,
         session.documents
     );
 }

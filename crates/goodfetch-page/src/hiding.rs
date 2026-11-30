@@ -44,8 +44,8 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_protocol::connection::Form;
-use goodfetch_protocol::page::{PageId, SessionId};
-use serde::Deserialize;
+use goodfetch_protocol::page::{LocatorStep, PageId, SessionId};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::cdp::driver::PageDriver;
@@ -533,6 +533,32 @@ pub(crate) struct Hidden<'a> {
     session_id: &'a SessionId,
 }
 
+/// Streams both live-hiding and consent-runner selectors directly into CDP
+/// JSON serialization with zero `Vec` or `String` clones (case C3-3).
+struct RuleSelectors<'a> {
+    live: &'a [CssRule],
+    runner: &'a [String],
+}
+
+impl Serialize for RuleSelectors<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(
+            self.live
+                .iter()
+                .map(|rule| rule.selector.as_str())
+                .chain(self.runner.iter().map(String::as_str)),
+        )
+    }
+}
+
+#[derive(Serialize)]
+struct HiddenByArg<'a> {
+    selector: &'a str,
+    #[serde(skip_serializing_if = "<[LocatorStep]>::is_empty")]
+    steps: &'a [LocatorStep],
+    rules: RuleSelectors<'a>,
+}
+
 impl Hidden<'_> {
     /// When a rule hid the target `selector` matches on the page's main
     /// frame, lifts it: a live-hiding rule for the page's Session, every
@@ -555,15 +581,19 @@ impl Hidden<'_> {
         if live.is_empty() && runner.is_empty() {
             return Ok(false);
         }
-        let rules: Vec<&str> = live
-            .iter()
-            .map(|rule| rule.selector.as_str())
-            .chain(runner.iter().map(String::as_str))
-            .collect();
-        let mut arg = json!({ "selector": locator.selector, "rules": rules });
-        if !locator.steps.is_empty() {
-            arg["steps"] = json!(locator.steps);
-        }
+        // Only the frame's currently applied cosmetic/consent selectors are
+        // tested (because inspector stylesheets created via
+        // `CSS.createStyleSheet` are invisible to `document.styleSheets`), and
+        // they are streamed directly from the cached `Arc` slices with zero
+        // copies (case C3-3).
+        let arg = HiddenByArg {
+            selector: locator.selector,
+            steps: locator.steps,
+            rules: RuleSelectors {
+                live: &live,
+                runner: &runner,
+            },
+        };
         let answered = turn.call(&HIDDEN_BY_SCRIPT, arg).await?;
         let hiding: Vec<String> = Vec::deserialize(&answered).unwrap_or_default();
         if hiding.is_empty() {

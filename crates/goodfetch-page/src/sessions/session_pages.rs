@@ -38,7 +38,8 @@ use super::life::{Ending, PageLife};
 use super::lifecycle::PageEffect;
 use super::robots_txt;
 use super::{
-    OpenPage, Session, Sessions, State, action_timeout, events_run, interception_run, wait_deadline,
+    OpenPage, OpenPageInner, Session, Sessions, State, action_timeout, events_run,
+    interception_run, wait_deadline,
 };
 use crate::cdp::driver::{OnPopup, PageDriver, PopupHandler, SessionEgress};
 use crate::cdp::{CdpPage, TargetId};
@@ -396,7 +397,7 @@ impl Sessions {
         );
         unkept.disarm();
         self.page_owners.kept(page.clone(), owner.clone());
-        let opened = OpenPage {
+        let opened = OpenPage::new(OpenPageInner {
             clock: run.identity.clock(),
             run,
             session: session.clone(),
@@ -415,7 +416,7 @@ impl Sessions {
             always_logged_in: open.is_profile_directory || open.borrowed_source.is_some(),
             _admission: Arc::new(admission),
             in_browser: Arc::new(in_browser),
-        };
+        });
         // Its Session holds it before the index names it: a Session that
         // ended meanwhile, or ends now, takes it with its own pages.
         if !open.pages.hold(page.clone(), opened.clone()) {
@@ -800,11 +801,7 @@ impl Sessions {
         };
         let next = next_page_id(&mut state);
         let owner = page.owner.for_request(&next);
-        let renamed = OpenPage {
-            owner: owner.clone(),
-            page_check: session.checking(value.page_check()),
-            ..page.clone()
-        };
+        let renamed = page.for_next_request(owner.clone(), session.checking(value.page_check()));
         if !self.index.renamed(page_id, next.clone(), renamed) {
             return Err(page_closed(page_id));
         }

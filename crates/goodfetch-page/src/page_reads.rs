@@ -122,6 +122,125 @@ impl Reads {
         }
     }
 
+    /// Calls `call` on the guard's kept helper bundle (`installer`) in the
+    /// guard's isolated world of the page's main frame, outside any gesture's
+    /// turn: the locator waits' checks (ADR 0140's C3). The world is made
+    /// once per document and `installer` is evaluated once per context via
+    /// `Runtime.evaluate` (`returnByValue: false`), keeping its remote-object
+    /// handle in [`PageWorlds`] until `Page.frameNavigated` or detach. A
+    /// document gone or not there yet answers `None`.
+    ///
+    /// # Errors
+    ///
+    /// The browser's failure as the code of the operation `operation`.
+    pub(crate) async fn call_guard<A: Serialize + Sync>(
+        &self,
+        installer: &str,
+        call: &str,
+        argument: &A,
+        operation: &'static str,
+    ) -> Result<Option<Value>, CallError> {
+        let work = self.cdp.work();
+        let session = self.cdp.session().0.as_str();
+        let frame = self.cdp.main_frame();
+        let worlds = self.cdp.worlds();
+
+        for attempt in 0..2 {
+            let (kept_context, kept_bundle, generation) = worlds.guard_bundle(session, frame);
+            let context = if let Some(context) = kept_context {
+                context
+            } else {
+                work.count(Row::PageReadCommands);
+                work.count(Row::PageReadDocumentWorlds);
+                let made = match self.cdp.guard_world(frame).await {
+                    Ok(made) => made,
+                    Err(not_taken) if not_taken.context_gone() => {
+                        if attempt == 0 {
+                            continue;
+                        }
+                        return Ok(None);
+                    }
+                    Err(not_taken) => {
+                        return Err(self
+                            .cdp
+                            .raised(&Call::Action { operation }, &not_taken)
+                            .await);
+                    }
+                };
+                if worlds.keep_guard(session, frame, made, generation) {
+                    work.count(Row::PageReadWorldCreations);
+                }
+                made
+            };
+            let bundle = if let Some(bundle) = kept_bundle {
+                bundle
+            } else {
+                work.count(Row::PageReadCommands);
+                match self.cdp.install_guard_bundle(context, installer).await {
+                    Ok(Ok(Some(object_id))) => {
+                        let handle: Arc<str> = Arc::from(object_id);
+                        if worlds.keep_guard_bundle(
+                            session,
+                            frame,
+                            context,
+                            Arc::clone(&handle),
+                            generation,
+                        ) {
+                            work.count(Row::ActionScriptSends);
+                        }
+                        handle
+                    }
+                    Ok(Ok(None)) => {
+                        return Err(CallError::protocol(
+                            ProtocolFailure::InternalError,
+                            "the browser returned no remote-object handle for the guard bundle",
+                        ));
+                    }
+                    Ok(Err(thrown)) => {
+                        return Err(CallError::protocol(
+                            ProtocolFailure::InternalError,
+                            format!(
+                                "installing the guard bundle threw in the page: {}",
+                                thrown.0
+                            ),
+                        ));
+                    }
+                    Err(not_taken) if not_taken.context_gone() => {
+                        worlds.forget_guard(session, frame, context);
+                        if attempt == 0 {
+                            continue;
+                        }
+                        return Ok(None);
+                    }
+                    Err(not_taken) => {
+                        return Err(self
+                            .cdp
+                            .raised(&Call::Action { operation }, &not_taken)
+                            .await);
+                    }
+                }
+            };
+            work.count(Row::PageReadCommands);
+            match self.cdp.call_on_handle(&bundle, call, argument, true).await {
+                Ok(value) => return Ok(value.unwrap_or(None)),
+                Err(not_taken) if not_taken.context_gone() => {
+                    worlds.forget_guard(session, frame, context);
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Ok(None);
+                }
+                Err(not_taken) => {
+                    return Err(self
+                        .cdp
+                        .raised(&Call::Action { operation }, &not_taken)
+                        .await);
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Evaluates a prepared page function `prepared` in the main frame of
     /// this page: in the main world via `Runtime.evaluate`, or in the
     /// page-functions isolated world kept per frame and document in
@@ -319,29 +438,69 @@ impl Turn {
     /// Calls `function`, a JavaScript function's source, with `argument` in
     /// the guard's isolated world of the page's main frame, made on first
     /// use in each document, and answers its value.
-    pub(crate) async fn call(
+    pub(crate) async fn call<A: Serialize + Sync>(
         &mut self,
         function: &str,
-        argument: Value,
+        argument: A,
     ) -> Result<Value, Unanswered> {
         let context = self.guard_world().await?;
-        self.called(function, argument, context).await
+        self.called(function, &argument, context).await
     }
 
-    /// Calls the guard's check `check`, a JavaScript function's source, with
-    /// `argument`, as [`call`](Self::call) does, counting the command it sends
-    /// and the source it carries (ADR 0140's C3). The world it may make
-    /// first is its document's, made once there, so no check's own.
-    pub(crate) async fn check(
+    /// Calls the guard's check on the kept guard helper bundle (`installer`)
+    /// with `argument` (ADR 0140's C3): the bundle is evaluated once per
+    /// guard world context via `Runtime.evaluate` (`returnByValue: false`)
+    /// and invoked by `objectId` (`Runtime.callFunctionOn`), so subsequent
+    /// checks send no script source (`C3.script_sends = 0`).
+    pub(crate) async fn check<A: Serialize + Sync>(
         &mut self,
-        check: &str,
-        argument: Value,
+        installer: &str,
+        call: &str,
+        argument: A,
     ) -> Result<Value, Unanswered> {
-        let context = self.guard_world().await?;
-        let work = self.cdp.work();
-        work.count(Row::ActionCheckCommands);
-        work.count(Row::ActionScriptSends);
-        self.called(check, argument, context).await
+        let (context, bundle) = self.guard_bundle(installer).await?;
+        self.cdp.work().count(Row::ActionCheckCommands);
+        self.called_on_bundle(context, &bundle, call, &argument, true)
+            .await
+    }
+
+    /// Invokes a one-argument helper `call` on the kept guard helper bundle
+    /// (`installer`), evaluating the bundle once per guard world context
+    /// (case C3-5).
+    pub(crate) async fn call_guard<A: Serialize + Sync>(
+        &mut self,
+        installer: &str,
+        call: &str,
+        argument: A,
+        await_promise: bool,
+    ) -> Result<Value, Unanswered> {
+        let (context, bundle) = self.guard_bundle(installer).await?;
+        self.called_on_bundle(context, &bundle, call, &argument, await_promise)
+            .await
+    }
+
+    /// Invokes a zero-argument helper `call` on the kept guard helper bundle
+    /// (`installer`), evaluating the bundle once per guard world context
+    /// (case C3-5: `disarm`, `settled`).
+    pub(crate) async fn call_guard_no_args(
+        &mut self,
+        installer: &str,
+        call: &str,
+        await_promise: bool,
+    ) -> Result<Value, Unanswered> {
+        let (context, bundle) = self.guard_bundle(installer).await?;
+        match self
+            .cdp
+            .call_on_handle_no_args(&bundle, call, await_promise)
+            .await
+        {
+            Ok(Ok(value)) => Ok(value.unwrap_or(Value::Null)),
+            Ok(Err(thrown)) => Err(Unanswered::Failed(CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!("the guard's script threw in the page: {}", thrown.0),
+            ))),
+            Err(not_taken) => self.handle_not_taken(&not_taken, context).await,
+        }
     }
 
     /// The call its commands are sent for, whose deadline bounds them and
@@ -388,34 +547,114 @@ impl Turn {
         }
     }
 
-    /// Calls `function` with `argument` in the guard's world, whose context
-    /// is `context`, and answers its value; a lost document is
-    /// [`Unanswered::WorldGone`], its world no longer kept.
-    async fn called(
+    /// The context of the guard's world and its kept helper bundle handle in
+    /// the page's main frame, making the world and evaluating `installer`
+    /// once per document on first use.
+    async fn guard_bundle(&self, installer: &str) -> Result<(i64, Arc<str>), Unanswered> {
+        let session = self.cdp.session().0.as_str();
+        let frame = self.cdp.main_frame();
+        let (kept_context, kept_bundle, generation) = self.worlds.guard_bundle(session, frame);
+        let context = if let Some(context) = kept_context {
+            context
+        } else {
+            match self.cdp.guard_world(frame).await {
+                Ok(context) => {
+                    self.worlds.keep_guard(session, frame, context, generation);
+                    context
+                }
+                Err(not_taken) => return Err(self.unanswered(&not_taken).await),
+            }
+        };
+        if let Some(bundle) = kept_bundle {
+            return Ok((context, bundle));
+        }
+        match self.cdp.install_guard_bundle(context, installer).await {
+            Ok(Ok(Some(object_id))) => {
+                let handle: Arc<str> = Arc::from(object_id);
+                if self.worlds.keep_guard_bundle(
+                    session,
+                    frame,
+                    context,
+                    Arc::clone(&handle),
+                    generation,
+                ) {
+                    self.cdp.work().count(Row::ActionScriptSends);
+                }
+                Ok((context, handle))
+            }
+            Ok(Ok(None)) => Err(Unanswered::Failed(CallError::protocol(
+                ProtocolFailure::InternalError,
+                "the browser returned no remote-object handle for the guard bundle",
+            ))),
+            Ok(Err(thrown)) => Err(Unanswered::Failed(CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!(
+                    "installing the guard bundle threw in the page: {}",
+                    thrown.0
+                ),
+            ))),
+            Err(not_taken) => self.handle_not_taken(&not_taken, context).await,
+        }
+    }
+
+    /// Invokes `call` on `bundle` with `argument`, forgetting the guard world
+    /// on `ContextGone`.
+    async fn called_on_bundle<A: Serialize + Sync>(
         &self,
-        function: &str,
-        argument: Value,
         context: i64,
+        bundle: &str,
+        call: &str,
+        argument: &A,
+        await_promise: bool,
     ) -> Result<Value, Unanswered> {
-        match self.cdp.call_in_world(context, function, &argument).await {
+        match self
+            .cdp
+            .call_on_handle(bundle, call, argument, await_promise)
+            .await
+        {
             Ok(Ok(value)) => Ok(value.unwrap_or(Value::Null)),
             Ok(Err(thrown)) => Err(Unanswered::Failed(CallError::protocol(
                 ProtocolFailure::InternalError,
                 format!("the guard's script threw in the page: {}", thrown.0),
             ))),
-            Err(not_taken) => {
-                let unanswered = self.unanswered(&not_taken).await;
-                if matches!(unanswered, Unanswered::WorldGone) {
-                    // Another command may have made the next document's.
-                    self.worlds.forget_guard(
-                        self.cdp.session().0.as_str(),
-                        self.cdp.main_frame(),
-                        context,
-                    );
-                }
-                Err(unanswered)
-            }
+            Err(not_taken) => self.handle_not_taken(&not_taken, context).await,
         }
+    }
+
+    /// Calls `function` with `argument` in the guard's world, whose context
+    /// is `context`, and answers its value; a lost document is
+    /// [`Unanswered::WorldGone`], its world no longer kept.
+    async fn called<A: Serialize + Sync>(
+        &self,
+        function: &str,
+        argument: &A,
+        context: i64,
+    ) -> Result<Value, Unanswered> {
+        match self.cdp.call_in_world(context, function, argument).await {
+            Ok(Ok(value)) => Ok(value.unwrap_or(Value::Null)),
+            Ok(Err(thrown)) => Err(Unanswered::Failed(CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!("the guard's script threw in the page: {}", thrown.0),
+            ))),
+            Err(not_taken) => self.handle_not_taken(&not_taken, context).await,
+        }
+    }
+
+    async fn handle_not_taken<T>(
+        &self,
+        not_taken: &NotTaken,
+        context: i64,
+    ) -> Result<T, Unanswered> {
+        let unanswered = self.unanswered(not_taken).await;
+        if matches!(unanswered, Unanswered::WorldGone) {
+            // Another command may have made the next document's.
+            self.worlds.forget_guard(
+                self.cdp.session().0.as_str(),
+                self.cdp.main_frame(),
+                context,
+            );
+        }
+        Err(unanswered)
     }
 
     /// Why a command of the guard's world did not answer, from what the

@@ -124,7 +124,7 @@ impl Sessions {
         if let Some(page) = self.index.page(&page_id) {
             state
                 .crashed
-                .insert(page_id.clone(), (identity.id().clone(), page.life));
+                .insert(page_id.clone(), (identity.id().clone(), page.life.clone()));
             self.index.remove_page(&page_id);
         }
         drop(state);
@@ -265,14 +265,13 @@ impl Sessions {
     /// 0113), with no wait for an end that never comes.
     pub(super) fn watch(&self, page: OpenPage, open: Arc<Session>, browser: u64) {
         let sessions = self.clone();
-        let OpenPage {
-            driver,
-            owner,
-            life,
-            run,
-            session,
-            ..
-        } = page;
+        let (driver, owner, life, run, session) = (
+            page.driver.clone(),
+            page.owner.clone(),
+            page.life.clone(),
+            Arc::clone(&page.run),
+            page.session.clone(),
+        );
         let (stopping, ended) = (run.identity.owner().child_token(), open.owner.child_token());
         let (open_owner, span) = (TaskStarter::clone(&open.owner), run.identity.span().clone());
         let task = async move {

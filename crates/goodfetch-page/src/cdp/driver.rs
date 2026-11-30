@@ -309,21 +309,13 @@ impl PageDriver {
     pub(crate) fn played(connection: Connection) -> Self {
         let browser = Browser::played(connection);
         let session = TargetSession(replay::SESSION.to_owned());
-        Self {
-            page_reader: PageReader::new(&browser.connection, &session),
+        Self::new(
             browser,
             session,
-            egress: SessionEgress::default(),
-            context: "context".to_owned(),
-            frame: replay::FRAME.to_owned(),
-            started: Arc::new(watch::Sender::new(0)),
-            navigating: Arc::new(watch::Sender::new(0)),
-            other_code: Arc::new(watch::Sender::new(0)),
-            spent: Duration::ZERO,
-            value: RequestValue::new(PageValue::empty()),
-            waits: None,
-            reader: None,
-        }
+            SessionEgress::default(),
+            "context".to_owned(),
+            replay::FRAME.to_owned(),
+        )
     }
 }
 
@@ -1531,21 +1523,13 @@ impl<B: Connect> SessionDriver<B> {
                 return Err(error);
             }
         };
-        Ok(PageDriver {
-            page_reader: PageReader::new(&browser.connection, &session),
+        Ok(PageDriver::new(
             browser,
             session,
-            egress: self.egress.clone(),
+            self.egress.clone(),
             context,
             frame,
-            started: Arc::new(watch::Sender::new(0)),
-            navigating: Arc::new(watch::Sender::new(0)),
-            other_code: Arc::new(watch::Sender::new(0)),
-            spent: Duration::ZERO,
-            value: RequestValue::new(PageValue::empty()),
-            waits: None,
-            reader: None,
-        })
+        ))
     }
 
     /// Attaches to an existing page target in a Borrowed browser without
@@ -1560,21 +1544,13 @@ impl<B: Connect> SessionDriver<B> {
         let context = self.context_in(&browser).await?;
         let session = browser.attach_own(&target_id, &opening).await?;
         prepare(&browser, &session, &self.emulation).await?;
-        Ok(PageDriver {
-            page_reader: PageReader::new(&browser.connection, &session),
+        Ok(PageDriver::new(
             browser,
             session,
-            egress: self.egress.clone(),
+            self.egress.clone(),
             context,
-            frame: target_id,
-            started: Arc::new(watch::Sender::new(0)),
-            navigating: Arc::new(watch::Sender::new(0)),
-            other_code: Arc::new(watch::Sender::new(0)),
-            spent: Duration::ZERO,
-            value: RequestValue::new(PageValue::empty()),
-            waits: None,
-            reader: None,
-        })
+            target_id,
+        ))
     }
 }
 
@@ -1629,11 +1605,11 @@ async fn prepare(
     Ok(())
 }
 
-/// One page's target, driven over its CDP session.
+/// Shared per-page fields of [`PageDriver`], held behind one `Arc` so
+/// cloning a driver (e.g. for `counting(row)` or `CdpPage::of`) bumps one
+/// reference count instead of cloning every field (case C3-4).
 #[derive(Clone)]
-pub(crate) struct PageDriver {
-    browser: Browser,
-    session: TargetSession,
+pub(crate) struct PageShared {
     /// Its page's one reader, which its parts subscribe to, those of its
     /// frames' drivers included.
     page_reader: PageReader,
@@ -1654,9 +1630,6 @@ pub(crate) struct PageDriver {
     /// Lent page via `page.lend`): while non-zero, Secrets and HTTP
     /// credentials are refused with `secret_input_refused` (ADR 0092).
     other_code: Arc<watch::Sender<usize>>,
-    /// What the call driving it spent of its own deadline before its work
-    /// began ([`Self::having_spent`]).
-    spent: Duration,
     /// What it carries for Foxhound for the request it serves now: its
     /// navigation gate and lease check, the latter asked before each
     /// command its `browser` sends.
@@ -1668,6 +1641,54 @@ pub(crate) struct PageDriver {
     /// The document reader Foxhound registered on it, no part of its
     /// value: none on a program's page (ADR 0119).
     reader: Option<page_value::Reader>,
+}
+
+/// One page's target, driven over its CDP session.
+#[derive(Clone)]
+pub(crate) struct PageDriver {
+    browser: Browser,
+    session: TargetSession,
+    /// What the call driving it spent of its own deadline before its work
+    /// began ([`Self::having_spent`]).
+    spent: Duration,
+    shared: Arc<PageShared>,
+}
+
+impl std::ops::Deref for PageDriver {
+    type Target = PageShared;
+
+    fn deref(&self) -> &Self::Target {
+        &self.shared
+    }
+}
+
+impl PageDriver {
+    pub(super) fn new(
+        browser: Browser,
+        session: TargetSession,
+        egress: SessionEgress,
+        context: browser::BrowserContextID,
+        frame: FrameId,
+    ) -> Self {
+        let page_reader = PageReader::new(&browser.connection, &session);
+        Self {
+            browser,
+            session,
+            spent: Duration::ZERO,
+            shared: Arc::new(PageShared {
+                page_reader,
+                egress,
+                context,
+                frame,
+                started: Arc::new(watch::Sender::new(0)),
+                navigating: Arc::new(watch::Sender::new(0)),
+                other_code: Arc::new(watch::Sender::new(0)),
+                value: RequestValue::new(PageValue::empty()),
+                waits: None,
+                reader: None,
+            }),
+        }
+    }
 }
 
 /// What a page carries for Foxhound for the request it serves now, which
@@ -1912,8 +1933,9 @@ impl PageDriver {
         self.browser.request = Some(carried.clone());
         // Whether or not the value now has a gate: a later request part's
         // value, which every handle follows, may have one.
-        self.waits = Some(PermitWaits::new(clock));
-        self.value = carried;
+        let shared = Arc::make_mut(&mut self.shared);
+        shared.waits = Some(PermitWaits::new(clock));
+        shared.value = carried;
         self
     }
 
@@ -1925,7 +1947,8 @@ impl PageDriver {
         progress: goodfetch_engine::runs::Progress,
         clock: Clock,
     ) -> Self {
-        self.waits = Some(PermitWaits::with_progress(clock, Some(progress)));
+        Arc::make_mut(&mut self.shared).waits =
+            Some(PermitWaits::with_progress(clock, Some(progress)));
         self
     }
 
@@ -1945,7 +1968,7 @@ impl PageDriver {
     /// The page reading its documents through `reader`, when one is
     /// registered.
     pub(crate) fn with_reader(mut self, reader: Option<page_value::Reader>) -> Self {
-        self.reader = reader;
+        Arc::make_mut(&mut self.shared).reader = reader;
         self
     }
 

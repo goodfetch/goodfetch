@@ -79,6 +79,116 @@ impl PageDriver {
         }
     }
 
+    /// Evaluates `expression` once in `context` on `session`
+    /// (`Runtime.evaluate`, `returnByValue: false`) and answers its
+    /// remote-object handle (`objectId`).
+    pub(crate) async fn evaluate_handle_in(
+        &self,
+        session: &TargetSession,
+        context: runtime::ExecutionContextId,
+        expression: &str,
+    ) -> Result<String, Unanswered> {
+        match self
+            .browser
+            .try_send(Some(session), &world::evaluate_handle(expression, context))
+            .await
+        {
+            Ok(outcome) => match outcome.exception_details {
+                Some(thrown) => Err(Unanswered::Failed(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    format!(
+                        "installing the guard bundle threw in the page: {}",
+                        thrown.text
+                    ),
+                ))),
+                None => outcome.result.object_id.ok_or_else(|| {
+                    Unanswered::Failed(CallError::protocol(
+                        ProtocolFailure::InternalError,
+                        "the browser returned no remote-object handle for the guard bundle",
+                    ))
+                }),
+            },
+            Err(Failure::Refused {
+                refusal: Refusal::ContextGone,
+                ..
+            }) => Err(Unanswered::WorldGone),
+            Err(failure) => Err(Unanswered::Failed(CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!("installing the guard bundle failed: {failure}"),
+            ))),
+        }
+    }
+
+    /// Invokes `function` on the remote-object handle `object_id` on `session`
+    /// with `argument`, returning its JSON value.
+    pub(crate) async fn call_handle_in<A: serde::Serialize + Sync>(
+        &self,
+        session: &TargetSession,
+        object_id: &str,
+        function: &str,
+        argument: &A,
+        await_promise: bool,
+    ) -> Result<serde_json::Value, Unanswered> {
+        match self
+            .browser
+            .try_send(
+                Some(session),
+                &world::call_handle(object_id, function, argument, await_promise),
+            )
+            .await
+        {
+            Ok(called) => match called.exception_details {
+                Some(thrown) => Err(Unanswered::Failed(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    format!("an engine script threw in the page: {}", thrown.text),
+                ))),
+                None => Ok(called.result.value.unwrap_or(serde_json::Value::Null)),
+            },
+            Err(Failure::Refused {
+                refusal: Refusal::ContextGone,
+                ..
+            }) => Err(Unanswered::WorldGone),
+            Err(failure) => Err(Unanswered::Failed(CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!("an engine script's call failed: {failure}"),
+            ))),
+        }
+    }
+
+    /// Invokes the zero-argument `function` on `object_id` on `session`.
+    pub(crate) async fn call_handle_no_args_in(
+        &self,
+        session: &TargetSession,
+        object_id: &str,
+        function: &str,
+        await_promise: bool,
+    ) -> Result<serde_json::Value, Unanswered> {
+        match self
+            .browser
+            .try_send(
+                Some(session),
+                &world::call_handle_no_args(object_id, function, await_promise),
+            )
+            .await
+        {
+            Ok(called) => match called.exception_details {
+                Some(thrown) => Err(Unanswered::Failed(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    format!("an engine script threw in the page: {}", thrown.text),
+                ))),
+                None => Ok(called.result.value.unwrap_or(serde_json::Value::Null)),
+            },
+            Err(Failure::Refused {
+                refusal: Refusal::ContextGone,
+                ..
+            }) => Err(Unanswered::WorldGone),
+            Err(failure) => Err(Unanswered::Failed(CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!("an engine script's call failed: {failure}"),
+            ))),
+        }
+    }
+
     /// Clicks at (`x`, `y`) in the page's viewport with the left button, as
     /// trusted input, wherever in the page's frames that point lies: one
     /// burst, so a click cut short leaves no button down.

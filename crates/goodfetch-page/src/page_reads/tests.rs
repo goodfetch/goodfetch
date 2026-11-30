@@ -41,11 +41,14 @@ async fn drive<T>(
 struct FakeBrowser {
     next_context: i64,
     next_walker: u64,
+    next_guard: u64,
     created: Vec<(String, String)>,
     created_worlds: Vec<(String, String, String)>,
     called: Vec<(String, i64)>,
     walker_installs: Vec<(String, i64)>,
     walker_handles: BTreeMap<String, i64>,
+    guard_installs: Vec<(String, i64)>,
+    guard_handles: BTreeMap<String, i64>,
     handle_calls: Vec<(String, String, String)>,
     dropped_contexts: BTreeSet<i64>,
     dropped_objects: BTreeSet<String>,
@@ -86,6 +89,24 @@ impl FakeBrowser {
                 self.created_worlds.push((session, frame, world_name));
                 replay::answer(command, json!({ "executionContextId": self.next_context }))
             }
+            "Runtime.evaluate" => {
+                let context = command["params"]["contextId"].as_i64().expect("contextId");
+                self.guard_installs.push((session.clone(), context));
+                if self.dropped_contexts.contains(&context) {
+                    return Self::error_reply(
+                        command,
+                        &session,
+                        "Cannot find context with specified id",
+                    );
+                }
+                self.next_guard += 1;
+                let object_id = format!("guard-{}", self.next_guard);
+                self.guard_handles.insert(object_id.clone(), context);
+                replay::answer(
+                    command,
+                    json!({ "result": { "type": "object", "objectId": object_id } }),
+                )
+            }
             "Runtime.callFunctionOn" => {
                 if let Some(object_id) = command["params"]["objectId"].as_str() {
                     let function = command["params"]["functionDeclaration"]
@@ -101,7 +122,11 @@ impl FakeBrowser {
                             "Could not find object with given id",
                         );
                     }
-                    let context = self.walker_handles.get(object_id).copied();
+                    let context = self
+                        .walker_handles
+                        .get(object_id)
+                        .or_else(|| self.guard_handles.get(object_id))
+                        .copied();
                     if context.is_some_and(|ctx| self.dropped_contexts.contains(&ctx)) {
                         return Self::error_reply(
                             command,
@@ -962,6 +987,112 @@ fn isolated_evaluate_recovers_from_stale_walker_handle_and_reuses_reinstalled() 
                 .map(|(_, handle, _)| handle.as_str())
                 .collect::<Vec<_>>(),
             vec!["walker-1", "walker-1", "walker-2", "walker-2"]
+        );
+
+        drop((reads, cdp, driver, played));
+        connection.await;
+    });
+}
+
+/// Guard bundle evaluation runs once per document via `Runtime.evaluate`
+/// (`returnByValue: false`), subsequent checks invoke it by `objectId` with
+/// zero `C3.script_sends`, and after a cross-document `Page.frameNavigated`
+/// it is evaluated exactly once more without enabling `Runtime` (ADR 0140's
+/// C3, #1893).
+#[test]
+fn guard_bundle_evaluates_once_per_document_and_once_more_after_navigation() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let cdp = CdpPage::of(&driver);
+        let reads = Reads::of(cdp.clone());
+        let mut browser = FakeBrowser::default();
+
+        let installer = "(() => ({ check(a) { return a; } }))()";
+        let stub = "function(arg){return this.check(arg)}";
+
+        let first = drive(
+            &mut played,
+            &mut connection,
+            reads.call_guard(
+                installer,
+                stub,
+                &json!({ "action": "attached" }),
+                "locator.wait_for",
+            ),
+            &mut browser,
+        )
+        .await
+        .expect("first guard call");
+        let second = drive(
+            &mut played,
+            &mut connection,
+            reads.call_guard(
+                installer,
+                stub,
+                &json!({ "action": "attached" }),
+                "locator.wait_for",
+            ),
+            &mut browser,
+        )
+        .await
+        .expect("second guard call reuses bundle");
+
+        assert_eq!(first, Some(json!({ "value": 1 })));
+        assert_eq!(second, Some(json!({ "value": 1 })));
+        assert_eq!(browser.guard_installs.len(), 1);
+        assert_eq!(cdp.work().read(Row::ActionScriptSends), 0);
+        assert!(!browser.runtime_enabled);
+
+        // Cross-document navigation drops the guard world and its handle.
+        let nav = frame_navigated(replay::SESSION, replay::FRAME, "http://192.0.2.1/next");
+        played.send(&[nav]).await;
+        let _ = drive(
+            &mut played,
+            &mut connection,
+            driver.after_events(async {}),
+            &mut browser,
+        )
+        .await;
+
+        let third = drive(
+            &mut played,
+            &mut connection,
+            reads.call_guard(
+                installer,
+                stub,
+                &json!({ "action": "attached" }),
+                "locator.wait_for",
+            ),
+            &mut browser,
+        )
+        .await
+        .expect("first guard call in next document");
+        let fourth = drive(
+            &mut played,
+            &mut connection,
+            reads.call_guard(
+                installer,
+                stub,
+                &json!({ "action": "attached" }),
+                "locator.wait_for",
+            ),
+            &mut browser,
+        )
+        .await
+        .expect("second guard call in next document");
+
+        assert_eq!(third, Some(json!({ "value": 2 })));
+        assert_eq!(fourth, Some(json!({ "value": 2 })));
+        assert_eq!(browser.guard_installs.len(), 2);
+        assert_eq!(cdp.work().read(Row::ActionScriptSends), 0);
+        assert_eq!(
+            browser
+                .handle_calls
+                .iter()
+                .map(|(_, handle, _)| handle.as_str())
+                .collect::<Vec<_>>(),
+            vec!["guard-1", "guard-1", "guard-2", "guard-2"]
         );
 
         drop((reads, cdp, driver, played));

@@ -145,6 +145,12 @@ async fn run_press_and_hold(fail_drag: bool) -> (Result<Landed, String>, Vec<(St
                         "Page.createIsolatedWorld" => {
                             played.send(&[replay::answer(&command, json!({ "executionContextId": 1 }))]).await;
                         }
+                        "Runtime.evaluate" => {
+                            played.send(&[replay::answer(
+                                &command,
+                                json!({ "result": { "type": "object", "objectId": "guard-1" } }),
+                            )]).await;
+                        }
                         "Runtime.callFunctionOn" => {
                             played.send(&[replay::answer(
                                 &command,
@@ -330,6 +336,14 @@ async fn run_act_scripted(timeout: Duration, checks: Vec<ScriptedCheck>) -> ActR
                         "Page.createIsolatedWorld" => {
                             played
                                 .send(&[replay::answer(&command, json!({ "executionContextId": 1 }))])
+                                .await;
+                        }
+                        "Runtime.evaluate" => {
+                            played
+                                .send(&[replay::answer(
+                                    &command,
+                                    json!({ "result": { "type": "object", "objectId": "guard-1" } }),
+                                )])
                                 .await;
                         }
                         "Runtime.callFunctionOn" => {

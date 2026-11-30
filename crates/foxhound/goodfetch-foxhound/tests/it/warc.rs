@@ -31,9 +31,9 @@ use goodfetch_engine::warc::{self, RecordType};
 use goodfetch_protocol::catalog::Product;
 #[cfg(target_os = "linux")]
 use goodfetch_protocol::home::DaemonFile;
-use goodfetch_test_client::Attached;
+use goodfetch_test_client::{Attached, HomeLayout};
 #[cfg(target_os = "linux")]
-use goodfetch_test_client::{DaemonClient, Hello, HomeLayout};
+use goodfetch_test_client::{DaemonClient, Hello};
 use goodfetch_test_support::{Canaries, Output, SecretKind, TestEnv};
 #[cfg(target_os = "linux")]
 use goodfetch_test_support::{

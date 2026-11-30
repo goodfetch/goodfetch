@@ -163,7 +163,7 @@ case $run in
     base=$(git rev-list -1 --first-parent --before="24 hours ago" "$commit")
     [[ -n $base ]] || base=$commit
     echo "== mutants of the Rust changed since $base"
-    floor=${GOODFETCH_GATE_MIN_FREE_GB:-30}
+    floor=${GOODFETCH_GATE_MIN_FREE_GB:-65}
     poll=${GOODFETCH_TEST_HEALTH_DISK_POLL_SECONDS:-10}
     stopped_file=$(mktemp "${TMPDIR:-/tmp}/goodfetch-mutants-stopped.XXXXXX")
     rm -f "$stopped_file"

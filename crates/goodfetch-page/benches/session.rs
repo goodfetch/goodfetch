@@ -72,12 +72,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures_util::stream::FuturesUnordered;
 use futures_util::{SinkExt as _, StreamExt as _};
 use goodfetch_counted_work::{CountedWork, Row};
+use goodfetch_engine::browser_cache::{BrowserCache, CacheLocation, PinnedArtifact};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, LiveViewAt, Succession};
 use goodfetch_engine::entropy::Entropy;
@@ -85,7 +86,7 @@ use goodfetch_engine::home::{Home, RunStateLocation};
 use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::ops::Ops;
 use goodfetch_engine::run_state::RunStateOptions;
-use goodfetch_engine::tasks::BlockingPolicy;
+use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_engine::transport::{self, DaemonListener, InMemoryDialer, Network};
 use goodfetch_engine::{
     CallContext, CallError, Channel, Composition, Contribution, Dependencies, Engine, Handler,
@@ -97,6 +98,7 @@ use goodfetch_page::page_value::{
     PooledSession, ReleaseOptions, SparePageMode,
 };
 use goodfetch_page::{Launcher, Party};
+use goodfetch_protocol::browser_cache::{ArtifactId, ArtifactKind};
 use goodfetch_protocol::catalog::{
     Operation, OperationClass, OperationKind, PROTOCOL_VERSION, Product, Reach, Stability,
     schema_of,
@@ -164,6 +166,9 @@ pub(crate) enum Browsers {
     /// Same pool Session with `crawl.browser.page_reuse: true` and
     /// `crawl.browser.spare_page: blank` (ADR 0143).
     PoolSpareBlank,
+    /// Same pool Session as [`Self::Pool`] plus browser-fetch HTTP hops on the
+    /// Session's kept hidden hop page (ADR 0143; #3266).
+    PoolHops,
 }
 
 /// Whether a person watches the Session through a Live view channel (C6):
@@ -314,12 +319,12 @@ const ALLOWED_IMAGE: &str = "http://192.0.2.1/img/photo.gif";
 /// when `cache.mode` is `revalidate` or `replay` (ADR 0140, #796).
 const CACHED_SUBRESOURCE: &str = "http://192.0.2.1/js/cached.js";
 
-/// The guard's check and its disarm, as the engine sends them: the browser
-/// answers each by its source.
-const CHECK: &str = include_str!("../src/guard/check.js");
-static CHECK_SCRIPT: LazyLock<String> =
-    LazyLock::new(|| goodfetch_page::locator::wrap_call_function(CHECK));
-const DISARM: &str = include_str!("../src/guard/disarm.js");
+/// The guard's check, disarm, and `set_value` source markers, so the scripted
+/// browser verifies that none are sent outside the one-time per-document
+/// guard bundle evaluation (ADR 0140's C3, #1893).
+const CHECK_MARKER: &str = "async function check(";
+const DISARM_MARKER: &str = "function disarm(";
+const SET_VALUE_MARKER: &str = "function setValue(";
 
 /// The element each action of the program acts on, which the browser's
 /// answers make ready at once.
@@ -368,6 +373,14 @@ pub(crate) struct Counted {
     /// The `Runtime.callFunctionOn` commands carrying `walk.js`'s source:
     /// only the one-time installations, never a handle call (C2-4).
     pub(crate) walker_source_sends: u64,
+    /// One-time guard bundle evaluations (`Runtime.evaluate` with
+    /// `returnByValue: false`) in the guard world: one per document, never per
+    /// check or action (ADR 0140's C3, #1893).
+    pub(crate) guard_installs: u64,
+    /// Commands carrying `check.js`, `disarm.js`, or `set_value.js` source:
+    /// only the one-time guard bundle evaluations, never a check, disarm,
+    /// fill, or press call (#1893, C3-5).
+    pub(crate) guard_source_sends: u64,
     /// The serializations of the page the browser answered while the
     /// program read its formats, each one `DOM.getOuterHTML`.
     pub(crate) serializations: u64,
@@ -388,8 +401,13 @@ pub(crate) struct Counted {
     pub(crate) pages_released: u64,
     /// The browser-fetch HTTP hops measured after a Session's first hop (C7; #3266).
     pub(crate) hops: u64,
+    /// The non-background pages opened with `Target.createTarget { hidden: true }` (#2100).
+    #[cfg(test)]
+    pub(crate) hidden_pages: u64,
     /// The Sessions the program opened its pages in, each once.
     pub(crate) sessions_opened: u64,
+    /// The browser launches the pool started, each once (0 on Borrowed cells).
+    pub(crate) launches: u64,
     /// The requests the browser paused, each once.
     pub(crate) requests: u64,
     /// The browser's `Fetch.requestPaused` events: a request's, and a
@@ -453,6 +471,10 @@ struct Reading {
     walker_installs: AtomicU64,
     /// `Runtime.callFunctionOn` calls carrying `walk.js`'s source.
     walker_source_sends: AtomicU64,
+    /// One-time guard bundle installations (`Runtime.evaluate` with `returnByValue: false`).
+    guard_installs: AtomicU64,
+    /// Commands carrying `check.js`, `disarm.js`, or `set_value.js` source.
+    guard_source_sends: AtomicU64,
     /// Whether the program reads a page's formats now.
     serializing: AtomicBool,
     /// The serializations answered while it read formats.
@@ -507,6 +529,7 @@ pub(crate) struct Page {
     loader: String,
     worlds: BTreeMap<u64, (String, String)>,
     walkers: BTreeMap<String, (String, String, u64)>,
+    guards: BTreeMap<String, (String, String, u64)>,
 }
 
 impl Page {
@@ -581,14 +604,69 @@ struct Request {
     failed: bool,
 }
 
+/// Synthetic relay authentication probe URL used once per clean relayed
+/// Session to prime proxy credentials in the browser context (#1895).
+const AUTH_PROBE_URL: &str = "http://goodfetch-relay-auth.invalid/";
+
 /// The requests the browser paused, and the next ID it gives one.
 #[derive(Default)]
 struct Requests {
     paused: BTreeMap<String, Request>,
+    /// Target sessions on which `Fetch.enable` was sent; clean relayed pages
+    /// omit `Fetch.enable` and navigate without pausing any request (#1895).
+    fetch_enabled: BTreeSet<String>,
     next: u64,
 }
 
 impl Requests {
+    /// Pauses the one-time relay authentication probe request without counting
+    /// it as a page request or pause.
+    fn pause_auth_probe(&mut self, url: &str) -> Vec<Value> {
+        self.next += 1;
+        let (id, network_id) = (
+            format!("interception-{}", self.next),
+            format!("network-{}", self.next),
+        );
+        self.paused.insert(
+            id.clone(),
+            Request {
+                url: url.to_owned(),
+                network_id: network_id.clone(),
+                kind: "Document",
+                hidden: false,
+                responded: false,
+                failed: false,
+            },
+        );
+        vec![json!({
+            "method": "Fetch.requestPaused",
+            "sessionId": SESSION,
+            "params": {
+                "requestId": id,
+                "request": {
+                    "url": url,
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "VeryHigh",
+                    "referrerPolicy": "strict-origin-when-cross-origin",
+                },
+                "frameId": FRAME,
+                "resourceType": "Document",
+                "networkId": network_id,
+            },
+        })]
+    }
+
+    /// Simulates navigating a clean page whose target never enabled `Fetch`:
+    /// loads the document and its 5 subresources directly through the relay
+    /// with zero `Fetch.requestPaused` events (#1895).
+    fn navigate_unpaused(&mut self, url: &str, units: &Units) -> Vec<Value> {
+        self.next += 1;
+        let network_id = format!("network-{}", self.next);
+        // 1 Document + 5 subresources, matching `answered`'s `subresources`.
+        units.requests.fetch_add(6, Ordering::Relaxed);
+        navigated(url, &network_id)
+    }
     /// Pauses a request of `kind` to `url`, sent from the document at
     /// `document`: its events, as the browser sends them, its
     /// `Network.requestWillBeSent` first for one a page's events follow.
@@ -663,6 +741,36 @@ impl Requests {
         events
     }
 
+    /// Events for the relay-auth priming probe request (#1895).
+    fn auth_probe_events(method: &str, id: &str, url: &str, network_id: &str) -> Vec<Value> {
+        match method {
+            "Fetch.continueRequest" => vec![json!({
+                "method": "Fetch.authRequired",
+                "sessionId": SESSION,
+                "params": {
+                    "requestId": id,
+                    "request": {
+                        "url": url,
+                        "method": "GET",
+                        "headers": {},
+                        "initialPriority": "VeryHigh",
+                        "referrerPolicy": "strict-origin-when-cross-origin",
+                    },
+                    "frameId": FRAME,
+                    "resourceType": "Document",
+                    "authChallenge": {
+                        "source": "Proxy",
+                        "origin": "http://127.0.0.1:1",
+                        "scheme": "basic",
+                        "realm": "goodfetch",
+                    },
+                },
+            })],
+            "Fetch.continueWithAuth" => navigated(url, network_id),
+            _ => Vec::new(),
+        }
+    }
+
     /// The events of the answer `method` to the request paused at `id`.
     #[expect(
         clippy::too_many_lines,
@@ -679,6 +787,9 @@ impl Requests {
             .paused
             .get_mut(id)
             .unwrap_or_else(|| panic!("`{method}` answers no paused request: {id}"));
+        if request.url == AUTH_PROBE_URL {
+            return Self::auth_probe_events(method, id, &request.url, &request.network_id);
+        }
         match method {
             // A document's response pauses too, as does a subresource continued
             // with `interceptResponse: true` (for example, to store in the
@@ -845,6 +956,32 @@ impl BlockClassifier for ReadsMarkers {
     }
 }
 
+fn evaluate_in_world(params: &Value, page: &mut Page) -> Result<(Value, Vec<Value>), Value> {
+    gone(page, &params["contextId"])?;
+    if params["returnByValue"] == json!(false) {
+        let context = params["contextId"].as_u64().unwrap_or(0);
+        let (frame, loader) = page
+            .worlds
+            .get(&context)
+            .cloned()
+            .unwrap_or_else(|| (FRAME.to_owned(), page.loader.clone()));
+        let handle = format!("guard-{}", page.guards.len() + 1);
+        page.guards.insert(handle.clone(), (frame, loader, context));
+        return Ok((
+            json!({ "result": { "type": "object", "objectId": handle } }),
+            Vec::new(),
+        ));
+    }
+    let expression = params["expression"].as_str().unwrap_or_default();
+    if expression.contains("navigator.userAgentData") {
+        return Ok((
+            json!({ "result": { "type": "object", "value": client_hints() } }),
+            Vec::new(),
+        ));
+    }
+    Ok((json!({ "result": { "type": "undefined" } }), Vec::new()))
+}
+
 /// The `result` of `method` as the browser answers it on `page`, and the
 /// events it sends right after.
 pub(crate) fn answered(
@@ -902,19 +1039,12 @@ pub(crate) fn answered(
         }
         "Page.addScriptToEvaluateOnNewDocument" => (json!({ "identifier": "script" }), Vec::new()),
         "Runtime.callFunctionOn" => call_function_on(params, page)?,
-        "Runtime.evaluate" => {
-            gone(page, &params["contextId"])?;
-            let expression = params["expression"].as_str().unwrap_or_default();
-            if expression.contains("navigator.userAgentData") {
-                return Ok((
-                    json!({ "result": { "type": "object", "value": client_hints() } }),
-                    Vec::new(),
-                ));
-            }
-            (json!({ "result": { "type": "undefined" } }), Vec::new())
-        }
+        "Runtime.evaluate" => evaluate_in_world(params, page)?,
         "Page.navigate" => {
             let url = params["url"].as_str().unwrap_or_default();
+            if url == AUTH_PROBE_URL {
+                return Ok((json!({ "frameId": FRAME, "loaderId": url }), Vec::new()));
+            }
             url.clone_into(&mut page.loader);
             if url.starts_with(BUILDS_OWN) || url == "about:blank" {
                 return Ok((json!({ "frameId": FRAME }), Vec::new()));
@@ -961,6 +1091,27 @@ fn gone(page: &Page, context: &Value) -> Result<(), Value> {
 /// engine reads on an execution context.
 fn call_function_on(params: &Value, page: &mut Page) -> Result<(Value, Vec<Value>), Value> {
     if let Some(object_id) = params["objectId"].as_str() {
+        if page.guards.contains_key(object_id) {
+            gone_guard(page, object_id)?;
+            let function = params["functionDeclaration"].as_str().unwrap_or_default();
+            let argument = &params["arguments"][0]["value"];
+            let value = |value: Value| json!({ "result": { "type": "object", "value": value } });
+            if function.contains("this.check(") {
+                let state = match argument["action"].as_str() {
+                    Some("pointer") => json!({ "state": "armed", "x": 10.0, "y": 10.0 }),
+                    Some("fill" | "text") => json!({ "state": "focused" }),
+                    _ => json!({ "state": "ready" }),
+                };
+                return Ok((value(state), Vec::new()));
+            }
+            if function.contains("this.disarm(") {
+                return Ok((value(json!({ "state": "landed" })), Vec::new()));
+            }
+            if function.contains("this.setValue(") {
+                return Ok((value(json!({ "set": true, "gone": false })), Vec::new()));
+            }
+            return Ok((json!({ "result": { "type": "undefined" } }), Vec::new()));
+        }
         gone_walker(page, object_id)?;
         return Ok((
             json!({ "result": { "type": "object", "value": { "value": "ok" } } }),
@@ -986,6 +1137,16 @@ fn call_function_on(params: &Value, page: &mut Page) -> Result<(Value, Vec<Value
     Ok(called(params, &page.loader))
 }
 
+/// The browser's error for a call on `object_id`, a guard bundle handle of a
+/// document `page` no longer shows: an earlier document's handle is gone.
+fn gone_guard(page: &Page, object_id: &str) -> Result<(), Value> {
+    let guard = page.guards.get(object_id);
+    if guard.is_none_or(|(_, loader, _)| *loader != page.loader) {
+        return Err(json!({ "code": -32000, "message": "Cannot find context with specified id" }));
+    }
+    Ok(())
+}
+
 /// The browser's error for a call on `object_id`, a walker handle of a
 /// document `page` no longer shows: an earlier document's handle is gone.
 fn gone_walker(page: &Page, object_id: &str) -> Result<(), Value> {
@@ -997,8 +1158,7 @@ fn gone_walker(page: &Page, object_id: &str) -> Result<(), Value> {
 }
 
 /// What a function called in an isolated world of `document` answers, and
-/// the events it sends: the guard's check finds its target ready at once, its
-/// disarm says the gesture landed, a locator wait finds its state at once, the
+/// the events it sends: a locator wait finds its state at once, the
 /// Page check's read finds each match, the Consent prompt runner's bundle
 /// starts and, on the Consent page, reports its prompt hidden (left while it
 /// does not answer) and its first pass settled, `page.read`'s finds an
@@ -1007,17 +1167,6 @@ fn called(params: &Value, document: &str) -> (Value, Vec<Value>) {
     let function = params["functionDeclaration"].as_str().unwrap_or_default();
     let argument = &params["arguments"][0]["value"];
     let value = |value: Value| json!({ "result": { "type": "object", "value": value } });
-    if function == CHECK_SCRIPT.as_str() {
-        let state = match argument["action"].as_str() {
-            Some("pointer") => json!({ "state": "armed", "x": 10.0, "y": 10.0 }),
-            Some("fill" | "text") => json!({ "state": "focused" }),
-            _ => json!({ "state": "ready" }),
-        };
-        return (value(state), Vec::new());
-    }
-    if function == DISARM {
-        return (value(json!({ "state": "landed" })), Vec::new());
-    }
     if function == READ_FIELDS {
         let element = json!({ "tag": "p", "text": "read", "attributes": [] });
         let found: Vec<Value> = argument["fields"]
@@ -1104,22 +1253,41 @@ fn called(params: &Value, document: &str) -> (Value, Vec<Value>) {
 /// answer to a paused request moves that request on.
 fn moved_on(
     method: &str,
+    session_id: Option<&str>,
     params: &Value,
-    hidden: bool,
+    hop: bool,
     requests: &mut Requests,
     units: &Units,
 ) -> Vec<Value> {
+    if method == "Fetch.enable" {
+        if let Some(session_id) = session_id {
+            requests.fetch_enabled.insert(session_id.to_owned());
+        }
+        return Vec::new();
+    }
     if method == "Page.navigate" {
         let url = params["url"].as_str().unwrap_or_default();
         if url.starts_with(BUILDS_OWN) || url == "about:blank" {
             return Vec::new();
         }
-        return requests.pause(url, "Document", url, hidden, units);
+        if url == AUTH_PROBE_URL {
+            return requests.pause_auth_probe(url);
+        }
+        if session_id.is_some_and(|session_id| requests.fetch_enabled.contains(session_id)) {
+            return requests.pause(url, "Document", url, hop, units);
+        }
+        return requests.navigate_unpaused(url, units);
     }
     if method == "Fetch.continueRequest" {
-        units.continued.fetch_add(1, Ordering::Relaxed);
-        if signed(params) {
-            units.signed.fetch_add(1, Ordering::Relaxed);
+        let is_probe = params["requestId"]
+            .as_str()
+            .and_then(|id| requests.paused.get(id))
+            .is_some_and(|request| request.url == AUTH_PROBE_URL);
+        if !is_probe {
+            units.continued.fetch_add(1, Ordering::Relaxed);
+            if signed(params) {
+                units.signed.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
     match params["requestId"].as_str() {
@@ -1340,6 +1508,10 @@ struct Heard {
     units: Arc<Units>,
     /// The pages it opened, each once.
     pages: Arc<AtomicU64>,
+    /// The non-background pages opened with `hidden: true` (#2100).
+    hidden_pages: Arc<AtomicU64>,
+    /// The pool browsers launched, each once.
+    launches: Arc<AtomicU64>,
     /// The navigations it was asked for, each once.
     navigations: Arc<AtomicU64>,
     /// Each call of the guard's check, by its command's ID.
@@ -1411,10 +1583,12 @@ struct Attachments {
     background_next: bool,
     /// The background pages' sessions.
     background: BTreeSet<String>,
-    /// Whether the target created last opened hidden (engine hop page).
+    /// Whether the target created last opened hidden (non-background).
     hidden_next: bool,
-    /// The hidden engine hop pages' sessions.
-    hidden: BTreeSet<String>,
+    /// Non-background sessions created with `hidden: true`.
+    created_hidden: BTreeSet<String>,
+    /// Engine browser-fetch hop sessions (identified by `Emulation.setScriptExecutionDisabled`).
+    hop: BTreeSet<String>,
 }
 
 impl Attachments {
@@ -1430,7 +1604,7 @@ impl Attachments {
             self.background.insert(session.clone());
         }
         if self.hidden_next {
-            self.hidden.insert(session.clone());
+            self.created_hidden.insert(session.clone());
         }
         session
     }
@@ -1502,17 +1676,40 @@ fn record_reading(method: &str, params: &Value, page: &Page, counts: &Heard) {
             .isolated_world_creations
             .fetch_add(1, Ordering::Relaxed);
     }
+    if method == "Runtime.evaluate" {
+        let expression = params["expression"].as_str().unwrap_or_default();
+        if expression.contains(CHECK_MARKER)
+            || expression.contains(DISARM_MARKER)
+            || expression.contains(SET_VALUE_MARKER)
+        {
+            reading.guard_source_sends.fetch_add(1, Ordering::Relaxed);
+            if params["returnByValue"] == json!(false) {
+                reading.guard_installs.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
     if method == "Runtime.callFunctionOn" {
         let function = params["functionDeclaration"].as_str().unwrap_or_default();
         if function.contains("async function walk(") {
             reading.walker_source_sends.fetch_add(1, Ordering::Relaxed);
         }
+        if function.contains(CHECK_MARKER)
+            || function.contains(DISARM_MARKER)
+            || function.contains(SET_VALUE_MARKER)
+        {
+            reading.guard_source_sends.fetch_add(1, Ordering::Relaxed);
+        }
+        let object_id = params["objectId"].as_str();
+        let is_guard_handle = object_id.is_some_and(|id| page.guards.contains_key(id));
         if params["returnByValue"] == json!(false) {
             reading.walker_installs.fetch_add(1, Ordering::Relaxed);
-        } else if params["objectId"].is_string() {
+        } else if object_id.is_some() && !is_guard_handle {
             reading.isolated_evaluates.fetch_add(1, Ordering::Relaxed);
         }
-        if function == CHECK_SCRIPT.as_str() && !reading.now.load(Ordering::Relaxed) {
+        if is_guard_handle
+            && function.contains("this.check(")
+            && !reading.now.load(Ordering::Relaxed)
+        {
             counts.checks.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1525,10 +1722,12 @@ fn record_reading(method: &str, params: &Value, page: &Page, counts: &Heard) {
                 .as_u64()
                 .and_then(|context| page.worlds.get(&context).cloned())
                 .or_else(|| {
-                    params["objectId"]
-                        .as_str()
-                        .and_then(|id| page.walkers.get(id))
-                        .map(|(frame, loader, _)| (frame.clone(), loader.clone()))
+                    params["objectId"].as_str().and_then(|id| {
+                        page.walkers
+                            .get(id)
+                            .or_else(|| page.guards.get(id))
+                            .map(|(frame, loader, _)| (frame.clone(), loader.clone()))
+                    })
                 });
             if let Some(document) = document {
                 reading
@@ -1538,6 +1737,51 @@ fn record_reading(method: &str, params: &Value, page: &Page, counts: &Heard) {
                     .insert(document);
             }
         }
+    }
+}
+
+/// Tracks target creations, engine hop targets, and non-background navigations
+/// observed on the scripted browser's CDP wire.
+fn record_target_command(
+    method: &str,
+    command: &Value,
+    attachments: &mut Attachments,
+    counts: &Heard,
+) {
+    // A headless browser's identity read opens a page of its own, no Session's.
+    if method == "Target.createTarget" {
+        let background = command["params"]["background"] == json!(true);
+        let hidden = command["params"]["hidden"] == json!(true);
+        attachments.background_next = background;
+        attachments.hidden_next = !background && hidden;
+        if !background {
+            counts.pages.fetch_add(1, Ordering::Relaxed);
+            if hidden {
+                counts.hidden_pages.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    if method == "Emulation.setScriptExecutionDisabled"
+        && command["params"]["value"] == json!(true)
+        && let Some(session) = command["sessionId"].as_str()
+        && attachments.hop.insert(session.to_owned())
+    {
+        // Engine hop pages are counted on `C7.hop_pages_opened`, not
+        // as program/pool pages (#2100, #3266).
+        counts.pages.fetch_sub(1, Ordering::Relaxed);
+        if attachments.created_hidden.contains(session) {
+            counts.hidden_pages.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    let session_id = command["sessionId"].as_str();
+    let on_background = session_id.is_some_and(|session| attachments.background.contains(session));
+    let on_hop = session_id.is_some_and(|session| attachments.hop.contains(session));
+    if method == "Page.navigate"
+        && !on_background
+        && !on_hop
+        && command["params"]["url"].as_str() != Some("about:blank")
+    {
+        counts.navigations.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -1559,30 +1803,7 @@ async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>) {
         let first = seen.insert(id);
         if first {
             counts.units.commands.fetch_add(1, Ordering::Relaxed);
-            // A headless browser's identity read opens a page of its own, no
-            // Session's.
-            if method == "Target.createTarget" {
-                let background = command["params"]["background"] == json!(true);
-                let hidden = command["params"]["hidden"] == json!(true);
-                attachments.background_next = background;
-                attachments.hidden_next = hidden;
-                if !background && !hidden {
-                    counts.pages.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            let on_background = command["sessionId"]
-                .as_str()
-                .is_some_and(|session| attachments.background.contains(session));
-            let on_hidden = command["sessionId"]
-                .as_str()
-                .is_some_and(|session| attachments.hidden.contains(session));
-            if method == "Page.navigate"
-                && !on_background
-                && !on_hidden
-                && command["params"]["url"].as_str() != Some("about:blank")
-            {
-                counts.navigations.fetch_add(1, Ordering::Relaxed);
-            }
+            record_target_command(method, &command, &mut attachments, &counts);
             record_reading(method, &command["params"], &page, &counts);
         }
         if let Some(plant) = &plant {
@@ -1593,13 +1814,14 @@ async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>) {
             Err(error) => (json!({ "id": id, "error": error }), Vec::new()),
         };
         if first {
-            let on_hidden = command["sessionId"]
+            let on_hop = command["sessionId"]
                 .as_str()
-                .is_some_and(|session| attachments.hidden.contains(session));
+                .is_some_and(|session| attachments.hop.contains(session));
             events.extend(moved_on(
                 method,
+                command["sessionId"].as_str(),
                 &command["params"],
-                on_hidden,
+                on_hop,
                 &mut requests,
                 &counts.units,
             ));
@@ -1607,7 +1829,7 @@ async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>) {
             let on_background = command["sessionId"]
                 .as_str()
                 .is_some_and(|session| attachments.background.contains(session));
-            if !on_background && !on_hidden {
+            if !on_background && !on_hop {
                 events.extend(screencast.heard(method));
             }
         }
@@ -2006,7 +2228,7 @@ async fn program(
     let mut encodings = Vec::new();
     if matches!(
         browsers,
-        Browsers::Pool | Browsers::PoolReuseOff | Browsers::PoolSpareBlank
+        Browsers::Pool | Browsers::PoolReuseOff | Browsers::PoolSpareBlank | Browsers::PoolHops
     ) {
         let reuse = browsers != Browsers::PoolReuseOff;
         let spare_page = if browsers == Browsers::PoolSpareBlank {
@@ -2044,12 +2266,13 @@ async fn program(
             released += 1;
             quiet(&heard.units, work).await;
         }
-        // On the pool cell (`Browsers::Pool`), measure browser-fetch HTTP hops
-        // after the Session's first hop (ADR 0143; #3266): 1 warm-up hop opens
-        // and sets up the Session's kept hidden hop page, then `PAGES[1..]` run
-        // on that kept page (0 pages opened, 4 CDP commands, 2 pauses per hop).
+        // On the pool-hops cell (`Browsers::PoolHops`), measure browser-fetch
+        // HTTP hops after the Session's first hop (ADR 0143; #3266): 1 warm-up
+        // hop opens and sets up the Session's kept hidden hop page, then
+        // `PAGES[1..]` run on that kept page (0 pages opened, 4 CDP commands,
+        // 2 pauses per hop).
         let mut hops = 0_u64;
-        if browsers == Browsers::Pool {
+        if browsers == Browsers::PoolHops {
             const HOP_ROWS: [Row; 3] = [Row::HopPagesOpened, Row::HopCommands, Row::HopPauses];
             client
                 .call(
@@ -2151,10 +2374,36 @@ type ByFields = BTreeMap<usize, (u64, u64)>;
 /// [`READ_ROWS`] counted meanwhile to `during_reads`, then its formats once,
 /// adding what [`SERIALIZATION_ROWS`] counted, then its fields once at each
 /// of [`FIELD_COUNTS`], adding what [`FIELD_READ_ROWS`] counted to
-/// `during_reads` and, by the number of fields, to `by_fields`, then, on each
-/// page but the Consent prompt's, clicks, fills and presses, adding each
-/// to `attempts`: the prompt's page is C4's, and its runner's work no
-/// action's.
+async fn warmup_worlds(
+    client: &mut Client,
+    page_id: &Value,
+    (heard, work): (&Heard, &CountedWork),
+    during_reads: &mut BTreeMap<&'static str, u64>,
+) {
+    evaluate_isolated(client, page_id).await;
+    let warmup_actions_before = ACTION_ROWS.map(|row| work.read(row));
+    let warmup_checks_before = heard.checks.load(Ordering::Relaxed);
+    client
+        .call(
+            "locator.wait_for",
+            &json!({
+                "locator": { "page_id": page_id, "selector": "body" },
+                "state": "attached",
+            }),
+        )
+        .await;
+    quiet(&heard.units, work).await;
+    for (row, before) in ACTION_ROWS.into_iter().zip(warmup_actions_before) {
+        *during_reads.entry(row.name()).or_default() += work.read(row) - before;
+    }
+    heard.checks.store(warmup_checks_before, Ordering::Relaxed);
+}
+
+/// Reads `page_id`'s document, its formats and its fields, adding what each
+/// counted to `during_reads` and, by the number of fields, to `by_fields`,
+/// then, on each page but the Consent prompt's, clicks, fills and presses,
+/// adding each to `attempts`: the prompt's page is C4's, and its runner's work
+/// no action's.
 async fn on_page(
     client: &mut Client,
     (page_id, url): (&Value, &str),
@@ -2165,11 +2414,7 @@ async fn on_page(
         &mut BTreeMap<&'static str, u64>,
     ),
 ) {
-    // First isolated `page.evaluate` in this document: creates the
-    // page-functions isolated world once for this document and installs the
-    // walker handle once for this context (C2-4).
-    evaluate_isolated(client, page_id).await;
-    quiet(&heard.units, work).await;
+    warmup_worlds(client, page_id, (heard, work), during_reads).await;
     let locator = json!({ "page_id": page_id, "selector": FIELD });
     let before = READ_ROWS.map(|row| work.read(row));
     let actions_before = ACTION_ROWS.map(|row| work.read(row));
@@ -2619,7 +2864,18 @@ fn alive_tasks() -> usize {
 /// The Collie engine the scenario drives, counting on `metrics`, its pages
 /// judged by [`ReadsMarkers`], its Runs' browsers started by `launcher`, and
 /// the program's operations on the pool's pages beside its own.
+#[cfg(test)]
 pub(crate) fn engine(metrics: Metrics, launcher: Launcher) -> Engine {
+    engine_with_pins(metrics, launcher, Vec::new())
+}
+
+/// Like [`engine`], pinning `pins` in the Browser cache so a scripted pool
+/// launch exercises [`BrowserCache::prepare`] against a held build (#2180).
+pub(crate) fn engine_with_pins(
+    metrics: Metrics,
+    launcher: Launcher,
+    pins: Vec<PinnedArtifact>,
+) -> Engine {
     let identity = Identity {
         product: Product::Collie,
         product_version: ProductVersion::parse("0.0.0").expect("invariant: a literal version"),
@@ -2629,7 +2885,7 @@ pub(crate) fn engine(metrics: Metrics, launcher: Launcher) -> Engine {
     let composition = Composition::default()
         .with(goodfetch_engine::contribution())
         .with(goodfetch_page::contribution_with(
-            (Vec::new(), launcher),
+            (pins, launcher),
             pages.clone(),
             Arc::new(ReadsMarkers),
         ))
@@ -2637,6 +2893,38 @@ pub(crate) fn engine(metrics: Metrics, launcher: Launcher) -> Engine {
     Engine::new(identity, &composition)
         .expect("invariant: one handler each")
         .with_metrics(metrics)
+}
+
+/// Installs a tiny fixture browser build into `home`'s Browser cache with its
+/// matching digest record so B2's pool cells launch through
+/// [`BrowserCache::prepare`] with zero content digests (`C7.cache_digests`,
+/// #2180).
+pub(crate) fn seed_browser_cache(home: &Path) -> PinnedArtifact {
+    let cache = BrowserCache::new(
+        &CacheLocation::new(home, None),
+        TaskOwner::root(BlockingPolicy::Inline).blocking_threads(),
+    );
+    let (digest, held) = cache
+        .keep(
+            ArtifactKind::Browser,
+            "b2-scripted",
+            &[("chrome".to_owned(), b"#!/bin/sh\n".to_vec())],
+            jiff::Timestamp::UNIX_EPOCH,
+        )
+        .expect("invariant: the fixture build installs into the temp cache");
+    drop(held);
+    PinnedArtifact {
+        id: ArtifactId {
+            kind: ArtifactKind::Browser,
+            name: "b2-scripted".to_owned(),
+            build: digest.hex(),
+        },
+        platform: None,
+        url: "https://builds.goodfetch.test/b2-scripted.zip".to_owned(),
+        archive_digest: None,
+        digest,
+        application_settings: BTreeMap::new(),
+    }
 }
 
 /// An in-memory listener at `path` the engine serves at as a Daemon, and
@@ -2668,10 +2956,6 @@ async fn devtools_listener() -> (TcpListener, String) {
 /// it counted.
 ///
 /// `metrics` is the engine's, whose [`CountedWork`] counts it all.
-#[expect(
-    clippy::too_many_lines,
-    reason = "wires and collects all B2 session metrics, units, and per-window deltas"
-)]
 pub(crate) fn counted(
     (browsers, armed, viewer): (Browsers, Armed, Viewer),
     home: &Path,
@@ -2688,9 +2972,18 @@ pub(crate) fn counted(
         json!({ "resolve": { STAND_IN_HOST: ["192.0.2.1"] } }),
     );
     let work = metrics.counted_work().clone();
-    // The pool reads its scripted browser's memory from this process's.
+    // The pool reads its scripted browser's memory from this process's and
+    // checks its seeded fixture build in the Browser cache (#2180).
     let (launcher, started) = Launcher::scripted(Some(std::process::id()));
-    let engine = engine(metrics, launcher);
+    let pins = if matches!(
+        browsers,
+        Browsers::Pool | Browsers::PoolReuseOff | Browsers::PoolSpareBlank | Browsers::PoolHops
+    ) {
+        vec![seed_browser_cache(home)]
+    } else {
+        Vec::new()
+    };
+    let engine = engine_with_pins(metrics, launcher, pins);
     let heard = Heard::default();
     let (mut during_reads, mut by_fields) = (BTreeMap::new(), ByFields::new());
     let runtime = goodfetch_runtime::current_thread()
@@ -2704,9 +2997,10 @@ pub(crate) fn counted(
             let (live_view_listener, live_view_dialer) = in_memory_daemon("b2-daemon-address");
             let served: std::pin::Pin<Box<dyn Future<Output = ()>>> = match browsers {
                 Browsers::Borrowed => Box::pin(browser_end(listener, heard.clone(), plant)),
-                Browsers::Pool | Browsers::PoolReuseOff | Browsers::PoolSpareBlank => {
-                    Box::pin(launched_ends(started, heard.clone(), plant))
-                }
+                Browsers::Pool
+                | Browsers::PoolReuseOff
+                | Browsers::PoolSpareBlank
+                | Browsers::PoolHops => Box::pin(launched_ends(started, heard.clone(), plant)),
             };
             let (watch, watched) = oneshot::channel();
             let watch = (viewer == Viewer::On).then_some(watch);
@@ -2748,6 +3042,44 @@ pub(crate) fn counted(
             };
             programmed
         });
+    build_counted(
+        &heard,
+        work,
+        Programmed {
+            attempts,
+            sessions_opened,
+            pages_released,
+            hops,
+            frames,
+            encodings,
+        },
+        (during_reads, by_fields),
+    )
+}
+
+struct Programmed {
+    attempts: BTreeMap<&'static str, u64>,
+    sessions_opened: u64,
+    pages_released: u64,
+    hops: u64,
+    frames: u64,
+    encodings: Vec<Option<String>>,
+}
+
+fn build_counted(
+    heard: &Heard,
+    work: CountedWork,
+    programmed: Programmed,
+    (during_reads, by_fields): (BTreeMap<&'static str, u64>, ByFields),
+) -> Counted {
+    let Programmed {
+        attempts,
+        sessions_opened,
+        pages_released,
+        hops,
+        frames,
+        encodings,
+    } = programmed;
     let reading = &heard.reading;
     let [commands, requests, paused, refused] = heard.units.reading();
     Counted {
@@ -2763,6 +3095,8 @@ pub(crate) fn counted(
         isolated_world_creations: reading.isolated_world_creations.load(Ordering::Relaxed),
         walker_installs: reading.walker_installs.load(Ordering::Relaxed),
         walker_source_sends: reading.walker_source_sends.load(Ordering::Relaxed),
+        guard_installs: reading.guard_installs.load(Ordering::Relaxed),
+        guard_source_sends: reading.guard_source_sends.load(Ordering::Relaxed),
         serializations: reading.serializations.load(Ordering::Relaxed),
         serialization_commands: reading.serialization_commands.load(Ordering::Relaxed),
         field_reads: reading.field_reads.load(Ordering::Relaxed),
@@ -2771,7 +3105,10 @@ pub(crate) fn counted(
         pages_opened: heard.pages.load(Ordering::Relaxed),
         pages_released,
         hops,
+        #[cfg(test)]
+        hidden_pages: heard.hidden_pages.load(Ordering::Relaxed),
         sessions_opened,
+        launches: heard.launches.load(Ordering::Relaxed),
         requests,
         paused,
         refused,
@@ -3054,7 +3391,10 @@ async fn launched_ends(
     loop {
         tokio::select! {
             pipe = launched.next() => match pipe {
-                Some(pipe) => browsers.push(browser(Wire::pipe(pipe), heard.clone(), plant.clone())),
+                Some(pipe) => {
+                    heard.launches.fetch_add(1, Ordering::Relaxed);
+                    browsers.push(browser(Wire::pipe(pipe), heard.clone(), plant.clone()));
+                }
                 None => break,
             },
             Some(()) = browsers.next(), if !browsers.is_empty() => {}

@@ -16,7 +16,7 @@ use goodfetch_protocol::run::{CatalogTarget, RunId};
 use goodfetch_protocol::settings::{ConfigExplainParams, SettingsExplanation};
 
 pub use crawl::{
-    AttemptRun, Crawl, CrawlContext, CrawlRun, Enqueue, EnqueueLinks, ReadRecords,
+    AttemptRun, Crawl, CrawlContext, CrawlRun, Enqueue, EnqueueLinks, KeptResponse, ReadRecords,
     ReadRejectedRecords, StartCrawl,
 };
 pub use export::{Export, ExportDataset};

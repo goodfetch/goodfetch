@@ -1150,3 +1150,393 @@ fn find_prepared_returns_held_entry_for_valid_cache_and_rejects_corrupt_or_locke
     );
     drop(exclusive);
 }
+
+/// A launch with a matching digest record — including from a brand-new
+/// `BrowserCache` instance (simulating a new engine process) — verifies the
+/// build by walking metadata alone and runs zero content digests (#2180).
+///
+/// Covers: setting:browser_cache.verify
+#[test]
+fn a_launch_with_a_matching_record_skips_content_digest_across_processes() {
+    use goodfetch_counted_work::{CountedWork, Row};
+
+    let env = TestEnv::new();
+    let runtime = goodfetch_test_support::runtime();
+    let id = browser("141.0.7390.54-linux64");
+
+    // First process: laid-out build has no digest-record.json yet, so the
+    // first launch digests once and writes digest-record.json beside entry.json.
+    let first_work = CountedWork::default();
+    let first_cache = cache_in(&env).with_work(first_work.clone());
+    let folder = lay_out(&first_cache, &id, days_before(&env, 1));
+    assert!(!folder.join(super::record::DIGEST_RECORD).exists());
+
+    let held = runtime
+        .block_on(first_cache.prepare(
+            &pin(id.clone()),
+            &pinned_by(),
+            &offline(),
+            now(&env),
+            &mut no_progress(),
+        ))
+        .unwrap();
+    drop(held);
+    assert_eq!(first_work.read(Row::CacheDigests), 1);
+    assert!(folder.join(super::record::DIGEST_RECORD).is_file());
+
+    // entry.json keeps its exact schema without any stat-record fields.
+    let entry: serde_json::Value =
+        serde_json::from_slice(&fs::read(folder.join("entry.json")).unwrap()).unwrap();
+    assert!(entry.get("entries").is_none());
+    assert!(entry.get("digest_record").is_none());
+
+    // Second process: brand-new BrowserCache instance reads the saved record
+    // and runs zero content digests.
+    let second_work = CountedWork::default();
+    let second_cache = cache_in(&env).with_work(second_work.clone());
+    let held = runtime
+        .block_on(second_cache.prepare(
+            &pin(id.clone()),
+            &pinned_by(),
+            &offline(),
+            now(&env),
+            &mut no_progress(),
+        ))
+        .unwrap();
+    drop(held);
+    assert_eq!(second_work.read(Row::CacheDigests), 0);
+
+    // `keep` also writes a matching digest record before install, so a launch
+    // right after `keep` skips content digesting too.
+    let keep_work = CountedWork::default();
+    let keep_cache = cache_in(&env).with_work(keep_work.clone());
+    let (digest, held) = keep_cache
+        .keep(
+            ArtifactKind::Browser,
+            "kept-build",
+            &[("chrome".to_owned(), b"#!kept\n".to_vec())],
+            now(&env),
+        )
+        .unwrap();
+    drop(held);
+    assert_eq!(keep_work.read(Row::CacheDigests), 0);
+    let kept_id = ArtifactId {
+        kind: ArtifactKind::Browser,
+        name: "kept-build".to_owned(),
+        build: digest.hex(),
+    };
+    assert!(
+        keep_cache
+            .find(&kept_id, digest, now(&env))
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(keep_work.read(Row::CacheDigests), 0);
+}
+
+/// On Unix (when not running as root), proves at the OS level that a launch
+/// with a matching stat record never opens a file's contents: even a file
+/// whose permissions forbid reading (`0o000`) succeeds when the record matches
+/// its current metadata, whereas `every_launch` attempts to read it and fails
+/// with `internal_error` while keeping the build (#2180).
+///
+/// Covers: setting:browser_cache.verify
+#[cfg(unix)]
+#[test]
+fn a_matching_record_reads_no_file_content_and_unreadable_file_keeps_build() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use goodfetch_counted_work::{CountedWork, Row};
+
+    // Root bypasses mode 0o000 read checks on Unix.
+    #[expect(unsafe_code, reason = "geteuid has no invariants")]
+    // SAFETY: `libc::geteuid` is always safe to call and has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if euid == 0 {
+        return;
+    }
+
+    let env = TestEnv::new();
+    let runtime = goodfetch_test_support::runtime();
+    let id = browser("141.0.7390.54-linux64");
+    let cache = cache_in(&env);
+    let folder = lay_out(&cache, &id, now(&env));
+    let chrome = folder.join("files/chrome");
+    let expected = pin(id.clone()).digest.to_string();
+
+    // Remove all read bits, then synthesize a matching stat record for that
+    // exact post-chmod metadata. A launch under `changed` must NOT open the
+    // file (otherwise it would hit EACCES).
+    fs::set_permissions(&chrome, fs::Permissions::from_mode(0o000)).unwrap();
+    let stats = super::record::walk_stats(&folder.join("files")).unwrap();
+    super::record::write(&folder, &expected, stats).unwrap();
+
+    let work = CountedWork::default();
+    let changed_cache = cache_in(&env).with_work(work.clone());
+    let held = runtime
+        .block_on(changed_cache.prepare(
+            &pin(id.clone()),
+            &pinned_by(),
+            &offline(),
+            now(&env),
+            &mut no_progress(),
+        ))
+        .unwrap();
+    drop(held);
+    assert_eq!(work.read(Row::CacheDigests), 0);
+
+    // Under `every_launch`, digesting attempts to open the unreadable file and
+    // fails with `CacheError::Cache` (`internal_error`) while keeping the build.
+    let every_work = CountedWork::default();
+    let every_cache = cache_in(&env)
+        .with_verify(super::VerifyMode::EveryLaunch)
+        .with_work(every_work.clone());
+    let error = runtime
+        .block_on(every_cache.prepare(
+            &pin(id.clone()),
+            &pinned_by(),
+            &offline(),
+            now(&env),
+            &mut no_progress(),
+        ))
+        .err()
+        .unwrap();
+    assert_eq!(error.code(), "internal_error");
+    assert_eq!(every_work.read(Row::CacheDigests), 1);
+    assert!(folder.exists(), "an unreadable build must be kept");
+
+    // Restore permissions so TempDir cleanup succeeds everywhere.
+    fs::set_permissions(&chrome, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+fn prepare_digests(
+    env: &TestEnv,
+    runtime: &tokio::runtime::Runtime,
+    pinned: &PinnedArtifact,
+    mode: CacheMode,
+    verify: super::VerifyMode,
+) -> (Result<(), CacheError>, u64) {
+    use goodfetch_counted_work::{CountedWork, Row};
+
+    let work = CountedWork::default();
+    let cache = cache_in(env)
+        .in_mode(mode)
+        .with_verify(verify)
+        .with_work(work.clone());
+    let outcome = runtime
+        .block_on(cache.prepare(
+            pinned,
+            &pinned_by(),
+            &offline(),
+            now(env),
+            &mut no_progress(),
+        ))
+        .map(|_| ());
+    (outcome, work.read(Row::CacheDigests))
+}
+
+/// Missing or corrupt digest records and `browser_cache.verify: every_launch`
+/// all trigger a content digest (#2180).
+///
+/// Covers: setting:browser_cache.verify
+#[test]
+fn missing_corrupt_record_and_every_launch_trigger_redigest() {
+    let env = TestEnv::new();
+    let runtime = goodfetch_test_support::runtime();
+    let id = browser("141.0.7390.54-linux64");
+    let cache = cache_in(&env);
+    let folder = lay_out(&cache, &id, now(&env));
+    let pinned = pin(id);
+    let record_path = folder.join(super::record::DIGEST_RECORD);
+
+    let (ok, digests) = prepare_digests(
+        &env,
+        &runtime,
+        &pinned,
+        CacheMode::ReadWrite,
+        super::VerifyMode::Changed,
+    );
+    ok.unwrap();
+    assert_eq!(digests, 1);
+
+    // 1. Missing record digests again and recreates it.
+    fs::remove_file(&record_path).unwrap();
+    let (ok, digests) = prepare_digests(
+        &env,
+        &runtime,
+        &pinned,
+        CacheMode::ReadWrite,
+        super::VerifyMode::Changed,
+    );
+    ok.unwrap();
+    assert_eq!(digests, 1);
+    assert!(record_path.is_file());
+
+    // 2. Corrupt record digests again.
+    fs::write(&record_path, b"{corrupt").unwrap();
+    let (ok, digests) = prepare_digests(
+        &env,
+        &runtime,
+        &pinned,
+        CacheMode::ReadWrite,
+        super::VerifyMode::Changed,
+    );
+    ok.unwrap();
+    assert_eq!(digests, 1);
+
+    // 3. `VerifyMode::EveryLaunch` digests even with a fresh matching record.
+    let (ok, digests) = prepare_digests(
+        &env,
+        &runtime,
+        &pinned,
+        CacheMode::ReadWrite,
+        super::VerifyMode::EveryLaunch,
+    );
+    ok.unwrap();
+    assert_eq!(digests, 1);
+}
+
+/// Changed mtime, ctime, size, or file identity triggers a re-digest; added,
+/// removed, or tampered files fail with mismatch errors (#2180).
+///
+/// Covers: setting:browser_cache.verify
+#[test]
+fn stat_field_identity_and_tree_changes_trigger_redigest_and_catch_tampering() {
+    let env = TestEnv::new();
+    let runtime = goodfetch_test_support::runtime();
+    let id = browser("141.0.7390.54-linux64");
+    let cache = cache_in(&env);
+    let folder = lay_out(&cache, &id, now(&env));
+    let pinned = pin(id.clone());
+    let record_path = folder.join(super::record::DIGEST_RECORD);
+
+    prepare_digests(
+        &env,
+        &runtime,
+        &pinned,
+        CacheMode::ReadWrite,
+        super::VerifyMode::Changed,
+    )
+    .0
+    .unwrap();
+    let original: serde_json::Value =
+        serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+
+    // Mutate mtime, ctime, and size in the saved record: each triggers a re-digest.
+    for mutate in [
+        |v: &mut serde_json::Value| v["entries"][0]["mtime"]["secs"] = serde_json::json!(1234),
+        |v: &mut serde_json::Value| v["entries"][0]["ctime"]["secs"] = serde_json::json!(1234),
+        |v: &mut serde_json::Value| v["entries"][0]["size"] = serde_json::json!(999_999),
+    ] {
+        let mut altered = original.clone();
+        mutate(&mut altered);
+        fs::write(&record_path, serde_json::to_vec(&altered).unwrap()).unwrap();
+        let (ok, digests) = prepare_digests(
+            &env,
+            &runtime,
+            &pinned,
+            CacheMode::ReadWrite,
+            super::VerifyMode::Changed,
+        );
+        ok.unwrap();
+        assert_eq!(digests, 1);
+    }
+
+    // Replace file with a new inode holding the same bytes -> identity change re-digests.
+    let chrome = folder.join("files/chrome");
+    let bytes = fs::read(&chrome).unwrap();
+    let replacement = folder.join("files/chrome.tmp");
+    fs::write(&replacement, &bytes).unwrap();
+    fs::rename(&replacement, &chrome).unwrap();
+    let (ok, digests) = prepare_digests(
+        &env,
+        &runtime,
+        &pinned,
+        CacheMode::ReadWrite,
+        super::VerifyMode::Changed,
+    );
+    ok.unwrap();
+    assert_eq!(digests, 1);
+}
+
+/// Added, removed, or tampered files fail with mismatch errors (#2180).
+///
+/// Covers: setting:browser_cache.verify
+#[test]
+fn tree_and_byte_changes_fail_with_mismatch() {
+    let env = TestEnv::new();
+    let runtime = goodfetch_test_support::runtime();
+    let id = browser("141.0.7390.54-linux64");
+    let cache = cache_in(&env);
+    let pinned = pin(id.clone());
+
+    // Added file triggers re-digest and fails with mismatch, removing the build.
+    let folder = lay_out(&cache, &id, now(&env));
+    prepare_digests(
+        &env,
+        &runtime,
+        &pinned,
+        CacheMode::ReadWrite,
+        super::VerifyMode::Changed,
+    )
+    .0
+    .unwrap();
+    fs::write(folder.join("files/extra"), b"extra").unwrap();
+    let (err, digests) = prepare_digests(
+        &env,
+        &runtime,
+        &pinned,
+        CacheMode::ReadWrite,
+        super::VerifyMode::Changed,
+    );
+    assert_eq!(err.unwrap_err().code(), "artifact_unavailable_offline");
+    assert_eq!(digests, 1);
+    assert!(
+        !folder.exists(),
+        "mismatched build must be removed when writable"
+    );
+
+    // Removed file triggers re-digest and fails with mismatch.
+    let folder = lay_out(&cache, &id, now(&env));
+    prepare_digests(
+        &env,
+        &runtime,
+        &pinned,
+        CacheMode::ReadWrite,
+        super::VerifyMode::Changed,
+    )
+    .0
+    .unwrap();
+    fs::remove_file(folder.join("files/chrome")).unwrap();
+    let (err, digests) = prepare_digests(
+        &env,
+        &runtime,
+        &pinned,
+        CacheMode::ReadWrite,
+        super::VerifyMode::Changed,
+    );
+    assert_eq!(err.unwrap_err().code(), "artifact_unavailable_offline");
+    assert_eq!(digests, 1);
+
+    // Changed byte under changed time fails with `browser_not_installed` in read-only mode.
+    let folder = lay_out(&cache, &id, now(&env));
+    prepare_digests(
+        &env,
+        &runtime,
+        &pinned,
+        CacheMode::ReadWrite,
+        super::VerifyMode::Changed,
+    )
+    .0
+    .unwrap();
+    fs::write(folder.join("files/chrome"), b"#!tampered\n").unwrap();
+    let (err, digests) = prepare_digests(
+        &env,
+        &runtime,
+        &pinned,
+        CacheMode::ReadOnly,
+        super::VerifyMode::Changed,
+    );
+    assert_eq!(err.unwrap_err().code(), "browser_not_installed");
+    assert_eq!(digests, 1);
+}

@@ -368,7 +368,7 @@ fn the_page_suite_proves_robots_txt_against_collies_attached_engine() {
     prove(ROBOTS_TXT);
 }
 
-/// Covers: story:6-39, story:6-40, story:6-41, story:6-46, story:6-51, story:8-65, setting:cache.mode, setting:browser.service_workers, setting:proxy.provider, setting:proxy.country, setting:browser.locale, setting:browser.is_mobile, setting:session.page_check, setting:tls.accept_invalid_certs, operation:run.start, operation:run.finish, operation:page.goto, operation:page.evaluate, operation:run.new_session, operation:session.new_page, operation:session.close, operation:cache.stats, operation:effect.open, operation:effect.close
+/// Covers: story:6-39, story:6-40, story:6-41, story:6-45, story:6-46, story:6-51, story:8-65, setting:cache.mode, setting:browser.service_workers, setting:proxy.provider, setting:proxy.country, setting:browser.locale, setting:browser.is_mobile, setting:session.page_check, setting:session.source, setting:tls.accept_invalid_certs, operation:run.start, operation:run.finish, operation:page.goto, operation:page.evaluate, operation:run.new_session, operation:session.new_page, operation:session.close, operation:cache.stats, operation:effect.open, operation:effect.close, operation:identity.import, operation:identity.delete
 #[test]
 fn the_page_suite_proves_the_response_cache_against_collies_attached_engine() {
     prove(RESPONSE_CACHE);

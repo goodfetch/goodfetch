@@ -1554,7 +1554,10 @@ impl Seat {
         let (number, driver, opening) = self.shared.seated(Some(opens)).await?;
         let in_browser = self.shared.pool.page_opening(number, self.shared.number);
         drop(opening);
-        let page = driver.new_page(visibility).await?;
+        let page = match opens {
+            Opens::ProgramPage => driver.new_page(visibility).await?,
+            Opens::EnginePage { .. } => driver.new_engine_page().await?,
+        };
         self.shared.read(&page);
         Ok((page, in_browser))
     }

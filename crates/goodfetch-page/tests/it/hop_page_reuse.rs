@@ -202,9 +202,10 @@ async fn spy_browser(mut wire: Wire, spy: HopSpy) {
     let mut next_target = 0_u64;
     let mut next_session = 0_u64;
     let mut next_request = 0_u64;
-    let mut target_kind: BTreeMap<String, (&'static str, bool)> = BTreeMap::new();
+    let mut target_bg: BTreeMap<String, bool> = BTreeMap::new();
+    let mut hop_targets: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut session_to_target: BTreeMap<String, String> = BTreeMap::new();
-    let mut session_hidden: BTreeMap<String, bool> = BTreeMap::new();
+    let mut session_hop: BTreeMap<String, bool> = BTreeMap::new();
     let mut session_bg: BTreeMap<String, bool> = BTreeMap::new();
     // requestId -> (frame_id, url, responded, hidden)
     let mut paused: BTreeMap<String, (String, String, bool, bool)> = BTreeMap::new();
@@ -239,7 +240,8 @@ async fn spy_browser(mut wire: Wire, spy: HopSpy) {
         let params = &command["params"];
         let session_id = command["sessionId"].as_str();
         let is_bg = session_id.is_some_and(|s| session_bg.get(s).copied().unwrap_or(false));
-        let is_hidden = session_id.is_some_and(|s| session_hidden.get(s).copied().unwrap_or(false));
+        let mut is_hidden =
+            session_id.is_some_and(|s| session_hop.get(s).copied().unwrap_or(false));
 
         if !is_bg {
             spy.commands
@@ -252,34 +254,48 @@ async fn spy_browser(mut wire: Wire, spy: HopSpy) {
             "Target.createTarget" => {
                 next_target += 1;
                 let bg = params["background"] == json!(true);
-                let hidden = params["hidden"] == json!(true);
                 let tid = if bg {
                     format!("bg-target-{next_target}")
-                } else if hidden {
-                    spy.hidden_created.fetch_add(1, Ordering::SeqCst);
-                    format!("hop-target-{next_target}")
                 } else {
+                    // Pool pages also open with `hidden: true` when headless
+                    // (#2100); browser-fetch hop targets are reclassified on
+                    // `Emulation.setScriptExecutionDisabled { value: true }`.
                     spy.visible_created.fetch_add(1, Ordering::SeqCst);
                     format!("fg-target-{next_target}")
                 };
-                target_kind.insert(tid.clone(), (if bg { "bg" } else { "fg" }, hidden));
+                target_bg.insert(tid.clone(), bg);
                 (json!({ "targetId": tid }), Vec::new())
             }
             "Target.attachToTarget" => {
                 next_session += 1;
                 let tid = params["targetId"].as_str().unwrap_or("page-target");
                 let sid = format!("cdp-session-{next_session}");
-                let (kind, hidden) = target_kind.get(tid).copied().unwrap_or(("fg", false));
+                let bg = target_bg.get(tid).copied().unwrap_or(false);
                 session_to_target.insert(sid.clone(), tid.to_owned());
-                session_bg.insert(sid.clone(), kind == "bg");
-                session_hidden.insert(sid.clone(), hidden);
+                session_bg.insert(sid.clone(), bg);
                 (json!({ "sessionId": sid }), Vec::new())
+            }
+            "Emulation.setScriptExecutionDisabled" => {
+                if params["value"] == json!(true)
+                    && let Some(sid) = session_id
+                    && !session_hop.get(sid).copied().unwrap_or(false)
+                {
+                    session_hop.insert(sid.to_owned(), true);
+                    is_hidden = true;
+                    if let Some(tid) = session_to_target.get(sid)
+                        && hop_targets.insert(tid.clone())
+                    {
+                        spy.visible_created.fetch_sub(1, Ordering::SeqCst);
+                        spy.hidden_created.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                (json!({}), Vec::new())
             }
             "Target.closeTarget" => {
                 if let Some(tid) = params["targetId"].as_str()
                     && !tid.starts_with("bg-")
                 {
-                    if tid.starts_with("hop-") {
+                    if hop_targets.contains(tid) {
                         spy.hidden_closed.fetch_add(1, Ordering::SeqCst);
                     } else {
                         spy.visible_closed.fetch_add(1, Ordering::SeqCst);

@@ -210,6 +210,22 @@ impl KeptResponses {
         }
     }
 
+    /// The first kept response matching `pattern` in arrival order, if any.
+    pub(crate) fn first_matching(&self, pattern: &UrlPattern) -> Option<PageResponse> {
+        self.0
+            .state
+            .lock()
+            .entries
+            .iter()
+            .find(|entry| pattern.matches(&entry.url))
+            .cloned()
+    }
+
+    /// Whether any response has been kept so far.
+    pub(crate) fn has_any(&self) -> bool {
+        !self.0.state.lock().entries.is_empty()
+    }
+
     /// Waits for the first kept response whose URL matches `pattern`, in
     /// arrival order, bounded by `deadline` (when present) and `lease_ended`.
     ///

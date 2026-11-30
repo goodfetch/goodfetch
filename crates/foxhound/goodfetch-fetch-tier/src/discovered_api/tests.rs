@@ -332,6 +332,63 @@ fn a_call_captured_without_its_answer_still_counts() {
     );
 }
 
+/// Only a page-number series past its first call may end cleanly on a failed
+/// or non-2xx answer (probing `page + 1` until 404); a first call failing or a
+/// cursor call failing breaks the replay instead (ADR 0020).
+#[test]
+fn can_end_on_failure_holds_only_after_the_first_call_of_a_page_number_series() {
+    let once = infer(
+        &url("http://t.test/feed"),
+        &[call("http://t.test/api/feed/1", json!({ "items": [1] }))],
+    )
+    .unwrap();
+    let mut replay = once.replay(&url("http://t.test/feed"));
+    assert!(replay.next_call().is_some());
+    assert!(!replay.can_end_on_failure());
+
+    let paged = infer(
+        &url("http://t.test/feed"),
+        &[
+            call("http://t.test/api/feed/1", json!({ "items": [1] })),
+            call("http://t.test/api/feed/2", json!({ "items": [2] })),
+        ],
+    )
+    .unwrap();
+    let mut replay = paged.replay(&url("http://t.test/feed"));
+    assert!(replay.next_call().is_some());
+    assert!(
+        !replay.can_end_on_failure(),
+        "first call must not end cleanly"
+    );
+    replay.answered(&json!({ "items": [1] }));
+    assert!(replay.next_call().is_some());
+    assert!(
+        replay.can_end_on_failure(),
+        "second page-number call may 404"
+    );
+
+    let cursored = infer(
+        &url("http://t.test/cursor/1"),
+        &[
+            call("http://t.test/api/cursor/1", json!({ "next": "k1" })),
+            call(
+                "http://t.test/api/cursor/1?after=k1",
+                json!({ "next": null }),
+            ),
+        ],
+    )
+    .unwrap();
+    let mut replay = cursored.replay(&url("http://t.test/cursor/2"));
+    assert!(replay.next_call().is_some());
+    assert!(!replay.can_end_on_failure());
+    replay.answered(&json!({ "next": "z1" }));
+    assert!(replay.next_call().is_some());
+    assert!(
+        !replay.can_end_on_failure(),
+        "cursor call failure breaks replay"
+    );
+}
+
 /// Replaying a page-number or cursor plan preserves the raw percent-encoding
 /// and `+` characters of every unchanged or document-mapped query parameter
 /// (`%20` never becomes `+`, `%2f` stays `%2f`, `%7e` stays `%7e`, ADR 0120).

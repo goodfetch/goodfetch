@@ -8,15 +8,17 @@ use bytestring::ByteString;
 use goodfetch_cdp::generated::{dom, input, page};
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::CallError;
-use serde_json::Value;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 use super::CdpPage;
 use super::driver::{GUARD_WORLD, world};
-use super::functions::{evaluation, page_function_world};
+use super::functions::{call_walker, evaluation, install_walker, page_function_world};
 use super::paused::NotTaken;
-use super::runtime_values::returned;
+use super::runtime_values::{called_returned, returned};
 use crate::errors::Call;
 use crate::page_functions::Returned;
+use crate::page_worlds::PageWorlds;
 
 /// A page's document as it stands, serialized once.
 pub(crate) struct SerializedDocument {
@@ -43,6 +45,12 @@ impl NotTaken {
             }
         )
     }
+
+    /// Whether the browser's answer did not decode into the requested return
+    /// type.
+    pub(crate) fn is_unreadable(&self) -> bool {
+        matches!(self.0, goodfetch_cdp::Failure::Unreadable { .. })
+    }
 }
 
 impl CdpPage {
@@ -65,6 +73,12 @@ impl CdpPage {
         self.page.main_frame()
     }
 
+    /// The isolated worlds registry for this page and its out-of-process
+    /// frames.
+    pub(crate) fn worlds(&self) -> &PageWorlds {
+        self.page.worlds()
+    }
+
     /// The Error code `not_taken` raises from `call`, naming how the
     /// browser ended when it was lost.
     pub(crate) async fn raised(&self, call: &Call, not_taken: &NotTaken) -> CallError {
@@ -84,21 +98,23 @@ impl CdpPage {
 
     /// Calls `function`, a JavaScript function's source, with `argument` in
     /// the world whose context is `context`, on the page's own target, its
-    /// promise awaited: answers its value, none for one the browser cannot
-    /// return by value, or what it threw.
+    /// promise awaited: decodes its value straight into `R` from the CDP
+    /// frame's bytes, answering none for a value the browser cannot return by
+    /// value (or `null`), or what it threw.
     ///
     /// # Errors
     ///
-    /// When the world's document went, or the page's target.
-    pub(crate) async fn call_in_world(
+    /// When the world's document went, the page's target went, or the answer
+    /// does not decode as `R`.
+    pub(crate) async fn call_in_world<A: Serialize + Sync, R: DeserializeOwned>(
         &self,
         context: i64,
         function: &str,
-        argument: Value,
-    ) -> Result<Result<Option<Value>, Thrown>, NotTaken> {
+        argument: &A,
+    ) -> Result<Result<Option<R>, Thrown>, NotTaken> {
         let called = self
             .page
-            .command(&world::call(function, argument, context))
+            .command(&world::call_typed::<_, R>(function, argument, context))
             .await?;
         Ok(match called.exception_details {
             Some(thrown) => Err(Thrown(thrown.text)),
@@ -107,35 +123,68 @@ impl CdpPage {
     }
 
     /// Makes the page functions' world in the main frame's current
-    /// document, or finds the one there, within `call`'s deadline: answers
-    /// its context.
+    /// document, or finds the one there: answers its context.
     ///
     /// # Errors
     ///
-    /// The code of `call` when the browser refuses.
-    pub(crate) async fn page_function_world(&self, call: &Call) -> Result<i64, CallError> {
+    /// When the frame or its document went, or the page's target.
+    pub(crate) async fn page_function_world(&self) -> Result<i64, NotTaken> {
         let made = self
             .page
-            .command_for(&page_function_world(self.page.main_frame().clone()), call)
+            .command(&page_function_world(self.page.main_frame().clone()))
             .await?;
         Ok(made.execution_context_id)
     }
 
-    /// Evaluates `expression` in the world whose context is `world`, or in
-    /// the main world of the page's main frame when none, its promise
-    /// awaited and its value answered by value, for as long as it takes.
+    /// Installs the page-function walker bundle `installer` in `context`
+    /// once and answers its remote-object handle (`objectId`).
     ///
     /// # Errors
     ///
     /// When the world's document went, or the page's target.
-    pub(crate) async fn evaluate(
+    pub(crate) async fn install_page_function_walker(
         &self,
-        expression: &str,
-        world: Option<i64>,
+        context: i64,
+        installer: &str,
+    ) -> Result<Result<Option<String>, Thrown>, NotTaken> {
+        let outcome = self
+            .page
+            .command(&install_walker(installer, context))
+            .await?;
+        Ok(match outcome.exception_details {
+            Some(thrown) => Err(Thrown(thrown.text)),
+            None => Ok(outcome.result.object_id),
+        })
+    }
+
+    /// Invokes a prepared isolated-world page function `call` on the
+    /// context's installed walker handle `walker_object_id`, its promise
+    /// awaited and its walked JSON returned by value.
+    ///
+    /// # Errors
+    ///
+    /// When the world's document went, or the page's target.
+    pub(crate) async fn call_page_function(
+        &self,
+        walker_object_id: &str,
+        call: &str,
     ) -> Result<Returned, NotTaken> {
-        Ok(returned(
-            self.page.command(&evaluation(expression, world)).await?,
+        Ok(called_returned(
+            self.page
+                .command(&call_walker(walker_object_id, call))
+                .await?,
         ))
+    }
+
+    /// Evaluates `expression` in the main world of the page's main frame,
+    /// its promise awaited and its value answered by value, for as long as
+    /// it takes.
+    ///
+    /// # Errors
+    ///
+    /// When the document went, or the page's target.
+    pub(crate) async fn evaluate(&self, expression: &str) -> Result<Returned, NotTaken> {
+        Ok(returned(self.page.command(&evaluation(expression)).await?))
     }
 
     /// The page's document as the DOM holds it now, serialized once, every
@@ -176,10 +225,17 @@ impl CdpPage {
             )
             .await?
             .outer_html;
-        let url = root.document_url.unwrap_or_default();
+        let url = match root.document_url {
+            Some(url) if !url.is_empty() => url,
+            _ => self.document_url(call).await.unwrap_or_default(),
+        };
+        let base_url = match root.base_url {
+            Some(base) if !base.is_empty() => base,
+            _ => url.clone(),
+        };
         Ok(SerializedDocument {
             html: ByteString::from(html),
-            base_url: root.base_url.unwrap_or_else(|| url.clone()),
+            base_url,
             url,
         })
     }

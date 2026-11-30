@@ -17,11 +17,13 @@
 //!   the cache serves never reaches the Proving ground: the interception's
 //!   cases read it (ADR 0085).
 //! - `scope.test/storage?mark=<mark>`, linked from nowhere, keeps `mark` (up
-//!   to 64 letters, digits and hyphens, else `none`) in a `mark` cookie and
-//!   in `localStorage`, after its script reports the mark `localStorage`
-//!   held before it, or `none`, by loading `/storage/found?mark=<found>`
-//!   before the page's `load` event: the Sessions' cases read both from the
-//!   observations (ADR 0021).
+//!   to 64 letters, digits and hyphens, else `none`) in a `mark` cookie, in
+//!   `localStorage`, and in an `IndexedDB` database (`storage`, store `marks`),
+//!   after its script reports the mark `localStorage` held before it, or
+//!   `none`, by loading `/storage/found?mark=<found>` before the page's `load`
+//!   event, and exposes the prior `IndexedDB` mark through
+//!   `window.indexedDbFound` once the write commits: the Sessions' cases read
+//!   them from the observations and page (ADRs 0021, 0040).
 //! - `scope.test/quiet?mark=<mark>`, linked from nowhere, names `mark` (as
 //!   the storage page reads it) and loads nothing else: no script, no
 //!   subresource and an icon given inline, so a browser sends no request
@@ -156,13 +158,15 @@ fn quiet(mark: Option<&str>, status: Option<&str>) -> Page {
     )
 }
 
-/// The storage page, which keeps `mark` in a cookie and in `localStorage`
-/// and reports the mark `localStorage` held before; a missing or unsafe
+/// The storage page, which keeps `mark` in a cookie, in `localStorage`, and
+/// in `IndexedDB` (`storage`/`marks`), reports the mark `localStorage` held
+/// before through `/storage/found`, and resolves `window.indexedDbFound` to
+/// the prior `IndexedDB` mark once the new record commits; a missing or unsafe
 /// mark is `none`.
 fn storage(mark: Option<&str>) -> Page {
     let mark = safe_mark(mark);
     let body = format!(
-        "<main>\n<h1>Storage</h1>\n</main>\n<script>\nconst found = localStorage.getItem(\"mark\") ?? \"none\";\nlocalStorage.setItem(\"mark\", \"{mark}\");\nconst report = new Image();\nreport.src = \"/storage/found?mark=\" + encodeURIComponent(found);\ndocument.body.append(report);\n</script>\n"
+        "<main>\n<h1>Storage</h1>\n</main>\n<script>\nconst found = localStorage.getItem(\"mark\") ?? \"none\";\nlocalStorage.setItem(\"mark\", \"{mark}\");\nwindow.indexedDbFound = new Promise((resolve, reject) => {{\n  const req = indexedDB.open(\"storage\", 1);\n  req.onupgradeneeded = () => {{\n    const db = req.result;\n    if (!db.objectStoreNames.contains(\"marks\")) {{\n      db.createObjectStore(\"marks\", {{ keyPath: \"id\" }});\n    }}\n  }};\n  req.onerror = () => reject(req.error);\n  req.onsuccess = () => {{\n    const db = req.result;\n    const tx = db.transaction(\"marks\", \"readwrite\");\n    const store = tx.objectStore(\"marks\");\n    let prev = \"none\";\n    const getReq = store.get(\"mark\");\n    getReq.onsuccess = () => {{\n      if (getReq.result && typeof getReq.result.value === \"string\") {{\n        prev = getReq.result.value;\n      }}\n      store.put({{ id: \"mark\", value: \"{mark}\" }});\n    }};\n    tx.oncomplete = () => {{ db.close(); resolve(prev); }};\n    tx.onerror = () => {{ db.close(); reject(tx.error); }};\n    tx.onabort = () => {{ db.close(); reject(tx.error); }};\n  }};\n}});\nconst report = new Image();\nreport.src = \"/storage/found?mark=\" + encodeURIComponent(found);\ndocument.body.append(report);\n</script>\n"
     );
     Page::ok(document("Storage", &body))
         .header("set-cookie", format!("mark={mark}; Path=/; SameSite=Lax"))

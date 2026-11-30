@@ -132,7 +132,7 @@ fn url(request: &Value) -> String {
 }
 
 fn answer(engine: &mut Attached, request: &Value) {
-    engine.send(&json!({ "jsonrpc": "2.0", "id": request["id"], "result": { "records": [] } }));
+    engine.send(&json!({ "jsonrpc": "2.0", "id": request["id"], "result": {} }));
 }
 
 /// Aborts `run_id`, and answers its Run report.
@@ -141,7 +141,7 @@ fn abort(engine: &mut Attached, run_id: &str) -> Value {
         "abort",
         "run.abort",
         &json!({ "run_id": run_id }),
-        &mut |_| Some(json!({ "result": { "records": [] } })),
+        &mut |_| Some(json!({ "result": {} })),
     )
 }
 
@@ -151,7 +151,7 @@ fn finish(engine: &mut Attached, run_id: &str) -> Value {
         "finish",
         "run.finish",
         &json!({ "run_id": run_id }),
-        &mut |_| Some(json!({ "result": { "records": [] } })),
+        &mut |_| Some(json!({ "result": {} })),
     )
 }
 

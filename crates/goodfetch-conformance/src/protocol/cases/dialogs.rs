@@ -10,7 +10,7 @@
 //! default and failing the click the dialog blocked with
 //! `page_handler_failed`.
 
-use goodfetch_protocol::connection::{CALL_CANCELLED, CANCEL};
+use goodfetch_protocol::connection::CALL_CANCELLED;
 use goodfetch_protocol::page::dialog::{
     DIALOG_ACCEPT, DIALOG_ALREADY_HANDLED, DIALOG_DISMISS, DIALOG_HANDLE, PAGE_ON_DIALOG,
 };
@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use super::exchange::Exchange;
 use super::launch::{reports, reports_once};
-use super::{Checks, Site, finish_run, new_page, start_run};
+use super::{Checks, Site, new_page, start_run};
 use crate::protocol::connection::{Connection, Gone};
 use crate::proving_ground::ProvingGroundError;
 
@@ -68,7 +68,7 @@ impl Case {
 /// The dialogs page's reports of its buttons so far, `(button, observed)`
 /// in order, every page's together.
 fn button_reports(site: &Site) -> Result<Vec<(String, String)>, ProvingGroundError> {
-    let observations = site.proving_ground.observations()?;
+    let observations = site.try_observations()?;
     Ok(reports(&observations, DIALOGS)
         .into_iter()
         .filter(|(check, _)| BUTTONS.contains(&check.as_str()))
@@ -170,11 +170,12 @@ fn on_the_dialogs_page(
     run_id: &str,
     checks: &mut Checks,
 ) -> Result<Option<Value>, Gone> {
+    let dialogs_url = site.access_url(DIALOGS);
     checks.check(
         "the Proving ground serves the access family",
-        site.access_origin.is_some() && site.page_url.is_some(),
+        dialogs_url.is_some() && site.catalog_url().is_some(),
     );
-    let Some(origin) = site.access_origin.clone() else {
+    let Some(dialogs_url) = dialogs_url else {
         return Ok(None);
     };
     start_run(connection, site, run_id, &json!({}), checks)?;
@@ -184,7 +185,7 @@ fn on_the_dialogs_page(
     let page_id = json!(page.page_id);
     let went = connection.call(
         PAGE_GOTO.name,
-        &json!({ "page_id": page_id, "url": format!("{origin}{DIALOGS}") }),
+        &json!({ "page_id": page_id, "url": dialogs_url }),
     )?;
     checks.check(
         "the dialogs page loads",
@@ -221,13 +222,13 @@ fn defaults(connection: &mut Connection, site: &Site, checks: &mut Checks) -> Re
                 ("guard-leaving", "guarded"),
             ]),
     );
-    let url = site.page_url.clone().unwrap_or_default();
+    let url = site.catalog_url().unwrap_or_default().to_owned();
     let left = handlers.call(PAGE_GOTO.name, &json!({ "page_id": page, "url": url }))?;
     checks.check(
         "a navigation away from a page whose `beforeunload` asks to stay completes",
         left["result"]["response"]["status"] == json!(200),
     );
-    finish_run(handlers.exchange.connection, run_id)
+    handlers.finish(run_id)
 }
 
 /// What a scripted dialog handler does with a dialog it is asked about.
@@ -271,16 +272,18 @@ impl<'connection, 'site> Handlers<'connection, 'site> {
 
     /// Cancels the call `id`.
     fn cancel(&mut self, id: i64) -> Result<(), Gone> {
-        self.exchange
-            .connection
-            .notify(CANCEL, &json!({ "id": id }))
+        self.exchange.cancel(id)
     }
 
     /// Arms a dialog handler on `page`, answering its call's id.
     fn arm(&mut self, page: &Value) -> Result<i64, Gone> {
         self.exchange
-            .connection
             .request(PAGE_ON_DIALOG.name, &json!({ "page_id": page }))
+    }
+
+    /// Finishes the Run `run_id`.
+    fn finish(mut self, run_id: &str) -> Result<(), Gone> {
+        self.exchange.finish_run(run_id)
     }
 
     /// Calls `method` with `params` while each handler `script` names does
@@ -348,26 +351,23 @@ impl<'connection, 'site> Handlers<'connection, 'site> {
             .map_or(Does::Nothing, |(_, does)| *does);
         let dialog_id = params["dialog_id"].clone();
         match does {
-            Does::Nothing => self.exchange.connection.reply(&asked["id"], &json!({})),
+            Does::Nothing => self.exchange.reply(&asked["id"], &json!({})),
             Does::Accept(text) => {
-                let accepting = self.exchange.connection.request(
+                let accepting = self.exchange.request(
                     DIALOG_ACCEPT.name,
                     &json!({ "dialog_id": dialog_id, "prompt_text": text }),
                 )?;
                 let accepted = self.answer(accepting)?;
                 let dismissing = self
                     .exchange
-                    .connection
                     .request(DIALOG_DISMISS.name, &json!({ "dialog_id": dialog_id }))?;
                 let dismissed = self.answer(dismissing)?;
                 self.answers.push((accepted, dismissed));
-                self.exchange.connection.reply(&asked["id"], &json!({}))
+                self.exchange.reply(&asked["id"], &json!({}))
             }
-            Does::Throw => {
-                self.exchange
-                    .connection
-                    .fail(&asked["id"], "handler_failed", "the handler threw")
-            }
+            Does::Throw => self
+                .exchange
+                .fail(&asked["id"], "handler_failed", "the handler threw"),
         }
     }
 
@@ -406,14 +406,14 @@ fn handlers(connection: &mut Connection, site: &Site, checks: &mut Checks) -> Re
     let about_prompt = handlers.take_asked();
     // A `beforeunload` dialog neither answers is accepted.
     let guarded = handlers.click(&page, "#guard-leaving", &[])?;
-    let url = site.page_url.clone().unwrap_or_default();
+    let url = site.catalog_url().unwrap_or_default().to_owned();
     let left = handlers.call(PAGE_GOTO.name, &json!({ "page_id": page, "url": url }))?;
     let about_leaving = handlers.take_asked();
     let back = handlers.call(
         PAGE_GOTO.name,
         &json!({
             "page_id": page,
-            "url": format!("{}{DIALOGS}", site.access_origin.clone().unwrap_or_default()),
+            "url": site.access_url(DIALOGS).unwrap_or_default(),
         }),
     )?;
     // With the later one cancelled, the earlier one throws.
@@ -494,5 +494,5 @@ fn handlers(connection: &mut Connection, site: &Site, checks: &mut Checks) -> Re
                 ("confirm", "false"),
             ]),
     );
-    finish_run(handlers.exchange.connection, run_id)
+    handlers.finish(run_id)
 }

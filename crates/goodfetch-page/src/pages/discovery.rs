@@ -4,19 +4,19 @@
 //! while the interception pipeline records and aborts navigations, popups and
 //! unsafe requests (`method` not `GET`/`HEAD`/`OPTIONS`) unsent.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
-use goodfetch_protocol::page::PageId;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use goodfetch_protocol::page::{Locator, LocatorStep};
+use serde::{Deserialize, Serialize};
 
 use crate::cdp::CdpPage;
 use crate::guard::{self, Action, Request, SentMark, Window};
 use crate::interception::DiscoveryCapture;
+use crate::locator::{self, LocatorRef};
 use crate::page_value::DiscoveredByClicking;
 use crate::sessions::{OpenPage, PageEvent, Sessions};
 
@@ -30,26 +30,25 @@ const QUIET_SETTLE: Duration = Duration::from_millis(200);
 /// Maximum wait for an attached popup's first intercepted request to arrive.
 const POPUP_SETTLE: Duration = Duration::from_secs(2);
 
-/// Queries every element matching `selector` in document order (including open
-/// shadow roots, matching `guard/check.js`), registers each in the guard
-/// world's target map under a fresh handle, and returns those handles with the
-/// document's current and base URLs.
-const COLLECT_HANDLES: &str = r#"function({ selector }) {
+/// Resolves every element matching `selector` and composed `steps` in document
+/// order through `resolveLocator`, registers each in the guard world's target
+/// map under a fresh handle, and returns those handles with the document's
+/// current and base URLs.
+const COLLECT_HANDLES: &str = r#"function({ selector, steps }, resolveLocator) {
   const world = globalThis;
   const KEY = Symbol.for("goodfetch.guard.targets");
   const NEXT = Symbol.for("goodfetch.guard.discovery_next_handle");
   const targets = (world[KEY] ??= new Map());
   let next = typeof world[NEXT] === "number" ? world[NEXT] : 1000000;
-  const found = [];
-  const visit = (root) => {
-    found.push(...root.querySelectorAll(selector));
-    for (const element of root.querySelectorAll("*"))
-      if (element.shadowRoot) visit(element.shadowRoot);
-  };
+  let found;
   try {
-    visit(document);
+    found = resolveLocator(document, selector, steps);
   } catch (error) {
-    return { state: "invalid", message: String(error?.message ?? error) };
+    return {
+      state: "invalid",
+      selector: error?.goodfetchSelector ?? null,
+      message: String(error?.message ?? error),
+    };
   }
   const handles = [];
   for (const element of found) {
@@ -65,6 +64,10 @@ const COLLECT_HANDLES: &str = r#"function({ selector }) {
     base_url: document.baseURI || location.href,
   };
 }"#;
+
+/// [`COLLECT_HANDLES`] with the canonical composed-locator resolver bound.
+static COLLECT_HANDLES_SCRIPT: LazyLock<String> =
+    LazyLock::new(|| locator::wrap_call_function(COLLECT_HANDLES));
 
 /// Reads `location.href` after a click; if History API (`pushState` or
 /// `replaceState`) moved it away from `original`, restores `original` and
@@ -96,30 +99,29 @@ enum Collected {
         base_url: String,
     },
     Invalid {
+        #[serde(default)]
+        selector: Option<String>,
         message: String,
     },
 }
 
-/// Runs discovery clicks for `selector` on the open browser page `page_id`.
+/// Runs discovery clicks for `locator` on its open browser page.
 pub(super) async fn run(
     sessions: &Sessions,
     page: &OpenPage,
-    page_id: &PageId,
-    selector: &str,
+    locator: &Locator,
     context: &CallContext,
 ) -> Result<DiscoveredByClicking, CallError> {
-    let collected = collect(page, selector).await?;
+    locator::validate(LocatorRef::of(locator))?;
+    let collected = collect(page, locator).await?;
     let (handles, original_href, base_url) = match collected {
         Collected::Ok {
             handles,
             href,
             base_url,
         } => (handles, href, base_url),
-        Collected::Invalid { message } => {
-            return Err(CallError::protocol(
-                ProtocolFailure::InvalidParams,
-                format!("`{selector}` is no CSS selector the page parses: {message}"),
-            ));
+        Collected::Invalid { selector, message } => {
+            return Err(locator::unparsed(selector.as_deref(), &message));
         }
     };
 
@@ -128,16 +130,7 @@ pub(super) async fn run(
     let mut refused = Vec::new();
 
     for (index, &handle) in handles.iter().enumerate() {
-        let outcome = click_one(
-            sessions,
-            page,
-            page_id,
-            selector,
-            handle,
-            &original_href,
-            context,
-        )
-        .await;
+        let outcome = click_one(sessions, page, locator, handle, &original_href, context).await;
         match outcome {
             ClickOutcome::Clicked {
                 urls: found,
@@ -176,8 +169,7 @@ enum ClickOutcome {
 async fn click_one(
     sessions: &Sessions,
     page: &OpenPage,
-    page_id: &PageId,
-    selector: &str,
+    locator: &Locator,
     handle: u64,
     original_href: &str,
     context: &CallContext,
@@ -190,7 +182,7 @@ async fn click_one(
     let (limit, duration) = page.action_timeout.clone();
     let request = Request {
         operation: OPERATION,
-        selector,
+        locator: LocatorRef::of(locator),
         handle: Some(handle),
         action: Action::Click,
         window: Window {
@@ -203,7 +195,7 @@ async fn click_one(
         hiding: page
             .owner
             .hiding()
-            .hidden(&page.run.trace, (page_id, &page.session)),
+            .hidden(&page.run.trace, (&locator.page_id, &page.session)),
         owner: &page.owner,
         sent: SentMark {
             window: &page.run.send_window,
@@ -283,46 +275,64 @@ async fn settle_capture(capture: &DiscoveryCapture, saw_history: bool, clock: &C
     }
 }
 
-async fn collect(page: &OpenPage, selector: &str) -> Result<Collected, CallError> {
-    let value = page
-        .life
+async fn collect(page: &OpenPage, locator: &Locator) -> Result<Collected, CallError> {
+    #[derive(Serialize)]
+    struct CollectArgument<'a> {
+        selector: &'a str,
+        #[serde(skip_serializing_if = "<[_]>::is_empty")]
+        steps: &'a [LocatorStep],
+    }
+    page.life
         .call(PageEvent::Read, async {
             page.owner
                 .reads(CdpPage::of(&page.driver))
                 .await?
-                .in_page(COLLECT_HANDLES, json!({ "selector": selector }), OPERATION)
+                .in_page_typed::<_, Collected>(
+                    &COLLECT_HANDLES_SCRIPT,
+                    &CollectArgument {
+                        selector: &locator.selector,
+                        steps: &locator.steps,
+                    },
+                    OPERATION,
+                )
                 .await
         })
         .await?
-        .unwrap_or(Value::Null);
-    Collected::deserialize(&value).map_err(|error| {
-        CallError::protocol(
-            ProtocolFailure::InternalError,
-            format!("unreadable discovery-click handle collection result: {error}"),
-        )
-    })
+        .ok_or_else(|| {
+            CallError::protocol(
+                ProtocolFailure::InternalError,
+                "unreadable discovery-click handle collection result: missing value",
+            )
+        })
 }
 
 async fn read_and_restore_href(page: &OpenPage, original: &str) -> Option<String> {
-    let value = page
-        .life
+    #[derive(Serialize)]
+    struct OriginalArgument<'a> {
+        original: &'a str,
+    }
+    page.life
         .call(PageEvent::Read, async {
             page.owner
                 .reads(CdpPage::of(&page.driver))
                 .await?
-                .in_page(
+                .in_page_if_readable::<_, String>(
                     READ_AND_RESTORE_HREF,
-                    json!({ "original": original }),
+                    &OriginalArgument { original },
                     OPERATION,
                 )
                 .await
         })
         .await
-        .ok()??;
-    value.as_str().map(str::to_owned)
+        .ok()
+        .flatten()
 }
 
 async fn clear_handles(page: &OpenPage, handles: &[u64]) {
+    #[derive(Serialize)]
+    struct HandlesArgument<'a> {
+        handles: &'a [u64],
+    }
     if handles.is_empty() {
         return;
     }
@@ -332,7 +342,11 @@ async fn clear_handles(page: &OpenPage, handles: &[u64]) {
             page.owner
                 .reads(CdpPage::of(&page.driver))
                 .await?
-                .in_page(CLEAR_HANDLES, json!({ "handles": handles }), OPERATION)
+                .in_page_if_readable::<_, serde::de::IgnoredAny>(
+                    CLEAR_HANDLES,
+                    &HandlesArgument { handles },
+                    OPERATION,
+                )
                 .await
         })
         .await;

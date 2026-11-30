@@ -9,26 +9,40 @@
 //! which returns it to pending and counts no attempt (ADRs 0093 and 0102).
 //! A request of a method no stream serves is answered with the protocol's
 //! method error.
+//!
+//! Size: one concern, routing engine-to-Client handler calls (`HandlerStreams`,
+//! `HandlerStream`, `MappedHandlerStream`, `HandlerCall`, drop/cancel cleanup
+//! and unavailable error mapping) kept together because every type shares the
+//! private mutex state (`State`) and one-shot answer/cancel lifecycle.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use goodfetch_protocol::catalog::ErrorCodeDefinition;
+use goodfetch_protocol::catalog::{ErrorCodeDefinition, ErrorGroup};
 use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy};
+use goodfetch_protocol::entries;
 use goodfetch_protocol::error_code::ErrorCode;
 use goodfetch_protocol::jsonrpc::{
     ErrorData, ErrorObject, ErrorResponse, ProtocolFailure, Request, RequestId, Response, Version,
 };
-use goodfetch_protocol::plugin::extractor::{
-    EXTRACT_CONTENT, EXTRACTOR, EXTRACTOR_UNAVAILABLE, ExtractorUnavailableDetails,
+use goodfetch_protocol::model::{
+    MODEL_UNAVAILABLE, ModelUnavailableDetails, ModelUnavailableReason,
+};
+use goodfetch_protocol::page::proxy::{
+    PROXY_PROVIDER_UNAVAILABLE, ProxyProviderFailure, ProxyProviderUnavailableDetails,
+};
+use goodfetch_protocol::plugin::extractor::{EXTRACTOR_UNAVAILABLE, ExtractorUnavailableDetails};
+use goodfetch_protocol::plugin::kinds::{
+    BROWSER_BACKEND_UNAVAILABLE, BrowserBackendUnavailableDetails, CHALLENGE_SOLVER_UNAVAILABLE,
+    CODE_SOURCE_UNAVAILABLE, ChallengeSolverUnavailableDetails, CodeSourceUnavailableDetails,
+    DECISION_PROVIDER_UNAVAILABLE, DecisionProviderUnavailableDetails,
+    PluginHandlerUnavailableDetails, SEARCH_PROVIDER_UNAVAILABLE, SearchProviderUnavailableDetails,
 };
 use goodfetch_protocol::plugin::notification::{
-    NOTIFICATION_CHANNEL, NOTIFICATION_CHANNEL_UNAVAILABLE, NOTIFICATION_SEND,
-    NotificationChannelUnavailableDetails,
+    NOTIFICATION_CHANNEL_UNAVAILABLE, NotificationChannelUnavailableDetails,
 };
-use goodfetch_protocol::plugin::secret::{SECRET_PROVIDER, SECRET_RESOLVE};
 use goodfetch_protocol::secrets::{SECRET_UNAVAILABLE, SecretFailure, SecretUnavailableDetails};
 use goodfetch_protocol::settings::SettingInvalidDetails;
 use serde::Serialize;
@@ -458,8 +472,19 @@ impl Streams {
         true
     }
 
-    /// Claims the right to answer `id`: returns `true` when `id` was still
-    /// active, and `false` when it was already cancelled or answered.
+    /// Claims the right to answer `id`: returns `Err(Error::closed())` once
+    /// the Connection has ended, `Ok(true)` when `id` was still active, and
+    /// `Ok(false)` when it was already cancelled by `$/cancel` or answered.
+    fn claim_answer(&self, id: &RequestId) -> Result<bool, Error> {
+        let mut state = self.state();
+        if state.streams.is_none() {
+            return Err(Error::closed());
+        }
+        Ok(state.active.remove(id).is_some())
+    }
+
+    /// Claims the right to answer `id` on Drop (returns `false` when already
+    /// cancelled, answered, or closed).
     fn take_active(&self, id: &RequestId) -> bool {
         self.state().active.remove(id).is_some()
     }
@@ -486,14 +511,32 @@ impl Streams {
     }
 }
 
-/// Maps a Collie built-in Plugin-kind wire method name to its Plugin kind name.
+/// Maps a Collie built-in Plugin-kind wire method name to its Plugin kind name
+/// via the protocol catalog (`goodfetch_protocol::entries::MODULES`).
 fn plugin_kind_for_method(method: &str) -> Option<&'static str> {
-    match method {
-        EXTRACT_CONTENT => Some(EXTRACTOR.name),
-        NOTIFICATION_SEND => Some(NOTIFICATION_CHANNEL.name),
-        SECRET_RESOLVE => Some(SECRET_PROVIDER.name),
-        _ => None,
-    }
+    let (kind_name, method_name) = method.split_once('.')?;
+    entries::MODULES
+        .iter()
+        .flat_map(|entry| entry.plugin_kinds)
+        .find(|kind| kind.name == kind_name && kind.methods.iter().any(|m| m.name == method_name))
+        .map(|kind| kind.name)
+}
+
+/// Builds one `<kind>_unavailable` error object from a serializable details struct.
+fn unavailable_object(
+    def: &ErrorCodeDefinition,
+    label: &str,
+    handler: &str,
+    details: impl Serialize,
+) -> ErrorObject {
+    let map: Map<String, Value> = serde_json::to_value(details)
+        .and_then(serde_json::from_value)
+        .expect("invariant: unavailable details serialize as an object");
+    error_object_from_def(
+        def,
+        format!("SDK {label} handler `{handler}` left its call unanswered"),
+        map,
+    )
 }
 
 /// Builds the `<kind>_unavailable` error object for a Collie built-in
@@ -503,51 +546,132 @@ fn kind_unavailable_error(
     handler: &str,
     reference: Option<&str>,
 ) -> ErrorObject {
-    let (def, message, details): (&ErrorCodeDefinition, String, Map<String, Value>) = match kind {
-        "extract" => {
-            let details = serde_json::to_value(ExtractorUnavailableDetails {
+    match kind {
+        "extract" => unavailable_object(
+            &EXTRACTOR_UNAVAILABLE,
+            "extractor",
+            handler,
+            ExtractorUnavailableDetails {
                 extractor: handler.to_owned(),
-            })
-            .and_then(serde_json::from_value)
-            .expect("invariant: extractor_unavailable details serialize as an object");
-            (
-                &EXTRACTOR_UNAVAILABLE,
-                format!("SDK extractor handler `{handler}` left its call unanswered"),
-                details,
-            )
-        }
-        "notification" => {
-            let details = serde_json::to_value(NotificationChannelUnavailableDetails {
+            },
+        ),
+        "notification" => unavailable_object(
+            &NOTIFICATION_CHANNEL_UNAVAILABLE,
+            "notification channel",
+            handler,
+            NotificationChannelUnavailableDetails {
                 channel: handler.to_owned(),
-            })
-            .and_then(serde_json::from_value)
-            .expect("invariant: notification_channel_unavailable details serialize as an object");
-            (
-                &NOTIFICATION_CHANNEL_UNAVAILABLE,
-                format!("SDK notification channel handler `{handler}` left its call unanswered"),
-                details,
-            )
-        }
-        "secret" => {
-            let details = serde_json::to_value(SecretUnavailableDetails {
+            },
+        ),
+        "secret" => unavailable_object(
+            &SECRET_UNAVAILABLE,
+            "secret provider",
+            handler,
+            SecretUnavailableDetails {
                 placeholder: String::new(),
                 reference: reference.unwrap_or_default().to_owned(),
                 provider: handler.to_owned(),
                 failure: SecretFailure::ProviderFailed,
                 fix: format!(
-                    "Answer `secret.resolve` calls from `{handler}`'s secret_requests stream."
+                    "Answer `secret.resolve` calls from `{handler}`'s secret_provider_requests stream."
                 ),
-            })
-            .and_then(serde_json::from_value)
-            .expect("invariant: secret_unavailable details serialize as an object");
-            (
-                &SECRET_UNAVAILABLE,
-                format!("SDK secret provider handler `{handler}` left its call unanswered"),
-                details,
-            )
-        }
-        other => unreachable!("invariant: unknown Plugin kind `{other}` in DropOutcome"),
-    };
+            },
+        ),
+        "proxy" => unavailable_object(
+            &PROXY_PROVIDER_UNAVAILABLE,
+            "proxy provider",
+            handler,
+            ProxyProviderUnavailableDetails {
+                provider: handler.to_owned(),
+                proxy: String::new(),
+                url: None,
+                failure: ProxyProviderFailure::Unrecognized,
+            },
+        ),
+        "browser" => unavailable_object(
+            &BROWSER_BACKEND_UNAVAILABLE,
+            "browser backend",
+            handler,
+            BrowserBackendUnavailableDetails {
+                backend: handler.to_owned(),
+            },
+        ),
+        "model" => unavailable_object(
+            &MODEL_UNAVAILABLE,
+            "model provider",
+            handler,
+            ModelUnavailableDetails {
+                reason: ModelUnavailableReason::Unreachable,
+                retry_after: None,
+            },
+        ),
+        "decision" => unavailable_object(
+            &DECISION_PROVIDER_UNAVAILABLE,
+            "decision provider",
+            handler,
+            DecisionProviderUnavailableDetails {
+                provider: handler.to_owned(),
+            },
+        ),
+        "challenge" => unavailable_object(
+            &CHALLENGE_SOLVER_UNAVAILABLE,
+            "challenge solver",
+            handler,
+            ChallengeSolverUnavailableDetails {
+                solver: handler.to_owned(),
+            },
+        ),
+        "search" => unavailable_object(
+            &SEARCH_PROVIDER_UNAVAILABLE,
+            "search provider",
+            handler,
+            SearchProviderUnavailableDetails {
+                provider: handler.to_owned(),
+            },
+        ),
+        "code" => unavailable_object(
+            &CODE_SOURCE_UNAVAILABLE,
+            "code source",
+            handler,
+            CodeSourceUnavailableDetails {
+                source: handler.to_owned(),
+            },
+        ),
+        _ => fallback_unavailable_error(kind, handler),
+    }
+}
+
+fn fallback_unavailable_error(kind: &'static str, handler: &str) -> ErrorObject {
+    let unavailable_def = entries::MODULES
+        .iter()
+        .flat_map(|entry| entry.plugin_kinds)
+        .find(|plugin_kind| plugin_kind.name == kind)
+        .and_then(|plugin_kind| plugin_kind.unavailable);
+    let details: Map<String, Value> = serde_json::to_value(PluginHandlerUnavailableDetails {
+        handler: handler.to_owned(),
+    })
+    .and_then(serde_json::from_value)
+    .expect("invariant: plugin handler unavailable details serialize as an object");
+    let message = format!("SDK `{kind}` handler `{handler}` left its call unanswered");
+    if let Some(def) = unavailable_def {
+        return error_object_from_def(def, message, details);
+    }
+    ErrorObject {
+        code: ErrorGroup::Unavailable.json_rpc_class(),
+        message,
+        data: ErrorData {
+            code: format!("{kind}_unavailable"),
+            retryable: true,
+            details,
+        },
+    }
+}
+
+fn error_object_from_def(
+    def: &ErrorCodeDefinition,
+    message: String,
+    details: Map<String, Value>,
+) -> ErrorObject {
     ErrorObject {
         code: def.group.json_rpc_class(),
         message,
@@ -572,6 +696,35 @@ impl futures_core::Stream for NamedHandlerStream {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut rx = self.rx.lock();
         rx.poll_recv(cx).map(|item| item.map(Ok))
+    }
+}
+
+/// Maps each raw [`HandlerCall`] from a [`NamedHandlerStream`] into its
+/// generated `<Kind>Call` wrapper without spawning any task (ADRs 0081, 0104).
+pub(crate) struct MappedHandlerStream<T> {
+    inner: NamedHandlerStream,
+    decode: fn(HandlerCall) -> Result<T, Error>,
+}
+
+impl<T> MappedHandlerStream<T> {
+    pub(crate) fn new(
+        inner: NamedHandlerStream,
+        decode: fn(HandlerCall) -> Result<T, Error>,
+    ) -> Self {
+        Self { inner, decode }
+    }
+}
+
+impl<T> Unpin for MappedHandlerStream<T> {}
+
+impl<T> futures_core::Stream for MappedHandlerStream<T> {
+    type Item = Result<T, Error>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.inner)
+            .poll_next(cx)
+            .map(|opt| opt.map(|item| item.and_then(|raw| (this.decode)(raw))))
     }
 }
 
@@ -710,15 +863,103 @@ impl HandlerCall {
     /// reads the answer, and `connection_forked` in a process other than
     /// the one that opened it, such as the child of a `fork`.
     pub fn answer(mut self, result: Value) -> Result<(), Error> {
-        if !self.streams.take_active(&self.id) {
-            self.answered = true;
-            return Ok(());
+        match self.streams.claim_answer(&self.id) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.answered = true;
+                return Ok(());
+            }
+            Err(closed) => {
+                self.answered = true;
+                return Err(closed);
+            }
         }
         let id = self.id.clone();
         self.send(&Response {
             jsonrpc: Version,
             id,
             result,
+        })
+    }
+
+    /// Answers the request with a typed `Serialize` payload.
+    pub(crate) fn answer_typed<T: Serialize>(self, result: T) -> Result<(), Error> {
+        let value = serde_json::to_value(result).map_err(Error::shape)?;
+        self.answer(value)
+    }
+
+    /// Answers a Plugin-kind SDK handler request with `error`: a Goodfetch
+    /// [`Error`] keeps its code; any other [`BoxError`] fails with
+    /// `handler_failed_code`, carrying `handler`, `exception_type`,
+    /// `exception_message` and `exception_stack` (ADRs 0104 and 0109).
+    pub(crate) fn fail_kind_error(
+        mut self,
+        kind: &str,
+        handler_failed_code: &str,
+        error: BoxError,
+    ) -> Result<(), Error> {
+        match self.streams.claim_answer(&self.id) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.answered = true;
+                return Ok(());
+            }
+            Err(closed) => {
+                self.answered = true;
+                return Err(closed);
+            }
+        }
+        let handler_name = self.param_str("handler").unwrap_or("").to_owned();
+        let url = self.param_str("url").map(str::to_owned);
+        let event_id = self.param_str("event_id").map(str::to_owned);
+        let error_object = match error.downcast::<Error>() {
+            Ok(gf_error) => gf_error.to_object(),
+            Err(other) => {
+                let own = ErrorCode::new(handler_failed_code)
+                    .expect("invariant: generated handler_failed code fits ErrorCode");
+                let mut obj = Error::of_program(other, own).to_object();
+                let exc_type = obj
+                    .data
+                    .details
+                    .get("exception_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("BoxError");
+                let exc_message = obj
+                    .data
+                    .details
+                    .get("exception_message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                obj.message = format!(
+                    "`{kind}` SDK handler `{handler_name}` failed with {exc_type}: {exc_message}"
+                );
+                obj.data
+                    .details
+                    .insert("handler".to_owned(), Value::String(handler_name.clone()));
+                if kind == "extract" {
+                    obj.data
+                        .details
+                        .insert("extractor".to_owned(), Value::String(handler_name));
+                    obj.data
+                        .details
+                        .insert("url".to_owned(), Value::String(url.unwrap_or_default()));
+                } else if kind == "notification" {
+                    obj.data
+                        .details
+                        .insert("channel".to_owned(), Value::String(handler_name));
+                    obj.data.details.insert(
+                        "event_id".to_owned(),
+                        Value::String(event_id.unwrap_or_default()),
+                    );
+                }
+                obj
+            }
+        };
+        let id = Some(self.id.clone());
+        self.send(&ErrorResponse {
+            jsonrpc: Version,
+            id,
+            error: error_object,
         })
     }
 
@@ -735,9 +976,16 @@ impl HandlerCall {
     /// reads the answer, and `connection_forked` in a process other than
     /// the one that opened it, such as the child of a `fork`.
     pub fn fail(mut self, error: impl Into<BoxError>, own: ErrorCode) -> Result<(), Error> {
-        if !self.streams.take_active(&self.id) {
-            self.answered = true;
-            return Ok(());
+        match self.streams.claim_answer(&self.id) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.answered = true;
+                return Ok(());
+            }
+            Err(closed) => {
+                self.answered = true;
+                return Err(closed);
+            }
         }
         let id = Some(self.id.clone());
         self.send(&ErrorResponse {

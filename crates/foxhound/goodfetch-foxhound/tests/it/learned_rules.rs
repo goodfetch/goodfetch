@@ -146,7 +146,7 @@ fn crawl_keying(
                     .to_owned();
                 answers.entry(href).or_insert(said);
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());

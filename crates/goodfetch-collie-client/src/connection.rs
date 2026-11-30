@@ -589,42 +589,26 @@ impl ClientConnection {
         self.0.0.resolve_secret_declared.load(Ordering::Acquire)
     }
 
-    /// Opens the one [`EventStream`] of `extract.content` calls for the
-    /// Extractor SDK handler `name` declared in `ConnectOptions` (ADRs 0081
-    /// and 0104). Spawns no task; dropping a call unanswered fails it with
-    /// `extractor_unavailable` (retryable), and dropping the stream answers
-    /// every held call with `extractor_unavailable` without holding any open.
+    /// Opens the one typed [`EventStream`] for a declared SDK handler `name`
+    /// of Plugin kind `kind` (ADRs 0081 and 0104). Spawns no task; dropping a
+    /// call unanswered fails it with the kind's unreachable code, and dropping
+    /// the stream fails every held call with that code.
     ///
     /// # Errors
     ///
-    /// `setting_invalid` when `name` was not declared for the `extract` kind
-    /// or another stream is already open for `name`, and `closed` once the
-    /// Connection has ended.
-    pub fn extract_requests(&self, name: &str) -> Result<EventStream<HandlerCall>, Error> {
-        let stream = self
-            .0
-            .0
-            .streams
-            .open_named(goodfetch_protocol::plugin::extractor::EXTRACTOR.name, name)?;
-        Ok(EventStream::from_items(stream))
-    }
-
-    /// Opens the one [`EventStream`] of `notification.send` calls for the
-    /// Notification channel SDK handler `name` declared in `ConnectOptions`
-    /// (ADRs 0081 and 0104). Spawns no task; dropping a call unanswered fails
-    /// it with `notification_channel_unavailable` (retryable).
-    ///
-    /// # Errors
-    ///
-    /// `setting_invalid` when `name` was not declared for the `notification`
-    /// kind or another stream is already open for `name`, and `closed` once
-    /// the Connection has ended.
-    pub fn notification_requests(&self, name: &str) -> Result<EventStream<HandlerCall>, Error> {
-        let stream = self.0.0.streams.open_named(
-            goodfetch_protocol::plugin::notification::NOTIFICATION_CHANNEL.name,
-            name,
-        )?;
-        Ok(EventStream::from_items(stream))
+    /// `setting_invalid` when `name` was not declared for `kind` or another
+    /// stream is already open for `name`, and `closed` once the Connection has
+    /// ended.
+    pub(crate) fn open_typed_handler_stream<T: Send + 'static>(
+        &self,
+        kind: &'static str,
+        name: &str,
+        decode: fn(HandlerCall) -> Result<T, Error>,
+    ) -> Result<EventStream<T>, Error> {
+        let stream = self.0.0.streams.open_named(kind, name)?;
+        Ok(EventStream::from_items(
+            crate::handler::MappedHandlerStream::new(stream, decode),
+        ))
     }
 
     /// Registers a Product-specific Plugin kind's wire methods and
@@ -678,24 +662,6 @@ impl ClientConnection {
         name: &str,
     ) -> Result<EventStream<HandlerCall>, Error> {
         let stream = self.0.0.streams.open_named(kind, name)?;
-        Ok(EventStream::from_items(stream))
-    }
-
-    /// Opens the one [`EventStream`] of `secret.resolve` calls for the Secret
-    /// provider SDK handler `name` declared in `ConnectOptions` (ADRs 0081
-    /// and 0104). Spawns no task; dropping a call unanswered fails it with
-    /// `secret_unavailable`.
-    ///
-    /// # Errors
-    ///
-    /// `setting_invalid` when `name` was not declared for the `secret` kind
-    /// or another stream is already open for `name`, and `closed` once the
-    /// Connection has ended.
-    pub fn secret_provider_requests(&self, name: &str) -> Result<EventStream<HandlerCall>, Error> {
-        let stream = self.0.0.streams.open_named(
-            goodfetch_protocol::plugin::secret::SECRET_PROVIDER.name,
-            name,
-        )?;
         Ok(EventStream::from_items(stream))
     }
 
@@ -779,6 +745,27 @@ impl ClientConnection {
     #[doc(hidden)]
     pub fn enable_empty_replay_by_default(&self) {
         self.0.0.default_empty_replay.store(true, Ordering::Relaxed);
+    }
+
+    /// Runs blocking test-kit work on this Connection's blocking thread pool,
+    /// tracked by the Connection's task tracker (ADR 0105).
+    ///
+    /// # Errors
+    ///
+    /// Returns any error produced by `work`, `connection_forked` in a child
+    /// process, or `internal` if the blocking task failed to join.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the returned future stops awaiting the result while the
+    /// already-started closure finishes on the blocking pool.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub async fn run_blocking_in_test<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        self.0.run_blocking(work).await
     }
 
     /// The project file it carries (ADR 0083), the one its program read,

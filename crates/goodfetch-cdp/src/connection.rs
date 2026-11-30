@@ -72,16 +72,17 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use goodfetch_counted_work::{CountedWork, Row};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 use serde_json::value::RawValue;
-use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::Instrument as _;
 
 pub use self::answer::Answer;
 use self::answer::Waiting;
-use self::envelope::{Envelope, range_in, text};
+use self::envelope::{Envelope, error_parts, range_in, text};
 pub use self::event::Event;
 use self::readers::{EVENT_BYTES, Readers, Shared, join, lock};
 pub use self::readers::{Handing, Handout, MoreSessions, Subscription, SubscriptionEnd};
@@ -129,11 +130,23 @@ fn count_interception(work: &CountedWork, method: &str) {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SessionId(pub String);
 
+/// A command on the pipe, serialized straight into its framed bytes with no
+/// intermediate `serde_json::Value` (ADR 0140's `C1.encodes`).
+#[derive(Serialize)]
+struct Outgoing<'a, P: ?Sized> {
+    id: u64,
+    method: &'a str,
+    params: &'a P,
+    #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
+    session: Option<&'a str>,
+}
+
 struct Request {
+    id: u64,
     method: Cow<'static, str>,
     session: Option<SessionId>,
-    params: Value,
-    answer: oneshot::Sender<Result<Value, Failure>>,
+    bytes: Vec<u8>,
+    answer: oneshot::Sender<Result<Bytes, Failure>>,
 }
 
 /// Where a connection records the method of each command it sends: the
@@ -169,8 +182,10 @@ pub struct Connection {
     joining: Shared,
     /// Whether the driver ended; its sender dropped says so too.
     closed: watch::Receiver<bool>,
-    /// The work a typed command's params serialization counts on: C1's
-    /// encodes, beside the driver's frame (ADR 0140).
+    /// Next unique command ID on this connection, starting at 1 so commands
+    /// frame straight into bytes at the caller without an intermediate `Value`.
+    next_id: Arc<crate::sync::AtomicU64>,
+    /// The work each command's encode and decode count on (ADR 0140's C1).
     work: CountedWork,
     /// Where each command's method is recorded before it is sent; none
     /// while the CDP command log is off, so no command sends its method.
@@ -203,8 +218,8 @@ pub struct Driver<R, W> {
     frame_limit: usize,
     /// The bytes each subscriber may leave untaken: [`EVENT_BYTES`].
     event_bytes: usize,
-    /// Where each command's encode and send are counted (ADR 0140's C1): the
-    /// one seam every command crosses.
+    /// Where each command's send, each error answer's decode, and each
+    /// event's work are counted (ADR 0140's C1 and C5).
     work: CountedWork,
 }
 
@@ -263,12 +278,14 @@ impl Connection {
             None => Shared::default(),
         };
         let (ended, closed) = watch::channel(false);
+        let next_id = Arc::new(crate::sync::AtomicU64::new(1));
         (
             Self {
                 requests,
                 left,
                 joining: Arc::clone(&joining),
                 closed,
+                next_id,
                 work: work.clone(),
                 log,
             },
@@ -305,12 +322,10 @@ impl Connection {
         params: &C,
         timeout: Duration,
     ) -> Result<C::Returns, Failure> {
-        // A serialization of its own before the frame's: C1 counts both
-        // (#1861's Decision 3, X21).
-        self.work.count(Row::CdpEncodes);
-        let params = serde_json::to_value(params).expect("invariant: a command's params serialize");
-        let answer = self.send_raw(C::METHOD, session, params, timeout).await?;
-        read(C::METHOD, answer)
+        let method = Cow::Borrowed(C::METHOD);
+        let (request, waiting) = self.request(method.clone(), session, params);
+        let bytes = self.send_request(request, waiting, timeout).await?;
+        decode_answer(&self.work, method, &bytes)
     }
 
     /// Sends `method` with its params as JSON, the way down for a command
@@ -330,22 +345,23 @@ impl Connection {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, Failure> {
-        self.send_named(method.into(), session, params, timeout)
-            .await
+        let method = method.into();
+        let (request, waiting) = self.request(method.clone(), session, &params);
+        let bytes = self.send_request(request, waiting, timeout).await?;
+        decode_answer(&self.work, method, &bytes)
     }
 
-    /// [`Connection::send_raw`] once its method is named, so its span opens
-    /// with the method recorded (a layer reading a span's fields as it opens
-    /// sees it).
-    #[tracing::instrument(name = "cdp_command", level = "trace", skip_all, fields(cdp.method = method.as_ref()))]
-    async fn send_named(
+    /// Queues `request` and awaits its raw JSON result bytes within `timeout`,
+    /// opening its span with the command's method alone (a layer reading a
+    /// span's fields as it opens sees it).
+    #[tracing::instrument(name = "cdp_command", level = "trace", skip_all, fields(cdp.method = request.method.as_ref()))]
+    async fn send_request(
         &self,
-        method: Cow<'static, str>,
-        session: Option<&SessionId>,
-        params: Value,
+        request: Request,
+        mut waiting: Waiting,
         timeout: Duration,
-    ) -> Result<Value, Failure> {
-        let (request, mut waiting) = self.request(method.clone(), session, params);
+    ) -> Result<Bytes, Failure> {
+        let method = request.method.clone();
         let sent = async {
             self.queue(request).await?;
             waiting.answer().await
@@ -389,13 +405,7 @@ impl Connection {
         let method = C::METHOD;
         let (requests, waits): (Vec<_>, Vec<_>) = commands
             .iter()
-            .map(|params| {
-                // As `send`'s.
-                self.work.count(Row::CdpEncodes);
-                let params =
-                    serde_json::to_value(params).expect("invariant: a command's params serialize");
-                self.request(Cow::Borrowed(method), session, params)
-            })
+            .map(|params| self.request(Cow::Borrowed(method), session, params))
             .unzip();
         let sent = async {
             for request in &requests {
@@ -411,7 +421,8 @@ impl Connection {
                 place.send(request);
             }
             for mut waiting in waits {
-                read::<C::Returns>(method, waiting.answer().await?)?;
+                let bytes = waiting.answer().await?;
+                decode_answer::<C::Returns>(&self.work, Cow::Borrowed(method), &bytes)?;
             }
             Ok(())
         };
@@ -443,9 +454,6 @@ impl Connection {
         C::Returns: Send + 'static,
     {
         let method = C::METHOD;
-        // A serialization of its own before the frame's, as `send`'s.
-        self.work.count(Row::CdpEncodes);
-        let params = serde_json::to_value(params).expect("invariant: a command's params serialize");
         let (request, mut waiting) = self.request(Cow::Borrowed(method), session, params);
         let unqueued = if self.log.is_some() {
             Some(request)
@@ -458,6 +466,7 @@ impl Connection {
             }
         };
         let connection = unqueued.is_some().then(|| self.clone());
+        let work = self.work.clone();
         // Its deadline starts now, though the answer is first polled later.
         let answered = tokio::time::timeout(timeout, async move {
             if let (Some(request), Some(connection)) = (unqueued, connection) {
@@ -471,24 +480,33 @@ impl Connection {
                 .unwrap_or(Err(Failure::TimedOut {
                     method: Cow::Borrowed(method),
                 }))
-                .and_then(|answer| read(method, answer))
+                .and_then(|bytes| decode_answer(&work, Cow::Borrowed(method), &bytes))
         };
         Answer::new(answer.instrument(tracing::trace_span!("cdp_command", cdp.method = method)))
     }
 
-    /// The request of `method` on `session` with `params`, and its caller's
-    /// wait for its answer.
-    fn request(
+    /// The framed request of `method` on `session` with `params` encoded once
+    /// straight into its wire bytes, and its caller's wait for its answer.
+    fn request<P: Serialize + ?Sized>(
         &self,
         method: Cow<'static, str>,
         session: Option<&SessionId>,
-        params: Value,
+        params: &P,
     ) -> (Request, Waiting) {
+        let id = self.next_id.fetch_add(1, crate::sync::Ordering::Relaxed);
+        self.work.count(Row::CdpEncodes);
+        let bytes = frame(&Outgoing {
+            id,
+            method: method.as_ref(),
+            params,
+            session: session.map(|session| session.0.as_str()),
+        });
         let (answer, answered) = oneshot::channel();
         let request = Request {
+            id,
             method,
             session: session.cloned(),
-            params,
+            bytes,
             answer,
         };
         (request, Waiting::new(answered, self.left.clone()))
@@ -549,9 +567,16 @@ impl Connection {
     }
 }
 
-fn read<T: DeserializeOwned>(method: &'static str, answer: Value) -> Result<T, Failure> {
-    serde_json::from_value(answer).map_err(|error| Failure::Unreadable {
-        method: Cow::Borrowed(method),
+/// Decodes a command's JSON result slice straight into `T`, counting one
+/// answer decode on `work` (ADR 0140's `C1.decodes`).
+fn decode_answer<T: DeserializeOwned>(
+    work: &CountedWork,
+    method: Cow<'static, str>,
+    bytes: &[u8],
+) -> Result<T, Failure> {
+    work.count(Row::CdpDecodes);
+    serde_json::from_slice(bytes).map_err(|error| Failure::Unreadable {
+        method,
         message: PartyText::new(error.to_string()),
     })
 }
@@ -560,7 +585,7 @@ struct Pending {
     method: Cow<'static, str>,
     /// The target's session it was sent on, if any.
     session: Option<SessionId>,
-    answer: oneshot::Sender<Result<Value, Failure>>,
+    answer: oneshot::Sender<Result<Bytes, Failure>>,
 }
 
 /// The browser's event that a target's session ended: its target closed,
@@ -631,24 +656,15 @@ where
             work: self.work,
             cleaned: false,
         };
-        let mut next_id: u64 = 1;
         let mut buffer = vec![0; READ];
         let ended = loop {
             tokio::select! {
                 _ = &mut stop => break Ended::Closed,
                 request = cleanup.requests.recv() => {
-                    let Some(Request { method, session, params, answer }) = request else {
+                    let Some(Request { id, method, session, bytes, answer }) = request else {
                         break Ended::Dropped;
                     };
-                    let id = next_id;
-                    next_id += 1;
-                    let mut message = json!({ "id": id, "method": method, "params": params });
-                    if let Some(session) = &session {
-                        message["sessionId"] = Value::String(session.0.clone());
-                    }
                     tracing::trace!(target: "goodfetch::cdp::command", method = method.as_ref(), id, "sending");
-                    cleanup.work.count(Row::CdpEncodes);
-                    let bytes = frame(&message);
                     cleanup.work.count(Row::CdpSends);
                     count_interception(&cleanup.work, &method);
                     if let Err(error) = self.writer.write_all(&bytes).await {
@@ -806,14 +822,17 @@ fn dispatch(
         .id
         .and_then(|id| serde_json::from_str::<u64>(id.get()).ok())
     {
-        let Some(Pending { method, answer, .. }) = pending.remove(&id) else {
+        let Some(Pending { method, answer, .. }) = pending
+            .remove(&id)
+            .filter(|entry| !entry.answer.is_closed())
+        else {
             tracing::debug!(
                 id,
                 "the browser answered a command no caller waits for, and the answer is dropped"
             );
             return;
         };
-        let _ = answer.send(answered(method, envelope));
+        let _ = answer.send(answered(method, &bytes, envelope, work));
         return;
     }
     let Some(method) = envelope.method.and_then(text) else {
@@ -846,19 +865,25 @@ fn dispatch(
     readers.hand(&event, Some(work), joining);
 }
 
-/// What a command's answer says: the browser's refusal, or what it returned,
-/// decoded from the browser's message.
-fn answered(method: Cow<'static, str>, envelope: Envelope<'_>) -> Result<Value, Failure> {
+/// What a command's answer says: the browser's refusal (decoded directly
+/// without a `Value`), or a zero-copy slice of the frame's `result` bytes
+/// for the caller to decode straight into `C::Returns` (ADR 0140's
+/// `C1.decodes`).
+fn answered(
+    method: Cow<'static, str>,
+    bytes: &Bytes,
+    envelope: Envelope<'_>,
+    work: &CountedWork,
+) -> Result<Bytes, Failure> {
     if let Some(error) = envelope.error {
-        let error = serde_json::from_str::<Value>(error.get()).unwrap_or(Value::Null);
-        return Err(Failure::refused(method, &error));
+        work.count(Row::CdpDecodes);
+        let (code, message) = error_parts(error);
+        return Err(Failure::refused_parts(method, code, message));
     }
-    envelope.result.map_or(Ok(Value::Null), |result| {
-        serde_json::from_str(result.get()).map_err(|error| Failure::Unreadable {
-            method,
-            message: PartyText::new(error.to_string()),
-        })
-    })
+    Ok(envelope.result.map_or_else(
+        || Bytes::from_static(b"null"),
+        |result| bytes.slice(range_in(bytes, result.get())),
+    ))
 }
 
 /// Fails at once each command in flight on the session `gone` the browser

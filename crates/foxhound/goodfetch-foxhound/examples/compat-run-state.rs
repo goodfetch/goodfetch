@@ -23,7 +23,7 @@
 //! differ and stop the rule, and a sitemap seed whose sitemap it reads as
 //! listing an entry no rule matches and one the scope refuses, beside one
 //! whose sitemap answered 404, whose handler enqueues a `forefront` request on another domain from the
-//! first and pushes there a Record the engine rejects into its rejection table, answers Records for its two Datasets, `pages` with a schema and
+//! first and pushes there a Record the engine rejects into its rejection table, pushes Records for its two Datasets, `pages` with a schema and
 //! a key and `links` with neither, for the first, the `POST` and that request and
 //! fails on the second, whose first byte never came, so its
 //! domain still backs off when `run.finish` ends it, and whose last site
@@ -165,7 +165,7 @@ fn scenario() -> Vec<Value> {
                     { "url": "https://shop.test/", "label": "home", "payload": { "depth": 0 } },
                     { "url": "https://shop.test/broken", "label": "product" },
                     { "url": "https://SHOP.test:443/", "label": "home" },
-                    { "url": "https://api.test/search", "label": "home", "method": "POST", "body": "eyJwYWdlIjoxfQ==", "headers": { "X-Compat": "1" }, "key": "search-1" },
+                    { "url": "https://api.test/search", "label": "home", "method": "POST", "body": "eyJwYWdlIjoxfQ==", "headers": { "X-Compat": "1" }, "secret_headers": { "Authorization": { "form": "value", "placeholder": "api_token", "prefix": "Bearer " } }, "key": "search-1" },
                     { "url": "https://guarded.test/", "label": "guarded" },
                     { "url": "https://shop.test/more/more/more/", "label": "home" },
                     { "url": "https://list.test/items?n=1", "label": "listed" },
@@ -1189,24 +1189,109 @@ fn reject(request: &Value) -> Value {
     })
 }
 
-/// What the home page's attempt sends after `received`, the reply to its
-/// enqueue or to its push: the rejected push, then its answer, which ends
-/// the attempt; `None` for any other message.
-fn after_enqueue(enqueuing: &mut Option<Value>, received: &Value) -> Result<Option<Value>, String> {
-    let Some(request) = enqueuing.as_ref() else {
-        return Ok(None);
-    };
-    if received["id"] == "enqueue" {
-        if received["result"]["kind"] != "added" {
-            return Err(format!("the enqueue failed: {received}"));
+/// A `crawl_request.push` call from `request`'s attempt for `dataset` with
+/// `record`, under JSON-RPC id `id`.
+fn push_record(request: &Value, id: &str, dataset: &str, record: &Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "crawl_request.push",
+        "params": {
+            "run_id": request["params"]["run_id"],
+            "crawl_request_id": request["params"]["crawl_request"]["id"],
+            "lease_epoch": request["params"]["lease_epoch"],
+            "dataset": dataset,
+            "records": [record],
+        },
+    })
+}
+
+/// Which of a `"home"` request's two Records is currently in flight.
+enum PushStage {
+    Pages,
+    Links,
+}
+
+/// An in-flight `"home"` handler request pushing its `pages` and `links`
+/// Records before answering `{}`.
+struct HomePush {
+    request: Value,
+    stage: PushStage,
+}
+
+/// Starts pushing `pages` and `links` for a `"home"` handler request and
+/// tracks it in `pushing` under its `pages` push id.
+fn start_home_pushes(pushing: &mut BTreeMap<String, HomePush>, request: Value) -> Value {
+    let handle_id = &request["id"];
+    let push_id = format!("push-pages-{handle_id}");
+    let message = push_record(
+        &request,
+        &push_id,
+        "pages",
+        &json!({ "url": "https://shop.test/", "title": "Shop" }),
+    );
+    pushing.insert(
+        push_id,
+        HomePush {
+            request,
+            stage: PushStage::Pages,
+        },
+    );
+    message
+}
+
+/// What a `"home"` attempt sends after `received`, the reply to its enqueue,
+/// rejected push, or `pages`/`links` push: the next step in sequence, ending
+/// with its empty answer; `None` for any other message.
+fn after_home_step(
+    enqueuing: &mut Option<Value>,
+    pushing: &mut BTreeMap<String, HomePush>,
+    received: &Value,
+) -> Result<Option<Value>, String> {
+    if let Some(request) = enqueuing.as_ref() {
+        if received["id"] == "enqueue" {
+            if received["result"]["kind"] != "added" {
+                return Err(format!("the enqueue failed: {received}"));
+            }
+            return Ok(Some(reject(request)));
         }
-        return Ok(Some(reject(request)));
+        if received["id"] == "reject" {
+            if received["error"]["data"]["code"] != "record_invalid" {
+                return Err(format!("the push was not rejected: {received}"));
+            }
+            let request = enqueuing
+                .take()
+                .ok_or_else(|| "missing enqueuing request".to_owned())?;
+            return Ok(Some(start_home_pushes(pushing, request)));
+        }
     }
-    if received["id"] == "reject" {
-        if received["error"]["data"]["code"] != "record_invalid" {
-            return Err(format!("the push was not rejected: {received}"));
+    if let Some(id) = received["id"].as_str()
+        && let Some(pending) = pushing.remove(id)
+    {
+        if received.get("result").is_none() {
+            return Err(format!("the home push {id} failed: {received}"));
         }
-        return Ok(enqueuing.take().map(|request| handle(&request)));
+        return match pending.stage {
+            PushStage::Pages => {
+                let handle_id = &pending.request["id"];
+                let links_id = format!("push-links-{handle_id}");
+                let message = push_record(
+                    &pending.request,
+                    &links_id,
+                    "links",
+                    &json!({ "href": "https://shop.test/broken" }),
+                );
+                pushing.insert(
+                    links_id,
+                    HomePush {
+                        request: pending.request,
+                        stage: PushStage::Links,
+                    },
+                );
+                Ok(Some(message))
+            }
+            PushStage::Links => Ok(Some(handle(&pending.request))),
+        };
     }
     Ok(None)
 }
@@ -1228,10 +1313,7 @@ fn handle(request: &Value) -> Value {
         json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": { "records": [
-                { "dataset": "pages", "data": { "url": "https://shop.test/", "title": "Shop" } },
-                { "dataset": "links", "data": { "href": "https://shop.test/broken" } },
-            ] },
+            "result": {},
         })
     } else {
         json!({
@@ -1315,6 +1397,64 @@ fn tiers() -> goodfetch_fetch_tier::FetchTiers {
         .tiers()
 }
 
+/// Drives `scenario()` against the attached engine over `dialer`, returning
+/// the final response (`run.pause`).
+async fn run_scenario(
+    dialer: transport::InMemoryDialer,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let (reader, mut writer) = dialer.connect().await?.split();
+    let mut messages = BufReader::new(reader).lines();
+    let mut last = Value::Null;
+    let mut enqueuing = None;
+    let mut pushing = BTreeMap::new();
+    // The home page's handler request, held until `compat.learned`
+    // answered.
+    let mut home = None;
+    let mut learned = false;
+    for message in scenario() {
+        writer.write_all(&line(&message)?).await?;
+        loop {
+            let received: Value = serde_json::from_str(
+                &messages
+                    .next_line()
+                    .await?
+                    .ok_or("the engine closed early")?,
+            )?;
+            if received["method"] == "crawl_request.handle" {
+                if received["params"]["crawl_request"]["url"] == "https://shop.test/" {
+                    if learned {
+                        writer.write_all(&line(&enqueue(&received))?).await?;
+                        enqueuing = Some(received);
+                    } else {
+                        home = Some(received);
+                    }
+                } else if received["params"]["crawl_request"]["label"] == "home" {
+                    let push = start_home_pushes(&mut pushing, received);
+                    writer.write_all(&line(&push)?).await?;
+                } else {
+                    writer.write_all(&line(&handle(&received))?).await?;
+                }
+            } else if let Some(next) = after_home_step(&mut enqueuing, &mut pushing, &received)? {
+                writer.write_all(&line(&next)?).await?;
+            } else if received["id"] == message["id"] {
+                if received.get("error").is_some() {
+                    return Err(format!("the scenario failed: {received}").into());
+                }
+                learned |= message["method"] == "compat.learned";
+                if learned && let Some(request) = home.take() {
+                    writer.write_all(&line(&enqueue(&request))?).await?;
+                    enqueuing = Some(request);
+                }
+                last = received;
+                break;
+            }
+        }
+    }
+    writer.shutdown().await?;
+    while messages.next_line().await?.is_some() {}
+    Ok(last)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let folder = PathBuf::from(
         std::env::args_os()
@@ -1343,58 +1483,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
     let paused = runtime.block_on(async {
         let (network, dialer) = transport::in_memory();
-        let client = async {
-            let (reader, mut writer) = dialer.connect().await?.split();
-            let mut messages = BufReader::new(reader).lines();
-            let mut last = Value::Null;
-            let mut enqueuing = None;
-            // The home page's handler request, held until `compat.learned`
-            // answered.
-            let mut home = None;
-            let mut learned = false;
-            for message in scenario() {
-                writer.write_all(&line(&message)?).await?;
-                loop {
-                    let received: Value = serde_json::from_str(
-                        &messages
-                            .next_line()
-                            .await?
-                            .ok_or("the engine closed early")?,
-                    )?;
-                    if received["method"] == "crawl_request.handle" {
-                        if received["params"]["crawl_request"]["url"] == "https://shop.test/" {
-                            if learned {
-                                writer.write_all(&line(&enqueue(&received))?).await?;
-                                enqueuing = Some(received);
-                            } else {
-                                home = Some(received);
-                            }
-                        } else {
-                            writer.write_all(&line(&handle(&received))?).await?;
-                        }
-                    } else if let Some(next) = after_enqueue(&mut enqueuing, &received)? {
-                        writer.write_all(&line(&next)?).await?;
-                    } else if received["id"] == message["id"] {
-                        if received.get("error").is_some() {
-                            return Err(format!("the scenario failed: {received}").into());
-                        }
-                        learned |= message["method"] == "compat.learned";
-                        if learned && let Some(request) = home.take() {
-                            writer.write_all(&line(&enqueue(&request))?).await?;
-                            enqueuing = Some(request);
-                        }
-                        last = received;
-                        break;
-                    }
-                }
-            }
-            writer.shutdown().await?;
-            while messages.next_line().await?.is_some() {}
-            Ok::<_, Box<dyn std::error::Error>>(last)
-        };
         let (served, talked) = tokio::join!(
             engine.run_attached(Network::InMemory(network), dependencies(home.path())),
-            client
+            run_scenario(dialer)
         );
         served?;
         talked

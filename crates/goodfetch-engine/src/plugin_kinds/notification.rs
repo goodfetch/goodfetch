@@ -386,6 +386,10 @@ impl<'a> NotificationDriver<'a> {
             &NotificationHandlerFailedDetails {
                 channel: self.channel.to_owned(),
                 event_id: event_id.to_owned(),
+                handler: None,
+                exception_type: None,
+                exception_message: None,
+                exception_stack: None,
             },
         )
     }

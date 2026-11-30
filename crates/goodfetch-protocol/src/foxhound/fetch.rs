@@ -7,14 +7,17 @@
 //! crawl's requests are fetched by a tier.
 
 use schemars::JsonSchema;
+use schemars::generate::SchemaSettings;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::catalog::{
     Authority, Entries, ErrorCodeDefinition, ErrorGroup, PluginKind, PluginMethod, ProtocolVersion,
     Setting, Stability, ValueKind, ValueShape, Yielding, schema_of,
 };
 use crate::open_value::UnknownValue;
+use crate::page::access_mode::BROWSER_ACCESS_MODE;
+use crate::page::route::UrlMatcher;
 use crate::plugin::PluginKindName;
 use crate::plugin::net::{NetFetchBody, NetFetchHeader};
 use crate::settings::SESSION_SOURCE;
@@ -93,7 +96,7 @@ fn auto() -> Value {
 /// `fetch.tier` (ADRs 0020 and 0093; spec #579).
 pub const FETCH_TIER: Setting = Setting {
     name: "fetch.tier",
-    description: "The tier that fetches each crawl request's document, set for the Run or for one of its Labels: `auto` (the default) lets the engine choose, whether set or left at the built-in default: it learns the tier per Label on each domain by sample comparison, the first `fetch.sample.count` requests (3) of a Label on a domain each run on `http` and then on `browser`, whose run commits (sent from one Session, or from two that share nothing where `fetch.http_from` sends the Label's HTTP from the transport), and, under `fetch.http_from: learned`, where its `http` run differed, once more on `browser_fetch` from the hop page of the browser run's Session, its run discarded, the Label moving to `http` once all of them staged the same Records (compared after Unicode NFC and whitespace normalization of their strings, in any order) and the same enqueues, the browser's run never matching where it ended on another URL or read its document in another `document.characterSet`, and staying on `browser` for the Run where its browser sample met a consent wall; split by the first segment of its URL paths when its samples disagree by segment (a segment whose own samples disagree stays on `browser`; at most 16 segments per Label and domain, the rest on `browser`), to `browser_fetch` under `learned` once every sample matched there or over `http`, and on `browser` otherwise; a choice is sampled again as `fetch.sample.refresh_after` says; the choice is kept in the run file, so a resumed crawl takes it again, and Provenance records the tier that sent each attempt's document, `browser_fetch` where a document tier's request left from inside the Session's browser, as it does under `auto` unless `fetch.http_from` sends it from the Session's own transport, and whether it was forced; a request on `http` escalates to the browser at the first call that tier cannot serve exactly, in a Session of its own whose client is its browser where the request was sent from a Session's own transport; `http` and `browser` force those tiers, nothing escalating, and a call the forced tier cannot serve fails with `browser_required`; a `standard` Session forced onto `http` sends from its own transport, which presents its browser's `User-Agent` and document request headers (where the browser is an installed one, such as the distribution's Chromium on Linux arm64 and musl, those of the version its executable prints for `--version`, read once per Run without starting a browser; none, with the Run warned `browser_version_unread`, where no browser is installed or it does not print a version and exit within 10 seconds), as do the reads of robots.txt, sitemaps and AI-use signal files that transport sends under every tier, and keeps the Session's cookies in a jar of its own, over reqwest's TLS fingerprint, not the browser's; `light_browser` forces the Lightpanda tier where `fetch.light_browser` allows it, and under `auto` a Run that allows it also runs a sample on `light_browser` where its `http` run differed, the Label moving to `light_browser` once every sample matched there or over `http`; under `auto`, a sample whose `http` run escalated at a network wait also runs on `discovered_api` once its browser run answered: the JSON calls the browser's page made, read as a page-number or cursor plan, are replayed over HTTP for the same request, from the client its `http` run was sent from, and under `fetch.http_from: learned` once more from inside the Session's browser where that replay differed, each replayed call passing the navigation gate, a `page.wait_for_response` armed before a navigation of its page answered from the calls that navigation replays and any other escalating, and a Label whose samples all matched there, or over `http`, moves to `discovered_api`, its later requests replaying the plan for their own pages from the client every sample's replay matched from, its own transport where each matched there and the browser otherwise, which Provenance names in `calls_sent_on`; `browser_fetch` forces the HTTP tier sent from inside the Session's browser context, the one tier that sends HTTP with the browser's own TLS fingerprint, its cookies the Session's, nothing escalating; forcing `discovered_api` is refused with `capability_unavailable` at the crawl's start until a forced tier takes its browser sample.",
+    description: "The tier that fetches each crawl request's document, set for the Run or for one of its Labels: `auto` (the default) lets the engine choose, whether set or left at the built-in default: it learns the tier per Label on each domain by sample comparison, the first `fetch.sample.count` requests (3) of a Label on a domain each run on `http` and then on `browser`, whose run commits (sent from one Session, or from two that share nothing where `fetch.http_from` sends the Label's HTTP from the transport), and, under `fetch.http_from: learned`, where its `http` run differed, once more on `browser_fetch` from the hop page of the browser run's Session, its run discarded, the Label moving to `http` once all of them staged the same Records (compared after Unicode NFC and whitespace normalization of their strings, in any order) and the same enqueues, the browser's run never matching where it ended on another URL or read its document in another `document.characterSet`, and staying on `browser` for the Run where its browser sample met a consent wall; split by the first segment of its URL paths when its samples disagree by segment (a segment whose own samples disagree stays on `browser`; at most 16 segments per Label and domain, the rest on `browser`), to `browser_fetch` under `learned` once every sample matched there or over `http`, and on `browser` otherwise; a choice is sampled again as `fetch.sample.refresh_after` says; the choice is kept in the run file, so a resumed crawl takes it again, and Provenance records the tier that sent each attempt's document, `browser_fetch` where a document tier's request left from inside the Session's browser, as it does under `auto` unless `fetch.http_from` sends it from the Session's own transport, and whether it was forced; a request on `http` escalates to the browser at the first call that tier cannot serve exactly, in a Session of its own whose client is its browser where the request was sent from a Session's own transport; `http` and `browser` force those tiers, nothing escalating, and a call the forced tier cannot serve fails with `browser_required`; a `standard` Session forced onto `http` sends from its own transport, which presents its browser's `User-Agent` and document request headers (where the browser is an installed one, such as the distribution's Chromium on Linux arm64 and musl, those of the version its executable prints for `--version`, read once per Run without starting a browser; none, with the Run warned `browser_version_unread`, where no browser is installed or it does not print a version and exit within 10 seconds), as do the reads of robots.txt, sitemaps and AI-use signal files that transport sends under every tier, and keeps the Session's cookies in a jar of its own, over reqwest's TLS fingerprint, not the browser's; `light_browser` forces the Lightpanda tier where `fetch.light_browser` allows it, and under `auto` a Run that allows it also runs a sample on `light_browser` where its `http` run differed, the Label moving to `light_browser` once every sample matched there or over `http`; under `auto`, a sample whose `http` run escalated at a network wait also runs on `discovered_api` once its browser run answered: the JSON calls the browser's page made, read as a page-number or cursor plan, are replayed over HTTP for the same request, from the client its `http` run was sent from, and under `fetch.http_from: learned` once more from inside the Session's browser where that replay differed, each replayed call passing the navigation gate, a `page.wait_for_response` armed before a navigation of its page answered from the calls that navigation replays and any other escalating, and a Label whose samples all matched there, or over `http`, moves to `discovered_api`, its later requests replaying the plan for their own pages from the client every sample's replay matched from, its own transport where each matched there and the browser otherwise, which Provenance names in `calls_sent_on`; `browser_fetch` forces the HTTP tier sent from inside the Session's browser context, the one tier that sends HTTP with the browser's own TLS fingerprint, its cookies the Session's, nothing escalating; `discovered_api` forces the discovered-API tier, taking one blocking-off browser sample for each Label on a domain to capture the replay plan and run the consent wall test, then replaying that plan for later requests; forced `http`, `browser_fetch` and `light_browser` take one blocking-off browser wall probe per Label on a domain when a browser is installed and `consent.handling` is not `off` (recording `no_wall_test` in the Run trace's Provenance when no browser is available).",
     kind: ValueKind::Choice(FETCH_TIERS),
     default: auto,
     clearable: false,
@@ -206,11 +209,83 @@ pub const FETCH_ENCODING: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// One entry of `fetch.kept_responses.urls` (ADR 0110): a glob string such as
+/// `**/api/**`, or an explicit [`UrlMatcher`] (glob or `regex`-crate
+/// expression).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum KeptResponseUrl {
+    /// A glob, read as Playwright reads one.
+    Glob(String),
+    /// An explicit glob or `regex`-crate expression.
+    Matcher(UrlMatcher),
+}
+
+impl From<String> for KeptResponseUrl {
+    fn from(pattern: String) -> Self {
+        Self::Glob(pattern)
+    }
+}
+
+impl From<&str> for KeptResponseUrl {
+    fn from(pattern: &str) -> Self {
+        Self::Glob(pattern.to_owned())
+    }
+}
+
+impl From<UrlMatcher> for KeptResponseUrl {
+    fn from(matcher: UrlMatcher) -> Self {
+        Self::Matcher(matcher)
+    }
+}
+
+impl crate::catalog::SettingJson for KeptResponseUrl {
+    fn into_setting_json(self) -> Value {
+        crate::catalog::shape_json(self)
+    }
+}
+
+/// `fetch.kept_responses.urls`'s item shape: a [`KeptResponseUrl`].
+pub const KEPT_RESPONSE_URL_SHAPE: ValueShape = ValueShape {
+    name: "KeptResponseUrl",
+    check: |value| {
+        serde_json::from_value::<KeptResponseUrl>(value.clone())
+            .map(|_| ())
+            .map_err(|error| {
+                format!(
+                    "expected a URL glob string or a URL matcher (`{{\"kind\": \"glob\" | \"regex\", \"pattern\": \"...\"}}`): {error}"
+                )
+            })
+    },
+    schema: || {
+        let schema = SchemaSettings::draft2020_12()
+            .with(|settings| settings.inline_subschemas = true)
+            .into_generator()
+            .into_root_schema_for::<KeptResponseUrl>();
+        let mut schema = serde_json::to_value(schema).expect("invariant: a JSON Schema is JSON");
+        if let Some(object) = schema.as_object_mut() {
+            object.remove("$schema");
+            object.remove("title");
+        }
+        schema
+    },
+    examples: || {
+        vec![
+            json!("**/api/**"),
+            json!({ "kind": "regex", "pattern": "/api/quotes\\?page=\\d+" }),
+            json!({ "kind": "glob", "pattern": "**/api/*.json" }),
+        ]
+    },
+};
+
+/// `fetch.kept_responses.max_size`'s default: 16 MiB (ADR 0110).
+pub const DEFAULT_KEPT_RESPONSES_MAX_SIZE: u64 = 16 * 1024 * 1024;
+
 /// `fetch.kept_responses.urls` (ADR 0110).
 pub const FETCH_KEPT_RESPONSES_URLS: Setting = Setting {
     name: "fetch.kept_responses.urls",
-    description: "URL patterns, each a glob or a regular expression matched in the engine, naming the responses of a crawl request's own navigation kept for its handler's `keptResponse` and `keptResponses`, set for the Run or for one of its Labels, whose own list wins for its requests. None by default: nothing is kept. Only a tier that runs the page's scripts, or `discovered_api`, can keep them: forcing `http` or `browser_fetch` where a list is set fails the crawl's start with `setting_not_applicable`; any other list set is refused at the start with `capability_unavailable` until the engine keeps responses.",
-    kind: ValueKind::List(&ValueKind::Text),
+    description: "URL patterns, each a glob or a regular expression matched in the engine, naming the responses of a crawl request's own navigation kept for its handler's `keptResponse` and `keptResponses`, set for the Run or for one of its Labels, whose own list wins for its requests. None by default: nothing is kept. Only a tier that runs the page's scripts, or `discovered_api`, can keep them: forcing `http` or `browser_fetch` where a list is set fails the crawl's start with `setting_not_applicable`.",
+    kind: ValueKind::List(&ValueKind::Shape(&KEPT_RESPONSE_URL_SHAPE)),
     default: no_patterns,
     clearable: false,
     authority: Authority::Every,
@@ -220,6 +295,25 @@ pub const FETCH_KEPT_RESPONSES_URLS: Setting = Setting {
     deprecated: None,
     arrived_in: ARRIVED_IN,
 };
+
+/// `fetch.kept_responses.max_size` (ADR 0110).
+pub const FETCH_KEPT_RESPONSES_MAX_SIZE: Setting = Setting {
+    name: "fetch.kept_responses.max_size",
+    description: "The most bytes of kept response bodies one crawl attempt holds for its handler's `keptResponse` and `keptResponses`, 16 MiB (16777216) by default; set for the Run or for one of its Labels, whose own value wins for its requests. A matching response past it is still kept and listed, but reading its body raises `body_unavailable` naming this setting, and the Run trace records it.",
+    kind: ValueKind::Count,
+    default: sixteen_mebibytes,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+fn sixteen_mebibytes() -> Value {
+    Value::from(DEFAULT_KEPT_RESPONSES_MAX_SIZE)
+}
 
 fn no_patterns() -> Value {
     Value::Array(Vec::new())
@@ -504,6 +598,79 @@ pub const FETCH_SAMPLE_REFRESH_AFTER: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// The longest `identified.contact` value, enough for a URL or email
+/// address placed in a `User-Agent` comment.
+const CONTACT_LIMIT: usize = 512;
+
+/// `identified.contact`'s values: a contact URL or email address appended
+/// to an `identified` Session's product `User-Agent` as ` (+<address>)`,
+/// so printable non-whitespace ASCII without `(`, `)` or `\`.
+pub const CONTACT_SHAPE: ValueShape = ValueShape {
+    name: "IdentifiedContact",
+    check: |value| {
+        let Some(text) = value.as_str() else {
+            return Err(format!("a contact URL or email address, found `{value}`"));
+        };
+        if text.is_empty() {
+            return Err("a non-empty contact URL or email address".to_owned());
+        }
+        if text.len() > CONTACT_LIMIT {
+            return Err(format!(
+                "at most {CONTACT_LIMIT} bytes, found {}",
+                text.len()
+            ));
+        }
+        match text.chars().find(|character| {
+            !matches!(character, '!'..='~') || matches!(character, '(' | ')' | '\\')
+        }) {
+            Some(character) => Err(format!(
+                "printable ASCII without spaces, `(`, `)` or `\\`, found {character:?}"
+            )),
+            None => Ok(()),
+        }
+    },
+    schema: || {
+        json!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": CONTACT_LIMIT,
+            "pattern": "^[!-'*-\\[\\]-~]+$",
+            "description": "A contact URL or email address appended to an `identified` Session's product `User-Agent` as ` (+<address>)`.",
+        })
+    },
+    examples: || vec![json!("https://bot.example/contact")],
+};
+
+/// `identified.contact` (ADRs 0021 and 0090; #2497).
+pub const IDENTIFIED_CONTACT: Setting = Setting {
+    name: "identified.contact",
+    description: "The contact address an `identified` Session's HTTP transport appends to its product `User-Agent`, as `goodfetch-foxhound/<version> (+<address>)`, such as `https://bot.example/contact` or `ops@bot.example`. None by default, in which case the header ends at the version. When the Access mode is not `identified`, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.",
+    kind: ValueKind::Shape(&CONTACT_SHAPE),
+    default: null,
+    clearable: true,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// Whether an Access mode is one `identified.contact` yields to.
+fn not_identified(mode: &Value) -> bool {
+    mode.as_str().is_some_and(|mode| mode != "identified")
+}
+
+/// `identified.contact` yields to an Access mode that is not `identified`.
+pub const CONTACT_YIELDS_TO_THE_ACCESS_MODE: Yielding = Yielding {
+    key: &IDENTIFIED_CONTACT,
+    when: set,
+    to: &BROWSER_ACCESS_MODE,
+    to_values: not_identified,
+    unless: None,
+    reason: "only an `identified` Session declares a contact address",
+};
+
 /// The Fetch backend Plugin kind's wire name (ADR 0104).
 pub const FETCH_KIND: PluginKindName = PluginKindName::from_static("fetch");
 
@@ -671,6 +838,11 @@ pub const FETCH_BACKEND_KIND: PluginKind = PluginKind {
         result: schema_of::<FetchRequestResult>,
     }],
     chosen_by: Some(&FETCH_BACKEND),
+    sdk_option: Some("fetch_backends"),
+    sdk_builder: Some("fetch_backend"),
+    sdk_stream: None,
+    handler_failed: Some(&FETCH_HANDLER_FAILED),
+    unavailable: Some(&FETCH_BACKEND_UNAVAILABLE),
     stability: Stability::Experimental,
     arrived_in: ARRIVED_IN,
 };
@@ -695,7 +867,6 @@ pub fn fuzz_fetch_request_messages(data: &[u8]) {
         }
     }
 }
-
 /// Every entry this module defines.
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
@@ -726,6 +897,8 @@ pub const ENTRIES: Entries = Entries {
         FETCH_REDIRECT_MAX,
         FETCH_REFRESH_MAX_DELAY,
         FETCH_KEPT_RESPONSES_URLS,
+        FETCH_KEPT_RESPONSES_MAX_SIZE,
+        IDENTIFIED_CONTACT,
     ],
     hook_stages: &[],
     shared_type_values: &[],
@@ -763,13 +936,11 @@ mod tests {
             "attempt": 1,
             "lease_epoch": 1,
             "session": { "id": "sess-1", "proxy_tier": "none", "revalidate": false },
-            "tier": "future_tier"
+            "tier": "future_tier",
+            "page_id": "page-1"
         }))
         .expect("unknown reported tier deserializes");
-        assert_eq!(
-            handle.tier.as_ref().map(FetchTier::as_str),
-            Some("future_tier")
-        );
+        assert_eq!(handle.tier.as_str(), "future_tier");
 
         let provenance: TierProvenance = serde_json::from_value(json!({
             "tier": "future_tier",
@@ -848,6 +1019,39 @@ mod tests {
         let mut extra = wire;
         extra["unexpected"] = json!(1);
         assert!(serde_json::from_value::<FetchRequestResult>(extra).is_err());
+    }
+
+    /// `CrawlRequestHandleParams` requires both `tier` and `page_id` since
+    /// every crawl request is served on a tier with a page (issue 2511).
+    #[test]
+    fn crawl_request_handle_params_requires_tier_and_page_id() {
+        let base = || {
+            json!({
+                "run_id": "r-1",
+                "crawl_request": {
+                    "id": "req-1",
+                    "url": "https://example.test/",
+                    "label": "page",
+                    "depth": 0,
+                    "method": "GET",
+                    "headers": {}
+                },
+                "attempt": 1,
+                "lease_epoch": 1,
+                "session": { "id": "sess-1", "proxy_tier": "none", "revalidate": false },
+                "tier": "http",
+                "page_id": "page-1"
+            })
+        };
+        assert!(serde_json::from_value::<CrawlRequestHandleParams>(base()).is_ok());
+
+        let mut no_tier = base();
+        no_tier.as_object_mut().unwrap().remove("tier");
+        assert!(serde_json::from_value::<CrawlRequestHandleParams>(no_tier).is_err());
+
+        let mut no_page = base();
+        no_page.as_object_mut().unwrap().remove("page_id");
+        assert!(serde_json::from_value::<CrawlRequestHandleParams>(no_page).is_err());
     }
 
     mod fetch_messages_fuzz {

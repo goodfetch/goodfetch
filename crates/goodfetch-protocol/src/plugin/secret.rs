@@ -12,7 +12,11 @@ use std::fmt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::{Entries, PluginKind, PluginMethod, ProtocolVersion, Stability, schema_of};
+use crate::catalog::{
+    Entries, ErrorCodeDefinition, ErrorGroup, PluginKind, PluginMethod, ProtocolVersion, Stability,
+    schema_of,
+};
+use crate::secrets::SECRET_UNAVAILABLE;
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
 
@@ -26,6 +30,11 @@ pub struct SecretResolveParams {
     /// The Secret reference to resolve (`plugin:<scheme>:<rest>`).
     #[schemars(extend("arrived_in" = "0.1"))]
     pub reference: String,
+    /// The registered SDK handler's name when routed to a Client's SDK
+    /// handler; absent for a process Plugin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub handler: Option<String>,
 }
 
 /// What a Secret provider Plugin answers to `secret.resolve`: the secret's
@@ -49,6 +58,20 @@ impl fmt::Debug for SecretResolveResult {
     }
 }
 
+/// What `secret_handler_failed` details when a named Secret provider SDK
+/// handler raises a non-`GoodfetchError` (ADR 0104).
+pub type SecretHandlerFailedDetails = super::kinds::PluginHandlerFailedDetails;
+
+/// A named Secret provider SDK handler that failed with an exception (ADR 0104).
+pub const SECRET_HANDLER_FAILED: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "secret_handler_failed",
+    description: "A named Secret provider SDK handler raised an exception or answered `secret.resolve` with an invalid shape. Fix the handler.",
+    group: ErrorGroup::Program,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// The Secret provider kind.
 pub const SECRET_PROVIDER: PluginKind = PluginKind {
     name: "secret",
@@ -60,6 +83,11 @@ pub const SECRET_PROVIDER: PluginKind = PluginKind {
         result: schema_of::<SecretResolveResult>,
     }],
     chosen_by: None,
+    sdk_option: Some("secret_providers"),
+    sdk_builder: Some("secret_provider"),
+    sdk_stream: Some("secret_provider_requests"),
+    handler_failed: Some(&SECRET_HANDLER_FAILED),
+    unavailable: Some(&SECRET_UNAVAILABLE),
     stability: Stability::Experimental,
     arrived_in: ARRIVED_IN,
 };
@@ -70,7 +98,7 @@ pub const ENTRIES: Entries = Entries {
     operations: &[],
     events: &[],
     handler_requests: &[],
-    error_codes: &[],
+    error_codes: &[SECRET_HANDLER_FAILED],
     plugin_kinds: &[SECRET_PROVIDER],
     metrics: &[],
     settings: &[],

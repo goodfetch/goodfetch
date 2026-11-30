@@ -545,3 +545,77 @@ field.addEventListener('keydown', async event => {
 });
 document.body.dataset.ready = 'true';
 </script></body></html>'''
+
+# Hit-test point and re-scroll on miss (#2327): a wrapped two-line inline link,
+# a target covered by a sticky bar after centre-scroll, and a target whose
+# bounding-box centre is covered while its first content box is uncovered.
+
+[[tasks]]
+name = "wrapped-link"
+kind = "act"
+description = "Click the link wrapped over two lines once."
+effects = [{ event = "click", target = "target", trusted = true }]
+[tasks.pages]
+"/" = '''<!doctype html><html lang="en"><body style="margin:40px;font:16px/32px sans-serif"><output id="done"></output><p style="width:180px;margin:0"><span style="display:inline-block;width:135px">Prefix</span><a id="target" href="#clicked">First Second</a></p><script src="/effects.js"></script><script>
+document.querySelector('#target').addEventListener('click', async event => {
+  event.preventDefault();
+  await post({ event: 'click', target: 'target', trusted: event.isTrusted });
+  done();
+});
+document.body.dataset.ready = 'true';
+</script></body></html>'''
+
+[[tasks]]
+name = "sticky-bar"
+kind = "act"
+description = "Click the button labelled Target once. Scrolling it to the centre of the viewport puts it under a sticky bar."
+effects = [{ event = "click", target = "target", trusted = true }]
+[tasks.pages]
+"/" = '''<!doctype html><html lang="en"><body style="margin:0;height:3000px;font:16px sans-serif"><output id="done"></output><div id="sticky-bar" style="position:fixed;left:0;right:0;top:50%;transform:translateY(-50%);height:120px;z-index:100;background:#fff8">Sticky bar</div><button id="target" style="position:absolute;left:100px;top:1500px;width:160px;height:40px">Target</button><script src="/effects.js"></script><script>
+document.querySelector('#target').addEventListener('click', async event => {
+  await post({ event: 'click', target: 'target', trusted: event.isTrusted });
+  done();
+});
+document.querySelector('#sticky-bar').addEventListener('click', event => post({ event: 'click', target: 'sticky-bar', trusted: event.isTrusted }));
+document.body.dataset.ready = 'true';
+</script></body></html>'''
+
+[[tasks]]
+name = "covered-centre"
+kind = "act"
+description = "Click the link once. Its bounding-box centre is covered, while its first content box is not."
+effects = [{ event = "click", target = "target", trusted = true }]
+[tasks.pages]
+"/" = '''<!doctype html><html lang="en"><body style="margin:40px;font:16px/28px sans-serif"><output id="done"></output><p style="width:180px;margin:0"><a id="target" href="#clicked">First line of the link and middle line and final line of text</a></p><div id="cover" style="position:absolute;width:60px;height:24px;z-index:100;background:#fff8">Cover</div><script src="/effects.js"></script><script>
+const target = document.querySelector('#target');
+const cover = document.querySelector('#cover');
+const box = target.getBoundingClientRect();
+cover.style.left = `${box.left + box.width / 2 - 30}px`;
+cover.style.top = `${box.top + box.height / 2 - 12}px`;
+target.addEventListener('click', async event => {
+  event.preventDefault();
+  await post({ event: 'click', target: 'target', trusted: event.isTrusted });
+  done();
+});
+cover.addEventListener('click', event => post({ event: 'click', target: 'cover', trusted: event.isTrusted }));
+document.body.dataset.ready = 'true';
+</script></body></html>'''
+
+# Composed locators (#2329): a list with repeated text, nested badges,
+# hidden items, and an alternative button for filter, and, or, first, last, nth.
+
+[[tasks]]
+name = "composed-locator"
+kind = "act"
+description = "Click the first list item whose text contains Second once."
+effects = [{ event = "click", target = "second-a", trusted = true }]
+[tasks.pages]
+"/" = '''<!doctype html><html lang="en"><body style="margin:24px;font:16px/28px sans-serif"><output id="done"></output><ul id="items"><li id="first" class="item">First</li><li id="second-a" class="item active"><span>Second</span> <em class="badge">pick</em></li><li id="second-b" class="item"><span>Second</span></li><li id="hidden-second" class="item" style="display:none">Second hidden</li></ul><button id="alt-btn" class="alt">Alternative</button><script src="/effects.js"></script><script>
+for (const el of document.querySelectorAll('#items li, #alt-btn')) {
+  el.addEventListener('click', async event => {
+    await post({ event: 'click', target: el.id, trusted: event.isTrusted });
+    if (el.id === 'second-a') done();
+  });
+}
+document.body.dataset.ready = 'true';
+</script></body></html>'''

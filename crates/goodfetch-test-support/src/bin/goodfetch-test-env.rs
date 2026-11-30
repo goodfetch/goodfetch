@@ -393,12 +393,11 @@ fn serve(arguments: &Arguments) -> Result<(), Failure> {
     if arguments.browser {
         browser_cache_in_home(&env)?;
         if let Some(started) = &proving_ground {
-            env.user_configuration(&started.description().reaching());
+            env.user_configuration(&started.reaching_configuration());
         }
     }
     if let Some(started) = proving_ground.as_ref().filter(|_| empty_cache.is_some()) {
-        let reached = started.description();
-        env.user_configuration(&format!("{}{}", reached.reaching(), reached.mirroring()));
+        env.user_configuration(&started.mirroring_configuration());
     }
     let read_only = match (&empty_cache, arguments.browser_download) {
         (Some(cache), Some(BrowserDownload::ReadOnlyCache)) => Some(read_only(cache)?),

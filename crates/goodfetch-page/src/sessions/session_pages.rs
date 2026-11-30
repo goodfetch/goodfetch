@@ -25,7 +25,6 @@ use goodfetch_engine::settings::Values;
 use goodfetch_engine::tasks::TaskStarter;
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_protocol::connection::ClosedValue;
-use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::page::events::PageEventName;
 use goodfetch_protocol::page::session_pages::{
     PAGE_CLOSE, PAGE_POPUP, PagePopup, SESSION_PAGE, SessionOnEnded, SessionPages,
@@ -34,6 +33,7 @@ use goodfetch_protocol::page::{PageId, PageOpened, SessionId};
 use goodfetch_protocol::settings::page_check::PageCheck;
 use tokio::sync::watch;
 
+use super::charset_refetch;
 use super::life::{Ending, PageLife};
 use super::lifecycle::PageEffect;
 use super::robots_txt;
@@ -50,12 +50,11 @@ use crate::fingerprint_method::{self, FingerprintPlan};
 use crate::gesture_order::{GestureOrder, PointerAsks};
 use crate::hiding::{Hiding, PageHiding, Sheets};
 use crate::init_scripts::InitScripts;
-use crate::interception::{OnDocument, PageInterception};
+use crate::interception::{CharsetRefetch, OnDocument, PageHooks, PageInterception};
 use crate::page_children::{self, OnChild};
 use crate::page_events::{self, PageEvents, Refusals};
 use crate::page_owner::{BrowserPagePart, PageOwner, PageParts, RequestPart};
 use crate::page_value::{Observer, PageValue, Reader};
-use crate::page_worlds::PageWorlds;
 use crate::pool::InBrowser;
 use crate::recovery::{Checking, Declared};
 
@@ -144,7 +143,7 @@ impl TakenIn {
                 browser: BrowserPagePart {
                     walls: self.walls.clone(),
                     hiding,
-                    worlds: PageWorlds::default(),
+                    worlds: self.driver.worlds().clone(),
                 },
                 request: RequestPart {
                     page_id: Arc::clone(&self.served),
@@ -380,7 +379,7 @@ impl Sessions {
             return Err(self.closed_session(session));
         }
         let life = PageLife::new(page.clone(), driver.value().lease().cloned(), routed);
-        let page_check = open.checking(driver.value().page_check());
+        let page_check = open.checking(driver.value().page_check())?;
         let human_input = match &open.human_input {
             Some(plan) => Some(plan.for_page(run.entropy.fork().await)),
             None => None,
@@ -484,6 +483,17 @@ impl Sessions {
         // 0086).
         let reader = robots_txt::Reader::of(self, page, session, &driver.value(), (run, starting))
             .map(|reader| Arc::new(reader) as Arc<dyn OnDocument>);
+        // A page with a document reader verifies chunked or coded documents on
+        // the charset path with a single second GET (ADR 0118, D13, #1783).
+        let refetch = driver.reader().is_some().then(|| {
+            Arc::new(charset_refetch::Refetcher::of(self, session, driver, run))
+                as Arc<dyn CharsetRefetch>
+        });
+        let bodies = taken_in
+            .events
+            .as_ref()
+            .map(PageEvents::bodies)
+            .unwrap_or_default();
         let held = self
             .interception
             .start(
@@ -492,7 +502,12 @@ impl Sessions {
                 driver,
                 (&interception_run(run), starting),
                 settings,
-                (refusals, reader),
+                PageHooks {
+                    refusals,
+                    bodies,
+                    on_document: reader,
+                    charset_refetch: refetch,
+                },
             )
             .await?;
         taken_in.interception = Some(held.page);
@@ -580,7 +595,12 @@ impl Sessions {
             .get(&opener_id)
             .and_then(|owner| owner.interception().discovery());
         let run = Arc::clone(&open.run);
-        let admission = run.governor.share().admit(WorkKind::BrowserPage).await;
+        let opener_value = PageValue::clone(&opener.driver.value());
+        let Ok(admission) =
+            super::admit_browser_page(&run, &opener_value, opener_events.stream()).await
+        else {
+            return false;
+        };
         let in_browser = open.seat.popup_in(opener.in_browser.browser(), &driver);
         let driver = driver
             .for_session(SessionEgress {
@@ -615,17 +635,13 @@ impl Sessions {
                     return true;
                 }
                 if announce_popup {
-                    opener_events.publish(
-                        PageEventName::Popup,
-                        &PAGE_POPUP,
-                        &PagePopup {
-                            page_id: opener_id,
-                            popup: PageOpened {
-                                page_id: popup,
-                                session_id: session.clone(),
-                            },
+                    opener_events.publish(PageEventName::Popup, &PAGE_POPUP, || PagePopup {
+                        page_id: opener_id,
+                        popup: PageOpened {
+                            page_id: popup,
+                            session_id: session.clone(),
                         },
-                    );
+                    });
                 }
                 true
             }
@@ -778,11 +794,12 @@ impl Sessions {
         let Some(session) = self.index.session(&page.session) else {
             return Err(page_closed(page_id));
         };
+        let page_check = session.checking(value.page_check())?;
         let next = next_page_id(&mut state);
         let owner = page.owner.for_request(&next);
         let renamed = OpenPage {
             owner: owner.clone(),
-            page_check: session.checking(value.page_check()),
+            page_check,
             ..page.clone()
         };
         if !self.index.renamed(page_id, next.clone(), renamed) {
@@ -792,6 +809,7 @@ impl Sessions {
         page.life.renamed(next.clone(), value.lease().cloned());
         // Every clone of the page's driver, its frames' and workers'
         // included, serves the next request under its value.
+        session.interception.replace_worker_value(value.clone());
         page.driver.replace_value(value);
         Ok(next)
     }
@@ -819,18 +837,17 @@ fn opening_number(page: &PageId) -> Option<u64> {
 impl Session {
     /// How its pages are judged: by `page_check`, the one a page's value
     /// carries from its crawl request's Label, when given (ADR 0093), else
-    /// by its Page check, when it declares one; and its shared login state
-    /// for ADR 0006's built-in detector (ticket #2447), marked held on a
-    /// Borrowed browser and otherwise promoted once a filled password field
-    /// reaches a document outside a login path.
-    fn checking(&self, page_check: Option<&PageCheck>) -> Arc<Checking> {
+    /// by the Session's own Page check compiled once when the Session opened
+    /// (ADR 0140's C4); and its shared login state for ADR 0006's built-in
+    /// detector (ticket #2447), marked held on a Borrowed browser and
+    /// otherwise promoted once a filled password field reaches a document
+    /// outside a login path.
+    fn checking(&self, page_check: Option<&PageCheck>) -> Result<Arc<Checking>, CallError> {
         let login = self.pages.login_for_page(self.held_frames.is_some());
-        Arc::new(Checking {
-            declared: page_check.map_or_else(
-                || Declared::of(&self.run.identity, &self.settings),
-                |check| Some(Declared::label(check)),
-            ),
-            login,
-        })
+        let declared = match page_check {
+            Some(check) => Some(Arc::new(Declared::label(check)?)),
+            None => self.page_check.clone(),
+        };
+        Ok(Arc::new(Checking { declared, login }))
     }
 }

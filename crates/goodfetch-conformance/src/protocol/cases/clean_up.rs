@@ -33,7 +33,6 @@ use goodfetch_protocol::run::{RUN_FINISH, RUN_START};
 use goodfetch_protocol::settings::SETTING_INVALID;
 use serde_json::{Value, json};
 
-use super::blocking_off;
 use super::navigation::{answered, call, failed_with};
 use super::routes::{Act, Routes, glob, goto};
 use super::{Checks, Site, new_page, poll, run_trace, start_run};
@@ -90,8 +89,6 @@ pub(crate) enum Case {
     LiveHidingModes,
     /// Paywall overlay, paid section, and short preview (ADR 0052; #757).
     Paywalls,
-    /// A retry with blocking off (ticket #716).
-    BlockingOff(blocking_off::Case),
 }
 
 impl Case {
@@ -128,7 +125,7 @@ impl Case {
             }
             "live-hiding-off-leaves-the-page-as-served-and-always-hides" => Self::LiveHidingModes,
             "paywall-overlay-paid-section-and-short-preview-follow-wall-domains" => Self::Paywalls,
-            _ => return blocking_off::Case::from_id(id).map(Self::BlockingOff),
+            _ => return None,
         })
     }
 
@@ -153,7 +150,6 @@ impl Case {
             Self::HiddenTargetLifted => hidden_target_lifted(connection, target, site, checks),
             Self::LiveHidingModes => live_hiding_modes(connection, target, site, checks),
             Self::Paywalls => paywalls(connection, target, site, checks),
-            Self::BlockingOff(case) => case.run(connection, target, site, checks),
         }
     }
 }
@@ -540,7 +536,10 @@ fn route_sends_on(
     )?;
     let answer = goto(&mut routes, connection, &page, &ads)?;
     answered(&answer, "the `goto` with the route", &ads, 200, checks);
-    checks.check("the route saw the page's script", routes.handled.len() == 1);
+    checks.check(
+        "the route saw the page's script",
+        routes.handled_count() == 1,
+    );
     checks.check(
         "what the route sent on was blocked: neither URL reached the Proving ground",
         counts(site, ["/js/site.js", TRACKER]) == before,

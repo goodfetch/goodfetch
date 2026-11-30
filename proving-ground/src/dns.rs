@@ -120,12 +120,9 @@ pub(crate) struct Zone {
 }
 
 impl Zone {
-    pub(crate) fn new<'a>(served: impl IntoIterator<Item = &'a String>, site: IpAddr) -> Self {
+    pub(crate) fn new<'a>(served: impl IntoIterator<Item = &'a str>, site: IpAddr) -> Self {
         Self {
-            served: served
-                .into_iter()
-                .map(|name| name.to_ascii_lowercase())
-                .collect(),
+            served: served.into_iter().map(str::to_ascii_lowercase).collect(),
             site,
             turns: Mutex::default(),
         }
@@ -399,12 +396,7 @@ fn answer_query(
             AAAA => "AAAA".to_owned(),
             other => other.to_string(),
         };
-        observations.connection_record().dns_query(
-            observations.stamp(),
-            client,
-            &query.name,
-            &record_type,
-        );
+        observations.record_dns_query(client, &query.name, &record_type);
     }
     zone.respond(message)
 }

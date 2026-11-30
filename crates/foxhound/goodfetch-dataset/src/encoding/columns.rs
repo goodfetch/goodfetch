@@ -155,9 +155,12 @@ impl Columns {
         self.longest
     }
 
-    /// Each column's type, in the columns' order.
-    pub(crate) fn kinds(&self) -> &[Kind] {
-        &self.kinds
+    /// Each column's name and inferred type, in first-seen order.
+    pub(crate) fn schema(&self) -> impl ExactSizeIterator<Item = (&str, Kind)> + '_ {
+        self.names
+            .iter()
+            .map(String::as_str)
+            .zip(self.kinds.iter().copied())
     }
 
     /// The columns' names, in first-seen order.

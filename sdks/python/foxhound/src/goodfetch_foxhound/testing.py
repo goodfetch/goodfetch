@@ -14,6 +14,8 @@ patches and logs nothing (ADR 0078). `goodfetch_collie.testing` and
 TypeScript's `@goodfetch/foxhound/testing` are its twins.
 """
 
+from goodfetch_collie_client.testing import fake_error
+
 from goodfetch_foxhound.foxhound import async_connect_over, connect_over
 
-__all__ = ["async_connect_over", "connect_over"]
+__all__ = ["async_connect_over", "connect_over", "fake_error"]

@@ -229,6 +229,22 @@ fn keyed(connection: &Connection, namespace: &str, key: &str) -> rusqlite::Resul
         .optional()
 }
 
+/// The earliest entry for `key` that can be reconciled, preferring the Run's
+/// own namespace `""` before any crawl-request namespace.
+pub(super) fn entry_for_key(connection: &Connection, key: &str) -> rusqlite::Result<Option<i64>> {
+    if let Some(found) = keyed(connection, "", key)? {
+        return Ok(Some(found.entry));
+    }
+    connection
+        .prepare_cached(
+            "SELECT entry FROM effect_journal \
+             WHERE key = ?1 AND (state = 'uncertain' OR (state = 'sent' AND repeatable = 0)) \
+             ORDER BY entry LIMIT 1",
+        )?
+        .query_row([key], |row| row.get(0))
+        .optional()
+}
+
 /// Judges `row`, left `open` or `sent` by a body no engine runs, as cut
 /// short, and answers its state after: the entry `uncertain`, or absent.
 /// Any other entry's state is answered unchanged.

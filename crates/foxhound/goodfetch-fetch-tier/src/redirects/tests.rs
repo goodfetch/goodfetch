@@ -16,15 +16,14 @@ fn hop(method: &str) -> Hop {
     Hop {
         url: Url::parse("http://site.test/from").unwrap(),
         method: http::Method::from_bytes(method.as_bytes()).unwrap(),
-        headers: vec![
-            ("accept".to_owned(), "text/html".to_owned()),
-            ("Content-Type".to_owned(), "application/json".to_owned()),
-            ("content-length".to_owned(), "2".to_owned()),
-            (
-                "authorization".to_owned(),
-                "Bearer {{secret:api}}".to_owned(),
-            ),
-        ],
+        headers: [
+            ("accept", "text/html"),
+            ("Content-Type", "application/json"),
+            ("content-length", "2"),
+            ("authorization", "Bearer {{secret:api}}"),
+        ]
+        .into_iter()
+        .collect(),
         body: Some(Bytes::from_static(b"{}")),
         read: true,
     }
@@ -44,7 +43,7 @@ fn followed(next: Next) -> (String, String, bool, Vec<String>) {
     )
 }
 
-const ALL: [&str; 4] = ["accept", "Content-Type", "content-length", "authorization"];
+const ALL: [&str; 4] = ["accept", "content-type", "content-length", "authorization"];
 const NO_BODY_HEADERS: [&str; 2] = ["accept", "authorization"];
 
 /// Covers: story:5-124

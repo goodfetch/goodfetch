@@ -119,6 +119,9 @@ contexts_per_process = 4
 recycle_pages = 4
 recycle_idle = 30000
 memory_cap = 4
+warm_up_pages = 4
+memory_growth = 4
+recycle_at_once = 4
 page_memory_cap = 4
 
 [settings.storage]
@@ -135,6 +138,7 @@ executable_path = "example"
 headless = true
 headless_shell = true
 cdp_command_log = true
+block_classification = true
 block_resources = ["image"]
 service_workers = "allow"
 host = { address = "127.0.0.1:9444", mode = "hosted", token_file = "/run/goodfetch/browser-host.token" }
@@ -149,6 +153,7 @@ geolocation = { accuracy = 10.0, latitude = 48.8566, longitude = 2.3522 }
 has_touch = true
 is_mobile = true
 permissions = ["geolocation"]
+backend = "example"
 
 [settings.resolver]
 resolution_delay = 30000
@@ -220,6 +225,7 @@ brand = ["example"]
 [settings.identified]
 signing_key = "env:EXAMPLE"
 signature_agent = "https://bot.example"
+contact = "https://bot.example/contact"
 
 [settings.saved_identity]
 max_unused_age = 30000
@@ -428,6 +434,12 @@ max_crawl_delay = 30000
 [settings.plugin.index]
 url = "https://plugins.example/plugin-index/index.json"
 
+[settings.challenge]
+solver = "example"
+
+[settings.search]
+provider = "example"
+
 [settings.crawl]
 sample_pages = 4
 handle_statuses = [4]
@@ -546,7 +558,8 @@ max = 4
 max_delay = 30000
 
 [settings.fetch.kept_responses]
-urls = ["example"]
+urls = ["**/api/**"]
+max_size = 4
 
 [settings.frontier]
 learning = true

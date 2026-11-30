@@ -64,6 +64,7 @@ async fn enqueue(
         return Err(ended());
     };
     crate::work_items::check_request_headers(&params.headers)?;
+    crate::work_items::check_request_secret_headers(&params.headers, &params.secret_headers)?;
     // An absolute URL needs no base, so a browser page is not read for it.
     let document = match &params.page_id {
         Some(page_id) if Url::parse(&params.url).is_err() => Some(

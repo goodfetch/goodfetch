@@ -103,7 +103,7 @@ impl Transport for WarcTap {
         self.transport.proxy()
     }
 
-    fn presents(&self, url: &Url) -> Vec<(String, String)> {
+    fn presents(&self, url: &Url) -> crate::headers::Headers {
         self.transport.presents(url)
     }
 
@@ -113,13 +113,13 @@ impl Transport for WarcTap {
             let request = CacheRequest::new(
                 hop.method.as_str(),
                 &hop.url,
-                &hop.headers,
+                hop.headers.as_pairs(),
                 hop.body.clone().unwrap_or_default(),
             );
             let sent = self.transport.send(hop, reuse).await?;
             let head = ResponseHead {
                 status: sent.status,
-                headers: sent.headers.clone(),
+                headers: sent.headers.as_pairs().to_vec(),
             };
             Ok(Sent {
                 body: Box::new(TappedBody {

@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::client::Client;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::entropy::Entropy;
@@ -90,6 +91,15 @@ impl LiveRun {
     /// Run and the engine's future, which the test polls beside its own
     /// work until it dropped the Run.
     pub(crate) async fn start(env: &TestEnv) -> (Self, Served) {
+        Self::start_with_settings(env, serde_json::Map::new()).await
+    }
+
+    /// Same as [`Self::start`], resolving `settings` as the Run layer's
+    /// settings.
+    pub(crate) async fn start_with_settings(
+        env: &TestEnv,
+        settings: serde_json::Map<String, Value>,
+    ) -> (Self, Served) {
         let (handed, taken) = oneshot::channel();
         let (release, released) = oneshot::channel();
         let holding: Arc<Mutex<Option<Holding>>> = Arc::new(Mutex::new(Some((handed, released))));
@@ -142,7 +152,7 @@ impl LiveRun {
                 )
                 .await;
                 assert_eq!(hello["result"]["product"], "collie");
-                let held = reply(1, HOLD_RUN.name, json!({})).await;
+                let held = reply(1, HOLD_RUN.name, Value::Object(settings)).await;
                 assert!(held.get("result").is_some(), "{held}");
                 drop(reply);
                 writer.shutdown().await.unwrap();
@@ -181,8 +191,9 @@ fn line_of(message: &Value) -> Vec<u8> {
 /// connection's driver and the page's reader, which the test polls beside
 /// its own work.
 pub(crate) fn played_page() -> (PageDriver, Played, Served) {
-    let ((connection, driver), played) = replay::connected();
-    let page = PageDriver::played(connection);
+    let work = CountedWork::default();
+    let ((connection, driver), played) = replay::connected_on(&work);
+    let page = PageDriver::played_on(connection, work);
     let reading = page.reading(None);
     let served: Served = Box::pin(async move {
         let _ = tokio::join!(driver.run(), reading);
@@ -194,6 +205,7 @@ pub(crate) fn played_page() -> (PageDriver, Played, Served) {
 /// stream, and answers once the test let it go, the Run stopped.
 async fn hold_run(
     holding: &Mutex<Option<Holding>>,
+    params: Value,
     context: &CallContext,
 ) -> Result<Value, CallError> {
     let (handed, released) = holding
@@ -201,6 +213,22 @@ async fn hold_run(
         .await
         .take()
         .expect("invariant: the test operation is called once");
+    let settings = match params {
+        Value::Object(map) if !map.is_empty() => {
+            let (resolved, _) = context
+                .engine()
+                .settings()
+                .open(goodfetch_engine::settings::Opening {
+                    run: Some(Product::Collie),
+                    settings: map,
+                    ..goodfetch_engine::settings::Opening::default()
+                })
+                .await
+                .expect("invariant: valid test settings");
+            Some(resolved)
+        }
+        _ => None,
+    };
     let started = context
         .runs()
         .start(Start {
@@ -217,7 +245,7 @@ async fn hold_run(
             clean_up_digest: None,
             checkpoint_interval: None,
             timeout: None,
-            settings: None,
+            settings,
             detached: false,
         })
         .await
@@ -248,9 +276,9 @@ fn engine(holding: Arc<Mutex<Option<Holding>>>) -> Engine {
         .with(goodfetch_engine::contribution())
         .with(Contribution::new("test").with_handler(Handler::new(
             &HOLD_RUN,
-            move |_: Value, context: CallContext| {
+            move |params: Value, context: CallContext| {
                 let holding = Arc::clone(&holding);
-                async move { hold_run(&holding, &context).await }
+                async move { hold_run(&holding, params, &context).await }
             },
         )));
     Engine::new(identity, &composition).unwrap()

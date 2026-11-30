@@ -1163,6 +1163,21 @@ pub(crate) fn markdown(report: &Report<'_>, trials: &Comparison) -> String {
         declared.browser,
         declared.statistic,
     );
+    let disclosure = &declared.build_disclosure;
+    let _ = writeln!(
+        text,
+        "\nBuild and host settings:\n\
+         - Profile-guided optimization (PGO): {}\n\
+         - PGO training workloads: {}\n\
+         - Symbol ordering: {}\n\
+         - Allocator: {}\n\
+         - Transparent huge pages (THP): {}",
+        disclosure.pgo.label(),
+        disclosure.pgo.training_workloads_label(),
+        disclosure.symbol_ordering.label(),
+        disclosure.allocator,
+        disclosure.transparent_huge_pages.label(),
+    );
     if !report.enough_trials {
         let _ = writeln!(
             text,

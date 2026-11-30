@@ -27,6 +27,7 @@ mod durability;
 mod effect;
 mod events;
 mod following;
+mod forwarded_actions;
 mod governor;
 mod group;
 mod handler_requests;

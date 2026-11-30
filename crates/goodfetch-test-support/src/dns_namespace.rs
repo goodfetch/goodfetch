@@ -233,8 +233,8 @@ impl DnsNamespace {
         }
         // sudo clears the environment, so the child's is passed as
         // arguments either way.
-        for (name, value) in env.env() {
-            command.arg("--env").arg(format!("{name}={value}"));
+        for assignment in env.env_assignments() {
+            command.arg("--env").arg(assignment);
         }
         if let Some(child) = child {
             command.arg("--").args(child);

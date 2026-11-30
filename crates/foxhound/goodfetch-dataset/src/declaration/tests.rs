@@ -1,5 +1,4 @@
 use goodfetch_counted_work::{CountedWork, Row};
-use goodfetch_protocol::foxhound::crawl::PushedRecord;
 use goodfetch_protocol::foxhound::dataset::{DatasetDeclaration, RecordData};
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -28,13 +27,6 @@ fn declared() -> Datasets {
     .unwrap()
 }
 
-fn pushed(dataset: &str, value: &Value) -> PushedRecord {
-    PushedRecord {
-        dataset: dataset.to_owned(),
-        data: data(value),
-    }
-}
-
 /// The validator builds and the validations `work` counted.
 fn counted(work: &CountedWork) -> (u64, u64) {
     (
@@ -43,7 +35,7 @@ fn counted(work: &CountedWork) -> (u64, u64) {
     )
 }
 
-/// F4's check validates once on both of its ways in, under a validator built
+/// F4's check validates once through `check_pushed`, under a validator built
 /// when the crawl starts, and a Dataset with no schema validates nothing;
 /// building each schema's validator, once as the crawl starts, is no Record's
 /// work (ADR 0138).
@@ -54,7 +46,7 @@ fn a_records_check_validates_only_under_a_schema_and_builds_no_validator() {
     assert_eq!(counted(&work), (0, 0));
 
     datasets
-        .check(vec![pushed("books", &json!({ "title": "Dune" }))], &work)
+        .check_pushed("books", vec![data(&json!({ "title": "Dune" }))], &work)
         .unwrap();
     assert_eq!(counted(&work), (0, 1));
 
@@ -107,4 +99,77 @@ fn a_run_file_no_crawl_wrote_declares_no_dataset() {
         ),
         (0, "dataset_unknown")
     );
+}
+
+/// Top-level fields starting with `#` are reserved for the engine (such as
+/// an Export's `#wall` marker) and refused with `record_invalid`, one issue
+/// per such field, for Datasets with or without a schema, with zero deep
+/// copies and zero validator builds. A `#` inside a field name (`a#b`) or
+/// inside a nested object is accepted.
+#[test]
+fn top_level_hash_fields_are_refused_in_place_while_inner_and_nested_hashes_hold() {
+    let datasets = declared();
+    let work = CountedWork::default();
+
+    // Accepted: `#` inside a top-level name and `#` in a nested object's field.
+    datasets
+        .check_pushed(
+            "books",
+            vec![data(&json!({
+                "title": "Dune",
+                "a#b": 1,
+                "nested": { "#wall": true, "#other": "ok" }
+            }))],
+            &work,
+        )
+        .unwrap();
+    datasets
+        .check_pushed(
+            "free",
+            vec![data(&json!({
+                "a#b": 1,
+                "nested": { "#wall": true }
+            }))],
+            &work,
+        )
+        .unwrap();
+
+    // Refused on a Dataset with a schema (including multiple `#`-prefixed fields).
+    let with_schema = datasets
+        .check_pushed(
+            "books",
+            vec![data(&json!({
+                "title": "Dune",
+                "#wall": { "kind": "paywall" },
+                "#meta/a~b": 1
+            }))],
+            &work,
+        )
+        .unwrap_err();
+    assert_eq!(with_schema.error.code(), "record_invalid");
+    assert_eq!(with_schema.staged.records(), []);
+    let issues = with_schema.error.details().unwrap()["records"][0]["issues"]
+        .as_array()
+        .unwrap();
+    let paths: Vec<&str> = issues
+        .iter()
+        .map(|issue| issue["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, vec!["/#meta~1a~0b", "/#wall"]);
+
+    // Refused on a Dataset without a schema, via `check_pushed`.
+    let without_schema = datasets
+        .check_pushed("free", vec![data(&json!({ "#wall": "custom" }))], &work)
+        .unwrap_err();
+    assert_eq!(without_schema.error.code(), "record_invalid");
+    assert_eq!(without_schema.staged.records(), []);
+    let issues = without_schema.error.details().unwrap()["records"][0]["issues"]
+        .as_array()
+        .unwrap();
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0]["path"], "/#wall");
+
+    // Shared paths (ADR 0140): 0 validator builds, 0 deep copies, 2 schema validations.
+    assert_eq!(counted(&work), (0, 2));
+    assert_eq!(work.read(Row::RecordDeepCopies), 0);
 }

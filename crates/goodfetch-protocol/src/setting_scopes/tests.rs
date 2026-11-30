@@ -4,7 +4,7 @@ use super::{LABEL_SETTINGS, of};
 use crate::catalog::SettingScope::{Connection, Label, Page, Run, Session};
 use crate::catalog::{Setting, SettingScope};
 use crate::entries::MODULES;
-use crate::foxhound::fetch::{FETCH_TIER, FETCH_TIER_RACE};
+use crate::foxhound::fetch::{FETCH_TIER, FETCH_TIER_RACE, IDENTIFIED_CONTACT};
 use crate::foxhound::settings::POLITENESS_DOMAIN_CONCURRENCY;
 use crate::page::access_mode::{BROWSER_ACCESS_MODE, IDENTIFIED_SIGNING_KEY, STEALTH_ITEMS};
 use crate::page::proxy::{PROXY_PROVIDERS, PROXY_SERVER};
@@ -29,6 +29,7 @@ fn every_setting() -> impl Iterator<Item = &'static Setting> {
 #[case::headless_is_chosen_as_a_session_opens(&BROWSER_HEADLESS, &[Connection, Run, Session])]
 #[case::an_identity_item_is_chosen_as_a_session_opens(STEALTH_ITEMS[0], &[Connection, Run, Session])]
 #[case::a_signing_key_is_chosen_as_a_session_opens(&IDENTIFIED_SIGNING_KEY, &[Connection, Run, Session])]
+#[case::a_contact_is_the_runs_alone(&IDENTIFIED_CONTACT, &[Connection, Run])]
 #[case::a_session_proxy_is_chosen_as_it_opens(&PROXY_SERVER, &[Connection, Run, Session])]
 #[case::a_session_source_is_its_own_argument(&SESSION_SOURCE, &[Connection, Run, Label])]
 #[case::secret_placeholders_apply_to_a_label_and_a_session(&SECRETS_PLACEHOLDERS, &[Connection, Run, Label, Session])]

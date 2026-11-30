@@ -7,7 +7,6 @@ use std::time::Duration;
 use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
-use serde_json::json;
 
 use super::{Landed, landed};
 use crate::cdp::driver::PageDriver;
@@ -171,8 +170,8 @@ pub(super) async fn fill(
             }
         }
     }
-    match turn.call(VERIFY_FILL, json!(value)).await {
-        Ok(matched) if matched.as_bool() == Some(false) => turn.insert_text(value).await,
+    match turn.call_if_readable::<_, bool>(VERIFY_FILL, &value).await {
+        Ok(Some(false)) => turn.insert_text(value).await,
         Ok(_) | Err(Unanswered::WorldGone) => Ok(()),
         Err(Unanswered::Failed(error)) => Err(error),
     }

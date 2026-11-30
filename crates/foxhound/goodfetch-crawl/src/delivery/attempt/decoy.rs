@@ -37,6 +37,29 @@ pub(super) fn reached_through_trap(url: &str) -> Answer {
     )
 }
 
+/// The ending of a forced-tier request at `url` whose Label on this domain
+/// showed an unapproved consent wall on its browser sample (ADR 0048;
+/// issue 1638): `blocked` with `consent_required`, never fetched.
+pub(super) fn consent_walled(url: &str) -> Answer {
+    let details = BlockedDetails {
+        cause: BlockCause::ConsentRequired,
+        url: url.to_owned(),
+        status: None,
+        retry_after: None,
+    };
+    let Ok(Value::Object(details)) = serde_json::to_value(&details) else {
+        unreachable!("invariant: `blocked` details serialize to an object")
+    };
+    Answer::failed(AttemptFailure::entered(
+        BLOCKED.name.to_owned(),
+        false,
+        format!(
+            "The page `{url}` is blocked, `consent_required`: this Label's browser sample on its domain met a consent wall outside `consent.domains` and `wall_domains`, so its pages on every tier answer `consent_required`."
+        ),
+        details,
+    ))
+}
+
 fn decoy(message: String, url: &str, status: Option<u16>) -> Answer {
     let details = BlockedDetails {
         cause: BlockCause::Decoy,

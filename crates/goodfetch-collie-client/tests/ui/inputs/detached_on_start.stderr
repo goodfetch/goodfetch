@@ -1,0 +1,11 @@
+error[E0599]: no method named `detached` found for struct `goodfetch_collie_client::Start` in the current scope
+ --> tests/ui/inputs/detached_on_start.rs:4:37
+  |
+4 |     let _start = connection.start().detached();
+  |                                     ^^^^^^^^ method not found in `goodfetch_collie_client::Start`
+
+error[E0599]: no method named `detached` found for struct `goodfetch_collie_client::blocking::Start` in the current scope
+ --> tests/ui/inputs/detached_on_start.rs:8:37
+  |
+8 |     let _start = connection.start().detached();
+  |                                     ^^^^^^^^ method not found in `goodfetch_collie_client::blocking::Start`

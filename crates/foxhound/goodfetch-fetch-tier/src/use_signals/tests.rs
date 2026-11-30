@@ -16,12 +16,13 @@ use super::{
     Purpose, SignalNames, UseSignals, content_signals_refusing, names_signals, rsl_refusing,
     tdmrep_file_refusing,
 };
+use crate::headers::Headers;
 use crate::untouched::{UntouchedDemand, UntouchedReaders};
 
 /// The signals `headers` and the markup `html` of a document a handler's
 /// page navigated to at `at` carry, as the navigation gate reads them, and
 /// the parses that read took.
-fn read_markup(headers: &[(String, String)], html: &str, at: &Url) -> (UseSignals, u64) {
+fn read_markup(headers: &Headers, html: &str, at: &Url) -> (UseSignals, u64) {
     let work = CountedWork::default();
     let readers = UntouchedReaders::of(UntouchedDemand::default(), &work);
     let before = work.read(Row::PageParses);
@@ -29,11 +30,8 @@ fn read_markup(headers: &[(String, String)], html: &str, at: &Url) -> (UseSignal
     (signals, work.read(Row::PageParses) - before)
 }
 
-fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
-    pairs
-        .iter()
-        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-        .collect()
+fn headers(pairs: &[(&str, &str)]) -> Headers {
+    pairs.iter().copied().collect()
 }
 
 /// Which of `ai-input`, `ai-train` and `collect` the headers refuse.
@@ -317,7 +315,7 @@ fn no_file_is_judged_against_search() {
 )]
 #[case::no_markup("<p>tdm-reservation</p>", false)]
 fn a_documents_meta_reserves_its_rights(#[case] html: &str, #[case] reserved: bool) {
-    let (signals, _) = read_markup(&[], html, &url("https://example.test/a/b"));
+    let (signals, _) = read_markup(&Headers::new(), html, &url("https://example.test/a/b"));
 
     assert_eq!(refusals(|purpose| signals.refusing(purpose)), [reserved; 3]);
 }
@@ -356,10 +354,7 @@ fn a_document_names_its_rsl_license(
     #[case] expected: Option<&str>,
 ) {
     let at = url("https://example.test/a/b");
-    let headers: Vec<(String, String)> = links
-        .into_iter()
-        .map(|value| ("link".to_owned(), value))
-        .collect();
+    let headers: Headers = links.into_iter().map(|value| ("link", value)).collect();
     let (signals, _) = read_markup(&headers, html, &at);
 
     assert_eq!(
@@ -419,7 +414,7 @@ fn a_document_whose_tree_the_pass_cannot_vouch_for_is_parsed_once() {
     // No doctype: quirks mode, whose tree the pass does not follow.
     let html = r#"<head><meta name="tdm-reservation" content="1"></head>"#;
 
-    let (signals, parses) = read_markup(&[], html, &url("https://example.test/"));
+    let (signals, parses) = read_markup(&Headers::new(), html, &url("https://example.test/"));
 
     assert_eq!(
         (signals.refusing(Purpose::Collect).is_some(), parses),

@@ -1759,6 +1759,15 @@ form = "read"
 [[member]]
 package = "goodfetch_collie.testing"
 receiver = "AsyncTestEngine"
+member = "reconcile"
+entry = "none"
+reason = "Stands for a person's answer (`happened` or `did_not_happen`) about an uncertain Effect on the test engine, in the testing kit only (ADRs 0029 and 0106)."
+words = ["reconcile"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_collie.testing"
+receiver = "AsyncTestEngine"
 member = "close"
 entry = "none"
 reason = "Closes the connection, then removes the temporary Goodfetch home."
@@ -1805,6 +1814,15 @@ form = "read"
 [[member]]
 package = "goodfetch_collie.testing"
 receiver = "TestEngine"
+member = "reconcile"
+entry = "none"
+reason = "Stands for a person's answer (`happened` or `did_not_happen`) about an uncertain Effect on the test engine, in the testing kit only (ADRs 0029 and 0106)."
+words = ["reconcile"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_collie.testing"
+receiver = "TestEngine"
 member = "close"
 entry = "none"
 reason = "Closes the connection, then removes the temporary Goodfetch home."
@@ -1819,6 +1837,24 @@ entry = "none"
 reason = "The client package's `TestEngineOptions`, re-exported: what a test engine starts with (ADR 0105)."
 words = ["test", "engine", "options"]
 form = "type"
+
+[[member]]
+package = "goodfetch_collie.testing"
+receiver = "(module)"
+member = "ReconciliationAnswer"
+entry = "none"
+reason = "The client package's `ReconciliationAnswer`, re-exported: a person's answer on `reconcile` (ADRs 0029 and 0106)."
+words = ["reconciliation", "answer"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie.testing"
+receiver = "(module)"
+member = "fake_error"
+entry = "none"
+reason = "The client package's `fake_error`, re-exported: builds a typed error instance for unit tests without an engine (ADRs 0069 and 0105)."
+words = ["fake", "error"]
+form = "read"
 
 [[member]]
 package = "goodfetch_foxhound"
@@ -2909,6 +2945,15 @@ words = ["async", "connect", "over"]
 form = "opener"
 
 [[member]]
+package = "goodfetch_foxhound.testing"
+receiver = "(module)"
+member = "fake_error"
+entry = "none"
+reason = "The client package's `fake_error`, re-exported: builds a typed error instance for unit tests without an engine (ADRs 0069 and 0105)."
+words = ["fake", "error"]
+form = "read"
+
+[[member]]
 package = "goodfetch_collie_client.caller"
 receiver = "(module)"
 member = "AsyncCaller"
@@ -3753,6 +3798,24 @@ form = "type"
 [[member]]
 package = "goodfetch_collie_client.testing"
 receiver = "(module)"
+member = "ReconciliationAnswer"
+entry = "none"
+reason = "A person's answer (`happened` or `did_not_happen`) about an uncertain Effect on a test engine (ADRs 0029 and 0106)."
+words = ["reconciliation", "answer"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie_client.testing"
+receiver = "(module)"
+member = "fake_error"
+entry = "none"
+reason = "Builds an instance of a generated GoodfetchError subclass with its group, retryable flag and typed details for unit tests without an engine (ADRs 0069 and 0105)."
+words = ["fake", "error"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie_client.testing"
+receiver = "(module)"
 member = "AsyncTestEngine"
 entry = "none"
 reason = "What every Product's test engine is in the async API (ADR 0105): its Product's connection, and a close that removes its temporary Goodfetch home."
@@ -3768,6 +3831,15 @@ entry = "none"
 reason = "The Product's connection to the test engine, on which the code under test runs unchanged."
 words = ["connection"]
 form = "read"
+
+[[member]]
+package = "goodfetch_collie_client.testing"
+receiver = "AsyncTestEngine"
+member = "reconcile"
+entry = "none"
+reason = "Stands for a person's answer about an uncertain Effect on the test engine, in the testing kit only (ADRs 0029 and 0106)."
+words = ["reconcile"]
+form = "round_trip"
 
 [[member]]
 package = "goodfetch_collie_client.testing"
@@ -3795,6 +3867,15 @@ entry = "none"
 reason = "The Product's connection to the test engine, on which the code under test runs unchanged."
 words = ["connection"]
 form = "read"
+
+[[member]]
+package = "goodfetch_collie_client.testing"
+receiver = "TestEngine"
+member = "reconcile"
+entry = "none"
+reason = "Stands for a person's answer about an uncertain Effect on the test engine, in the testing kit only (ADRs 0029 and 0106)."
+words = ["reconcile"]
+form = "round_trip"
 
 [[member]]
 package = "goodfetch_collie_client.testing"
@@ -3885,10 +3966,6 @@ reason = "Routes, dialogs and init scripts take a handler or script the program 
 [[unreached]]
 entries = ["download.save_as"]
 reason = "Issue 3288 adds `save_as` to a download kept with the Run."
-
-[[unreached]]
-entries = ["effect.open", "effect.close"]
-reason = "Issue 1287 adds `run.effect`, which declares an Effect through them."
 
 [[unreached]]
 entries = ["page.body"]
@@ -4005,6 +4082,10 @@ reason = "No member reads a Run's Datasets yet."
 [[unreached]]
 entries = ["crawl_request.enqueue_links_by_clicking_elements"]
 reason = "Issue 1087 builds the engine operation; Foxhound's SDK surface adds `enqueue_links_by_clicking_elements` in area 11."
+
+[[unreached]]
+entries = ["crawl_request.kept_response", "crawl_request.kept_responses"]
+reason = "Issue 778 builds the engine operations; Foxhound's SDK surface adds `kept_response` and `kept_responses` in area 11 (issue 1476)."
 
 [[member]]
 package = "goodfetch_collie_client.run_copies"
@@ -4666,3 +4747,117 @@ reason = "Each `$/log` event of the engine, at its level (`trace` at 5), with `t
 [[unreached]]
 entries = ["notification.subscribe", "notification.unsubscribe"]
 reason = "Offered on the HTTP listener and the CLI for Integration triggers, not as an SDK method (ADR 0027; issue 1403)."
+
+[[member]]
+package = "goodfetch_collie_client.run"
+receiver = "AsyncRun"
+member = "effect"
+entry = ["effect.open", "effect.close"]
+words = ["effect"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_collie_client.run"
+receiver = "Run"
+member = "effect"
+entry = ["effect.open", "effect.close"]
+words = ["effect"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_collie_client.effect"
+receiver = "(module)"
+member = "Effect"
+entry = "none"
+reason = "Context passed to a declared Effect's body, carrying its key and deterministic idempotency key (ADR 0106)."
+words = ["effect"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie_client.effect"
+receiver = "(module)"
+member = "EffectDone"
+entry = "none"
+reason = "An Effect that ran now (`performed`) or answered from the `journal` (ADR 0106)."
+only = "Python dataclass arm of EffectResult (ADR 0106); TypeScript uses a discriminated union and Rust an enum."
+words = ["effect", "done"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie_client.effect"
+receiver = "(module)"
+member = "EffectReconciled"
+entry = "none"
+reason = "An Effect a person reconciled as 'it happened' (ADRs 0029, 0106)."
+only = "Python dataclass arm of EffectResult (ADR 0106); TypeScript uses a discriminated union and Rust an enum."
+words = ["effect", "reconciled"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie_client.effect"
+receiver = "(module)"
+member = "EffectResult"
+entry = "none"
+reason = "What a declared Effect answered: `EffectDone[T] | EffectReconciled | EffectSourceUnknown` (ADR 0106)."
+words = ["effect", "result"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie_client.effect"
+receiver = "(module)"
+member = "EffectSourceUnknown"
+entry = "none"
+reason = "A source a newer engine sent that this SDK does not know (ADRs 0079, 0106)."
+only = "Python dataclass arm of EffectResult (ADR 0106); TypeScript uses a discriminated union and Rust an enum."
+words = ["effect", "source", "unknown"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "(module)"
+member = "Effect"
+entry = "none"
+reason = "Context passed to a declared Effect's body (ADR 0106)."
+only = "A re-export, which Python lists where its package's `__all__` names it, and TypeScript and Rust in the package that declares it."
+words = ["effect"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "(module)"
+member = "EffectDone"
+entry = "none"
+reason = "An Effect that ran now or answered from the journal (ADR 0106)."
+only = "A re-export, which Python lists where its package's `__all__` names it, and TypeScript and Rust in the package that declares it."
+words = ["effect", "done"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "(module)"
+member = "EffectReconciled"
+entry = "none"
+reason = "An Effect a person reconciled as 'it happened' (ADR 0106)."
+only = "A re-export, which Python lists where its package's `__all__` names it, and TypeScript and Rust in the package that declares it."
+words = ["effect", "reconciled"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "(module)"
+member = "EffectResult"
+entry = "none"
+reason = "What a declared Effect answered (ADR 0106)."
+only = "A re-export, which Python lists where its package's `__all__` names it, and TypeScript and Rust in the package that declares it."
+words = ["effect", "result"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "(module)"
+member = "EffectSourceUnknown"
+entry = "none"
+reason = "A source a newer engine sent that this SDK does not know (ADR 0106)."
+only = "A re-export, which Python lists where its package's `__all__` names it, and TypeScript and Rust in the package that declares it."
+words = ["effect", "source", "unknown"]
+form = "type"

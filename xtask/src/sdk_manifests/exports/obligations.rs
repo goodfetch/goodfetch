@@ -93,7 +93,7 @@ impl Selector {
         let (_, receiver) = member.shared_receiver(language);
         self.entry
             .as_deref()
-            .is_none_or(|entry| entry == member.entry)
+            .is_none_or(|entry| member.entries().iter().any(|e| e == entry))
             && self.receiver.as_deref().is_none_or(|name| name == receiver)
             && self
                 .member

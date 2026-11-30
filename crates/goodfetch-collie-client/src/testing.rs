@@ -16,8 +16,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use goodfetch_protocol::catalog::ErrorGroup;
-use goodfetch_protocol::error_code::ErrorCode;
+use goodfetch_protocol::error_code::{ErrorCode, ErrorDetails};
 use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject};
+use goodfetch_protocol::run::RunId;
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::error::{Error, catalogued};
@@ -101,6 +103,18 @@ pub struct TestEngineParts {
     pub settings: Settings,
 }
 
+/// A person's answer about an uncertain Effect on a [`TestEngine`] (ADRs 0029
+/// and 0106): exists in the testing kit only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReconciliationAnswer {
+    /// "It happened": the next start of the Run's ID returns `reconciled`
+    /// without running the Effect's body again.
+    Happened,
+    /// "It did not happen": the entry is dropped and the next declaration runs
+    /// the Effect's body again.
+    DidNotHappen,
+}
+
 /// A test engine of a Product, whose connection `C` is the Product's own
 /// connection type: closing it closes the connection, then removes its
 /// temporary Goodfetch home, which dropping it removes too.
@@ -108,6 +122,25 @@ pub trait TestEngine<C> {
     /// The Product's connection to the engine, on which the code under
     /// test runs unchanged.
     fn connection(&self) -> &C;
+
+    /// Stands for a person's answer (`happened` or `did_not_happen`) about an
+    /// uncertain Effect keyed by `key` in `run_id` (ADRs 0029 and 0106).
+    ///
+    /// # Errors
+    ///
+    /// `run_not_found` when the temporary home holds no Run file for `run_id`,
+    /// or `value_invalid` when `key` is not an uncertain Effect of that Run.
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel safe once polled: the reconciliation write may still commit
+    /// if the returned future is dropped.
+    fn reconcile(
+        &self,
+        run_id: &RunId,
+        key: &str,
+        answer: ReconciliationAnswer,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
 
     /// Closes the connection, then removes the temporary Goodfetch home.
     ///
@@ -123,7 +156,7 @@ pub trait TestEngine<C> {
 /// An error a program's own tests build (ADR 0105): each Product's kit
 /// re-exports it behind its crate's `test-util` feature, which builds test
 /// values alone, never a capability (ADR 0087).
-pub trait FakeError {
+pub trait FakeError: Sized {
     /// The error the engine would answer a call with, of `code` and
     /// `message`: its group and retryable flag are those the catalog gives
     /// the code, either Product's, and a code neither Product knows, as a
@@ -139,6 +172,15 @@ pub trait FakeError {
     /// ```
     #[must_use]
     fn fake(code: ErrorCode, message: impl Into<String>) -> Self;
+
+    /// The error the engine would answer a call with, of `code` and
+    /// `message`, carrying `details` as its typed details (ADR 0105).
+    #[must_use]
+    fn fake_with_details<D: ErrorDetails + Serialize>(
+        code: ErrorCode,
+        message: impl Into<String>,
+        details: &D,
+    ) -> Self;
 }
 
 impl FakeError for Error {
@@ -151,6 +193,27 @@ impl FakeError for Error {
                 code: code.as_str().to_owned(),
                 retryable,
                 details: Map::new(),
+            },
+        })
+    }
+
+    fn fake_with_details<D: ErrorDetails + Serialize>(
+        code: ErrorCode,
+        message: impl Into<String>,
+        details: &D,
+    ) -> Self {
+        let (group, retryable) = catalogued(code).unwrap_or((ErrorGroup::Internal, false));
+        let details = match serde_json::to_value(details) {
+            Ok(Value::Object(map)) => map,
+            _ => Map::new(),
+        };
+        Self::answered(ErrorObject {
+            code: group.json_rpc_class(),
+            message: message.into(),
+            data: ErrorData {
+                code: code.as_str().to_owned(),
+                retryable,
+                details,
             },
         })
     }

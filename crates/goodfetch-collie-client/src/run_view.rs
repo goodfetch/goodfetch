@@ -67,6 +67,19 @@ pub struct StoredBytes {
     pub content_type: String,
 }
 
+#[cfg(feature = "test-util")]
+impl StoredBytes {
+    /// Builds a fake [`StoredBytes`] for a program's unit tests (ADR 0105),
+    /// behind the `test-util` feature.
+    #[must_use]
+    pub fn fake(content: impl Into<Vec<u8>>, content_type: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            content_type: content_type.into(),
+        }
+    }
+}
+
 /// A Run named by its Run ID, opened as a view: one another program
 /// started, such as a detached Run. It takes no writer role.
 #[derive(Debug, Clone)]

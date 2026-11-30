@@ -275,14 +275,33 @@ fn plugin_kind_entry(
             })
         })
         .collect();
-    json!({
+    let mut entry = json!({
         "name": kind.name,
         "product": product.as_str(),
         "description": kind.description,
         "methods": methods,
         "stability": kind.stability.as_str(),
         "arrived_in": kind.arrived_in.to_string(),
-    })
+    });
+    if let Some(setting) = kind.chosen_by {
+        entry["chosen_by"] = json!(setting.name);
+    }
+    if let Some(option) = kind.sdk_option {
+        entry["sdk_option"] = json!(option);
+    }
+    if let Some(builder) = kind.sdk_builder {
+        entry["sdk_builder"] = json!(builder);
+    }
+    if let Some(stream) = kind.sdk_stream {
+        entry["sdk_stream"] = json!(stream);
+    }
+    if let Some(code) = kind.handler_failed {
+        entry["handler_failed"] = json!(code.name);
+    }
+    if let Some(code) = kind.unavailable {
+        entry["unavailable"] = json!(code.name);
+    }
+    entry
 }
 
 fn metric_entry(product: Product, metric: &Metric, shared_type_values: &[Value]) -> Value {

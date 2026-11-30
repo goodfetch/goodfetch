@@ -39,7 +39,7 @@ fn stub(content: &str) -> Fetched {
     Fetched {
         url: Url::parse("http://site.test/stub").unwrap(),
         status: 200,
-        headers: vec![("content-type".to_owned(), "text/html".to_owned())],
+        headers: [("content-type", "text/html")].into_iter().collect(),
         body: Bytes::from(format!(
             r#"<html><head><meta http-equiv="refresh" content="{content}"></head></html>"#
         )),
@@ -96,9 +96,7 @@ async fn a_refresh_to_a_url_the_browser_would_not_load_is_the_document(
 async fn a_chain_following_no_refresh_answers_the_stub() {
     let mut header = stub("");
     header.body = Bytes::new();
-    header
-        .headers
-        .push(("refresh".to_owned(), "0; url=/next".to_owned()));
+    header.headers.push("refresh", "0; url=/next");
     let none = Following {
         refresh: false,
         refresh_max_delay: Some(Duration::from_secs(100)),
@@ -125,7 +123,7 @@ async fn conditional_revisit_304_ends_not_modified_with_zero_parses() {
     let mut fetched = Fetched {
         url: Url::parse("http://site.test/page").unwrap(),
         status: 304,
-        headers: vec![("etag".to_owned(), "\"v1\"".to_owned())],
+        headers: [("etag", "\"v1\"")].into_iter().collect(),
         body: Bytes::new(),
         unaccepted: None,
         certificate_exception: None,
@@ -137,7 +135,7 @@ async fn conditional_revisit_304_ends_not_modified_with_zero_parses() {
     let hop = Hop {
         url: fetched.url.clone(),
         method: http::Method::GET,
-        headers: vec![("if-none-match".to_owned(), "\"v1\"".to_owned())],
+        headers: [("if-none-match", "\"v1\"")].into_iter().collect(),
         body: None,
         read: true,
     };

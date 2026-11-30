@@ -379,6 +379,16 @@ class BorrowRequiresCdpDetails(BaseModel):
     """The browser family refused (for example `firefox` or `webkit`)."""
 
 
+class BrowserBackendUnavailableDetails(BaseModel):
+    """What `browser_backend_unavailable` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    backend: str
+    """The Browser backend's name."""
+
+
 class BrowserExit(BaseModel):
     """How a browser process ended (ADR 0113)."""
 
@@ -401,6 +411,28 @@ class BrowserLaunchFailedDetails(BaseModel):
     """The browser's executable."""
     exit: BrowserExit | None = None
     """How it ended, when it exited before it was ready."""
+
+
+class BrowserLaunchParams(BaseModel):
+    """What `browser.launch` sends a Browser backend Plugin or SDK handler."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    handler: str | None = None
+    """The registered SDK handler's name; absent for a process Plugin."""
+    session_id: str
+    """The Session ID requesting a browser."""
+
+
+class BrowserLaunchResult(BaseModel):
+    """What a Browser backend Plugin or SDK handler answers to `browser.launch`."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    cdp_url: str
+    """The CDP WebSocket URL of the supplied browser."""
 
 
 class BrowserName(StrEnum):
@@ -848,6 +880,42 @@ class CertsListParams(BaseModel):
     )
 
 
+class ChallengeSolveParams(BaseModel):
+    """What `challenge.solve` sends a Challenge solver Plugin or SDK handler."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    handler: str | None = None
+    """The registered SDK handler's name; absent for a process Plugin."""
+    kind: str
+    """The challenge kind identifier."""
+    url: str
+    """The URL where the challenge appeared."""
+
+
+class ChallengeSolveResult(BaseModel):
+    """What a Challenge solver Plugin or SDK handler answers to `challenge.solve`."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    solved: bool
+    """Whether the challenge was solved."""
+    token: str | None = None
+    """Optional token produced by solving the challenge."""
+
+
+class ChallengeSolverUnavailableDetails(BaseModel):
+    """What `challenge_solver_unavailable` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    solver: str
+    """The Challenge solver's name."""
+
+
 class CheckpointSaved(BaseModel):
     """What `checkpoint.save_as` answers once the file is whole."""
 
@@ -916,6 +984,45 @@ class CleanUpRulesSwitch(BaseModel):
     """When the Run adopted the new version at its Safe point, in RFC 3339."""
     to_version: str
     """The digest, `sha256:<hex>`, the Run adopted at the switch."""
+
+
+class CodeReadParams(BaseModel):
+    """What `code.read` sends a Code source Plugin or SDK handler."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    domain: str | None = None
+    """Optional domain requesting the one-time code."""
+    handler: str | None = None
+    """The registered SDK handler's name; absent for a process Plugin."""
+    metadata: dict[str, str] | None = None
+    """Optional extra filter metadata."""
+    source: str
+    """The code source name from `secrets.placeholders.<name>.code_source`."""
+
+
+class CodeReadResult(BaseModel):
+    """
+    What a Code source Plugin or SDK handler answers to `code.read`.
+    Its `Debug` redacts `code`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    code: str
+    """The one-time code value; held as a zeroizing secret by the engine."""
+
+
+class CodeSourceUnavailableDetails(BaseModel):
+    """What `code_source_unavailable` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    source: str
+    """The Code source's name."""
 
 
 class Completeness(StrEnum):
@@ -1118,6 +1225,42 @@ class DaemonUnreachableDetails(BaseModel):
     )
 
 
+class DecisionDecideParams(BaseModel):
+    """What `decision.decide` sends a Decision provider Plugin or SDK handler."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    handler: str | None = None
+    """The registered SDK handler's name; absent for a process Plugin."""
+    options: list[str]
+    """The candidate options to choose from."""
+    prompt: str
+    """The decision prompt."""
+
+
+class DecisionDecideResult(BaseModel):
+    """What a Decision provider Plugin or SDK handler answers to `decision.decide`."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    choice: str
+    """The chosen option."""
+    reason: str | None = None
+    """Optional explanation of the choice."""
+
+
+class DecisionProviderUnavailableDetails(BaseModel):
+    """What `decision_provider_unavailable` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    provider: str
+    """The Decision provider's name."""
+
+
 class Declared1(RootModel[int]):
     root: Annotated[int, Field(ge=0)]
     """This many."""
@@ -1204,6 +1347,23 @@ class DomainCookieExpiry(BaseModel):
     """The normalized cookie domain (without leading `.`)."""
     earliest_expiry: PointInTime
     """The earliest persistent cookie expiry held for this domain."""
+
+
+class DomainNotAllowedDetails(BaseModel):
+    """What `domain_not_allowed` details (ADRs 0056 and 0092; tickets #745 and #746)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    allowed: list[str]
+    """The registrable domains allowed by the Session's source."""
+    domain: str
+    """The registrable domain that was outside the Session source's allowed `domains`."""
+    source: str
+    """
+    The `session.source` kind that bound the Session (`running_browser`,
+    `cdp_url`, `profile_directory`, etc.).
+    """
 
 
 class Download(BaseModel):
@@ -2154,6 +2314,18 @@ class HttpMethod(RootModel[str]):
     """The method a crawl request is sent with (ADR 0093): an RFC 9110 token, `GET` by default; `DELETE`, `GET`, `HEAD`, `OPTIONS`, `POST` and `PUT` are uppercased as Fetch normalizes them, and `CONNECT`, `TRACE` and `TRACK` are refused."""
 
 
+class HumanPauseDeclinedDetails(BaseModel):
+    """What `human_pause_declined` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    note: str | None = None
+    """The note the person gave when declining."""
+    person: str | None = None
+    """Who declined the pause, when known."""
+
+
 class IdentityDeleteParams(BaseModel):
     """What `identity.delete` takes: the Saved identity's name."""
 
@@ -2718,6 +2890,59 @@ class LocalAddressUnavailableDetails(BaseModel):
     """The setting it comes from: `egress.local_addresses`."""
 
 
+class LocatorRegex(BaseModel):
+    """A regular expression used in a locator text filter (ADR 0085)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    flags: str | None = None
+    """Optional regular expression flags (such as `"i"`, `"m"`, `"s"`)."""
+    pattern: str
+    """Regular expression source."""
+
+
+class LocatorStep4(BaseModel):
+    """Picks the first matched element (index 0), or none if empty."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    kind: Literal["first"]
+
+
+class LocatorStep5(BaseModel):
+    """Picks the last matched element, or none if empty."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    kind: Literal["last"]
+
+
+class LocatorStep6(BaseModel):
+    """
+    Picks the element at zero-based `index` (negative indices count from
+    the end, as in Playwright), or none if out of range.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    index: int
+    """Zero-based index into the current matches; negative counts from the end."""
+    kind: Literal["nth"]
+
+
+class LocatorText(RootModel[str | LocatorRegex]):
+    root: str | LocatorRegex
+    """
+    Text filter value in `filter({ has_text, has_not_text })` (ADR 0085):
+    either a string (matched as a case-insensitive substring after whitespace
+    normalization) or a regular expression.
+    """
+
+
 class LogLevel(StrEnum):
     """
     The level of the engine's log events a Connection receives: those at
@@ -2873,6 +3098,34 @@ class MissingBrowser3(BaseModel):
     kind: Literal["path"]
     path: str
     """The path."""
+
+
+class ModelCompleteParams(BaseModel):
+    """What `model.complete` sends a Model provider Plugin or SDK handler."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    handler: str | None = None
+    """The registered SDK handler's name; absent for a process Plugin."""
+    model: str
+    """The model name within this provider (the `<model>` part of `<provider>/<model>`)."""
+    prompt: str
+    """The prompt text for the model call."""
+
+
+class ModelCompleteResult(BaseModel):
+    """What a Model provider Plugin or SDK handler answers to `model.complete`."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    input_tokens: Annotated[int | None, Field(ge=0)] = None
+    """Input token count, when reported."""
+    output_tokens: Annotated[int | None, Field(ge=0)] = None
+    """Output token count, when reported."""
+    text: str
+    """The generated response text."""
 
 
 class ModelUnavailableDetails(BaseModel):
@@ -3165,6 +3418,20 @@ class NotificationHandlerFailedDetails(BaseModel):
     """The channel's name in `notifications.channels.<name>`."""
     event_id: str
     """The event ID of the Notification that was being sent."""
+    exception_message: str | None = None
+    """The exception's message when an SDK handler raised."""
+    exception_stack: str | None = None
+    """The stack trace frames in the program's code; empty from Rust."""
+    exception_type: str | None = None
+    """
+    The exception's type name when an SDK handler raised; `BoxError` or
+    `panic` from Rust (ADR 0109).
+    """
+    handler: str | None = None
+    """
+    The SDK handler's name when an SDK handler failed; absent for a
+    process Plugin.
+    """
 
 
 class NotificationSendParams(BaseModel):
@@ -3183,6 +3450,11 @@ class NotificationSendParams(BaseModel):
     """The Notification event's `snake_case` name, such as `run_failed`."""
     event_id: str
     """The event ID, the channel's idempotency key."""
+    handler: str | None = None
+    """
+    The registered SDK handler's name when routed to a Client's SDK
+    handler; absent for a process Plugin.
+    """
     link: str | None = None
     """Where the Run or Schedule is shown, if anywhere."""
     text: str
@@ -4288,6 +4560,25 @@ class PluginForm(StrEnum):
     """
 
 
+class PluginHandlerFailedDetails(BaseModel):
+    """
+    Shared detail payload for a Plugin kind's `<kind>_handler_failed` Error
+    code when an SDK handler raises a non-`GoodfetchError` (ADR 0104).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    exception_message: str | None = None
+    """The exception's message."""
+    exception_stack: str | None = None
+    """The stack trace frames in the program's code; empty from Rust."""
+    exception_type: str | None = None
+    """The exception's type name (`BoxError` or `panic` from Rust, ADR 0109)."""
+    handler: str
+    """The registered SDK handler's name."""
+
+
 class PluginIndexImported(BaseModel):
     """
     What `plugin.index_import` answers once the signed Plugin index is
@@ -4760,6 +5051,45 @@ class ProtocolVersionUnsupportedDetails(BaseModel):
     """
 
 
+class ProxyAcquireParams(BaseModel):
+    """
+    What `proxy.acquire` sends a Proxy provider Plugin or SDK handler
+    (ADRs 0021, 0104 and 0129; issue 1354): `{ session_id, domain, replacing }`.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    domain: str | None = None
+    """The target domain, when known before opening the Session."""
+    handler: str | None = None
+    """The registered SDK handler's name; absent for a process Plugin."""
+    replacing: str | None = None
+    """The proxy server URL being replaced on escalation, if any."""
+    session_id: str
+    """The Session ID receiving the proxy."""
+
+
+class ProxyAcquireResult(BaseModel):
+    """
+    What a Proxy provider Plugin or SDK handler answers to `proxy.acquire`:
+    `{ server, username?, password? }`. Its `Debug` redacts `password`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    password: str | None = None
+    """
+    Optional proxy password; held as a zeroizing secret by the engine and
+    never logged.
+    """
+    server: str
+    """The proxy server URL (`http://`, `socks5://`, or `socks5h://`)."""
+    username: str | None = None
+    """Optional proxy username."""
+
+
 class ProxyAuthFailedDetails(BaseModel):
     """What `proxy_auth_failed` details."""
 
@@ -5149,51 +5479,6 @@ class RequestFailure(BaseModel):
 class RequestId(RootModel[int | str]):
     root: int | str
     """A request's id, which its reply carries back."""
-
-
-class RequestSeed(BaseModel):
-    """
-    One request a crawl starts from (ADR 0093): a URL, the Label that picks
-    its handler and its Payload, and how it is sent and identified.
-    """
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    body: HttpBody | None = None
-    """The body it is sent with, if any."""
-    forefront: bool | None = None
-    """
-    Whether it goes ahead of every request its domain holds pending,
-    whatever their priority, as Crawlee's `forefront` (ADR 0005): of two
-    such requests, the later goes first; `false` by default.
-    """
-    headers: dict[str, str] | None = None
-    """
-    Extra request headers sent with the request (ADR 0093). Forbidden
-    headers (`Host`, `Cookie`, `Authorization`, `Proxy-*`, method
-    overrides; ADR 0033) are refused with `header_forbidden`.
-    """
-    key: str | None = None
-    """
-    Its identity in the Frontier, declared by the program in place of
-    its method, its URL's key and its body's hash: a canonicalization
-    of the program's own, which always wins (ADR 0005).
-    """
-    label: str
-    """Its Label."""
-    method: HttpMethod | None = None
-    """The method it is sent with: `GET` by default."""
-    payload: Any | None = None
-    """The data the program attaches for its handler."""
-    priority: int | None = None
-    """
-    Its priority among the requests of its domain: higher goes first,
-    and a priority never orders requests of different domains (ADR
-    0004); 0 by default.
-    """
-    url: str
-    """Its URL."""
 
 
 class Resource(StrEnum):
@@ -6223,6 +6508,54 @@ class ScrollCollected(BaseModel):
     """Each new key's value, in the order its key was first seen."""
 
 
+class SearchHit(BaseModel):
+    """One search hit returned by a Search provider."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    snippet: str | None = None
+    """Optional snippet."""
+    title: str | None = None
+    """Optional title."""
+    url: str
+    """The hit's URL."""
+
+
+class SearchProviderUnavailableDetails(BaseModel):
+    """What `search_provider_unavailable` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    provider: str
+    """The Search provider's name."""
+
+
+class SearchQueryParams(BaseModel):
+    """What `search.query` sends a Search provider Plugin or SDK handler."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    handler: str | None = None
+    """The registered SDK handler's name; absent for a process Plugin."""
+    limit: Annotated[int | None, Field(ge=0)] = None
+    """Optional maximum number of hits requested."""
+    query: str
+    """The search query text."""
+
+
+class SearchQueryResult(BaseModel):
+    """What a Search provider Plugin or SDK handler answers to `search.query`."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    results: list[SearchHit]
+    """The ordered search hits."""
+
+
 class SecretDomainNotAllowedDetails(BaseModel):
     """What `secret_domain_not_allowed` details."""
 
@@ -6352,6 +6685,11 @@ class SecretResolveParams(BaseModel):
     model_config = ConfigDict(
         extra="allow",
     )
+    handler: str | None = None
+    """
+    The registered SDK handler's name when routed to a Client's SDK
+    handler; absent for a process Plugin.
+    """
     reference: str
     """The Secret reference to resolve (`plugin:<scheme>:<rest>`)."""
 
@@ -6563,6 +6901,18 @@ class SessionLoginHandled(BaseModel):
     model_config = ConfigDict(
         extra="allow",
     )
+
+
+class SessionNotSavableDetails(BaseModel):
+    """What `session_not_savable` details (ADR 0092; ticket #737)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    alternative: str
+    """The import kind that works instead (e.g. `state_file` or `installed_browser`)."""
+    source: str
+    """The Session source kind that cannot be saved directly."""
 
 
 class SessionOnEnded(BaseModel):
@@ -8346,6 +8696,20 @@ class WidenedPermission(BaseModel):
     """The new wider value."""
 
 
+class WorkKind(StrEnum):
+    """
+    A kind of work the governor admits, each with its own floor and ceiling
+    (ADR 0040).
+    """
+
+    http = "http"
+    """An HTTP or discovered-API fetch, held mainly by CPU."""
+    browser_page = "browser_page"
+    """An open browser page, held mainly by memory."""
+    model_call = "model_call"
+    """A model call, held mainly by its provider's rate limits."""
+
+
 class World(StrEnum):
     """Where a page function runs (ADR 0085)."""
 
@@ -10086,148 +10450,6 @@ class ListField(BaseModel):
     """The field read from each element."""
 
 
-class Locator(BaseModel):
-    """
-    A locator (ADR 0085): what an action looks for on a page, resolved
-    again at each use, never a handle on an element. This tracer's locators
-    are CSS selectors. Whether it reaches inside a closed shadow root
-    depends on the browser (ADR 0121): a CSS selector reaches open roots
-    only today.
-    """
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    page_id: PageId
-    """The page it looks on."""
-    selector: str
-    """A CSS selector, which also matches inside open shadow roots."""
-
-
-class LocatorEvaluateAllParams(BaseModel):
-    """
-    What `locator.evaluate_all` takes: the locator, the function's source,
-    its argument and its world.
-    """
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    arg: Any | None = None
-    """Its one argument, JSON; absent for none."""
-    function: str
-    """
-    The page function's JavaScript source: a function, called with the
-    array of matches and `arg`, or an expression, which takes neither.
-    """
-    locator: Locator
-    """The locator, whose every match the function takes first."""
-    world: World | None = None
-    """Where it runs; the main world when absent."""
-
-
-class LocatorScrollCollectParams(BaseModel):
-    """
-    What `locator.scroll_collect` takes (#807): the locator, the page
-    function reading each match, its argument and world, and when the
-    collection ends.
-    """
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    arg: Any | None = None
-    """Its one argument, JSON; absent for none."""
-    function: str
-    """
-    The page function's JavaScript source, called with each matched
-    element and `arg`: it answers the row's `{ key, value }`, `key` a
-    string, or `null` to skip the element.
-    """
-    idle_steps: Annotated[int | None, Field(ge=0)] = None
-    """
-    The steps in a row without a new key at which it ends
-    `end_of_list`, at least 1; 3 when absent.
-    """
-    locator: Locator
-    """
-    The locator, whose every match the function reads, resolved again
-    at each step.
-    """
-    max_rows: Annotated[int | None, Field(ge=0)] = None
-    """
-    The rows at which the collection ends `max_rows`, at least 1;
-    10,000 when absent.
-    """
-    step_wait: Annotated[int | None, Field(ge=0)] = None
-    """
-    How long a step waits for an element with a new key after its
-    scroll, in milliseconds, at least 1; 2,000 when absent.
-    """
-    timeout: Annotated[int | None, Field(ge=0)] = None
-    """
-    How long the whole collection may take, in milliseconds, at least
-    1: absent for `timeout.wait`, `null` for none, though an enclosing
-    timeout still applies (ADR 0080).
-    """
-    world: World | None = None
-    """Where it runs; the isolated world when absent."""
-
-
-class LocatorWaitForFunctionParams(BaseModel):
-    """
-    What `locator.wait_for_function` takes: the locator, the function's
-    source, its argument, its world, and how often it is checked.
-    """
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    arg: Any | None = None
-    """Its one argument, JSON; absent for none."""
-    function: str
-    """
-    The page function's JavaScript source: a function, called with the
-    element and `arg`, or an expression, which takes neither.
-    """
-    locator: Locator
-    """
-    The locator, whose one match the function takes first, resolved
-    again at each check.
-    """
-    polling_interval: Annotated[int | None, Field(ge=0)] = None
-    """
-    The milliseconds between two checks, at least 1; absent, about one
-    frame's, 16.
-    """
-    timeout: Annotated[int | None, Field(ge=0)] = None
-    """
-    How long the wait may take, in milliseconds, at least 1: absent for
-    `timeout.wait`, `null` for none, though an enclosing timeout still
-    applies (ADR 0080).
-    """
-    world: World | None = None
-    """Where it runs; the main world when absent."""
-
-
-class LocatorWaitForParams(BaseModel):
-    """What `locator.wait_for` takes: the locator and the state of its element."""
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    locator: Locator
-    """The locator."""
-    state: ElementState | None = None
-    """The state; `visible` when absent."""
-    timeout: Annotated[int | None, Field(ge=0)] = None
-    """
-    How long the wait may take, in milliseconds, at least 1: absent for
-    `timeout.wait`, `null` for none, though an enclosing timeout still
-    applies (ADR 0080).
-    """
-
-
 class LogEvent(BaseModel):
     """What `$/log` carries: one log event of the engine."""
 
@@ -11529,24 +11751,6 @@ class PolitenessStoreDegraded(BaseModel):
     """The affected Run's ID."""
 
 
-class PressParams(BaseModel):
-    """
-    What `locator.press` takes: the locator whose element gets the key, and
-    the key.
-    """
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    key: str
-    """
-    A key or a combination, such as `Enter`, `a` or `Shift+Tab`, by
-    Playwright's key names.
-    """
-    locator: Locator
-    """The locator."""
-
-
 class ReachedLimit(BaseModel):
     """
     The Limit a Run cannot take more of: what `limit_reached` details, and
@@ -11629,6 +11833,61 @@ class RefetchDomainRemoved(BaseModel):
     nor the Operator policy lists it, which then changed nothing and
     recorded nothing.
     """
+
+
+class RequestSeed(BaseModel):
+    """
+    One request a crawl starts from (ADR 0093): a URL, the Label that picks
+    its handler and its Payload, and how it is sent and identified.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    body: HttpBody | None = None
+    """The body it is sent with, if any."""
+    forefront: bool | None = None
+    """
+    Whether it goes ahead of every request its domain holds pending,
+    whatever their priority, as Crawlee's `forefront` (ADR 0005): of two
+    such requests, the later goes first; `false` by default.
+    """
+    headers: dict[str, str] | None = None
+    """
+    Extra request headers sent with the request (ADR 0093). Forbidden
+    headers (`Host`, `Cookie`, `Authorization`, `Proxy-*`, method
+    overrides; ADR 0033) are refused with `header_forbidden`.
+    """
+    key: str | None = None
+    """
+    Its identity in the Frontier, declared by the program in place of
+    its method, its URL's key and its body's hash: a canonicalization
+    of the program's own, which always wins (ADR 0005).
+    """
+    label: str
+    """Its Label."""
+    method: HttpMethod | None = None
+    """The method it is sent with: `GET` by default."""
+    payload: Any | None = None
+    """The data the program attaches for its handler."""
+    priority: int | None = None
+    """
+    Its priority among the requests of its domain: higher goes first,
+    and a priority never orders requests of different domains (ADR
+    0004); 0 by default.
+    """
+    secret_headers: dict[str, SecretHeader] | None = None
+    """
+    Extra request headers whose values hold Secret placeholders (ADRs 0092
+    and 0104): resolved last at interception step 7, checked against the
+    request's URL on every hop that keeps them, and never exposed to Hooks,
+    routes, logs or a program's Fetch backend. `Authorization` is allowed
+    here only when its whole value is a Secret placeholder, optionally
+    after an auth scheme such as `Bearer `, and is dropped on every
+    cross-origin hop (ADR 0118).
+    """
+    url: str
+    """Its URL."""
 
 
 class ResponseOrigin1(BaseModel):
@@ -12721,27 +12980,6 @@ class ValueInvalidDetails(BaseModel):
     """Whether the key itself or its value was refused."""
 
 
-class WaitForCountParams(BaseModel):
-    """
-    What `locator.wait_for_count` takes: the locator and the count its
-    matches must reach.
-    """
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    count: Count
-    """The count."""
-    locator: Locator
-    """The locator."""
-    timeout: Annotated[int | None, Field(ge=0)] = None
-    """
-    How long the wait may take, in milliseconds, at least 1: absent for
-    `timeout.wait`, `null` for none, though an enclosing timeout still
-    applies (ADR 0080).
-    """
-
-
 class WaitForFunctionParams(BaseModel):
     """
     What `page.wait_for_function` takes: the page, the function's source,
@@ -12773,6 +13011,28 @@ class WaitForFunctionParams(BaseModel):
     """
     world: World | None = None
     """Where it runs; the main world when absent."""
+
+
+class WaitingForAdmission(BaseModel):
+    """
+    Payload of `governor.waiting_for_admission` (ADR 0040, FQ107): emitted when
+    a page-opening call waits on the Resource governor's admission under load so
+    Clients can distinguish governor throttling from a hang.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    in_use: Annotated[int, Field(ge=0)]
+    """Admissions of `work_kind` currently in use across the engine."""
+    level: GovernorLevel | None = None
+    """The Resource governor's current pressure level, once sampled."""
+    pressure_source: PressureSource | None = None
+    """What holds the governor above `normal`, if any."""
+    target: Annotated[int, Field(ge=0)]
+    """Current admission target for `work_kind`."""
+    work_kind: WorkKind
+    """The kind of work waiting for admission (such as `browser_page`)."""
 
 
 class WebhookInvalidDetails(BaseModel):
@@ -12959,16 +13219,6 @@ class CatalogRunStartParams(BaseModel):
     """
 
 
-class ClickParams(BaseModel):
-    """What `locator.click` takes: the locator whose element it clicks."""
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    locator: Locator
-    """The locator."""
-
-
 class DeadlineExceededDetails(BaseModel):
     """What `deadline_exceeded` details."""
 
@@ -13101,30 +13351,6 @@ class ExplainedSetting(BaseModel):
     `fetch.http_from` away from `browser` yields to the Run's
     `session.source`, whose Sessions hold a login and so send their HTTP
     from the browser (#2418).
-    """
-
-
-class FillParams(BaseModel):
-    """
-    What `locator.fill` takes: the locator whose field it fills, and the
-    text or Secret placeholder name.
-    """
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    locator: Locator
-    """The locator."""
-    secret: str | None = None
-    """
-    A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):
-    resolved at the moment of use only when the target field's frame is on
-    the placeholder's bound domains and no other code may read the browser.
-    """
-    value: str
-    """
-    The text the field holds afterwards, or a `%name%` Secret placeholder
-    (ADR 0092); an empty text clears it (or accompanies `secret`).
     """
 
 
@@ -14137,6 +14363,261 @@ class RunReport(BaseModel):
     """Every setting that weakened a safeguard for it (ADR 0028)."""
 
 
+class ClickParams(BaseModel):
+    """What `locator.click` takes: the locator whose element it clicks."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    locator: Locator
+    """The locator."""
+
+
+class FillParams(BaseModel):
+    """
+    What `locator.fill` takes: the locator whose field it fills, and the
+    text or Secret placeholder name.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    locator: Locator
+    """The locator."""
+    secret: str | None = None
+    """
+    A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):
+    resolved at the moment of use only when the target field's frame is on
+    the placeholder's bound domains and no other code may read the browser.
+    """
+    value: str
+    """
+    The text the field holds afterwards, or a `%name%` Secret placeholder
+    (ADR 0092); an empty text clears it (or accompanies `secret`).
+    """
+
+
+class Locator(BaseModel):
+    """
+    A locator (ADR 0085): what an action looks for on a page, resolved
+    again at each use, never a handle on an element. Carries a root CSS
+    selector (matching inside open shadow roots) and an optional ordered
+    chain of composition steps resolved in one page read. Whether it reaches
+    inside a closed shadow root depends on the browser (ADR 0121): a CSS
+    selector reaches open roots only today.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    page_id: PageId
+    """The page it looks on."""
+    selector: str
+    """A CSS selector, which also matches inside open shadow roots."""
+    steps: list[LocatorStep] | None = None
+    """
+    Ordered composition steps applied after matching `selector` (ADR 0085).
+    Empty for a plain locator.
+    """
+
+
+class LocatorEvaluateAllParams(BaseModel):
+    """
+    What `locator.evaluate_all` takes: the locator, the function's source,
+    its argument and its world.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    arg: Any | None = None
+    """Its one argument, JSON; absent for none."""
+    function: str
+    """
+    The page function's JavaScript source: a function, called with the
+    array of matches and `arg`, or an expression, which takes neither.
+    """
+    locator: Locator
+    """The locator, whose every match the function takes first."""
+    world: World | None = None
+    """Where it runs; the main world when absent."""
+
+
+class LocatorQuery(BaseModel):
+    """
+    A page-independent locator chain used inside composed steps (`filter.has`,
+    `filter.has_not`, `and`, `or`, and nested `locator` steps; ADR 0085).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    selector: str
+    """A CSS selector, which also matches inside open shadow roots."""
+    steps: list[LocatorStep] | None = None
+    """Ordered composition steps applied after matching `selector`."""
+
+
+class LocatorScrollCollectParams(BaseModel):
+    """
+    What `locator.scroll_collect` takes (#807): the locator, the page
+    function reading each match, its argument and world, and when the
+    collection ends.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    arg: Any | None = None
+    """Its one argument, JSON; absent for none."""
+    function: str
+    """
+    The page function's JavaScript source, called with each matched
+    element and `arg`: it answers the row's `{ key, value }`, `key` a
+    string, or `null` to skip the element.
+    """
+    idle_steps: Annotated[int | None, Field(ge=0)] = None
+    """
+    The steps in a row without a new key at which it ends
+    `end_of_list`, at least 1; 3 when absent.
+    """
+    locator: Locator
+    """
+    The locator, whose every match the function reads, resolved again
+    at each step.
+    """
+    max_rows: Annotated[int | None, Field(ge=0)] = None
+    """
+    The rows at which the collection ends `max_rows`, at least 1;
+    10,000 when absent.
+    """
+    step_wait: Annotated[int | None, Field(ge=0)] = None
+    """
+    How long a step waits for an element with a new key after its
+    scroll, in milliseconds, at least 1; 2,000 when absent.
+    """
+    timeout: Annotated[int | None, Field(ge=0)] = None
+    """
+    How long the whole collection may take, in milliseconds, at least
+    1: absent for `timeout.wait`, `null` for none, though an enclosing
+    timeout still applies (ADR 0080).
+    """
+    world: World | None = None
+    """Where it runs; the isolated world when absent."""
+
+
+class LocatorStep1(BaseModel):
+    """Narrows matched elements by text, descendant locator, or visibility."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    has: LocatorQuery | None = None
+    """Keeps elements that contain at least one match of this sub-locator."""
+    has_not: LocatorQuery | None = None
+    """Excludes elements that contain any match of this sub-locator."""
+    has_not_text: LocatorText | None = None
+    """Excludes elements whose normalized text matches."""
+    has_text: LocatorText | None = None
+    """Keeps elements whose normalized text matches."""
+    kind: Literal["filter"]
+    visible: bool | None = None
+    """
+    When `true`, keeps only visible elements; when `false`, keeps only
+    hidden elements.
+    """
+
+
+class LocatorStep2(BaseModel):
+    """Keeps only elements matched by both the current chain and `locator`."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    kind: Literal["and"]
+    locator: LocatorQuery
+    """The other locator evaluated from the same scope."""
+
+
+class LocatorStep3(BaseModel):
+    """
+    Matches elements from either the current chain or `locator`, in
+    document order without duplicates.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    kind: Literal["or"]
+    locator: LocatorQuery
+    """The alternative locator evaluated from the same scope."""
+
+
+class LocatorStep7(BaseModel):
+    """Evaluates a nested locator scoped under each currently matched element."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    kind: Literal["locator"]
+    locator: LocatorQuery
+    """The nested locator chain evaluated within each matched element."""
+
+
+class LocatorWaitForFunctionParams(BaseModel):
+    """
+    What `locator.wait_for_function` takes: the locator, the function's
+    source, its argument, its world, and how often it is checked.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    arg: Any | None = None
+    """Its one argument, JSON; absent for none."""
+    function: str
+    """
+    The page function's JavaScript source: a function, called with the
+    element and `arg`, or an expression, which takes neither.
+    """
+    locator: Locator
+    """
+    The locator, whose one match the function takes first, resolved
+    again at each check.
+    """
+    polling_interval: Annotated[int | None, Field(ge=0)] = None
+    """
+    The milliseconds between two checks, at least 1; absent, about one
+    frame's, 16.
+    """
+    timeout: Annotated[int | None, Field(ge=0)] = None
+    """
+    How long the wait may take, in milliseconds, at least 1: absent for
+    `timeout.wait`, `null` for none, though an enclosing timeout still
+    applies (ADR 0080).
+    """
+    world: World | None = None
+    """Where it runs; the main world when absent."""
+
+
+class LocatorWaitForParams(BaseModel):
+    """What `locator.wait_for` takes: the locator and the state of its element."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    locator: Locator
+    """The locator."""
+    state: ElementState | None = None
+    """The state; `visible` when absent."""
+    timeout: Annotated[int | None, Field(ge=0)] = None
+    """
+    How long the wait may take, in milliseconds, at least 1: absent for
+    `timeout.wait`, `null` for none, though an enclosing timeout still
+    applies (ADR 0080).
+    """
+
+
 class Metadata(BaseModel):
     """The page's metadata, each value as the document writes it."""
 
@@ -14241,10 +14722,76 @@ class PageFormats(BaseModel):
     """The document's URL, after redirects."""
 
 
+class PressParams(BaseModel):
+    """
+    What `locator.press` takes: the locator whose element gets the key, and
+    the key.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    key: str
+    """
+    A key or a combination, such as `Enter`, `a` or `Shift+Tab`, by
+    Playwright's key names.
+    """
+    locator: Locator
+    """The locator."""
+
+
+class WaitForCountParams(BaseModel):
+    """
+    What `locator.wait_for_count` takes: the locator and the count its
+    matches must reach.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    count: Count
+    """The count."""
+    locator: Locator
+    """The locator."""
+    timeout: Annotated[int | None, Field(ge=0)] = None
+    """
+    How long the wait may take, in milliseconds, at least 1: absent for
+    `timeout.wait`, `null` for none, though an enclosing timeout still
+    applies (ADR 0080).
+    """
+
+
+class LocatorStep(
+    RootModel[
+        LocatorStep1
+        | LocatorStep2
+        | LocatorStep3
+        | LocatorStep4
+        | LocatorStep5
+        | LocatorStep6
+        | LocatorStep7
+    ]
+):
+    root: (
+        LocatorStep1
+        | LocatorStep2
+        | LocatorStep3
+        | LocatorStep4
+        | LocatorStep5
+        | LocatorStep6
+        | LocatorStep7
+    )
+    """One composition step in a locator chain (ADR 0085)."""
+
+
 class MicrodataValue(RootModel[str | MicrodataItem]):
     root: str | MicrodataItem
     """The value of a microdata property: text, or an item of its own."""
 
 
+ClickParams.model_rebuild()
+FillParams.model_rebuild()
+Locator.model_rebuild()
+LocatorQuery.model_rebuild()
 Metadata.model_rebuild()
 MicrodataItem.model_rebuild()

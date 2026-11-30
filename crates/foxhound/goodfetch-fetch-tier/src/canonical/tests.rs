@@ -6,6 +6,7 @@ use rstest::rstest;
 use url::Url;
 
 use super::canonical;
+use crate::headers::Headers;
 
 /// The fetch tier, reading a parsed tree's head, and `metadata.canonical`,
 /// reading the document as it streams, name one canonical for one page.
@@ -49,7 +50,7 @@ fn the_fetch_tier_and_the_metadata_name_one_canonical(#[case] html: &str) {
     assert_eq!(
         canonical(
             html,
-            &[],
+            &Headers::new(),
             &url,
             &url,
             &goodfetch_counted_work::CountedWork::default()
@@ -97,10 +98,7 @@ fn a_page_names_its_canonical(
     #[case] headers: &[(&str, &str)],
     #[case] expected: Option<&str>,
 ) {
-    let headers: Vec<(String, String)> = headers
-        .iter()
-        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-        .collect();
+    let headers: Headers = headers.iter().copied().collect();
     let base = Url::parse("http://site.test/base/").unwrap();
     let url = Url::parse("http://site.test/page/one").unwrap();
 

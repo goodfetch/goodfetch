@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::protocol::foxhound::FETCH_KIND;
-use crate::proving_ground::{ProvingGround, ReceivedRequests};
+use crate::proving_ground::{HarnessAnswer, HarnessCall, ProvingGround, ReceivedRequests};
 
 /// The Plugin kind name, validated at compile time against `foxhound_names`.
 pub(super) const KIND: &str = FETCH_KIND;
@@ -60,9 +60,12 @@ struct ResultShape {
 }
 
 /// Extracts the TCP port from a Proving ground `host:port` address.
-fn proving_ground_port(proving_ground: Option<&ProvingGround>) -> Option<&str> {
-    let address = proving_ground?.address();
-    address.rsplit_once(':').map(|(_, port)| port)
+fn proving_ground_port(proving_ground: Option<&ProvingGround>) -> Option<String> {
+    let HarnessAnswer::Address(address) = proving_ground?.harness(HarnessCall::Address).ok()?
+    else {
+        return None;
+    };
+    address.rsplit_once(':').map(|(_, port)| port.to_owned())
 }
 
 /// Builds `scheme://host[:port]path` targeting the running Proving ground.
@@ -106,7 +109,11 @@ pub(super) fn http2_params(proving_ground: Option<&ProvingGround>) -> Value {
 /// `open` forward proxy.
 pub(super) fn proxies_params(proving_ground: Option<&ProvingGround>) -> Value {
     let open_proxy = proving_ground
-        .and_then(|pg| pg.network_fixtures().ok().flatten())
+        .and_then(|pg| pg.harness(HarnessCall::Bootstrap).ok())
+        .and_then(|answer| match answer {
+            HarnessAnswer::Bootstrap(bootstrap) => bootstrap.fixtures,
+            _ => None,
+        })
         .and_then(|fixtures| fixtures.proxies.get("open").cloned())
         .map(|address| format!("http://{address}"));
     let mut params = json!({
@@ -156,8 +163,11 @@ pub(super) fn http2_checks(
 ) -> Vec<CaseCheck> {
     let mut list = ok_response_checks(answer);
     let observed_h2 = proving_ground
-        .and_then(|pg| pg.received_requests().ok())
-        .is_some_and(|requests| {
+        .and_then(|pg| pg.harness(HarnessCall::ReceivedRequests).ok())
+        .is_some_and(|answer| {
+            let HarnessAnswer::ReceivedRequests(requests) = answer else {
+                return false;
+            };
             requests.of_the_case().any(|request| {
                 request.host == HTTP2_HOST
                     && request.target == HTTP2_PATH
@@ -180,8 +190,13 @@ pub(super) fn proxies_checks(
 ) -> Vec<CaseCheck> {
     let mut list = ok_response_checks(answer);
     let observed_relayed = proving_ground
-        .and_then(|pg| pg.observations().ok())
-        .is_some_and(|observations| request_arrived_via_open_proxy(&observations));
+        .and_then(|pg| pg.harness(HarnessCall::Observations { fresh: false }).ok())
+        .is_some_and(|answer| {
+            let HarnessAnswer::Observations(observations) = answer else {
+                return false;
+            };
+            request_arrived_via_open_proxy(&observations)
+        });
     list.push(CaseCheck {
         name: "the Proving ground observed the request relayed through its `open` forward proxy"
             .to_owned(),
@@ -198,8 +213,11 @@ pub(super) fn tls_impersonation_checks(
 ) -> Vec<CaseCheck> {
     let mut list = ok_response_checks(answer);
     let observed_impersonation = proving_ground
-        .and_then(|pg| pg.received_requests().ok())
-        .is_some_and(|requests| {
+        .and_then(|pg| pg.harness(HarnessCall::ReceivedRequests).ok())
+        .is_some_and(|answer| {
+            let HarnessAnswer::ReceivedRequests(requests) = answer else {
+                return false;
+            };
             requests.of_the_case().any(|request| {
                 request.host == HTTP2_HOST
                     && request.target == TLS_IMPERSONATION_PATH

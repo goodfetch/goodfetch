@@ -533,6 +533,80 @@ export type KnownCertificateFailure =
  */
 export type Claim = "done" | "gave_up" | (string & {});
 /**
+ * One composition step in a locator chain (ADR 0085).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorStep".
+ */
+export type LocatorStep =
+  | {
+      /**
+       * Keeps elements that contain at least one match of this sub-locator.
+       */
+      has?: LocatorQuery | null;
+      /**
+       * Excludes elements that contain any match of this sub-locator.
+       */
+      hasNot?: LocatorQuery | null;
+      /**
+       * Excludes elements whose normalized text matches.
+       */
+      hasNotText?: LocatorText | null;
+      /**
+       * Keeps elements whose normalized text matches.
+       */
+      hasText?: LocatorText | null;
+      kind: "filter";
+      /**
+       * When `true`, keeps only visible elements; when `false`, keeps only
+       * hidden elements.
+       */
+      visible?: boolean | null;
+    }
+  | {
+      kind: "and";
+      /**
+       * The other locator evaluated from the same scope.
+       */
+      locator: LocatorQuery;
+    }
+  | {
+      kind: "or";
+      /**
+       * The alternative locator evaluated from the same scope.
+       */
+      locator: LocatorQuery;
+    }
+  | {
+      kind: "first";
+    }
+  | {
+      kind: "last";
+    }
+  | {
+      /**
+       * Zero-based index into the current matches; negative counts from the end.
+       */
+      index: number;
+      kind: "nth";
+    }
+  | {
+      kind: "locator";
+      /**
+       * The nested locator chain evaluated within each matched element.
+       */
+      locator: LocatorQuery;
+    };
+/**
+ * Text filter value in `filter({ has_text, has_not_text })` (ADR 0085):
+ * either a string (matched as a case-insensitive substring after whitespace
+ * normalization) or a regular expression.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorText".
+ */
+export type LocatorText = string | LocatorRegex;
+/**
  * Whether a Run's results cover everything in its scope (ADRs 0005 and
  * 0029).
  *
@@ -2497,6 +2571,14 @@ export type ValueInvalidReason =
   | "value_not_json"
   | "value_schema";
 /**
+ * A kind of work the governor admits, each with its own floor and ceiling
+ * (ADR 0040).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "WorkKind".
+ */
+export type WorkKind = "http" | "browser_page" | "model_call";
+/**
  * Why a call is no verified delivery.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -3058,6 +3140,18 @@ export interface BorrowRequiresCdpDetails {
   browser: string;
 }
 /**
+ * What `browser_backend_unavailable` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "BrowserBackendUnavailableDetails".
+ */
+export interface BrowserBackendUnavailableDetails {
+  /**
+   * The Browser backend's name.
+   */
+  backend: string;
+}
+/**
  * How a browser process ended (ADR 0113).
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -3088,6 +3182,34 @@ export interface BrowserLaunchFailedDetails {
    * How it ended, when it exited before it was ready.
    */
   exit?: BrowserExit | null;
+}
+/**
+ * What `browser.launch` sends a Browser backend Plugin or SDK handler.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "BrowserLaunchParams".
+ */
+export interface BrowserLaunchParams {
+  /**
+   * The registered SDK handler's name; absent for a process Plugin.
+   */
+  handler?: string | null;
+  /**
+   * The Session ID requesting a browser.
+   */
+  sessionId: string;
+}
+/**
+ * What a Browser backend Plugin or SDK handler answers to `browser.launch`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "BrowserLaunchResult".
+ */
+export interface BrowserLaunchResult {
+  /**
+   * The CDP WebSocket URL of the supplied browser.
+   */
+  cdpURL: string;
 }
 /**
  * What `browser_needs_gui_session` details.
@@ -3906,6 +4028,54 @@ export interface CertsListed {
   pins: CertificatePin[];
 }
 /**
+ * What `challenge.solve` sends a Challenge solver Plugin or SDK handler.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ChallengeSolveParams".
+ */
+export interface ChallengeSolveParams {
+  /**
+   * The registered SDK handler's name; absent for a process Plugin.
+   */
+  handler?: string | null;
+  /**
+   * The challenge kind identifier.
+   */
+  kind: string;
+  /**
+   * The URL where the challenge appeared.
+   */
+  url: string;
+}
+/**
+ * What a Challenge solver Plugin or SDK handler answers to `challenge.solve`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ChallengeSolveResult".
+ */
+export interface ChallengeSolveResult {
+  /**
+   * Whether the challenge was solved.
+   */
+  solved: boolean;
+  /**
+   * Optional token produced by solving the challenge.
+   */
+  token?: string | null;
+}
+/**
+ * What `challenge_solver_unavailable` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ChallengeSolverUnavailableDetails".
+ */
+export interface ChallengeSolverUnavailableDetails {
+  /**
+   * The Challenge solver's name.
+   */
+  solver: string;
+}
+/**
  * A Checkpoint as the engine reports it (ADRs 0002, 0102 and 0116): a
  * consistent, self-contained copy of a Run's state, complete at its
  * location before it is reported, from which the Run resumes on this
@@ -4172,10 +4342,11 @@ export interface ClickParams {
 }
 /**
  * A locator (ADR 0085): what an action looks for on a page, resolved
- * again at each use, never a handle on an element. This tracer's locators
- * are CSS selectors. Whether it reaches inside a closed shadow root
- * depends on the browser (ADR 0121): a CSS selector reaches open roots
- * only today.
+ * again at each use, never a handle on an element. Carries a root CSS
+ * selector (matching inside open shadow roots) and an optional ordered
+ * chain of composition steps resolved in one page read. Whether it reaches
+ * inside a closed shadow root depends on the browser (ADR 0121): a CSS
+ * selector reaches open roots only today.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Locator".
@@ -4189,6 +4360,95 @@ export interface Locator {
    * A CSS selector, which also matches inside open shadow roots.
    */
   selector: string;
+  /**
+   * Ordered composition steps applied after matching `selector` (ADR 0085).
+   * Empty for a plain locator.
+   */
+  steps?: LocatorStep[];
+}
+/**
+ * A page-independent locator chain used inside composed steps (`filter.has`,
+ * `filter.has_not`, `and`, `or`, and nested `locator` steps; ADR 0085).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorQuery".
+ */
+export interface LocatorQuery {
+  /**
+   * A CSS selector, which also matches inside open shadow roots.
+   */
+  selector: string;
+  /**
+   * Ordered composition steps applied after matching `selector`.
+   */
+  steps?: LocatorStep[];
+}
+/**
+ * A regular expression used in a locator text filter (ADR 0085).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorRegex".
+ */
+export interface LocatorRegex {
+  /**
+   * Optional regular expression flags (such as `"i"`, `"m"`, `"s"`).
+   */
+  flags?: string | null;
+  /**
+   * Regular expression source.
+   */
+  pattern: string;
+}
+/**
+ * What `code.read` sends a Code source Plugin or SDK handler.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "CodeReadParams".
+ */
+export interface CodeReadParams {
+  /**
+   * Optional domain requesting the one-time code.
+   */
+  domain?: string | null;
+  /**
+   * The registered SDK handler's name; absent for a process Plugin.
+   */
+  handler?: string | null;
+  /**
+   * Optional extra filter metadata.
+   */
+  metadata?: {
+    [k: string]: string;
+  };
+  /**
+   * The code source name from `secrets.placeholders.<name>.code_source`.
+   */
+  source: string;
+}
+/**
+ * What a Code source Plugin or SDK handler answers to `code.read`.
+ * Its `Debug` redacts `code`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "CodeReadResult".
+ */
+export interface CodeReadResult {
+  /**
+   * The one-time code value; held as a zeroizing secret by the engine.
+   */
+  code: string;
+}
+/**
+ * What `code_source_unavailable` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "CodeSourceUnavailableDetails".
+ */
+export interface CodeSourceUnavailableDetails {
+  /**
+   * The Code source's name.
+   */
+  source: string;
 }
 /**
  * Every kind's concurrency.
@@ -5073,6 +5333,54 @@ export interface EnclosingCall {
   operation: string;
 }
 /**
+ * What `decision.decide` sends a Decision provider Plugin or SDK handler.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "DecisionDecideParams".
+ */
+export interface DecisionDecideParams {
+  /**
+   * The registered SDK handler's name; absent for a process Plugin.
+   */
+  handler?: string | null;
+  /**
+   * The candidate options to choose from.
+   */
+  options: string[];
+  /**
+   * The decision prompt.
+   */
+  prompt: string;
+}
+/**
+ * What a Decision provider Plugin or SDK handler answers to `decision.decide`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "DecisionDecideResult".
+ */
+export interface DecisionDecideResult {
+  /**
+   * The chosen option.
+   */
+  choice: string;
+  /**
+   * Optional explanation of the choice.
+   */
+  reason?: string | null;
+}
+/**
+ * What `decision_provider_unavailable` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "DecisionProviderUnavailableDetails".
+ */
+export interface DecisionProviderUnavailableDetails {
+  /**
+   * The Decision provider's name.
+   */
+  provider: string;
+}
+/**
  * What `detach_unsupported`'s details hold.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -5209,6 +5517,27 @@ export interface DomainCookieExpiry {
    * The earliest persistent cookie expiry held for this domain.
    */
   earliestExpiry: PointInTime;
+}
+/**
+ * What `domain_not_allowed` details (ADRs 0056 and 0092; tickets #745 and #746).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "DomainNotAllowedDetails".
+ */
+export interface DomainNotAllowedDetails {
+  /**
+   * The registrable domains allowed by the Session's source.
+   */
+  allowed: string[];
+  /**
+   * The registrable domain that was outside the Session source's allowed `domains`.
+   */
+  domain: string;
+  /**
+   * The `session.source` kind that bound the Session (`running_browser`,
+   * `cdp_url`, `profile_directory`, etc.).
+   */
+  source: string;
 }
 /**
  * A download the engine checks against its digest.
@@ -6693,6 +7022,22 @@ export interface HumanPause {
    * The condition that ends it by itself, as text.
    */
   until?: string | null;
+}
+/**
+ * What `human_pause_declined` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "HumanPauseDeclinedDetails".
+ */
+export interface HumanPauseDeclinedDetails {
+  /**
+   * The note the person gave when declining.
+   */
+  note?: string | null;
+  /**
+   * Who declined the pause, when known.
+   */
+  person?: string | null;
 }
 /**
  * What `page.pause` answers once its condition holds or a person answers
@@ -8229,6 +8574,46 @@ export interface ModelAllowance {
   value: number;
 }
 /**
+ * What `model.complete` sends a Model provider Plugin or SDK handler.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ModelCompleteParams".
+ */
+export interface ModelCompleteParams {
+  /**
+   * The registered SDK handler's name; absent for a process Plugin.
+   */
+  handler?: string | null;
+  /**
+   * The model name within this provider (the `<model>` part of `<provider>/<model>`).
+   */
+  model: string;
+  /**
+   * The prompt text for the model call.
+   */
+  prompt: string;
+}
+/**
+ * What a Model provider Plugin or SDK handler answers to `model.complete`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ModelCompleteResult".
+ */
+export interface ModelCompleteResult {
+  /**
+   * Input token count, when reported.
+   */
+  inputTokens?: number | null;
+  /**
+   * Output token count, when reported.
+   */
+  outputTokens?: number | null;
+  /**
+   * The generated response text.
+   */
+  text: string;
+}
+/**
  * What model calls used, and its price (ADR 0101).
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -9058,6 +9443,24 @@ export interface NotificationHandlerFailedDetails {
    * The event ID of the Notification that was being sent.
    */
   eventId: string;
+  /**
+   * The exception's message when an SDK handler raised.
+   */
+  exceptionMessage?: string | null;
+  /**
+   * The stack trace frames in the program's code; empty from Rust.
+   */
+  exceptionStack?: string | null;
+  /**
+   * The exception's type name when an SDK handler raised; `BoxError` or
+   * `panic` from Rust (ADR 0109).
+   */
+  exceptionType?: string | null;
+  /**
+   * The SDK handler's name when an SDK handler failed; absent for a
+   * process Plugin.
+   */
+  handler?: string | null;
 }
 /**
  * A `webhook` channel's delivery: the Standard Webhooks envelope around
@@ -9105,6 +9508,11 @@ export interface NotificationSendParams {
    * The event ID, the channel's idempotency key.
    */
   eventId: string;
+  /**
+   * The registered SDK handler's name when routed to a Client's SDK
+   * handler; absent for a process Plugin.
+   */
+  handler?: string | null;
   /**
    * Where the Run or Schedule is shown, if anywhere.
    */
@@ -10354,6 +10762,31 @@ export interface PluginDigestMismatchDetails {
   name: string;
 }
 /**
+ * Shared detail payload for a Plugin kind's `<kind>_handler_failed` Error
+ * code when an SDK handler raises a non-`GoodfetchError` (ADR 0104).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginHandlerFailedDetails".
+ */
+export interface PluginHandlerFailedDetails {
+  /**
+   * The exception's message.
+   */
+  exceptionMessage?: string | null;
+  /**
+   * The stack trace frames in the program's code; empty from Rust.
+   */
+  exceptionStack?: string | null;
+  /**
+   * The exception's type name (`BoxError` or `panic` from Rust, ADR 0109).
+   */
+  exceptionType?: string | null;
+  /**
+   * The registered SDK handler's name.
+   */
+  handler: string;
+}
+/**
  * The Plugin index document (`plugin-index/index.json`, ADRs 0033, 0052
  * and 0066): no `major.minor` format version, carrying only its monotonic
  * freshness `version`, signing and expiry timestamps, listed Plugins and
@@ -11291,6 +11724,53 @@ export interface ProtocolVersionUnsupportedDetails {
   handover?: boolean;
 }
 /**
+ * What `proxy.acquire` sends a Proxy provider Plugin or SDK handler
+ * (ADRs 0021, 0104 and 0129; issue 1354): `{ session_id, domain, replacing }`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ProxyAcquireParams".
+ */
+export interface ProxyAcquireParams {
+  /**
+   * The target domain, when known before opening the Session.
+   */
+  domain?: string | null;
+  /**
+   * The registered SDK handler's name; absent for a process Plugin.
+   */
+  handler?: string | null;
+  /**
+   * The proxy server URL being replaced on escalation, if any.
+   */
+  replacing?: string | null;
+  /**
+   * The Session ID receiving the proxy.
+   */
+  sessionId: string;
+}
+/**
+ * What a Proxy provider Plugin or SDK handler answers to `proxy.acquire`:
+ * `{ server, username?, password? }`. Its `Debug` redacts `password`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ProxyAcquireResult".
+ */
+export interface ProxyAcquireResult {
+  /**
+   * Optional proxy password; held as a zeroizing secret by the engine and
+   * never logged.
+   */
+  password?: string | null;
+  /**
+   * The proxy server URL (`http://`, `socks5://`, or `socks5h://`).
+   */
+  server: string;
+  /**
+   * Optional proxy username.
+   */
+  username?: string | null;
+}
+/**
  * What `proxy_auth_failed` details.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -11755,6 +12235,18 @@ export interface RequestSeed {
    * 0004); 0 by default.
    */
   priority?: number;
+  /**
+   * Extra request headers whose values hold Secret placeholders (ADRs 0092
+   * and 0104): resolved last at interception step 7, checked against the
+   * request's URL on every hop that keeps them, and never exposed to Hooks,
+   * routes, logs or a program's Fetch backend. `Authorization` is allowed
+   * here only when its whole value is a Secret placeholder, optionally
+   * after an auth scheme such as `Bearer `, and is dropped on every
+   * cross-origin hop (ADR 0118).
+   */
+  secretHeaders?: {
+    [k: string]: SecretHeader;
+  };
   /**
    * Its URL.
    */
@@ -13734,6 +14226,70 @@ export interface ScrollCollected {
   rows: unknown[];
 }
 /**
+ * One search hit returned by a Search provider.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SearchHit".
+ */
+export interface SearchHit {
+  /**
+   * Optional snippet.
+   */
+  snippet?: string | null;
+  /**
+   * Optional title.
+   */
+  title?: string | null;
+  /**
+   * The hit's URL.
+   */
+  url: string;
+}
+/**
+ * What `search_provider_unavailable` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SearchProviderUnavailableDetails".
+ */
+export interface SearchProviderUnavailableDetails {
+  /**
+   * The Search provider's name.
+   */
+  provider: string;
+}
+/**
+ * What `search.query` sends a Search provider Plugin or SDK handler.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SearchQueryParams".
+ */
+export interface SearchQueryParams {
+  /**
+   * The registered SDK handler's name; absent for a process Plugin.
+   */
+  handler?: string | null;
+  /**
+   * Optional maximum number of hits requested.
+   */
+  limit?: number | null;
+  /**
+   * The search query text.
+   */
+  query: string;
+}
+/**
+ * What a Search provider Plugin or SDK handler answers to `search.query`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SearchQueryResult".
+ */
+export interface SearchQueryResult {
+  /**
+   * The ordered search hits.
+   */
+  results: SearchHit[];
+}
+/**
  * What `secret_domain_not_allowed` details.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -13811,6 +14367,11 @@ export interface SecretProviderNotSharedDetails {
  * via the `definition` "SecretResolveParams".
  */
 export interface SecretResolveParams {
+  /**
+   * The registered SDK handler's name when routed to a Client's SDK
+   * handler; absent for a process Plugin.
+   */
+  handler?: string | null;
   /**
    * The Secret reference to resolve (`plugin:<scheme>:<rest>`).
    */
@@ -14110,6 +14671,22 @@ export interface SessionLoginHandleParams {
  * via the `definition` "SessionLoginHandled".
  */
 export interface SessionLoginHandled {}
+/**
+ * What `session_not_savable` details (ADR 0092; ticket #737).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionNotSavableDetails".
+ */
+export interface SessionNotSavableDetails {
+  /**
+   * The import kind that works instead (e.g. `state_file` or `installed_browser`).
+   */
+  alternative: string;
+  /**
+   * The Session source kind that cannot be saved directly.
+   */
+  source: string;
+}
 /**
  * What `session.on` answers when its Session goes, closed or with its
  * Run.
@@ -15019,6 +15596,36 @@ export interface WaitForUrlParams {
    * absent. A change within the document waits for none.
    */
   waitUntil?: LoadState | null;
+}
+/**
+ * Payload of `governor.waiting_for_admission` (ADR 0040, FQ107): emitted when
+ * a page-opening call waits on the Resource governor's admission under load so
+ * Clients can distinguish governor throttling from a hang.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "WaitingForAdmission".
+ */
+export interface WaitingForAdmission {
+  /**
+   * Admissions of `work_kind` currently in use across the engine.
+   */
+  inUse: number;
+  /**
+   * The Resource governor's current pressure level, once sampled.
+   */
+  level?: GovernorLevel | null;
+  /**
+   * What holds the governor above `normal`, if any.
+   */
+  pressureSource?: PressureSource | null;
+  /**
+   * Current admission target for `work_kind`.
+   */
+  target: number;
+  /**
+   * The kind of work waiting for admission (such as `browser_page`).
+   */
+  workKind: WorkKind;
 }
 /**
  * What `needs_you.deny_wall_domain` answers.

@@ -958,6 +958,7 @@ impl Sessions {
         let settings = self
             .session_settings_for(&run, &params.settings, context)
             .await?;
+        let page_check = Declared::of(&run.identity, &settings)?.map(Arc::new);
         let browser_family = BrowserFamily::of(named.as_ref().map(|n| &n.source));
         let (identity, mut emulation) =
             session_plans(&settings, &run.identity, named.as_ref(), context)?;
@@ -1095,7 +1096,6 @@ impl Sessions {
                     last: carried.clone(),
                 }))
             });
-            let page_check = Declared::of(&run.identity, &settings)?.map(Arc::new);
             let open = Arc::new(Session {
                 pages: HeldPages::owned(owner.state_owner()),
                 owner,
@@ -1342,6 +1342,7 @@ impl Sessions {
             source_of(borrowed),
             borrowed.map_or("launched", |target| target.source_kind),
         )?;
+        let page_check = Declared::of(&run.identity, own)?.map(Arc::new);
         let signing = open_signing(run, identity.signing.as_ref(), context).await?;
         let seed = match source.saved_identity() {
             Some(saved) => saved.identity_seed,
@@ -1471,7 +1472,6 @@ impl Sessions {
                 None => None,
             }
         };
-        let page_check = Declared::of(&run.identity, own)?.map(Arc::new);
         let held = Arc::new(Session {
             pages: HeldPages::owned(owner.state_owner()),
             owner,
@@ -1649,6 +1649,7 @@ impl Sessions {
 
         let settings = own_settings(&Map::new(), &run, context)?;
         no_certificate_exception_on(&run, &settings, Source::Borrowed, "client_browser")?;
+        let page_check = Declared::of(&run.identity, &settings)?.map(Arc::new);
         let owner = run.identity.owner().child();
         let (position, session, life, open) = {
             let mut state = self.state.lock().await;
@@ -1685,7 +1686,6 @@ impl Sessions {
                 Some((&self.approvals, context)),
                 (None, None, &SessionEmulation::borrowed()),
             );
-            let page_check = Declared::of(&run.identity, &settings)?.map(Arc::new);
             let open = Arc::new(Session {
                 owner,
                 pages: HeldPages::default(),

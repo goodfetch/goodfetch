@@ -7,7 +7,29 @@ use goodfetch_protocol::page::PageResponse;
 use rstest::rstest;
 
 use super::rules::{HeaderMarker, RULES, Source};
-use super::{Detector, Document, Response, classify, markers};
+use super::{Classification, Detector, classify_headers, markers};
+
+/// What `classify` reads of a response in unit tests.
+struct Response<'a> {
+    status: u16,
+    headers: &'a [(&'a str, &'a str)],
+    party: Party,
+}
+
+/// What `classify` reads of the document a response carries in unit tests.
+struct Document<'a> {
+    markup: &'a str,
+}
+
+/// Helper calling `classify_headers` with slice headers for unit tests.
+fn classify(response: &Response<'_>, document: &Document<'_>) -> Option<Classification> {
+    classify_headers(
+        response.status,
+        || response.headers.iter().copied(),
+        response.party,
+        document.markup,
+    )
+}
 
 /// The headers the corpus's interstitial is served with.
 const INTERSTITIAL_HEADERS: &[(&str, &str)] =

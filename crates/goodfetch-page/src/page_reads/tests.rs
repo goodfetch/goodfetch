@@ -566,16 +566,25 @@ fn out_of_process_frames_each_hold_their_own_world_and_drop_independently() {
         let detach = detached_from_target(replay::SESSION, "oopif-second");
         harness.deliver(detach, &mut page_events).await;
         assert_eq!(
-            driver.worlds().guard("oopif-second", "frame-second").0,
-            None
+            driver
+                .worlds()
+                .get_or_create_guard("oopif-second", "frame-second", || async { Err(()) })
+                .await,
+            Err(())
         );
         assert_eq!(
-            driver.worlds().guard(replay::SESSION, replay::FRAME).0,
-            Some(1)
+            driver
+                .worlds()
+                .get_or_create_guard(replay::SESSION, replay::FRAME, || async { Err(()) })
+                .await,
+            Ok((1, false))
         );
         assert_eq!(
-            driver.worlds().guard("oopif-first", "frame-first").0,
-            Some(4)
+            driver
+                .worlds()
+                .get_or_create_guard("oopif-first", "frame-first", || async { Err(()) })
+                .await,
+            Ok((4, false))
         );
 
         drop((
@@ -635,10 +644,19 @@ fn in_process_subframe_detach_drops_only_that_subframes_world() {
                 .is_some()
         );
 
-        assert_eq!(driver.worlds().guard(replay::SESSION, "subframe-1").0, None);
         assert_eq!(
-            driver.worlds().guard(replay::SESSION, replay::FRAME).0,
-            Some(1)
+            driver
+                .worlds()
+                .get_or_create_guard(replay::SESSION, "subframe-1", || async { Err(()) })
+                .await,
+            Err(())
+        );
+        assert_eq!(
+            driver
+                .worlds()
+                .get_or_create_guard(replay::SESSION, replay::FRAME, || async { Err(()) })
+                .await,
+            Ok((1, false))
         );
         // Main frame read still reuses context 1 with no new world creation.
         assert_eq!(
@@ -702,8 +720,12 @@ fn context_gone_reuses_concurrently_refreshed_world_without_recreating() {
                             // Concurrent reader navigated and cached context 42 before
                             // this read's `ContextGone` reply is processed.
                             worlds.frame_navigated(replay::SESSION, replay::FRAME);
-                            let (_, generation) = worlds.guard(replay::SESSION, replay::FRAME);
-                            worlds.keep_guard(replay::SESSION, replay::FRAME, 42, generation);
+                            let seeded = worlds
+                                .get_or_create_guard(replay::SESSION, replay::FRAME, || async {
+                                    Ok::<_, ()>(42)
+                                })
+                                .await;
+                            assert_eq!(seeded, Ok((42, false)));
                             refreshed = true;
                         }
                         let reply = browser.handle(&command);
@@ -726,8 +748,11 @@ fn context_gone_reuses_concurrently_refreshed_world_without_recreating() {
         assert_eq!(cdp.work().read(Row::PageReadDocumentWorlds), 1);
         assert_eq!(cdp.work().read(Row::PageReadWorldCreations), 0);
         assert_eq!(
-            driver.worlds().guard(replay::SESSION, replay::FRAME).0,
-            Some(42)
+            driver
+                .worlds()
+                .get_or_create_guard(replay::SESSION, replay::FRAME, || async { Err(()) })
+                .await,
+            Ok((42, false))
         );
 
         drop((reads, cdp, driver, played));
@@ -772,8 +797,11 @@ fn context_gone_on_retry_forgets_newly_created_world() {
         .expect_err("retry ContextGone should propagate");
         assert!(err.context_gone());
         assert_eq!(
-            driver.worlds().guard(replay::SESSION, replay::FRAME).0,
-            None,
+            driver
+                .worlds()
+                .get_or_create_guard(replay::SESSION, replay::FRAME, || async { Err(()) })
+                .await,
+            Err(()),
             "dead retry context must not remain cached in PageWorlds"
         );
 

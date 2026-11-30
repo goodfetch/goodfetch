@@ -3,10 +3,12 @@
 //! through the page's hiding sheets ([`Sheets`]), one per document, into
 //! which the Consent prompt runner writes its own rules too.
 //! Each frame of a page gets its rules in every new document: when the
-//! frame commits a document, and again at its `DOMContentLoaded` and its
-//! `load`, the guard's isolated world reads the document's URL and the
-//! classes and IDs its elements hold, and the sheet is written with the
-//! rules they key (`goodfetch_clean_up_rules::hiding`). When the guard
+//! frame commits a document its sheet is reset and held until the Consent
+//! prompt runner settles, and at `DOMContentLoaded` and `load` the guard's
+//! isolated world reads the document's URL and the classes and IDs its
+//! elements hold and writes the sheet with the rules they key
+//! (`goodfetch_clean_up_rules::hiding`), skipping the rewrite when `load`
+//! sees the same URL, classes, IDs and lifted set. When the guard
 //! finds an action's target not visible because a rule hid it, that rule
 //! is lifted for the whole Session, its pages' sheets are written again
 //! without it, and Provenance records it; this is never Drift (ADR 0009).
@@ -191,6 +193,9 @@ enum WriteResult {
     /// Document's URL, classes, IDs, and Session lifted version matched the
     /// last refresh: no rule lookup and no sheet write were needed.
     Unchanged,
+    /// A newer `FrameNavigated` superseded this refresh before its sheet was
+    /// written: discard its result without touching per-frame state.
+    Stale,
     /// No cosmetic rules apply to this document (e.g. non-HTTP(S) URL).
     Cleared,
     /// Sheet written with `rules` for `collected`.
@@ -204,6 +209,11 @@ enum WriteResult {
 #[derive(Default)]
 struct FramesState {
     by_frame: BTreeMap<FrameId, FrameRules>,
+    /// Order number of the latest `FrameNavigated` per frame; refreshes begun
+    /// before that navigation (`order < floor`) belong to the prior document
+    /// and must neither write into the new document's sheet nor populate
+    /// `by_frame`.
+    navigated_order: BTreeMap<FrameId, u64>,
     main_applied: Option<AppliedSnapshot>,
 }
 
@@ -418,7 +428,9 @@ impl PageHiding {
     /// Resets per-document hiding state when `frame` commits a new document.
     async fn navigated(&self, frame: &FrameId, loader: &str) {
         self.sheets.navigated(self.driver.session(), frame, loader);
+        let order = self.refreshes.fetch_add(1, Ordering::AcqRel);
         let mut frames = self.frames.lock().await;
+        frames.navigated_order.insert(frame.clone(), order);
         frames.by_frame.remove(frame);
         if frame == self.driver.main_frame() {
             frames.main_applied = None;
@@ -435,14 +447,18 @@ impl PageHiding {
         let written = self.write(frame, &lifted, lifted_version, order).await;
         let mut frames = self.frames.lock().await;
         if frames
-            .by_frame
+            .navigated_order
             .get(frame)
-            .is_some_and(|existing| existing.order > order)
+            .is_some_and(|&floor| order < floor)
+            || frames
+                .by_frame
+                .get(frame)
+                .is_some_and(|existing| existing.order > order)
         {
             return;
         }
         match written {
-            Ok(WriteResult::Unchanged) => return,
+            Ok(WriteResult::Unchanged | WriteResult::Stale) => return,
             Ok(WriteResult::Written { collected, rules }) => {
                 frames.by_frame.insert(
                     frame.clone(),
@@ -504,6 +520,13 @@ impl PageHiding {
         };
         let cached_rules = {
             let frames = self.frames.lock().await;
+            if frames
+                .navigated_order
+                .get(frame)
+                .is_some_and(|&floor| order < floor)
+            {
+                return Ok(WriteResult::Stale);
+            }
             match frames.by_frame.get(frame) {
                 Some(existing) if existing.collected == collected => {
                     if existing.lifted_version == lifted_version {
@@ -785,7 +808,7 @@ mod tests {
         sheet_writes: &mut usize,
     ) -> (Hiding, Arc<Sheets>, PageId, SessionId) {
         let lists = Arc::new(FilterLists::compile(&ListTexts {
-            ads: "example.test##.ad\nexample.test##.banner\n",
+            ads: "example.test##.ad\nexample.test##.banner\nother.test##.banner\n",
             trackers: "",
             annoyances: "",
             unbreak: "",
@@ -1005,6 +1028,172 @@ mod tests {
                     "unchanged load must not rewrite stylesheet: {after_load:?}"
                 );
                 assert_eq!((world_creations, sheet_writes), (1, 1));
+
+                drop((hiding, sheets, driver, played, live));
+            });
+        });
+    }
+
+    fn frame_navigated_event(loader: &str) -> Value {
+        json!({
+            "method": "Page.frameNavigated",
+            "sessionId": replay::SESSION,
+            "params": {
+                "frame": {
+                    "id": replay::FRAME,
+                    "loaderId": loader,
+                    "url": "https://example.test/page",
+                    "domainAndRegistry": "example.test",
+                    "securityOrigin": "https://example.test",
+                    "mimeType": "text/html",
+                    "secureContextType": "Secure",
+                    "crossOriginIsolatedContextType": "NotIsolated",
+                    "gatedAPIFeatures": []
+                },
+                "type": "Navigation"
+            }
+        })
+    }
+
+    fn lifecycle_event(loader: &str, name: &str) -> Value {
+        json!({
+            "method": "Page.lifecycleEvent",
+            "sessionId": replay::SESSION,
+            "params": {
+                "frameId": replay::FRAME,
+                "loaderId": loader,
+                "name": name,
+                "timestamp": 1.0
+            }
+        })
+    }
+
+    fn collect_answer(command: &Value, url: &str) -> Value {
+        replay::answer(
+            command,
+            json!({
+                "result": {
+                    "type": "object",
+                    "value": {
+                        "url": url,
+                        "classes": ["ad", "banner"],
+                        "ids": []
+                    }
+                }
+            }),
+        )
+    }
+
+    async fn wait_applied(hiding: &Hiding, expected: &[&str]) {
+        loop {
+            let applied = hiding.applied().await;
+            if applied.len() == expected.len()
+                && applied
+                    .iter()
+                    .zip(expected)
+                    .all(|(actual, want)| actual == want)
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A `FrameNavigated` arriving while Document 1's refresh is still in
+    /// flight must prevent Document 1's stale result from repopulating
+    /// per-frame rules, so Document 2's `DOMContentLoaded` with identical
+    /// `(url, classes, ids)` still writes Document 2's hiding stylesheet
+    /// (#3240).
+    #[test]
+    fn in_flight_pre_navigation_refresh_does_not_suppress_reloaded_document_sheet() {
+        let env = TestEnv::new();
+        runtime().block_on(async {
+            let (live, run_served) = LiveRun::start(&env).await;
+            let (driver, mut played, page_served) = played_page();
+
+            let ((), (), ()) = tokio::join!(run_served, page_served, async move {
+                let mut sheet_writes = 0;
+                let (hiding, sheets, _page_id, _session_id) =
+                    start_hiding_fixture(&live, &driver, &mut played, &mut sheet_writes).await;
+                let limit = std::time::Duration::from_secs(2);
+
+                // 1. Document 1 finishes DOMContentLoaded on other.test -> applied is [".banner"].
+                played
+                    .send(&[lifecycle_event("loader-1", "DOMContentLoaded")])
+                    .await;
+                tokio::time::timeout(limit, async {
+                    while sheet_writes < 1 {
+                        let cmd = played.command().await;
+                        let reply = if cmd["method"] == json!("Runtime.callFunctionOn") {
+                            collect_answer(&cmd, "https://other.test/page")
+                        } else {
+                            answer_cdp(&cmd, &mut sheet_writes)
+                        };
+                        played.send(&[reply]).await;
+                    }
+                    wait_applied(&hiding, &[".banner"]).await;
+                })
+                .await
+                .expect("step 1: doc 1 DCL completed");
+
+                // 2. Document 1's `load` refresh reads example.test, queuing a
+                //    changed CSS.setStyleSheetText which we hold in flight.
+                played.send(&[lifecycle_event("loader-1", "load")]).await;
+                let held_sheet_write = tokio::time::timeout(limit, async {
+                    let collect_cmd = played.command().await;
+                    assert_eq!(collect_cmd["method"], json!("Runtime.callFunctionOn"));
+                    played
+                        .send(&[collect_answer(&collect_cmd, "https://example.test/page")])
+                        .await;
+                    let held = played.command().await;
+                    assert_eq!(held["method"], json!("CSS.setStyleSheetText"));
+                    held
+                })
+                .await
+                .expect("step 2: doc 1 load reached CSS.setStyleSheetText");
+
+                // 3. Document 2 commits while Document 1's sheet write is still in flight.
+                played.send(&[frame_navigated_event("loader-2")]).await;
+                tokio::time::timeout(limit, wait_applied(&hiding, &[]))
+                    .await
+                    .expect("step 3: doc 2 navigated cleared applied");
+
+                // 4. Document 1's held CSS.setStyleSheetText now completes.
+                let reply = answer_cdp(&held_sheet_write, &mut sheet_writes);
+                played.send(&[reply]).await;
+                assert_eq!(sheet_writes, 2);
+
+                // 5. Document 2's DOMContentLoaded with identical (url, classes, ids)
+                //    must still create & write its stylesheet and report `[".ad", ".banner"]`.
+                tokio::time::timeout(
+                    limit,
+                    sheets.release(driver.session(), driver.main_frame(), Some("loader-2")),
+                )
+                .await
+                .expect("step 5a: release doc 2 timed out")
+                .expect("release doc 2");
+                assert!(
+                    hiding.applied().await.is_empty(),
+                    "stale pre-navigation refresh must not repopulate applied rules"
+                );
+                played
+                    .send(&[lifecycle_event("loader-2", "DOMContentLoaded")])
+                    .await;
+                tokio::time::timeout(limit, async {
+                    while sheet_writes < 3 {
+                        let cmd = played.command().await;
+                        let reply = if cmd["method"] == json!("Runtime.callFunctionOn") {
+                            collect_answer(&cmd, "https://example.test/page")
+                        } else {
+                            answer_cdp(&cmd, &mut sheet_writes)
+                        };
+                        played.send(&[reply]).await;
+                    }
+                    wait_applied(&hiding, &[".ad", ".banner"]).await;
+                })
+                .await
+                .expect("step 5b: doc 2 DCL wrote hiding sheet");
+                assert_eq!(sheet_writes, 3);
 
                 drop((hiding, sheets, driver, played, live));
             });

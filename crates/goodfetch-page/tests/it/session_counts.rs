@@ -687,6 +687,7 @@ fn each_navigation_creates_at_most_one_guard_world_across_consent_and_detection(
         None,
     );
 
+    assert_eq!(navigations, 3);
     let methods = logged_methods(home.path()).expect("the command log was written");
     let total_world_creations = u64::try_from(
         methods
@@ -695,10 +696,14 @@ fn each_navigation_creates_at_most_one_guard_world_across_consent_and_detection(
             .count(),
     )
     .expect("invariant: a few world creations");
-    let guard_world_creations = total_world_creations.saturating_sub(isolated_world_creations);
     assert!(
-        guard_world_creations <= navigations,
-        "expected at most 1 guard world creation per navigation ({navigations}), got {guard_world_creations} (total={total_world_creations}, page_functions={isolated_world_creations})"
+        total_world_creations >= isolated_world_creations,
+        "command log recorded fewer Page.createIsolatedWorld calls ({total_world_creations}) than isolated page-function world creations ({isolated_world_creations})"
+    );
+    let guard_world_creations = total_world_creations - isolated_world_creations;
+    assert_eq!(
+        guard_world_creations, navigations,
+        "expected 1 guard world creation per navigation ({navigations}), got {guard_world_creations} (total={total_world_creations}, page_functions={isolated_world_creations})"
     );
 }
 

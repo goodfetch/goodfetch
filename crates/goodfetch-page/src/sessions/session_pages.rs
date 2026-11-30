@@ -798,11 +798,12 @@ impl Sessions {
         let Some(session) = self.index.session(&page.session) else {
             return Err(page_closed(page_id));
         };
+        let page_check = session.checking(value.page_check())?;
         let next = next_page_id(&mut state);
         let owner = page.owner.for_request(&next);
         let renamed = OpenPage {
             owner: owner.clone(),
-            page_check: session.checking(value.page_check())?,
+            page_check,
             ..page.clone()
         };
         if !self.index.renamed(page_id, next.clone(), renamed) {

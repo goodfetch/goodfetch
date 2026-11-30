@@ -26,24 +26,6 @@ use goodfetch_protocol::page::PageResponse;
 
 use rules::{HeaderMarker, RULES, Rule};
 
-/// What `classify` reads of a response.
-#[cfg(test)]
-pub(crate) struct Response<'a> {
-    /// Its HTTP status.
-    pub(crate) status: u16,
-    /// Its headers, each `(name, value)`, as received.
-    pub(crate) headers: &'a [(&'a str, &'a str)],
-    /// Who answered it: the site, or the proxy itself.
-    pub(crate) party: Party,
-}
-
-/// What `classify` reads of the document a response carries.
-#[cfg(test)]
-pub(crate) struct Document<'a> {
-    /// Its markup: a response's body, or a page's serialized document.
-    pub(crate) markup: &'a str,
-}
-
 /// A Block cause with the evidence that gave it.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Classification {
@@ -145,18 +127,6 @@ pub(crate) fn markers(status: u16) -> &'static [&'static str] {
     table
         .binary_search_by_key(&status, |(code, _)| *code)
         .map_or(&[], |index| &table[index].1)
-}
-
-/// The Block cause of a response with `document`, if a rule decides one;
-/// none for the proxy's own answer.
-#[cfg(test)]
-pub(crate) fn classify(response: &Response<'_>, document: &Document<'_>) -> Option<Classification> {
-    classify_headers(
-        response.status,
-        || response.headers.iter().copied(),
-        response.party,
-        document.markup,
-    )
 }
 
 /// Classifies a response by iterating headers lazily without allocating an

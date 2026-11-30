@@ -93,8 +93,8 @@ use goodfetch_engine::{
 };
 use goodfetch_page::blocks::{Block, BlockClassifier};
 use goodfetch_page::page_value::{
-    BrowserPages, HandlerPages, HeldPlace, Observer, OwnFetch, PageValue, PooledSession,
-    ReleaseOptions, SparePageMode,
+    BrowserPages, EngineFetch, FetchedBody, HandlerPages, HeldPlace, Observer, OwnFetch, PageValue,
+    PooledSession, ReleaseOptions, SparePageMode,
 };
 use goodfetch_page::{Launcher, Party};
 use goodfetch_protocol::catalog::{
@@ -386,6 +386,8 @@ pub(crate) struct Counted {
     pub(crate) pages_opened: u64,
     /// The pool pages released back to their Session (`BrowserPages::release`).
     pub(crate) pages_released: u64,
+    /// The browser-fetch HTTP hops measured after a Session's first hop (C7; #3266).
+    pub(crate) hops: u64,
     /// The Sessions the program opened its pages in, each once.
     pub(crate) sessions_opened: u64,
     /// The requests the browser paused, each once.
@@ -571,6 +573,8 @@ struct Request {
     url: String,
     network_id: String,
     kind: &'static str,
+    /// Whether this request belongs to a hidden browser-fetch hop page.
+    hidden: bool,
     /// Whether its response was paused.
     responded: bool,
     /// Whether it was failed.
@@ -593,6 +597,7 @@ impl Requests {
         url: &str,
         kind: &'static str,
         document: &str,
+        hidden: bool,
         units: &Units,
     ) -> Vec<Value> {
         self.next += 1;
@@ -650,6 +655,7 @@ impl Requests {
                 url: url.to_owned(),
                 network_id,
                 kind,
+                hidden,
                 responded: false,
                 failed: false,
             },
@@ -678,7 +684,15 @@ impl Requests {
             {
                 request.responded = true;
                 units.paused.fetch_add(1, Ordering::Relaxed);
-                let (status, headers) = if request.kind == "Document" {
+                let (status, headers) = if request.hidden {
+                    (
+                        200,
+                        json!([
+                            { "name": "Content-Type", "value": "text/html" },
+                            { "name": "Content-Length", "value": "12" },
+                        ]),
+                    )
+                } else if request.kind == "Document" {
                     (
                         304,
                         json!([{ "name": "Content-Type", "value": "text/html" }]),
@@ -720,6 +734,46 @@ impl Requests {
                     },
                 })]
             }
+            "Fetch.continueResponse" if request.hidden => {
+                let url = request.url.clone();
+                let network_id = request.network_id.clone();
+                vec![
+                    json!({
+                        "method": "Network.responseReceived",
+                        "sessionId": SESSION,
+                        "params": {
+                            "requestId": network_id,
+                            "loaderId": url,
+                            "timestamp": 0.0,
+                            "type": "Document",
+                            "response": {
+                                "url": url,
+                                "status": 200,
+                                "statusText": "OK",
+                                "headers": { "Content-Type": "text/plain" },
+                                "mimeType": "text/plain",
+                                "charset": "utf-8",
+                                "connectionReused": false,
+                                "connectionId": 1,
+                                "encodedDataLength": 12,
+                                "securityState": "insecure",
+                                "fromDiskCache": false,
+                                "fromServiceWorker": false,
+                            },
+                            "frameId": FRAME,
+                        },
+                    }),
+                    json!({
+                        "method": "Network.loadingFinished",
+                        "sessionId": SESSION,
+                        "params": {
+                            "requestId": network_id,
+                            "timestamp": 0.0,
+                            "encodedDataLength": 12.0,
+                        },
+                    }),
+                ]
+            }
             "Fetch.continueResponse" if request.kind == "Document" => {
                 let url = request.url.clone();
                 let mut events = navigated(&url, &request.network_id);
@@ -741,7 +795,7 @@ impl Requests {
                     .expect("invariant: a navigation loads");
                 let load = events.split_off(at);
                 for (sub_url, kind) in subresources {
-                    events.extend(self.pause(sub_url, kind, &url, units));
+                    events.extend(self.pause(sub_url, kind, &url, false, units));
                 }
                 events.extend(load);
                 events
@@ -1044,13 +1098,19 @@ fn called(params: &Value, document: &str) -> (Value, Vec<Value>) {
 /// The events the browser sends once it answered `method` with `params`,
 /// past [`answered`]'s: a navigation's document pauses as it leaves, and each
 /// answer to a paused request moves that request on.
-fn moved_on(method: &str, params: &Value, requests: &mut Requests, units: &Units) -> Vec<Value> {
+fn moved_on(
+    method: &str,
+    params: &Value,
+    hidden: bool,
+    requests: &mut Requests,
+    units: &Units,
+) -> Vec<Value> {
     if method == "Page.navigate" {
         let url = params["url"].as_str().unwrap_or_default();
         if url.starts_with(BUILDS_OWN) || url == "about:blank" {
             return Vec::new();
         }
-        return requests.pause(url, "Document", url, units);
+        return requests.pause(url, "Document", url, hidden, units);
     }
     if method == "Fetch.continueRequest" {
         units.continued.fetch_add(1, Ordering::Relaxed);
@@ -1244,6 +1304,10 @@ struct Attachments {
     background_next: bool,
     /// The background pages' sessions.
     background: BTreeSet<String>,
+    /// Whether the target created last opened hidden (engine hop page).
+    hidden_next: bool,
+    /// The hidden engine hop pages' sessions.
+    hidden: BTreeSet<String>,
 }
 
 impl Attachments {
@@ -1257,6 +1321,9 @@ impl Attachments {
             .clone();
         if self.background_next {
             self.background.insert(session.clone());
+        }
+        if self.hidden_next {
+            self.hidden.insert(session.clone());
         }
         session
     }
@@ -1389,16 +1456,22 @@ async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>) {
             // Session's.
             if method == "Target.createTarget" {
                 let background = command["params"]["background"] == json!(true);
+                let hidden = command["params"]["hidden"] == json!(true);
                 attachments.background_next = background;
-                if !background {
+                attachments.hidden_next = hidden;
+                if !background && !hidden {
                     counts.pages.fetch_add(1, Ordering::Relaxed);
                 }
             }
             let on_background = command["sessionId"]
                 .as_str()
                 .is_some_and(|session| attachments.background.contains(session));
+            let on_hidden = command["sessionId"]
+                .as_str()
+                .is_some_and(|session| attachments.hidden.contains(session));
             if method == "Page.navigate"
                 && !on_background
+                && !on_hidden
                 && command["params"]["url"].as_str() != Some("about:blank")
             {
                 counts.navigations.fetch_add(1, Ordering::Relaxed);
@@ -1413,9 +1486,13 @@ async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>) {
             Err(error) => (json!({ "id": id, "error": error }), Vec::new()),
         };
         if first {
+            let on_hidden = command["sessionId"]
+                .as_str()
+                .is_some_and(|session| attachments.hidden.contains(session));
             events.extend(moved_on(
                 method,
                 &command["params"],
+                on_hidden,
                 &mut requests,
                 &counts.units,
             ));
@@ -1423,7 +1500,7 @@ async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>) {
             let on_background = command["sessionId"]
                 .as_str()
                 .is_some_and(|session| attachments.background.contains(session));
-            if !on_background {
+            if !on_background && !on_hidden {
                 events.extend(screencast.heard(method));
             }
         }
@@ -1781,7 +1858,13 @@ async fn program(
     (heard, work): (&Heard, &CountedWork),
     (during_reads, by_fields): (&mut BTreeMap<&'static str, u64>, &mut ByFields),
     watch: Option<oneshot::Sender<Watch>>,
-) -> (BTreeMap<&'static str, u64>, u64, u64, Vec<Option<String>>) {
+) -> (
+    BTreeMap<&'static str, u64>,
+    u64,
+    u64,
+    u64,
+    Vec<Option<String>>,
+) {
     client.start_run(settings).await;
     let mut attempts = BTreeMap::new();
     let mut encodings = Vec::new();
@@ -1825,7 +1908,36 @@ async fn program(
             released += 1;
             quiet(&heard.units, work).await;
         }
-        return (attempts, 1, released, encodings);
+        // On the pool cell (`Browsers::Pool`), measure browser-fetch HTTP hops
+        // after the Session's first hop (ADR 0143; #3266): 1 warm-up hop opens
+        // and sets up the Session's kept hidden hop page, then `PAGES[1..]` run
+        // on that kept page (0 pages opened, 4 CDP commands, 2 pauses per hop).
+        let mut hops = 0_u64;
+        if browsers == Browsers::Pool {
+            const HOP_ROWS: [Row; 3] = [Row::HopPagesOpened, Row::HopCommands, Row::HopPauses];
+            client
+                .call(
+                    FETCH_POOL_HOP.name,
+                    &json!({ "run_id": RUN, "url": PAGES[0], "page_reuse": true }),
+                )
+                .await;
+            quiet(&heard.units, work).await;
+            let before: [u64; 3] = HOP_ROWS.map(|row| work.read(row));
+            for url in &PAGES[1..] {
+                client
+                    .call(
+                        FETCH_POOL_HOP.name,
+                        &json!({ "run_id": RUN, "url": url, "page_reuse": true }),
+                    )
+                    .await;
+                hops += 1;
+                quiet(&heard.units, work).await;
+            }
+            for (row, start) in HOP_ROWS.into_iter().zip(before) {
+                during_reads.insert(row.name(), work.read(row) - start);
+            }
+        }
+        return (attempts, 1, released, hops, encodings);
     }
     let session = client
         .call(
@@ -1888,7 +2000,7 @@ async fn program(
         )
         .await;
     }
-    (attempts, 1, 0, encodings)
+    (attempts, 1, 0, 0, encodings)
 }
 
 /// What [`FIELD_READ_ROWS`] counted and the commands the browser read over
@@ -2117,6 +2229,14 @@ const RELEASE_POOL_PAGE: Operation = Operation {
     ..OPEN_POOL_PAGE
 };
 
+/// Sends a browser-fetch HTTP hop through `BrowserPages::fetch` on a pool
+/// Session: `{ run_id, url, pooled, page_reuse, spare_page, idle_ms, abort, drop_unread }`.
+const FETCH_POOL_HOP: Operation = Operation {
+    name: "test.fetch_pool_hop",
+    description: "Sends a browser-fetch HTTP hop on a pool Session through BrowserPages.",
+    ..OPEN_POOL_PAGE
+};
+
 /// Retires a Session of the pool, `{ run_id, pooled }`, as the crawl's
 /// Session pool retires one, and answers the runtime's alive tasks once the
 /// retirement returned, before anything else runs: `{ alive }`.
@@ -2177,8 +2297,13 @@ impl HandlerPages for PoolPages {
 
 /// The program's operations on the browser pool's pages.
 fn pool_pages(pages: &PoolPages) -> Contribution {
-    let (opening, closing, releasing, retiring) =
-        (pages.clone(), pages.clone(), pages.clone(), pages.clone());
+    let (opening, closing, releasing, fetching, retiring) = (
+        pages.clone(),
+        pages.clone(),
+        pages.clone(),
+        pages.clone(),
+        pages.clone(),
+    );
     Contribution::new("test")
         .with_handler(Handler::new(
             &OPEN_POOL_PAGE,
@@ -2243,6 +2368,72 @@ fn pool_pages(pages: &PoolPages) -> Contribution {
                         )
                         .await;
                     Ok::<_, CallError>(json!({}))
+                }
+            },
+        ))
+        .with_handler(Handler::new(
+            &FETCH_POOL_HOP,
+            move |params: Value, context: CallContext| {
+                let pages = fetching.pages();
+                async move {
+                    let run_id = RunId::parse(params["run_id"].as_str().unwrap_or_default())
+                        .expect("invariant: the program names its Run");
+                    let url = params["url"].as_str().unwrap_or_default().to_owned();
+                    let pooled = pooled(params["pooled"].as_str().unwrap_or(POOLED));
+                    let reuse = params["page_reuse"].as_bool().unwrap_or(true);
+                    let spare_page = match params["spare_page"].as_str() {
+                        Some("blank") => SparePageMode::Blank,
+                        _ => SparePageMode::Live,
+                    };
+                    let idle_timeout = match params.get("idle_ms") {
+                        Some(Value::Null) => None,
+                        Some(value) => value.as_u64().map(Duration::from_millis),
+                        None => Some(Duration::from_secs(30)),
+                    };
+                    let abort = params["abort"].as_bool().unwrap_or(false);
+                    let drop_unread = params["drop_unread"].as_bool().unwrap_or(false);
+                    let request = EngineFetch {
+                        url,
+                        method: "GET".to_owned(),
+                        headers: Vec::new(),
+                        body: None,
+                        reuse: ReleaseOptions {
+                            reuse,
+                            healthy: true,
+                            spare_page,
+                            idle_timeout,
+                        },
+                    };
+                    let fetched = pages
+                        .fetch(&run_id, &pooled, PageValue::empty(), &request, &context)
+                        .await?;
+                    let body_len = match fetched.body {
+                        FetchedBody::Whole(bytes) => bytes.len(),
+                        FetchedBody::Cut { received, .. } => {
+                            usize::try_from(received).unwrap_or(usize::MAX)
+                        }
+                        FetchedBody::Pending(pending) => {
+                            if abort {
+                                pending.abort().await;
+                                0
+                            } else if drop_unread {
+                                drop(pending);
+                                0
+                            } else {
+                                match pending.read().await? {
+                                    FetchedBody::Whole(bytes) => bytes.len(),
+                                    FetchedBody::Cut { received, .. } => {
+                                        usize::try_from(received).unwrap_or(usize::MAX)
+                                    }
+                                    FetchedBody::Pending(_) => 0,
+                                }
+                            }
+                        }
+                    };
+                    Ok::<_, CallError>(json!({
+                        "status": fetched.status,
+                        "body_len": body_len,
+                    }))
                 }
             },
         ))
@@ -2351,7 +2542,7 @@ pub(crate) fn counted(
         .enable_all()
         .build()
         .expect("invariant: the runtime starts");
-    let ((attempts, sessions_opened, pages_released, encodings), frames) =
+    let ((attempts, sessions_opened, pages_released, hops, encodings), frames) =
         runtime.block_on(async {
             let (listener, cdp_url) = devtools_listener().await;
             let (daemon_listener, dialer) = in_memory_daemon(SOCKET);
@@ -2424,6 +2615,7 @@ pub(crate) fn counted(
         field_rows: by_fields.into_iter().map(|(c, (r, _))| (c, r)).collect(),
         pages_opened: heard.pages.load(Ordering::Relaxed),
         pages_released,
+        hops,
         sessions_opened,
         requests,
         paused,

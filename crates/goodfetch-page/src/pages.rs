@@ -1260,6 +1260,9 @@ impl Drop for ClosingOnDrop {
 /// handed out by `BrowserPages::fetch` until the caller reads or aborts it
 /// (issue 1632).
 struct EnginePendingBody {
+    sessions: crate::sessions::Sessions,
+    session: SessionId,
+    reuse: crate::page_value::ReleaseOptions,
     engine_page: Option<crate::sessions::EnginePage>,
     pending: Option<browser_fetch::PendingBody>,
 }
@@ -1280,17 +1283,26 @@ impl crate::page_value::PendingBodyDriver for EnginePendingBody {
                     "the browser closed the request's page",
                 ));
             };
-            let result = {
+            let result = crate::cdp::driver::counted_as_hop(async {
                 let (driver, document_continued) = engine_page.fetch_parts();
                 pending.read(driver, document_continued).await
-            };
-            engine_page.close().await;
-            result.map(|body| match body {
-                browser_fetch::Body::Whole(bytes) => FetchedBody::Whole(bytes),
-                browser_fetch::Body::Cut { received, expected } => {
-                    FetchedBody::Cut { received, expected }
-                }
             })
+            .await;
+            match result {
+                Ok(browser_fetch::Body::Whole(bytes)) => {
+                    self.sessions
+                        .release_hop_page(&self.session, engine_page, self.reuse);
+                    Ok(FetchedBody::Whole(bytes))
+                }
+                Ok(browser_fetch::Body::Cut { received, expected }) => {
+                    engine_page.close().await;
+                    Ok(FetchedBody::Cut { received, expected })
+                }
+                Err(error) => {
+                    engine_page.close().await;
+                    Err(error)
+                }
+            }
         })
     }
 
@@ -1559,16 +1571,19 @@ impl BrowserPages for Opener {
                 read: browser_fetch::BodyRead::Whole,
                 placeholders: None,
             };
-            // A cancelled fetch closes the engine's page as it drops.
+            // A cancelled fetch closes the engine's page as it drops; a clean
+            // hop returns it to the Session's kept hop pages under `page_reuse`
+            // (ADR 0143; #3266).
             let mut engine_page = self
                 .pages
                 .sessions
-                .engine_page(&session, &value, EngineWork::Request)
+                .hop_engine_page(&session, &value, request.reuse.reuse)
                 .await?;
-            let opened = {
-                let (driver, document_continued) = engine_page.fetch_parts();
-                browser_fetch::open(driver, document_continued, &steps, &sent).await
-            };
+            let opened = crate::cdp::driver::counted_as_hop(async {
+                let (driver, document_continued, isolated) = engine_page.hop_fetch_parts();
+                browser_fetch::open(driver, document_continued, isolated, &steps, &sent).await
+            })
+            .await;
             let opened = match opened {
                 Ok(opened) => opened,
                 Err(error) => {
@@ -1578,10 +1593,17 @@ impl BrowserPages for Opener {
             };
             let (response, body, forwarded) = match opened {
                 browser_fetch::Opened::Ready { fetched, forwarded } => {
-                    engine_page.close().await;
                     let body = match fetched.body {
-                        browser_fetch::Body::Whole(bytes) => FetchedBody::Whole(bytes),
+                        browser_fetch::Body::Whole(bytes) => {
+                            self.pages.sessions.release_hop_page(
+                                &session,
+                                engine_page,
+                                request.reuse,
+                            );
+                            FetchedBody::Whole(bytes)
+                        }
                         browser_fetch::Body::Cut { received, expected } => {
+                            engine_page.close().await;
                             FetchedBody::Cut { received, expected }
                         }
                     };
@@ -1595,6 +1617,9 @@ impl BrowserPages for Opener {
                     response,
                     FetchedBody::Pending(crate::page_value::PendingBody::new(Box::new(
                         EnginePendingBody {
+                            sessions: self.pages.sessions.clone(),
+                            session,
+                            reuse: request.reuse,
                             engine_page: Some(engine_page),
                             pending: Some(*pending),
                         },

@@ -720,11 +720,15 @@ fn a_pool_pages_opening_counts_its_windows_identity_too() {
         (
             reused.pages_opened,
             reused.pages_released,
+            reused.hops,
             reused.work.read(Row::PageOpeningCommands),
             reused.work.read(Row::RunnerRegistrations),
             reused.work.read(Row::PageReleaseCommands),
+            reused.count(Row::HopPagesOpened),
+            reused.count(Row::HopCommands),
+            reused.count(Row::HopPauses),
         ),
-        (1, 3, 13, 1, 0)
+        (1, 3, 2, 13, 1, 0, 0, 8, 4)
     );
 
     let off = run_in(Browsers::PoolReuseOff, Map::new(), None);
@@ -757,6 +761,9 @@ fn a_pool_pages_opening_counts_its_windows_identity_too() {
 #[rstest]
 #[case::runner_registrations(Row::RunnerRegistrations)]
 #[case::release_commands(Row::PageReleaseCommands)]
+#[case::hop_pages_opened(Row::HopPagesOpened)]
+#[case::hop_commands(Row::HopCommands)]
+#[case::hop_pauses(Row::HopPauses)]
 fn a_planted_unit_adds_one_c7_reuse_row_a_command(#[case] row: Row) {
     let unplanted = run_in(Browsers::Pool, Map::new(), None);
     let planted = run_in(Browsers::Pool, Map::new(), Some(row));

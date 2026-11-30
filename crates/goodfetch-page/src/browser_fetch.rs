@@ -50,6 +50,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use data_encoding::BASE64;
+use goodfetch_counted_work::Row;
 use goodfetch_engine::net_error::NetError;
 use goodfetch_engine::response_cache::{CacheRequest, Caching, ResponseHead, Source};
 use goodfetch_engine::response_limits::{BodyFailure, Decoding, Limits};
@@ -317,6 +318,7 @@ impl PendingBody {
     ) -> Option<Result<bool, CallError>> {
         match event {
             HopEvent::Paused(other) => {
+                driver.work().count(Row::HopPauses);
                 went(page.fail(other.id(), AbortReason::BlockedByClient).await);
                 None
             }
@@ -402,12 +404,16 @@ impl PendingBody {
 pub(crate) async fn open(
     driver: &PageDriver,
     document_continued: &mut bool,
+    isolated: &mut bool,
     sender: &EngineRequests,
     request: &Request<'_>,
 ) -> Result<Opened, CallError> {
     let page = CdpPage::of(driver);
     let mut events = page.hop_events();
-    page.isolate_opening().await?;
+    if !*isolated {
+        page.isolate_opening().await?;
+        *isolated = true;
+    }
     let outcome = Load::new((driver, &page, document_continued), sender, request, true)
         .follow(&mut events)
         .await?;
@@ -709,6 +715,7 @@ impl<'a> Load<'a> {
     /// Acts on a paused request or response; answers the outcome once the
     /// load ends there.
     async fn paused(&mut self, paused: PausedRequest) -> Option<Result<FollowOutcome, CallError>> {
+        self.driver.work().count(Row::HopPauses);
         let load = paused.loads_document()
             && paused.frame() == self.driver.main_frame()
             && (self.network_id.is_none() || paused.network_id() == self.network_id.as_ref());

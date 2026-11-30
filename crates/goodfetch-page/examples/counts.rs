@@ -323,6 +323,7 @@ fn units(session: &session::Counted) -> Map<String, Value> {
         ("field_reads".to_owned(), json!(session.field_reads)),
         ("pages_opened".to_owned(), json!(session.pages_opened)),
         ("pages_released".to_owned(), json!(session.pages_released)),
+        ("hops".to_owned(), json!(session.hops)),
         ("sessions_opened".to_owned(), json!(session.sessions_opened)),
         ("requests".to_owned(), json!(session.requests)),
         ("pauses".to_owned(), json!(session.paused)),

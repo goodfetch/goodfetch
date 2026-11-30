@@ -497,6 +497,15 @@ rows! {
     /// disabling `Runtime` when a handler enabled it, or navigating to
     /// `about:blank` under `spare_page: blank`.
     PageReleaseCommands => "C7.release_commands", "page_opening", "release_commands";
+    /// `C7.hop_pages_opened`: a hidden page target created for a browser-fetch
+    /// HTTP hop (ADR 0143; #3266).
+    HopPagesOpened => "C7.hop_pages_opened", "page_opening", "hop_pages_opened";
+    /// `C7.hop_commands`: a CDP command sent while driving a browser-fetch HTTP
+    /// hop (ADR 0143; #3266).
+    HopCommands => "C7.hop_commands", "page_opening", "hop_commands";
+    /// `C7.hop_pauses`: a `Fetch.requestPaused` event answered while driving a
+    /// browser-fetch HTTP hop (ADR 0143; #3266).
+    HopPauses => "C7.hop_pauses", "page_opening", "hop_pauses";
     /// `C5.fetch_messages_no_rule`: a message of CDP's `Fetch` domain, a
     /// command sent or an event read, for a page's requests.
     InterceptedFetchMessages => "C5.fetch_messages_no_rule", "intercepted_request", "fetch_messages_no_rule";

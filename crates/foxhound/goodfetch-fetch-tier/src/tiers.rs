@@ -1387,6 +1387,7 @@ impl FetchTiers {
             value: PageValue::new(Admitted, Lease::new(Arc::clone(hand_over))),
             context: context.clone(),
             egress: http.egress.clone(),
+            reuse: release_options(run, true),
         });
         // The browser decodes what it fetches, which the Response cache
         // never stores, so it answers none of its hops.

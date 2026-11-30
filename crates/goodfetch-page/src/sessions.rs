@@ -43,6 +43,7 @@
 
 mod charset_refetch;
 mod ends;
+mod hop;
 mod index;
 mod life;
 pub(crate) mod lifecycle;
@@ -323,6 +324,8 @@ struct Session {
     pages: HeldPages,
     /// Spare browser pages held between crawl requests (ADR 0143; #2182).
     spares: spare::SessionSpares,
+    /// Kept hidden browser-fetch hop pages held between HTTP hops (ADR 0143; #3266).
+    hop_pages: hop::SessionHopPages,
     /// Its Run's shared in-flight Spare-page eviction count.
     evicting_spares: spare::EvictingSpares,
     run: Arc<BrowserRun>,
@@ -871,6 +874,9 @@ pub(crate) struct EnginePage {
     /// teardown must stop Blink's parser and block paused subresources before
     /// `Target.closeTarget` detaches `Fetch` (issue 1636).
     document_continued: bool,
+    /// Whether `CdpPage::isolate_opening` has already run on this page
+    /// (ADR 0143; #3266).
+    isolated: bool,
 }
 
 impl EnginePage {
@@ -885,6 +891,16 @@ impl EnginePage {
         (&self.driver, &mut self.document_continued)
     }
 
+    /// Its driver, document-continued flag, and whether `isolate_opening` has
+    /// already run on this kept hop page (ADR 0143; #3266).
+    pub(crate) fn hop_fetch_parts(&mut self) -> (&PageDriver, &mut bool, &mut bool) {
+        (
+            &self.driver,
+            &mut self.document_continued,
+            &mut self.isolated,
+        )
+    }
+
     /// Closes it now, stopping subresources first if a document was handed to
     /// Blink.
     pub(crate) async fn close(mut self) {
@@ -896,6 +912,21 @@ impl EnginePage {
             }
             self.driver.close().await;
             drop(in_browser);
+        }
+    }
+
+    /// Closes it off the caller's path on its Session's owner.
+    pub(crate) fn close_detached(mut self) {
+        if let Some(in_browser) = self.in_browser.take() {
+            let driver = self.driver.clone();
+            let stop = self.document_continued;
+            self.owner.spawn(async move {
+                if stop {
+                    crate::cdp::CdpPage::of(&driver).stop_subresources().await;
+                }
+                driver.close().await;
+                drop(in_browser);
+            });
         }
     }
 
@@ -1163,6 +1194,7 @@ impl Sessions {
             let open = Arc::new(Session {
                 pages: HeldPages::owned(owner.state_owner()),
                 spares: spare::SessionSpares::owned(owner.state_owner()),
+                hop_pages: hop::SessionHopPages::owned(owner.state_owner()),
                 evicting_spares: runs.evicting_spares.clone(),
                 owner,
                 run: Arc::clone(&run),
@@ -1540,6 +1572,7 @@ impl Sessions {
         let held = Arc::new(Session {
             pages: HeldPages::owned(owner.state_owner()),
             spares: spare::SessionSpares::owned(owner.state_owner()),
+            hop_pages: hop::SessionHopPages::owned(owner.state_owner()),
             evicting_spares,
             owner,
             run: Arc::clone(run),
@@ -1792,6 +1825,7 @@ impl Sessions {
                 owner,
                 pages: HeldPages::default(),
                 spares: spare::SessionSpares::default(),
+                hop_pages: hop::SessionHopPages::default(),
                 evicting_spares: runs.evicting_spares.clone(),
                 run: Arc::clone(&run),
                 position,
@@ -2540,9 +2574,9 @@ impl Sessions {
                 effect => self.page_ended(&open.run, &page.life, effect).await,
             }
         }
-        // Drain every Spare page of the Session before disposing its browser
-        // context so none is accepted after retirement starts and each records
-        // `session_retired` (ADR 0143; #2182).
+        // Drain every Spare page and kept hop page of the Session before
+        // disposing its browser context so none is accepted after retirement
+        // starts and each Spare records `session_retired` (ADR 0143; #2182, #3266).
         let spares = open.spares.end();
         for spare in &spares {
             spare::record_spare_close(
@@ -2553,6 +2587,17 @@ impl Sessions {
             );
             spare::close_spare_parts(spare);
             let _ = spare.page.life.end(ending);
+        }
+        let hop_pages = open.hop_pages.end();
+        for kept in hop_pages {
+            hop::cancel_kept_hop(&kept);
+            if kept.document_continued {
+                crate::cdp::CdpPage::of(&kept.driver)
+                    .stop_subresources()
+                    .await;
+            }
+            kept.driver.close().await;
+            drop(kept);
         }
         open.seat.close().await;
         for page in &closing {
@@ -2734,6 +2779,7 @@ impl Sessions {
             in_browser: Some(in_browser),
             owner: TaskStarter::clone(&open.owner),
             document_continued: false,
+            isolated: false,
         })
     }
 
@@ -2985,6 +3031,10 @@ impl Sessions {
                 for spare in open.spares.end() {
                     spare::close_spare_parts(&spare);
                     drop(spare);
+                }
+                for kept in open.hop_pages.end() {
+                    hop::cancel_kept_hop(&kept);
+                    drop(kept);
                 }
                 open.interception.close();
             }
@@ -3719,6 +3769,7 @@ async fn reopened_session(
     Ok(Session {
         pages: HeldPages::owned(owner.state_owner()),
         spares: spare::SessionSpares::owned(owner.state_owner()),
+        hop_pages: hop::SessionHopPages::owned(owner.state_owner()),
         evicting_spares: evicting_spares.clone(),
         owner,
         run: Arc::clone(run),

@@ -20,6 +20,7 @@ mod gesture_input;
 mod gesture_navigation;
 mod guard_listener;
 mod handler_page;
+mod hop_page_reuse;
 mod human_pause;
 mod input_no_target;
 mod installed_browser;

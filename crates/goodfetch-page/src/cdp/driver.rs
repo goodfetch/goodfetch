@@ -243,6 +243,10 @@ tokio::task_local! {
     /// Set while a page releases to become a Spare page: each command sent
     /// meanwhile counts on `C7.release_commands` (ADR 0143).
     static RELEASING: ();
+
+    /// Set while a browser-fetch HTTP hop runs: each command sent meanwhile
+    /// counts on `C7.hop_commands` (ADR 0143; #3266).
+    static HOP: ();
 }
 
 /// Runs `opening`, a page's opening, from its target's creation to its last
@@ -259,6 +263,12 @@ pub(crate) async fn counted_as_opening<F: Future>(work: &CountedWork, opening: F
 /// each CDP command it sends on `C7.release_commands` (ADR 0143).
 pub(crate) async fn counted_as_releasing<F: Future>(releasing: F) -> F::Output {
     Box::pin(RELEASING.scope((), releasing)).await
+}
+
+/// Runs `hop`, a browser-fetch HTTP hop, counting each CDP command it sends
+/// on `C7.hop_commands` (ADR 0143; #3266).
+pub(crate) async fn counted_as_hop<F: Future>(hop: F) -> F::Output {
+    Box::pin(HOP.scope((), hop)).await
 }
 
 /// What is a browser's own, which its owner's value holds and every handle
@@ -474,6 +484,9 @@ impl Browser {
         }
         if RELEASING.try_with(|()| ()).is_ok() {
             self.work.count(Row::PageReleaseCommands);
+        }
+        if HOP.try_with(|()| ()).is_ok() {
+            self.work.count(Row::HopCommands);
         }
     }
 
@@ -1477,6 +1490,9 @@ impl<B: Connect> SessionDriver<B> {
     /// deadline its Run's `timeout.navigation`.
     pub(crate) async fn new_page(&self, visibility: Visibility) -> Result<PageDriver, CallError> {
         let browser = self.browser.connect().await?;
+        if visibility == Visibility::Hidden {
+            return self.new_page_in(browser, visibility).await;
+        }
         let work = browser.work.clone();
         counted_as_opening(&work, self.new_page_in(browser, visibility)).await
     }

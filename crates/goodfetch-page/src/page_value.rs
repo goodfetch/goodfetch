@@ -627,6 +627,9 @@ pub struct EngineFetch {
     pub headers: Vec<(String, String)>,
     /// Its body, if any.
     pub body: Option<bytes::Bytes>,
+    /// How the Session's kept hop page is reused and released (`crawl.browser.*`;
+    /// ADR 0143; #3266).
+    pub reuse: ReleaseOptions,
 }
 
 /// What [`BrowserPages::fetch`] answers: the response head and its body,

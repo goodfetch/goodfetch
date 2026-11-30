@@ -30,7 +30,7 @@ const SHARED_PATHS: [&str; 24] = [
 ];
 
 /// Every work a row of Counted work counts (ADR 0140).
-const WORKS: [&str; 105] = [
+const WORKS: [&str; 108] = [
     "acknowledgements",
     "actor_round_trips",
     "admission_evidence",
@@ -72,6 +72,9 @@ const WORKS: [&str; 105] = [
     "fill_commands",
     "formatting_off",
     "handler_analysis_handoffs",
+    "hop_commands",
+    "hop_pages_opened",
+    "hop_pauses",
     "host_cache_bytes",
     "host_cache_entries",
     "human_input_commands",

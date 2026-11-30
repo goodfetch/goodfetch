@@ -730,6 +730,9 @@ impl Sessions {
                                         None,
                                     );
                                 }
+                                for kept in open.hop_pages.take_recycled() {
+                                    sessions.close_kept_hop_page(&open, kept);
+                                }
                             }
                         }
                     }

@@ -1203,6 +1203,7 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       },
       "description": "Opens a page in the Run's default Session, which the first call opens with the Run's settings and every later call shares; `page.session()` reaches it. The first page launches the Run's browser, so a missing browser build raises its code from this call.",
       "input_schema_keys": [
+        "attempt",
         "run_id",
         "settings"
       ],
@@ -1452,6 +1453,7 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       },
       "description": "Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises `closed`.",
       "input_schema_keys": [
+        "attempt",
         "session_id",
         "settings"
       ],
@@ -1543,5 +1545,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "usage.set"
     }
   ],
-  "tools_list_bytes": 590325
+  "tools_list_bytes": 592733
 }

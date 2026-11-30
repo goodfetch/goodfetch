@@ -504,6 +504,11 @@ engine_panicked = true
 [settings.crawl.handler]
 concurrency = 4
 
+[settings.crawl.browser]
+page_reuse = true
+spare_page = "live"
+spare_page_idle = 30000
+
 [settings.crawl.scope]
 strategy = "same_hostname"
 include = ["example"]

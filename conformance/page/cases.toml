@@ -1,4 +1,4 @@
-# The page suite's case list (spec #577, tickets #695, #696, #697, #698, #699, #700, #702, #703, #704, #706, #707, #708, #713, #715, #717, #719, #705, #710, #716, #711, #718, #859, #709 and #1597;
+# The page suite's case list (spec #577, tickets #695, #696, #697, #698, #699, #700, #702, #703, #704, #706, #707, #708, #713, #715, #717, #719, #705, #710, #716, #711, #718, #859, #709, #1597 and #2373;
 # spec #580, tickets #783, #784, #785, #786, #787, #788, #789, #2402 and #796; spec #599, tickets #913 and #871; spec #563, ticket #652): a Collie program's pages, their locator actions
 # and their formats over the protocol, run by `goodfetch-conformance`'s
 # engine harness against an Attached engine of Collie's executable on the
@@ -483,11 +483,15 @@ name = "routes.interception_order"
 
 [[capability.case]]
 id = "what-a-route-sends-on-passes-the-domain-policy-and-cookies-come-after-every-route"
-covers = ["story:5-42", "operation:page.route", "operation:route.continue", "operation:route.fulfill", "error:egress_refused"]
+covers = ["story:5-42", "setting:cache.mode", "operation:page.route", "operation:route.continue", "operation:route.fulfill", "operation:page.evaluate", "error:egress_refused"]
 
 [[capability.case]]
 id = "adding-a-route-leaves-the-browsers-cache-serving-a-cached-response"
 covers = ["story:5-42", "operation:page.route"]
+
+[[capability.case]]
+id = "a-route-keeps-response-cache-hits-caches-rewritten-urls-and-fulfill-reaches-neither-cache-nor-network"
+covers = ["story:5-42", "setting:cache.mode", "operation:page.route", "operation:route.continue", "operation:route.fulfill", "operation:page.evaluate"]
 
 [[capability]]
 name = "clean_up.filter_lists"

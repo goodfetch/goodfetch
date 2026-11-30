@@ -10,7 +10,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::{ARRIVED_IN, PageOpened, SessionId};
+use super::{ARRIVED_IN, PageAttempt, PageOpened, SessionId};
 use crate::catalog::{
     ErrorCodeDefinition, ErrorGroup, Operation, OperationClass, OperationKind, Reach, SharedType,
     SharedTypeValue, Stability, schema_of,
@@ -120,6 +120,12 @@ pub struct NewSessionPageParams {
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub settings: Map<String, Value>,
+    /// The crawl attempt whose handler opens the page: the page takes that
+    /// attempt's navigation gate and Lease check. Absent, the page is the
+    /// program's own, with neither (ADR 0087).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1", "catalog_only" = true))]
+    pub attempt: Option<PageAttempt>,
 }
 
 /// `session.new_page`.

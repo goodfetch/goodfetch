@@ -249,7 +249,7 @@ impl PageBodies {
     pub(crate) fn has_response_observers(&self) -> bool {
         self.0
             .upgrade()
-            .is_some_and(|shared| shared.observing.is_some())
+            .is_some_and(|shared| lock(&shared.state).observing.is_some())
     }
 
     /// Whether any armed waiter, response observer or response/finished
@@ -258,7 +258,8 @@ impl PageBodies {
         let Some(shared) = self.0.upgrade() else {
             return false;
         };
-        if shared.observing.as_ref().is_some_and(|observing| {
+        let state = lock(&shared.state);
+        if state.observing.as_ref().is_some_and(|observing| {
             observing
                 .kept
                 .urls
@@ -267,7 +268,6 @@ impl PageBodies {
         }) {
             return true;
         }
-        let state = lock(&shared.state);
         state.listeners.contains_key(&PageEventName::Response)
             || state
                 .listeners
@@ -364,11 +364,8 @@ struct Shared {
     /// Whether a Human pause currently holds the page (ADR 0092): model waits
     /// on document load states wait for this to clear before resolving.
     human_paused: watch::Sender<bool>,
-    /// The response observer its Session registered, and what it keeps,
-    /// read once when the page opened; matching responses enqueue onto its
-    /// bounded channel for its single reader task without spawning a task
-    /// per response (ADR 0140, STYLE.md bounded inter-task channels).
-    observing: Option<Observing>,
+    /// Maximum staged wire bytes budget for each request's response observer.
+    observer_staged_limit: usize,
 }
 
 /// Bounded hand-off from the page's event readers to its single observer task:
@@ -449,6 +446,10 @@ struct State {
     /// When the `Runtime` domain was asked for, in milliseconds since the
     /// epoch: what the browser replays from before is passed over.
     runtime_since: Option<f64>,
+    /// Whether the page started a download during the current request
+    /// (ADR 0143: a page that started a download closes instead of becoming
+    /// a Spare page).
+    download_started: bool,
     /// The requests, by the browser's ID, each at its latest hop.
     requests: Requests<Tracked, ENDED_LIMIT>,
     /// The URLs of the latest hops a redirect ended, by the engine's ID
@@ -491,6 +492,9 @@ struct State {
     human_pause_depth: usize,
     /// Events withheld from model Clients during the current Human pause.
     withheld_from_models: u64,
+    /// The response observer registered for the current request, if any;
+    /// cleared on release and replaced on Spare-page reuse (ADR 0143).
+    observing: Option<Arc<Observing>>,
 }
 
 /// One request, at its latest hop.
@@ -753,12 +757,12 @@ impl PageEvents {
                 let byte_cap = kept.byte_cap;
                 let (tx, rx) = mpsc::channel(OBSERVER_LIMIT);
                 (
-                    Some(Observing {
+                    Some(Arc::new(Observing {
                         kept,
                         sender: Mutex::owned(Some(tx), state_owner.clone()),
                         staged_budget: Arc::new(Semaphore::new(observer_staged_limit)),
                         staged_limit: observer_staged_limit,
-                    }),
+                    })),
                     Some((observer, byte_cap, rx)),
                 )
             }
@@ -778,6 +782,7 @@ impl PageEvents {
                     url: "about:blank".to_owned(),
                     work: run.identity.metrics().counted_work().clone(),
                     staged: BoundedBytes::new(staged_byte_limit),
+                    observing,
                     ..State::default()
                 },
                 state_owner,
@@ -790,7 +795,7 @@ impl PageEvents {
             lost: watch::Sender::new(false),
             document: watch::Sender::new(Document::blank()),
             human_paused: watch::Sender::new(false),
-            observing,
+            observer_staged_limit,
             run,
         });
         if let Some((observer, byte_cap, rx)) = observer_task {
@@ -1024,7 +1029,125 @@ impl PageEvents {
         state.requested = Latest::default();
         state.staged.clear();
         state.runtime_since = None;
+        state.download_started = false;
         page_id.send_replace(next);
+    }
+
+    /// Clears the earlier request's listeners, waiters, kept/staged bodies,
+    /// response observer, and download flag on release into `Spare`, leaving
+    /// `runtime_since` intact for [`Self::disable_runtime_for_release`]
+    /// (ADR 0143).
+    pub(crate) fn clear_for_release(&self) {
+        let old_observing = {
+            let mut state = lock(&self.shared.state);
+            state.listeners.clear();
+            state.waiters.clear();
+            state.request_waiters.clear();
+            state.response_waiters.clear();
+            state.url_waiters.clear();
+            state.kept = Latest::default();
+            state.requested = Latest::default();
+            state.staged.clear();
+            state.download_started = false;
+            state.observing.take()
+        };
+        if let Some(observing) = old_observing {
+            lock(&observing.sender).take();
+        }
+    }
+
+    /// Replaces the page's response observer for a reused Spare page's next
+    /// request (ADR 0143).
+    pub(crate) fn replace_observer(&self, observer: Option<Observer>) {
+        let (next, task) = match observer {
+            Some(observer) => {
+                let kept = observer.kept();
+                let byte_cap = kept.byte_cap;
+                let (tx, rx) = mpsc::channel(OBSERVER_LIMIT);
+                let state_owner = self.shared.run.identity.owner().state_owner();
+                let limit = self.shared.observer_staged_limit;
+                (
+                    Some(Arc::new(Observing {
+                        kept,
+                        sender: Mutex::owned(Some(tx), state_owner),
+                        staged_budget: Arc::new(Semaphore::new(limit)),
+                        staged_limit: limit,
+                    })),
+                    Some((observer, byte_cap, rx)),
+                )
+            }
+            None => (None, None),
+        };
+        let old = std::mem::replace(&mut lock(&self.shared.state).observing, next);
+        if let Some(observing) = old {
+            lock(&observing.sender).take();
+        }
+        if let Some((observer, byte_cap, rx)) = task {
+            self.shared.spawn(run_observer(
+                Arc::clone(&self.shared),
+                observer,
+                byte_cap,
+                rx,
+            ));
+        }
+    }
+
+    /// Snapshots the current main-frame document generation so a later
+    /// [`Self::wait_for_document_change_since`] catches any commit that
+    /// occurred in between (ADR 0143).
+    pub(crate) fn document_generation(&self) -> u64 {
+        self.shared.document.borrow().generation()
+    }
+
+    /// Waits until the main frame commits a new document past `baseline`
+    /// (used by a live Spare page watcher to catch non-Fetch
+    /// self-navigations, ADR 0143).
+    pub(crate) async fn wait_for_document_change_since(&self, baseline: u64) {
+        let mut doc = self.shared.document.subscribe();
+        let _ = doc.wait_for(|d| d.generation() > baseline).await;
+    }
+
+    /// Whether a download began during the current request (ADR 0143).
+    pub(crate) fn started_download(&self) -> bool {
+        lock(&self.shared.state).download_started
+    }
+
+    /// Disables `Runtime` on the page and every attached out-of-process frame
+    /// if a `page.on` listener enabled it during this request, after waiting
+    /// for any in-flight arming to finish (owner decision 2026-11-10; #2182).
+    /// Returns `true` when `Runtime` was never enabled or every `Runtime.disable`
+    /// succeeded, and `false` if any disable failed so the page closes.
+    pub(crate) async fn disable_runtime_for_release(&self) -> bool {
+        if let Some(arming) = self.arming() {
+            arming.await;
+        }
+        let frames: Option<Vec<TargetSession>> = {
+            let mut state = lock(&self.shared.state);
+            if state.runtime_since.take().is_none() {
+                None
+            } else {
+                state.frames.retain(|(_, gone)| !gone.is_cancelled());
+                Some(
+                    state
+                        .frames
+                        .iter()
+                        .map(|(session, _)| session.clone())
+                        .collect(),
+                )
+            }
+        };
+        let Some(frames) = frames else {
+            return true;
+        };
+        if self.shared.cdp.stop_console().await.is_err() {
+            return false;
+        }
+        for session in frames {
+            if self.shared.cdp.stop_frame_console(&session).await.is_err() {
+                return false;
+            }
+        }
+        true
     }
 
     /// The wait until no `page.on` of the page sent before now is still
@@ -1286,12 +1409,12 @@ async fn body_bytes(shared: &Shared, request_id: &str) -> Result<Option<Vec<u8>>
 /// URL (ADR 0110), carrying any `staged` wire bytes; enqueued onto the bounded
 /// observer channel after the page's state lock is dropped.
 fn observe_job(
-    shared: &Shared,
+    state: &State,
     response: &PageResponse,
     received: Option<u64>,
     staged: Option<StagedBody>,
 ) -> Option<ObserveJob> {
-    let observing = shared.observing.as_ref()?;
+    let observing = state.observing.as_ref()?;
     if !observing
         .kept
         .urls
@@ -1312,7 +1435,7 @@ fn observe_job(
 /// queued job count and staged wire bytes in flight with backpressure until
 /// the page closes.
 async fn enqueue_observer(shared: &Arc<Shared>, mut job: ObserveJob) {
-    let Some(observing) = &shared.observing else {
+    let Some(observing) = lock(&shared.state).observing.clone() else {
         return;
     };
     let Some(tx) = lock(&observing.sender).clone() else {
@@ -1535,7 +1658,7 @@ async fn read(mut followed: FollowedEvents, shared: Arc<Shared>) {
         };
         take_in(&shared, event, None).await;
     }
-    if let Some(observing) = &shared.observing {
+    if let Some(observing) = lock(&shared.state).observing.take() {
         lock(&observing.sender).take();
     }
     let lost = followed.fell_behind() && !*closed.borrow();
@@ -1746,6 +1869,9 @@ fn take_in_locked(
         } => {
             return finished_request(shared, state, &network_id, encoded_length);
         }
+        FollowedEvent::DownloadWillBegin => {
+            state.download_started = true;
+        }
         event @ (FollowedEvent::FrameNavigated(_)
         | FollowedEvent::NavigatedWithinDocument { .. }
         | FollowedEvent::Lifecycle { .. }) => {
@@ -1810,7 +1936,7 @@ fn finished_request(
         let has_response = tracked.response.is_some();
         let emit_finished = will_emit(state, PageEventName::RequestFinished);
         let needs_waiters_or_observer =
-            has_response && (shared.observing.is_some() || !state.waiters.is_empty());
+            has_response && (state.observing.is_some() || !state.waiters.is_empty());
         if emit_finished.is_some() || needs_waiters_or_observer {
             let tracked = state
                 .requests
@@ -1829,7 +1955,7 @@ fn finished_request(
                 // main-frame `FrameNavigated` arriving before spawned tasks
                 // run cannot evict them out from under `observe` / waiters.
                 let staged = state.staged.get(network_id).cloned();
-                job = observe_job(shared, &response, Some(received), staged.clone());
+                job = observe_job(state, &response, Some(received), staged.clone());
                 answer_waiters(shared, state, request, response, Some(received), staged);
             }
         }
@@ -1863,7 +1989,7 @@ fn sent_request(
         let emit_response = will_emit(state, PageEventName::Response);
         let emit_finished = will_emit(state, PageEventName::RequestFinished);
         let needs_exchange = emit_response.is_some()
-            || shared.observing.is_some()
+            || state.observing.is_some()
             || !state.response_waiters.is_empty()
             || !state.waiters.is_empty();
         if needs_exchange || emit_finished.is_some() {
@@ -1878,7 +2004,7 @@ fn sent_request(
                     request: prior_request,
                     response: redirect.of(&prior_id),
                 };
-                job = observe_job(shared, &exchange.response, None, None);
+                job = observe_job(state, &exchange.response, None, None);
                 answer_armed(
                     &mut state.response_waiters,
                     &exchange.request.url,

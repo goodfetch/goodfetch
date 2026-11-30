@@ -495,11 +495,12 @@ async fn browser_panicked(params: Value, context: CallContext) -> Result<Value, 
     );
     let browser = browser_run(&run, &context);
     sessions.reach(&browser, &context).await?;
+    let emulation = super::SessionEmulation::default();
     let position = sessions
         .open_held(
             &browser,
             &fresh_source(),
-            (&STANDARD, &super::SessionEmulation::default()),
+            (&STANDARD, &emulation),
             Opener::Default,
             &context,
         )
@@ -558,16 +559,12 @@ async fn browser_panicked(params: Value, context: CallContext) -> Result<Value, 
 /// it, and the lease check each handle of the page carries.
 async fn request_replaced(params: Value, context: CallContext) -> Result<Value, CallError> {
     let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
-    let (settings, _) = context
-        .engine()
-        .settings()
-        .open(Opening {
-            run: Some(Product::Collie),
-            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
-            ..Opening::default()
-        })
-        .await
-        .unwrap();
+    let opening = Opening {
+        run: Some(Product::Collie),
+        settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+        ..Opening::default()
+    };
+    let (settings, _) = context.engine().settings().open(opening).await.unwrap();
     let run = started_under(&run_id, &context, Some(settings)).await?;
     let (launcher, mut browsers) = Launcher::scripted(None);
     let sessions = Sessions::new(
@@ -579,70 +576,19 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
     );
     let browser = browser_run(&run, &context);
     sessions.reach(&browser, &context).await?;
+    let emulation = super::SessionEmulation::default();
     let position = sessions
         .open_held(
             &browser,
             &fresh_source(),
-            (&STANDARD, &super::SessionEmulation::default()),
+            (&STANDARD, &emulation),
             Opener::Default,
             &context,
         )
         .await?;
     let session = super::session_id(run.identity.id(), position);
     let commands = watch::channel(0).0;
-    let replaced = async {
-        let opened = sessions
-            .new_page(&session, &Map::new(), &HeldPlace::default(), &context)
-            .await?;
-        let first = sessions.page(&opened.page_id).await?;
-        let first_lease = first.lease().is_some();
-        // A world the engine keeps in the browser's page and a consent
-        // prompt the runner found on its document, still to be judged,
-        // which belong to its browser-page part.
-        let (sess, frame) = (&first.driver.session().0, first.driver.main_frame());
-        assert_eq!(
-            first
-                .owner
-                .worlds()
-                .get_or_create_guard(sess, frame, || async { Ok::<_, ()>(7) })
-                .await,
-            Ok((7, false))
-        );
-        first.owner.consent_walls().detected();
-        let before = *commands.borrow();
-        let next = sessions
-            .replace_request(&opened.page_id, PageValue::new(Admits, LeaseGone))
-            .await?;
-        let read = *commands.borrow() - before;
-        let earlier = sessions.page(&opened.page_id).await.err();
-        let now = sessions.page(&next).await;
-        let same_page = now
-            .as_ref()
-            .is_ok_and(|now| now.driver.main_frame() == first.driver.main_frame());
-        let kept_world = kept_guard_world(now.as_ref().ok(), sess, frame).await;
-        let kept_wall_pending = now
-            .as_ref()
-            .is_ok_and(|now| now.owner.consent_walls().pending());
-        let same_hiding = now
-            .as_ref()
-            .is_ok_and(|now| std::ptr::eq(now.owner.hiding(), first.owner.hiding()));
-        let ended = |lease: Option<Arc<dyn LeaseCheck>>| lease.map(|lease| lease.check().is_err());
-        Ok::<_, CallError>(json!({
-            "first": opened.page_id,
-            "next": next,
-            "earlier_raises": earlier.as_ref().map(CallError::code),
-            "earlier_names": earlier.as_ref().and_then(CallError::details),
-            "next_found": now.is_ok(),
-            "same_page": same_page,
-            "commands": read,
-            "kept_world": kept_world,
-            "kept_wall_pending": kept_wall_pending,
-            "same_hiding": same_hiding,
-            "first_lease": first_lease,
-            "first_handle_lease_ended": ended(first.lease()),
-            "next_lease_ended": now.ok().and_then(|now| ended(now.lease())),
-        }))
-    };
+    let replaced = run_request_replaced(&sessions, &session, &commands, &context);
     let played = async {
         if let Some(pipe) = browsers.next().await {
             played_browser_counting(pipe, &commands).await;
@@ -657,6 +603,72 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
         played
     );
     replaced
+}
+
+async fn run_request_replaced(
+    sessions: &Sessions,
+    session: &goodfetch_protocol::page::SessionId,
+    commands: &watch::Sender<usize>,
+    context: &CallContext,
+) -> Result<Value, CallError> {
+    let opening = crate::page_value::PageOpening::Program;
+    let opened = sessions
+        .new_page(
+            session,
+            &Map::new(),
+            &HeldPlace::default(),
+            opening,
+            context,
+        )
+        .await?;
+    let first = sessions.page(&opened.page_id).await?;
+    let first_lease = first.lease().is_some();
+    // A world the engine keeps in the browser's page and a consent
+    // prompt the runner found on its document, still to be judged,
+    // which belong to its browser-page part.
+    let (sess, frame) = (&first.driver.session().0, first.driver.main_frame());
+    assert_eq!(
+        first
+            .owner
+            .worlds()
+            .get_or_create_guard(sess, frame, || async { Ok::<_, ()>(7) })
+            .await,
+        Ok((7, false))
+    );
+    first.owner.consent_walls().detected();
+    let before = *commands.borrow();
+    let next = sessions
+        .replace_request(&opened.page_id, PageValue::new(Admits, LeaseGone))
+        .await?;
+    let read = *commands.borrow() - before;
+    let earlier = sessions.page(&opened.page_id).await.err();
+    let now = sessions.page(&next).await;
+    let same_page = now
+        .as_ref()
+        .is_ok_and(|now| now.driver.main_frame() == first.driver.main_frame());
+    let kept_world = kept_guard_world(now.as_ref().ok(), sess, frame).await;
+    let kept_wall_pending = now
+        .as_ref()
+        .is_ok_and(|now| now.owner.consent_walls().pending());
+    let same_hiding = now
+        .as_ref()
+        .is_ok_and(|now| std::ptr::eq(now.owner.hiding(), first.owner.hiding()));
+    let ended = |lease: Option<Arc<dyn LeaseCheck>>| lease.map(|lease| lease.check().is_err());
+    Ok(json!({
+        "first": opened.page_id,
+        "next": next,
+        "earlier_raises": earlier.as_ref().map(CallError::code),
+        "earlier_names": earlier.as_ref().and_then(CallError::details),
+        "next_found": now.is_ok(),
+        "same_page": same_page,
+        "commands": read,
+        "kept_world": kept_world,
+        "kept_wall_pending": kept_wall_pending,
+        "same_hiding": same_hiding,
+        "first_lease": first_lease,
+        "first_handle_lease_ended": ended(first.lease()),
+        "next_lease_ended": now.ok().and_then(|now| ended(now.lease())),
+    }))
 }
 
 /// A navigation gate that admits every request, the next request's in

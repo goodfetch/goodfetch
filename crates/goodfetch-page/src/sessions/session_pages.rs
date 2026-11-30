@@ -32,6 +32,7 @@ use goodfetch_protocol::page::session_pages::{
 use goodfetch_protocol::page::{PageId, PageOpened, SessionId};
 use goodfetch_protocol::settings::page_check::PageCheck;
 use tokio::sync::watch;
+use tracing::Instrument as _;
 
 use super::charset_refetch;
 use super::life::{Ending, PageLife};
@@ -75,6 +76,8 @@ pub(super) struct Adopting {
     pub(super) observer: Option<Observer>,
     /// Its own settings: none for a popup, which takes its Session's.
     pub(super) settings: Values,
+    /// When adopting a popup, decrements its opener's `open_popups` count on drop.
+    pub(super) popup_of: Option<Arc<super::PopupOfOpener>>,
 }
 
 /// A page its Session is taking in, until it is kept: if its taking in
@@ -345,6 +348,7 @@ impl Sessions {
             events: stream,
             observer,
             settings,
+            popup_of,
         } = adopting;
         let run = Arc::clone(&open.run);
         let session = &super::session_id(run.identity.id(), open.position);
@@ -389,9 +393,7 @@ impl Sessions {
             Some(plan) => Some(plan.for_page(run.entropy.fork().await)),
             None => None,
         };
-        // Nothing awaits from here until the page is in the table.
         let (in_browser, parts) = taken_in.kept();
-        // Its owner, under its Session's (ADR 0146).
         let owner = PageOwner::start(
             (&open.owner, tasks),
             run.identity.span(),
@@ -406,6 +408,8 @@ impl Sessions {
         let action_force = super::resolve_action_force(&settings, &open.settings, &run.identity);
         let opened = OpenPage::new(OpenPageInner {
             clock: run.identity.clock(),
+            page_check,
+            action_timeout,
             run,
             session: session.clone(),
             settings,
@@ -414,8 +418,6 @@ impl Sessions {
             driver,
             owner,
             life,
-            action_timeout,
-            page_check,
             injections: open.injections.clone(),
             human_input,
             browser_family: open.browser_family,
@@ -423,8 +425,10 @@ impl Sessions {
             proxy: open.proxy.clone(),
             identified: open.access_mode == crate::access_mode::AccessMode::Identified,
             always_logged_in: open.is_profile_directory || open.borrowed_source.is_some(),
-            _admission: Arc::new(admission),
+            admission: Arc::new(admission),
             in_browser: Arc::new(in_browser),
+            open_popups: super::new_popup_counter(),
+            _popup_of: popup_of,
         });
         // Its Session holds it before the index names it: a Session that
         // ended meanwhile, or ends now, takes it with its own pages.
@@ -435,19 +439,14 @@ impl Sessions {
         if !self.index.kept(&page, (session, &open)) {
             return Err(self.closed_session(session));
         }
-        // Its popups are followed once it is in its Session, so no lock of
-        // the Sessions is held across the Session's frames' lock
-        // (STYLE.md); a popup it opens finds its opener there.
         self.follow_popups(session, &open, &opened.driver).await;
         self.watch(&opened, Arc::clone(&open), browser);
         if open.page_listeners.any() {
-            let opened = PageOpened {
+            let ev = PageOpened {
                 page_id: page.clone(),
                 session_id: session.clone(),
             };
-            stream
-                .publish(&SESSION_PAGE, Some(&session.0), &opened)
-                .await;
+            stream.publish(&SESSION_PAGE, Some(&session.0), &ev).await;
         }
         Ok(page)
     }
@@ -491,8 +490,14 @@ impl Sessions {
         // A page a program opened reads robots.txt for each document its
         // main frame receives, beside its navigation, never before it (ADR
         // 0086).
-        let reader = robots_txt::Reader::of(self, page, session, &driver.value(), (run, starting))
-            .map(|reader| Arc::new(reader) as Arc<dyn OnDocument>);
+        let reader = robots_txt::Reader::of(
+            self,
+            taken_in.served.subscribe(),
+            session,
+            &driver.value(),
+            (run, starting),
+        )
+        .map(|reader| Arc::new(reader) as Arc<dyn OnDocument>);
         // A page with a document reader verifies chunked or coded documents on
         // the charset path with a single second GET (ADR 0118, D13, #1783).
         let refetch = driver.reader().is_some().then(|| {
@@ -525,7 +530,7 @@ impl Sessions {
         // one hiding sheet.
         let sheets = Arc::new(Sheets::new(driver, starting));
         let live = PageHiding::start(
-            (page, session),
+            (taken_in.served.subscribe(), session),
             driver,
             (starting, &run.trace),
             &held.clean_up,
@@ -537,7 +542,7 @@ impl Sessions {
         let consent = self
             .consent
             .start(
-                page,
+                taken_in.served.subscribe(),
                 (driver, pointer),
                 consent::RunPowers {
                     identity: starting.clone(),
@@ -606,11 +611,18 @@ impl Sessions {
             .and_then(|owner| owner.interception().discovery());
         let run = Arc::clone(&open.run);
         let opener_value = PageValue::clone(&opener.driver.value());
-        let Ok(admission) =
-            super::admit_browser_page(&run, &opener_value, opener_events.stream()).await
+        let Ok(admission) = self
+            .admit_browser_page(
+                &run,
+                &opener_value,
+                opener_events.stream(),
+                &open.evicting_spares,
+            )
+            .await
         else {
             return false;
         };
+        let popup_of = Some(opener.track_popup());
         let in_browser = open.seat.popup_in(opener.in_browser.browser(), &driver);
         let driver = driver
             .for_session(SessionEgress {
@@ -623,7 +635,7 @@ impl Sessions {
                 run.identity.clock(),
             )
             .with_progress(run.progress.clone(), run.identity.clock())
-            .with_reader(opener.driver.reader().map(Reader::for_page));
+            .with_reader(opener.driver.reader().as_ref().map(Reader::for_page));
         let adopted = self
             .adopt(Adopting {
                 open,
@@ -633,6 +645,7 @@ impl Sessions {
                 events: opener_events.stream().clone(),
                 observer: None,
                 settings: Values::default(),
+                popup_of,
             })
             .await;
         match adopted {
@@ -753,6 +766,90 @@ impl Sessions {
         Ok(())
     }
 
+    /// Closes the page `page_id` off the caller's path, on a task of its
+    /// Session's owner (ADR 0143, ADR 0146; #2181). Calls in flight end and
+    /// later calls raise `closed` before this returns, while `Target.closeTarget`
+    /// and the unified teardown finish on the Session's owner, which the
+    /// Session's retirement and its Run's end wait for.
+    pub(crate) fn close_page_detached(&self, page_id: &PageId) {
+        self.close_page_detached_inner(page_id, None);
+    }
+
+    /// Canonical detached-close implementation shared by [`Self::close_page_detached`]
+    /// and Spare-eviction release paths that hold an [`EvictingGuard`](super::EvictingGuard)
+    /// until the page's governor permit drops.
+    pub(super) fn close_page_detached_inner(
+        &self,
+        page_id: &PageId,
+        evicting: Option<super::EvictingGuard>,
+    ) {
+        let Some(page) = self.index.page(page_id) else {
+            drop(evicting);
+            return;
+        };
+        let Some(open) = self.index.session(&page.session) else {
+            drop(evicting);
+            return;
+        };
+        let effect = match page.life.end(&Ending::Closed(ClosedValue::Page)) {
+            Ok(effect) => effect,
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    page_id = %page_id.0,
+                    "a handler's browser page was closed already"
+                );
+                drop(evicting);
+                return;
+            }
+        };
+        // Evict `page_id` from both open-page tables synchronously before
+        // returning so `page.on`, `page.route`, `page.on_dialog`, and every
+        // other page call immediately raise `closed` while `Target.closeTarget`
+        // runs in the background.
+        if effect != PageEffect::Quit
+            && let Some(owner) = self.page_owners.get(page_id)
+        {
+            owner.events().publish_end(
+                PageEventName::Close,
+                &goodfetch_protocol::page::events::PAGE_CLOSE,
+            );
+        }
+        let _ = self.index.remove_page(page_id);
+        self.page_owners.close(std::slice::from_ref(page_id));
+        let sessions = self.clone();
+        let span = page.run.identity.span().clone();
+        let page_id_owned = page_id.clone();
+        open.owner.spawn(
+            async move {
+                match effect {
+                    PageEffect::Close => {
+                        page.driver.close().await;
+                        match page.life.end(&Ending::Destroyed) {
+                            Ok(destroyed) => {
+                                sessions.page_ended(&page.run, &page.life, destroyed).await;
+                            }
+                            Err(error) => {
+                                tracing::debug!(
+                                    %error,
+                                    page_id = %page_id_owned.0,
+                                    "detached page close confirmation skipped"
+                                );
+                            }
+                        }
+                    }
+                    other => sessions.page_ended(&page.run, &page.life, other).await,
+                }
+                // Drop `page` (releasing its governor `Permit` and `InBrowser`)
+                // BEFORE `evicting` so the governor observes the returned
+                // permit before `evicting_spares` decrements.
+                drop(page);
+                drop(evicting);
+            }
+            .instrument(span),
+        );
+    }
+
     /// Marks a borrowed page closed without sending `Target.closeTarget`,
     /// after its CDP session detached or its `run.borrow()` relay ended
     /// (ADRs 0056 and 0089).
@@ -835,7 +932,7 @@ impl Sessions {
 
 /// The next Page ID `state` gives, a page's the engine opens or a request's
 /// a page serves next, in one order.
-fn next_page_id(state: &mut State) -> PageId {
+pub(super) fn next_page_id(state: &mut State) -> PageId {
     state.page_ids_given += 1;
     PageId(format!("page-{}", state.page_ids_given))
 }
@@ -853,7 +950,10 @@ impl Session {
     /// detector (ticket #2447), marked held on a Borrowed browser and
     /// otherwise promoted once a filled password field reaches a document
     /// outside a login path.
-    fn checking(&self, page_check: Option<&PageCheck>) -> Result<Arc<Checking>, CallError> {
+    pub(super) fn checking(
+        &self,
+        page_check: Option<&PageCheck>,
+    ) -> Result<Arc<Checking>, CallError> {
         let login = self.pages.login_for_page(self.held_frames.is_some());
         let declared = match page_check {
             Some(check) => Some(Arc::new(Declared::label(check)?)),

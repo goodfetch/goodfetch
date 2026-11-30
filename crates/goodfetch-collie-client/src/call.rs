@@ -16,6 +16,7 @@ use std::time::Duration;
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::entries;
 use goodfetch_protocol::error_code::ErrorCode;
+use goodfetch_protocol::page::PageAttempt;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -87,6 +88,9 @@ pub struct Call<T, P = Value> {
     /// `timeout.navigation`, when it takes one, which the call's then sets
     /// instead of a timer of the client's (ADR 0080).
     wire: Option<&'static str>,
+    /// The crawl attempt `(crawl_request_id, lease_epoch)` bound to a
+    /// handler's page-opening call (`session.new_page`, `run.new_page`).
+    attempt: Option<PageAttempt>,
     read: Read<T>,
     after: Option<After>,
 }
@@ -99,6 +103,7 @@ impl<T: DeserializeOwned, P> Call<T, P> {
             request: Request::new(sender, method, params),
             timeout: Timeout::Default,
             wire: None,
+            attempt: None,
             read: read(),
             after: None,
         }
@@ -129,8 +134,17 @@ impl<T, P> Call<T, P> {
     /// that of `setting`, rather than keeping a timer of the client's (ADR
     /// 0080); until the call is sent, it bounds its wait for a place among
     /// the engine's calls in flight.
-    pub(crate) fn wire_timeout(mut self, setting: &'static str) -> Self {
+    #[doc(hidden)]
+    pub fn wire_timeout(mut self, setting: &'static str) -> Self {
         self.wire = Some(setting);
+        self
+    }
+
+    /// Sends `attempt` as the operation's `attempt` member on page-opening
+    /// calls made from a crawl handler's Session (`session.new_page` /
+    /// `run.new_page`).
+    pub(crate) fn wire_attempt(mut self, attempt: PageAttempt) -> Self {
+        self.attempt = Some(attempt);
         self
     }
 
@@ -188,6 +202,7 @@ impl<T, P> Call<T, P> {
             request: self.request,
             timeout: self.timeout,
             wire: self.wire,
+            attempt: self.attempt,
             read: Box::new(move |value| read(value).map(map)),
             after: self.after,
         }
@@ -207,6 +222,7 @@ impl<T, P> Call<T, P> {
             request: self.request,
             timeout: self.timeout,
             wire: self.wire,
+            attempt: self.attempt,
             read: Box::new(move |value| read(value).and_then(map)),
             after: self.after,
         }
@@ -222,6 +238,7 @@ impl<T: Send + 'static, P: Serialize + Send + 'static> IntoFuture for Call<T, P>
             request,
             timeout,
             wire,
+            attempt,
             read,
             after,
         } = self;
@@ -242,6 +259,9 @@ impl<T: Send + 'static, P: Serialize + Send + 'static> IntoFuture for Call<T, P>
                 .send(trace_context, deadline, |params| {
                     if wire.is_some() {
                         set_wire_timeout(params, timeout);
+                    }
+                    if let Some(attempt) = &attempt {
+                        set_wire_attempt(params, attempt);
                     }
                 })
                 .await;
@@ -477,6 +497,18 @@ fn set_wire_timeout(params: &mut Value, timeout: Timeout) {
         Timeout::After(after) => {
             members.insert(WIRE_TIMEOUT.to_owned(), Value::from(wire_millis(after)));
         }
+    }
+}
+
+/// Sets the handler's `attempt` pair in `params` when absent.
+fn set_wire_attempt(params: &mut Value, attempt: &PageAttempt) {
+    let Value::Object(members) = params else {
+        return;
+    };
+    if !members.contains_key("attempt")
+        && let Ok(value) = serde_json::to_value(attempt)
+    {
+        members.insert("attempt".to_owned(), value);
     }
 }
 

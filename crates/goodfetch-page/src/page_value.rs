@@ -62,8 +62,8 @@ use goodfetch_engine::{CallContext, CallError, GuardAnswer, ReadParams};
 use goodfetch_extractor::BuiltIn;
 use goodfetch_protocol::page::request::SecretHeader;
 use goodfetch_protocol::page::{
-    FormatsRequest, HtmlKind, Locator, Navigated, PageFormats, PageId, PageResponse, SessionId,
-    SitePreference,
+    FormatsRequest, HtmlKind, Locator, Navigated, PageAttempt, PageFormats, PageId, PageResponse,
+    SessionId, SitePreference,
 };
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::page_check::PageCheck;
@@ -91,6 +91,38 @@ pub enum CosmeticSelectors {
 /// A boxed future of [`BrowserPages`]'s.
 pub type Opening<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Who is opening a page or Session in `goodfetch-page` (ADR 0087; #2288).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageOpening<'a> {
+    /// A program's own call (`run.new_page` / `session.new_page` with no attempt).
+    Program,
+    /// A crawl handler's call (`run.new_page` / `session.new_page` naming its attempt).
+    Handler(&'a PageAttempt),
+    /// A crawl attempt opening its own crawl page or pooled Session
+    /// (`BrowserPages::open` / `BrowserPages::open_session`).
+    Own(&'a PageAttempt),
+}
+
+impl<'a> PageOpening<'a> {
+    /// `Handler` when a program/handler call names an attempt, else `Program`.
+    #[must_use]
+    pub fn from_attempt(attempt: Option<&'a PageAttempt>) -> Self {
+        match attempt {
+            Some(attempt) => Self::Handler(attempt),
+            None => Self::Program,
+        }
+    }
+
+    /// `Own` when opening a crawl attempt's own page or Session, else `Program`.
+    #[must_use]
+    pub fn own(attempt: Option<&'a PageAttempt>) -> Self {
+        match attempt {
+            Some(attempt) => Self::Own(attempt),
+            None => Self::Program,
+        }
+    }
+}
+
 /// A crawl request's own document fetch, which the first navigation of
 /// its browser page sends (ADR 0093): its URL, and the method, headers and
 /// body its main-frame request carries in place of the browser's bodiless `GET`.
@@ -115,6 +147,52 @@ pub struct OwnFetch<'a> {
     /// Label that learned blocking off (ADR 0047; issue 1637). The
     /// never-block list and `browser.block_resources` stay.
     pub filter_lists_off: bool,
+    /// Whether this opening may reuse a Spare page held by its Session
+    /// (`crawl.browser.page_reuse`, ADR 0143; #2182). When `false`, a fresh
+    /// page target is opened.
+    pub page_reuse: bool,
+    /// The crawl attempt opening this page, when driven by Foxhound (#2288).
+    pub attempt: Option<&'a PageAttempt>,
+}
+
+/// What a Spare page holds while waiting for its Session's next request
+/// (`crawl.browser.spare_page`, ADR 0143).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SparePageMode {
+    /// Keep the last document loaded and close the page if that document
+    /// starts a main-frame navigation on its own.
+    #[default]
+    Live,
+    /// Navigate the page to `about:blank` at release.
+    Blank,
+}
+
+/// Options Foxhound passes through [`BrowserPages::release`] from the Run's
+/// `crawl.browser.*` settings and attempt outcome (ADRs 0087 and 0143; #2182).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleaseOptions {
+    /// `crawl.browser.page_reuse`: when `false`, the page closes instead of
+    /// becoming a Spare page.
+    pub reuse: bool,
+    /// Whether the attempt ended cleanly (no error, deadline, Block, or failed
+    /// handler). When `false`, the page closes.
+    pub healthy: bool,
+    /// `crawl.browser.spare_page`: `live` (default) or `blank`.
+    pub spare_page: SparePageMode,
+    /// `crawl.browser.spare_page_idle`: idle close timeout (30 s by default;
+    /// `None` keeps the Spare page until Session retirement or another close).
+    pub idle_timeout: Option<std::time::Duration>,
+}
+
+impl Default for ReleaseOptions {
+    fn default() -> Self {
+        Self {
+            reuse: true,
+            healthy: true,
+            spare_page: SparePageMode::Live,
+            idle_timeout: Some(std::time::Duration::from_secs(30)),
+        }
+    }
 }
 
 /// The `page.formats` fields ADR 0047's extraction-side removal took content
@@ -354,13 +432,24 @@ pub trait BrowserPages: Send + Sync {
         &'a self,
         _run_id: &'a RunId,
         _pooled: &'a PooledSession,
+        _attempt: Option<&'a PageAttempt>,
         _context: &'a CallContext,
     ) -> Opening<'a, Result<(), CallError>> {
         Box::pin(std::future::ready(Ok(())))
     }
 
-    /// Closes the page `page_id`, unless it is closed already.
+    /// Closes the page `page_id`, unless it is closed already. The target's
+    /// close runs off the caller's path on a task of the Session's owner,
+    /// which the Session's retirement and the Run's end wait for (ADR 0143).
     fn close<'a>(&'a self, page_id: &'a PageId) -> Opening<'a, ()>;
+
+    /// Releases the page `page_id` back to its Session as a Spare page when
+    /// `options.reuse` and `options.healthy` hold and the page is in a healthy
+    /// state, otherwise closes it (ADR 0143; #2182). Release work runs off
+    /// the caller's path on a child task of the Page's owner.
+    fn release<'a>(&'a self, page_id: &'a PageId, _options: ReleaseOptions) -> Opening<'a, ()> {
+        self.close(page_id)
+    }
 
     /// The request a Session's browser sends for a document (ADR 0021),
     /// for a tier of `run` that sends a Session's HTTP without one: read
@@ -575,6 +664,9 @@ pub struct EngineFetch {
     pub headers: Vec<(String, String)>,
     /// Its body, if any.
     pub body: Option<bytes::Bytes>,
+    /// How the Session's kept hop page is reused and released (`crawl.browser.*`;
+    /// ADR 0143; #3266).
+    pub reuse: ReleaseOptions,
 }
 
 /// What [`BrowserPages::fetch`] answers: the response head and its body,
@@ -979,6 +1071,18 @@ impl PageValue {
         }
     }
 
+    /// A value carrying only a [`NavigationGate`] (used by a live Spare page
+    /// to refuse self-started navigations without holding any attempt's lease,
+    /// ADR 0143).
+    pub(crate) fn gate_only(gate: impl NavigationGate + 'static) -> Self {
+        Self {
+            gate: Some(Arc::new(gate)),
+            lease: None,
+            page_check: None,
+            extractor: None,
+        }
+    }
+
     /// The same value, its pages judged by `page_check` in place of their
     /// Session's Page check when it is given.
     #[must_use]
@@ -1330,20 +1434,26 @@ impl Debug for ServedDocument {
 
 /// The seam through which a Product sets what the pages it hands to
 /// handlers carry, asked as each page of the Session `session` of the Run
-/// `run` opens, on the task that opens it, so a Product that runs many
-/// attempts at once gives each attempt's own page that attempt's value.
+/// `run` opens for `opening`, so each attempt's own page and each page its
+/// handler opens naming that attempt take that attempt's value, while a
+/// program's own page takes none (ADR 0087; #2288).
 pub trait HandlerPages: Send + Sync {
     /// The page's value.
-    fn value(&self, run: &RunId, session: &SessionId) -> PageValue;
+    fn value(&self, run: &RunId, session: &SessionId, opening: PageOpening<'_>) -> PageValue;
 
     /// The page's response observer, when one is registered.
-    fn observer(&self, run: &RunId, session: &SessionId) -> Option<Observer>;
+    fn observer(
+        &self,
+        run: &RunId,
+        session: &SessionId,
+        opening: PageOpening<'_>,
+    ) -> Option<Observer>;
 
     /// The page's document reader, when one is registered: the
     /// interception settings ADR 0119 sets on a handler's page, no part of
     /// its value. None by default, as on every page a program opens.
-    fn reader(&self, run: &RunId, session: &SessionId) -> Option<Reader> {
-        let _ = (run, session);
+    fn reader(&self, run: &RunId, session: &SessionId, opening: PageOpening<'_>) -> Option<Reader> {
+        let _ = (run, session, opening);
         None
     }
 
@@ -1351,8 +1461,13 @@ pub trait HandlerPages: Send + Sync {
     /// ADRs 0092 and 0093) that a crawl's Label hands to the Sessions opened
     /// for its requests, over the Run's settings and beneath a Session's own.
     /// Empty by default.
-    fn session_settings(&self, run: &RunId, session: &SessionId) -> Values {
-        let _ = (run, session);
+    fn session_settings(
+        &self,
+        run: &RunId,
+        session: &SessionId,
+        opening: PageOpening<'_>,
+    ) -> Values {
+        let _ = (run, session, opening);
         Values::default()
     }
 
@@ -1363,8 +1478,9 @@ pub trait HandlerPages: Send + Sync {
         &self,
         run: &RunId,
         session: &SessionId,
+        opening: PageOpening<'_>,
     ) -> BTreeMap<String, SecretHeader> {
-        let _ = (run, session);
+        let _ = (run, session, opening);
         BTreeMap::new()
     }
 
@@ -1426,11 +1542,16 @@ pub trait HandlerPages: Send + Sync {
 pub struct ProgramPages;
 
 impl HandlerPages for ProgramPages {
-    fn value(&self, _run: &RunId, _session: &SessionId) -> PageValue {
+    fn value(&self, _run: &RunId, _session: &SessionId, _opening: PageOpening<'_>) -> PageValue {
         PageValue::empty()
     }
 
-    fn observer(&self, _run: &RunId, _session: &SessionId) -> Option<Observer> {
+    fn observer(
+        &self,
+        _run: &RunId,
+        _session: &SessionId,
+        _opening: PageOpening<'_>,
+    ) -> Option<Observer> {
         None
     }
 }

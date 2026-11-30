@@ -108,9 +108,10 @@ pub use site_preferences::{
 pub use sniffing::sniff;
 pub use tiers::calls::markup::compile_selectors as compile_served_call_selectors;
 pub use tiers::{
-    BuiltError, Chosen, FetchTiers, FieldsFound, HandedOver, HttpTier, Judged, Lesson, LinksUnread,
-    PAGE_CHECK_CALL, PageFacts, Race, RaceEnd, ServedLinks, Signed, SourceHeaders,
-    SyndicationFetched, WebSubSubscribeError, record_race, record_tier, tier_provenance,
+    AttemptPages, BuiltError, Chosen, FetchTiers, FieldsFound, HandOverScope, HttpTier, Judged,
+    Lesson, LinksUnread, PAGE_CHECK_CALL, PageFacts, Race, RaceEnd, ServedLinks, Signed,
+    SourceHeaders, SyndicationFetched, TableCounts, WebSubSubscribeError, record_race, record_tier,
+    tier_provenance,
 };
 pub use transports::{
     AddressCheck, LocalSource, Reqwest, TransportConfig, TransportUnavailable, Wreq,

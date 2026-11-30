@@ -56,6 +56,26 @@ impl CostTier {
 /// Suite/gate profiles required alongside the four cost-tier profiles.
 const REQUIRED_SUITE_PROFILES: [&str; 3] = ["t2", "smoke", "t3"];
 
+/// Reads the canonical `default-filter` expression for a cost tier from
+/// `.config/nextest.toml`.
+pub(crate) fn tier_filter_expr(root: &Path, tier: CostTier) -> Result<String> {
+    let config_path = root.join(NEXTEST_CONFIG);
+    let text = std::fs::read_to_string(&config_path)
+        .with_context(|| format!("reading {}", config_path.display()))?;
+    let config: Table = toml::from_str(&text).context("parsing .config/nextest.toml as TOML")?;
+    let profiles = config
+        .get("profile")
+        .and_then(Value::as_table)
+        .context("`.config/nextest.toml` has no `[profile]` table")?;
+    let filter = profile_default_filter(profiles, tier.name()).with_context(|| {
+        format!(
+            "profile `{}` has no `default-filter` in {NEXTEST_CONFIG}",
+            tier.name()
+        )
+    })?;
+    Ok(filter.trim().to_owned())
+}
+
 /// Validates that `.config/nextest.toml` defines all four cost-tier profiles
 /// and three suite profiles, and classifies every module of every workspace
 /// `tests/it/main.rs` binary into exactly one cost tier with zero overlap and

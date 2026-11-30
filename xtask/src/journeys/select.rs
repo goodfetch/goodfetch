@@ -25,6 +25,24 @@ use crate::runners::Runner;
 
 use super::variants::{Variant, VariantId};
 
+/// Expands aligned `just test-slice` surface aliases (`sdk-ts`, `sdk-py`,
+/// `mcp`) into their canonical ADR 0063 Journey surface names.
+pub(super) fn expand_surface_aliases(surfaces: &[String]) -> Vec<String> {
+    let mut expanded = Vec::new();
+    for surface in surfaces {
+        match surface.as_str() {
+            "sdk-ts" => expanded.push("sdk-typescript".to_owned()),
+            "sdk-py" => expanded.push("sdk-python".to_owned()),
+            "mcp" => {
+                expanded.push("mcp-stdio".to_owned());
+                expanded.push("mcp-http".to_owned());
+            }
+            other => expanded.push(other.to_owned()),
+        }
+    }
+    expanded
+}
+
 /// What chooses the variants: an empty list chooses every value.
 pub(super) struct Choice {
     pub(super) ids: Vec<JourneyId>,

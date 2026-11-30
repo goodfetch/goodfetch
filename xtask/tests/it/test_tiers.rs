@@ -165,3 +165,82 @@ fn repository_test_tiers_and_nextest_profiles_pass_and_parse() {
         }
     }
 }
+
+#[test]
+fn test_slice_and_journeys_aligned_flags_resolve_expected_commands() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits directly under the workspace root");
+
+    let slice = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .current_dir(repo_root)
+        .args([
+            "test-slice",
+            "--dry-run",
+            "--product",
+            "foxhound",
+            "--surface",
+            "sdk-ts",
+            "--cost",
+            "hermetic",
+        ])
+        .output()
+        .expect("running xtask test-slice --dry-run");
+    assert!(
+        slice.status.success(),
+        "xtask test-slice failed:\nstderr:\n{}",
+        String::from_utf8_lossy(&slice.stderr)
+    );
+    let slice_out = String::from_utf8_lossy(&slice.stdout);
+    assert!(
+        slice_out.contains("vitest\tpnpm exec vitest run --project unit sdks/typescript/foxhound"),
+        "unexpected test-slice output:\n{slice_out}"
+    );
+
+    let conf = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .current_dir(repo_root)
+        .args([
+            "test-slice",
+            "--conformance",
+            "--dry-run",
+            "--cost",
+            "hermetic",
+            "--surface",
+            "cli",
+        ])
+        .output()
+        .expect("running xtask test-slice --conformance --dry-run");
+    assert!(
+        conf.status.success(),
+        "xtask test-slice --conformance failed:\nstderr:\n{}",
+        String::from_utf8_lossy(&conf.stderr)
+    );
+    let conf_out = String::from_utf8_lossy(&conf.stdout);
+    assert!(
+        conf_out.contains("nextest\tcargo nextest run -P hermetic -p goodfetch-conformance"),
+        "unexpected conformance slice output:\n{conf_out}"
+    );
+
+    let journey = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .current_dir(repo_root)
+        .args([
+            "journeys",
+            "select",
+            "--test",
+            "J-001@cli",
+            "--product",
+            "collie",
+        ])
+        .output()
+        .expect("running xtask journeys select --test J-001@cli");
+    assert!(
+        journey.status.success(),
+        "xtask journeys select failed:\nstderr:\n{}",
+        String::from_utf8_lossy(&journey.stderr)
+    );
+    let journey_out = String::from_utf8_lossy(&journey.stdout);
+    assert!(
+        journey_out.contains("journeys::j001::cli"),
+        "unexpected journeys select output:\n{journey_out}"
+    );
+}

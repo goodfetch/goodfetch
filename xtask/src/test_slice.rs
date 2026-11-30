@@ -1,0 +1,922 @@
+//! Multi-axis test slicing runner (`just test-slice` and `just conformance`;
+//! spec `#4187`, `#4208`).
+//!
+//! Maps orthogonal axes (`--product`, `--surface`, `--cost`, `--module`/`--area`,
+//! `--milestone`, `--test`) onto direct invocations of `cargo nextest`,
+//! `vitest`, `pytest`, and `playwright` without hiding or breaking direct
+//! runner usage.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "xtask is synchronous; the blocking-fs and process bans target async crates (STYLE.md)"
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::process::{Command, ExitCode};
+
+use anyhow::{Context as _, Result, bail};
+use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::journey::Milestone;
+use serde::Deserialize;
+
+use crate::environment::Environment;
+use crate::journeys;
+use crate::metadata;
+use crate::output;
+use crate::runners::Runner;
+use crate::test_tiers::{self, CostTier};
+
+/// Public product surface axis for `just test-slice`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
+pub(crate) enum SliceSurface {
+    #[value(name = "cli")]
+    Cli,
+    #[value(name = "sdk-rust")]
+    SdkRust,
+    #[value(name = "sdk-ts")]
+    SdkTs,
+    #[value(name = "sdk-py")]
+    SdkPy,
+    #[value(name = "mcp")]
+    Mcp,
+    #[value(name = "website")]
+    Website,
+}
+
+impl SliceSurface {
+    fn journey_surfaces(self) -> &'static [&'static str] {
+        match self {
+            Self::Cli => &["cli", "foxhound-cli"],
+            Self::SdkRust => &["sdk-rust"],
+            Self::SdkTs => &["sdk-typescript"],
+            Self::SdkPy => &["sdk-python"],
+            Self::Mcp => &["mcp-stdio", "mcp-http"],
+            Self::Website => &[],
+        }
+    }
+}
+
+#[derive(clap::Args, Clone, Debug, Default)]
+pub(crate) struct Arguments {
+    /// Filter by Product (`collie` or `foxhound`).
+    #[arg(long = "product", value_parser = parse_product)]
+    pub(crate) products: Vec<Product>,
+    /// Filter by surface (`cli`, `sdk-rust`, `sdk-ts`, `sdk-py`, `mcp`, `website`).
+    #[arg(long = "surface", value_enum)]
+    pub(crate) surfaces: Vec<SliceSurface>,
+    /// Filter by cost tier (`hermetic`, `browser`, `container`, `heavy`).
+    #[arg(long = "cost", value_enum)]
+    pub(crate) costs: Vec<CostTier>,
+    /// Filter by crate name, module/substring, or ADR 0037 area number.
+    #[arg(long = "module", visible_alias = "area")]
+    pub(crate) modules: Vec<String>,
+    /// Filter by Journey milestone (`M1`..`M4`).
+    #[arg(long = "milestone", value_parser = parse_milestone)]
+    pub(crate) milestones: Vec<Milestone>,
+    /// Run a single test ID or test-name pattern.
+    #[arg(long = "test")]
+    pub(crate) test: Option<String>,
+    /// Scope selection to conformance suites (used by `just conformance`).
+    #[arg(long = "conformance")]
+    pub(crate) conformance: bool,
+    /// Print resolved runner commands without executing them.
+    #[arg(long = "dry-run")]
+    pub(crate) dry_run: bool,
+}
+
+fn parse_product(text: &str) -> Result<Product, String> {
+    Product::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(text))
+        .map_err(|_| format!("`{text}` is not collie or foxhound"))
+}
+
+fn parse_milestone(text: &str) -> Result<Milestone, String> {
+    Milestone::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(text))
+        .map_err(|_| format!("`{text}` is not M1, M2, M3 or M4"))
+}
+
+/// One resolved direct runner command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Invocation {
+    pub(crate) runner: Runner,
+    pub(crate) program: String,
+    pub(crate) args: Vec<String>,
+}
+
+impl Invocation {
+    fn render(&self) -> String {
+        let mut parts = Vec::with_capacity(self.args.len() + 1);
+        parts.push(self.program.clone());
+        parts.extend(self.args.iter().cloned());
+        parts.join(" ")
+    }
+}
+
+/// Workspace context needed to plan a slice cleanly without I/O inside the
+/// planner itself.
+pub(crate) struct SliceContext {
+    pub(crate) collie_crates: BTreeSet<String>,
+    pub(crate) foxhound_crates: BTreeSet<String>,
+    pub(crate) tier_filters: BTreeMap<CostTier, String>,
+    pub(crate) milestone_filters: Vec<(Runner, String)>,
+}
+
+pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<ExitCode> {
+    let context = load_context(&environment.root, &environment.cargo, arguments)?;
+    let invocations = plan(arguments, &context)?;
+    if invocations.is_empty() {
+        output::error("error: no runner matches the given slice filters");
+        return Ok(ExitCode::from(1));
+    }
+    for invocation in &invocations {
+        output::line(&format!(
+            "{}\t{}",
+            invocation.runner.name(),
+            invocation.render()
+        ));
+    }
+    if arguments.dry_run {
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut exit = ExitCode::SUCCESS;
+    for invocation in &invocations {
+        let status = Command::new(&invocation.program)
+            .current_dir(&environment.root)
+            .args(&invocation.args)
+            .status()
+            .with_context(|| format!("running `{}`", invocation.render()))?;
+        if !status.success() && exit == ExitCode::SUCCESS {
+            let code = status
+                .code()
+                .and_then(|c| u8::try_from(c).ok())
+                .unwrap_or(1);
+            exit = ExitCode::from(code);
+        }
+    }
+    Ok(exit)
+}
+
+fn load_context(
+    root: &Path,
+    cargo: &std::ffi::OsStr,
+    arguments: &Arguments,
+) -> Result<SliceContext> {
+    let packages = metadata::packages(cargo, root)?;
+    let mut collie_crates = BTreeSet::new();
+    let mut foxhound_crates = BTreeSet::new();
+    for package in packages {
+        let rel = package
+            .manifest_path
+            .strip_prefix(root)
+            .unwrap_or(&package.manifest_path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel.starts_with("crates/foxhound/") {
+            foxhound_crates.insert(package.name);
+        } else if rel.starts_with("crates/") || rel.starts_with("proving-ground/") {
+            collie_crates.insert(package.name);
+        }
+    }
+    let mut tier_filters = BTreeMap::new();
+    for tier in &arguments.costs {
+        let expr = test_tiers::tier_filter_expr(root, *tier)?;
+        tier_filters.insert(*tier, expr);
+    }
+    let milestone_filters = if arguments.milestones.is_empty() {
+        Vec::new()
+    } else {
+        let surfaces: Vec<String> = arguments
+            .surfaces
+            .iter()
+            .flat_map(|s| s.journey_surfaces().iter().map(|name| (*name).to_owned()))
+            .collect();
+        let areas: Vec<u8> = arguments
+            .modules
+            .iter()
+            .filter_map(|m| m.parse::<u8>().ok())
+            .collect();
+        journeys::select_filters(
+            root,
+            &arguments.products,
+            &surfaces,
+            &arguments.milestones,
+            &areas,
+        )?
+    };
+    Ok(SliceContext {
+        collie_crates,
+        foxhound_crates,
+        tier_filters,
+        milestone_filters,
+    })
+}
+
+/// Pure planner translating orthogonal slice axes into concrete runner commands.
+pub(crate) fn plan(arguments: &Arguments, ctx: &SliceContext) -> Result<Vec<Invocation>> {
+    let wants_collie =
+        arguments.products.is_empty() || arguments.products.contains(&Product::Collie);
+    let wants_foxhound =
+        arguments.products.is_empty() || arguments.products.contains(&Product::Foxhound);
+
+    // If `--milestone` is supplied, use the canonical Journey runner filters.
+    if !arguments.milestones.is_empty() {
+        return plan_milestone_slice(arguments, ctx);
+    }
+
+    // Detect single-test runner affinity from `--test` syntax when unambiguous.
+    let test_runner_hint = arguments.test.as_deref().and_then(infer_runner_from_test);
+
+    let surfaces = &arguments.surfaces;
+    let wants_nextest = want_runner(Runner::Nextest, surfaces, test_runner_hint, arguments);
+    let wants_vitest = want_runner(Runner::Vitest, surfaces, test_runner_hint, arguments);
+    let wants_pytest = want_runner(Runner::Pytest, surfaces, test_runner_hint, arguments);
+    let wants_playwright = want_runner(Runner::Playwright, surfaces, test_runner_hint, arguments);
+
+    let mut invocations = Vec::new();
+
+    if wants_nextest && let Some(inv) = plan_nextest(arguments, ctx, wants_collie, wants_foxhound)?
+    {
+        invocations.push(inv);
+    }
+    if wants_vitest && let Some(inv) = plan_vitest(arguments, wants_collie, wants_foxhound) {
+        invocations.push(inv);
+    }
+    if wants_pytest && let Some(inv) = plan_pytest(arguments, wants_collie, wants_foxhound) {
+        invocations.push(inv);
+    }
+    if wants_playwright && let Some(inv) = plan_playwright(arguments, wants_collie) {
+        invocations.push(inv);
+    }
+
+    Ok(invocations)
+}
+
+fn plan_milestone_slice(arguments: &Arguments, ctx: &SliceContext) -> Result<Vec<Invocation>> {
+    let mut invocations = Vec::new();
+    let mut nextest_filters = Vec::new();
+    let mut vitest_filters = Vec::new();
+    let mut pytest_exprs = Vec::new();
+
+    for (runner, arg) in &ctx.milestone_filters {
+        match runner {
+            Runner::Nextest => nextest_filters.push(arg.clone()),
+            Runner::Vitest => vitest_filters.push(arg.clone()),
+            Runner::Pytest => {
+                if arg != "-m" {
+                    pytest_exprs.push(arg.clone());
+                }
+            }
+            Runner::Playwright => {}
+        }
+    }
+
+    if !nextest_filters.is_empty() {
+        let mut args = vec!["nextest".to_owned(), "run".to_owned()];
+        if arguments.conformance {
+            args.extend(["-p".to_owned(), "goodfetch-conformance".to_owned()]);
+        }
+        if arguments.costs.len() == 1 {
+            args.extend(["-P".to_owned(), arguments.costs[0].name().to_owned()]);
+        }
+        for filter in nextest_filters {
+            args.push(filter);
+        }
+        if let Some(test) = &arguments.test {
+            args.extend(["-E".to_owned(), format!("test(/{test}/)")]);
+        }
+        invocations.push(Invocation {
+            runner: Runner::Nextest,
+            program: "cargo".to_owned(),
+            args,
+        });
+    }
+    if !vitest_filters.is_empty() && !arguments.conformance {
+        let mut args = vec!["exec".to_owned(), "vitest".to_owned(), "run".to_owned()];
+        args.extend(vitest_filters);
+        if let Some(test) = &arguments.test {
+            args.extend(["-t".to_owned(), test.clone()]);
+        }
+        invocations.push(Invocation {
+            runner: Runner::Vitest,
+            program: "pnpm".to_owned(),
+            args,
+        });
+    }
+    if !pytest_exprs.is_empty() && !arguments.conformance {
+        let mut args = vec!["run".to_owned(), "pytest".to_owned()];
+        args.push("-m".to_owned());
+        args.push(pytest_exprs.join(" or "));
+        if let Some(test) = &arguments.test {
+            args.extend(["-k".to_owned(), test.clone()]);
+        }
+        invocations.push(Invocation {
+            runner: Runner::Pytest,
+            program: "uv".to_owned(),
+            args,
+        });
+    }
+    if invocations.is_empty() {
+        bail!("no Journey variants matched the requested milestone/surface/product filters");
+    }
+    Ok(invocations)
+}
+
+fn is_python_test_path(test: &str) -> bool {
+    test.contains(".py::")
+        || Path::new(test)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
+}
+
+fn infer_runner_from_test(test: &str) -> Option<Runner> {
+    if is_python_test_path(test) {
+        return Some(Runner::Pytest);
+    }
+    if test.contains(".spec.ts") || test.contains(" › ") {
+        return Some(Runner::Playwright);
+    }
+    if test.contains(".test.ts") || test.contains(" > ") {
+        return Some(Runner::Vitest);
+    }
+    if test.contains("::it ") || test.contains("::") {
+        return Some(Runner::Nextest);
+    }
+    None
+}
+
+fn want_runner(
+    runner: Runner,
+    surfaces: &[SliceSurface],
+    test_hint: Option<Runner>,
+    arguments: &Arguments,
+) -> bool {
+    if let Some(hint) = test_hint
+        && hint != runner
+    {
+        return false;
+    }
+    // If explicit Rust crate names were passed as `--module` (and no non-Rust
+    // surface was explicitly named), stick to Nextest.
+    if surfaces.is_empty() {
+        return match runner {
+            Runner::Nextest => true,
+            Runner::Vitest | Runner::Pytest => {
+                !arguments.conformance || arguments.surfaces.contains(&SliceSurface::Mcp)
+            }
+            Runner::Playwright => {
+                !arguments.conformance
+                    && (arguments.costs.is_empty() || arguments.costs.contains(&CostTier::Browser))
+            }
+        };
+    }
+    match runner {
+        Runner::Nextest => surfaces.iter().any(|s| {
+            matches!(
+                s,
+                SliceSurface::Cli | SliceSurface::SdkRust | SliceSurface::Mcp
+            )
+        }),
+        Runner::Vitest => surfaces.iter().any(|s| {
+            matches!(
+                s,
+                SliceSurface::SdkTs | SliceSurface::Mcp | SliceSurface::Website
+            )
+        }),
+        Runner::Pytest => surfaces
+            .iter()
+            .any(|s| matches!(s, SliceSurface::SdkPy | SliceSurface::Mcp)),
+        Runner::Playwright => surfaces.contains(&SliceSurface::Website),
+    }
+}
+
+fn nextest_packages_and_surface_filters(
+    arguments: &Arguments,
+    ctx: &SliceContext,
+    wants_collie: bool,
+    wants_foxhound: bool,
+) -> (BTreeSet<String>, Vec<String>) {
+    let mut packages: BTreeSet<String> = BTreeSet::new();
+    let mut name_filters: Vec<String> = Vec::new();
+    if arguments.conformance {
+        packages.insert("goodfetch-conformance".to_owned());
+        if arguments.surfaces.contains(&SliceSurface::Mcp) {
+            packages.insert("goodfetch-mcp".to_owned());
+        }
+    } else if !arguments.surfaces.is_empty() {
+        for surface in &arguments.surfaces {
+            match surface {
+                SliceSurface::Cli => {
+                    if wants_collie {
+                        packages.insert("goodfetch-collie".to_owned());
+                    }
+                    if wants_foxhound {
+                        packages.insert("goodfetch-foxhound".to_owned());
+                    }
+                }
+                SliceSurface::SdkRust => {
+                    if wants_collie {
+                        packages.insert("goodfetch-collie-client".to_owned());
+                        packages.insert("goodfetch-collie".to_owned());
+                    }
+                    if wants_foxhound {
+                        packages.insert("goodfetch-foxhound".to_owned());
+                    }
+                }
+                SliceSurface::Mcp => {
+                    packages.insert("goodfetch-mcp".to_owned());
+                    if wants_collie {
+                        packages.insert("goodfetch-collie".to_owned());
+                    }
+                    if wants_foxhound {
+                        packages.insert("goodfetch-foxhound".to_owned());
+                    }
+                    name_filters.push("test(/mcp/)".to_owned());
+                }
+                SliceSurface::SdkTs | SliceSurface::SdkPy | SliceSurface::Website => {}
+            }
+        }
+    } else if wants_collie != wants_foxhound {
+        let source = if wants_foxhound {
+            &ctx.foxhound_crates
+        } else {
+            &ctx.collie_crates
+        };
+        packages.extend(source.iter().cloned());
+    }
+    (packages, name_filters)
+}
+
+fn plan_nextest(
+    arguments: &Arguments,
+    ctx: &SliceContext,
+    wants_collie: bool,
+    wants_foxhound: bool,
+) -> Result<Option<Invocation>> {
+    let (mut packages, mut name_filters) =
+        nextest_packages_and_surface_filters(arguments, ctx, wants_collie, wants_foxhound);
+
+    // Apply `--module` / `--area`: known workspace crates narrow `-p`, while
+    // non-crate module names narrow `-E test(/<name>/)`.
+    let mut crate_modules = BTreeSet::new();
+    for module in &arguments.modules {
+        if ctx.collie_crates.contains(module) || ctx.foxhound_crates.contains(module) {
+            crate_modules.insert(module.clone());
+        } else {
+            name_filters.push(format!("test(/{module}/)"));
+        }
+    }
+    if !crate_modules.is_empty() {
+        if packages.is_empty() {
+            packages = crate_modules;
+        } else {
+            packages = packages.intersection(&crate_modules).cloned().collect();
+            if packages.is_empty() {
+                return Ok(None);
+            }
+        }
+    }
+
+    let mut args = vec!["nextest".to_owned(), "run".to_owned()];
+
+    // Cost tier selection: single tier uses `-P <tier>`; multiple tiers combine
+    // their canonical expressions from `.config/nextest.toml` with `|`.
+    let mut filter_parts: Vec<String> = Vec::new();
+    if arguments.costs.len() == 1 {
+        args.extend(["-P".to_owned(), arguments.costs[0].name().to_owned()]);
+    } else if arguments.costs.len() > 1 {
+        let mut union = Vec::new();
+        for tier in &arguments.costs {
+            let expr = ctx.tier_filters.get(tier).with_context(|| {
+                format!("missing cost-tier filter expression for `{}`", tier.name())
+            })?;
+            union.push(format!("({expr})"));
+        }
+        filter_parts.push(format!("({})", union.join(" | ")));
+    }
+
+    if !name_filters.is_empty() {
+        filter_parts.push(format!("({})", name_filters.join(" | ")));
+    }
+
+    if let Some(test) = &arguments.test {
+        if let Some((binary, test_name)) = test.split_once(' ') {
+            if let Some((pkg, _)) = binary.split_once("::") {
+                packages.clear();
+                packages.insert(pkg.to_owned());
+            }
+            filter_parts.push(format!("(binary_id({binary}) & test(={test_name}))"));
+        } else {
+            filter_parts.push(format!("test(/{test}/)"));
+        }
+    }
+
+    if packages.is_empty() {
+        args.push("--workspace".to_owned());
+    } else {
+        for pkg in packages {
+            args.extend(["-p".to_owned(), pkg]);
+        }
+    }
+
+    if !filter_parts.is_empty() {
+        args.extend(["-E".to_owned(), filter_parts.join(" & ")]);
+    }
+
+    Ok(Some(Invocation {
+        runner: Runner::Nextest,
+        program: "cargo".to_owned(),
+        args,
+    }))
+}
+
+fn plan_vitest(
+    arguments: &Arguments,
+    wants_collie: bool,
+    wants_foxhound: bool,
+) -> Option<Invocation> {
+    // If every `--module` is a Rust crate name (`goodfetch-*`) and no TS
+    // surface was requested, do not run Vitest.
+    if arguments.surfaces.is_empty()
+        && !arguments.modules.is_empty()
+        && arguments
+            .modules
+            .iter()
+            .all(|m| m.starts_with("goodfetch-"))
+    {
+        return None;
+    }
+
+    let mut targets: Vec<String> = Vec::new();
+    let mut args = vec!["exec".to_owned(), "vitest".to_owned(), "run".to_owned()];
+
+    if arguments.costs.len() == 1 {
+        match arguments.costs[0] {
+            CostTier::Hermetic => args.extend(["--project".to_owned(), "unit".to_owned()]),
+            CostTier::Browser | CostTier::Container | CostTier::Heavy => {
+                args.extend(["--project".to_owned(), "integration".to_owned()]);
+            }
+        }
+    }
+
+    if arguments.conformance {
+        targets.push("conformance/mcp/tests".to_owned());
+    } else {
+        let include_ts_sdk =
+            arguments.surfaces.is_empty() || arguments.surfaces.contains(&SliceSurface::SdkTs);
+        let include_mcp = arguments.surfaces.contains(&SliceSurface::Mcp);
+        let include_website = arguments.surfaces.contains(&SliceSurface::Website);
+        if include_ts_sdk {
+            if wants_collie {
+                targets.push("sdks/typescript/collie".to_owned());
+                targets.push("sdks/typescript/collie-client".to_owned());
+            }
+            if wants_foxhound {
+                targets.push("sdks/typescript/foxhound".to_owned());
+            }
+        }
+        if include_mcp {
+            targets.push("conformance/mcp/tests".to_owned());
+        }
+        if include_website && wants_collie {
+            targets.push("website".to_owned());
+        }
+    }
+
+    if targets.is_empty() {
+        return None;
+    }
+    args.extend(targets);
+
+    for module in &arguments.modules {
+        if !module.starts_with("goodfetch-") {
+            args.extend(["-t".to_owned(), module.clone()]);
+        }
+    }
+    if let Some(test) = &arguments.test {
+        if test.ends_with(".test.ts") {
+            args.push(test.clone());
+        } else {
+            args.extend(["-t".to_owned(), test.clone()]);
+        }
+    }
+
+    Some(Invocation {
+        runner: Runner::Vitest,
+        program: "pnpm".to_owned(),
+        args,
+    })
+}
+
+fn plan_pytest(
+    arguments: &Arguments,
+    wants_collie: bool,
+    wants_foxhound: bool,
+) -> Option<Invocation> {
+    if arguments.surfaces.is_empty()
+        && !arguments.modules.is_empty()
+        && arguments
+            .modules
+            .iter()
+            .all(|m| m.starts_with("goodfetch-"))
+    {
+        return None;
+    }
+
+    let mut targets: Vec<String> = Vec::new();
+    let mut args = vec!["run".to_owned(), "pytest".to_owned()];
+
+    if arguments.costs.len() == 1 && arguments.costs[0] == CostTier::Hermetic {
+        args.push("--ignore-glob=*/tests/integration/*".to_owned());
+        args.push("--ignore-glob=*/tests/journeys/*".to_owned());
+    }
+
+    if let Some(test) = &arguments.test
+        && is_python_test_path(test)
+    {
+        args.push(test.clone());
+        return Some(Invocation {
+            runner: Runner::Pytest,
+            program: "uv".to_owned(),
+            args,
+        });
+    }
+
+    if arguments.conformance {
+        targets.push("conformance/mcp/python".to_owned());
+    } else {
+        let include_py_sdk =
+            arguments.surfaces.is_empty() || arguments.surfaces.contains(&SliceSurface::SdkPy);
+        let include_mcp = arguments.surfaces.contains(&SliceSurface::Mcp);
+        if include_py_sdk {
+            if wants_collie {
+                targets.push("sdks/python/collie".to_owned());
+                targets.push("sdks/python/collie-client".to_owned());
+            }
+            if wants_foxhound {
+                targets.push("sdks/python/foxhound".to_owned());
+            }
+        }
+        if include_mcp {
+            targets.push("conformance/mcp/python".to_owned());
+        }
+    }
+
+    if targets.is_empty() {
+        return None;
+    }
+    args.extend(targets);
+
+    let mut k_terms: Vec<String> = arguments
+        .modules
+        .iter()
+        .filter(|m| !m.starts_with("goodfetch-"))
+        .cloned()
+        .collect();
+    if let Some(test) = &arguments.test {
+        k_terms.push(test.clone());
+    }
+    if !k_terms.is_empty() {
+        args.extend(["-k".to_owned(), k_terms.join(" or ")]);
+    }
+
+    Some(Invocation {
+        runner: Runner::Pytest,
+        program: "uv".to_owned(),
+        args,
+    })
+}
+
+fn plan_playwright(arguments: &Arguments, wants_collie: bool) -> Option<Invocation> {
+    if !wants_collie {
+        return None;
+    }
+    if arguments.surfaces.is_empty()
+        && !arguments.modules.is_empty()
+        && arguments
+            .modules
+            .iter()
+            .all(|m| m.starts_with("goodfetch-"))
+    {
+        return None;
+    }
+    let mut args = vec![
+        "exec".to_owned(),
+        "playwright".to_owned(),
+        "test".to_owned(),
+    ];
+    if let Some(test) = &arguments.test {
+        if test.ends_with(".spec.ts") {
+            args.push(test.clone());
+        } else {
+            args.extend(["-g".to_owned(), test.clone()]);
+        }
+    } else {
+        args.push("website".to_owned());
+        for module in &arguments.modules {
+            if !module.starts_with("goodfetch-") {
+                args.extend(["-g".to_owned(), module.clone()]);
+            }
+        }
+    }
+    Some(Invocation {
+        runner: Runner::Playwright,
+        program: "pnpm".to_owned(),
+        args,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_context() -> SliceContext {
+        SliceContext {
+            collie_crates: BTreeSet::from([
+                "goodfetch-collie".to_owned(),
+                "goodfetch-collie-client".to_owned(),
+                "goodfetch-conformance".to_owned(),
+                "goodfetch-engine".to_owned(),
+                "goodfetch-mcp".to_owned(),
+            ]),
+            foxhound_crates: BTreeSet::from([
+                "goodfetch-foxhound".to_owned(),
+                "goodfetch-frontier".to_owned(),
+                "goodfetch-sink".to_owned(),
+            ]),
+            tier_filters: BTreeMap::from([
+                (
+                    CostTier::Hermetic,
+                    "(binary_id(goodfetch-engine::it) & test(/^dns::/))".to_owned(),
+                ),
+                (
+                    CostTier::Browser,
+                    "(binary_id(goodfetch-collie::it) & test(/^page::/))".to_owned(),
+                ),
+            ]),
+            milestone_filters: vec![
+                (
+                    Runner::Nextest,
+                    "--filterset=test(/(^|::)journeys::j001::cli$/)".to_owned(),
+                ),
+                (
+                    Runner::Vitest,
+                    "--tags-filter=(J-001 && sdk-typescript)".to_owned(),
+                ),
+            ],
+        }
+    }
+
+    #[test]
+    fn product_foxhound_selects_foxhound_crates_and_sdks() {
+        let args = Arguments {
+            products: vec![Product::Foxhound],
+            ..Arguments::default()
+        };
+        let invs = plan(&args, &sample_context()).unwrap();
+        let nextest = invs.iter().find(|i| i.runner == Runner::Nextest).unwrap();
+        assert!(nextest.args.contains(&"goodfetch-foxhound".to_owned()));
+        assert!(!nextest.args.contains(&"goodfetch-collie".to_owned()));
+
+        let vitest = invs.iter().find(|i| i.runner == Runner::Vitest).unwrap();
+        assert!(vitest.args.contains(&"sdks/typescript/foxhound".to_owned()));
+        assert!(!vitest.args.contains(&"sdks/typescript/collie".to_owned()));
+
+        let pytest = invs.iter().find(|i| i.runner == Runner::Pytest).unwrap();
+        assert!(pytest.args.contains(&"sdks/python/foxhound".to_owned()));
+        assert!(invs.iter().all(|i| i.runner != Runner::Playwright));
+    }
+
+    #[test]
+    fn surface_sdk_ts_runs_vitest_only() {
+        let args = Arguments {
+            products: vec![Product::Collie],
+            surfaces: vec![SliceSurface::SdkTs],
+            costs: vec![CostTier::Hermetic],
+            ..Arguments::default()
+        };
+        let invs = plan(&args, &sample_context()).unwrap();
+        assert_eq!(invs.len(), 1);
+        assert_eq!(invs[0].runner, Runner::Vitest);
+        assert_eq!(
+            invs[0].render(),
+            "pnpm exec vitest run --project unit sdks/typescript/collie sdks/typescript/collie-client"
+        );
+    }
+
+    #[test]
+    fn surface_sdk_py_with_hermetic_cost_ignores_integration_and_journeys() {
+        let args = Arguments {
+            products: vec![Product::Foxhound],
+            surfaces: vec![SliceSurface::SdkPy],
+            costs: vec![CostTier::Hermetic],
+            ..Arguments::default()
+        };
+        let invs = plan(&args, &sample_context()).unwrap();
+        assert_eq!(invs.len(), 1);
+        assert_eq!(invs[0].runner, Runner::Pytest);
+        assert!(
+            invs[0]
+                .args
+                .contains(&"--ignore-glob=*/tests/integration/*".to_owned())
+        );
+        assert!(invs[0].args.contains(&"sdks/python/foxhound".to_owned()));
+    }
+
+    #[test]
+    fn surface_website_selects_vitest_and_playwright() {
+        let args = Arguments {
+            surfaces: vec![SliceSurface::Website],
+            ..Arguments::default()
+        };
+        let invs = plan(&args, &sample_context()).unwrap();
+        let runners: BTreeSet<Runner> = invs.iter().map(|i| i.runner).collect();
+        assert_eq!(
+            runners,
+            BTreeSet::from([Runner::Vitest, Runner::Playwright])
+        );
+    }
+
+    #[test]
+    fn multiple_cost_tiers_compose_canonical_filter_union() {
+        let args = Arguments {
+            surfaces: vec![SliceSurface::Cli],
+            products: vec![Product::Collie],
+            costs: vec![CostTier::Hermetic, CostTier::Browser],
+            ..Arguments::default()
+        };
+        let invs = plan(&args, &sample_context()).unwrap();
+        assert_eq!(invs.len(), 1);
+        let rendered = invs[0].render();
+        assert!(rendered.contains("goodfetch-collie"));
+        assert!(rendered.contains("goodfetch-engine::it"));
+        assert!(rendered.contains("goodfetch-collie::it"));
+        assert!(rendered.contains(" | "));
+    }
+
+    #[test]
+    fn crate_module_filter_narrows_to_single_nextest_package() {
+        let args = Arguments {
+            modules: vec!["goodfetch-engine".to_owned()],
+            costs: vec![CostTier::Hermetic],
+            ..Arguments::default()
+        };
+        let invs = plan(&args, &sample_context()).unwrap();
+        assert_eq!(invs.len(), 1);
+        assert_eq!(
+            invs[0].render(),
+            "cargo nextest run -P hermetic -p goodfetch-engine"
+        );
+    }
+
+    #[test]
+    fn single_test_routes_to_matching_runner() {
+        let py_args = Arguments {
+            test: Some("sdks/python/collie/tests/test_smoke.py::test_open".to_owned()),
+            ..Arguments::default()
+        };
+        let py = plan(&py_args, &sample_context()).unwrap();
+        assert_eq!(py.len(), 1);
+        assert_eq!(py[0].runner, Runner::Pytest);
+
+        let rs_args = Arguments {
+            test: Some("goodfetch-engine::it dns::resolves_loopback".to_owned()),
+            ..Arguments::default()
+        };
+        let rs = plan(&rs_args, &sample_context()).unwrap();
+        assert_eq!(rs.len(), 1);
+        assert_eq!(
+            rs[0].render(),
+            "cargo nextest run -p goodfetch-engine -E (binary_id(goodfetch-engine::it) & test(=dns::resolves_loopback))"
+        );
+    }
+
+    #[test]
+    fn milestone_slice_uses_canonical_journey_filters() {
+        let args = Arguments {
+            milestones: vec![Milestone::M1],
+            products: vec![Product::Collie],
+            ..Arguments::default()
+        };
+        let invs = plan(&args, &sample_context()).unwrap();
+        assert_eq!(invs.len(), 2);
+        assert!(invs[0].render().contains("journeys::j001::cli"));
+        assert!(invs[1].render().contains("(J-001 && sdk-typescript)"));
+    }
+
+    #[test]
+    fn conformance_mode_scopes_to_conformance_suites() {
+        let args = Arguments {
+            conformance: true,
+            surfaces: vec![SliceSurface::Mcp],
+            ..Arguments::default()
+        };
+        let invs = plan(&args, &sample_context()).unwrap();
+        let runners: BTreeSet<Runner> = invs.iter().map(|i| i.runner).collect();
+        assert_eq!(
+            runners,
+            BTreeSet::from([Runner::Nextest, Runner::Vitest, Runner::Pytest])
+        );
+        assert!(invs[0].args.contains(&"goodfetch-conformance".to_owned()));
+        assert!(invs[0].args.contains(&"goodfetch-mcp".to_owned()));
+    }
+}

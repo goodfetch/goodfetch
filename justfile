@@ -364,6 +364,21 @@ features-audit scope="ran" verdict=exercise_audit:
     fi
     exit "$status"
 
+# Multi-axis test slicing across cargo nextest, Vitest, pytest, and Playwright
+# by `--product`, `--surface`, `--cost`, `--module`/`--area`, `--milestone`, or
+# `--test` (spec #4187, #4208). Pass `--dry-run` to print resolved runner
+# commands without running them. Direct runner invocations stay unchanged.
+[positional-arguments]
+test-slice *arguments:
+    cargo run --quiet --bin xtask -- test-slice "$@"
+
+# Conformance test slice with the same aligned `--product`, `--surface`,
+# `--cost`, `--module`/`--area`, `--milestone`, `--test`, and `--dry-run` flags
+# as `just test-slice` and `just journeys` (spec #4187, #4208).
+[positional-arguments]
+conformance *arguments:
+    cargo run --quiet --bin xtask -- test-slice --conformance "$@"
+
 # Runs chosen Journey variants through `just test pre-merge` (ADRs 0063 and
 # 0066): `--id J-001`, `--surface cli`, `--milestone M1`, `--area 3` and
 # `--product collie`, each repeatable; values of one flag add variants,

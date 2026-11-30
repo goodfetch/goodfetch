@@ -58,7 +58,8 @@ use goodfetch_engine::run::{limit_not_understood, limit_reached};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::RunSettings;
 use goodfetch_engine::{
-    CallContext, CallError, Contribution, Enclose, Guard, Handler, RunOfCall, named,
+    CallContext, CallError, Contribution, Enclose, Guard, Handler, RunOfCall,
+    SessionSettingsAnswer, named,
 };
 use goodfetch_extractor::{BuiltIn, Serialization};
 use goodfetch_protocol::connection::{Form, WaitedFor};
@@ -267,6 +268,14 @@ impl RunOfCall for PageRuns {
 
     fn session_run(&self, session_id: &str) -> Option<RunId> {
         self.sessions.session_run(session_id)
+    }
+
+    fn session_settings<'a>(
+        &'a self,
+        session_id: &'a str,
+        context: &'a CallContext,
+    ) -> SessionSettingsAnswer<'a> {
+        self.sessions.session_settings(session_id, context)
     }
 }
 

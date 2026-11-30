@@ -18,6 +18,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
+use goodfetch_protocol::connection::CLOSED;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::plugin::settings::{PLUGINS, PluginEntry};
 use goodfetch_protocol::settings::edit::{
@@ -52,25 +53,43 @@ pub(crate) fn handlers() -> [Handler; 4] {
     ]
 }
 
-async fn explain(
-    params: ConfigExplainParams,
-    context: CallContext,
-) -> Result<SettingsExplanation, CallError> {
-    let settings = context.engine().settings();
-    // A live Run's settings are the ones it opened with: values to resolve
-    // beside it would be read by nothing (ADR 0083 ignores nothing given).
-    if params.run_id.is_some()
+fn check_explain_params(params: &ConfigExplainParams) -> Result<(), CallError> {
+    if params.run_id.is_some() && params.session_id.is_some() {
+        return Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            "give either `run_id` or `session_id`, not both",
+        ));
+    }
+    // A live Run's or Session's settings are the ones it opened with: values
+    // to resolve beside it would be read by nothing (ADR 0083 ignores nothing
+    // given).
+    if (params.run_id.is_some() || params.session_id.is_some())
         && (params.project.is_some()
             || params.missing_project.is_some()
             || !params.settings.is_empty()
             || params.origin.is_some())
     {
+        let named = if params.session_id.is_some() {
+            "`session_id` explains the settings that Session opened with"
+        } else {
+            "`run_id` explains the settings that Run opened with"
+        };
         return Err(CallError::protocol(
             ProtocolFailure::InvalidParams,
-            "`run_id` explains the settings that Run opened with: give it without \
-             `settings`, `origin`, `project` or `missing_project`",
+            format!(
+                "{named}: give it without `settings`, `origin`, `project` or `missing_project`"
+            ),
         ));
     }
+    Ok(())
+}
+
+async fn explain(
+    params: ConfigExplainParams,
+    context: CallContext,
+) -> Result<SettingsExplanation, CallError> {
+    check_explain_params(&params)?;
+    let settings = context.engine().settings();
     // The run values given, over the Connection's own (ADR 0083).
     let given = beneath_connection(
         context.connection_settings(),
@@ -97,21 +116,42 @@ async fn explain(
         })
         .await
         .map_err(|error| settings_error(&error, &context))?;
-    let live = match run_id(params.run_id.as_deref())? {
-        Some(run_id) => Some(
-            context
-                .runs()
-                .live(run_id)
-                .await
-                .map_err(|error| run_error(error, &context))?,
-        ),
-        None => None,
+    let (live, session_info) = if let Some(session_id) = params.session_id.as_deref() {
+        let info = context.session_settings(session_id).await?.ok_or_else(|| {
+            CallError::new(
+                &CLOSED,
+                format!("Session `{session_id}` is closed"),
+                &json!({ "session_id": session_id }),
+            )
+        })?;
+        let live = context
+            .runs()
+            .live(info.run_id.clone())
+            .await
+            .map_err(|error| run_error(error, &context))?;
+        (Some(live), Some(info))
+    } else {
+        let live = match run_id(params.run_id.as_deref())? {
+            Some(run_id) => Some(
+                context
+                    .runs()
+                    .live(run_id)
+                    .await
+                    .map_err(|error| run_error(error, &context))?,
+            ),
+            None => None,
+        };
+        (live, None)
     };
-    let resolved = live
+    let base_resolved = live
         .as_ref()
         .and_then(|live| live.identity.settings())
         .unwrap_or(&run)
         .resolved();
+    let session_resolved = session_info
+        .as_ref()
+        .map(|info| base_resolved.for_session(&info.settings, info.source.as_ref()));
+    let resolved = session_resolved.as_ref().unwrap_or(base_resolved);
     let mut files = machine.files;
     let project = params
         .project

@@ -409,6 +409,72 @@ async fn session_panicked(params: Value, context: CallContext) -> Result<Value, 
 /// Longer than a browser treated as crashed takes to say so.
 const CRASH_KNOWN_WITHIN: Duration = Duration::from_secs(10);
 
+/// Plays a browser with a window on `pipe`, as [`played_browser_counting`]
+/// does, counting nothing.
+async fn played_browser(pipe: DuplexStream) {
+    played_browser_counting(pipe, &watch::channel(0).0).await;
+}
+
+/// Plays a browser with a window on `pipe`, whose commands and answers
+/// are JSON texts each ended by a NUL: it answers its version, a browser
+/// context's creation, a page's target, its attach, its frame tree, its
+/// worlds and its scripts, and every other command with an empty result,
+/// until the engine asks it to close or lets go of the pipe. Each command
+/// it reads counts on `commands`.
+async fn played_browser_counting(pipe: DuplexStream, commands: &watch::Sender<usize>) {
+    let (reader, mut writer) = tokio::io::split(pipe);
+    let mut reader = BufReader::new(reader);
+    let mut text = Vec::new();
+    while reader.read_until(0, &mut text).await.unwrap() > 0 {
+        if text.last() == Some(&0) {
+            text.pop();
+        }
+        let command: Value = serde_json::from_slice(&text).unwrap();
+        text.clear();
+        commands.send_modify(|read| *read += 1);
+        let method = command["method"].as_str().unwrap();
+        let result = match method {
+            "Browser.getVersion" => json!({
+                "protocolVersion": "1.3",
+                "product": "Scripted/1.0",
+                "revision": "0",
+                "userAgent": "Scripted",
+                "jsVersion": "0",
+            }),
+            "Target.createBrowserContext" => json!({ "browserContextId": "context" }),
+            "Target.createTarget" => json!({ "targetId": "page-target" }),
+            "Target.attachToTarget" => json!({ "sessionId": "page-session" }),
+            "Page.getFrameTree" => json!({ "frameTree": { "frame": {
+                "id": "page-target",
+                "loaderId": "loader",
+                "url": "about:blank",
+                "domainAndRegistry": "",
+                "securityOrigin": "null",
+                "mimeType": "text/html",
+                "secureContextType": "InsecureScheme",
+                "crossOriginIsolatedContextType": "NotIsolated",
+                "gatedAPIFeatures": [],
+            } } }),
+            "Page.createIsolatedWorld" => json!({ "executionContextId": 1 }),
+            "Page.addScriptToEvaluateOnNewDocument" => json!({ "identifier": "script" }),
+            "Page.navigate" => json!({ "frameId": "page-target" }),
+            "Runtime.evaluate" | "Runtime.callFunctionOn" => {
+                json!({ "result": { "type": "undefined" } })
+            }
+            _ => json!({}),
+        };
+        let mut answer = json!({ "id": command["id"], "result": result });
+        if let Some(session) = command.get("sessionId") {
+            answer["sessionId"] = session.clone();
+        }
+        let mut written = serde_json::to_vec(&answer).unwrap();
+        written.push(0);
+        if writer.write_all(&written).await.is_err() || method == "Browser.close" {
+            return;
+        }
+    }
+}
+
 /// `test.browser_panicked`: starts the Run `run_id` with its browsers
 /// shown in a window, reaches it in a Sessions table of its own backed by
 /// [`CertifiedFakeCdp`], and seats its default Session in the Run's first
@@ -1856,4 +1922,235 @@ fn page_opening_timeout_in_seating_cancels_keep_place() {
     assert_eq!(r["hidden_after_timeout"], json!(0), "{reply}");
     assert_eq!(r["attaching_after_timeout"], json!(0), "{reply}");
     assert_eq!(r["retry_ok"], json!(true), "{reply}");
+}
+
+fn scripted_calls_with_settings<const N: usize>(
+    env: &TestEnv,
+    version: &ProductVersion,
+    hello_settings: &Value,
+    sent: [(&str, Value); N],
+) -> [Value; N] {
+    let (launcher, mut browsers) = Launcher::scripted(None);
+    let identity = Identity {
+        product: Product::Collie,
+        product_version: version.clone(),
+        channel: Channel::CratesIo,
+    };
+    let composition = Composition::default()
+        .with(goodfetch_engine::contribution())
+        .with(crate::contribution_with(
+            (Vec::new(), launcher),
+            ProgramPages,
+            Arc::new(crate::blocks::NoBlocks),
+        ));
+    let engine = Engine::new(identity, &composition).unwrap();
+    goodfetch_test_support::runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let client = async {
+            let (reader, mut writer) = dialer.connect().await.unwrap().split();
+            let mut lines = BufReader::new(reader).lines();
+            let mut reply = async |id: i64, method: &str, params: Value| {
+                let mut line = serde_json::to_vec(
+                    &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+                )
+                .unwrap();
+                line.push(b'\n');
+                writer.write_all(&line).await.unwrap();
+                loop {
+                    let line = lines.next_line().await.unwrap().unwrap();
+                    let message: Value = serde_json::from_str(&line).unwrap();
+                    if message["id"] == json!(id) {
+                        return message;
+                    }
+                }
+            };
+            let hello = reply(
+                0,
+                "hello",
+                json!({
+                    "protocol_version": "0.1",
+                    "surface": "rust",
+                    "needs": "collie",
+                    "product_version": version.to_string(),
+                    "settings": hello_settings,
+                }),
+            )
+            .await;
+            assert_eq!(hello["result"]["product"], "collie");
+            let mut answers = Vec::with_capacity(N);
+            for (id, (method, params)) in (1_i64..).zip(sent) {
+                answers.push(reply(id, method, params).await);
+            }
+            drop(reply);
+            writer.shutdown().await.unwrap();
+            answers
+        };
+        let played = async {
+            if let Some(pipe) = browsers.next().await {
+                played_browser(pipe).await;
+            }
+        };
+        let (served, answers, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies(env)),
+            client,
+            played
+        );
+        served.unwrap();
+        <[Value; N]>::try_from(answers).unwrap()
+    })
+}
+
+fn assert_session_explain_result(explained: &Value, state_path: &str) {
+    let settings = explained["result"]["settings"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected settings array: {explained}"));
+    let find = |key: &str| {
+        settings
+            .iter()
+            .find(|s| s["key"] == key)
+            .unwrap_or_else(|| panic!("missing {key} in {explained}"))
+    };
+
+    let color = find("browser.color_scheme");
+    assert_eq!(color["value"], json!("dark"));
+    assert_eq!(color["layer"], json!("run"));
+    assert_eq!(color["origin"], json!("settings"));
+
+    let headless = find("browser.headless");
+    assert_eq!(headless["value"], json!(false));
+    assert_eq!(headless["layer"], json!("operator_policy"));
+    assert_eq!(headless["locked_by"], json!("operator_policy"));
+    assert!(headless.get("yields_to").is_none());
+
+    let expected_source = json!({ "kind": "state_file", "path": state_path });
+    let source = find("session.source");
+    assert_eq!(source["value"], expected_source);
+    assert_eq!(source["layer"], json!("run"));
+    assert_eq!(source["origin"], json!("argument"));
+
+    for (key, value) in [
+        ("browser.locale", "fr-FR"),
+        ("browser.timezone_id", "Europe/Paris"),
+    ] {
+        let entry = find(key);
+        assert_eq!(entry["value"], json!(value));
+        assert_eq!(entry["layer"], json!("run"));
+        assert_eq!(entry["origin"], json!("settings"));
+        assert_eq!(
+            entry["yields_to"],
+            json!({
+                "key": "session.source",
+                "value": expected_source,
+                "layer": "run",
+                "origin": "argument"
+            }),
+            "{entry}"
+        );
+    }
+
+    let wait = find("timeout.wait");
+    assert_eq!(wait["value"], json!(3000));
+    assert_eq!(wait["layer"], json!("run"));
+    assert_eq!(wait["origin"], json!("settings"));
+}
+
+/// `config.explain` with `session_id` explains the Session's own settings over
+/// its Run's and Connection's, with value, layer, origin, `locked_by`, and
+/// `yields_to` naming the identity-fixing setting when an inherited
+/// `browser.*` setting yielded to it; rejects `session_id` alongside `run_id`
+/// or `settings`; and raises `closed` once the Session closes (ADR 0083;
+/// issue #3082).
+/// Covers: story:11-74, operation:config.explain
+#[test]
+fn config_explain_for_a_session_names_its_settings_locks_and_identity_fixing_source() {
+    let env = TestEnv::new();
+    let version = ProductVersion::parse("1.4.0").unwrap();
+    let files =
+        goodfetch_engine::settings::SettingsFiles::of(&Home::new(env.home().to_owned()), &version);
+    std::fs::create_dir_all(files.operator_policy().parent().unwrap()).unwrap();
+    std::fs::write(
+        files.operator_policy(),
+        "version = \"0.1\"\n\n[lock.browser]\nheadless = false\n",
+    )
+    .unwrap();
+    let state_file = env.home().join("session-state.json");
+    std::fs::write(&state_file, r#"{"cookies":[],"origins":[]}"#).unwrap();
+    let state_path = state_file.to_string_lossy().into_owned();
+
+    let [
+        started,
+        opened,
+        explained,
+        both_ids,
+        with_settings,
+        closed,
+        after_close,
+        finished,
+    ] = scripted_calls_with_settings(
+        &env,
+        &version,
+        &json!({ "timeout": { "wait": 3000 } }),
+        [
+            (
+                "run.start",
+                json!({
+                    "run_id": "session-explain",
+                    "settings": { "browser": { "locale": "fr-FR", "timezone_id": "Europe/Paris", "color_scheme": "light" } }
+                }),
+            ),
+            (
+                "run.new_session",
+                json!({
+                    "run_id": "session-explain",
+                    "source": { "kind": "state_file", "path": state_path },
+                    "settings": { "browser": { "color_scheme": "dark" } }
+                }),
+            ),
+            (
+                "config.explain",
+                json!({
+                    "session_id": "session-explain.session-1",
+                    "keys": ["browser.color_scheme", "browser.headless", "browser.locale", "browser.timezone_id", "session.source", "timeout.wait"]
+                }),
+            ),
+            (
+                "config.explain",
+                json!({ "run_id": "session-explain", "session_id": "session-explain.session-1" }),
+            ),
+            (
+                "config.explain",
+                json!({ "session_id": "session-explain.session-1", "settings": { "browser": { "color_scheme": "light" } } }),
+            ),
+            (
+                "session.close",
+                json!({ "session_id": "session-explain.session-1" }),
+            ),
+            (
+                "config.explain",
+                json!({ "session_id": "session-explain.session-1" }),
+            ),
+            ("run.finish", json!({ "run_id": "session-explain" })),
+        ],
+    );
+
+    assert!(started["result"].is_object(), "{started}");
+    assert_eq!(
+        opened["result"]["session_id"],
+        json!("session-explain.session-1"),
+        "{opened}"
+    );
+    assert_session_explain_result(&explained, &state_path);
+    assert_eq!(both_ids["error"]["code"], json!(-32602), "{both_ids}");
+    assert_eq!(
+        with_settings["error"]["code"],
+        json!(-32602),
+        "{with_settings}"
+    );
+    assert!(closed["result"].is_object(), "{closed}");
+    assert_eq!(
+        after_close["error"]["data"]["code"],
+        json!("closed"),
+        "{after_close}"
+    );
+    assert!(finished["result"].is_object(), "{finished}");
 }

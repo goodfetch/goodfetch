@@ -398,7 +398,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "ClearCookiesParams": { fields: { "session_id": "sessionId" } },
     "ClickParams": { fields: { "locator": ["locator", { type: "Locator" }] } },
     "Concurrency": { fields: { "browser_page": ["browserPage", { type: "KindConcurrency" }], "http": ["http", { type: "KindConcurrency" }], "model_call": ["modelCall", { type: "KindConcurrency" }] } },
-    "ConfigExplainParams": { fields: { "missing_project": "missingProject", "run_id": "runId" } },
+    "ConfigExplainParams": { fields: { "missing_project": "missingProject", "run_id": "runId", "session_id": "sessionId" } },
     "ConformanceResult": { fields: { "engine_version": "engineVersion" } },
     "ConsoleLocation": { fields: { "column_number": "columnNumber", "line_number": "lineNumber" } },
     "ConsoleMessage": { fields: { "location": ["location", { type: "ConsoleLocation" }], "page_id": "pageId" } },

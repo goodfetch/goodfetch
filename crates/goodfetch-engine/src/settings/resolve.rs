@@ -26,9 +26,10 @@ use goodfetch_protocol::run::{
     RUN_STATE_BATCH_BYTES, RUN_STATE_BATCH_INTERVAL, RUN_STATE_BATCH_PAGES, RUN_STATE_MEMORY_BUDGET,
 };
 use goodfetch_protocol::secret_reference::SecretReference;
+use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{
-    ExplainedSetting, Exposure, RunOrigin, SettingLimit, SettingPreset, SettingsExplanation,
-    SettingsFile, SettingsLayer, WeakenedSetting,
+    ExplainedSetting, Exposure, RunOrigin, SESSION_SOURCE, SettingLimit, SettingPreset,
+    SettingsExplanation, SettingsFile, SettingsLayer, WeakenedSetting,
 };
 use serde_json::Value;
 
@@ -249,6 +250,10 @@ pub struct Resolved {
     /// Whether the Client that opened the Run reached an Exposed Daemon's
     /// address (ADR 0049).
     exposed: bool,
+    /// Keys explicitly set at the Session scope beneath the Run (ADR 0083;
+    /// issue #3082), which sit closer than a Run-layer key when computing
+    /// `yields_to` overruling.
+    session_keys: BTreeSet<&'static str>,
 }
 
 impl Resolved {
@@ -395,9 +400,72 @@ impl Resolved {
                 .weakens
                 .is_some_and(|weakens| weakens(&state.effective.value));
             beneath.settings.insert(name, state.effective);
+            beneath.session_keys.insert(name);
         }
         beneath.refuse_unbuilt()?;
         Ok(beneath)
+    }
+
+    /// The settings of an already-opened Session beneath this Run: its own
+    /// `settings` map (`origin: settings`) and optional `source` argument
+    /// (`origin: argument`; `None` inherits the Run's `session.source`,
+    /// `Some(None)` clears it to `null`, `Some(Some(source))` sets it),
+    /// overlaid over this Run's effective values while preserving lower-layer
+    /// locks and caps (ADR 0083; issue #3082).
+    #[must_use]
+    pub fn for_session(&self, own: &Values, own_source: Option<&Option<SessionSource>>) -> Self {
+        let mut beneath = self.clone();
+        let given = own.given();
+        for (name, value) in own.applied() {
+            let (Some(key), Some(effective)) = (keys::find(name), beneath.settings.get_mut(name))
+            else {
+                continue;
+            };
+            if !(by_entry(key.setting) && effective.value.is_object()) {
+                effective.entries.clear();
+                effective.entries_for_model.clear();
+            }
+            if by_entry(key.setting)
+                && let Value::Object(nearer) = value
+            {
+                for entry in nearer.keys() {
+                    effective.entries.insert(entry.clone(), SettingsLayer::Run);
+                    if given.for_model {
+                        effective.entries_for_model.insert(entry.clone());
+                    } else {
+                        effective.entries_for_model.remove(entry);
+                    }
+                }
+            }
+            effective.value = over(key.setting, &effective.value, value);
+            effective.layer = SettingsLayer::Run;
+            effective.origin = given.origin;
+            effective.preset = None;
+            effective.for_model = given.for_model;
+            effective.weakens = key
+                .setting
+                .weakens
+                .is_some_and(|weakens| weakens(&effective.value));
+            beneath.session_keys.insert(name);
+        }
+        if let Some(source) = own_source
+            && let Some(effective) = beneath.settings.get_mut(SESSION_SOURCE.name)
+        {
+            effective.entries.clear();
+            effective.entries_for_model.clear();
+            effective.value = match source {
+                Some(source) => serde_json::to_value(source).unwrap_or(Value::Null),
+                None => Value::Null,
+            };
+            effective.layer = SettingsLayer::Run;
+            effective.origin = Some(RunOrigin::Argument);
+            effective.preset = None;
+            effective.weakens = SESSION_SOURCE
+                .weakens
+                .is_some_and(|weakens| weakens(&effective.value));
+            beneath.session_keys.insert(SESSION_SOURCE.name);
+        }
+        beneath
     }
 
     /// Refuses these settings when one whose feature the engine does not
@@ -584,8 +652,11 @@ impl Resolved {
                     .effective(rule.to)
                     .filter(|to| (rule.to_values)(&to.value))?;
                 let overruled = rule.unless.as_ref().is_some_and(|unless| {
-                    self.effective(unless.by)
-                        .is_some_and(|by| by.layer > to.layer && (unless.when)(&by.value))
+                    self.effective(unless.by).is_some_and(|by| {
+                        (by.layer, self.session_keys.contains(unless.by.name))
+                            > (to.layer, self.session_keys.contains(rule.to.name))
+                            && (unless.when)(&by.value)
+                    })
                 });
                 (!overruled).then(|| SettingLimit {
                     key: rule.to.name.to_owned(),
@@ -843,6 +914,7 @@ pub fn resolve(layers: &Layers, engine: Product, run: Product) -> Result<Resolve
         policy_version: layers.operator_policy.version.clone(),
         recipe_run: layers.recipe.is_some(),
         exposed: false,
+        session_keys: BTreeSet::new(),
     })
 }
 

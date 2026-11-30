@@ -57,12 +57,13 @@ use crate::runs::{
     Runs, SendWindow,
 };
 use crate::secrets::ProviderFactory;
-use crate::settings::RunSettings;
+use crate::settings::{RunSettings, Values};
 use crate::staging::{AttemptStaging, AttemptWrites};
 use crate::user_store::UserStoreKind;
 use goodfetch_protocol::group::ControlStateMode;
 use goodfetch_protocol::run::{RunId, RunKind};
 use goodfetch_protocol::secret_reference::Provider;
+use goodfetch_protocol::settings::session_source::SessionSource;
 
 pub use call_streams::{CallInput, CallStream};
 pub(crate) use call_streams::{CallNotifier, InputSender, RecordsCollector};
@@ -132,6 +133,9 @@ pub(crate) struct ConnectionContext {
     /// Where the attempts of each contribution's live Runs stage, which a
     /// call through an attempt asks by Run ID (ADR 0145).
     pub(crate) attempt_stagings: Arc<[Arc<dyn AttemptStaging>]>,
+    /// What finds the Run and Session settings a call names by its page or
+    /// Session ID.
+    pub(crate) runs_of_calls: Arc<[Arc<dyn RunOfCall>]>,
     pub(crate) runs: Runs,
     pub(crate) events: Events,
     /// What the engine gives every call: its home, clock and settings, and
@@ -452,6 +456,22 @@ impl CallContext {
     fn encode_answer(&self, result: &impl Serialize) -> Result<Answered, CallError> {
         Answered::of(&self.id, result)
     }
+
+    /// The own settings and source of the live Session `session_id`, asked of
+    /// the contributions that own Sessions (`config.explain` with `session_id`;
+    /// ADR 0083; issue #3082). Returns `Ok(None)` when no contribution owns
+    /// Sessions.
+    pub(crate) async fn session_settings(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<SessionSettingsInfo>, CallError> {
+        for runs in self.connection.runs_of_calls.iter() {
+            if let Some(found) = runs.session_settings(session_id, self).await {
+                return found.map(Some);
+            }
+        }
+        Ok(None)
+    }
 }
 
 type Answer = Pin<Box<dyn Future<Output = Result<Answered, CallError>> + Send>>;
@@ -499,6 +519,25 @@ pub type Driver = Arc<
         + Sync,
 >;
 
+/// A live Session's Run, own `settings`, and optional own `source` argument,
+/// returned by [`RunOfCall::session_settings`] so `config.explain` can
+/// explain the Session over its Run's settings (ADR 0083; issue #3082).
+#[derive(Clone, Debug)]
+pub struct SessionSettingsInfo {
+    /// The Run this Session belongs to.
+    pub run_id: RunId,
+    /// The Session's own `settings` map at the run layer (`origin: settings`).
+    pub settings: Values,
+    /// The Session's own `source` argument (`None` inherits the Run's
+    /// `session.source`, `Some(None)` clears it to `null`, `Some(Some(source))`
+    /// sets it).
+    pub source: Option<Option<SessionSource>>,
+}
+
+/// The boxed answer of [`RunOfCall::session_settings`].
+pub type SessionSettingsAnswer<'a> =
+    Pin<Box<dyn Future<Output = Option<Result<SessionSettingsInfo, CallError>>> + Send + 'a>>;
+
 /// What finds the Run a call names by its page or its Session, IDs only
 /// the contribution that makes them reads: the Run whose trace records a
 /// raw call (ADR 0099) that names no Run ID.
@@ -513,6 +552,18 @@ pub trait RunOfCall: Send + Sync {
     /// The Run of the Session `session_id`, if it is one of this
     /// contribution's.
     fn session_run(&self, session_id: &str) -> Option<RunId>;
+
+    /// The live Session's Run, own `settings`, and optional own `source`
+    /// argument for `config.explain` (ADR 0083; issue #3082). Returns `None`
+    /// when this contribution does not own Sessions; returns `Some(Err(..))`
+    /// when `session_id` names a closed or unknown Session.
+    fn session_settings<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _context: &'a CallContext,
+    ) -> SessionSettingsAnswer<'a> {
+        Box::pin(std::future::ready(None))
+    }
 }
 
 /// A call's answer as a [`Guard`] gives it in place of its handler's: the

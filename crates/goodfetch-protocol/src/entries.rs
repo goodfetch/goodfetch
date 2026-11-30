@@ -118,7 +118,7 @@ pub const KIND_PARTS: [&KindPart; 1] = [&foxhound::progress::CRAWL_RUN_PROGRESS]
 
 /// Every setting value that yields to another setting, which
 /// `config explain` names in its `yields_to` (#2418).
-pub const YIELDING: [&Yielding; 46] = [
+pub const YIELDING: [&Yielding; 70] = [
     &foxhound::continuous::SINK_REPROBE_INTERVAL_YIELDS_TO_BATCH,
     &foxhound::continuous::SINK_FILES_ROTATE_SIZE_YIELDS_TO_BATCH,
     &foxhound::continuous::SINK_FILES_ROTATE_AFTER_YIELDS_TO_BATCH,
@@ -152,6 +152,19 @@ pub const YIELDING: [&Yielding; 46] = [
     &foxhound::continuous::CRAWL_REVISIT_DOMAIN_SHARE_YIELDS_TO_BATCH,
     &foxhound::continuous::KEEP_ALIVE_YIELDS_TO_CONTINUOUS,
     &foxhound::fetch::HTTP_FROM_YIELDS_TO_A_LOGIN,
+    &page::access_mode::ACCESS_MODE_YIELDS_TO_BORROWED,
+    &page::access_mode::HEADLESS_YIELDS_TO_BORROWED,
+    &page::access_mode::HEADLESS_SHELL_YIELDS_TO_BORROWED,
+    &page::access_mode::ITEMS_YIELD_TO_BORROWED[0],
+    &page::access_mode::ITEMS_YIELD_TO_BORROWED[1],
+    &page::access_mode::ITEMS_YIELD_TO_BORROWED[2],
+    &page::access_mode::ITEMS_YIELD_TO_BORROWED[3],
+    &page::access_mode::ITEMS_YIELD_TO_BORROWED[4],
+    &page::access_mode::ITEMS_YIELD_TO_BORROWED[5],
+    &page::access_mode::ITEMS_YIELD_TO_BORROWED[6],
+    &page::access_mode::ITEMS_YIELD_TO_BORROWED[7],
+    &page::access_mode::SIGNING_YIELDS_TO_BORROWED[0],
+    &page::access_mode::SIGNING_YIELDS_TO_BORROWED[1],
     &page::access_mode::ITEMS_YIELD_TO_THE_ACCESS_MODE[0],
     &page::access_mode::ITEMS_YIELD_TO_THE_ACCESS_MODE[1],
     &page::access_mode::ITEMS_YIELD_TO_THE_ACCESS_MODE[2],
@@ -165,6 +178,17 @@ pub const YIELDING: [&Yielding; 46] = [
     &foxhound::fetch::CONTACT_YIELDS_TO_THE_ACCESS_MODE,
     &page::emulation::LOCALE_YIELDS_TO_AN_IMPORT,
     &page::emulation::TIMEZONE_YIELDS_TO_AN_IMPORT,
+    &page::emulation::EMULATION_YIELDS_TO_BORROWED[0],
+    &page::emulation::EMULATION_YIELDS_TO_BORROWED[1],
+    &page::emulation::EMULATION_YIELDS_TO_BORROWED[2],
+    &page::emulation::EMULATION_YIELDS_TO_BORROWED[3],
+    &page::emulation::EMULATION_YIELDS_TO_BORROWED[4],
+    &page::emulation::EMULATION_YIELDS_TO_BORROWED[5],
+    &page::emulation::EMULATION_YIELDS_TO_BORROWED[6],
+    &page::emulation::EMULATION_YIELDS_TO_BORROWED[7],
+    &page::emulation::EMULATION_YIELDS_TO_BORROWED[8],
+    &page::emulation::EMULATION_YIELDS_TO_BORROWED[9],
+    &page::emulation::EMULATION_YIELDS_TO_BORROWED[10],
 ];
 
 /// A setting whose value unfolds into a named overlay of default values on

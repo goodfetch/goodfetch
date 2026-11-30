@@ -1366,6 +1366,218 @@ fn an_inherited_stealth_item_yields_to_an_access_mode_that_is_not_stealth(
     assert_eq!(setting.get("yields_to").cloned(), yields_to);
 }
 
+/// Covers: story:11-74, setting:session.source, setting:browser.locale, setting:browser.timezone_id, setting:browser.headless, setting:browser.viewport, setting:browser.access_mode, setting:stealth.human_input, setting:stealth.fingerprint_method
+#[test]
+fn session_explain_overlays_own_settings_and_source_with_locks_and_yielding() {
+    use goodfetch_protocol::settings::session_source::SessionSource;
+
+    let layers = Layers {
+        operator_policy: policy(
+            json!({}),
+            json!({ "browser": { "headless": true } }),
+            json!({}),
+        ),
+        user_configuration: values(
+            SettingsLayer::UserConfiguration,
+            json!({ "stealth": { "human_input": true } }),
+        ),
+        run: values(
+            SettingsLayer::Run,
+            json!({
+                "browser": {
+                    "access_mode": "standard",
+                    "locale": "fr-FR",
+                    "timezone_id": "Europe/Paris",
+                    "viewport": { "width": 800, "height": 600 },
+                },
+            }),
+        )
+        .from_origin(RunOrigin::Settings),
+        ..Layers::default()
+    };
+    let run = resolved(&layers);
+
+    // 1. Session with an identity-carrying state_file source and its own
+    //    browser.color_scheme: inherited locale and timezone_id yield to
+    //    session.source; locked_by on browser.headless is preserved.
+    let state_file: SessionSource =
+        serde_json::from_value(json!({ "kind": "state_file", "path": "auth.json" })).unwrap();
+    let own = values(
+        SettingsLayer::Run,
+        json!({ "browser": { "color_scheme": "dark" } }),
+    )
+    .from_origin(RunOrigin::Settings);
+    let session = run.for_session(&own, Some(&Some(state_file.clone())));
+    let explained = session.explain(
+        &[
+            "browser.color_scheme".to_owned(),
+            "browser.headless".to_owned(),
+            "browser.locale".to_owned(),
+            "browser.timezone_id".to_owned(),
+            "session.source".to_owned(),
+            "stealth.human_input".to_owned(),
+        ],
+        Vec::new(),
+    );
+    let by_key = |key: &str| {
+        explained
+            .settings
+            .iter()
+            .find(|s| s.key == key)
+            .unwrap()
+            .clone()
+    };
+
+    let color_scheme = by_key("browser.color_scheme");
+    assert_eq!(color_scheme.value, json!("dark"));
+    assert_eq!(color_scheme.layer, SettingsLayer::Run);
+    assert_eq!(color_scheme.origin, Some(RunOrigin::Settings));
+
+    let headless = by_key("browser.headless");
+    assert_eq!(headless.value, json!(true));
+    assert_eq!(headless.layer, SettingsLayer::OperatorPolicy);
+    assert_eq!(headless.locked_by, Some(SettingsLayer::OperatorPolicy));
+    assert_eq!(headless.yields_to, None);
+
+    let source = by_key("session.source");
+    assert_eq!(
+        source.value,
+        json!({ "kind": "state_file", "path": "auth.json" })
+    );
+    assert_eq!(source.layer, SettingsLayer::Run);
+    assert_eq!(source.origin, Some(RunOrigin::Argument));
+
+    for key in ["browser.locale", "browser.timezone_id"] {
+        let setting = by_key(key);
+        let yields = setting
+            .yields_to
+            .as_ref()
+            .expect("must yield to state_file");
+        assert_eq!(yields.key, "session.source");
+        assert_eq!(
+            yields.value,
+            json!({ "kind": "state_file", "path": "auth.json" })
+        );
+        assert_eq!(yields.layer, SettingsLayer::Run);
+        assert_eq!(yields.origin, Some(RunOrigin::Argument));
+    }
+
+    let human_input = by_key("stealth.human_input");
+    assert_eq!(
+        human_input
+            .yields_to
+            .as_ref()
+            .map(|y| (&y.key, &y.value, y.layer)),
+        Some((
+            &"browser.access_mode".to_owned(),
+            &json!("standard"),
+            SettingsLayer::Run
+        ))
+    );
+}
+
+/// Covers: story:11-74, setting:session.source, setting:browser.headless, setting:browser.viewport, setting:browser.locale, setting:stealth.human_input, setting:stealth.fingerprint_method
+#[test]
+fn session_explain_handles_borrowed_stealth_overrule_and_cleared_source() {
+    use goodfetch_protocol::settings::session_source::SessionSource;
+
+    let layers = Layers {
+        operator_policy: policy(
+            json!({}),
+            json!({ "browser": { "headless": true } }),
+            json!({}),
+        ),
+        user_configuration: values(
+            SettingsLayer::UserConfiguration,
+            json!({ "stealth": { "human_input": true } }),
+        ),
+        run: values(
+            SettingsLayer::Run,
+            json!({
+                "browser": {
+                    "access_mode": "standard",
+                    "locale": "fr-FR",
+                    "viewport": { "width": 800, "height": 600 },
+                },
+            }),
+        )
+        .from_origin(RunOrigin::Settings),
+        ..Layers::default()
+    };
+    let run = resolved(&layers);
+
+    // 1. Session with a borrowed cdp_url source: inherited headless, viewport,
+    //    locale, and stealth.human_input all yield to session.source.
+    let cdp: SessionSource =
+        serde_json::from_value(json!({ "kind": "cdp_url", "url": "http://127.0.0.1:9222" }))
+            .unwrap();
+    let borrowed = run.for_session(&Values::default(), Some(&Some(cdp)));
+    let borrowed_explained = borrowed.explain(
+        &[
+            "browser.headless".to_owned(),
+            "browser.viewport".to_owned(),
+            "browser.locale".to_owned(),
+            "stealth.human_input".to_owned(),
+        ],
+        Vec::new(),
+    );
+    for setting in &borrowed_explained.settings {
+        let yields = setting
+            .yields_to
+            .as_ref()
+            .unwrap_or_else(|| panic!("{} must yield to cdp_url", setting.key));
+        assert_eq!(yields.key, "session.source");
+        assert_eq!(yields.layer, SettingsLayer::Run);
+        assert_eq!(yields.origin, Some(RunOrigin::Argument));
+    }
+
+    // 3. Session setting stealth.fingerprint_method: "basic" over the Run's
+    //    browser.access_mode: "standard" overrules the access mode so
+    //    stealth.human_input no longer yields.
+    let stealth_own = values(
+        SettingsLayer::Run,
+        json!({ "stealth": { "fingerprint_method": "basic" } }),
+    )
+    .from_origin(RunOrigin::Settings);
+    let stealth_session = run.for_session(&stealth_own, None);
+    let stealth_explained =
+        stealth_session.explain(&["stealth.human_input".to_owned()], Vec::new());
+    assert_eq!(stealth_explained.settings[0].yields_to, None);
+
+    // 4. Session passing source: null clears an inherited Run session.source
+    //    so browser.locale no longer yields.
+    let run_with_source = resolved(&Layers {
+        run: values(
+            SettingsLayer::Run,
+            json!({
+                "browser": { "locale": "fr-FR" },
+                "session": { "source": { "kind": "state_file", "path": "auth.json" } },
+            }),
+        )
+        .from_origin(RunOrigin::Settings),
+        ..Layers::default()
+    });
+    let cleared = run_with_source.for_session(&Values::default(), Some(&None));
+    let cleared_explained = cleared.explain(
+        &["browser.locale".to_owned(), "session.source".to_owned()],
+        Vec::new(),
+    );
+    let cleared_locale = cleared_explained
+        .settings
+        .iter()
+        .find(|s| s.key == "browser.locale")
+        .unwrap();
+    assert_eq!(cleared_locale.yields_to, None);
+    let cleared_source = cleared_explained
+        .settings
+        .iter()
+        .find(|s| s.key == "session.source")
+        .unwrap();
+    assert_eq!(cleared_source.value, Value::Null);
+    assert_eq!(cleared_source.layer, SettingsLayer::Run);
+    assert_eq!(cleared_source.origin, Some(RunOrigin::Argument));
+}
+
 /// Covers: story:3-88, setting:crawl.handler.concurrency
 #[test]
 fn a_default_above_an_operator_policy_cap_takes_the_cap() {

@@ -198,6 +198,20 @@ impl SessionSource {
         Self::kind_carries_an_identity(self.kind())
     }
 
+    /// Whether a `session.source` `kind` borrows a browser the person runs
+    /// (`running_browser` or `cdp_url`), which keeps its own identity,
+    /// window and device settings (ADRs 0056 and 0083).
+    #[must_use]
+    pub fn kind_is_borrowed(kind: &str) -> bool {
+        matches!(kind, "running_browser" | "cdp_url")
+    }
+
+    /// Whether this source borrows a browser the person runs.
+    #[must_use]
+    pub fn is_borrowed(&self) -> bool {
+        Self::kind_is_borrowed(self.kind())
+    }
+
     /// The registrable domains its kind lists in `domains`, as written;
     /// none for a kind without them or a source that leaves them out.
     pub fn domains(&self) -> &[String] {

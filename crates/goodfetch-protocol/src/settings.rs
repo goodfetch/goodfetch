@@ -534,11 +534,19 @@ pub struct ConfigExplainParams {
     /// The Run ID of a live Run to explain, with the settings it opened
     /// with; none explains the Connection's own, the run values given set
     /// over them (ADR 0083). One that is no Run ID fails with
-    /// `run_id_invalid`, and one given with `settings`, `origin`,
-    /// `project` or `missing_project` with `invalid_params`.
+    /// `run_id_invalid`, and one given with `session_id`, `settings`,
+    /// `origin`, `project` or `missing_project` with `invalid_params`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub run_id: Option<String>,
+    /// The Session ID of an open Session to explain, with its own settings
+    /// over its Run's and its Connection's (ADR 0083). A Session that is
+    /// not open fails with `closed`, and one given with `run_id`,
+    /// `settings`, `origin`, `project` or `missing_project` with
+    /// `invalid_params`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub session_id: Option<String>,
 }
 
 /// `config.explain`.

@@ -919,6 +919,22 @@ fn handles_imports(handles: &[Handle<'_>], operation_types: &str, events: &str) 
 /// `read`, a sync method that answers its value of the answer that opened
 /// its handle, `opened`, which the handle holds: it sends nothing (issue
 /// 2798).
+fn explain_member(operation: &super::layer::Operation, id: &handles::HandleId) -> String {
+    let id_field = camel(&id.param);
+    let result = &operation.result.0;
+    format!(
+        "{}  async explainSettings(keys?: readonly string[]): Promise<types.{result}> {{\n{}    return this.#host.call({:?}, defined({{ {id_field}: this.#host.id, keys: keys === undefined ? undefined : [...keys] }}), {{}});\n  }}\n",
+        doc(
+            "  ",
+            &operation.description,
+            operation.stability,
+            operation.deprecated.as_ref(),
+        ),
+        warnings(operation),
+        operation.name
+    )
+}
+
 fn read_member(read: &handles::Read<'_>, opened: &str) -> String {
     let operation = read.operation;
     let property = camel(&read.property);
@@ -1061,6 +1077,10 @@ fn handle_classes(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
         for held in &handle.members {
             text.push('\n');
             text.push_str(&member(held, &handle.id)?);
+        }
+        if let Some(explain) = handle.explains {
+            text.push('\n');
+            text.push_str(&explain_member(explain, &handle.id));
         }
         if let Some(reads) = &handle.reads {
             for read in &reads.members {

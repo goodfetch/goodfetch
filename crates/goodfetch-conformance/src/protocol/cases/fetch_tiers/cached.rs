@@ -82,7 +82,7 @@ pub(super) fn crawl_seed(
     settings: &Value,
     checks: &mut Checks,
 ) -> Result<String, Gone> {
-    let settings = site.mapped(settings, connection.acts_for_model());
+    let settings = site.mapped(settings, connection);
     let id = connection.request(
         CRAWL_START,
         &json!({

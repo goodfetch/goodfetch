@@ -124,7 +124,7 @@ fn fenced(
     } else {
         None
     };
-    connection.keep(other.take_exchanged());
+    connection.absorb(&mut other);
     let resumed = match resumed {
         Some(Ok(resumed)) => resumed,
         Some(Err(gone)) => {
@@ -141,7 +141,7 @@ fn fenced(
     store.offer(Written::Export, &export(connection)?);
     let finished = served(connection, RUN_FINISH.name, &json!({ "run_id": RUN_ID }))?;
     let other_finished = served(&mut other, RUN_FINISH.name, &json!({ "run_id": RUN_ID }));
-    connection.keep(other.take_exchanged());
+    connection.absorb(&mut other);
     other.close();
     let other_finished = other_finished?;
 
@@ -230,10 +230,7 @@ fn crawl(connection: &mut Connection, site: &Site) -> Result<Value, Gone> {
 /// The crawl's settings: the `http` tier, and the Proving ground's hosts
 /// mapped to its address.
 fn settings(connection: &Connection, site: &Site) -> Value {
-    site.mapped(
-        &json!({ "fetch": { "tier": "http" } }),
-        connection.acts_for_model(),
-    )
+    site.mapped(&json!({ "fetch": { "tier": "http" } }), connection)
 }
 
 /// `run.checkpoint` of the Run, at `location` when given.

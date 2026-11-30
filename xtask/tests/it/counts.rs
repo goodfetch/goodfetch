@@ -969,6 +969,8 @@ const B2_ROWS: &str = "\
 | `C1.event_visits` | readers visited per event | 1 | 1 | B2 | must not grow | `just counts` | implementer done |
 | `C1.pending_orphans` | orphaned commands per command | 0 | 0 | B2 | must not grow | `just counts` | implementer done |
 | `C1.event_decodes` | decodes per event | 1 | 1 | B2 | must not grow | `just counts` | implementer done |
+| `C1.decodes` | decodes per command | 1 | 1 | B2 | must not grow | `just counts` | implementer done |
+| `C1.page_events_no_listener` | page events built and encoded per page with no listener | 0 | 0 | B2 | must not grow | `just counts` | implementer done |
 | `C2.commands` | CDP commands per page read | 1 | 2 | B2 | must not grow | `just counts` | implementer done |
 | `C2.world_creations` | worlds per page read, past a document's first | 0 | 1 | B2 | must not grow | `just counts` | implementer done |
 | `C2.document_worlds` | worlds per document and frame read | ≤ 1 | 2 | B2 | must not grow | `just counts` | implementer done |
@@ -1017,6 +1019,8 @@ fn b2_benchmark(planted: &str, extra: u64) -> String {
         ("C1.event_visits", 10),
         ("C1.pending_orphans", 0),
         ("C1.event_decodes", 10),
+        ("C1.decodes", 20),
+        ("C1.page_events_no_listener", 0),
         ("C2.commands", 8),
         ("C2.world_creations", 4),
         ("C2.document_worlds", 4),
@@ -1056,7 +1060,7 @@ fn b2_benchmark(planted: &str, extra: u64) -> String {
     format!(
         "#!/bin/sh\nplant=$2\n\
          planted() {{ if [ \"$1\" = \"$plant\" ] && [ \"$1\" = {planted} ]; then echo {extra}; else echo 0; fi; }}\n\
-         echo '{{\"cell\":\"default\",\"units\":{{\"commands\":20,\"reads\":4,\"documents\":2,\"serializations\":2,\"field_reads\":4,\"pages_opened\":1,\"sessions_opened\":1,\"requests\":4,\"pauses\":6,\"refusals\":2,\"checks\":1,\"click_attempts\":1,\"fill_attempts\":1,\"press_attempts\":1,\"attempts\":3,\"navigations\":3,\"events\":10,\"frames\":2}},\"counts\":{{{counts}}}}}'\n"
+         echo '{{\"cell\":\"default\",\"units\":{{\"commands\":20,\"reads\":4,\"documents\":2,\"serializations\":2,\"field_reads\":4,\"pages_opened\":1,\"no_listener_pages\":1,\"sessions_opened\":1,\"requests\":4,\"pauses\":6,\"refusals\":2,\"checks\":1,\"click_attempts\":1,\"fill_attempts\":1,\"press_attempts\":1,\"attempts\":3,\"navigations\":3,\"events\":10,\"frames\":2}},\"counts\":{{{counts}}}}}'\n"
     )
 }
 
@@ -2052,5 +2056,84 @@ fn under_strace_the_callgrind_cap_reaches_the_benchmark() {
         "{}\n{}",
         outcome.stdout,
         outcome.stderr
+    );
+}
+
+/// `C1.page_events_no_listener` passes at 0 across no-listener pages (and skips
+/// `route_and_listener` whose `no_listener_pages` unit is 0), fails under
+/// `--plant C1.page_events_no_listener`, and passes `--prove` (#2374).
+#[test]
+fn page_events_no_listener_row_passes_at_zero_and_is_proved_by_its_plant() {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write(
+        "TESTING.md",
+        format!(
+            "# Testing\n\n## Quality register\n\n### Measured, not yet enforced\n\n\
+             | Row | Metric, per unit | Contract | Today | Benchmark | Direction | Checked by | Runs at |\n\
+             |---|---|---|---|---|---|---|---|\n{B2_ROWS}"
+        )
+        .as_bytes(),
+    );
+    let b2 = executable_script(
+        &workspace,
+        "B2.sh",
+        "#!/bin/sh\nextra=0\n\
+         [ \"$2\" = C1.page_events_no_listener ] && extra=1\n\
+         echo '{\"cell\":\"default\",\"units\":{\"no_listener_pages\":1},\"counts\":{\"C1.page_events_no_listener\":'$extra'}}'\n\
+         echo '{\"cell\":\"route_and_listener\",\"units\":{\"no_listener_pages\":0},\"counts\":{\"C1.page_events_no_listener\":0}}'\n",
+    );
+    let executable = format!("B2={}", b2.display());
+
+    let clean = workspace.xtask(&[
+        "counts",
+        "--row",
+        "C1.page_events_no_listener",
+        "--executable",
+        &executable,
+    ]);
+    assert_eq!(
+        (clean.code, clean.findings()),
+        (0, vec![]),
+        "{}\n{}",
+        clean.stdout,
+        clean.stderr
+    );
+    assert!(
+        clean.stdout.contains(
+            "C1.page_events_no_listener [default]: 0 per page with no listener, limit 0 (0 over 1)"
+        ),
+        "{}",
+        clean.stdout
+    );
+
+    let planted = workspace.xtask(&[
+        "counts",
+        "--row",
+        "C1.page_events_no_listener",
+        "--executable",
+        &executable,
+        "--plant",
+        "C1.page_events_no_listener",
+    ]);
+    assert_eq!(planted.code, 1, "{}\n{}", planted.stdout, planted.stderr);
+    assert_eq!(
+        planted.findings(),
+        vec![finding("over-limit", "C1.page_events_no_listener")]
+    );
+
+    let proved = workspace.xtask(&[
+        "counts",
+        "--row",
+        "C1.page_events_no_listener",
+        "--executable",
+        &executable,
+        "--prove",
+    ]);
+    assert_eq!(
+        (proved.code, proved.findings()),
+        (0, vec![]),
+        "{}\n{}",
+        proved.stdout,
+        proved.stderr
     );
 }

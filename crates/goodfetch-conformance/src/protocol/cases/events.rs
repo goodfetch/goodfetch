@@ -168,9 +168,55 @@ impl<'connection> Exchange<'connection> {
         }
     }
 
+    fn request(&mut self, method: &str, params: &Value) -> Result<i64, Gone> {
+        self.connection.request(method, params)
+    }
+
     fn call(&mut self, method: &str, params: &Value) -> Result<Value, Gone> {
         let id = self.connection.request(method, params)?;
         self.answer(id)
+    }
+
+    /// Sends a cancellation notification for the in-flight call `id` and
+    /// returns its answer.
+    fn cancel(&mut self, id: i64) -> Result<Value, Gone> {
+        self.connection.notify(CANCEL, &json!({ "id": id }))?;
+        self.answer(id)
+    }
+
+    /// Grants `credits` to the listening call `id`.
+    fn grant_credits(&mut self, id: i64, credits: u32) -> Result<(), Gone> {
+        self.connection
+            .notify(CREDIT, &json!({ "id": id, "credits": credits }))
+    }
+
+    /// Grants one credit to `listener`, reads until new events arrive, and
+    /// returns how many events arrived in that batch.
+    fn receive_one_credit(&mut self, listener: i64) -> Result<usize, Gone> {
+        self.grant_credits(listener, 1)?;
+        let before = self.events.len();
+        while self.events.len() == before {
+            self.read()?;
+        }
+        Ok(self.events.len() - before)
+    }
+
+    /// Whether no listening-call events have arrived yet.
+    fn no_events_yet(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    /// Clears the events recorded from listening calls so far.
+    fn clear_events(&mut self) {
+        self.events.clear();
+    }
+
+    /// The 1-based positions of the listening-call events read so far.
+    fn event_positions(&self) -> Vec<u64> {
+        self.events
+            .iter()
+            .filter_map(|event| event["position"].as_u64())
+            .collect()
     }
 
     /// Reads until an event `name` whose data `holds` arrived.
@@ -183,6 +229,19 @@ impl<'connection> Exchange<'connection> {
             self.read()?;
         }
         Ok(())
+    }
+
+    /// Reads until an event on the shared stream satisfies `holds`.
+    fn until_streamed(&mut self, holds: impl Fn(&Value) -> bool) -> Result<(), Gone> {
+        while !self.streamed.iter().any(&holds) {
+            self.read()?;
+        }
+        Ok(())
+    }
+
+    /// Whether any event received on the shared stream satisfies `holds`.
+    fn streamed_any(&self, holds: impl Fn(&Value) -> bool) -> bool {
+        self.streamed.iter().any(holds)
     }
 
     /// The data of every event `name` read so far.
@@ -203,13 +262,19 @@ impl<'connection> Exchange<'connection> {
         Ok(id)
     }
 
+    /// Cancels the case's shared-stream subscription and reads its end.
+    fn unsubscribe(&mut self) -> Result<(), Gone> {
+        if let Some(id) = self.subscription.take() {
+            self.connection.notify(CANCEL, &json!({ "id": id }))?;
+            self.answer(id)?;
+        }
+        Ok(())
+    }
+
     /// Cancels the case's subscription and finishes its Run `run_id`, whose
     /// pages' listeners then answer.
-    fn end(self, run_id: &str) -> Result<(), Gone> {
-        if let Some(id) = self.subscription {
-            self.connection.notify(CANCEL, &json!({ "id": id }))?;
-            self.connection.answer(id)?;
-        }
+    fn end(mut self, run_id: &str) -> Result<(), Gone> {
+        self.unsubscribe()?;
         finish_run(self.connection, run_id)
     }
 
@@ -398,15 +463,12 @@ fn no_longer_fires(
     listener: i64,
     checks: &mut Checks,
 ) -> Result<(), Gone> {
-    exchange
-        .connection
-        .notify(CANCEL, &json!({ "id": listener }))?;
-    let cancelled = exchange.answer(listener)?;
+    let cancelled = exchange.cancel(listener)?;
     checks.check(
         "cancelling a listener's call ends it with `call_cancelled`",
         cancelled["error"]["data"]["code"] == CALL_CANCELLED.name,
     );
-    exchange.events.clear();
+    exchange.clear_events();
     exchange.call(PAGE_RELOAD.name, &json!({ "page_id": page }))?;
     exchange.until(page_events::PAGE_RESPONSE.name, |exchange| {
         url_of(&exchange["response"]) == url
@@ -497,7 +559,7 @@ fn failed_requests(
     };
     let mut exchange = Exchange::new(connection);
     exchange.listen(&page, "request_failed")?;
-    exchange.connection.request(
+    exchange.request(
         PAGE_ROUTE.name,
         &json!({ "page_id": page, "url": { "kind": "glob", "pattern": "**/page-events/aborted" } }),
     )?;
@@ -543,31 +605,18 @@ fn credits(connection: &mut Connection, site: &Site, checks: &mut Checks) -> Res
     let went = exchange.call(PAGE_GOTO.name, &json!({ "page_id": page, "url": url }))?;
     checks.check(
         "the page loads while its events wait",
-        went["result"]["response"]["status"] == json!(200) && exchange.events.is_empty(),
+        went["result"]["response"]["status"] == json!(200) && exchange.no_events_yet(),
     );
     let mut batches = Vec::new();
     for _ in 0..2 {
-        exchange
-            .connection
-            .notify(CREDIT, &json!({ "id": listener, "credits": 1 }))?;
-        let before = exchange.events.len();
-        while exchange.events.len() == before {
-            exchange.read()?;
-        }
-        batches.push(exchange.events.len() - before);
+        batches.push(exchange.receive_one_credit(listener)?);
     }
     checks.check("each credit sends one event", batches == [1, 1]);
-    exchange
-        .connection
-        .notify(CREDIT, &json!({ "id": listener, "credits": CREDITS }))?;
+    exchange.grant_credits(listener, CREDITS)?;
     exchange.until(page_events::PAGE_REQUEST.name, |request| {
         url_of(request).contains("nowhere.invalid")
     })?;
-    let positions: Vec<u64> = exchange
-        .events
-        .iter()
-        .filter_map(|event| event["position"].as_u64())
-        .collect();
+    let positions = exchange.event_positions();
     checks.check(
         "the events arrive in the order of their positions, the call's own from 1, the document's request first",
         positions.first() == Some(&1)
@@ -609,26 +658,19 @@ fn only_its_call(
     );
     // Through the exchange, which keeps the stream's events read meanwhile.
     exchange.call(RUN_FINISH.name, &json!({ "run_id": run_id }))?;
-    while !exchange.streamed.iter().any(|event| {
+    exchange.until_streamed(|event| {
         event["event"] == json!(RUN_AXES_CHANGED.name)
             && event["data"]["lifecycle"] == json!("finished")
-    }) {
-        exchange.read()?;
-    }
+    })?;
     checks.check(
         "the shared event stream carries the Run's end and none of the page's events",
-        !exchange.streamed.iter().any(|event| {
+        !exchange.streamed_any(|event| {
             event["event"]
                 .as_str()
                 .is_some_and(|name| name.starts_with("page.") || name.starts_with("web_socket."))
         }),
     );
-    let subscription = exchange.subscription.unwrap_or_default();
-    exchange
-        .connection
-        .notify(CANCEL, &json!({ "id": subscription }))?;
-    exchange.answer(subscription)?;
-    Ok(())
+    exchange.unsubscribe()
 }
 
 /// A body `page.wait_for_request_finished` kept reads whole after the page
@@ -638,7 +680,7 @@ fn only_its_call(
 fn bodies(connection: &mut Connection, site: &Site, checks: &mut Checks) -> Result<(), Gone> {
     let run_id = "conformance-page-bodies";
     let cut = site.named_url("fetch-edge.test", "/cut/content-length");
-    let Some(other) = site.page_url.clone() else {
+    let Some(other) = site.catalog_url().map(ToOwned::to_owned) else {
         checks.check("the Proving ground serves the case's pages", false);
         return Ok(());
     };
@@ -646,7 +688,7 @@ fn bodies(connection: &mut Connection, site: &Site, checks: &mut Checks) -> Resu
         return Ok(());
     };
     let mut exchange = Exchange::new(connection);
-    let waiting = exchange.connection.request(
+    let waiting = exchange.request(
         PAGE_WAIT_FOR_REQUEST_FINISHED.name,
         &json!({ "page_id": page, "url": { "kind": "glob", "pattern": "**/page-events/data.json" } }),
     )?;
@@ -736,7 +778,7 @@ fn body_timeout(connection: &mut Connection, site: &Site, checks: &mut Checks) -
     };
     let page = json!(page.page_id);
     let mut exchange = Exchange::new(connection);
-    let streaming = exchange.connection.request(
+    let streaming = exchange.request(
         PAGE_WAIT_FOR_RESPONSE.name,
         &json!({ "page_id": page, "url": { "kind": "glob", "pattern": "**/events" } }),
     )?;

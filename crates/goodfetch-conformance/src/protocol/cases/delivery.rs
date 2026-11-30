@@ -58,7 +58,7 @@ impl Crawl {
             .collect();
         let settings = site.mapped(
             &json!({ "fetch": { "tier": "http" }, "timeout": { "handler": 1 } }),
-            connection.acts_for_model(),
+            connection,
         );
         let id = connection.request(
             CRAWL_START,

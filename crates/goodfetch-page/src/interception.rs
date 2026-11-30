@@ -333,8 +333,19 @@ struct Learned(Mutex<BTreeSet<String>>);
 impl Learned {
     /// Whether blocking was learned off for the domain of `url`.
     fn holds(&self, url: &str) -> bool {
+        self.domain_of(url).is_some()
+    }
+
+    /// Returns the registrable domain key of `url` when blocking was learned
+    /// off for it, without parsing the URL when no domain is learned off
+    /// (ADR 0140's C4, case C4-5).
+    fn domain_of(&self, url: &str) -> Option<String> {
         let learned = lock(&self.0);
-        !learned.is_empty() && domain_key(url).is_some_and(|domain| learned.contains(&domain))
+        if learned.is_empty() {
+            return None;
+        }
+        let domain = domain_key(url)?;
+        learned.contains(&domain).then_some(domain)
     }
 }
 
@@ -357,13 +368,14 @@ pub(crate) fn domain_key(url: &str) -> Option<String> {
 }
 
 /// What step 4's Filter lists do for a page's document (ADR 0047).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Lists {
     /// No Filter list is on for its Session.
     Off,
     /// Its Session's lists are on, but its Run learned blocking off for the
-    /// document's domain.
-    LearnedOff,
+    /// document's domain (carries the already-computed domain key so callers
+    /// need not parse the URL and run PSL lookup again; C4-5).
+    LearnedOff(String),
     /// Its Session's lists are on.
     On,
 }
@@ -2057,8 +2069,8 @@ impl PageInterception {
         };
         if !state.lists_on || state.filter_lists_off.load(Ordering::Acquire) {
             Lists::Off
-        } else if state.learned.holds(url) {
-            Lists::LearnedOff
+        } else if let Some(domain) = state.learned.domain_of(url) {
+            Lists::LearnedOff(domain)
         } else {
             Lists::On
         }

@@ -331,7 +331,7 @@ fn start_with_recording(
     settings: &Value,
     path: &Path,
 ) -> Result<Value, Gone> {
-    let mut settings = site.mapped(settings, connection.acts_for_model());
+    let mut settings = site.mapped(settings, connection);
     settings["network"]["resolve"] = json!({});
     let id = connection.request(
         RUN_START.name,

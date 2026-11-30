@@ -2352,6 +2352,7 @@ impl Sessions {
             || !open.life.serves()
             || open.is_profile_directory
             || open.borrowed_source.is_some()
+            || page.life.navigating()
         {
             return;
         }

@@ -30,7 +30,7 @@
 use std::time::{Duration, Instant};
 
 use goodfetch_protocol::page::{PageOpened, SessionId};
-use goodfetch_test_client::{HomeLayout, robots_txt_read, robots_txt_readings};
+use goodfetch_test_client::{HomeLayout, contexts_created, robots_txt_read, robots_txt_readings};
 #[cfg(unix)]
 use goodfetch_test_support::skipped_without_gui_session;
 use goodfetch_test_support::{ProvingGround, TestEnv, browser_cache};
@@ -53,59 +53,6 @@ fn pool(pool: Value) -> Map<String, Value> {
     governor.insert("browser".to_owned(), pool);
     settings.insert("governor".to_owned(), Value::Object(governor));
     settings
-}
-
-/// Waits for a governor sample that measured at least one browser process
-/// (`memory.browsers > 0`), cancelling its subscription once received so
-/// later `ask` calls see no leftover event notifications.
-#[cfg(unix)]
-fn wait_for_browser_sample(engine: &mut Attached, id: &str) {
-    engine.send(&json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": "events.subscribe",
-        "params": { "system_info": true },
-    }));
-    engine.send(&json!({
-        "jsonrpc": "2.0",
-        "method": "$/credit",
-        "params": { "id": id, "credits": 1 },
-    }));
-    loop {
-        let message = engine.next().expect("the engine sends the governor sample");
-        if message["method"] != "$/events" {
-            continue;
-        }
-        let measured = message["params"]["events"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|event| {
-                event["event"] == "engine.system_info"
-                    && event["data"]["memory"]["browsers"]
-                        .as_u64()
-                        .is_some_and(|browsers| browsers > 0)
-            });
-        if measured {
-            break;
-        }
-        engine.send(&json!({
-            "jsonrpc": "2.0",
-            "method": "$/credit",
-            "params": { "id": id, "credits": 1 },
-        }));
-    }
-    engine.send(&json!({
-        "jsonrpc": "2.0",
-        "method": "$/cancel",
-        "params": { "id": id },
-    }));
-    loop {
-        let reply = engine.next().expect("the engine answers the cancel");
-        if reply["id"] == json!(id) {
-            break;
-        }
-    }
 }
 
 /// The browser processes the test's engine runs: a browser's own helpers
@@ -366,7 +313,7 @@ fn a_recycled_browser_hands_its_session_over_with_its_cookies_and_storage(#[case
     let first = page_in(&mut engine, 3, &session);
     let stored = store(&mut engine, 4, &proving_ground, &first, "first");
     if memory_cap {
-        wait_for_browser_sample(&mut engine, "sample-recycled");
+        engine.wait_for_browser_sample("sample-recycled");
     }
     let second = page_in(&mut engine, 5, &session);
     let carried = store(&mut engine, 6, &proving_ground, &second, "second");
@@ -432,7 +379,7 @@ fn storage_written_after_the_engines_own_page_read_robots_txt_is_carried(#[case]
     let first = page_in(&mut engine, 3, &session);
     let stored = store(&mut engine, 4, &proving_ground, &first, "first");
     if memory_cap {
-        wait_for_browser_sample(&mut engine, "sample-reading");
+        engine.wait_for_browser_sample("sample-reading");
     }
     robots_txt_read(&env, "reading");
 
@@ -485,19 +432,14 @@ fn a_session_that_only_sends_requests_moves_off_its_recycled_browser(#[case] lim
     }
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let cache = browser_cache(&env).unwrap();
-    let mut engine = started_with(
-        &env,
-        &cache,
-        &proving_ground,
-        "requests",
-        &pool(limit),
-        |_| {},
-    );
+    let mut settings = pool(limit);
+    settings.insert("browser".to_owned(), json!({ "cdp_command_log": true }));
+    let mut engine = started_with(&env, &cache, &proving_ground, "requests", &settings, |_| {});
     let session = new_session(&mut engine, 2, "requests");
     let page = page_in(&mut engine, 3, &session);
     let stored = store(&mut engine, 4, &proving_ground, &page, "first");
     if memory_cap {
-        wait_for_browser_sample(&mut engine, "sample-requests");
+        engine.wait_for_browser_sample("sample-requests");
     }
     let url = proving_ground.url("scope.test", "/storage/found?mark=requested");
     let statuses: Vec<Value> = (5..8)
@@ -510,9 +452,9 @@ fn a_session_that_only_sends_requests_moves_off_its_recycled_browser(#[case] lim
                 .clone()
         })
         .collect();
-    let replaced = browsers_once(&env, 2);
     let _ = engine.ask(8, "run.finish", &json!({ "run_id": "requests" }));
     let _ = engine.finish();
+    let replaced = contexts_created(&env, "requests") >= 2;
 
     assert_eq!(
         (
@@ -524,7 +466,7 @@ fn a_session_that_only_sends_requests_moves_off_its_recycled_browser(#[case] lim
         (
             json!(200),
             vec![json!(200), json!(200), json!(200)],
-            2,
+            true,
             Some((
                 "/storage/found?mark=requested".to_owned(),
                 json!([["mark", "first"]])
@@ -548,6 +490,10 @@ fn a_request_while_a_navigation_is_in_flight_moves_no_session() {
     let cache = browser_cache(&env).unwrap();
     let mut settings = pool(json!({ "recycle_pages": 1 }));
     settings.insert("browser".to_owned(), json!({ "cdp_command_log": true }));
+    settings.insert(
+        "site_preferences".to_owned(),
+        json!({ "read_robots_txt_for_navigation": true }),
+    );
     let mut engine = started_with(&env, &cache, &proving_ground, "racing", &settings, |_| {});
     let session = new_session(&mut engine, 2, "racing");
     let page = page_in(&mut engine, 3, &session);

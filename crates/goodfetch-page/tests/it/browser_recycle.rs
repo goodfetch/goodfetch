@@ -22,7 +22,6 @@ fn a_recycled_browser_leaves_none_of_its_tasks_running() {
 /// `/proc`, the pool recycles from the governor's last measure once a sample
 /// observes the browser past `memory_cap`, with zero process walk when any
 /// page opens (ADR 0143, issue 3243).
-#[cfg(target_os = "linux")]
 #[expect(
     clippy::disallowed_methods,
     reason = "the test writes stand-in /proc files on its own thread before and between async calls"

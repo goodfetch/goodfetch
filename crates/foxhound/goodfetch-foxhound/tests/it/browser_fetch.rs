@@ -15,8 +15,8 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use goodfetch_protocol::home::RUN_TRACE_CDP_COMMANDS;
-use goodfetch_test_client::{Attached, HomeLayout};
+use goodfetch_test_client::Attached;
+pub(crate) use goodfetch_test_client::contexts_created;
 use goodfetch_test_support::{BROWSERS_PATH_VARIABLE, ProvingGround, TestEnv, browser_cache};
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -150,70 +150,6 @@ fn a_cookie_the_browser_sample_set_is_sent_by_the_http_tiers_next_request_in_its
     );
 }
 
-/// How many browser contexts the Run `run_id` created, by its CDP trace: its
-/// one Session's one in each browser it was seated in.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test reads the Run's CDP trace from outside the engine, on no async worker"
-)]
-pub(crate) fn contexts_created(env: &TestEnv, run_id: &str) -> usize {
-    let file = HomeLayout::of(env.home()).run_trace(run_id, RUN_TRACE_CDP_COMMANDS);
-    std::fs::read_to_string(file)
-        .unwrap()
-        .lines()
-        .filter(|line| {
-            serde_json::from_str::<Value>(line).unwrap()["method"] == "Target.createBrowserContext"
-        })
-        .count()
-}
-
-/// Waits for `samples` fresh `engine.system_info` notifications, cancelling
-/// its subscription once received so later calls see no leftover events.
-fn wait_for_governor_samples(engine: &mut Attached, id: &str, samples: usize) {
-    engine.send(&json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": "events.subscribe",
-        "params": { "system_info": true },
-    }));
-    engine.send(&json!({
-        "jsonrpc": "2.0",
-        "method": "$/credit",
-        "params": { "id": id, "credits": 1 },
-    }));
-    let mut seen = 0;
-    while seen < samples {
-        let message = engine.next().expect("the engine sends the governor sample");
-        if message["method"] != "$/events" {
-            continue;
-        }
-        seen += message["params"]["events"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|event| event["event"] == "engine.system_info")
-            .count();
-        if seen < samples {
-            engine.send(&json!({
-                "jsonrpc": "2.0",
-                "method": "$/credit",
-                "params": { "id": id, "credits": 1 },
-            }));
-        }
-    }
-    engine.send(&json!({
-        "jsonrpc": "2.0",
-        "method": "$/cancel",
-        "params": { "id": id },
-    }));
-    loop {
-        let reply = engine.next().expect("the engine answers the cancel");
-        if reply["id"] == json!(id) {
-            break;
-        }
-    }
-}
-
 /// A Session on a forced `browser_fetch` tier opens no page but the engine's
 /// own, and is held to its browser's limits all the same: past them, each
 /// next request goes out of a replacement browser.
@@ -248,7 +184,9 @@ fn a_session_on_the_browser_fetch_tier_moves_off_its_recycled_browser(#[case] li
         &mut |inside, _| {
             handled += 1;
             if memory_cap && handled < 3 {
-                wait_for_governor_samples(inside.engine(), &format!("sample-{handled}"), 2);
+                inside
+                    .engine()
+                    .wait_for_governor_samples(&format!("sample-{handled}"), 2);
             }
             json!({ "result": { "records": [] } })
         },

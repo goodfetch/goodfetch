@@ -962,31 +962,7 @@ impl Pool {
         let mut browsers = lock(&self.shared.browsers);
         let numbers: Vec<u64> = browsers.list.keys().copied().collect();
         for number in numbers {
-            let draining = Self::draining(&browsers);
-            let Some(pooled) = browsers.list.get_mut(&number) else {
-                continue;
-            };
-            if pooled.stage != Stage::Serving || pooled.usage.served() == 0 {
-                continue;
-            }
-            if let Some(footprint) = pooled
-                .governed
-                .as_ref()
-                .and_then(GovernedBrowser::footprint)
-            {
-                pooled
-                    .usage
-                    .record_footprint(footprint, &self.shared.limits);
-            }
-            let Some(why) = rules::recycle(
-                &pooled.usage,
-                pooled.held > 0,
-                draining,
-                &self.shared.limits,
-            ) else {
-                continue;
-            };
-            self.retire(&mut browsers, number, why);
+            let _ = self.judge_in(&mut browsers, number);
         }
     }
 
@@ -996,7 +972,14 @@ impl Pool {
     /// its warm-up or passed its memory cap; closing once it left the pool.
     fn judged(&self, number: u64) -> Stage {
         let mut browsers = lock(&self.shared.browsers);
-        let draining = Self::draining(&browsers);
+        self.judge_in(&mut browsers, number)
+    }
+
+    /// Evaluates browser `number` under `browsers`, recording the governor's
+    /// latest measured footprint once it has served a request and retiring it
+    /// if its recycle rule triggers.
+    fn judge_in(&self, browsers: &mut Browsers, number: u64) -> Stage {
+        let draining = Self::draining(browsers);
         let Some(pooled) = browsers.list.get_mut(&number) else {
             return Stage::Closing;
         };
@@ -1021,8 +1004,7 @@ impl Pool {
         ) else {
             return pooled.stage;
         };
-        // The asker's `Opening` keeps it from closing here.
-        self.retire(&mut browsers, number, why);
+        self.retire(browsers, number, why);
         Stage::Retiring
     }
 

@@ -838,3 +838,117 @@ fn cells_give_their_tiers_where_their_row_reads_them() {
         )
     );
 }
+
+#[test]
+fn report_header_discloses_enabled_build_and_host_settings() {
+    use crate::compare::trials::{
+        BuildDisclosure, OptimizationStatus, PgoStatus, TransparentHugePages,
+    };
+
+    let mut trials = comparison(&[]);
+    trials.declared.build_disclosure = BuildDisclosure {
+        pgo: PgoStatus::Enabled {
+            training_workloads: "12 workloads (foxhound raw/extraction/defaults, collie click/form/navigation/sessions/at-once)".to_owned(),
+        },
+        symbol_ordering: OptimizationStatus::Enabled,
+        allocator: "mimalloc (counted) for Goodfetch; system allocator for Spider default".to_owned(),
+        transparent_huge_pages: TransparentHugePages::Madvise,
+    };
+
+    let report = of(&trials);
+    let rendered = markdown(&report, &trials);
+    let header = rendered
+        .split("\n## ")
+        .next()
+        .expect("report has header before first scenario");
+
+    assert!(
+        header.contains("- Profile-guided optimization (PGO): enabled\n"),
+        "missing PGO status in header:\n{header}"
+    );
+    assert!(
+        header.contains(
+            "- PGO training workloads: 12 workloads (foxhound raw/extraction/defaults, collie click/form/navigation/sessions/at-once)\n"
+        ),
+        "missing PGO training workloads in header:\n{header}"
+    );
+    assert!(
+        header.contains("- Symbol ordering: enabled\n"),
+        "missing symbol ordering status in header:\n{header}"
+    );
+    assert!(
+        header.contains(
+            "- Allocator: mimalloc (counted) for Goodfetch; system allocator for Spider default\n"
+        ),
+        "missing allocator in header:\n{header}"
+    );
+    assert!(
+        header.contains("- Transparent huge pages (THP): madvise\n"),
+        "missing THP state in header:\n{header}"
+    );
+}
+
+#[test]
+fn report_header_discloses_disabled_build_and_host_settings() {
+    use crate::compare::trials::{
+        BuildDisclosure, OptimizationStatus, PgoStatus, TransparentHugePages,
+    };
+
+    let mut trials = comparison(&[]);
+    trials.declared.build_disclosure = BuildDisclosure {
+        pgo: PgoStatus::Disabled,
+        symbol_ordering: OptimizationStatus::Disabled,
+        allocator: "system".to_owned(),
+        transparent_huge_pages: TransparentHugePages::Never,
+    };
+
+    let report = of(&trials);
+    let rendered = markdown(&report, &trials);
+    let header = rendered
+        .split("\n## ")
+        .next()
+        .expect("report has header before first scenario");
+
+    assert!(
+        header.contains("- Profile-guided optimization (PGO): disabled\n"),
+        "missing PGO disabled status in header:\n{header}"
+    );
+    assert!(
+        header.contains("- PGO training workloads: none\n"),
+        "missing PGO training workloads none in header:\n{header}"
+    );
+    assert!(
+        header.contains("- Symbol ordering: disabled\n"),
+        "missing symbol ordering disabled status in header:\n{header}"
+    );
+    assert!(
+        header.contains("- Allocator: system\n"),
+        "missing allocator in header:\n{header}"
+    );
+    assert!(
+        header.contains("- Transparent huge pages (THP): never\n"),
+        "missing THP state in header:\n{header}"
+    );
+}
+
+#[test]
+fn transparent_huge_pages_parses_linux_sysfs_modes() {
+    use crate::compare::trials::TransparentHugePages;
+
+    assert_eq!(
+        TransparentHugePages::parse_linux_sysfs("always [madvise] never\n"),
+        TransparentHugePages::Madvise
+    );
+    assert_eq!(
+        TransparentHugePages::parse_linux_sysfs("[always] madvise never"),
+        TransparentHugePages::Always
+    );
+    assert_eq!(
+        TransparentHugePages::parse_linux_sysfs("always madvise [never]"),
+        TransparentHugePages::Never
+    );
+    assert_eq!(
+        TransparentHugePages::parse_linux_sysfs("unexpected"),
+        TransparentHugePages::Unknown
+    );
+}

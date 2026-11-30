@@ -17,3 +17,11 @@ Left out:
 - **Rust skills:** the best one reviewed, Apollo's `rust-best-practices`, contradicts the Design and Rust sections of `STYLE.md` (trait-first generics, typestates for protocol state, `Arc<Mutex<…>>`, `std::thread::spawn`, global statics, `mod.rs`, `println!`). Rust uses the references named in `STYLE.md` instead.
 
 To update a skill, copy its folder again from a newer commit, update its row, and check the diff against `STYLE.md`.
+
+## Repository skills
+
+First-party skills maintained in this repository and linked from `.claude/skills/`:
+
+| Skill | Scope | Reference |
+|---|---|---|
+| `quiet-benchmarking` | Exclusive host lock, `strict-exclusive` vs `dev-isolated` execution classes, quiet-host checks, and fail-closed diagnostics | [`docs/testing/benchmarking-host-contract.md`](../../docs/testing/benchmarking-host-contract.md) |

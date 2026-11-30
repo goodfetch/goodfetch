@@ -4,10 +4,11 @@
 //! the page's document or steps in its history, and waits until its
 //! document reaches the state the call names, through the primitives of
 //! the CDP module; its end is then read as the site sent it, the
-//! Session's proxy and egress relay told apart from the site, and its
-//! document's encoding read in the guard's world, which the Page's owner
-//! keeps (ADR 0119). The back/forward cache is off at launch, so going
-//! back or forward always loads its document again (ADR 0121).
+//! Session's proxy and egress relay told apart from the site. Its
+//! document's encoding (`document.characterSet`) is read inside
+//! `recovery`'s composed detection read (ADR 0119, ADR 0140's C4, #3239).
+//! The back/forward cache is off at launch, so going back or forward always
+//! loads its document again (ADR 0121).
 //!
 //! A navigation takes no turn among the locator actions, so that a later
 //! one supersedes it; a guard's world it leaves behind is made again in
@@ -31,7 +32,6 @@ use crate::errors::{
     self, Call, interrupted, network_error, renderer_crashed, too_many_redirects, truncated,
 };
 use crate::page_owner::PageOwner;
-use crate::page_worlds::PageWorlds;
 use crate::proxy::{PROXY_STATUS, Party, party, proxy_error};
 
 /// Where a navigation goes.
@@ -78,13 +78,22 @@ enum To {
     Offset(i64),
 }
 
+/// Where a navigation arrived, together with whether its document's decoded
+/// encoding (`document.characterSet`) should be read in `recovery`'s
+/// composed detection read (false at `WaitUntil::Commit` or when
+/// interception stopped the navigation before a document existed).
+pub(crate) struct NavigationArrived {
+    pub(crate) arrived: Arrived,
+    pub(crate) read_encoding: bool,
+}
+
 /// Navigates the page `page` drives, whose owner is `owner`, to
 /// `destination`, and waits until its document reaches the state
 /// `wait_until` names, within `deadline`, answering where it arrived: the
-/// document's response, with the encoding it was decoded with once it
-/// was; none for a navigation within the document, to a URL no server
-/// answers, or to a history entry the page does not have; or the file the
-/// browser downloads instead.
+/// document's response (whose encoding `recovery`'s composed detection read
+/// fills once `read_encoding` is true); none for a navigation within the
+/// document, to a URL no server answers, or to a history entry the page
+/// does not have; or the file the browser downloads instead.
 ///
 /// # Errors
 ///
@@ -101,10 +110,9 @@ pub(crate) async fn navigate(
     destination: Destination<'_>,
     wait_until: WaitUntil,
     deadline: Option<Deadline>,
-) -> Result<Arrived, CallError> {
+) -> Result<NavigationArrived, CallError> {
     let navigation = Navigating {
         page,
-        worlds: owner.worlds().clone(),
         wait_until,
         deadline,
     };
@@ -118,22 +126,24 @@ pub(crate) async fn navigate(
 /// One navigation of a page, as its owner's task runs it.
 struct Navigating {
     page: PageDriver,
-    /// The worlds the engine keeps in the page's documents, the Page's
-    /// owner's: its encoding is read in the guard's.
-    worlds: PageWorlds,
     wait_until: WaitUntil,
     deadline: Option<Deadline>,
 }
 
 impl Navigating {
     /// Goes `to` its destination, and answers where it arrived.
-    async fn go(self, to: To) -> Result<Arrived, CallError> {
+    async fn go(self, to: To) -> Result<NavigationArrived, CallError> {
         let cdp = CdpPage::of(&self.page);
         let going = match to {
             To::Url(url) => Going::to(&url),
             To::Offset(offset) => match cdp.history_entry(offset).await? {
                 Some(going) => going,
-                None => return Ok(Arrived::Document(None)),
+                None => {
+                    return Ok(NavigationArrived {
+                        arrived: Arrived::Document(None),
+                        read_encoding: false,
+                    });
+                }
             },
         };
         let url = going.url().to_owned();
@@ -162,15 +172,12 @@ impl Navigating {
             {
                 Err(failed)
             }
-            Ok(Ok(Arrived::Document(Some(response))))
-                if self.wait_until != WaitUntil::Commit && !stopped =>
-            {
-                Ok(Arrived::Document(Some(PageResponse {
-                    encoding: self.document_encoding(&cdp, &call).await?,
-                    ..response
-                })))
-            }
-            Ok(Ok(arrived)) => Ok(arrived),
+            Ok(Ok(arrived)) => Ok(NavigationArrived {
+                read_encoding: matches!(arrived, Arrived::Document(Some(_)))
+                    && self.wait_until != WaitUntil::Commit
+                    && !stopped,
+                arrived,
+            }),
             Ok(Err(Ended::Failed(error))) => Err(self.failed(&url, &error, relay_mark).await),
             Ok(Err(Ended::Interrupted)) => Err(interrupted(&url)),
             Ok(Err(Ended::TooManyRedirects(chain))) => Err(too_many_redirects(&url, chain)),
@@ -260,43 +267,6 @@ impl Navigating {
         }
         let error = proxy_status.and_then(proxy_error).unwrap_or_default();
         Some(proxy.answered(url, &error))
-    }
-
-    /// The encoding the main frame's document was decoded with, read for
-    /// `call` in the guard's world, the one the Page keeps or made and kept
-    /// now; none when the frame holds no document that names one. The next
-    /// gesture finds the world made.
-    async fn document_encoding(
-        &self,
-        cdp: &CdpPage,
-        call: &Call,
-    ) -> Result<Option<String>, CallError> {
-        let session = cdp.session().0.as_str();
-        let frame = cdp.main_frame();
-        // A world kept from the document before is gone: made again once.
-        for _ in 0..2 {
-            let (kept, generation) = self.worlds.guard(session, frame);
-            let context = match kept {
-                Some(context) => context,
-                None => match cdp.guard_world(frame).await {
-                    Ok(context) => {
-                        self.worlds.keep_guard(session, frame, context, generation);
-                        context
-                    }
-                    Err(not_taken) if not_taken.context_gone() => continue,
-                    Err(not_taken) => return Err(cdp.raised(call, &not_taken).await),
-                },
-            };
-            match cdp.document_encoding(context).await {
-                Ok(encoding) => return Ok(encoding),
-                Err(not_taken) if not_taken.context_gone() => {
-                    // Another command may have made the next document's.
-                    self.worlds.forget_guard(session, frame, context);
-                }
-                Err(not_taken) => return Err(cdp.raised(call, &not_taken).await),
-            }
-        }
-        Ok(None)
     }
 }
 

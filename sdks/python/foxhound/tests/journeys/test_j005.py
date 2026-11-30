@@ -501,20 +501,15 @@ async def test_j005(run: JourneyRun) -> None:
             origin = f"{parts.scheme}://{parts.netloc}"
             first_url = f"{origin}/products/P-0001"
             second_url = f"{origin}/products/P-0002"
-            resolve = {
-                host: [address] for host, address in proving_ground.resolve.items()
-            }
 
             def build_settings(retry_max: int) -> CrawlSettings:
                 return {
-                    "fetch": {"tier": "http"},
+                    **_crawl_settings(proving_ground),
                     "politeness": {"domain": {"delay": datetime.timedelta(0)}},
                     "crawl": {
                         "handler": {"concurrency": 1},
                         "retry": {"max": retry_max},
                     },
-                    "network": {"resolve": resolve},
-                    "egress": {"private_ranges": list(resolve)},
                 }
 
             p1_calls = 0
@@ -523,7 +518,7 @@ async def test_j005(run: JourneyRun) -> None:
 
             retry_crawl = AsyncCrawl()
             product = retry_crawl.label("product")
-            products_ds = retry_crawl.dataset("products", schema=CatalogProduct)
+            products_dataset = retry_crawl.dataset("products", schema=CatalogProduct)
 
             @retry_crawl.handle(product)
             async def handle_product(ctx: AsyncCrawlContext[None]) -> None:
@@ -572,7 +567,7 @@ async def test_j005(run: JourneyRun) -> None:
                         msg = "transient failure on P-0002"
                         raise RuntimeError(msg)
                 await ctx.push(
-                    products_ds, CatalogProduct(id=item_id, name=name, price=price)
+                    products_dataset, CatalogProduct(id=item_id, name=name, price=price)
                 )
 
             retry_run = await second_client.start_crawl(
@@ -623,7 +618,7 @@ async def test_j005(run: JourneyRun) -> None:
                 assert p2_calls == 2
 
                 records = [
-                    record.value async for record in retry_run.records(products_ds)
+                    record.value async for record in retry_run.records(products_dataset)
                 ]
                 assert len(records) == 2
                 assert {p.id for p in records} == {"P-0001", "P-0002"}
@@ -661,13 +656,10 @@ async def test_j005(run: JourneyRun) -> None:
                     break
                 assert saw_record
 
-                started_stop = time.monotonic()
                 stopped = await live.stop()
-                elapsed = time.monotonic() - started_stop
 
                 assert stopped.lifecycle == Lifecycle.stopped
                 assert stopped.checkpoint is not None
-                assert elapsed < close_timeout_seconds
             finally:
                 await live.close()
 

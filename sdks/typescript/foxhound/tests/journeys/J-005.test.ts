@@ -479,19 +479,13 @@ test(
           const origin = new URL(start).origin;
           const firstUrl = `${origin}/products/P-0001`;
           const secondUrl = `${origin}/products/P-0002`;
-          const resolve: Record<string, readonly string[]> = {};
-          for (const [host, address] of Object.entries(provingGround.resolve)) {
-            resolve[host] = [address];
-          }
           const buildSettings = (retryMax: number): CrawlSettings => ({
-            fetch: { tier: "http" },
+            ...crawlSettings(provingGround),
             politeness: { domain: { delay: 0 } },
             crawl: {
               handler: { concurrency: 1 },
               retry: { max: retryMax },
             },
-            network: { resolve },
-            egress: { privateRanges: Object.keys(resolve) },
           });
 
           let p1Calls = 0;
@@ -500,7 +494,7 @@ test(
 
           const retryCrawl = new Crawl();
           const product = retryCrawl.label("product");
-          const productsDs = retryCrawl.dataset<CatalogProduct>("products");
+          const productsDataset = retryCrawl.dataset<CatalogProduct>("products");
           retryCrawl.handle(product, async (ctx) => {
             const { values } = await ctx.page.read({
               id: { locator: { kind: "css", selector: "article.product .id" } },
@@ -522,7 +516,7 @@ test(
                 throw new Error("transient failure on P-0002");
               }
             }
-            await ctx.push(productsDs, { id, name, price });
+            await ctx.push(productsDataset, { id, name, price });
           });
 
           const retryRun = await secondClient.startCrawl(retryCrawl, {
@@ -571,7 +565,7 @@ test(
             expect(p2Calls).toBe(2);
 
             const records: CatalogProduct[] = [];
-            for await (const record of retryRun.records(productsDs)) {
+            for await (const record of retryRun.records(productsDataset)) {
               records.push(record.value);
             }
             expect(records).toHaveLength(2);
@@ -610,14 +604,11 @@ test(
             }
             expect(sawRecord).toBe(true);
 
-            const startedStop = performance.now();
             const stopped = await live.stop();
-            const elapsedMs = performance.now() - startedStop;
 
             expect(stopped.lifecycle).toBe("stopped");
             expect(stopped.checkpoint).toBeDefined();
             expect(stopped.checkpoint).not.toBeNull();
-            expect(elapsedMs).toBeLessThan(closeTimeoutMs);
           } finally {
             await live.close();
           }

@@ -70,11 +70,13 @@ impl On<'_> {
                         Some(Fetched::Unreachable(reason)) => Answer::RobotsTxtUnreachable(format!(
                             "The site's robots.txt could not be read ({reason}), so its sitemaps were not read."
                         )),
-                        Some(Fetched::NotFound(_)) | None => Answer::SourceRead(Box::new(
-                            crate::attempt_outcome::SourceDocument::Sitemap(
-                                sitemap::Document::Sitemaps(Vec::new()),
-                            ),
-                        )),
+                        Some(Fetched::NotFound(_) | Fetched::Unavailable(_)) | None => {
+                            Answer::SourceRead(Box::new(
+                                crate::attempt_outcome::SourceDocument::Sitemap(
+                                    sitemap::Document::Sitemaps(Vec::new()),
+                                ),
+                            ))
+                        }
                     };
                 }
                 let limits = Limits::of_run(run.browser.identity.settings());

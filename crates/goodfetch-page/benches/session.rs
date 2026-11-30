@@ -301,6 +301,12 @@ const STAND_IN_HOST: &str = "static.chartbeat.com";
 /// blocked only when `browser.block_resources` includes `image`.
 const ALLOWED_IMAGE: &str = "http://192.0.2.1/img/photo.gif";
 
+/// A cacheable script each page loads on the pages' allowed address: ignored
+/// by the Response cache when `cache.mode` is `off`, stored on the first page
+/// and served from the cache with one `Fetch.fulfillRequest` on later pages
+/// when `cache.mode` is `revalidate` or `replay` (ADR 0140, #796).
+const CACHED_SUBRESOURCE: &str = "http://192.0.2.1/js/cached.js";
+
 /// The guard's check and its disarm, as the engine sends them: the browser
 /// answers each by its source.
 const CHECK: &str = include_str!("../src/guard/check.js");
@@ -382,9 +388,12 @@ pub(crate) struct Counted {
     pub(crate) refused: u64,
     /// The requests the browser was told to continue (`Fetch.continueRequest`).
     pub(crate) continued: u64,
-    /// The requests the browser was told to fulfill with a stand-in
-    /// (`Fetch.fulfillRequest`).
+    /// The requests the browser was told to fulfill (`Fetch.fulfillRequest`),
+    /// stand-ins and Response cache hits alike.
     pub(crate) fulfilled: u64,
+    /// The requests for [`CACHED_SUBRESOURCE`] fulfilled from the Response
+    /// cache (`Fetch.fulfillRequest`).
+    pub(crate) cache_fulfilled: u64,
     /// The requests the browser was told to continue with a `Signature`
     /// header, each once.
     pub(crate) signed: u64,
@@ -535,6 +544,7 @@ struct Units {
     refused: AtomicU64,
     continued: AtomicU64,
     fulfilled: AtomicU64,
+    cache_fulfilled: AtomicU64,
     /// The requests continued with a `Signature` header, which no row is
     /// held per.
     signed: AtomicU64,
@@ -639,16 +649,48 @@ impl Requests {
     }
 
     /// The events of the answer `method` to the request paused at `id`.
-    fn answered(&mut self, method: &str, id: &str, units: &Units) -> Vec<Value> {
+    fn answered(
+        &mut self,
+        method: &str,
+        id: &str,
+        intercept_response: bool,
+        units: &Units,
+    ) -> Vec<Value> {
         let request = self
             .paused
             .get_mut(id)
             .unwrap_or_else(|| panic!("`{method}` answers no paused request: {id}"));
         match method {
-            // A document's response pauses too.
-            "Fetch.continueRequest" if request.kind == "Document" && !request.responded => {
+            // A document's response pauses too, as does a subresource continued
+            // with `interceptResponse: true` (for example, to store in the
+            // Response cache).
+            "Fetch.continueRequest"
+                if (request.kind == "Document" || intercept_response) && !request.responded =>
+            {
                 request.responded = true;
                 units.paused.fetch_add(1, Ordering::Relaxed);
+                let (status, headers) = if request.kind == "Document" {
+                    (
+                        304,
+                        json!([{ "name": "Content-Type", "value": "text/html" }]),
+                    )
+                } else if request.url == CACHED_SUBRESOURCE {
+                    (
+                        200,
+                        json!([
+                            { "name": "Content-Type", "value": "application/javascript" },
+                            { "name": "Cache-Control", "value": "public, max-age=3600" },
+                        ]),
+                    )
+                } else {
+                    (
+                        200,
+                        json!([
+                            { "name": "Content-Type", "value": "image/gif" },
+                            { "name": "Cache-Control", "value": "no-store" },
+                        ]),
+                    )
+                };
                 vec![json!({
                     "method": "Fetch.requestPaused",
                     "sessionId": SESSION,
@@ -662,10 +704,10 @@ impl Requests {
                             "referrerPolicy": "strict-origin-when-cross-origin",
                         },
                         "frameId": FRAME,
-                        "resourceType": "Document",
+                        "resourceType": request.kind,
                         "networkId": request.network_id,
-                        "responseStatusCode": 304,
-                        "responseHeaders": [{ "name": "Content-Type", "value": "text/html" }],
+                        "responseStatusCode": status,
+                        "responseHeaders": headers,
                     },
                 })]
             }
@@ -674,13 +716,15 @@ impl Requests {
                 let mut events = navigated(&url, &request.network_id);
                 // The page's subresources, before its `load`: an egress-refused
                 // image, a Filter-list-blocked script, a redirect stand-in
-                // script, and a plain image that `browser.block_resources`
-                // blocks when configured.
+                // script, a plain image that `browser.block_resources` blocks
+                // when configured, and a cacheable script for Response cache
+                // hits.
                 let subresources = [
                     (REFUSED, "Image"),
                     (LIST_BLOCKED, "Script"),
                     (STAND_IN, "Script"),
                     (ALLOWED_IMAGE, "Image"),
+                    (CACHED_SUBRESOURCE, "Script"),
                 ];
                 let at = events
                     .iter()
@@ -695,6 +739,9 @@ impl Requests {
             }
             "Fetch.fulfillRequest" => {
                 units.fulfilled.fetch_add(1, Ordering::Relaxed);
+                if request.url == CACHED_SUBRESOURCE {
+                    units.cache_fulfilled.fetch_add(1, Ordering::Relaxed);
+                }
                 Vec::new()
             }
             "Fetch.failRequest" if !request.failed => {
@@ -821,6 +868,11 @@ pub(crate) fn answered(
             Vec::new(),
         ),
         "DOM.getOuterHTML" => (json!({ "outerHTML": SERIALIZED }), Vec::new()),
+        "Network.getCookies" => (json!({ "cookies": [] }), Vec::new()),
+        "Fetch.getResponseBody" => (
+            json!({ "body": "/* cached */", "base64Encoded": false }),
+            Vec::new(),
+        ),
         _ => (json!({}), Vec::new()),
     })
 }
@@ -998,7 +1050,10 @@ fn moved_on(method: &str, params: &Value, requests: &mut Requests, units: &Units
         }
     }
     match params["requestId"].as_str() {
-        Some(id) if method.starts_with("Fetch.") => requests.answered(method, id, units),
+        Some(id) if method.starts_with("Fetch.") => {
+            let intercept_response = params["interceptResponse"] == json!(true);
+            requests.answered(method, id, intercept_response, units)
+        }
         _ => Vec::new(),
     }
 }
@@ -2298,6 +2353,7 @@ pub(crate) fn counted(
         refused,
         continued: heard.units.continued.load(Ordering::Relaxed),
         fulfilled: heard.units.fulfilled.load(Ordering::Relaxed),
+        cache_fulfilled: heard.units.cache_fulfilled.load(Ordering::Relaxed),
         signed: heard.units.signed.load(Ordering::Relaxed),
         frames,
         work,

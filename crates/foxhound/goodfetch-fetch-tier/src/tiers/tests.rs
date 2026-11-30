@@ -335,3 +335,264 @@ fn browser_chain_tracks_post_redirect_method_body_and_commits_hops_only_on_admis
     assert_eq!(final_refresh.method.as_str(), "GET");
     assert_eq!(final_refresh.body, None);
 }
+
+/// Sends one JSON-RPC request line on `writer` and asserts a `result` reply on `lines`.
+async fn send_rpc(
+    writer: &mut goodfetch_engine::transport::ConnectionWriter,
+    lines: &mut tokio::io::Lines<
+        tokio::io::BufReader<goodfetch_engine::transport::ConnectionReader>,
+    >,
+    msg: &serde_json::Value,
+) {
+    use tokio::io::AsyncWriteExt as _;
+
+    let mut bytes = serde_json::to_vec(msg).unwrap();
+    bytes.push(b'\n');
+    writer.write_all(&bytes).await.unwrap();
+    writer.flush().await.unwrap();
+    let line = lines.next_line().await.unwrap().unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert!(reply.get("result").is_some(), "{reply}");
+}
+
+/// A live in-memory engine Run whose [`RunParts`] can be passed to public
+/// interfaces that take `&RunIdentity` or `&RunTrace`, and cleanly shut down
+/// via [`LiveRun::finish`].
+struct LiveRun {
+    parts: goodfetch_engine::runs::RunParts,
+    _env: goodfetch_test_support::TestEnv,
+    writer: goodfetch_engine::transport::ConnectionWriter,
+    lines: tokio::io::Lines<tokio::io::BufReader<goodfetch_engine::transport::ConnectionReader>>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+static CAPTURE_RUN: goodfetch_protocol::catalog::Operation =
+    goodfetch_protocol::catalog::Operation {
+        name: "test.capture_run",
+        description: "Test-only run capture",
+        class: goodfetch_protocol::catalog::OperationClass::Read,
+        kind: goodfetch_protocol::catalog::OperationKind::RoundTrip,
+        reach: goodfetch_protocol::catalog::Reach::AllSurfaces,
+        params: goodfetch_protocol::catalog::schema_of::<serde_json::Value>,
+        result: goodfetch_protocol::catalog::schema_of::<serde_json::Value>,
+        events: &[],
+        cancellable: true,
+        input: None,
+        bound: None,
+        stability: goodfetch_protocol::catalog::Stability::Experimental,
+        deprecated: None,
+        arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
+    };
+
+impl LiveRun {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture runs an in-memory engine task on the test runtime"
+    )]
+    #[expect(
+        clippy::disallowed_types,
+        reason = "test fixture captures RunParts once across a oneshot channel"
+    )]
+    async fn start() -> Self {
+        use goodfetch_engine::entropy::Entropy;
+        use goodfetch_engine::home::{Home, RunStateLocation};
+        use goodfetch_engine::politeness::PolitenessOptions;
+        use goodfetch_engine::run_state::RunStateOptions;
+        use goodfetch_engine::secrets::Keychain;
+        use goodfetch_engine::tasks::BlockingPolicy;
+        use goodfetch_engine::transport::{self, Network};
+        use goodfetch_engine::{
+            CallContext, CallError, Channel, Composition, Contribution, Dependencies, Engine,
+            Handler, Identity,
+        };
+        use goodfetch_protocol::catalog::Product;
+        use goodfetch_protocol::connection::ProductVersion;
+        use goodfetch_protocol::run::RunId;
+        use serde_json::{Value, json};
+        use tokio::io::AsyncBufReadExt as _;
+
+        let env = goodfetch_test_support::TestEnv::new();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let slot = Arc::new(std::sync::Mutex::new(Some(tx)));
+        let capture = Contribution::new("test").with_handler(Handler::new(
+            &CAPTURE_RUN,
+            move |_: Value, context: CallContext| {
+                let slot = Arc::clone(&slot);
+                async move {
+                    let parts = context
+                        .runs()
+                        .live(RunId::parse("test-run").unwrap())
+                        .await
+                        .expect("live run");
+                    if let Some(tx) = slot.lock().unwrap().take() {
+                        let _ = tx.send(parts);
+                    }
+                    Ok::<Value, CallError>(json!({ "ok": true }))
+                }
+            },
+        ));
+        let engine = Engine::new(
+            Identity {
+                product: Product::Foxhound,
+                product_version: ProductVersion::parse("1.4.0").unwrap(),
+                channel: Channel::CratesIo,
+            },
+            &Composition::default()
+                .with(goodfetch_engine::contribution())
+                .with(capture),
+        )
+        .unwrap();
+        let dependencies = Dependencies {
+            environment: std::collections::BTreeMap::new(),
+            keychain: Keychain::absent(),
+            home: Home::new(env.home().to_path_buf()),
+            clock: Clock::system(),
+            entropy: Entropy::seeded(1),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: PolitenessOptions::default(),
+        };
+        let (network, dialer) = transport::in_memory();
+        let server = tokio::spawn(async move {
+            engine
+                .run_attached(Network::InMemory(network), dependencies)
+                .await
+                .unwrap();
+        });
+
+        let (reader, mut writer) = dialer.connect().await.unwrap().split();
+        let mut lines = tokio::io::BufReader::new(reader).lines();
+        for msg in [
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "hello",
+                "params": {
+                    "protocol_version": "0.1", "surface": "rust",
+                    "needs": "foxhound", "product_version": "1.4.0",
+                },
+            }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "run.start", "params": { "run_id": "test-run" } }),
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "test.capture_run", "params": {} }),
+        ] {
+            send_rpc(&mut writer, &mut lines, &msg).await;
+        }
+        Self {
+            parts: rx.await.unwrap(),
+            _env: env,
+            writer,
+            lines,
+            server,
+        }
+    }
+
+    async fn finish(mut self) {
+        // Drop our clones of RunParts before finishing so the run's actors can
+        // drain and exit once `run.finish` completes.
+        drop(self.parts);
+        send_rpc(
+            &mut self.writer,
+            &mut self.lines,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "run.finish",
+                "params": { "run_id": "test-run" },
+            }),
+        )
+        .await;
+        drop(self.writer);
+        drop(self.lines);
+        self.server.await.unwrap();
+    }
+}
+
+/// [`HttpTier::robots_txt`] treats a `3xx` lacking a valid `Location` header
+/// (such as a bare `302`, an unparsable `Location`, or a `304`) as
+/// `Unreachable("answered <status>")`, rather than misreporting 0 redirects as
+/// hitting the 5-redirect limit; only a `3xx` with a valid `Location` still
+/// redirecting after 5 hops becomes `Unavailable`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test builds a test runtime for a local loopback HTTP fixture"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "loopback test fixture listener serving synthetic 3xx responses (ADR 0060)"
+)]
+#[tokio::test]
+async fn robots_txt_distinguishes_redirect_limit_from_3xx_without_valid_location() {
+    use goodfetch_engine::robots_txt::{Answer, Fetched};
+    use goodfetch_engine::settings::{Layers, resolve};
+    use goodfetch_protocol::catalog::Product;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+    use url::Url;
+
+    let live = LiveRun::start().await;
+    let resolved = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+    let (run_tier, _) = loopback_browser_run_tier(&resolved);
+
+    let responses: &[(&str, &str)] = &[
+        (
+            "302 without Location",
+            "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ),
+        (
+            "304 Not Modified",
+            "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n",
+        ),
+        (
+            "302 with unparsable Location",
+            "HTTP/1.1 302 Found\r\nLocation: http://[::1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ),
+    ];
+
+    for (label, raw_response) in responses {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let raw_response = *raw_response;
+        let server = async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0_u8; 4096];
+            let _ = stream.read(&mut buf).await.unwrap();
+            stream.write_all(raw_response.as_bytes()).await.unwrap();
+        };
+        let location = Url::parse(&format!("http://{addr}/robots.txt")).unwrap();
+        let ((), answer) =
+            tokio::join!(server, run_tier.robots_txt(&live.parts.identity, &location));
+        let expected_status = if raw_response.contains("304") {
+            304
+        } else {
+            302
+        };
+        assert_eq!(
+            answer,
+            Answer::Unreachable(format!("answered {expected_status}")),
+            "case: {label}"
+        );
+    }
+
+    // Positive control: 6 redirects with a valid Location hit the 5-redirect
+    // limit and read as Unavailable.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = async move {
+        for hop in 1..=6 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0_u8; 4096];
+            let _ = stream.read(&mut buf).await.unwrap();
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: /robots/{hop}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        }
+    };
+    let location = Url::parse(&format!("http://{addr}/robots.txt")).unwrap();
+    let ((), answer) = tokio::join!(server, run_tier.robots_txt(&live.parts.identity, &location));
+    assert_eq!(
+        answer.fetched(),
+        Fetched::Unavailable("still redirecting after the 5-redirect limit".to_owned())
+    );
+
+    live.finish().await;
+}

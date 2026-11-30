@@ -792,6 +792,16 @@ class ConnectionLiveViewSettings(TypedDict):
     """
 
 
+class ConnectionLocatorSettings(TypedDict):
+    """The `locator` settings of `Settings`."""
+
+    test_id_attribute: NotRequired[str]
+    """The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+
+    `locator.test_id_attribute`.
+    """
+
+
 class NetworkThrottle(TypedDict):
     """Chromium network throttling conditions for `network.throttle` (ADR 0083;
     spec #578).
@@ -1794,6 +1804,8 @@ class Settings(TypedDict):
 
     live_view: NotRequired[ConnectionLiveViewSettings]
 
+    locator: NotRequired[ConnectionLocatorSettings]
+
     network: NotRequired[ConnectionNetworkSettings]
 
     plugins: NotRequired[Mapping[str, PluginsEntry]]
@@ -2374,6 +2386,16 @@ class RunLiveViewSettings(TypedDict):
     """Whether a Session's pages hide, on the live page, the elements the Filter lists' cosmetic rules match: `auto` (the default) and `always` hide them through a style sheet the site cannot see on Chromium, in every frame and every new document; `off` leaves the live page as served. When the guard finds an action's target hidden, it lifts the rule for the Session and acts. Extracted content has the elements removed whatever this says.
 
     `live_view.hiding`.
+    """
+
+
+class RunLocatorSettings(TypedDict):
+    """The `locator` settings of `RunSettings`."""
+
+    test_id_attribute: NotRequired[str]
+    """The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+
+    `locator.test_id_attribute`.
     """
 
 
@@ -3034,6 +3056,8 @@ class RunSettings(TypedDict):
 
     live_view: NotRequired[RunLiveViewSettings]
 
+    locator: NotRequired[RunLocatorSettings]
+
     network: NotRequired[RunNetworkSettings]
 
     plugins: NotRequired[Mapping[str, PluginsEntry]]
@@ -3245,6 +3269,16 @@ class SessionLiveViewSettings(TypedDict):
     """
 
 
+class SessionLocatorSettings(TypedDict):
+    """The `locator` settings of `SessionSettings`."""
+
+    test_id_attribute: NotRequired[str]
+    """The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+
+    `locator.test_id_attribute`.
+    """
+
+
 class SessionNetworkSettings(TypedDict):
     """The `network` settings of `SessionSettings`."""
 
@@ -3442,6 +3476,8 @@ class SessionSettings(TypedDict):
 
     live_view: NotRequired[SessionLiveViewSettings]
 
+    locator: NotRequired[SessionLocatorSettings]
+
     network: NotRequired[SessionNetworkSettings]
 
     proxy: NotRequired[SessionProxySettings]
@@ -3463,6 +3499,16 @@ class PageContentSettings(TypedDict):
     """
 
 
+class PageLocatorSettings(TypedDict):
+    """The `locator` settings of `PageSettings`."""
+
+    test_id_attribute: NotRequired[str]
+    """The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+
+    `locator.test_id_attribute`.
+    """
+
+
 class PageSettings(TypedDict):
     """The settings opening a page takes, over its Session's and its Run's (ADR 0083).
 
@@ -3471,6 +3517,8 @@ class PageSettings(TypedDict):
     """
 
     content: NotRequired[PageContentSettings]
+
+    locator: NotRequired[PageLocatorSettings]
 
 
 DEPRECATED_SETTINGS: Final[Mapping[str, str]] = {

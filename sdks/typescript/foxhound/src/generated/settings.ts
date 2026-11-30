@@ -1084,6 +1084,14 @@ export interface FoxhoundSettings {
      */
     readonly hiding?: "auto" | "off" | "always";
   };
+  readonly locator?: {
+    /**
+     * The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+     *
+     * `locator.test_id_attribute`.
+     */
+    readonly testIdAttribute?: string;
+  };
   readonly network?: {
     /**
      * The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
@@ -3006,6 +3014,14 @@ export interface CrawlSettings {
      */
     readonly hiding?: "auto" | "off" | "always";
   };
+  readonly locator?: {
+    /**
+     * The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+     *
+     * `locator.test_id_attribute`.
+     */
+    readonly testIdAttribute?: string;
+  };
   readonly network?: {
     /**
      * The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
@@ -3946,6 +3962,14 @@ export interface LabelSettings {
      */
     readonly tier?: "auto" | "http" | "discovered_api" | "browser_fetch" | "light_browser" | "browser";
   };
+  readonly locator?: {
+    /**
+     * The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+     *
+     * `locator.test_id_attribute`.
+     */
+    readonly testIdAttribute?: string;
+  };
   readonly revisit?: {
     /**
      * How a Continuous crawl checks whether a revisited URL changed, set for the Run or for one of its Labels: `conditional+signature` (the default) sends `If-None-Match` and `If-Modified-Since`, treating 304 as unchanged and otherwise comparing the Page signature; `conditional` treats every 200 as changed; `signature` sends no validators and compares the Page signature; `none` treats every revisit as changed. A URL last served by a browser tier always uses `signature`. Accepted on a batch crawl, where `config explain` marks it inactive.
@@ -4385,6 +4409,9 @@ const SPELLING: Spelling = {
     hiding: "hiding",
     maxViewers: "max_viewers",
     tier: "tier",
+  }],
+  locator: ["locator", {
+    testIdAttribute: "test_id_attribute",
   }],
   log: ["log", {
     file: ["file", {

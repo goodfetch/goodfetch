@@ -782,7 +782,9 @@ pub const BROWSER_HOST_UNREACHABLE: ErrorCodeDefinition = ErrorCodeDefinition {
     arrived_in: ARRIVED_IN,
 };
 
-pub use self::locator::{Locator, LocatorQuery, LocatorRegex, LocatorStep, LocatorText};
+pub use self::locator::{
+    AriaRole, Locator, LocatorBy, LocatorQuery, LocatorRegex, LocatorStep, LocatorText,
+};
 
 /// What `locator.click` takes: the locator whose element it clicks.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1340,6 +1342,30 @@ pub const CONTENT_EXTRACTOR: Setting = Setting {
 
 fn dom_smoothie() -> serde_json::Value {
     serde_json::Value::String("dom_smoothie".to_owned())
+}
+
+/// The default attribute read by `getByTestId` (ADR 0085): `data-testid`.
+pub const DEFAULT_TEST_ID_ATTRIBUTE: &str = "data-testid";
+
+/// `locator.test_id_attribute` (ADRs 0028, 0083 and 0085; spec #578): the HTML
+/// attribute `getByTestId` matches against, scoped per connection, Run, Label,
+/// Session or page rather than a process-wide global registry.
+pub const LOCATOR_TEST_ID_ATTRIBUTE: Setting = Setting {
+    name: "locator.test_id_attribute",
+    description: "The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).",
+    kind: ValueKind::Text,
+    default: data_testid,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+fn data_testid() -> serde_json::Value {
+    serde_json::Value::String(DEFAULT_TEST_ID_ATTRIBUTE.to_owned())
 }
 
 /// The values `extraction.removal_share` takes (ADR 0138).
@@ -2161,6 +2187,7 @@ pub const ENTRIES: Entries = Entries {
         browser_host::BROWSER_HOST,
         LIVE_VIEW_HIDING,
         CONTENT_EXTRACTOR,
+        LOCATOR_TEST_ID_ATTRIBUTE,
         EXTRACTION_REMOVAL_SHARE,
         EXTRACTION_READABILITY,
     ],

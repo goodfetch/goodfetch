@@ -457,6 +457,7 @@ fn with_function_handlers(contribution: Contribution, pages: &Pages) -> Contribu
                 let pages = evaluating_all.clone();
                 async move {
                     let world = params.world.unwrap_or_default();
+                    let test_id_attribute = pages.test_id_attribute(&params.locator.page_id);
                     let prepared = page_functions::prepare_on_locator(
                         &params.function,
                         params.arg.as_ref(),
@@ -464,6 +465,7 @@ fn with_function_handlers(contribution: Contribution, pages: &Pages) -> Contribu
                             crate::locator::LocatorRef::of(&params.locator),
                             Matches::All,
                         ),
+                        &test_id_attribute,
                         world,
                     )?;
                     pages
@@ -646,6 +648,7 @@ async fn gesture(
             lease: page.lease(),
         },
         human_input: page.human_input.clone(),
+        test_id_attribute: &page.test_id_attribute,
     };
     let acted = page
         .life
@@ -2116,6 +2119,12 @@ impl Pages {
         .await;
         self.sessions.persist_page_state(page).await;
         Ok(navigated)
+    }
+
+    /// Returns the page's snapshotted `locator.test_id_attribute` (zero settings
+    /// lookup per call; ADR 0140).
+    pub(super) fn test_id_attribute(&self, page_id: &PageId) -> Arc<str> {
+        self.sessions.test_id_attribute(page_id)
     }
 
     /// Fills `params.locator` with either a literal `value` or a bound

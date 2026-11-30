@@ -13706,6 +13706,17 @@
       ]
     },
     {
+      "id": "setting:locator.test_id_attribute",
+      "kind": "setting",
+      "area": null,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "setting:log.file.max_files",
       "kind": "setting",
       "area": 3,

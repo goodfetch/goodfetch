@@ -174,6 +174,175 @@ class Approvals(BaseModel):
     """Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor."""
 
 
+class AriaRole(StrEnum):
+    """WAI-ARIA 1.2 role accepted by `getByRole` (ADR 0085, Playwright 1.64.1)."""
+
+    alert = "alert"
+    """ARIA `alert` role."""
+    alertdialog = "alertdialog"
+    """ARIA `alertdialog` role."""
+    application = "application"
+    """ARIA `application` role."""
+    article = "article"
+    """ARIA `article` role."""
+    banner = "banner"
+    """ARIA `banner` role."""
+    blockquote = "blockquote"
+    """ARIA `blockquote` role."""
+    button = "button"
+    """ARIA `button` role."""
+    caption = "caption"
+    """ARIA `caption` role."""
+    cell = "cell"
+    """ARIA `cell` role."""
+    checkbox = "checkbox"
+    """ARIA `checkbox` role."""
+    code = "code"
+    """ARIA `code` role."""
+    columnheader = "columnheader"
+    """ARIA `columnheader` role."""
+    combobox = "combobox"
+    """ARIA `combobox` role."""
+    complementary = "complementary"
+    """ARIA `complementary` role."""
+    contentinfo = "contentinfo"
+    """ARIA `contentinfo` role."""
+    definition = "definition"
+    """ARIA `definition` role."""
+    deletion = "deletion"
+    """ARIA `deletion` role."""
+    dialog = "dialog"
+    """ARIA `dialog` role."""
+    directory = "directory"
+    """ARIA `directory` role."""
+    document = "document"
+    """ARIA `document` role."""
+    emphasis = "emphasis"
+    """ARIA `emphasis` role."""
+    feed = "feed"
+    """ARIA `feed` role."""
+    figure = "figure"
+    """ARIA `figure` role."""
+    form = "form"
+    """ARIA `form` role."""
+    generic = "generic"
+    """ARIA `generic` role."""
+    grid = "grid"
+    """ARIA `grid` role."""
+    gridcell = "gridcell"
+    """ARIA `gridcell` role."""
+    group = "group"
+    """ARIA `group` role."""
+    heading = "heading"
+    """ARIA `heading` role."""
+    img = "img"
+    """ARIA `img` role."""
+    insertion = "insertion"
+    """ARIA `insertion` role."""
+    link = "link"
+    """ARIA `link` role."""
+    list = "list"
+    """ARIA `list` role."""
+    listbox = "listbox"
+    """ARIA `listbox` role."""
+    listitem = "listitem"
+    """ARIA `listitem` role."""
+    log = "log"
+    """ARIA `log` role."""
+    main = "main"
+    """ARIA `main` role."""
+    marquee = "marquee"
+    """ARIA `marquee` role."""
+    math = "math"
+    """ARIA `math` role."""
+    meter = "meter"
+    """ARIA `meter` role."""
+    menu = "menu"
+    """ARIA `menu` role."""
+    menubar = "menubar"
+    """ARIA `menubar` role."""
+    menuitem = "menuitem"
+    """ARIA `menuitem` role."""
+    menuitemcheckbox = "menuitemcheckbox"
+    """ARIA `menuitemcheckbox` role."""
+    menuitemradio = "menuitemradio"
+    """ARIA `menuitemradio` role."""
+    navigation = "navigation"
+    """ARIA `navigation` role."""
+    none = "none"
+    """ARIA `none` role."""
+    note = "note"
+    """ARIA `note` role."""
+    option = "option"
+    """ARIA `option` role."""
+    paragraph = "paragraph"
+    """ARIA `paragraph` role."""
+    presentation = "presentation"
+    """ARIA `presentation` role."""
+    progressbar = "progressbar"
+    """ARIA `progressbar` role."""
+    radio = "radio"
+    """ARIA `radio` role."""
+    radiogroup = "radiogroup"
+    """ARIA `radiogroup` role."""
+    region = "region"
+    """ARIA `region` role."""
+    row = "row"
+    """ARIA `row` role."""
+    rowgroup = "rowgroup"
+    """ARIA `rowgroup` role."""
+    rowheader = "rowheader"
+    """ARIA `rowheader` role."""
+    scrollbar = "scrollbar"
+    """ARIA `scrollbar` role."""
+    search = "search"
+    """ARIA `search` role."""
+    searchbox = "searchbox"
+    """ARIA `searchbox` role."""
+    separator = "separator"
+    """ARIA `separator` role."""
+    slider = "slider"
+    """ARIA `slider` role."""
+    spinbutton = "spinbutton"
+    """ARIA `spinbutton` role."""
+    status = "status"
+    """ARIA `status` role."""
+    strong = "strong"
+    """ARIA `strong` role."""
+    subscript = "subscript"
+    """ARIA `subscript` role."""
+    superscript = "superscript"
+    """ARIA `superscript` role."""
+    switch = "switch"
+    """ARIA `switch` role."""
+    tab = "tab"
+    """ARIA `tab` role."""
+    table = "table"
+    """ARIA `table` role."""
+    tablist = "tablist"
+    """ARIA `tablist` role."""
+    tabpanel = "tabpanel"
+    """ARIA `tabpanel` role."""
+    term = "term"
+    """ARIA `term` role."""
+    textbox = "textbox"
+    """ARIA `textbox` role."""
+    time = "time"
+    """ARIA `time` role."""
+    timer = "timer"
+    """ARIA `timer` role."""
+    toolbar = "toolbar"
+    """ARIA `toolbar` role."""
+    tooltip = "tooltip"
+    """ARIA `tooltip` role."""
+    tree = "tree"
+    """ARIA `tree` role."""
+    treegrid = "treegrid"
+    """ARIA `treegrid` role."""
+    treeitem = "treeitem"
+    """ARIA `treeitem` role."""
+
+
 class ArtifactKind(StrEnum):
     """
     What a Pinned artifact is (ADR 0098: the clean-up's rule covers every
@@ -10450,6 +10619,173 @@ class ListField(BaseModel):
     """The field read from each element."""
 
 
+class LocatorBy1(BaseModel):
+    """
+    `getByRole(role, options?)`: matches elements by explicit or implicit
+    ARIA role and optional accessible name / state attributes.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    checked: bool | None = None
+    """Filters by checked state (`checkbox`, `radio`, `switch`, etc.)."""
+    disabled: bool | None = None
+    """Filters by disabled state (`:disabled` or `aria-disabled="true"`)."""
+    exact: bool | None = None
+    """
+    When `true`, `name` matches the whole normalized accessible name
+    case-sensitively.
+    """
+    expanded: bool | None = None
+    """Filters by `aria-expanded` (or `<details open>` for `<summary>`)."""
+    include_hidden: bool | None = None
+    """
+    When `true`, includes elements normally hidden from the
+    accessibility tree (`display: none`, `visibility: hidden`,
+    `aria-hidden="true"`).
+    """
+    kind: Literal["role"]
+    level: Annotated[int | None, Field(ge=0)] = None
+    """Filters headings by level (`h1`–`h6` or `aria-level`)."""
+    name: LocatorText | None = None
+    """Optional accessible name matcher."""
+    pressed: bool | None = None
+    """Filters by `aria-pressed`."""
+    role: AriaRole
+    """The explicit or implicit WAI-ARIA role to match."""
+    selected: bool | None = None
+    """Filters by selected state (`<option selected>` or `aria-selected`)."""
+
+
+class LocatorBy2(BaseModel):
+    """
+    `getByText(text, { exact? })`: matches the deepest elements whose
+    normalized text matches `text`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    exact: bool | None = None
+    """When `true`, matches the whole normalized text case-sensitively."""
+    kind: Literal["text"]
+    text: LocatorText
+    """Text substring or regular expression to match."""
+
+
+class LocatorBy3(BaseModel):
+    """
+    `getByLabel(text, { exact? })`: matches form controls associated with a
+    `<label>`, `aria-labelledby`, or `aria-label` matching `text`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    exact: bool | None = None
+    """When `true`, matches the whole normalized label case-sensitively."""
+    kind: Literal["label"]
+    text: LocatorText
+    """Label text substring or regular expression to match."""
+
+
+class LocatorBy4(BaseModel):
+    """
+    `getByPlaceholder(text, { exact? })`: matches elements whose
+    `placeholder` attribute matches `text`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    exact: bool | None = None
+    """
+    When `true`, matches the whole normalized placeholder
+    case-sensitively.
+    """
+    kind: Literal["placeholder"]
+    text: LocatorText
+    """Placeholder text substring or regular expression to match."""
+
+
+class LocatorBy5(BaseModel):
+    """
+    `getByAltText(text, { exact? })`: matches elements whose `alt`
+    attribute matches `text`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    exact: bool | None = None
+    """When `true`, matches the whole normalized alt text case-sensitively."""
+    kind: Literal["alt_text"]
+    text: LocatorText
+    """Alt text substring or regular expression to match."""
+
+
+class LocatorBy6(BaseModel):
+    """
+    `getByTitle(text, { exact? })`: matches elements whose `title`
+    attribute matches `text`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    exact: bool | None = None
+    """When `true`, matches the whole normalized title case-sensitively."""
+    kind: Literal["title"]
+    text: LocatorText
+    """Title text substring or regular expression to match."""
+
+
+class LocatorBy7(BaseModel):
+    """
+    `getByTestId(testId)`: matches elements whose configured
+    `locator.test_id_attribute` (`data-testid` by default) equals `test_id`
+    (case-sensitively) or matches the regular expression.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    kind: Literal["test_id"]
+    test_id: LocatorText
+    """Exact test-id attribute value or regular expression to match."""
+
+
+class LocatorBy(
+    RootModel[
+        LocatorBy1
+        | LocatorBy2
+        | LocatorBy3
+        | LocatorBy4
+        | LocatorBy5
+        | LocatorBy6
+        | LocatorBy7
+    ]
+):
+    root: (
+        LocatorBy1
+        | LocatorBy2
+        | LocatorBy3
+        | LocatorBy4
+        | LocatorBy5
+        | LocatorBy6
+        | LocatorBy7
+    )
+    """
+    A Playwright semantic locator constructor (ADR 0085): `getByRole`,
+    `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`, `getByTitle`
+    or `getByTestId`. All pierce open shadow roots, matching whitespace-
+    normalized case-insensitive substrings by default unless `exact` is `true`
+    (except `test_id`, which matches the configured `locator.test_id_attribute`
+    value exactly unless given a regex).
+    """
+
+
 class LogEvent(BaseModel):
     """What `$/log` carries: one log event of the engine."""
 
@@ -14400,23 +14736,34 @@ class FillParams(BaseModel):
 class Locator(BaseModel):
     """
     A locator (ADR 0085): what an action looks for on a page, resolved
-    again at each use, never a handle on an element. Carries a root CSS
-    selector (matching inside open shadow roots) and an optional ordered
-    chain of composition steps resolved in one page read. Whether it reaches
-    inside a closed shadow root depends on the browser (ADR 0121): a CSS
-    selector reaches open roots only today.
+    again at each use, never a handle on an element. Carries either a root CSS
+    selector (piercing open shadow roots), an XPath expression (`//`, `..` or
+    `xpath=`, never piercing shadow roots), or a semantic `by` constructor
+    (`getByRole`, `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`,
+    `getByTitle`, `getByTestId`, piercing open shadow roots), plus an optional
+    ordered chain of composition steps resolved in one page read. Whether it
+    reaches inside a closed shadow root depends on the browser (ADR 0121): CSS
+    and `getBy*` reach open roots only today.
     """
 
     model_config = ConfigDict(
         extra="forbid",
     )
+    by: LocatorBy | None = None
+    """
+    Optional Playwright semantic constructor (`getBy*`, ADR 0085) used as
+    the root of this locator instead of `selector`.
+    """
     page_id: PageId
     """The page it looks on."""
     selector: str
-    """A CSS selector, which also matches inside open shadow roots."""
+    """
+    A CSS selector (piercing open shadow roots) or an XPath expression
+    (`//`, `..` or `xpath=`, light DOM only). Empty when `by` is set.
+    """
     steps: list[LocatorStep] | None = None
     """
-    Ordered composition steps applied after matching `selector` (ADR 0085).
+    Ordered composition steps applied after matching the root (ADR 0085).
     Empty for a plain locator.
     """
 
@@ -14452,10 +14799,12 @@ class LocatorQuery(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
     )
-    selector: str
-    """A CSS selector, which also matches inside open shadow roots."""
+    by: LocatorBy | None = None
+    """Optional Playwright semantic constructor (`getBy*`, ADR 0085)."""
+    selector: str | None = None
+    """A CSS selector or XPath expression; empty when `by` is set."""
     steps: list[LocatorStep] | None = None
-    """Ordered composition steps applied after matching `selector`."""
+    """Ordered composition steps applied after matching the root."""
 
 
 class LocatorScrollCollectParams(BaseModel):

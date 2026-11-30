@@ -10,7 +10,7 @@
 // returns `{ invalid }`.
 /* eslint-disable unicorn/consistent-function-scoping -- CDP sends the function alone */
 // eslint-disable-next-line no-unused-vars -- `Runtime.callFunctionOn` calls it
-function trapLinks({ selector, steps, cosmetic, opening }, resolveLocator) {
+function trapLinks({ selector, by, steps, test_id_attribute, cosmetic, opening }, resolveLocator) {
   // The element holding `element`, through the shadow root it sits in.
   const holder = (element) => {
     if (element.parentElement) return element.parentElement;
@@ -172,7 +172,7 @@ function trapLinks({ selector, steps, cosmetic, opening }, resolveLocator) {
   };
   let matched;
   try {
-    matched = resolveLocator(document, selector, steps);
+    matched = resolveLocator(document, selector, steps, undefined, by, test_id_attribute);
   } catch (error) {
     return {
       invalid: {

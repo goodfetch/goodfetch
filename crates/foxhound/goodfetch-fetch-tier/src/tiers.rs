@@ -2213,7 +2213,11 @@ impl FetchTiers {
             .read(
                 &locator.page_id,
                 &READ_SCRIPT,
-                goodfetch_frontier::trap_links::read_params(&locator.selector, &locator.steps),
+                goodfetch_frontier::trap_links::read_params(
+                    &locator.selector,
+                    locator.by.as_ref(),
+                    &locator.steps,
+                ),
                 CosmeticSelectors::Include,
                 CRAWL_REQUEST_LINKS.name,
             )

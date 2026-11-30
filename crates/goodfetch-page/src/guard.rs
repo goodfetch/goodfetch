@@ -197,6 +197,8 @@ pub(crate) struct Request<'a> {
     /// The page's human-like input model when the Session is `stealth` with
     /// `stealth.human_input` on; `None` for direct input.
     pub(crate) human_input: Option<PageHumanInput>,
+    /// The page's resolved `locator.test_id_attribute`.
+    pub(crate) test_id_attribute: &'a str,
 }
 
 /// ADR 0106's send window of one page's commands: its Run, and the lease
@@ -502,15 +504,20 @@ async fn attempt(
         if remaining.is_zero() {
             return Err(deadline_error(&request, last, budget.spent()));
         }
-        let target = request.handle.map_or_else(
-            || Target::Locator(request.locator.selector, request.locator.steps),
-            Target::Handle,
-        );
+        let target = request
+            .handle
+            .map_or_else(|| Target::Locator(request.locator), Target::Handle);
         let human_scroll = request.human_input.is_some()
             && !human_scrolled
             && !matches!(request.action, Action::Scroll);
         let slice = remaining.min(SLICE);
-        let argument = check::argument(target, request.action.kind(), slice, human_scroll);
+        let argument = check::argument(
+            target,
+            request.action.kind(),
+            slice,
+            human_scroll,
+            request.test_id_attribute,
+        );
         // Let the bounded slice finish so `check.js` returns its last
         // observation; once a check has answered, a shorter grace timer beats
         // `act`'s outer `left + SLICE` timer so a later hang preserves `last`.
@@ -667,7 +674,13 @@ fn deadline_error(request: &Request<'_>, last: Seen, spent: Duration) -> CallErr
 async fn lift_hiding(request: &Request<'_>, turn: &mut Turn) -> Result<(), CallError> {
     match request
         .hiding
-        .lift(turn, request.locator, request.form, request.operation)
+        .lift(
+            turn,
+            request.locator,
+            request.test_id_attribute,
+            request.form,
+            request.operation,
+        )
         .await
     {
         Ok(_) | Err(Unanswered::WorldGone) => Ok(()),
@@ -851,7 +864,13 @@ pub(crate) async fn check_element(
     element: &Element<'_>,
     slice: Duration,
 ) -> Readiness {
-    let argument = check::argument(Target::Handle(element.handle), "pointer", slice, false);
+    let argument = check::argument(
+        Target::Handle(element.handle),
+        "pointer",
+        slice,
+        false,
+        goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE,
+    );
     page.work().count(Row::ActionScriptSends);
     let Ok(value) = page
         .counting(Row::ActionCheckCommands)
@@ -1018,6 +1037,8 @@ pub(crate) struct Wait<'a> {
     pub(crate) form: Form,
     /// The owner of its Page, which grants its reads.
     pub(crate) owner: &'a PageOwner,
+    /// The page's resolved `locator.test_id_attribute`.
+    pub(crate) test_id_attribute: &'a str,
 }
 
 /// Waits on `page` until the matches of `wait`'s locator are as it waits
@@ -1076,11 +1097,11 @@ pub(crate) async fn wait(
             return Err(at_deadline(asked, last, window.duration));
         }
         let argument = check::wait_argument(
-            wait.locator.selector,
-            wait.locator.steps,
+            wait.locator,
             step.as_str(),
             bounds,
             slice,
+            wait.test_id_attribute,
         );
         // Each of a wait's checks makes the guard's world again, a command of
         // its own (X11).

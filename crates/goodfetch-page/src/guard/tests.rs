@@ -259,6 +259,7 @@ fn click_request<'a>(
             lease: None,
         },
         human_input: None,
+        test_id_attribute: goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE,
     }
 }
 

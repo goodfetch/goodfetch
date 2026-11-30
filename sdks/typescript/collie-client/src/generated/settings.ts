@@ -532,6 +532,14 @@ export interface Settings {
      */
     readonly hiding?: "auto" | "off" | "always";
   };
+  readonly locator?: {
+    /**
+     * The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+     *
+     * `locator.test_id_attribute`.
+     */
+    readonly testIdAttribute?: string;
+  };
   readonly network?: {
     /**
      * The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
@@ -1596,6 +1604,14 @@ export interface RunSettings {
      */
     readonly hiding?: "auto" | "off" | "always";
   };
+  readonly locator?: {
+    /**
+     * The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+     *
+     * `locator.test_id_attribute`.
+     */
+    readonly testIdAttribute?: string;
+  };
   readonly network?: {
     /**
      * The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
@@ -2322,6 +2338,14 @@ export interface SessionSettings {
      */
     readonly hiding?: "auto" | "off" | "always";
   };
+  readonly locator?: {
+    /**
+     * The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+     *
+     * `locator.test_id_attribute`.
+     */
+    readonly testIdAttribute?: string;
+  };
   readonly network?: {
     /**
      * Emulated network conditions (`offline`, `latency` in milliseconds, optional `download_bytes_per_second` and `upload_bytes_per_second`) applied to every page of the Session; `null` by default. Chromium only: set outside Chromium it raises `capability_unavailable`. Set where a Session opens or above, never per page, and refused where a Borrowed browser's Session opens.
@@ -2491,6 +2515,14 @@ export interface PageSettings {
      * `content.extractor`.
      */
     readonly extractor?: string;
+  };
+  readonly locator?: {
+    /**
+     * The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+     *
+     * `locator.test_id_attribute`.
+     */
+    readonly testIdAttribute?: string;
   };
 }
 
@@ -2685,6 +2717,9 @@ const SPELLING: Spelling = {
     hiding: "hiding",
     maxViewers: "max_viewers",
     tier: "tier",
+  }],
+  locator: ["locator", {
+    testIdAttribute: "test_id_attribute",
   }],
   log: ["log", {
     file: ["file", {

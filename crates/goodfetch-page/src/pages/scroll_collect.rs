@@ -190,6 +190,7 @@ impl Pages {
                 &params.function,
                 params.arg.as_ref(),
                 crate::locator::LocatorRef::of(&params.locator),
+                &page.test_id_attribute,
                 world,
             )?,
             form,

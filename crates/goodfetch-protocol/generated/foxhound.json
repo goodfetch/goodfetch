@@ -467,6 +467,421 @@
       },
       "type": "object"
     },
+    "AriaRole": {
+      "description": "WAI-ARIA 1.2 role accepted by `getByRole` (ADR 0085, Playwright 1.64.1).",
+      "oneOf": [
+        {
+          "const": "alert",
+          "description": "ARIA `alert` role.",
+          "type": "string"
+        },
+        {
+          "const": "alertdialog",
+          "description": "ARIA `alertdialog` role.",
+          "type": "string"
+        },
+        {
+          "const": "application",
+          "description": "ARIA `application` role.",
+          "type": "string"
+        },
+        {
+          "const": "article",
+          "description": "ARIA `article` role.",
+          "type": "string"
+        },
+        {
+          "const": "banner",
+          "description": "ARIA `banner` role.",
+          "type": "string"
+        },
+        {
+          "const": "blockquote",
+          "description": "ARIA `blockquote` role.",
+          "type": "string"
+        },
+        {
+          "const": "button",
+          "description": "ARIA `button` role.",
+          "type": "string"
+        },
+        {
+          "const": "caption",
+          "description": "ARIA `caption` role.",
+          "type": "string"
+        },
+        {
+          "const": "cell",
+          "description": "ARIA `cell` role.",
+          "type": "string"
+        },
+        {
+          "const": "checkbox",
+          "description": "ARIA `checkbox` role.",
+          "type": "string"
+        },
+        {
+          "const": "code",
+          "description": "ARIA `code` role.",
+          "type": "string"
+        },
+        {
+          "const": "columnheader",
+          "description": "ARIA `columnheader` role.",
+          "type": "string"
+        },
+        {
+          "const": "combobox",
+          "description": "ARIA `combobox` role.",
+          "type": "string"
+        },
+        {
+          "const": "complementary",
+          "description": "ARIA `complementary` role.",
+          "type": "string"
+        },
+        {
+          "const": "contentinfo",
+          "description": "ARIA `contentinfo` role.",
+          "type": "string"
+        },
+        {
+          "const": "definition",
+          "description": "ARIA `definition` role.",
+          "type": "string"
+        },
+        {
+          "const": "deletion",
+          "description": "ARIA `deletion` role.",
+          "type": "string"
+        },
+        {
+          "const": "dialog",
+          "description": "ARIA `dialog` role.",
+          "type": "string"
+        },
+        {
+          "const": "directory",
+          "description": "ARIA `directory` role.",
+          "type": "string"
+        },
+        {
+          "const": "document",
+          "description": "ARIA `document` role.",
+          "type": "string"
+        },
+        {
+          "const": "emphasis",
+          "description": "ARIA `emphasis` role.",
+          "type": "string"
+        },
+        {
+          "const": "feed",
+          "description": "ARIA `feed` role.",
+          "type": "string"
+        },
+        {
+          "const": "figure",
+          "description": "ARIA `figure` role.",
+          "type": "string"
+        },
+        {
+          "const": "form",
+          "description": "ARIA `form` role.",
+          "type": "string"
+        },
+        {
+          "const": "generic",
+          "description": "ARIA `generic` role.",
+          "type": "string"
+        },
+        {
+          "const": "grid",
+          "description": "ARIA `grid` role.",
+          "type": "string"
+        },
+        {
+          "const": "gridcell",
+          "description": "ARIA `gridcell` role.",
+          "type": "string"
+        },
+        {
+          "const": "group",
+          "description": "ARIA `group` role.",
+          "type": "string"
+        },
+        {
+          "const": "heading",
+          "description": "ARIA `heading` role.",
+          "type": "string"
+        },
+        {
+          "const": "img",
+          "description": "ARIA `img` role.",
+          "type": "string"
+        },
+        {
+          "const": "insertion",
+          "description": "ARIA `insertion` role.",
+          "type": "string"
+        },
+        {
+          "const": "link",
+          "description": "ARIA `link` role.",
+          "type": "string"
+        },
+        {
+          "const": "list",
+          "description": "ARIA `list` role.",
+          "type": "string"
+        },
+        {
+          "const": "listbox",
+          "description": "ARIA `listbox` role.",
+          "type": "string"
+        },
+        {
+          "const": "listitem",
+          "description": "ARIA `listitem` role.",
+          "type": "string"
+        },
+        {
+          "const": "log",
+          "description": "ARIA `log` role.",
+          "type": "string"
+        },
+        {
+          "const": "main",
+          "description": "ARIA `main` role.",
+          "type": "string"
+        },
+        {
+          "const": "marquee",
+          "description": "ARIA `marquee` role.",
+          "type": "string"
+        },
+        {
+          "const": "math",
+          "description": "ARIA `math` role.",
+          "type": "string"
+        },
+        {
+          "const": "meter",
+          "description": "ARIA `meter` role.",
+          "type": "string"
+        },
+        {
+          "const": "menu",
+          "description": "ARIA `menu` role.",
+          "type": "string"
+        },
+        {
+          "const": "menubar",
+          "description": "ARIA `menubar` role.",
+          "type": "string"
+        },
+        {
+          "const": "menuitem",
+          "description": "ARIA `menuitem` role.",
+          "type": "string"
+        },
+        {
+          "const": "menuitemcheckbox",
+          "description": "ARIA `menuitemcheckbox` role.",
+          "type": "string"
+        },
+        {
+          "const": "menuitemradio",
+          "description": "ARIA `menuitemradio` role.",
+          "type": "string"
+        },
+        {
+          "const": "navigation",
+          "description": "ARIA `navigation` role.",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "ARIA `none` role.",
+          "type": "string"
+        },
+        {
+          "const": "note",
+          "description": "ARIA `note` role.",
+          "type": "string"
+        },
+        {
+          "const": "option",
+          "description": "ARIA `option` role.",
+          "type": "string"
+        },
+        {
+          "const": "paragraph",
+          "description": "ARIA `paragraph` role.",
+          "type": "string"
+        },
+        {
+          "const": "presentation",
+          "description": "ARIA `presentation` role.",
+          "type": "string"
+        },
+        {
+          "const": "progressbar",
+          "description": "ARIA `progressbar` role.",
+          "type": "string"
+        },
+        {
+          "const": "radio",
+          "description": "ARIA `radio` role.",
+          "type": "string"
+        },
+        {
+          "const": "radiogroup",
+          "description": "ARIA `radiogroup` role.",
+          "type": "string"
+        },
+        {
+          "const": "region",
+          "description": "ARIA `region` role.",
+          "type": "string"
+        },
+        {
+          "const": "row",
+          "description": "ARIA `row` role.",
+          "type": "string"
+        },
+        {
+          "const": "rowgroup",
+          "description": "ARIA `rowgroup` role.",
+          "type": "string"
+        },
+        {
+          "const": "rowheader",
+          "description": "ARIA `rowheader` role.",
+          "type": "string"
+        },
+        {
+          "const": "scrollbar",
+          "description": "ARIA `scrollbar` role.",
+          "type": "string"
+        },
+        {
+          "const": "search",
+          "description": "ARIA `search` role.",
+          "type": "string"
+        },
+        {
+          "const": "searchbox",
+          "description": "ARIA `searchbox` role.",
+          "type": "string"
+        },
+        {
+          "const": "separator",
+          "description": "ARIA `separator` role.",
+          "type": "string"
+        },
+        {
+          "const": "slider",
+          "description": "ARIA `slider` role.",
+          "type": "string"
+        },
+        {
+          "const": "spinbutton",
+          "description": "ARIA `spinbutton` role.",
+          "type": "string"
+        },
+        {
+          "const": "status",
+          "description": "ARIA `status` role.",
+          "type": "string"
+        },
+        {
+          "const": "strong",
+          "description": "ARIA `strong` role.",
+          "type": "string"
+        },
+        {
+          "const": "subscript",
+          "description": "ARIA `subscript` role.",
+          "type": "string"
+        },
+        {
+          "const": "superscript",
+          "description": "ARIA `superscript` role.",
+          "type": "string"
+        },
+        {
+          "const": "switch",
+          "description": "ARIA `switch` role.",
+          "type": "string"
+        },
+        {
+          "const": "tab",
+          "description": "ARIA `tab` role.",
+          "type": "string"
+        },
+        {
+          "const": "table",
+          "description": "ARIA `table` role.",
+          "type": "string"
+        },
+        {
+          "const": "tablist",
+          "description": "ARIA `tablist` role.",
+          "type": "string"
+        },
+        {
+          "const": "tabpanel",
+          "description": "ARIA `tabpanel` role.",
+          "type": "string"
+        },
+        {
+          "const": "term",
+          "description": "ARIA `term` role.",
+          "type": "string"
+        },
+        {
+          "const": "textbox",
+          "description": "ARIA `textbox` role.",
+          "type": "string"
+        },
+        {
+          "const": "time",
+          "description": "ARIA `time` role.",
+          "type": "string"
+        },
+        {
+          "const": "timer",
+          "description": "ARIA `timer` role.",
+          "type": "string"
+        },
+        {
+          "const": "toolbar",
+          "description": "ARIA `toolbar` role.",
+          "type": "string"
+        },
+        {
+          "const": "tooltip",
+          "description": "ARIA `tooltip` role.",
+          "type": "string"
+        },
+        {
+          "const": "tree",
+          "description": "ARIA `tree` role.",
+          "type": "string"
+        },
+        {
+          "const": "treegrid",
+          "description": "ARIA `treegrid` role.",
+          "type": "string"
+        },
+        {
+          "const": "treeitem",
+          "description": "ARIA `treeitem` role.",
+          "type": "string"
+        }
+      ]
+    },
     "ArtifactDownloadFailedDetails": {
       "description": "What `artifact_download_failed` details.",
       "oneOf": [
@@ -12604,8 +13019,21 @@
     },
     "Locator": {
       "additionalProperties": false,
-      "description": "A locator (ADR 0085): what an action looks for on a page, resolved\nagain at each use, never a handle on an element. Carries a root CSS\nselector (matching inside open shadow roots) and an optional ordered\nchain of composition steps resolved in one page read. Whether it reaches\ninside a closed shadow root depends on the browser (ADR 0121): a CSS\nselector reaches open roots only today.",
+      "description": "A locator (ADR 0085): what an action looks for on a page, resolved\nagain at each use, never a handle on an element. Carries either a root CSS\nselector (piercing open shadow roots), an XPath expression (`//`, `..` or\n`xpath=`, never piercing shadow roots), or a semantic `by` constructor\n(`getByRole`, `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`,\n`getByTitle`, `getByTestId`, piercing open shadow roots), plus an optional\nordered chain of composition steps resolved in one page read. Whether it\nreaches inside a closed shadow root depends on the browser (ADR 0121): CSS\nand `getBy*` reach open roots only today.",
       "properties": {
+        "by": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LocatorBy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "catalog_only": true,
+          "description": "Optional Playwright semantic constructor (`getBy*`, ADR 0085) used as\nthe root of this locator instead of `selector`."
+        },
         "page_id": {
           "$ref": "#/$defs/PageId",
           "arrived_in": "0.1",
@@ -12613,13 +13041,13 @@
         },
         "selector": {
           "arrived_in": "0.1",
-          "description": "A CSS selector, which also matches inside open shadow roots.",
+          "description": "A CSS selector (piercing open shadow roots) or an XPath expression\n(`//`, `..` or `xpath=`, light DOM only). Empty when `by` is set.",
           "type": "string"
         },
         "steps": {
           "arrived_in": "0.1",
           "catalog_only": true,
-          "description": "Ordered composition steps applied after matching `selector` (ADR 0085).\nEmpty for a plain locator.",
+          "description": "Ordered composition steps applied after matching the root (ADR 0085).\nEmpty for a plain locator.",
           "items": {
             "$ref": "#/$defs/LocatorStep"
           },
@@ -12631,6 +13059,269 @@
         "selector"
       ],
       "type": "object"
+    },
+    "LocatorBy": {
+      "description": "A Playwright semantic locator constructor (ADR 0085): `getByRole`,\n`getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`, `getByTitle`\nor `getByTestId`. All pierce open shadow roots, matching whitespace-\nnormalized case-insensitive substrings by default unless `exact` is `true`\n(except `test_id`, which matches the configured `locator.test_id_attribute`\nvalue exactly unless given a regex).",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "`getByRole(role, options?)`: matches elements by explicit or implicit\nARIA role and optional accessible name / state attributes.",
+          "properties": {
+            "checked": {
+              "arrived_in": "0.1",
+              "description": "Filters by checked state (`checkbox`, `radio`, `switch`, etc.).",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "disabled": {
+              "arrived_in": "0.1",
+              "description": "Filters by disabled state (`:disabled` or `aria-disabled=\"true\"`).",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "exact": {
+              "arrived_in": "0.1",
+              "description": "When `true`, `name` matches the whole normalized accessible name\ncase-sensitively.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "expanded": {
+              "arrived_in": "0.1",
+              "description": "Filters by `aria-expanded` (or `<details open>` for `<summary>`).",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "include_hidden": {
+              "arrived_in": "0.1",
+              "description": "When `true`, includes elements normally hidden from the\naccessibility tree (`display: none`, `visibility: hidden`,\n`aria-hidden=\"true\"`).",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "role",
+              "type": "string"
+            },
+            "level": {
+              "arrived_in": "0.1",
+              "description": "Filters headings by level (`h1`–`h6` or `aria-level`).",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "name": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LocatorText"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "arrived_in": "0.1",
+              "description": "Optional accessible name matcher."
+            },
+            "pressed": {
+              "arrived_in": "0.1",
+              "description": "Filters by `aria-pressed`.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "role": {
+              "$ref": "#/$defs/AriaRole",
+              "arrived_in": "0.1",
+              "description": "The explicit or implicit WAI-ARIA role to match."
+            },
+            "selected": {
+              "arrived_in": "0.1",
+              "description": "Filters by selected state (`<option selected>` or `aria-selected`).",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "role"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`getByText(text, { exact? })`: matches the deepest elements whose\nnormalized text matches `text`.",
+          "properties": {
+            "exact": {
+              "arrived_in": "0.1",
+              "description": "When `true`, matches the whole normalized text case-sensitively.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "text",
+              "type": "string"
+            },
+            "text": {
+              "$ref": "#/$defs/LocatorText",
+              "arrived_in": "0.1",
+              "description": "Text substring or regular expression to match."
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`getByLabel(text, { exact? })`: matches form controls associated with a\n`<label>`, `aria-labelledby`, or `aria-label` matching `text`.",
+          "properties": {
+            "exact": {
+              "arrived_in": "0.1",
+              "description": "When `true`, matches the whole normalized label case-sensitively.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "label",
+              "type": "string"
+            },
+            "text": {
+              "$ref": "#/$defs/LocatorText",
+              "arrived_in": "0.1",
+              "description": "Label text substring or regular expression to match."
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`getByPlaceholder(text, { exact? })`: matches elements whose\n`placeholder` attribute matches `text`.",
+          "properties": {
+            "exact": {
+              "arrived_in": "0.1",
+              "description": "When `true`, matches the whole normalized placeholder\ncase-sensitively.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "placeholder",
+              "type": "string"
+            },
+            "text": {
+              "$ref": "#/$defs/LocatorText",
+              "arrived_in": "0.1",
+              "description": "Placeholder text substring or regular expression to match."
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`getByAltText(text, { exact? })`: matches elements whose `alt`\nattribute matches `text`.",
+          "properties": {
+            "exact": {
+              "arrived_in": "0.1",
+              "description": "When `true`, matches the whole normalized alt text case-sensitively.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "alt_text",
+              "type": "string"
+            },
+            "text": {
+              "$ref": "#/$defs/LocatorText",
+              "arrived_in": "0.1",
+              "description": "Alt text substring or regular expression to match."
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`getByTitle(text, { exact? })`: matches elements whose `title`\nattribute matches `text`.",
+          "properties": {
+            "exact": {
+              "arrived_in": "0.1",
+              "description": "When `true`, matches the whole normalized title case-sensitively.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "title",
+              "type": "string"
+            },
+            "text": {
+              "$ref": "#/$defs/LocatorText",
+              "arrived_in": "0.1",
+              "description": "Title text substring or regular expression to match."
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`getByTestId(testId)`: matches elements whose configured\n`locator.test_id_attribute` (`data-testid` by default) equals `test_id`\n(case-sensitively) or matches the regular expression.",
+          "properties": {
+            "kind": {
+              "const": "test_id",
+              "type": "string"
+            },
+            "test_id": {
+              "$ref": "#/$defs/LocatorText",
+              "arrived_in": "0.1",
+              "description": "Exact test-id attribute value or regular expression to match."
+            }
+          },
+          "required": [
+            "kind",
+            "test_id"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "LocatorEvaluateAllParams": {
       "additionalProperties": false,
@@ -12677,23 +13368,32 @@
       "additionalProperties": false,
       "description": "A page-independent locator chain used inside composed steps (`filter.has`,\n`filter.has_not`, `and`, `or`, and nested `locator` steps; ADR 0085).",
       "properties": {
+        "by": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LocatorBy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Optional Playwright semantic constructor (`getBy*`, ADR 0085)."
+        },
         "selector": {
           "arrived_in": "0.1",
-          "description": "A CSS selector, which also matches inside open shadow roots.",
+          "description": "A CSS selector or XPath expression; empty when `by` is set.",
           "type": "string"
         },
         "steps": {
           "arrived_in": "0.1",
-          "description": "Ordered composition steps applied after matching `selector`.",
+          "description": "Ordered composition steps applied after matching the root.",
           "items": {
             "$ref": "#/$defs/LocatorStep"
           },
           "type": "array"
         }
       },
-      "required": [
-        "selector"
-      ],
       "type": "object"
     },
     "LocatorRegex": {
@@ -47086,6 +47786,33 @@
           "auto",
           "screencast"
         ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": "data-testid",
+      "deprecated": null,
+      "description": "The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).",
+      "fixed_for_run": false,
+      "name": "locator.test_id_attribute",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "label",
+        "session",
+        "page"
+      ],
+      "value": {
+        "type": "string"
       },
       "weakening": null,
       "weakens": false

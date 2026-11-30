@@ -544,6 +544,7 @@ impl Hidden<'_> {
         &self,
         turn: &mut Turn,
         locator: LocatorRef<'_>,
+        test_id_attribute: &str,
         form: Form,
         operation: &str,
     ) -> Result<bool, Unanswered> {
@@ -561,15 +562,21 @@ impl Hidden<'_> {
             .chain(runner.iter().map(String::as_str))
             .collect();
         let mut arg = json!({ "selector": locator.selector, "rules": rules });
+        if let Some(by) = locator.by {
+            arg["by"] = json!(by);
+        }
         if !locator.steps.is_empty() {
             arg["steps"] = json!(locator.steps);
+        }
+        if test_id_attribute != goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE {
+            arg["test_id_attribute"] = json!(test_id_attribute);
         }
         let answered = turn.call(&HIDDEN_BY_SCRIPT, arg).await?;
         let hiding: Vec<String> = Vec::deserialize(&answered).unwrap_or_default();
         if hiding.is_empty() {
             return Ok(false);
         }
-        let target = if locator.steps.is_empty() {
+        let target = if locator.by.is_none() && locator.steps.is_empty() {
             locator.selector.to_owned()
         } else {
             locator::render(form, locator, None)
@@ -790,7 +797,13 @@ mod tests {
                 let lifted = drive(
                     &mut played,
                     &mut sheet_writes,
-                    hidden.lift(&mut turn, target, Form::Rust, "locator.click"),
+                    hidden.lift(
+                        &mut turn,
+                        target,
+                        goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE,
+                        Form::Rust,
+                        "locator.click",
+                    ),
                 )
                 .await;
                 assert!(matches!(lifted, Ok(true)));

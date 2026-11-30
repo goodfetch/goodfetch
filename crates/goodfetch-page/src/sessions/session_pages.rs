@@ -396,11 +396,14 @@ impl Sessions {
         );
         unkept.disarm();
         self.page_owners.kept(page.clone(), owner.clone());
+        let test_id_attribute =
+            super::resolve_test_id_attribute(&settings, &open.settings, &run.identity);
         let opened = OpenPage {
             clock: run.identity.clock(),
             run,
             session: session.clone(),
             settings,
+            test_id_attribute,
             driver,
             owner,
             life,

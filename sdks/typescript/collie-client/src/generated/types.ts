@@ -127,6 +127,95 @@ export type PeriodLength = "day" | "week" | "month";
  */
 export type LimitSetter = "person" | "managed_policy" | "client";
 /**
+ * WAI-ARIA 1.2 role accepted by `getByRole` (ADR 0085, Playwright 1.64.1).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "AriaRole".
+ */
+export type AriaRole =
+  | "alert"
+  | "alertdialog"
+  | "application"
+  | "article"
+  | "banner"
+  | "blockquote"
+  | "button"
+  | "caption"
+  | "cell"
+  | "checkbox"
+  | "code"
+  | "columnheader"
+  | "combobox"
+  | "complementary"
+  | "contentinfo"
+  | "definition"
+  | "deletion"
+  | "dialog"
+  | "directory"
+  | "document"
+  | "emphasis"
+  | "feed"
+  | "figure"
+  | "form"
+  | "generic"
+  | "grid"
+  | "gridcell"
+  | "group"
+  | "heading"
+  | "img"
+  | "insertion"
+  | "link"
+  | "list"
+  | "listbox"
+  | "listitem"
+  | "log"
+  | "main"
+  | "marquee"
+  | "math"
+  | "meter"
+  | "menu"
+  | "menubar"
+  | "menuitem"
+  | "menuitemcheckbox"
+  | "menuitemradio"
+  | "navigation"
+  | "none"
+  | "note"
+  | "option"
+  | "paragraph"
+  | "presentation"
+  | "progressbar"
+  | "radio"
+  | "radiogroup"
+  | "region"
+  | "row"
+  | "rowgroup"
+  | "rowheader"
+  | "scrollbar"
+  | "search"
+  | "searchbox"
+  | "separator"
+  | "slider"
+  | "spinbutton"
+  | "status"
+  | "strong"
+  | "subscript"
+  | "superscript"
+  | "switch"
+  | "tab"
+  | "table"
+  | "tablist"
+  | "tabpanel"
+  | "term"
+  | "textbox"
+  | "time"
+  | "timer"
+  | "toolbar"
+  | "tooltip"
+  | "tree"
+  | "treegrid"
+  | "treeitem";
+/**
  * What `artifact_download_failed` details.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -533,6 +622,136 @@ export type KnownCertificateFailure =
  */
 export type Claim = "done" | "gave_up" | (string & {});
 /**
+ * A Playwright semantic locator constructor (ADR 0085): `getByRole`,
+ * `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`, `getByTitle`
+ * or `getByTestId`. All pierce open shadow roots, matching whitespace-
+ * normalized case-insensitive substrings by default unless `exact` is `true`
+ * (except `test_id`, which matches the configured `locator.test_id_attribute`
+ * value exactly unless given a regex).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorBy".
+ */
+export type LocatorBy =
+  | {
+      /**
+       * Filters by checked state (`checkbox`, `radio`, `switch`, etc.).
+       */
+      checked?: boolean | null;
+      /**
+       * Filters by disabled state (`:disabled` or `aria-disabled="true"`).
+       */
+      disabled?: boolean | null;
+      /**
+       * When `true`, `name` matches the whole normalized accessible name
+       * case-sensitively.
+       */
+      exact?: boolean | null;
+      /**
+       * Filters by `aria-expanded` (or `<details open>` for `<summary>`).
+       */
+      expanded?: boolean | null;
+      /**
+       * When `true`, includes elements normally hidden from the
+       * accessibility tree (`display: none`, `visibility: hidden`,
+       * `aria-hidden="true"`).
+       */
+      includeHidden?: boolean | null;
+      kind: "role";
+      /**
+       * Filters headings by level (`h1`–`h6` or `aria-level`).
+       */
+      level?: number | null;
+      /**
+       * Optional accessible name matcher.
+       */
+      name?: LocatorText | null;
+      /**
+       * Filters by `aria-pressed`.
+       */
+      pressed?: boolean | null;
+      /**
+       * The explicit or implicit WAI-ARIA role to match.
+       */
+      role: AriaRole;
+      /**
+       * Filters by selected state (`<option selected>` or `aria-selected`).
+       */
+      selected?: boolean | null;
+    }
+  | {
+      /**
+       * When `true`, matches the whole normalized text case-sensitively.
+       */
+      exact?: boolean | null;
+      kind: "text";
+      /**
+       * Text substring or regular expression to match.
+       */
+      text: LocatorText;
+    }
+  | {
+      /**
+       * When `true`, matches the whole normalized label case-sensitively.
+       */
+      exact?: boolean | null;
+      kind: "label";
+      /**
+       * Label text substring or regular expression to match.
+       */
+      text: LocatorText;
+    }
+  | {
+      /**
+       * When `true`, matches the whole normalized placeholder
+       * case-sensitively.
+       */
+      exact?: boolean | null;
+      kind: "placeholder";
+      /**
+       * Placeholder text substring or regular expression to match.
+       */
+      text: LocatorText;
+    }
+  | {
+      /**
+       * When `true`, matches the whole normalized alt text case-sensitively.
+       */
+      exact?: boolean | null;
+      kind: "alt_text";
+      /**
+       * Alt text substring or regular expression to match.
+       */
+      text: LocatorText;
+    }
+  | {
+      /**
+       * When `true`, matches the whole normalized title case-sensitively.
+       */
+      exact?: boolean | null;
+      kind: "title";
+      /**
+       * Title text substring or regular expression to match.
+       */
+      text: LocatorText;
+    }
+  | {
+      kind: "test_id";
+      /**
+       * Exact test-id attribute value or regular expression to match.
+       */
+      testId: LocatorText;
+    };
+/**
+ * Text filter value in `filter({ has_text, has_not_text })` (ADR 0085):
+ * either a string (matched as a case-insensitive substring after whitespace
+ * normalization) or a regular expression.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorText".
+ */
+export type LocatorText = string | LocatorRegex;
+/**
  * One composition step in a locator chain (ADR 0085).
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -597,15 +816,6 @@ export type LocatorStep =
        */
       locator: LocatorQuery;
     };
-/**
- * Text filter value in `filter({ has_text, has_not_text })` (ADR 0085):
- * either a string (matched as a case-insensitive substring after whitespace
- * normalization) or a regular expression.
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "LocatorText".
- */
-export type LocatorText = string | LocatorRegex;
 /**
  * Whether a Run's results cover everything in its scope (ADRs 0005 and
  * 0029).
@@ -4342,44 +4552,36 @@ export interface ClickParams {
 }
 /**
  * A locator (ADR 0085): what an action looks for on a page, resolved
- * again at each use, never a handle on an element. Carries a root CSS
- * selector (matching inside open shadow roots) and an optional ordered
- * chain of composition steps resolved in one page read. Whether it reaches
- * inside a closed shadow root depends on the browser (ADR 0121): a CSS
- * selector reaches open roots only today.
+ * again at each use, never a handle on an element. Carries either a root CSS
+ * selector (piercing open shadow roots), an XPath expression (`//`, `..` or
+ * `xpath=`, never piercing shadow roots), or a semantic `by` constructor
+ * (`getByRole`, `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`,
+ * `getByTitle`, `getByTestId`, piercing open shadow roots), plus an optional
+ * ordered chain of composition steps resolved in one page read. Whether it
+ * reaches inside a closed shadow root depends on the browser (ADR 0121): CSS
+ * and `getBy*` reach open roots only today.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Locator".
  */
 export interface Locator {
   /**
+   * Optional Playwright semantic constructor (`getBy*`, ADR 0085) used as
+   * the root of this locator instead of `selector`.
+   */
+  by?: LocatorBy | null;
+  /**
    * The page it looks on.
    */
   pageId: PageId;
   /**
-   * A CSS selector, which also matches inside open shadow roots.
+   * A CSS selector (piercing open shadow roots) or an XPath expression
+   * (`//`, `..` or `xpath=`, light DOM only). Empty when `by` is set.
    */
   selector: string;
   /**
-   * Ordered composition steps applied after matching `selector` (ADR 0085).
+   * Ordered composition steps applied after matching the root (ADR 0085).
    * Empty for a plain locator.
-   */
-  steps?: LocatorStep[];
-}
-/**
- * A page-independent locator chain used inside composed steps (`filter.has`,
- * `filter.has_not`, `and`, `or`, and nested `locator` steps; ADR 0085).
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "LocatorQuery".
- */
-export interface LocatorQuery {
-  /**
-   * A CSS selector, which also matches inside open shadow roots.
-   */
-  selector: string;
-  /**
-   * Ordered composition steps applied after matching `selector`.
    */
   steps?: LocatorStep[];
 }
@@ -4398,6 +4600,27 @@ export interface LocatorRegex {
    * Regular expression source.
    */
   pattern: string;
+}
+/**
+ * A page-independent locator chain used inside composed steps (`filter.has`,
+ * `filter.has_not`, `and`, `or`, and nested `locator` steps; ADR 0085).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorQuery".
+ */
+export interface LocatorQuery {
+  /**
+   * Optional Playwright semantic constructor (`getBy*`, ADR 0085).
+   */
+  by?: LocatorBy | null;
+  /**
+   * A CSS selector or XPath expression; empty when `by` is set.
+   */
+  selector?: string;
+  /**
+   * Ordered composition steps applied after matching the root.
+   */
+  steps?: LocatorStep[];
 }
 /**
  * What `code.read` sends a Code source Plugin or SDK handler.

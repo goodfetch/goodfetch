@@ -16,7 +16,7 @@
 /* eslint-disable unicorn/consistent-function-scoping -- CDP sends the function alone */
 // eslint-disable-next-line no-unused-vars -- `Runtime.callFunctionOn` calls it
 async function check(
-  { selector, steps, handle, action, events, slice, min, max, human_scroll },
+  { selector, by, steps, test_id_attribute, handle, action, events, slice, min, max, human_scroll },
   resolveLocator,
 ) {
   const world = globalThis;
@@ -73,7 +73,7 @@ async function check(
       const element = world[Symbol.for("goodfetch.guard.targets")]?.get(handle);
       return element?.isConnected ? [element] : [];
     }
-    return resolveLocator(document, selector, steps, shown);
+    return resolveLocator(document, selector, steps, shown, by, test_id_attribute);
   };
   const disabled = (element) =>
     element.matches(":disabled") || element.closest('[aria-disabled="true"]') !== null;

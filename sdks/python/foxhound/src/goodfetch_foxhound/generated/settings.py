@@ -1727,6 +1727,16 @@ class ConnectionLiveViewSettings(TypedDict):
     """
 
 
+class ConnectionLocatorSettings(TypedDict):
+    """The `locator` settings of `FoxhoundSettings`."""
+
+    test_id_attribute: NotRequired[str]
+    """The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+
+    `locator.test_id_attribute`.
+    """
+
+
 class NetworkThrottle(TypedDict):
     """Chromium network throttling conditions for `network.throttle` (ADR 0083;
     spec #578).
@@ -3308,6 +3318,8 @@ class FoxhoundSettings(TypedDict):
 
     live_view: NotRequired[ConnectionLiveViewSettings]
 
+    locator: NotRequired[ConnectionLocatorSettings]
+
     network: NotRequired[ConnectionNetworkSettings]
 
     paid_fetch: NotRequired[ConnectionPaidFetchSettings]
@@ -4561,6 +4573,16 @@ class RunLiveViewSettings(TypedDict):
     """
 
 
+class RunLocatorSettings(TypedDict):
+    """The `locator` settings of `CrawlSettings`."""
+
+    test_id_attribute: NotRequired[str]
+    """The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+
+    `locator.test_id_attribute`.
+    """
+
+
 class RunNetworkSettings(TypedDict):
     """The `network` settings of `CrawlSettings`."""
 
@@ -5574,6 +5596,8 @@ class CrawlSettings(TypedDict):
 
     live_view: NotRequired[RunLiveViewSettings]
 
+    locator: NotRequired[RunLocatorSettings]
+
     network: NotRequired[RunNetworkSettings]
 
     paid_fetch: NotRequired[RunPaidFetchSettings]
@@ -5719,6 +5743,16 @@ class LabelFetchSettings(TypedDict):
     """
 
 
+class LabelLocatorSettings(TypedDict):
+    """The `locator` settings of `LabelSettings`."""
+
+    test_id_attribute: NotRequired[str]
+    """The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+
+    `locator.test_id_attribute`.
+    """
+
+
 class LabelRevisitSiteHintsSettings(TypedDict):
     """The `revisit.site_hints` settings of `LabelSettings`."""
 
@@ -5843,6 +5877,8 @@ class LabelSettings(TypedDict):
     crawl: NotRequired[LabelCrawlSettings]
 
     fetch: NotRequired[LabelFetchSettings]
+
+    locator: NotRequired[LabelLocatorSettings]
 
     revisit: NotRequired[LabelRevisitSettings]
 

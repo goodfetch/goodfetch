@@ -11,7 +11,7 @@ product = "collie"
 
 [suite]
 name = "page"
-version = "45"
+version = "46"
 
 [[capability]]
 name = "sessions.default"
@@ -389,6 +389,21 @@ covers = [
   "operation:page.keyboard.insert_text",
   "operation:page.touchscreen.tap",
 ]
+
+[[capability]]
+name = "locators.constructors"
+
+[[capability.case]]
+id = "locator-constructors-match-like-playwright"
+covers = ["story:5-12", "operation:locator.evaluate_all", "operation:locator.click"]
+
+[[capability.case]]
+id = "test-id-attribute-is-scoped-to-run-session-and-page"
+covers = ["story:5-14", "setting:locator.test_id_attribute", "operation:run.new_session", "operation:session.new_page", "operation:run.new_page"]
+
+[[capability.case]]
+id = "css-and-get-by-pierce-open-shadow-roots-while-xpath-does-not"
+covers = ["story:5-16", "operation:locator.evaluate_all"]
 
 [[capability]]
 name = "routes"

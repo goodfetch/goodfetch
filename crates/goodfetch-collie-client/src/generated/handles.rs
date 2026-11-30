@@ -1524,11 +1524,14 @@ impl Page {
     }
 
     /// A locator (ADR 0085): what an action looks for on a page, resolved
-    /// again at each use, never a handle on an element. Carries a root CSS
-    /// selector (matching inside open shadow roots) and an optional ordered
-    /// chain of composition steps resolved in one page read. Whether it reaches
-    /// inside a closed shadow root depends on the browser (ADR 0121): a CSS
-    /// selector reaches open roots only today.
+    /// again at each use, never a handle on an element. Carries either a root CSS
+    /// selector (piercing open shadow roots), an XPath expression (`//`, `..` or
+    /// `xpath=`, never piercing shadow roots), or a semantic `by` constructor
+    /// (`getByRole`, `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`,
+    /// `getByTitle`, `getByTestId`, piercing open shadow roots), plus an optional
+    /// ordered chain of composition steps resolved in one page read. Whether it
+    /// reaches inside a closed shadow root depends on the browser (ADR 0121): CSS
+    /// and `getBy*` reach open roots only today.
     ///
     /// Built without a call (ADR 0099).
     #[must_use]
@@ -1537,6 +1540,7 @@ impl Page {
             host: self.host.child(::goodfetch_protocol::page::Locator {
                 page_id: self.host.id().clone(),
                 selector: selector.into(),
+                by: None,
                 steps: <Vec<::goodfetch_protocol::page::LocatorStep>>::default(),
             }),
         }

@@ -1342,6 +1342,24 @@ pub mod live_view {
     }
 }
 
+/// The `locator.*` settings.
+pub mod locator {
+
+    /// The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+    ///
+    /// `locator.test_id_attribute`.
+    pub const TEST_ID_ATTRIBUTE: crate::settings::Setting<String> = crate::settings::Setting::new(
+        "locator.test_id_attribute",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+            ::goodfetch_protocol::catalog::SettingScope::Label,
+            ::goodfetch_protocol::catalog::SettingScope::Session,
+            ::goodfetch_protocol::catalog::SettingScope::Page,
+        ],
+    );
+}
+
 /// The `network.*` settings.
 pub mod network {
 

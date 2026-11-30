@@ -6,10 +6,11 @@
 use std::time::Duration;
 
 use goodfetch_protocol::connection::WaitedFor;
-use goodfetch_protocol::page::LocatorStep;
 use goodfetch_protocol::page::waits::ElementState;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use crate::locator::LocatorRef;
 
 /// The check and arm, a function the guard's world calls.
 pub(crate) const CHECK: &str = include_str!("check.js");
@@ -20,8 +21,8 @@ const CLICK_EVENTS: [&str; 5] = ["pointerdown", "mousedown", "pointerup", "mouse
 /// What a check looks at.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Target<'a> {
-    /// A locator (root CSS selector plus optional ordered steps).
-    Locator(&'a str, &'a [LocatorStep]),
+    /// A locator (root selector or `getBy*` constructor plus optional ordered steps).
+    Locator(LocatorRef<'a>),
     /// The element another engine script put in the world's registry of
     /// guard targets under this handle.
     Handle(u64),
@@ -29,14 +30,15 @@ pub(crate) enum Target<'a> {
 
 /// The check's argument: its target, the kind of action, which decides the
 /// conditions (`pointer`, `text`, `fill` or `scroll`), how long it may wait
-/// in the page before it answers, and whether an off-screen target should
+/// in the page before it answers, whether an off-screen target should
 /// ask the engine to scroll with wheel notches instead of teleporting into
-/// view.
+/// view, and the page's configured `locator.test_id_attribute`.
 pub(crate) fn argument(
     target: Target<'_>,
     kind: &str,
     slice: Duration,
     human_scroll: bool,
+    test_id_attribute: &str,
 ) -> Value {
     let mut argument = json!({
         "action": kind,
@@ -46,11 +48,17 @@ pub(crate) fn argument(
     if human_scroll {
         argument["human_scroll"] = json!(true);
     }
+    if test_id_attribute != goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE {
+        argument["test_id_attribute"] = json!(test_id_attribute);
+    }
     match target {
-        Target::Locator(selector, steps) => {
-            argument["selector"] = json!(selector);
-            if !steps.is_empty() {
-                argument["steps"] = json!(steps);
+        Target::Locator(locator) => {
+            argument["selector"] = json!(locator.selector);
+            if let Some(by) = locator.by {
+                argument["by"] = json!(by);
+            }
+            if !locator.steps.is_empty() {
+                argument["steps"] = json!(locator.steps);
             }
         }
         Target::Handle(handle) => argument["handle"] = json!(handle),
@@ -58,24 +66,30 @@ pub(crate) fn argument(
     argument
 }
 
-/// A locator wait's check's argument: the selector and optional steps, the
-/// state its matches are waited for in, `attached`, `detached`, `visible`,
-/// `hidden` or `count` within `min` and `max`, and how long it may wait in
-/// the page before it answers.
+/// A locator wait's check's argument: the locator, the state its matches are
+/// waited for in (`attached`, `detached`, `visible`, `hidden` or `count`
+/// within `min` and `max`), how long it may wait in the page before it
+/// answers, and the page's configured `locator.test_id_attribute`.
 pub(crate) fn wait_argument(
-    selector: &str,
-    steps: &[LocatorStep],
+    locator: LocatorRef<'_>,
     state: &str,
     (min, max): (Option<u64>, Option<u64>),
     slice: Duration,
+    test_id_attribute: &str,
 ) -> Value {
     let mut argument = json!({
-        "selector": selector,
+        "selector": locator.selector,
         "action": state,
         "slice": u64::try_from(slice.as_millis()).unwrap_or(u64::MAX),
     });
-    if !steps.is_empty() {
-        argument["steps"] = json!(steps);
+    if let Some(by) = locator.by {
+        argument["by"] = json!(by);
+    }
+    if !locator.steps.is_empty() {
+        argument["steps"] = json!(locator.steps);
+    }
+    if test_id_attribute != goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE {
+        argument["test_id_attribute"] = json!(test_id_attribute);
     }
     if let Some(min) = min {
         argument["min"] = json!(min);

@@ -35,7 +35,7 @@ const POPUP_SETTLE: Duration = Duration::from_secs(2);
 /// order through `resolveLocator`, registers each in the guard world's target
 /// map under a fresh handle, and returns those handles with the document's
 /// current and base URLs.
-const COLLECT_HANDLES: &str = r#"function({ selector, steps }, resolveLocator) {
+const COLLECT_HANDLES: &str = r#"function({ selector, by, steps, test_id_attribute }, resolveLocator) {
   const world = globalThis;
   const KEY = Symbol.for("goodfetch.guard.targets");
   const NEXT = Symbol.for("goodfetch.guard.discovery_next_handle");
@@ -43,7 +43,7 @@ const COLLECT_HANDLES: &str = r#"function({ selector, steps }, resolveLocator) {
   let next = typeof world[NEXT] === "number" ? world[NEXT] : 1000000;
   let found;
   try {
-    found = resolveLocator(document, selector, steps);
+    found = resolveLocator(document, selector, steps, undefined, by, test_id_attribute);
   } catch (error) {
     return {
       state: "invalid",
@@ -203,6 +203,7 @@ async fn click_one(
             lease: page.lease(),
         },
         human_input: None,
+        test_id_attribute: &page.test_id_attribute,
     };
     let acted = page
         .life
@@ -278,8 +279,14 @@ async fn settle_capture(capture: &DiscoveryCapture, saw_history: bool, clock: &C
 
 async fn collect(page: &OpenPage, locator: &Locator) -> Result<Collected, CallError> {
     let mut argument = json!({ "selector": locator.selector });
+    if let Some(by) = &locator.by {
+        argument["by"] = json!(by);
+    }
     if !locator.steps.is_empty() {
         argument["steps"] = json!(locator.steps);
+    }
+    if page.test_id_attribute.as_ref() != goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE {
+        argument["test_id_attribute"] = json!(page.test_id_attribute.as_ref());
     }
     let value = page
         .life

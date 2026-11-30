@@ -1981,7 +1981,7 @@ impl KeyValueWrites {
             let answer = json!({
                 "jsonrpc": "2.0",
                 "id": self.handling[key]["request"],
-                "result": { "records": [] },
+                "result": {},
             });
             send(writer, &encode(&answer)).await;
             self.answered += 1;

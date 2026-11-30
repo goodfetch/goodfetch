@@ -1407,8 +1407,9 @@ const BESIDE_STEPS: [&str; 8] = [
 #[case::preflight(Form::Preflight)]
 fn each_entry_has_the_owner_the_table_of_owning_layers_names(#[case] form: Form) {
     const GATE_HOST: [&str; 3] = ["perf", "counts", "stress"];
-    const TOO_LONG_FOR_A_HOSTED_JOB: [&str; 8] = [
+    const TOO_LONG_FOR_A_HOSTED_JOB: [&str; 9] = [
         "cross-compile",
+        "counts-fast",
         "tlc",
         "fuzz-check",
         "feature-combinations",
@@ -1770,6 +1771,33 @@ fn semver_checks_stays_excluded_at_zero_zero_zero_and_reenters_after_release() {
         Form::Quick,
         "0.1.0"
     ));
+}
+
+/// Under D8 (spec `#4187`, `#4211`), `T1` (`Form::Quick`) runs `just counts --fast`
+/// with zero Valgrind and zero `--prove`, while full gates run `counted-rows`
+/// (`Step::Counts`) which covers `Step::CountsFast`.
+#[test]
+fn t1_quick_form_runs_counts_fast_without_valgrind_or_prove() {
+    let quick = entries(Form::Quick);
+    let counts_fast = quick
+        .iter()
+        .find(|entry| entry.name == "counts-fast")
+        .expect("T1 quick form must include counts-fast");
+    assert_eq!(counts_fast.just, ["counts", "--fast"]);
+    assert!(
+        !counts_fast
+            .just
+            .iter()
+            .any(|arg| arg.contains("valgrind") || arg.contains("prove") || arg.contains("deep")),
+        "T1 counts-fast must never invoke Valgrind, --deep, or --prove: {:?}",
+        counts_fast.just
+    );
+    assert!(
+        !entries(Form::All)
+            .iter()
+            .any(|entry| entry.name == "counts-fast"),
+        "full gate runs Step::Counts (counted-rows), which covers Step::CountsFast"
+    );
 }
 
 #[test]

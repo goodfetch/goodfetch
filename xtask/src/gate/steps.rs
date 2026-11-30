@@ -26,6 +26,11 @@ pub(crate) enum Step {
     Notices,
     Perf,
     Counts,
+    /// Fast deterministic in-memory `CountedWork` and `CountingVfs` invariants
+    /// (`just counts --fast`, zero Valgrind, zero `--prove`; ADR 0140, spec
+    /// `#4187` / `#4211`, `D8`): runs in `T1` (`quick`) and `T2`, covered by
+    /// `Counts` (`counted-rows`) in full gates.
+    CountsFast,
     Linux,
     Visual,
     Tlc,
@@ -121,7 +126,7 @@ impl Step {
     /// #4202). Local Wine execution (`Windows`) was retired in spec #4187 /
     /// #4210 (`D6`) in favor of early Windows cross-compile (`CrossCompile`)
     /// plus native Windows `Release suite` certification.
-    pub(crate) const ALL: [Self; 29] = [
+    pub(crate) const ALL: [Self; 30] = [
         // Stage 1: pre-filter
         Self::Dco,
         Self::CommitMessages,
@@ -140,6 +145,7 @@ impl Step {
         Self::Proofs,
         Self::Msrv,
         Self::Quick,
+        Self::CountsFast,
         Self::JourneysTasks,
         Self::FeaturesTests,
         Self::CodegenTests,
@@ -175,6 +181,7 @@ impl Step {
             | Self::Proofs
             | Self::Msrv
             | Self::Quick
+            | Self::CountsFast
             | Self::JourneysTasks
             | Self::FeaturesTests
             | Self::CodegenTests => Stage::QuickAndLint,
@@ -212,6 +219,7 @@ impl Step {
             Self::Notices => "notices",
             Self::Perf => "perf",
             Self::Counts => "counts",
+            Self::CountsFast => "counts-fast",
             Self::Linux => "linux",
             Self::Visual => "visual",
             Self::Quick => "quick",
@@ -253,7 +261,7 @@ impl Step {
             | Self::CodegenTests => Reach::Tree,
             // The counted rows read the benchmarks perf reads, and judge them
             // against the register's limits, never against the base.
-            Self::Perf | Self::Counts => Reach::Job(Job::Perf),
+            Self::Perf | Self::Counts | Self::CountsFast => Reach::Job(Job::Perf),
             // On a Linux host the Pre-merge suite runs these tests itself;
             // elsewhere they are a slice of it, in a container.
             Self::Linux => Reach::Job(Job::PreMerge),
@@ -337,6 +345,7 @@ impl Step {
     pub(crate) const fn covered_by(self) -> Option<Self> {
         match self {
             Self::Quick | Self::CodegenTests => Some(Self::PreMerge),
+            Self::CountsFast => Some(Self::Counts),
             _ => None,
         }
     }
@@ -461,6 +470,7 @@ impl Owner {
             || matches!(
                 step,
                 Step::CrossCompile
+                    | Step::CountsFast
                     | Step::Linux
                     | Step::Tlc
                     | Step::FuzzCheck
@@ -580,6 +590,7 @@ const fn in_the_quick_form(step: Step) -> bool {
             Step::CrossCompile
                 | Step::Lint
                 | Step::Quick
+                | Step::CountsFast
                 | Step::JourneysTasks
                 | Step::CodegenTests
         )
@@ -603,6 +614,8 @@ fn just(step: Step, form: Form) -> Vec<&'static str> {
         // The counted rows are a recipe of their own, apart from `just
         // perf`, so `just preflight` runs them without the bench build.
         Step::Counts => return vec!["counted-rows"],
+        // Fast Valgrind-free, --prove-free invariants for T1 (`quick`) / T2 (#4211).
+        Step::CountsFast => return vec!["counts", "--fast"],
         other => return vec![other.name()],
     };
     if matches!(form, Form::All | Form::Quick | Form::Batch) {

@@ -81,9 +81,12 @@ const NARROWED: [Narrowed; 45] = [
         member: Some(XTASK),
     },
     // What one step of those a run on another tree may reuse runs or reads.
-    read_by("ci/perf.sh", &[Step::Perf, Step::Counts]),
+    read_by("ci/perf.sh", &[Step::Perf, Step::Counts, Step::CountsFast]),
     read_by("ci/perf-reference.toml", &[Step::Perf]),
-    read_by("ci/quality-register.toml", &[Step::Perf, Step::Counts]),
+    read_by(
+        "ci/quality-register.toml",
+        &[Step::Perf, Step::Counts, Step::CountsFast],
+    ),
     read_by("ci/linux.sh", &[Step::Linux]),
     // ci/vm/common.sh, which ci/perf.sh and ci/linux.sh source, reads the pin.
     read_by(
@@ -542,6 +545,8 @@ pub(crate) fn plan(
                 )
             } else if step.covered_by() == Some(Step::PreMerge) {
                 plan_covered(step, (head, earlier, touched), &pre_merge, &in_hand)
+            } else if let Some(planned_covered) = covered(step, head.form) {
+                planned_covered
             } else {
                 plan_step(step, head, earlier, touched, &BTreeSet::new())
             }

@@ -614,6 +614,8 @@ These are recorded here, and each blocks only the tickets that would extend its 
 
 ## Historical Quality register notes (archived from `TESTING.md`)
 
+> Note (owner's decision `D8`, spec [#4187](https://github.com/goodfetch/goodfetch/issues/4187), 2026-11-30, [#4211](https://github.com/goodfetch/goodfetch/issues/4211)): lifts the temporary 2026-11-25/28 `counts` suspension now that `#4160` decoupled deterministic in-memory `CountedWork` and `CountingVfs` invariants from Valgrind and `--prove`. `just counts --fast` runs in `T0` (implementer done on touched Shared paths) and `T1` (`just pre-merge quick` via `Step::CountsFast`), while `just counts --deep` (Callgrind/DHAT and Linux `strace`) and conditional `--prove-if-changed` stay in `T3` / full gates (`Step::Counts`).
+
 Archived on 2026-11-30 when the Quality register moved from hand-edited Markdown prose in `TESTING.md` to the typed manifest [`ci/quality-register.toml`](../../ci/quality-register.toml) rendered by `xtask codegen` (Spec #4141, ticket #4158). Retained here for historical context outside the agent critical path.
 
 ### Measurement mechanics and historical row notes

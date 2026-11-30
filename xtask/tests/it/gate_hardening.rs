@@ -381,10 +381,10 @@ fn planted_break_for_step(step: &str) -> (&'static str, &'static str, &'static [
             b"# planted tlc tools change\n",
         ),
         "kennel" => ("all", "kennel/src/lib.rs", b"//! Planted kennel break.\n"),
-        "quick" | "codegen-tests" => (
+        "quick" | "counts-fast" | "codegen-tests" => (
             "quick",
             "crates/goodfetch-engine/src/lib.rs",
-            b"//! Planted quick/codegen break.\n",
+            b"//! Planted quick/counts-fast/codegen break.\n",
         ),
         other => panic!("missing planted-break case for gate step `{other}`"),
     }
@@ -407,7 +407,7 @@ fn every_gate_step_turns_red_on_a_planted_break() {
         }
     }
     assert!(
-        all_steps.len() >= 28,
+        all_steps.len() >= 29,
         "expected every gate step, got {all_steps:?}"
     );
 

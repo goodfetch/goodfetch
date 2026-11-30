@@ -209,7 +209,8 @@ use goodfetch_test_support::callgrind;
 use plants::{Counted as PlantOn, politeness_plant, run_state_plant};
 use scenarios::{
     AfterStart, BARRIER_CALLS, Escalation, Frontier, Handler, Navigation, Options, Origins, PAGES,
-    Plant, body_bytes, crawl_with, entries, page_analysis_plant, run_trace_plant,
+    Plant, TierMode, body_bytes, crawl_with, entries, page_analysis_plant, run_trace_plant,
+    tier_choices_chosen,
 };
 use serde_json::{Map, Value, json};
 
@@ -742,6 +743,43 @@ fn scoped(mut settings: Value) -> Value {
 /// outcome transaction (issue 1137).
 const ESCALATING_403_CELL: &str = "escalating_403";
 
+/// The cell whose crawl leaves `fetch.tier` unset (`auto`) with an in-memory
+/// scripted browser stand-in, so `F2.transactions` and `F2.prepares` cover
+/// the default tier-choice path without starting a browser or opening a
+/// socket (issue 2513).
+const AUTO_TIER_CELL: &str = "auto_tier";
+
+fn auto_tier() -> Cell {
+    Cell {
+        name: AUTO_TIER_CELL,
+        settings: json!({}),
+        frontier: None,
+        removes: &[],
+        removes_syncs: false,
+        handler: false,
+        limit: false,
+    }
+}
+
+/// The cell whose crawl serves each page from its document on `light_browser`
+/// (`fetch.tier: light_browser`, `fetch.light_browser: true`) through the
+/// handler that runs served waits on its heading, keeping `F1.parses` and
+/// `F1.selector_compilations` on B1 to the page's one analysis (issues 936
+/// and 1653).
+const LIGHT_BROWSER_CELL: &str = "light_browser";
+
+fn light_browser() -> Cell {
+    Cell {
+        name: LIGHT_BROWSER_CELL,
+        settings: json!({ "fetch": { "tier": "light_browser", "light_browser": true } }),
+        frontier: None,
+        removes: &[],
+        removes_syncs: false,
+        handler: true,
+        limit: false,
+    }
+}
+
 /// The cell [`ESCALATING_403_CELL`]: B1's fixture with a 403 that escalates
 /// across two configured `list` proxy kinds (`datacenter` -> `isp`) so
 /// `F2.transactions`, `F2.writer_reads` and `F2.prepares` are held across a
@@ -1168,11 +1206,12 @@ fn cells() -> Vec<Cell> {
         two_origins(),
     ];
     cells.extend(undelegated());
-    cells.extend(
-        switched_off()
-            .into_iter()
-            .chain([varying_parameter(), escalating_403()]),
-    );
+    cells.extend(switched_off().into_iter().chain([
+        varying_parameter(),
+        escalating_403(),
+        auto_tier(),
+        light_browser(),
+    ]));
     cells
 }
 
@@ -1353,8 +1392,20 @@ fn crawl(
             } else {
                 Escalation::None
             },
+            tier_mode: if cell.name == AUTO_TIER_CELL {
+                TierMode::Auto
+            } else {
+                TierMode::ForcedHttp
+            },
         },
     );
+    if cell.name == AUTO_TIER_CELL {
+        let (sampled, compared, forced) = tier_choices_chosen(home.path());
+        assert!(
+            sampled > 0 && compared > 0 && forced == 0,
+            "auto_tier must let the engine choose tiers (sampled={sampled}, compared={compared}, forced={forced})"
+        );
+    }
     Crawl {
         crawled,
         work,

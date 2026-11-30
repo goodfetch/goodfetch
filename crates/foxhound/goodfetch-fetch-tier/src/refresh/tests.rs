@@ -9,6 +9,7 @@ use rstest::rstest;
 use url::Url;
 
 use super::{Refresh, directive, parse};
+use crate::headers::Headers;
 
 fn document() -> Url {
     Url::parse("http://site.test/stub/page").unwrap()
@@ -55,11 +56,8 @@ fn the_refresh_steps_read(#[case] input: &str, #[case] expected: Option<Refresh>
     assert_eq!(parse(input, &document()), expected);
 }
 
-fn headers(refreshes: &[&str]) -> Vec<(String, String)> {
-    refreshes
-        .iter()
-        .map(|value| ("refresh".to_owned(), (*value).to_owned()))
-        .collect()
+fn headers(refreshes: &[&str]) -> Headers {
+    refreshes.iter().map(|value| ("refresh", *value)).collect()
 }
 
 fn meta(content: &str) -> String {
@@ -136,7 +134,7 @@ fn a_document_that_is_no_html_has_no_meta_directive() {
     assert_eq!(
         directive(
             &document(),
-            &[],
+            &Headers::new(),
             html.as_bytes(),
             false,
             &goodfetch_counted_work::CountedWork::default()

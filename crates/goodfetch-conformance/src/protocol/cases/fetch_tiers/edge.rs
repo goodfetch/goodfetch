@@ -1,18 +1,21 @@
 //! The fetch edge cases of the `http` tier (ADR 0118; spec #579), each a
 //! crawl under `fetch.tier: http` of the Proving ground's `fetch-edge.test`
-//! pages over plain HTTP/1.1, the harness its handler: a cut body fails its
-//! attempt with `response_truncated`, is retried, backs no domain off and
-//! never reaches the handler (pitfall H15); a body its connection's close
-//! delimits reaches it whole; and a request the site never processed is
-//! sent once more on a new connection, counted as no retry and no
+//! pages over plain HTTP/1.1 or HTTP/2 (with the Proving ground's CA
+//! trusted through `tls.trusted_cas`), the harness its handler: a cut body
+//! fails its attempt with `response_truncated`, is retried, backs no domain
+//! off and never reaches the handler (pitfall H15); a body its connection's
+//! close delimits reaches it whole; and a request the site never processed
+//! is sent once more on a new connection, counted as no retry and no
 //! Politeness start (pitfall H05); and requests a site's `Retry-After`
 //! past `politeness.retry_after.max` held end `failed` with
 //! `response_unavailable`, which `run.retry_failed` re-admits once the site
 //! is back, in the same Run and Dataset (ADR 0102). That a cut body is
-//! never stored in the Response cache is the fetch-tier crate's own test
-//! (#793). No Response recording exists yet, so the `WARC-Truncated`
+//! never stored in the Response cache under `cache.mode: "revalidate"` is
+//! proved by the fetch-tier crate's unit and Proving ground tests (#793,
+//! #2382). No Response recording exists yet, so the `WARC-Truncated`
 //! record joins these cases with it (#1291).
 
+use std::path::Path;
 use std::time::Duration;
 
 use goodfetch_protocol::catalog::ErrorGroup;
@@ -20,9 +23,11 @@ use goodfetch_protocol::jsonrpc::ErrorData;
 use serde_json::{Map, Value, json};
 
 use super::{Checks, Connection, Gone, Site};
+use crate::protocol::cases::consent::walls;
+use crate::protocol::cases::{finish_run, start_run, user_configuration};
 use crate::protocol::foxhound::{
-    CRAWL_REQUEST_ENQUEUE, CRAWL_REQUEST_HANDLE, CRAWL_START, RUN_FAILED_REQUESTS, RUN_OUTCOMES,
-    RUN_RETRY_FAILED,
+    CRAWL_REQUEST_ENQUEUE, CRAWL_REQUEST_HANDLE, CRAWL_REQUEST_PUSH, CRAWL_START,
+    RUN_FAILED_REQUESTS, RUN_OUTCOMES, RUN_RETRY_FAILED,
 };
 use crate::proving_ground::ObservedRequest;
 use goodfetch_protocol::page::{PAGE_FORMATS, RESPONSE_TRUNCATED};
@@ -30,6 +35,10 @@ use goodfetch_protocol::run::RUN_FINISH;
 
 /// The fetch edge pages' host.
 const HOST: &str = "fetch-edge.test";
+
+/// The name, in the engine's per-major folder, of the copy of the Proving
+/// ground's authority that user configuration trusts for [`HOST`].
+const AUTHORITY_FILE: &str = "conformance-fetch-edge-authority.pem";
 
 /// The cut pages over HTTP/1.1: a body shorter than its `Content-Length`,
 /// a chunked one missing its last chunk, a gzip stream ending early in a
@@ -73,15 +82,28 @@ fn start_declaring(
     site: &Site,
     (run_id, datasets): (&str, &[&str]),
     paths: &[&str],
-    mut settings: Value,
+    settings: Value,
     checks: &mut Checks,
 ) -> Result<Option<Started>, Gone> {
     let urls: Vec<String> = paths
         .iter()
         .map(|path| site.named_url(HOST, path))
         .collect();
+    start_urls(connection, site, (run_id, datasets), urls, settings, checks)
+}
+
+/// Starts a crawl of explicit `urls` under `run_id` with `settings` beside
+/// `fetch.tier: http` and the Proving ground's names.
+fn start_urls(
+    connection: &mut Connection,
+    site: &Site,
+    (run_id, datasets): (&str, &[&str]),
+    urls: Vec<String>,
+    mut settings: Value,
+    checks: &mut Checks,
+) -> Result<Option<Started>, Gone> {
     settings["fetch"] = json!({ "tier": "http" });
-    let settings = site.mapped(&settings, connection.acts_for_model());
+    let settings = site.mapped(&settings, connection);
     let seeds: Vec<Value> = urls
         .iter()
         .map(|url| json!({ "url": url, "label": "page" }))
@@ -122,20 +144,38 @@ fn requests_for(site: &Site, url: &str) -> Vec<ObservedRequest> {
         .collect()
 }
 
-/// Each cut page fails both attempts `crawl.retry.max: 1` allows with
-/// `response_truncated`, ends `failed`, its retry sent with no backoff
-/// waited; no handler request is ever sent.
-pub(super) fn cut_bodies(
+/// Writes `pem` to `file`, or removes `file` when `pem` is `None`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the harness is synchronous and runs no async worker"
+)]
+fn place(file: &Path, pem: Option<&str>) -> std::io::Result<()> {
+    match pem {
+        Some(pem) => std::fs::write(file, pem),
+        None => std::fs::remove_file(file),
+    }
+}
+
+/// Runs a crawl of cut `urls` under `run_id` with `crawl.retry.max: 1` and
+/// `BACKOFF_INITIAL_MS`, checking that each ends `failed` with
+/// `response_truncated` after its one retry, no domain backoff, no handler
+/// asked, and (when `expected_protocol` is `Some`) every Proving ground
+/// request arrived over that protocol.
+fn check_cut_run(
     connection: &mut Connection,
     site: &Site,
+    run_id: &str,
+    urls: Vec<String>,
+    expected_protocol: Option<&str>,
     checks: &mut Checks,
 ) -> Result<(), Gone> {
-    let run_id = "conformance-fetch-edge-cut-bodies";
     let settings = json!({
         "crawl": { "retry": { "max": 1 } },
         "politeness": { "backoff": { "initial": BACKOFF_INITIAL_MS } },
     });
-    let Some((urls, mut seen)) = start(connection, site, run_id, &CUT, settings, checks)? else {
+    let Some((urls, mut seen)) =
+        start_urls(connection, site, (run_id, &[]), urls, settings, checks)?
+    else {
         return Ok(());
     };
     let mut outcomes = Vec::new();
@@ -186,6 +226,12 @@ pub(super) fn cut_bodies(
             format!("{url}'s retry waits out no backoff of its domain"),
             requests.len() == 2 && gap.is_some_and(|gap| gap < BACKOFF_INITIAL_MS * 1_000 / 2),
         );
+        if let Some(protocol) = expected_protocol {
+            checks.check(
+                format!("{url} is fetched over `{protocol}`"),
+                requests.len() == 2 && requests.iter().all(|request| request.protocol == protocol),
+            );
+        }
     }
     checks.check(
         "no handler is asked to handle a cut body",
@@ -194,6 +240,87 @@ pub(super) fn cut_bodies(
             .any(|message| message["method"] == json!(CRAWL_REQUEST_HANDLE)),
     );
     Ok(())
+}
+
+/// Each cut page fails both attempts `crawl.retry.max: 1` allows with
+/// `response_truncated`, ends `failed`, its retry sent with no backoff
+/// waited; no handler request is ever sent.
+pub(super) fn cut_bodies(
+    connection: &mut Connection,
+    site: &Site,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let urls = CUT.iter().map(|path| site.named_url(HOST, path)).collect();
+    check_cut_run(
+        connection,
+        site,
+        "conformance-fetch-edge-cut-bodies",
+        urls,
+        None,
+        checks,
+    )
+}
+
+/// Over HTTP/2 (`https://fetch-edge.test/cut/reset`, the Proving ground's
+/// CA trusted through `tls.trusted_cas` in user configuration), a stream
+/// reset after its headers fails both attempts with `response_truncated`,
+/// waits out no backoff of its domain, and never reaches the handler.
+pub(super) fn cut_body_http2(
+    connection: &mut Connection,
+    home: Option<&str>,
+    site: &Site,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let first = "conformance-fetch-edge-cut-http2-home";
+    start_run(connection, site, first, &json!({}), checks)?;
+    finish_run(connection, first)?;
+    let major = home.and_then(|home| walls::major_of(home, first));
+    let authority = checks.needs(
+        "the Proving ground serves its certificate authority",
+        site.certificate_authority(),
+    );
+    let (Some(major), Some(authority)) = (major, authority) else {
+        checks.check(
+            "the engine's per-major folder and the Proving ground's authority are found",
+            false,
+        );
+        return Ok(());
+    };
+    let file = major.join(AUTHORITY_FILE);
+    let Some(()) = checks.needs(
+        "the Proving ground's authority is written beside the user configuration",
+        place(&file, Some(&authority)),
+    ) else {
+        return Ok(());
+    };
+    let Some(before) = checks.needs(
+        "user configuration trusts the Proving ground's authority for `fetch-edge.test`",
+        walls::configure(
+            &major,
+            Some(&user_configuration(&format!(
+                "[settings.tls.trusted_cas]\n\"{HOST}\" = [{}]\n",
+                json!(file.display().to_string())
+            ))),
+        ),
+    ) else {
+        checks.needs("the authority's copy is removed", place(&file, None));
+        return Ok(());
+    };
+    let url = site.named_secure_url(HOST, "/cut/reset");
+    let outcome = check_cut_run(
+        connection,
+        site,
+        "conformance-fetch-edge-cut-http2",
+        vec![url],
+        Some("h2"),
+        checks,
+    );
+    checks.needs(
+        "user configuration is put back",
+        walls::configure(&major, before.as_deref()),
+    );
+    checks.needs("the authority's copy is removed", place(&file, None));
+    outcome
 }
 
 /// The handler is asked to handle the page whose body its connection's
@@ -234,7 +361,7 @@ pub(super) fn close_delimited(
         "its page holds the whole body, to its last line",
         markdown.contains("Line 40 of the fetch edge page at /close-delimited."),
     );
-    connection.reply(&handle["id"], &json!({ "records": [] }))?;
+    connection.reply(&handle["id"], &json!({}))?;
     let finish = connection.request(RUN_FINISH.name, &json!({ "run_id": run_id }))?;
     let finished = connection.answer(finish)?.message;
     checks.check(
@@ -289,7 +416,7 @@ pub(super) fn resent(
         "the handler enqueues the page the site closes its reused connection for",
         enqueued.message.get("result").is_some(),
     );
-    connection.reply(&first["id"], &json!({ "records": [] }))?;
+    connection.reply(&first["id"], &json!({}))?;
     let second = match enqueued
         .others
         .into_iter()
@@ -304,7 +431,7 @@ pub(super) fn resent(
             && second["params"]["crawl_request"]["url"] == json!(reused_url)
             && second["params"]["attempt"] == json!(1),
     );
-    connection.reply(&second["id"], &json!({ "records": [] }))?;
+    connection.reply(&second["id"], &json!({}))?;
     let finish = connection.request(RUN_FINISH.name, &json!({ "run_id": run_id }))?;
     let finished = connection.answer(finish)?.message;
     checks.check(
@@ -393,7 +520,7 @@ pub(super) fn held_past_the_bound(
     wait_until_back(&failed);
     let mut settings = settings;
     settings["fetch"] = json!({ "tier": "http" });
-    let settings = site.mapped(&settings, connection.acts_for_model());
+    let settings = site.mapped(&settings, connection);
     let retry = connection.request(
         RUN_RETRY_FAILED,
         &json!({ "run_id": run_id, "settings": settings }),
@@ -531,10 +658,21 @@ fn served(
                     "the site is failing for now",
                 )?;
             }
-            _ => connection.reply(
-                &message["id"],
-                &json!({ "records": [{ "dataset": "pages", "data": { "url": request["url"] } }] }),
-            )?,
+            _ => {
+                let push_id = connection.request(
+                    CRAWL_REQUEST_PUSH,
+                    &json!({
+                        "run_id": params["run_id"],
+                        "crawl_request_id": request["id"],
+                        "lease_epoch": params["lease_epoch"],
+                        "dataset": "pages",
+                        "records": [{ "url": request["url"] }],
+                    }),
+                )?;
+                let pushed = connection.answer(push_id)?;
+                queued.extend(pushed.others);
+                connection.reply(&message["id"], &json!({}))?;
+            }
         }
     }
 }

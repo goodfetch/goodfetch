@@ -20,9 +20,9 @@ use serde_json::{Value, json};
 use crate::frontier::{added, crawl, not_added};
 use crate::site::Site;
 
-/// The handler of these crawls: one Record naming each page.
-fn record_the_page(params: &Value) -> Value {
-    json!({ "result": { "records": [{ "dataset": "pages", "data": { "url": params["crawl_request"]["url"] } }] } })
+/// The handler of these crawls: completes each page cleanly.
+fn complete_the_page(_params: &Value) -> Value {
+    json!({ "result": {} })
 }
 
 /// Starts the keep-alive crawl `run_id` from `seed`.
@@ -101,7 +101,7 @@ fn a_seed_added_to_a_running_crawl_is_committed_at_once_and_answered_as_an_enque
         pages
             .borrow_mut()
             .push(params["crawl_request"]["url"].clone());
-        Some(record_the_page(params))
+        Some(complete_the_page(params))
     };
 
     let answers = [
@@ -202,7 +202,7 @@ fn a_seed_added_through_a_handlers_context_is_bound_to_its_attempt() {
                         .clone(),
                 );
             }
-            record_the_page(handle)
+            complete_the_page(handle)
         },
     );
     let outcomes = outcomes(&mut engine, "bound");
@@ -309,7 +309,7 @@ fn a_keep_alive_crawl_with_nothing_to_do_takes_seeds_from_add_seed_and_add_seeds
         pages
             .borrow_mut()
             .push(params["crawl_request"]["url"].clone());
-        Some(record_the_page(params))
+        Some(complete_the_page(params))
     };
 
     let one = add_seed(&mut engine, "service", &site.page("/one"), &mut handler);

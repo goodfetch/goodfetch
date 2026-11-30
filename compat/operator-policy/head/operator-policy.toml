@@ -119,6 +119,9 @@ contexts_per_process = 4
 recycle_pages = 4
 recycle_idle = 30000
 memory_cap = 4
+warm_up_pages = 4
+memory_growth = 4
+recycle_at_once = 4
 page_memory_cap = 4
 
 [settings.storage]
@@ -222,6 +225,7 @@ brand = ["example"]
 [settings.identified]
 signing_key = "env:EXAMPLE"
 signature_agent = "https://bot.example"
+contact = "https://bot.example/contact"
 
 [settings.saved_identity]
 max_unused_age = 30000
@@ -554,7 +558,8 @@ max = 4
 max_delay = 30000
 
 [settings.fetch.kept_responses]
-urls = ["example"]
+urls = ["**/api/**"]
+max_size = 4
 
 [settings.frontier]
 learning = true
@@ -735,6 +740,9 @@ contexts_per_process = 4
 recycle_pages = 4
 recycle_idle = 30000
 memory_cap = 4
+warm_up_pages = 4
+memory_growth = 4
+recycle_at_once = 4
 page_memory_cap = 4
 
 [lock.storage]
@@ -838,6 +846,7 @@ brand = ["example"]
 [lock.identified]
 signing_key = "env:EXAMPLE"
 signature_agent = "https://bot.example"
+contact = "https://bot.example/contact"
 
 [lock.saved_identity]
 max_unused_age = 30000
@@ -1170,7 +1179,8 @@ max = 4
 max_delay = 30000
 
 [lock.fetch.kept_responses]
-urls = ["example"]
+urls = ["**/api/**"]
+max_size = 4
 
 [lock.frontier]
 learning = true
@@ -1293,9 +1303,9 @@ ceiling = 4
 
 [cap.governor.browser]
 contexts_per_process = 4
-recycle_pages = 4
 recycle_idle = 30000
 memory_cap = 4
+memory_growth = 4
 page_memory_cap = 4
 
 [cap.storage]
@@ -1438,6 +1448,9 @@ max = 4
 
 [cap.fetch.refresh]
 max_delay = 30000
+
+[cap.fetch.kept_responses]
+max_size = 4
 
 [cap.export.json]
 indent = 4

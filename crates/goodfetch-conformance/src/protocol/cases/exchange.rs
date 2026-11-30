@@ -5,15 +5,18 @@
 
 use std::time::Duration;
 
+use goodfetch_protocol::connection::CANCEL;
 use goodfetch_protocol::events::{CREDIT, EVENTS};
+use goodfetch_protocol::page::PageOpened;
 use serde_json::{Value, json};
 
+use super::{Checks, Site, finish_run, new_page, start_run};
 use crate::protocol::connection::{Connection, Gone};
 use crate::protocol::target::BROWSER_DEADLINE;
 
 /// One Connection read by a case.
 pub(super) struct Exchange<'connection> {
-    pub(super) connection: &'connection mut Connection,
+    connection: &'connection mut Connection,
     /// The messages read while waiting for another, in order.
     kept: Vec<Value>,
     /// The calls whose events are gathered: a subscription to the event
@@ -52,6 +55,38 @@ impl<'connection> Exchange<'connection> {
 
     pub(super) fn request(&mut self, method: &str, params: &Value) -> Result<i64, Gone> {
         self.connection.request(method, params)
+    }
+
+    /// Sends a cancellation notification for the in-flight call `id`.
+    pub(super) fn cancel(&mut self, id: i64) -> Result<(), Gone> {
+        self.connection.notify(CANCEL, &json!({ "id": id }))
+    }
+
+    /// Answers an engine-initiated request `id` with `result`.
+    pub(super) fn reply(&mut self, id: &Value, result: &Value) -> Result<(), Gone> {
+        self.connection.reply(id, result)
+    }
+
+    /// Answers an engine-initiated request `id` with a program failure.
+    pub(super) fn fail(&mut self, id: &Value, code: &str, message: &str) -> Result<(), Gone> {
+        self.connection.fail(id, code, message)
+    }
+
+    /// Starts `run_id` with `settings` mapped for `site` and opens a page on it.
+    pub(super) fn open_page(
+        &mut self,
+        site: &Site,
+        run_id: &str,
+        settings: &Value,
+        checks: &mut Checks,
+    ) -> Result<Option<PageOpened>, Gone> {
+        start_run(self.connection, site, run_id, settings, checks)?;
+        new_page(self.connection, run_id, checks)
+    }
+
+    /// Finishes `run_id` over this Exchange's Connection.
+    pub(super) fn finish_run(&mut self, run_id: &str) -> Result<(), Gone> {
+        finish_run(self.connection, run_id)
     }
 
     /// The next message the Connection reads within `deadline`, unless it is

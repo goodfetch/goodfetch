@@ -112,26 +112,26 @@ impl CrashVfs {
     /// are not. One workload runs the same operations in the same order
     /// each time, so an index found once names the same operation again.
     pub fn operations(&self) -> u64 {
-        lock(&self.disk).operations
+        lock(&self.disk).operation_count()
     }
 
     /// How many syncs the VFS has run, as a counted benchmark reads them
     /// (ADR 0140).
     pub fn syncs(&self) -> u64 {
-        lock(&self.disk).syncs
+        lock(&self.disk).sync_count()
     }
 
     /// Injects `fault` at the I/O operation numbered `index`, from 0 at
     /// registration (see [`CrashVfs::operations`]). A later call for the
     /// same index replaces the fault.
     pub fn fail_at(&self, index: u64, fault: IoFault) {
-        lock(&self.disk).faults.insert(index, fault);
+        lock(&self.disk).fail_at(index, fault);
     }
 
     /// Frees the disk an [`IoFault::Full`] filled, as a person freeing space
     /// does: writes that grow a file succeed again.
     pub fn free_space(&self) {
-        lock(&self.disk).full = false;
+        lock(&self.disk).free_space();
     }
 
     /// Crashes the instance: every file the code under test opened before
@@ -375,6 +375,22 @@ impl Disk {
             faults: BTreeMap::new(),
             full: false,
         }
+    }
+
+    fn operation_count(&self) -> u64 {
+        self.operations
+    }
+
+    fn sync_count(&self) -> u64 {
+        self.syncs
+    }
+
+    fn fail_at(&mut self, index: u64, fault: IoFault) {
+        self.faults.insert(index, fault);
+    }
+
+    fn free_space(&mut self) {
+        self.full = false;
     }
 
     /// Counts one I/O operation and injects its fault: an
@@ -643,19 +659,14 @@ impl Disk {
             .copied()
             .unwrap_or(LockLevel::Unlocked)
     }
-}
 
-impl Vfs for SqliteVfs {
-    type Handle = Handle;
-
-    fn open(&self, path: Option<&str>, opts: OpenOpts) -> VfsResult<Self::Handle> {
-        let mut disk = lock(&self.disk);
-        disk.operate(vars::SQLITE_CANTOPEN)?;
-        let id = disk.next_id;
-        disk.next_id += 1;
+    fn open(&mut self, path: Option<&str>, opts: OpenOpts) -> VfsResult<Handle> {
+        self.operate(vars::SQLITE_CANTOPEN)?;
+        let id = self.next_id;
+        self.next_id += 1;
         let path = path.map_or_else(|| format!("temporary-{id}"), str::to_owned);
         let mode = opts.mode();
-        let exists = disk.files.contains_key(&path);
+        let exists = self.files.contains_key(&path);
         match mode {
             OpenMode::ReadOnly
             | OpenMode::ReadWrite {
@@ -668,59 +679,54 @@ impl Vfs for SqliteVfs {
             } if exists => return Err(vars::SQLITE_CANTOPEN),
             _ => {}
         }
-        disk.files.entry(path.clone()).or_default();
+        self.files.entry(path.clone()).or_default();
         if opts.delete_on_close() {
-            disk.temporary.insert(path.clone());
+            self.temporary.insert(path.clone());
         }
         Ok(Handle {
             id,
-            instance: disk.instance,
+            instance: self.instance,
             path,
             readonly: mode.is_readonly(),
             delete_on_close: opts.delete_on_close(),
         })
     }
 
-    fn delete(&self, path: &str) -> VfsResult<()> {
-        let mut disk = lock(&self.disk);
-        disk.operate(vars::SQLITE_IOERR_DELETE)?;
-        disk.files
+    fn delete(&mut self, path: &str) -> VfsResult<()> {
+        self.operate(vars::SQLITE_IOERR_DELETE)?;
+        self.files
             .remove(path)
             .map(|_| ())
             .ok_or(vars::SQLITE_IOERR_DELETE_NOENT)
     }
 
-    fn access(&self, path: &str, _flags: AccessFlags) -> VfsResult<bool> {
-        let mut disk = lock(&self.disk);
-        disk.operate(vars::SQLITE_IOERR_ACCESS)?;
-        Ok(disk.files.contains_key(path))
+    fn access(&mut self, path: &str) -> VfsResult<bool> {
+        self.operate(vars::SQLITE_IOERR_ACCESS)?;
+        Ok(self.files.contains_key(path))
     }
 
-    fn file_size(&self, handle: &mut Self::Handle) -> VfsResult<usize> {
-        let mut disk = lock(&self.disk);
-        disk.refuse_crashed(handle, vars::SQLITE_IOERR_FSTAT)?;
-        disk.operate(vars::SQLITE_IOERR_FSTAT)?;
-        Ok(disk.file(&handle.path)?.current.len())
+    fn file_size(&mut self, handle: &Handle) -> VfsResult<usize> {
+        self.refuse_crashed(handle, vars::SQLITE_IOERR_FSTAT)?;
+        self.operate(vars::SQLITE_IOERR_FSTAT)?;
+        Ok(self.file(&handle.path)?.current.len())
     }
 
-    fn truncate(&self, handle: &mut Self::Handle, size: usize) -> VfsResult<()> {
-        let mut disk = lock(&self.disk);
-        disk.refuse_crashed(handle, vars::SQLITE_IOERR_TRUNCATE)?;
-        disk.operate(vars::SQLITE_IOERR_TRUNCATE)?;
-        disk.refuse_growth(&handle.path, size)?;
-        let file = disk.file(&handle.path)?;
+    fn truncate(&mut self, handle: &Handle, size: usize) -> VfsResult<()> {
+        self.refuse_crashed(handle, vars::SQLITE_IOERR_TRUNCATE)?;
+        self.operate(vars::SQLITE_IOERR_TRUNCATE)?;
+        self.refuse_growth(&handle.path, size)?;
+        let file = self.file(&handle.path)?;
         let change = Change::Truncate { size };
         change.apply(&mut file.current);
         file.unsynced.push(change);
         Ok(())
     }
 
-    fn write(&self, handle: &mut Self::Handle, offset: usize, data: &[u8]) -> VfsResult<usize> {
-        let mut disk = lock(&self.disk);
-        disk.refuse_crashed(handle, vars::SQLITE_IOERR_WRITE)?;
-        disk.operate(vars::SQLITE_IOERR_WRITE)?;
-        disk.refuse_growth(&handle.path, offset + data.len())?;
-        let file = disk.file(&handle.path)?;
+    fn write(&mut self, handle: &Handle, offset: usize, data: &[u8]) -> VfsResult<usize> {
+        self.refuse_crashed(handle, vars::SQLITE_IOERR_WRITE)?;
+        self.operate(vars::SQLITE_IOERR_WRITE)?;
+        self.refuse_growth(&handle.path, offset + data.len())?;
+        let file = self.file(&handle.path)?;
         let change = Change::Write {
             offset,
             data: data.to_vec(),
@@ -730,35 +736,32 @@ impl Vfs for SqliteVfs {
         Ok(data.len())
     }
 
-    fn read(&self, handle: &mut Self::Handle, offset: usize, data: &mut [u8]) -> VfsResult<usize> {
-        let mut disk = lock(&self.disk);
-        disk.refuse_crashed(handle, vars::SQLITE_IOERR_READ)?;
-        disk.operate(vars::SQLITE_IOERR_READ)?;
-        let current = &disk.file(&handle.path)?.current;
+    fn read(&mut self, handle: &Handle, offset: usize, data: &mut [u8]) -> VfsResult<usize> {
+        self.refuse_crashed(handle, vars::SQLITE_IOERR_READ)?;
+        self.operate(vars::SQLITE_IOERR_READ)?;
+        let current = &self.file(&handle.path)?.current;
         let available = current.get(offset..).unwrap_or_default();
         let count = available.len().min(data.len());
         data[..count].copy_from_slice(&available[..count]);
         Ok(count)
     }
 
-    fn sync(&self, handle: &mut Self::Handle) -> VfsResult<()> {
-        let mut disk = lock(&self.disk);
-        disk.refuse_crashed(handle, vars::SQLITE_IOERR_FSYNC)?;
-        disk.operate(vars::SQLITE_IOERR_FSYNC)?;
-        disk.syncs += 1;
-        let file = disk.file(&handle.path)?;
+    fn sync(&mut self, handle: &Handle) -> VfsResult<()> {
+        self.refuse_crashed(handle, vars::SQLITE_IOERR_FSYNC)?;
+        self.operate(vars::SQLITE_IOERR_FSYNC)?;
+        self.syncs += 1;
+        let file = self.file(&handle.path)?;
         file.durable.clone_from(&file.current);
         file.unsynced.clear();
         Ok(())
     }
 
-    fn lock(&self, handle: &mut Self::Handle, level: LockLevel) -> VfsResult<()> {
-        let mut disk = lock(&self.disk);
-        disk.refuse_crashed(handle, vars::SQLITE_IOERR_LOCK)?;
-        if disk.lock_of(handle) >= level {
+    fn lock_handle(&mut self, handle: &Handle, level: LockLevel) -> VfsResult<()> {
+        self.refuse_crashed(handle, vars::SQLITE_IOERR_LOCK)?;
+        if self.lock_of(handle) >= level {
             return Ok(());
         }
-        let strongest_other = disk.other_locks(handle).max();
+        let strongest_other = self.other_locks(handle).max();
         let busy = match level {
             LockLevel::Unlocked => false,
             LockLevel::Shared => strongest_other >= Some(LockLevel::Pending),
@@ -769,30 +772,28 @@ impl Vfs for SqliteVfs {
                 }
                 // A writer waiting for readers holds PENDING, so no new
                 // reader starts.
-                disk.set_lock(handle, LockLevel::Pending);
+                self.set_lock(handle, LockLevel::Pending);
                 level == LockLevel::Exclusive && strongest_other >= Some(LockLevel::Shared)
             }
         };
         if busy {
             return Err(vars::SQLITE_BUSY);
         }
-        disk.set_lock(handle, level);
+        self.set_lock(handle, level);
         Ok(())
     }
 
-    fn unlock(&self, handle: &mut Self::Handle, level: LockLevel) -> VfsResult<()> {
-        let mut disk = lock(&self.disk);
-        disk.refuse_crashed(handle, vars::SQLITE_IOERR_UNLOCK)?;
-        if disk.lock_of(handle) > level {
-            disk.set_lock(handle, level);
+    fn unlock_handle(&mut self, handle: &Handle, level: LockLevel) -> VfsResult<()> {
+        self.refuse_crashed(handle, vars::SQLITE_IOERR_UNLOCK)?;
+        if self.lock_of(handle) > level {
+            self.set_lock(handle, level);
         }
         Ok(())
     }
 
-    fn check_reserved_lock(&self, handle: &mut Self::Handle) -> VfsResult<bool> {
-        let disk = lock(&self.disk);
-        disk.refuse_crashed(handle, vars::SQLITE_IOERR_CHECKRESERVEDLOCK)?;
-        Ok(disk
+    fn check_reserved_lock(&self, handle: &Handle) -> VfsResult<bool> {
+        self.refuse_crashed(handle, vars::SQLITE_IOERR_CHECKRESERVEDLOCK)?;
+        Ok(self
             .locks
             .get(&handle.path)
             .into_iter()
@@ -800,32 +801,24 @@ impl Vfs for SqliteVfs {
             .any(|(_, level)| *level >= LockLevel::Reserved))
     }
 
-    fn close(&self, handle: Self::Handle) -> VfsResult<()> {
-        let mut disk = lock(&self.disk);
-        disk.set_lock(&handle, LockLevel::Unlocked);
+    fn close(&mut self, handle: &Handle) {
+        self.set_lock(handle, LockLevel::Unlocked);
         // A crashed instance's temporary files went with the crash.
-        if handle.delete_on_close && handle.instance == disk.instance {
-            disk.files.remove(&handle.path);
-            disk.temporary.remove(&handle.path);
+        if handle.delete_on_close && handle.instance == self.instance {
+            self.files.remove(&handle.path);
+            self.temporary.remove(&handle.path);
         }
-        Ok(())
-    }
-
-    fn device_characteristics(&self, _handle: &mut Self::Handle) -> VfsResult<i32> {
-        // None: a sector may be torn, and writes may land out of order.
-        Ok(0)
     }
 
     fn shm_map(
-        &self,
-        handle: &mut Self::Handle,
+        &mut self,
+        handle: &Handle,
         region_idx: usize,
         region_size: usize,
         extend: bool,
     ) -> VfsResult<Option<NonNull<u8>>> {
-        let mut disk = lock(&self.disk);
-        disk.refuse_crashed(handle, vars::SQLITE_IOERR_SHMMAP)?;
-        let memory = disk.shared_memory.entry(handle.memory_key()).or_default();
+        self.refuse_crashed(handle, vars::SQLITE_IOERR_SHMMAP)?;
+        let memory = self.shared_memory.entry(handle.memory_key()).or_default();
         if memory.regions.len() <= region_idx {
             if !extend {
                 return Ok(None);
@@ -839,15 +832,14 @@ impl Vfs for SqliteVfs {
     }
 
     fn shm_lock(
-        &self,
-        handle: &mut Self::Handle,
+        &mut self,
+        handle: &Handle,
         offset: u32,
         count: u32,
         mode: ShmLockMode,
     ) -> VfsResult<()> {
-        let mut disk = lock(&self.disk);
-        disk.refuse_crashed(handle, vars::SQLITE_IOERR_SHMLOCK)?;
-        let memory = disk
+        self.refuse_crashed(handle, vars::SQLITE_IOERR_SHMLOCK)?;
+        let memory = self
             .shared_memory
             .get_mut(&handle.memory_key())
             .ok_or(vars::SQLITE_IOERR_SHMLOCK)?;
@@ -894,16 +886,11 @@ impl Vfs for SqliteVfs {
         Ok(())
     }
 
-    fn shm_barrier(&self, _handle: &mut Self::Handle) {
-        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-    }
-
-    fn shm_unmap(&self, handle: &mut Self::Handle, _delete: bool) -> VfsResult<()> {
+    fn shm_unmap(&mut self, handle: &Handle) {
         // The memory goes with its last mapper, never before: another
         // connection may still read it through its address.
-        let mut disk = lock(&self.disk);
-        let Some(memory) = disk.shared_memory.get_mut(&handle.memory_key()) else {
-            return Ok(());
+        let Some(memory) = self.shared_memory.get_mut(&handle.memory_key()) else {
+            return;
         };
         memory.mapped_by.remove(&handle.id);
         for slot in 0..SHM_LOCKS {
@@ -913,8 +900,94 @@ impl Vfs for SqliteVfs {
             }
         }
         if memory.mapped_by.is_empty() {
-            disk.shared_memory.remove(&handle.memory_key());
+            self.shared_memory.remove(&handle.memory_key());
         }
+    }
+}
+
+impl Vfs for SqliteVfs {
+    type Handle = Handle;
+
+    fn open(&self, path: Option<&str>, opts: OpenOpts) -> VfsResult<Self::Handle> {
+        lock(&self.disk).open(path, opts)
+    }
+
+    fn delete(&self, path: &str) -> VfsResult<()> {
+        lock(&self.disk).delete(path)
+    }
+
+    fn access(&self, path: &str, _flags: AccessFlags) -> VfsResult<bool> {
+        lock(&self.disk).access(path)
+    }
+
+    fn file_size(&self, handle: &mut Self::Handle) -> VfsResult<usize> {
+        lock(&self.disk).file_size(handle)
+    }
+
+    fn truncate(&self, handle: &mut Self::Handle, size: usize) -> VfsResult<()> {
+        lock(&self.disk).truncate(handle, size)
+    }
+
+    fn write(&self, handle: &mut Self::Handle, offset: usize, data: &[u8]) -> VfsResult<usize> {
+        lock(&self.disk).write(handle, offset, data)
+    }
+
+    fn read(&self, handle: &mut Self::Handle, offset: usize, data: &mut [u8]) -> VfsResult<usize> {
+        lock(&self.disk).read(handle, offset, data)
+    }
+
+    fn sync(&self, handle: &mut Self::Handle) -> VfsResult<()> {
+        lock(&self.disk).sync(handle)
+    }
+
+    fn lock(&self, handle: &mut Self::Handle, level: LockLevel) -> VfsResult<()> {
+        lock(&self.disk).lock_handle(handle, level)
+    }
+
+    fn unlock(&self, handle: &mut Self::Handle, level: LockLevel) -> VfsResult<()> {
+        lock(&self.disk).unlock_handle(handle, level)
+    }
+
+    fn check_reserved_lock(&self, handle: &mut Self::Handle) -> VfsResult<bool> {
+        lock(&self.disk).check_reserved_lock(handle)
+    }
+
+    fn close(&self, handle: Self::Handle) -> VfsResult<()> {
+        lock(&self.disk).close(&handle);
+        Ok(())
+    }
+
+    fn device_characteristics(&self, _handle: &mut Self::Handle) -> VfsResult<i32> {
+        // None: a sector may be torn, and writes may land out of order.
+        Ok(0)
+    }
+
+    fn shm_map(
+        &self,
+        handle: &mut Self::Handle,
+        region_idx: usize,
+        region_size: usize,
+        extend: bool,
+    ) -> VfsResult<Option<NonNull<u8>>> {
+        lock(&self.disk).shm_map(handle, region_idx, region_size, extend)
+    }
+
+    fn shm_lock(
+        &self,
+        handle: &mut Self::Handle,
+        offset: u32,
+        count: u32,
+        mode: ShmLockMode,
+    ) -> VfsResult<()> {
+        lock(&self.disk).shm_lock(handle, offset, count, mode)
+    }
+
+    fn shm_barrier(&self, _handle: &mut Self::Handle) {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn shm_unmap(&self, handle: &mut Self::Handle, _delete: bool) -> VfsResult<()> {
+        lock(&self.disk).shm_unmap(handle);
         Ok(())
     }
 }

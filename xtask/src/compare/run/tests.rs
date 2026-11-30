@@ -735,3 +735,58 @@ fn a_run_that_names_cells_counts_only_the_defaults_it_names() {
         ]
     );
 }
+
+#[test]
+fn resolve_pgo_disclosure_honors_goodfetch_pgo_and_typed_profile() {
+    use super::super::trials::{DEFAULT_PGO_TRAINING_WORKLOADS, OptimizationStatus, PgoStatus};
+    use super::resolve_pgo_disclosure;
+
+    // Default release on Linux x86_64 enables PGO and symbol ordering.
+    assert_eq!(
+        resolve_pgo_disclosure(true, "release", None, |_| true),
+        (
+            PgoStatus::Enabled {
+                training_workloads: DEFAULT_PGO_TRAINING_WORKLOADS.to_owned(),
+            },
+            OptimizationStatus::Enabled
+        )
+    );
+
+    // GOODFETCH_PGO=off disables both even on release Linux x86_64.
+    assert_eq!(
+        resolve_pgo_disclosure(true, "release", Some("off"), |_| true),
+        (PgoStatus::Disabled, OptimizationStatus::Disabled)
+    );
+
+    // GOODFETCH_PGO=generate=<dir> is an instrumentation build, not PGO-guided.
+    assert_eq!(
+        resolve_pgo_disclosure(true, "release", Some("generate=/tmp/pgo"), |_| true),
+        (PgoStatus::Disabled, OptimizationStatus::Disabled)
+    );
+
+    // GOODFETCH_PGO=use=<dir> enables PGO on any profile and checks order.txt presence.
+    assert_eq!(
+        resolve_pgo_disclosure(true, "ci", Some("use=/opt/pgo"), |_| true),
+        (
+            PgoStatus::Enabled {
+                training_workloads: "custom PGO directory `/opt/pgo`".to_owned(),
+            },
+            OptimizationStatus::Enabled
+        )
+    );
+    assert_eq!(
+        resolve_pgo_disclosure(true, "ci", Some("use=/opt/pgo"), |_| false),
+        (
+            PgoStatus::Enabled {
+                training_workloads: "custom PGO directory `/opt/pgo`".to_owned(),
+            },
+            OptimizationStatus::Disabled
+        )
+    );
+
+    // Non-release profile with unset GOODFETCH_PGO disables both.
+    assert_eq!(
+        resolve_pgo_disclosure(true, "ci", None, |_| true),
+        (PgoStatus::Disabled, OptimizationStatus::Disabled)
+    );
+}

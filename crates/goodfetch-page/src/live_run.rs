@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::client::Client;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::entropy::Entropy;
@@ -190,8 +191,9 @@ fn line_of(message: &Value) -> Vec<u8> {
 /// connection's driver and the page's reader, which the test polls beside
 /// its own work.
 pub(crate) fn played_page() -> (PageDriver, Played, Served) {
-    let ((connection, driver), played) = replay::connected();
-    let page = PageDriver::played(connection);
+    let work = CountedWork::default();
+    let ((connection, driver), played) = replay::connected_on(&work);
+    let page = PageDriver::played_on(connection, work);
     let reading = page.reading(None);
     let served: Served = Box::pin(async move {
         let _ = tokio::join!(driver.run(), reading);

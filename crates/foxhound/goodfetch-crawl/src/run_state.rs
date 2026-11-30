@@ -60,7 +60,7 @@ use goodfetch_engine::governor::RunShare;
 use goodfetch_engine::ledger::{ChargeError, RunCharging, UnjournaledCharges};
 use goodfetch_engine::local_addresses::{SessionAddresses, Unavailable};
 use goodfetch_engine::run_state::{BatchRows, BatchWriter, RunStateError};
-use goodfetch_fetch_tier::{Choosing, HeldPlace, HttpFrom, PooledSession, SetTier, TierChoice};
+use goodfetch_fetch_tier::{Choosing, HeldPlace, HttpFrom, PooledSession, RunTier, TierChoice};
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::session_pool::ServingSession;
 use goodfetch_protocol::governor::WorkKind;
@@ -71,7 +71,9 @@ use rusqlite::Connection;
 
 use crate::hooks::Hooks;
 use crate::labels;
-use crate::tier_choice::{AttemptPlan, Sampled, TierChoices, Unit, Weighed};
+use crate::tier_choice::{
+    AttemptPlan, ForcedOutcome, ForcedWallTest, Sampled, TierChoices, Unit, Weighed,
+};
 use crate::tier_race::Latencies;
 use crate::work_items::{Again, Changed, Claiming, Leased};
 use goodfetch_frontier::revisit::{PreviousState, RevisitRow};
@@ -164,9 +166,12 @@ pub(crate) struct Drawn {
 pub(crate) struct Drawing<'a> {
     pub(crate) labels: &'a labels::Declared,
     pub(crate) settings: PoolSettings,
-    pub(crate) run_tier: SetTier,
+    pub(crate) run_tier: RunTier,
     /// The Run's `fetch.http_from`, which a Label's own setting overrides.
     pub(crate) http_from: HttpFrom,
+    /// How forced non-browser tiers run their one-shot consent wall probe
+    /// (ADR 0048; issue 1638).
+    pub(crate) wall_test: ForcedWallTest,
     pub(crate) races: bool,
     /// The Run's Hooks in code: a Label a navigation or after-response Hook
     /// reaches never races ([`Hooks::lets_race`]).
@@ -260,12 +265,57 @@ impl Learned {
         plan
     }
 
+    /// Whether `label` on `domain_key` learned to keep Filter-list blocking
+    /// off (ADR 0047; issue 1637).
+    pub(crate) fn blocking_off(&self, label: &str, domain_key: &str) -> bool {
+        self.choices.blocking_off(label, domain_key)
+    }
+
+    /// How an attempt of `label` on `domain_key` runs under a forced tier.
+    pub(crate) fn serve_forced(
+        &self,
+        label: &str,
+        domain_key: &str,
+        choice: TierChoice,
+        wall_test: ForcedWallTest,
+    ) -> AttemptPlan {
+        self.choices
+            .serve_forced(label, domain_key, choice, wall_test)
+    }
+
+    /// Records the outcome of a forced tier's one-shot browser sample.
+    pub(crate) fn record_forced(
+        &mut self,
+        label: &str,
+        domain_key: &str,
+        outcome: ForcedOutcome,
+    ) -> Unit {
+        let unit = self
+            .choices
+            .record_forced(label, domain_key, outcome)
+            .clone();
+        self.counted
+            .0
+            .remove(&(label.to_owned(), domain_key.to_owned()));
+        unit
+    }
+
     /// Takes the sample `sampled`, as the weighing judged its runs at
-    /// `now`; answers what its Label on its domain now learned, which its
+    /// `now` and whether it needed Filter-list blocking off (`blocking_off`);
+    /// answers what its Label on its domain now learned, which its
     /// attempt's outcome writes into the run file in place of any count
     /// kept for it.
-    pub(crate) fn classify(&mut self, sampled: &Sampled, weighed: Weighed, now: u64) -> Unit {
-        let unit = self.choices.classify(sampled, weighed, now).clone();
+    pub(crate) fn classify(
+        &mut self,
+        sampled: &Sampled,
+        weighed: Weighed,
+        blocking_off: bool,
+        now: u64,
+    ) -> Unit {
+        let unit = self
+            .choices
+            .classify(sampled, weighed, blocking_off, now)
+            .clone();
         self.counted
             .0
             .remove(&(sampled.label.clone(), sampled.domain_key.clone()));
@@ -1056,7 +1106,12 @@ impl RunState {
             {
                 Chosen::Racing(learned())
             }
-            Some(Choosing::Forced(choice)) => Chosen::Planned(AttemptPlan::On(choice)),
+            Some(Choosing::Forced(choice)) => Chosen::Planned(self.learned.serve_forced(
+                &request.label,
+                &leased.waiting.key,
+                choice,
+                drawing.wall_test,
+            )),
             Some(Choosing::Engine) if to_browser => Chosen::Planned(browser),
             Some(Choosing::Engine) => Chosen::Planned(learned()),
         };
@@ -1065,7 +1120,9 @@ impl RunState {
         // that takes a Label's turn to race, serve their pages from the
         // browser; a race's first request leaves from where its Label
         // learned to leave from, a Session's own transport drawn beside
-        // the race's when that is the transport (#2421).
+        // the race's when that is the transport (#2421). A forced non-browser
+        // wall probe draws a transport Session beside the browser Session
+        // when the forced tier sends from the transport (#1638).
         let sends_from = match &chosen {
             Chosen::Planned(plan) => plan.sends_from(from),
             Chosen::Racing(_) => SendsFrom::Browser,
@@ -1073,6 +1130,9 @@ impl RunState {
         let from_transport = match &chosen {
             Chosen::Planned(AttemptPlan::Sample(sampled))
             | Chosen::Racing(AttemptPlan::Sample(sampled)) => sampled.from == SendsFrom::Transport,
+            Chosen::Planned(AttemptPlan::ForcedProbe(probe)) => {
+                crate::tier_choice::sends_from(&probe.choice) == SendsFrom::Transport
+            }
             Chosen::Racing(learned) => learned.sends_from(from) == SendsFrom::Transport,
             Chosen::Planned(_) => false,
         };
@@ -1200,6 +1260,7 @@ impl RunState {
             address_ordinal: self.pool.address_ordinal(&session.id),
             proxy_kind: session.proxy_tier.kind(),
             place,
+            local_cdp: None,
         };
         let local = self.pool.local_addresses(&session.id);
         DrawnSession {
@@ -1216,9 +1277,32 @@ impl RunState {
         self.learned.counted()
     }
 
+    /// Whether `label` on `domain_key` learned to keep Filter-list blocking
+    /// off (ADR 0047; issue 1637).
+    pub(crate) fn blocking_off(&self, label: &str, domain_key: &str) -> bool {
+        self.learned.blocking_off(label, domain_key)
+    }
+
     /// Takes the sample `sampled`, as [`Learned::classify`] does.
-    pub(crate) fn classify(&mut self, sampled: &Sampled, weighed: Weighed, now: u64) -> Unit {
-        self.learned.classify(sampled, weighed, now)
+    pub(crate) fn classify(
+        &mut self,
+        sampled: &Sampled,
+        weighed: Weighed,
+        blocking_off: bool,
+        now: u64,
+    ) -> Unit {
+        self.learned.classify(sampled, weighed, blocking_off, now)
+    }
+
+    /// Records the outcome of a forced tier's one-shot browser sample
+    /// ([`Learned::record_forced`]).
+    pub(crate) fn record_forced(
+        &mut self,
+        label: &str,
+        domain_key: &str,
+        outcome: ForcedOutcome,
+    ) -> Unit {
+        self.learned.record_forced(label, domain_key, outcome)
     }
 
     /// Samples `label` on `domain_key` again at once, its transport having

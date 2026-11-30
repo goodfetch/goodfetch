@@ -14,7 +14,6 @@ pub(super) mod extractor;
 pub(super) mod references;
 pub(super) mod structured;
 
-use goodfetch_protocol::journey::TaskId;
 use goodfetch_protocol::page::functions::PAGE_EVALUATE;
 use goodfetch_protocol::page::waits::{LOCATOR_WAIT_FOR, PAGE_WAIT_FOR_FUNCTION};
 use goodfetch_protocol::page::{PAGE_FORMATS, PAGE_GOTO, PageFormats, PageId};
@@ -25,7 +24,6 @@ use super::navigation::{answered, call};
 use super::{Checks, Site, clean_up, finish_run, new_page, run_trace, start_run};
 use crate::protocol::connection::{Connection, Gone};
 use crate::protocol::target::EngineTarget;
-use crate::proving_ground::Submission;
 
 /// The task whose pages and oracle judge a Markdown format.
 const MARKDOWN_TASK: &str = "extraction/7";
@@ -79,10 +77,7 @@ fn task_pages(site: &Site, task: &str, checks: &mut Checks) -> Option<(String, V
     );
     let index = index?;
     let paths = checks
-        .read(
-            "the task's start page is served",
-            site.proving_ground.page(&index),
-        )?
+        .read("the task's start page is served", site.page_body(&index))?
         .split("href=\"")
         .skip(1)
         .filter_map(|link| link.split('"').next())
@@ -95,6 +90,14 @@ fn task_pages(site: &Site, task: &str, checks: &mut Checks) -> Option<(String, V
 fn origin_of(url: &str) -> &str {
     let host = url.find("://").map_or(0, |at| at + "://".len());
     url[host..].find('/').map_or(url, |at| &url[..host + at])
+}
+
+/// A Run's settings that choose `extractor`, or the default when none.
+fn run_settings(extractor: Option<&str>) -> Value {
+    extractor.map_or_else(
+        || json!({}),
+        |name| json!({ "content": { "extractor": name } }),
+    )
 }
 
 /// Each Markdown page's main content, read through `page.formats` with the
@@ -116,13 +119,7 @@ pub(super) fn markdown_matches_the_oracle(
         "conformance-formats-markdown{}",
         extractor.map(|name| format!("-{name}")).unwrap_or_default()
     );
-    start_run(
-        connection,
-        site,
-        run_id,
-        &extractor::run_settings(extractor),
-        checks,
-    )?;
+    start_run(connection, site, run_id, &run_settings(extractor), checks)?;
     if let Some(page) = new_page(connection, run_id, checks)? {
         let mut records = Vec::new();
         for path in &paths {
@@ -142,13 +139,7 @@ pub(super) fn markdown_matches_the_oracle(
                 records.push(json!({ "id": path, "markdown": markdown }));
             }
         }
-        let task = TaskId::try_from(MARKDOWN_TASK.to_owned())
-            .expect("invariant: the Markdown task's ID is a task ID");
-        let answer = site.proving_ground.judge(&Submission {
-            task: &task,
-            status: "success",
-            records: &records,
-        });
+        let answer = site.judge(MARKDOWN_TASK, "success", &records);
         checks.check(
             format!(
                 "the oracle verifies the Markdown of every page ({:?})",
@@ -264,7 +255,7 @@ pub(super) fn text_rendered_after_load_is_read(
         .and_then(|url| {
             checks.needs(
                 "the Proving ground serves the item's API answer",
-                site.proving_ground.page(&url),
+                site.page_body(&url),
             )
         })
         .and_then(|body| {

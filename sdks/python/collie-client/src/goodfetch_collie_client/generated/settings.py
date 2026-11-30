@@ -677,9 +677,15 @@ class ConnectionGovernorBrowserSettings(TypedDict):
     """
 
     memory_cap: NotRequired[int | None]
-    """The memory, in bytes, of a browser and its processes past which it is recycled; unset by default, when the cap is twice what the browser used once it had opened its first page.
+    """The memory, in bytes, of a browser and its processes past which it is recycled, during warm-up included; unset by default.
 
     `governor.browser.memory_cap`.
+    """
+
+    memory_growth: NotRequired[int | None]
+    """The percent of a browser's warm-up memory past which it is recycled after its warm-up ends: 200; unset turns growth recycling off.
+
+    `governor.browser.memory_growth`.
     """
 
     page_memory_cap: NotRequired[int]
@@ -688,16 +694,28 @@ class ConnectionGovernorBrowserSettings(TypedDict):
     `governor.browser.page_memory_cap`.
     """
 
+    recycle_at_once: NotRequired[int | None]
+    """How many browsers of a Run may drain for memory growth or request count at once: 1 (at least 1); unset means no limit. `memory_cap`, idleness and critical shedding never wait.
+
+    `governor.browser.recycle_at_once`.
+    """
+
     recycle_idle: NotRequired[timedelta]
     """How long a browser may hold no open page before it closes, each of its Sessions keeping its cookies and storage for the browser that replaces it: 5 minutes.
 
     `governor.browser.recycle_idle`.
     """
 
-    recycle_pages: NotRequired[int]
-    """How many pages a browser opens before it is recycled: 100. Recycled, it opens no new page, closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
+    recycle_pages: NotRequired[int | None]
+    """How many requests a browser serves before it is recycled (at least 1); unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
 
     `governor.browser.recycle_pages`.
+    """
+
+    warm_up_pages: NotRequired[int]
+    """How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32 (at least 1).
+
+    `governor.browser.warm_up_pages`.
     """
 
 
@@ -1304,9 +1322,10 @@ class SessionPageCheckText(TypedDict):
 
 
 class SessionPageCheck(TypedDict):
-    """What `session.page_check` holds (ADR 0092): the Session's login page
-    and its expected page, each optional. Without a login page no page is
-    judged a login page; without an expected page every other page passes.
+    """What `session.page_check` holds (ADR 0092; ADR 0023): the Session's login
+    page and its expected page, each optional, or `off: true` to switch the
+    Page check off (built-in detector included). Without a login page no page
+    is judged a login page; without an expected page every other page passes.
     """
 
     expected_page: NotRequired[SessionPageCheckGlob | SessionPageCheckRegex | SessionPageCheckCSS | SessionPageCheckXpath | SessionPageCheckText | None]
@@ -1315,6 +1334,11 @@ class SessionPageCheck(TypedDict):
     login_page: NotRequired[SessionPageCheckGlob | SessionPageCheckRegex | SessionPageCheckCSS | SessionPageCheckXpath | SessionPageCheckText | None]
     """The page a site shows instead of the expected page once the
     Session's login is lost.
+    """
+
+    off: NotRequired[bool]
+    """Switches the Page check off, built-in detector included (ADR 0023;
+    issue 3107). Cannot be combined with `login_page` or `expected_page`.
     """
 
 
@@ -1481,7 +1505,7 @@ class ConnectionSessionSettings(TypedDict):
     """
 
     page_check: NotRequired[SessionPageCheck | None]
-    """The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`.
+    """The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text; or `{ off: true }` to switch the Page check off, built-in detector included. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. With `{ off: true }`, no Page check runs, pages are delivered unchecked, `session.page_check` is listed in `weakened`, and a crawl's Verdict is `needs_review` with a reason naming this key. Set at a Run, a connection or a Session's own `settings`.
 
     `session.page_check`.
     """
@@ -2273,9 +2297,15 @@ class RunGovernorBrowserSettings(TypedDict):
     """
 
     memory_cap: NotRequired[int | None]
-    """The memory, in bytes, of a browser and its processes past which it is recycled; unset by default, when the cap is twice what the browser used once it had opened its first page.
+    """The memory, in bytes, of a browser and its processes past which it is recycled, during warm-up included; unset by default.
 
     `governor.browser.memory_cap`.
+    """
+
+    memory_growth: NotRequired[int | None]
+    """The percent of a browser's warm-up memory past which it is recycled after its warm-up ends: 200; unset turns growth recycling off.
+
+    `governor.browser.memory_growth`.
     """
 
     page_memory_cap: NotRequired[int]
@@ -2284,16 +2314,28 @@ class RunGovernorBrowserSettings(TypedDict):
     `governor.browser.page_memory_cap`.
     """
 
+    recycle_at_once: NotRequired[int | None]
+    """How many browsers of a Run may drain for memory growth or request count at once: 1 (at least 1); unset means no limit. `memory_cap`, idleness and critical shedding never wait.
+
+    `governor.browser.recycle_at_once`.
+    """
+
     recycle_idle: NotRequired[timedelta]
     """How long a browser may hold no open page before it closes, each of its Sessions keeping its cookies and storage for the browser that replaces it: 5 minutes.
 
     `governor.browser.recycle_idle`.
     """
 
-    recycle_pages: NotRequired[int]
-    """How many pages a browser opens before it is recycled: 100. Recycled, it opens no new page, closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
+    recycle_pages: NotRequired[int | None]
+    """How many requests a browser serves before it is recycled (at least 1); unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
 
     `governor.browser.recycle_pages`.
+    """
+
+    warm_up_pages: NotRequired[int]
+    """How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32 (at least 1).
+
+    `governor.browser.warm_up_pages`.
     """
 
 
@@ -2721,7 +2763,7 @@ class RunSessionSettings(TypedDict):
     """
 
     page_check: NotRequired[SessionPageCheck | None]
-    """The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`.
+    """The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text; or `{ off: true }` to switch the Page check off, built-in detector included. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. With `{ off: true }`, no Page check runs, pages are delivered unchecked, `session.page_check` is listed in `weakened`, and a crawl's Verdict is `needs_review` with a reason naming this key. Set at a Run, a connection or a Session's own `settings`.
 
     `session.page_check`.
     """
@@ -3307,7 +3349,7 @@ class SessionSessionSettings(TypedDict):
     """
 
     page_check: NotRequired[SessionPageCheck | None]
-    """The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`.
+    """The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text; or `{ off: true }` to switch the Page check off, built-in detector included. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. With `{ off: true }`, no Page check runs, pages are delivered unchecked, `session.page_check` is listed in `weakened`, and a crawl's Verdict is `needs_review` with a reason naming this key. Set at a Run, a connection or a Session's own `settings`.
 
     `session.page_check`.
     """

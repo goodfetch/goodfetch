@@ -7,9 +7,9 @@ use serde_json::{Value, json};
 
 use super::{FieldFind, FieldLocator, FieldTransform, ListField, PageField, RowsField, ValueField};
 
-/// The readers serde derives, which `decode`'s read as on every object the
-/// schema allows. Each enum bears the name of the type it stands for, which
-/// serde writes in its errors.
+/// The readers serde derives, which `PageField` and `FieldLocator` read as
+/// on every object the schema allows. Each enum bears the name of the type
+/// it stands for, which serde writes in its errors.
 mod derived {
     use serde::Deserialize;
 
@@ -118,7 +118,8 @@ fn a_declaration_that_is_none_of_the_three_is_refused(#[case] declared: Value) {
 
 /// What a read of a field gave: the field, or its error's words without
 /// where in the text it is, which differs as the derived enum reads its
-/// copy and `decode` the text (the engine's errors name no position).
+/// copy and the hand-written reader the text (the engine's errors name no
+/// position).
 fn outcome<T, E: std::fmt::Display>(read: Result<T, E>) -> Result<T, String> {
     read.map_err(|error| {
         let words = error.to_string();
@@ -321,7 +322,7 @@ fn each_locator_kind_reads_back_as_written() {
         },
     ] {
         // A kind added to `FieldLocator` fails to compile here until it is
-        // listed above, and its read in `decode` is tested with it.
+        // listed above, and its `Deserialize` impl is tested with it.
         match &locator {
             FieldLocator::Css { .. } | FieldLocator::Xpath { .. } => {}
         }

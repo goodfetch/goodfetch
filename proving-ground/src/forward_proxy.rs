@@ -405,12 +405,7 @@ async fn relay(
         return;
     };
     let observations = &context.observations;
-    let connection = observations.connection_record().accepted(
-        observations.stamp(),
-        proxy.name,
-        source,
-        listening,
-    );
+    let connection = observations.record_accepted(proxy.name, source, listening);
     match tls {
         None => relay_head(client, connection, proxy, context).await,
         Some(acceptor) => {
@@ -472,18 +467,11 @@ async fn relay_head(
             .await;
         }
         Err(refused) => {
-            let record = observations.connection_record();
             let outcome = refused.outcome;
-            let relay = record.relay(
-                observations.stamp(),
-                request,
-                refused.destination,
-                None,
-                outcome,
-            );
+            let relay = observations.record_relay(request, refused.destination, None, outcome);
             let answer = refused.answer;
             let sent = client.write_all(&answer).await.map_or(0, |()| answer.len());
-            record.ended(relay, outcome, carried(head.read, sent, (0, 0)));
+            observations.record_relay_ended(relay, outcome, carried(head.read, sent, (0, 0)));
         }
     }
 }
@@ -617,19 +605,12 @@ async fn carry(
         return;
     };
     let observations = &context.observations;
-    let record = observations.connection_record();
-    let relay = record.relay(
-        observations.stamp(),
-        request,
-        Some(address),
-        Some(side),
-        Outcome::Relayed,
-    );
+    let relay = observations.record_relay(request, Some(address), Some(side), Outcome::Relayed);
     let Ok(mut upstream) = socket.connect(address).await else {
         let answer = failure("502 Bad Gateway", "connection_refused");
         let sent = client.write_all(&answer).await.map_or(0, |()| answer.len());
         let bytes = carried(head.read, sent, (0, 0));
-        record.ended(relay, Outcome::ConnectionRefused, bytes);
+        observations.record_relay_ended(relay, Outcome::ConnectionRefused, bytes);
         return;
     };
     let tunnel = destination.path.is_none();
@@ -656,7 +637,7 @@ async fn carry(
         Err(_) => (0, 0),
     };
     let bytes = carried(head.read, established.len(), copied);
-    record.ended(relay, Outcome::Relayed, bytes);
+    observations.record_relay_ended(relay, Outcome::Relayed, bytes);
 }
 
 /// Reads the site's answer on `upstream`, up to [`ANSWER_LIMIT`], ends

@@ -5,11 +5,13 @@
 //! `governor.browser.contexts_per_process`, or in a browser launched for
 //! it; one of a per-process Fingerprint method gets a browser of its own.
 //!
-//! A browser is recycled after `governor.browser.recycle_pages` pages, past
-//! its memory cap (`governor.browser.memory_cap`, else twice what it used
-//! once its first page had run), or once it held no open page for
+//! A browser is recycled past `governor.browser.memory_cap` at any time,
+//! after `governor.browser.recycle_pages` requests when set, past
+//! `governor.browser.memory_growth` percent of its warm-up size once it has
+//! served `governor.browser.warm_up_pages` requests since its open pages last
+//! reached a new high-water mark, or once it held no open page for
 //! `governor.browser.recycle_idle`, the time a Session spends seated in it
-//! or opening a page there not counted. Recycled, it opens no new program
+//! or opening a page there not counted (ADRs 0040, 0143). Recycled, it opens no new program
 //! page: each of its Sessions takes its next page in another browser, launched for it
 //! when none has room, carrying its cookies and `localStorage` there (ADR
 //! 0040: a Session is not its browser); the pages a Session left behind
@@ -43,7 +45,6 @@ use std::time::Duration;
 
 use crate::sync::{Mutex as SyncMutex, MutexGuard};
 
-use goodfetch_counted_work::Row;
 use goodfetch_engine::CALLER;
 use goodfetch_engine::CallError;
 use goodfetch_engine::browser_cache::{
@@ -52,7 +53,7 @@ use goodfetch_engine::browser_cache::{
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::dns::{Dns, HostMapping, ResolverConfiguration};
-use goodfetch_engine::governor::{BrowserUse, GovernedBrowser, PageHold, footprint_of};
+use goodfetch_engine::governor::{BrowserUse, GovernedBrowser, PageHold};
 use goodfetch_engine::home::Home;
 use goodfetch_engine::host_name;
 use goodfetch_engine::local_addresses::{self, BlockSizes, LocalAddresses, Rotation, Unavailable};
@@ -226,8 +227,8 @@ struct Pooled {
     window: Window,
     /// The seats in it, by their number.
     seated: BTreeMap<u64, Weak<SeatShared>>,
-    /// How many pages it opened.
-    served: u64,
+    /// Requests served, open-page high-water mark, warm-up and footprint.
+    usage: Use,
     /// Its open pages, by the number of the seat that opened each.
     open: BTreeMap<u64, usize>,
     /// How many of its pages are held.
@@ -239,8 +240,6 @@ struct Pooled {
     /// How many Sessions are being seated in it or opening a page there,
     /// which keeps it from being idle or closing.
     opening: usize,
-    /// What it used once its first page had run.
-    warm_up: Option<u64>,
     /// Where it is in its life.
     stage: Stage,
     /// Counts each time it went from no open or opening page to one, so an
@@ -336,6 +335,7 @@ impl Pool {
                 losses,
             }),
         };
+        pool.follow_samples();
         (pool, lost)
     }
 
@@ -651,6 +651,33 @@ impl Pool {
         self.seat_of((placement, egress, emulation), None, carried, tasks)
     }
 
+    /// A seat for a Session on an engine-managed loopback CDP server (such
+    /// as `lightpanda serve`, issue 1653): never enters Chromium's pool,
+    /// creates its own browser context on that server, and closes its
+    /// connection when the Run ends.
+    pub(crate) fn local_cdp_seat(&self, ws_url: String, tasks: TaskStarter) -> Seat {
+        let browser = Arc::new(BorrowedBrowser::new_local(
+            Arc::clone(&self.shared.run),
+            ws_url,
+        ));
+        lock(&self.shared.browsers)
+            .borrowed
+            .push(Arc::clone(&browser));
+        self.seat_of(
+            (
+                (BrowserPlacement::Shared, Window::Headless),
+                SessionEgress::default(),
+                SessionEmulation::borrowed(),
+            ),
+            Some(BorrowedSeat {
+                browser,
+                context: None,
+            }),
+            Carried::default(),
+            tasks,
+        )
+    }
+
     /// A seat for a Session on the Borrowed browser at `cdp_url`, which
     /// never enters the pool: it is neither recycled, nor counted, nor
     /// closed (ADR 0056). Its tasks are `tasks`', as [`Pool::seat`]'s.
@@ -838,13 +865,12 @@ impl Pool {
                     own: seat.placement.rule() == Placement::OwnProcess,
                     window: seat.window,
                     seated: BTreeMap::new(),
-                    served: 0,
+                    usage: Use::default(),
                     open: BTreeMap::new(),
                     held: 0,
                     persons: 0,
                     governed: None,
                     opening: 0,
-                    warm_up: None,
                     stage: Stage::Serving,
                     busy: 0,
                     waiting: false,
@@ -884,59 +910,28 @@ impl Pool {
         }
     }
 
-    /// Where the browser `number` is once judged: recycled if it was
-    /// already, or if it reached its pages or passed its memory cap,
-    /// measured now; closing once it left the pool.
-    async fn judged(&self, number: u64) -> Stage {
-        let (process, served) = {
-            let browsers = lock(&self.shared.browsers);
-            let Some(pooled) = browsers.list.get(&number) else {
-                return Stage::Closing;
-            };
-            if pooled.stage != Stage::Serving {
-                return pooled.stage;
-            }
-            (pooled.browser.process(), pooled.served)
-        };
-        let footprint = match process {
-            Some(process) if served > 0 => {
-                self.shared
-                    .run
-                    .identity
-                    .metrics()
-                    .counted_work()
-                    .count(Row::PoolWalks);
-                Some(
-                    self.shared
-                        .run
-                        .identity
-                        .owner()
-                        .blocking(move || footprint_of(process))
-                        .await,
-                )
-            }
-            _ => None,
-        };
-        let mut browsers = lock(&self.shared.browsers);
+    /// How many browsers of the Run are currently draining (retiring or closing).
+    fn draining(browsers: &Browsers) -> u64 {
+        u64::try_from(
+            browsers
+                .list
+                .values()
+                .filter(|pooled| pooled.stage != Stage::Serving)
+                .count(),
+        )
+        .unwrap_or(u64::MAX)
+    }
+
+    /// Retires browser `number` for `why`, records its metric and settles it.
+    fn retire(&self, browsers: &mut Browsers, number: u64, why: rules::Recycle) {
         let Some(pooled) = browsers.list.get_mut(&number) else {
-            return Stage::Closing;
-        };
-        if pooled.warm_up.is_none() && served > 0 {
-            pooled.warm_up = footprint;
-        }
-        let browser = Use {
-            served: pooled.served,
-            footprint,
-            warm_up: pooled.warm_up,
-            held: pooled.held > 0,
-        };
-        let Some(why) = rules::recycle(&browser, &self.shared.limits) else {
-            return pooled.stage;
+            return;
         };
         tracing::info!(
             browser = number,
             ?why,
-            ?footprint,
+            footprint = ?pooled.usage.footprint(),
+            warm_up = ?pooled.usage.warm_up(),
             "a browser of the Run is recycled"
         );
         self.shared
@@ -945,8 +940,100 @@ impl Pool {
             .metrics()
             .browser_recycled(why.as_str());
         pooled.stage = Stage::Retiring;
-        // The asker's `Opening` keeps it from closing here.
-        self.settle(&mut browsers, number);
+        self.settle(browsers, number);
+    }
+
+    /// Judges `recycle_pages` alone for browser `number`, with no memory read,
+    /// returning `true` if the browser moved to [`Stage::Retiring`].
+    fn judge_pages(&self, browsers: &mut Browsers, number: u64) -> bool {
+        let draining = Self::draining(browsers);
+        let Some(pooled) = browsers.list.get(&number) else {
+            return false;
+        };
+        if pooled.stage != Stage::Serving {
+            return false;
+        }
+        let Some(why) = rules::recycle_pages(
+            &pooled.usage,
+            pooled.held > 0,
+            draining,
+            &self.shared.limits,
+        ) else {
+            return false;
+        };
+        self.retire(browsers, number, why);
+        true
+    }
+
+    /// Judges each serving browser's memory on every governor sample, using
+    /// the governor's last measure per browser with no process walk of its own
+    /// (ADRs 0040, 0143).
+    fn follow_samples(&self) {
+        let pool = self.clone();
+        let mut samples = self.shared.run.governor.share().samples();
+        let stopping = self.shared.run.identity.owner().child_token();
+        self.shared.run.identity.spawn(async move {
+            loop {
+                tokio::select! {
+                    () = stopping.cancelled() => return,
+                    changed = samples.changed() => if changed.is_err() { return },
+                }
+                let _ = *samples.borrow_and_update();
+                pool.judge_on_sample();
+            }
+        });
+    }
+
+    /// Records the governor's latest measured footprint for each serving
+    /// browser that has served at least one request and retires any that now
+    /// meets its recycle rule.
+    fn judge_on_sample(&self) {
+        let mut browsers = lock(&self.shared.browsers);
+        let numbers: Vec<u64> = browsers.list.keys().copied().collect();
+        for number in numbers {
+            let _ = self.judge_in(&mut browsers, number);
+        }
+    }
+
+    /// Where the browser `number` is once judged on its request count and
+    /// the governor's latest measured footprint, with no process walk of its
+    /// own: recycled if it was already, or if it reached its pages, grew past
+    /// its warm-up or passed its memory cap; closing once it left the pool.
+    fn judged(&self, number: u64) -> Stage {
+        let mut browsers = lock(&self.shared.browsers);
+        self.judge_in(&mut browsers, number)
+    }
+
+    /// Evaluates browser `number` under `browsers`, recording the governor's
+    /// latest measured footprint once it has served a request and retiring it
+    /// if its recycle rule triggers.
+    fn judge_in(&self, browsers: &mut Browsers, number: u64) -> Stage {
+        let draining = Self::draining(browsers);
+        let Some(pooled) = browsers.list.get_mut(&number) else {
+            return Stage::Closing;
+        };
+        if pooled.stage != Stage::Serving {
+            return pooled.stage;
+        }
+        if pooled.usage.served() > 0
+            && let Some(footprint) = pooled
+                .governed
+                .as_ref()
+                .and_then(GovernedBrowser::footprint)
+        {
+            pooled
+                .usage
+                .record_footprint(footprint, &self.shared.limits);
+        }
+        let Some(why) = rules::recycle(
+            &pooled.usage,
+            pooled.held > 0,
+            draining,
+            &self.shared.limits,
+        ) else {
+            return pooled.stage;
+        };
+        self.retire(browsers, number, why);
         Stage::Retiring
     }
 
@@ -957,10 +1044,12 @@ impl Pool {
             if pooled.open_pages() == 0 {
                 pooled.busy += 1;
             }
-            pooled.served += 1;
             *pooled.open.entry(seat).or_default() += 1;
+            let open_pages = pooled.open_pages();
+            pooled.usage.record_request(open_pages);
             pooled.report();
         }
+        self.judge_pages(&mut browsers, number);
         InBrowser {
             pool: self.clone(),
             number,
@@ -1918,8 +2007,7 @@ impl SeatShared {
             let Some(opens) = opens.filter(|_| self.borrowed.is_none()) else {
                 return Ok((number, driver, opening));
             };
-            let judged = within_budget(budget.as_deref_mut(), self.pool.judged(number)).await?;
-            if !rules::leaves(opens, judged) {
+            if !rules::leaves(opens, self.pool.judged(number)) {
                 return Ok((number, driver, opening));
             }
             drop(opening);

@@ -152,6 +152,47 @@ impl OnTask {
         self.engine.ask(id, method, &params)
     }
 
+    fn click_locator(&mut self, selector: &str, steps: &Value) -> Value {
+        self.call_locator("locator.click", selector, steps, &json!({}))
+    }
+
+    fn call_locator(
+        &mut self,
+        method: &str,
+        selector: &str,
+        steps: &Value,
+        extra: &Value,
+    ) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut params = json!({
+            "locator": {
+                "page_id": self.page,
+                "selector": selector,
+                "steps": steps,
+            }
+        });
+        if let Some(map) = extra.as_object() {
+            for (key, value) in map {
+                params[key] = value.clone();
+            }
+        }
+        self.engine.ask(id, method, &params)
+    }
+
+    fn evaluate_page(&mut self, function: &str) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.engine.ask(
+            id,
+            "page.evaluate",
+            &json!({
+                "page_id": self.page,
+                "function": function,
+            }),
+        )
+    }
+
     /// Finishes the Run and stops the engine.
     fn finish(mut self) {
         let id = self.next_id;
@@ -191,6 +232,9 @@ fn outcome(proving_ground: &ProvingGround, task: &str, status: ToolStatus) -> Va
 #[case::moved("actionability/18", &[Step::Click("#target")])]
 #[case::ambiguous_until_rerendered("actionability/27", &[Step::Click("#target")])]
 #[case::hover_menu("actionability/29", &[Step::Click("#menu"), Step::Click("#export")])]
+#[case::wrapped_link("actionability/31", &[Step::Click("#target")])]
+#[case::sticky_bar("actionability/32", &[Step::Click("#target")])]
+#[case::covered_centre("actionability/33", &[Step::Click("#target")])]
 fn a_task_done_through_clicks_is_verified_by_the_oracle(
     #[case] task: &str,
     #[case] steps: &[Step],
@@ -334,14 +378,20 @@ fn a_target_still_ambiguous_at_the_deadline_raises_target_not_unique_listing_eve
 /// setting; nothing was carried out on the page.
 /// Covers: story:5-2, error:deadline_exceeded, setting:timeout.action, operation:locator.click
 #[rstest]
-#[case::never_found("actionability/7", "#nothing", "target_attached")]
-#[case::never_enabled("actionability/7", "#target", "target_enabled")]
-#[case::never_uncovered("actionability/8", "#target", "target_receives_events")]
-#[case::swapped_under_the_pointer("actionability/19", "#target", "target_attached")]
+#[case::never_found("actionability/7", "#nothing", "target_attached", None)]
+#[case::never_enabled("actionability/7", "#target", "target_enabled", None)]
+#[case::never_uncovered(
+    "actionability/8",
+    "#target",
+    "target_receives_events",
+    Some("<div id=\"overlay\"></div>")
+)]
+#[case::swapped_under_the_pointer("actionability/19", "#target", "target_attached", None)]
 fn a_target_never_actionable_raises_deadline_exceeded_naming_the_step(
     #[case] task: &str,
     #[case] selector: &'static str,
     #[case] waited_for: &str,
+    #[case] message_contains: Option<&str>,
 ) {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
@@ -374,6 +424,13 @@ fn a_target_never_actionable_raises_deadline_exceeded_naming_the_step(
         ),
         "{clicked} {verdict}"
     );
+    if let Some(expected) = message_contains {
+        let message = clicked["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(expected),
+            "expected error message to name `{expected}`, got: {clicked}"
+        );
+    }
 }
 
 /// How many times the Run's trace records each CDP method.
@@ -442,6 +499,513 @@ fn a_click_with_no_animation_running_checks_and_arms_in_one_round_trip() {
         ),
         (&json!({}), Some(&4), Some(&5), Some(&3), None),
         "{counts:?}"
+    );
+}
+
+/// A composed locator built as `locator('li').filter({ hasText: 'Second' }).nth(0)`
+/// crosses the wire and clicks the matching item on a Proving ground page (#2329).
+/// Covers: operation:locator.click
+#[test]
+fn a_composed_locator_clicks_the_matching_element() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let mut page = OnTask::open(
+        &env,
+        &cache,
+        &proving_ground,
+        "actionability/34",
+        Surface::SdkTypescript,
+        10_000,
+    );
+
+    let clicked = page.click_locator(
+        "li",
+        &json!([
+            { "kind": "filter", "has_text": "Second" },
+            { "kind": "nth", "index": 0 },
+        ]),
+    );
+    let verdict = outcome(&proving_ground, "actionability/34", ToolStatus::Success);
+    page.finish();
+
+    assert_eq!(
+        (&clicked["result"], &verdict["outcome"]),
+        (&json!({}), &json!("verified")),
+        "clicked={clicked} verdict={verdict}"
+    );
+}
+
+/// Composed locator steps (`and`, `or`, `filter` with text/regex/has/visible,
+/// `first`, `last`, negative `nth`, and nested `locator`) resolve in the engine as
+/// ADR 0085 specifies and click the target element (#2329).
+/// Covers: operation:locator.click
+#[rstest]
+#[case::and("li", json!([{ "kind": "and", "locator": { "selector": ".active" } }]))]
+#[case::or_fallback("#missing", json!([{ "kind": "or", "locator": { "selector": "#second-a" } }]))]
+#[case::or_document_order(
+    "#second-b",
+    json!([
+        { "kind": "or", "locator": { "selector": "#second-a" } },
+        { "kind": "first" },
+    ])
+)]
+#[case::filter_has("li", json!([{ "kind": "filter", "has": { "selector": ".badge" } }]))]
+#[case::filter_regex_has_not_text_and_visible(
+    "li",
+    json!([
+        {
+            "kind": "filter",
+            "has_text": { "pattern": "^second", "flags": "i" },
+            "has_not_text": "hidden",
+            "visible": true,
+        },
+        { "kind": "first" },
+    ])
+)]
+#[case::nested_locator_and_last(
+    "#items",
+    json!([
+        { "kind": "locator", "locator": { "selector": "li" } },
+        { "kind": "filter", "has": { "selector": ".badge" } },
+        { "kind": "last" },
+    ])
+)]
+#[case::negative_nth(
+    "li",
+    json!([
+        { "kind": "filter", "has_text": "Second", "visible": true },
+        { "kind": "nth", "index": -2 },
+    ])
+)]
+fn a_composed_locator_chain_resolves_and_clicks_the_target(
+    #[case] selector: &str,
+    #[case] steps: Value,
+) {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let mut page = OnTask::open(
+        &env,
+        &cache,
+        &proving_ground,
+        "actionability/34",
+        Surface::SdkTypescript,
+        10_000,
+    );
+
+    let clicked = page.click_locator(selector, &steps);
+    let verdict = outcome(&proving_ground, "actionability/34", ToolStatus::Success);
+    page.finish();
+
+    assert_eq!(
+        (&clicked["result"], &verdict["outcome"]),
+        (&json!({}), &json!("verified")),
+        "clicked={clicked} verdict={verdict}"
+    );
+}
+
+/// Composed locators work across non-click operations (`locator.evaluate_all`,
+/// `locator.wait_for`, `locator.wait_for_count`), honor `filter.has_not`,
+/// pre-validate malformed nested selectors/regexes even when `current` is empty
+/// or short-circuited, preserve document order across open shadow roots, and
+/// collect `<slot>` text in slot order without unslotted light-DOM text (#2329).
+/// Covers: operation:locator.evaluate_all, operation:locator.wait_for, operation:locator.wait_for_count, operation:locator.click, error:pattern_unsupported
+#[test]
+fn composed_locators_cover_waits_evaluate_all_has_not_validation_and_shadow_dom() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let mut page = OnTask::open(
+        &env,
+        &cache,
+        &proving_ground,
+        "actionability/34",
+        Surface::SdkTypescript,
+        5_000,
+    );
+
+    assert_composed_waits_and_has_not(&mut page);
+    assert_composed_prevalidation_and_regex(&mut page);
+    assert_composed_shadow_dom_order_and_slots(&mut page);
+    page.finish();
+}
+
+fn assert_composed_waits_and_has_not(page: &mut OnTask) {
+    // filter.has_not + locator.evaluate_all excludes #second-a (which has .badge).
+    let has_not = page.call_locator(
+        "locator.evaluate_all",
+        "li",
+        &json!([
+            {
+                "kind": "filter",
+                "has_text": "Second",
+                "visible": true,
+                "has_not": { "selector": ".badge" },
+            }
+        ]),
+        &json!({ "function": "(els) => els.map((el) => el.id)" }),
+    );
+    assert_eq!(has_not["result"]["value"], json!(["second-b"]), "{has_not}");
+
+    // Composed locator.wait_for (visible) and locator.wait_for_count.
+    let waited = page.call_locator(
+        "locator.wait_for",
+        "li",
+        &json!([
+            {
+                "kind": "filter",
+                "has_text": "Second",
+                "has": { "selector": ".badge" },
+            }
+        ]),
+        &json!({ "state": "visible" }),
+    );
+    assert_eq!(waited["result"], json!({}), "{waited}");
+
+    let counted = page.call_locator(
+        "locator.wait_for_count",
+        "li",
+        &json!([{ "kind": "filter", "has_text": "Second", "visible": true }]),
+        &json!({ "count": { "min": 2, "max": 2 } }),
+    );
+    assert_eq!(counted["result"]["count"], json!(2), "{counted}");
+}
+
+fn assert_composed_prevalidation_and_regex(page: &mut OnTask) {
+    // F3: invalid nested CSS fails immediately with invalid_params even when
+    // current is empty or an earlier filter predicate short-circuits.
+    let empty_has_invalid = json!([{ "kind": "filter", "has": { "selector": "div >> span" } }]);
+    let short_circuit_has_not = json!([
+        {
+            "kind": "filter",
+            "has_text": "no-such-text",
+            "has_not": { "selector": "div >> span" },
+        }
+    ]);
+    let empty_nested_invalid =
+        json!([{ "kind": "locator", "locator": { "selector": "div >> span" } }]);
+    for (method, selector, steps, extra) in [
+        ("locator.click", "#absent", &empty_has_invalid, json!({})),
+        (
+            "locator.wait_for",
+            "#absent",
+            &empty_has_invalid,
+            json!({ "state": "detached" }),
+        ),
+        (
+            "locator.evaluate_all",
+            "#absent",
+            &empty_has_invalid,
+            json!({ "function": "(els) => els.length" }),
+        ),
+        (
+            "locator.evaluate_all",
+            "li",
+            &short_circuit_has_not,
+            json!({ "function": "(els) => els.length" }),
+        ),
+        (
+            "locator.evaluate_all",
+            "#absent",
+            &empty_nested_invalid,
+            json!({ "function": "(els) => els.length" }),
+        ),
+    ] {
+        let reply = page.call_locator(method, selector, steps, &extra);
+        assert_eq!(
+            reply["error"]["data"]["code"],
+            json!("invalid_params"),
+            "expected invalid_params for {method} on {selector} {steps}: {reply}"
+        );
+    }
+
+    // F4: ADR 0081 regex syntax & flag enforcement.
+    let lookaround = page.call_locator(
+        "locator.evaluate_all",
+        "li",
+        &json!([{ "kind": "filter", "has_text": { "pattern": "(?=Second)" } }]),
+        &json!({ "function": "(els) => els.length" }),
+    );
+    assert_eq!(
+        lookaround["error"]["data"]["code"],
+        json!("pattern_unsupported"),
+        "{lookaround}"
+    );
+    let sticky = page.call_locator(
+        "locator.evaluate_all",
+        "li",
+        &json!([{ "kind": "filter", "has_text": { "pattern": "Second", "flags": "y" } }]),
+        &json!({ "function": "(els) => els.length" }),
+    );
+    assert_eq!(
+        sticky["error"]["data"]["code"],
+        json!("invalid_params"),
+        "{sticky}"
+    );
+}
+
+fn assert_composed_shadow_dom_order_and_slots(page: &mut OnTask) {
+    // F7 & F8: shadow-DOM document order and <slot> text ordering without unslotted text.
+    let injected = page.evaluate_page(
+        r#"() => {
+            const wrap = document.createElement('div');
+            wrap.id = 'shadow-wrap';
+            const host = document.createElement('div');
+            host.id = 'sh-host';
+            const shadow = host.attachShadow({ mode: 'open' });
+            const inShadow = document.createElement('button');
+            inShadow.id = 'in-shadow';
+            inShadow.textContent = 'Shadow';
+            shadow.appendChild(inShadow);
+            const inLight = document.createElement('button');
+            inLight.id = 'in-light';
+            inLight.textContent = 'Light';
+            wrap.append(host, inLight);
+
+            const slotHost = document.createElement('div');
+            slotHost.id = 'slot-host';
+            const unslotted = document.createElement('span');
+            unslotted.textContent = 'UnslottedSecret';
+            const slotted = document.createElement('span');
+            slotted.slot = 'mid';
+            slotted.textContent = 'Middle';
+            slotHost.append(unslotted, slotted);
+            const slotShadow = slotHost.attachShadow({ mode: 'open' });
+            slotShadow.innerHTML = '<span>Prefix </span><slot name="mid">Fallback</slot><span> Suffix</span>';
+
+            document.body.append(wrap, slotHost);
+            return true;
+        }"#,
+    );
+    assert_eq!(injected["result"]["value"], json!(true), "{injected}");
+
+    let order = page.call_locator(
+        "locator.evaluate_all",
+        "#shadow-wrap",
+        &json!([{ "kind": "locator", "locator": { "selector": "button" } }]),
+        &json!({ "function": "(els) => els.map((el) => el.id)" }),
+    );
+    assert_eq!(
+        order["result"]["value"],
+        json!(["in-shadow", "in-light"]),
+        "{order}"
+    );
+
+    let first_direct = page.call_locator(
+        "locator.evaluate_all",
+        "#shadow-wrap button, #in-shadow",
+        &json!([{ "kind": "first" }]),
+        &json!({ "function": "(els) => els.map((el) => el.id)" }),
+    );
+    let first_via_or = page.call_locator(
+        "locator.evaluate_all",
+        "#absent",
+        &json!([
+            { "kind": "or", "locator": { "selector": "#shadow-wrap button, #in-shadow" } },
+            { "kind": "first" },
+        ]),
+        &json!({ "function": "(els) => els.map((el) => el.id)" }),
+    );
+    assert_eq!(
+        (
+            &first_direct["result"]["value"],
+            &first_via_or["result"]["value"]
+        ),
+        (&json!(["in-shadow"]), &json!(["in-shadow"])),
+        "direct={first_direct} or={first_via_or}"
+    );
+
+    let slot_ordered = page.call_locator(
+        "locator.evaluate_all",
+        "#slot-host",
+        &json!([{ "kind": "filter", "has_text": "Prefix Middle Suffix" }]),
+        &json!({ "function": "(els) => els.map((el) => el.id)" }),
+    );
+    assert_eq!(
+        slot_ordered["result"]["value"],
+        json!(["slot-host"]),
+        "{slot_ordered}"
+    );
+    let slot_unslotted = page.call_locator(
+        "locator.evaluate_all",
+        "#slot-host",
+        &json!([{ "kind": "filter", "has_text": "UnslottedSecret" }]),
+        &json!({ "function": "(els) => els.map((el) => el.id)" }),
+    );
+    assert_eq!(
+        slot_unslotted["result"]["value"],
+        json!([]),
+        "{slot_unslotted}"
+    );
+    let slot_fallback = page.call_locator(
+        "locator.evaluate_all",
+        "#slot-host",
+        &json!([{ "kind": "filter", "has_text": "Fallback" }]),
+        &json!({ "function": "(els) => els.map((el) => el.id)" }),
+    );
+    assert_eq!(
+        slot_fallback["result"]["value"],
+        json!([]),
+        "{slot_fallback}"
+    );
+}
+
+/// A composed locator chain that still matches two elements at the deadline
+/// raises `target_not_unique`, rendering the composed locator and each match's
+/// `.nth(i)` locator in the caller's surface form (#2329).
+/// Covers: error:target_not_unique, operation:locator.click
+#[rstest]
+#[case::or_typescript(
+    Surface::SdkTypescript,
+    "#second-a",
+    json!([{ "kind": "or", "locator": { "selector": "#second-b" } }]),
+    "page.locator('#second-a').or(page.locator('#second-b'))",
+    [
+        "page.locator('#second-a').or(page.locator('#second-b')).nth(0)",
+        "page.locator('#second-a').or(page.locator('#second-b')).nth(1)",
+    ]
+)]
+#[case::or_python(
+    Surface::SdkPython,
+    "#second-a",
+    json!([{ "kind": "or", "locator": { "selector": "#second-b" } }]),
+    "page.locator(\"#second-a\").or_(page.locator(\"#second-b\"))",
+    [
+        "page.locator(\"#second-a\").or_(page.locator(\"#second-b\")).nth(0)",
+        "page.locator(\"#second-a\").or_(page.locator(\"#second-b\")).nth(1)",
+    ]
+)]
+#[case::filter_typescript(
+    Surface::SdkTypescript,
+    "li",
+    json!([{ "kind": "filter", "has_text": "Second", "visible": true }]),
+    "page.locator('li').filter({ hasText: 'Second', visible: true })",
+    [
+        "page.locator('li').filter({ hasText: 'Second', visible: true }).nth(0)",
+        "page.locator('li').filter({ hasText: 'Second', visible: true }).nth(1)",
+    ]
+)]
+#[case::filter_python(
+    Surface::SdkPython,
+    "li",
+    json!([{ "kind": "filter", "has_text": "Second", "visible": true }]),
+    "page.locator(\"li\").filter(has_text=\"Second\", visible=True)",
+    [
+        "page.locator(\"li\").filter(has_text=\"Second\", visible=True).nth(0)",
+        "page.locator(\"li\").filter(has_text=\"Second\", visible=True).nth(1)",
+    ]
+)]
+fn a_composed_locator_matching_two_elements_raises_target_not_unique(
+    #[case] surface: Surface,
+    #[case] selector: &str,
+    #[case] steps: Value,
+    #[case] expected_target: &str,
+    #[case] expected_locators: [&str; 2],
+) {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let mut page = OnTask::open(
+        &env,
+        &cache,
+        &proving_ground,
+        "actionability/34",
+        surface,
+        500,
+    );
+
+    let clicked = page.click_locator(selector, &steps);
+    page.finish();
+
+    let details: TargetNotUniqueDetails = serde_json::from_value(clicked["error"]["data"].clone())
+        .unwrap_or_else(|error| panic!("{error}: {clicked}"));
+    assert_eq!(
+        (
+            &clicked["error"]["data"]["code"],
+            details.target.as_str(),
+            details
+                .matches
+                .iter()
+                .map(|found| found.locator.as_str())
+                .collect::<Vec<_>>(),
+            details.matches.len(),
+        ),
+        (
+            &json!("target_not_unique"),
+            expected_target,
+            expected_locators.to_vec(),
+            2,
+        ),
+        "{clicked}"
+    );
+}
+
+/// A composed locator resolves in one page evaluation per check: the counted
+/// CDP commands of a composed click match a plain locator click's (#2329).
+/// Covers: operation:locator.click
+#[test]
+fn a_composed_locator_click_sends_the_same_cdp_commands_as_a_plain_locator() {
+    let run_click = |composed: bool| -> BTreeMap<String, usize> {
+        let env = TestEnv::new();
+        let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+        let cache = browser_cache(&env).unwrap();
+        let mut settings = Map::new();
+        settings.insert("live_view".to_owned(), json!({ "hiding": "off" }));
+        settings.insert("consent".to_owned(), json!({ "handling": "detect" }));
+        settings.insert(
+            "session".to_owned(),
+            json!({ "page_check": { "login_page": { "kind": "glob", "pattern": "**/login" } } }),
+        );
+        settings.insert("browser".to_owned(), json!({ "cdp_command_log": true }));
+        let mut page = OnTask::open_with(
+            &env,
+            &cache,
+            &proving_ground,
+            "actionability/34",
+            Surface::SdkTypescript,
+            10_000,
+            &settings,
+        );
+        let clicked = if composed {
+            page.click_locator(
+                "li",
+                &json!([
+                    {
+                        "kind": "filter",
+                        "has_text": "Second",
+                        "has": { "selector": ".badge" },
+                        "visible": true,
+                    },
+                    { "kind": "and", "locator": { "selector": ".active" } },
+                    { "kind": "nth", "index": 0 },
+                ]),
+            )
+        } else {
+            page.act(Step::Click("#second-a"))
+        };
+        assert_eq!(clicked["result"], json!({}), "{clicked}");
+        page.finish();
+        traced_counts(&env)
+    };
+
+    let plain = run_click(false);
+    let composed = run_click(true);
+
+    assert_eq!(
+        (
+            composed.get("Page.createIsolatedWorld"),
+            composed.get("Runtime.callFunctionOn"),
+            composed.get("Input.dispatchMouseEvent"),
+            composed.get("Runtime.enable"),
+        ),
+        (
+            plain.get("Page.createIsolatedWorld"),
+            plain.get("Runtime.callFunctionOn"),
+            plain.get("Input.dispatchMouseEvent"),
+            plain.get("Runtime.enable"),
+        ),
+        "plain={plain:?} composed={composed:?}"
     );
 }
 

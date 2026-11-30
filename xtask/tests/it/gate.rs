@@ -547,16 +547,16 @@ const SHUFFLED: [&str; 4] = [
 #[case::ci_visual("ci/visual/run.sh", &["visual"], false)]
 #[case::ci_container(
     "ci/container.sh",
-    &["counts", "cross-compile", "linux", "perf", "visual", "windows"],
+    &["counts", "cross-compile", "linux", "perf", "visual"],
     false
 )]
 #[case::ci_msrv("ci/msrv.sh", &["msrv"], false)]
 #[case::ci_miri("ci/miri.toml", &["miri"], false)]
 #[case::ci_loom("ci/loom.toml", &["loom"], false)]
-#[case::ci_windows("ci/windows.sh", &["windows"], false)]
-#[case::ci_windows_image("ci/windows/Containerfile", &["cross-compile", "windows"], false)]
-#[case::ci_windows_skips("ci/windows/skips.toml", &["cross-compile", "windows"], false)]
-#[case::ci_windows_xwin_env("ci/windows/xwin-env.sh", &["cross-compile", "windows"], false)]
+#[case::ci_windows("ci/windows.sh", &[], false)]
+#[case::ci_windows_image("ci/windows/Containerfile", &["cross-compile"], false)]
+#[case::ci_windows_skips("ci/windows/skips.toml", &["cross-compile"], false)]
+#[case::ci_windows_xwin_env("ci/windows/xwin-env.sh", &["cross-compile"], false)]
 fn a_gate_input_the_map_names_reaches_only_the_steps_that_read_it(
     #[case] path: &str,
     #[case] steps: &[&str],
@@ -621,7 +621,6 @@ fn a_ci_file_a_test_names_reaches_that_tests_member() {
         "miri",
         "loom",
         "simulation",
-        "windows",
         "tlc",
         "visual",
         "kennel",
@@ -1449,7 +1448,7 @@ const HOSTED_OWNED_FULL: [&str; 8] = [
 /// Linux runner and `ci/linux.sh` skips on the Linux gate host, and the
 /// steps no 4-vCPU hosted job finishes within ADR 0061's 30-minute cap
 /// (#3382), and the Simulation, built under a cfg of its own (issue 359).
-const RUN_BY_THE_FULL_GATE: [&str; 18] = [
+const RUN_BY_THE_FULL_GATE: [&str; 17] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -1463,7 +1462,6 @@ const RUN_BY_THE_FULL_GATE: [&str; 18] = [
     "miri",
     "loom",
     "simulation",
-    "windows",
     "feature-combinations",
     "semver-checks",
     "deslop-please",
@@ -2891,7 +2889,6 @@ fn a_red_stress_run_leaves_its_clean_members_their_passes_and_the_fix_reruns_wha
         "miri",
         "loom",
         "simulation",
-        "windows",
     ] {
         assert_eq!(action(&second, step).0, "reuse", "{step}: {:?}", second.why);
     }

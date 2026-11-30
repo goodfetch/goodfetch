@@ -308,7 +308,11 @@ pub(super) fn resolve_key(
 pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCode> {
     let root = environment.root.as_path();
     match command {
-        Command::Steps { form } => output::line(steps::render(form).trim_end()),
+        Command::Steps { form } => {
+            let version = crate::product_version::read(root)
+                .unwrap_or_else(|_| steps::PRE_RELEASE_ZERO.to_owned());
+            output::line(steps::render_for_version(form, &version).trim_end());
+        }
         Command::Plan(arguments) => plan_run(environment, &arguments)?,
         Command::Record(arguments) => record::run(arguments, environment)?,
         Command::Verify {

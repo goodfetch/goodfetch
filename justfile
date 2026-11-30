@@ -1544,6 +1544,7 @@ release:
     rm -f target/skipped.txt
     trap '"$just" _skips-report' EXIT
     "$just" lint
+    "$just" semver-checks
     "$just" test quick
     "$just" test release
     "$just" features-audit

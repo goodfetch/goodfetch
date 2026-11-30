@@ -43,7 +43,7 @@ fn listed(workspace: &Workspace, form: &str) -> Vec<Listed> {
 /// runs the exercise audit after its suite. No full form runs the Quick
 /// suite, whose every test the Pre-merge suite runs (ADR 0135's amendment of
 /// 2026-11-22).
-const ALL_HOST_CALLS: [&str; 20] = [
+const ALL_HOST_CALLS: [&str; 19] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -53,7 +53,6 @@ const ALL_HOST_CALLS: [&str; 20] = [
     "cross-compile",
     "lint",
     "feature-combinations",
-    "semver-checks",
     "deslop-please",
     "fuzz-check",
     "proofs",
@@ -67,7 +66,7 @@ const ALL_HOST_CALLS: [&str; 20] = [
 ];
 
 /// The calls `just pre-merge` alone makes on the host, in their order.
-const CHANGED_HOST_CALLS: [&str; 20] = [
+const CHANGED_HOST_CALLS: [&str; 19] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -77,7 +76,6 @@ const CHANGED_HOST_CALLS: [&str; 20] = [
     "cross-compile",
     "lint",
     "feature-combinations",
-    "semver-checks",
     "deslop-please",
     "fuzz-check",
     "proofs",
@@ -91,9 +89,8 @@ const CHANGED_HOST_CALLS: [&str; 20] = [
 ];
 
 /// The calls of the steps the full gate and `just pre-merge` alone run beside
-/// the host's, TLC's with `all` in the full gate, without it alone, and the
-/// Windows step's, which runs once they and the host's have ended.
-const BESIDE_CALLS: [&str; 10] = [
+/// the host's, TLC's with `all` in the full gate, without it alone.
+const BESIDE_CALLS: [&str; 9] = [
     "perf",
     "counted-rows",
     "linux",
@@ -103,11 +100,10 @@ const BESIDE_CALLS: [&str; 10] = [
     "miri",
     "loom",
     "simulation",
-    "windows",
 ];
 
-/// The full gate's calls beside the host's and after them, sorted.
-const ALL_BESIDE_CALLS: [&str; 9] = [
+/// The full gate's calls beside the host's, sorted.
+const ALL_BESIDE_CALLS: [&str; 8] = [
     "_tlc all",
     "counted-rows",
     "linux",
@@ -116,7 +112,6 @@ const ALL_BESIDE_CALLS: [&str; 9] = [
     "perf",
     "simulation",
     "visual",
-    "windows",
 ];
 
 /// The calls `just pre-merge quick` makes, in their order: last, xtask's
@@ -456,7 +451,6 @@ fn without_all_the_suites_run_over_what_changed() {
             "perf",
             "simulation",
             "visual",
-            "windows"
         ]
     );
     assert_eq!(
@@ -699,7 +693,7 @@ fn a_red_check_leaves_every_other_check_of_the_quick_and_docs_forms_running(
 
 /// The steps a full gate records, in the order it records them: the host's
 /// as each ends, then the steps beside once it has waited for them.
-const RECORDED_STEPS: [&str; 28] = [
+const RECORDED_STEPS: [&str; 26] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -709,7 +703,6 @@ const RECORDED_STEPS: [&str; 28] = [
     "cross-compile",
     "lint",
     "feature-combinations",
-    "semver-checks",
     "deslop-please",
     "fuzz-check",
     "proofs",
@@ -727,13 +720,12 @@ const RECORDED_STEPS: [&str; 28] = [
     "miri",
     "loom",
     "simulation",
-    "windows",
 ];
 
 /// A full gate's calls on the host when its Pre-merge suite's tests fail
 /// outright: a green gate's, without the exercise audit, which runs only
 /// after green tests or after nextest's tests alone failed (status 100).
-const HOST_CALLS_WITHOUT_THE_AUDIT: [&str; 19] = [
+const HOST_CALLS_WITHOUT_THE_AUDIT: [&str; 18] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -743,7 +735,6 @@ const HOST_CALLS_WITHOUT_THE_AUDIT: [&str; 19] = [
     "cross-compile",
     "lint",
     "feature-combinations",
-    "semver-checks",
     "deslop-please",
     "fuzz-check",
     "proofs",
@@ -805,7 +796,6 @@ fn one_red_step_leaves_every_other_step_of_the_full_gate_running_and_recorded(
 #[case::miri("miri", "miri")]
 #[case::loom("loom", "loom")]
 #[case::simulation("simulation", "simulation")]
-#[case::windows("windows", "windows")]
 fn a_red_step_beside_the_hosts_leaves_every_other_step_of_the_full_gate_running_and_recorded(
     #[case] call: &str,
     #[case] step: &str,
@@ -1010,7 +1000,7 @@ fn on_the_host(run: Run) -> Vec<String> {
 #[case::no_members_for_a_part(
     "pre-merge.action=run\npre-merge.members=-\n",
     "pre-merge.action=part\n",
-    16,
+    15,
     "`pre-merge.members=`"
 )]
 #[case::no_reason_for_a_reuse(
@@ -1022,10 +1012,10 @@ fn on_the_host(run: Run) -> Vec<String> {
 #[case::no_members_for_a_part_of_the_stress_run(
     "stress.action=run\nstress.members=-\n",
     "stress.action=part\n",
-    18,
+    17,
     "`stress.members=`"
 )]
-#[case::no_action_for_a_step_beside("perf.action=run\n", "", 16, "`perf.action=`")]
+#[case::no_action_for_a_step_beside("perf.action=run\n", "", 15, "`perf.action=`")]
 fn a_plan_without_a_key_or_with_it_twice_ends_the_gate_at_the_step_that_needs_it(
     #[case] from: &str,
     #[case] to: &str,
@@ -1156,34 +1146,21 @@ fn a_step_of_a_kind_the_script_does_not_know_fails_the_gate_without_running() {
     );
 }
 
-/// The Windows step starts only once every other step of the full gate has
-/// ended and been recorded, the steps beside the host's with them, so its
-/// tests under Wine start their Proving grounds on a host nothing else loads
-/// (#3780). `perf` ends only once the host's last step has.
+/// Local Wine execution (`windows`) is retired (`D6`, spec `#4187` / `#4210`),
+/// and `semver-checks` is excluded from local `T1`–`T3` forms at `0.0.0` (`D7`).
 #[test]
 fn the_windows_step_starts_once_every_other_step_has_ended_and_been_recorded() {
     let workspace = Workspace::from_fixture("empty");
     let stand_in = stand_in_just(&workspace);
     std::fs::write(stand_in.join("plan"), no_earlier_run(&workspace, "planned")).unwrap();
-    std::fs::write(stand_in.join("slow"), "perf").unwrap();
-    std::fs::write(stand_in.join("awaiting"), "Gate step kennel: ended at").unwrap();
 
     let run = pre_merge(&workspace, &stand_in, &["all"]);
 
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     let calls = std::fs::read_to_string(stand_in.join("calls")).unwrap();
-    let after_windows: Vec<&str> = calls
-        .lines()
-        .skip_while(|call| *call != "windows")
-        .collect();
-    assert_eq!(
-        after_windows,
-        [
-            "windows",
-            "_gate-record merge planned windows pass",
-            "_gate-ingest-results all pass",
-            "_skips-report"
-        ],
+    assert!(!calls.lines().any(|call| call == "windows"), "{calls}");
+    assert!(
+        !calls.lines().any(|call| call == "semver-checks"),
         "{calls}"
     );
 }

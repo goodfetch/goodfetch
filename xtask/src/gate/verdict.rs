@@ -55,12 +55,14 @@ pub(super) fn verify(
             root,
             &["rev-parse", "--verify", &format!("{head}^{{tree}}")],
         )?;
+        let product_version = crate::product_version::read(root)
+            .unwrap_or_else(|_| steps::PRE_RELEASE_ZERO.to_owned());
         let mut earlier = Earlier::new(root, records, key);
         for step in Step::ALL.into_iter().filter(|step| {
-            steps::runs_in(*step, form)
-                && step
-                    .covered_by()
-                    .is_none_or(|covering| !steps::runs_in(covering, form))
+            steps::runs_in_version(*step, form, &product_version)
+                && step.covered_by().is_none_or(|covering| {
+                    !steps::runs_in_version(covering, form, &product_version)
+                })
         }) {
             let units: Vec<Option<&str>> = if step.per_member() {
                 members.iter().map(String::as_str).map(Some).collect()

@@ -125,7 +125,7 @@ went_red() {
 ran_test_step=0
 mark_test_step() {
   case $1 in
-    quick | pre-merge | stress | linux | visual | features-tests | kennel | windows | simulation)
+    quick | pre-merge | stress | linux | visual | features-tests | kennel | simulation)
       ran_test_step=1
       ;;
   esac

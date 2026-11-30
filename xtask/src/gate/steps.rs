@@ -36,7 +36,6 @@ pub(crate) enum Step {
     /// under `--cfg tokio_unstable`, so no suite's tests hold them (issue
     /// 359).
     Simulation,
-    Windows,
     /// Early cross-compile guard (ADR 0135; spec #4185, issue 4195): compiles
     /// every workspace test binary (`tests/it/` included) without running
     /// tests, checks benchmark targets, and runs `cargo check` for Windows and
@@ -119,8 +118,10 @@ pub(crate) enum Reach {
 impl Step {
     /// Every step, in strict ordered stage sequence (`pre-filter` ->
     /// `cross-compile` -> `quick-and-lint` -> `t2-integration`; spec #4186,
-    /// #4202).
-    pub(crate) const ALL: [Self; 30] = [
+    /// #4202). Local Wine execution (`Windows`) was retired in spec #4187 /
+    /// #4210 (`D6`) in favor of early Windows cross-compile (`CrossCompile`)
+    /// plus native Windows `Release suite` certification.
+    pub(crate) const ALL: [Self; 29] = [
         // Stage 1: pre-filter
         Self::Dco,
         Self::CommitMessages,
@@ -154,7 +155,6 @@ impl Step {
         Self::PreMerge,
         Self::Stress,
         Self::Kennel,
-        Self::Windows,
     ];
 
     /// The ordered gate stage this step belongs to (#4202).
@@ -188,8 +188,7 @@ impl Step {
             | Self::Simulation
             | Self::PreMerge
             | Self::Stress
-            | Self::Kennel
-            | Self::Windows => Stage::T2Integration,
+            | Self::Kennel => Stage::T2Integration,
         }
     }
 
@@ -223,7 +222,6 @@ impl Step {
             Self::Miri => "miri",
             Self::Loom => "loom",
             Self::Simulation => "simulation",
-            Self::Windows => "windows",
             Self::Kennel => "kennel",
             Self::CodegenTests => "codegen-tests",
         }
@@ -262,12 +260,9 @@ impl Step {
             Self::Visual => Reach::Job(Job::Visual),
             Self::Tlc => Reach::Job(Job::Tlc),
             Self::Kennel => Reach::Job(Job::Kennel),
-            Self::CrossCompile
-            | Self::Msrv
-            | Self::Miri
-            | Self::Loom
-            | Self::Simulation
-            | Self::Windows => Reach::Crates,
+            Self::CrossCompile | Self::Msrv | Self::Miri | Self::Loom | Self::Simulation => {
+                Reach::Crates
+            }
             Self::Quick | Self::PreMerge | Self::Stress => Reach::Members,
         }
     }
@@ -325,12 +320,11 @@ impl Step {
     }
 
     /// Whether the step runs once every other step of its form has ended,
-    /// those beside the host's with them, so no other step of the gate loads
-    /// the host while it runs: the Windows build, whose tests under Wine
-    /// miss their start deadline beside the other steps ([`Self::beside`],
-    /// #3780). It is the form's last entry.
+    /// those beside the host's with them. Empty since local Wine execution
+    /// (`Windows`) was retired in spec `#4187` / `#4210` (`D6`).
     pub(crate) const fn after(self) -> bool {
-        matches!(self, Self::Windows)
+        let _ = self;
+        false
     }
 
     /// The step whose units hold this one's, member by member: the Pre-merge
@@ -468,7 +462,6 @@ impl Owner {
                 step,
                 Step::CrossCompile
                     | Step::Linux
-                    | Step::Windows
                     | Step::Tlc
                     | Step::FuzzCheck
                     | Step::FeatureCombinations
@@ -503,8 +496,20 @@ pub(crate) struct Entry {
 /// lint.
 const LINT_DOCUMENTS: &str = "lint-documents";
 
-/// The entries `form` runs, in their order.
+/// The workspace version while the repository is `pre-release 0.0.0`, during
+/// which `cargo-semver-checks` is restricted strictly to `T4` release
+/// certification (`D7`, spec `#4187` / `#4210`).
+pub(crate) const PRE_RELEASE_ZERO: &str = "0.0.0";
+
+/// The entries `form` runs, in their order, for the current `pre-release 0.0.0`
+/// default (use [`entries_for_version`] when reading the workspace's version).
+#[cfg(test)]
 pub(crate) fn entries(form: Form) -> Vec<Entry> {
+    entries_for_version(form, PRE_RELEASE_ZERO)
+}
+
+/// The entries `form` runs, in their order, given the workspace's `product_version`.
+pub(crate) fn entries_for_version(form: Form, product_version: &str) -> Vec<Entry> {
     // A command is part of a hosted step: the documents' lint is lint's.
     let command = |name, stage| Entry {
         name,
@@ -514,7 +519,10 @@ pub(crate) fn entries(form: Form) -> Vec<Entry> {
         just: vec![name],
     };
     let mut entries = Vec::new();
-    for step in Step::ALL.into_iter().filter(|step| runs_in(*step, form)) {
+    for step in Step::ALL
+        .into_iter()
+        .filter(|step| runs_in_version(*step, form, product_version))
+    {
         entries.push(Entry {
             name: step.name(),
             kind: if step.beside() {
@@ -535,12 +543,25 @@ pub(crate) fn entries(form: Form) -> Vec<Entry> {
     entries
 }
 
-/// Whether `form` runs `step`. The full forms run no step another one's
-/// units cover ([`Step::covered_by`]): the Pre-merge suite holds every
-/// Quick test and xtask's codegen tests, so those two run only in the quick
-/// and batch forms, where the plan covers each member's that a Pre-merge
-/// unit holds.
+/// Whether `form` runs `step` at the current `pre-release 0.0.0` default.
 pub(crate) const fn runs_in(step: Step, form: Form) -> bool {
+    if matches!(step, Step::SemverChecks) {
+        return false;
+    }
+    runs_in_unfiltered(step, form)
+}
+
+/// Whether `form` runs `step` for `product_version`: while the workspace
+/// version is `0.0.0`, `Step::SemverChecks` is restricted to `T4` release
+/// certification and excluded from `T1`–`T3` (`D7`, spec `#4187` / `#4210`).
+pub(crate) fn runs_in_version(step: Step, form: Form, product_version: &str) -> bool {
+    if step == Step::SemverChecks && product_version == PRE_RELEASE_ZERO {
+        return false;
+    }
+    runs_in_unfiltered(step, form)
+}
+
+const fn runs_in_unfiltered(step: Step, form: Form) -> bool {
     match form {
         Form::All | Form::Changed => step.covered_by().is_none(),
         Form::Quick => in_the_quick_form(step),
@@ -595,8 +616,13 @@ fn just(step: Step, form: Form) -> Vec<&'static str> {
 /// `<name>.kind=` (`step`, `beside`, `after` or `command`), `<name>.stage=`
 /// (`pre-filter`, `cross-compile`, `quick-and-lint` or `t2-integration`),
 /// `<name>.owner=` (`local`, `hosted` or `gate-host`) and `<name>.just=` lines.
+#[cfg(test)]
 pub(crate) fn render(form: Form) -> String {
-    let entries = entries(form);
+    render_for_version(form, PRE_RELEASE_ZERO)
+}
+
+pub(crate) fn render_for_version(form: Form, product_version: &str) -> String {
+    let entries = entries_for_version(form, product_version);
     let names: Vec<&str> = entries.iter().map(|entry| entry.name).collect();
     let mut text = format!("steps={}\n", names.join(" "));
     for entry in &entries {

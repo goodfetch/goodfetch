@@ -369,7 +369,7 @@ fn planted_break_for_step(step: &str) -> (&'static str, &'static str, &'static [
         | "journeys-tasks"
         | "features-tests" => ("all", "docs/planted-break.md", b"# Planted break\n"),
         "cross-compile" | "perf" | "counts" | "linux" | "msrv" | "miri" | "loom" | "simulation"
-        | "windows" | "pre-merge" | "stress" => (
+        | "pre-merge" | "stress" => (
             "all",
             "crates/goodfetch-engine/src/lib.rs",
             b"//! Planted break in engine.\n",
@@ -407,7 +407,7 @@ fn every_gate_step_turns_red_on_a_planted_break() {
         }
     }
     assert!(
-        all_steps.len() >= 29,
+        all_steps.len() >= 28,
         "expected every gate step, got {all_steps:?}"
     );
 

@@ -995,11 +995,17 @@ export interface FoxhoundSettings {
        */
       readonly contextsPerProcess?: number;
       /**
-       * The memory, in bytes, of a browser and its processes past which it is recycled; unset by default, when the cap is twice what the browser used once it had opened its first page.
+       * The memory, in bytes, of a browser and its processes past which it is recycled, during warm-up included; unset by default.
        *
        * `governor.browser.memory_cap`.
        */
       readonly memoryCap?: number | null;
+      /**
+       * The percent of a browser's warm-up memory past which it is recycled after its warm-up ends: 200; unset turns growth recycling off.
+       *
+       * `governor.browser.memory_growth`.
+       */
+      readonly memoryGrowth?: number | null;
       /**
        * The memory, in bytes, of one page's JavaScript heap and the buffers it holds, past which the Resource governor ends the page while memory is critical: 1 GiB. The page ends at its safe point, once no call on it is in flight, and its calls raise `page_memory_exceeded`, which is retryable.
        *
@@ -1007,17 +1013,29 @@ export interface FoxhoundSettings {
        */
       readonly pageMemoryCap?: number;
       /**
+       * How many browsers of a Run may drain for memory growth or request count at once: 1 (at least 1); unset means no limit. `memory_cap`, idleness and critical shedding never wait.
+       *
+       * `governor.browser.recycle_at_once`.
+       */
+      readonly recycleAtOnce?: number | null;
+      /**
        * How long a browser may hold no open page before it closes, each of its Sessions keeping its cookies and storage for the browser that replaces it: 5 minutes.
        *
        * `governor.browser.recycle_idle`.
        */
       readonly recycleIdle?: number;
       /**
-       * How many pages a browser opens before it is recycled: 100. Recycled, it opens no new page, closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
+       * How many requests a browser serves before it is recycled (at least 1); unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
        *
        * `governor.browser.recycle_pages`.
        */
-      readonly recyclePages?: number;
+      readonly recyclePages?: number | null;
+      /**
+       * How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32 (at least 1).
+       *
+       * `governor.browser.warm_up_pages`.
+       */
+      readonly warmUpPages?: number;
     };
     /**
      * The share, in percent, of each kind's concurrency one Run may hold at once, at least one: 100. An Operator policy cap bounds every Run's share.
@@ -2887,11 +2905,17 @@ export interface CrawlSettings {
        */
       readonly contextsPerProcess?: number;
       /**
-       * The memory, in bytes, of a browser and its processes past which it is recycled; unset by default, when the cap is twice what the browser used once it had opened its first page.
+       * The memory, in bytes, of a browser and its processes past which it is recycled, during warm-up included; unset by default.
        *
        * `governor.browser.memory_cap`.
        */
       readonly memoryCap?: number | null;
+      /**
+       * The percent of a browser's warm-up memory past which it is recycled after its warm-up ends: 200; unset turns growth recycling off.
+       *
+       * `governor.browser.memory_growth`.
+       */
+      readonly memoryGrowth?: number | null;
       /**
        * The memory, in bytes, of one page's JavaScript heap and the buffers it holds, past which the Resource governor ends the page while memory is critical: 1 GiB. The page ends at its safe point, once no call on it is in flight, and its calls raise `page_memory_exceeded`, which is retryable.
        *
@@ -2899,17 +2923,29 @@ export interface CrawlSettings {
        */
       readonly pageMemoryCap?: number;
       /**
+       * How many browsers of a Run may drain for memory growth or request count at once: 1 (at least 1); unset means no limit. `memory_cap`, idleness and critical shedding never wait.
+       *
+       * `governor.browser.recycle_at_once`.
+       */
+      readonly recycleAtOnce?: number | null;
+      /**
        * How long a browser may hold no open page before it closes, each of its Sessions keeping its cookies and storage for the browser that replaces it: 5 minutes.
        *
        * `governor.browser.recycle_idle`.
        */
       readonly recycleIdle?: number;
       /**
-       * How many pages a browser opens before it is recycled: 100. Recycled, it opens no new page, closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
+       * How many requests a browser serves before it is recycled (at least 1); unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
        *
        * `governor.browser.recycle_pages`.
        */
-      readonly recyclePages?: number;
+      readonly recyclePages?: number | null;
+      /**
+       * How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32 (at least 1).
+       *
+       * `governor.browser.warm_up_pages`.
+       */
+      readonly warmUpPages?: number;
     };
     /**
      * The share, in percent, of each kind's concurrency one Run may hold at once, at least one: 100. An Operator policy cap bounds every Run's share.
@@ -4272,9 +4308,12 @@ const SPELLING: Spelling = {
     browser: ["browser", {
       contextsPerProcess: "contexts_per_process",
       memoryCap: "memory_cap",
+      memoryGrowth: "memory_growth",
       pageMemoryCap: "page_memory_cap",
+      recycleAtOnce: "recycle_at_once",
       recycleIdle: "recycle_idle",
       recyclePages: "recycle_pages",
+      warmUpPages: "warm_up_pages",
     }],
     browserPage: ["browser_page", {
       ceiling: "ceiling",

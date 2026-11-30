@@ -72,6 +72,7 @@ fn state_of(session: &SessionInterception, failure: Option<LeftFailure>) -> Page
         hook_blocked: Mutex::new(Vec::new()),
         has_hook_blocks: AtomicBool::new(false),
         on_document: None,
+        bodies: crate::page_events::PageBodies::default(),
         discovery: Mutex::new(None),
         caching: None,
         pending_cache: Mutex::new(None),

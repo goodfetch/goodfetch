@@ -18,6 +18,7 @@ use std::sync::{Arc, Weak};
 
 use crate::sync::Mutex;
 
+use bytes::Bytes;
 use data_encoding::BASE64;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
@@ -63,7 +64,7 @@ use crate::cdp::{
     InterceptionEvents, LoadingFailed, NetworkId, PausedId, PausedRequest,
 };
 use crate::errors::{gate_failure, gate_refused};
-use crate::page_events::Refusals;
+use crate::page_events::{Refusals, StagedBody};
 use crate::page_value::{
     DocumentResponse, Navigation, NavigationKind, Permit, ReadDocument, Reader, Reading, Refusal,
     SiteResponse,
@@ -72,6 +73,8 @@ use crate::paused_body;
 use crate::proxy::{self, PROXY_STATUS, ProxyPermit};
 
 mod cached;
+#[cfg(test)]
+mod tests;
 
 /// Whose requests a pipeline holds.
 pub(crate) enum Sender {
@@ -504,17 +507,47 @@ enum Stage {
     Fetched(Taken),
 }
 
+/// What a single response-stage `Fetch.getResponseBody` call returned.
+pub(super) enum ReadBody {
+    /// The whole content-decoded body bytes.
+    Whole(Bytes),
+    /// The browser gave no body or Base64 that did not decode.
+    Missing,
+    /// The browser's answer exceeded one CDP message.
+    PastAMessage,
+}
+
+impl ReadBody {
+    /// The bytes as a slice, empty when none were read.
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Whole(bytes) => bytes.as_ref(),
+            Self::Missing | Self::PastAMessage => &[],
+        }
+    }
+}
+
+/// Result of judging a paused document response by the page's navigation gate.
+enum DocumentJudgment {
+    /// The gate refused the document and answered it with a blank page.
+    Refused(CallError),
+    /// The gate allowed the document (or no gate applied), carrying the body
+    /// when the gate read it.
+    Allowed(Option<ReadBody>),
+}
+
 /// What a route's `fetch` took of the response it got.
 enum Taken {
-    /// Nothing: it was refused before its body was read, so the response
-    /// still goes on as it came.
-    Nothing,
-    /// Its body, read whole from the browser's stream: the response goes on
-    /// as this, its body after any content coding.
+    /// Nothing: the response still goes on as it came (carrying its staged
+    /// outcome when the navigation gate already read its body).
+    Nothing(Option<StagedBody>),
+    /// Its body, read whole from the browser's stream or a Response
+    /// recording: the response goes on as this, its body after any
+    /// content coding.
     Body {
         status: u16,
         headers: Vec<Header>,
-        body: Vec<u8>,
+        body: Bytes,
     },
     /// Part of its body, until a limit refused it: the rest is gone, so the
     /// request fails rather than go on.
@@ -804,13 +837,14 @@ impl PageContext {
                                 .is_some_and(|gate| gate.reads_document_body())
                             && !cdp_response::redirects(status);
                         let read = if judged {
-                            Some(self.body(paused.id()).await)
+                            Some(self.read_paused_body(paused.id()).await)
                         } else {
                             None
                         };
+                        let judged_slice = read.as_ref().map(ReadBody::as_slice);
                         if held.navigation
-                            && let Some(refused) = self
-                                .refused_document(&paused, status, None, read.as_deref())
+                            && let DocumentJudgment::Refused(refused) = self
+                                .refused_document(&paused, status, None, judged_slice)
                                 .await
                         {
                             return (Err(refused), Some(Routed::Ended));
@@ -833,7 +867,7 @@ impl PageContext {
             }
             // After `fetch`, sending on passes the response it got.
             (Answer::Continue(_) | Answer::Fallback(_), Stage::Fetched(taken)) => {
-                self.send_on_fetched(&id, taken).await;
+                self.send_on_fetched(held, taken).await;
                 (Ok(Reply::Answered), Some(Routed::Ended))
             }
             (Answer::Fetch(_), Stage::Fetched(_)) => (Err(already_handled(route_id)), None),
@@ -854,27 +888,60 @@ impl PageContext {
     async fn fetched(
         &self,
         paused: &PausedRequest,
-        read: Option<Vec<u8>>,
+        read: Option<ReadBody>,
     ) -> (Result<Reply, CallError>, Taken) {
         let headers = paused.response_headers();
         let limits = Limits::of_run(self.run.identity().settings());
         let url = paused.url();
         if let Err(refused) = paused_body::declared_within_limits(url, &headers, &limits) {
-            return (Err(refused), Taken::Nothing);
+            return (Err(refused), Taken::Nothing(None));
         }
         let declared = cdp_response::declared_length(&headers);
         let status = paused.status();
-        let (read, streamed) = match read {
-            Some(read) => {
+        let (read, taken) = match read {
+            Some(ReadBody::Whole(read)) => {
                 let decoded = u64::try_from(read.len()).unwrap_or(u64::MAX);
                 if let Err(exceeded) = limits.judge_decoded(url, decoded, declared) {
-                    return (Err(exceeded.error()), Taken::Nothing);
+                    let error = exceeded.error();
+                    return (
+                        Err(error.clone()),
+                        Taken::Nothing(Some(StagedBody::PastLimit(error))),
+                    );
                 }
-                (read, false)
+                let staged = if cdp_response::short_of_declared(
+                    Some(paused.method()),
+                    status,
+                    &headers,
+                    read.len(),
+                ) {
+                    StagedBody::Cut
+                } else {
+                    StagedBody::Whole(read.clone())
+                };
+                (read, Taken::Nothing(Some(staged)))
             }
+            Some(ReadBody::PastAMessage) => {
+                let error = limits.past_the_size(url).error();
+                return (
+                    Err(error.clone()),
+                    Taken::Nothing(Some(StagedBody::PastLimit(error))),
+                );
+            }
+            Some(ReadBody::Missing) => (Bytes::new(), Taken::Nothing(None)),
             None => {
                 match paused_body::streamed(&self.cdp, paused.id(), url, declared, &limits).await {
-                    Ok(read) => (read, true),
+                    Ok(read) => {
+                        let body = Bytes::from(read);
+                        // The body read is after its content coding, so the
+                        // headers that describe the coded one go.
+                        let taken = Taken::Body {
+                            status,
+                            headers: paused
+                                .response_headers_without(&["content-encoding", "content-length"]),
+                            body: body.clone(),
+                        };
+                        (body, taken)
+                    }
                     Err(refused) => return (Err(refused), Taken::Refused),
                 }
             }
@@ -885,31 +952,42 @@ impl PageContext {
             headers,
             body: BASE64.encode(&read),
         });
-        let taken = if streamed {
-            // The body read is after its content coding, so the headers
-            // that describe the coded one go.
-            Taken::Body {
-                status,
-                headers: paused.response_headers_without(&["content-encoding", "content-length"]),
-                body: read,
-            }
-        } else {
-            Taken::Nothing
-        };
         (Ok(reply), taken)
     }
 
-    /// Sends on the response paused at `id` after a route's `fetch` took
+    /// Sends on the response paused for `held` after a route's `fetch` took
     /// `taken` of it: as it came, as the body read, or failed when a limit
     /// left only part of its body.
-    async fn send_on_fetched(&self, id: &PausedId, taken: &Taken) {
+    async fn send_on_fetched(&self, held: &Held, taken: &Taken) {
+        let id = held.paused.id();
         match taken {
-            Taken::Nothing => self.continue_response(id).await,
+            Taken::Nothing(staged) => {
+                if let Some(staged) = staged
+                    && let Some(network_id) = held.paused.network_id()
+                    && self.sender.is_pages()
+                    && self.state.bodies.is_attached()
+                    && (!matches!(staged, StagedBody::Whole(_))
+                        || self.should_stage_whole(held.navigation, held.url()))
+                {
+                    self.state
+                        .bodies
+                        .stage(network_id.as_str().to_owned(), staged.clone());
+                }
+                self.continue_response(id).await;
+            }
             Taken::Body {
                 status,
                 headers,
                 body,
             } => {
+                self.stage_fulfilled(
+                    held.paused.network_id(),
+                    held.navigation,
+                    held.method(),
+                    held.url(),
+                    *status,
+                    body,
+                );
                 self.fulfill_whole(id, *status, headers.clone(), body).await;
             }
             Taken::Refused => self.fail(id, AbortReason::Failed).await,
@@ -941,7 +1019,7 @@ impl PageContext {
             (_, Stage::Unanswered) => Routed::Fallback(Overrides::default()),
             // Ended after `fetch`: the page gets the response it got.
             (_, Stage::Fetched(taken)) => {
-                self.send_on_fetched(id, taken).await;
+                self.send_on_fetched(held, taken).await;
                 Routed::Ended
             }
         }
@@ -1095,6 +1173,12 @@ impl PageContext {
         // Step 7: route-override Secret placeholders and cross-domain
         // redirect stripping (ADR 0092, ticket #733).
         self.step_seven_secrets(held, &mut command).await?;
+        if self.sender.is_pages()
+            && !held.paused.loads_document()
+            && self.state.bodies.wants_response_body(held.url())
+        {
+            command.intercept_response = true;
+        }
         self.sent_on(held, command, fetch, gated.as_deref()).await
     }
 
@@ -1845,16 +1929,18 @@ impl PageContext {
         }
         // A response that never came (an error-stage pause) has no document
         // to judge.
-        if (document || carried.is_some())
-            && paused.responded()
-            && self
+        let already_read = if (document || carried.is_some()) && paused.responded() {
+            match self
                 .refused_document(paused, status, carried.as_deref(), None)
                 .await
-                .is_some()
-        {
-            return;
-        }
-        self.stored_or_sent_on(paused, storing).await;
+            {
+                DocumentJudgment::Refused(_) => return,
+                DocumentJudgment::Allowed(read) => read,
+            }
+        } else {
+            None
+        };
+        self.stored_or_sent_on(paused, storing, already_read).await;
     }
 
     /// Reads the main frame's document whose response is paused at
@@ -1884,17 +1970,17 @@ impl PageContext {
         let mut body = None;
         let mut reading = reader.read(&document, None);
         if reading == Reading::Body {
-            let read = self.body(paused.id()).await;
-            reading = reader.read(&document, Some(&read));
+            let read = self.read_paused_body(paused.id()).await;
+            reading = reader.read(&document, Some(read.as_slice()));
             body = Some(read);
         }
         // A response read no further is judged by its headers alone.
-        let judged = body.as_deref().unwrap_or_default();
-        if self
-            .refused_document(paused, status, None, Some(judged))
-            .await
-            .is_some()
-        {
+        let judged = body.as_ref().map_or(&[][..], ReadBody::as_slice);
+        if matches!(
+            self.refused_document(paused, status, None, Some(judged))
+                .await,
+            DocumentJudgment::Refused(_)
+        ) {
             return;
         }
         let site = |stopped| SiteResponse {
@@ -1923,6 +2009,9 @@ impl PageContext {
             }
             Reading::Charset(charset) => {
                 reader.keep(request_id, site(false));
+                if let Some(read) = &body {
+                    self.stage_read_paused(paused, read);
+                }
                 let essence = headers
                     .iter()
                     .find(|(name, _)| name == "content-type")
@@ -1946,6 +2035,11 @@ impl PageContext {
                     .await;
             }
             Reading::AsItCame | Reading::Body => {
+                if let Some(read) = &body {
+                    self.stage_read_paused(paused, read);
+                } else {
+                    self.stage_response_body(paused).await;
+                }
                 self.continue_response(paused.id()).await;
             }
         }
@@ -1966,19 +2060,18 @@ impl PageContext {
         status: u16,
         carried: Option<&PageState>,
         body: Option<&[u8]>,
-    ) -> Option<CallError> {
+    ) -> DocumentJudgment {
         let value = self.driver.value();
-        let gate = value.gate().filter(|_| !cdp_response::redirects(status))?;
-        let read;
-        let body = match body {
-            Some(body) => body,
-            // A gate that reads no body costs the browser no read of it.
-            None if !gate.reads_document_body() => &[],
-            None => {
-                read = self.body(paused.id()).await;
-                &read
-            }
+        let Some(gate) = value.gate().filter(|_| !cdp_response::redirects(status)) else {
+            return DocumentJudgment::Allowed(None);
         };
+        let read = match body {
+            Some(_) => None,
+            // A gate that reads no body costs the browser no read of it.
+            None if !gate.reads_document_body() => None,
+            None => Some(self.read_paused_body(paused.id()).await),
+        };
+        let body = body.unwrap_or_else(|| read.as_ref().map_or(&[][..], ReadBody::as_slice));
         let headers = paused.response_header_list();
         let response = DocumentResponse {
             url: paused.url(),
@@ -1986,7 +2079,9 @@ impl PageContext {
             headers: &headers,
             body,
         };
-        let refusal = gate.judge_document(&response).await.err()?;
+        let Err(refusal) = gate.judge_document(&response).await else {
+            return DocumentJudgment::Allowed(read);
+        };
         let error = gate_refused(paused.url(), &refusal);
         let page = carried.and_then(|state| state.navigating.as_ref().map(|page| (state, page)));
         let (state, driver, refusals) = match page {
@@ -2014,16 +2109,152 @@ impl PageContext {
             },
         )
         .await;
-        Some(error)
+        DocumentJudgment::Refused(error)
     }
 
-    /// The body of the response paused at `id`, after any content coding;
-    /// empty, and logged why, when the browser gives none, one past what a
-    /// message carries, or one that does not decode.
-    async fn body(&self, id: &PausedId) -> Vec<u8> {
-        cdp_response::whole_body(&self.driver, id.as_str())
-            .await
-            .unwrap_or_default()
+    /// Reads the body of the response paused at `id`, after any content
+    /// coding, distinguishing whole bytes, missing/undecodable answers, and
+    /// bodies exceeding one CDP message.
+    pub(super) async fn read_paused_body(&self, id: &PausedId) -> ReadBody {
+        match cdp_response::whole_body_if_read(&self.driver, id.as_str()).await {
+            Ok(Some(bytes)) => ReadBody::Whole(Bytes::from(bytes)),
+            Ok(None) => ReadBody::Missing,
+            Err(cdp_response::PastAMessage) => ReadBody::PastAMessage,
+        }
+    }
+
+    /// Whether this pipeline should stage whole wire bytes for `url`: a
+    /// main-frame document is always staged on a page, and any other response
+    /// (iframe document or subresource) is staged only when a waiter,
+    /// observer or listener wants its body.
+    fn should_stage_whole(&self, main_document: bool, url: &str) -> bool {
+        self.sender.is_pages()
+            && self.state.bodies.is_attached()
+            && (main_document || self.state.bodies.wants_response_body(url))
+    }
+
+    /// Evaluates `read` against ADR 0118 cut rules and the Run's response
+    /// limits and stages the resulting [`StagedBody`] for `paused`.
+    pub(super) fn stage_read_paused(&self, paused: &PausedRequest, read: &ReadBody) {
+        if !self.sender.is_pages() || !self.state.bodies.is_attached() || !paused.responded() {
+            return;
+        }
+        let headers = paused.response_headers();
+        self.stage_read_paused_with_headers(paused, &headers, read);
+    }
+
+    /// Same as [`Self::stage_read_paused`], reusing already-collected response
+    /// `headers`.
+    pub(super) fn stage_read_paused_with_headers(
+        &self,
+        paused: &PausedRequest,
+        headers: &BTreeMap<String, String>,
+        read: &ReadBody,
+    ) {
+        if !self.sender.is_pages() || !self.state.bodies.is_attached() || !paused.responded() {
+            return;
+        }
+        let status = paused.status();
+        if cdp_response::redirects(status) || cdp_response::bodiless(Some(paused.method()), status)
+        {
+            return;
+        }
+        let Some(network_id) = paused.network_id() else {
+            return;
+        };
+        let limits = Limits::of_run(self.run.identity().settings());
+        let staged = match read {
+            ReadBody::Whole(bytes) => {
+                if cdp_response::short_of_declared(
+                    Some(paused.method()),
+                    status,
+                    headers,
+                    bytes.len(),
+                ) {
+                    StagedBody::Cut
+                } else {
+                    if !self.should_stage_whole(self.main_document(paused), paused.url()) {
+                        return;
+                    }
+                    let decoded = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                    let declared = cdp_response::declared_length(headers);
+                    match limits.judge_decoded(paused.url(), decoded, declared) {
+                        Ok(()) => StagedBody::Whole(bytes.clone()),
+                        Err(exceeded) => StagedBody::PastLimit(exceeded.error()),
+                    }
+                }
+            }
+            ReadBody::PastAMessage => {
+                StagedBody::PastLimit(limits.past_the_size(paused.url()).error())
+            }
+            ReadBody::Missing => return,
+        };
+        self.state
+            .bodies
+            .stage(network_id.as_str().to_owned(), staged);
+    }
+
+    /// Stages wire bytes for a response the interception fulfills directly
+    /// (cache hit, 304 revalidation, Response recording replay, or
+    /// `route.fetch` + continue/fallback), before `Fetch.fulfillRequest` runs.
+    pub(super) fn stage_fulfilled(
+        &self,
+        network_id: Option<&NetworkId>,
+        main_document: bool,
+        method: &str,
+        url: &str,
+        status: u16,
+        body: &Bytes,
+    ) {
+        if cdp_response::redirects(status)
+            || cdp_response::bodiless(Some(method), status)
+            || !self.should_stage_whole(main_document, url)
+        {
+            return;
+        }
+        let Some(network_id) = network_id else {
+            return;
+        };
+        let limits = Limits::of_run(self.run.identity().settings());
+        let decoded = u64::try_from(body.len()).unwrap_or(u64::MAX);
+        let staged = match limits.judge_decoded(url, decoded, None) {
+            Ok(()) => StagedBody::Whole(body.clone()),
+            Err(exceeded) => StagedBody::PastLimit(exceeded.error()),
+        };
+        self.state
+            .bodies
+            .stage(network_id.as_str().to_owned(), staged);
+    }
+
+    /// Reads the response-stage wire bytes of `paused` (after content coding,
+    /// before the renderer's charset decoding) and stages them for
+    /// [`PageEvents`](crate::page_events::PageEvents) when the response is the
+    /// main-frame document or matched a page waiter, observer or listener
+    /// (ADRs 0118 and 0119, issue #2919). Skips bodiless, redirect, and
+    /// declared-oversize responses so the browser's navigation and C5 counts
+    /// stay untouched.
+    pub(super) async fn stage_response_body(&self, paused: &PausedRequest) {
+        if !paused.responded() {
+            return;
+        }
+        let status = paused.status();
+        if cdp_response::redirects(status) || cdp_response::bodiless(Some(paused.method()), status)
+        {
+            return;
+        }
+        if !self.should_stage_whole(self.main_document(paused), paused.url()) {
+            return;
+        }
+        if paused.network_id().is_none() {
+            return;
+        }
+        let headers = paused.response_headers();
+        let limits = Limits::of_run(self.run.identity().settings());
+        if paused_body::declared_within_limits(paused.url(), &headers, &limits).is_err() {
+            return;
+        }
+        let read = self.read_paused_body(paused.id()).await;
+        self.stage_read_paused_with_headers(paused, &headers, &read);
     }
 
     /// Fails `held`, which step 4 blocked, as `BlockedByClient`, as a

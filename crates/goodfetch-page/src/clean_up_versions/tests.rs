@@ -320,7 +320,7 @@ async fn versions_no_run_holds_are_kept_within_their_bound() {
 #[tokio::test(start_paused = true)]
 async fn switching_clean_up_rules_drops_host_cache_and_uses_new_generic_set() {
     use goodfetch_clean_up_rules::removal::{self, Rules};
-    use goodfetch_counted_work::{CountedWork, ParsedHtml};
+    use goodfetch_counted_work::{CountedWork, Row};
     use goodfetch_engine::entropy::Entropy;
     use goodfetch_engine::home::RunStateLocation;
     use goodfetch_engine::run_state::RunStateOptions;
@@ -505,7 +505,7 @@ async fn switching_clean_up_rules_drops_host_cache_and_uses_new_generic_set() {
                                 .await
                                 .expect("cosmetic v1");
                             assert_eq!(cosmetic1.version, v1_digest);
-                            let doc1 = ParsedHtml::from(html);
+                            let doc1 = work.parse_html(Row::PageParses, html);
                             let removed1 = removal::remove(
                                 &doc1,
                                 "https://news.test/story",
@@ -567,7 +567,7 @@ async fn switching_clean_up_rules_drops_host_cache_and_uses_new_generic_set() {
                                 Arc::ptr_eq(&cosmetic1.hosts, &cosmetic2.hosts),
                                 "Run keeps the same cleared HostCache instance"
                             );
-                            let doc2 = ParsedHtml::from(html);
+                            let doc2 = work.parse_html(Row::PageParses, html);
                             let removed2 = removal::remove(
                                 &doc2,
                                 "https://news.test/story",

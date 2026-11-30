@@ -21,6 +21,18 @@ pub(super) struct Armed<T> {
     answer: oneshot::Sender<T>,
 }
 
+impl<T> Armed<T> {
+    /// Whether this waiter is still open and its pattern matches `url`
+    /// (any URL when none).
+    pub(super) fn matches_open(&self, url: &str) -> bool {
+        !self.answer.is_closed()
+            && self
+                .pattern
+                .as_ref()
+                .is_none_or(|pattern| pattern.matches(url))
+    }
+}
+
 /// Answers each waiter of `waiters` whose pattern matches `url` with
 /// `value`, and lets go of those whose call went; while `paused`, waiters of
 /// Clients acting for a model stay armed without answering (ADR 0092).

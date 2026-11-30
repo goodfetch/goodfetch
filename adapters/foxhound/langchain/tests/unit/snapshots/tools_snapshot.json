@@ -787,6 +787,10 @@
       "operation_class": "effect",
       "parameters": {
         "properties": {
+          "attempt": {
+            "default": null,
+            "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
+          },
           "session_id": {
             "description": "The Session."
           },
@@ -1613,6 +1617,10 @@
       "operation_class": "effect",
       "parameters": {
         "properties": {
+          "attempt": {
+            "default": null,
+            "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
+          },
           "session_id": {
             "description": "The Session."
           },
@@ -2758,6 +2766,10 @@
       "operation_class": "effect",
       "parameters": {
         "properties": {
+          "attempt": {
+            "default": null,
+            "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
+          },
           "session_id": {
             "description": "The Session."
           },
@@ -5044,6 +5056,10 @@
       "operation_class": "effect",
       "parameters": {
         "properties": {
+          "attempt": {
+            "default": null,
+            "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
+          },
           "run_id": {
             "description": "The Run."
           },
@@ -5643,6 +5659,10 @@
       "operation_class": "effect",
       "parameters": {
         "properties": {
+          "attempt": {
+            "default": null,
+            "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
+          },
           "session_id": {
             "description": "The Session."
           },

@@ -11,8 +11,7 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::PageId;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 
 use crate::cdp::CdpPage;
 use crate::guard::{self, Action, Request, SentMark, Window};
@@ -284,45 +283,58 @@ async fn settle_capture(capture: &DiscoveryCapture, saw_history: bool, clock: &C
 }
 
 async fn collect(page: &OpenPage, selector: &str) -> Result<Collected, CallError> {
-    let value = page
-        .life
+    #[derive(Serialize)]
+    struct SelectorArg<'a> {
+        selector: &'a str,
+    }
+    page.life
         .call(PageEvent::Read, async {
             page.owner
                 .reads(CdpPage::of(&page.driver))
                 .await?
-                .in_page(COLLECT_HANDLES, json!({ "selector": selector }), OPERATION)
+                .in_page_typed::<_, Collected>(
+                    COLLECT_HANDLES,
+                    &SelectorArg { selector },
+                    OPERATION,
+                )
                 .await
         })
         .await?
-        .unwrap_or(Value::Null);
-    Collected::deserialize(&value).map_err(|error| {
-        CallError::protocol(
-            ProtocolFailure::InternalError,
-            format!("unreadable discovery-click handle collection result: {error}"),
-        )
-    })
+        .ok_or_else(|| {
+            CallError::protocol(
+                ProtocolFailure::InternalError,
+                "unreadable discovery-click handle collection result: missing value",
+            )
+        })
 }
 
 async fn read_and_restore_href(page: &OpenPage, original: &str) -> Option<String> {
-    let value = page
-        .life
+    #[derive(Serialize)]
+    struct OriginalArg<'a> {
+        original: &'a str,
+    }
+    page.life
         .call(PageEvent::Read, async {
             page.owner
                 .reads(CdpPage::of(&page.driver))
                 .await?
-                .in_page(
+                .in_page_if_readable::<_, String>(
                     READ_AND_RESTORE_HREF,
-                    json!({ "original": original }),
+                    &OriginalArg { original },
                     OPERATION,
                 )
                 .await
         })
         .await
-        .ok()??;
-    value.as_str().map(str::to_owned)
+        .ok()
+        .flatten()
 }
 
 async fn clear_handles(page: &OpenPage, handles: &[u64]) {
+    #[derive(Serialize)]
+    struct HandlesArg<'a> {
+        handles: &'a [u64],
+    }
     if handles.is_empty() {
         return;
     }
@@ -332,7 +344,11 @@ async fn clear_handles(page: &OpenPage, handles: &[u64]) {
             page.owner
                 .reads(CdpPage::of(&page.driver))
                 .await?
-                .in_page(CLEAR_HANDLES, json!({ "handles": handles }), OPERATION)
+                .in_page_if_readable::<_, serde::de::IgnoredAny>(
+                    CLEAR_HANDLES,
+                    &HandlesArg { handles },
+                    OPERATION,
+                )
                 .await
         })
         .await;

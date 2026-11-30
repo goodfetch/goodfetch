@@ -969,6 +969,7 @@ const B2_ROWS: &str = "\
 | `C1.event_visits` | readers visited per event | 1 | 1 | B2 | must not grow | `just counts` | implementer done |
 | `C1.pending_orphans` | orphaned commands per command | 0 | 0 | B2 | must not grow | `just counts` | implementer done |
 | `C1.event_decodes` | decodes per event | 1 | 1 | B2 | must not grow | `just counts` | implementer done |
+| `C1.decodes` | decodes per command | 1 | 1 | B2 | must not grow | `just counts` | implementer done |
 | `C2.commands` | CDP commands per page read | 1 | 2 | B2 | must not grow | `just counts` | implementer done |
 | `C2.world_creations` | worlds per page read, past a document's first | 0 | 1 | B2 | must not grow | `just counts` | implementer done |
 | `C2.document_worlds` | worlds per document and frame read | ≤ 1 | 2 | B2 | must not grow | `just counts` | implementer done |
@@ -1017,6 +1018,7 @@ fn b2_benchmark(planted: &str, extra: u64) -> String {
         ("C1.event_visits", 10),
         ("C1.pending_orphans", 0),
         ("C1.event_decodes", 10),
+        ("C1.decodes", 20),
         ("C2.commands", 8),
         ("C2.world_creations", 4),
         ("C2.document_worlds", 4),

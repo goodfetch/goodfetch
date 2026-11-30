@@ -968,3 +968,71 @@ fn isolated_evaluate_recovers_from_stale_walker_handle_and_reuses_reinstalled() 
         connection.await;
     });
 }
+
+/// Typed page reads (`in_frame_typed`, `in_page_typed`, `in_page_if_readable`)
+/// decode `result.value` straight from the CDP frame's bytes into the caller's
+/// type with one encode and one decode per CDP command, turning type
+/// mismatches into `is_unreadable()` on `in_frame_typed` and `Ok(None)` on
+/// `in_page_if_readable` (ADR 0140's C1, #2071).
+#[test]
+fn typed_page_reads_decode_once_and_classify_unreadable_shapes() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let cdp = CdpPage::of(&driver);
+        let reads = Reads::of(cdp.clone());
+        let mut browser = FakeBrowser::default();
+
+        // First read creates the guard world and decodes the i64 directly.
+        let number: Option<i64> = drive(
+            &mut played,
+            &mut connection,
+            reads.in_frame_typed(replay::FRAME, "function(){return 1;}", ()),
+            &mut browser,
+        )
+        .await
+        .expect("typed i64 read succeeds");
+        assert_eq!(number, Some(1));
+
+        // Mismatched shape returns `is_unreadable()` on `in_frame_typed`.
+        let err = drive(
+            &mut played,
+            &mut connection,
+            reads.in_frame_typed::<_, String>(replay::FRAME, "function(){return 1;}", ()),
+            &mut browser,
+        )
+        .await
+        .expect_err("number does not decode as String");
+        assert!(err.is_unreadable());
+
+        // `in_page_if_readable` maps a mismatched shape to `Ok(None)`.
+        let optional: Option<String> = drive(
+            &mut played,
+            &mut connection,
+            reads.in_page_if_readable("function(){return 1;}", (), "page.read"),
+            &mut browser,
+        )
+        .await
+        .expect("best-effort typed read turns unreadable shape into None");
+        assert_eq!(optional, None);
+
+        // `in_page_typed` propagates a mismatched shape as an internal error.
+        let strict = drive(
+            &mut played,
+            &mut connection,
+            reads.in_page_typed::<_, String>("function(){return 1;}", (), "page.read"),
+            &mut browser,
+        )
+        .await
+        .expect_err("strict typed read fails on mismatched shape");
+        assert_eq!(strict.code(), "internal_error");
+
+        // 1 world creation + 4 callFunctionOn commands = 5 page-read commands.
+        assert_eq!(browser.created.len(), 1);
+        assert_eq!(browser.called.len(), 4);
+        assert_eq!(cdp.work().read(Row::PageReadCommands), 5);
+
+        drop((reads, cdp, driver, played));
+        connection.await;
+    });
+}

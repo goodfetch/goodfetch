@@ -297,6 +297,10 @@ rows! {
     /// `C1.event_decodes`: a decode of an event's params from the
     /// browser's message, by its reader or by the connection's driver.
     CdpEventDecodes => "C1.event_decodes", "cdp_command", "event_decodes";
+    /// `C1.decodes`: a decode of a command's answer from the browser's
+    /// message, straight into its typed returns (or a `Value` for a raw
+    /// command).
+    CdpDecodes => "C1.decodes", "cdp_command", "decodes";
     /// `C3.script_sends`: a send of `check.js`'s source for a guard's check.
     ActionScriptSends => "C3.script_sends", "action", "script_sends";
     /// `C3.check_commands`: a CDP command a guard's check sent.

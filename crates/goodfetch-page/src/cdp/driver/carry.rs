@@ -28,7 +28,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{Browser, Connect, GUARD_WORLD, PageDriver, SessionDriver, world};
+use super::{Browser, Connect, GUARD_WORLD, PageDriver, SessionDriver, typed_world, world};
 use crate::cdp::carried::Carried;
 use crate::errors::Call;
 
@@ -556,21 +556,23 @@ impl PageDriver {
                 call,
             )
             .await?;
-        let called = self
+        let called = match self
             .browser
-            .send(
+            .try_send(
                 Some(&self.session),
-                &world::call(READ_PAGE_STORAGE, Value::Null, world.execution_context_id),
-                call,
+                &typed_world::call_typed::<_, OriginStorage>(
+                    READ_PAGE_STORAGE,
+                    (),
+                    world.execution_context_id,
+                ),
             )
-            .await?;
-        let Some(value) = called.result.value else {
-            return Ok(None);
+            .await
+        {
+            Ok(called) => called,
+            Err(goodfetch_cdp::Failure::Unreadable { .. }) => return Ok(None),
+            Err(failure) => return Err(self.browser.failed(call, &failure).await),
         };
-        if value.is_null() {
-            return Ok(None);
-        }
-        let Ok(parsed) = serde_json::from_value::<OriginStorage>(value) else {
+        let Some(parsed) = called.result.value else {
             return Ok(None);
         };
         if !(parsed.origin.starts_with("http://") || parsed.origin.starts_with("https://")) {

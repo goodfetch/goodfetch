@@ -12,6 +12,7 @@ use goodfetch_counted_work::Row;
 use goodfetch_engine::CallError;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::cdp::{CdpPage, NotTaken, SerializedDocument};
@@ -57,12 +58,30 @@ impl Reads {
     /// # Errors
     ///
     /// When the frame or its document went.
+    #[cfg(test)]
     pub(crate) async fn in_frame<A: Serialize + Sync>(
         &self,
         frame: &str,
         function: &str,
         argument: A,
     ) -> Result<Option<Value>, NotTaken> {
+        self.in_frame_typed(frame, function, argument).await
+    }
+
+    /// As [`in_frame`](Self::in_frame), decoding `result.value` straight into
+    /// `R` from the CDP frame's bytes with no intermediate `serde_json::Value`
+    /// (ADR 0140's C1).
+    ///
+    /// # Errors
+    ///
+    /// When the frame or its document went, or the answer does not decode as
+    /// `R`.
+    pub(crate) async fn in_frame_typed<A: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        frame: &str,
+        function: &str,
+        argument: A,
+    ) -> Result<Option<R>, NotTaken> {
         let work = self.cdp.work();
         let session = self.cdp.session().0.as_str();
         let worlds = self.cdp.worlds();
@@ -82,7 +101,11 @@ impl Reads {
                 made
             };
             work.count(Row::PageReadCommands);
-            match self.cdp.call_in_world(context, function, &argument).await {
+            match self
+                .cdp
+                .call_in_world::<A, R>(context, function, &argument)
+                .await
+            {
                 Ok(value) => return Ok(value.unwrap_or(None)),
                 Err(not_taken) if not_taken.context_gone() => {
                     worlds.forget_guard(session, frame, context);
@@ -109,12 +132,56 @@ impl Reads {
         argument: A,
         operation: &'static str,
     ) -> Result<Option<Value>, CallError> {
+        self.in_page_typed(function, argument, operation).await
+    }
+
+    /// As [`in_page`](Self::in_page), decoding `result.value` straight into
+    /// `R` from the CDP frame's bytes with no intermediate `serde_json::Value`
+    /// (ADR 0140's C1). An answer that does not decode as `R` fails with
+    /// `operation`'s error code.
+    ///
+    /// # Errors
+    ///
+    /// The browser's failure or an unreadable answer as the code of
+    /// `operation`.
+    pub(crate) async fn in_page_typed<A: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        function: &str,
+        argument: A,
+        operation: &'static str,
+    ) -> Result<Option<R>, CallError> {
         match self
-            .in_frame(self.cdp.main_frame(), function, argument)
+            .in_frame_typed::<A, R>(self.cdp.main_frame(), function, argument)
             .await
         {
             Ok(value) => Ok(value),
             Err(not_taken) if not_taken.context_gone() => Ok(None),
+            Err(not_taken) => Err(self
+                .cdp
+                .raised(&Call::Action { operation }, &not_taken)
+                .await),
+        }
+    }
+
+    /// As [`in_page_typed`](Self::in_page_typed), answering `Ok(None)` when
+    /// the document answered a shape that does not decode as `R`, for
+    /// best-effort reads such as navigation detectors and live hiding.
+    ///
+    /// # Errors
+    ///
+    /// The browser's failure as the code of `operation`.
+    pub(crate) async fn in_page_if_readable<A: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        function: &str,
+        argument: A,
+        operation: &'static str,
+    ) -> Result<Option<R>, CallError> {
+        match self
+            .in_frame_typed::<A, R>(self.cdp.main_frame(), function, argument)
+            .await
+        {
+            Ok(value) => Ok(value),
+            Err(not_taken) if not_taken.context_gone() || not_taken.is_unreadable() => Ok(None),
             Err(not_taken) => Err(self
                 .cdp
                 .raised(&Call::Action { operation }, &not_taken)
@@ -318,30 +385,43 @@ impl Turn {
 
     /// Calls `function`, a JavaScript function's source, with `argument` in
     /// the guard's isolated world of the page's main frame, made on first
-    /// use in each document, and answers its value.
-    pub(crate) async fn call(
+    /// use in each document, decoding its result straight into `R` from the
+    /// CDP frame's bytes (ADR 0140's C1).
+    pub(crate) async fn call_typed<A: Serialize + Sync, R: DeserializeOwned>(
         &mut self,
         function: &str,
-        argument: Value,
-    ) -> Result<Value, Unanswered> {
+        argument: &A,
+    ) -> Result<Option<R>, Unanswered> {
         let context = self.guard_world().await?;
-        self.called(function, argument, context).await
+        self.called_typed(function, argument, context, false).await
+    }
+
+    /// As [`call_typed`](Self::call_typed), answering `Ok(None)` when the
+    /// document answered a shape that does not decode as `R`.
+    pub(crate) async fn call_if_readable<A: Serialize + Sync, R: DeserializeOwned>(
+        &mut self,
+        function: &str,
+        argument: &A,
+    ) -> Result<Option<R>, Unanswered> {
+        let context = self.guard_world().await?;
+        self.called_typed(function, argument, context, true).await
     }
 
     /// Calls the guard's check `check`, a JavaScript function's source, with
-    /// `argument`, as [`call`](Self::call) does, counting the command it sends
-    /// and the source it carries (ADR 0140's C3). The world it may make
-    /// first is its document's, made once there, so no check's own.
-    pub(crate) async fn check(
+    /// `argument`, decoding its result straight into `R` from the CDP frame's
+    /// bytes, counting the command it sends and the source it carries
+    /// (ADR 0140's C1 and C3). The world it may make first is its document's,
+    /// made once there, so no check's own.
+    pub(crate) async fn check_typed<A: Serialize + Sync, R: DeserializeOwned>(
         &mut self,
         check: &str,
-        argument: Value,
-    ) -> Result<Value, Unanswered> {
+        argument: &A,
+    ) -> Result<Option<R>, Unanswered> {
         let context = self.guard_world().await?;
         let work = self.cdp.work();
         work.count(Row::ActionCheckCommands);
         work.count(Row::ActionScriptSends);
-        self.called(check, argument, context).await
+        self.called_typed(check, argument, context, false).await
     }
 
     /// The call its commands are sent for, whose deadline bounds them and
@@ -389,20 +469,27 @@ impl Turn {
     }
 
     /// Calls `function` with `argument` in the guard's world, whose context
-    /// is `context`, and answers its value; a lost document is
-    /// [`Unanswered::WorldGone`], its world no longer kept.
-    async fn called(
+    /// is `context`, decoding its answer straight into `R` from the CDP
+    /// frame's bytes; a lost document is [`Unanswered::WorldGone`], its world
+    /// no longer kept.
+    async fn called_typed<A: Serialize + Sync, R: DeserializeOwned>(
         &self,
         function: &str,
-        argument: Value,
+        argument: &A,
         context: i64,
-    ) -> Result<Value, Unanswered> {
-        match self.cdp.call_in_world(context, function, &argument).await {
-            Ok(Ok(value)) => Ok(value.unwrap_or(Value::Null)),
+        allow_unreadable: bool,
+    ) -> Result<Option<R>, Unanswered> {
+        match self
+            .cdp
+            .call_in_world::<A, R>(context, function, argument)
+            .await
+        {
+            Ok(Ok(value)) => Ok(value),
             Ok(Err(thrown)) => Err(Unanswered::Failed(CallError::protocol(
                 ProtocolFailure::InternalError,
                 format!("the guard's script threw in the page: {}", thrown.0),
             ))),
+            Err(not_taken) if allow_unreadable && not_taken.is_unreadable() => Ok(None),
             Err(not_taken) => {
                 let unanswered = self.unanswered(&not_taken).await;
                 if matches!(unanswered, Unanswered::WorldGone) {

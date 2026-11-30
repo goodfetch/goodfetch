@@ -49,6 +49,7 @@ mod popups;
 pub(crate) mod replay;
 mod service_workers;
 mod targets;
+pub(crate) mod typed_world;
 pub(crate) mod world;
 
 use std::borrow::Cow;

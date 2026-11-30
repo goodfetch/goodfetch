@@ -68,10 +68,9 @@ fn version() -> Value {
     })
 }
 
-/// C1's seam (ADR 0140): each command the driver writes costs one send and
-/// the encode of its frame, on the work the connection was given; a typed
-/// command's params serialized to a `Value` first are an encode of their own
-/// (#1861's Decision 3, recorded under X21).
+/// C1's seam (ADR 0140): each command costs one encode straight into its
+/// framed bytes, one send, and one decode of its answer straight into its
+/// typed returns (or into a `Value` for a raw command).
 #[test]
 fn each_command_counts_its_encodes_and_one_send_on_the_work_it_was_given() {
     let work = CountedWork::default();
@@ -107,9 +106,9 @@ fn each_command_counts_its_encodes_and_one_send_on_the_work_it_was_given() {
         tokio::join!(driver.run(), client, answers);
     });
 
-    // Two typed commands of two encodes each, and a raw one of one.
-    assert_eq!(work.read(Row::CdpEncodes), 5);
+    assert_eq!(work.read(Row::CdpEncodes), 3);
     assert_eq!(work.read(Row::CdpSends), 3);
+    assert_eq!(work.read(Row::CdpDecodes), 3);
 }
 
 /// C5's seam (ADR 0140): each `Fetch` command written and each `Fetch` event
@@ -318,9 +317,10 @@ fn a_command_queued_as_the_connection_ends_still_fails() {
                 tokio::task::yield_now().await;
             }
             place.send(Request {
+                id: 1,
                 method: std::borrow::Cow::Borrowed("Browser.getVersion"),
                 session: None,
-                params: json!({}),
+                bytes: Vec::new(),
                 answer,
             });
             tokio::time::timeout(HUNG, answered).await
@@ -1078,6 +1078,119 @@ fn an_event_is_decoded_once_for_all_its_readers() {
     assert_eq!(work.read(Row::CdpEventDecodes), 1);
 }
 
+/// C1's seam (ADR 0140): an answer whose ID no command waits for is dropped
+/// without decoding its result, while an answered command (result or refusal)
+/// counts one decode on `Row::CdpDecodes`.
+#[test]
+fn an_unwaited_answer_is_dropped_without_decoding() {
+    let work = CountedWork::default();
+    let (connection, driver, mut browser) = connected_on(&work);
+    runtime().block_on(async {
+        let (_, refused) = tokio::join!(driver.run(), async {
+            // Unwaited answer before any command was sent: dropped, 0 decodes.
+            browser
+                .send(&json!({ "id": 999, "result": version() }))
+                .await;
+            let (refused, ()) = tokio::join!(
+                connection.send(None, &GetVersionParams {}, TIMEOUT),
+                async {
+                    let command = browser.received().await;
+                    browser
+                        .send(&json!({
+                            "id": command["id"],
+                            "error": { "code": -32000, "message": "Target closed" },
+                        }))
+                        .await;
+                }
+            );
+            drop((connection, browser));
+            refused
+        });
+        assert!(matches!(
+            refused,
+            Err(Failure::Refused {
+                refusal: Refusal::TargetGone,
+                ..
+            })
+        ));
+    });
+
+    assert_eq!(work.read(Row::CdpEncodes), 1);
+    assert_eq!(work.read(Row::CdpSends), 1);
+    assert_eq!(work.read(Row::CdpDecodes), 1);
+}
+
+/// C1's seam (ADR 0140): a typed command's params serialize once straight
+/// into the framed bytes and its answer decodes once straight into
+/// `C::Returns`, with no intermediate `serde_json::Value`.
+#[test]
+fn a_typed_command_encodes_params_once_and_decodes_returns_once() {
+    use crate::sync::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct CountingParams {
+        value: &'static str,
+        serializes: Arc<AtomicUsize>,
+    }
+
+    impl serde::Serialize for CountingParams {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            #[derive(serde::Serialize)]
+            struct Body<'a> {
+                value: &'a str,
+            }
+            self.serializes.fetch_add(1, Ordering::Relaxed);
+            Body { value: self.value }.serialize(serializer)
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    struct TypedReturns {
+        echoed: String,
+    }
+
+    impl crate::Command for CountingParams {
+        const METHOD: &'static str = "Test.echo";
+        type Returns = TypedReturns;
+    }
+
+    let work = CountedWork::default();
+    let serializes = Arc::new(AtomicUsize::new(0));
+    let (connection, driver, mut browser) = connected_on(&work);
+    runtime().block_on(async {
+        let (_, answered) = tokio::join!(driver.run(), async {
+            let params = CountingParams {
+                value: "hello",
+                serializes: Arc::clone(&serializes),
+            };
+            let session = SessionId("page".to_owned());
+            let (answered, ()) =
+                tokio::join!(connection.send(Some(&session), &params, TIMEOUT), async {
+                    let command = browser.received().await;
+                    assert_eq!(command["method"], "Test.echo");
+                    assert_eq!(command["sessionId"], "page");
+                    assert_eq!(command["params"], json!({ "value": "hello" }));
+                    browser
+                        .send(&json!({ "id": command["id"], "result": { "echoed": "hello" } }))
+                        .await;
+                });
+            drop((connection, browser));
+            answered
+        });
+        assert_eq!(
+            answered,
+            Ok(TypedReturns {
+                echoed: "hello".to_owned()
+            })
+        );
+    });
+
+    assert_eq!(serializes.load(Ordering::Relaxed), 1);
+    assert_eq!(work.read(Row::CdpEncodes), 1);
+    assert_eq!(work.read(Row::CdpSends), 1);
+    assert_eq!(work.read(Row::CdpDecodes), 1);
+}
+
 /// The browser's next message, which must come within a second.
 async fn written(browser: &mut Browser) -> Value {
     tokio::time::timeout(Duration::from_secs(1), browser.received())
@@ -1120,8 +1233,9 @@ fn a_started_command_is_written_before_its_answer_is_awaited() {
         products.1.unwrap();
     });
 
-    assert_eq!(work.read(Row::CdpEncodes), 4);
+    assert_eq!(work.read(Row::CdpEncodes), 2);
     assert_eq!(work.read(Row::CdpSends), 2);
+    assert_eq!(work.read(Row::CdpDecodes), 2);
 }
 
 /// A started command whose answer was dropped is still written, as nothing
@@ -1232,8 +1346,9 @@ fn a_burst_is_written_whole_before_its_first_answer() {
     });
 
     assert_eq!(texts, ["a", "b", "c"]);
-    assert_eq!(work.read(Row::CdpEncodes), 6);
+    assert_eq!(work.read(Row::CdpEncodes), 3);
     assert_eq!(work.read(Row::CdpSends), 3);
+    assert_eq!(work.read(Row::CdpDecodes), 3);
 }
 
 /// A burst ends with the first failure of its commands, though the others
@@ -1532,9 +1647,10 @@ fn driver_run_until_drains_a_permit_reserved_before_stop() {
 
                 let (answer, answered) = oneshot::channel();
                 permit.send(Request {
+                    id: 1,
                     method: std::borrow::Cow::Borrowed("Browser.getVersion"),
                     session: None,
-                    params: json!({}),
+                    bytes: Vec::new(),
                     answer,
                 });
                 tokio::time::timeout(Duration::from_secs(1), answered).await

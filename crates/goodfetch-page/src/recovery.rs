@@ -49,8 +49,8 @@ use goodfetch_protocol::settings::page_check::{PageCheck, PageMatch};
 use goodfetch_protocol::settings::{
     SESSION_PAGE_CHECK, SETTING_INVALID, SettingInvalidDetails, SettingsLayer,
 };
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::browser_run::BrowserRun;
 use crate::cdp::CdpPage;
@@ -230,6 +230,26 @@ struct Read {
     encoding: Option<String>,
 }
 
+/// Wall selector lists sent straight into the composed detection read without
+/// an intermediate `serde_json::Value`.
+#[derive(Serialize)]
+struct WallRules<'a> {
+    paywall_selectors: &'a [String],
+    ad_blocker_wall_selectors: &'a [String],
+}
+
+/// Argument for `recovery/page_check.js`, serialized once straight into the
+/// CDP frame's bytes (ADR 0140's C1).
+#[derive(Serialize)]
+struct DetectArgument<'a> {
+    markers: &'a [&'a str],
+    matches: &'a [&'a PageMatch],
+    check_password: bool,
+    wall_rules: Option<WallRules<'a>>,
+    check_consent: bool,
+    read_encoding: bool,
+}
+
 /// What a navigation asks its composed detection read for (ADR 0140's C4):
 /// Block markers, Consent first-pass state, and `document.characterSet`
 /// alongside the Page check, built-in detector and Wall detection.
@@ -329,31 +349,28 @@ pub(crate) async fn detect(
     }
     let wall_rules = needs_wall_read.then(|| {
         let walls = &judging.run.walls;
-        json!({
-            "paywall_selectors": walls.paywall_selectors(),
-            "ad_blocker_wall_selectors": walls.ad_blocker_wall_selectors(),
-        })
+        WallRules {
+            paywall_selectors: walls.paywall_selectors(),
+            ad_blocker_wall_selectors: walls.ad_blocker_wall_selectors(),
+        }
     });
-    let argument = json!({
-        "markers": plan.markers,
-        "matches": in_document,
-        "check_password": check_password,
-        "wall_rules": wall_rules,
-        "check_consent": plan.check_consent,
-        "read_encoding": plan.read_encoding,
-    });
+    let argument = DetectArgument {
+        markers: plan.markers,
+        matches: &in_document,
+        check_password,
+        wall_rules,
+        check_consent: plan.check_consent,
+        read_encoding: plan.read_encoding,
+    };
     // A navigation's judgement, the Page's own work: no call's read.
     let read = Reads::of(CdpPage::of(judging.driver))
-        .in_page(READ, argument, judging.operation.unwrap_or(NEXT_CALL))
+        .in_page_if_readable::<_, Read>(READ, &argument, judging.operation.unwrap_or(NEXT_CALL))
         .await;
     let read = match (read, judging.operation) {
-        (Ok(read), _) => read,
+        (Ok(read), _) => read.unwrap_or_default(),
         (Err(failure), Some(_)) => return Err(failure),
-        (Err(_), None) => None,
+        (Err(_), None) => Read::default(),
     };
-    let read = read
-        .and_then(|value: Value| serde_json::from_value(value).ok())
-        .unwrap_or_default();
     Ok(NavigationRead { read, ran: true })
 }
 
@@ -553,17 +570,21 @@ pub(crate) async fn is_login_page_for_refetch(
         return true;
     }
     work.count(Row::NavigationDetectionReads);
-    let argument = json!({
-        "matches": [],
-        "wall_rules": Value::Null,
-    });
-    let Ok(Some(value)) = Reads::of(CdpPage::of(driver))
-        .in_page(READ, argument, "wall.refetch_login_check")
+    let argument = DetectArgument {
+        markers: &[],
+        matches: &[],
+        check_password: true,
+        wall_rules: None,
+        check_consent: false,
+        read_encoding: false,
+    };
+    let Ok(Some(read)) = Reads::of(CdpPage::of(driver))
+        .in_page_if_readable::<_, Read>(READ, &argument, "wall.refetch_login_check")
         .await
     else {
         return false;
     };
-    serde_json::from_value::<Read>(value).is_ok_and(|read| read.password)
+    read.password
 }
 
 fn wall_detection_active(run: &BrowserRun) -> bool {
@@ -586,26 +607,23 @@ async fn read_robots(judging: &Judging<'_>) -> Result<Vec<String>, CallError> {
         .metrics()
         .counted_work()
         .count(Row::NavigationDetectionReads);
-    let argument = json!({
-        "markers": [],
-        "matches": [],
-        "check_password": false,
-        "wall_rules": Value::Null,
-        "check_consent": false,
-        "read_encoding": false,
-    });
+    let argument = DetectArgument {
+        markers: &[],
+        matches: &[],
+        check_password: false,
+        wall_rules: None,
+        check_consent: false,
+        read_encoding: false,
+    };
     let read = Reads::of(CdpPage::of(judging.driver))
-        .in_page(READ, argument, judging.operation.unwrap_or(NEXT_CALL))
+        .in_page_if_readable::<_, Read>(READ, &argument, judging.operation.unwrap_or(NEXT_CALL))
         .await;
     let read = match (read, judging.operation) {
-        (Ok(read), _) => read,
+        (Ok(read), _) => read.unwrap_or_default(),
         (Err(failure), Some(_)) => return Err(failure),
-        (Err(_), None) => None,
+        (Err(_), None) => Read::default(),
     };
-    Ok(read
-        .and_then(|value: Value| serde_json::from_value::<Read>(value).ok())
-        .unwrap_or_default()
-        .robots)
+    Ok(read.robots)
 }
 
 /// `logged_out` for the login page `response` answered, judged by `by`.

@@ -120,17 +120,15 @@ const REFUSALS: [(&str, Refusal); 9] = [
 ];
 
 impl Failure {
-    /// The failure an error object of the browser's answer to `method` is.
-    pub(crate) fn refused(method: impl Into<Cow<'static, str>>, error: &serde_json::Value) -> Self {
+    /// The failure an error object of the browser's answer to `method` is,
+    /// from its `code` and `message` fields directly without allocating a
+    /// `serde_json::Value` (ADR 0140's C1).
+    pub(crate) fn refused_parts(
+        method: impl Into<Cow<'static, str>>,
+        code: i64,
+        message: &str,
+    ) -> Self {
         let method = method.into();
-        let code = error
-            .get("code")
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or_default();
-        let message = error
-            .get("message")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
         let refusal = REFUSALS
             .iter()
             .find(|(text, _)| message.starts_with(text))
@@ -149,6 +147,20 @@ impl Failure {
             code,
             message: PartyText::new(message),
         }
+    }
+
+    /// The failure an error object of the browser's answer to `method` is.
+    #[cfg(test)]
+    pub(crate) fn refused(method: impl Into<Cow<'static, str>>, error: &serde_json::Value) -> Self {
+        let code = error
+            .get("code")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_default();
+        let message = error
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        Self::refused_parts(method, code, message)
     }
 }
 

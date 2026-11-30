@@ -153,6 +153,15 @@ pub(crate) mod served_formats;
 mod storage;
 mod waits;
 
+/// What a navigation's one composed detection read found (ADR 0140's C4):
+/// its Block cause, whether Consent detected a prompt, and the read passed
+/// on to `recovery::judge_with_read`.
+struct DetectedNavigation {
+    block: Option<crate::blocks::Block>,
+    consent_detected: bool,
+    read: recovery::NavigationRead,
+}
+
 /// What the page crate adds to the engine (ADR 0087): its run state's
 /// Sessions table and the handlers of `run.new_page`, of the Sessions'
 /// operations, of the navigations `page.goto`, `page.reload`,
@@ -1798,14 +1807,24 @@ impl Pages {
         if let Some(failure) = Self::left_failure(&page) {
             return Err(failure);
         }
-        let Some(response) = arrival::arrived(page_id, navigated?, events).await else {
+        let page_navigation::NavigationArrived {
+            arrived,
+            read_encoding,
+        } = navigated?;
+        let Some(response) = arrival::arrived(page_id, arrived, events).await else {
             return Ok(Navigated { response: None });
         };
         Box::pin(self.finish_navigation(
             page_id,
             &page,
             (destination, wait_until, timeout),
-            (response, blocked_before, run_hooks, applied_scriptlets),
+            (
+                response,
+                read_encoding,
+                blocked_before,
+                run_hooks,
+                applied_scriptlets,
+            ),
             events,
             context,
         ))
@@ -1821,8 +1840,9 @@ impl Pages {
         page_id: &PageId,
         page: &OpenPage,
         (destination, wait_until, timeout): (Destination<'_>, WaitUntil, Option<Option<u64>>),
-        (response, blocked_before, run_hooks, applied_scriptlets): (
+        (mut response, read_encoding, blocked_before, run_hooks, applied_scriptlets): (
             PageResponse,
+            bool,
             u64,
             bool,
             Option<crate::interception::AppliedScriptlets>,
@@ -1839,25 +1859,27 @@ impl Pages {
             )
             .await?;
         }
-        // Every document a Session's navigation reached is judged: its Block
-        // cause first, which raises `blocked` (ADRs 0088 and 0092), unless
-        // it checks the browser and the Filter lists touched its
-        // navigation, which loads it once more with blocking off (ADR 0047);
-        // then its Page check (ADRs 0006 and 0092).
+        // Every document a Session's navigation reached is judged in one
+        // composed detection read (ADR 0140's C4, #3239): Block markers,
+        // Page check / built-in detector / Wall detection, Consent prompt
+        // runner first-pass state, and `document.characterSet`. Its Block
+        // cause is classified first (ADRs 0088 and 0092), unless it checks
+        // the browser and the Filter lists touched its navigation, which
+        // loads it once more with blocking off (ADR 0047); then its Page
+        // check (ADRs 0006 and 0092).
         let page_events = self.events(page_id)?;
         page_events.judged(&response.request_id);
         let received = page_events
             .answered_at(&response.request_id)
             .unwrap_or_else(|| page.clock.wall());
-        let operation = Some(destination.operation());
-        let block = blocked::block_of(
-            &page.run,
-            &page.driver,
-            self.blocks.as_ref(),
-            &response,
-            operation,
-        )
-        .await?;
+        let judging = arrival::judging(page, page_id, destination, self.blocks.as_ref());
+        let DetectedNavigation {
+            block,
+            consent_detected,
+            read,
+        } = self
+            .detect_navigation(page, &judging, &mut response, read_encoding)
+            .await?;
         let touched = page.owner.interception().lists_blocked() > blocked_before;
         if let Some(block) = &block {
             stop_wall_refetch_on_block(page, page_id, &response.url, block.cause.as_str()).await;
@@ -1866,11 +1888,7 @@ impl Pages {
                 return Err(blocked::blocked(block.clone(), &response, received));
             }
         }
-        let judged = recovery::judge(
-            &arrival::judging(page, page_id, destination, self.blocks.as_ref()),
-            &response,
-        )
-        .await;
+        let judged = recovery::judge_with_read(&judging, &response, read).await;
         let first = blocking_off::FirstLoad {
             destination,
             wait_until,
@@ -1879,6 +1897,7 @@ impl Pages {
             judged,
             block,
             touched,
+            consent_detected,
         };
         let navigated = self
             .settle_navigation(
@@ -1918,14 +1937,14 @@ impl Pages {
         let destination = first.destination;
         let wait_until = first.wait_until;
         let timeout = first.timeout;
-        let navigated = match self
+        let (navigated, consent_detected) = match self
             .unless_blocking_broke_it(page_id, page, first, events)
             .await
         {
-            Ok(navigated) => navigated,
+            Ok(outcome) => outcome,
             Err(error) => {
                 page.owner.interception().discard_cached_navigation();
-                Box::pin(self.recover_logged_out(
+                let recovered = Box::pin(self.recover_logged_out(
                     page_id,
                     page,
                     destination,
@@ -1935,13 +1954,14 @@ impl Pages {
                     Some(events),
                     Some(context),
                 ))
-                .await?
+                .await?;
+                (recovered, false)
             }
         };
         // A consent wall the runner found on the navigation's document is
         // the navigation's, once the runner judged it (ADR 0048).
         if let Err(error) = self
-            .consent_verdict(page_id, page, true, Some(context))
+            .consent_verdict(page_id, page, consent_detected, Some(context))
             .await
         {
             page.owner.interception().discard_cached_navigation();
@@ -2043,15 +2063,14 @@ impl Pages {
                 until: None,
                 timeout: None,
             };
-            if let Err(error) = self
-                .pause_with_origin(
-                    pause_params,
-                    context.form(),
-                    goodfetch_protocol::run::PauseOrigin::Engine {
-                        step: goodfetch_protocol::run::EngineStep::LoginRecovery,
-                    },
-                )
-                .await
+            if let Err(error) = Box::pin(self.pause_with_origin(
+                pause_params,
+                context.form(),
+                goodfetch_protocol::run::PauseOrigin::Engine {
+                    step: goodfetch_protocol::run::EngineStep::LoginRecovery,
+                },
+            ))
+            .await
             {
                 if error.code() == goodfetch_protocol::connection::DEADLINE_EXCEEDED.name {
                     return Err(crate::code_sources::code_source_unavailable(
@@ -2394,31 +2413,61 @@ impl Pages {
         }
     }
 
+    /// Runs a navigation's one composed detection read on `response`,
+    /// populating `response.encoding` when `read_encoding` is true and
+    /// classifying its Block cause from the markers found (ADR 0140's C4,
+    /// #3239).
+    async fn detect_navigation(
+        &self,
+        page: &OpenPage,
+        judging: &recovery::Judging<'_>,
+        response: &mut PageResponse,
+        read_encoding: bool,
+    ) -> Result<DetectedNavigation, CallError> {
+        let block_plan = blocked::plan(&page.run, &page.driver, self.blocks.as_ref(), response);
+        let mut read = recovery::detect(
+            judging,
+            response,
+            recovery::DetectionPlan {
+                markers: &block_plan.markers,
+                check_consent: ConsentHandling::of(&page.run.identity) != ConsentHandling::Off,
+                read_encoding,
+            },
+        )
+        .await?;
+        if read_encoding {
+            response.encoding = read.take_encoding();
+        }
+        let consent_detected = read.consent_detected();
+        let block = blocked::classify(
+            &page.run,
+            self.blocks.as_ref(),
+            response,
+            block_plan.party,
+            read.markers(),
+        );
+        Ok(DetectedNavigation {
+            block,
+            consent_detected,
+            read,
+        })
+    }
+
     /// Raises the consent wall the Consent prompt runner left in the main
     /// document of `page`, the page `page_id`, once, after waiting, within
     /// the page's action deadline, for the verdict on a prompt the runner's
-    /// first pass there found (ADR 0048): a call that `navigated` asks the
-    /// runner first whether it found one, as its report may still be on its
-    /// way.
+    /// first pass there found (ADR 0048): `consent_detected` is what
+    /// `recovery`'s composed detection read saw on this navigation.
     async fn consent_verdict(
         &self,
         page_id: &PageId,
         page: &OpenPage,
-        navigated: bool,
+        consent_detected: bool,
         context: Option<&CallContext>,
     ) -> Result<(), CallError> {
         let form = context.map_or(Form::Catalog, CallContext::form);
         let walls = page.owner.consent_walls();
-        // With `consent.handling: off` no runner looks, so there is nothing
-        // to ask (#2434).
-        if navigated
-            && ConsentHandling::of(&page.run.identity) != ConsentHandling::Off
-            && crate::consent::first_pass_found(
-                &page.driver,
-                page.run.identity.metrics().counted_work(),
-            )
-            .await
-        {
+        if consent_detected {
             walls.detected();
         }
         let (_, limit) = &page.action_timeout;
@@ -2500,26 +2549,32 @@ impl Pages {
             return Ok(());
         };
         record_scriptlets_for_url(page_id, page, &response.url, None).await;
-        if let Some(block) = blocked::block_of(
-            &page.run,
-            &page.driver,
-            self.blocks.as_ref(),
+        let block_plan = blocked::plan(&page.run, &page.driver, self.blocks.as_ref(), &response);
+        let judging =
+            arrival::judging_unsent(page, page_id, &requested, waiting, self.blocks.as_ref());
+        let detected = recovery::detect(
+            &judging,
             &response,
-            waiting,
+            recovery::DetectionPlan {
+                markers: &block_plan.markers,
+                check_consent: false,
+                read_encoding: false,
+            },
         )
         .await
-        .map_err(|error| (error, None))?
-        {
+        .map_err(|error| (error, None))?;
+        if let Some(block) = blocked::classify(
+            &page.run,
+            self.blocks.as_ref(),
+            &response,
+            block_plan.party,
+            detected.markers(),
+        ) {
             stop_wall_refetch_on_block(page, page_id, &response.url, block.cause.as_str()).await;
             page.owner.interception().discard_cached_navigation();
             return Err((blocked::blocked(block, &response, received), None));
         }
-        match recovery::judge(
-            &arrival::judging_unsent(page, page_id, &requested, waiting, self.blocks.as_ref()),
-            &response,
-        )
-        .await
-        {
+        match recovery::judge_with_read(&judging, &response, detected).await {
             Ok(()) => {
                 page.owner.interception().commit_cached_navigation().await;
                 Ok(())
@@ -2549,7 +2604,7 @@ impl Pages {
                 Err((error, Some(requested))) => {
                     let events = context.map(CallContext::events);
                     let deadline = page.driver.navigation_deadline(None)?;
-                    self.recover_logged_out(
+                    Box::pin(self.recover_logged_out(
                         page_id,
                         page,
                         Destination::Url(&requested),
@@ -2558,7 +2613,7 @@ impl Pages {
                         error,
                         events,
                         context,
-                    )
+                    ))
                     .await?;
                     page.owner.interception().commit_cached_navigation().await;
                     Ok(())

@@ -8,44 +8,26 @@
 //! `--host-resolver-rules` with zero DNS queries against the DNS fixture. The
 //! headless identity and a background page's timers are the page suite's
 //! `launch` cases.
-#![cfg_attr(
-    unix,
-    expect(
-        clippy::disallowed_methods,
-        reason = "the test polls the Proving ground on its own thread, never an async worker"
-    )
-)]
-#![cfg_attr(
-    unix,
-    expect(
-        clippy::doc_markdown,
-        reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-    )
+#![expect(
+    clippy::doc_markdown,
+    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
 
-#[cfg(unix)]
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(unix)]
 use std::path::Path;
-#[cfg(unix)]
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
 use goodfetch_test_support::{
     ProvingGround, TestEnv, browser_cache_with_headless_shell, chrome_headless_shell,
 };
-#[cfg(unix)]
 use serde_json::{Map, Value, json};
 
-#[cfg(unix)]
 use crate::page::{browser_command_lines, opened, started_with};
 
 /// The Proving ground's own seed for these tests.
-#[cfg(unix)]
 const SEED: u64 = 696;
 
 /// What the identity page reports, beside that it ran.
-#[cfg(unix)]
 const IDENTITY_CHECKS: [&str; 11] = [
     "user_agent",
     "brands",
@@ -61,12 +43,10 @@ const IDENTITY_CHECKS: [&str; 11] = [
 ];
 
 /// How long a page's script may take to report.
-#[cfg(unix)]
 const REPORTS_DEADLINE: Duration = Duration::from_secs(20);
 
 /// The command lines of the browsers the test's engine launched, not of
 /// their helper processes, which Chromium starts with a `--type`.
-#[cfg(unix)]
 fn launched(env: &TestEnv) -> Vec<String> {
     browser_command_lines(env)
         .into_iter()
@@ -76,7 +56,6 @@ fn launched(env: &TestEnv) -> Vec<String> {
 
 /// The reports the Proving ground received from scripts of the page at
 /// `path`, in order, as `(check, observed)`.
-#[cfg(unix)]
 fn reports(proving_ground: &ProvingGround, path: &str) -> Vec<(String, String)> {
     proving_ground.observations().unwrap()["reports"]
         .as_array()
@@ -94,7 +73,10 @@ fn reports(proving_ground: &ProvingGround, path: &str) -> Vec<(String, String)> 
 
 /// The reports of the page at `path` once `done` holds of them, or at the
 /// deadline.
-#[cfg(unix)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test polls the Proving ground on its own thread, never an async worker"
+)]
 fn reports_once(
     proving_ground: &ProvingGround,
     path: &str,
@@ -117,7 +99,6 @@ fn reports_once(
 /// (#3224).
 ///
 /// Covers: setting:browser.headless_shell
-#[cfg(unix)]
 #[test]
 fn a_run_under_the_headless_shell_setting_launches_the_headless_shell() {
     let env = TestEnv::new();
@@ -211,7 +192,6 @@ fn with_no_gui_session_on_macos_the_full_build_headless_needs_a_gui_session() {
 
 /// What a site sees of a browser: the user agents and client hints its
 /// requests carried, and what its page's script read.
-#[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Identity {
     /// The `User-Agent` and `Sec-CH-UA*` headers of every request to the
@@ -226,7 +206,6 @@ pub(crate) struct Identity {
 /// The identity a Run of Collie's executable shows the Proving ground's
 /// identity page, its `browser` settings `browser`, its engine's command
 /// changed by `change`.
-#[cfg(unix)]
 pub(crate) fn identity_seen(
     env: &TestEnv,
     cache: &Path,
@@ -285,24 +264,13 @@ pub(crate) fn identity_seen(
 /// through `--host-resolver-rules` alone) (issue #2370, ADR 0067).
 ///
 /// Runs on Linux in a `DnsNamespace` pointed at the Proving ground's DNS
-/// fixture, and skips with its reason elsewhere.
+/// fixture.
 ///
 /// Covers: story:5-56, setting:network.resolve
+#[cfg(target_os = "linux")]
 #[test]
 fn resolve_mapped_host_reaches_chromium_with_no_dns_query() {
-    #[cfg(target_os = "linux")]
     resolve_dns::run();
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        #[expect(
-            clippy::print_stderr,
-            reason = "a skipped test says why in its own output, which the test harness keeps"
-        )]
-        {
-            eprintln!("skipped: DnsNamespace requires Linux");
-        }
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -442,6 +410,10 @@ mod resolve_dns {
     #[test]
     fn in_the_namespace_resolve_mapped_host_reaches_chromium_with_no_dns_query() {
         let env = TestEnv::new();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the child test reads the browser cache path its parent passed in the namespace environment"
+        )]
         let cache = std::path::PathBuf::from(std::env::var(BROWSERS_PATH_VARIABLE).unwrap());
         let site = PublicStandIn::start(Ipv4Addr::LOCALHOST);
 

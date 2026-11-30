@@ -100,6 +100,7 @@ mod installed_browser_import;
 mod invalid_calls;
 mod journeys;
 mod key_value_store;
+#[cfg(unix)]
 mod launch;
 #[cfg(unix)]
 mod launch_switches;

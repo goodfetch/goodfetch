@@ -765,9 +765,10 @@ fn fetch_then_fulfill(
 ///   which judges the URL a route sends on while `fulfill` ends before it.
 /// - Step 2 runs before step 4 (Filter lists), which blocks a tracker URL
 ///   a route sends on.
-/// - Step 2 runs before step 5 (Response cache), which serves a cached
-///   subresource across Runs with a route on it while the route still sees
-///   every load.
+/// - Step 2 runs before step 5 (Response cache); [`response_cache_order`]
+///   proves it in the same capability, covering cached subresources across
+///   Runs with a route on them, URL rewrites, and `route.fulfill` before the
+///   cache.
 /// - Step 6 (the page's navigation gate) is empty on every page a Collie
 ///   program opens (ADR 0087); `goodfetch-page`'s
 ///   `navigation_gate::routes_run_before_the_navigation_gate` proves step 2
@@ -834,8 +835,7 @@ fn order_of_steps(
     cookies_come_last(&mut routes, connection, site, &page, &login, checks)?;
     policy_judges_what_routes_send(&mut routes, connection, site, &page, &off, checks)?;
     filter_lists_judge_what_routes_send(&mut routes, connection, site, &page, checks)?;
-    finish_run(connection, run_id)?;
-    response_cache_after_routes(connection, site, checks)
+    finish_run(connection, run_id)
 }
 
 /// Whether the request `request` the Proving ground received carries the
@@ -1043,55 +1043,6 @@ fn load_cache_page(
     let answer = goto(routes, connection, page, &url)?;
     answered(&answer, label, &url, 200, checks);
     script_answer(routes, connection, page)
-}
-
-/// Step 5 after step 2: under `cache.mode: revalidate`, a second Run's page
-/// serves its routed subresource from the Response cache so the Proving
-/// ground receives one request while the route still sees both loads.
-fn response_cache_after_routes(
-    connection: &mut Connection,
-    site: &Site,
-    checks: &mut Checks,
-) -> Result<(), Gone> {
-    let name = "order-steps-cache";
-    let settings = json!({ "cache": { "mode": "revalidate" } });
-    let mut seen = 0usize;
-    let mut answers = Vec::new();
-    for run_id in [
-        "conformance-route-steps-cache-1",
-        "conformance-route-steps-cache-2",
-    ] {
-        let Some(page) = page(connection, site, run_id, &settings, checks)? else {
-            finish_run(connection, run_id)?;
-            return Ok(());
-        };
-        let mut routes = Routes::new(|_| vec![Act::End]);
-        Routes::route(
-            connection,
-            PAGE_ROUTE.name,
-            &json!({ "page_id": page.page_id, "url": glob(&format!("**/asset/{name}.js")) }),
-        )?;
-        let value = load_cache_page(
-            &mut routes,
-            connection,
-            site,
-            &page,
-            name,
-            &format!("`{run_id}`'s routed load"),
-            checks,
-        )?;
-        answers.push(value);
-        seen += routes.handled_count();
-        finish_run(connection, run_id)?;
-    }
-    checks.check(
-        "step 5 served the routed subresource from the Response cache on the second Run",
-        answers == [json!("1"), json!("1")]
-            && received(site, CACHE_HOST, &format!("/page/{name}")) == 2
-            && received(site, CACHE_HOST, &format!("/asset/{name}.js")) == 1
-            && seen == 2,
-    );
-    Ok(())
 }
 
 /// Step 5 after step 2 under `cache.mode: revalidate` (ADR 0085, #2373):

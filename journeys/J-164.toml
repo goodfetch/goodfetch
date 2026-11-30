@@ -18,7 +18,16 @@ end `succeeded`, and a path disallowed for `goodfetch-foxhound` in \
 area = 6
 product = "foxhound"
 status = "active"
-covers = ["story:6-257", "story:6-260", "story:6-261", "row:CO-15", "row:SA-18"]
+covers = [
+  "story:5-114",
+  "story:5-115",
+  "story:5-131",
+  "story:6-257",
+  "story:6-260",
+  "story:6-261",
+  "row:CO-15",
+  "row:SA-18",
+]
 
 [proving_ground]
 seed = 164

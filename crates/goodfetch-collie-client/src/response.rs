@@ -189,16 +189,6 @@ impl Response {
     }
 }
 
-impl crate::Page {
-    /// Wraps a [`PageResponse`] belonging to this page as a [`Response`] whose
-    /// body is read through this page's host (ADR 0110).
-    #[doc(hidden)]
-    #[must_use]
-    pub fn response_of(&self, response: PageResponse) -> Response {
-        Response::new(self.host.clone(), response)
-    }
-}
-
 /// A request a page sent and the response it got, which
 /// `page.wait_for_response` and `page.wait_for_request_finished` answer:
 /// its response reads its body as any [`Response`] does, and one that

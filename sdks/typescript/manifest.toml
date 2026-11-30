@@ -896,6 +896,24 @@ form = "runtime"
 [[member]]
 package = "@goodfetch/collie-client/runtime"
 receiver = "(module)"
+member = "timeoutOf"
+entry = "none"
+reason = "Turns a call's `timeout` option (milliseconds, `null`, or omitted) into wire milliseconds for Product SDK calls (ADR 0080)."
+words = ["timeout", "of"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-client/runtime"
+receiver = "(module)"
+member = "responseOf"
+entry = "none"
+reason = "Wraps a wire `PageResponse` belonging to a page as a `Response` handle whose body is read through that page's session (ADRs 0085 and 0110)."
+words = ["response", "of"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-client/runtime"
+receiver = "(module)"
 member = "SchemaIssue"
 entry = "none"
 reason = "One issue a schema's own parse found, at its JSON Pointer."

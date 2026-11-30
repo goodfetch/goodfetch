@@ -636,6 +636,64 @@ mod linux {
         Some(reply)
     }
 
+    /// Serves RFC 1035 TCP-framed DNS queries on `dns_tcp` until `stop` is set,
+    /// matching `DnsNamespace`'s `options use-vc` resolver configuration.
+    fn serve_tcp_dns(
+        dns_tcp: TcpListener,
+        rebind_flag: PathBuf,
+        public: Ipv4Addr,
+        stop: Arc<AtomicBool>,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match dns_tcp.accept() {
+                    Ok((mut stream, _)) => {
+                        let flag = rebind_flag.clone();
+                        let stop = Arc::clone(&stop);
+                        thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                            while !stop.load(Ordering::Relaxed) {
+                                let mut len_buf = [0u8; 2];
+                                match stream.read_exact(&mut len_buf) {
+                                    Ok(()) => {}
+                                    Err(err)
+                                        if matches!(
+                                            err.kind(),
+                                            ErrorKind::WouldBlock | ErrorKind::TimedOut
+                                        ) =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                                let len = usize::from(u16::from_be_bytes(len_buf));
+                                let mut query = vec![0u8; len];
+                                if stream.read_exact(&mut query).is_err() {
+                                    break;
+                                }
+                                let ip = if flag.exists() {
+                                    Ipv4Addr::LOCALHOST
+                                } else {
+                                    public
+                                };
+                                if let Some(reply) = dns_reply(&query, ip) {
+                                    let reply_len = u16::try_from(reply.len()).unwrap();
+                                    let _ = stream.write_all(&reply_len.to_be_bytes());
+                                    let _ = stream.write_all(&reply);
+                                }
+                            }
+                        });
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+    }
+
     /// Covers: story:4-98, story:4-102, story:4-103, error:egress_refused
     #[test]
     fn a_refused_replayed_call_on_discovered_api_answers_no_wait_and_reports_the_refusal() {
@@ -644,8 +702,10 @@ mod linux {
         let public = Ipv4Addr::new(127, 0, 0, 2);
         let rebind_flag = env.folder().join("rebind.flag");
 
-        let dns_socket = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
-        let dns_addr = dns_socket.local_addr().unwrap();
+        let dns_tcp = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let dns_addr = dns_tcp.local_addr().unwrap();
+        let dns_socket = UdpSocket::bind(dns_addr).unwrap();
+        dns_tcp.set_nonblocking(true).unwrap();
         dns_socket
             .set_read_timeout(Some(Duration::from_millis(50)))
             .unwrap();
@@ -668,6 +728,7 @@ mod linux {
                 }
             }
         });
+        let dns_tcp_thread = serve_tcp_dns(dns_tcp, rebind_flag.clone(), public, Arc::clone(&stop));
 
         let env = env
             .with_variable(BROWSERS_PATH_VARIABLE, cache.to_str().unwrap())
@@ -682,6 +743,7 @@ mod linux {
             .unwrap();
         stop.store(true, Ordering::Relaxed);
         let _ = dns_thread.join();
+        let _ = dns_tcp_thread.join();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);

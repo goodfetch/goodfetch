@@ -1556,6 +1556,26 @@ form = "type"
 
 [[member]]
 crate = "goodfetch-foxhound"
+receiver = "KeptResponse"
+member = "timeout"
+entry = "none"
+reason = "How long `crawl_request.kept_response` waits for a matching kept response (ADRs 0080 and 0110)."
+only = "TypeScript's `keptResponse` takes it as its options' `timeout`."
+words = ["timeout"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "KeptResponse"
+member = "no_timeout"
+entry = "none"
+reason = "Waits for a matching kept response without a wait deadline (ADRs 0080 and 0110)."
+only = "TypeScript's `keptResponse` takes `timeout: null`."
+words = ["no", "timeout"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
 receiver = "Enqueue"
 member = "method"
 entry = "none"
@@ -2734,6 +2754,36 @@ reason = "The builder `blocking::CrawlContext::kept_response` returns, whose `se
 only = "TypeScript's `keptResponse` takes its options as an object."
 words = ["kept", "response"]
 form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::KeptResponse"
+member = "timeout"
+entry = "none"
+reason = "How long `crawl_request.kept_response` waits for a matching kept response (ADRs 0080 and 0110)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["timeout"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::KeptResponse"
+member = "no_timeout"
+entry = "none"
+reason = "Waits for a matching kept response without a wait deadline (ADRs 0080 and 0110)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["no", "timeout"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::KeptResponse"
+member = "send"
+entry = "none"
+reason = "Sends `crawl_request.kept_response` and blocks the calling thread until a matching kept response arrives."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["send"]
+form = "round_trip"
 
 [[member]]
 crate = "goodfetch-foxhound"

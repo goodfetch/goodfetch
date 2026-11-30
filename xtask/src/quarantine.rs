@@ -292,6 +292,54 @@ pub(crate) enum Command {
         #[arg(long)]
         write: bool,
     },
+    /// Prints the stratified quarantine exit requirement (`200x` lightweight or
+    /// `50x` heavy inside a `T3` window; ADR 0064 / `#4214`) for a test.
+    ExitPlan {
+        /// Runner owning the test (`nextest`, `vitest`, `playwright`, `pytest`).
+        #[arg(long, value_enum)]
+        runner: Runner,
+        /// Test ID as the runner names it.
+        #[arg(long)]
+        id: String,
+        /// Optional relative source file path for cost-tier classification.
+        #[arg(long)]
+        file: Option<String>,
+    },
+}
+
+/// Stratified quarantine exit verification requirement (ADR 0064, `#4214`):
+/// lightweight tests require `200` consecutive clean passes; heavy
+/// (`browser`/`container`/E2E) tests require `50` consecutive clean passes
+/// inside a `T3` window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExitRequirement {
+    pub(crate) runs: u32,
+    pub(crate) window: &'static str,
+    pub(crate) heavy: bool,
+}
+
+pub(crate) const EXIT_RUNS_LIGHTWEIGHT: u32 = 200;
+pub(crate) const EXIT_RUNS_HEAVY_T3: u32 = 50;
+
+pub(crate) fn exit_requirement(
+    runner: Runner,
+    test: &TestId,
+    test_file: Option<&str>,
+) -> ExitRequirement {
+    let heavy = crate::stress::is_heavy_test(runner, test, test_file);
+    if heavy {
+        ExitRequirement {
+            runs: EXIT_RUNS_HEAVY_T3,
+            window: "t3",
+            heavy: true,
+        }
+    } else {
+        ExitRequirement {
+            runs: EXIT_RUNS_LIGHTWEIGHT,
+            window: "t2",
+            heavy: false,
+        }
+    }
 }
 
 pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCode> {
@@ -335,6 +383,19 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             } else {
                 output::line(rendered.trim_end());
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ExitPlan { runner, id, file } => {
+            let test = TestId::parse(runner, &id)?;
+            let req = exit_requirement(runner, &test, file.as_deref());
+            output::line(&format!(
+                "runner={}\nid={}\nheavy={}\nwindow={}\nrequired_runs={}",
+                runner.name(),
+                test.as_str(),
+                req.heavy,
+                req.window,
+                req.runs
+            ));
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -411,4 +472,39 @@ fn append_triage_entry(root: &Path, runner: Runner, id: &str, block: &str) -> Re
     parse(&updated).context("validating updated quarantine.toml")?;
     std::fs::write(&path, updated).with_context(|| format!("writing {}", path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stratified_quarantine_exit_requires_200_lightweight_and_50_heavy_in_t3_window() {
+        let light = TestId::parse(
+            Runner::Nextest,
+            "goodfetch-engine::it audit_chain::verifies_hashes",
+        )
+        .unwrap();
+        let light_req = exit_requirement(Runner::Nextest, &light, None);
+        assert_eq!(light_req.runs, 200);
+        assert_eq!(light_req.window, "t2");
+        assert!(!light_req.heavy);
+
+        let heavy_browser = TestId::parse(
+            Runner::Nextest,
+            "goodfetch-collie::it browser_pool::restarts_dead_tab",
+        )
+        .unwrap();
+        let heavy_req = exit_requirement(Runner::Nextest, &heavy_browser, None);
+        assert_eq!(heavy_req.runs, 50);
+        assert_eq!(heavy_req.window, "t3");
+        assert!(heavy_req.heavy);
+
+        let heavy_playwright =
+            TestId::parse(Runner::Playwright, "journeys/j003.spec.ts > crawls page").unwrap();
+        let pw_req = exit_requirement(Runner::Playwright, &heavy_playwright, None);
+        assert_eq!(pw_req.runs, 50);
+        assert_eq!(pw_req.window, "t3");
+        assert!(pw_req.heavy);
+    }
 }

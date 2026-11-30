@@ -212,11 +212,30 @@ run_heavy_stress() {
 }
 
 run_constrained_shuffled() {
-  "$here/test-health/constrained.sh"
+  "$here/test-health/constrained.sh" --t3
 }
 
 run_junit_scan() {
-  cargo run --quiet --locked --bin xtask -- results scan --store "$results_dir" --summary "$results_dir/t3-health-summary.md"
+  local ingest_status="pass"
+  if ((verdict != 0)); then
+    ingest_status="fail"
+  fi
+  local junit_args=()
+  for candidate in target/nextest/t3/junit.xml target/nextest/ci/junit.xml target/junit; do
+    if [[ -e $candidate ]]; then
+      junit_args+=(--junit "$candidate")
+    fi
+  done
+  if [[ ${#junit_args[@]} -gt 0 ]]; then
+    cargo run --quiet --locked --bin xtask -- results ingest --local \
+      --form t3 --tier t3 --status "$ingest_status" \
+      --store "$results_dir" "${junit_args[@]}" || true
+  fi
+  local scan_args=(results scan --store "$results_dir" --summary "$results_dir/t3-health-summary.md")
+  if [[ -z ${GITHUB_TOKEN:-}${GH_TOKEN:-} ]]; then
+    scan_args+=(--local-only)
+  fi
+  cargo run --quiet --locked --bin xtask -- "${scan_args[@]}"
 }
 
 for phase in "${phases[@]}"; do

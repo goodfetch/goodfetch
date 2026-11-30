@@ -704,9 +704,16 @@ enum ResultsCommand {
     /// `live-check` issue per Live check that failed or was inconclusive
     /// three times in a row.
     Scan {
-        /// A checkout of the results store.
+        /// Results store directory; defaults to `GOODFETCH_RESULTS_DIR` or
+        /// `<git-common-dir>/goodfetch-test-results`.
         #[arg(long)]
-        store: PathBuf,
+        store: Option<PathBuf>,
+        /// Optional path to write a local Markdown health and quarantine summary.
+        #[arg(long)]
+        summary: Option<PathBuf>,
+        /// Scan locally and emit the quarantine report without calling GitHub's API.
+        #[arg(long)]
+        local_only: bool,
         /// The repository whose issues the scan keeps, and GitHub's API.
         #[command(flatten)]
         github: github::Arguments,
@@ -956,27 +963,12 @@ fn run_results(command: ResultsCommand, environment: &Environment) -> anyhow::Re
             print_failed(&attempt.source(environment, &artifacts), &platform)
         }
         ResultsCommand::Ingest(arguments) => run_results_ingest(*arguments, environment),
-        ResultsCommand::Index { store, test, tree } => {
-            let store_dir = results::resolve_store_dir(
-                &environment.root,
-                store.as_deref(),
-                environment.results_dir.as_deref(),
-            );
-            for row in results::read_index(&store_dir)? {
-                if let Some(filter) = &test
-                    && !row.key.test_id.contains(filter)
-                {
-                    continue;
-                }
-                if let Some(filter) = &tree
-                    && row.key.tree_hash != *filter
-                {
-                    continue;
-                }
-                output::line(&serde_json::to_string(&row)?);
-            }
-            Ok(ExitCode::SUCCESS)
-        }
+        ResultsCommand::Index { store, test, tree } => run_results_index(
+            store.as_deref(),
+            test.as_deref(),
+            tree.as_deref(),
+            environment,
+        ),
         ResultsCommand::LiveCheck { documents, junit } => {
             let documents: Vec<PathBuf> = documents.iter().map(path).collect();
             results::write_live_checks(&documents, &path(&junit))?;
@@ -1011,13 +1003,67 @@ fn run_results(command: ResultsCommand, environment: &Environment) -> anyhow::Re
             output::line(&format!("commit={commit}"));
             Ok(ExitCode::SUCCESS)
         }
-        ResultsCommand::Scan { store, github } => Ok(check::report(&scan::scan(
-            &environment.root,
-            &path(&store),
-            &github.api(environment.token()),
-            &github.repository,
-        )?)),
+        ResultsCommand::Scan {
+            store,
+            summary,
+            local_only,
+            github,
+        } => run_results_scan(
+            store.as_deref(),
+            summary.as_deref(),
+            local_only,
+            &github,
+            environment,
+        ),
     }
+}
+
+fn run_results_index(
+    store: Option<&std::path::Path>,
+    test: Option<&str>,
+    tree: Option<&str>,
+    environment: &Environment,
+) -> anyhow::Result<ExitCode> {
+    let store_dir =
+        results::resolve_store_dir(&environment.root, store, environment.results_dir.as_deref());
+    for row in results::read_index(&store_dir)? {
+        if let Some(filter) = test
+            && !row.key.test_id.contains(filter)
+        {
+            continue;
+        }
+        if let Some(filter) = tree
+            && row.key.tree_hash != filter
+        {
+            continue;
+        }
+        output::line(&serde_json::to_string(&row)?);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_results_scan(
+    store: Option<&std::path::Path>,
+    summary: Option<&std::path::Path>,
+    local_only: bool,
+    github: &github::Arguments,
+    environment: &Environment,
+) -> anyhow::Result<ExitCode> {
+    let store_dir =
+        results::resolve_store_dir(&environment.root, store, environment.results_dir.as_deref());
+    let summary_path = summary.map(|file| environment.path(file));
+    if local_only {
+        let report = scan::scan_local(&store_dir, summary_path.as_deref())?;
+        output::line(report.render_markdown_summary().trim_end());
+        return Ok(ExitCode::SUCCESS);
+    }
+    Ok(check::report(&scan::scan(
+        &environment.root,
+        &store_dir,
+        &github.api(environment.token()),
+        &github.repository,
+        summary_path.as_deref(),
+    )?))
 }
 
 /// Prints a failed attempt's tests as a diagnostic job matrix (ADR 0064).

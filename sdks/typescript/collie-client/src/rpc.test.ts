@@ -2,7 +2,7 @@
 // writes, the replies it reads in any order, and how a call that cannot be
 // sent fails alone.
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { encodeMessage, isRecord } from "./framing.ts";
+import { isRecord } from "./framing.ts";
 import {
   CallCancelledError,
   ClosedError,
@@ -10,55 +10,8 @@ import {
   ConnectionOverloadedError,
   RunNotFoundError,
 } from "./generated/index.ts";
-import {
-  Channel,
-  type ChannelOwner,
-  type ChannelRelinking,
-  type Transport,
-  type TransportEnd,
-} from "./rpc.ts";
-
-/** The engine's side of an in-memory transport: what the Client wrote, and what it reads next. */
-interface PlayedEngine {
-  readonly transport: Transport;
-  /** Each message the Client wrote, parsed. */
-  readonly written: unknown[];
-  /** Sends the Client one message. */
-  send(message: Readonly<Record<string, unknown>>): void;
-  /** Sends the Client one line as it is, such as one that is no message. */
-  sendLine(line: string): void;
-  /** Ends the engine's side. */
-  end(): void;
-}
-
-function playedEngine(): PlayedEngine {
-  const decoder = new TextDecoder();
-  const written: unknown[] = [];
-  let engine: ReadableStreamDefaultController<Uint8Array> | undefined;
-  const readable = new ReadableStream<Uint8Array>({
-    start(controller) {
-      engine = controller;
-    },
-  });
-  const writable = new WritableStream<Uint8Array>({
-    write(bytes) {
-      written.push(JSON.parse(decoder.decode(bytes)));
-    },
-  });
-  const controller = (): ReadableStreamDefaultController<Uint8Array> => {
-    if (engine === undefined) {
-      throw new TypeError("invariant: a ReadableStream starts at once");
-    }
-    return engine;
-  };
-  return {
-    transport: { readable, writable },
-    written,
-    send: (message) => controller().enqueue(encodeMessage(message)),
-    sendLine: (line) => controller().enqueue(new TextEncoder().encode(`${line}\n`)),
-    end: () => controller().close(),
-  };
-}
+import { playedEngine, type PlayedEngine } from "./played-engine.ts";
+import { Channel, type ChannelOwner, type ChannelRelinking, type TransportEnd } from "./rpc.ts";
 
 const owner: ChannelOwner = {
   operationNames: {},
@@ -114,18 +67,17 @@ describe("a Channel", () => {
     const engine = playedEngine();
     const channel = new Channel(engine.transport, owner);
     const call = failure(channel.call("run.abort", { run_id: "nightly" }));
-    await settled();
+    await engine.next();
 
     channel.cancelAll(new CallCancelledError("the call's Connection was closed"));
     const error = await call;
+    await engine.next();
 
     expect(error).toEqual(expect.objectContaining({ code: "call_cancelled" }));
-    await expect
-      .poll(() => engine.written)
-      .toEqual([
-        { jsonrpc: "2.0", id: 0, method: "run.abort", params: { run_id: "nightly" } },
-        { jsonrpc: "2.0", method: "$/cancel", params: { id: 0 } },
-      ]);
+    expect(engine.written).toEqual([
+      { jsonrpc: "2.0", id: 0, method: "run.abort", params: { run_id: "nightly" } },
+      { jsonrpc: "2.0", method: "$/cancel", params: { id: 0 } },
+    ]);
   });
 
   test("fails a call in flight with its owner's error once the engine's side ends", async () => {
@@ -291,7 +243,7 @@ describe("a Channel under the engine's cap on calls in flight", () => {
 
     let mostInFlight = 0;
     for (let id = 0; id < 300; id += 1) {
-      await expect.poll(() => engine.written.length).toBeGreaterThan(id);
+      await engine.next();
       mostInFlight = Math.max(mostInFlight, engine.written.length - id);
       engine.send({ id, result: { echoed: id } });
     }
@@ -412,10 +364,10 @@ describe("a Channel under the engine's cap on calls in flight", () => {
       { deadline: { key: "timeout.wait", value: undefined } },
     );
 
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await engine.next();
     engine.send({ id: 0, result: "first" });
     await first;
-    await expect.poll(() => engine.written).toHaveLength(2);
+    await engine.next();
     engine.send({ id: 1, result: "loaded" });
 
     await expect(queued).resolves.toBe("loaded");
@@ -423,30 +375,41 @@ describe("a Channel under the engine's cap on calls in flight", () => {
   });
 
   test("keeps a queued call whose timeout is past the longest timer waiting, rather than failing it at once", async () => {
-    const engine = playedEngine();
-    const channel = new Channel(engine.transport, owner);
-    channel.capCallsInFlight(1);
-    const first = channel.call("sample.echo", {});
-    const thirtyDays = 30 * 24 * 60 * 60 * 1000;
-    let failed = false;
-    const queued = channel.call(
-      "run.finish",
-      {},
-      { deadline: { key: "timeout.run", value: thirtyDays } },
-    );
-    queued.catch(() => {
-      failed = true;
-    });
+    const warnings: string[] = [];
+    const onWarning = (warning: Error): void => {
+      warnings.push(warning.name);
+    };
+    process.on("warning", onWarning);
+    try {
+      const engine = playedEngine();
+      const channel = new Channel(engine.transport, owner);
+      channel.capCallsInFlight(1);
+      const first = channel.call("sample.echo", {});
+      const thirtyDays = 30 * 24 * 60 * 60 * 1000;
+      let failed = false;
+      const queued = channel.call(
+        "run.finish",
+        {},
+        { deadline: { key: "timeout.run", value: thirtyDays } },
+      );
+      queued.catch(() => {
+        failed = true;
+      });
 
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    const failedWhileQueued = failed;
-    engine.send({ id: 0, result: "first" });
-    await first;
-    await expect.poll(() => engine.written).toHaveLength(2);
-    engine.send({ id: 1, result: "finished" });
+      await engine.next();
+      await settled();
+      const failedWhileQueued = failed;
+      engine.send({ id: 0, result: "first" });
+      await first;
+      await engine.next();
+      engine.send({ id: 1, result: "finished" });
 
-    expect(failedWhileQueued).toBe(false);
-    await expect(queued).resolves.toBe("finished");
+      expect(failedWhileQueued).toBe(false);
+      await expect(queued).resolves.toBe("finished");
+      expect(warnings).not.toContain("TimeoutOverflowWarning");
+    } finally {
+      process.off("warning", onWarning);
+    }
   });
 
   test("never sends a queued call its signal aborts, and sends the next one in its place", async () => {
@@ -458,11 +421,12 @@ describe("a Channel under the engine's cap on calls in flight", () => {
     const aborted = failure(channel.call("sample.echo", {}, { signal: aborting.signal }));
     const next = channel.call("sample.echo", {});
 
+    await engine.next();
     aborting.abort(new CallCancelledError("the program cancelled the call"));
     const error = await aborted;
     engine.send({ id: 0, result: "first" });
     await first;
-    await expect.poll(() => engine.written).toHaveLength(2);
+    await engine.next();
     engine.send({ id: 2, result: "next" });
 
     expect(error).toMatchObject({ code: "call_cancelled" });
@@ -480,12 +444,14 @@ describe("a Channel under the engine's cap on calls in flight", () => {
     const first = channel.call("sample.echo", {});
     const { id } = channel.open("events.subscribe", {});
     channel.notify("$/credit", { id, credits: 8 });
+    await engine.next();
     await settled();
     const beforeAPlaceFrees = engine.written.length;
 
     engine.send({ id: 0, result: "first" });
     await first;
-    await expect.poll(() => engine.written).toHaveLength(3);
+    await engine.next();
+    await engine.next();
 
     expect(beforeAPlaceFrees).toBe(1);
     expect(engine.written.slice(1)).toEqual([
@@ -500,9 +466,10 @@ describe("a Channel under the engine's cap on calls in flight", () => {
     channel.capCallsInFlight(1);
     const aborting = new AbortController();
     const cancelled = failure(channel.call("sample.echo", {}, { signal: aborting.signal }));
-    await settled();
+    await engine.next();
     aborting.abort(new CallCancelledError("the program cancelled the call"));
     await cancelled;
+    await engine.next();
     const next = channel.call("sample.echo", {});
     await settled();
     const beforeTheEnginesAnswer = engine.written.length;
@@ -511,7 +478,7 @@ describe("a Channel under the engine's cap on calls in flight", () => {
       id: 0,
       error: { code: -32006, message: "cancelled", data: { code: "call_cancelled" } },
     });
-    await expect.poll(() => engine.written).toHaveLength(3);
+    await engine.next();
     engine.send({ id: 1, result: "next" });
 
     expect(beforeTheEnginesAnswer).toBe(2);
@@ -559,13 +526,14 @@ describe("a Channel serving the engine's requests", () => {
     servingChannel(engine, (params) => Promise.resolve({ handled: params }));
 
     engine.send({ id: 1, method: "crawl_request.handle", params: { attempt: 1 } });
-    await expect
-      .poll(() => engine.written)
-      .toEqual([{ jsonrpc: "2.0", id: 1, result: { handled: { attempt: 1 } } }]);
+    expect(await engine.next()).toEqual({
+      jsonrpc: "2.0",
+      id: 1,
+      result: { handled: { attempt: 1 } },
+    });
     engine.send({ id: 2, method: "route.handle", params: {} });
 
-    await expect.poll(() => engine.written).toHaveLength(2);
-    expect(engine.written[1]).toEqual({
+    expect(await engine.next()).toEqual({
       jsonrpc: "2.0",
       id: 2,
       error: { code: -32601, message: "this Client serves no `route.handle`" },
@@ -584,9 +552,9 @@ describe("a Channel serving the engine's requests", () => {
     servingChannel(engine, () => Promise.reject(failures.shift()));
 
     engine.send({ id: 1, method: "crawl_request.handle", params: {} });
-    await expect.poll(() => engine.written).toHaveLength(1);
+    await engine.next();
     engine.send({ id: 2, method: "crawl_request.handle", params: {} });
-    await expect.poll(() => engine.written).toHaveLength(2);
+    await engine.next();
 
     expect(engine.written).toEqual([
       {
@@ -616,25 +584,25 @@ describe("a Channel serving the engine's requests", () => {
     { tags: ["error:call_cancelled"] },
     async () => {
       const engine = playedEngine();
-      const signals: AbortSignal[] = [];
+      const { promise: received, resolve: onSignal } = Promise.withResolvers<AbortSignal>();
       let finish: ((result: unknown) => void) | undefined;
       servingChannel(
         engine,
         (_params, signal) =>
           new Promise((resolve) => {
-            signals.push(signal);
+            onSignal(signal);
             finish = resolve;
           }),
       );
 
       engine.send({ id: 0, method: "crawl_request.handle", params: {} });
-      await expect.poll(() => signals).toHaveLength(1);
+      const signal = await received;
       engine.send({ method: "$/cancel", params: { id: 0 } });
-      await expect.poll(() => engine.written).toHaveLength(1);
+      await engine.next();
       finish?.({});
       await settled();
 
-      expect({ reason: signals[0]?.reason, written: engine.written }).toEqual({
+      expect({ reason: signal.reason, written: engine.written }).toEqual({
         reason: expect.objectContaining({ code: "call_cancelled", details: { by: "client" } }),
         written: [
           {
@@ -653,18 +621,18 @@ describe("a Channel serving the engine's requests", () => {
 
   test("stops what serves a request once the engine's side ends", async () => {
     const engine = playedEngine();
-    const signals: AbortSignal[] = [];
+    const { promise: received, resolve: onSignal } = Promise.withResolvers<AbortSignal>();
     const channel = servingChannel(engine, (_params, signal) => {
-      signals.push(signal);
+      onSignal(signal);
       return new Promise(() => undefined);
     });
 
     engine.send({ id: 0, method: "crawl_request.handle", params: {} });
-    await expect.poll(() => signals).toHaveLength(1);
+    const signal = await received;
     engine.end();
     await channel.ended;
 
-    expect(signals[0]?.reason).toMatchObject({ code: "closed" });
+    expect(signal.reason).toMatchObject({ code: "closed" });
   });
 });
 

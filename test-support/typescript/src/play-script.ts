@@ -38,6 +38,12 @@ export interface PlayedScript {
   /** Every message read and written so far, in order. */
   readonly messages: readonly PlayedMessage[];
   /**
+   * Resolves once `predicate(this.messages)` holds, checked immediately and
+   * after every recorded message. Rejects if the play fails or ends before
+   * `predicate` holds.
+   */
+  until(predicate: (messages: readonly PlayedMessage[]) => boolean): Promise<void>;
+  /**
    * Ends the play as the Client closing its end would, unless it has ended,
    * and says how the script ended.
    *
@@ -109,6 +115,11 @@ class Player implements PlayedScript {
   #awaiting: number | undefined;
   #nextId = 1;
   #outcome: Ending | TestSupportError | undefined;
+  readonly #waiters: {
+    readonly predicate: (messages: readonly PlayedMessage[]) => boolean;
+    readonly resolve: () => void;
+    readonly reject: (reason: unknown) => void;
+  }[] = [];
 
   constructor(steps: readonly Step[]) {
     this.#steps = steps;
@@ -142,6 +153,19 @@ class Player implements PlayedScript {
     });
     this.transport = { readable, writable };
     this.#advance();
+  }
+
+  until(predicate: (messages: readonly PlayedMessage[]) => boolean): Promise<void> {
+    if (predicate(this.messages)) return Promise.resolve();
+    if (this.#outcome instanceof TestSupportError) return Promise.reject(this.#outcome);
+    if (this.#outcome !== undefined) {
+      return Promise.reject(
+        new Error(`the play ended (${this.#outcome.kind}) before the awaited message arrived`),
+      );
+    }
+    return new Promise((resolve, reject) => {
+      this.#waiters.push({ predicate, resolve, reject });
+    });
   }
 
   done(): Ending {
@@ -181,7 +205,7 @@ class Player implements PlayedScript {
         }
       } else if ("raw" in step) {
         this.#engine.enqueue(encoder.encode(step.raw.text));
-        this.messages.push({ from: "engine", raw: step.raw.text });
+        this.#record({ from: "engine", raw: step.raw.text });
       } else if ("drop" in step) {
         // An in-process play has one Client: no other connects.
         return this.#fail(dropUnsupported(index));
@@ -195,7 +219,7 @@ class Player implements PlayedScript {
   #read(line: string): void {
     if (this.#outcome !== undefined) return;
     const parsed = parse(line);
-    this.messages.push(
+    this.#record(
       parsed === undefined
         ? { from: "client", raw: line }
         : { from: "client", message: parsed.value },
@@ -272,7 +296,18 @@ class Player implements PlayedScript {
 
   #write(message: object): void {
     this.#engine.enqueue(encoder.encode(`${JSON.stringify(message)}\n`));
-    this.messages.push({ from: "engine", message });
+    this.#record({ from: "engine", message });
+  }
+
+  #record(entry: PlayedMessage): void {
+    this.messages.push(entry);
+    for (let index = this.#waiters.length - 1; index >= 0; index -= 1) {
+      const waiter = this.#waiters[index];
+      if (waiter !== undefined && waiter.predicate(this.messages)) {
+        this.#waiters.splice(index, 1);
+        waiter.resolve();
+      }
+    }
   }
 
   /** Ends the play, closing the engine's end; a step after the ending one is unused. */
@@ -280,12 +315,19 @@ class Player implements PlayedScript {
     if (this.#index < this.#steps.length) return this.#fail(unusedStep(this.#index));
     this.#outcome = ending;
     this.#engine.close();
+    const error = new Error(`the play ended (${ending.kind}) before the awaited message arrived`);
+    while (this.#waiters.length > 0) {
+      this.#waiters.shift()?.reject(error);
+    }
   }
 
   /** Fails the play: the Client's next read and write reject with `failure`, and so does `done()`. */
   #fail(failure: TestSupportError): void {
     this.#outcome = failure;
     this.#engine.error(failure);
+    while (this.#waiters.length > 0) {
+      this.#waiters.shift()?.reject(failure);
+    }
   }
 
   #throwFailure(): void {

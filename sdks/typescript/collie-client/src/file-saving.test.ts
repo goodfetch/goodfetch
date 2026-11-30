@@ -12,14 +12,13 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { ClientConnection } from "./client-connection.ts";
 import { FileSaving, saveFile, writeFileWhole } from "./file-saving.ts";
-import { encodeMessage } from "./framing.ts";
 import {
   collieErrorClasses,
   FileWriteFailedError,
   PathNotWritableError,
 } from "./generated/errors.ts";
 import { collieOperationNames } from "./generated/operations.ts";
-import type { Transport } from "./rpc.ts";
+import { playedEngine, type PlayedEngine } from "./played-engine.ts";
 
 let folder: string;
 
@@ -259,60 +258,6 @@ describe.runIf(process.platform === "linux")("on a full filesystem", () => {
     expect(await namesIn(mounted.inside)).toEqual(["data.bin"]);
   });
 });
-
-/** The engine's side of an in-memory transport: what the Client wrote, and what it reads next. */
-interface PlayedEngine {
-  readonly transport: Transport;
-  /** Each message the Client wrote, parsed, as it arrives. */
-  readonly written: Record<string, unknown>[];
-  /** Sends the Client one message. */
-  send(message: Readonly<Record<string, unknown>>): void;
-  /** The next message the Client writes, once it has. */
-  next(): Promise<Record<string, unknown>>;
-}
-
-function playedEngine(): PlayedEngine {
-  const decoder = new TextDecoder();
-  const written: Record<string, unknown>[] = [];
-  const waiting: ((message: Record<string, unknown>) => void)[] = [];
-  let read = 0;
-  let engine: ReadableStreamDefaultController<Uint8Array> | undefined;
-  const readable = new ReadableStream<Uint8Array>({
-    start(controller) {
-      engine = controller;
-    },
-  });
-  const writable = new WritableStream<Uint8Array>({
-    write(chunk) {
-      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the Client writes one JSON-RPC object per write.
-      written.push(JSON.parse(decoder.decode(chunk)) as Record<string, unknown>);
-      while (read < written.length && waiting.length > 0) {
-        const message = written[read];
-        read += 1;
-        if (message !== undefined) {
-          waiting.shift()?.(message);
-        }
-      }
-    },
-    // The Client's close ends its input; the engine's output ends with it.
-    close() {
-      engine?.close();
-    },
-  });
-  return {
-    transport: { readable, writable },
-    written,
-    send: (message) => engine?.enqueue(encodeMessage(message)),
-    next: () => {
-      const message = written[read];
-      if (message !== undefined) {
-        read += 1;
-        return Promise.resolve(message);
-      }
-      return new Promise((settle) => waiting.push(settle));
-    },
-  };
-}
 
 /** A Connection to `engine`, past its hello. */
 async function connected(engine: PlayedEngine): Promise<ClientConnection> {

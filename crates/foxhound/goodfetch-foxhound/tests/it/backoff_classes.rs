@@ -736,7 +736,7 @@ fn proxy_refusal_case(
 #[rstest]
 #[case::its_own_429(true)]
 #[case::its_own_502(false)]
-fn a_forward_proxys_own_429_and_502_lower_its_ceiling_and_never_hang_a_crawl_navigation(
+fn a_forward_proxy_own_429_and_502_lower_its_ceiling_and_never_hang_a_crawl_navigation(
     #[case] is_429: bool,
 ) {
     const NAVIGATION_TIMEOUT_MS: u64 = 30_000;

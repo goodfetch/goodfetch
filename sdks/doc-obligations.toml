@@ -86,6 +86,11 @@ text = "When a site's service worker answers a request the Response cache must s
 settings = ["cache.mode"]
 
 [[obligation]]
+text = "Undeclared calls run again whenever the code runs again (ADR 0003). Name the Run with a fixed Run ID when declaring Effects so a restart finds them in the Effect journal."
+members = [{ entry = "effect.open" }]
+pages = ["docs/effects.md"]
+
+[[obligation]]
 text = "A test uses a Response recording and never the Response cache, whose `replay` mode stays the development loop (ADRs 0046, 0105)."
 pages = ["docs/testing.md"]
 

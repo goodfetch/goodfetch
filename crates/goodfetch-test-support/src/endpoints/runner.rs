@@ -330,7 +330,8 @@ impl AuditUnreadable {
 /// Whether `observed` is the cell's `expected` answer.
 fn observed_meets(observed: Observed, expected: Expected) -> bool {
     match (expected, observed) {
-        (Expected::Closed, Observed::Closed) => true,
+        (Expected::Closed, Observed::Closed)
+        | (Expected::SetupRequired, Observed::SetupRequired) => true,
         (
             Expected::Status { status },
             Observed::Answered {
@@ -635,6 +636,7 @@ fn apply(
                 .find(|observed| !observed_meets(*observed, expected))
                 .map(|observed| Failure::Unexpected { expected, observed });
         }
+        Rule::SetupRequired => reach.attempt(token, Attempt::BeforeSetup, tls),
     };
     if !observed_meets(observed, expected) {
         return Some(Failure::Unexpected { expected, observed });
@@ -679,6 +681,8 @@ enum Attempt<'a> {
     NotHello,
     /// A request without a token for one of the ops listener's probes.
     Probe(&'a str),
+    /// A post-`hello` request sent to an Exposed Daemon before setup.
+    BeforeSetup,
 }
 
 /// A listener's endpoint, with what its kind's transport adds.
@@ -842,6 +846,20 @@ fn json_rpc_attempt(
     attempt: Attempt<'_>,
     tls: Option<&ListenerTls>,
 ) -> Observed {
+    if matches!(attempt, Attempt::BeforeSetup) {
+        let follow_up = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "daemon.status",
+            "params": {},
+        });
+        return json_rpc::attempt_after_hello(
+            address,
+            tls,
+            &hello.message("hello", Some(token)),
+            &follow_up,
+        );
+    }
     let message = match attempt {
         Attempt::Token(token) => hello.message("hello", token),
         Attempt::Given(token) => hello.message("hello", Some(token)),
@@ -852,7 +870,8 @@ fn json_rpc_attempt(
         | Attempt::ForeignOrigin
         | Attempt::NoOrigin
         | Attempt::Probe(_)
-        | Attempt::TokenInCookie => hello.message("hello", Some(token)),
+        | Attempt::TokenInCookie
+        | Attempt::BeforeSetup => hello.message("hello", Some(token)),
     };
     json_rpc::attempt(address, tls, &message)
 }
@@ -898,7 +917,7 @@ fn http_attempt(
         body,
     };
     match attempt {
-        Attempt::Valid | Attempt::NotHello | Attempt::NoOrigin => {}
+        Attempt::Valid | Attempt::NotHello | Attempt::NoOrigin | Attempt::BeforeSetup => {}
         Attempt::TokenInCookie => {
             request.bearer = None;
             request.cookie = Some(&cookie);
@@ -953,8 +972,19 @@ fn websocket_attempt(
         bearer: None,
     };
     let mut message = first(Some(token));
+    if matches!(attempt, Attempt::BeforeSetup) {
+        let follow_up = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "daemon.status",
+            "params": {},
+        });
+        return websocket::attempt_after_hello(
+            address, tls, &handshake, &message, &follow_up, replied,
+        );
+    }
     match attempt {
-        Attempt::Valid | Attempt::Probe(_) | Attempt::TokenInCookie => {}
+        Attempt::Valid | Attempt::Probe(_) | Attempt::TokenInCookie | Attempt::BeforeSetup => {}
         Attempt::Token(token) => message = first(token),
         Attempt::Given(token) => message = first(Some(token)),
         Attempt::TokenInQuery => {
@@ -989,7 +1019,8 @@ fn lent_websocket_attempt(
         | Attempt::NotHello
         | Attempt::NoOrigin
         | Attempt::Probe(_)
-        | Attempt::TokenInCookie => {}
+        | Attempt::TokenInCookie
+        | Attempt::BeforeSetup => {}
         Attempt::Token(token) => handshake.bearer = token,
         Attempt::Given(token) => handshake.bearer = Some(token),
         Attempt::TokenInQuery => {
@@ -1031,7 +1062,8 @@ impl ProxyReach<'_> {
             | Attempt::NoOrigin
             | Attempt::TokenInCookie
             | Attempt::NotHello
-            | Attempt::Probe(_) => Some(token),
+            | Attempt::Probe(_)
+            | Attempt::BeforeSetup => Some(token),
         };
         http_proxy::attempt(
             self.address,

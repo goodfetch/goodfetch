@@ -84,6 +84,18 @@ class ConnectionBrowserSettings(TypedDict):
     `browser.access_mode`.
     """
 
+    backend: NotRequired[str | None]
+    """The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`).
+
+    `browser.backend`.
+    """
+
+    block_classification: NotRequired[bool]
+    """Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).
+
+    `browser.block_classification`.
+    """
+
     block_resources: NotRequired[list[Literal["image", "media", "font", "stylesheet"]]]
     """The resource kinds the Session's pages never load, failed as `BlockedByClient` by its interception before every navigation: any of `image`, `media`, `font` and `stylesheet`; none by default. The never-block list still loads a challenge's own. In `standard` and `stealth` the Run warns once per Session that the site can see the missing loads.
 
@@ -198,6 +210,16 @@ class ConnectionCacheSettings(TypedDict):
     """What the per-user Response cache does: `off` (the default) stores and serves nothing, so a run never serves a stale page silently; `revalidate` stores GET and HEAD responses, serves a fresh one with no request and revalidates a stale one with `ETag` and `Last-Modified` under RFC 9111, serving the stored body on a 304; `replay`, for development, stores every response, whatever its method, status or freshness, and serves it again with no request and no revalidation. A response sent with or setting a cookie or a credential, or marked `private`, is kept in the partition of the Session that fetched it, which no other Session reads, until that Session ends; one fetched outside a Session is not stored. Every tier shares the cache: a browser page's requests are served through its interception, and a request a site's service worker answers never reaches it. The key is the method, the URL without its fragment, the request headers the response's `Vary` names and, under `replay`, the SHA-256 of the request's canonical body: a JSON body with its object keys sorted, a form with its fields sorted by name and each name's values in their order, a body sent with no `Content-Type` read as JSON or a form by its bytes; a `Vary: *` response is never stored. A Schedule's target never sets `replay`. An engine that finds a cache written by a newer format runs without it, reading and writing nothing. When a site's service worker answers a request the Response cache must serve, set `browser.service_workers` to `block` (ADR 0121).
 
     `cache.mode`.
+    """
+
+
+class ConnectionChallengeSettings(TypedDict):
+    """The `challenge` settings of `FoxhoundSettings`."""
+
+    solver: NotRequired[str | None]
+    """The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default.
+
+    `challenge.solver`.
     """
 
 
@@ -1435,6 +1457,12 @@ class ConnectionFetchSettings(TypedDict):
     `fetch.backend`.
     """
 
+    backend_capabilities: NotRequired[list[Literal["http2", "proxies", "tls_impersonation"]]]
+    """Fetch backend capabilities that must be proved before a crawl Run starts (`http2`, `proxies`, `tls_impersonation`); empty (`[]`) by default. When `fetch.backend` names a Plugin, every listed capability must be recorded as `proved` in its `fetch-backend` conformance result (from `plugin test` or the signed Plugin index); an unproved, failed or missing capability refuses the Run's start with `capability_unavailable`. When `fetch.backend` is unset, the engine's own HTTP client supplies `http2` and `proxies`, and `tls_impersonation` only under `browser.access_mode: stealth`. Set for the Run only.
+
+    `fetch.backend_capabilities`.
+    """
+
     block_classification: NotRequired[bool]
     """Whether each document a tier short of the browser serves, its request's own or one a handler's navigation reaches, is read by the Block classification rules (ADR 0035) for a Challenge or a captcha, which moves its request to the browser under `fetch.tier: auto` and ends it `blocked` under a forced tier. On by default. Off, no document is read by them, so nothing a page holds moves its request or ends it `blocked`, and a Challenge page is handled as the page it is; a status the Politeness rule reads, such as 429, still backs its domain off. It is recorded in the Audit log, listed in the run's result, and the Run report's warning `block_classification_off` says so; the Run's Verdict is then `needs_review`, with a reason naming this key (ADR 0029).
 
@@ -1721,6 +1749,9 @@ class ConnectionPaidFetchSettings(TypedDict):
 
 class PluginsEntryApproved(TypedDict):
     """The permissions the Operator policy approved for the Plugin, each on its own. Only an Operator policy sets it."""
+
+    bridge_sinks: NotRequired[list[str]]
+    """The digest-pinned Bridge Sink container images it may run."""
 
     browsers: NotRequired[list[str]]
     """The digests of the browser downloads it may add."""
@@ -2291,6 +2322,16 @@ class ConnectionScheduleSettings(TypedDict):
     """
 
     retention: NotRequired[ConnectionScheduleRetentionSettings]
+
+
+class ConnectionSearchSettings(TypedDict):
+    """The `search` settings of `FoxhoundSettings`."""
+
+    provider: NotRequired[str | None]
+    """The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default.
+
+    `search.provider`.
+    """
 
 
 class SecretsPlaceholdersEntry1(TypedDict):
@@ -3157,6 +3198,8 @@ class FoxhoundSettings(TypedDict):
 
     cache: NotRequired[ConnectionCacheSettings]
 
+    challenge: NotRequired[ConnectionChallengeSettings]
+
     checkpoint: NotRequired[ConnectionCheckpointSettings]
 
     clean_up: NotRequired[ConnectionCleanUpSettings]
@@ -3237,6 +3280,8 @@ class FoxhoundSettings(TypedDict):
 
     schedule: NotRequired[ConnectionScheduleSettings]
 
+    search: NotRequired[ConnectionSearchSettings]
+
     secrets: NotRequired[ConnectionSecretsSettings]
 
     security: NotRequired[ConnectionSecuritySettings]
@@ -3281,6 +3326,18 @@ class RunBrowserSettings(TypedDict):
     """The Access mode a Session opens in and keeps for its life: `standard` (the default), the browser's own identity; `identified`, which declares who the program is, signing each request it sends with `identified.signing_key` (Web Bot Auth), and masks nothing; or `stealth`, which turns on the whole stealth catalog, each `stealth.*` item of which can be switched off. A non-`none` `stealth.fingerprint_method` makes the Session `stealth`; an explicit `standard` or `identified` beside one at the same scope is `setting_invalid` naming both keys. A stealth item set explicitly where a `standard` Session opens is `setting_not_applicable`, and one set explicitly on an `identified` Session is `setting_invalid` naming both keys; an inherited one yields, which `config explain` names in the item's `yields_to`. `stealth` on WebKit is `capability_unavailable`; a Borrowed browser stays `standard` with its own identity, and `stealth` set where one opens is `setting_not_applicable`, as is `identified` at an import or on a Profile directory used in place. Changing the mode, the Identity profile or the proxy means opening a new Session. A Label refuses it with `setting_not_applicable`.
 
     `browser.access_mode`.
+    """
+
+    backend: NotRequired[str | None]
+    """The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`).
+
+    `browser.backend`.
+    """
+
+    block_classification: NotRequired[bool]
+    """Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).
+
+    `browser.block_classification`.
     """
 
     block_resources: NotRequired[list[Literal["image", "media", "font", "stylesheet"]]]
@@ -3397,6 +3454,16 @@ class RunCacheSettings(TypedDict):
     """What the per-user Response cache does: `off` (the default) stores and serves nothing, so a run never serves a stale page silently; `revalidate` stores GET and HEAD responses, serves a fresh one with no request and revalidates a stale one with `ETag` and `Last-Modified` under RFC 9111, serving the stored body on a 304; `replay`, for development, stores every response, whatever its method, status or freshness, and serves it again with no request and no revalidation. A response sent with or setting a cookie or a credential, or marked `private`, is kept in the partition of the Session that fetched it, which no other Session reads, until that Session ends; one fetched outside a Session is not stored. Every tier shares the cache: a browser page's requests are served through its interception, and a request a site's service worker answers never reaches it. The key is the method, the URL without its fragment, the request headers the response's `Vary` names and, under `replay`, the SHA-256 of the request's canonical body: a JSON body with its object keys sorted, a form with its fields sorted by name and each name's values in their order, a body sent with no `Content-Type` read as JSON or a form by its bytes; a `Vary: *` response is never stored. A Schedule's target never sets `replay`. An engine that finds a cache written by a newer format runs without it, reading and writing nothing. When a site's service worker answers a request the Response cache must serve, set `browser.service_workers` to `block` (ADR 0121).
 
     `cache.mode`.
+    """
+
+
+class RunChallengeSettings(TypedDict):
+    """The `challenge` settings of `CrawlSettings`."""
+
+    solver: NotRequired[str | None]
+    """The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default.
+
+    `challenge.solver`.
     """
 
 
@@ -4223,6 +4290,12 @@ class RunFetchSettings(TypedDict):
     `fetch.backend`.
     """
 
+    backend_capabilities: NotRequired[list[Literal["http2", "proxies", "tls_impersonation"]]]
+    """Fetch backend capabilities that must be proved before a crawl Run starts (`http2`, `proxies`, `tls_impersonation`); empty (`[]`) by default. When `fetch.backend` names a Plugin, every listed capability must be recorded as `proved` in its `fetch-backend` conformance result (from `plugin test` or the signed Plugin index); an unproved, failed or missing capability refuses the Run's start with `capability_unavailable`. When `fetch.backend` is unset, the engine's own HTTP client supplies `http2` and `proxies`, and `tls_impersonation` only under `browser.access_mode: stealth`. Set for the Run only.
+
+    `fetch.backend_capabilities`.
+    """
+
     block_classification: NotRequired[bool]
     """Whether each document a tier short of the browser serves, its request's own or one a handler's navigation reaches, is read by the Block classification rules (ADR 0035) for a Challenge or a captcha, which moves its request to the browser under `fetch.tier: auto` and ends it `blocked` under a forced tier. On by default. Off, no document is read by them, so nothing a page holds moves its request or ends it `blocked`, and a Challenge page is handled as the page it is; a status the Politeness rule reads, such as 429, still backs its domain off. It is recorded in the Audit log, listed in the run's result, and the Run report's warning `block_classification_off` says so; the Run's Verdict is then `needs_review`, with a reason naming this key (ADR 0029).
 
@@ -4890,6 +4963,16 @@ class RunScheduleSettings(TypedDict):
     retention: NotRequired[RunScheduleRetentionSettings]
 
 
+class RunSearchSettings(TypedDict):
+    """The `search` settings of `CrawlSettings`."""
+
+    provider: NotRequired[str | None]
+    """The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default.
+
+    `search.provider`.
+    """
+
+
 class RunSecretsSettings(TypedDict):
     """The `secrets` settings of `CrawlSettings`."""
 
@@ -5353,6 +5436,8 @@ class CrawlSettings(TypedDict):
 
     cache: NotRequired[RunCacheSettings]
 
+    challenge: NotRequired[RunChallengeSettings]
+
     checkpoint: NotRequired[RunCheckpointSettings]
 
     clean_up: NotRequired[RunCleanUpSettings]
@@ -5430,6 +5515,8 @@ class CrawlSettings(TypedDict):
     sample: NotRequired[RunSampleSettings]
 
     schedule: NotRequired[RunScheduleSettings]
+
+    search: NotRequired[RunSearchSettings]
 
     secrets: NotRequired[RunSecretsSettings]
 

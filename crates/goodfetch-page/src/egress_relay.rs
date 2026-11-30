@@ -86,7 +86,7 @@ use goodfetch_engine::runs::outcome::record_outcome;
 use goodfetch_engine::settings::{Resolved as ResolvedSettings, RunSettings};
 use goodfetch_engine::tasks;
 use goodfetch_engine::tls::{
-    CertificateExceptions, CertificateInvalid, Examiner, ExceptionUsed, Trust,
+    CertificateExceptions, CertificateInvalid, ClientCertificates, Examiner, ExceptionUsed, Trust,
 };
 use goodfetch_protocol::audit::{Listener, RefusalReason};
 use goodfetch_protocol::jsonrpc::ErrorData;
@@ -150,12 +150,14 @@ pub(crate) struct Local {
 }
 
 /// What a Session's relay takes of its Run's TLS settings (ADR 0042): the
-/// Run's authority, when it lists an exception, its exceptions and the
-/// authorities its `tls.trusted_cas` trusts.
+/// Run's authority, when it lists an exception, trusted CA or client
+/// certificate, its exceptions, the authorities its `tls.trusted_cas` trusts,
+/// and the client certificates `tls.client_certificates` lists.
 pub(crate) struct RelayTls {
     pub(crate) authority: Option<Arc<Authority>>,
     pub(crate) exceptions: CertificateExceptions,
     pub(crate) trust: Trust,
+    pub(crate) client_certificates: ClientCertificates,
     /// The ALPS payload of the Run's browser build, captured when it was
     /// pinned, which the relay's own handshakes send.
     pub(crate) application_settings: Arc<ApplicationSettings>,
@@ -178,6 +180,7 @@ impl Refusal {
             Self::Egress(refused) => refused.error(),
             Self::Certificate(Stop::Changed(changed)) => changed.error(),
             Self::Certificate(Stop::Invalid(invalid)) => invalid.error(),
+            Self::Certificate(Stop::ClientCertificate(error)) => error.clone(),
         }
     }
 
@@ -409,14 +412,16 @@ impl EgressRelay {
             authority,
             exceptions,
             trust,
+            client_certificates,
             application_settings,
         } = tls;
         let terminating = authority.map(|authority| {
             Arc::new(Terminating {
                 authority,
                 exceptions,
-                examiner: trust.examiner(clock),
+                examiner: Arc::new(trust.examiner(clock)),
                 trust: trust.clone(),
+                client_certificates,
                 application_settings: Arc::clone(&application_settings),
                 sessions: Arc::default(),
             })
@@ -764,7 +769,7 @@ impl Observe for Record {
         }
     }
 
-    fn unauthenticated(&self, given: bool) {
+    async fn unauthenticated(&self, given: bool) {
         // Every client's first request, the browser's included, carries no
         // credentials until the relay asks for them: only wrong ones are a
         // refusal, recorded in the Audit log.
@@ -776,12 +781,10 @@ impl Observe for Record {
             );
             return;
         }
-        let refusals = self.run.refusals.clone();
-        self.spawn(async move {
-            refusals
-                .refused(Listener::EgressRelay, RefusalReason::TokenWrong)
-                .await;
-        });
+        self.run
+            .refusals
+            .refused(Listener::EgressRelay, RefusalReason::TokenWrong)
+            .await;
     }
 }
 

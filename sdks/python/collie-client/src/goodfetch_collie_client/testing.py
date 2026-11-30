@@ -16,28 +16,56 @@ from __future__ import annotations
 import ipaddress
 import os
 import shutil
+import sqlite3
 import tempfile
 from dataclasses import dataclass
-from datetime import timedelta
-from typing import TYPE_CHECKING, Protocol, TypedDict, TypeVar
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, TypeVar
+
+from pydantic import BaseModel
 
 from goodfetch_collie_client._installed_executables import BROWSERS_PATH_VARIABLE
 from goodfetch_collie_client.engine_choice import HOME_VARIABLE, home_of
+from goodfetch_collie_client.generated.errors import RunNotFoundError, ValueInvalidError
+from goodfetch_collie_client.goodfetch_error import BaseGoodfetchError
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-    from typing import Self
+    from collections.abc import Mapping, Sequence
+    from typing import Self, Unpack
 
+    from goodfetch_collie_client.generated.models import ModelUsage, SettingLimit
     from goodfetch_collie_client.generated.settings import (
         ConnectionBrowserCacheSettings,
         ConnectionEgressSettings,
         ConnectionTimeoutSettings,
         Settings,
     )
+    from goodfetch_collie_client.goodfetch_error import ErrorFields
 
-__all__ = ["AsyncTestEngine", "TestEngine", "TestEngineOptions"]
+__all__ = [
+    "AsyncTestEngine",
+    "ReconciliationAnswer",
+    "TestEngine",
+    "TestEngineOptions",
+    "fake_error",
+]
 
 _Connection_co = TypeVar("_Connection_co", covariant=True)
+_Error_co = TypeVar("_Error_co", bound=BaseGoodfetchError, covariant=True)
+
+
+class _ErrorClass(Protocol[_Error_co]):
+    """A generated GoodfetchError subclass constructor."""
+
+    __name__: str
+
+    def __call__(self, message: str, **fields: Unpack[ErrorFields]) -> _Error_co:
+        """Builds an error instance from its message and optional fields."""
+        ...
+
+
+ReconciliationAnswer = Literal["happened", "did_not_happen"]
+"""A person's answer about an uncertain Effect on a test engine (ADRs 0029 and 0106)."""
 
 _SHORT = timedelta(seconds=5)
 """How long the test engine's calls wait where the catalog's defaults wait 30 s.
@@ -78,6 +106,15 @@ class AsyncTestEngine(Protocol[_Connection_co]):
         """The Product's connection, on which the code under test runs unchanged."""
         ...
 
+    async def reconcile(
+        self, run_id: str, key: str, answer: ReconciliationAnswer
+    ) -> None:
+        """Answers (`happened` or `did_not_happen`) an uncertain Effect.
+
+        Exists in the testing kit only (ADRs 0029 and 0106).
+        """
+        ...
+
     async def close(self) -> None:
         """Closes the connection, then removes the temporary Goodfetch home.
 
@@ -103,6 +140,13 @@ class TestEngine(Protocol[_Connection_co]):
     @property
     def connection(self) -> _Connection_co:
         """The Product's connection, on which the code under test runs unchanged."""
+        ...
+
+    def reconcile(self, run_id: str, key: str, answer: ReconciliationAnswer) -> None:
+        """Answers (`happened` or `did_not_happen`) an uncertain Effect.
+
+        Exists in the testing kit only (ADRs 0029 and 0106).
+        """
         ...
 
     def close(self) -> None:
@@ -236,3 +280,117 @@ def _is_loopback(address: str) -> bool:
     if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
         return parsed.ipv4_mapped.is_loopback
     return parsed.is_loopback
+
+
+def fake_error(
+    error_class: _ErrorClass[_Error_co],
+    *,
+    message: str | None = None,
+    details: BaseModel | Mapping[str, object] | None = None,
+    operation: str | None = None,
+    call_id: str | None = None,
+    run_id: str | None = None,
+    target: str | None = None,
+    url: str | None = None,
+    observed: str | None = None,
+    limit: SettingLimit | None = None,
+    fix: str | None = None,
+    call_log: Sequence[str] | None = None,
+    usage: ModelUsage | None = None,
+    agent_task: Mapping[str, object] | None = None,
+) -> _Error_co:
+    """Builds an instance of `error_class` with group, retryable and typed details.
+
+    For a program's own unit tests, with no engine (ADRs 0069 and 0105).
+    `details` may be either the code's generated Pydantic details model or a
+    wire-keyed mapping.
+    """
+    wire_details: Mapping[str, object] | None
+    if isinstance(details, BaseModel):
+        wire_details = details.model_dump(mode="json", by_alias=True, exclude_none=True)
+    else:
+        wire_details = details
+    return error_class(
+        message if message is not None else error_class.__name__,
+        operation=operation,
+        call_id=call_id,
+        run_id=run_id,
+        target=target,
+        url=url,
+        observed=observed,
+        limit=limit,
+        fix=fix,
+        call_log=call_log,
+        usage=usage,
+        agent_task=agent_task,
+        details=wire_details,
+    )
+
+
+def _per_major_line(version: str) -> str:
+    """Per-major folder name for `version` (ADR 0030): `0.y` or `major`."""
+    parts = version.split(".")
+    major = parts[0] if parts else "0"
+    minor = parts[1] if len(parts) > 1 else "0"
+    return f"0.{minor}" if major == "0" else major
+
+
+def reconcile_run_effect(
+    home: str,
+    engine_version: str,
+    run_id: str,
+    key: str,
+    answer: ReconciliationAnswer,
+) -> None:
+    """Reconciles an uncertain Effect in `run_id`'s SQLite Run file inside `home`.
+
+    Stands for a person's answer in a Product's testing kit (ADRs 0029 and
+    0106); no SDK or engine RPC operation offers it.
+    """
+    run_file = os.path.join(
+        home, _per_major_line(engine_version), "runs", run_id, "run.sqlite"
+    )
+    if not os.path.exists(run_file):
+        raise RunNotFoundError(
+            f"TestEngine.reconcile: no Run file found for Run {run_id!r}"
+        )
+    conn = sqlite3.connect(run_file, timeout=5.0)
+    try:
+        cur = conn.execute(
+            "SELECT entry, state, repeatable FROM effect_journal "
+            "WHERE namespace = '' AND key = ? LIMIT 1",
+            (key,),
+        )
+        row = cur.fetchone()
+        if row is None:
+            cur = conn.execute(
+                "SELECT entry, state, repeatable FROM effect_journal "
+                "WHERE key = ? "
+                "AND (state = 'uncertain' OR (state = 'sent' AND repeatable = 0)) "
+                "ORDER BY entry LIMIT 1",
+                (key,),
+            )
+            row = cur.fetchone()
+        if row is None:
+            raise ValueInvalidError(
+                f"TestEngine.reconcile: Effect {key!r} in Run {run_id!r} "
+                "is not uncertain"
+            )
+        entry, state, repeatable = row
+        if not (state == "uncertain" or (state == "sent" and repeatable == 0)):
+            raise ValueInvalidError(
+                f"TestEngine.reconcile: Effect {key!r} in Run {run_id!r} "
+                "is not uncertain"
+            )
+        if answer == "happened":
+            now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+            conn.execute(
+                "UPDATE effect_journal SET state = 'reconciled', "
+                "reconciled_by = 'test-engine', reconciled_at = ? WHERE entry = ?",
+                (now, entry),
+            )
+        else:
+            conn.execute("DELETE FROM effect_journal WHERE entry = ?", (entry,))
+        conn.commit()
+    finally:
+        conn.close()

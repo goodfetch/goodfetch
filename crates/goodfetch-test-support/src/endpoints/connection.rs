@@ -213,6 +213,8 @@ pub enum Observed {
         /// The body's length in bytes.
         body_length: usize,
     },
+    /// The listener refused a post-`hello` request with `setup_required`.
+    SetupRequired,
     /// The answer was no JSON-RPC line or HTTP response.
     Malformed,
     /// The runner could not reach the listener.

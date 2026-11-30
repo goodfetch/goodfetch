@@ -2,7 +2,7 @@
 // edit by hand.
 
 /// Every Shared path a row of Counted work counts on, by name (ADR 0140).
-const SHARED_PATHS: [&str; 25] = [
+const SHARED_PATHS: [&str; 24] = [
     "action",
     "audit_entry",
     "cdp_command",
@@ -27,11 +27,10 @@ const SHARED_PATHS: [&str; 25] = [
     "run_trace",
     "sink_delivery",
     "usage_charge",
-    "working_copy_update",
 ];
 
 /// Every work a row of Counted work counts (ADR 0140).
-const WORKS: [&str; 106] = [
+const WORKS: [&str; 102] = [
     "acknowledgements",
     "actor_round_trips",
     "admission_evidence",
@@ -58,8 +57,6 @@ const WORKS: [&str; 106] = [
     "delegation_transactions",
     "delegations",
     "detection_reads",
-    "document_encodes",
-    "document_loads",
     "document_worlds",
     "due_window_reads",
     "effect_syncs",
@@ -85,7 +82,6 @@ const WORKS: [&str; 106] = [
     "log_transactions",
     "matches",
     "meminfo_opens",
-    "merge_round_trips",
     "messages_no_hook",
     "opening_commands",
     "opens",
@@ -100,7 +96,6 @@ const WORKS: [&str; 106] = [
     "plugin_serializations",
     "politeness_read_round_trips",
     "pool_walks",
-    "prepares",
     "press_commands",
     "process_reads",
     "provenance_entries",

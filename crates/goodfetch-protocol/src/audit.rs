@@ -393,11 +393,14 @@ pub enum RefusalReason {
     /// A peer link presented an expired Group member certificate (ADRs 0055
     /// and 0067).
     CertificateExpired,
+    /// A request reached an Exposed Daemon before its one-time setup code was
+    /// used (ADRs 0049 and 0067).
+    SetupRequired,
 }
 
 impl RefusalReason {
     /// Every value, in declaration order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::HelloNotFirst,
         Self::HelloTimedOut,
         Self::HelloTooLarge,
@@ -411,6 +414,7 @@ impl RefusalReason {
         Self::CertificateUnknownAuthority,
         Self::CertificateRevoked,
         Self::CertificateExpired,
+        Self::SetupRequired,
     ];
 
     /// Its name on the wire.
@@ -520,7 +524,7 @@ pub const TLS_TERMINATED_UPSTREAM: SharedTypeValue = kind(
 /// An Exposed Daemon set up.
 pub const EXPOSED_DAEMON_SET_UP: SharedTypeValue = kind(
     "exposed_daemon_set_up",
-    "An Exposed Daemon's setup completed through its setup link (ADR 0049).",
+    "An Exposed Daemon's setup completed through its one-time setup code (ADR 0049).",
 );
 
 /// A value that presses a site harder than its default.
@@ -568,6 +572,13 @@ pub const FILTER_LIST_EXTRA_SCRIPTLETS: SharedTypeValue = kind(
     "Extra Filter-list scriptlets from `filter_lists.extra` ran on a page, recorded under the configuration layer that set the list rather than as the engine's own acceptance (ADR 0047).",
 );
 
+/// A Run switched off a costly per-page feature that is on by default
+/// (ADR 0138), recorded once per run per key.
+pub const FEATURE_SWITCHED_OFF: SharedTypeValue = kind(
+    "feature_switched_off",
+    "A run switched off a per-page feature that is on by default (`browser.block_classification`, or in Foxhound `provenance.log`, `dataset.records`, `fetch.block_classification`, `crawl.trap_links.avoid` or `fetch.http_from: transport`), once per run per key, with the key, its value, its built-in default and the layer that set it (ADR 0138): no page of the run does that feature's work.",
+);
+
 /// Every entry this module defines.
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
@@ -604,5 +615,6 @@ pub const ENTRIES: Entries = Entries {
         HUMAN_PAUSE_ENDED,
         CONSENT_WALL_ACCEPTED,
         FILTER_LIST_EXTRA_SCRIPTLETS,
+        FEATURE_SWITCHED_OFF,
     ],
 };

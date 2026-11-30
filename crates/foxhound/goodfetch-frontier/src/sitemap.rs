@@ -44,7 +44,7 @@ use goodfetch_engine::egress::{Judgment, Policy, Request, RequestKind, judge};
 use goodfetch_engine::response_limits::{BodyFailure, Decoding, GZIP_MAGIC, LimitExceeded, Limits};
 use goodfetch_engine::run_state::RunStateTables;
 use goodfetch_protocol::foxhound::crawl::SitemapSeed;
-use goodfetch_protocol::foxhound::frontier::{Enqueued, NotAddedReason, PathBudget};
+use goodfetch_protocol::foxhound::frontier::{Enqueued, NotAddedReason};
 use goodfetch_protocol::foxhound::outcomes::{Ending, SkipReason};
 use goodfetch_protocol::foxhound::report::{
     CountOf, SITEMAP_FAILURES_LISTED, SitemapFailure, SitemapReport,
@@ -56,8 +56,8 @@ use quick_xml::events::{BytesStart, Event};
 use rusqlite::{Connection, OptionalExtension as _};
 use url::Url;
 
-use crate::admit::{Candidate, admit, widen};
-use crate::bounds::{SoFar, count_admitted, count_refused, cut_by};
+use crate::admit::{Candidate, admit};
+use crate::bounds::{count_admitted, count_refused, cut_by};
 use crate::invariants::{Invariants, Rules};
 use crate::staged::Admitting;
 use crate::url::parse as parse_url;
@@ -953,7 +953,7 @@ pub fn admit_seed_in(
         && let Ok(url) = Url::parse(url)
     {
         let mut holding = invariants.unwritten().map(|unwritten| unwritten.lock());
-        widen(connection, invariants, &url, admitting, holding.as_mut())?;
+        invariants.widen(connection, &url, admitting, holding.as_mut())?;
         // The seed's rules were checked as it was given.
         let _unreadable = invariants.know_sitemap_rules(&seed.rules);
     }
@@ -988,30 +988,10 @@ struct Nested<'a> {
 }
 
 impl Nested<'_> {
-    /// Why the fetch of the nested sitemap at `url` is not added, if it is
-    /// not: its host is neither the seed's nor its index's, it is nested past
-    /// `crawl.max_sitemap_nesting`, or a bound of the crawl refuses it as
-    /// it refuses a page at its level's depth.
-    fn refuses(
-        &self,
-        url: &Url,
-        budget: Option<&PathBudget>,
-        so_far: &mut SoFar<'_, '_>,
-    ) -> rusqlite::Result<Option<NotAddedReason>> {
-        if self
-            .hosts
-            .is_some_and(|hosts| !hosts.contains(&url.host_str()))
-        {
-            return Ok(Some(NotAddedReason::OutOfScope));
-        }
-        let bounds = self.invariants.bounds();
-        if bounds
-            .max_sitemap_nesting
-            .is_some_and(|max| self.level > max)
-        {
-            return Ok(Some(NotAddedReason::MaxSitemapNesting));
-        }
-        bounds.refuses(url, self.level, budget, so_far)
+    /// Whether `url`'s host is allowed by this nested sitemap's seed/index hosts.
+    fn allows_host(&self, url: &Url) -> bool {
+        self.hosts
+            .is_none_or(|hosts| hosts.contains(&url.host_str()))
     }
 }
 
@@ -1071,13 +1051,18 @@ fn admit_fetch(
         .and_then(|nested| nested.invariants.unwritten())
         .map(|unwritten| unwritten.lock());
     if let Some(nested) = nested {
-        let mut so_far = SoFar {
-            connection,
-            holding: holding.as_mut(),
-            admitting,
-            learning: nested.invariants.bounds().learning,
+        let reason = if nested.allows_host(&url) {
+            nested.invariants.refuses_sitemap(
+                connection,
+                (&url, nested.level),
+                budget,
+                admitting,
+                holding.as_mut(),
+            )?
+        } else {
+            Some(NotAddedReason::OutOfScope)
         };
-        if let Some(reason) = nested.refuses(&url, budget, &mut so_far)? {
+        if let Some(reason) = reason {
             count_refused(connection, &reason, budget)?;
             return Ok(not_added(admitting, reason));
         }

@@ -548,7 +548,7 @@ fn drive(
 ) -> Result<Outcome<Driven>> {
     let printed = folder.join("printed.json");
     let errors = folder.join("errors.txt");
-    let watcher = Sampler::start(trial::now(), false);
+    let started = trial::now();
     let mut child = command
         .current_dir(folder)
         .stdin(Stdio::null())
@@ -556,7 +556,7 @@ fn drive(
         .stderr(std::fs::File::create(&errors).context("creating the tool's errors")?)
         .spawn()
         .context("running the driver")?;
-    watcher.follow(child.id());
+    let watcher = Sampler::for_process(started, child.id(), false);
     relay.follow(child.id());
     let status = waited(&mut child);
     let samples = watcher.finish().unwrap_or_default();

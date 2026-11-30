@@ -23,7 +23,6 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::io::{self, BufReader};
 use std::pin::Pin;
-use std::process::Stdio;
 use std::time::Duration;
 
 use goodfetch_collie_client::transport::{Dial, Endpoint, ExposedDaemon, Link, Network};
@@ -31,12 +30,9 @@ use goodfetch_collie_client::{
     ClientConnection, ConnectTimeout, ConnectionRuntime, Error, ErrorCode, ListenerQueue, events,
 };
 use goodfetch_conformance::{ClientCaseRun, RustMode};
-use goodfetch_protocol::catalog::{PROTOCOL_VERSION, Product};
+use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::{DeadlineExceededDetails, HelloParams, WaitedFor};
-use goodfetch_test_support::{
-    Ending, Script, TestEnv, Tool, case_logs, engine_script, play_relinking, reported_address,
-    tools,
-};
+use goodfetch_test_support::{Ending, Script, TestEnv, case_logs, engine_script, play_relinking};
 use serde_json::{Value, json};
 use tokio::io::{
     AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, Lines, ReadHalf,
@@ -151,35 +147,9 @@ fn playing<T>(
 /// Starts the Scripted engine playing `script` as an Exposed Daemon, which
 /// takes only its own `Origin` and answers this Client's subprotocol, and
 /// returns it with its endpoint.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test writes the Scripted engine's script before any async worker runs"
-)]
 fn remote_daemon(env: &TestEnv, script: &Value) -> (goodfetch_test_support::Process, Endpoint) {
-    let path = env.folder().join("script.json");
-    std::fs::write(&path, serde_json::to_vec(script).unwrap()).unwrap();
-    let scripted = tools()
-        .unwrap()
-        .path(Tool::ScriptedEngine)
-        .unwrap()
-        .to_owned();
-    let mut command = env.process_command(scripted);
-    command
-        .arg("--script")
-        .arg(&path)
-        .args(["--mode", "websocket", "--subprotocol"])
-        .arg(PROTOCOL_VERSION.websocket_subprotocol())
-        .stderr(Stdio::null());
-    let process = env.spawn(&mut command).unwrap();
-    let reported = reported_address(&mut process.child()).unwrap();
-    let parsed: std::net::SocketAddr = reported.address.parse().unwrap();
-    let endpoint = Endpoint::Exposed(ExposedDaemon {
-        host: parsed.ip().to_string(),
-        port: parsed.port(),
-        authority: reported.address,
-        tls: false,
-        ca_file: None,
-    });
+    let (process, endpoint, _url) =
+        crate::scripted_daemon::ws_scripted_daemon(env, "script.json", script);
     (process, endpoint)
 }
 

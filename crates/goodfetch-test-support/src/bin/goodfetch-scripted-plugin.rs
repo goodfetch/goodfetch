@@ -251,19 +251,25 @@ fn answer(script: &Value, method: &str, params: &Value, calls: &[Value]) -> Valu
                     .iter()
                     .filter(|entry| entry["method"].as_str() == Some(method))
                     .count();
-                resolve_scripted(items[seen.min(items.len() - 1)].clone())
+                resolve_scripted(items[seen.min(items.len() - 1)].clone(), params)
             }
-            Some(scripted) => resolve_scripted(scripted),
+            Some(scripted) => resolve_scripted(scripted, params),
             None => error(METHOD_NOT_FOUND, &format!("no answer to `{method}`")),
         },
     }
 }
 
-/// Applies optional `with_environment` expansion and `writes` side effects to
-/// a scripted answer object.
-fn resolve_scripted(scripted: Value) -> Value {
+/// Applies optional `live_fetch`, `with_environment` expansion and `writes`
+/// side effects to a scripted answer object.
+fn resolve_scripted(scripted: Value, params: &Value) -> Value {
     match scripted {
         Value::Object(mut members) => {
+            if let Some(live) = members.remove("live_fetch") {
+                return match live_fetch(&live, params) {
+                    Ok(result) => json!({ "result": result }),
+                    Err(reason) => error(INTERNAL_ERROR, &reason),
+                };
+            }
             let scripted = if members.remove("with_environment") == Some(json!(true)) {
                 expanded(Value::Object(members))
             } else {
@@ -512,6 +518,248 @@ fn proxy_connect(params: &Value) -> Result<Value, String> {
         "response": response,
         "http_proxy": proxy,
     }))
+}
+
+/// Executes a real HTTP/1.1, HTTP/2, or proxied request for `fetch.request`
+/// against the Proving ground (ADR 0033; spec #597, issue 1124).
+#[expect(
+    clippy::disallowed_types,
+    reason = "test-only scripted Plugin connects to the Proving ground's loopback address or forward proxy during conformance testing (ADR 0033)"
+)]
+fn live_fetch(config: &Value, params: &Value) -> Result<Value, String> {
+    let url = params["url"]
+        .as_str()
+        .ok_or_else(|| "`fetch.request` requires `url`".to_owned())?;
+    let use_http2 = config["http2"].as_bool().unwrap_or(false);
+    let use_proxy = config["use_proxy"].as_bool().unwrap_or(false);
+    if url.starts_with("https://shop.test/")
+        && let Some(fallback) = config.get("fallback")
+    {
+        return Ok(fallback.clone());
+    }
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| format!("invalid url `{url}`"))?;
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let host = authority
+        .rsplit_once(':')
+        .map_or(authority, |(host, _)| host);
+    let pg_addr = std::env::var("GOODFETCH_PROVING_GROUND_ADDRESS")
+        .map_err(|_| "GOODFETCH_PROVING_GROUND_ADDRESS not set".to_owned())?;
+
+    if use_proxy && let Some(proxy_url) = params["proxy"].as_str() {
+        let proxy_addr = proxy_url
+            .strip_prefix("http://")
+            .ok_or_else(|| format!("unsupported proxy url `{proxy_url}`"))?;
+        let (status, body) = send_http1_plain(proxy_addr, url, authority)?;
+        return Ok(fetch_result_json(status, &body));
+    }
+
+    if scheme == "http" {
+        let (status, body) = send_http1_plain(&pg_addr, path, authority)?;
+        return Ok(fetch_result_json(status, &body));
+    }
+
+    let ca_path = std::env::var("GOODFETCH_PROVING_GROUND_CA_FILE")
+        .map_err(|_| "GOODFETCH_PROVING_GROUND_CA_FILE not set".to_owned())?;
+    let ca_pem = fs::read(&ca_path).map_err(|err| format!("read CA {ca_path}: {err}"))?;
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls::pki_types::pem::PemObject::pem_slice_iter(&ca_pem) {
+        let cert = cert.map_err(|err| format!("parse CA cert: {err}"))?;
+        roots
+            .add(cert)
+            .map_err(|err| format!("add CA cert: {err}"))?;
+    }
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|err| format!("tls versions: {err}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls_config.alpn_protocols = if use_http2 {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    } else {
+        vec![b"http/1.1".to_vec()]
+    };
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
+        .map_err(|err| format!("invalid SNI host `{host}`: {err}"))?;
+    let conn = rustls::ClientConnection::new(std::sync::Arc::new(tls_config), server_name)
+        .map_err(|err| format!("tls client connection: {err}"))?;
+    let tcp = std::net::TcpStream::connect(&pg_addr)
+        .map_err(|err| format!("connect {pg_addr}: {err}"))?;
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    while tls.conn.is_handshaking() {
+        tls.conn
+            .complete_io(&mut tls.sock)
+            .map_err(|err| format!("tls handshake: {err}"))?;
+    }
+    let negotiated_h2 = tls.conn.alpn_protocol() == Some(b"h2");
+    let (status, body) = if negotiated_h2 {
+        send_http2_get(&mut tls, authority, path)?
+    } else {
+        send_http1_stream(&mut tls, path, authority)?
+    };
+    Ok(fetch_result_json(status, &body))
+}
+
+fn fetch_result_json(status: u16, body: &[u8]) -> Value {
+    json!({
+        "status": status,
+        "headers": [{ "name": "content-type", "value": "text/html" }],
+        "body": data_encoding::BASE64.encode(body),
+    })
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "test-only scripted Plugin connects directly to the Proving ground or forward proxy"
+)]
+fn send_http1_plain(addr: &str, target: &str, host: &str) -> Result<(u16, Vec<u8>), String> {
+    let mut tcp =
+        std::net::TcpStream::connect(addr).map_err(|err| format!("connect {addr}: {err}"))?;
+    send_http1_stream(&mut tcp, target, host)
+}
+
+fn send_http1_stream<S: io::Read + io::Write>(
+    stream: &mut S,
+    target: &str,
+    host: &str,
+) -> Result<(u16, Vec<u8>), String> {
+    let req = format!("GET {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|err| format!("write http/1.1 request: {err}"))?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|err| format!("read http/1.1 response: {err}"))?;
+    let header_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP/1.1 response: missing header terminator".to_owned())?;
+    let head = String::from_utf8_lossy(&raw[..header_end]);
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| format!("malformed HTTP/1.1 status line: {head}"))?;
+    let body = raw[header_end + 4..].to_vec();
+    Ok((status, body))
+}
+
+/// Minimal RFC 9113 single-stream HTTP/2 GET exchange over an already-negotiated
+/// `h2` TLS stream.
+fn send_http2_get<S: io::Read + io::Write>(
+    stream: &mut S,
+    authority: &str,
+    path: &str,
+) -> Result<(u16, Vec<u8>), String> {
+    let mut header_block = Vec::new();
+    // Indexed :method = GET (index 2 -> 0x82) and :scheme = https (index 7 -> 0x87).
+    header_block.push(0x82);
+    header_block.push(0x87);
+    // Literal without indexing :authority (index 1 -> 0x01)
+    encode_hpack_literal(&mut header_block, 1, authority.as_bytes());
+    // Literal without indexing :path (index 4 -> 0x04)
+    encode_hpack_literal(&mut header_block, 4, path.as_bytes());
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    // Empty SETTINGS frame (type 4, flags 0, stream 0).
+    write_h2_frame(&mut out, 0x04, 0x00, 0, &[]);
+    // HEADERS frame (type 1, END_STREAM | END_HEADERS = 0x05, stream 1).
+    write_h2_frame(&mut out, 0x01, 0x05, 1, &header_block);
+    stream
+        .write_all(&out)
+        .and_then(|()| stream.flush())
+        .map_err(|err| format!("write h2 request: {err}"))?;
+
+    let mut body = Vec::new();
+    let mut status = 200_u16;
+    let mut acked_settings = false;
+    loop {
+        let mut head = [0_u8; 9];
+        stream
+            .read_exact(&mut head)
+            .map_err(|err| format!("read h2 frame header: {err}"))?;
+        let len = ((head[0] as usize) << 16) | ((head[1] as usize) << 8) | (head[2] as usize);
+        let frame_type = head[3];
+        let flags = head[4];
+        let stream_id = u32::from_be_bytes([head[5] & 0x7f, head[6], head[7], head[8]]);
+        let mut payload = vec![0_u8; len];
+        if len > 0 {
+            stream
+                .read_exact(&mut payload)
+                .map_err(|err| format!("read h2 frame payload: {err}"))?;
+        }
+        match frame_type {
+            // SETTINGS
+            0x04 if (flags & 0x01) == 0 && !acked_settings => {
+                let mut ack = Vec::new();
+                write_h2_frame(&mut ack, 0x04, 0x01, 0, &[]);
+                stream
+                    .write_all(&ack)
+                    .and_then(|()| stream.flush())
+                    .map_err(|err| format!("write h2 settings ack: {err}"))?;
+                acked_settings = true;
+            }
+            // HEADERS on stream 1
+            0x01 if stream_id == 1 => {
+                if payload.first() == Some(&0x88) {
+                    status = 200;
+                }
+                if (flags & 0x01) != 0 {
+                    break;
+                }
+            }
+            // DATA on stream 1
+            0x00 if stream_id == 1 => {
+                body.extend_from_slice(&payload);
+                if (flags & 0x01) != 0 {
+                    break;
+                }
+            }
+            // GOAWAY or RST_STREAM
+            0x07 | 0x03 => break,
+            _ => {}
+        }
+    }
+    Ok((status, body))
+}
+
+fn encode_hpack_literal(out: &mut Vec<u8>, index: u8, value: &[u8]) {
+    out.push(index);
+    // 7-bit prefix integer with H=0 (raw UTF-8 bytes)
+    if let Ok(short) = u8::try_from(value.len())
+        && short < 127
+    {
+        out.push(short);
+    } else {
+        out.push(127);
+        let mut rem = value.len() - 127;
+        while rem >= 128 {
+            let chunk = u8::try_from(rem & 0x7f).expect("invariant: 7-bit chunk fits in u8");
+            out.push(chunk | 0x80);
+            rem >>= 7;
+        }
+        out.push(u8::try_from(rem).expect("invariant: remainder < 128 fits in u8"));
+    }
+    out.extend_from_slice(value);
+}
+
+fn write_h2_frame(out: &mut Vec<u8>, frame_type: u8, flags: u8, stream_id: u32, payload: &[u8]) {
+    let len = u32::try_from(payload.len()).expect("invariant: test frame payload fits in u32");
+    let len_bytes = len.to_be_bytes();
+    out.extend_from_slice(&len_bytes[1..4]);
+    out.push(frame_type);
+    out.push(flags);
+    out.extend_from_slice(&(stream_id & 0x7fff_ffff).to_be_bytes());
+    out.extend_from_slice(payload);
 }
 
 /// `answer` as the reply to the request `id`.

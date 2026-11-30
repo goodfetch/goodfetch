@@ -1,0 +1,48 @@
+error[E0631]: type mismatch in closure arguments
+ --> tests/ui/effect/borrowed_effect.rs:8:10
+  |
+8 |         .effect("order-1", |_effect: &Effect| async { Ok::<_, Error>(()) })
+  |          ^^^^^^            ------------------ found signature defined here
+  |          |
+  |          expected due to this
+  |
+  = note: expected closure signature `fn(Effect) -> _`
+             found closure signature `fn(&Effect) -> _`
+note: required by a bound in `goodfetch_collie_client::effect::<impl goodfetch_collie_client::Run>::effect`
+ --> src/effect.rs
+  |
+  |     pub fn effect<'a, F, Fut, T, E>(
+  |            ------ required by a bound in this associated function
+...
+  |         F: FnOnce(Effect) -> Fut + Send + 'a,
+  |            ^^^^^^^^^^^^^^^^^^^^^ required by this bound in `goodfetch_collie_client::effect::<impl Run>::effect`
+help: consider adjusting the signature so it does not borrow its argument
+  |
+8 -         .effect("order-1", |_effect: &Effect| async { Ok::<_, Error>(()) })
+8 +         .effect("order-1", |_effect: Effect| async { Ok::<_, Error>(()) })
+  |
+
+error[E0277]: `goodfetch_collie_client::DeclareEffect<'_, {closure@$DIR/tests/ui/effect/borrowed_effect.rs:8:28: 8:46}, _, _, _>` is not a future
+ --> tests/ui/effect/borrowed_effect.rs:9:10
+  |
+9 |         .await?;
+  |          ^^^^^ `goodfetch_collie_client::DeclareEffect<'_, {closure@$DIR/tests/ui/effect/borrowed_effect.rs:8:28: 8:46}, _, _, _>` is not a future
+  |
+  = help: the trait `IntoFuture` is not implemented for `goodfetch_collie_client::DeclareEffect<'_, {closure@$DIR/tests/ui/effect/borrowed_effect.rs:8:28: 8:46}, _, _, _>`
+  = note: goodfetch_collie_client::DeclareEffect<'_, {closure@$DIR/tests/ui/effect/borrowed_effect.rs:8:28: 8:46}, _, _, _> must be a future or must implement `IntoFuture` to be awaited
+help: the trait `IntoFuture` is conditionally implemented for `goodfetch_collie_client::DeclareEffect<'_, F, Fut, T, E>`
+ --> src/effect.rs
+  |
+  | / impl<'a, F, Fut, T, E> IntoFuture for DeclareEffect<'a, F, Fut, T, E>
+  | | where
+  | |     F: FnOnce(Effect) -> Fut + Send + 'a,
+  | |        --------------------- unsatisfied requirement introduced here: `{closure@$DIR/tests/ui/effect/borrowed_effect.rs:8:28: 8:46}: FnOnce(Effect)`
+  | |     Fut: Future<Output = Result<T, E>> + Send + 'a,
+  | |     T: Serialize + DeserializeOwned + Send + 'static,
+  | |     E: From<Error> + Into<BoxError> + Send + 'static,
+  | |_____________________________________________________^
+help: remove the `.await`
+  |
+9 -         .await?;
+9 +         ?;
+  |

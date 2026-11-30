@@ -19,7 +19,7 @@ use rusqlite::{Connection, OptionalExtension as _};
 use serde_json::{Value, json};
 
 use crate::admit::Keyed;
-use crate::identity::{Seen as Visited, seen, under_rules};
+use crate::identity::{Seen as Visited, seen};
 use crate::unwritten::UnwrittenVisits;
 
 /// The page function that reads what a person sees of each element a
@@ -335,7 +335,7 @@ pub fn seen_again(
         let Some((key, fixed)) = keyed.identity() else {
             return Ok(());
         };
-        let identities = under_rules(connection, key, fixed, None)?;
+        let identities = fixed.identities(connection, key, true, None)?;
         // The run file only: a request an attempt staged holds no mark
         // until its commit, which admits this link again in order on the
         // run file.
@@ -352,7 +352,7 @@ pub fn seen_again(
     let Some((key, fixed)) = keyed.identity() else {
         return Ok(());
     };
-    let identities = under_rules(connection, key, fixed, Some(&holding))?;
+    let identities = fixed.identities(connection, key, true, Some(&holding))?;
     // Memory holds the run file's visits as the writer sees them; a
     // request an attempt staged is not among them.
     let reached = seen(connection, &identities, None, Some(&holding))?;

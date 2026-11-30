@@ -414,6 +414,15 @@
       "additionalProperties": false,
       "description": "The permissions the Operator policy approved for one Plugin,\n`plugins.<name>.approved`: each domain, Secret reference and digest on\nits own.",
       "properties": {
+        "bridge_sinks": {
+          "arrived_in": "0.1",
+          "description": "The digest-pinned Bridge Sink container images it may run.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
         "browsers": {
           "arrived_in": "0.1",
           "description": "The digests of the browser downloads it may add.",
@@ -1223,6 +1232,20 @@
       ],
       "type": "object"
     },
+    "BrowserBackendUnavailableDetails": {
+      "description": "What `browser_backend_unavailable` details.",
+      "properties": {
+        "backend": {
+          "arrived_in": "0.1",
+          "description": "The Browser backend's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "backend"
+      ],
+      "type": "object"
+    },
     "BrowserCacheEntry": {
       "additionalProperties": false,
       "description": "One Pinned artifact's entry in the Browser cache, `entry.json` beside its\nfiles: what it is, the digest its files have, and when it was installed\nand last used, which the clean-up reads (ADR 0098).",
@@ -1371,6 +1394,47 @@
       },
       "required": [
         "executable"
+      ],
+      "type": "object"
+    },
+    "BrowserLaunchParams": {
+      "description": "What `browser.launch` sends a Browser backend Plugin or SDK handler.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "arrived_in": "0.1",
+          "description": "The Session ID requesting a browser.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "BrowserLaunchResult": {
+      "additionalProperties": false,
+      "description": "What a Browser backend Plugin or SDK handler answers to `browser.launch`.",
+      "properties": {
+        "cdp_url": {
+          "arrived_in": "0.1",
+          "description": "The CDP WebSocket URL of the supplied browser.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "cdp_url"
       ],
       "type": "object"
     },
@@ -2860,6 +2924,32 @@
       ],
       "type": "object"
     },
+    "CertificateExceptionUnsupportedDetails": {
+      "description": "What `certificate_exception_unsupported` details.",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What to change so the Session can open.",
+          "type": "string"
+        },
+        "setting": {
+          "arrived_in": "0.1",
+          "description": "The setting that names the certificate exception\n(`tls.accept_invalid_certs` or `tls.trusted_cas`).",
+          "type": "string"
+        },
+        "source": {
+          "arrived_in": "0.1",
+          "description": "The Session source kind that cannot honour the exception\n(`cdp_url`, `running_browser` or `client_browser`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "setting",
+        "source",
+        "fix"
+      ],
+      "type": "object"
+    },
     "CertificateFailure": {
       "anyOf": [
         {
@@ -3042,6 +3132,75 @@
       },
       "required": [
         "pins"
+      ],
+      "type": "object"
+    },
+    "ChallengeSolveParams": {
+      "description": "What `challenge.solve` sends a Challenge solver Plugin or SDK handler.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "arrived_in": "0.1",
+          "description": "The challenge kind identifier.",
+          "type": "string"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The URL where the challenge appeared.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "ChallengeSolveResult": {
+      "additionalProperties": false,
+      "description": "What a Challenge solver Plugin or SDK handler answers to `challenge.solve`.",
+      "properties": {
+        "solved": {
+          "arrived_in": "0.1",
+          "description": "Whether the challenge was solved.",
+          "type": "boolean"
+        },
+        "token": {
+          "arrived_in": "0.1",
+          "description": "Optional token produced by solving the challenge.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "solved"
+      ],
+      "type": "object"
+    },
+    "ChallengeSolverUnavailableDetails": {
+      "description": "What `challenge_solver_unavailable` details.",
+      "properties": {
+        "solver": {
+          "arrived_in": "0.1",
+          "description": "The Challenge solver's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "solver"
       ],
       "type": "object"
     },
@@ -3628,6 +3787,77 @@
         }
       ],
       "open": true
+    },
+    "CodeReadParams": {
+      "description": "What `code.read` sends a Code source Plugin or SDK handler.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "domain": {
+          "arrived_in": "0.1",
+          "description": "Optional domain requesting the one-time code.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "metadata": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "arrived_in": "0.1",
+          "description": "Optional extra filter metadata.",
+          "type": "object"
+        },
+        "source": {
+          "arrived_in": "0.1",
+          "description": "The code source name from `secrets.placeholders.<name>.code_source`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "type": "object"
+    },
+    "CodeReadResult": {
+      "additionalProperties": false,
+      "description": "What a Code source Plugin or SDK handler answers to `code.read`.\nIts `Debug` redacts `code`.",
+      "properties": {
+        "code": {
+          "arrived_in": "0.1",
+          "description": "The one-time code value; held as a zeroizing secret by the engine.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code"
+      ],
+      "type": "object"
+    },
+    "CodeSourceUnavailableDetails": {
+      "description": "What `code_source_unavailable` details.",
+      "properties": {
+        "source": {
+          "arrived_in": "0.1",
+          "description": "The Code source's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "type": "object"
     },
     "CommandError": {
       "additionalProperties": true,
@@ -5556,6 +5786,18 @@
             "null"
           ]
         },
+        "warning": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunWarning"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Current non-fatal warning on the Run, such as `lead_unreachable` when a\nDaemon group's Lead Daemon cannot be reached (ADR 0055)."
+        },
         "writer": {
           "$ref": "#/$defs/RunWriter",
           "arrived_in": "0.1",
@@ -6245,6 +6487,40 @@
           "arrived_in": "0.1"
         }
       },
+      "type": "object"
+    },
+    "DaemonSetupParams": {
+      "additionalProperties": false,
+      "description": "What `daemon.setup` takes: the Exposed Daemon's one-time setup code.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "code": {
+          "arrived_in": "0.1",
+          "description": "The one-time setup code from `daemon.setup_token` or the Daemon's\nstartup log.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code"
+      ],
+      "type": "object"
+    },
+    "DaemonSetupResult": {
+      "description": "What `daemon.setup` answers once one-time setup completes.",
+      "properties": {
+        "completed_at": {
+          "arrived_in": "0.1",
+          "description": "When setup completed, in RFC 3339, UTC.",
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "completed_at"
+      ],
       "type": "object"
     },
     "DaemonState": {
@@ -7148,6 +7424,78 @@
       ],
       "type": "object"
     },
+    "DecisionDecideParams": {
+      "description": "What `decision.decide` sends a Decision provider Plugin or SDK handler.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "options": {
+          "arrived_in": "0.1",
+          "description": "The candidate options to choose from.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "prompt": {
+          "arrived_in": "0.1",
+          "description": "The decision prompt.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "prompt",
+        "options"
+      ],
+      "type": "object"
+    },
+    "DecisionDecideResult": {
+      "additionalProperties": false,
+      "description": "What a Decision provider Plugin or SDK handler answers to `decision.decide`.",
+      "properties": {
+        "choice": {
+          "arrived_in": "0.1",
+          "description": "The chosen option.",
+          "type": "string"
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Optional explanation of the choice.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "choice"
+      ],
+      "type": "object"
+    },
+    "DecisionProviderUnavailableDetails": {
+      "description": "What `decision_provider_unavailable` details.",
+      "properties": {
+        "provider": {
+          "arrived_in": "0.1",
+          "description": "The Decision provider's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider"
+      ],
+      "type": "object"
+    },
     "Declared": {
       "description": "The rows a list declares: a count, or `unknown` for `-1`.",
       "oneOf": [
@@ -7624,6 +7972,49 @@
         "unchanged",
         "gone",
         "changed"
+      ],
+      "type": "object"
+    },
+    "DomainNotAllowedDetails": {
+      "description": "What `domain_not_allowed` details (ADRs 0056 and 0092; tickets #745 and #746).",
+      "properties": {
+        "allowed": {
+          "arrived_in": "0.1",
+          "description": "The registrable domains allowed by the Session's source.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "domain": {
+          "arrived_in": "0.1",
+          "description": "The registrable domain that was outside the Session source's allowed `domains`.",
+          "type": "string"
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "Suggested fix.",
+          "type": "string"
+        },
+        "source": {
+          "arrived_in": "0.1",
+          "description": "The `session.source` kind that bound the Session (`running_browser`,\n`cdp_url`, `profile_directory`, etc.).",
+          "type": "string"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The target URL when a navigation was refused; absent for cookie operations.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "domain",
+        "allowed",
+        "source",
+        "fix"
       ],
       "type": "object"
     },
@@ -11984,6 +12375,28 @@
         "raised_by",
         "since"
       ],
+      "type": "object"
+    },
+    "HumanPauseDeclinedDetails": {
+      "description": "What `human_pause_declined` details.",
+      "properties": {
+        "note": {
+          "arrived_in": "0.1",
+          "description": "The note the person gave when declining.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "person": {
+          "arrived_in": "0.1",
+          "description": "Who declined the pause, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "HumanPauseResult": {
@@ -16895,6 +17308,73 @@
       ],
       "type": "object"
     },
+    "ModelCompleteParams": {
+      "description": "What `model.complete` sends a Model provider Plugin or SDK handler.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "arrived_in": "0.1",
+          "description": "The model name within this provider (the `<model>` part of `<provider>/<model>`).",
+          "type": "string"
+        },
+        "prompt": {
+          "arrived_in": "0.1",
+          "description": "The prompt text for the model call.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "model",
+        "prompt"
+      ],
+      "type": "object"
+    },
+    "ModelCompleteResult": {
+      "additionalProperties": false,
+      "description": "What a Model provider Plugin or SDK handler answers to `model.complete`.",
+      "properties": {
+        "input_tokens": {
+          "arrived_in": "0.1",
+          "description": "Input token count, when reported.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "output_tokens": {
+          "arrived_in": "0.1",
+          "description": "Output token count, when reported.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "text": {
+          "arrived_in": "0.1",
+          "description": "The generated response text.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
     "ModelContent": {
       "description": "One part of what the model is shown.",
       "oneOf": [
@@ -19159,6 +19639,38 @@
           "arrived_in": "0.1",
           "description": "The event ID of the Notification that was being sent.",
           "type": "string"
+        },
+        "exception_message": {
+          "arrived_in": "0.1",
+          "description": "The exception's message when an SDK handler raised.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exception_stack": {
+          "arrived_in": "0.1",
+          "description": "The stack trace frames in the program's code; empty from Rust.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exception_type": {
+          "arrived_in": "0.1",
+          "description": "The exception's type name when an SDK handler raised; `BoxError` or\n`panic` from Rust (ADR 0109).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The SDK handler's name when an SDK handler failed; absent for a\nprocess Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -19215,6 +19727,14 @@
           "arrived_in": "0.1",
           "description": "The event ID, the channel's idempotency key.",
           "type": "string"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name when routed to a Client's SDK\nhandler; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "link": {
           "arrived_in": "0.1",
@@ -21594,6 +22114,26 @@
             "permission"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Running a Bridge Sink container image (Airbyte destination or Singer\ntarget) named by digest on a rootless container runtime at `direct`\nnetwork level (ADRs 0026 and 0033).",
+          "properties": {
+            "image": {
+              "arrived_in": "0.1",
+              "description": "The digest-pinned image reference (`<image>@sha256:<hex>`).",
+              "type": "string"
+            },
+            "permission": {
+              "const": "bridge_sink",
+              "type": "string"
+            }
+          },
+          "required": [
+            "permission",
+            "image"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -22319,6 +22859,11 @@
           "const": "script_sandbox",
           "description": "Confined by the engine's Script sandbox (a Script Hook).",
           "type": "string"
+        },
+        {
+          "const": "container",
+          "description": "Confined by a rootless container runtime (a Bridge Sink).",
+          "type": "string"
         }
       ]
     },
@@ -22382,8 +22927,51 @@
           "const": "script_hook",
           "description": "A Script Hook running in the engine's Script sandbox.",
           "type": "string"
+        },
+        {
+          "const": "bridge_sink",
+          "description": "A Bridge Sink running an Airbyte destination or Singer target image in\na rootless container (ADRs 0026 and 0033).",
+          "type": "string"
         }
       ]
+    },
+    "PluginHandlerFailedDetails": {
+      "description": "Shared detail payload for a Plugin kind's `<kind>_handler_failed` Error\ncode when an SDK handler raises a non-`GoodfetchError` (ADR 0104).",
+      "properties": {
+        "exception_message": {
+          "arrived_in": "0.1",
+          "description": "The exception's message.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exception_stack": {
+          "arrived_in": "0.1",
+          "description": "The stack trace frames in the program's code; empty from Rust.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exception_type": {
+          "arrived_in": "0.1",
+          "description": "The exception's type name (`BoxError` or `panic` from Rust, ADR 0109).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "handler"
+      ],
+      "type": "object"
     },
     "PluginHelloParams": {
       "description": "What the starter of a Plugin says in its `hello`. A field a newer\nstarter adds is read as absent.",
@@ -24346,6 +24934,79 @@
       "required": [
         "version",
         "seed"
+      ],
+      "type": "object"
+    },
+    "ProxyAcquireParams": {
+      "description": "What `proxy.acquire` sends a Proxy provider Plugin or SDK handler\n(ADRs 0021, 0104 and 0129; issue 1354): `{ session_id, domain, replacing }`.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "domain": {
+          "arrived_in": "0.1",
+          "description": "The target domain, when known before opening the Session.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "replacing": {
+          "arrived_in": "0.1",
+          "description": "The proxy server URL being replaced on escalation, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "arrived_in": "0.1",
+          "description": "The Session ID receiving the proxy.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "ProxyAcquireResult": {
+      "additionalProperties": false,
+      "description": "What a Proxy provider Plugin or SDK handler answers to `proxy.acquire`:\n`{ server, username?, password? }`. Its `Debug` redacts `password`.",
+      "properties": {
+        "password": {
+          "arrived_in": "0.1",
+          "description": "Optional proxy password; held as a zeroizing secret by the engine and\nnever logged.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "server": {
+          "arrived_in": "0.1",
+          "description": "The proxy server URL (`http://`, `socks5://`, or `socks5h://`).",
+          "type": "string"
+        },
+        "username": {
+          "arrived_in": "0.1",
+          "description": "Optional proxy username.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "server"
       ],
       "type": "object"
     },
@@ -28732,6 +29393,18 @@
           "arrived_in": "0.1",
           "description": "The worst storage level among the filesystems the Run writes to,\nonce one is above `normal` (ADR 0122)."
         },
+        "warning": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunWarning"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Current non-fatal warning on the Run, such as `lead_unreachable` when a\nDaemon group's Lead Daemon cannot be reached (ADR 0055)."
+        },
         "writer": {
           "$ref": "#/$defs/RunWriter",
           "arrived_in": "0.1",
@@ -31701,6 +32374,105 @@
       ],
       "type": "object"
     },
+    "SearchHit": {
+      "additionalProperties": false,
+      "description": "One search hit returned by a Search provider.",
+      "properties": {
+        "snippet": {
+          "arrived_in": "0.1",
+          "description": "Optional snippet.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "arrived_in": "0.1",
+          "description": "Optional title.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The hit's URL.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "SearchProviderUnavailableDetails": {
+      "description": "What `search_provider_unavailable` details.",
+      "properties": {
+        "provider": {
+          "arrived_in": "0.1",
+          "description": "The Search provider's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider"
+      ],
+      "type": "object"
+    },
+    "SearchQueryParams": {
+      "description": "What `search.query` sends a Search provider Plugin or SDK handler.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "arrived_in": "0.1",
+          "description": "Optional maximum number of hits requested.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "query": {
+          "arrived_in": "0.1",
+          "description": "The search query text.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "SearchQueryResult": {
+      "additionalProperties": false,
+      "description": "What a Search provider Plugin or SDK handler answers to `search.query`.",
+      "properties": {
+        "results": {
+          "arrived_in": "0.1",
+          "description": "The ordered search hits.",
+          "items": {
+            "$ref": "#/$defs/SearchHit"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "results"
+      ],
+      "type": "object"
+    },
     "SecretDomainNotAllowedDetails": {
       "description": "What `secret_domain_not_allowed` details.",
       "properties": {
@@ -31874,6 +32646,11 @@
           "const": "other_code_may_read",
           "description": "The browser is shared with other code (a Borrowed browser, a shared\n`cdp_url`, an open raw CDP session, or a Lent page), which could read\nthe typed value or header (ADR 0092).",
           "type": "string"
+        },
+        {
+          "const": "plain_http",
+          "description": "The receiving URL is plain `http:` rather than `https:` (ADR 0092),\nso credentials would cross the network in clear.",
+          "type": "string"
         }
       ]
     },
@@ -31915,6 +32692,14 @@
         "_meta": {
           "$ref": "#/$defs/RequestMeta",
           "arrived_in": "0.1"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name when routed to a Client's SDK\nhandler; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "reference": {
           "arrived_in": "0.1",
@@ -32429,6 +33214,26 @@
     },
     "SessionLoginHandled": {
       "description": "What the Client replies to `session.login` once its `login` function ends;\nan error reply chains the exception onto `logged_out` if later steps do\nnot recover, or records it in the Run trace and Provenance if they do.",
+      "type": "object"
+    },
+    "SessionNotSavableDetails": {
+      "description": "What `session_not_savable` details (ADR 0092; ticket #737).",
+      "properties": {
+        "alternative": {
+          "arrived_in": "0.1",
+          "description": "The import kind that works instead (e.g. `state_file` or `installed_browser`).",
+          "type": "string"
+        },
+        "source": {
+          "arrived_in": "0.1",
+          "description": "The Session source kind that cannot be saved directly.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source",
+        "alternative"
+      ],
       "type": "object"
     },
     "SessionOnEnded": {
@@ -33220,6 +34025,45 @@
         }
       ]
     },
+    "SetupRefusal": {
+      "description": "Why a call failed with `setup_required`.",
+      "oneOf": [
+        {
+          "const": "pending",
+          "description": "Setup has not completed yet; only `daemon.setup` is accepted.",
+          "type": "string"
+        },
+        {
+          "const": "code_wrong",
+          "description": "The setup code sent to `daemon.setup` does not match.",
+          "type": "string"
+        },
+        {
+          "const": "code_expired",
+          "description": "The setup code expired after 24 hours.",
+          "type": "string"
+        },
+        {
+          "const": "already_completed",
+          "description": "Setup was already completed; a setup code is one-time only.",
+          "type": "string"
+        }
+      ]
+    },
+    "SetupRequiredDetails": {
+      "description": "What `setup_required` details.",
+      "properties": {
+        "reason": {
+          "$ref": "#/$defs/SetupRefusal",
+          "arrived_in": "0.1",
+          "description": "Why the request was refused."
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "type": "object"
+    },
     "Sha256": {
       "description": "A SHA-256 digest of 64 lowercase hexadecimal digits.",
       "pattern": "^[0-9a-f]{64}$",
@@ -33832,6 +34676,321 @@
           "type": "object"
         }
       },
+      "type": "object"
+    },
+    "SinkPluginDeliverParams": {
+      "description": "What `sink.deliver` hands a Sink Plugin or SDK handler: one commit-ordered\nbatch of Records from one Dataset, carrying ADR 0008's delivery ID and run\nepoch (ADRs 0008, 0026, 0033 and 0104). Fields a newer engine adds are\nignored by the receiver (ADRs 0077 and 0082).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "dataset": {
+          "arrived_in": "0.1",
+          "description": "The Dataset these Records belong to.",
+          "type": "string"
+        },
+        "declared_schema": {
+          "arrived_in": "0.1",
+          "description": "The Dataset's declared JSON Schema, when declared."
+        },
+        "delivery_id": {
+          "arrived_in": "0.1",
+          "description": "The batch's deterministic delivery ID (matching the leading Record's\ndelivery ID, identical on every retry of this batch).",
+          "type": "string"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name when routed to a Client's SDK handler;\nabsent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "arrived_in": "0.1",
+          "description": "The Sink's key field names under a keyed write mode, when configured.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "records": {
+          "arrived_in": "0.1",
+          "description": "The Records to deliver, in commit order with no gap.",
+          "items": {
+            "$ref": "#/$defs/SinkPluginRecord"
+          },
+          "type": "array"
+        },
+        "run_epoch": {
+          "arrived_in": "0.1",
+          "description": "The run epoch of this copy of the Run (ADR 0003).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "arrived_in": "0.1",
+          "description": "The Run's ID.",
+          "type": "string"
+        },
+        "write_mode": {
+          "$ref": "#/$defs/WriteMode",
+          "arrived_in": "0.1",
+          "description": "The Sink's write mode (`append`, `upsert`, `insert_only`, `replace` or\n`history`)."
+        }
+      },
+      "required": [
+        "delivery_id",
+        "run_id",
+        "run_epoch",
+        "dataset",
+        "records",
+        "write_mode"
+      ],
+      "type": "object"
+    },
+    "SinkPluginDeliverResult": {
+      "additionalProperties": false,
+      "description": "What a Sink Plugin or SDK handler answers to `sink.deliver` (ADRs 0026, 0033\nand 0104). Unknown fields are refused and become `sink_handler_failed`.",
+      "properties": {
+        "delivered": {
+          "arrived_in": "0.1",
+          "description": "Whether the batch landed at the destination.",
+          "type": "boolean"
+        },
+        "rejected": {
+          "arrived_in": "0.1",
+          "description": "Records the destination rejected into dead letters (ADR 0026).",
+          "items": {
+            "$ref": "#/$defs/SinkPluginRejectedRecord"
+          },
+          "type": "array"
+        },
+        "superseded_run_epoch": {
+          "arrived_in": "0.1",
+          "description": "Set when the destination holds a higher run epoch and refused this copy\nas a zombie (ADR 0003).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "delivered"
+      ],
+      "type": "object"
+    },
+    "SinkPluginFinishParams": {
+      "description": "What `sink.finish` hands a Sink Plugin or SDK handler at the end of a Run\n(ADRs 0026 and 0033).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name when routed to a Client's SDK handler;\nabsent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_epoch": {
+          "arrived_in": "0.1",
+          "description": "The run epoch of this copy of the Run.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "arrived_in": "0.1",
+          "description": "The Run's ID.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "run_epoch"
+      ],
+      "type": "object"
+    },
+    "SinkPluginFinishResult": {
+      "additionalProperties": false,
+      "description": "What a Sink Plugin or SDK handler answers to `sink.finish` (ADR 0026).",
+      "properties": {
+        "delivered": {
+          "arrived_in": "0.1",
+          "description": "Whether finalisation succeeded.",
+          "type": "boolean"
+        },
+        "superseded_run_epoch": {
+          "arrived_in": "0.1",
+          "description": "Set when the destination holds a higher run epoch and refused this copy.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "delivered"
+      ],
+      "type": "object"
+    },
+    "SinkPluginProbeParams": {
+      "description": "What `sink.probe` hands a Sink Plugin or SDK handler (ADRs 0026 and 0033).\nFields a newer engine adds are ignored by the receiver (ADRs 0077 and 0082).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name when routed to a Client's SDK handler;\nabsent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "arrived_in": "0.1",
+          "description": "The Sink's key field names under a keyed write mode, when configured.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "run_epoch": {
+          "arrived_in": "0.1",
+          "description": "The run epoch of this copy of the Run (ADR 0003).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "arrived_in": "0.1",
+          "description": "The Run's ID.",
+          "type": "string"
+        },
+        "write_mode": {
+          "$ref": "#/$defs/WriteMode",
+          "arrived_in": "0.1",
+          "description": "The Sink's write mode (`append`, `upsert`, `insert_only`, `replace` or\n`history`)."
+        }
+      },
+      "required": [
+        "run_id",
+        "run_epoch",
+        "write_mode"
+      ],
+      "type": "object"
+    },
+    "SinkPluginProbeResult": {
+      "additionalProperties": false,
+      "description": "What a Sink Plugin or SDK handler answers to `sink.probe` (ADR 0026).",
+      "properties": {
+        "delivered": {
+          "additionalProperties": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "arrived_in": "0.1",
+          "description": "For each Dataset, the last Record number already held from this Run\ncopy.",
+          "type": "object"
+        },
+        "guarantee_class": {
+          "$ref": "#/$defs/GuaranteeClass",
+          "arrived_in": "0.1",
+          "description": "The Guarantee class the destination holds."
+        }
+      },
+      "required": [
+        "guarantee_class"
+      ],
+      "type": "object"
+    },
+    "SinkPluginRecord": {
+      "description": "One committed Record handed to a Sink Plugin or SDK handler inside\n[`SinkPluginDeliverParams`] (ADRs 0008, 0026 and 0104).",
+      "properties": {
+        "committed_at": {
+          "arrived_in": "0.1",
+          "description": "When it was committed, RFC 3339 in UTC.",
+          "type": "string"
+        },
+        "delivery_id": {
+          "arrived_in": "0.1",
+          "description": "Its deterministic delivery ID (`<run_id>/<sink>/<dataset>/<number>`),\nidentical across retries and Run copies (ADR 0008).",
+          "type": "string"
+        },
+        "key": {
+          "arrived_in": "0.1",
+          "description": "Under a keyed write mode, the values of its key fields in order; absent\nunder `append`.",
+          "items": true,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "number": {
+          "arrived_in": "0.1",
+          "description": "Its 1-based commit number in its Dataset.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "value": {
+          "arrived_in": "0.1",
+          "description": "The committed Record value."
+        }
+      },
+      "required": [
+        "delivery_id",
+        "number",
+        "committed_at",
+        "value"
+      ],
+      "type": "object"
+    },
+    "SinkPluginRejectedRecord": {
+      "additionalProperties": false,
+      "description": "One Record the destination rejected inside a `sink.deliver` answer.",
+      "properties": {
+        "delivery_id": {
+          "arrived_in": "0.1",
+          "description": "The rejected Record's delivery ID.",
+          "type": "string"
+        },
+        "number": {
+          "arrived_in": "0.1",
+          "description": "The rejected Record's number in its Dataset.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why the destination rejected it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "delivery_id",
+        "number",
+        "reason"
+      ],
       "type": "object"
     },
     "SinkProbe": {
@@ -37716,6 +38875,36 @@
         }
       ]
     },
+    "WriteMode": {
+      "description": "How a Sink writes the Records it receives (ADR 0026), keyed on its own\n`key` or else each Dataset's (ADR 0103).",
+      "oneOf": [
+        {
+          "const": "append",
+          "description": "Each Record is added.",
+          "type": "string"
+        },
+        {
+          "const": "upsert",
+          "description": "A Record replaces the one of its key, or is added.",
+          "type": "string"
+        },
+        {
+          "const": "insert_only",
+          "description": "A Record is added unless one of its key is there.",
+          "type": "string"
+        },
+        {
+          "const": "replace",
+          "description": "The Records are written apart, then swapped in at once.",
+          "type": "string"
+        },
+        {
+          "const": "history",
+          "description": "Each Record of a key is kept as a version, valid from and to.",
+          "type": "string"
+        }
+      ]
+    },
     "WriteSide": {
       "description": "Whose storage a write failed on (ADR 0116).",
       "oneOf": [
@@ -39833,6 +41022,21 @@
                       "stealth"
                     ]
                   },
+                  "backend": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`)."
+                  },
+                  "block_classification": {
+                    "description": "Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).",
+                    "type": "boolean"
+                  },
                   "block_resources": {
                     "description": "The resource kinds the Session's pages never load, failed as `BlockedByClient` by its interception before every navigation: any of `image`, `media`, `font` and `stylesheet`; none by default. The never-block list still loads a challenge's own. In `standard` and `stealth` the Run warns once per Session that the site can see the missing loads.",
                     "items": {
@@ -40143,6 +41347,23 @@
                       "revalidate",
                       "replay"
                     ]
+                  }
+                },
+                "type": "object"
+              },
+              "challenge": {
+                "additionalProperties": false,
+                "properties": {
+                  "solver": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default."
                   }
                 },
                 "type": "object"
@@ -41651,6 +42872,28 @@
                     "minimum": 0,
                     "type": "integer"
                   },
+                  "program_tokens": {
+                    "description": "Program tokens declared in configuration for an Exposed Daemon, each entry a Secret reference such as `env:GOODFETCH_PROGRAM_TOKEN` (ADR 0049). Raw token values are refused with `setting_invalid`. Each resolved token authenticates a program on the Exposed Daemon's protocol listeners once setup completes, never in a query string and never on other listeners; removing an entry revokes the token at the next configuration reload. Empty by default. Set in user configuration or an Operator policy only.",
+                    "items": {
+                      "description": "A Secret reference, such as `env:NAME`.",
+                      "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "setup_token": {
+                    "anyOf": [
+                      {
+                        "description": "A Secret reference, such as `env:NAME`.",
+                        "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Secret reference of the one-time setup code a fresh Exposed Daemon accepts through `daemon.setup` before taking any other request (ADR 0049). When unset, a fresh Exposed Daemon generates a 256-bit code and prints it once to its log. The code expires 24 hours after the Daemon starts. Set in user configuration or an Operator policy only."
+                  },
                   "tls": {
                     "additionalProperties": false,
                     "properties": {
@@ -42041,6 +43284,17 @@
                       }
                     ],
                     "description": "The Fetch backend Plugin or registered SDK handler that carries the HTTP fetch tiers' requests of a crawl; unset (`null`) by default, which keeps the engine's own HTTP client (`reqwest` or `wreq`). Every target and every redirect target is checked under the page class and the Run's domain policy before the backend receives it, and a forced tier that does not use the HTTP client (`browser`, `light_browser`, `browser_fetch`) never calls it."
+                  },
+                  "backend_capabilities": {
+                    "description": "Fetch backend capabilities that must be proved before a crawl Run starts (`http2`, `proxies`, `tls_impersonation`); empty (`[]`) by default. When `fetch.backend` names a Plugin, every listed capability must be recorded as `proved` in its `fetch-backend` conformance result (from `plugin test` or the signed Plugin index); an unproved, failed or missing capability refuses the Run's start with `capability_unavailable`. When `fetch.backend` is unset, the engine's own HTTP client supplies `http2` and `proxies`, and `tls_impersonation` only under `browser.access_mode: stealth`. Set for the Run only.",
+                    "items": {
+                      "enum": [
+                        "http2",
+                        "proxies",
+                        "tls_impersonation"
+                      ]
+                    },
+                    "type": "array"
                   },
                   "block_classification": {
                     "description": "Whether each document a tier short of the browser serves, its request's own or one a handler's navigation reaches, is read by the Block classification rules (ADR 0035) for a Challenge or a captcha, which moves its request to the browser under `fetch.tier: auto` and ends it `blocked` under a forced tier. On by default. Off, no document is read by them, so nothing a page holds moves its request or ends it `blocked`, and a Challenge page is handled as the page it is; a status the Politeness rule reads, such as 429, still backs its domain off. It is recorded in the Audit log, listed in the run's result, and the Run report's warning `block_classification_off` says so; the Run's Verdict is then `needs_review`, with a reason naming this key (ADR 0029).",
@@ -43298,6 +44552,13 @@
                       "additionalProperties": false,
                       "description": "The permissions the Operator policy approved for the Plugin, each on its own. Only an Operator policy sets it.",
                       "properties": {
+                        "bridge_sinks": {
+                          "description": "The digest-pinned Bridge Sink container images it may run.",
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
                         "browsers": {
                           "description": "The digests of the browser downloads it may add.",
                           "items": {
@@ -44538,6 +45799,23 @@
                     "description": "Wall-clock advance beyond monotonic time, in milliseconds, that the scheduler treats as a machine wake from sleep: 2 minutes by default. Set only in user configuration or an Operator policy.",
                     "minimum": 0,
                     "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
+              "search": {
+                "additionalProperties": false,
+                "properties": {
+                  "provider": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default."
                   }
                 },
                 "type": "object"
@@ -46903,6 +48181,21 @@
                       "stealth"
                     ]
                   },
+                  "backend": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`)."
+                  },
+                  "block_classification": {
+                    "description": "Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).",
+                    "type": "boolean"
+                  },
                   "block_resources": {
                     "description": "The resource kinds the Session's pages never load, failed as `BlockedByClient` by its interception before every navigation: any of `image`, `media`, `font` and `stylesheet`; none by default. The never-block list still loads a challenge's own. In `standard` and `stealth` the Run warns once per Session that the site can see the missing loads.",
                     "items": {
@@ -47213,6 +48506,23 @@
                       "revalidate",
                       "replay"
                     ]
+                  }
+                },
+                "type": "object"
+              },
+              "challenge": {
+                "additionalProperties": false,
+                "properties": {
+                  "solver": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default."
                   }
                 },
                 "type": "object"
@@ -48721,6 +50031,28 @@
                     "minimum": 0,
                     "type": "integer"
                   },
+                  "program_tokens": {
+                    "description": "Program tokens declared in configuration for an Exposed Daemon, each entry a Secret reference such as `env:GOODFETCH_PROGRAM_TOKEN` (ADR 0049). Raw token values are refused with `setting_invalid`. Each resolved token authenticates a program on the Exposed Daemon's protocol listeners once setup completes, never in a query string and never on other listeners; removing an entry revokes the token at the next configuration reload. Empty by default. Set in user configuration or an Operator policy only.",
+                    "items": {
+                      "description": "A Secret reference, such as `env:NAME`.",
+                      "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "setup_token": {
+                    "anyOf": [
+                      {
+                        "description": "A Secret reference, such as `env:NAME`.",
+                        "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Secret reference of the one-time setup code a fresh Exposed Daemon accepts through `daemon.setup` before taking any other request (ADR 0049). When unset, a fresh Exposed Daemon generates a 256-bit code and prints it once to its log. The code expires 24 hours after the Daemon starts. Set in user configuration or an Operator policy only."
+                  },
                   "tls": {
                     "additionalProperties": false,
                     "properties": {
@@ -49111,6 +50443,17 @@
                       }
                     ],
                     "description": "The Fetch backend Plugin or registered SDK handler that carries the HTTP fetch tiers' requests of a crawl; unset (`null`) by default, which keeps the engine's own HTTP client (`reqwest` or `wreq`). Every target and every redirect target is checked under the page class and the Run's domain policy before the backend receives it, and a forced tier that does not use the HTTP client (`browser`, `light_browser`, `browser_fetch`) never calls it."
+                  },
+                  "backend_capabilities": {
+                    "description": "Fetch backend capabilities that must be proved before a crawl Run starts (`http2`, `proxies`, `tls_impersonation`); empty (`[]`) by default. When `fetch.backend` names a Plugin, every listed capability must be recorded as `proved` in its `fetch-backend` conformance result (from `plugin test` or the signed Plugin index); an unproved, failed or missing capability refuses the Run's start with `capability_unavailable`. When `fetch.backend` is unset, the engine's own HTTP client supplies `http2` and `proxies`, and `tls_impersonation` only under `browser.access_mode: stealth`. Set for the Run only.",
+                    "items": {
+                      "enum": [
+                        "http2",
+                        "proxies",
+                        "tls_impersonation"
+                      ]
+                    },
+                    "type": "array"
                   },
                   "block_classification": {
                     "description": "Whether each document a tier short of the browser serves, its request's own or one a handler's navigation reaches, is read by the Block classification rules (ADR 0035) for a Challenge or a captcha, which moves its request to the browser under `fetch.tier: auto` and ends it `blocked` under a forced tier. On by default. Off, no document is read by them, so nothing a page holds moves its request or ends it `blocked`, and a Challenge page is handled as the page it is; a status the Politeness rule reads, such as 429, still backs its domain off. It is recorded in the Audit log, listed in the run's result, and the Run report's warning `block_classification_off` says so; the Run's Verdict is then `needs_review`, with a reason naming this key (ADR 0029).",
@@ -50368,6 +51711,13 @@
                       "additionalProperties": false,
                       "description": "The permissions the Operator policy approved for the Plugin, each on its own. Only an Operator policy sets it.",
                       "properties": {
+                        "bridge_sinks": {
+                          "description": "The digest-pinned Bridge Sink container images it may run.",
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
                         "browsers": {
                           "description": "The digests of the browser downloads it may add.",
                           "items": {
@@ -51608,6 +52958,23 @@
                     "description": "Wall-clock advance beyond monotonic time, in milliseconds, that the scheduler treats as a machine wake from sleep: 2 minutes by default. Set only in user configuration or an Operator policy.",
                     "minimum": 0,
                     "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
+              "search": {
+                "additionalProperties": false,
+                "properties": {
+                  "provider": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default."
                   }
                 },
                 "type": "object"
@@ -54569,6 +55936,21 @@
                       "stealth"
                     ]
                   },
+                  "backend": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`)."
+                  },
+                  "block_classification": {
+                    "description": "Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).",
+                    "type": "boolean"
+                  },
                   "block_resources": {
                     "description": "The resource kinds the Session's pages never load, failed as `BlockedByClient` by its interception before every navigation: any of `image`, `media`, `font` and `stylesheet`; none by default. The never-block list still loads a challenge's own. In `standard` and `stealth` the Run warns once per Session that the site can see the missing loads.",
                     "items": {
@@ -54879,6 +56261,23 @@
                       "revalidate",
                       "replay"
                     ]
+                  }
+                },
+                "type": "object"
+              },
+              "challenge": {
+                "additionalProperties": false,
+                "properties": {
+                  "solver": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default."
                   }
                 },
                 "type": "object"
@@ -56387,6 +57786,28 @@
                     "minimum": 0,
                     "type": "integer"
                   },
+                  "program_tokens": {
+                    "description": "Program tokens declared in configuration for an Exposed Daemon, each entry a Secret reference such as `env:GOODFETCH_PROGRAM_TOKEN` (ADR 0049). Raw token values are refused with `setting_invalid`. Each resolved token authenticates a program on the Exposed Daemon's protocol listeners once setup completes, never in a query string and never on other listeners; removing an entry revokes the token at the next configuration reload. Empty by default. Set in user configuration or an Operator policy only.",
+                    "items": {
+                      "description": "A Secret reference, such as `env:NAME`.",
+                      "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "setup_token": {
+                    "anyOf": [
+                      {
+                        "description": "A Secret reference, such as `env:NAME`.",
+                        "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Secret reference of the one-time setup code a fresh Exposed Daemon accepts through `daemon.setup` before taking any other request (ADR 0049). When unset, a fresh Exposed Daemon generates a 256-bit code and prints it once to its log. The code expires 24 hours after the Daemon starts. Set in user configuration or an Operator policy only."
+                  },
                   "tls": {
                     "additionalProperties": false,
                     "properties": {
@@ -56777,6 +58198,17 @@
                       }
                     ],
                     "description": "The Fetch backend Plugin or registered SDK handler that carries the HTTP fetch tiers' requests of a crawl; unset (`null`) by default, which keeps the engine's own HTTP client (`reqwest` or `wreq`). Every target and every redirect target is checked under the page class and the Run's domain policy before the backend receives it, and a forced tier that does not use the HTTP client (`browser`, `light_browser`, `browser_fetch`) never calls it."
+                  },
+                  "backend_capabilities": {
+                    "description": "Fetch backend capabilities that must be proved before a crawl Run starts (`http2`, `proxies`, `tls_impersonation`); empty (`[]`) by default. When `fetch.backend` names a Plugin, every listed capability must be recorded as `proved` in its `fetch-backend` conformance result (from `plugin test` or the signed Plugin index); an unproved, failed or missing capability refuses the Run's start with `capability_unavailable`. When `fetch.backend` is unset, the engine's own HTTP client supplies `http2` and `proxies`, and `tls_impersonation` only under `browser.access_mode: stealth`. Set for the Run only.",
+                    "items": {
+                      "enum": [
+                        "http2",
+                        "proxies",
+                        "tls_impersonation"
+                      ]
+                    },
+                    "type": "array"
                   },
                   "block_classification": {
                     "description": "Whether each document a tier short of the browser serves, its request's own or one a handler's navigation reaches, is read by the Block classification rules (ADR 0035) for a Challenge or a captcha, which moves its request to the browser under `fetch.tier: auto` and ends it `blocked` under a forced tier. On by default. Off, no document is read by them, so nothing a page holds moves its request or ends it `blocked`, and a Challenge page is handled as the page it is; a status the Politeness rule reads, such as 429, still backs its domain off. It is recorded in the Audit log, listed in the run's result, and the Run report's warning `block_classification_off` says so; the Run's Verdict is then `needs_review`, with a reason naming this key (ADR 0029).",
@@ -58034,6 +59466,13 @@
                       "additionalProperties": false,
                       "description": "The permissions the Operator policy approved for the Plugin, each on its own. Only an Operator policy sets it.",
                       "properties": {
+                        "bridge_sinks": {
+                          "description": "The digest-pinned Bridge Sink container images it may run.",
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
                         "browsers": {
                           "description": "The digests of the browser downloads it may add.",
                           "items": {
@@ -59274,6 +60713,23 @@
                     "description": "Wall-clock advance beyond monotonic time, in milliseconds, that the scheduler treats as a machine wake from sleep: 2 minutes by default. Set only in user configuration or an Operator policy.",
                     "minimum": 0,
                     "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
+              "search": {
+                "additionalProperties": false,
+                "properties": {
+                  "provider": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default."
                   }
                 },
                 "type": "object"

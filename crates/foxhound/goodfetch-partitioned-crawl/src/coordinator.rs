@@ -337,6 +337,10 @@ impl State {
         if !path.exists() {
             return;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the Partitioned crawl store opens a one-off read-only connection to hydrate at startup (ADR 0138)"
+        )]
         if let Ok(conn) = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             && let Ok(mut stmt) = conn.prepare("SELECT record_json FROM partitioned_crawls")
             && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
@@ -2253,6 +2257,10 @@ fn read_partition_records_from_sqlite(
         return by_name;
     };
     let names = if dataset_names.is_empty() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the Partitioned crawl store opens a one-off read-only connection on a Partition run file (ADR 0138)"
+        )]
         conn.prepare("SELECT DISTINCT dataset FROM records")
             .and_then(|mut s| {
                 s.query_map([], |r| r.get::<_, String>(0))

@@ -89,7 +89,7 @@ const BLOCK_RESOURCES: &str = "block_resources";
 /// is matched or answered with a stand-in.
 const FILTER_LISTS_OFF: &str = "filter_lists_off";
 
-fn cells() -> [Cell; 10] {
+fn cells() -> [Cell; 11] {
     [
         // The cell with a viewer: a person watches its Session through a
         // Live view channel (C6).
@@ -99,6 +99,17 @@ fn cells() -> [Cell; 10] {
             viewer: session::Viewer::On,
             settings: json!({}),
             removes: &[],
+            counts_none_of: &[],
+        },
+        // With `browser.block_classification` off, no navigation reads the
+        // document for Block markers (#857): its detection read and CDP
+        // command go on every navigation.
+        Cell {
+            name: "block_classification_off",
+            browsers: session::Browsers::Borrowed,
+            viewer: session::Viewer::Off,
+            settings: json!({ "browser": { "block_classification": false } }),
+            removes: &[Row::NavigationDetectionReads, Row::CdpSends],
             counts_none_of: &[],
         },
         Cell {

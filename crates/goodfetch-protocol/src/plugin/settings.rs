@@ -125,6 +125,7 @@ pub const PLUGIN_ENTRY_SHAPE: ValueShape = ValueShape {
                         "secrets": approved_names("The Secret references it may use."),
                         "secret_values": approved_names("The Secret references whose value it may receive."),
                         "browsers": approved_names("The digests of the browser downloads it may add."),
+                        "bridge_sinks": approved_names("The digest-pinned Bridge Sink container images it may run."),
                         "direct": {
                             "type": "boolean",
                             "description": "Whether it may reach the network directly.",
@@ -173,6 +174,7 @@ pub const PLUGIN_ENTRY_SHAPE: ValueShape = ValueShape {
                     "secrets": ["env:SHOP_TOKEN"],
                     "secret_values": ["env:SHOP_TOKEN"],
                     "browsers": ["sha256:0000000000000000000000000000000000000000000000000000000000000000"],
+                    "bridge_sinks": ["airbyte/destination-postgres@sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0"],
                     "direct": true,
                     "target_connections": true,
                     "unblocker": true,

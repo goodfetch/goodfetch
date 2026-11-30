@@ -7,6 +7,7 @@
     reason = "test code, where STYLE.md allows unwrap; Clippy's test exemption does not reach integration-test helpers"
 )]
 
+mod bridge_sink;
 mod cloud_stores;
 mod conformance;
 mod containers;
@@ -16,6 +17,7 @@ mod files;
 mod model;
 mod mysql_duckdb_smtp;
 mod outlive;
+mod plugin_conformance;
 mod postgres;
 mod retries;
 mod run_files;

@@ -1141,6 +1141,29 @@ fn cdp_command_log() -> serde_json::Value {
     serde_json::Value::Bool(false)
 }
 
+/// `browser.block_classification` (ADRs 0035 and 0138; #857).
+pub const BROWSER_BLOCK_CLASSIFICATION: Setting = Setting {
+    name: "browser.block_classification",
+    description: "Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).",
+    kind: ValueKind::Boolean,
+    default: block_classification_default,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: Some(switched_off),
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+fn block_classification_default() -> serde_json::Value {
+    serde_json::Value::Bool(true)
+}
+
+fn switched_off(value: &serde_json::Value) -> bool {
+    *value == serde_json::Value::Bool(false)
+}
+
 /// The resource kinds `browser.block_resources` takes, a closed list (ADR
 /// 0117).
 pub const BLOCKABLE_RESOURCES: &[&str] = &["image", "media", "font", "stylesheet"];
@@ -2145,6 +2168,7 @@ pub const ENTRIES: Entries = Entries {
         BROWSER_HEADLESS,
         BROWSER_HEADLESS_SHELL,
         BROWSER_CDP_COMMAND_LOG,
+        BROWSER_BLOCK_CLASSIFICATION,
         BROWSER_BLOCK_RESOURCES,
         BROWSER_SERVICE_WORKERS,
         browser_host::BROWSER_HOST,

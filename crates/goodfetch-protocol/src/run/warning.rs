@@ -78,6 +78,10 @@ pub const DEVICE_BOUND_SESSION_EXCLUDED: &str = "device_bound_session_excluded";
 pub const DEVICE_BOUND_SESSION_PROBE_UNAVAILABLE: &str = "device_bound_session_probe_unavailable";
 /// A schema of the Run marked one or more fields as personal (ADR 0016).
 pub const PERSONAL_DATA_NOTICE: &str = "personal_data_notice";
+/// The Daemon group's Lead Daemon cannot be reached (ADR 0055).
+pub const LEAD_UNREACHABLE: &str = "lead_unreachable";
+/// The Run ran with `browser.block_classification` or `fetch.block_classification` off (ADR 0138).
+pub const BLOCK_CLASSIFICATION_OFF: &str = "block_classification_off";
 
 const fn warning(name: &'static str, description: &'static str) -> SharedTypeValue {
     SharedTypeValue {
@@ -90,7 +94,7 @@ const fn warning(name: &'static str, description: &'static str) -> SharedTypeVal
 
 /// The warning codes both Products hand over to a Run's report (ADR
 /// 0102); Foxhound adds its own.
-pub const WARNING_CODES: [SharedTypeValue; 30] = [
+pub const WARNING_CODES: [SharedTypeValue; 32] = [
     warning(FINGERPRINT_NONE, "A Session ran with no fingerprint."),
     warning(
         FINGERPRINT_JS_INJECTION,
@@ -195,5 +199,13 @@ pub const WARNING_CODES: [SharedTypeValue; 30] = [
     warning(
         PERSONAL_DATA_NOTICE,
         "A schema of the Run marked one or more fields as personal (`\"x-goodfetch-personal\": true`): the advisory personal-data notice was shown once, naming the fields, without blocking the Run (ADR 0016).",
+    ),
+    warning(
+        LEAD_UNREACHABLE,
+        "The Daemon group's Lead Daemon cannot be reached; live Runs keep spending held Slices until they need a new one (ADR 0055).",
+    ),
+    warning(
+        BLOCK_CLASSIFICATION_OFF,
+        "The Run ran with `browser.block_classification` or `fetch.block_classification` off: no document on that path was read for a Block cause, so a page a site blocked may be among its results.",
     ),
 ];

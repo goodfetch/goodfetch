@@ -899,15 +899,25 @@ pub const SINK_DELIVER: Operation = Operation {
     arrived_in: ARRIVED_IN,
 };
 
+mod plugin;
+
+pub use plugin::{
+    SINK_HANDLER_FAILED, SINK_KIND, SINK_PLUGIN_DELIVER, SINK_PLUGIN_FINISH, SINK_PLUGIN_KIND,
+    SINK_PLUGIN_PROBE, SINK_UNAVAILABLE, SinkHandlerFailedDetails, SinkPluginDeliverParams,
+    SinkPluginDeliverResult, SinkPluginFinishParams, SinkPluginFinishResult, SinkPluginProbeParams,
+    SinkPluginProbeResult, SinkPluginRecord, SinkPluginRejectedRecord, SinkUnavailableDetails,
+    fuzz_sink_deliver_messages,
+};
+
 /// A crawl's Sinks' entries: their settings, `sink.probe`, `sink.list`,
-/// `sink.deliver` and the refusal of a Run whose Sink proves too little.
+/// `sink.deliver`, the `sink` Plugin kind, and their Error codes.
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
     operations: &[SINK_PROBE, SINK_LIST, SINK_DELIVER],
     events: &[],
     handler_requests: &[],
-    error_codes: &[SINK_GUARANTEE_UNMET],
-    plugin_kinds: &[],
+    error_codes: &[SINK_GUARANTEE_UNMET, SINK_HANDLER_FAILED, SINK_UNAVAILABLE],
+    plugin_kinds: &[SINK_PLUGIN_KIND],
     metrics: &[],
     settings: &[SINKS, CRAWL_MIN_SINK_GUARANTEE, CRAWL_ON_SINK_FAILURE],
     hook_stages: &[],

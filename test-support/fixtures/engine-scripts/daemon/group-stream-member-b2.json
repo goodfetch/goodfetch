@@ -1,0 +1,62 @@
+{
+  "description": "Group member B2 answers a redirected key_value_store.keys streaming call with a second run_moved redirect (ADR 0055).",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_typescript",
+          "form": "typescript",
+          "needs": "collie",
+          "product_version": "0.0.0",
+          "log_level": "off",
+          "token": "test-group-token"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "collie",
+          "product_version": "0.0.0",
+          "engine_instance": "member-stream-b2"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "key_value_store.keys",
+        "params": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "$/credit",
+        "params": {
+          "id": 1,
+          "credits": 16
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32006,
+          "message": "Run `01ke6p4ym0j8x3v5wq2rtbn7hc` moved to Group member `member-c`.",
+          "data": {
+            "code": "run_moved",
+            "group": "unavailable",
+            "retryable": true,
+            "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+            "owner": "member-c",
+            "advertise_url": "ws://127.0.0.1:1"
+          }
+        }
+      }
+    }
+  ]
+}

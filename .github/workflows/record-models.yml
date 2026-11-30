@@ -4,7 +4,7 @@
 # a timer. Step 1 (`gate`) runs bench's shared live-gate (#413): when
 # `vars.GOODFETCH_LIVE_RECORDER` is unset, it exits cleanly with zero calls and
 # the `record` job is skipped; when enabled, it prints planned trials, models
-# and worst-case USD from `bench/live-ai-caps.json` and refuses to start above
+# and worst-case USD from `evals/live-ai-caps.json` and refuses to start above
 # the recorder's cap ($2). When enabled, `record` runs under ADR 0043's deny
 # reaching only `ai-gateway.vercel.sh:443`, scrubs exchanges via
 # `xtask recordings scrub`, verifies with `xtask recordings check`, scans
@@ -58,7 +58,7 @@ jobs:
           RECORDER_TRIALS: ${{ inputs.trials }}
         run: |
           set -euo pipefail
-          result=$(node bench/src/cli.ts live-gate \
+          result=$(node evals/src/cli.ts live-gate \
             --job recorder \
             --models "$RECORDER_MODELS" \
             --trials "$RECORDER_TRIALS" \

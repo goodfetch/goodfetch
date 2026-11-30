@@ -265,7 +265,7 @@ endpoints = ["ai-gateway.vercel.sh:443"]
 
 [[outside]]
 job = "record-models.yml#gate"
-reason = "Runs bench's live-gate check on repository variable and worst-case USD from committed bench/live-ai-caps.json; makes zero network calls and runs none of the product (ADR 0065, #415)."
+reason = "Runs evals's live-gate check on repository variable and worst-case USD from committed evals/live-ai-caps.json; makes zero network calls and runs none of the product (ADR 0065, #415)."
 
 [[named]]
 job = "record-models.yml#record"

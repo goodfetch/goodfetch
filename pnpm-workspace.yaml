@@ -5,6 +5,7 @@ packages:
   - adapters/*/*
   - adapters/*/*/tests/lowest-version
   - integrations/*/*
+  - evals
   - bench
   - bench/adapters/agent-browser
   - bench/adapters/colly

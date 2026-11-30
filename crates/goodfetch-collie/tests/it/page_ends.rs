@@ -37,22 +37,16 @@ use serde_json::{Map, Value, json};
 
 use crate::page::{opened, started_by_a_person, started_with};
 use crate::page_events::Exchange;
+pub(crate) use crate::page_events::call_in_flight;
 
 /// The Proving ground's own seed for these tests.
 const SEED: u64 = 731;
 
-/// What the call in flight writes to its page's console once it runs.
-const IN_FLIGHT: &str = "in flight";
-
 /// The engine's `tracing` target of a body read that waits for its
 /// response to end, which a Connection's `$/log` at `debug` shows: no
-/// console line can say a `response.body` is in flight, as [`IN_FLIGHT`]
-/// says for a page function.
+/// console line can say a `response.body` is in flight, as `call_in_flight`
+/// does for a page function.
 const BODY_READ: &str = "goodfetch::page::body_read";
-
-/// The page function of the call in flight: it writes [`IN_FLIGHT`], then
-/// never settles.
-const NEVER_SETTLES: &str = "() => { console.log('in flight'); return new Promise(() => {}); }";
 
 /// The process IDs of the test's engine's browser processes whose command
 /// line `holds` (ADR 0062: its profile is in the test's folder).
@@ -138,17 +132,6 @@ fn onto_a_page(
 
 /// Starts a page function on `page` that never settles, and waits until it
 /// runs: answers its request's ID.
-pub(crate) fn call_in_flight(exchange: &mut Exchange, page: &str) -> i64 {
-    let id = exchange.request(
-        "page.evaluate",
-        &json!({ "page_id": page, "function": NEVER_SETTLES }),
-    );
-    exchange.until("page.console", |data| {
-        data["page_id"] == json!(page) && data["text"] == json!(IN_FLIGHT)
-    });
-    id
-}
-
 /// Reads until the engine's `$/log` says that a body read of the request
 /// `request_id` waits for its response to end, so the page's end now ends
 /// the read in flight.

@@ -1177,9 +1177,10 @@ jobs:
   # Read and write); the owner creates that repository and adds the secret
   # (TESTING.md, the results store; ADR 0135's amendment of 2026-10-22).
   # `github.token` cannot read another private repository, so nothing falls
-  # back to it: without the secret the job fails on its first step, naming it,
-  # never a silent pass. It runs after every cell and is none, so it leaves
-  # their verdict as it is.
+  # back to it: while the private results store or `TEST_RESULTS_TOKEN` is not
+  # configured (ADR 0135), the job emits a notice and skips cleanly instead of
+  # failing the Release suite run (issue 4194). It runs after every cell and
+  # is none, so it leaves their verdict as it is.
   budgets:
     name: budgets
     needs:
@@ -1203,19 +1204,26 @@ jobs:
       # The breach issues.
       issues: write
     steps:
-      - name: Require the results store's token
+      - name: Check for the results store's token
+        id: token
         env:
           TEST_RESULTS_TOKEN: ${{ secrets.TEST_RESULTS_TOKEN }}
         run: |
           if [[ -z "$TEST_RESULTS_TOKEN" ]]; then
-            echo "::error::The results store $GITHUB_REPOSITORY_OWNER/test-results or its TEST_RESULTS_TOKEN secret is missing (ADR 0064): budgets not checked."
-            exit 1
+            msg="The results store $GITHUB_REPOSITORY_OWNER/test-results or its TEST_RESULTS_TOKEN secret is not configured (ADR 0135): hosted budgets skipped."
+            echo "::notice::$msg"
+            echo "$msg" >>"$GITHUB_STEP_SUMMARY"
+            echo "present=false" >>"$GITHUB_OUTPUT"
+          else
+            echo "present=true" >>"$GITHUB_OUTPUT"
           fi
       - name: Check out
+        if: steps.token.outputs.present == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Check out the results store
+        if: steps.token.outputs.present == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.repository_owner }}/test-results
@@ -1223,8 +1231,10 @@ jobs:
           path: test-results
           persist-credentials: false
       - name: Build xtask
+        if: steps.token.outputs.present == 'true'
         uses: ./.github/actions/xtask # zizmor: ignore[self-repository] actionlint lacks the $/ form
       - name: Check the time budgets
+        if: steps.token.outputs.present == 'true'
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: >-

@@ -98,9 +98,9 @@ impl Reads {
 
     /// Calls `function` with `argument` in the guard's isolated world of the
     /// page's main frame, outside any gesture's turn, as
-    /// [`in_frame`](Self::in_frame) does: the locator waits' checks. A
-    /// document gone or not there yet, or a function that throws, answers
-    /// none.
+    /// [`in_frame`](Self::in_frame) does: the locator waits' checks and a
+    /// navigation's composed detection read. A document gone or not there
+    /// yet, or a function that throws, answers none.
     ///
     /// # Errors
     ///

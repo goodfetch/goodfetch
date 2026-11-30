@@ -8,7 +8,10 @@ use std::path::Path;
 
 use rstest::rstest;
 
-use super::host::{REMOVED_BY_THE_GATE, step_variables, worktree};
+use super::host::{
+    BudgetOverrides, CONCURRENCY_VARIABLES, DEFAULT_GATE_CORES, DEFAULT_MIN_FREE_GB, HostCapacity,
+    HostOs, IsolationMode, check_quiet_share_lock, compute_budget, step_variables, worktree,
+};
 use super::plan::{
     Action, Earlier, EarnedPasses, GateRun, Head, Layer, LintReads, MAX_AGE, Outcome, Pin, Planned,
     Touched, UNOWNED, gate_input, hosted_fingerprint, narrowed, plan, unit,
@@ -202,7 +205,7 @@ const ALWAYS: [&str; 14] = [
 
 #[test]
 fn a_variable_only_the_launcher_reads_is_not_one_of_the_steps() {
-    let launched = "CARGO_INCREMENTAL=0\nGOODFETCH_GATE_FULL=1\nGOODFETCH_GATE_KEY=/keys/gate.key\nGOODFETCH_GATE_MIN_FREE_GB=60\nGOODFETCH_GATE_RECORDS=/records\nGOODFETCH_GATE_LAYER=backstop\nGOODFETCH_LAZYFS=/lazyfs\nGOODFETCH_PERF_PULL_REQUEST=/merge-gate/target/perf-pull-request.json\nGOODFETCH_QUICK_BASE=origin/spec\nGOODFETCH_STEPS_DIR=/steps\nGOODFETCH_STEP=lint";
+    let launched = "CARGO_INCREMENTAL=0\nGOODFETCH_GATE_CGROUP=auto\nGOODFETCH_GATE_CORES=12\nGOODFETCH_GATE_CPUS=0-11\nGOODFETCH_GATE_FULL=1\nGOODFETCH_GATE_IN_CGROUP=1\nGOODFETCH_GATE_KEY=/keys/gate.key\nGOODFETCH_GATE_MEMORY_HIGH_GB=45\nGOODFETCH_GATE_MIN_FREE_GB=65\nGOODFETCH_GATE_RECORDS=/records\nGOODFETCH_GATE_LAYER=backstop\nGOODFETCH_GATE_TIMING_FILE=/tmp/timings.tsv\nGOODFETCH_LAZYFS=/lazyfs\nGOODFETCH_PERF_PULL_REQUEST=/merge-gate/target/perf-pull-request.json\nGOODFETCH_QUICK_BASE=origin/spec\nGOODFETCH_QUIET_SHARE_LOCK=/locks/bench.lock\nGOODFETCH_QUIET_SHARE_LOCK_HELD=1\nGOODFETCH_STEPS_DIR=/steps\nGOODFETCH_STEP=lint";
 
     assert_eq!(
         step_variables(launched, Path::new("/merge-gate")),
@@ -266,27 +269,124 @@ fn a_path_outside_the_worktree_stays_as_it_is(#[case] variables: &str) {
     );
 }
 
-/// The fingerprint may leave a variable out as removed only while
-/// `ci/pre-merge.sh` does remove it before its steps: one the script kept
-/// would reach them, and a result under another value of it would be reused.
-/// Read from the repository's own script, whose loop names those it removes.
+/// The fingerprint leaves `CONCURRENCY_VARIABLES` out so dynamic thread/job
+/// sizing across gate budgets never busts incremental reuse, and `ci/pre-merge.sh`
+/// must never unconditionally `unset` them (spec #4186, #4201).
 #[test]
 fn every_variable_the_fingerprint_leaves_out_as_removed_is_one_the_gate_removes() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("xtask sits in the repository");
-    let script = std::fs::read_to_string(root.join("ci/pre-merge.sh")).expect("the repository's");
-    let removed: Vec<&str> = script
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("for variable in "))
-        .filter_map(|rest| rest.strip_suffix("; do"))
-        .filter(|names| !names.contains("GOODFETCH_"))
-        .flat_map(str::split_whitespace)
-        .collect();
+    let pre_merge =
+        std::fs::read_to_string(root.join("ci/pre-merge.sh")).expect("the repository's");
+    let gate_host =
+        std::fs::read_to_string(root.join("ci/gate-host.sh")).expect("the repository's");
 
-    for variable in REMOVED_BY_THE_GATE {
-        assert!(removed.contains(&variable), "{variable}: {removed:?}");
+    assert!(
+        !pre_merge.contains("unset \"$variable\"")
+            && !pre_merge.contains("unset NEXTEST_TEST_THREADS"),
+        "ci/pre-merge.sh must not blindly unset concurrency variables"
+    );
+    for variable in CONCURRENCY_VARIABLES {
+        let export_line = format!("export {variable}=");
+        assert!(
+            gate_host.contains(&export_line),
+            "ci/gate-host.sh must dynamically export `{variable}`"
+        );
     }
+}
+
+#[test]
+fn dynamic_budget_reserves_12_cores_on_linux_ccx53_and_falls_back_on_macos_and_windows() {
+    assert_eq!(DEFAULT_GATE_CORES, 12);
+    assert_eq!(DEFAULT_MIN_FREE_GB, 65);
+
+    let linux_ccx53 = compute_budget(
+        HostCapacity {
+            os: HostOs::Linux,
+            total_cpus: 32,
+            total_memory_gib: 122,
+            systemd_user_cgroup_v2: true,
+        },
+        BudgetOverrides::default(),
+    );
+    assert_eq!(linux_ccx53.allocated_cpus, 12);
+    assert_eq!(linux_ccx53.allowed_cpus_spec, "0-11");
+    assert_eq!(linux_ccx53.memory_high_gib, 45);
+    assert_eq!(linux_ccx53.nextest_test_threads, 12);
+    assert_eq!(linux_ccx53.cargo_build_jobs, 12);
+    assert_eq!(
+        linux_ccx53.isolation,
+        IsolationMode::LinuxCgroupV2 {
+            allowed_cpus: "0-11".to_owned(),
+            memory_high_gib: 45,
+        }
+    );
+
+    let ram_bounded = compute_budget(
+        HostCapacity {
+            os: HostOs::Linux,
+            total_cpus: 16,
+            total_memory_gib: 16,
+            systemd_user_cgroup_v2: true,
+        },
+        BudgetOverrides::default(),
+    );
+    assert_eq!(ram_bounded.allocated_cpus, 12);
+    assert_eq!(ram_bounded.memory_high_gib, 12);
+    assert_eq!(ram_bounded.nextest_test_threads, 6);
+    assert_eq!(ram_bounded.cargo_build_jobs, 6);
+
+    for os in [HostOs::MacOs, HostOs::Windows] {
+        let fallback = compute_budget(
+            HostCapacity {
+                os,
+                total_cpus: 16,
+                total_memory_gib: 32,
+                systemd_user_cgroup_v2: false,
+            },
+            BudgetOverrides::default(),
+        );
+        assert_eq!(fallback.allocated_cpus, 12);
+        assert_eq!(fallback.nextest_test_threads, 12);
+        assert_eq!(fallback.cargo_build_jobs, 12);
+        assert!(
+            matches!(
+                fallback.isolation,
+                IsolationMode::ExplicitCapsFallback { .. }
+            ),
+            "expected explicit cap fallback on {os:?}, got {:?}",
+            fallback.isolation
+        );
+    }
+}
+
+#[test]
+fn quiet_share_lock_check_fails_closed_when_held_and_passes_after_release() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let lock_path = dir.path().join("goodfetch-bench-host.lock");
+    let holder_path = dir.path().join("goodfetch-bench-host.lock.holder");
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .expect("open lock");
+    file.try_lock().expect("acquire lock");
+    std::fs::write(&holder_path, "pid=4242 owner=bench-strict-exclusive\n").expect("write holder");
+
+    let err = check_quiet_share_lock(&lock_path).expect_err("must fail closed while held");
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("bench-strict-exclusive"),
+        "expected holder diagnostic in `{message}`"
+    );
+
+    drop(file);
+    let _ = std::fs::remove_file(&holder_path);
+    check_quiet_share_lock(&lock_path).expect("passes once released");
 }
 
 /// The Pre-merge suite's selection of a member holds every Quick test of

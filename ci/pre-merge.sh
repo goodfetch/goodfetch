@@ -147,6 +147,8 @@ layer=${GOODFETCH_GATE_LAYER:-merge}
 
 # shellcheck source=ci/output-value.sh
 source "$(dirname "${BASH_SOURCE[0]}")/output-value.sh"
+# shellcheck source=ci/gate-host.sh
+source "$(dirname "${BASH_SOURCE[0]}")/gate-host.sh"
 
 # On Linux the host runs the tests only Linux decides itself (ci/linux.sh),
 # so it sets up every OS service they use first, as a CI job does, and every
@@ -166,21 +168,35 @@ os_services() {
   export GOODFETCH_TEST_DNS_NAMESPACE=${GOODFETCH_TEST_DNS_NAMESPACE:-sudo}
 }
 
-# The gate's forms use every thread, whatever the shell that started them
-# capped: a caller's NEXTEST_TEST_THREADS or CARGO_BUILD_JOBS, such as the
-# server's shared settings export for implementers, would cap nextest and
-# Cargo for the whole gate (the test-gate audit's F1). A run over what
-# changed keeps the caller's.
+# Dynamically size NEXTEST_TEST_THREADS and CARGO_BUILD_JOBS from the gate's
+# allocated core and RAM budget (spec #4186, #4201) instead of blindly
+# unsetting them and starving concurrent agents. A run over what changed keeps
+# the caller's values.
 if [[ $form != changed ]]; then
-  removed=()
-  for variable in NEXTEST_TEST_THREADS CARGO_BUILD_JOBS; do
-    if [[ -n ${!variable+set} ]]; then
-      removed+=("$variable=${!variable}")
-      unset "$variable"
-    fi
+  gate_compute_budget
+  if [[ -z ${GOODFETCH_GATE_IN_CGROUP:-} ]]; then
+    echo "Gate budget: cores=$gate_cores/$gate_total_cpus (AllowedCPUs=$gate_cpus), MemoryHigh=${gate_memory_high_gb}G, NEXTEST_TEST_THREADS=$NEXTEST_TEST_THREADS, CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS"
+  fi
+fi
+
+# Pre-flight checks and Linux cgroup v2 isolation for planned T1/T2 gates
+# (spec #4186, #4201): reject narrowing variables, fail closed below the free
+# disk floor (default 65 GB), and enter the delegated cgroup v2 scope before
+# taking locks or running any step.
+records=""
+if [[ -n $planning ]]; then
+  narrowing=$(compgen -e |
+    grep -E '^(GOODFETCH_TEST_SELECTION|GOODFETCH_TEST_ENGINE|GOODFETCH_ORDER_SEED|PYTEST_ADDOPTS|PYTEST_PLUGINS|PYTEST_DISABLE_PLUGIN_AUTOLOAD|INSTA_.*|VITEST_.*|NEXTEST_.*|PWTEST_.*|PW_TEST_.*)$' |
+    grep -Ev '^NEXTEST_(DOUBLE_SPAWN|TEST_THREADS|STATUS_LEVEL|FINAL_STATUS_LEVEL|FAILURE_OUTPUT|SUCCESS_OUTPUT|HIDE_PROGRESS_BAR|SHOW_PROGRESS|MAX_PROGRESS_BAR_WIDTH|NO_INPUT_HANDLER|COLOR)$' || true)
+  for variable in $narrowing; do
+    echo "error: $variable is set, which narrows or changes what \`just pre-merge $form\` runs; unset it for a gate run" >&2
   done
-  if [[ ${#removed[@]} -gt 0 ]]; then
-    echo "The gate removed ${removed[*]} from its environment, so every step uses every thread"
+  [[ -z $narrowing ]] || exit 2
+
+  records=$("$(dirname "${BASH_SOURCE[0]}")/gate-records.sh")
+  if [[ -z ${GOODFETCH_GATE_IN_CGROUP:-} ]]; then
+    gate_check_free_disk target "The gate's target/"
+    gate_maybe_enter_cgroup "${BASH_SOURCE[0]}" "$@"
   fi
 fi
 
@@ -256,36 +272,11 @@ on_exit() {
     done
   fi
   [[ -z $ended ]] || rm -rf "$ended"
+  gate_release_quiet_share_lock
   [[ ${#locks[@]} -eq 0 ]] || rm -rf "${locks[@]}"
   just _skips-report
 }
 trap on_exit EXIT
-
-# A whole-workspace gate run that narrows what runs, swaps the executables
-# under test or lets a failing assertion pass would record results a normal
-# run then reuses, so it fails before any step (ADR 0135): the test
-# selection, engine and order seed; pytest's added options and plugins
-# (`PYTEST_ADDOPTS` can add `-k` or `--deselect`); every variable of insta
-# (`INSTA_FORCE_PASS`, `INSTA_GLOB_FILTER`, `INSTA_UPDATE`…), Vitest,
-# Playwright's test runner (`PWTEST_*`, `PW_TEST_*`), and nextest
-# (`NEXTEST_*`, e.g. retries, profiles, filters, no-tests) except nextest's
-# output, display and parallelism settings (`NEXTEST_TEST_THREADS`, already
-# unset above; `NEXTEST_DOUBLE_SPAWN`, exported by the justfile; and
-# `NEXTEST_STATUS_LEVEL`, `NEXTEST_FINAL_STATUS_LEVEL`,
-# `NEXTEST_FAILURE_OUTPUT`, `NEXTEST_SUCCESS_OUTPUT`,
-# `NEXTEST_HIDE_PROGRESS_BAR`, `NEXTEST_SHOW_PROGRESS`,
-# `NEXTEST_MAX_PROGRESS_BAR_WIDTH`, `NEXTEST_NO_INPUT_HANDLER`,
-# `NEXTEST_COLOR`). The rest of the environment that changes how tests run
-# is part of the record's host fingerprint.
-if [[ -n $planning ]]; then
-  narrowing=$(compgen -e |
-    grep -E '^(GOODFETCH_TEST_SELECTION|GOODFETCH_TEST_ENGINE|GOODFETCH_ORDER_SEED|PYTEST_ADDOPTS|PYTEST_PLUGINS|PYTEST_DISABLE_PLUGIN_AUTOLOAD|INSTA_.*|VITEST_.*|NEXTEST_.*|PWTEST_.*|PW_TEST_.*)$' |
-    grep -Ev '^NEXTEST_(DOUBLE_SPAWN|TEST_THREADS|STATUS_LEVEL|FINAL_STATUS_LEVEL|FAILURE_OUTPUT|SUCCESS_OUTPUT|HIDE_PROGRESS_BAR|SHOW_PROGRESS|MAX_PROGRESS_BAR_WIDTH|NO_INPUT_HANDLER|COLOR)$' || true)
-  for variable in $narrowing; do
-    echo "error: $variable is set, which narrows or changes what \`just pre-merge $form\` runs; unset it for a gate run" >&2
-  done
-  [[ -z $narrowing ]] || exit 2
-fi
 
 # Takes the lock `$1` for this run, a folder holding its process ID, or
 # fails before any step naming what it guards (`$2`) while the process that
@@ -306,15 +297,14 @@ take_lock() {
   echo "$$" >"$1/pid"
 }
 # One gate run at a time in a worktree, since two would share the tests'
-# JUnit files and exercise records; and one at a time on a head, in whichever
+# JUnit files and exercise records; one at a time on a head, in whichever
 # worktree, since every worktree records into the one folder
-# (ci/gate-records.sh), where a second run's plan would replace the first's
-# record and plan of that head while the first still records into them.
-records=""
+# (ci/gate-records.sh); and mutually exclusive with `strict-exclusive`
+# benchmarks via the shared `quiet share` host lock (#4152, #4201).
 if [[ -n $planning ]]; then
-  records=$("$(dirname "${BASH_SOURCE[0]}")/gate-records.sh")
   take_lock target/gate-lock "this worktree's gate"
   take_lock "$records/$(git rev-parse --verify --quiet HEAD 2>/dev/null || echo none).lock" "the record of this head"
+  gate_acquire_quiet_share_lock "gate:$form" "$records"
 fi
 
 os_services

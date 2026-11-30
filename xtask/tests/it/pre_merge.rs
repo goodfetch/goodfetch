@@ -1135,18 +1135,19 @@ fn the_windows_step_starts_once_every_other_step_has_ended_and_been_recorded() {
     );
 }
 
-/// The gate's forms run every step with every thread, whatever thread or job
-/// cap the shell that started them exported, and say which they removed
-/// (the test-gate audit's F1); a run over what changed keeps the caller's.
+/// The gate's forms dynamically size `NEXTEST_TEST_THREADS` and
+/// `CARGO_BUILD_JOBS` from the allocated core and RAM budget instead of
+/// blindly unsetting them (spec #4186, #4201); a run over what changed keeps
+/// the caller's caps.
 #[rstest]
-#[case::all("all", "|unset|unset", true)]
-#[case::quick("quick", "|unset|unset", true)]
-#[case::docs("docs", "|unset|unset", true)]
+#[case::all("all", "|6|6", true)]
+#[case::quick("quick", "|6|6", true)]
+#[case::docs("docs", "|6|6", true)]
 #[case::what_changed("", "|4|4", false)]
 fn the_gate_forms_run_without_the_callers_thread_and_job_caps(
     #[case] form: &str,
     #[case] seen: &str,
-    #[case] removed: bool,
+    #[case] sized: bool,
 ) {
     let workspace = Workspace::from_fixture("empty");
     let stand_in = stand_in_just(&workspace);
@@ -1156,7 +1157,14 @@ fn the_gate_forms_run_without_the_callers_thread_and_job_caps(
         &workspace,
         &stand_in,
         args,
-        &[("NEXTEST_TEST_THREADS", "4"), ("CARGO_BUILD_JOBS", "4")],
+        &[
+            ("NEXTEST_TEST_THREADS", "4"),
+            ("CARGO_BUILD_JOBS", "4"),
+            ("GOODFETCH_GATE_CORES", "6"),
+            ("GOODFETCH_GATE_MEMORY_HIGH_GB", "24"),
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
     );
 
     assert_eq!(run.code, Some(0), "{}", run.stderr);
@@ -1165,10 +1173,14 @@ fn the_gate_forms_run_without_the_callers_thread_and_job_caps(
         assert!(call.ends_with(seen), "{call}");
     }
     assert_ne!(caps.lines().count(), 0, "no step ran");
-    assert_eq!(
+    assert!(
+        !run.stdout.contains("The gate removed NEXTEST_TEST_THREADS"),
+        "blind unset must be gone:\n{}",
         run.stdout
-            .contains("The gate removed NEXTEST_TEST_THREADS=4 CARGO_BUILD_JOBS=4"),
-        removed,
+    );
+    assert_eq!(
+        run.stdout.contains("NEXTEST_TEST_THREADS=6") && run.stdout.contains("CARGO_BUILD_JOBS=6"),
+        sized,
         "{}",
         run.stdout
     );
@@ -2063,5 +2075,152 @@ fn a_second_sigterm_does_not_cut_the_suites_end_short() {
     assert!(
         !workspace.path().join("target/gate-lock").exists(),
         "the gate's records stayed locked"
+    );
+}
+
+#[test]
+fn pre_merge_fails_closed_when_free_disk_is_below_floor() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["quick"],
+        &[
+            ("GOODFETCH_GATE_MIN_FREE_GB", "1000000000"),
+            ("GOODFETCH_GATE_CGROUP", "off"),
+        ],
+    );
+
+    assert_eq!(
+        run.code,
+        Some(1),
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("under the 1000000000 GB"),
+        "expected disk floor diagnostic in stderr:\n{}",
+        run.stderr
+    );
+    assert!(run.calls.is_empty(), "no step may run: {:?}", run.calls);
+}
+
+#[test]
+fn pre_merge_fails_closed_when_shared_quiet_share_lock_is_held() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+    let lock_path = workspace.path().join("goodfetch-bench-host.lock");
+    let holder_path = workspace.path().join("goodfetch-bench-host.lock.holder");
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    file.try_lock().unwrap();
+    std::fs::write(&holder_path, "pid=99999 owner=bench-strict-exclusive\n").unwrap();
+
+    let lock_arg = lock_path.to_str().unwrap();
+    let blocked = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["quick"],
+        &[
+            ("GOODFETCH_QUIET_SHARE_LOCK", lock_arg),
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
+    );
+    assert_eq!(
+        blocked.code,
+        Some(1),
+        "stdout:\n{}\nstderr:\n{}",
+        blocked.stdout,
+        blocked.stderr
+    );
+    assert!(
+        blocked.stderr.contains("quiet-share") && blocked.stderr.contains("bench-strict-exclusive"),
+        "expected quiet-share lock holder diagnostic in stderr:\n{}",
+        blocked.stderr
+    );
+    assert!(
+        blocked.calls.iter().all(|call| call == "_skips-report"),
+        "no step may run while quiet-share lock is held: {:?}",
+        blocked.calls
+    );
+
+    drop(file);
+    let _ = std::fs::remove_file(&holder_path);
+
+    let unblocked = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["quick"],
+        &[
+            ("GOODFETCH_QUIET_SHARE_LOCK", lock_arg),
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
+    );
+    assert_eq!(
+        unblocked.code,
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        unblocked.stdout,
+        unblocked.stderr
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pre_merge_wraps_t1_and_t2_in_linux_cgroup_v2_scope_with_12_cores_and_memory_high() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+    let systemd_log = stand_in.join("systemd-run.log");
+    let fake_systemd = stand_in.join("systemd-run");
+    std::fs::write(
+        &fake_systemd,
+        format!(
+            "#!/bin/sh\necho \"$*\" >>\"{log}\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--\" ]; then shift; break; fi\n  shift\ndone\nexec \"$@\"\n",
+            log = systemd_log.display()
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&fake_systemd, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["quick"],
+        &[
+            ("GOODFETCH_GATE_CORES", "12"),
+            ("GOODFETCH_GATE_MEMORY_HIGH_GB", "45"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
+    );
+
+    assert_eq!(
+        run.code,
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let logged = std::fs::read_to_string(&systemd_log).unwrap();
+    assert!(
+        logged.contains("--user")
+            && logged.contains("--scope")
+            && logged.contains("AllowedCPUs=0-11")
+            && logged.contains("MemoryAccounting=yes")
+            && logged.contains("MemoryHigh=45G"),
+        "expected systemd-run cgroup v2 flags, got:\n{logged}"
     );
 }

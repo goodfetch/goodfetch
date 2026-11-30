@@ -186,6 +186,23 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: quick_runs::Command,
     },
+    /// Computes the host's dynamic gate resource budget and verifies the
+    /// shared `quiet share` host lock (`#4152`, `#4201`) is not held.
+    HostCheck {
+        /// Optional path to the shared `quiet share` lock file; defaults to
+        /// `<git-common-dir>/goodfetch-bench-host.lock`.
+        #[arg(long)]
+        quiet_share_lock: Option<std::path::PathBuf>,
+        /// Optional core budget override (`GOODFETCH_GATE_CORES`).
+        #[arg(long)]
+        cores: Option<usize>,
+        /// Optional CPU affinity override (`GOODFETCH_GATE_CPUS`).
+        #[arg(long)]
+        cpus: Option<String>,
+        /// Optional memory high cap override in GiB (`GOODFETCH_GATE_MEMORY_HIGH_GB`).
+        #[arg(long)]
+        memory_high_gib: Option<u64>,
+    },
 }
 
 /// What `xtask gate plan` takes.
@@ -311,6 +328,33 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         }
         Command::Shards(arguments) => return shards::run(&arguments, environment),
         Command::Quick { command } => return quick_runs::run(command, environment),
+        Command::HostCheck {
+            quiet_share_lock,
+            cores,
+            cpus,
+            memory_high_gib,
+        } => {
+            let lock_path = if let Some(path) = quiet_share_lock {
+                environment.path(&path)
+            } else {
+                let common = git::line(
+                    root,
+                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                )
+                .map_or_else(|_| root.join("target"), std::path::PathBuf::from);
+                common.join(host::DEFAULT_QUIET_SHARE_LOCK_FILE)
+            };
+            host::check_quiet_share_lock(&lock_path)?;
+            let budget = host::compute_budget(
+                host::detect_host_capacity(),
+                host::BudgetOverrides {
+                    cores,
+                    cpus_spec: cpus,
+                    memory_high_gib,
+                },
+            );
+            output::line(&host::render_budget(&budget));
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

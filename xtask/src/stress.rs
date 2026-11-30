@@ -86,84 +86,8 @@ impl StressTier {
     }
 }
 
-/// Classifies whether a test belongs to the heavy (`browser`, `container`,
-/// E2E, `lazyfs`, `soak`, `journeys`, trybuild `compile_fail`) tier deferred
-/// to asynchronous `T3` stress (#4205).
-pub(crate) fn is_heavy_test(runner: Runner, test: &TestId, test_file: Option<&str>) -> bool {
-    match runner {
-        Runner::Playwright => true,
-        Runner::Nextest => {
-            let name = test.nextest_name();
-            let binary = test.nextest_binary();
-            let has_prefix = |prefixes: &[&str]| {
-                prefixes
-                    .iter()
-                    .any(|prefix| name.starts_with(prefix) || name.contains(&format!("::{prefix}")))
-            };
-            let heavy_name_prefix = has_prefix(&[
-                "lazyfs::",
-                "soak::",
-                "journeys::",
-                "browser_",
-                "browsers::",
-                "light_browser::",
-                "background_traffic::",
-                "container::",
-                "docker::",
-                "launch::",
-                "proxy::",
-                "service_manager::",
-                "virtual_display::",
-                "compile_fail::",
-            ]);
-            let heavy_sink_container = binary == "goodfetch-sink::it"
-                && has_prefix(&[
-                    "postgres::",
-                    "cloud_stores::",
-                    "mysql_duckdb_smtp::",
-                    "sftp_ftp::",
-                ]);
-            let heavy_collie_browser = binary == "goodfetch-collie::it"
-                && has_prefix(&[
-                    "navigation_egress::",
-                    "request_kinds::",
-                    "page::",
-                    "page_events::",
-                    "locator::",
-                    "sessions::",
-                    "source_build::",
-                ]);
-            let heavy_binary = matches!(
-                binary,
-                "goodfetch-proving-ground::it"
-                    | "goodfetch-conformance::it"
-                    | "goodfetch-foxhound-compile-fail::it"
-            );
-            let heavy_file = test_file.is_some_and(is_heavy_path);
-            heavy_name_prefix
-                || heavy_sink_container
-                || heavy_collie_browser
-                || heavy_binary
-                || heavy_file
-        }
-        Runner::Vitest | Runner::Pytest => test_file.is_some_and(is_heavy_path),
-    }
-}
-
-fn is_heavy_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.contains("/e2e/")
-        || lower.starts_with("e2e/")
-        || lower.contains("/browser/")
-        || lower.contains("/browsers/")
-        || lower.contains("/container/")
-        || lower.contains("/containers/")
-        || lower.contains("/integration/")
-        || lower.contains("/journeys/")
-        || lower.contains("/visual/")
-        || lower.contains("lazyfs")
-        || lower.contains("soak")
-}
+/// Canonical heavy-test cost-tier classifier owned by `runners` (#4205, #4214).
+pub(crate) use crate::runners::is_heavy_test;
 
 /// The file a runner's saved listing is written to, in its commit's folder.
 fn saved_file(runner: Runner) -> &'static str {

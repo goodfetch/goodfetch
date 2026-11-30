@@ -151,32 +151,21 @@ if $dry_run; then
 fi
 
 just_bin=${JUST:-just}
-results_dir=${GOODFETCH_RESULTS_DIR:-$common/goodfetch-results}
+results_dir=${GOODFETCH_RESULTS_DIR:-$common/goodfetch-test-results}
 export GOODFETCH_RESULTS_DIR="$results_dir"
 mkdir -p "$results_dir"
+
+# Build test executables once for the integration phases (`nextest-t3`,
+# `docker-sinks`, `daemon-soak`), matching `just test pre-merge`.
+"$just_bin" _test-tools
+export GOODFETCH_TEST_TOOLS="$root/target/test-tools.json"
+export GOODFETCH_TEST_SUITE=pre-merge
 
 failed_phases=()
 verdict=0
 
-run_phase() {
-  local name=$1
-  shift
-  local status=0 started elapsed
-  started=$(date -u +%s)
-  echo "=== T3 phase $name: started at $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
-  "$@" || status=$?
-  elapsed=$(($(date -u +%s) - started))
-  echo "=== T3 phase $name: ended after ${elapsed}s with exit status $status ==="
-  if ((status != 0)); then
-    failed_phases+=("$name:$status")
-    if ((verdict == 0)); then
-      verdict=$status
-    fi
-  fi
-}
-
 run_ts_python() {
-  "$just_bin" test pre-merge --non-rust-only
+  "$just_bin" test pre-merge --shuffled-all --non-rust-only
 }
 
 run_visual_docs() {
@@ -208,7 +197,11 @@ run_swarm_dst_proptest() {
   ((rotating_seed > 0)) || rotating_seed=1
   echo "T3 Swarm DST + extended proptest rotating_seed=$rotating_seed PROPTEST_CASES=${PROPTEST_CASES:-256}"
   GOODFETCH_SWARM_T3=1 GOODFETCH_SWARM_BASE_SEED="$rotating_seed" "$just_bin" simulation || s=$?
-  PROPTEST_CASES=${PROPTEST_CASES:-256} GOODFETCH_PROPTEST_ROTATING=1 GOODFETCH_TEST_SEED="$rotating_seed" \
+  env -u GOODFETCH_TEST_TOOLS \
+    GOODFETCH_TEST_SUITE=quick \
+    PROPTEST_CASES="${PROPTEST_CASES:-256}" \
+    GOODFETCH_PROPTEST_ROTATING=1 \
+    GOODFETCH_TEST_SEED="$rotating_seed" \
     cargo nextest run --locked -P quick --workspace || s=$?
   return "$s"
 }
@@ -245,23 +238,47 @@ run_junit_scan() {
   cargo run --quiet --locked --bin xtask -- "${scan_args[@]}"
 }
 
-for phase in "${phases[@]}"; do
-  case "$phase" in
-    nextest-t3) run_phase "$phase" cargo nextest run --locked -P t3 --workspace ;;
-    ts-python) run_phase "$phase" run_ts_python ;;
-    journeys) run_phase "$phase" "$just_bin" journeys ;;
-    visual-docs) run_phase "$phase" run_visual_docs ;;
-    docker-sinks) run_phase "$phase" run_docker_sinks ;;
-    conformance) run_phase "$phase" "$just_bin" conformance ;;
-    counts-deep) run_phase "$phase" "$just_bin" counts --deep ;;
-    perf) run_phase "$phase" "$just_bin" perf ;;
-    daemon-soak) run_phase "$phase" run_daemon_soak ;;
-    fuzz-32) run_phase "$phase" run_fuzz_32 ;;
-    swarm-dst-proptest) run_phase "$phase" run_swarm_dst_proptest ;;
-    heavy-stress) run_phase "$phase" run_heavy_stress ;;
-    constrained-shuffled) run_phase "$phase" run_constrained_shuffled ;;
-    junit-scan) run_phase "$phase" run_junit_scan ;;
+dispatch_phase() {
+  case "$1" in
+    nextest-t3) cargo nextest run --locked -P t3 --workspace ;;
+    ts-python) run_ts_python ;;
+    journeys) "$just_bin" journeys ;;
+    visual-docs) run_visual_docs ;;
+    docker-sinks) run_docker_sinks ;;
+    conformance) "$just_bin" conformance ;;
+    counts-deep) "$just_bin" counts --deep ;;
+    perf) "$just_bin" perf ;;
+    daemon-soak) run_daemon_soak ;;
+    fuzz-32) run_fuzz_32 ;;
+    swarm-dst-proptest) run_swarm_dst_proptest ;;
+    heavy-stress) run_heavy_stress ;;
+    constrained-shuffled) run_constrained_shuffled ;;
+    junit-scan) run_junit_scan ;;
+    *)
+      echo "error: unknown T3 phase: $1" >&2
+      return 2
+      ;;
   esac
+}
+
+run_phase() {
+  local name=$1
+  local status=0 started elapsed
+  started=$(date -u +%s)
+  echo "=== T3 phase $name: started at $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
+  dispatch_phase "$name" || status=$?
+  elapsed=$(($(date -u +%s) - started))
+  echo "=== T3 phase $name: ended after ${elapsed}s with exit status $status ==="
+  if ((status != 0)); then
+    failed_phases+=("$name:$status")
+    if ((verdict == 0)); then
+      verdict=$status
+    fi
+  fi
+}
+
+for phase in "${phases[@]}"; do
+  run_phase "$phase"
 done
 
 if ((verdict == 0)); then

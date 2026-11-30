@@ -13,7 +13,7 @@ use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 
 use crate::seeds::{SeedStreams, seeded};
-use crate::swarm::SwarmConfig;
+use crate::swarm::{FaultKind, SwarmConfig};
 
 /// A run of hosts on turmoil's network, from one seed.
 pub struct Simulation {
@@ -142,7 +142,10 @@ impl Simulation {
         &mut self,
         injections: impl IntoIterator<Item = Injection>,
     ) -> turmoil::Result {
-        let mut injections: Vec<Injection> = self.swarm.filter_injections(injections);
+        let mut injections: Vec<Injection> = injections
+            .into_iter()
+            .filter(|injection| self.swarm.allows_kind(injection.fault.kind()))
+            .collect();
         // A stable sort: one moment's faults keep their order.
         injections.sort_by_key(|injection| injection.at);
         let mut pending = injections.into_iter().peekable();
@@ -259,5 +262,55 @@ impl Host {
     /// The owner of its tasks.
     pub fn owner(&self) -> &TaskOwner {
         &self.owner
+    }
+}
+
+impl Fault {
+    /// Classifies this fault into its [`FaultKind`].
+    #[must_use]
+    pub const fn kind(&self) -> FaultKind {
+        match self {
+            Self::Crash => FaultKind::Crash,
+            Self::Restart => FaultKind::Restart,
+            Self::Partition { .. } => FaultKind::Partition,
+            Self::Heal { .. } => FaultKind::Heal,
+            Self::Latency { .. } => FaultKind::Latency,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::SystemTime;
+
+    use super::*;
+
+    #[test]
+    fn swarm_simulation_failure_reports_seed_and_active_fault_configuration() {
+        let seed = 4242;
+        let mut sim = Simulation::new_swarm(seed, SystemTime::UNIX_EPOCH);
+        let expected_banner = sim.swarm_config().failure_banner();
+        assert!(expected_banner.contains("seed=4242"), "{expected_banner}");
+        assert!(
+            expected_banner.contains("GOODFETCH_SWARM_T3=1"),
+            "{expected_banner}"
+        );
+        for fault in sim.swarm_config().active_faults() {
+            assert!(
+                expected_banner.contains(&fault.to_string()),
+                "missing {fault} in {expected_banner}"
+            );
+        }
+
+        sim.client("failing-client", |_host| async {
+            Err("planted invariant breach".into())
+        });
+        let err = sim
+            .run_injecting(Vec::new())
+            .expect_err("client failure must bubble up");
+        let rendered = err.to_string();
+        assert!(rendered.contains("seed=4242"), "{rendered}");
+        assert!(rendered.contains("active_faults=["), "{rendered}");
+        assert!(rendered.contains("planted invariant breach"), "{rendered}");
     }
 }

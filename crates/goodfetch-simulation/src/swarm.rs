@@ -10,7 +10,6 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use crate::harness::{Fault, Injection};
 use crate::seeds::seeded;
 
 /// Domain separation constant combined with the Simulation seed before deriving
@@ -32,7 +31,7 @@ pub enum FaultKind {
 }
 
 impl FaultKind {
-    /// Every fault kind supported by [`Fault`], in deterministic order.
+    /// Every fault kind supported by the Simulation, in deterministic order.
     pub const ALL: [Self; 5] = [
         Self::Crash,
         Self::Restart,
@@ -52,20 +51,6 @@ impl fmt::Display for FaultKind {
             Self::Latency => "Latency",
         };
         f.write_str(name)
-    }
-}
-
-impl Fault {
-    /// Classifies this fault into its [`FaultKind`].
-    #[must_use]
-    pub const fn kind(&self) -> FaultKind {
-        match self {
-            Self::Crash => FaultKind::Crash,
-            Self::Restart => FaultKind::Restart,
-            Self::Partition { .. } => FaultKind::Partition,
-            Self::Heal { .. } => FaultKind::Heal,
-            Self::Latency { .. } => FaultKind::Latency,
-        }
     }
 }
 
@@ -146,23 +131,10 @@ impl SwarmConfig {
         &self.active_faults
     }
 
-    /// Returns whether `fault` is enabled under this configuration.
+    /// Returns whether `kind` is enabled under this configuration.
     #[must_use]
-    pub fn allows(&self, fault: &Fault) -> bool {
-        self.active_faults.contains(&fault.kind())
-    }
-
-    /// Filters a sequence of [`Injection`]s to those enabled by this Swarm
-    /// configuration, preserving relative order.
-    #[must_use]
-    pub fn filter_injections(
-        &self,
-        injections: impl IntoIterator<Item = Injection>,
-    ) -> Vec<Injection> {
-        injections
-            .into_iter()
-            .filter(|injection| self.allows(&injection.fault))
-            .collect()
+    pub fn allows_kind(&self, kind: FaultKind) -> bool {
+        self.active_faults.contains(&kind)
     }
 
     /// Formats the failure diagnostic banner naming the exact seed, active
@@ -187,10 +159,8 @@ impl SwarmConfig {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::time::{Duration, SystemTime};
 
     use super::*;
-    use crate::harness::Simulation;
 
     #[test]
     fn swarm_testing_derives_distinct_fault_subsets_from_distinct_seeds() {
@@ -217,78 +187,13 @@ mod tests {
 
     #[test]
     fn swarm_testing_reproduces_identically_on_replay() {
-        let plan = vec![
-            Injection {
-                at: Duration::from_millis(10),
-                host: "node-a".to_owned(),
-                fault: Fault::Crash,
-            },
-            Injection {
-                at: Duration::from_millis(20),
-                host: "node-a".to_owned(),
-                fault: Fault::Restart,
-            },
-            Injection {
-                at: Duration::from_millis(30),
-                host: "node-a".to_owned(),
-                fault: Fault::Partition {
-                    peer: "node-b".to_owned(),
-                },
-            },
-            Injection {
-                at: Duration::from_millis(40),
-                host: "node-a".to_owned(),
-                fault: Fault::Heal {
-                    peer: "node-b".to_owned(),
-                },
-            },
-            Injection {
-                at: Duration::from_millis(50),
-                host: "node-a".to_owned(),
-                fault: Fault::Latency {
-                    peer: "node-b".to_owned(),
-                    delay: Duration::from_millis(25),
-                },
-            },
-        ];
-
         for seed in [7_u64, 42, 1337, 999_999] {
             let first = SwarmConfig::from_seed(seed);
             let replay = SwarmConfig::from_seed(seed);
             assert_eq!(first, replay);
-            assert_eq!(
-                first.filter_injections(plan.clone()),
-                replay.filter_injections(plan.clone())
-            );
+            for kind in FaultKind::ALL {
+                assert_eq!(first.allows_kind(kind), replay.allows_kind(kind));
+            }
         }
-    }
-
-    #[test]
-    fn swarm_simulation_failure_reports_seed_and_active_fault_configuration() {
-        let seed = 4242;
-        let mut sim = Simulation::new_swarm(seed, SystemTime::UNIX_EPOCH);
-        let expected_banner = sim.swarm_config().failure_banner();
-        assert!(expected_banner.contains("seed=4242"), "{expected_banner}");
-        assert!(
-            expected_banner.contains("GOODFETCH_SWARM_T3=1"),
-            "{expected_banner}"
-        );
-        for fault in sim.swarm_config().active_faults() {
-            assert!(
-                expected_banner.contains(&fault.to_string()),
-                "missing {fault} in {expected_banner}"
-            );
-        }
-
-        sim.client("failing-client", |_host| async {
-            Err("planted invariant breach".into())
-        });
-        let err = sim
-            .run_injecting(Vec::new())
-            .expect_err("client failure must bubble up");
-        let rendered = err.to_string();
-        assert!(rendered.contains("seed=4242"), "{rendered}");
-        assert!(rendered.contains("active_faults=["), "{rendered}");
-        assert!(rendered.contains("planted invariant breach"), "{rendered}");
     }
 }

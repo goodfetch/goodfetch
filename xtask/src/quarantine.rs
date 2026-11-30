@@ -326,7 +326,7 @@ pub(crate) fn exit_requirement(
     test: &TestId,
     test_file: Option<&str>,
 ) -> ExitRequirement {
-    let heavy = crate::stress::is_heavy_test(runner, test, test_file);
+    let heavy = crate::runners::is_heavy_test(runner, test, test_file);
     if heavy {
         ExitRequirement {
             runs: EXIT_RUNS_HEAVY_T3,

@@ -195,7 +195,10 @@ run_daemon_soak() {
 }
 
 run_fuzz_32() {
-  GOODFETCH_FUZZ_IN_T3=1 "$here/fuzz-nightly.sh" "$commit"
+  GOODFETCH_FUZZ_IN_T3=1 \
+    GOODFETCH_FUZZ_LOG="${GOODFETCH_FUZZ_LOG:-$common/goodfetch-fuzz-corpora}" \
+    GOODFETCH_FUZZ_CORES="${GOODFETCH_FUZZ_CORES:-$gate_cores}" \
+    "$here/fuzz-nightly.sh" "$commit"
 }
 
 run_swarm_dst_proptest() {

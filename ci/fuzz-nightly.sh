@@ -50,8 +50,105 @@
 # in.
 set -euo pipefail
 
+dry_run=false
+if [[ ${1:-} == --dry-run ]]; then
+  dry_run=true
+  shift
+fi
+if [[ ${GOODFETCH_FUZZ_DRY_RUN:-0} == 1 ]]; then
+  dry_run=true
+fi
+
+in_t3=false
+if [[ ${GOODFETCH_FUZZ_IN_T3:-0} == 1 ]]; then
+  in_t3=true
+fi
+
 ref=${1:-origin/main}
-logs=${GOODFETCH_FUZZ_LOG:-$HOME/fuzz-nightly}
+if [[ -n ${GOODFETCH_FUZZ_LOG:-} ]]; then
+  logs=$GOODFETCH_FUZZ_LOG
+elif $in_t3; then
+  common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || printf '%s\n' "$HOME")
+  logs="$common/goodfetch-fuzz-corpora"
+else
+  logs=$HOME/fuzz-nightly
+fi
+corpus_max_mb=${GOODFETCH_FUZZ_CORPUS_MAX_MB:-2048}
+
+if $dry_run; then
+  root=$(git rev-parse --show-toplevel)
+  fuzz_user=${GOODFETCH_FUZZ_USER-goodfetch-fuzz}
+  cargo_home=${CARGO_HOME:-$HOME/.cargo}
+  rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
+  night=$(mktemp -d)
+  mkdir -p "$night/home" "$night/tmp"
+  trap 'rm -rf "$night"' EXIT
+  untrusted_dry() {
+    local keep=() name names=(PATH LANG LC_ALL CARGO_BUILD_JOBS) lower=() as=()
+    if ! $in_t3; then
+      lower=(nice -n 19)
+      if command -v ionice >/dev/null; then lower+=(ionice -c 3); fi
+    fi
+    if [[ -n $fuzz_user ]]; then
+      as=(sudo -n -u "$fuzz_user" --)
+      keep=(USER="$fuzz_user" LOGNAME="$fuzz_user" TMPDIR="$night/tmp")
+    else
+      names+=(USER LOGNAME TMPDIR)
+    fi
+    for name in "${names[@]}"; do
+      [[ -z ${!name:-} ]] || keep+=("$name=${!name}")
+    done
+    ${as[@]+"${as[@]}"} env -i ${keep[@]+"${keep[@]}"} HOME="$night/home" CARGO_HOME="$cargo_home" \
+      RUSTUP_HOME="$rustup_home" ${lower[@]+"${lower[@]}"} "$@"
+  }
+  if [[ -n $fuzz_user ]] && ! untrusted_dry true; then
+    echo "error: $fuzz_user cannot run the untrusted steps: run ci/fuzz-user.sh" >&2
+    exit 1
+  fi
+  for secret in "${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-${HOME:-}/.config}/gh}/hosts.yml" \
+    "${HOME:-}/.git-credentials" "$root/.env"; do
+    if [[ -e $secret ]] && untrusted_dry cat -- "$secret" >/dev/null 2>&1; then
+      echo "error: the untrusted steps can read $secret: run them as a user that cannot (ci/fuzz-user.sh)" >&2
+      exit 1
+    fi
+  done
+  crates=() names=() keys=()
+  while IFS= read -r manifest; do
+    grep -q '^cargo-fuzz = true' "$manifest" || continue
+    while IFS= read -r name; do
+      crates+=("$(dirname "$manifest")")
+      names+=("$name")
+      keys+=("$(basename "$(dirname "$(dirname "$manifest")")")/$name")
+    done < <(awk '/^\[\[bin\]\]/ { bin = 1; next } /^\[/ { bin = 0 }
+      bin && /^name *= *"/ { sub(/^name *= *"/, ""); sub(/".*/, ""); print }' "$manifest")
+  done < <(git -C "$root" ls-files -- 'fuzz/Cargo.toml' '*/fuzz/Cargo.toml')
+  count=${#names[@]}
+  if ((count == 0)); then
+    echo "error: no fuzz target discovered" >&2
+    exit 1
+  fi
+  crate_count=$(printf '%s\n' "${crates[@]}" | sort -u | wc -l | tr -d ' ')
+  if $in_t3; then
+    priority=normal
+    cores=${GOODFETCH_FUZZ_CORES:-${GOODFETCH_GATE_CORES:-16}}
+  else
+    priority=nice19
+    cores=${GOODFETCH_FUZZ_CORES:-4}
+  fi
+  echo "fuzz_dry_run=pass"
+  echo "fuzz_user=${fuzz_user:-current-user}"
+  echo "priority=$priority"
+  echo "cores=$cores"
+  echo "corpus_dir=$logs/corpus"
+  echo "corpus_max_mb=$corpus_max_mb"
+  echo "crates=$crate_count"
+  echo "targets=$count"
+  for key in "${keys[@]}"; do
+    echo "target=$key"
+  done
+  exit 0
+fi
+
 mkdir -p "$logs"
 day=$(date -u +%F)
 exec >>"$logs/$day.log" 2>&1
@@ -144,7 +241,11 @@ step() {
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
 rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
 untrusted() {
-  local keep=() name names=(PATH LANG LC_ALL CARGO_BUILD_JOBS) lower=(nice -n 19) as=()
+  local keep=() name names=(PATH LANG LC_ALL CARGO_BUILD_JOBS) lower=() as=()
+  if ! $in_t3; then
+    lower=(nice -n 19)
+    if command -v ionice >/dev/null; then lower+=(ionice -c 3); fi
+  fi
   if [[ -n $fuzz_user ]]; then
     as=(sudo -n -u "$fuzz_user" --)
     keep=(USER="$fuzz_user" LOGNAME="$fuzz_user" TMPDIR="$night/tmp")
@@ -154,9 +255,8 @@ untrusted() {
   for name in "${names[@]}"; do
     [[ -z ${!name:-} ]] || keep+=("$name=${!name}")
   done
-  if command -v ionice >/dev/null; then lower+=(ionice -c 3); fi
   ${as[@]+"${as[@]}"} env -i ${keep[@]+"${keep[@]}"} HOME="$night/home" CARGO_HOME="$cargo_home" \
-    RUSTUP_HOME="$rustup_home" "${lower[@]}" "$@"
+    RUSTUP_HOME="$rustup_home" ${lower[@]+"${lower[@]}"} "$@"
 }
 
 holder=$(gate_worktree_holder "$lock")
@@ -192,7 +292,11 @@ else
 fi
 cd "$worktree"
 toolchain=$(sed -n 's/^toolchain = "\(.*\)"$/\1/p' ci/sanitizer-toolchain.toml)
-cores=${GOODFETCH_FUZZ_CORES:-4}
+if $in_t3; then
+  cores=${GOODFETCH_FUZZ_CORES:-${GOODFETCH_GATE_CORES:-16}}
+else
+  cores=${GOODFETCH_FUZZ_CORES:-4}
+fi
 seconds=${GOODFETCH_FUZZ_SECONDS:-3600}
 night="$logs/$day"
 rm -rf "$night"
@@ -328,6 +432,25 @@ for ((i = 0; i < count; i++)); do
     --fuzz-dir fuzz --target-dir "$worktree/target/fuzz/$crate" "${names[$i]}" "$logs/corpus/$key" ||
     echo "warning: cmin of $key failed; its corpus stays unpruned"
 done
+
+# Enforce automatic disk-bound corpus pruning (`GOODFETCH_FUZZ_CORPUS_MAX_MB`,
+# default 2048 MB) so persistent corpora on the 500 GB volume stay bounded.
+if [[ -d $logs/corpus ]] && [[ $corpus_max_mb =~ ^[0-9]+$ ]] && ((corpus_max_mb > 0)); then
+  corpus_mb=$(du -sm "$logs/corpus" 2>/dev/null | awk '{ print $1 }')
+  corpus_mb=${corpus_mb:-0}
+  if ((corpus_mb > corpus_max_mb)); then
+    echo "== $(date -u +%FT%TZ) corpus size ${corpus_mb} MB exceeds ${corpus_max_mb} MB bound; pruning oldest entries"
+    pruned_files=0
+    while IFS= read -r victim; do
+      [[ -n $victim ]] || continue
+      rm -f "$victim" && pruned_files=$((pruned_files + 1))
+      corpus_mb=$(du -sm "$logs/corpus" 2>/dev/null | awk '{ print $1 }')
+      corpus_mb=${corpus_mb:-0}
+      ((corpus_mb > corpus_max_mb)) || break
+    done < <(find "$logs/corpus" -type f -printf '%T@ %p\n' 2>/dev/null | sort -n | awk '{ $1=""; sub(/^ /, ""); print }')
+    echo "== pruned $pruned_files corpus file(s); corpus now ${corpus_mb} MB"
+  fi
+fi
 
 # Shrinks each crash and keeps it: each entry of `kept` is `<i>:<input>`,
 # target `i`'s kept input.

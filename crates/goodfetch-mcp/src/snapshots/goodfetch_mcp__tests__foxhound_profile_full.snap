@@ -1035,6 +1035,7 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
         "readOnlyHint": false
       },
       "input_schema_keys": [
+        "attempt",
         "run_id",
         "settings"
       ],
@@ -1363,6 +1364,7 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
         "readOnlyHint": false
       },
       "input_schema_keys": [
+        "attempt",
         "session_id",
         "settings"
       ],
@@ -1493,5 +1495,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "usage.set"
     }
   ],
-  "tools_list_bytes": 330458
+  "tools_list_bytes": 332866
 }

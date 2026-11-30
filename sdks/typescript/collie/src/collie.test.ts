@@ -290,12 +290,12 @@ function cappingEngine(
   timeouts: readonly unknown[] = [],
 ): {
   transport: { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> };
-  calls: { readonly id: unknown; readonly method: unknown }[];
+  calls: { readonly id: unknown; readonly method: unknown; readonly params: unknown }[];
   answer(id: unknown, result: unknown): void;
 } {
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
-  const calls: { readonly id: unknown; readonly method: unknown }[] = [];
+  const calls: { readonly id: unknown; readonly method: unknown; readonly params: unknown }[] = [];
   let replies: ReadableStreamDefaultController<Uint8Array> | undefined;
   const reply = (id: unknown, result: unknown): void =>
     replies?.enqueue(encoder.encode(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`));
@@ -323,7 +323,8 @@ function cappingEngine(
             timeouts,
           });
         } else {
-          calls.push({ id: message.id, method });
+          const params = "params" in message ? message.params : undefined;
+          calls.push({ id: message.id, method, params });
         }
       }
     },
@@ -442,6 +443,47 @@ describe("a Connection whose engine caps its calls in flight", () => {
       expect(engine.calls.map((call) => call.method)).toEqual(["run.start", "run.list"]);
     },
   );
+});
+
+describe("handler pages", () => {
+  test("attaches the attempt pair to session.new_page opened from a handler page's session", async () => {
+    const engine = cappingEngine(4, []);
+    const collie = await connectOver(engine.transport);
+    const starting = collie.start();
+    await answerCall(engine, 0, {
+      run_id: "01ke6p4ym0j8x3v5wq2rtbn7hc",
+      lifecycle: "running",
+      needs: "collie",
+      started_as: "new",
+    });
+    const run = await starting;
+    const handlerPage = pageOf(run, "page-1", "session-1", new AbortController().signal, {
+      crawlRequestId: "req-7",
+      leaseEpoch: 3,
+    });
+    const programPage = pageOf(run, "page-2", "session-1", new AbortController().signal);
+
+    const openedHandler = handlerPage.session().newPage();
+    await answerCall(engine, 1, { page_id: "page-3", session_id: "session-1" });
+    await openedHandler;
+
+    const openedProgram = programPage.session().newPage();
+    await answerCall(engine, 2, { page_id: "page-4", session_id: "session-1" });
+    await openedProgram;
+
+    expect(engine.calls[1]).toMatchObject({
+      method: "session.new_page",
+      params: {
+        session_id: "session-1",
+        attempt: { crawl_request_id: "req-7", lease_epoch: 3 },
+      },
+    });
+    expect(engine.calls[2]).toMatchObject({
+      method: "session.new_page",
+      params: { session_id: "session-1" },
+    });
+    expect(engine.calls[2]?.params).not.toHaveProperty("attempt");
+  });
 });
 
 /**

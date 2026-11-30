@@ -2663,11 +2663,21 @@ impl PoolPages {
 }
 
 impl HandlerPages for PoolPages {
-    fn value(&self, _run: &RunId, _session: &SessionId) -> PageValue {
+    fn value(
+        &self,
+        _run: &RunId,
+        _session: &SessionId,
+        _opening: goodfetch_page::page_value::PageOpening<'_>,
+    ) -> PageValue {
         PageValue::empty()
     }
 
-    fn observer(&self, _run: &RunId, _session: &SessionId) -> Option<Observer> {
+    fn observer(
+        &self,
+        _run: &RunId,
+        _session: &SessionId,
+        _opening: goodfetch_page::page_value::PageOpening<'_>,
+    ) -> Option<Observer> {
         None
     }
 
@@ -2706,6 +2716,7 @@ fn pool_pages(pages: &PoolPages) -> Contribution {
                         bypass_cache: false,
                         filter_lists_off: false,
                         page_reuse: params["page_reuse"].as_bool().unwrap_or(true),
+                        attempt: None,
                     };
                     let pooled = pooled(params["pooled"].as_str().unwrap_or(POOLED));
                     let (page_id, _) = pages.open(&run_id, &pooled, own, &context).await?;

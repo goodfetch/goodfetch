@@ -3576,6 +3576,22 @@ class OverloadedBound(StrEnum):
     """
 
 
+class PageAttempt(BaseModel):
+    """
+    The crawl attempt a page is opened for: a handler's
+    `page.session().new_page()` or `run.new_page` naming its attempt
+    (ADR 0087; ADR 0093). Only a crawl's Run has attempts.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    crawl_request_id: str
+    """The ID of the crawl request whose attempt opens the page."""
+    lease_epoch: Annotated[int, Field(ge=0)]
+    """The attempt's lease epoch, as `crawl_request.handle` gave it."""
+
+
 class PageBodyRead(BaseModel):
     """What `page.body` answers once it sent the last chunk."""
 
@@ -10858,6 +10874,12 @@ class NewPageParams(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
     )
+    attempt: PageAttempt | None = None
+    """
+    The crawl attempt whose handler opens the page: the page takes that
+    attempt's navigation gate and Lease check. Absent, the page is the
+    program's own, with neither (ADR 0087).
+    """
     run_id: RunId
     """The Run."""
     settings: dict[str, Any] | None = None
@@ -10879,6 +10901,12 @@ class NewSessionPageParams(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
     )
+    attempt: PageAttempt | None = None
+    """
+    The crawl attempt whose handler opens the page: the page takes that
+    attempt's navigation gate and Lease check. Absent, the page is the
+    program's own, with neither (ADR 0087).
+    """
     session_id: SessionId
     """The Session."""
     settings: dict[str, Any] | None = None

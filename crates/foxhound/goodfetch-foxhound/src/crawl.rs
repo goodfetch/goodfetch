@@ -52,7 +52,7 @@ mod run;
 mod seeds;
 mod start;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod view;
 
 use context::{Attempt, Ending, retry_requested};

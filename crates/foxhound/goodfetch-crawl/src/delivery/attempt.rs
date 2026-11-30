@@ -101,10 +101,10 @@ use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_engine::runs::outcome::record_outcome;
 use goodfetch_engine::settings::Resolved;
 use goodfetch_fetch_tier::{
-    BrowserSampleFacts, Capture, Chosen, FetchFailure, FetchTiers, HandOver, HeldPlace, HopChecks,
-    HttpTier, Judged, PAGE_CHECK_CALL, PageFacts, PooledSession, Redirected, RemovedFields,
-    ReplayPlan, Request, Requester, RobotsTxtCopies, RunHandOver, SitePreferences, Stop,
-    TierChoice, Unfollowed, infer_plan, light_browser_unsent, tier_provenance, tier_serves,
+    AttemptPages, BrowserSampleFacts, Capture, Chosen, FetchFailure, FetchTiers, HandOver,
+    HeldPlace, HopChecks, HttpTier, Judged, PAGE_CHECK_CALL, PageFacts, PooledSession, Redirected,
+    RemovedFields, ReplayPlan, Request, Requester, RobotsTxtCopies, RunHandOver, SitePreferences,
+    Stop, TierChoice, Unfollowed, infer_plan, light_browser_unsent, tier_provenance, tier_serves,
 };
 use goodfetch_frontier::DomainKeys;
 use goodfetch_protocol::browser_cache::PinnedBy;
@@ -794,6 +794,7 @@ pub(super) async fn attempt(
     );
     let before_request = Mutex::new(None);
     let (moved, refused, escalated) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
+    let attempt_pages = tiering.tiers.attempt_pages(Arc::clone(&hand_over));
     let on = On {
         permit: tiering.permit.as_ref(),
         revisit: &tiering.revisit,
@@ -814,6 +815,7 @@ pub(super) async fn attempt(
         sends_from: tiering.sends_from,
         lease: &lease,
         hand_over: &hand_over,
+        attempt_pages: &attempt_pages,
         code_free: code_free.as_deref(),
         hooks: &hooks,
         in_flight: &in_flight,
@@ -823,6 +825,7 @@ pub(super) async fn attempt(
     // Boxed: the attempt's future is large, and the watch holds it only
     // while it runs.
     let ran = watch.ended(Box::pin(on.run_plan(&tiering))).await;
+    drop(attempt_pages);
     let (answer, sampled, forced, (raced, transport_answered), ran) = match ran {
         Ok((answer, sampled, forced, raced)) => (answer, sampled, forced, raced, true),
         // What the attempt met before it panicked says nothing of its site:
@@ -1047,6 +1050,8 @@ struct On<'a> {
     /// What the attempt hands over with its Run's pages, built once as it
     /// was leased: each of its runs on a tier takes it whole.
     hand_over: &'a Arc<HandOver>,
+    /// The attempt's page ownership guard in [`FetchTiers`].
+    attempt_pages: &'a AttemptPages,
     /// What a code-free crawl handles its requests with, in place of the
     /// program's handler; none when the program handles them.
     code_free: Option<&'a CodeFree>,
@@ -1324,7 +1329,10 @@ impl On<'_> {
             let hand_over = if self.leased.secret_headers.is_empty() {
                 Arc::clone(hand_over)
             } else {
-                Arc::new(hand_over.with_secret_headers(self.leased.secret_headers.clone()))
+                let updated =
+                    Arc::new(hand_over.with_secret_headers(self.leased.secret_headers.clone()));
+                self.attempt_pages.update_hand_over(Arc::clone(&updated));
+                updated
             };
             return (
                 std::borrow::Cow::Borrowed(&self.leased.crawl_request),
@@ -1336,7 +1344,9 @@ impl On<'_> {
         let hand_over = if changes.secret_headers.is_empty() {
             Arc::clone(hand_over)
         } else {
-            Arc::new(hand_over.with_secret_headers(changes.secret_headers.clone()))
+            let updated = Arc::new(hand_over.with_secret_headers(changes.secret_headers.clone()));
+            self.attempt_pages.update_hand_over(Arc::clone(&updated));
+            updated
         };
         (std::borrow::Cow::Owned(request), hand_over)
     }
@@ -1584,7 +1594,6 @@ impl On<'_> {
         if let Err(answer) = self.check_browser_start().await {
             return (answer, None, false);
         }
-        let handed_over = tiering.tiers.hand_over(Arc::clone(self.hand_over));
         let opened = self
             .open_browser_page(
                 &tiering.tiers,
@@ -1593,7 +1602,6 @@ impl On<'_> {
                 true,
             )
             .await;
-        drop(handed_over);
         let (outcome, no_wall_test) = match opened {
             Ok((page_id, _)) => {
                 tiering.tiers.close_browser(&page_id).await;
@@ -2137,9 +2145,7 @@ impl On<'_> {
         } = facts;
         let url = response.as_ref().map(|response| response.url.clone());
         let params = self.params(choice.tier.clone(), page_id.clone(), response);
-        let handed_over = tiers.hand_over(Arc::clone(hand_over));
         let answer = self.page_ready(&params).await;
-        drop(handed_over);
         let closed = served.close();
         let removed_fields = closed
             .as_ref()
@@ -2178,7 +2184,6 @@ impl On<'_> {
         {
             return outcome;
         }
-        let handed_over = tiers.hand_over(Arc::clone(&hand_over));
         let (page_id, navigated) = match self
             .open_light_page(tiers, http, &request, choice, &hand_over)
             .await
@@ -2241,7 +2246,6 @@ impl On<'_> {
             navigated.response,
         );
         let answer = self.page_ready(&params).await;
-        drop(handed_over);
         let escalated = tiers.light_escalated(served.page_id());
         let ended_at = tiers.browser_ended_at(served.page_id());
         let sample_facts = tiers.browser_sample_facts(served.page_id()).await;
@@ -2857,11 +2861,14 @@ impl On<'_> {
             return ended(answer);
         }
         let (request, base_hand_over) = self.effective_request(self.hand_over).await;
-        let hand_over = match capture {
-            Some(capture) => Arc::new(base_hand_over.capturing(capture.clone())),
-            None => base_hand_over,
+        let (hand_over, _capture_scope) = match capture {
+            Some(capture) => {
+                let updated = Arc::new(base_hand_over.capturing(capture.clone()));
+                let scope = self.attempt_pages.scoped_hand_over(Arc::clone(&updated));
+                (updated, Some(scope))
+            }
+            None => (base_hand_over, None),
         };
-        let handed_over = tiers.hand_over(Arc::clone(&hand_over));
         let (page_id, navigated) = match self
             .open_browser_page(tiers, &hand_over, &request, filter_lists_off)
             .await
@@ -2922,7 +2929,6 @@ impl On<'_> {
         if matches!(answer, Answer::Handled(_)) {
             self.note_redirects(&hand_over.browser_chain.redirects(), how);
         }
-        drop(handed_over);
         let ended_at = tiers.browser_ended_at(&page_id);
         let sample_facts = tiers.browser_sample_facts(&page_id).await;
         let healthy = matches!(answer, Answer::Handled(_));

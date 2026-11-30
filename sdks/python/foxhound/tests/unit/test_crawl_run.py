@@ -44,8 +44,9 @@ from goodfetch_foxhound.testing import async_connect_over, connect_over
 from goodfetch_test_support import Finished, PlayedMessage, play_script
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
+    from goodfetch_collie_client.generated.handles import AsyncSession, Session
     from goodfetch_collie_client.generated.models import PageRead
     from goodfetch_collie_client.json_values import JSONObject
     from goodfetch_collie_client.schema import JSONSchema
@@ -189,9 +190,9 @@ async def test_crawls_two_page_types_into_a_dataset() -> None:
 
     assert (report.lifecycle, report.verdict) == ("finished", "verified")
     assert [record.value for record in records] == EXPECTED_RECORDS
-    # Both requests name the serving Session `session-1`, which the Run keeps.
+    # Each attempt binds its own Session handle for `session-1` to its attempt pair.
     assert len(sessions) == 2
-    assert sessions[0] is sessions[1]
+    assert sessions[0] is not sessions[1]
     assert played.done() == Finished()
 
 
@@ -236,9 +237,9 @@ def test_runs_a_sync_crawls_handlers_on_the_connections_thread_pool() -> None:
     # Neither the program's thread nor the loop's, which reads every answer.
     assert threads
     assert threads.isdisjoint({threading.current_thread().name, THREAD_NAME})
-    # Both requests name the serving Session `session-1`, which the Run keeps.
+    # Each attempt binds its own Session handle for `session-1` to its attempt pair.
     assert len(sessions) == 2
-    assert sessions[0] is sessions[1]
+    assert sessions[0] is not sessions[1]
     assert played.done() == Finished()
 
 
@@ -506,6 +507,240 @@ def test_names_a_handlers_own_exception_with_its_type_message_and_frames() -> No
         "exception_message": "no price on the page",
         "names_the_handler": True,
     }
+
+
+class _AttemptFakeEngine(ByteStream):
+    """In-memory fake engine serving scripted `crawl_request.handle` attempts."""
+
+    def __init__(
+        self,
+        run_id: str,
+        requests: Sequence[tuple[str, int]],
+        *,
+        dispatch_on_start: bool = True,
+    ) -> None:
+        self._run_id = run_id
+        self._requests = list(requests)
+        self._dispatch_on_start = dispatch_on_start
+        self._to_client_send, self._to_client_recv = anyio.create_memory_object_stream[
+            bytes
+        ](64)
+        self._buf = bytearray()
+        self.new_page_params: list[dict[str, object]] = []
+        self.run_new_page_params: list[dict[str, object]] = []
+        self.handled = anyio.Event()
+        self.done = threading.Event()
+        self._answers = 0
+
+    async def _send_json(self, message: dict[str, object]) -> None:
+        await self._to_client_send.send((json.dumps(message) + "\n").encode("utf-8"))
+
+    async def send_attempt(self, req_id: str, epoch: int) -> None:
+        """Sends one `crawl_request.handle` request in `session-1`."""
+        await self._send_json(
+            {
+                "jsonrpc": "2.0",
+                "id": f"handle-{req_id}",
+                "method": "crawl_request.handle",
+                "params": {
+                    "run_id": self._run_id,
+                    "crawl_request": {
+                        "id": req_id,
+                        "url": f"https://shop.test/{req_id}",
+                        "label": "page",
+                        "method": "GET",
+                    },
+                    "attempt": 1,
+                    "lease_epoch": epoch,
+                    "page_id": f"page-{req_id}",
+                    "session": {"id": "session-1"},
+                    "tier": "browser",
+                },
+            }
+        )
+
+    async def receive(self, max_bytes: int = 65536) -> bytes:
+        del max_bytes
+        return await self._to_client_recv.receive()
+
+    async def send(self, item: bytes) -> None:
+        self._buf.extend(item)
+        while b"\n" in self._buf:
+            line, _, rest = self._buf.partition(b"\n")
+            self._buf = bytearray(rest)
+            message = cast("dict[str, object]", json.loads(line.decode("utf-8")))
+            method = message.get("method")
+            msg_id = message.get("id")
+            if method == "hello":
+                await self._send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "result": {
+                            "protocol_version": "0.1",
+                            "engine_version": "0.1.0",
+                            "product": "foxhound",
+                            "resolved_settings": [],
+                        },
+                    }
+                )
+            elif method == "crawl.start":
+                await self._send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "result": {
+                            "run_id": self._run_id,
+                            "lifecycle": "running",
+                            "needs": "foxhound",
+                            "started_as": "new",
+                            "seeds": [],
+                        },
+                    }
+                )
+                if self._dispatch_on_start:
+                    for req_id, epoch in self._requests:
+                        await self.send_attempt(req_id, epoch)
+            elif method == "run.new_page":
+                params = cast("dict[str, object]", message["params"])
+                self.run_new_page_params.append(params)
+                await self._send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "result": {
+                            "page_id": f"program-{len(self.run_new_page_params)}",
+                            "session_id": "session-1",
+                        },
+                    }
+                )
+                if not self._dispatch_on_start:
+                    for req_id, epoch in self._requests:
+                        await self.send_attempt(req_id, epoch)
+            elif method == "session.new_page":
+                params = cast("dict[str, object]", message["params"])
+                self.new_page_params.append(params)
+                await self._send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "result": {
+                            "page_id": f"opened-{len(self.new_page_params)}",
+                            "session_id": params["session_id"],
+                        },
+                    }
+                )
+            elif method == "run.abort":
+                await self._send_json({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+            elif method is None and isinstance(msg_id, str):
+                self._answers += 1
+                if self._answers >= len(self._requests):
+                    self.handled.set()
+                    self.done.set()
+
+    async def send_eof(self) -> None:
+        await self._to_client_send.aclose()
+
+    async def aclose(self) -> None:
+        await self._to_client_send.aclose()
+        await self._to_client_recv.aclose()
+
+
+def _attempt_pair(params: dict[str, object]) -> tuple[object, object]:
+    attempt = cast("dict[str, object]", params["attempt"])
+    return (attempt["crawl_request_id"], attempt["lease_epoch"])
+
+
+@pytest.mark.anyio
+async def test_async_handler_session_new_page_attaches_attempt_pair() -> None:
+    """Async handlers attach their bound attempt pair on `session.new_page`."""
+    engine = _AttemptFakeEngine("run-attempt", (("req-a", 1), ("req-b", 2)))
+    crawl = AsyncCrawl()
+    page = crawl.label("page")
+    retained: dict[str, AsyncSession] = {}
+    same_attempt_identity: list[bool] = []
+    first_stored = anyio.Event()
+
+    @crawl.handle(page)
+    async def open_extra(context: AsyncCrawlContext[None]) -> None:
+        opened = await context.page.session.new_page()
+        same_attempt_identity.append(opened.session is context.page.session)
+        if context.request.id == "req-a":
+            retained["req-a"] = context.page.session
+            first_stored.set()
+        else:
+            await first_stored.wait()
+            # Calling attempt A's Session inside attempt B must still send A's attempt.
+            await retained["req-a"].new_page()
+
+    foxhound = await async_connect_over(engine)
+    run = await foxhound.start_crawl(
+        crawl, seeds=[seed("https://shop.test/req-a", page)], run_id="run-attempt"
+    )
+    with anyio.fail_after(WAIT_SECONDS):
+        await engine.handled.wait()
+    # Calling a retained Session after handler return still sends its bound attempt.
+    await retained["req-a"].new_page()
+    await run.close()
+    await foxhound.close()
+
+    assert same_attempt_identity == [True, True]
+    assert [_attempt_pair(p) for p in engine.new_page_params].count(("req-a", 1)) == 3
+    assert [_attempt_pair(p) for p in engine.new_page_params].count(("req-b", 2)) == 1
+
+
+def test_sync_handler_session_new_page_attaches_attempt_pair() -> None:
+    """Sync handlers bind their attempt pair on `session.new_page`."""
+    engine = _AttemptFakeEngine(
+        "run-sync-attempt", (("req-1", 3), ("req-2", 4)), dispatch_on_start=False
+    )
+    crawl = Crawl()
+    page = crawl.label("page")
+    retained: dict[str, Session] = {}
+    same_attempt_identity: list[bool] = []
+    first_stored = threading.Event()
+
+    @crawl.handle(page)
+    def open_extra(context: CrawlContext[None]) -> None:
+        opened = context.page.session.new_page()
+        same_attempt_identity.append(opened.session is context.page.session)
+        if context.request.id == "req-1":
+            retained["req-1"] = context.page.session
+            first_stored.set()
+        else:
+            assert first_stored.wait(timeout=WAIT_SECONDS)
+            # Attempt 1's Session inside attempt 2 must still send attempt 1's pair.
+            retained["req-1"].new_page()
+
+    with connect_over(engine) as foxhound:
+        run = foxhound.start_crawl(
+            crawl,
+            seeds=[seed("https://shop.test/req-1", page)],
+            run_id="run-sync-attempt",
+        )
+        # Program `run.new_page()` caches `session-1` before any sync handler runs;
+        # it must omit `attempt` and must NOT strip `attempt` from subsequent handlers.
+        run.new_page()
+        assert engine.done.wait(timeout=WAIT_SECONDS)
+        # Retained Session called from another thread after return still sends attempt.
+        called = threading.Event()
+
+        def call_retained() -> None:
+            retained["req-1"].new_page()
+            called.set()
+
+        thread = threading.Thread(target=call_retained)
+        thread.start()
+        thread.join(timeout=WAIT_SECONDS)
+        assert not thread.is_alive()
+        assert called.is_set()
+        run.close()
+
+    assert len(engine.run_new_page_params) == 1
+    assert "attempt" not in engine.run_new_page_params[0]
+    assert same_attempt_identity == [True, True]
+    assert [_attempt_pair(p) for p in engine.new_page_params].count(("req-1", 3)) == 3
+    assert [_attempt_pair(p) for p in engine.new_page_params].count(("req-2", 4)) == 1
 
 
 class _KeptResponseEngine(ByteStream):

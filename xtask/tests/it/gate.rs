@@ -33,6 +33,7 @@ struct Plan {
     previous: String,
     head: String,
     head_members: BTreeSet<String>,
+    perf_base: String,
     steps: BTreeMap<String, (String, String)>,
     covered: BTreeSet<String>,
     why: BTreeMap<String, String>,
@@ -120,6 +121,7 @@ fn parse(outcome: &Outcome) -> Plan {
         previous: String::new(),
         head: String::new(),
         head_members: BTreeSet::new(),
+        perf_base: String::new(),
         steps: BTreeMap::new(),
         covered: BTreeSet::new(),
         why: BTreeMap::new(),
@@ -138,6 +140,7 @@ fn parse(outcome: &Outcome) -> Plan {
                 "unowned" => {}
                 _ => panic!("an unexpected plan line: {line:?}"),
             },
+            Some(("perf", "base")) => value.clone_into(&mut plan.perf_base),
             Some((step, "action")) if value == "covered" => {
                 plan.covered.insert(step.to_owned());
             }
@@ -539,6 +542,7 @@ const SHUFFLED: [&str; 4] = [
 #[case::ci_known_failures("ci/known-failures.toml", &[], false)]
 #[case::ci_proof("ci/proofs/msrv/Cargo.toml", &[], false)]
 #[case::ci_perf("ci/perf.sh", &["counts", "perf"], false)]
+#[case::ci_quality_register("ci/quality-register.toml", &["counts", "perf"], false)]
 #[case::ci_linux("ci/linux.sh", &["linux"], false)]
 #[case::ci_visual("ci/visual/run.sh", &["visual"], false)]
 #[case::ci_container(
@@ -728,8 +732,8 @@ const TREE_ONLY: [&str; 6] = [
 fn gated_with_a_register(expires: &str) -> (Workspace, tempfile::TempDir, PathBuf) {
     let (workspace, folder, records) = gated_repository(&[]);
     workspace.write(
-        "TESTING.md",
-        crate::register::CLEAN_TESTING
+        "ci/quality-register.toml",
+        crate::register::CLEAN_MANIFEST
             .replace("2027-01-30", expires)
             .as_bytes(),
     );
@@ -1980,7 +1984,10 @@ const ISSUE: &str = "/repos/goodfetch/goodfetch/issues/1601";
 #[test]
 fn lint_reruns_on_the_same_tree_once_a_quarantined_tests_issue_is_closed() {
     let (workspace, _folder, records) = gated_repository(&[]);
-    workspace.write("TESTING.md", crate::register::CLEAN_TESTING.as_bytes());
+    workspace.write(
+        "ci/quality-register.toml",
+        crate::register::CLEAN_MANIFEST.as_bytes(),
+    );
     workspace.write(
         "quarantine.toml",
         b"[[test]]\nrunner = \"nextest\"\nid = \"goodfetch-engine tests::flaky\"\nissue = 1601\ndate = 2026-11-13\n",
@@ -2014,7 +2021,10 @@ fn lint_reruns_on_the_same_tree_once_a_quarantined_tests_issue_is_closed() {
 #[test]
 fn a_run_that_reruns_lint_reads_no_quarantined_tests_issue() {
     let (workspace, _folder, records) = gated_repository(&[]);
-    workspace.write("TESTING.md", crate::register::CLEAN_TESTING.as_bytes());
+    workspace.write(
+        "ci/quality-register.toml",
+        crate::register::CLEAN_MANIFEST.as_bytes(),
+    );
     workspace.write(
         "quarantine.toml",
         b"[[test]]\nrunner = \"nextest\"\nid = \"goodfetch-engine tests::flaky\"\nissue = 1601\ndate = 2026-11-13\n",
@@ -3411,20 +3421,23 @@ pub(crate) fn quick_merges_since_a_full_gate() -> (Workspace, tempfile::TempDir,
 /// older full gate on `main`.
 #[test]
 fn a_run_on_the_pull_requests_own_earlier_head_is_not_where_its_stress_run_starts() {
-    let (workspace, _folder, records, _full_gate) = quick_merges_since_a_full_gate();
+    let (workspace, _folder, records, full_gate) = quick_merges_since_a_full_gate();
     let first = plan(&workspace, &records);
     record_plan(&workspace, &records, &first, &["stress"]);
     workspace.write("docs/fix.md", b"# A fix\n");
     commit_all(&workspace, "Fix what the first gate found");
 
     let second = planned(&workspace, &records, "CI=", &[]);
+    let parsed = parse(&second);
 
-    assert_eq!(parse(&second).previous, first.head);
+    assert_eq!(parsed.previous, first.head);
     assert!(
         !second.stdout.contains("stress.base="),
         "cumulative stress.base walkback must be retired:\n{}",
         second.stdout
     );
+    assert_eq!(first.perf_base, full_gate);
+    assert_eq!(parsed.perf_base, full_gate);
 }
 
 /// Cumulative `stress.base` walkback is retired (spec #4186, #4205): an earlier

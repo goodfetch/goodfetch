@@ -8,7 +8,7 @@ use std::path::Path;
 
 use super::workspace::{Crate, Ecosystem, Model, Package, Workspace, is_visual_test};
 use super::{ChangedParts, RepoPath};
-use crate::register::document as register;
+use crate::register;
 use crate::{features, foxhound_side, kennel, perf, screenshots, tlc};
 
 /// A job of the pull-request tier that the selection may skip, by its job ID
@@ -591,10 +591,11 @@ pub(crate) fn select(workspace: &Workspace, paths: &[RepoPath], parts: &ChangedP
         .collect();
     // `xtask counts`, in the perf job, holds the counted rows to the
     // register's limits, so a changed register is counted at once; a
-    // change to another part of its file is not one to the register.
-    let register_moved = paths
-        .iter()
-        .any(|path| path.as_str() == register::FILE && parts.reaches(path, register::SECTION));
+    // change to another part of TESTING.md is not one to the register.
+    let register_moved = paths.iter().any(|path| {
+        path.as_str() == register::MANIFEST
+            || (path.as_str() == register::TESTING_FILE && parts.reaches(path, register::SECTION))
+    });
     if !bench_targets.is_empty() || register_moved {
         jobs.insert(Job::Perf);
     }

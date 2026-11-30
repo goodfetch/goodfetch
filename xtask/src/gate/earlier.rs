@@ -10,8 +10,9 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result};
 
-use super::plan::{GateRun, Head, Layer};
+use super::plan::{GateRun, Head, Layer, unit};
 use super::runs::{self, Key};
+use super::steps::Step;
 use crate::{git, output};
 
 /// The nearest run a plan reads, and the nearer records it passed over.
@@ -214,4 +215,62 @@ fn recorded_ancestors(root: &Path, records: &Path, tip: &str) -> Result<Vec<Stri
     }
     ancestors.sort();
     Ok(ancestors.into_iter().map(|(_, head)| head).collect())
+}
+/// What `xtask perf` compares its head with: the head of the last full/T3 gate
+/// whose `perf` step passed (so regressions merged through `quick` gates cannot
+/// slip past), or the change's base and why (amended ADR 0071, #4161).
+pub(super) enum PerfBase {
+    /// The nearest recorded ancestor of `base` whose `perf` step passed, when
+    /// newer `quick` merges landed on `base` since that checkpoint.
+    LastGreenPerf(String),
+    /// The change's base is the run's own head.
+    RunOnTheBase,
+    /// The change's base itself already has a green `perf` record.
+    BaseAlreadyGreen,
+    /// No recorded ancestor on `base`'s history has a green `perf` step.
+    NoPerfRecorded,
+}
+
+impl PerfBase {
+    /// The head that replaces the change's base for `xtask perf`, when walkback
+    /// reaches an earlier checkpoint.
+    pub(super) fn last_green_perf(&self) -> Option<&str> {
+        match self {
+            Self::LastGreenPerf(head) => Some(head),
+            Self::RunOnTheBase | Self::BaseAlreadyGreen | Self::NoPerfRecorded => None,
+        }
+    }
+}
+
+/// Walks back from `base` through signed gate records in `records` to find the
+/// nearest ancestor whose `perf` step passed (amended ADR 0071, #4161).
+pub(super) fn perf_base(
+    root: &Path,
+    records: &Path,
+    head: &str,
+    base: &str,
+    key: &Key,
+) -> Result<PerfBase> {
+    if head == base {
+        return Ok(PerfBase::RunOnTheBase);
+    }
+    let Some(last_green) = recorded_ancestors(root, records, base)?
+        .into_iter()
+        .find(|candidate| perf_passed(records, candidate, key))
+    else {
+        return Ok(PerfBase::NoPerfRecorded);
+    };
+    if last_green == base {
+        return Ok(PerfBase::BaseAlreadyGreen);
+    }
+    Ok(PerfBase::LastGreenPerf(last_green))
+}
+
+fn perf_passed(records: &Path, head: &str, key: &Key) -> bool {
+    let Ok(run) = runs::read(records, head, key) else {
+        return false;
+    };
+    run.units
+        .get(&unit(Step::Perf, None))
+        .is_some_and(|outcome| outcome.green)
 }

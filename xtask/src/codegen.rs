@@ -61,6 +61,7 @@ mod open_values;
 mod plugin_suites;
 mod projection;
 mod python;
+mod quality_register;
 mod refused;
 mod rust;
 mod settings_tree;
@@ -511,12 +512,19 @@ fn plan(
         deprecated_settings::generate(&catalog, &python_fields)?.into_bytes(),
     );
     helpers::add(&bundle, &mut files, &mut externals)?;
-    // The Release suite's skew jobs (ADR 0066).
-    files.insert(
-        compat::jobs::JOBS.to_owned(),
-        compat::jobs::jobs(root, &version)?.text()?,
-    );
+    // The Release suite's skew jobs (ADR 0066) and Quality register tables (ADR 0140).
+    files.extend(compat_and_register_files(root, &version)?);
     Ok(Plan { files, externals })
+}
+
+fn compat_and_register_files(root: &Path, version: &str) -> Result<[(String, Vec<u8>); 2]> {
+    Ok([
+        (
+            compat::jobs::JOBS.to_owned(),
+            compat::jobs::jobs(root, version)?.text()?,
+        ),
+        quality_register::generate(root)?,
+    ])
 }
 
 /// Collie's Rust client crate's files, then Foxhound's crate's own settings

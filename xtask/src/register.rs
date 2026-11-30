@@ -1,11 +1,11 @@
-//! `xtask register check`, in `just lint`: keeps TESTING.md's Quality register
-//! honest (ADR 0140). It reads the register's tables and ADR 0140's inventory,
-//! and fails on an enforced row whose command does not exist, an expired
-//! Exception, a path or a count of a Cost contract with no row, a row above
-//! its contract, and a difference from `xtask perf`'s ceilings. What it cannot
-//! read is a finding, so a reworded table never passes as an empty one.
-//! From [`NOTICE_DAYS`] before an Exception's expiry to that day, it notes
-//! the Exception, which fails nothing.
+//! `xtask register check`, in `just lint`: keeps `ci/quality-register.toml`
+//! (and `TESTING.md`'s generated Quality register) honest (ADR 0140). It reads
+//! the typed TOML manifest and ADR 0140's Shared-path inventory, and fails on
+//! an unreadable manifest, a forbidden competitive ratio row, an enforced row
+//! whose command does not exist, an expired Exception, a Shared path with no
+//! row, a row above its contract with no Exception, and a difference from
+//! `xtask perf`'s ceilings. From [`NOTICE_DAYS`] before an Exception's expiry
+//! to that day, it notes the Exception, which fails nothing.
 
 #![expect(
     clippy::disallowed_methods,
@@ -13,24 +13,27 @@
 )]
 
 mod commands;
-mod contract;
 mod coverage;
-pub(crate) mod document;
+pub(crate) mod manifest;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::LazyLock;
 
 use anyhow::{Context as _, Result};
 use clap::Subcommand;
 use jiff::civil::Date;
+use regex::Regex;
 
 use crate::check::{self, Finding};
 use crate::environment::Environment;
+use crate::markdown;
 use crate::perf;
 
-use contract::SharedPath;
-use document::Register;
+pub(crate) use manifest::{
+    FORBIDDEN_COMPETITIVE_ROWS, MANIFEST, QualityRegister, SECTION, TESTING_FILE, Tier,
+};
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
@@ -43,6 +46,9 @@ pub(crate) enum Command {
     /// Compares the coverage job's reports with the `coverage.project` row
     /// and keeps one issue on a fall (ADR 0072).
     Coverage(coverage::Arguments),
+    /// Regenerates `TESTING.md`'s Quality register tables from
+    /// `ci/quality-register.toml` (the Quality register subset of `xtask codegen`).
+    Render,
 }
 
 /// The folder holding ADR 0140, whose file name starts with `ADR_PREFIX`.
@@ -71,6 +77,15 @@ pub(crate) fn run(
     let today = match command {
         Command::Check { today } => today,
         Command::Coverage(arguments) => return coverage::run(arguments, environment),
+        Command::Render => {
+            let register = QualityRegister::read(&environment.root)?;
+            let testing_path = environment.root.join(TESTING_FILE);
+            let current = read(&testing_path)?;
+            let rendered = manifest::render_testing(&current, &register)?;
+            std::fs::write(&testing_path, rendered)
+                .with_context(|| format!("writing {}", testing_path.display()))?;
+            return Ok(ExitCode::SUCCESS);
+        }
     };
     let today = today.unwrap_or_else(|| {
         jiff::Timestamp::now()
@@ -84,15 +99,29 @@ pub(crate) fn run(
 
 fn checked(root: &Path, today: Date, xtask: &clap::Command) -> Result<Checked> {
     let mut findings = Vec::new();
-    let register = Register::read(&read(&root.join(document::FILE))?);
-    let inventory = contract::read(&read(&adr_file(root)?)?);
-    if register.is_none() {
-        findings.push(Finding::new(
-            UNREADABLE,
-            document::FILE,
-            "the Quality register's Enforced, Measured or Exceptions table is missing or empty",
-        ));
-    }
+    let manifest_text = read(&root.join(MANIFEST));
+    let register = match manifest_text {
+        Ok(text) => match QualityRegister::parse(&text) {
+            Ok(register) => Some(register),
+            Err(error) => {
+                findings.push(Finding::new(
+                    UNREADABLE,
+                    MANIFEST,
+                    format!("the Quality register manifest cannot be parsed: {error}"),
+                ));
+                None
+            }
+        },
+        Err(error) => {
+            findings.push(Finding::new(
+                UNREADABLE,
+                MANIFEST,
+                format!("the Quality register manifest is missing or unreadable: {error}"),
+            ));
+            None
+        }
+    };
+    let inventory = shared_path_ids(&read(&adr_file(root)?)?);
     if inventory.is_none() {
         findings.push(Finding::new(
             UNREADABLE,
@@ -107,6 +136,7 @@ fn checked(root: &Path, today: Date, xtask: &clap::Command) -> Result<Checked> {
         });
     };
     let justfile = read(&root.join("justfile"))?;
+    findings.extend(no_competitive_ratios(&register));
     findings.extend(enforced_commands(&register, root, &justfile, xtask));
     let Checked {
         findings: expired,
@@ -114,8 +144,9 @@ fn checked(root: &Path, today: Date, xtask: &clap::Command) -> Result<Checked> {
     } = exceptions(&register, today);
     findings.extend(expired);
     findings.extend(ceilings(&register));
+    findings.extend(figures_above_contract(&register));
     if let Some(paths) = inventory {
-        findings.extend(contracts(&register, &paths));
+        findings.extend(paths_covered(&register, &paths));
     }
     Ok(Checked { findings, notes })
 }
@@ -125,9 +156,7 @@ fn checked(root: &Path, today: Date, xtask: &clap::Command) -> Result<Checked> {
 /// while no Exception is past its expiry, the check's one verdict that moves
 /// with the day, or why not. A register that cannot be read does not hold.
 pub(crate) fn exceptions_hold(root: &Path, today: Date) -> Result<(), String> {
-    let text = read(&root.join(document::FILE)).map_err(|error| format!("{error:#}"))?;
-    let register = Register::read(&text)
-        .ok_or_else(|| format!("{}'s Quality register cannot be read", document::FILE))?;
+    let register = QualityRegister::read(root).map_err(|error| format!("{error:#}"))?;
     match exceptions(&register, today).findings.first() {
         None => Ok(()),
         Some(finding) => Err(format!("{}: {}", finding.subject, finding.message)),
@@ -151,62 +180,118 @@ fn adr_file(root: &Path) -> Result<PathBuf> {
         .with_context(|| format!("{} holds no {ADR_PREFIX}*", folder.display()))
 }
 
-fn enforced_commands(
-    register: &Register,
-    root: &Path,
-    justfile: &str,
-    xtask: &clap::Command,
-) -> Vec<Finding> {
-    register
-        .enforced
+/// Reads only the Shared-path IDs (`**F1**`, `**C1**`, …) from ADR 0140's
+/// `### The Shared paths` table, with no prose stemming or English parsing.
+fn shared_path_ids(adr_text: &str) -> Option<Vec<String>> {
+    static ID: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\*\*(\w+)\*\*").expect("invariant: a valid pattern"));
+    let section = markdown::section(adr_text.lines(), "### The Shared paths")?;
+    let table = markdown::first_table(&section)?;
+    let path_col = table.column("Path")?;
+    let ids: Option<Vec<String>> = table
+        .rows
         .iter()
-        .flat_map(|row| {
-            document::code_spans(row.cell("Checked by"))
-                .into_iter()
-                .filter(|command| !commands::exists(command, root, justfile, xtask))
-                .map(|command| {
-                    Finding::new(
-                        "command-missing",
-                        row.name(),
-                        format!(
-                            "`{command}` is no recipe of the justfile, command of xtask, file or text a recipe runs"
-                        ),
-                    )
-                })
+        .map(|row| {
+            let cell = row.cells.get(path_col)?;
+            Some(ID.captures(cell)?[1].to_owned())
+        })
+        .collect();
+    ids.filter(|list| !list.is_empty())
+}
+
+/// Rejects any competitive Spider/Playwright ratio row inside the internal
+/// Quality register (ADR 0140 amendment of 2026-11-30).
+fn no_competitive_ratios(register: &QualityRegister) -> Vec<Finding> {
+    register
+        .rows
+        .iter()
+        .filter(|row| {
+            FORBIDDEN_COMPETITIVE_ROWS.contains(&row.id.as_str())
+                || row.id.starts_with("foxhound.spider_")
+                || row.id == "collie.playwright_command_ratio"
+        })
+        .map(|row| {
+            Finding::new(
+                "competitive-ratio-in-register",
+                &row.id,
+                "competitive comparison ratios belong in the Layer 3 harness (ADR 0025), never in the internal Quality register (ADR 0140)",
+            )
         })
         .collect()
 }
 
+fn enforced_commands(
+    register: &QualityRegister,
+    root: &Path,
+    justfile: &str,
+    xtask: &clap::Command,
+) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for check in &register.enforced_checks {
+        for command in &check.checked_by {
+            if !commands::exists(command, root, justfile, xtask) {
+                findings.push(Finding::new(
+                    "command-missing",
+                    &check.dimension,
+                    format!(
+                        "`{command}` is no recipe of the justfile, command of xtask, file or text a recipe runs"
+                    ),
+                ));
+            }
+        }
+    }
+    for row in register
+        .rows
+        .iter()
+        .filter(|row| row.tier == Tier::Enforced)
+    {
+        for command in manifest::code_spans(row.checked_by_text()) {
+            if !commands::exists(command, root, justfile, xtask) {
+                findings.push(Finding::new(
+                    "command-missing",
+                    &row.id,
+                    format!(
+                        "`{command}` is no recipe of the justfile, command of xtask, file or text a recipe runs"
+                    ),
+                ));
+            }
+        }
+    }
+    findings
+}
+
 /// The Exceptions' findings, an unreadable or a passed expiry, and the notes
 /// of those that expire within [`NOTICE_DAYS`].
-fn exceptions(register: &Register, today: Date) -> Checked {
+fn exceptions(register: &QualityRegister, today: Date) -> Checked {
     let (mut findings, mut notes) = (Vec::new(), Vec::new());
-    for row in &register.exceptions {
-        let expires = row.cell("Expires");
+    for exception in &register.exceptions {
+        let expires = exception.expires.as_str();
         match expires.parse::<Date>() {
             Err(_) => findings.push(Finding::new(
                 UNREADABLE,
-                row.name(),
+                &exception.id,
                 format!("its expiry \"{expires}\" is no date"),
             )),
             Ok(date) if date < today => findings.push(Finding::new(
                 "exception-expired",
-                row.name(),
+                &exception.id,
                 format!("it expired on {date}: remove the gap, or ask the owner to extend it"),
             )),
             Ok(date) => {
                 let days = today
                     .until(date)
-                    .expect("invariant: two dates' difference in days never fails (jiff's `Date::until`)")
+                    .expect(
+                        "invariant: two dates' difference in days never fails (jiff's `Date::until`)",
+                    )
                     .get_days();
                 if days <= NOTICE_DAYS {
                     notes.push(Finding::new(
                         "exception-expires-soon",
-                        row.name(),
+                        &exception.id,
                         format!(
                             "expires on {date}, in {days} {}; removed by {}",
                             if days == 1 { "day" } else { "days" },
-                            row.cell("Removed by")
+                            exception.removed_by
                         ),
                     ));
                 }
@@ -216,134 +301,68 @@ fn exceptions(register: &Register, today: Date) -> Checked {
     Checked { findings, notes }
 }
 
-/// One row of a path, with what the contract check compares.
-struct Held<'a> {
-    row: &'a str,
-    stems: BTreeSet<String>,
-    cap: Option<u32>,
-}
-
-/// Each path's rows against its Cost contract. A count is held by the rows of
-/// its path whose Metric holds every word of the count; it is met when one of
-/// them allows no more than its cap, and a row allows no more than the largest
-/// cap among the counts it holds.
-fn contracts(register: &Register, paths: &[SharedPath]) -> Vec<Finding> {
-    let rows = register.rows();
-    let mut findings = Vec::new();
-    let mut above = figures_above_contract(register);
-    for path in paths {
-        let prefix = format!("{}.", path.id);
-        let own: Vec<Held<'_>> = rows
-            .iter()
-            .filter_map(|row| {
-                let counter = row.counter()?;
-                counter.starts_with(&prefix).then(|| Held {
-                    row: counter,
-                    stems: contract::stems(row.metric()),
-                    cap: document::cap(row.limit()),
-                })
-            })
-            .collect();
-        if own.is_empty() {
-            findings.push(Finding::new(
+/// Every Shared path in ADR 0140's inventory must have at least one row in the
+/// register.
+fn paths_covered(register: &QualityRegister, paths: &[String]) -> Vec<Finding> {
+    paths
+        .iter()
+        .filter(|path_id| !register.rows.iter().any(|row| row.path == **path_id))
+        .map(|path_id| {
+            Finding::new(
                 "path-without-row",
-                &path.id,
+                path_id,
                 "this path of ADR 0140 has no row in the register",
-            ));
-            continue;
-        }
-        let mut largest: BTreeMap<&str, u32> = BTreeMap::new();
-        for count in &path.counts {
-            let holders: Vec<&Held<'_>> = own
-                .iter()
-                .filter(|held| count.stems.is_subset(&held.stems))
-                .collect();
-            if holders.is_empty() {
-                findings.push(Finding::new(
-                    "count-without-row",
-                    format!("{}/{}", path.id, count.label),
-                    format!(
-                        "no row's Metric names this count of the Cost contract (at most {})",
-                        count.cap
-                    ),
-                ));
-            }
-            let capped: Vec<(&str, u32)> = holders
-                .iter()
-                .filter_map(|held| held.cap.map(|cap| (held.row, cap)))
-                .collect();
-            for (row, _) in &capped {
-                let entry = largest.entry(row).or_insert(count.cap);
-                *entry = (*entry).max(count.cap);
-            }
-            if capped.iter().all(|(_, cap)| *cap > count.cap) {
-                for (row, cap) in capped {
-                    above.entry(row).or_insert_with(|| {
-                        format!(
-                            "it allows {cap}, and ADR 0140 allows at most {} {}",
-                            count.cap, count.label
-                        )
-                    });
-                }
-            }
-        }
-        for held in &own {
-            if let (Some(cap), Some(allowed)) = (held.cap, largest.get(held.row))
-                && cap > *allowed
-            {
-                above.entry(held.row).or_insert_with(|| {
-                    format!("it allows {cap}, and ADR 0140's contract allows at most {allowed}")
-                });
-            }
-        }
-    }
-    findings.extend(
-        above
-            .into_iter()
-            .map(|(row, message)| Finding::new("row-above-contract", row, message)),
-    );
-    findings
+            )
+        })
+        .collect()
 }
 
-/// Each counted row, measured or enforced, whose Today figure is over its own
-/// Contract with no Exception naming it: a gap below the contract is an
-/// Exception (ADR 0140).
-fn figures_above_contract(register: &Register) -> BTreeMap<&str, String> {
+/// Each row whose Today figure is over its own `contract.max` with no
+/// Exception naming it: a gap above the contract is an Exception (ADR 0140).
+fn figures_above_contract(register: &QualityRegister) -> Vec<Finding> {
     let waived: BTreeSet<&str> = register
         .exceptions
         .iter()
-        .flat_map(|row| document::code_spans(row.cell("Rule")))
+        .flat_map(|ex| ex.rules.iter().map(String::as_str))
         .collect();
     register
-        .rows()
-        .into_iter()
+        .rows
+        .iter()
         .filter_map(|row| {
-            let counter = row.counter()?;
-            let cap = document::cap(row.limit())?;
-            let today = document::figure(row.cell("Today"))?;
-            (today > f64::from(cap) && !waived.contains(counter)).then(|| {
-                (
-                    counter,
-                    format!(
-                        "its figure {today} is over its contract's {cap}, and no Exception names it"
-                    ),
-                )
-            })
+            let cap = row.contract.max?;
+            let is_waived = waived.contains(row.id.as_str());
+            if is_waived {
+                return None;
+            }
+            let over = row
+                .today
+                .contract_checked_figures()
+                .into_iter()
+                .find(|figure| *figure > cap)?;
+            Some(Finding::new(
+                "row-above-contract",
+                &row.id,
+                format!(
+                    "its figure {} is over its contract's {}, and no Exception names it",
+                    manifest::format_number(over),
+                    manifest::format_number(cap),
+                ),
+            ))
         })
         .collect()
 }
 
 /// Each of `xtask perf`'s ceilings against the row of its benchmark, both
 /// ways: the register is the source of the numbers (ADR 0140).
-fn ceilings(register: &Register) -> Vec<Finding> {
+fn ceilings(register: &QualityRegister) -> Vec<Finding> {
     const DIFFERENCE: &str = "ceiling-difference";
     let limits: Vec<(&str, u64)> = perf::ceiling_limits().collect();
     let mut findings = Vec::new();
     for (subject, max) in &limits {
-        let row = register.measured.iter().find(|row| {
-            document::code_spans(row.cell("Benchmark"))
-                .iter()
-                .any(|span| names(subject, span))
+        let row = register.rows.iter().find(|row| {
+            row.benchmark
+                .as_deref()
+                .is_some_and(|span| names(subject, span))
         });
         let Some(row) = row else {
             findings.push(Finding::new(
@@ -353,29 +372,41 @@ fn ceilings(register: &Register) -> Vec<Finding> {
             ));
             continue;
         };
-        if document::cap(row.limit()).map(u64::from) != Some(*max) {
+        let row_max = row
+            .contract
+            .max
+            .filter(|v| v.is_finite() && *v >= 0.0 && v.fract().abs() < 1e-9)
+            .map(|v| {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "checked non-negative integral f64"
+                )]
+                let int = v.round() as u64;
+                int
+            });
+        if row_max != Some(*max) {
             findings.push(Finding::new(
                 DIFFERENCE,
                 *subject,
                 format!(
                     "`xtask perf` holds this ceiling at {max}, and {} says {}",
-                    row.name(),
-                    row.limit()
+                    row.id,
+                    row.contract.display()
                 ),
             ));
         }
     }
-    for row in &register.measured {
-        let unheld = document::code_spans(row.cell("Benchmark"))
-            .into_iter()
-            .any(|span| {
-                (span.starts_with("heap::") || span.starts_with("size-limit/"))
-                    && !limits.iter().any(|(subject, _)| names(subject, span))
-            });
+    for row in &register.rows {
+        let Some(span) = row.benchmark.as_deref() else {
+            continue;
+        };
+        let unheld = (span.starts_with("heap::") || span.starts_with("size-limit/"))
+            && !limits.iter().any(|(subject, _)| names(subject, span));
         if unheld {
             findings.push(Finding::new(
                 DIFFERENCE,
-                row.name(),
+                &row.id,
                 "its benchmark has no ceiling in `xtask perf`",
             ));
         }
@@ -383,7 +414,7 @@ fn ceilings(register: &Register) -> Vec<Finding> {
     findings
 }
 
-/// Whether `span`, a row's Benchmark, names the ceiling's `subject`: whole, or
+/// Whether `span`, a row's benchmark, names the ceiling's `subject`: whole, or
 /// its benchmark, the `/`-separated part that holds a `::` path. A crate or a
 /// scenario alone names no ceiling: several benchmarks share them.
 fn names(subject: &str, span: &str) -> bool {

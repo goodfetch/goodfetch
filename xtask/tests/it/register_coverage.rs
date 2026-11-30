@@ -1,8 +1,8 @@
-//! The weekly coverage job's comparison (ADR 0072; TESTING.md, Quality
-//! register): `xtask register coverage` adds up the job's three lcov reports,
-//! compares the project's line coverage with the `coverage.project` row within
-//! 0.5 %, and opens or updates one `needs-triage` issue when it falls, as
-//! `xtask budgets` does. It never fails a run over a figure.
+//! The weekly coverage job's comparison (ADR 0072; `ci/quality-register.toml`):
+//! `xtask register coverage` adds up the job's three lcov reports, compares
+//! the project's line coverage with the `coverage.project` row within 0.5 %,
+//! and opens or updates one `needs-triage` issue when it falls, as `xtask
+//! budgets` does. It never fails a run over a figure.
 
 use rstest::rstest;
 use serde_json::Value;
@@ -10,40 +10,59 @@ use serde_json::Value;
 use crate::github::{GitHub, Request};
 use crate::workspace::{Outcome, Workspace, finding};
 
-const TESTING: &str = "TESTING.md";
+const MANIFEST: &str = "ci/quality-register.toml";
 const ISSUES: &str = "/repos/goodfetch/goodfetch/issues";
 const NEEDS_TRIAGE: &str =
     "/repos/goodfetch/goodfetch/issues?labels=needs-triage&state=all&per_page=100&page=1";
 
-/// A register whose `coverage.project` row holds `today`.
-fn register(today: &str) -> String {
+/// A typed register manifest whose `coverage.project` row holds `today_toml`.
+fn register(today_toml: &str) -> String {
     format!(
-        "\
-# Testing
+        r##"version = 1
 
-## Quality register
+[[enforced_check]]
+dimension = "Rust lints"
+rule = "0 warnings"
+checked_by = ["cargo clippy"]
+runs_at = "merge gate"
 
-### Enforced
+[[exception]]
+id = "X1"
+rules = ["F1.parses"]
+path = "F1"
+reason = "a reason"
+owner = "The owner"
+expires = "2027-01-30"
+removed_by = "#1577"
 
-| Dimension | Rule | Checked by | Runs at |
-|---|---|---|---|
-| Rust lints | 0 warnings | `cargo clippy` | merge gate |
+[[row]]
+id = "F1.parses"
+path = "F1"
+family = "B1"
+unit = "pages"
+metric = "HTML parses per page"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = {{ max = 1 }}
+today = {{ not_run_yet = "#1583" }}
+tolerance = 0
 
-### Measured, not yet enforced
-
-| Row | Metric, per unit | Contract | Today | Benchmark | Direction |
-|---|---|---|---|---|---|
-| `F1.parses` | HTML parses per page | ≤ 1 | after #1583 | B1 | must not grow |
-| `coverage.project` | project line coverage | none: a ratchet | {today} | `just coverage all` | must not fall (0.5 %) |
-
-### Exceptions
-
-| ID | Rule | Path | Reason | Owner | Expires | Removed by |
-|---|---|---|---|---|---|---|
-| X1 | `F1.parses` | F1 | a reason | The owner | 2027-01-30 | #1577 |
-
-### Rules
-"
+[[row]]
+id = "coverage.project"
+path = "meta"
+family = "perf"
+unit = "percent"
+metric = "project line coverage"
+tier = "telemetry"
+runs_at = "perf"
+scaling = "marginal_slope"
+direction = "must_not_fall"
+contract = {{ text = "none: a ratchet" }}
+today = {today_toml}
+tolerance = 0.005
+benchmark = "just coverage all"
+"##
     )
 }
 
@@ -57,12 +76,12 @@ fn lcov(hit: u32, lines: u32) -> String {
     )
 }
 
-/// A workspace whose row holds `today` and whose three reports hold `hit` of
-/// `lines` lines between them, so a line counted in only one report changes
+/// A workspace whose row holds `today_toml` and whose three reports hold `hit`
+/// of `lines` lines between them, so a line counted in only one report changes
 /// the figure.
-fn workspace(today: &str, hit: u32, lines: u32) -> Workspace {
+fn workspace(today_toml: &str, hit: u32, lines: u32) -> Workspace {
     let workspace = Workspace::from_fixture("empty");
-    workspace.write(TESTING, register(today).as_bytes());
+    workspace.write(MANIFEST, register(today_toml).as_bytes());
     workspace.write(
         "target/coverage/rust/lcov.info",
         lcov(hit - 2, lines - 2).as_bytes(),
@@ -102,7 +121,7 @@ fn json_body(request: &Request) -> Value {
 
 #[test]
 fn a_figure_below_the_row_opens_one_needs_triage_issue() {
-    let workspace = workspace("80.00 %", 70, 100);
+    let workspace = workspace(r#"{ value = 80.00, note = "%" }"#, 70, 100);
     let github = github("[]");
 
     let outcome = coverage(&workspace, &github, &[]);
@@ -123,7 +142,7 @@ fn a_figure_below_the_row_opens_one_needs_triage_issue() {
 #[case::within_the_tolerance(797, false)]
 #[case::past_the_tolerance(795, true)]
 fn a_fall_counts_only_past_the_tolerance(#[case] hit: u32, #[case] opens: bool) {
-    let workspace = workspace("80.00 %", hit, 1000);
+    let workspace = workspace(r#"{ value = 80.00, note = "%" }"#, hit, 1000);
     let github = github("[]");
 
     let outcome = coverage(&workspace, &github, &[]);
@@ -134,7 +153,7 @@ fn a_fall_counts_only_past_the_tolerance(#[case] hit: u32, #[case] opens: bool) 
 
 #[test]
 fn a_figure_above_the_row_opens_nothing() {
-    let workspace = workspace("80.00 %", 90, 100);
+    let workspace = workspace(r#"{ value = 80.00, note = "%" }"#, 90, 100);
     let github = github("[]");
 
     let outcome = coverage(&workspace, &github, &[]);
@@ -146,7 +165,7 @@ fn a_figure_above_the_row_opens_nothing() {
 
 #[test]
 fn a_second_fall_updates_the_open_issue() {
-    let workspace = workspace("80.00 %", 70, 100);
+    let workspace = workspace(r#"{ value = 80.00, note = "%" }"#, 70, 100);
     let github = github(
         r#"[ { "number": 7, "state": "open", "closed_at": null, "pull_request": null,
                "body": "<!-- goodfetch-results: needs-triage coverage.project -->\nan older fall" } ]"#,
@@ -163,7 +182,7 @@ fn a_second_fall_updates_the_open_issue() {
 
 #[test]
 fn a_row_with_no_figure_opens_one_issue_with_the_first_figure_and_writes_nothing() {
-    let workspace = workspace("the next weekly coverage job", 70, 100);
+    let workspace = workspace(r#"{ note = "the next weekly coverage job" }"#, 70, 100);
     let github = github("[]");
 
     let outcome = coverage(&workspace, &github, &[]);
@@ -177,15 +196,30 @@ fn a_row_with_no_figure_opens_one_issue_with_the_first_figure_and_writes_nothing
     assert!(text.contains("70.00 %"), "{text}");
     assert!(text.contains("--write"), "{text}");
     assert_eq!(
-        workspace.read_text(TESTING),
-        register("the next weekly coverage job")
+        workspace.read_text(MANIFEST),
+        register(r#"{ note = "the next weekly coverage job" }"#)
     );
 }
 
 #[rstest]
-#[case::the_first_figure("the next weekly coverage job", 70, 100, "70.00 %")]
-#[case::a_rise("80.00 %", 90, 100, "90.00 %")]
-#[case::a_small_rise("80.00 %", 801, 1000, "80.10 %")]
+#[case::the_first_figure(
+    r#"{ note = "the next weekly coverage job" }"#,
+    70,
+    100,
+    r#"{ value = 70.00, note = "%" }"#
+)]
+#[case::a_rise(
+    r#"{ value = 80.00, note = "%" }"#,
+    90,
+    100,
+    r#"{ value = 90.00, note = "%" }"#
+)]
+#[case::a_small_rise(
+    r#"{ value = 80.00, note = "%" }"#,
+    801,
+    1000,
+    r#"{ value = 80.10, note = "%" }"#
+)]
 fn write_puts_the_figure_in_the_row_and_opens_nothing(
     #[case] today: &str,
     #[case] hit: u32,
@@ -199,26 +233,29 @@ fn write_puts_the_figure_in_the_row_and_opens_nothing(
 
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
     assert!(github.writes().is_empty(), "{}", outcome.stdout);
-    assert_eq!(workspace.read_text(TESTING), register(written));
+    assert_eq!(workspace.read_text(MANIFEST), register(written));
 }
 
 #[rstest]
 #[case::a_fall(70, 100, true)]
 #[case::a_fall_within_the_tolerance(797, 1000, false)]
 fn write_never_lowers_the_row(#[case] hit: u32, #[case] lines: u32, #[case] opens: bool) {
-    let workspace = workspace("80.00 %", hit, lines);
+    let workspace = workspace(r#"{ value = 80.00, note = "%" }"#, hit, lines);
     let github = github("[]");
 
     let outcome = coverage(&workspace, &github, &["--write"]);
 
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
     assert_eq!(!github.writes().is_empty(), opens, "{}", outcome.stdout);
-    assert_eq!(workspace.read_text(TESTING), register("80.00 %"));
+    assert_eq!(
+        workspace.read_text(MANIFEST),
+        register(r#"{ value = 80.00, note = "%" }"#)
+    );
 }
 
 #[test]
 fn a_written_figure_is_what_the_next_run_compares_with() {
-    let workspace = workspace("the next weekly coverage job", 70, 100);
+    let workspace = workspace(r#"{ note = "the next weekly coverage job" }"#, 70, 100);
     let github = github("[]");
     let written = coverage(&workspace, &github, &["--write"]);
     assert_eq!(written.code, 0, "{}", written.stderr);
@@ -234,7 +271,7 @@ fn a_written_figure_is_what_the_next_run_compares_with() {
 
 #[test]
 fn a_report_that_is_missing_fails_with_no_issue_and_no_figure() {
-    let workspace = workspace("80.00 %", 90, 100);
+    let workspace = workspace(r#"{ value = 80.00, note = "%" }"#, 90, 100);
     workspace.remove("target/coverage/python/lcov.info");
     let github = github("[]");
 
@@ -246,14 +283,17 @@ fn a_report_that_is_missing_fails_with_no_issue_and_no_figure() {
     );
     assert_eq!(outcome.code, 1, "{}", outcome.stderr);
     assert!(github.writes().is_empty(), "{}", outcome.stdout);
-    assert_eq!(workspace.read_text(TESTING), register("80.00 %"));
+    assert_eq!(
+        workspace.read_text(MANIFEST),
+        register(r#"{ value = 80.00, note = "%" }"#)
+    );
 }
 
 #[rstest]
 #[case::a_count_that_is_no_number("LF:many\n")]
 #[case::no_lines_at_all("TN:\n")]
 fn a_report_it_cannot_read_fails_with_no_issue(#[case] report: &str) {
-    let workspace = workspace("80.00 %", 90, 100);
+    let workspace = workspace(r#"{ value = 80.00, note = "%" }"#, 90, 100);
     workspace.write("target/coverage/vitest/lcov.info", report.as_bytes());
     let github = github("[]");
 
@@ -269,8 +309,8 @@ fn a_report_it_cannot_read_fails_with_no_issue(#[case] report: &str) {
 
 #[test]
 fn a_register_with_no_row_fails_with_no_issue() {
-    let workspace = workspace("80.00 %", 70, 100);
-    workspace.edit(TESTING, "`coverage.project`", "`coverage.other`");
+    let workspace = workspace(r#"{ value = 80.00, note = "%" }"#, 70, 100);
+    workspace.edit(MANIFEST, "\"coverage.project\"", "\"coverage.other\"");
     let github = github("[]");
 
     let outcome = coverage(&workspace, &github, &[]);
@@ -283,12 +323,15 @@ fn a_register_with_no_row_fails_with_no_issue() {
     assert!(github.writes().is_empty(), "{}", outcome.stdout);
 }
 
-/// The repository's own register, so a reworded row fails here rather than
+/// The repository's own register, so a reshaped row fails here rather than
 /// on the job's next run. Every line ran, so no recorded figure can be a fall.
 #[test]
 fn the_row_of_this_repository_can_be_read_and_written() {
-    let workspace = workspace("80.00 %", 100, 100);
-    workspace.write(TESTING, include_str!("../../../TESTING.md").as_bytes());
+    let workspace = workspace(r#"{ value = 80.00, note = "%" }"#, 100, 100);
+    workspace.write(
+        MANIFEST,
+        include_str!("../../../ci/quality-register.toml").as_bytes(),
+    );
     let github = github("[]");
 
     let outcome = coverage(&workspace, &github, &["--write"]);
@@ -296,9 +339,9 @@ fn the_row_of_this_repository_can_be_read_and_written() {
     assert_eq!(outcome.findings(), vec![], "{}", outcome.stdout);
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
     assert!(
-        workspace.read_text(TESTING).lines().any(
-            |line| line.starts_with("| `coverage.project` |") && line.contains("| 100.00 % |")
-        ),
+        workspace
+            .read_text(MANIFEST)
+            .contains(r#"today = { value = 100.00, note = "%" }"#),
         "{}",
         outcome.stdout
     );

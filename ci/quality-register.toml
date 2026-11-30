@@ -1,0 +1,2845 @@
+# Quality register (ADR 0140): single typed source of truth for internal
+# Shared-path invariants, counted work, performance ceilings, coverage ratchet,
+# enforced checks, and Exceptions.
+#
+# Never hand-edit the generated tables in TESTING.md; edit this file and run
+# `xtask codegen` (verified by `xtask codegen --check` and `xtask register check`).
+
+version = 1
+
+[[enforced_check]]
+dimension = "Rust lints and types"
+rule = "0 warnings"
+checked_by = ["cargo clippy --workspace --all-targets --all-features -- -D warnings", "just lint"]
+checked_by_display = "`cargo clippy --workspace --all-targets --all-features -- -D warnings` (`just lint`)"
+runs_at = "merge gate"
+
+[[enforced_check]]
+dimension = "Rust lints and types, the first-party crates the workspace excludes"
+rule = "0 warnings"
+checked_by = ["ci/clippy-excluded.sh", "just lint"]
+checked_by_display = "`ci/clippy-excluded.sh` (`just lint`)"
+runs_at = "merge gate"
+
+[[enforced_check]]
+dimension = "TypeScript types"
+rule = "0 errors"
+checked_by = ["pnpm exec tsc -p tsconfig.json", "pnpm -r --if-present run typecheck", "just lint"]
+checked_by_display = "`pnpm exec tsc -p tsconfig.json` and `pnpm -r --if-present run typecheck` (`just lint`)"
+runs_at = "merge gate"
+
+[[enforced_check]]
+dimension = "Python types"
+rule = "0 errors"
+checked_by = ["uv run pyright", "uv run mypy .", "just lint"]
+checked_by_display = "`uv run pyright` and `uv run mypy .`, both strict (`just lint`)"
+runs_at = "merge gate"
+
+[[enforced_check]]
+dimension = "TypeScript and Python lints"
+rule = "0 errors"
+checked_by = ["pnpm exec oxlint", "uv run ruff check .", "just lint"]
+checked_by_display = "`pnpm exec oxlint` and `uv run ruff check .` (`just lint`)"
+runs_at = "merge gate"
+
+[[enforced_check]]
+dimension = "Copied Rust code under `crates/`"
+rule = "0 copies of 15 lines and 100 tokens or more beyond those `ci/copies.json` lists, a list that only shrinks, each edit to it a recorded change ([Floor](#floor)); a deliberate copy is marked in the code ([`STYLE.md`](STYLE.md#lints-formatting-and-toolchain))"
+checked_by = ["ci/copies.sh", "just lint"]
+checked_by_display = "`ci/copies.sh` (`just lint`)"
+runs_at = "merge gate"
+
+[[enforced_check]]
+dimension = "Rust module structure"
+rule = "0 module cycles, tangles of a module and its child, struct fields used outside their owner and shallow modules beyond those `ci/deslop-please.allow` lists, a list that only shrinks, each edit to it a recorded change ([Floor](#floor)); deslop-please's caps on file length and folder width are not checked ([ADR 0126](docs/adr/0126-each-crate-declares-which-of-its-modules-may-import-which-each-module-names-one-concern-and-a-file-past-1000-lines-states-why.md)'s note of 2026-11-26)"
+checked_by = ["ci/deslop-please.sh", "just deslop-please"]
+checked_by_display = "`ci/deslop-please.sh` (`just deslop-please`)"
+runs_at = "implementer at a spec's end, before `code-review`; the full gate (`just merge <n> --full`), never the quick gate"
+
+[[enforced_check]]
+dimension = "Secrets in commits"
+rule = "0 findings"
+checked_by = ["just commit-leaks"]
+checked_by_display = "`just commit-leaks`"
+runs_at = "merge gate"
+
+[[enforced_check]]
+dimension = "Secret canaries' rule"
+rule = "catches every leaked artifact, passes the clean one"
+checked_by = ["ci/tool.sh gitleaks ci/canary-rule.sh", "just lint"]
+checked_by_display = "`ci/tool.sh gitleaks ci/canary-rule.sh` (`just lint`)"
+runs_at = "merge gate"
+
+[[enforced_check]]
+dimension = "Dependency advisories"
+rule = "0"
+checked_by = ["just audit"]
+checked_by_display = "`just audit`"
+runs_at = "merge gate"
+
+[[enforced_check]]
+dimension = "Dependency bans, licenses and sources"
+rule = "0"
+checked_by = ["cargo deny check … bans licenses sources", "ci/deny/products.sh", "just lint"]
+checked_by_display = "`cargo deny check … bans licenses sources` and `ci/deny/products.sh` (`just lint`)"
+runs_at = "merge gate"
+
+[[enforced_check]]
+dimension = "Workflow security"
+rule = "0 findings"
+checked_by = ["zizmor", "actionlint", "just lint"]
+checked_by_display = "`zizmor` and `actionlint` (`just lint`)"
+runs_at = "merge gate"
+
+[[enforced_check]]
+dimension = "Generated code"
+rule = "current"
+checked_by = ["xtask codegen --check", "just lint"]
+checked_by_display = "`xtask codegen --check` (`just lint`)"
+runs_at = "merge gate"
+
+[[enforced_check]]
+dimension = "Feature declarations"
+rule = "inventory current, every declaration known"
+checked_by = ["xtask features check", "just features-tests"]
+checked_by_display = "`xtask features check` (Quick) and `just features-tests` (Pre-merge), [Feature coverage](#feature-coverage)"
+runs_at = "merge gate"
+
+[[enforced_check]]
+dimension = "Quality register"
+rule = "no drift from ADR 0140 or `xtask perf`'s ceilings ([Rules](#rules))"
+checked_by = ["xtask register check", "just lint"]
+checked_by_display = "`xtask register check` (`just lint`)"
+runs_at = "merge gate"
+
+[[exception]]
+id = "X3"
+rules = ["F1.bytes_allocated"]
+path = "F1"
+reason = "234.45 bytes allocated per body byte against ADR 0134's 2"
+owner = "Jean-Baptiste Manillier"
+expires = "2027-01-30"
+removed_by = "#2289 names its ticket or the reason it stays; if it stays, as X1"
+
+[[exception]]
+id = "X12"
+rules = ["C4.provenance_entries"]
+path = "C4"
+reason = "a Consent prompt's outcome writes a Provenance entry of its own beside the built-in detector's (`consent.rs:604`). `C4.detection_reads` left X12 with #3239 at its Contract (`≤ 2`, Today `2`: the Consent prompt runner's start per document and `recovery`'s one composed read) and `C4.compilations` left X12 with #3240 at its Contract (`0`, Today `0`: Page check URL matchers compile once when their Session opens)"
+owner = "Jean-Baptiste Manillier"
+expires = "2027-01-30"
+removed_by = "no ticket: `C4.detection_reads` (#3239) and `C4.compilations` (#3240) reached their Contracts; a Consent prompt's outcome entry (ADR 0048) stays beside the built-in detector's until the owner chooses a changed Contract at #1932 or at the notice 21 days before the date, as for X1"
+
+[[exception]]
+id = "X20"
+rules = ["ADR 0071's +5 % comparison and ADR 0134's ceilings"]
+path = "all"
+reason = "`GATING` is `Informational` (ADR 0134): a waiver, which ends at #1933's merge or on this date, whichever comes first (extended by the owner on 2026-11-10, grilling of G-09, Qc: #1577's pull request merged on 2026-11-07 and the ceilings wait for #1932)"
+owner = "Jean-Baptiste Manillier"
+expires = "2027-01-30"
+removed_by = "#1933"
+
+[[exception]]
+id = "X40"
+rules = ["drift.reference"]
+path = "F2"
+reason = "two figures of `goodfetch-frontier`'s enqueue bench sit over 1.10 times the pinned reference `5d900125e`, measured on #3326's head `29485a1b6`: `frontier::enqueue/hundred_thousand_urls` 765474 global-maximum bytes (reference 659708) and 471291982 total bytes (391467115). The eight admission and staging figures measured with them came back within 1.10 on #3326's full gate of 2026-11-24, and their entries left. Each is held to its measured figure by an `[[accepted]]` entry in `ci/perf-reference.toml`; the coordinator's decision of 2026-11-23 under the register's rule of 2026-11-21"
+owner = "Jean-Baptiste Manillier"
+expires = "2027-01-30"
+removed_by = "#3488"
+
+[[exception]]
+id = "X41"
+rules = ["E1.instructions", "E1.bytes_allocated"]
+path = "E1"
+reason = "stdio cells `default` and `log_off` of B3 read over their limits under Callgrind/DHAT (`E1.instructions` 15264.2 / 15261.74 vs 14950.05; `E1.bytes_allocated` 2189.88 vs 2092.41); dedicated `E1.*.websocket` rows now hold WebSocket ceilings separately (#3629)"
+owner = "Jean-Baptiste Manillier"
+expires = "2027-01-30"
+removed_by = "#3628"
+
+[[row]]
+id = "F1.parses"
+path = "F1"
+family = ["B1", "B4"]
+unit = "pages"
+metric = "HTML parses per page"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "≤ 1 (0 streaming)" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F1.selector_compilations"
+path = "F1"
+family = "B1"
+unit = "pages"
+metric = "selector compilations per page, an `XPath` locator's parse among them (issue 2713)"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0 per added page (marginal slope; startup compile tracked on F1.selector_compilations.startup)" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F1.selector_compilations.startup"
+path = "F1"
+family = "B1"
+unit = "engines"
+metric = "one-time handler/XPath selector compilations per engine startup (affine intercept a)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "per_engine"
+contract = { max = 1, text = "≤ 1 per engine (handler/XPath first-use compile)" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F1.readability_runs"
+path = "F1"
+family = "B1"
+unit = "pages"
+metric = "readability runs per page"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "≤ 1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F1.file_opens"
+path = "F1"
+family = "B1"
+unit = "pages"
+metric = "files opened per page"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F1.locale_form_builds"
+path = "F1"
+family = "B1"
+unit = "pages"
+metric = "locale-form builds per page"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F1.plugin_serializations"
+path = "F1"
+family = "B1"
+unit = "pages"
+metric = "serializations per page for a chosen Extractor Plugin (0 when none is)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "≤ 1" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F1.plugin_answer_parses"
+path = "F1"
+family = "B1"
+unit = "pages"
+metric = "parses of an Extractor Plugin's answer per page (0 when none is chosen)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "≤ 1" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F1.tree_copies"
+path = "F1"
+family = ["B1", "B4"]
+unit = "pages"
+metric = "copies of the page's tree per page, for a reader after a step that consumes it"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "≤ 1 (2 in B4's `single_attempt` cell, whose one main-content attempt reads the cleaned tree in place; the owner, 2026-11-16, #2639's option A)" }
+today = { by_family = { B1 = 1, B4 = 1 }, by_cell = { "B4/single_attempt" = 2 } }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F1.share_readability_runs"
+path = "F1"
+family = "B1"
+unit = "pages"
+metric = "readability runs per page for ADR 0047's share (1 only under `extraction.removal_share: exact`)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F1.block_classifications"
+path = "F1"
+family = "B1"
+unit = "pages"
+metric = "documents read by the Block classification rules per page (0 with `fetch.block_classification` off)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "≤ 1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F1.rule_list_builds"
+path = "F1"
+family = "B4"
+unit = "pages"
+metric = "cosmetic rule-list builds per page whose Clean-up rules run (0 with every Filter list off)"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "per_run"
+contract = { text = "at most one per host the cache misses: on B4's one-host cells, 1 for the crawl (#2186)" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F1.rule_tests"
+path = "F1"
+family = "B4"
+unit = "pages"
+metric = "clean-up rule tests per page: each CSS rule an element is matched against, and each procedural rule run"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { text = "the figure of spec #2164's tuned run" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F1.analysis_handoffs"
+path = "F1"
+family = ["B1", "B4"]
+unit = "pages"
+metric = "hand-offs to the analysis pool per page"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { text = "at most 1, and 0 when no reader needs a tree (#2189)" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F2.transactions"
+path = "F2"
+family = "B1"
+unit = "attempts"
+metric = "run-file transactions per attempt (`full`, `fast`)"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 2, text = "≤ 2 per added attempt (marginal slope; fixed Run transactions on F2.transactions.run)" }
+today = { value = 1.616 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F2.transactions.run"
+path = "F2"
+family = "B1"
+unit = "runs"
+metric = "fixed run-file transactions per Run (start, seeds keying, intake close, stop; affine intercept a)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "per_run"
+contract = { max = 6, text = "≤ 6 per Run" }
+today = { value = 4 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F2.syncs"
+path = "F2"
+family = "B1"
+unit = "attempts"
+metric = "syncs per attempt at `full`"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "≤ 1 per added attempt at full (marginal slope; fixed Run syncs on F2.syncs.run)" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F2.syncs.run"
+path = "F2"
+family = "B1"
+unit = "runs"
+metric = "fixed syncs per Run (run file, audit log, and Run index open/stop; affine intercept a)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "per_run"
+contract = { max = 18, text = "≤ 18 per Run" }
+today = { value = 18 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F2.prepares"
+path = "F2"
+family = "B1"
+unit = "added_pages"
+metric = "statement preparations per page added"
+tier = "enforced"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "F2.writer_reads"
+path = "F2"
+family = "B1"
+unit = "pages"
+metric = "reads through the writer per page"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F2.page_waits"
+path = "F2"
+family = "B1"
+unit = "batched_pages"
+metric = "a page's waits on the run file's writer per page at `batch` and `off`: a lease, an admission or a settled outcome its task or the delivery loop awaits"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F2.page_waits.full"
+path = "F2"
+family = "B1"
+unit = "full_pages"
+metric = "a page's waits on the run file's writer per page at `full`"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 2, text = "≤ 2" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F2.batches"
+path = "F2"
+family = "B1"
+unit = "runs"
+metric = "batches sealed early per Run, before their pages or their interval, beyond those of the calls no page makes again (0 at the per-attempt levels, where each write is its own batch)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "per_run"
+contract = { max = 2, text = "≤ 2" }
+today = { value = 2 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F2.evidence_reads"
+path = "F2"
+family = "B1"
+unit = "pages"
+metric = "rows of the evidence the Frontier's learning reads per page (0 on a site whose URLs have no query, and with `frontier.learning` off)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { text = "no cap (ratchet)" }
+today = { value = 0.429 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F2.admission_evidence"
+path = "F2"
+family = "B1"
+unit = "pages"
+metric = "rows of the evidence the Frontier's admissions read and write per page: offsets, cursor links and the path patterns' streaks (0 with `frontier.learning` off)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { text = "no cap (ratchet)" }
+today = { value = 0.924 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F2.page_learning"
+path = "F2"
+family = "B1"
+unit = "pages"
+metric = "lessons the Frontier learns per page on a page's path, a fetched page's, a redirect's or an admitted URL's, outside the end of a batch the run file's writer commits, which teaches what the pages and admissions noted (#2169)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F2.learning_off_evidence"
+path = "F2"
+family = "B1"
+unit = "learning_off_pages"
+metric = "rows of learning's evidence read and written per page with `frontier.learning` off, on a site whose URLs carry a query"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F2.configuration_reads"
+path = "F2"
+family = "B1"
+unit = "runs"
+metric = "configuration reads per Run"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "per_run"
+contract = { max = 1, text = "1 per Run (engine startup snapshot tracked on F2.configuration_reads.engine)" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F2.configuration_reads.engine"
+path = "F2"
+family = "B1"
+unit = "engines"
+metric = "one-time settings snapshot read per engine startup (affine intercept a)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "per_engine"
+contract = { max = 1, text = "1 per engine" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F2.prunes"
+path = "F2"
+family = "B1"
+unit = "attempts"
+metric = "prune passes per attempt"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F3.invariant_reads"
+path = "F3"
+family = "B1"
+unit = "links_batches"
+metric = "reads of the Scope, Payload rules or Fragments per links batch"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F3.invariant_reads.hop"
+path = "F3"
+family = "B1"
+unit = "hops"
+metric = "reads of the Scope, Payload rules or Fragments per redirect hop"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F3.invariant_reads.sitemap"
+path = "F3"
+family = "B1"
+unit = "sitemaps"
+metric = "reads of the Scope, Payload rules or Fragments per sitemap read"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F3.compilations"
+path = "F3"
+family = "B1"
+unit = "links_batches"
+metric = "glob and regex compilations and validator builds per links batch"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F3.compilations.hop"
+path = "F3"
+family = "B1"
+unit = "hops"
+metric = "glob and regex compilations and validator builds per redirect hop"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F3.compilations.sitemap"
+path = "F3"
+family = "B1"
+unit = "sitemaps"
+metric = "glob and regex compilations and validator builds per sitemap read"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F3.compilations.payload"
+path = "F3"
+family = "B1"
+unit = "payloads"
+metric = "glob and regex compilations and validator builds per URL with a payload"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F3.prepares"
+path = "F3"
+family = "B1"
+unit = "links_batches"
+metric = "statement preparations per links batch"
+tier = "enforced"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "F3.prepares.hop"
+path = "F3"
+family = "B1"
+unit = "hops"
+metric = "statement preparations per redirect hop"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "F3.prepares.sitemap"
+path = "F3"
+family = "B1"
+unit = "sitemaps"
+metric = "statement preparations per sitemap read"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "F3.transactions"
+path = "F3"
+family = "B1"
+unit = "links_batches"
+metric = "transactions of its own per links batch"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F3.transactions.hop"
+path = "F3"
+family = "B1"
+unit = "hops"
+metric = "transactions of its own per redirect hop"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F3.transactions.sitemap"
+path = "F3"
+family = "B1"
+unit = "sitemaps"
+metric = "transactions of its own per sitemap read"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F3.payload_serializations"
+path = "F3"
+family = "B1"
+unit = "payloads"
+metric = "serializations per URL with a payload"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F3.validations"
+path = "F3"
+family = "B1"
+unit = "payloads"
+metric = "validations per URL with a payload under a schema"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F3.actor_round_trips"
+path = "F3"
+family = "B1"
+unit = "attempts_ended"
+metric = "messages a page's task sends the actor that owns the crawl's Run state per attempt that ended (a page's or a sitemap's: the unit `attempts_ended`), on a Run with no before-request Hook"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "≤ 1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F3.second_copy_round_trips"
+path = "F3"
+family = "B1"
+unit = "second_copies"
+metric = "messages a second copy of a request its Run admitted (a hedge, a tier race, a handler's navigation to another domain key) sends the task that holds its Run's Politeness (its admission, since #2171) to take its Permit, per second copy (the unit `second_copies`, in the cell `document_tier_handler_beside`, whose handler navigates each page to a second host on a Run that keeps its Politeness to itself; 0 in every cell that sends none)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "≤ 1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F3.politeness_read_round_trips"
+path = "F3"
+family = "B1"
+unit = "attempts_ended"
+metric = "messages whose answer a crawl's task waits for from the task that holds its Run's own Politeness, held in memory (#2171, the owner's option A of 2026-11-17), per attempt that ended (the unit `attempts_ended`): a paced key's start at its send, a handler's navigation's last start of another key, a paced key's start after its robots.txt, a proxy's Permit; taking a robots.txt copy counts on `E6.robots_reads`, a second copy's take on `F3.second_copy_round_trips`, and a one-way note on none (0 on the Politeness file, so in every cell but `politeness_sharing_run` and `document_tier_handler_beside`)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 2, text = "≤ 2" }
+today = { value = 2 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F3.hop_round_trips"
+path = "F3"
+family = "B1"
+unit = "hops"
+metric = "messages a page's task sends the actor that owns the crawl's Run state per redirect hop, to have the hop checked against the visited set"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "≤ 1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F3.hop_round_trips.end"
+path = "F3"
+family = "B1"
+unit = "chains"
+metric = "messages a page's task sends that actor per redirected chain that ended on its document (the unit `chains`), to have its final URL recorded as visited"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "≤ 1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F3.in_flight_serializations"
+path = "F3"
+family = "B1"
+unit = "attempts_ended"
+metric = "serializations of the requests in flight per attempt that ended (the unit `attempts_ended`), on a Run whose progress no reader takes a value of"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F3.lease_reads"
+path = "F3"
+family = "B1"
+unit = "batched_leases"
+metric = "read transactions on the run file per lease, a page's or a sitemap's (the unit `batched_leases`), at the levels that batch attempts, within the memory budget (#2169)"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F3.lease_reads.spilled"
+path = "F3"
+family = "B1"
+unit = "spilled_leases"
+metric = "read transactions on the run file per lease, a page's or a sitemap's (the unit `spilled_leases`), at the levels that batch attempts, past the memory budget: at `run_state.memory.budget: 0`, from the first page (#2169)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "≤ 1" }
+today = { value = 0.353 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F3.state_reads"
+path = "F3"
+family = "B1"
+unit = "held_links_batches"
+metric = "reads of the Frontier's state from the run file per links batch (the unit `held_links_batches`): the Scope's seeds, the learned rules and identities, the visited set, the Bounds' counts and the trap marks an admission asks for, at the levels that batch attempts, within the memory budget, once the crawl opened (#2169)"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F3.revisits_due_window_reads"
+path = "F3"
+family = "B1"
+unit = "revisits"
+metric = "bounded due-window fills on the `revisits` table per revisit (the unit `revisits`): at most one reader fill per queue fill past the memory budget, 0 within it and 0 with `crawl.continuous.enabled` off (#1839)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "≤ 1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F3.counted_work_constructions"
+path = "F3"
+family = "B1"
+unit = "added_pages"
+metric = "`CountedWork` values built per page added"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "F4.declaration_reads"
+path = "F4"
+family = "B1"
+unit = "records"
+metric = "Dataset declaration reads per Record"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F4.validator_builds"
+path = "F4"
+family = "B1"
+unit = "records"
+metric = "validator builds per Record"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F4.validations"
+path = "F4"
+family = "B1"
+unit = "records"
+metric = "validations per Record, and per Record a Hook changed"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "≤ 1, and 1 more" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F4.serializations"
+path = "F4"
+family = "B1"
+unit = "records"
+metric = "serializations per Record"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F4.deep_copies"
+path = "F4"
+family = "B1"
+unit = "records"
+metric = "deep copies of a Record's data"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F4.constant_lookups"
+path = "F4"
+family = "B1"
+unit = "records"
+metric = "lookups of a value constant for the Run, per Record"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F4.transactions"
+path = "F4"
+family = "B1"
+unit = "records"
+metric = "transactions of its own per Record"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C1.encodes"
+path = "C1"
+family = "B2"
+unit = "commands"
+metric = "encodes per CDP command"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C1.sends"
+path = "C1"
+family = "B2"
+unit = "commands"
+metric = "sends per CDP command"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C1.file_opens"
+path = "C1"
+family = "B2"
+unit = "commands"
+metric = "directories created and files opened per CDP command"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C1.log_sends_off"
+path = "C1"
+family = "B2"
+unit = "commands"
+metric = "sends to the CDP command log's writer per command, log off"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C1.event_visits"
+path = "C1"
+family = "B2"
+unit = "events"
+metric = "readers the connection's driver visits per event the browser sent, at most the readers of the event's session: a Page reads its sessions' events through its one reader, whatever reads them in the Page (#2265), so each event visits one, in every cell, a Route's and a `page.on` listener's included"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C1.pending_orphans"
+path = "C1"
+family = "B2"
+unit = "commands"
+metric = "commands still in the connection's pending map at its end whose caller had gone, per command"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C1.event_decodes"
+path = "C1"
+family = "B2"
+unit = "events"
+metric = "decodes of an event's params per event the browser sent: the connection's driver reads only the envelope that routes a message, and an event's first reader decodes its params once, from the message's bytes, for all its readers"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C1.decodes"
+path = "C1"
+family = "B2"
+unit = "commands"
+metric = "decodes of a CDP command's answer per command: the connection's driver reads only the envelope that routes a message, and the command's caller decodes its answer once, from the message's bytes, straight into its typed returns"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C1.page_events_no_listener"
+path = "C1"
+family = "B2"
+unit = "no_listener_pages"
+metric = "page events built and encoded per page with no `page.on` listener armed (#2374)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C2.commands"
+path = "C2"
+family = "B2"
+unit = "reads"
+metric = "CDP commands per page read"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C2.world_creations"
+path = "C2"
+family = "B2"
+unit = "reads"
+metric = "`Page.createIsolatedWorld` per page read, past a document's first"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C2.document_worlds"
+path = "C2"
+family = "B2"
+unit = "documents"
+metric = "`Page.createIsolatedWorld` per document and frame read"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "≤ 1" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C2.serialization_commands"
+path = "C2"
+family = "B2"
+unit = "serializations"
+metric = "CDP commands per serialization of a page for its formats (`DOM.getDocument`, `DOM.getOuterHTML`)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 2, text = "2" }
+today = { value = 2 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C2.read_commands"
+path = "C2"
+family = "B2"
+unit = "field_reads"
+metric = "CDP commands per `page.read`, at one field and at twenty (ADR 0147)"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C2.owner_round_trips"
+path = "C2"
+family = "B2"
+unit = "reads"
+metric = "asks to its Page's owner per engine read in a frame (ADR 0146): one per read, a wait asking once for all its checks, while a navigation's own reads ask none"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C3.script_sends"
+path = "C3"
+family = "B2"
+unit = "checks"
+metric = "sends of `check.js`'s source per check"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C3.check_commands"
+path = "C3"
+family = "B2"
+unit = "checks"
+metric = "CDP commands (`Runtime.callFunctionOn`) per check"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C3.commands"
+path = "C3"
+family = "B2"
+unit = "attempts"
+metric = "CDP commands per attempt, per action kind, human-like input and typing as their own"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { text = "no cap yet (ADR 0140, open question 2)" }
+today = { by_kind = { click = 5, fill = 2, press = 4 }, note = "a scroll collection's scroll, human-like input and typing not run yet (#807, #1018, #1022)" }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C3.owner_round_trips"
+path = "C3"
+family = "B2"
+unit = "attempts"
+metric = "asks to its Page's owner per action attempt, over every kind's attempts (ADR 0146): its turn in the Gesture order"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C4.detection_reads"
+path = "C4"
+family = "B2"
+unit = "navigations"
+metric = "detection reads per navigation"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 2, text = "≤ 2" }
+today = { value = 2 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C4.compilations"
+path = "C4"
+family = "B2"
+unit = "navigations"
+metric = "glob and regex compilations per navigation"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C4.script_compilations"
+path = "C4"
+family = "B2"
+unit = "navigations"
+metric = "script compilations per navigation"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C4.provenance_entries"
+path = "C4"
+family = "B2"
+unit = "navigations"
+metric = "Provenance entries per navigation"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { value = 1.334 }
+tolerance = 0
+exception = "X12"
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C5.fetch_messages_no_rule"
+path = "C5"
+family = "B2"
+unit = "requests"
+metric = "`Fetch` messages per request with no route, Filter list, placeholder or gate, in a Session whose egress the relay enforces"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C5.spawns"
+path = "C5"
+family = "B2"
+unit = "pauses"
+metric = "tasks spawned per paused request or response whose verdict needs no wait (a route's handler, the navigation gate or a Permit's wait gets a task of its own, #2269)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C5.file_opens"
+path = "C5"
+family = "B2"
+unit = "refusals"
+metric = "files opened per refused request"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C5.matches"
+path = "C5"
+family = "B2"
+unit = "pauses"
+metric = "Filter-list matches per paused request (one judgment across the Session's enabled Filter-list engines; #1895)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { value = 0.667 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C5.answers"
+path = "C5"
+family = "B2"
+unit = "pauses"
+metric = "CDP answers per paused request (a recorded response: at most 2)"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C5.compilations"
+path = "C5"
+family = "B2"
+unit = "pauses"
+metric = "compilations per paused request"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C5.entries"
+path = "C5"
+family = "B2"
+unit = "refusals"
+metric = "entries sent to the Run-trace writer per refused request"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C7.pool_walks"
+path = "C7"
+family = "B2"
+unit = "pages_opened"
+metric = "memory walks per page opened in the browser pool (ADR 0143; was `E4.pool_walks`)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C7.opening_commands"
+path = "C7"
+family = "B2"
+unit = "pages_opened"
+metric = "CDP commands awaited in turn per page target created, before the page is ready (owner, 2026-11-10, G-05 Q9); sending them together is #2183's write-up's (#2254 Q7)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { text = "no cap (ratchet)" }
+today = { value = 13 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C7.contexts_created"
+path = "C7"
+family = "B2"
+unit = "sessions_opened"
+metric = "browser contexts created per Session opened in the browser pool (ADR 0143); a Borrowed browser's Session makes none"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "per_run"
+contract = { max = 1, text = "≤ 1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C7.page_tasks"
+path = "C7"
+family = "B2"
+unit = "pages_opened"
+metric = "tasks and actors a page's opening starts itself per page opened, its Page's owner among them (ADR 0146); those they start in turn are theirs; its figure follows the settings (9 with the Filter lists off, 8 with Consent handling off)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { text = "no cap (ratchet)" }
+today = { value = 11 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C7.runner_registrations"
+path = "C7"
+family = "B2"
+unit = "pages_opened"
+metric = "Consent prompt runner registrations per page target created (0 with `consent.handling: off`, never re-registered on Spare-page reuse; ADR 0143)"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C7.release_commands"
+path = "C7"
+family = "B2"
+unit = "pages_released"
+metric = "CDP commands per page released back to its Session as a Spare page (0 under `live`, 1 under `spare_page: blank`, plus 1 per armed init script or `Runtime.disable` on the page and attached out-of-process frames; ADR 0143)"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0 (1 under `spare_page: blank`)" }
+today = { by_family = { B2 = 0 }, by_cell = { "B2/pool_spare_blank" = 1 } }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C7.relay_auth_pages"
+path = "C7"
+family = "B2"
+unit = "sessions_opened"
+metric = "relay-authentication priming pages opened per Session opened (1 when a clean relayed Session skips `Fetch.enable`, 0 elsewhere; #1895)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "per_run"
+contract = { max = 1, text = "≤ 1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C7.cache_digests"
+path = "C7"
+family = "B2"
+unit = "launches"
+metric = "Browser cache full content digests per browser launch (0 with a matching digest record under `browser_cache.verify: changed`; #2180)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "per_run"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E1.deep_copies"
+path = "E1"
+family = "B3"
+unit = "incoming_messages"
+metric = "deep copies per incoming message"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E1.encodes"
+path = "E1"
+family = "B3"
+unit = "answers_and_events"
+metric = "encodes per answer or event"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E1.decodes"
+path = "E1"
+family = "B3"
+unit = "requests"
+metric = "decodes of its params per request, straight into typed params"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E1.store_reads"
+path = "E1"
+family = "B3"
+unit = "incoming_messages"
+metric = "store reads per incoming message: who a Connection is is read from memory (ADR 0149)"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E1.instructions"
+path = "E1"
+family = "B3"
+unit = "messages"
+metric = "instructions per dispatched message, small params"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { text = "1.10 × the figure after #1577 (ADR 0134)" }
+today = { by_family = { B3 = 14950.05 }, by_cell = { "B3/default" = 15264.2, "B3/log_off" = 15261.74 }, note = "stdio cells; default and log_off parts temporary under X41" }
+tolerance = 0.005
+exception = "X41"
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "E1.instructions_large"
+path = "E1"
+family = "B3"
+unit = "messages"
+metric = "instructions per dispatched message, large params and a Plugin's messages"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { text = "1.10 × the figure after #1577 (ADR 0134)" }
+today = { value = 1053425.29 }
+tolerance = 0.005
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "E1.allocations"
+path = "E1"
+family = "B3"
+unit = "messages"
+metric = "allocations per dispatched message, small params"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { text = "1.10 × the figure after #1577 (ADR 0134)" }
+today = { value = 9.47 }
+tolerance = 0.005
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "E1.allocations_large"
+path = "E1"
+family = "B3"
+unit = "messages"
+metric = "allocations per dispatched message, large params and a Plugin's messages"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { text = "1.10 × the figure after #1577 (ADR 0134)" }
+today = { value = 25.13 }
+tolerance = 0.005
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "E1.bytes_allocated"
+path = "E1"
+family = "B3"
+unit = "messages"
+metric = "bytes allocated per dispatched message, small params"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { text = "1.10 × the figure after #1577 (ADR 0134)" }
+today = { by_family = { B3 = 2092.41 }, by_cell = { "B3/default" = 2189.88, "B3/log_off" = 2189.88 }, note = "stdio cells; default and log_off parts temporary under X41" }
+tolerance = 0.005
+exception = "X41"
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "E1.bytes_allocated_large"
+path = "E1"
+family = "B3"
+unit = "messages"
+metric = "bytes allocated per dispatched message, large params and a Plugin's messages"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { text = "1.10 × the figure after #1577 (ADR 0134)" }
+today = { value = 449037.13 }
+tolerance = 0.005
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "E1.instructions.websocket"
+path = "E1"
+family = "B3"
+unit = "messages"
+metric = "instructions per dispatched message over WebSocket, small params (#3629)"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { text = "1.10 × the WebSocket figure (#3629, ADR 0134)" }
+today = { value = 24191.48 }
+tolerance = 0.005
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "E1.instructions_large.websocket"
+path = "E1"
+family = "B3"
+unit = "messages"
+metric = "instructions per dispatched message over WebSocket, large params (#3629)"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { text = "1.10 × the WebSocket figure (#3629, ADR 0134)" }
+today = { value = 1588903.04 }
+tolerance = 0.005
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "E1.allocations.websocket"
+path = "E1"
+family = "B3"
+unit = "messages"
+metric = "allocations per dispatched message over WebSocket, small params (#3629)"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { text = "1.10 × the WebSocket figure (#3629, ADR 0134)" }
+today = { value = 11.34 }
+tolerance = 0.005
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "E1.allocations_large.websocket"
+path = "E1"
+family = "B3"
+unit = "messages"
+metric = "allocations per dispatched message over WebSocket, large params (#3629)"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { text = "1.10 × the WebSocket figure (#3629, ADR 0134)" }
+today = { value = 25.13 }
+tolerance = 0.005
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "E1.bytes_allocated.websocket"
+path = "E1"
+family = "B3"
+unit = "messages"
+metric = "bytes allocated per dispatched message over WebSocket, small params (#3629)"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { text = "1.10 × the WebSocket figure (#3629, ADR 0134)" }
+today = { value = 2337.88 }
+tolerance = 0.005
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "E1.bytes_allocated_large.websocket"
+path = "E1"
+family = "B3"
+unit = "messages"
+metric = "bytes allocated per dispatched message over WebSocket, large params (#3629)"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { text = "1.10 × the WebSocket figure (#3629, ADR 0134)" }
+today = { value = 449037.13 }
+tolerance = 0.005
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "E2.configuration_reads"
+path = "E2"
+family = "B3"
+unit = "audit_entries"
+metric = "configuration reads per Audit entry"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E2.opens"
+path = "E2"
+family = "B3"
+unit = "audit_entries"
+metric = "store opens and schema set-ups per Audit entry"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E2.prepares"
+path = "E2"
+family = "B3"
+unit = "later_audit_entries"
+metric = "statement preparations per Audit entry after the log's first"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "E2.prunes"
+path = "E2"
+family = "B3"
+unit = "audit_entries"
+metric = "prune passes per Audit entry"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E2.transactions"
+path = "E2"
+family = "B3"
+unit = "audit_entries"
+metric = "transactions per Audit entry"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E2.syncs"
+path = "E2"
+family = "B3"
+unit = "audit_entries"
+metric = "syncs and head-file writes per Audit entry"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { text = "no cap (ratchet)" }
+today = { value = 2.1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E2.log_opens"
+path = "E2"
+family = "B3"
+unit = "audit_logs"
+metric = "store opens and schema set-ups per Audit log by its writer"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "per_run"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E2.log_transactions"
+path = "E2"
+family = "B3"
+unit = "audit_logs"
+metric = "transactions of the schema set-up per Audit log by its writer"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "per_run"
+contract = { max = 2, text = "≤ 2" }
+today = { value = 2 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E2.log_prepares"
+path = "E2"
+family = "B3"
+unit = "audit_logs"
+metric = "statement preparations per Audit log by its writer, its first entry's"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "per_run"
+contract = { text = "no cap (ratchet)" }
+today = { value = 21 }
+tolerance = 0
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "E3.statements"
+path = "E3"
+family = "B3"
+unit = "covered_charges"
+metric = "SQL statements per charge the held Slices cover"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E3.slice_transactions"
+path = "E3"
+family = "B3"
+unit = "slices"
+metric = "transactions and syncs per Slice taken"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E3.opens"
+path = "E3"
+family = "B3"
+unit = "charges"
+metric = "store opens per charge or Slice"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E3.prepares"
+path = "E3"
+family = "B3"
+unit = "slices"
+metric = "statement preparations per Slice taken"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "E4.configuration_reads"
+path = "E4"
+family = "B3"
+unit = "samples"
+metric = "configuration reads per governor sample"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E4.meminfo_opens"
+path = "E4"
+family = "B3"
+unit = "samples"
+metric = "`/proc/meminfo` opens per sample"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "≤ 1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E4.static_opens"
+path = "E4"
+family = "B3"
+unit = "samples"
+metric = "`self/cgroup` and `self/mountinfo` opens per sample"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E4.process_reads"
+path = "E4"
+family = "B3"
+unit = "process_samples"
+metric = "memory reads per process per sample"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E5.file_opens"
+path = "E5"
+family = ["B1", "B2"]
+unit = "entries"
+metric = "directories created and files opened per Run-trace entry"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E5.spawns"
+path = "E5"
+family = ["B1", "B2"]
+unit = "entries"
+metric = "tasks spawned per Run-trace entry"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E5.run_file_opens"
+path = "E5"
+family = ["B1", "B2"]
+unit = "runs"
+metric = "directories created and files opened per Run by its Run-trace writer"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "per_run"
+contract = { max = 4, text = "≤ 4" }
+today = { value = 2 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E5.run_spawns"
+path = "E5"
+family = ["B1", "B2"]
+unit = "runs"
+metric = "tasks spawned per Run by its Run-trace writer"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "per_run"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E5.formatting_off"
+path = "E5"
+family = ["B1", "B2"]
+unit = "entries"
+metric = "entries formatted per entry of a kind switched off"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E6.transactions"
+path = "E6"
+family = ["B1", "B2"]
+unit = "attempts"
+metric = "Politeness-file transactions, or store round trips, per attempt or hop of a key its engine holds the Delegation of (ADR 0142)"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0 (ADR 0142's contract for a key one Run uses, or Runs of one engine share)" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E6.undelegated_transactions"
+path = "E6"
+family = "B1"
+unit = "undelegated_attempts"
+metric = "Politeness-file transactions per attempt or hop with `politeness.delegation: false`"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 3, text = "≤ 3 per attempt beside a Run's own and its origins' transactions (`E6.run_transactions` ≤ 3 per Run, `E6.origin_transactions` ≤ 3 per origin): ADR 0140's cap of 3 transactions on the file per attempt (owner, 2026-11-17 and 2026-11-29)" }
+today = { value = 3 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E6.delegations"
+path = "E6"
+family = "B1"
+unit = "runs"
+metric = "Delegations taken per Run (ADR 0142)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "per_run"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E6.delegation_transactions"
+path = "E6"
+family = "B1"
+unit = "delegations"
+metric = "Politeness-file transactions that take Delegations, per Delegation taken"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "≤ 1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E6.run_transactions"
+path = "E6"
+family = "B1"
+unit = "runs"
+metric = "a Run's own Politeness-file transactions, per Run: its open, a Delegation given back idle, waiters withdrawn and its stop"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "per_run"
+contract = { max = 4, text = "≤ 4, approved by the owner on 2026-11-22 (#1899's pull request): the file's open (2), the stop's withdrawal of the Run's waiters and its idle Delegation given back, 3 at `politeness.delegation: false`, which takes none" }
+today = { value = 4 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E6.origin_transactions"
+path = "E6"
+family = "B1"
+unit = "origins"
+metric = "Politeness-file transactions of what an origin's site gives or asks, per origin a Run reads a robots.txt for: its robots.txt copy, and a site's ask read or written as learned"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "per_origin"
+contract = { max = 3, text = "≤ 3, approved by the owner on 2026-11-22 (#1899's pull request): the copy read and, once fetched, written (2, `two_origins` 4 over its 2 origins), and at `politeness.delegation: false` the Crawl-delay read outside a Delegation, whether or not it changed the row (3)" }
+today = { value = 3 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E6.shared_transactions"
+path = "E6"
+family = "B1"
+unit = "shared_attempts"
+metric = "Politeness-file transactions per attempt or hop of two engines crawling one site, each its own Run: every transaction on the file over both Runs' attempts"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { text = "≤ 3: ADR 0140's one cap of 3 transactions on the file per attempt (owner, 2026-11-17), which replaced ADR 0142's at most 2 on a key engines share" }
+today = { value = 2.924 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E6.opens"
+path = "E6"
+family = ["B1", "B2"]
+unit = "permits"
+metric = "opens and statement preparations per permit"
+tier = "enforced"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "E6.script_sends"
+path = "E6"
+family = "B1"
+unit = "permits"
+metric = "script sends per permit to Valkey or Redis"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E6.robots_parses"
+path = "E6"
+family = "B1"
+unit = "origins"
+metric = "robots.txt parses per origin per Run"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "per_origin"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E6.robots_reads"
+path = "E6"
+family = "B1"
+unit = "origins"
+metric = "reads of a robots.txt copy per origin per Run"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "per_origin"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E6.off_work"
+path = "E6"
+family = "B1"
+unit = "off_attempts"
+metric = "Politeness work per attempt with Politeness and robots.txt off"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E6.private_transactions"
+path = "E6"
+family = "B1"
+unit = "private_attempts"
+metric = "Politeness transactions and opens per attempt of a Run's own Politeness (`politeness.sharing: run`)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F1.bytes_allocated"
+path = "F1"
+family = "perf"
+unit = "body_bytes"
+metric = "bytes allocated per crawled page, over its body's bytes"
+tier = "telemetry"
+runs_at = "perf"
+scaling = "marginal_slope"
+contract = { max = 2, text = "≤ 2 (ADR 0134)" }
+today = { value = 234.45 }
+tolerance = 0
+exception = "X3"
+benchmark = "heap::crawl::in_memory_pages"
+checked_by = "`xtask perf`"
+
+[[row]]
+id = "F1.analysis_handoffs.handler"
+path = "F1"
+family = "B1"
+unit = "pages"
+metric = "hand-offs to the analysis pool per page for a handler's own reads of its page's tree, counted apart from the page's (#2189)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { text = "one per read of the kept tree" }
+today = { value = 2 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F1.host_cache_entries"
+path = "F1"
+family = "B4"
+unit = "crawls"
+metric = "host-cache entries a Run holds at its end, B4's `many_hosts` cell"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "per_run"
+contract = { max = 1024, text = "≤ 1,024 (`filter_lists.host_cache`)" }
+today = { value = 1024 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F1.host_cache_bytes"
+path = "F1"
+family = "B4"
+unit = "crawls"
+metric = "the host cache's heap bytes at a Run's end at the default bound, B4's `many_hosts` cell"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "per_run"
+contract = { text = "reported, then a ceiling from spec #2164's measured figure" }
+today = { value = 705536, note = "(689 KiB at 1,024 hosts, under 16 MiB, so the default bound stays 1,024)" }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F1.clean_up_instructions"
+path = "F1"
+family = "B4"
+unit = "units"
+metric = "instructions beneath the clean-up's removal per page, B4's `default` cell, in the benchmark's own build; the one-time compilation of the rules' selectors and the build of the version's generic set, both done once per engine and rules version, are not in it; `F1.selector_compilation_instructions` measures the compilation per crawl and `F1.generic_set_instructions` the build"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { text = "at most 40 % of spec #2164's base, which is this row's first figure (#2191)" }
+today = { value = 887064.563 }
+tolerance = 0.005
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "F1.selector_compilation_instructions"
+path = "F1"
+family = "B4"
+unit = "units"
+metric = "instructions beneath the compilation of each selector a crawl compiles on an engine whose cache of compilations starts empty, per crawl, B4's `default` cell, in the benchmark's own build: the Clean-up rules' selectors and the engine's own, paid once per engine and rules version (ADR 0138); the cache's insert of each is not in it"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "per_run"
+contract = { text = "no cap (ratchet)" }
+today = { value = 118302 }
+tolerance = 0.005
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "F1.generic_set_instructions"
+path = "F1"
+family = "B4"
+unit = "units"
+metric = "instructions beneath the build of the version's generic set (`Generic::of`) as a crawl's Filter lists load, per crawl, B4's `default` cell, in the benchmark's own build: paid once per loaded version (ADR 0138), and counted inside the crawl before issue 2191 moved it to the load"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "per_run"
+contract = { text = "no cap (ratchet)" }
+today = { value = 11088372 }
+tolerance = 0.005
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "C2.closed_root_commands"
+path = "C2"
+family = "B2"
+unit = "reads"
+metric = "CDP commands per read in a document holding a closed shadow root"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 3, text = "≤ 3" }
+today = { not_run_yet = "#726" }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C2.live_view_commands"
+path = "C2"
+family = "B2"
+unit = "reads"
+metric = "CDP commands per Live view hover, pick and match"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { text = "no cap (ratchet)" }
+today = { not_run_yet = "#1683" }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E1.handled_page_wire_share"
+path = "E1"
+family = "B1"
+unit = "handled_page_hundredths"
+metric = "instructions spent on messages, both sides, over a handled page's instructions; reference handler: one `page.read` of twenty fields, one push, one `enqueue_links`; above one tenth, the Rust door goes back to the owner (ADR 0024's note of 2026-11-10), read again once the Rust client crate lands (#1221, ADR 0024's note of 2026-11-17)"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { text = "no cap (the owner reads it)" }
+today = { value = 11.524 }
+tolerance = 0.005
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "C5.cache_lookups"
+path = "C5"
+family = "B2"
+unit = "requests"
+metric = "Response cache lookups per request, `cache.mode` not `off` (0 when off)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { not_run_yet = "#796" }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C5.cache_file_opens"
+path = "C5"
+family = "B2"
+unit = "hits"
+metric = "body files opened per cache hit (0 per miss)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { not_run_yet = "#796" }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C5.cache_body_writes"
+path = "C5"
+family = "B2"
+unit = "stored_responses"
+metric = "body files written per stored response, the bodies' folder's making included (0 per hit, 0 when its body is stored already)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { not_run_yet = "#796" }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C5.body_reads"
+path = "C5"
+family = "B2"
+unit = "recorded_responses"
+metric = "body reads per recorded response, a recording or WARC on (0 when off)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { not_run_yet = "#1291" }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C5.charset_refetches"
+path = "C5"
+family = "B2"
+unit = "documents"
+metric = "second GETs per document on the charset path (0 elsewhere)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "≤ 1" }
+today = { not_run_yet = "#1783" }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C5.pauses_at_defaults"
+path = "C5"
+family = "B2"
+unit = "requests"
+metric = "`Fetch.requestPaused` events per request of a page in a Session at its defaults: the three Filter lists on, no route, placeholder or gate (owner, 2026-11-10, G-05 Q9)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { text = "no cap: a Filter list is a rule, and this path's contract counts per paused request" }
+today = { value = 1.167 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C7.hop_pages_opened"
+path = "C7"
+family = "B2"
+unit = "hops"
+metric = "page targets created per browser-fetch hop after a Session's first; the Contract is set by ADR 0020's rule of 2026-11-10"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { text = "set by the rule of where `auto` sends its HTTP from" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C7.hop_commands"
+path = "C7"
+family = "B2"
+unit = "hops"
+metric = "CDP commands sent per browser-fetch hop after a Session's first"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { text = "set by the same rule" }
+today = { value = 4 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C7.hop_pauses"
+path = "C7"
+family = "B2"
+unit = "hops"
+metric = "`Fetch.requestPaused` events answered per browser-fetch hop after a Session's first"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { text = "set by the same rule" }
+today = { value = 2 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "E4.cpu_stat_opens"
+path = "E4"
+family = "B3"
+unit = "samples"
+metric = "`cpu.stat` opens per sample (0 with its warning off)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "≤ 1" }
+today = { not_run_yet = "#1306" }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F2.effect_syncs"
+path = "F2"
+family = "B1"
+unit = "effects"
+metric = "synced journal commits per Effect"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { not_run_yet = "#1550" }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F5.messages_no_hook"
+path = "F5"
+family = "B1"
+unit = "stages"
+metric = "messages and formatting per stage with no Hook on it"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { not_run_yet = "#1481" }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F5.calls"
+path = "F5"
+family = "B1"
+unit = "hook_calls"
+metric = "requests out and typed decodes per Hook called"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1 each" }
+today = { not_run_yet = "#1481" }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F5.builds"
+path = "F5"
+family = "B1"
+unit = "stages"
+metric = "chain builds and compilations per stage"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { not_run_yet = "#1481" }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F6.opens"
+path = "F6"
+family = "B1"
+unit = "batches"
+metric = "store opens and statement preparations per delivered batch"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { not_run_yet = "#1121" }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F6.transactions"
+path = "F6"
+family = "B1"
+unit = "batches"
+metric = "transactions per delivered batch"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { not_run_yet = "#1121" }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F6.writer_reads"
+path = "F6"
+family = "B1"
+unit = "batches"
+metric = "reads through the run file's writer per delivered batch"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { not_run_yet = "#1121" }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C6.file_opens"
+path = "C6"
+family = "B2"
+unit = "frames"
+metric = "files opened per Live view frame"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C6.compilations"
+path = "C6"
+family = "B2"
+unit = "frames"
+metric = "compilations per Live view frame"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C6.spawns"
+path = "C6"
+family = "B2"
+unit = "frames"
+metric = "tasks spawned per Live view frame"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C6.acknowledgements"
+path = "C6"
+family = "B2"
+unit = "frames"
+metric = "acknowledgement commands per Live view frame (0 with no viewer)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "C6.seals"
+path = "C6"
+family = "B2"
+unit = "fragments"
+metric = "seals per fragment of a relayed viewer's frame (0 otherwise)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "1" }
+today = { not_run_yet = "#1646" }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "drift.reference"
+path = "meta"
+family = "perf"
+unit = "ratio"
+metric = "every counted figure over the pinned reference build"
+tier = "telemetry"
+runs_at = "perf"
+scaling = "marginal_slope"
+contract = { max = 1.1, text = "≤ 1.10 (#1577's tuned build, then each release tag), or a figure's `[[accepted]]` value in `ci/perf-reference.toml` (ADR 0140's note of 2026-11-13)" }
+today = { note = "pinned at `5d900125e`, #1577's tuned build (`ci/perf-reference.toml`, #2281); first compared on #2281's full gate" }
+tolerance = 0
+exception = "X40"
+benchmark = "xtask perf"
+checked_by = "`xtask perf`"
+
+[[row]]
+id = "frontier.heap_per_url"
+path = "meta"
+family = "perf"
+unit = "urls"
+metric = "heap bytes per URL in the Frontier at 100,000 URLs, at `run_state.memory.budget: 0` and the default Durability level"
+tier = "telemetry"
+runs_at = "perf"
+scaling = "marginal_slope"
+contract = { max = 8, text = "≤ 8 (ADR 0134)" }
+today = { value = 5.24, note = "(#2169, with the batch's visits memory holds until they are written; 4.14 without memory)" }
+tolerance = 0
+benchmark = "heap::frontier::enqueue"
+checked_by = "`xtask perf`"
+
+[[row]]
+id = "frontier.heap_growth_per_url"
+path = "meta"
+family = "perf"
+unit = "urls"
+metric = "heap bytes per URL from 100,000 to 1,000,000 URLs at a 1 MiB budget"
+tier = "telemetry"
+runs_at = "perf"
+scaling = "marginal_slope"
+contract = { max = 8, text = "≤ 8 (ADR 0142)" }
+today = { value = 0.02, note = "(#2169)" }
+tolerance = 0
+benchmark = "heap::frontier::grow"
+checked_by = "`xtask perf`"
+
+[[row]]
+id = "frontier.heap_before_spill"
+path = "meta"
+family = "perf"
+unit = "urls"
+metric = "heap bytes per URL at 100,000 URLs and the default budget, before any spill"
+tier = "telemetry"
+runs_at = "perf"
+scaling = "marginal_slope"
+contract = { max = 95, text = "≤ 95 (ADR 0142)" }
+today = { value = 85.89, note = "(#2169)" }
+tolerance = 0
+benchmark = "heap::frontier::hold"
+checked_by = "`xtask perf`"
+
+[[row]]
+id = "run_state.heap_past_spill"
+path = "meta"
+family = "perf"
+unit = "percent_of_budget"
+metric = "heap at 1,000,000 URLs and the default budget, in percent of the budget"
+tier = "telemetry"
+runs_at = "perf"
+scaling = "marginal_slope"
+contract = { max = 110, text = "≤ 110 (ADR 0142: the budget + 10 %)" }
+today = { value = 101.49, note = "(#2169)" }
+tolerance = 0
+benchmark = "heap::frontier::spill"
+checked_by = "`xtask perf`"
+
+[[row]]
+id = "frontier.admission_ns_per_url"
+path = "meta"
+family = "perf"
+unit = "urls"
+metric = "admission's nanoseconds per new URL and per duplicate at 1,000,000 and 10,000,000 URLs of one site, Foxhound's Frontier at the default budget against Spider 2.53.9 with its `disk` feature on and off, each visited set exact, with each side's peak resident memory and Foxhound's memory held and `spilled_lookups` (#2318, #2169)"
+tier = "telemetry"
+runs_at = "perf"
+scaling = "marginal_slope"
+contract = { text = "none until the owner sets one (#2318)" }
+today = { note = "Foxhound 22,649 and 10,377 at 1,000,000 (peak 84.08 MiB, held 64.27 MiB, 1,584,897 spilled lookups), 23,109 and 8,062 at 10,000,000 (peak 94.52 MiB, held 64.45 MiB, 37,607,515); Spider `disk` on 132,088 and 123,417, then 134,742 and 132,837 (peak 37.67 MiB); `disk` off 501 and 476, then 762 and 737 (peak 672.08 MiB); one run per cell, 1-minute load 3 to 45 on the gate host" }
+tolerance = 0
+benchmark = "xtask compare admission"
+checked_by = "`just compare-admission`"
+
+[[row]]
+id = "coverage.project"
+path = "meta"
+family = "perf"
+unit = "percent"
+metric = "project line coverage, Rust, TypeScript and Python"
+tier = "telemetry"
+runs_at = "perf"
+scaling = "marginal_slope"
+direction = "must_not_fall"
+contract = { text = "none: a ratchet (ADR 0072)" }
+today = { value = 88.61, note = "%" }
+tolerance = 0.005
+benchmark = "just coverage all"

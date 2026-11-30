@@ -611,3 +611,35 @@ These are recorded here, and each blocks only the tickets that would extend its 
 > - **A CDP command is encoded once straight into framed bytes:** `goodfetch-cdp`'s `Connection` allocates each command's unique ID with an atomic counter and serializes `Outgoing { id, method, params, sessionId }` once straight into the NUL-terminated pipe frame with no intermediate `serde_json::Value` (`send`, `send_raw`, `burst`, and `start`), so `C1.encodes` reads 1 per command on B2 and X21 is removed.
 > - **A CDP answer is decoded once straight into `C::Returns`:** the driver reads only the message envelope (`Envelope<'_>`), slices `result` zero-copy from the frame's `Bytes` for the waiting caller to decode once straight into `C::Returns` (and decodes `error` directly into `code`/`message` without `Value`); unwaited answers are dropped without decoding. `C1.decodes` joins C1 at Contract 1, Today 1 on B2 with its plant, tightening the register.
 > - **Typed page reads decode directly without a third conversion:** `goodfetch-page`'s `world::call_typed`, `CdpPage::call_in_world`, `Reads::in_frame_typed` / `in_page_typed` / `in_page_if_readable`, `Turn::call_typed` / `call_if_readable` / `check_typed`, and `PageDriver::call_in_typed` decode `Runtime.callFunctionOn`'s `result.value` straight into the caller's type (`recovery`, `hiding`, `walls`, `guard`, `pages::discovery`, `pages::storage`, `carry`), removing case C1-1 and X31 (`pages/blocked.rs` already folded into `recovery`'s composed read in `#3239`).
+
+## Historical Quality register notes (archived from `TESTING.md`)
+
+Archived on 2026-11-30 when the Quality register moved from hand-edited Markdown prose in `TESTING.md` to the typed manifest [`ci/quality-register.toml`](../../ci/quality-register.toml) rendered by `xtask codegen` (Spec #4141, ticket #4158). Retained here for historical context outside the agent critical path.
+
+### Measurement mechanics and historical row notes
+
+- **`just counts`** (`xtask counts`): runs each row's benchmark with default features on and once per switchable feature off, divides counts by the units of the outcome that did the work, reads limits from `ci/quality-register.toml` (Today figure, else Contract), and fails over limit. `--plant <row>` plants one extra unit of work; `--prove` verifies every counter sees its plant.
+- **Historical per-cell notes (2026-11-01 to 2026-11-29):**
+  - **F1 / B4 extraction (`#2164`, `#2189`, `#2191`, `#2639`):** `F1.rule_list_builds` holds at 1 per host cache miss (`host_cache_off` and `many_hosts` 1 per page). `F1.analysis_handoffs` is 1 per page on B1 and B4 (0 in `learning_and_block_classification_off`); handler reads count separately on `F1.analysis_handoffs.handler` (2 in `document_tier_handler`). `F1.tree_copies` is 1 per page on B1/B4 and 2 in B4's `single_attempt` cell (`#2639` option A). `F1.clean_up_instructions` (887,064.563/page after `#2191`), `F1.selector_compilation_instructions` (118,302/crawl), and `F1.generic_set_instructions` (11,088,372/crawl) measure Callgrind instructions on B4's `default` cell; `#2191` separated one-time selector compilation and generic-set construction from per-page removal.
+  - **F2 / F3 / E5 / E6 (`#1886`–`#1890`, `#1899`, `#2117`, `#2169`, `#2171`, `#2592`):** `F2.prepares` and `F3.counted_work_constructions` subtract half-site Callgrind runs from full-site runs. `F2.syncs` (2.385 in `concurrency_1`) includes the Run index's 11 syncs per Run (`#2592`). `E5.run_file_opens` and `E5.run_spawns` count per Run while `E5.file_opens`/`E5.spawns`/`C1.file_opens`/`C5.file_opens` read 0 per entry. `E6.run_transactions` (per Run) and `E6.origin_transactions` (per origin) separate non-Permit Politeness transactions from per-attempt `E6.undelegated_transactions` (≤ 3, `#1899`).
+  - **E1 / E2 / E3 (`#1886`–`#1888`, `#2356`, `#2361`, `#1396`):** `E1.handled_page_wire_share` measures B1's handled cell under Callgrind with `GOODFETCH_CALLGRIND_NAMES` set (`target/goodfetch_callgrind_names/`). `E2.log_opens` (1), `E2.log_transactions` (2), and `E2.log_prepares` (21) count per Audit log; later entries count 0 opens/prepares and 1 transaction. `E3` opens the Usage ledger at run start so covered charges run 0 SQL statements.
+  - **B2 / C2 / C5 / C6 / C7 (`#2177`, `#2265`, `#2269`, `#2639`):** `C2.serialization_commands` counts 2 commands per formats serialization; `C2.read_commands` holds 1 command for 1-field and 20-field `page.read`. `C5.fetch_messages_no_rule` reads 3.5 in B2's pool cell (`#2177`). `C6` counts per Live view frame.
+  - **Ticket shorthand map:** Hook stages `F5.*`, Politeness `E6.*`, Sink delivery `F6.*`, Extractor Plugin `F1.plugin_*`, Live view reads `C2.live_view_commands`, closed shadow roots `C2.closed_root_commands`, cache hits `C5.cache_lookups` / `C5.cache_file_opens`, record mode `C5.body_reads`, second GET `C5.charset_refetches`, Record validations/serializations `F4.validations` / `F4.serializations`.
+  - **Rows measured until `GATING` turns on (ADR 0134):** ADR 0071's +5 % comparison and absolute ceilings remain informational under Exception `X20` until `#1933` flips `GATING` to `Enforced`.
+  - **Project coverage (`coverage.project`, ADR 0072):** compared by the weekly coverage job (`xtask register coverage`); `--write` updates `ci/quality-register.toml` when coverage rises.
+
+### Baseline profile context (2026-10-30, Hetzner CCX43, `0fd15a3a7`)
+
+Crawling the Proving ground's 1,000-page site at 16 requests at once, code-free, `fast` on tmpfs unless noted (historical reference only, not a Today value):
+
+| Figure | Per page |
+|---|---|
+| HTML parses | 8 |
+| `Matcher::new` calls | about 672 |
+| statement preparations | 135.5 |
+| run-state commits | 7.4–8.0 |
+| WAL fsyncs, `full` on ext4 | 7.5 |
+| files opened (`openat`) | 7.9, of which 4.1 fail |
+| system calls | 329 (Spider: 12) |
+| configuration files read, whole crawl | 650 |
+| `/proc/meminfo` opened, whole crawl | 177 |

@@ -706,17 +706,9 @@ impl Pages {
                     from_service_worker: false,
                     request_id: format!("recovery-{}", page_id.0),
                 };
-                return match recovery::judge(
-                    &arrival::judging(page, page_id, destination, self.blocks.as_ref()),
-                    &response,
-                )
-                .await
-                {
-                    Ok(()) => Ok(Navigated {
-                        response: Some(response),
-                    }),
-                    Err(e) => Err(RejudgeError::StepFailed(e.to_string())),
-                };
+                return self
+                    .detect_and_judge_recovered(page, page_id, destination, response, false)
+                    .await;
             }
             destination
         } else {
@@ -752,13 +744,25 @@ impl Pages {
                 Arrived::Download { .. } => None,
             },
         };
-        let Some(mut response) = response else {
+        let Some(response) = response else {
             return Ok(Navigated { response: None });
         };
         if let Ok(page_events) = self.events(page_id) {
             page_events.judged(&response.request_id);
         }
-        let judging = arrival::judging(page, page_id, reload_target, self.blocks.as_ref());
+        self.detect_and_judge_recovered(page, page_id, reload_target, response, read_encoding)
+            .await
+    }
+
+    async fn detect_and_judge_recovered(
+        &self,
+        page: &OpenPage,
+        page_id: &PageId,
+        destination: Destination<'_>,
+        mut response: PageResponse,
+        read_encoding: bool,
+    ) -> Result<Navigated, RejudgeError> {
+        let judging = arrival::judging(page, page_id, destination, self.blocks.as_ref());
         let mut detected = Box::pin(recovery::detect(
             &judging,
             &response,

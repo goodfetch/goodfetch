@@ -60,21 +60,8 @@ impl Reads {
         function: &str,
         argument: Value,
     ) -> Result<Option<Value>, NotTaken> {
-        let work = self.cdp.work();
-        for row in [
-            Row::PageReadCommands,
-            Row::PageReadDocumentWorlds,
-            Row::PageReadWorldCreations,
-        ] {
-            work.count(row);
-        }
-        let made = self.cdp.guard_world(frame).await?;
-        work.count(Row::PageReadCommands);
-        Ok(self
-            .cdp
-            .call_in_world(made, function, argument)
-            .await?
-            .unwrap_or(None))
+        let (value, _) = self.call_guard_in_frame(frame, function, argument).await?;
+        Ok(value)
     }
 
     /// Calls `function` with `argument` in the guard's isolated world of the
@@ -92,23 +79,14 @@ impl Reads {
         argument: Value,
         operation: &'static str,
     ) -> Result<Option<Value>, CallError> {
-        match self
-            .in_frame(self.cdp.main_frame(), function, argument)
+        self.call_main_frame(None, function, argument, operation)
             .await
-        {
-            Ok(value) => Ok(value),
-            Err(not_taken) if not_taken.context_gone() => Ok(None),
-            Err(not_taken) => Err(self
-                .cdp
-                .raised(&Call::Action { operation }, &not_taken)
-                .await),
-        }
     }
 
     /// Calls `function` with `argument` in the guard's isolated world of the
-    /// page's main frame and keeps that world's context in `worlds`, so the
-    /// next gesture on the document finds it already made (ADR 0140's C4,
-    /// #3239).
+    /// page's main frame and keeps that world's context in `worlds` when the
+    /// call succeeds, so the next gesture on the document finds it already
+    /// made (ADR 0140's C4, #3239).
     ///
     /// # Errors
     ///
@@ -120,6 +98,19 @@ impl Reads {
         argument: Value,
         operation: &'static str,
     ) -> Result<Option<Value>, CallError> {
+        self.call_main_frame(Some(worlds), function, argument, operation)
+            .await
+    }
+
+    /// The one way an engine read reaches a frame's guard world, counting
+    /// C2's work and returning the guard world's context ID alongside the
+    /// result.
+    async fn call_guard_in_frame(
+        &self,
+        frame: &str,
+        function: &str,
+        argument: Value,
+    ) -> Result<(Option<Value>, i64), NotTaken> {
         let work = self.cdp.work();
         for row in [
             Row::PageReadCommands,
@@ -128,20 +119,36 @@ impl Reads {
         ] {
             work.count(row);
         }
-        let made = match self.cdp.guard_world(self.cdp.main_frame()).await {
-            Ok(made) => made,
-            Err(not_taken) if not_taken.context_gone() => return Ok(None),
-            Err(not_taken) => {
-                return Err(self
-                    .cdp
-                    .raised(&Call::Action { operation }, &not_taken)
-                    .await);
-            }
-        };
-        worlds.keep_guard(made);
+        let made = self.cdp.guard_world(frame).await?;
         work.count(Row::PageReadCommands);
-        match self.cdp.call_in_world(made, function, argument).await {
-            Ok(value) => Ok(value.unwrap_or(None)),
+        let value = self
+            .cdp
+            .call_in_world(made, function, argument)
+            .await?
+            .unwrap_or(None);
+        Ok((value, made))
+    }
+
+    /// Calls `function` in the main frame's guard world, keeping the context
+    /// in `keep_in` only when the call succeeds so a gone context is never
+    /// cached.
+    async fn call_main_frame(
+        &self,
+        keep_in: Option<&PageWorlds>,
+        function: &str,
+        argument: Value,
+        operation: &'static str,
+    ) -> Result<Option<Value>, CallError> {
+        match self
+            .call_guard_in_frame(self.cdp.main_frame(), function, argument)
+            .await
+        {
+            Ok((value, made)) => {
+                if let Some(worlds) = keep_in {
+                    worlds.keep_guard(made);
+                }
+                Ok(value)
+            }
             Err(not_taken) if not_taken.context_gone() => Ok(None),
             Err(not_taken) => Err(self
                 .cdp

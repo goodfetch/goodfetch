@@ -1,9 +1,9 @@
 //! A Page's worlds (ADR 0146): the isolated worlds the engine keeps in the
 //! Page's documents, a field of the value its owner holds. Today that is
 //! the guard's world in the main frame's current document, made on first
-//! use in each document and found there by every later Gesture's check and
-//! by a navigation's encoding read. #1892's registry of each frame's world
-//! and #1893's kept script handle are later fields of it.
+//! use in each document (including a navigation's composed detection read)
+//! and found there by every later Gesture's check. #1892's registry of each
+//! frame's world and #1893's kept script handle are later fields of it.
 
 use std::sync::Arc;
 

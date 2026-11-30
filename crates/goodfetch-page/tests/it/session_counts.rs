@@ -609,7 +609,11 @@ fn a_navigation_reads_document_encoding_without_runtime_evaluate() {
     let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
     let settings = Map::from_iter([(BROWSER_CDP_COMMAND_LOG.name.to_owned(), json!(true))]);
 
-    let Counted { navigations, .. } = run_at(
+    let Counted {
+        navigations,
+        encodings,
+        ..
+    } = run_at(
         home.path(),
         (Browsers::Borrowed, Viewer::Off),
         settings,
@@ -617,6 +621,10 @@ fn a_navigation_reads_document_encoding_without_runtime_evaluate() {
     );
 
     assert_eq!(navigations, 3);
+    assert_eq!(
+        encodings,
+        vec![Some("UTF-8".to_owned()); usize::try_from(navigations).unwrap_or(0)]
+    );
     let methods = logged_methods(home.path()).expect("the command log was written");
     assert!(
         !methods.iter().any(|method| method == "Runtime.evaluate"),

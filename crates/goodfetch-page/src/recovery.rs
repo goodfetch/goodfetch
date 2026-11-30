@@ -304,7 +304,8 @@ pub(crate) async fn detect(
             !login_path(&response.url) && judging.checking.login.holds_login(),
         ),
     };
-    let needs_wall_read = wall_detection_active(judging.run);
+    let needs_wall_read = wall_detection_active(judging.run)
+        && (judging.checking.declared.is_some() || !login_path(&response.url));
     let needs_detection = !plan.markers.is_empty()
         || !in_document.is_empty()
         || check_password
@@ -357,19 +358,6 @@ pub(crate) async fn detect(
         .and_then(|value: Value| serde_json::from_value(value).ok())
         .unwrap_or_default();
     Ok(NavigationRead { read, ran: true })
-}
-
-/// Judges the document `response` answered for `judging`'s navigation using
-/// its own detection read: `logged_out` for a login page,
-/// `page_check_failed` for a page that is neither, nothing for an expected
-/// page.
-///
-/// # Cancel safety
-///
-/// Dropping the future may lose a Provenance entry.
-pub(crate) async fn judge(judging: &Judging<'_>, response: &PageResponse) -> Result<(), CallError> {
-    let detected = detect(judging, response, DetectionPlan::default()).await?;
-    judge_with_read(judging, response, detected).await
 }
 
 /// Judges the document `response` answered for `judging`'s navigation using

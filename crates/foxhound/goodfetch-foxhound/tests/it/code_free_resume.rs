@@ -3,9 +3,12 @@
 //! site from memory, on the paused current-thread runtime with blocking
 //! work inline: the start's `extraction` replaces the one the Run began
 //! with, as its Datasets do, so the pages the resume fetches are read and
-//! checked by the extraction their schema was generated from. Each start
-//! under the Run's ID answers as the start table says (ADR 0102), across
-//! the engine's restarts in one home.
+//! checked by the extraction their schema was generated from; each start
+//! under the Run's ID answers as the start table says across the engine's
+//! restarts in one home; settings changed on resume apply from the resume
+//! on and are recorded in `trace/settings.jsonl` with their layer and run
+//! epoch; and a detached resume on a Foxhound Daemon outlives the SDK
+//! Connection that resumed it.
 #![expect(
     clippy::disallowed_methods,
     reason = "the engines run on the test Clock and Entropy (ADR 0059)"
@@ -96,7 +99,12 @@ async fn send_calls(
 /// `home`, its paused clock starting at `start`, sends `hello` and then
 /// each of `calls`, each `(method, params)`, once the previous one was
 /// answered, and answers each call's reply.
-fn session(home: &Path, start: SystemTime, seed: u64, calls: &[(&str, Value)]) -> Vec<Value> {
+pub(super) fn session(
+    home: &Path,
+    start: SystemTime,
+    seed: u64,
+    calls: &[(&str, Value)],
+) -> Vec<Value> {
     let tiers = MemorySite::new(page).tiers();
     let identity = Identity {
         product: Product::Foxhound,
@@ -194,7 +202,7 @@ fn finish() -> (&'static str, Value) {
 }
 
 /// The Run's folder under `home`.
-fn run_folder(home: &Path, run_id: &str) -> PathBuf {
+pub(super) fn run_folder(home: &Path, run_id: &str) -> PathBuf {
     let version = ProductVersion::parse(PRODUCT_VERSION).unwrap();
     per_major(home, &version).join(RUNS).join(run_id)
 }
@@ -338,7 +346,7 @@ fn a_code_free_crawl_started_again_with_another_extraction_resumes_under_it(
 }
 
 /// What a start answered: its `started_as`, or its error's code.
-fn answered(reply: &Value) -> &str {
+pub(super) fn answered(reply: &Value) -> &str {
     reply["result"]["started_as"]
         .as_str()
         .or_else(|| reply["error"]["data"]["code"].as_str())
@@ -426,6 +434,32 @@ fn each_start_under_a_run_id_answers_as_the_start_table_says_across_restarts() {
     );
 }
 
+/// The `(value, layer)` recorded for `key` in a `RunReport` reply's `settings`.
+fn reported_setting<'a>(reply: &'a Value, key: &str) -> (&'a Value, &'a str) {
+    let entry = reply["result"]["settings"]
+        .as_array()
+        .unwrap_or_else(|| panic!("RunReport has no settings array: {reply}"))
+        .iter()
+        .find(|entry| entry["key"].as_str() == Some(key))
+        .unwrap_or_else(|| panic!("RunReport settings missing `{key}`: {reply}"));
+    (
+        &entry["value"],
+        entry["layer"]
+            .as_str()
+            .unwrap_or_else(|| panic!("ExplainedSetting `{key}` missing layer: {entry}")),
+    )
+}
+
+/// The three settings `a_changed_setting_on_resume_applies_and_is_recorded_in_the_run_trace_with_its_layer`
+/// varies across epochs, as `(value, layer)` from a `RunReport` reply.
+fn epoch_settings(reply: &Value) -> [(&Value, &str); 3] {
+    [
+        reported_setting(reply, "admission.max_requests_per_minute"),
+        reported_setting(reply, "crawl.keep_alive"),
+        reported_setting(reply, "timeout.wait"),
+    ]
+}
+
 /// A setting changed on a resume (`crawl.start` resuming an interrupted Run
 /// or `run.resume`), whether set to a new value or omitted so it falls back
 /// to a lower layer, applies from the resume on and is recorded in the Run
@@ -493,39 +527,51 @@ fn a_changed_setting_on_resume_applies_and_is_recorded_in_the_run_trace_with_its
         (left["epoch"].as_u64(), left["key"].as_str())
             .cmp(&(right["epoch"].as_u64(), right["key"].as_str()))
     });
+    let expected_items: Vec<_> = ["a", "b", "c"]
+        .map(|name| {
+            (
+                format!("http://site.test/{name}"),
+                "succeeded".to_owned(),
+                None,
+            )
+        })
+        .into();
+    let epoch1 = [
+        (&json!(6), "run"),
+        (&json!(false), "default"),
+        (&json!(4_000), "run"),
+    ];
+    let epoch2 = [
+        (&json!(60), "run"),
+        (&json!(true), "run"),
+        (&json!(30_000), "default"),
+    ];
+    let epoch4 = [
+        (&json!(60), "run"),
+        (&json!(true), "run"),
+        (&json!(6_000), "run"),
+    ];
     assert_eq!(
         (
             &stopped[1]["result"]["lifecycle"],
-            answered(&resumed[0]),
-            answered(&resumed[2]),
-            answered(&resumed[4]),
-            &resumed[5]["result"]["lifecycle"],
+            epoch_settings(&stopped[1]),
+            (answered(&resumed[0]), epoch_settings(&resumed[1])),
+            (answered(&resumed[2]), epoch_settings(&resumed[3])),
+            (
+                answered(&resumed[4]),
+                &resumed[5]["result"]["lifecycle"],
+                epoch_settings(&resumed[5]),
+            ),
             work_items(env.home()),
             trace,
         ),
         (
             &json!("stopped"),
-            "resumed",
-            "resumed",
-            "resumed",
-            &json!("finished"),
-            vec![
-                (
-                    "http://site.test/a".to_owned(),
-                    "succeeded".to_owned(),
-                    None,
-                ),
-                (
-                    "http://site.test/b".to_owned(),
-                    "succeeded".to_owned(),
-                    None,
-                ),
-                (
-                    "http://site.test/c".to_owned(),
-                    "succeeded".to_owned(),
-                    None,
-                ),
-            ],
+            epoch1,
+            ("resumed", epoch2),
+            ("resumed", epoch2),
+            ("resumed", &json!("finished"), epoch4),
+            expected_items,
             vec![
                 json!({ "key": "admission.max_requests_per_minute", "layer": "run", "epoch": 2 }),
                 json!({ "key": "crawl.keep_alive", "layer": "run", "epoch": 2 }),
@@ -533,69 +579,6 @@ fn a_changed_setting_on_resume_applies_and_is_recorded_in_the_run_trace_with_its
                 json!({ "key": "timeout.wait", "layer": "run", "epoch": 4 }),
             ],
         )
-    );
-}
-
-/// Every Schedule reserved tag (`goodfetch.schedule:*`, `occurrence`,
-/// `trigger`, `creator`, `role`) is refused from a Client on both
-/// `run.start` and `crawl.start` with `invalid_params` naming the tag
-/// before any Run begins, while non-reserved tags start cleanly (ADR 0036).
-///
-/// Covers: story:3-173, operation:run.start, operation:crawl.start
-#[test]
-fn a_clients_start_refuses_every_schedules_reserved_tag_and_accepts_other_tags() {
-    let env = TestEnv::new();
-    let reserved = [
-        "goodfetch.schedule:nightly",
-        "goodfetch.occurrence:2026-11-30T00:00:00Z",
-        "goodfetch.trigger:time",
-        "goodfetch.creator:ada",
-        "goodfetch.role:watch",
-    ];
-    let mut calls = Vec::new();
-    for (index, tag) in reserved.iter().enumerate() {
-        calls.push((
-            "run.start",
-            json!({ "run_id": format!("refused-run-{index}"), "tags": ["nightly", tag] }),
-        ));
-        calls.push((
-            "crawl.start",
-            json!({
-                "run_id": format!("refused-crawl-{index}"),
-                "seeds": [{ "url": "http://site.test/a", "label": "page" }],
-                "datasets": [],
-                "extraction": { "formats": { "links": true } },
-                "tags": [tag],
-            }),
-        ));
-    }
-    calls.push((
-        "run.start",
-        json!({ "run_id": "allowed-tags", "tags": ["nightly", "goodfetch.recipe:prices"] }),
-    ));
-    calls.push(("run.finish", json!({ "run_id": "allowed-tags" })));
-
-    let replies = session(env.home(), env.start_time(), env.seed(), &calls);
-
-    for (index, tag) in reserved.iter().enumerate() {
-        for (offset, prefix) in [(0, "refused-run"), (1, "refused-crawl")] {
-            let reply = &replies[index * 2 + offset];
-            let message = reply["error"]["message"].as_str().unwrap_or_default();
-            assert_eq!(
-                (
-                    answered(reply),
-                    message.contains(tag),
-                    run_folder(env.home(), &format!("{prefix}-{index}")).exists(),
-                ),
-                ("invalid_params", true, false),
-                "reserved tag `{tag}` must fail before creating a Run: {reply}"
-            );
-        }
-    }
-    assert_eq!(answered(&replies[reserved.len() * 2]), "new");
-    assert_eq!(
-        replies[reserved.len() * 2 + 1]["result"]["lifecycle"],
-        json!("finished")
     );
 }
 

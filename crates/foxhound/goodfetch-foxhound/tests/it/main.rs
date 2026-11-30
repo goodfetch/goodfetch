@@ -256,6 +256,7 @@ mod skill_install;
 mod soak;
 mod sql_tab;
 mod staging;
+mod starts;
 mod tier_race;
 mod trap_links;
 mod unbuilt_settings;

@@ -386,20 +386,25 @@ fn planted_break_for_step(step: &str) -> (&'static str, &'static str, &'static [
             "crates/goodfetch-engine/src/lib.rs",
             b"//! Planted quick/counts-fast/codegen break.\n",
         ),
+        "t2-suite" | "smoke-journeys" => (
+            "t2",
+            "crates/goodfetch-engine/src/lib.rs",
+            b"//! Planted t2-suite/smoke-journeys break.\n",
+        ),
         other => panic!("missing planted-break case for gate step `{other}`"),
     }
 }
 
 type StepGroups<'a> = BTreeMap<(&'a str, &'a str), (Vec<String>, &'a [u8])>;
 
-/// AC5 (exhaustive): every gate step in `xtask gate steps` (across `all` and
-/// `quick`) reruns when a break is planted in what it covers, turns red, and
-/// causes `xtask gate verify` to refuse the merge.
+/// AC5 (exhaustive): every gate step in `xtask gate steps` (across `all`,
+/// `quick`, and `t2`) reruns when a break is planted in what it covers, turns
+/// red, and causes `xtask gate verify` to refuse the merge.
 #[test]
 fn every_gate_step_turns_red_on_a_planted_break() {
     let probe = Workspace::from_fixture("empty");
     let mut all_steps = BTreeSet::new();
-    for form in ["all", "quick"] {
+    for form in ["all", "quick", "t2"] {
         let out = probe.xtask(&["gate", "steps", "--form", form]);
         assert_eq!(out.code, 0, "{}", out.stderr);
         for step in value(&out, "steps").split(' ') {
@@ -407,7 +412,7 @@ fn every_gate_step_turns_red_on_a_planted_break() {
         }
     }
     assert!(
-        all_steps.len() >= 29,
+        all_steps.len() >= 31,
         "expected every gate step, got {all_steps:?}"
     );
 

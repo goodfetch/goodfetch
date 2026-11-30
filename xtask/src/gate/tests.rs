@@ -1402,14 +1402,17 @@ const BESIDE_STEPS: [&str; 8] = [
 #[rstest]
 #[case::all(Form::All)]
 #[case::quick(Form::Quick)]
+#[case::t2(Form::T2)]
 #[case::batch(Form::Batch)]
 #[case::docs(Form::Docs)]
 #[case::preflight(Form::Preflight)]
 fn each_entry_has_the_owner_the_table_of_owning_layers_names(#[case] form: Form) {
     const GATE_HOST: [&str; 3] = ["perf", "counts", "stress"];
-    const TOO_LONG_FOR_A_HOSTED_JOB: [&str; 9] = [
+    const TOO_LONG_FOR_A_HOSTED_JOB: [&str; 11] = [
         "cross-compile",
         "counts-fast",
+        "t2-suite",
+        "smoke-journeys",
         "tlc",
         "fuzz-check",
         "feature-combinations",
@@ -1731,6 +1734,7 @@ fn circuit_breaker_trips_on_three_packages_and_infra_faults() {
 #[case::all(Form::All)]
 #[case::changed(Form::Changed)]
 #[case::quick(Form::Quick)]
+#[case::t2(Form::T2)]
 #[case::batch(Form::Batch)]
 fn the_windows_step_runs_last_once_every_other_step_has_ended(#[case] form: Form) {
     let list = entries(form);
@@ -1750,7 +1754,7 @@ fn the_windows_step_runs_last_once_every_other_step_has_ended(#[case] form: Form
 
 #[test]
 fn semver_checks_stays_excluded_at_zero_zero_zero_and_reenters_after_release() {
-    for form in [Form::Quick, Form::Batch, Form::All, Form::Changed] {
+    for form in [Form::Quick, Form::T2, Form::Batch, Form::All, Form::Changed] {
         assert!(
             !super::steps::runs_in_version(Step::SemverChecks, form, "0.0.0"),
             "{form:?} must exclude semver-checks at 0.0.0"
@@ -1771,6 +1775,68 @@ fn semver_checks_stays_excluded_at_zero_zero_zero_and_reenters_after_release() {
         Form::Quick,
         "0.1.0"
     ));
+    assert!(!super::steps::runs_in_version(
+        Step::SemverChecks,
+        Form::T2,
+        "0.1.0"
+    ));
+}
+
+/// Under D2 (spec `#4187`, `#4212`), `Form::T2` runs pre-filter, cross-compile,
+/// lint, `counts-fast`, `journeys-tasks`, path-triggered formal checks (`tlc`,
+/// `miri`, `loom`), the calibrated `t2-suite` (`_suite t2 all`), PR-scoped
+/// lightweight stress, and the 8-Journey E2E Smoke Core (`journeys --smoke`),
+/// while keeping full-gate-only steps (`pre-merge`, `perf`, `counts`, `visual`,
+/// `linux`, `semver-checks`) out of `T2`.
+#[test]
+fn t2_form_runs_calibrated_t2_suite_formal_checks_stress_and_smoke_journeys() {
+    let list = entries(Form::T2);
+    let names: Vec<&str> = list.iter().map(|entry| entry.name).collect();
+    for expected in [
+        "dco",
+        "commit-messages",
+        "floor-guard",
+        "commit-leaks",
+        "audit",
+        "notices",
+        "cross-compile",
+        "lint",
+        "counts-fast",
+        "journeys-tasks",
+        "tlc",
+        "miri",
+        "loom",
+        "t2-suite",
+        "stress",
+        "smoke-journeys",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "Form::T2 missing `{expected}`: {names:?}"
+        );
+    }
+    for excluded in [
+        "pre-merge",
+        "perf",
+        "counts",
+        "visual",
+        "linux",
+        "semver-checks",
+        "windows",
+    ] {
+        assert!(
+            !names.contains(&excluded),
+            "Form::T2 must not include `{excluded}`: {names:?}"
+        );
+    }
+    let t2_suite = list.iter().find(|e| e.name == "t2-suite").unwrap();
+    assert_eq!(t2_suite.just, ["_suite", "t2", "all"]);
+    let smoke = list.iter().find(|e| e.name == "smoke-journeys").unwrap();
+    assert_eq!(smoke.just, ["journeys", "--smoke"]);
+    assert!(
+        !entries(Form::All).iter().any(|e| e.name == "t2-suite"),
+        "Form::All runs full pre-merge which covers t2-suite"
+    );
 }
 
 /// Under D8 (spec `#4187`, `#4211`), `T1` (`Form::Quick`) runs `just counts --fast`

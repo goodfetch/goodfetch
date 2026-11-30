@@ -218,6 +218,24 @@ pub(crate) enum Command {
     /// trips on > 15 new failing tests (excluding `ci/known-failures.toml`),
     /// >= 3 independent failing packages, or an infrastructure fault.
     CircuitBreaker(circuit_breaker::Arguments),
+    /// Evaluates JUnit test outcomes against `ci/known-failures.toml` in
+    /// no-new-red ratchet mode (`D2`, spec `#4187` / `#4212`): known failures
+    /// do not block, any unlisted failure fails unless `--observe-t2` is set,
+    /// and newly-passing entries emit `note[ratchet-cleanup]` reminders.
+    EvaluateRatchet {
+        /// JUnit XML files or directories containing `.xml` files.
+        #[arg(long = "junit")]
+        junit: Vec<std::path::PathBuf>,
+        /// Observation-window ramp toggle (3-5 merges): report new failures
+        /// without blocking the merge.
+        #[arg(long)]
+        observe_t2: bool,
+        /// Exit status of the evaluated step; a non-zero exit with no JUnit
+        /// failure accounted for in `ci/known-failures.toml` fails closed
+        /// unless `--observe-t2` is set.
+        #[arg(long, default_value_t = 0)]
+        exit_status: i32,
+    },
 }
 
 /// What `xtask gate plan` takes.
@@ -379,6 +397,15 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         }
         Command::CircuitBreaker(arguments) => {
             return circuit_breaker::run(&arguments, environment);
+        }
+        Command::EvaluateRatchet {
+            junit,
+            observe_t2,
+            exit_status,
+        } => {
+            let paths: Vec<std::path::PathBuf> =
+                junit.iter().map(|path| environment.path(path)).collect();
+            return verdict::evaluate_ratchet(root, &paths, observe_t2, exit_status);
         }
     }
     Ok(ExitCode::SUCCESS)

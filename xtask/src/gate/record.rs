@@ -101,7 +101,7 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
             .collect();
         // The Pre-merge suite judges unreferenced insta snapshots,
         // which cargo-insta does only once every test passed.
-        let unjudged = if step == Step::PreMerge {
+        let unjudged = if matches!(step, Step::PreMerge | Step::T2Suite) {
             snapshot_holders(root, &members)?
         } else {
             BTreeSet::new()

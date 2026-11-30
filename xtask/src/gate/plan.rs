@@ -115,7 +115,10 @@ const NARROWED: [Narrowed; 45] = [
     read_by("ci/gitleaks.toml", &[]),
     read_by("ci/commit-leaks.sh", &[]),
     read_by("ci/commit-messages.toml", &[]),
-    read_by("ci/known-failures.toml", &[]),
+    read_by(
+        "ci/known-failures.toml",
+        &[Step::T2Suite, Step::SmokeJourneys],
+    ),
     read_by("ci/audit.sh", &[]),
     read_by("ci/advisories.toml", &[]),
     read_by("ci/feature-combinations.sh", &[]),
@@ -600,11 +603,11 @@ fn plan_covered(
         );
     }
     let all_held = !head.members.is_empty() && head.members.iter().all(|m| in_hand.contains(m));
-    let covered_here = if step.per_member() {
-        all_held
-    } else {
+    let covered_here = if step == Step::CodegenTests {
         // xtask's Pre-merge unit runs its codegen tests.
         in_hand.contains(XTASK)
+    } else {
+        all_held
     };
     if covered_here {
         return carrying_nothing(step, Action::Covered { by: Step::PreMerge });

@@ -63,7 +63,17 @@ pub(crate) enum Step {
     Msrv,
     Quick,
     PreMerge,
+    /// Calibrated `T2` integration suite (`just _suite t2 all`, spec `#4187` /
+    /// `#4212`): runs nextest `[profile.t2]` (in-process unit tests plus all
+    /// `hermetic` `tests/it/` modules) and all non-Rust surfaces (TypeScript,
+    /// Python, conformance, docs) under no-new-red ratchet mode. Covered by
+    /// `PreMerge` so `Form::All` never reuses a partial `T2` pass.
+    T2Suite,
     Stress,
+    /// The 8-Journey E2E Smoke Core (`just journeys --smoke`; spec `#4187`,
+    /// `#4209` / `#4212`): runs in `Form::T2` to verify CLI, Daemon, real
+    /// Chromium, egress confinement, Audit log, and SDKs end-to-end.
+    SmokeJourneys,
     JourneysTasks,
     FeaturesTests,
     Kennel,
@@ -126,7 +136,7 @@ impl Step {
     /// #4202). Local Wine execution (`Windows`) was retired in spec #4187 /
     /// #4210 (`D6`) in favor of early Windows cross-compile (`CrossCompile`)
     /// plus native Windows `Release suite` certification.
-    pub(crate) const ALL: [Self; 30] = [
+    pub(crate) const ALL: [Self; 32] = [
         // Stage 1: pre-filter
         Self::Dco,
         Self::CommitMessages,
@@ -159,7 +169,9 @@ impl Step {
         Self::Loom,
         Self::Simulation,
         Self::PreMerge,
+        Self::T2Suite,
         Self::Stress,
+        Self::SmokeJourneys,
         Self::Kennel,
     ];
 
@@ -194,7 +206,9 @@ impl Step {
             | Self::Loom
             | Self::Simulation
             | Self::PreMerge
+            | Self::T2Suite
             | Self::Stress
+            | Self::SmokeJourneys
             | Self::Kennel => Stage::T2Integration,
         }
     }
@@ -224,7 +238,9 @@ impl Step {
             Self::Visual => "visual",
             Self::Quick => "quick",
             Self::PreMerge => "pre-merge",
+            Self::T2Suite => "t2-suite",
             Self::Stress => "stress",
+            Self::SmokeJourneys => "smoke-journeys",
             Self::Tlc => "tlc",
             Self::Msrv => "msrv",
             Self::Miri => "miri",
@@ -264,14 +280,14 @@ impl Step {
             Self::Perf | Self::Counts | Self::CountsFast => Reach::Job(Job::Perf),
             // On a Linux host the Pre-merge suite runs these tests itself;
             // elsewhere they are a slice of it, in a container.
-            Self::Linux => Reach::Job(Job::PreMerge),
+            Self::Linux | Self::SmokeJourneys => Reach::Job(Job::PreMerge),
             Self::Visual => Reach::Job(Job::Visual),
             Self::Tlc => Reach::Job(Job::Tlc),
             Self::Kennel => Reach::Job(Job::Kennel),
             Self::CrossCompile | Self::Msrv | Self::Miri | Self::Loom | Self::Simulation => {
                 Reach::Crates
             }
-            Self::Quick | Self::PreMerge | Self::Stress => Reach::Members,
+            Self::Quick | Self::PreMerge | Self::T2Suite | Self::Stress => Reach::Members,
         }
     }
 
@@ -344,7 +360,9 @@ impl Step {
     /// so they are covered alike.
     pub(crate) const fn covered_by(self) -> Option<Self> {
         match self {
-            Self::Quick | Self::CodegenTests => Some(Self::PreMerge),
+            Self::Quick | Self::T2Suite | Self::SmokeJourneys | Self::CodegenTests => {
+                Some(Self::PreMerge)
+            }
             Self::CountsFast => Some(Self::Counts),
             _ => None,
         }
@@ -358,7 +376,10 @@ impl Step {
     /// Whether the step runs Vitest, Playwright and pytest, which order
     /// their tests by the head's seed (TESTING.md, Before merge).
     pub(crate) const fn orders_by_the_head(self) -> bool {
-        matches!(self, Self::Quick | Self::PreMerge | Self::Stress)
+        matches!(
+            self,
+            Self::Quick | Self::PreMerge | Self::T2Suite | Self::Stress
+        )
     }
 
     /// Whether the step asks each test for a count of clean passes, which a
@@ -382,8 +403,14 @@ pub(crate) enum Form {
     All,
     /// The full gate's steps over what changed: `just pre-merge` alone.
     Changed,
-    /// The gate of a change no test reads: the checks every change needs.
+    /// The gate of a change no test reads: the checks every change needs (`T1`).
     Quick,
+    /// Calibrated `T2` merge gate in no-new-red ratchet mode (`D2`, spec `#4187`
+    /// / `#4212`): `T1` checks plus affected `hermetic` Rust `tests/it/`,
+    /// affected non-Rust surfaces (TypeScript, Python, conformance, website/docs),
+    /// path-triggered `loom`/`Miri`/`TLC`, PR-scoped lightweight stress, and the
+    /// 8-Journey E2E Smoke Core (`just journeys --smoke`).
+    T2,
     /// A batch's: the quick form's steps and the Pre-merge suite over the
     /// whole workspace (ADR 0135's note of 2026-11-21), which the hosted
     /// tier runs for a batch's pull request, each member's Pre-merge unit
@@ -471,6 +498,8 @@ impl Owner {
                 step,
                 Step::CrossCompile
                     | Step::CountsFast
+                    | Step::T2Suite
+                    | Step::SmokeJourneys
                     | Step::Linux
                     | Step::Tlc
                     | Step::FuzzCheck
@@ -575,10 +604,33 @@ const fn runs_in_unfiltered(step: Step, form: Form) -> bool {
     match form {
         Form::All | Form::Changed => step.covered_by().is_none(),
         Form::Quick => in_the_quick_form(step),
+        Form::T2 => in_the_t2_form(step),
         Form::Batch => in_the_quick_form(step) || matches!(step, Step::PreMerge),
         Form::Docs => step.reads_the_commits(),
         Form::Preflight => matches!(step, Step::Counts | Step::Stress),
     }
+}
+
+/// The calibrated `T2` merge-gate form (`D2`, spec `#4187` / `#4212`):
+/// `pre-filter`, `cross-compile`, `lint`, `counts-fast`, `journeys-tasks`,
+/// path-triggered formal checks (`tlc`, `miri`, `loom`), affected `t2` suite
+/// (hermetic Rust `tests/it/` + non-Rust TS/Python/conformance/docs),
+/// PR-scoped lightweight stress, and the 8-Journey E2E Smoke Core.
+const fn in_the_t2_form(step: Step) -> bool {
+    step.judges_the_whole_change()
+        || matches!(
+            step,
+            Step::CrossCompile
+                | Step::Lint
+                | Step::CountsFast
+                | Step::JourneysTasks
+                | Step::Tlc
+                | Step::Miri
+                | Step::Loom
+                | Step::T2Suite
+                | Step::Stress
+                | Step::SmokeJourneys
+        )
 }
 
 /// The quick form's steps: the checks that judge the whole change, lint,
@@ -609,6 +661,8 @@ fn just(step: Step, form: Form) -> Vec<&'static str> {
         Step::FeaturesTests => return vec!["features-tests", "clients-tests"],
         Step::Quick => vec!["_suite", "quick"],
         Step::PreMerge => vec!["_suite", "pre-merge"],
+        Step::T2Suite => vec!["_suite", "t2"],
+        Step::SmokeJourneys => return vec!["journeys", "--smoke"],
         Step::Tlc => vec!["_tlc"],
         Step::Kennel => vec!["_kennel"],
         // The counted rows are a recipe of their own, apart from `just
@@ -618,7 +672,7 @@ fn just(step: Step, form: Form) -> Vec<&'static str> {
         Step::CountsFast => return vec!["counts", "--fast"],
         other => return vec![other.name()],
     };
-    if matches!(form, Form::All | Form::Quick | Form::Batch) {
+    if matches!(form, Form::All | Form::Quick | Form::T2 | Form::Batch) {
         arguments.push("all");
     }
     arguments

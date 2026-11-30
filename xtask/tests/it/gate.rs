@@ -320,6 +320,8 @@ fn covered_in_the_full_gate() -> BTreeSet<String> {
         "codegen-tests".to_owned(),
         "counts-fast".to_owned(),
         "quick".to_owned(),
+        "smoke-journeys".to_owned(),
+        "t2-suite".to_owned(),
     ])
 }
 

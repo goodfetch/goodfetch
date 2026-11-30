@@ -1213,3 +1213,70 @@ fn package_readme_change_selects_docs_job() {
         "package README edit must select Job::Docs:\n{rendered}"
     );
 }
+
+/// Under D2 (spec `#4187`, `#4212`), `T2` affected selection covers Rust
+/// crates, TypeScript packages, Python packages, conformance, docs, and
+/// path-triggered formal checks (`loom`, `Miri`, `TLC`).
+#[test]
+fn t2_affected_selection_covers_rust_ts_py_conformance_docs_and_formal_checks() {
+    let rust = select_paths(&["crates/goodfetch-engine/src/lib.rs"]);
+    assert_eq!(value(&rust, "gate"), "full");
+    assert!(
+        value(&rust, "crates")
+            .split_whitespace()
+            .any(|c| c == "goodfetch-engine"),
+        "{rust}"
+    );
+
+    let ts = select_paths(&["sdks/typescript/collie/src/index.ts"]);
+    assert_eq!(value(&ts, "gate"), "full");
+    assert!(
+        value(&ts, "vitest-packages")
+            .split_whitespace()
+            .any(|p| p == "sdks/typescript/collie"),
+        "{ts}"
+    );
+
+    let py = select_paths(&["sdks/python/collie/src/collie/__init__.py"]);
+    assert_eq!(value(&py, "gate"), "full");
+    assert!(
+        value(&py, "pytest-packages")
+            .split_whitespace()
+            .any(|p| p == "sdks/python/collie"),
+        "{py}"
+    );
+
+    let conf = select_paths(&["crates/goodfetch-conformance/src/lib.rs"]);
+    assert_eq!(value(&conf, "gate"), "full");
+    assert!(
+        value(&conf, "crates")
+            .split_whitespace()
+            .any(|c| c == "goodfetch-conformance"),
+        "{conf}"
+    );
+
+    let docs = select_paths(&[
+        "docs/adr/0061-three-test-suites-each-run-by-one-just-command-under-a-time-budget.md",
+    ]);
+    assert_eq!(value(&docs, "gate"), "docs", "{docs}");
+
+    let mut ws = fixture();
+    ws.models.push(super::workspace::Model {
+        name: "scheduler".to_owned(),
+        folder: RepoPath::new("test-support/models/scheduler"),
+        traces: Vec::new(),
+    });
+    let tlc = select(
+        &ws,
+        &[RepoPath::new("test-support/models/scheduler/Scheduler.tla")],
+        &ChangedParts::default(),
+    );
+    assert_eq!(value(&tlc, "gate"), "full");
+    assert!(value(&tlc, "jobs").contains("\"tlc\""), "{tlc}");
+    assert!(
+        value(&tlc, "models")
+            .split_whitespace()
+            .any(|m| m == "scheduler"),
+        "{tlc}"
+    );
+}

@@ -170,6 +170,7 @@ fn plan(
     for step in listed(workspace, "all")
         .into_iter()
         .chain(listed(workspace, "quick"))
+        .chain(listed(workspace, "t2"))
         .filter(|step| step.kind != "command" && seen.insert(step.name.clone()))
     {
         let (action, members, why) = actions.iter().find(|(name, ..)| *name == step.name).map_or(
@@ -233,10 +234,8 @@ if [ "$1" = _gate-steps ]; then
   if [ -f "{listing}" ]; then cat "{listing}"; exit 0; fi
   exec "{xtask}" gate steps --form "$2"
 fi
-if [ "$1" = _gate-circuit-breaker ]; then
-  shift
-  exec "{xtask}" gate circuit-breaker "$@"
-fi
+if [ "$1" = _gate-circuit-breaker ]; then shift; exec "{xtask}" gate circuit-breaker "$@"; fi
+if [ "$1" = _gate-evaluate-ratchet ]; then shift; exec "{xtask}" gate evaluate-ratchet "$@"; fi
 if [ "$1" = _gate-plan ]; then
   if [ -f "{plan}" ]; then cat "{plan}"; else cat "{default_plan}"; fi
 fi
@@ -391,6 +390,7 @@ fn pre_merge_with_env(
         .filter(|call| {
             !call.starts_with("_gate-steps ")
                 && !call.starts_with("_gate-circuit-breaker ")
+                && !call.starts_with("_gate-evaluate-ratchet ")
                 && !call.starts_with("_gate-ingest-results ")
         })
         .partition(is_gate);
@@ -2576,5 +2576,124 @@ fn t1_and_t2_gates_automatically_ingest_local_junit_on_both_pass_and_fail() {
     assert!(
         !stale_xml.exists(),
         "gate start must clear stale target/nextest/ci/junit.xml"
+    );
+}
+
+fn run_t2_with_junit(known_manifest: &[u8], junit_xml: &str, exit_code: i32, observe: bool) -> Run {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write("ci/known-failures.toml", known_manifest);
+    let stand_in = stand_in_just(&workspace);
+    let junit_payload = stand_in.join("t2-junit.xml");
+    std::fs::write(&junit_payload, junit_xml).unwrap();
+    let just_path = stand_in.join("just");
+    let original = std::fs::read_to_string(&just_path).unwrap();
+    let hook = format!(
+        "if [ \"$*\" = \"_suite t2 all\" ]; then\n  mkdir -p target/nextest/t2\n  cp \"{}\" target/nextest/t2/junit.xml\n  exit {exit_code}\nfi\n",
+        junit_payload.display()
+    );
+    let patched = original.replacen(
+        "if [ \"$1\" = _gate-steps ]; then",
+        &format!("{hook}if [ \"$1\" = _gate-steps ]; then"),
+        1,
+    );
+    std::fs::write(&just_path, patched).unwrap();
+    let mut envs = vec![
+        ("GOODFETCH_GATE_CGROUP", "off"),
+        ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+    ];
+    if observe {
+        envs.push(("GOODFETCH_OBSERVE_T2", "1"));
+    }
+    pre_merge_with_env(&workspace, &stand_in, &["t2"], &envs)
+}
+
+#[test]
+fn t2_ratchet_allows_known_failures_blocks_new_failures_reminds_on_cleanup_and_supports_observe_t2()
+{
+    let known_manifest = br#"
+[[failure]]
+runner = "nextest"
+id = "goodfetch-engine::it lease::known_bug"
+issue = 4257
+recorded_at = "2026-11-30"
+reason = "Captured in D9 baseline."
+
+[[failure]]
+runner = "nextest"
+id = "goodfetch-engine::it lease::fixed_now"
+issue = 4258
+recorded_at = "2026-11-30"
+reason = "Captured in D9 baseline."
+"#;
+
+    // 1. Known failure only + newly-passing known failure => passes (exit 0) AND prints cleanup note!
+    let known_only_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="goodfetch-engine::it" tests="2" failures="1">
+    <testcase classname="goodfetch-engine::it" name="lease::known_bug"><failure message="boom"/></testcase>
+    <testcase classname="goodfetch-engine::it" name="lease::fixed_now"/>
+  </testsuite>
+</testsuites>"#;
+    let pass_known = run_t2_with_junit(known_manifest, known_only_xml, 100, false);
+    assert_eq!(
+        pass_known.code,
+        Some(0),
+        "known failure only must pass in T2 no-new-red mode:\nstdout:{}\nstderr:{}",
+        pass_known.stdout,
+        pass_known.stderr
+    );
+    assert!(
+        pass_known.stdout.contains("note[ratchet-cleanup]")
+            && pass_known.stdout.contains("lease::fixed_now"),
+        "expected ratchet cleanup reminder:\nstdout:{}\nstderr:{}",
+        pass_known.stdout,
+        pass_known.stderr
+    );
+    assert!(
+        pass_known.stdout.contains("note[known-failure]")
+            && pass_known.stdout.contains("lease::known_bug"),
+        "expected known-failure note:\nstdout:{}\nstderr:{}",
+        pass_known.stdout,
+        pass_known.stderr
+    );
+
+    // 2. Unlisted new failure => blocks T2 merge immediately!
+    let new_red_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="goodfetch-engine::it" tests="1" failures="1">
+    <testcase classname="goodfetch-engine::it" name="lease::brand_new_red"><failure message="boom"/></testcase>
+  </testsuite>
+</testsuites>"#;
+    let blocked = run_t2_with_junit(known_manifest, new_red_xml, 100, false);
+    assert_ne!(
+        blocked.code,
+        Some(0),
+        "unlisted failure must block T2 merge:\nstdout:{}\nstderr:{}",
+        blocked.stdout,
+        blocked.stderr
+    );
+    assert!(
+        blocked.stderr.contains("error[new-failure]")
+            && blocked.stderr.contains("lease::brand_new_red"),
+        "expected error[new-failure] for unlisted test:\nstdout:{}\nstderr:{}",
+        blocked.stdout,
+        blocked.stderr
+    );
+
+    // 3. Same unlisted failure under `--observe-t2` (`GOODFETCH_OBSERVE_T2=1`) => non-blocking pass!
+    let observed = run_t2_with_junit(known_manifest, new_red_xml, 100, true);
+    assert_eq!(
+        observed.code,
+        Some(0),
+        "--observe-t2 must keep T2 non-blocking during observation ramp:\nstdout:{}\nstderr:{}",
+        observed.stdout,
+        observed.stderr
+    );
+    assert!(
+        observed.stdout.contains("note[observe-t2]")
+            && observed.stdout.contains("lease::brand_new_red"),
+        "expected note[observe-t2] for observed failure:\nstdout:{}\nstderr:{}",
+        observed.stdout,
+        observed.stderr
     );
 }

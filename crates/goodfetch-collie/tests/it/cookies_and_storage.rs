@@ -673,3 +673,188 @@ fn domain_bound_session_refuses_cookies_outside_source_domains() {
     let _ = engine.finish();
     chrome.stop();
 }
+
+/// Rust SDK (`goodfetch_collie::Collie`, linked engine) reads, adds and clears
+/// cookies and Web Storage on a Proving ground page, decodes session cookie
+/// `expires` as `None` vs persistent `Some(SystemTime)`, and refuses a cookie
+/// outside a bound Profile directory's `domains` with `domain_not_allowed`
+/// (ADR 0092; issue 1317).
+///
+/// Covers: story:11-100, operation:session.cookies, operation:session.add_cookies, operation:session.clear_cookies, operation:page.local_storage, operation:page.session_storage, error:domain_not_allowed
+#[test]
+fn sdk_cookies_and_storage_on_proving_ground() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use goodfetch_collie::{Collie, ConnectOptions, ErrorCode};
+    use goodfetch_protocol::page::storage::{
+        CookieSameSite, NewCookie, PageStorageResult, WebStorageAction,
+    };
+    use goodfetch_protocol::settings::session_source::{BrowserName, SessionSource};
+    use goodfetch_test_support::{browser_cache_in_home, real_time_runtime};
+
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 1317).unwrap();
+    browser_cache_in_home(&env).unwrap();
+    env.user_configuration(&proving_ground.description().reaching());
+
+    let storage_url = proving_ground.url("scope.test", "/storage?mark=rs1317");
+    let persistent_expiry = UNIX_EPOCH + Duration::from_mins(30_217_710);
+
+    let profile_dir = tempfile::tempdir().unwrap();
+    let prefs = profile_dir.path().join("Default").join("Preferences");
+    std::fs::create_dir_all(prefs.parent().unwrap()).unwrap();
+    std::fs::write(&prefs, r#"{"intl":{"accept_languages":"en-US"}}"#).unwrap();
+    std::fs::write(profile_dir.path().join("Last Version"), "135.0.0.0").unwrap();
+
+    let runtime = real_time_runtime();
+    runtime.block_on(async {
+        let collie = Collie::connect(ConnectOptions::default().environment(env.env_os()))
+            .await
+            .unwrap();
+        let run = collie.start().await.unwrap();
+        let session = run.new_session().source(None).await.unwrap();
+        let page = session.new_page().await.unwrap();
+        page.goto(&storage_url).await.unwrap();
+
+        session
+            .add_cookies(vec![
+                NewCookie {
+                    name: "rs_session_tok".to_owned(),
+                    value: "ephemeral".to_owned(),
+                    url: None,
+                    domain: Some("scope.test".to_owned()),
+                    path: Some("/".to_owned()),
+                    expires: None,
+                    http_only: Some(false),
+                    secure: Some(false),
+                    same_site: Some(CookieSameSite::Lax),
+                },
+                NewCookie {
+                    name: "rs_persistent_tok".to_owned(),
+                    value: "kept".to_owned(),
+                    url: None,
+                    domain: Some("scope.test".to_owned()),
+                    path: Some("/".to_owned()),
+                    expires: Some(persistent_expiry),
+                    http_only: Some(true),
+                    secure: Some(false),
+                    same_site: Some(CookieSameSite::Strict),
+                },
+            ])
+            .await
+            .unwrap();
+
+        let listed = session
+            .cookies()
+            .urls(vec![storage_url.clone()])
+            .await
+            .unwrap();
+        let sess_cookie = listed
+            .iter()
+            .find(|c| c.name == "rs_session_tok")
+            .expect("session cookie returned");
+        let pers_cookie = listed
+            .iter()
+            .find(|c| c.name == "rs_persistent_tok")
+            .expect("persistent cookie returned");
+        assert_eq!(sess_cookie.value, "ephemeral");
+        assert_eq!(sess_cookie.expires, None);
+        assert_eq!(pers_cookie.value, "kept");
+        assert!(pers_cookie.expires.is_some());
+
+        session
+            .clear_cookies()
+            .name("rs_session_tok")
+            .domain("scope.test")
+            .path("/")
+            .await
+            .unwrap();
+        let after_clear = session
+            .cookies()
+            .urls(vec![storage_url.clone()])
+            .await
+            .unwrap();
+        assert!(after_clear.iter().all(|c| c.name != "rs_session_tok"));
+        assert!(after_clear.iter().any(|c| c.name == "rs_persistent_tok"));
+
+        page.local_storage(WebStorageAction::SetItem {
+            key: "rs_ls".to_owned(),
+            value: "v1".to_owned(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            page.local_storage(WebStorageAction::GetItem {
+                key: "rs_ls".to_owned(),
+            })
+            .await
+            .unwrap()
+            .into_inner(),
+            PageStorageResult::Item {
+                value: Some("v1".to_owned())
+            }
+        );
+        page.local_storage(WebStorageAction::RemoveItem {
+            key: "rs_ls".to_owned(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            page.local_storage(WebStorageAction::GetItem {
+                key: "rs_ls".to_owned(),
+            })
+            .await
+            .unwrap()
+            .into_inner(),
+            PageStorageResult::Item { value: None }
+        );
+
+        page.session_storage(WebStorageAction::SetItem {
+            key: "rs_ss".to_owned(),
+            value: "s1".to_owned(),
+        })
+        .await
+        .unwrap();
+        match page
+            .session_storage(WebStorageAction::Items)
+            .await
+            .unwrap()
+            .into_inner()
+        {
+            PageStorageResult::Items { items } => {
+                assert_eq!(items.get("rs_ss").map(String::as_str), Some("s1"));
+            }
+            other => panic!("expected session_storage Items, got {other:?}"),
+        }
+        page.session_storage(WebStorageAction::Clear).await.unwrap();
+
+        let bound = run
+            .new_session()
+            .source(Some(SessionSource::ProfileDirectory {
+                path: profile_dir.path().display().to_string(),
+                browser: BrowserName::Chromium,
+                chromium_profile: None,
+                domains: vec!["scope.test".to_owned()],
+            }))
+            .await
+            .unwrap();
+        let err = bound
+            .add_cookies(vec![NewCookie {
+                name: "bad".to_owned(),
+                value: "1".to_owned(),
+                url: None,
+                domain: Some("other.test".to_owned()),
+                path: Some("/".to_owned()),
+                expires: None,
+                http_only: None,
+                secure: None,
+                same_site: None,
+            }])
+            .await
+            .expect_err("out-of-domain cookie must fail with domain_not_allowed");
+        assert_eq!(err.code(), ErrorCode::DOMAIN_NOT_ALLOWED);
+
+        run.finish().await.unwrap();
+        collie.close().await.unwrap();
+    });
+}

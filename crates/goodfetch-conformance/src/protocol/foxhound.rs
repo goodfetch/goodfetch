@@ -44,6 +44,9 @@ pub(crate) const CRAWL_MAX_REQUESTS: &str = listed("crawl.max_requests", SETTING
 /// `fetch`, Foxhound's Fetch backend Plugin kind.
 pub(crate) const FETCH_KIND: &str = listed("fetch", PLUGIN_KINDS);
 
+/// `sink`, Foxhound's Sink Plugin kind.
+pub(crate) const SINK_KIND: &str = listed("sink", PLUGIN_KINDS);
+
 /// `$/record`, the notification that carries one Record `run.records`
 /// reads. `foxhound_names` lists no notifications yet, so this one is
 /// spelled here unchecked.

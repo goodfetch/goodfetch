@@ -70,6 +70,7 @@ mod env;
 mod exercise;
 mod facts;
 mod fault_plan;
+mod foreground;
 mod fuzz;
 mod held_vfs;
 mod host_test;
@@ -99,6 +100,7 @@ mod no_exec;
 mod observation;
 mod oci_registry;
 mod older_engine;
+mod ops;
 mod player;
 mod process;
 mod protocol_fuzz;
@@ -188,6 +190,7 @@ pub use fault_plan::{
     FAULT_PLAN_FILE, FAULT_PLAN_SOURCE_FILE, FaultPlan, FaultPlanAction, FaultPlanError,
     FaultPlanFailure, FaultPlanGenerator, FaultPlanStep,
 };
+pub use foreground::Foreground;
 pub use fuzz::{CRASHERS_FOLDER, FuzzReplayError, Replayed, SEEDS_FOLDER, replay_fuzz_target};
 pub use held_vfs::{HeldAccess, HeldVfs, LONGEST_HOLD};
 pub use host_test::{HOST_DEADLINE, HostRun, past_the_harness, run_host_test};
@@ -246,6 +249,9 @@ pub use observation::{
 };
 pub use oci_registry::OciRegistryStandIn;
 pub use older_engine::older_engine;
+pub use ops::{Series, StorageMetrics, ops_get, prometheus_series, scrape_storage_metrics};
+#[cfg(target_os = "linux")]
+pub use ops::{filesystem_left, wait_storage_metrics_at};
 pub use player::{
     ATTACHED_ENVIRONMENT, ATTACHED_RECORD, ATTACHED_SCRIPT, Ending, PlayError, play, play_relinking,
 };

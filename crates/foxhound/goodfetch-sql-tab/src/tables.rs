@@ -245,7 +245,7 @@ fn page(
         },
         table.name,
     );
-    let mut statement = connection.prepare(&sql)?;
+    let mut statement = connection.prepare_cached(&sql)?;
     let width = table.key.len();
     let read = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Row> {
         let key = (0..width)

@@ -14,14 +14,12 @@ from __future__ import annotations
 import functools
 import threading
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Unpack
 
 from goodfetch_collie_client._sdk_handlers import (
-    AsyncExtractor,
-    SyncExtractor,
     declared_handlers,
-    serve_async_extractors,
-    serve_sync_extractors,
+    serve_async_handlers,
+    serve_sync_handlers,
 )
 from goodfetch_collie_client.connection import ClientConnection, closed_error
 from goodfetch_collie_client.connection_type import AsyncConnection, Connection
@@ -65,6 +63,10 @@ if TYPE_CHECKING:
         Form,
         Recording,
         SettingsExplanation,
+    )
+    from goodfetch_collie_client.generated.plugins import (
+        AsyncSdkHandlerOptions,
+        SdkHandlerOptions,
     )
     from goodfetch_collie_client.generated.settings import RunSettings, Settings
     from goodfetch_collie_client.handlerless import CatalogTarget
@@ -131,8 +133,8 @@ class AsyncCollie(AsyncConnection):
         max_listener_queue: int = MAX_LISTENER_QUEUE,
         settings: Settings | None = None,
         project: str | os.PathLike[str] | NotGiven | None = not_given,
-        extractors: Mapping[str, AsyncExtractor] | None = None,
         resolve_secret: AsyncSecretResolver | None = None,
+        **sdk_handlers: Unpack[AsyncSdkHandlerOptions],
     ) -> Connecting:
         """Reaches Collie's engine and finishes `hello`.
 
@@ -194,11 +196,7 @@ class AsyncCollie(AsyncConnection):
         cannot read (`format_version_unsupported`), raises here before any
         engine is reached.
         """
-        serve_handlers = (
-            {"extract.content": serve_async_extractors(extractors)}
-            if extractors
-            else None
-        )
+        serve_handlers = serve_async_handlers(sdk_handlers)
         return Connecting(
             functools.partial(
                 open_engine,
@@ -210,7 +208,7 @@ class AsyncCollie(AsyncConnection):
                 max_listener_queue=max_listener_queue,
                 settings=settings,
                 project=project,
-                handlers=declared_handlers(extractors),
+                handlers=declared_handlers(sdk_handlers),
                 serve_handlers=serve_handlers,
                 resolve_secret=resolve_secret,
             )
@@ -236,6 +234,7 @@ class AsyncCollie(AsyncConnection):
         plan: str | None = None,
         recording: Recording | None = None,
         accept_plugin_change: Iterable[str] | None = None,
+        group_member: str | None = None,
     ) -> AsyncRun:
         """Leaving the scope or `close()` stops the Run with a Checkpoint.
 
@@ -291,6 +290,8 @@ class AsyncCollie(AsyncConnection):
                 (ADR 0105), an input of the Run, never a setting.
             accept_plugin_change: Each Plugin whose change since the Run
                 last ran a resume accepts (ADR 0033).
+            group_member: Optional Group member pin in a Daemon group
+                (ADR 0055).
 
         A start whose task is cancelled once it is sent sends `$/cancel`
         naming it, and the cancellation propagates.
@@ -306,6 +307,7 @@ class AsyncCollie(AsyncConnection):
             plan=plan,
             recording=recording,
             accept_plugin_change=accept_plugin_change,
+            group_member=group_member,
         )
 
     async def start_recipe(
@@ -319,6 +321,7 @@ class AsyncCollie(AsyncConnection):
         recording: Recording | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
+        group_member: str | None = None,
     ) -> AsyncRun:
         """Starts a Recipe's run and returns once it is started (ADR 0102).
 
@@ -343,6 +346,8 @@ class AsyncCollie(AsyncConnection):
                 before anything is sent.
             detached: Whether the Run outlives the program: closing its
                 value, or the Connection, then sends no `run.abort`.
+            group_member: Optional Group member pin in a Daemon group
+                (ADR 0055).
         """
         warn_entry("recipe.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
@@ -355,6 +360,7 @@ class AsyncCollie(AsyncConnection):
             recording=recording,
             timeout=timeout,
             detached=detached,
+            group_member=group_member,
         )
 
     async def start_catalog_run(
@@ -368,6 +374,7 @@ class AsyncCollie(AsyncConnection):
         recording: Recording | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
+        group_member: str | None = None,
     ) -> AsyncRun:
         """Starts a code-free catalog run and returns once it is started (ADR 0036).
 
@@ -392,6 +399,8 @@ class AsyncCollie(AsyncConnection):
             timeout: How long the Run may last, as `start_recipe`'s.
             detached: Whether the Run outlives the program, as
                 `start_recipe`'s.
+            group_member: Optional Group member pin in a Daemon group,
+                as `start_recipe`'s.
         """
         warn_entry("catalog_run.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
@@ -404,6 +413,7 @@ class AsyncCollie(AsyncConnection):
             recording=recording,
             timeout=timeout,
             detached=detached,
+            group_member=group_member,
         )
 
     async def open_run(self, run_id: str) -> AsyncRunView:
@@ -540,8 +550,8 @@ class Collie(Connection):
         max_listener_queue: int = MAX_LISTENER_QUEUE,
         settings: Settings | None = None,
         project: str | os.PathLike[str] | NotGiven | None = not_given,
-        extractors: Mapping[str, SyncExtractor] | None = None,
         resolve_secret: SecretResolver | None = None,
+        **sdk_handlers: Unpack[SdkHandlerOptions],
     ) -> Collie:
         """Reaches Collie's engine and finishes `hello`.
 
@@ -592,11 +602,7 @@ class Collie(Connection):
         `setting_not_applicable` or `setting_locked`. `project` is the
         project file to read, as `AsyncCollie.connect()` reads it.
         """
-        serve_handlers = (
-            {"extract.content": serve_sync_extractors(extractors)}
-            if extractors
-            else None
-        )
+        serve_handlers = serve_sync_handlers(sdk_handlers)
         return _open_sync(
             functools.partial(
                 open_engine,
@@ -608,7 +614,7 @@ class Collie(Connection):
                 max_listener_queue=max_listener_queue,
                 settings=settings,
                 project=project,
-                handlers=declared_handlers(extractors),
+                handlers=declared_handlers(sdk_handlers),
                 serve_handlers=serve_handlers,
                 resolve_secret=(
                     None
@@ -638,6 +644,7 @@ class Collie(Connection):
         plan: str | None = None,
         recording: Recording | None = None,
         accept_plugin_change: Iterable[str] | None = None,
+        group_member: str | None = None,
     ) -> Run:
         """Leaving the scope or `close()` stops the Run with a Checkpoint.
 
@@ -688,6 +695,8 @@ class Collie(Connection):
                 as `AsyncCollie.start`'s.
             accept_plugin_change: Each Plugin whose change a resume
                 accepts, as `AsyncCollie.start`'s.
+            group_member: Optional Group member pin in a Daemon group,
+                as `AsyncCollie.start`'s.
         """
         warn_entry("run.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
@@ -703,6 +712,7 @@ class Collie(Connection):
             accept_plugin_change=(
                 None if accept_plugin_change is None else list(accept_plugin_change)
             ),
+            group_member=group_member,
         )
         try:
             run = self._loop.call(starting)
@@ -721,6 +731,7 @@ class Collie(Connection):
         recording: Recording | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
+        group_member: str | None = None,
     ) -> Run:
         """Starts a Recipe's run, as `AsyncCollie.start_recipe` says.
 
@@ -743,6 +754,7 @@ class Collie(Connection):
             recording=recording,
             timeout=timeout,
             detached=detached,
+            group_member=group_member,
         )
         try:
             run = self._loop.call(starting)
@@ -761,6 +773,7 @@ class Collie(Connection):
         recording: Recording | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
+        group_member: str | None = None,
     ) -> Run:
         """Starts a code-free catalog run, as `AsyncCollie.start_catalog_run` says.
 
@@ -786,6 +799,7 @@ class Collie(Connection):
             recording=recording,
             timeout=timeout,
             detached=detached,
+            group_member=group_member,
         )
         try:
             run = self._loop.call(starting)
@@ -868,17 +882,15 @@ def async_connect_over(
     *,
     max_listener_queue: int = MAX_LISTENER_QUEUE,
     settings: Settings | None = None,
-    extractors: Mapping[str, AsyncExtractor] | None = None,
     resolve_secret: AsyncSecretResolver | None = None,
+    **sdk_handlers: Unpack[AsyncSdkHandlerOptions],
 ) -> Connecting:
     """Opens an `AsyncCollie` over `transport`, with no process behind it.
 
-    `max_listener_queue`, `settings`, `extractors` and `resolve_secret` are
-    `connect()`'s.
+    `max_listener_queue`, `settings`, `resolve_secret` and the Plugin-kind
+    handler maps are `connect()`'s.
     """
-    serve_handlers = (
-        {"extract.content": serve_async_extractors(extractors)} if extractors else None
-    )
+    serve_handlers = serve_async_handlers(sdk_handlers)
     return Connecting(
         functools.partial(
             open_over,
@@ -886,7 +898,7 @@ def async_connect_over(
             transport,
             max_listener_queue=max_listener_queue,
             settings=settings,
-            handlers=declared_handlers(extractors),
+            handlers=declared_handlers(sdk_handlers),
             serve_handlers=serve_handlers,
             resolve_secret=resolve_secret,
         )
@@ -898,18 +910,16 @@ def connect_over(
     *,
     max_listener_queue: int = MAX_LISTENER_QUEUE,
     settings: Settings | None = None,
-    extractors: Mapping[str, SyncExtractor] | None = None,
     resolve_secret: SecretResolver | None = None,
+    **sdk_handlers: Unpack[SdkHandlerOptions],
 ) -> Collie:
     """Opens a sync `Collie` over `transport`, with no process behind it.
 
     Its private loop drives `transport`, so a transport bound to another
-    event loop does not fit. `max_listener_queue`, `settings`, `extractors`
-    and `resolve_secret` are `connect()`'s.
+    event loop does not fit. `max_listener_queue`, `settings`, `resolve_secret`
+    and the Plugin-kind handler maps are `connect()`'s.
     """
-    serve_handlers = (
-        {"extract.content": serve_sync_extractors(extractors)} if extractors else None
-    )
+    serve_handlers = serve_sync_handlers(sdk_handlers)
     return _open_sync(
         functools.partial(
             open_over,
@@ -917,7 +927,7 @@ def connect_over(
             transport,
             max_listener_queue=max_listener_queue,
             settings=settings,
-            handlers=declared_handlers(extractors),
+            handlers=declared_handlers(sdk_handlers),
             serve_handlers=serve_handlers,
             resolve_secret=(
                 None if resolve_secret is None else sync_secret_resolver(resolve_secret)

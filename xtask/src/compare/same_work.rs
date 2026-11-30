@@ -36,10 +36,10 @@ use std::collections::BTreeMap;
 use crate::check::Finding;
 
 use super::extracted::{ANSWERED_PAGES, Extracted};
-use super::matrix::{self, Cell, OutputCheck, Row, Scenario};
+use super::matrix::{self, Cell, OutputCheck, Row, Scenario, size_not_run, size_tools};
 use super::trials::{
-    self, AutoRun, Comparison, CountedCell, CountedRun, GrowthCell, SIZE_CONCURRENCIES, SIZES,
-    SizesCell, StoppedRun, Tool, Trial, Work, size_not_run, size_tools,
+    AutoRun, Comparison, CountedCell, CountedRun, GrowthCell, SIZE_CONCURRENCIES, SIZES, SizesCell,
+    StoppedRun, Tool, Trial, Work,
 };
 
 /// What one trial of a pass did, whichever pass.
@@ -224,7 +224,7 @@ pub(crate) fn check(trials: &Comparison) -> Vec<Finding> {
             ran,
             &Tool::ALL[..],
             // The cells the ratios read, and only those.
-            trials::instruction_counted,
+            matrix::instruction_counted,
             "Callgrind counted no instruction, so the run measured nothing",
         ),
     ] {

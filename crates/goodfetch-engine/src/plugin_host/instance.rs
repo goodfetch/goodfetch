@@ -339,6 +339,17 @@ impl CallOptions {
         }
     }
 
+    /// An idempotent-write-class call waiting under `deadline` (such as a Sink
+    /// delivery; ADRs 0008, 0033 and 0106).
+    #[must_use]
+    pub fn idempotent_write(deadline: Deadline) -> Self {
+        Self {
+            class: OperationClass::IdempotentWrite,
+            deadline: Some(deadline),
+            ..Self::default()
+        }
+    }
+
     /// An Effect-class call waiting under `deadline`, reported to
     /// `uncertain` at once if abandoned in flight.
     #[must_use]

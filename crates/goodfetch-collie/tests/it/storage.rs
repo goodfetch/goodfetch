@@ -38,11 +38,9 @@
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::home::DaemonFile;
@@ -55,10 +53,11 @@ use serde_json::{Value, json};
 use crate::clean_up_rules::calendar_free;
 use crate::daemon_hello;
 use crate::daemon_run::{ANY_PORT, Foreground};
-use crate::ops::{get, series};
+use crate::ops::get;
 use goodfetch_test_client::{Attached, hello};
 use goodfetch_test_support::{
-    fill_filesystem, free_filesystem, inside_mount, read_only_mounted, tmpfs_mounted_home,
+    StorageMetrics, filesystem_left as left, fill_filesystem, free_filesystem, inside_mount,
+    read_only_mounted, tmpfs_mounted_home, wait_storage_metrics_at,
 };
 
 const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
@@ -436,14 +435,6 @@ fn a_write_the_full_disk_refuses_stops_the_run_and_its_waiting_call_raises_resou
     );
 }
 
-/// How long a test waits for the storage metrics to read what it set; a
-/// failure, never a measure.
-const METRICS_DEADLINE: Duration = Duration::from_secs(30);
-
-/// The storage series of a scrape: each value by the series' name and its
-/// `holds` label.
-type Storage = BTreeMap<(String, String), String>;
-
 /// A foreground Daemon on a tmpfs over the test's home, as
 /// [`Engine::start`]'s, with its ops listener on a free port and the
 /// pinned browser installed, so that only storage keeps it from being
@@ -501,65 +492,21 @@ fn daemon_from(env: &TestEnv, mut command: Command) -> (Foreground, SocketAddr, 
     (daemon, address, token)
 }
 
-/// What the filesystem holding `path` has left to an unprivileged user, as
-/// `stat --file-system` reads it: its bytes and its inodes.
-fn left(path: &Path) -> (String, String) {
-    let output = Command::new("stat")
-        .args(["--file-system", "--format", "%a %S %d"])
-        .arg(path)
-        .output()
-        .unwrap();
-    let read = String::from_utf8(output.stdout).unwrap();
-    let fields: Vec<u64> = read
-        .split_whitespace()
-        .map(|field| field.parse().unwrap())
-        .collect();
-    ((fields[0] * fields[1]).to_string(), fields[2].to_string())
-}
-
-/// The storage series of `/metrics` at `address`.
-fn scraped(address: SocketAddr, token: &str) -> Storage {
-    let (_, text) = get(address, "/metrics", Some(token));
-    series(&text)
-        .into_iter()
-        .filter(|(name, _, _)| name.starts_with("goodfetch_storage_"))
-        .map(|(name, labels, value)| {
-            let holds = labels.get("holds").cloned().unwrap_or_default();
-            ((name, holds), value)
-        })
-        .collect()
-}
-
 /// The storage series once run state's read `level` and what the
 /// filesystem holding `folder`, as `pid` sees it, has left; fails the test
 /// past the deadline with the last series read.
-fn storage_at(address: SocketAddr, token: &str, pid: u32, folder: &Path, level: &str) -> Storage {
-    let deadline = Instant::now() + METRICS_DEADLINE;
-    loop {
-        let read = scraped(address, token);
-        let (bytes, inodes) = left(&inside_mount(pid, folder));
-        let of = |name: &str| {
-            read.get(&(name.to_owned(), "run_state".to_owned()))
-                .cloned()
-        };
-        if (
-            of("goodfetch_storage_level"),
-            of("goodfetch_storage_available_bytes"),
-            of("goodfetch_storage_inodes_available"),
-        ) == (Some(level.to_owned()), Some(bytes), Some(inodes))
-        {
-            return read;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the storage metrics never read level {level} and what the filesystem has left: {read:#?}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+fn storage_at(
+    address: SocketAddr,
+    token: &str,
+    pid: u32,
+    folder: &Path,
+    level: &str,
+) -> StorageMetrics {
+    wait_storage_metrics_at(address, token, pid, folder, "run_state", level)
 }
 
 /// The `holds` label of each series `name` of `read`.
-fn holds(read: &Storage, name: &str) -> Vec<String> {
+fn holds(read: &StorageMetrics, name: &str) -> Vec<String> {
     read.keys()
         .filter(|(series, _)| series == name)
         .map(|(_, holds)| holds.clone())

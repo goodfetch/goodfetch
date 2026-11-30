@@ -1,45 +1,46 @@
 """A program's Sessions (ADRs 0092 and 0078): each opens from its own source.
 
-On an Attached engine that plays a Scripted engine's script (ADR 0069), three
-ways: async on asyncio, async on Trio and through the sync `Collie`.
-`run.new_session` sends its `source` beside its `settings`, each Session's
-pages are its own, and closing one closes its pages while the others open
-pages still. The script fails on a message it does not expect and on a step
-left unused, and the engine writes that failure to its stderr, which reaches
-the `goodfetch.client` logger at warning: no such line says the SDK sent
-exactly what the script holds. TypeScript's `sessions.test.ts` is its twin.
+On an Attached engine and a Daemon that play a Scripted engine's script
+(ADR 0069), three ways: async on asyncio, async on Trio and through the sync
+`Collie`. `run.new_session` sends its `source` beside its `settings`, each
+Session's pages are its own, and closing one closes its pages while the others
+open pages still. TypeScript's `sessions.test.ts` is its twin.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import pytest
-from collie_calls import engine_warnings, failure, open_collie
+from collie_calls import engine_warnings, exit_code, failure, open_collie
 from goodfetch_collie import ClosedError, ProgramError, SettingInvalidError
 from goodfetch_test_support import (
     ClientCaseRecord,
     TestEnv,
     Way,
     scripted_engine_env,
+    start_scripted_daemon,
     three_ways,
 )
 from goodfetch_test_support import Product as ToolProduct
 
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from goodfetch_collie import EngineChoice
+
 SHOP_URL = "https://shop.test/"
 
 
-@pytest.mark.covers("story:11-92")
-@pytest.mark.client_case(id="sessions-open-from-their-source", mode="attached")
-@three_ways
-async def test_opens_sessions_from_their_source_and_closes_each_with_its_pages(
+async def _play_open_from_source(
     way: Way,
-    test_env: TestEnv,
-    product: ToolProduct,
+    env: Mapping[str, str],
     client_case: ClientCaseRecord,
     caplog: pytest.LogCaptureFixture,
+    *,
+    engine: EngineChoice = "auto",
 ) -> None:
-    """Two Sessions open apart; the closed one refuses, the others still open pages."""
-    env = scripted_engine_env(
-        test_env, product, "sdk-python/run/sessions-open-from-their-source.json"
-    )
-    collie = await open_collie(way, env)
+    collie = await open_collie(way, env, engine=engine)
     run = await collie.start()
     saved = await run.new_session(
         source={"kind": "saved_identity", "name": "shop"},
@@ -100,29 +101,21 @@ async def test_opens_sessions_from_their_source_and_closes_each_with_its_pages(
         assert engine_warnings(caplog) == []
 
 
-@pytest.mark.covers("story:11-92")
-@pytest.mark.client_case(id="a-page-reaches-its-session", mode="attached")
-@three_ways
-async def test_a_page_reaches_its_session_without_a_call(
+async def _play_page_reaches_session(
     way: Way,
-    test_env: TestEnv,
-    product: ToolProduct,
+    env: Mapping[str, str],
     client_case: ClientCaseRecord,
     caplog: pytest.LogCaptureFixture,
+    *,
+    engine: EngineChoice = "auto",
 ) -> None:
-    """The Run's pages share its default Session; closing it closes them."""
-    env = scripted_engine_env(
-        test_env, product, "sdk-python/run/a-page-reaches-its-session.json"
-    )
-    collie = await open_collie(way, env)
+    collie = await open_collie(way, env, engine=engine)
     run = await collie.start()
     first = await run.new_page()
     second = await run.new_page()
     own = await run.new_session(source=None)
     own_page = await own.new_page()
 
-    # A property is the sync API's own value, which `way.api` hands with
-    # awaited methods.
     default_session = first.session
     await way.api(default_session, default_session).close()
     after_close = await failure(second.goto(SHOP_URL))
@@ -150,3 +143,83 @@ async def test_a_page_reaches_its_session_without_a_call(
         " script holds them"
     ):
         assert engine_warnings(caplog) == []
+
+
+@pytest.mark.covers("story:11-92")
+@pytest.mark.client_case(id="sessions-open-from-their-source", mode="attached")
+@three_ways
+async def test_opens_sessions_from_their_source_and_closes_each_with_its_pages(
+    way: Way,
+    test_env: TestEnv,
+    product: ToolProduct,
+    client_case: ClientCaseRecord,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Two Sessions open apart on an Attached engine; closed one refuses."""
+    env = scripted_engine_env(
+        test_env, product, "sdk-python/run/sessions-open-from-their-source.json"
+    )
+    await _play_open_from_source(way, env, client_case, caplog)
+
+
+@pytest.mark.covers("story:11-92")
+@pytest.mark.client_case(id="sessions-open-from-their-source", mode="daemon")
+@three_ways
+async def test_opens_sessions_from_their_source_and_closes_each_with_its_pages_daemon(
+    way: Way,
+    test_env: TestEnv,
+    client_case: ClientCaseRecord,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Two Sessions open apart on a Scripted Daemon; closed one refuses."""
+    daemon = start_scripted_daemon(
+        test_env,
+        "sdk-python/run/sessions-open-from-their-source-from-a-daemon.json",
+        "socket",
+    )
+    await _play_open_from_source(
+        way, test_env.env, client_case, caplog, engine="daemon"
+    )
+    code = await exit_code(daemon.wait)
+    with client_case.check("the Daemon played its script through"):
+        assert code == 0
+
+
+@pytest.mark.covers("story:11-92")
+@pytest.mark.client_case(id="a-page-reaches-its-session", mode="attached")
+@three_ways
+async def test_a_page_reaches_its_session_without_a_call(
+    way: Way,
+    test_env: TestEnv,
+    product: ToolProduct,
+    client_case: ClientCaseRecord,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The Run's pages share its default Session on an Attached engine."""
+    env = scripted_engine_env(
+        test_env, product, "sdk-python/run/a-page-reaches-its-session.json"
+    )
+    await _play_page_reaches_session(way, env, client_case, caplog)
+
+
+@pytest.mark.covers("story:11-92")
+@pytest.mark.client_case(id="a-page-reaches-its-session", mode="daemon")
+@three_ways
+async def test_a_page_reaches_its_session_without_a_call_daemon(
+    way: Way,
+    test_env: TestEnv,
+    client_case: ClientCaseRecord,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The Run's pages share its default Session on a Scripted Daemon."""
+    daemon = start_scripted_daemon(
+        test_env,
+        "sdk-python/run/a-page-reaches-its-session-from-a-daemon.json",
+        "socket",
+    )
+    await _play_page_reaches_session(
+        way, test_env.env, client_case, caplog, engine="daemon"
+    )
+    code = await exit_code(daemon.wait)
+    with client_case.check("the Daemon played its script through"):
+        assert code == 0

@@ -48,6 +48,11 @@ pub enum ListenerKind {
     /// loopback HTTP proxy of the Session's own, which tunnels only for the
     /// Session's per-Session credentials (ADR 0037 / SA-22; spec #577).
     ProxyRelay,
+    /// A Session's egress relay (`goodfetch-page`'s `egress_relay`): a
+    /// loopback HTTP proxy of the Session's own, which tunnels and relays
+    /// only for the Session's per-Session credentials (ADRs 0017, 0042, 0044
+    /// and 0067; spec #564).
+    EgressRelay,
     /// A Daemon's Live view channels (ADR 0031): a WebSocket at the
     /// channel's path of `daemon.address`, its handshake held to the
     /// Daemon's `Host` and `Origin`, opened by an `open` carrying the
@@ -69,7 +74,7 @@ pub enum ListenerKind {
 
 impl ListenerKind {
     /// Every listener, each of which must have a row.
-    pub(super) const ALL: [Self; 11] = [
+    pub(super) const ALL: [Self; 12] = [
         Self::DaemonSocket,
         Self::PrivateEndpoint,
         Self::OpsListener,
@@ -77,6 +82,7 @@ impl ListenerKind {
         Self::DaemonWebsocket,
         Self::ExposedDaemon,
         Self::ProxyRelay,
+        Self::EgressRelay,
         Self::LiveView,
         Self::PeerLink,
         Self::McpHttp,
@@ -94,7 +100,7 @@ impl ListenerKind {
             },
             Self::HttpListener => Transport::HttpRpc { path: "/v1/rpc" },
             Self::DaemonWebsocket => Transport::WebSocket,
-            Self::ProxyRelay => Transport::HttpProxy,
+            Self::ProxyRelay | Self::EgressRelay => Transport::HttpProxy,
             Self::LiveView => Transport::LiveViewChannel,
             Self::PeerLink => Transport::PeerMutualTls,
             Self::McpHttp => Transport::McpHttp { path: "/mcp" },
@@ -202,6 +208,9 @@ pub enum Rule {
     CertificateExpired,
     /// The ops listener's probes answer with a status and no body.
     ProbesAnswerStatusOnly,
+    /// A request after `hello` reaches an Exposed Daemon before its one-time
+    /// setup code is used (ADR 0049).
+    SetupRequired,
 }
 
 impl Rule {
@@ -237,6 +246,9 @@ impl Rule {
             Self::CertificateUnknownAuthority
             | Self::CertificateRevoked
             | Self::CertificateExpired => peer_mtls,
+            Self::SetupRequired => {
+                matches!(transport, Transport::JsonRpcStream | Transport::WebSocket)
+            }
         }
     }
 
@@ -278,13 +290,16 @@ pub enum Expected {
     /// included, before the client learns them. No refusal, so no Audit log
     /// entry; no byte is relayed.
     Challenge,
+    /// An Exposed Daemon refuses a request after `hello` with the JSON-RPC
+    /// error `setup_required` until its one-time setup code is used (ADR 0049).
+    SetupRequired,
 }
 
 impl Expected {
     /// Whether the listener refuses, which its Audit log records.
     pub(super) fn is_refusal(self) -> bool {
         match self {
-            Self::Closed | Self::Status { .. } => true,
+            Self::Closed | Self::Status { .. } | Self::SetupRequired => true,
             Self::StatusOnly | Self::Accepted | Self::Challenge => false,
         }
     }
@@ -334,6 +349,10 @@ impl Expected {
                     ) && rule == Rule::OriginMissing
                 }
                 Self::Challenge => transport == Transport::HttpProxy && rule == Rule::TokenMissing,
+                Self::SetupRequired => {
+                    matches!(transport, Transport::JsonRpcStream | Transport::WebSocket)
+                        && rule == Rule::SetupRequired
+                }
             }
     }
 }

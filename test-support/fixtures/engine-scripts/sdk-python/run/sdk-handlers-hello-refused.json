@@ -1,0 +1,35 @@
+{
+  "description": "Python (attached) Collie SDK: connect() refused with setting_invalid when two handlers of a single-key kind are declared without choosing one.",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_python",
+          "form": "python",
+          "needs": "collie",
+          "product_version": "0.0.0",
+          "log_level": "warn",
+          "handlers": {
+            "extract": ["alpha", "beta"]
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32001,
+          "message": "`content.extractor` is invalid: registered 2 handlers for `extract` (alpha, beta) without setting `content.extractor`.",
+          "data": {
+            "code": "setting_invalid",
+            "retryable": false,
+            "key": "content.extractor",
+            "reason": "registered 2 handlers for `extract` (alpha, beta) without setting `content.extractor`"
+          }
+        }
+      }
+    }
+  ]
+}

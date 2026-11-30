@@ -8,10 +8,8 @@ use std::fmt::Write as _;
 
 use serde::Serialize;
 
-use super::super::matrix::{SPIDER_CAPACITY, SPIDER_CAPACITY_AT_64};
-use super::super::trials::{
-    CONCURRENCY, SIZE_CONCURRENCIES, SIZES, SizesCell, Tool, Trial, size_not_run, size_tools,
-};
+use super::super::matrix::{SPIDER_CAPACITY, SPIDER_CAPACITY_AT_64, size_not_run, size_tools};
+use super::super::trials::{CONCURRENCY, SIZE_CONCURRENCIES, SIZES, SizesCell, Tool, Trial};
 use super::{Unit, float, median_bytes, peak, shown};
 
 /// One tool's peak memory at one size and concurrency of the sizes cell,

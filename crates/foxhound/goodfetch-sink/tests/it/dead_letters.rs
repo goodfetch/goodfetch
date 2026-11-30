@@ -217,6 +217,10 @@ fn a_sqlite_constraint_rejecting_one_record_delivers_good_records_and_dead_lette
     );
 
     let conn = Connection::open(&file).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+    )]
     let landed: Vec<String> = conn
         .prepare(&format!(
             "SELECT sku FROM \"{TARGET}\" ORDER BY _goodfetch_record_number"

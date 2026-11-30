@@ -38,7 +38,9 @@
 //! share its state; the machine's side is in [`files`] and [`service`].
 
 pub mod files;
+mod program_tokens;
 pub mod service;
+pub mod setup;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -52,8 +54,8 @@ use goodfetch_protocol::connection::{
     Surface,
 };
 use goodfetch_protocol::daemon::{
-    DaemonEndpoint, DaemonHealth, DaemonParams, DaemonState, DaemonStopping, HEALTH, NOT_A_DAEMON,
-    NotADaemonDetails, STATUS, STOP,
+    DaemonEndpoint, DaemonHealth, DaemonParams, DaemonSetupParams, DaemonSetupResult, DaemonState,
+    DaemonStopping, HEALTH, NOT_A_DAEMON, NotADaemonDetails, SETUP, STATUS, STOP, SetupRefusal,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -62,12 +64,15 @@ use tokio_util::sync::CancellationToken;
 use crate::accounts::AccountsStore;
 use crate::call_error::CallError;
 use crate::clock::Clock;
-use crate::composition::{Answering, CallContext, Closing, DaemonSide, Handler, Holding};
-use crate::endpoint::{Authorities, Exposure};
+use crate::composition::{
+    Answering, CallContext, Closing, DaemonSide, Handler, Holding, TokenAcceptance,
+};
+use crate::endpoint::{Authorities, Exposure, same_token};
 use crate::engine_context::EngineContext;
 use crate::events::Events;
 use crate::http_listener::{self, HttpListenerOptions};
 use crate::live_view::LiveView;
+use crate::mask::Redaction;
 use crate::metrics::Metrics;
 use crate::ops::{self, Health, Ops};
 use crate::product::{Channel, Identity};
@@ -78,6 +83,9 @@ use crate::sync::{AtomicU64, Ordering};
 use crate::tasks::{OwnerKind, TaskOwner};
 use crate::transition::engine::{self as table, EngineEvent, EngineState, InvalidEngineTransition};
 use crate::transport::{Connection, DaemonListener, TransportError};
+
+use self::program_tokens::ProgramTokens;
+use self::setup::{DaemonSetup, SetupConfig, setup_required_error};
 
 /// How long a Daemon asked to stop waits for the asking Client to read the
 /// answer and close before it closes that Connection itself.
@@ -271,6 +279,8 @@ pub(crate) struct Serving {
     pub(crate) engine: EngineContext,
     /// The runtime's metrics.
     pub(crate) metrics: Metrics,
+    /// One-time setup configuration for an Exposed Daemon, if any (ADR 0049).
+    pub(crate) setup: Option<SetupConfig>,
 }
 
 /// The Clients connected now.
@@ -358,6 +368,10 @@ struct Shared {
     /// Where the Daemon is, as its loop, which alone changes it, last
     /// said.
     state: watch::Receiver<EngineState>,
+    /// One-time setup gate for an Exposed Daemon, if any (ADR 0049).
+    setup: Option<DaemonSetup>,
+    /// Live program tokens declared in `daemon.program_tokens` (ADR 0049).
+    program_tokens: ProgramTokens,
 }
 
 impl Shared {
@@ -375,6 +389,25 @@ impl Shared {
             browsers: options.ops.browsers,
             blocking: Arc::new(blocking.child()),
         };
+        let setup = serving.setup.clone().map(|config| {
+            DaemonSetup::open(
+                config,
+                serving.engine.clock(),
+                serving.engine.audit().clone(),
+                blocking.child(),
+                serving.dispatch.masks.for_run(Redaction::On),
+            )
+        });
+        let per_major = serving
+            .engine
+            .home()
+            .per_major(&serving.dispatch.identity.product_version);
+        let program_tokens = ProgramTokens::new(
+            &per_major,
+            serving.engine.clone(),
+            blocking.child(),
+            serving.dispatch.masks.for_run(Redaction::On),
+        );
         Self {
             identity: Arc::clone(&serving.dispatch.identity),
             token: options.token,
@@ -398,6 +431,8 @@ impl Shared {
             blocking,
             asks,
             state,
+            setup,
+            program_tokens,
         }
     }
 
@@ -546,6 +581,49 @@ impl Drop for Opened {
 impl DaemonSide for ConnectionSide {
     fn token(&self) -> &str {
         &self.shared.token
+    }
+
+    fn authenticates(&self, token: &str, exposed: bool) -> Answering<'_, TokenAcceptance> {
+        let token = token.to_owned();
+        Box::pin(async move {
+            if same_token(&token, &self.shared.token) {
+                return TokenAcceptance::Program;
+            }
+            if exposed {
+                if self.shared.program_tokens.authenticates(&token).await {
+                    return TokenAcceptance::Program;
+                }
+                if let Some(setup) = &self.shared.setup
+                    && setup.accepts_setup_code_at_hello(&token)
+                {
+                    return TokenAcceptance::SetupOnly;
+                }
+            }
+            TokenAcceptance::Rejected
+        })
+    }
+
+    fn requires_setup(&self) -> bool {
+        self.shared
+            .setup
+            .as_ref()
+            .is_some_and(DaemonSetup::requires_setup)
+    }
+
+    fn complete_setup(
+        &self,
+        code: String,
+        surface: Surface,
+    ) -> Answering<'_, Result<DaemonSetupResult, CallError>> {
+        Box::pin(async move {
+            let Some(setup) = &self.shared.setup else {
+                return Err(setup_required_error(
+                    SetupRefusal::AlreadyCompleted,
+                    "this Daemon does not require one-time setup",
+                ));
+            };
+            setup.complete(&code, surface).await
+        })
     }
 
     fn closing(&self) -> &Closing {
@@ -1484,7 +1562,7 @@ pub fn refusal_fix(client: &RefusedClient<'_>) -> String {
 }
 
 /// The `daemon.*` handlers.
-pub(crate) fn handlers() -> [Handler; 3] {
+pub(crate) fn handlers() -> [Handler; 4] {
     [
         Handler::new(
             &STATUS,
@@ -1500,6 +1578,15 @@ pub(crate) fn handlers() -> [Handler; 3] {
             &HEALTH,
             |_: DaemonParams, context: CallContext| async move {
                 Ok::<_, CallError>(daemon_of(&context, HEALTH.name)?.health().await)
+            },
+        ),
+        Handler::new(
+            &SETUP,
+            |params: DaemonSetupParams, context: CallContext| async move {
+                let daemon = daemon_of(&context, SETUP.name)?;
+                daemon
+                    .complete_setup(params.code.expose().to_owned(), context.surface())
+                    .await
             },
         ),
     ]

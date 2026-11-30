@@ -37,22 +37,7 @@ pub(crate) fn write(documents: &[PathBuf], junit: &Path) -> Result<()> {
             LoadedDocument::Journey(_) => bail!("{} is no `conformance` document", path.display()),
         }
     }
-    let failures = cases.iter().filter(|case| case.failed.is_some()).count();
-    let skipped = cases
-        .iter()
-        .filter(|case| case.failed.is_none() && case.inconclusive.is_some())
-        .count();
-    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    let counts = format!(
-        "tests=\"{}\" failures=\"{failures}\" skipped=\"{skipped}\"",
-        cases.len()
-    );
-    let _ = writeln!(xml, "<testsuites name=\"{CLASS}\" {counts}>");
-    let _ = writeln!(xml, "  <testsuite name=\"{CLASS}\" {counts}>");
-    for case in &cases {
-        case.write(&mut xml);
-    }
-    xml.push_str("  </testsuite>\n</testsuites>\n");
+    let xml = LiveCheck::render_junit(&cases);
     if let Some(folder) = junit.parent() {
         std::fs::create_dir_all(folder)
             .with_context(|| format!("creating {}", folder.display()))?;
@@ -72,6 +57,26 @@ struct LiveCheck {
 }
 
 impl LiveCheck {
+    fn render_junit(cases: &[Self]) -> String {
+        let failures = cases.iter().filter(|case| case.failed.is_some()).count();
+        let skipped = cases
+            .iter()
+            .filter(|case| case.failed.is_none() && case.inconclusive.is_some())
+            .count();
+        let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+        let counts = format!(
+            "tests=\"{}\" failures=\"{failures}\" skipped=\"{skipped}\"",
+            cases.len()
+        );
+        let _ = writeln!(xml, "<testsuites name=\"{CLASS}\" {counts}>");
+        let _ = writeln!(xml, "  <testsuite name=\"{CLASS}\" {counts}>");
+        for case in cases {
+            case.write(&mut xml);
+        }
+        xml.push_str("  </testsuite>\n</testsuites>\n");
+        xml
+    }
+
     fn of(document: &ConformanceDocument) -> Self {
         let header = document.header();
         let cases: Vec<&CaseResult> = document

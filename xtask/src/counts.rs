@@ -1189,21 +1189,7 @@ struct NotRunYet {
     capped: bool,
 }
 
-const fn working_copy_row(name: &'static str, builder: &'static str) -> NotRunYet {
-    NotRunYet {
-        name,
-        family: "B3",
-        builder,
-        capped: true,
-    }
-}
-
-/// The ticket that builds the Working-copy update (E7) and the one that moves
-/// its merge into the Merge host.
-const WORKING_COPY: &str = "#1689";
-const MERGE_HOST: &str = "#1998";
-
-const NOT_RUN_YET: [NotRunYet; 25] = [
+const NOT_RUN_YET: [NotRunYet; 17] = [
     NotRunYet {
         name: "F5.messages_no_hook",
         family: "B1",
@@ -1260,14 +1246,6 @@ const NOT_RUN_YET: [NotRunYet; 25] = [
         builder: "#807",
         capped: false,
     },
-    working_copy_row("E7.merge_round_trips", MERGE_HOST),
-    working_copy_row("E7.document_loads", WORKING_COPY),
-    working_copy_row("E7.document_encodes", WORKING_COPY),
-    working_copy_row("E7.opens", WORKING_COPY),
-    working_copy_row("E7.prepares", WORKING_COPY),
-    working_copy_row("E7.transactions", WORKING_COPY),
-    working_copy_row("E7.syncs", WORKING_COPY),
-    working_copy_row("E7.encodes", WORKING_COPY),
     // A relayed viewer's frame is sealed per fragment once the relay
     // carries the Live view channel.
     NotRunYet {
@@ -1407,7 +1385,7 @@ pub(crate) struct Arguments {
     /// Only this family's rows (B1, B2, B3, B4).
     #[arg(long)]
     family: Option<String>,
-    /// Only this path's rows (F1 to F4, C1 to C6, E1 to E7).
+    /// Only this path's rows (F1 to F6, C1 to C7, E1 to E6).
     #[arg(long)]
     path: Option<String>,
     /// Only this row, by its name in the register (F1.parses), each of its
@@ -1488,18 +1466,13 @@ struct Cell {
 
 pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<ExitCode> {
     // A cap that is no whole number of 1 or more fails before anything runs.
-    callgrind_at_once(arguments, environment)?;
+    arguments.callgrind_at_once(environment)?;
     if arguments.strace {
         return strace::run(arguments, environment);
     }
     let root = environment.root.as_path();
     let register = register::read(root)?;
-    let named: Vec<&str> = arguments
-        .executable
-        .iter()
-        .map(|named| named.family.as_str())
-        .collect();
-    let uncounted = uncounted(&register.rows, &named, arguments);
+    let uncounted = uncounted(&register.rows, arguments);
     if !uncounted.is_empty() {
         return Ok(check::report(&uncounted));
     }
@@ -1507,16 +1480,13 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
     let rows: Vec<&Row> = ROWS
         .iter()
         .filter(|row| row.valgrind.is_some() == arguments.valgrind)
-        // A family named by its executable is what this run asks for.
-        .filter(|row| named.is_empty() || named.contains(&row.family))
-        .filter(|row| arguments.asks_for(row.family, row.name))
+        .filter(|row| arguments.selects_row(row.family, row.name))
         .collect();
     // A row not run yet is a counted row: no Valgrind run holds it.
     let not_run_yet: Vec<&NotRunYet> = NOT_RUN_YET
         .iter()
         .filter(|_| !arguments.valgrind)
-        .filter(|row| named.is_empty() || named.contains(&row.family))
-        .filter(|row| arguments.asks_for(row.family, row.name))
+        .filter(|row| arguments.selects_row(row.family, row.name))
         .collect();
     if rows.is_empty() && not_run_yet.is_empty() {
         bail!("no counted row matches the family, path and row asked for");
@@ -1544,7 +1514,7 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
             row.name, row.builder
         ));
     }
-    let executables = executables(arguments, environment, &rows)?;
+    let executables = arguments.executables(environment, &rows)?;
     if arguments.prove {
         return prove(&rows, &executables, &limits, arguments, environment);
     }
@@ -1586,14 +1556,13 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
 /// Each enforced row of the register's counted work, of a family and name
 /// this run asks for, that [`ROWS`] has no counter for: it would go uncounted
 /// and pass.
-fn uncounted(held: &[register::Held], named: &[&str], arguments: &Arguments) -> Vec<Finding> {
+fn uncounted(held: &[register::Held], arguments: &Arguments) -> Vec<Finding> {
     held.iter()
         .filter(|row| row.enforced)
         .filter(|row| {
-            row.families.iter().any(|family| {
-                (named.is_empty() || named.contains(&family.as_str()))
-                    && arguments.asks_for(family, &row.name)
-            })
+            row.families
+                .iter()
+                .any(|family| arguments.selects_row(family, &row.name))
         })
         .filter(|row| {
             !row.counted_as
@@ -1682,7 +1651,7 @@ fn family_cells(
     arguments: &Arguments,
     environment: &Environment,
 ) -> Result<Vec<Cell>> {
-    let at_once = callgrind_at_once(arguments, environment)?;
+    let at_once = arguments.callgrind_at_once(environment)?;
     if !arguments.valgrind {
         cells(&executables[family], plant, false, at_once)
     } else if let Some(executable) = executables.get(family) {
@@ -1807,6 +1776,13 @@ fn run_valgrind_target(
 }
 
 impl Arguments {
+    /// Whether this run selects `family` by `--executable` (any family when
+    /// none is named) as well as `--family`, `--path` and `--row`.
+    fn selects_row(&self, family: &str, name: &str) -> bool {
+        (self.executable.is_empty() || self.executable.iter().any(|named| named.family == family))
+            && self.asks_for(family, name)
+    }
+
     /// Whether the family, path and row asked for hold the row `name` of
     /// `family`.
     fn asks_for(&self, family: &str, name: &str) -> bool {
@@ -1821,6 +1797,91 @@ impl Arguments {
                         .strip_prefix(asked)
                         .is_some_and(|kind| kind.starts_with('.'))
             })
+    }
+
+    /// The families that `--strace` runs for these arguments.
+    fn strace_families(&self) -> Result<Vec<&'static Family>> {
+        let families: Vec<&'static Family> = FAMILIES
+            .iter()
+            .filter(|family| !family.bypasses.is_empty())
+            .filter(|family| {
+                self.family
+                    .as_deref()
+                    .is_none_or(|asked| asked == family.name)
+            })
+            // A family named by its executable is what this run asks for.
+            .filter(|family| {
+                self.executable.is_empty()
+                    || self
+                        .executable
+                        .iter()
+                        .any(|named| named.family == family.name)
+            })
+            .collect();
+        if families.is_empty() {
+            bail!("no family the strace cell runs matches the family asked for");
+        }
+        Ok(families)
+    }
+
+    /// The executable for `family`: the one `--executable` names, else its
+    /// built target.
+    fn executable_for(
+        &self,
+        family: &Family,
+        optimized: bool,
+        environment: &Environment,
+    ) -> Result<PathBuf> {
+        match self
+            .executable
+            .iter()
+            .find(|named| named.family == family.name)
+        {
+            Some(named) => Ok(environment.path(&named.path)),
+            None => build(family, optimized, environment),
+        }
+    }
+
+    /// Each family's executable that this run runs: the one `--executable`
+    /// names, else its built target. Under `--valgrind`, only a family whose
+    /// example reads a row, in the benchmarks' optimized build.
+    fn executables(
+        &self,
+        environment: &Environment,
+        rows: &[&Row],
+    ) -> Result<BTreeMap<&'static str, PathBuf>> {
+        let mut executables = BTreeMap::new();
+        for family in FAMILIES {
+            if !rows.iter().any(|row| {
+                row.family == family.name
+                    && (!self.valgrind || matches!(row.valgrind, Some(UnderValgrind::Example)))
+            }) {
+                continue;
+            }
+            let executable = self.executable_for(&family, self.valgrind, environment)?;
+            executables.insert(family.name, executable);
+        }
+        Ok(executables)
+    }
+
+    /// The cap on the Callgrind processes a benchmark runs at once:
+    /// `--callgrind-at-once`, else `GOODFETCH_COUNTS_CALLGRIND_AT_ONCE`, else
+    /// none. Read before anything runs, so a value that is no whole number of 1
+    /// or more fails the run before it starts.
+    fn callgrind_at_once(&self, environment: &Environment) -> Result<Option<NonZeroUsize>> {
+        if self.callgrind_at_once.is_some() {
+            return Ok(self.callgrind_at_once);
+        }
+        let Some(value) = &environment.callgrind_at_once else {
+            return Ok(None);
+        };
+        match value.to_str().and_then(|text| text.parse().ok()) {
+            Some(cap) => Ok(Some(cap)),
+            None => bail!(
+                "{CALLGRIND_AT_ONCE_VARIABLE} is `{}`, not a whole number of 1 or more",
+                value.to_string_lossy()
+            ),
+        }
     }
 }
 
@@ -1839,36 +1900,6 @@ fn done_though_not_run(row: &NotRunYet, cells: &[Cell]) -> Option<Finding> {
             cell.name
         ),
     ))
-}
-
-/// Each family's executable that this run runs: the one `--executable`
-/// names, else its built target. Under `--valgrind`, only a family whose
-/// example reads a row, in the benchmarks' optimized build.
-fn executables(
-    arguments: &Arguments,
-    environment: &Environment,
-    rows: &[&Row],
-) -> Result<BTreeMap<&'static str, PathBuf>> {
-    let named: BTreeMap<&str, &Path> = arguments
-        .executable
-        .iter()
-        .map(|named| (named.family.as_str(), named.path.as_path()))
-        .collect();
-    let mut executables = BTreeMap::new();
-    for family in FAMILIES {
-        if !rows.iter().any(|row| {
-            row.family == family.name
-                && (!arguments.valgrind || matches!(row.valgrind, Some(UnderValgrind::Example)))
-        }) {
-            continue;
-        }
-        let executable = match named.get(family.name) {
-            Some(path) => environment.path(path),
-            None => build(&family, arguments.valgrind, environment)?,
-        };
-        executables.insert(family.name, executable);
-    }
-    Ok(executables)
 }
 
 /// Builds `family`'s target and answers its executable: in the benchmarks'
@@ -1960,29 +1991,6 @@ fn cells(
         command.args(["--plant", plant]);
     }
     printed_cells(command, executable, at_once)
-}
-
-/// The cap on the Callgrind processes a benchmark runs at once:
-/// `--callgrind-at-once`, else `GOODFETCH_COUNTS_CALLGRIND_AT_ONCE`, else
-/// none. Read before anything runs, so a value that is no whole number of 1
-/// or more fails the run before it starts.
-fn callgrind_at_once(
-    arguments: &Arguments,
-    environment: &Environment,
-) -> Result<Option<NonZeroUsize>> {
-    if arguments.callgrind_at_once.is_some() {
-        return Ok(arguments.callgrind_at_once);
-    }
-    let Some(value) = &environment.callgrind_at_once else {
-        return Ok(None);
-    };
-    match value.to_str().and_then(|text| text.parse().ok()) {
-        Some(cap) => Ok(Some(cap)),
-        None => bail!(
-            "{CALLGRIND_AT_ONCE_VARIABLE} is `{}`, not a whole number of 1 or more",
-            value.to_string_lossy()
-        ),
-    }
 }
 
 /// What `command`, which runs `executable` with at most `at_once` Callgrind

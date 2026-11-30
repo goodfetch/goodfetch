@@ -11,12 +11,27 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::catalog::{Authority, Entries, ProtocolVersion, Setting, ValueKind};
+use crate::catalog::{
+    Authority, Entries, ProtocolVersion, Setting, SharedType, SharedTypeValue, ValueKind,
+};
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
 
 /// Default maximum WARC file size before rollover: 1 GiB (spec #582, shape).
 pub const DEFAULT_MAX_FILE_SIZE: u64 = 1 << 30;
+
+/// The `holds` label value only Foxhound's engine reports for the storage
+/// metrics (ADR 0122; CO-30): the filesystem holding a crawl's WARC output.
+pub const SAMPLED_FOLDER_WARC: &str = "warc";
+
+/// The shared type value of [`SharedType::SampledFolder`] for WARC output
+/// (ADRs 0095 and 0122).
+pub const WARC_SAMPLED_FOLDER: SharedTypeValue = SharedTypeValue {
+    shared_type: SharedType::SampledFolder,
+    name: SAMPLED_FOLDER_WARC,
+    description: "A crawl's WARC output folder; only Foxhound's engine reports it (ADR 0122).",
+    arrived_in: ARRIVED_IN,
+};
 
 /// Which responses a crawl writes to its WARC files (`warc.content`, spec #582, shape).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -158,5 +173,65 @@ pub const ENTRIES: Entries = Entries {
         WARC_FOLDER,
     ],
     hook_stages: &[],
-    shared_type_values: &[],
+    shared_type_values: &[WARC_SAMPLED_FOLDER],
 };
+
+#[cfg(test)]
+mod tests {
+    use schemars::generate::SchemaSettings;
+    use serde_json::{Value, json};
+
+    use super::SAMPLED_FOLDER_WARC;
+    use crate::catalog::sections::Sections;
+    use crate::entries::MODULES;
+    use crate::storage::SampledFolder;
+
+    fn catalog() -> Value {
+        let mut generator = SchemaSettings::draft2020_12().into_generator();
+        let mut sections = Sections::new(
+            crate::setting_scopes::of,
+            crate::error_details::typed_details_of,
+        );
+        for entries in MODULES {
+            sections.add(entries, &mut generator);
+        }
+        sections.into_catalog(&[], &[])
+    }
+
+    #[test]
+    fn warc_alone_is_foxhounds_sampled_folder_in_the_catalog() {
+        let catalog = catalog();
+        let values: Vec<(&str, &str)> = catalog["shared_type_values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|value| value["type"] == "sampled_folder")
+            .map(|value| {
+                (
+                    value["name"].as_str().unwrap(),
+                    value["product"].as_str().unwrap(),
+                )
+            })
+            .collect();
+
+        let mut collie: Vec<&str> = values
+            .iter()
+            .filter(|(_, product)| *product == "collie")
+            .map(|(name, _)| *name)
+            .collect();
+        collie.sort_unstable();
+        let mut expected_collie: Vec<&str> = SampledFolder::ALL
+            .iter()
+            .map(|folder| folder.as_str())
+            .collect();
+        expected_collie.sort_unstable();
+        assert_eq!(collie, expected_collie);
+
+        let foxhound: Vec<Value> = values
+            .iter()
+            .filter(|(_, product)| *product == "foxhound")
+            .map(|(name, _)| json!(name))
+            .collect();
+        assert_eq!(foxhound, [json!(SAMPLED_FOLDER_WARC)]);
+    }
+}

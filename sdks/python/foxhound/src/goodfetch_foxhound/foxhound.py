@@ -49,6 +49,15 @@ from goodfetch_collie_client.run import AsyncRun, Run
 from goodfetch_collie_client.run_view import RunView
 from goodfetch_collie_client.schedules import AsyncSchedules, Schedules
 
+from goodfetch_foxhound._handler_server import (
+    declared_foxhound_handlers as _declared_foxhound_handlers,
+)
+from goodfetch_foxhound._handler_server import (
+    serve_async_foxhound_handlers as _serve_async_foxhound_handlers,
+)
+from goodfetch_foxhound._handler_server import (
+    serve_sync_foxhound_handlers as _serve_sync_foxhound_handlers,
+)
 from goodfetch_foxhound.crawl_run import CrawlRuns
 from goodfetch_foxhound.crawl_run_view import AsyncCrawlRunView, CrawlRunView
 from goodfetch_foxhound.generated.connection import (
@@ -224,6 +233,8 @@ class AsyncFoxhound(AsyncConnection):
                 max_listener_queue=max_listener_queue,
                 settings=settings,
                 project=project,
+                handlers=_declared_foxhound_handlers(fetch_backends, sinks),
+                serve_handlers=_serve_async_foxhound_handlers(fetch_backends, sinks),
             ),
             fetch_backends=fetch_backends,
             sinks=sinks,
@@ -245,6 +256,7 @@ class AsyncFoxhound(AsyncConnection):
         plan: str | None = None,
         recording: Recording | None = None,
         accept_plugin_change: Iterable[str] | None = None,
+        group_member: str | None = None,
     ) -> AsyncRun:
         """Leaving the scope or `close()` stops the Run with a Checkpoint.
 
@@ -282,6 +294,7 @@ class AsyncFoxhound(AsyncConnection):
             plan=plan,
             recording=recording,
             accept_plugin_change=accept_plugin_change,
+            group_member=group_member,
         )
 
     async def start_recipe(
@@ -295,6 +308,7 @@ class AsyncFoxhound(AsyncConnection):
         recording: Recording | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
+        group_member: str | None = None,
     ) -> AsyncRun:
         """Starts a Recipe's run, as `AsyncCollie.start_recipe`.
 
@@ -316,6 +330,7 @@ class AsyncFoxhound(AsyncConnection):
             recording=recording,
             timeout=timeout,
             detached=detached,
+            group_member=group_member,
         )
 
     async def start_catalog_run(
@@ -329,6 +344,7 @@ class AsyncFoxhound(AsyncConnection):
         recording: Recording | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
+        group_member: str | None = None,
     ) -> AsyncRun:
         """Starts a code-free catalog run, as `AsyncCollie.start_catalog_run`.
 
@@ -353,6 +369,7 @@ class AsyncFoxhound(AsyncConnection):
             recording=recording,
             timeout=timeout,
             detached=detached,
+            group_member=group_member,
         )
 
     @overload
@@ -647,6 +664,8 @@ class Foxhound(Connection):
                 max_listener_queue=max_listener_queue,
                 settings=settings,
                 project=project,
+                handlers=_declared_foxhound_handlers(fetch_backends, sinks),
+                serve_handlers=_serve_sync_foxhound_handlers(fetch_backends, sinks),
             ),
             fetch_backends=fetch_backends,
             sinks=sinks,
@@ -668,6 +687,7 @@ class Foxhound(Connection):
         plan: str | None = None,
         recording: Recording | None = None,
         accept_plugin_change: Iterable[str] | None = None,
+        group_member: str | None = None,
     ) -> Run:
         """Leaving the scope or `close()` stops the Run with a Checkpoint.
 
@@ -708,6 +728,7 @@ class Foxhound(Connection):
             accept_plugin_change=(
                 None if accept_plugin_change is None else list(accept_plugin_change)
             ),
+            group_member=group_member,
         )
         try:
             run = self._loop.call(starting)
@@ -726,6 +747,7 @@ class Foxhound(Connection):
         recording: Recording | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
+        group_member: str | None = None,
     ) -> Run:
         """Starts a Recipe's run, as `Collie.start_recipe`.
 
@@ -748,6 +770,7 @@ class Foxhound(Connection):
             recording=recording,
             timeout=timeout,
             detached=detached,
+            group_member=group_member,
         )
         try:
             run = self._loop.call(starting)
@@ -766,6 +789,7 @@ class Foxhound(Connection):
         recording: Recording | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
+        group_member: str | None = None,
     ) -> Run:
         """Starts a code-free catalog run, as `Collie.start_catalog_run`.
 
@@ -791,6 +815,7 @@ class Foxhound(Connection):
             recording=recording,
             timeout=timeout,
             detached=detached,
+            group_member=group_member,
         )
         try:
             run = self._loop.call(starting)
@@ -1012,6 +1037,8 @@ def async_connect_over(
             transport,
             max_listener_queue=max_listener_queue,
             settings=settings,
+            handlers=_declared_foxhound_handlers(fetch_backends, sinks),
+            serve_handlers=_serve_async_foxhound_handlers(fetch_backends, sinks),
         ),
         fetch_backends=fetch_backends,
         sinks=sinks,
@@ -1039,6 +1066,8 @@ def connect_over(
             transport,
             max_listener_queue=max_listener_queue,
             settings=settings,
+            handlers=_declared_foxhound_handlers(fetch_backends, sinks),
+            serve_handlers=_serve_sync_foxhound_handlers(fetch_backends, sinks),
         ),
         fetch_backends=fetch_backends,
         sinks=sinks,

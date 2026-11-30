@@ -328,25 +328,6 @@ rows! {
     /// `C4.provenance_entries`: a Provenance entry a navigation's judgement
     /// writes.
     NavigationProvenanceEntries => "C4.provenance_entries", "navigation", "provenance_entries";
-    /// `E7.merge_round_trips`: a round trip to the Merge host for a
-    /// Working-copy update.
-    WorkingCopyMergeRoundTrips => "E7.merge_round_trips", "working_copy_update", "merge_round_trips";
-    /// `E7.document_loads`: a whole document loaded for a Working-copy update.
-    WorkingCopyDocumentLoads => "E7.document_loads", "working_copy_update", "document_loads";
-    /// `E7.document_encodes`: a whole document encoded for a Working-copy
-    /// update.
-    WorkingCopyDocumentEncodes => "E7.document_encodes", "working_copy_update", "document_encodes";
-    /// `E7.opens`: a store opened for a Working-copy update.
-    WorkingCopyOpens => "E7.opens", "working_copy_update", "opens";
-    /// `E7.prepares`: a statement prepared for a Working-copy update.
-    WorkingCopyPrepares => "E7.prepares", "working_copy_update", "prepares";
-    /// `E7.transactions`: a transaction for a Working-copy update.
-    WorkingCopyTransactions => "E7.transactions", "working_copy_update", "transactions";
-    /// `E7.syncs`: a sync for a Working-copy update.
-    WorkingCopySyncs => "E7.syncs", "working_copy_update", "syncs";
-    /// `E7.encodes`: an encode of a Working-copy update for the Connections
-    /// that follow it.
-    WorkingCopyEncodes => "E7.encodes", "working_copy_update", "encodes";
     /// `E2.configuration_reads`: a read of the machine's settings files for
     /// an Audit entry.
     AuditConfigurationReads => "E2.configuration_reads", "audit_entry", "configuration_reads";

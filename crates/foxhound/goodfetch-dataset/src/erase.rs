@@ -418,6 +418,10 @@ fn erase_database(
 }
 
 /// Erases matching rows from any `baselines` table if present.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the Dataset erase store builds one-off dynamic SQL per table and column set (ADR 0138)"
+)]
 fn erase_baselines(
     connection: &Connection,
     criteria: &MatchCriteria,
@@ -608,6 +612,10 @@ struct RowUpdate {
     updates: Vec<(usize, String)>,
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the Dataset erase store builds one-off dynamic PRAGMA SQL per table (ADR 0138)"
+)]
 fn load_table_cols(connection: &Connection, table: &str) -> rusqlite::Result<Vec<TableCol>> {
     let mut stmt = connection.prepare(&format!("PRAGMA table_info(\"{table}\")"))?;
     let rows = stmt.query_map([], |row| {
@@ -673,6 +681,10 @@ fn scrub_generic_table(
     let mut to_delete: Vec<Vec<rusqlite::types::Value>> = Vec::new();
     let mut to_update: Vec<RowUpdate> = Vec::new();
     {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the Dataset erase store builds one-off dynamic SQL per table and column set (ADR 0138)"
+        )]
         let mut stmt = connection.prepare(&format!("SELECT {quoted_select} FROM \"{table}\""))?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -715,6 +727,10 @@ fn scrub_generic_table(
     )
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the Dataset erase store builds one-off dynamic DELETE/UPDATE SQL per table and column set (ADR 0138)"
+)]
 fn apply_generic_scrub(
     connection: &Connection,
     table: &str,

@@ -17,17 +17,26 @@ use crate::url_pattern::UrlPattern;
 /// pattern matches, any when none, answers.
 pub(super) struct Armed<T> {
     pattern: Option<UrlPattern>,
+    for_model: bool,
     answer: oneshot::Sender<T>,
 }
 
 /// Answers each waiter of `waiters` whose pattern matches `url` with
-/// `value`, and lets go of those whose call went.
-pub(super) fn answer_armed<T: Clone>(waiters: &mut Vec<Armed<T>>, url: &str, value: &T) {
+/// `value`, and lets go of those whose call went; while `paused`, waiters of
+/// Clients acting for a model stay armed without answering (ADR 0092).
+pub(super) fn answer_armed<T: Clone>(
+    waiters: &mut Vec<Armed<T>>,
+    url: &str,
+    value: &T,
+    paused: bool,
+) {
     *waiters = std::mem::take(waiters)
         .into_iter()
         .filter_map(|waiter| {
             if waiter.answer.is_closed() {
                 None
+            } else if paused && waiter.for_model {
+                Some(waiter)
             } else if waiter
                 .pattern
                 .as_ref()
@@ -45,15 +54,18 @@ pub(super) fn answer_armed<T: Clone>(waiters: &mut Vec<Armed<T>>, url: &str, val
 impl PageEvents {
     /// Arms a waiter for the next request the page sends whose URL
     /// `pattern` matches, any when none, and answers it, unless `deadline`
-    /// passes first.
+    /// passes first; while a Human pause holds the page, a waiter with
+    /// `for_model` stays armed without answering (ADR 0092).
     pub(crate) fn wait_for_request(
         &self,
         pattern: Option<UrlPattern>,
         deadline: WaitDeadline,
+        for_model: bool,
     ) -> impl Future<Output = Result<PageRequest, CallError>> + use<> {
         self.arm(
             |state| &mut state.request_waiters,
             pattern,
+            for_model,
             (deadline, WaitedFor::REQUEST),
         )
     }
@@ -68,6 +80,7 @@ impl PageEvents {
         &self,
         pattern: Option<UrlPattern>,
         deadline: WaitDeadline,
+        for_model: bool,
     ) -> impl Future<Output = Result<PageExchange, CallError>> + use<> {
         let matching = pattern.clone();
         let refused = self
@@ -77,6 +90,7 @@ impl PageEvents {
         let responded = self.arm(
             |state| &mut state.response_waiters,
             pattern,
+            for_model,
             (deadline, WaitedFor::RESPONSE),
         );
         async move {
@@ -93,6 +107,7 @@ impl PageEvents {
         &self,
         waiters: fn(&mut State) -> &mut Vec<Armed<T>>,
         pattern: Option<UrlPattern>,
+        for_model: bool,
         (deadline, waited_for): (WaitDeadline, WaitedFor),
     ) -> impl Future<Output = Result<T, CallError>> + use<T> {
         let (answer, answered) = oneshot::channel();
@@ -102,7 +117,11 @@ impl PageEvents {
             // Those whose call went, at its deadline or cancelled, go now,
             // not at the next request or response.
             waiters.retain(|waiter| !waiter.answer.is_closed());
-            waiters.push(Armed { pattern, answer });
+            waiters.push(Armed {
+                pattern,
+                for_model,
+                answer,
+            });
         }
         let shared = Arc::clone(&self.shared);
         async move {

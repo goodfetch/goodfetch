@@ -151,6 +151,36 @@ export function retryAfterDurationOf(
   return typeof sent === "number" && Number.isInteger(sent) && sent >= 0 ? sent : null;
 }
 
+/** Wire-table entry describing how an error class's `details` map to/from wire names. */
+export interface DetailsWire {
+  readonly path: WirePath;
+  readonly types: WireTypes;
+}
+
+let wireProbe: { captured: DetailsWire | undefined } | undefined;
+const detailsWireCache = new WeakMap<ErrorClass, DetailsWire | null>();
+
+/**
+ * Returns the generated wire-table entry for `ErrorCtor`'s `typedDetails`, if
+ * any, by running its synchronous constructor once and caching the result.
+ */
+export function detailsWireOf(ErrorCtor: ErrorClass): DetailsWire | undefined {
+  const cached = detailsWireCache.get(ErrorCtor);
+  if (cached !== undefined) {
+    return cached ?? undefined;
+  }
+  const probe: { captured: DetailsWire | undefined } = { captured: undefined };
+  wireProbe = probe;
+  try {
+    const probed = new ErrorCtor("");
+    void probed;
+  } finally {
+    wireProbe = undefined;
+  }
+  detailsWireCache.set(ErrorCtor, probe.captured ?? null);
+  return probe.captured;
+}
+
 /**
  * A code's `details` as the type `Details` its class reads them as (ADR
  * 0079), or `undefined` when they lack one of the fields `required` names,
@@ -164,6 +194,10 @@ export function detailsOf<Details extends object>(
   required: readonly (keyof Details & string)[],
   wire?: { readonly path: WirePath; readonly types: WireTypes },
 ): Readonly<Details> | undefined {
+  if (wireProbe !== undefined) {
+    wireProbe.captured = wire;
+    return undefined;
+  }
   const read = wire === undefined ? details : fromWire(details, wire.path, wire.types);
   if (!isRecord(read) || !required.every((field) => field in read)) {
     return undefined;

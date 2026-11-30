@@ -220,7 +220,8 @@ lint:
     step --after cargo-lock --after kennel-lock clippy-excluded 'ci/clippy-excluded.sh'
     # External competitor lockfiles discovered declaratively from
     # `goodfetch-bench/competitors/*/competitor.toml` (spec #4144).
-    step --after xtask xtask-notices 'cargo run --quiet --bin xtask -- notices --competitors-dir goodfetch-bench/competitors'
+    step competitors-install 'bash -euo pipefail -c "for d in goodfetch-bench/competitors/*; do [[ -f \"\$d/competitor.toml\" ]] || continue; [[ -f \"\$d/pnpm-lock.yaml\" ]] && pnpm install --frozen-lockfile --reporter=silent --dir \"\$d\"; [[ -f \"\$d/uv.lock\" ]] && uv sync --frozen --quiet --directory \"\$d\"; done"'
+    step --after xtask --after competitors-install xtask-notices 'cargo run --quiet --bin xtask -- notices --competitors-dir goodfetch-bench/competitors'
     # The Kennel's manifest's lints, `rust-version` and shared dependency
     # versions against the root's (ADR 0141).
     step --after xtask xtask-kennel-manifest 'cargo run --quiet --bin xtask -- kennel-manifest'
@@ -652,8 +653,10 @@ mutants-sdks sdk="all":
 fetch:
     cargo fetch --locked
     for d in goodfetch-bench/competitors/*; do \
-      [[ -f "$d/competitor.toml" && -f "$d/Cargo.toml" ]] || continue; \
-      cargo fetch --locked --manifest-path "$d/Cargo.toml"; \
+      [[ -f "$d/competitor.toml" ]] || continue; \
+      [[ -f "$d/Cargo.toml" ]] && cargo fetch --locked --manifest-path "$d/Cargo.toml"; \
+      [[ -f "$d/pnpm-lock.yaml" ]] && pnpm install --frozen-lockfile --dir "$d"; \
+      [[ -f "$d/uv.lock" ]] && uv sync --frozen --directory "$d"; \
     done
     # The Rust advisories' proof (ci/proofs/run.sh) runs cargo-deny offline
     # over this fixture, which locks a crate no workspace takes.

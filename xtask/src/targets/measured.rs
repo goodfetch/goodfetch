@@ -115,7 +115,7 @@ pub(crate) enum Sizes {
     Measured { points: Vec<SizePoint> },
 }
 
-/// Unified `goodfetch-bench` Layer 3 competitive report summary (`goodfetch-bench.layer3.report.v1`).
+/// Unified `goodfetch-bench` Layer 3 competitive report (`goodfetch-bench.layer3.report.v1`).
 #[derive(Deserialize)]
 struct UnifiedBenchReport {
     #[serde(default)]
@@ -132,75 +132,59 @@ struct UnifiedTargetsSummary {
     spider_peak_bytes_by_pages: BTreeMap<String, u64>,
 }
 
-/// Parses `goodfetch-bench`'s unified competitive report JSON into [`SpiderReport`].
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum SpiderReportInput {
-    Unified(UnifiedBenchReport),
-    Legacy(SpiderReport),
-}
-
-impl SpiderReportInput {
+impl UnifiedBenchReport {
     fn into_spider_report(self) -> Option<SpiderReport> {
-        match self {
-            Self::Legacy(report) => Some(report),
-            Self::Unified(report) => {
-                let foxhound_pps = report.targets_summary.foxhound_pages_per_sec?;
-                let spider_pps = report.targets_summary.spider_pages_per_sec?;
-                let mut points = Vec::new();
-                for (site_pages_raw, peak_bytes) in
-                    report.targets_summary.spider_peak_bytes_by_pages
-                {
-                    let Ok(site_pages) = site_pages_raw.parse::<u64>() else {
-                        continue;
-                    };
-                    let mut tools = BTreeMap::new();
-                    tools.insert("spider".to_owned(), SizeFigures::Measured { peak_bytes });
-                    points.push(SizePoint {
-                        site_pages,
-                        concurrency: CONCURRENCY,
-                        tools,
-                    });
-                }
-                if points.is_empty()
-                    && let Some(peak_bytes) = report.targets_summary.spider_peak_memory_bytes
-                {
-                    let mut tools = BTreeMap::new();
-                    tools.insert("spider".to_owned(), SizeFigures::Measured { peak_bytes });
-                    points.push(SizePoint {
-                        site_pages: 1_000,
-                        concurrency: CONCURRENCY,
-                        tools,
-                    });
-                }
-                let sizes = if points.is_empty() {
-                    Sizes::NotRun {}
-                } else {
-                    Sizes::Measured { points }
-                };
-                Some(SpiderReport {
-                    commit: if report.commit.is_empty() {
-                        "unknown".to_owned()
-                    } else {
-                        report.commit
-                    },
-                    tools: SpiderTools {
-                        foxhound: CrawlFigures {
-                            pages_per_second: foxhound_pps,
-                        },
-                        spider: CrawlFigures {
-                            pages_per_second: spider_pps,
-                        },
-                    },
-                    sizes,
-                })
-            }
+        let foxhound_pps = self.targets_summary.foxhound_pages_per_sec?;
+        let spider_pps = self.targets_summary.spider_pages_per_sec?;
+        let mut points = Vec::new();
+        for (site_pages_raw, peak_bytes) in self.targets_summary.spider_peak_bytes_by_pages {
+            let Ok(site_pages) = site_pages_raw.parse::<u64>() else {
+                continue;
+            };
+            let mut tools = BTreeMap::new();
+            tools.insert("spider".to_owned(), SizeFigures::Measured { peak_bytes });
+            points.push(SizePoint {
+                site_pages,
+                concurrency: CONCURRENCY,
+                tools,
+            });
         }
+        if points.is_empty()
+            && let Some(peak_bytes) = self.targets_summary.spider_peak_memory_bytes
+        {
+            let mut tools = BTreeMap::new();
+            tools.insert("spider".to_owned(), SizeFigures::Measured { peak_bytes });
+            points.push(SizePoint {
+                site_pages: 1_000,
+                concurrency: CONCURRENCY,
+                tools,
+            });
+        }
+        let sizes = if points.is_empty() {
+            Sizes::NotRun {}
+        } else {
+            Sizes::Measured { points }
+        };
+        Some(SpiderReport {
+            commit: if self.commit.is_empty() {
+                "unknown".to_owned()
+            } else {
+                self.commit
+            },
+            tools: SpiderTools {
+                foxhound: CrawlFigures {
+                    pages_per_second: foxhound_pps,
+                },
+                spider: CrawlFigures {
+                    pages_per_second: spider_pps,
+                },
+            },
+            sizes,
+        })
     }
 }
 
 /// The parts of a `goodfetch-bench compare` report the targets read.
-#[derive(Deserialize)]
 pub(crate) struct SpiderReport {
     pub(crate) commit: String,
     pub(crate) tools: SpiderTools,
@@ -328,7 +312,8 @@ pub(crate) fn read(
     Ok(Measured {
         startup,
         peaks,
-        spider: json::<SpiderReportInput>(spider)?.and_then(SpiderReportInput::into_spider_report),
+        spider: json::<UnifiedBenchReport>(spider)?
+            .and_then(UnifiedBenchReport::into_spider_report),
         write_ups,
     })
 }

@@ -20,7 +20,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -223,11 +223,12 @@ pub fn build_competitor(
     timeout: Duration,
 ) -> Result<(), AdapterError> {
     let os = TargetOs::current();
-    let mut argv =
-        competitor
-            .manifest
-            .build_cmd
-            .resolve_argv(os, &competitor.dir, &competitor.workspace_root);
+    let mut argv = competitor.manifest.build_cmd.resolve_argv_with_allocator(
+        os,
+        &competitor.dir,
+        &competitor.workspace_root,
+        &profile.allocator,
+    );
     if argv.is_empty() {
         return Ok(());
     }
@@ -263,43 +264,21 @@ pub fn build_competitor(
         source,
     })?;
 
+    // Drain stdout and stderr concurrently on reader threads so verbose build
+    // logs (> 64 KiB) never deadlock the child process on a full OS pipe buffer.
+    let stdout_handle = spawn_pipe_drainer(child.stdout.take());
+    let stderr_handle = spawn_pipe_drainer(child.stderr.take());
+
     let deadline = Instant::now() + timeout;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                let output = child
-                    .wait_with_output()
-                    .map_err(|source| AdapterError::Io {
-                        context: format!(
-                            "collecting build output for `{}`",
-                            competitor.manifest.name
-                        ),
-                        source,
-                    })?;
-                if status.success() {
-                    return Ok(());
-                }
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let tail: String = stderr
-                    .lines()
-                    .chain(stdout.lines())
-                    .rev()
-                    .take(8)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect::<Vec<_>>()
-                    .join(" | ");
-                return Err(AdapterError::BuildFailed {
-                    competitor: competitor.manifest.name.clone(),
-                    detail: format!("exit {status}: {tail}"),
-                });
-            }
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = join_pipe_drainer(stdout_handle);
+                    let _ = join_pipe_drainer(stderr_handle);
                     return Err(AdapterError::BuildFailed {
                         competitor: competitor.manifest.name.clone(),
                         detail: format!("build timed out after {}s", timeout.as_secs()),
@@ -310,13 +289,53 @@ pub fn build_competitor(
             Err(source) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = join_pipe_drainer(stdout_handle);
+                let _ = join_pipe_drainer(stderr_handle);
                 return Err(AdapterError::Io {
                     context: format!("waiting for build of `{}`", competitor.manifest.name),
                     source,
                 });
             }
         }
+    };
+
+    let stdout_bytes = join_pipe_drainer(stdout_handle);
+    let stderr_bytes = join_pipe_drainer(stderr_handle);
+    if status.success() {
+        return Ok(());
     }
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let tail: String = stderr
+        .lines()
+        .chain(stdout.lines())
+        .rev()
+        .take(8)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(" | ");
+    Err(AdapterError::BuildFailed {
+        competitor: competitor.manifest.name.clone(),
+        detail: format!("exit {status}: {tail}"),
+    })
+}
+
+fn spawn_pipe_drainer<R: std::io::Read + Send + 'static>(
+    pipe: Option<R>,
+) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+    pipe.map(|mut reader| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut reader, &mut buf);
+            buf
+        })
+    })
+}
+
+fn join_pipe_drainer(handle: Option<std::thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
+    handle.and_then(|h| h.join().ok()).unwrap_or_default()
 }
 
 /// Executes a single `cold` trial inside `backend.run_workload` (`run_cmd --spec <json> --out <json>`).
@@ -334,11 +353,12 @@ pub fn run_cold_trial(
     pinned_cores: &[u32],
 ) -> Result<AdapterTrialExecution, AdapterError> {
     let os = TargetOs::current();
-    let mut argv =
-        competitor
-            .manifest
-            .run_cmd
-            .resolve_argv(os, &competitor.dir, &competitor.workspace_root);
+    let mut argv = competitor.manifest.run_cmd.resolve_argv_with_allocator(
+        os,
+        &competitor.dir,
+        &competitor.workspace_root,
+        &profile.allocator,
+    );
     if argv.is_empty() {
         return Err(AdapterError::Protocol {
             competitor: competitor.manifest.name.clone(),
@@ -435,6 +455,7 @@ pub struct WarmAdapterSession {
     child: Child,
     stdin: Option<ChildStdin>,
     lines_rx: Receiver<Result<String, String>>,
+    reader_thread: Option<std::thread::JoinHandle<()>>,
     root_pid: u32,
     #[cfg(windows)]
     job_handle: isize,
@@ -442,19 +463,28 @@ pub struct WarmAdapterSession {
 }
 
 impl WarmAdapterSession {
-    /// Starts a `warm` adapter process and waits for the `ready` NDJSON handshake.
+    /// Starts a `warm` adapter process conditioned via `backend` (page cache
+    /// and CPU affinity) and waits for the `ready` NDJSON handshake.
     ///
     /// # Errors
     ///
-    /// Returns [`AdapterError`] if spawning fails, the handshake times out, or
-    /// the first line is not a valid `ready` message with protocol version 1.
+    /// Returns [`AdapterError`] if page-cache conditioning or spawning fails,
+    /// the handshake times out, or the first line is not a valid `ready` message
+    /// with protocol version 1.
     pub fn start(
+        backend: &dyn HostBackend,
         competitor: &LoadedCompetitor,
         profile: &ProfileMapping,
+        pinned_cores: &[u32],
+        page_cache: PageCacheMode,
         startup_timeout: Duration,
     ) -> Result<Self, AdapterError> {
-        let mut child = spawn_warm_child(competitor, profile)?;
+        let mut child = spawn_warm_child(backend, competitor, profile, page_cache)?;
         let root_pid = child.id();
+
+        if !pinned_cores.is_empty() {
+            apply_warm_cpu_affinity(root_pid, &child, pinned_cores);
+        }
 
         #[cfg(windows)]
         let job_handle = attach_windows_kill_on_close_job(&child)?;
@@ -467,13 +497,14 @@ impl WarmAdapterSession {
                 detail: "warm adapter stdout pipe unavailable".to_owned(),
             });
         };
-        let rx = spawn_stdout_reader(&competitor.manifest.name, stdout)?;
+        let (rx, reader_thread) = spawn_stdout_reader(&competitor.manifest.name, stdout)?;
 
         let mut session = Self {
             competitor_name: competitor.manifest.name.clone(),
             child,
             stdin,
             lines_rx: rx,
+            reader_thread: Some(reader_thread),
             root_pid,
             #[cfg(windows)]
             job_handle,
@@ -611,11 +642,29 @@ impl WarmAdapterSession {
         while Instant::now() < grace_deadline {
             if matches!(self.child.try_wait(), Ok(Some(_))) {
                 self.closed = true;
-                return count_surviving_pgroup_members(self.root_pid);
+                self.join_reader();
+                return self.surviving_members();
             }
             std::thread::sleep(Duration::from_millis(15));
         }
         self.force_kill()
+    }
+
+    fn join_reader(&mut self) {
+        if let Some(handle) = self.reader_thread.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn surviving_members(&self) -> u32 {
+        #[cfg(windows)]
+        {
+            count_surviving_windows_job_members(self.job_handle)
+        }
+        #[cfg(not(windows))]
+        {
+            count_surviving_pgroup_members(self.root_pid)
+        }
     }
 
     fn send_message(&mut self, msg: &WarmMessageIn) -> Result<(), AdapterError> {
@@ -672,7 +721,8 @@ impl WarmAdapterSession {
         terminate_windows_job(self.job_handle);
         terminate_process_tree(self.root_pid, &mut self.child);
         self.closed = true;
-        count_surviving_pgroup_members(self.root_pid)
+        self.join_reader();
+        self.surviving_members()
     }
 }
 
@@ -681,6 +731,7 @@ impl Drop for WarmAdapterSession {
         if !self.closed {
             let _ = self.force_kill();
         }
+        self.join_reader();
         #[cfg(windows)]
         close_windows_job(self.job_handle);
     }
@@ -694,15 +745,18 @@ fn resolve_command_program(raw: &str, competitor: &str) -> Result<PathBuf, Adapt
 }
 
 fn spawn_warm_child(
+    backend: &dyn HostBackend,
     competitor: &LoadedCompetitor,
     profile: &ProfileMapping,
+    page_cache: PageCacheMode,
 ) -> Result<Child, AdapterError> {
     let os = TargetOs::current();
-    let mut argv =
-        competitor
-            .manifest
-            .run_cmd
-            .resolve_argv(os, &competitor.dir, &competitor.workspace_root);
+    let mut argv = competitor.manifest.run_cmd.resolve_argv_with_allocator(
+        os,
+        &competitor.dir,
+        &competitor.workspace_root,
+        &profile.allocator,
+    );
     if argv.is_empty() {
         return Err(AdapterError::Protocol {
             competitor: competitor.manifest.name.clone(),
@@ -710,6 +764,7 @@ fn spawn_warm_child(
         });
     }
     let program = resolve_command_program(&argv[0], &competitor.manifest.name)?;
+    backend.prepare_page_cache(&program, page_cache)?;
     let mut cli_flags: Vec<String> = argv.drain(1..).collect();
     cli_flags.extend(profile.run_args.iter().cloned());
     cli_flags.push("--warm".to_owned());
@@ -762,12 +817,17 @@ fn spawn_warm_child(
     })
 }
 
+type StdoutReader = (
+    Receiver<Result<String, String>>,
+    std::thread::JoinHandle<()>,
+);
+
 fn spawn_stdout_reader(
     competitor_name: &str,
     stdout: std::process::ChildStdout,
-) -> Result<Receiver<Result<String, String>>, AdapterError> {
+) -> Result<StdoutReader, AdapterError> {
     let (tx, rx) = mpsc::sync_channel::<Result<String, String>>(64);
-    let _reader_thread = std::thread::Builder::new()
+    let reader_thread = std::thread::Builder::new()
         .name(format!("bench-warm-{competitor_name}"))
         .spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -796,7 +856,7 @@ fn spawn_stdout_reader(
             context: "spawning warm stdout reader thread".to_owned(),
             source,
         })?;
-    Ok(rx)
+    Ok((rx, reader_thread))
 }
 
 fn build_warm_usage(
@@ -974,11 +1034,6 @@ fn count_surviving_pgroup_members(pgid: u32) -> u32 {
     survivors
 }
 
-#[cfg(not(target_os = "linux"))]
-fn count_surviving_pgroup_members(_pgid: u32) -> u32 {
-    0
-}
-
 #[cfg(target_os = "linux")]
 fn parse_linux_stat_state_and_pgid(stat: &str) -> Option<(char, u32)> {
     let close = stat.rfind(')')?;
@@ -1023,11 +1078,6 @@ fn sample_tree_rss_bytes(pgid: u32) -> u64 {
         }
     }
     total
-}
-
-#[cfg(not(target_os = "linux"))]
-fn sample_tree_rss_bytes(_pgid: u32) -> u64 {
-    0
 }
 
 #[cfg(target_os = "linux")]
@@ -1085,10 +1135,238 @@ fn sample_tree_cpu_seconds(pgid: u32) -> CpuUsage {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn sample_tree_cpu_seconds(_pgid: u32) -> CpuUsage {
-    CpuUsage::default()
+#[cfg(target_os = "macos")]
+fn count_surviving_pgroup_members(pgid: u32) -> u32 {
+    let Ok(out) = Command::new("ps")
+        .args(["-g", &pgid.to_string(), "-o", "pid="])
+        .output()
+    else {
+        return 0;
+    };
+    if !out.status.success() {
+        return 0;
+    }
+    u32::try_from(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count(),
+    )
+    .unwrap_or(u32::MAX)
 }
+
+#[cfg(target_os = "macos")]
+fn sample_tree_rss_bytes(pgid: u32) -> u64 {
+    let Ok(out) = Command::new("ps")
+        .args(["-g", &pgid.to_string(), "-o", "rss="])
+        .output()
+    else {
+        return 0;
+    };
+    if !out.status.success() {
+        return 0;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.trim().parse::<u64>().ok())
+        .fold(0_u64, |acc, kb| acc.saturating_add(kb.saturating_mul(1024)))
+}
+
+#[cfg(target_os = "macos")]
+fn sample_tree_cpu_seconds(pgid: u32) -> CpuUsage {
+    let Ok(out) = Command::new("ps")
+        .args(["-g", &pgid.to_string(), "-o", "time="])
+        .output()
+    else {
+        return CpuUsage::default();
+    };
+    if !out.status.success() {
+        return CpuUsage::default();
+    }
+    let mut total_secs = 0.0_f64;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(':').collect();
+        let secs = match parts.as_slice() {
+            [m, s] => m.parse::<f64>().unwrap_or(0.0) * 60.0 + s.parse::<f64>().unwrap_or(0.0),
+            [h, m, s] => {
+                h.parse::<f64>().unwrap_or(0.0) * 3600.0
+                    + m.parse::<f64>().unwrap_or(0.0) * 60.0
+                    + s.parse::<f64>().unwrap_or(0.0)
+            }
+            _ => 0.0,
+        };
+        total_secs += secs;
+    }
+    CpuUsage {
+        user_seconds: total_secs,
+        system_seconds: 0.0,
+    }
+}
+
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "queries Win32 Job Object active process count for surviving-member check"
+)]
+fn count_surviving_windows_job_members(job_handle: isize) -> u32 {
+    use windows_sys::Win32::System::JobObjects::{
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+        QueryInformationJobObject,
+    };
+    if job_handle == 0 {
+        return 0;
+    }
+    // SAFETY: `JOBOBJECT_BASIC_ACCOUNTING_INFORMATION` is a plain C POD struct where all-zero is valid.
+    let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `job_handle` is a valid Win32 Job Object handle owned by `WarmAdapterSession`, and
+    // `&raw mut info` points to a properly sized output buffer.
+    let ok = unsafe {
+        QueryInformationJobObject(
+            job_handle as *mut std::ffi::c_void,
+            JobObjectBasicAccountingInformation,
+            (&raw mut info).cast(),
+            u32::try_from(std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>())
+                .unwrap_or(u32::MAX),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 { 0 } else { info.ActiveProcesses }
+}
+
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "queries Win32 process working set via OpenProcess + K32GetProcessMemoryInfo"
+)]
+fn sample_tree_rss_bytes(pid: u32) -> u64 {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    };
+    // SAFETY: `OpenProcess` is a standard Win32 FFI call returning a handle or null on failure.
+    let handle =
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid) };
+    if handle.is_null() {
+        return 0;
+    }
+    // SAFETY: `PROCESS_MEMORY_COUNTERS` is a plain C POD struct where all-zero is valid.
+    let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    let cb = u32::try_from(std::mem::size_of::<PROCESS_MEMORY_COUNTERS>()).unwrap_or(u32::MAX);
+    counters.cb = cb;
+    // SAFETY: `handle` is non-null from `OpenProcess` and `counters` is a valid output buffer of size `cb`.
+    let ok = unsafe { K32GetProcessMemoryInfo(handle, &raw mut counters, cb) };
+    // SAFETY: `handle` was successfully opened above and is closed exactly once here.
+    unsafe { CloseHandle(handle) };
+    if ok == 0 {
+        0
+    } else {
+        counters.WorkingSetSize as u64
+    }
+}
+
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "queries Win32 process CPU times via OpenProcess + GetProcessTimes"
+)]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "100ns FILETIME ticks converted to seconds fit cleanly in f64"
+)]
+fn sample_tree_cpu_seconds(pid: u32) -> CpuUsage {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: `OpenProcess` is a standard Win32 FFI call returning a handle or null on failure.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return CpuUsage::default();
+    }
+    // SAFETY: `FILETIME` is a plain C POD struct where all-zero is valid.
+    let (mut creation, mut exit, mut kernel, mut user): (FILETIME, FILETIME, FILETIME, FILETIME) =
+        unsafe { std::mem::zeroed() };
+    // SAFETY: `handle` is non-null and all four `FILETIME` output pointers are valid stack locals.
+    let ok = unsafe {
+        GetProcessTimes(
+            handle,
+            &raw mut creation,
+            &raw mut exit,
+            &raw mut kernel,
+            &raw mut user,
+        )
+    };
+    // SAFETY: `handle` was opened above and is closed exactly once here.
+    unsafe { CloseHandle(handle) };
+    if ok == 0 {
+        return CpuUsage::default();
+    }
+    let to_secs = |ft: FILETIME| -> f64 {
+        let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+        ticks as f64 / 10_000_000.0
+    };
+    CpuUsage {
+        user_seconds: to_secs(user),
+        system_seconds: to_secs(kernel),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[expect(
+    unsafe_code,
+    reason = "pins warm adapter child to requested CPU cores via libc::sched_setaffinity"
+)]
+fn apply_warm_cpu_affinity(pid: u32, _child: &Child, pinned_cores: &[u32]) {
+    // SAFETY: `cpu_set_t` is a POD C bitset; `CPU_ZERO`/`CPU_SET` initialize it before `sched_setaffinity`.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        for &core in pinned_cores {
+            if let Ok(idx) = usize::try_from(core)
+                && idx < libc::CPU_SETSIZE as usize
+            {
+                libc::CPU_SET(idx, &mut set);
+            }
+        }
+        let _ = libc::sched_setaffinity(
+            libc::pid_t::try_from(pid).unwrap_or(0),
+            std::mem::size_of::<libc::cpu_set_t>(),
+            &raw const set,
+        );
+    }
+}
+
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "pins warm adapter child to requested CPU cores via SetProcessAffinityMask"
+)]
+fn apply_warm_cpu_affinity(_pid: u32, child: &Child, pinned_cores: &[u32]) {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::System::Threading::SetProcessAffinityMask;
+    let mut mask = 0usize;
+    for &core in pinned_cores {
+        if (core as usize) < usize::BITS as usize {
+            mask |= 1usize << core;
+        }
+    }
+    if mask != 0 {
+        // SAFETY: `child.as_raw_handle()` is a live Win32 process handle owned by `Child`.
+        unsafe {
+            let _ = SetProcessAffinityMask(child.as_raw_handle().cast(), mask);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn apply_warm_cpu_affinity(_pid: u32, _child: &Child, _pinned_cores: &[u32]) {}
 
 #[cfg(windows)]
 #[expect(
@@ -1104,6 +1382,7 @@ fn attach_windows_kill_on_close_job(child: &Child) -> Result<isize, AdapterError
         SetInformationJobObject,
     };
 
+    // SAFETY: Passing null security attributes and null name creates an unnamed Win32 Job Object.
     let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
     if job.is_null() {
         return Err(AdapterError::Io {
@@ -1111,8 +1390,10 @@ fn attach_windows_kill_on_close_job(child: &Child) -> Result<isize, AdapterError
             source: std::io::Error::last_os_error(),
         });
     }
+    // SAFETY: `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` is a plain C POD struct where all-zero is valid.
     let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
     info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: `job` is a valid non-null handle from `CreateJobObjectW` and `&raw const info` has exact size.
     let set_ok = unsafe {
         SetInformationJobObject(
             job,
@@ -1124,15 +1405,18 @@ fn attach_windows_kill_on_close_job(child: &Child) -> Result<isize, AdapterError
     };
     if set_ok == 0 {
         let err = std::io::Error::last_os_error();
+        // SAFETY: `job` is a valid handle owned exclusively by this function and closed once on error.
         unsafe { CloseHandle(job) };
         return Err(AdapterError::Io {
             context: "SetInformationJobObject for warm adapter".to_owned(),
             source: err,
         });
     }
+    // SAFETY: `job` is a valid Job Object handle and `child.as_raw_handle()` is a live process handle.
     let assign_ok = unsafe { AssignProcessToJobObject(job, child.as_raw_handle().cast()) };
     if assign_ok == 0 {
         let err = std::io::Error::last_os_error();
+        // SAFETY: `job` is a valid handle owned exclusively by this function and closed once on error.
         unsafe { CloseHandle(job) };
         return Err(AdapterError::Io {
             context: "AssignProcessToJobObject for warm adapter".to_owned(),
@@ -1150,6 +1434,7 @@ fn attach_windows_kill_on_close_job(child: &Child) -> Result<isize, AdapterError
 fn terminate_windows_job(job_handle: isize) {
     use windows_sys::Win32::System::JobObjects::TerminateJobObject;
     if job_handle != 0 {
+        // SAFETY: `job_handle` is a valid Win32 Job Object handle created by `attach_windows_kill_on_close_job`.
         unsafe {
             let _ = TerminateJobObject(job_handle as *mut std::ffi::c_void, 1);
         }
@@ -1161,19 +1446,9 @@ fn terminate_windows_job(job_handle: isize) {
 fn close_windows_job(job_handle: isize) {
     use windows_sys::Win32::Foundation::CloseHandle;
     if job_handle != 0 {
+        // SAFETY: `job_handle` is closed exactly once during `WarmAdapterSession::drop`.
         unsafe {
             let _ = CloseHandle(job_handle as *mut std::ffi::c_void);
         }
-    }
-}
-
-/// Convenience helper for locating a path relative to the workspace root.
-#[must_use]
-pub fn canonical_or_join(base: &Path, child: &str) -> PathBuf {
-    let p = Path::new(child);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        base.join(p)
     }
 }

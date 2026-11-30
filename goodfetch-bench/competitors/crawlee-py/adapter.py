@@ -51,14 +51,29 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
     """Run one Crawlee Python BeautifulSoupCrawler trial against the Proving ground."""
     started = time.perf_counter()
     seed_url = str(spec["seed_url"])
+    scenario = str(spec.get("scenario", "raw"))
     target = max(1, int(spec.get("expected_pages", 1)))
     concurrency = max(1, int(spec.get("concurrency", 4)))
     respect_robots = bool(spec.get("respect_robots", False))
 
-    robots = await _fetch_robots(seed_url) if respect_robots else None
+    robots_cache: dict[str, RobotFileParser | None] = {}
+    parsed_seed = urlparse(seed_url)
+    seed_origin = parsed_seed.netloc
+    seed_port = parsed_seed.port
+
+    async def _robots_for(url: str) -> RobotFileParser | None:
+        if not respect_robots:
+            return None
+        origin = urlparse(url).netloc
+        if origin not in robots_cache:
+            robots_cache[origin] = await _fetch_robots(url)
+        return robots_cache[origin]
+
+    if respect_robots:
+        await _robots_for(seed_url)
+
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
-    seed_origin = urlparse(seed_url).netloc
 
     with tempfile.TemporaryDirectory(prefix="gf-crawlee-py-") as storage_dir:
         config = Configuration(
@@ -99,9 +114,14 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
                 parsed = urlparse(resolved)
                 if parsed.scheme not in {"http", "https"}:
                     continue
-                if parsed.netloc != seed_origin:
+                if scenario == "polite":
+                    host = parsed.hostname or ""
+                    if not host.endswith(".localhost") or parsed.port != seed_port:
+                        continue
+                elif parsed.netloc != seed_origin:
                     continue
-                if robots is not None and not robots.can_fetch("*", resolved):
+                rp = await _robots_for(resolved)
+                if rp is not None and not rp.can_fetch("*", resolved):
                     continue
                 if resolved not in seen:
                     next_urls.append(resolved)

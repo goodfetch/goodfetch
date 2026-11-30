@@ -432,6 +432,7 @@ fn release_gate_fails_closed_on_missing_empty_partial_or_invalidated_inputs_and_
         ));
     }
     let mut full_input = empty_input;
+    full_input.claims = vec!["collie:browser".to_owned(), "foxhound:raw".to_owned()];
     full_input.candidate_trials = valid_trials;
     let pass_res = evaluate_release_gate_input(&full_input, ReleaseGateMode::Release);
     assert_eq!(
@@ -451,9 +452,79 @@ fn release_gate_fails_closed_on_missing_empty_partial_or_invalidated_inputs_and_
     let inv_res = evaluate_release_gate_input(&bad_inv, ReleaseGateMode::Release);
     assert_eq!(inv_res.decision, ReleaseGateDecisionKind::Failed);
     assert_eq!(inv_res.decision.exit_code(), 1);
+}
 
-    // 6. BH exploratory mode also executes cleanly when explicitly requested.
+#[test]
+fn five_block_strongly_separated_cell_ranks_ahead_under_block_bootstrap() {
+    let mut trials = Vec::new();
+    for block in 0..5_u32 {
+        trials.push(make_trial(
+            "raw", "foxhound", "foxhound", 4, block, "t1", 200.0, 200.0, 100,
+        ));
+        trials.push(make_trial(
+            "raw", "spider", "spider", 4, block, "t1", 1000.0, 1000.0, 100,
+        ));
+    }
+    let standings = compare_paired_blocks(&trials, &PairedStatsConfig::confirmatory("foxhound"));
+    assert_eq!(standings.len(), 1);
+    assert_eq!(standings[0].blocks_total, 5);
+    assert_eq!(
+        standings[0].verdict,
+        StandingVerdict::Ahead,
+        "strongly separated B=5 cell must rank Ahead (not blocked by Wilcoxon 2/2^5=0.0625): {:?}",
+        standings[0]
+    );
+    assert!(standings[0].wilcoxon_p_value.is_some());
+
+    // Exploratory BH mode produces bounded adjusted p-values and ranks the same separation.
     let mut bh_cfg = PairedStatsConfig::confirmatory("foxhound");
     bh_cfg.correction = CorrectionMode::BenjaminiHochbergExploratory;
-    let _ = compare_paired_blocks(&bad_inv.candidate_trials, &bh_cfg);
+    let bh = compare_paired_blocks(&trials, &bh_cfg);
+    assert_eq!(bh.len(), 1);
+    assert!(bh[0].adjusted_p_value.is_some_and(|p| p < 0.05));
+    assert_eq!(bh[0].verdict, StandingVerdict::Ahead);
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous integration test fixture write"
+)]
+fn summary_release_gate_fails_closed_when_required_product_or_claims_missing() {
+    let tmp = TempDir::new().expect("tempdir");
+    let partial = tmp.path().join("partial.json");
+    std::fs::write(
+        &partial,
+        serde_json::json!({
+            "mode": "release",
+            "claims": [],
+            "candidate_rows": [{
+                "family": "http-crawl",
+                "product": "foxhound",
+                "is_competitor": false,
+                "gate_passed": true,
+                "verified": 15,
+                "false_success": 0,
+                "failed": 0,
+                "primary_metric_value": 200
+            }],
+            "previous_release_rows": []
+        })
+        .to_string(),
+    )
+    .expect("write partial summary input");
+
+    let res = evaluate_release_gate_path(&partial, ReleaseGateMode::Release);
+    assert_eq!(res.decision, ReleaseGateDecisionKind::InsufficientData);
+    assert_eq!(res.decision.exit_code(), 75);
+    assert!(
+        res.blocking_reasons
+            .iter()
+            .any(|r| r.kind == "missing_required_product")
+    );
+    assert!(
+        res.blocking_reasons
+            .iter()
+            .any(|r| r.kind == "empty_claims")
+    );
 }

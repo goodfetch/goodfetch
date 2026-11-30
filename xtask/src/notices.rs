@@ -236,8 +236,9 @@ fn subject(entry: &Entry) -> String {
     format!("{} {}@{}", entry.ecosystem, entry.name, entry.version)
 }
 
-/// Discovers competitor directories under `competitors_dir` that declare a
-/// `competitor.toml` and ship a `pnpm-lock.yaml` or `uv.lock` side lockfile.
+/// Discovers external competitor directories under `competitors_dir` that
+/// declare a `competitor.toml` and have an installed npm (`node_modules/.pnpm`)
+/// or Python (`.venv`) lockfile environment beside them.
 fn discover_competitor_sides(competitors_dir: &Path) -> Result<Vec<PathBuf>> {
     if !competitors_dir.is_dir() {
         return Ok(Vec::new());
@@ -248,10 +249,13 @@ fn discover_competitor_sides(competitors_dir: &Path) -> Result<Vec<PathBuf>> {
     {
         let entry = entry.with_context(|| format!("reading {}", competitors_dir.display()))?;
         let dir = entry.path();
-        if dir.is_dir()
-            && dir.join("competitor.toml").is_file()
-            && (dir.join("pnpm-lock.yaml").is_file() || dir.join("uv.lock").is_file())
-        {
+        if !dir.is_dir() || !dir.join("competitor.toml").is_file() {
+            continue;
+        }
+        let has_installed_npm =
+            dir.join("pnpm-lock.yaml").is_file() && dir.join("node_modules/.pnpm").is_dir();
+        let has_installed_py = dir.join("uv.lock").is_file() && dir.join(".venv").is_dir();
+        if has_installed_npm || has_installed_py {
             sides.push(dir);
         }
     }

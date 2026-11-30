@@ -50,13 +50,57 @@ function discoverChromeBinary() {
   return null;
 }
 
-async function runTrial(spec, sharedBrowser) {
+function resolverArgsForSpec(spec) {
+  const args = ["--no-sandbox", "--disable-dev-shm-usage"];
+  const addr = typeof spec?.proving_ground_addr === "string" ? spec.proving_ground_addr : "";
+  const idx = addr.lastIndexOf(":");
+  if (idx > 0) {
+    const hostIp = addr.slice(0, idx);
+    args.push(`--host-resolver-rules=MAP *.test ${hostIp},MAP *.localhost ${hostIp}`);
+  }
+  return args;
+}
+
+async function runTrial(spec, sharedBrowserState) {
   const started = performance.now();
   const target = Math.max(1, Number(spec.expected_pages || 1));
   const seedUrl = String(spec.seed_url);
   const seedOrigin = new URL(seedUrl).origin;
 
-  let browser = sharedBrowser;
+  if (spec.extra?.stagehand === true) {
+    const { Stagehand } = await import("@browserbasehq/stagehand");
+    const executablePath = discoverChromeBinary();
+    const stagehand = new Stagehand({
+      env: "LOCAL",
+      localBrowserLaunchOptions: {
+        executablePath: executablePath ?? undefined,
+        headless: true,
+        args: resolverArgsForSpec(spec),
+      },
+    });
+    await stagehand.init();
+    try {
+      const page = stagehand.context.pages()[0];
+      await page.goto(seedUrl, {
+        waitUntil: "domcontentloaded",
+        timeoutMs: Math.max(5000, Number(spec.timeout_ms || 30000)),
+      });
+      const title = await page.title();
+      const html = await page.evaluate(() => document.documentElement.outerHTML);
+      return {
+        ok: true,
+        error: null,
+        pages_fetched: 1,
+        items: [{ url: seedUrl, status: 200, title, bytes: Buffer.byteLength(html, "utf8") }],
+        browser_launched: true,
+        elapsed_ms: performance.now() - started,
+      };
+    } finally {
+      await stagehand.close();
+    }
+  }
+
+  let browser = sharedBrowserState?.browser ?? null;
   let ownsBrowser = false;
   if (!browser) {
     const executablePath = discoverChromeBinary();
@@ -73,9 +117,13 @@ async function runTrial(spec, sharedBrowser) {
     browser = await puppeteer.launch({
       executablePath,
       headless: true,
-      args: ["--no-sandbox", "--disable-dev-shm-usage"],
+      args: resolverArgsForSpec(spec),
     });
-    ownsBrowser = true;
+    if (sharedBrowserState) {
+      sharedBrowserState.browser = browser;
+    } else {
+      ownsBrowser = true;
+    }
   }
 
   const items = [];
@@ -156,15 +204,7 @@ function emit(payload) {
 async function main() {
   const args = process.argv.slice(2);
   if (args.includes("--warm")) {
-    const executablePath = discoverChromeBinary();
-    let sharedBrowser = null;
-    if (executablePath) {
-      sharedBrowser = await puppeteer.launch({
-        executablePath,
-        headless: true,
-        args: ["--no-sandbox", "--disable-dev-shm-usage"],
-      });
-    }
+    const sharedBrowserState = { browser: null };
     emit({ type: "ready", protocol: 1, pid: process.pid });
     const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
     try {
@@ -179,13 +219,13 @@ async function main() {
         }
         if (msg.type === "quit") break;
         if (msg.type === "run") {
-          const result = await runTrial(msg.spec, sharedBrowser);
+          const result = await runTrial(msg.spec, sharedBrowserState);
           emit({ type: "done", id: msg.id, result });
         }
       }
     } finally {
-      if (sharedBrowser) {
-        await sharedBrowser.close();
+      if (sharedBrowserState.browser) {
+        await sharedBrowserState.browser.close();
       }
     }
     return;

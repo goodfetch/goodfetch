@@ -17,11 +17,11 @@ default = [
     "--manifest-path",
     "{dir}/Cargo.toml",
     "--target-dir",
-    "{target_dir}/competitors/spider",
+    "{target_dir}/competitors/spider-{allocator}",
 ]
 
 [run_cmd]
-default = ["{target_dir}/competitors/spider/release/goodfetch-compare-spider{exe_suffix}"]
+default = ["{target_dir}/competitors/spider-{allocator}/release/goodfetch-compare-spider{exe_suffix}"]
 
 [profiles.base_matched]
 allocator = "system"

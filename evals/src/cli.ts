@@ -140,7 +140,20 @@ function defaultTasksForSize(size: EvaluationSize): readonly EvaluationTask[] {
   ];
 }
 
-export async function runCli(argv: readonly string[]): Promise<number> {
+/** Optional dependency-injection hooks for testing `runCli` without mutating globals. */
+export interface RunCliOptions {
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly writeStdout?: ((chunk: string) => void) | undefined;
+  readonly writeStderr?: ((chunk: string) => void) | undefined;
+}
+
+export async function runCli(
+  argv: readonly string[],
+  options: RunCliOptions = {},
+): Promise<number> {
+  const env = options.env ?? process.env;
+  const writeStdout = options.writeStdout ?? ((chunk: string) => process.stdout.write(chunk));
+  const writeStderr = options.writeStderr ?? ((chunk: string) => process.stderr.write(chunk));
   const { values, positionals } = parseArgs({
     args: [...argv],
     allowPositionals: true,
@@ -161,26 +174,28 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     }
     if (command === "provider-check") {
       const caps = loadCapsTable();
-      const apiKey = process.env[caps.apiKeyEnv]?.trim() ?? "";
+      const apiKey = env[caps.apiKeyEnv]?.trim() ?? "";
       const transport = createGatewayTransport(caps.gateway, apiKey);
       const outcome = await runProviderCheck({
+        env,
         recordings: discoverRecordings(),
         manifestModels: loadModelsManifest(),
         junitPath: values.junit,
         sendExchange: transport.sendExchange,
         listModels: transport.listModels,
       });
-      process.stdout.write(`${JSON.stringify(outcome)}\n`);
+      writeStdout(`${JSON.stringify(outcome)}\n`);
       return outcome.exitCode;
     }
     if (isEvaluationSize(command)) {
       const caps = loadCapsTable();
       const outcome = await runEvaluation({
         size: command,
+        env,
         tasks: defaultTasksForSize(command),
         provingGroundAddress: values["proving-ground"],
         provenance: {
-          commit: process.env["GITHUB_SHA"] ?? "HEAD",
+          commit: env["GITHUB_SHA"] ?? "HEAD",
           gateway: caps.gateway,
           providerFingerprint: null,
           localServerVersion: null,
@@ -196,27 +211,29 @@ export async function runCli(argv: readonly string[]): Promise<number> {
           );
         },
       });
-      process.stdout.write(`${JSON.stringify(outcome)}\n`);
+      writeStdout(`${JSON.stringify(outcome)}\n`);
       return outcome.exitCode;
     }
     if (command === "skills") {
+      // `createPromptfooTrialRunner` owns the per-attempt `/observations/reset` call,
+      // so `runSkillEvaluations` omits `provingGroundAddress` to avoid double-resetting.
       const outcome = await runSkillEvaluations({
+        env,
         products: ["collie", "foxhound"],
         agents: ["claude-code", "codex"],
         tierModels: { small: "openai/gpt-5.4-nano", mid: null, large: "openai/gpt-5.2" },
-        provingGroundAddress: values["proving-ground"],
         runAgentTrial: createPromptfooTrialRunner({
           provingGroundAddress: values["proving-ground"],
         }),
       });
-      process.stdout.write(`${JSON.stringify(outcome)}\n`);
+      writeStdout(`${JSON.stringify(outcome)}\n`);
       return outcome.exitCode;
     }
-    process.stderr.write(usage);
+    writeStderr(usage);
     return 2;
   } catch (error) {
     if (error instanceof EvalError) {
-      process.stderr.write(`error[${error.code}]: ${error.message}\n`);
+      writeStderr(`error[${error.code}]: ${error.message}\n`);
       return 1;
     }
     throw error;

@@ -223,6 +223,7 @@ pub fn validate_competitor_with_backend(
         && !supported_scenarios.is_empty()
     {
         run_warm_validation(
+            backend,
             req,
             &competitor,
             &profile,
@@ -348,7 +349,12 @@ fn run_cold_validation(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "warm validation threads backend, request, competitor, profile, proving ground, and output accumulators"
+)]
 fn run_warm_validation(
+    backend: &dyn HostBackend,
     req: &ValidateRequest,
     competitor: &LoadedCompetitor,
     profile: &crate::competitor::ProfileMapping,
@@ -357,7 +363,14 @@ fn run_warm_validation(
     scenario_reports: &mut Vec<ValidateScenarioReport>,
     violations: &mut Vec<String>,
 ) -> Result<(), MicroError> {
-    match WarmAdapterSession::start(competitor, profile, req.trial_timeout) {
+    match WarmAdapterSession::start(
+        backend,
+        competitor,
+        profile,
+        &[],
+        PageCacheMode::Unchanged,
+        req.trial_timeout,
+    ) {
         Ok(mut session) => {
             for (idx, (scenario_name, cap)) in supported_scenarios.iter().enumerate() {
                 pg.reset_observations()?;
@@ -683,10 +696,61 @@ fn check_guarantees(
         }
     }
 
+    if !check_js_execution_guarantee(scenario, cap, spec, exec, observed_requests, violations) {
+        guarantees_ok = false;
+    }
+
     guarantees_ok
 }
 
-fn matches_scenario_host(scenario: &str, host: &str, target: &str) -> bool {
+fn check_js_execution_guarantee(
+    scenario: &str,
+    cap: &ScenarioCapability,
+    spec: &AdapterTrialSpec,
+    exec: &AdapterTrialExecution,
+    observed_requests: Option<&ReceivedRequests>,
+    violations: &mut Vec<String>,
+) -> bool {
+    let must_execute_js = matches!(scenario, "rendered" | "browser")
+        || cap
+            .guarantees
+            .contains(&DeclaredGuarantee::ExecutesJavaScript);
+    if !must_execute_js {
+        return true;
+    }
+    let mut ok = true;
+    let launched = exec
+        .output
+        .as_ref()
+        .is_some_and(|output| output.browser_launched);
+    if !launched {
+        ok = false;
+        violations.push(format!(
+            "JavaScript execution guarantee failed: adapter did not launch a browser on scenario `{scenario}`"
+        ));
+    }
+    if scenario == "rendered"
+        && let Some(received) = observed_requests
+    {
+        let distinct_rendered: BTreeSet<(&str, &str)> = received
+            .of_the_case()
+            .filter(|r| {
+                r.status == Some(200) && matches_scenario_host("rendered", &r.host, &r.target)
+            })
+            .map(|r| (r.host.as_str(), r.target.as_str()))
+            .collect();
+        if spec.expected_pages > 1 && distinct_rendered.len() <= 1 {
+            ok = false;
+            violations.push(format!(
+                "JavaScript execution guarantee failed: rendered scenario observed only {} distinct page(s) (no JS-discovered links)",
+                distinct_rendered.len()
+            ));
+        }
+    }
+    ok
+}
+
+pub(crate) fn matches_scenario_host(scenario: &str, host: &str, target: &str) -> bool {
     match scenario {
         "polite" => {
             host.starts_with("polite-")

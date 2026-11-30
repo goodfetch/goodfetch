@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { EvalError } from "./errors.ts";
 import type { Product, ProductExecutable } from "./evaluations.ts";
+import { isRecord } from "./is-record.ts";
 import {
   INCONCLUSIVE_EXIT_CODE,
   claudeCodeLiveEnv,
@@ -143,10 +144,6 @@ export interface PromptfooRunnerOptions {
     | undefined;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 /** Extracts structured `skill-used` signal from promptfoo assertion results (never raw text). */
 function extractSkillUsed(raw: unknown): boolean {
   if (!isRecord(raw)) {
@@ -177,9 +174,8 @@ function extractSkillUsed(raw: unknown): boolean {
   return false;
 }
 
-/** Extracts structured oracle submission records from promptfoo output, if any. */
+/** Extracts structured oracle submission records from promptfoo output, always pinning `defaultTaskId`. */
 function extractSubmissionFromPromptfoo(raw: unknown, defaultTaskId: string): Submission {
-  let task = defaultTaskId;
   let status: ToolStatus = "failure";
   let records: readonly unknown[] = [];
 
@@ -197,9 +193,6 @@ function extractSubmissionFromPromptfoo(raw: unknown, defaultTaskId: string): Su
       }
     }
     if (isRecord(parsedOutput)) {
-      if (typeof parsedOutput["task"] === "string" && parsedOutput["task"].length > 0) {
-        task = parsedOutput["task"];
-      }
       if (
         parsedOutput["status"] === "success" ||
         parsedOutput["status"] === "needs-review" ||
@@ -213,7 +206,7 @@ function extractSubmissionFromPromptfoo(raw: unknown, defaultTaskId: string): Su
     }
   }
 
-  return { task, status, records };
+  return { task: defaultTaskId, status, records };
 }
 
 /** Extracts sourced USD cost from promptfoo token usage and `caps`, or `"unknown"`. */
@@ -317,7 +310,7 @@ export function createPromptfooTrialRunner(
             "--var",
             `model=${input.model}`,
             "--var",
-            `oracle_url=http://${oracle.address}/oracle`,
+            `oracle_url=${oracle.baseUrl}/oracle`,
             "--output",
             outPath,
             "--no-cache",

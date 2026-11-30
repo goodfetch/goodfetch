@@ -30,7 +30,7 @@ use goodfetch_extractor::{Attempts, BuiltIn, Chosen, Context, Document, Serializ
 use goodfetch_protocol::catalog::{PROTOCOL_VERSION, Product};
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::page::{Asked, FormatsRequest};
-use goodfetch_test_support::{CountingVfs, ReceivedRequests};
+use goodfetch_test_support::CountingVfs;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -141,26 +141,42 @@ pub fn foxhound_settings_for_scenario(
         json!({ "handler": { "concurrency": u64::from(concurrency.max(1)) } })
     };
 
-    let settings_json = json!({
-        "network": { "resolve": resolve_map },
-        "egress": { "private_ranges": hosts },
-        "fetch": {
+    let mut settings_obj = serde_json::Map::new();
+    settings_obj.insert("network".to_owned(), json!({ "resolve": resolve_map }));
+    settings_obj.insert("egress".to_owned(), json!({ "private_ranges": hosts }));
+    settings_obj.insert(
+        "fetch".to_owned(),
+        json!({
             "tier": fetch_tier,
             "block_classification": defaults_on,
-        },
-        "run_state": { "durability": durability },
-        "site_preferences": { "respect_robots_txt": respect_robots_txt },
-        "politeness": politeness,
-        "crawl": crawl_obj,
-        "frontier": { "learning": defaults_on },
-        "provenance": { "log": defaults_on },
-        "dataset": { "records": defaults_on },
-        "filter_lists": {
+        }),
+    );
+    settings_obj.insert("run_state".to_owned(), json!({ "durability": durability }));
+    settings_obj.insert(
+        "site_preferences".to_owned(),
+        json!({ "respect_robots_txt": respect_robots_txt }),
+    );
+    settings_obj.insert("politeness".to_owned(), politeness);
+    settings_obj.insert("crawl".to_owned(), crawl_obj);
+    settings_obj.insert("frontier".to_owned(), json!({ "learning": defaults_on }));
+    settings_obj.insert("provenance".to_owned(), json!({ "log": defaults_on }));
+    settings_obj.insert(
+        "dataset".to_owned(),
+        json!({ "records": defaults_on || extraction }),
+    );
+    settings_obj.insert(
+        "filter_lists".to_owned(),
+        json!({
             "ads": defaults_on,
             "trackers": defaults_on,
             "annoyances": defaults_on,
-        },
-    });
+        }),
+    );
+    if tls_aligned {
+        // A4: align TLS verification with Spider's platform verifier (strict, no invalid-cert exceptions).
+        settings_obj.insert("tls".to_owned(), json!({ "accept_invalid_certs": {} }));
+    }
+    let settings_json = Value::Object(settings_obj);
 
     FoxhoundScenarioSettings {
         scenario: scenario.to_owned(),
@@ -358,57 +374,35 @@ fn execute_foxhound_inner(spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput,
         context: "creating temp home for Foxhound competitive trial".to_owned(),
         source,
     })?;
-    let metrics = Metrics::default();
-    let vfs = CountingVfs::register();
     let label = format!("compare/foxhound/{}", spec.scenario);
-
-    let succeeded = run_foxhound_linked_crawl(
-        home.path(),
-        &vfs,
-        metrics,
-        &spec.seed_url,
-        &cfg.settings_json,
-        &label,
-    )?;
-
-    // Build accurate per-page items (running real `goodfetch-extractor` for `extraction`).
-    let pg = ProvingGroundHandle::connect(pg_addr);
-    let mut items = Vec::new();
-    if cfg.extraction_enabled {
-        let port = pg_addr.port();
-        for page_num in 1..=spec.expected_pages {
-            let path = format!("/sites/{}/{page_num}", spec.expected_pages);
-            let url = format!("http://{seed_host}:{port}{path}");
-            if let Ok((200, bytes)) = pg.http_get(Some(seed_host), &path) {
-                let html = String::from_utf8_lossy(&bytes);
-                let main_text = extract_main_text(&html, &url);
-                let title = extract_html_title(&html);
-                items.push(AdapterItem {
-                    url,
-                    status: 200,
-                    title,
-                    main_text: Some(main_text),
-                    bytes: bytes.len() as u64,
-                });
-            }
+    let crawl_result = match cfg.transport {
+        EngineTransportMode::Linked => {
+            let metrics = Metrics::default();
+            let vfs = CountingVfs::register();
+            run_foxhound_linked_crawl(
+                home.path(),
+                &vfs,
+                metrics,
+                &spec.seed_url,
+                &cfg.settings_json,
+                cfg.extraction_enabled,
+                spec.expected_pages,
+                &label,
+            )?
         }
-    } else if let Ok(obs) = pg.observations()
-        && let Ok(received) = ReceivedRequests::read(&obs)
-    {
-        for req in received.of_the_case() {
-            if req.status == Some(200) {
-                items.push(AdapterItem {
-                    url: format!("http://{}:{}{}", req.host, pg_addr.port(), req.target),
-                    status: 200,
-                    title: None,
-                    main_text: None,
-                    bytes: 0,
-                });
-            }
-        }
-    }
+        EngineTransportMode::Attached => run_foxhound_attached_crawl(
+            home.path(),
+            &spec.seed_url,
+            &cfg.settings_json,
+            cfg.extraction_enabled,
+            spec.expected_pages,
+            &label,
+        )?,
+    };
 
-    let pages_fetched = (items.len() as u64).max(succeeded);
+    // Never query Proving ground `/observations` or issue duplicate HTTP fetches:
+    // items and counts come strictly from Foxhound's own crawl report / dataset.
+    let pages_fetched = (crawl_result.items.len() as u64).max(crawl_result.succeeded);
     Ok(AdapterTrialOutput {
         ok: pages_fetched >= spec.expected_pages,
         error: if pages_fetched >= spec.expected_pages {
@@ -420,7 +414,7 @@ fn execute_foxhound_inner(spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput,
             ))
         },
         pages_fetched,
-        items,
+        items: crawl_result.items,
         browser_launched: false,
         elapsed_ms: 0.0,
     })
@@ -437,14 +431,25 @@ fn collect_scenario_hosts(scenario: &str, seed_host: &str, expected_pages: u64) 
     }
 }
 
+struct FoxhoundCrawlOutcome {
+    succeeded: u64,
+    items: Vec<AdapterItem>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "linked Foxhound crawl threads temp home, VFS, metrics, seed, settings, extraction flag, and label"
+)]
 fn run_foxhound_linked_crawl(
     home_dir: &Path,
     vfs: &CountingVfs,
     metrics: Metrics,
     start_url: &str,
     settings: &Value,
+    read_dataset: bool,
+    expected_pages: u64,
     label: &str,
-) -> Result<u64, MicroError> {
+) -> Result<FoxhoundCrawlOutcome, MicroError> {
     let work = metrics.counted_work().clone();
     let identity = Identity {
         product: Product::Foxhound,
@@ -494,10 +499,85 @@ fn run_foxhound_linked_crawl(
             })?
             .split();
 
-        let verified = drive_foxhound_crawl(reader, writer, start_url, settings, label).await?;
+        let outcome = drive_foxhound_crawl(
+            reader,
+            writer,
+            start_url,
+            settings,
+            read_dataset,
+            expected_pages,
+            label,
+        )
+        .await?;
         drop(dialer);
         let _ = server_set.join_next().await;
-        Ok(verified)
+        Ok(outcome)
+    })
+}
+
+fn run_foxhound_attached_crawl(
+    home_dir: &Path,
+    start_url: &str,
+    settings: &Value,
+    read_dataset: bool,
+    expected_pages: u64,
+    label: &str,
+) -> Result<FoxhoundCrawlOutcome, MicroError> {
+    let bin_name = if cfg!(windows) {
+        "goodfetch-foxhound.exe"
+    } else {
+        "goodfetch-foxhound"
+    };
+    let foxhound_bin = std::env::var_os("GOODFETCH_FOXHOUND_BIN")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|dir| dir.join(bin_name)))
+                .filter(|p| p.is_file())
+        })
+        .ok_or_else(|| MicroError::WorkerFailed {
+            brick: label.to_owned(),
+            detail: "Attached transport requested (`A1`) but `goodfetch-foxhound` binary was not found (set GOODFETCH_FOXHOUND_BIN)".to_owned(),
+        })?;
+
+    let runtime = build_runtime(label, 2, 2)?;
+    runtime.block_on(async {
+        let mut child = tokio::process::Command::new(&foxhound_bin)
+            .arg("attached-engine")
+            .env("GOODFETCH_HOME", home_dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|source| MicroError::Io {
+                context: format!("spawning `{}` attached-engine", foxhound_bin.display()),
+                source,
+            })?;
+        let stdin = child.stdin.take().ok_or_else(|| MicroError::WorkerFailed {
+            brick: label.to_owned(),
+            detail: "attached goodfetch-foxhound stdin unavailable".to_owned(),
+        })?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| MicroError::WorkerFailed {
+                brick: label.to_owned(),
+                detail: "attached goodfetch-foxhound stdout unavailable".to_owned(),
+            })?;
+        let outcome = drive_foxhound_crawl(
+            stdout,
+            stdin,
+            start_url,
+            settings,
+            read_dataset,
+            expected_pages,
+            label,
+        )
+        .await;
+        let _ = child.wait().await;
+        outcome
     })
 }
 
@@ -506,8 +586,10 @@ async fn drive_foxhound_crawl<R, W>(
     mut writer: W,
     start_url: &str,
     settings: &Value,
+    read_dataset: bool,
+    expected_pages: u64,
     label: &str,
-) -> Result<u64, MicroError>
+) -> Result<FoxhoundCrawlOutcome, MicroError>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -530,6 +612,11 @@ where
     .await?;
     check_rpc_ok(&hello, "hello", label)?;
 
+    let extraction_formats = if read_dataset {
+        json!({ "text": true, "metadata": true })
+    } else {
+        json!({ "text": true })
+    };
     let start = rpc_call(
         &mut lines,
         &mut writer,
@@ -539,7 +626,7 @@ where
             "run_id": "compare-layer3",
             "seeds": [{ "url": start_url, "label": "page" }],
             "datasets": [],
-            "extraction": { "formats": { "text": true }, "follow": "scope" },
+            "extraction": { "formats": extraction_formats, "follow": "scope" },
             "settings": settings,
         }),
         label,
@@ -557,20 +644,75 @@ where
     )
     .await?;
     check_rpc_ok(&finish, "run.finish", label)?;
-    let _ = writer.shutdown().await;
 
     let report = &finish["result"];
     if report["lifecycle"].as_str() != Some("finished") {
+        let _ = writer.shutdown().await;
         return Err(MicroError::WorkerFailed {
             brick: label.to_owned(),
             detail: format!("Foxhound crawl did not finish cleanly: {report}"),
         });
     }
-    Ok(report["requests"]["succeeded"]
+
+    let mut items = Vec::new();
+    if read_dataset {
+        let page_resp = rpc_call(
+            &mut lines,
+            &mut writer,
+            4,
+            "dataset.page",
+            &json!({
+                "run_id": "compare-layer3",
+                "dataset": "pages",
+                "limit": expected_pages.clamp(1, 1_000),
+            }),
+            label,
+        )
+        .await?;
+        check_rpc_ok(&page_resp, "dataset.page", label)?;
+        items = decode_dataset_page_items(&page_resp);
+    }
+    let _ = writer.shutdown().await;
+    let succeeded = report["requests"]["succeeded"]
         .as_u64()
         .or_else(|| report["pages"]["succeeded"].as_u64())
         .or_else(|| report["counts"]["succeeded"].as_u64())
-        .unwrap_or(1))
+        .unwrap_or(1);
+    Ok(FoxhoundCrawlOutcome { succeeded, items })
+}
+
+fn decode_dataset_page_items(page_resp: &Value) -> Vec<AdapterItem> {
+    let mut items = Vec::new();
+    let Some(records) = page_resp["result"]["records"].as_array() else {
+        return items;
+    };
+    for rec in records {
+        let url = rec["value"]["url"]
+            .as_str()
+            .or_else(|| rec["url"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        let title = rec["value"]["metadata"]["title"]
+            .as_str()
+            .or_else(|| rec["value"]["title"].as_str())
+            .map(str::to_owned);
+        let main_text = rec["value"]["text"]
+            .as_str()
+            .or_else(|| rec["value"]["markdown"].as_str())
+            .or_else(|| rec["value"]["main_text"].as_str())
+            .map(str::to_owned);
+        let bytes = main_text.as_deref().map_or(0, str::len) as u64;
+        if !url.is_empty() {
+            items.push(AdapterItem {
+                url,
+                status: 200,
+                title,
+                main_text,
+                bytes,
+            });
+        }
+    }
+    items
 }
 
 /// Executes one real `goodfetch-collie` competitive trial (single-page extraction

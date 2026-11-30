@@ -290,6 +290,16 @@ pub fn evaluate_release_gate_input(
         });
     }
 
+    if mode == ReleaseGateMode::Release && input.claims.is_empty() {
+        saw_insufficient = true;
+        blocking.push(BlockingReason {
+            product: "all".to_owned(),
+            family_or_capability: "claims".to_owned(),
+            kind: "empty_claims".to_owned(),
+            message: "release mode requires at least one pre-declared claim".to_owned(),
+        });
+    }
+
     let active_candidates: Vec<&Layer3TrialRecord> = input
         .candidate_trials
         .iter()
@@ -524,6 +534,14 @@ fn check_required_coverage(
                     }
                 }
             }
+        } else if mode == ReleaseGateMode::Release {
+            *saw_insufficient = true;
+            blocking.push(BlockingReason {
+                product: req_product.clone(),
+                family_or_capability: "families".to_owned(),
+                kind: "missing_required_families".to_owned(),
+                message: format!("required_families omits product `{req_product}` in release mode"),
+            });
         }
     }
 }
@@ -718,35 +736,42 @@ fn evaluate_summary_gate_value(
     }
 
     let mut blocking = Vec::new();
-    for row in &first_party_rows {
-        if row.false_success > 0 || row.failed > 0 || !row.gate_passed {
+    let mut saw_insufficient = false;
+    let mut saw_hard_failure = false;
+
+    check_summary_rows(
+        &first_party_rows,
+        &mut blocking,
+        &mut saw_insufficient,
+        &mut saw_hard_failure,
+    );
+
+    if mode == ReleaseGateMode::Release {
+        if parsed.claims.is_empty() {
+            saw_insufficient = true;
             blocking.push(BlockingReason {
-                product: row.product.clone(),
-                family_or_capability: row.family.clone(),
-                kind: "correctness_failure".to_owned(),
-                message: format!(
-                    "row failed correctness gate (verified={}, false_success={}, failed={}, gate_passed={})",
-                    row.verified, row.false_success, row.failed, row.gate_passed
-                ),
+                product: "all".to_owned(),
+                family_or_capability: "claims".to_owned(),
+                kind: "empty_claims".to_owned(),
+                message: "release mode requires at least one pre-declared claim".to_owned(),
             });
-        } else if row.verified == 0 {
-            blocking.push(BlockingReason {
-                product: row.product.clone(),
-                family_or_capability: row.family.clone(),
-                kind: "zero_verified_attempts".to_owned(),
-                message: "row reported 0 verified attempts".to_owned(),
-            });
+        } else {
+            check_summary_regressions(
+                &parsed,
+                &first_party_rows,
+                &mut blocking,
+                &mut saw_insufficient,
+                &mut saw_hard_failure,
+            );
         }
     }
 
-    if mode == ReleaseGateMode::Release {
-        check_summary_regressions(&parsed, &first_party_rows, &mut blocking);
-    }
-
-    let decision = if blocking.is_empty() {
-        ReleaseGateDecisionKind::Pass
-    } else {
+    let decision = if saw_hard_failure {
         ReleaseGateDecisionKind::Block
+    } else if saw_insufficient || !blocking.is_empty() {
+        ReleaseGateDecisionKind::InsufficientData
+    } else {
+        ReleaseGateDecisionKind::Pass
     };
     ReleaseGateDecision {
         schema_version: RELEASE_GATE_SCHEMA_VERSION.to_owned(),
@@ -760,12 +785,95 @@ fn evaluate_summary_gate_value(
     }
 }
 
+fn check_summary_rows(
+    first_party_rows: &[&SummaryRow],
+    blocking: &mut Vec<BlockingReason>,
+    saw_insufficient: &mut bool,
+    saw_hard_failure: &mut bool,
+) {
+    let present_products: BTreeSet<&str> = first_party_rows
+        .iter()
+        .filter(|r| r.verified > 0)
+        .map(|r| r.product.as_str())
+        .collect();
+    for req_product in default_required_products() {
+        if !present_products.contains(req_product.as_str()) {
+            *saw_insufficient = true;
+            blocking.push(BlockingReason {
+                product: req_product.clone(),
+                family_or_capability: "coverage".to_owned(),
+                kind: "missing_required_product".to_owned(),
+                message: format!("required product `{req_product}` has no verified attempts"),
+            });
+        }
+    }
+
+    for row in first_party_rows {
+        if row.false_success > 0 || row.failed > 0 || !row.gate_passed {
+            *saw_hard_failure = true;
+            blocking.push(BlockingReason {
+                product: row.product.clone(),
+                family_or_capability: row.family.clone(),
+                kind: "correctness_failure".to_owned(),
+                message: format!(
+                    "row failed correctness gate (verified={}, false_success={}, failed={}, gate_passed={})",
+                    row.verified, row.false_success, row.failed, row.gate_passed
+                ),
+            });
+        } else if row.verified == 0 {
+            *saw_insufficient = true;
+            blocking.push(BlockingReason {
+                product: row.product.clone(),
+                family_or_capability: row.family.clone(),
+                kind: "zero_verified_attempts".to_owned(),
+                message: "row reported 0 verified attempts".to_owned(),
+            });
+        }
+    }
+}
+
+/// Returns `Some(true)` if higher values are better, `Some(false)` if lower is better,
+/// or `None` for an unknown metric name (fail-closed).
+fn summary_metric_higher_is_better(metric: &str) -> Option<bool> {
+    match metric {
+        "pages_per_sec"
+        | "verified_tasks_per_second"
+        | "verified_pages_per_second"
+        | "throughput"
+        | "throughput_verified_per_sec" => Some(true),
+        "task_p50_ms_verified"
+        | "task_p95_ms_verified"
+        | "task_p99_ms_verified"
+        | "cpu_seconds_per_verified"
+        | "ram_gb_seconds_per_verified"
+        | "dollars_per_1000_verified"
+        | "peak_memory_bytes"
+        | "wall_ms" => Some(false),
+        _ => None,
+    }
+}
+
 fn check_summary_regressions(
     parsed: &SummaryGateInput,
     first_party_rows: &[&SummaryRow],
     blocking: &mut Vec<BlockingReason>,
+    saw_insufficient: &mut bool,
+    saw_hard_failure: &mut bool,
 ) {
     for claim in &parsed.claims {
+        let Some(higher_is_better) = summary_metric_higher_is_better(&claim.primary_metric) else {
+            *saw_insufficient = true;
+            blocking.push(BlockingReason {
+                product: claim.product.clone(),
+                family_or_capability: claim.family.clone(),
+                kind: "unknown_primary_metric".to_owned(),
+                message: format!(
+                    "unrecognized primary_metric `{}` cannot be evaluated safely",
+                    claim.primary_metric
+                ),
+            });
+            continue;
+        };
         if !claim.delta_approved_by_owner {
             continue;
         }
@@ -778,17 +886,27 @@ fn check_summary_regressions(
             .iter()
             .find(|r| !r.is_competitor && r.product == claim.product && r.family == claim.family)
             .and_then(|r| r.primary_metric_value);
-        if let (Some(c), Some(p)) = (cand, prev)
-            && p > 0.0
-        {
-            let higher_is_better = claim.primary_metric.contains("per_second")
-                || claim.primary_metric.contains("throughput");
+        let (Some(c), Some(p)) = (cand, prev) else {
+            *saw_insufficient = true;
+            blocking.push(BlockingReason {
+                product: claim.product.clone(),
+                family_or_capability: claim.family.clone(),
+                kind: "missing_claim_comparison_row".to_owned(),
+                message: format!(
+                    "claim for `{}` / `{}` is missing a candidate or previous-release row",
+                    claim.product, claim.family
+                ),
+            });
+            continue;
+        };
+        if p > 0.0 {
             let regressed = if higher_is_better {
                 (p - c) / p > claim.delta
             } else {
                 (c - p) / p > claim.delta
             };
             if regressed {
+                *saw_hard_failure = true;
                 blocking.push(BlockingReason {
                     product: claim.product.clone(),
                     family_or_capability: claim.family.clone(),

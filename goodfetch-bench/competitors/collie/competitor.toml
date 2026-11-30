@@ -19,6 +19,7 @@ allocator = "system"
 row_class = "supplementary"
 pgo = "none"
 symbol_ordering = false
+env = { GOODFETCH_PGO = "off", GOODFETCH_BENCH_ALLOCATOR = "system", GOODFETCH_BENCH_PROFILE = "base-default" }
 notes = "Opt-in Base x Default (zero PGO, zero symbol ordering, default shipped allocator)."
 
 [profiles.base_matched]
@@ -26,6 +27,7 @@ allocator = "system"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
+env = { GOODFETCH_PGO = "off", GOODFETCH_BENCH_ALLOCATOR = "system", GOODFETCH_BENCH_PROFILE = "base-matched" }
 notes = "Base x Matched: all 4 controls off (A6/A7), Guard off Pending(#2440)."
 
 [profiles.peak_default]
@@ -33,6 +35,7 @@ allocator = "mimalloc"
 row_class = "main"
 pgo = "held-out"
 symbol_ordering = true
+env = { GOODFETCH_PGO = "held-out", GOODFETCH_BENCH_ALLOCATOR = "mimalloc", GOODFETCH_BENCH_PROFILE = "peak-default" }
 notes = "Peak x Default: strictly held-out PGO, linked to Layer 2 Collie ablation."
 
 [profiles.peak_matched]
@@ -40,6 +43,7 @@ allocator = "mimalloc"
 row_class = "main"
 pgo = "held-out"
 symbol_ordering = true
+env = { GOODFETCH_PGO = "held-out", GOODFETCH_BENCH_ALLOCATOR = "mimalloc", GOODFETCH_BENCH_PROFILE = "peak-matched" }
 notes = "Peak x Matched: strictly held-out PGO, all 4 controls off (A6/A7), Guard off Pending(#2440)."
 
 [scenarios.extraction]

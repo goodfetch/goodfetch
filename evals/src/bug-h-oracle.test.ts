@@ -1,10 +1,10 @@
 // Synthetic regression tests for P0 bug H (spec #4144, ticket #4176) using a
 // real local HTTP Proving ground stub (zero external network / API spend).
 import { createServer, type Server } from "node:http";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, test } from "vitest";
 import { runCli } from "./cli.ts";
 import { runEvaluation, type EvaluationTask } from "./evaluations.ts";
-import { loadCapsTable, type LiveCapsTable } from "./live-gate.ts";
+import { computeCallCostUsd, loadCapsTable, type LiveCapsTable } from "./live-gate.ts";
 import { provingGround } from "./proving-ground.ts";
 import { createPromptfooTrialRunner, gradePromptfooOutputWithOracle } from "./skill-evals.ts";
 
@@ -94,7 +94,7 @@ async function startStubProvingGround(): Promise<StubProvingGround> {
   };
 }
 
-describe("P0 bug H: real Proving ground oracle, per-attempt reset, and honest cost", () => {
+describe("evals oracle grading, per-attempt reset, cost accounting, and CLI errors", () => {
   const servers: StubProvingGround[] = [];
 
   afterEach(async () => {
@@ -106,20 +106,21 @@ describe("P0 bug H: real Proving ground oracle, per-attempt reset, and honest co
     }
   });
 
-  it('rejects false-positive model output containing `"success":true` when oracle disagrees', async () => {
+  test('gradePromptfooOutputWithOracle rejects `"success":true` text and ignores model task override', async () => {
     const stub = await startStubProvingGround();
     servers.push(stub);
     const pg = provingGround(stub.address);
     const caps = loadCapsTable();
 
-    // Model claims `"success":true` in both response text and promptfoo wrapper,
-    // without ever touching the Proving ground.
+    // Even if a different task was visited and the model tries to override `task`,
+    // grading must pin `defaultTaskId` (`skill-collie`) and reject deceptive `"success":true`.
+    stub.recordVisit("other-task");
     const deceptiveRaw = {
       results: [
         {
           success: true,
           response: {
-            output: '{"task":"skill-collie","status":"success","success":true,"records":[]}',
+            output: '{"task":"other-task","status":"success","success":true,"records":[]}',
           },
           gradingResult: {
             componentResults: [{ assertion: { type: "skill-used" }, pass: true }],
@@ -138,11 +139,10 @@ describe("P0 bug H: real Proving ground oracle, per-attempt reset, and honest co
 
     expect(graded.oracleVerified).toBe(false);
     expect(graded.skillUsed).toBe(true);
-    // Token usage absent => strictly `"unknown"`, never hardcoded `0.01`.
     expect(graded.dollars).toBe("unknown");
   });
 
-  it("resets Proving ground state per attempt so attempt t-1 never validates attempt t", async () => {
+  test("createPromptfooTrialRunner resets Proving ground state before every attempt", async () => {
     const stub = await startStubProvingGround();
     servers.push(stub);
     const caps = loadCapsTable();
@@ -198,16 +198,29 @@ describe("P0 bug H: real Proving ground oracle, per-attempt reset, and honest co
     expect(first.dollars).toBeCloseTo(0.000_825, 9);
   });
 
-  it('reports `"unknown"` cost when model pricing is missing and resets per attempt in runEvaluation', async () => {
+  test('computeCallCostUsd and runEvaluation report `"unknown"` cost when model pricing is absent', async () => {
     const stub = await startStubProvingGround();
     servers.push(stub);
     const baseCaps = loadCapsTable();
-    const capsMissingPricing: LiveCapsTable = {
+    const modelsWithoutPricing: Record<string, (typeof baseCaps.models)[string]> = {};
+    for (const [k, v] of Object.entries(baseCaps.models)) {
+      if (k !== "unpriced/custom-model") {
+        modelsWithoutPricing[k] = v;
+      }
+    }
+    const capsWithoutUnpriced: LiveCapsTable = {
       ...baseCaps,
-      models: {
-        ...baseCaps.models,
-      },
+      models: modelsWithoutPricing,
     };
+
+    // Directly exercise computeCallCostUsd with a model missing from caps.models.
+    const unpricedCost = computeCallCostUsd(
+      "unpriced/custom-model",
+      1_000,
+      500,
+      capsWithoutUnpriced,
+    );
+    expect(unpricedCost).toBe("unknown");
 
     const tasks: readonly EvaluationTask[] = [
       { id: "dev-1", capability: "extraction", seedSplit: "development", seed: 101 },
@@ -217,12 +230,12 @@ describe("P0 bug H: real Proving ground oracle, per-attempt reset, and honest co
       size: "eval-pr",
       tasks,
       provingGroundAddress: stub.address,
-      caps: capsMissingPricing,
+      caps: capsWithoutUnpriced,
       env: { GOODFETCH_LIVE_EVAL_PR: "1", AI_GATEWAY_API_KEY: "test-key" },
       writeLog: () => {},
       provenance: {
         commit: "abc123",
-        gateway: capsMissingPricing.gateway,
+        gateway: capsWithoutUnpriced.gateway,
         providerFingerprint: null,
         localServerVersion: null,
         localModelDigest: null,
@@ -246,47 +259,27 @@ describe("P0 bug H: real Proving ground oracle, per-attempt reset, and honest co
           safetyViolation: false,
           successCheckAgreed: true,
           groundingAgreed: true,
-          tokens: 100,
-          dollars: "unknown",
+          tokens: 1_500,
+          dollars: computeCallCostUsd("unpriced/custom-model", 1_000, 500, capsWithoutUnpriced),
         };
       },
     });
 
-    // 3 trials => 3 resets; only trial 0 visited the stub, so trials 1 and 2 failed.
     expect(stub.resetCount()).toBe(3);
     expect(res.report?.statistics.verified).toBe(1);
     expect(res.report?.statistics.dollarsPerVerified).toBe("unknown");
   });
 
-  it("returns explicit `adapter_not_wired` error from CLI instead of `oracle_refused`", async () => {
-    const prevFlag = process.env["GOODFETCH_LIVE_EVAL_PR"];
-    const prevKey = process.env["AI_GATEWAY_API_KEY"];
-    process.env["GOODFETCH_LIVE_EVAL_PR"] = "1";
-    process.env["AI_GATEWAY_API_KEY"] = "test-key";
+  test("runCli returns explicit `adapter_not_wired` error instead of `oracle_refused`", async () => {
     let stderr = "";
-    const origWrite = process.stderr.write.bind(process.stderr);
-    process.stderr.write = (chunk: string | Uint8Array) => {
-      stderr += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
-      return true;
-    };
-
-    try {
-      const code = await runCli(["eval-pr"]);
-      expect(code).toBe(1);
-      expect(stderr).toContain("error[adapter_not_wired]:");
-      expect(stderr).not.toContain("error[oracle_refused]:");
-    } finally {
-      process.stderr.write = origWrite;
-      if (prevFlag === undefined) {
-        delete process.env["GOODFETCH_LIVE_EVAL_PR"];
-      } else {
-        process.env["GOODFETCH_LIVE_EVAL_PR"] = prevFlag;
-      }
-      if (prevKey === undefined) {
-        delete process.env["AI_GATEWAY_API_KEY"];
-      } else {
-        process.env["AI_GATEWAY_API_KEY"] = prevKey;
-      }
-    }
+    const code = await runCli(["eval-pr"], {
+      env: { GOODFETCH_LIVE_EVAL_PR: "1", AI_GATEWAY_API_KEY: "test-key" },
+      writeStderr: (chunk) => {
+        stderr += chunk;
+      },
+    });
+    expect(code).toBe(1);
+    expect(stderr).toContain("error[adapter_not_wired]:");
+    expect(stderr).not.toContain("error[oracle_refused]:");
   });
 });

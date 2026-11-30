@@ -39,11 +39,11 @@ use crate::trial_schema::{
     apply_interleaved_redo, parse_ndjson, serialize_ndjson,
 };
 use crate::types::{ExecutionClass, PageCacheMode, RunTermination};
-use crate::validate::build_smoke_spec;
+use crate::validate::{build_smoke_spec, matches_scenario_host};
 use crate::views::{CellThreePlusOneViews, ComputeRateCard, build_views};
 
 /// Schema version stamped on every Layer 3 unified competitive report.
-pub const COMPETITIVE_REPORT_SCHEMA_VERSION: &str = "goodfetch-bench.compare.v1";
+pub const COMPETITIVE_REPORT_SCHEMA_VERSION: &str = "goodfetch-bench.layer3.report.v1";
 
 /// Default Layer 3 Proving ground seed (strictly disjoint from Layer 1 and held-out PGO).
 pub const DEFAULT_COMPARE_SEED: u64 = 4144;
@@ -196,8 +196,10 @@ pub struct CompareRequest {
 /// Complete Layer 3 unified competitive report JSON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CompetitiveReport {
-    /// Schema version string (`goodfetch-bench.compare.v1`).
+    /// Schema version string (`goodfetch-bench.layer3.report.v1`).
     pub schema_version: String,
+    /// Git commit SHA at which this competitive campaign ran.
+    pub commit: String,
     /// Campaign identifier.
     pub campaign: String,
     /// Execution class (`strict-exclusive` or `dev-isolated`).
@@ -327,6 +329,8 @@ pub fn run_competitive_campaign_with_backend(
         req.scenarios.clone()
     };
 
+    let commit_sha = resolve_git_head_sha(&workspace_root);
+
     for &(compile, guarantee) in &axes {
         for scenario in &scenarios {
             let eligible: Vec<&LoadedCompetitor> = selected
@@ -342,6 +346,48 @@ pub fn run_competitive_campaign_with_backend(
             if eligible.is_empty() {
                 continue;
             }
+            // Maintain one persistent warm session per eligible competitor across
+            // all blocks of this (axis, scenario) cell so warm trials reuse the
+            // process instead of restarting on every trial (F5).
+            let mut warm_sessions: BTreeMap<String, WarmAdapterSession> = BTreeMap::new();
+            let mut warm_start_errors: BTreeMap<String, String> = BTreeMap::new();
+            if req.lifecycle == LifecycleKind::Warm {
+                for comp in &eligible {
+                    if !comp.manifest.lifecycles.contains(&LifecycleKind::Warm) {
+                        continue;
+                    }
+                    let Some(profile) = comp.manifest.profiles.get(compile, guarantee) else {
+                        continue;
+                    };
+                    match WarmAdapterSession::start(
+                        backend,
+                        comp,
+                        profile,
+                        &[],
+                        PageCacheMode::Unchanged,
+                        Duration::from_secs(30),
+                    ) {
+                        Ok(warm) => {
+                            warm_sessions.insert(comp.manifest.name.clone(), warm);
+                        }
+                        Err(err) => {
+                            warm_start_errors.insert(comp.manifest.name.clone(), err.to_string());
+                        }
+                    }
+                }
+            }
+
+            let extraction_answers = if scenario == "extraction" {
+                pg.get_json::<goodfetch_test_support::ArticleAnswers>(&format!(
+                    "{}/{}",
+                    goodfetch_test_support::ROUTES.article_answers,
+                    req.pages.max(1)
+                ))
+                .ok()
+            } else {
+                None
+            };
+
             for block in 0..req.blocks.max(1) {
                 let mut order: Vec<usize> = (0..eligible.len()).collect();
                 shuffle_indices(&mut order, &mut rng);
@@ -372,12 +418,15 @@ pub fn run_competitive_campaign_with_backend(
                         comp,
                         profile,
                         req.lifecycle,
+                        &mut warm_sessions,
+                        &warm_start_errors,
                         &attempt_id,
                         &spec,
                     );
                     let obs = pg.observations().ok();
                     let record = build_trial_record(
                         req,
+                        &commit_sha,
                         &session.host_identity,
                         comp,
                         scenario,
@@ -388,10 +437,15 @@ pub fn run_competitive_campaign_with_backend(
                         &spec,
                         &exec,
                         obs.as_ref(),
+                        extraction_answers.as_ref(),
                         host_invalidation.as_deref(),
                     );
                     new_records.push(record);
                 }
+            }
+
+            for (_, warm) in warm_sessions {
+                let _ = warm.close();
             }
         }
     }
@@ -403,7 +457,8 @@ pub fn run_competitive_campaign_with_backend(
         })?;
         let existing =
             parse_ndjson(&raw).map_err(|err| MicroError::InvalidArgument(err.to_string()))?;
-        apply_interleaved_redo(&existing, &new_records, "2026-11-30T00:00:00Z", req.seed)
+        let now_utc = format_utc_now();
+        apply_interleaved_redo(&existing, &new_records, &now_utc, req.seed)
             .map_err(|err| MicroError::InvalidArgument(err.to_string()))?
     } else {
         new_records
@@ -428,10 +483,11 @@ pub fn run_competitive_campaign_with_backend(
         &final_records,
         &PairedStatsConfig::confirmatory("collie"),
     ));
-    let targets_summary = compute_targets_summary(&views);
+    let targets_summary = compute_targets_summary(&views, req.pages.max(1));
 
     let report = CompetitiveReport {
         schema_version: COMPETITIVE_REPORT_SCHEMA_VERSION.to_owned(),
+        commit: commit_sha,
         campaign: req.campaign.clone(),
         execution_class,
         publishable: execution_class.publishable() && host_invalidation.is_none(),
@@ -469,11 +525,17 @@ fn filter_competitors(
         .collect()
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "symmetric trial execution threads backend, competitor, profile, warm session pool, and spec"
+)]
 fn execute_trial_symmetric(
     backend: &dyn HostBackend,
     comp: &LoadedCompetitor,
     profile: &crate::competitor::ProfileMapping,
     preferred: LifecycleKind,
+    warm_sessions: &mut BTreeMap<String, WarmAdapterSession>,
+    warm_start_errors: &BTreeMap<String, String>,
     attempt_id: &str,
     spec: &AdapterTrialSpec,
 ) -> AdapterTrialExecution {
@@ -492,15 +554,16 @@ fn execute_trial_symmetric(
                 .unwrap_or_else(|err| failed_exec(lifecycle, err.to_string()))
         }
         LifecycleKind::Warm => {
-            match WarmAdapterSession::start(comp, profile, Duration::from_secs(30)) {
-                Ok(mut session) => {
-                    let mut res = session
-                        .run_trial(attempt_id, spec)
-                        .unwrap_or_else(|err| failed_exec(lifecycle, err.to_string()));
-                    res.surviving_children = res.surviving_children.saturating_add(session.close());
-                    res
-                }
-                Err(err) => failed_exec(lifecycle, err.to_string()),
+            if let Some(session) = warm_sessions.get_mut(&comp.manifest.name) {
+                session
+                    .run_trial(attempt_id, spec)
+                    .unwrap_or_else(|err| failed_exec(lifecycle, err.to_string()))
+            } else {
+                let err = warm_start_errors
+                    .get(&comp.manifest.name)
+                    .cloned()
+                    .unwrap_or_else(|| "warm session unavailable".to_owned());
+                failed_exec(lifecycle, err)
             }
         }
     }
@@ -521,8 +584,9 @@ fn failed_exec(lifecycle: LifecycleKind, detail: String) -> AdapterTrialExecutio
     clippy::too_many_arguments,
     reason = "trial record assembly captures the complete Layer 3 pairing key and observation state"
 )]
-fn build_trial_record(
+pub(crate) fn build_trial_record(
     req: &CompareRequest,
+    commit: &str,
     host: &HostIdentity,
     comp: &LoadedCompetitor,
     scenario: &str,
@@ -533,21 +597,52 @@ fn build_trial_record(
     spec: &AdapterTrialSpec,
     exec: &AdapterTrialExecution,
     observations: Option<&serde_json::Value>,
+    extraction_answers: Option<&goodfetch_test_support::ArticleAnswers>,
     host_invalidation: Option<&str>,
 ) -> Layer3TrialRecord {
     let observed_200 = observations
         .and_then(|obs| ReceivedRequests::read(obs).ok())
         .map_or(0, |r| {
-            r.of_the_case()
-                .filter(|req| req.status == Some(200))
-                .count() as u64
+            let distinct: std::collections::BTreeSet<(&str, &str)> = r
+                .of_the_case()
+                .filter(|req| {
+                    req.status == Some(200)
+                        && matches_scenario_host(scenario, &req.host, &req.target)
+                })
+                .map(|req| (req.host.as_str(), req.target.as_str()))
+                .collect();
+            distinct.len() as u64
         });
+    let adapter_ok = exec.output.as_ref().is_some_and(|o| o.ok);
     let adapter_reported = exec.output.as_ref().map_or(0, |o| o.pages_fetched);
-    let verified = observed_200.min(adapter_reported.max(observed_200));
-    let false_success = adapter_reported.saturating_sub(observed_200);
-    let same_work_ok = verified >= spec.expected_pages;
-    let oracle_ok = observed_200 >= spec.expected_pages && false_success == 0;
+    let verified = if adapter_ok {
+        observed_200.min(adapter_reported)
+    } else {
+        0
+    };
+    let false_success = if adapter_ok {
+        adapter_reported.saturating_sub(observed_200)
+    } else {
+        0
+    };
+    let same_work_ok = adapter_ok && verified >= spec.expected_pages;
+    let oracle_ok = adapter_ok && observed_200 >= spec.expected_pages && false_success == 0;
     let timed_out = matches!(exec.termination, RunTermination::TimedOut);
+    let failed_reason = exec.diagnostic.clone().or_else(|| {
+        exec.output.as_ref().and_then(|o| {
+            if o.ok {
+                None
+            } else {
+                Some(
+                    o.error
+                        .clone()
+                        .unwrap_or_else(|| "adapter reported ok=false".to_owned()),
+                )
+            }
+        })
+    });
+    let (extraction_f1, extraction_rouge_lsum) =
+        compute_extraction_scores(scenario, exec, extraction_answers);
     let wall_ms = (exec.usage.wall_seconds * 1000.0).max(0.001);
     let invalidation = match host_invalidation {
         Some(reason) => InvalidationState::InvalidatedHost {
@@ -561,7 +656,7 @@ fn build_trial_record(
         key: PairingKey {
             campaign: req.campaign.clone(),
             product_version: comp.manifest.version.clone(),
-            commit: "workspace".to_owned(),
+            commit: commit.to_owned(),
             run_id: format!("run-{}", req.seed),
             host_id: host.hardware.clone(),
             compile_axis: compile,
@@ -582,7 +677,7 @@ fn build_trial_record(
         same_work_ok,
         oracle_ok,
         timed_out,
-        failed_reason: exec.diagnostic.clone(),
+        failed_reason,
         usage: exec.usage,
         surviving_children: exec.surviving_children,
         open_loop: None,
@@ -592,14 +687,56 @@ fn build_trial_record(
         archived_at_utc: None,
         redo_generation: 0,
         redo_seed: None,
-        extraction_f1: None,
-        extraction_rouge_lsum: None,
+        extraction_f1,
+        extraction_rouge_lsum,
     }
+}
+
+fn compute_extraction_scores(
+    scenario: &str,
+    exec: &AdapterTrialExecution,
+    answers: Option<&goodfetch_test_support::ArticleAnswers>,
+) -> (Option<f64>, Option<f64>) {
+    if scenario != "extraction" {
+        return (None, None);
+    }
+    let (Some(output), Some(answers)) = (&exec.output, answers) else {
+        return (None, None);
+    };
+    if answers.pages.is_empty() {
+        return (None, None);
+    }
+    let mut f1_sum = 0.0_f64;
+    let mut rouge_sum = 0.0_f64;
+    let mut scored = 0_u64;
+    for answer in &answers.pages {
+        if let Some(item) = output
+            .items
+            .iter()
+            .find(|item| item.url.ends_with(&answer.path))
+        {
+            let pred = item.main_text.as_deref().unwrap_or("");
+            let gold = [goodfetch_test_support::CorpusBlock {
+                kind: goodfetch_test_support::CorpusBlockKind::Paragraph,
+                text: answer.title.clone(),
+            }];
+            let page_score = crate::extraction::score_page(pred, &gold);
+            f1_sum += page_score.f1;
+            rouge_sum += page_score.rouge_lsum;
+            scored += 1;
+        }
+    }
+    if scored == 0 {
+        return (None, None);
+    }
+    #[expect(clippy::cast_precision_loss, reason = "scored page count fits in f64")]
+    let denom = scored as f64;
+    (Some(f1_sum / denom), Some(rouge_sum / denom))
 }
 
 /// Extracts Foxhound throughput and Spider peak memory bars for `xtask::targets`.
 #[must_use]
-pub fn compute_targets_summary(views: &[CellThreePlusOneViews]) -> TargetsSummary {
+pub fn compute_targets_summary(views: &[CellThreePlusOneViews], site_pages: u64) -> TargetsSummary {
     let mut summary = TargetsSummary::default();
     let mut best_by_arm: BTreeMap<&str, (f64, u64)> = BTreeMap::new();
     for view in views {
@@ -621,13 +758,163 @@ pub fn compute_targets_summary(views: &[CellThreePlusOneViews]) -> TargetsSummar
     if let Some(&(rate, mem)) = best_by_arm.get("spider") {
         summary.spider_pages_per_sec = (rate > 0.0).then_some(rate);
         summary.spider_peak_memory_bytes = (mem > 0).then_some(mem);
+        if mem > 0 && site_pages > 0 {
+            summary.spider_peak_bytes_by_pages.insert(site_pages, mem);
+        }
     }
     summary
+}
+
+fn resolve_git_head_sha(workspace_root: &std::path::Path) -> String {
+    std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(workspace_root)
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|sha| !sha.is_empty())
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn format_utc_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    // Civil date from Unix epoch days (Howard Hinnant's algorithm).
+    let z = days.cast_signed() + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
 fn shuffle_indices(indices: &mut [usize], rng: &mut ChaCha20Rng) {
     for i in (1..indices.len()).rev() {
         let j = usize::try_from(rng.next_u64()).unwrap_or(0) % (i + 1);
         indices.swap(i, j);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter::AdapterTrialOutput;
+    use crate::backend::IdentityContext;
+    use crate::competitor::{default_registry_dir, default_workspace_root, load_competitor_dir};
+    use crate::types::{NetworkShaperMode, OptimizationFlag, PgoDisclosure};
+
+    #[test]
+    fn build_trial_record_refuses_ok_false_adapter_after_http_200() {
+        let ws = default_workspace_root();
+        let comp = load_competitor_dir(&default_registry_dir(&ws).join("foxhound"), &ws)
+            .expect("load foxhound");
+        let req = CompareRequest {
+            campaign: "test".to_owned(),
+            tier: CampaignTier::Core,
+            competitors: vec!["foxhound".to_owned()],
+            scenarios: vec!["raw".to_owned()],
+            blocks: 1,
+            pages: 5,
+            concurrency: 4,
+            lifecycle: LifecycleKind::Cold,
+            include_base_default: false,
+            allow_dev_slot: true,
+            allow_invalidated_artifact: true,
+            seed: 42,
+            trial_timeout: Duration::from_secs(10),
+            workspace_root: Some(ws),
+            registry_dir: None,
+            lock_path: None,
+            proving_ground_bin: None,
+            reproduction_command: "goodfetch-bench compare".to_owned(),
+            ndjson_out: None,
+            redo_ledger: None,
+            json_out: None,
+        };
+        let host = native_backend()
+            .build_identity(&IdentityContext {
+                allocator: "system".to_owned(),
+                build_profile: "release".to_owned(),
+                pgo: PgoDisclosure::Disabled,
+                symbol_ordering: OptimizationFlag::Disabled,
+                pinned_versions: BTreeMap::new(),
+                execution_class: ExecutionClass::DevIsolated,
+                core_assignment: None,
+                page_cache_mode: PageCacheMode::Unchanged,
+                network_shaper_mode: NetworkShaperMode::None,
+                reproduction_command: "goodfetch-bench compare".to_owned(),
+            })
+            .expect("build identity");
+        let spec = AdapterTrialSpec {
+            scenario: "raw".to_owned(),
+            seed_url: "http://realistic.localhost:8080/sites/5/1".to_owned(),
+            proving_ground_addr: "127.0.0.1:8080".to_owned(),
+            expected_pages: 5,
+            concurrency: 4,
+            compile_axis: CompileAxis::Base,
+            guarantee_axis: GuaranteeAxis::Matched,
+            profile_name: "base-matched".to_owned(),
+            respect_robots: false,
+            render_js: false,
+            extract_main_content: false,
+            timeout_ms: 10_000,
+            extra: BTreeMap::new(),
+        };
+        let exec = AdapterTrialExecution {
+            lifecycle: LifecycleKind::Cold,
+            termination: RunTermination::Exited { code: Some(0) },
+            usage: crate::types::ProcessTreeUsage {
+                wall_seconds: 0.5,
+                ..crate::types::ProcessTreeUsage::default()
+            },
+            surviving_children: 0,
+            output: Some(AdapterTrialOutput {
+                ok: false,
+                error: Some("partial crawl failure".to_owned()),
+                pages_fetched: 0,
+                items: Vec::new(),
+                browser_launched: false,
+                elapsed_ms: 500.0,
+            }),
+            diagnostic: None,
+        };
+        let obs = serde_json::json!({
+            "requests": (1..=5).map(|i| serde_json::json!({
+                "host": "realistic.localhost", "target": format!("/sites/5/{i}"), "status": 200
+            })).collect::<Vec<_>>()
+        });
+
+        let rec = build_trial_record(
+            &req,
+            "abc123",
+            &host,
+            &comp,
+            "raw",
+            CompileAxis::Base,
+            GuaranteeAxis::Matched,
+            0,
+            "att-0",
+            &spec,
+            &exec,
+            Some(&obs),
+            None,
+            None,
+        );
+        assert_eq!(rec.verified_results, 0);
+        assert!(!rec.same_work_ok);
+        assert!(!rec.oracle_ok);
+        assert_eq!(rec.failed_reason.as_deref(), Some("partial crawl failure"));
     }
 }

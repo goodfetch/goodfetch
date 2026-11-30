@@ -80,6 +80,31 @@ fn all_eight_core_competitors_discover_and_validate_manifests() {
     let base_matched = &spider.manifest.profiles.base_matched;
     assert_eq!(base_matched.allocator, "system");
     assert_eq!(base_matched.row_class, RowClass::Main);
+
+    // Spider allocator profiles must resolve to distinct target directories so
+    // building system, jemalloc, and mimalloc never overwrites one another (F11).
+    let os = goodfetch_bench::competitor::TargetOs::current();
+    let sys_cmd = spider.manifest.run_cmd.resolve_argv_with_allocator(
+        os,
+        &spider.dir,
+        &root,
+        &base_matched.allocator,
+    );
+    let je_cmd = spider.manifest.run_cmd.resolve_argv_with_allocator(
+        os,
+        &spider.dir,
+        &root,
+        &peak_default.allocator,
+    );
+    let mi_cmd = spider.manifest.run_cmd.resolve_argv_with_allocator(
+        os,
+        &spider.dir,
+        &root,
+        &peak_matched.allocator,
+    );
+    assert_ne!(sys_cmd, je_cmd);
+    assert_ne!(sys_cmd, mi_cmd);
+    assert_ne!(je_cmd, mi_cmd);
 }
 
 #[test]

@@ -173,12 +173,12 @@ reportUnnecessaryTypeIgnoreComment = "error"
 # As pytest's `pythonpath`: the folder of programs both an SDK's unit and
 # integration tests run.
 extraPaths = ["sdks/python/collie/tests/programs"]
-exclude = ["rnd", "ci/proofs", "**/node_modules", "target", ".venv", "**/fixtures", "goodfetch-bench/competitors", "adapters/foxhound/llamaindex/src", "adapters/foxhound/llamaindex/tests/_runner.py", "integrations/foxhound/airbyte/runtime"]
+exclude = ["rnd", "ci/proofs", "**/node_modules", "target", ".venv", "**/fixtures", "goodfetch-bench/competitors", "goodfetch-bench/scaffolds", "adapters/foxhound/llamaindex/src", "adapters/foxhound/llamaindex/tests/_runner.py", "integrations/foxhound/airbyte/runtime"]
 
 [tool.mypy]
 strict = true
 enable_error_code = ["deprecated"]
-exclude = ["^rnd/", "^ci/proofs/", "^target/", "/fixtures/", "^goodfetch-bench/competitors/", "^adapters/foxhound/llamaindex/src/", "^adapters/foxhound/llamaindex/tests/_runner\\.py$", "^integrations/foxhound/airbyte/runtime/"]
+exclude = ["^rnd/", "^ci/proofs/", "^target/", "/fixtures/", "^goodfetch-bench/competitors/", "^goodfetch-bench/scaffolds/", "^adapters/foxhound/llamaindex/src/", "^adapters/foxhound/llamaindex/tests/_runner\\.py$", "^integrations/foxhound/airbyte/runtime/"]
 
 [[tool.mypy.overrides]]
 module = ["yaml"]

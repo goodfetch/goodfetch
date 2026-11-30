@@ -52,8 +52,8 @@ supported = true
 guarantees = ["no-browser-on-http"]
 
 [scenarios.rendered]
-supported = false
-not_supported_reason = "Browser-rendered Scrapy trials require scrapy-playwright Chromium setup; Playwright runs directly as a core browser arm."
+supported = true
+guarantees = ["executes-java-script"]
 
 [scenarios.browser]
 supported = false

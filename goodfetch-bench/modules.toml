@@ -20,6 +20,7 @@ compare = [
     "adapter",
     "backend",
     "competitor",
+    "extraction",
     "identity",
     "pgo",
     "proving_ground",

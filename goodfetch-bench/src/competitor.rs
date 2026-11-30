@@ -268,6 +268,25 @@ impl OsCommand {
         override_cmd.unwrap_or(&self.default)
     }
 
+    /// Resolves placeholders (`{dir}`, `{workspace}`, `{exe_suffix}`, `{target_dir}`,
+    /// `{bench_bin}`, and `{allocator}`) across argv tokens for `os` without invoking any shell.
+    #[must_use]
+    pub fn resolve_argv_with_allocator(
+        &self,
+        os: TargetOs,
+        competitor_dir: &Path,
+        workspace_root: &Path,
+        allocator: &str,
+    ) -> Vec<String> {
+        self.argv_for(os)
+            .iter()
+            .map(|token| {
+                substitute_tokens(token, os, competitor_dir, workspace_root)
+                    .replace("{allocator}", allocator)
+            })
+            .collect()
+    }
+
     /// Resolves placeholders (`{dir}`, `{workspace}`, `{exe_suffix}`, `{target_dir}`)
     /// across argv tokens for `os` without invoking any shell.
     #[must_use]
@@ -277,10 +296,7 @@ impl OsCommand {
         competitor_dir: &Path,
         workspace_root: &Path,
     ) -> Vec<String> {
-        self.argv_for(os)
-            .iter()
-            .map(|token| substitute_tokens(token, os, competitor_dir, workspace_root))
-            .collect()
+        self.resolve_argv_with_allocator(os, competitor_dir, workspace_root, "system")
     }
 
     /// Resolves the working directory for this command (defaulting to `competitor_dir`).

@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 
-use super::training::{self, Executables, Workload};
+use super::training::{Executables, Workload};
 use crate::output;
 
 /// The page the map is kept in: the kernel's on x86-64.
@@ -37,7 +37,7 @@ const INTERVAL: Duration = Duration::from_millis(20);
 const FAULT_AROUND: &str = "/sys/kernel/debug/fault_around_bytes";
 
 /// The held-out crawls the touch map is made of.
-const TOUCHING: [Workload; 2] = [Workload::Defaults, training::SCENARIO_1];
+const TOUCHING: [Workload; 2] = [Workload::Defaults, Workload::Crawl100];
 
 /// The pages of Foxhound's image, by their address in the linked image over
 /// [`PAGE`], that [`TOUCHING`]'s crawls touched, each with the sample it was

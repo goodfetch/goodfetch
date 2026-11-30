@@ -8,27 +8,39 @@ import readline from "node:readline";
 import { chromium } from "playwright";
 
 function findChromiumExecutable() {
-  if (process.env.CHROME_BIN && fs.existsSync(process.env.CHROME_BIN)) {
-    return process.env.CHROME_BIN;
+  const envBin = process.env.CHROME_BIN || process.env.GOODFETCH_CHROME_BIN;
+  if (envBin && fs.existsSync(envBin)) {
+    return envBin;
   }
   const home = os.homedir();
-  const cftRoot = path.join(home, ".cache", "goodfetch", "chrome-for-testing");
-  if (fs.existsSync(cftRoot)) {
-    for (const entry of fs.readdirSync(cftRoot)) {
-      const candidate = path.join(cftRoot, entry, "files", "chrome-linux64", "chrome");
-      if (fs.existsSync(candidate)) return candidate;
-    }
-  }
-  const pupRoot = path.join(home, ".cache", "puppeteer", "chrome-headless-shell");
-  if (fs.existsSync(pupRoot)) {
-    for (const entry of fs.readdirSync(pupRoot)) {
-      const candidate = path.join(
-        pupRoot,
-        entry,
-        "chrome-headless-shell-linux64",
-        "chrome-headless-shell",
-      );
-      if (fs.existsSync(candidate)) return candidate;
+  const roots = [
+    path.join(home, ".cache", "goodfetch", "chrome-for-testing"),
+    path.join(home, ".cache", "puppeteer", "chrome-headless-shell"),
+    path.join(home, ".cache", "puppeteer", "chrome"),
+  ];
+  const candidateNames =
+    process.platform === "win32"
+      ? ["chrome.exe", "chrome-headless-shell.exe"]
+      : ["chrome", "chrome-headless-shell", "Chromium"];
+  for (const root of roots) {
+    if (!fs.existsSync(root)) continue;
+    const queue = [root];
+    while (queue.length > 0) {
+      const current = queue.shift();
+      let entries;
+      try {
+        entries = fs.readdirSync(current, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        const full = path.join(current, entry.name);
+        if (entry.isDirectory()) {
+          queue.push(full);
+        } else if (candidateNames.includes(entry.name)) {
+          return full;
+        }
+      }
     }
   }
   return undefined;

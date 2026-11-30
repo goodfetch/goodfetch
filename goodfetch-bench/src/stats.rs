@@ -446,9 +446,13 @@ fn evaluate_pair(
     base.tost90_log_low = Some(boot.tost90_low);
     base.tost90_log_high = Some(boot.tost90_high);
 
-    let wilcoxon_p = exact_wilcoxon_signed_rank_p(&log_ratios);
-    base.wilcoxon_p_value = wilcoxon_p;
-    base.raw_p_value = wilcoxon_p.or(Some(boot.two_sided_p));
+    // Exact Wilcoxon signed-rank is retained as a secondary diagnostic on
+    // single-task cells; primary p-values come from the hierarchical block
+    // bootstrap so both multi-task cells and B = 5 cells can rank cleanly.
+    base.wilcoxon_p_value = single_task_cell
+        .then(|| exact_wilcoxon_signed_rank_p(&log_ratios))
+        .flatten();
+    base.raw_p_value = Some(boot.two_sided_p);
     base
 }
 

@@ -62,7 +62,11 @@ export function normalQuantile(p: number): number {
 /** Seeded percentile block bootstrap of the mean of `values`. */
 export function blockBootstrap(
   values: readonly number[],
-  options: { readonly resamples?: number; readonly seed: number; readonly alpha?: number },
+  options: {
+    readonly resamples?: number | undefined;
+    readonly seed: number;
+    readonly alpha?: number | undefined;
+  },
 ): {
   readonly estimate: number;
   readonly ci: readonly [number, number];
@@ -177,7 +181,7 @@ const MINIMUM_TASKS = 5;
 /** Seeded block-bootstrap paired-difference regression in percentage points. */
 export function regression(
   tasks: readonly PairedTask[],
-  options: { readonly delta: number; readonly seed: number; readonly alpha?: number },
+  options: { readonly delta: number; readonly seed: number; readonly alpha?: number | undefined },
 ): Regression {
   const { delta, seed, alpha = 0.05 } = options;
   const differences = tasks.map(

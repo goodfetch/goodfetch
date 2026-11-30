@@ -10,6 +10,7 @@
 //   error reporting and update checks turned off.
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { isRecord } from "./is-record.ts";
 
 /** Exit code `xtask results live-run` reads as inconclusive (ADR 0064). */
 export const INCONCLUSIVE_EXIT_CODE = 75;
@@ -50,7 +51,7 @@ export interface ModelPrice {
   readonly freeTier: boolean;
 }
 
-/** Committed cap and model price table (`bench/live-ai-caps.json`). */
+/** Committed cap and model price table (`evals/live-ai-caps.json`). */
 export interface LiveCapsTable {
   readonly gateway: string;
   readonly apiKeyEnv: string;
@@ -103,10 +104,6 @@ export interface JobEnablement {
   readonly reason: string;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function readPositiveNumber(record: Record<string, unknown>, key: string, context: string): number {
   const value = record[key];
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
@@ -156,7 +153,7 @@ function parseModels(raw: unknown): Readonly<Record<string, ModelPrice>> {
   return models;
 }
 
-/** Loads and validates `bench/live-ai-caps.json`. */
+/** Loads and validates `evals/live-ai-caps.json`. */
 export function loadCapsTable(
   path: string = fileURLToPath(new URL("../live-ai-caps.json", import.meta.url)),
 ): LiveCapsTable {

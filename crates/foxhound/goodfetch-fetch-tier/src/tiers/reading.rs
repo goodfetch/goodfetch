@@ -25,53 +25,20 @@ use std::sync::Arc;
 use bytes::Bytes;
 use goodfetch_encoding::Kind;
 use goodfetch_engine::response_limits::Limits;
-use goodfetch_page::BrowserRun;
 use goodfetch_page::page_value::{DocumentReader, ReadDocument, Reading};
 use url::Url;
 
-use super::{BorrowedAttemptKey, Served, lock};
+use super::served::Served;
 use crate::chain::{self, Stop};
 use crate::charset::{self, Read, Source};
 use crate::content_types::{Accepts, declared, is_document, typed};
 use crate::gate::HandOver;
 use crate::refresh::{self, Refresh};
 
-/// What the document reader learned of one browser page's documents.
-#[derive(Clone, Default)]
-pub(super) struct BrowserRead {
-    /// The type of its crawl request's own document, when its Label does
-    /// not take it: its request ends `skipped`.
-    pub(super) refused: Option<String>,
-    /// The encoding its crawl request's own document was read in, and
-    /// where that came from; none when only the browser's guess read it.
-    pub(super) own: Option<Read>,
-    /// While the page holds no document: what its response was.
-    pub(super) not_document: Option<NotDocument>,
-    /// The URL of the last main-frame document it reached, its own or a
-    /// later one a script or the handler navigated to.
-    pub(super) ended_at: Option<String>,
-    /// Kept responses collected for this browser page's attempt, so
-    /// `response.body` serves them (ADRs 0110 and 0121).
-    pub(super) kept_responses: Option<(crate::kept_responses::KeptResponses, Arc<BrowserRun>)>,
-}
-
-/// A response a browser page holds instead of a document.
-#[derive(Clone)]
-pub(super) struct NotDocument {
-    /// Its type.
-    pub(super) content_type: String,
-    /// The browser's ID of its request, by which `response.body` asks.
-    pub(super) request_id: String,
-    /// Its body, after any content coding.
-    pub(super) body: Bytes,
-    /// The Run its body is stored in once `response.body` asks.
-    pub(super) run: Arc<BrowserRun>,
-}
-
 /// The document reader of the browser pages one attempt hands over.
 pub(super) struct BrowserReader {
-    pub(super) served: Arc<Served>,
-    pub(super) hand_over: Arc<HandOver>,
+    served: Arc<Served>,
+    hand_over: Arc<HandOver>,
 }
 
 impl std::fmt::Debug for BrowserReader {
@@ -84,16 +51,8 @@ impl std::fmt::Debug for BrowserReader {
 }
 
 impl BrowserReader {
-    /// Changes what the page `document` is on learned, as `change` says, while
-    /// its owning attempt is still live.
-    fn learn(&self, document: &ReadDocument<'_>, change: impl FnOnce(&mut BrowserRead)) {
-        let lookup = BorrowedAttemptKey::from_hand_over(&self.hand_over);
-        let mut pages = lock(&self.served.pages);
-        let Some(owned) = pages.by_attempt.get_mut(lookup.as_lookup()) else {
-            return;
-        };
-        owned.browser.insert(document.page_id.clone());
-        change(pages.browser.entry(document.page_id.clone()).or_default());
+    pub(super) fn new(served: Arc<Served>, hand_over: Arc<HandOver>) -> Self {
+        Self { served, hand_over }
     }
 
     /// Records the crawl request's own browser document read and binds its
@@ -117,15 +76,8 @@ impl BrowserReader {
             0
         };
         let guard = self.hand_over.attempt_bytes.body_fetched(charged);
-        let lookup = BorrowedAttemptKey::from_hand_over(&self.hand_over);
-        let mut pages = lock(&self.served.pages);
-        if let Some(owned) = pages.by_attempt.get_mut(lookup.as_lookup()) {
-            owned.browser.insert(document.page_id.clone());
-            let read = pages.browser.entry(document.page_id.clone()).or_default();
-            read.not_document = None;
-            read.own = found;
-            pages.pending_bytes.insert(document.page_id.clone(), guard);
-        }
+        self.served
+            .record_browser_own_document(&self.hand_over, document.page_id, found, guard);
     }
 
     /// Turns a followable refresh directive on the crawl request's own document
@@ -168,22 +120,22 @@ impl BrowserReader {
             }
             return Reading::Stop;
         }
-        let not_document = NotDocument {
-            content_type: essence,
-            request_id: document.request_id.to_owned(),
-            body: Bytes::copy_from_slice(body),
-            run: Arc::clone(self.hand_over.run()),
-        };
-        self.learn(document, |read| read.not_document = Some(not_document));
+        self.served.learn_browser_not_document(
+            &self.hand_over,
+            document.page_id,
+            essence,
+            document.request_id.to_owned(),
+            Bytes::copy_from_slice(body),
+            Arc::clone(self.hand_over.run()),
+        );
         Reading::Stop
     }
 }
 
 impl DocumentReader for BrowserReader {
     fn read(&self, document: &ReadDocument<'_>, body: Option<&[u8]>) -> Reading {
-        self.learn(document, |read| {
-            read.ended_at = Some(document.url.to_owned());
-        });
+        self.served
+            .learn_browser_ended_at(&self.hand_over, document.page_id, document.url);
         let following = &self.hand_over.of_run.following;
         let parsed_url = Url::parse(document.url).ok();
         let refresh_allowed =
@@ -212,7 +164,8 @@ impl DocumentReader for BrowserReader {
                 handled: following.handled.clone(),
             };
             if let Some(refused) = accepts.refused(document.status, &essence) {
-                self.learn(document, |read| read.refused = Some(refused));
+                self.served
+                    .learn_browser_refused(&self.hand_over, document.page_id, refused);
                 return Reading::Stop;
             }
         }
@@ -255,9 +208,8 @@ impl DocumentReader for BrowserReader {
         if document.own {
             self.record_own_document(document, body, found);
         } else {
-            self.learn(document, |read| {
-                read.not_document = None;
-            });
+            self.served
+                .clear_browser_not_document(&self.hand_over, document.page_id);
         }
         match found {
             Some(Read {

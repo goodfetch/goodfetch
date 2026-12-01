@@ -18,8 +18,8 @@ use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::jsonrpc::{META, ProtocolFailure};
 use serde::de::value::BorrowedStrDeserializer;
 use serde::de::{
-    self, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, IntoDeserializer, MapAccess,
-    SeqAccess, VariantAccess, Visitor,
+    self, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, IgnoredAny,
+    IntoDeserializer, MapAccess, SeqAccess, VariantAccess, Visitor,
 };
 
 use serde_json::value::RawValue;
@@ -30,8 +30,8 @@ use crate::wire::{Key, KeySeed, text};
 
 mod preamble;
 
-pub(crate) use preamble::Preamble;
 use preamble::{Found, Noted};
+pub(crate) use preamble::{Preamble, without_position};
 
 /// A request's params as they arrived, held by dispatch while the call
 /// starts: their JSON text, where it is in the line that carried them, `{}`
@@ -89,7 +89,7 @@ impl<'a> Arrived<'a> {
         if checked.is_none() {
             let found = self.found.take().unwrap_or_else(|| {
                 self.work.count(Row::MessageDecodes);
-                let noted = Noted::scan(self.json);
+                let noted = scan_noted(self.json);
                 self.page.set(noted.page());
                 noted.found
             });
@@ -170,14 +170,21 @@ impl<'a> Params<'a> {
     }
 }
 
-/// What `error` says, without where in the params it is: the params are
-/// read as one value, as the wire's error has always told it.
-pub(crate) fn without_position(error: &serde_json::Error) -> String {
-    let text = error.to_string();
-    let position = format!(" at line {} column {}", error.line(), error.column());
-    match text.strip_suffix(&position) {
-        Some(text) if error.line() > 0 => text.to_owned(),
-        _ => text,
+/// Notes dispatch's preamble and page fields in `params` in a pass that skips
+/// every other member. Params that are no object hold none, and their handler
+/// refuses them.
+fn scan_noted(params: &str) -> Noted<'_> {
+    let mut noted = Noted::default();
+    let mut json = serde_json::Deserializer::from_str(params);
+    let scanned = Strict {
+        inner: &mut json,
+        outer: Outer::Params(&mut noted),
+    }
+    .deserialize_any(IgnoredAny);
+    if scanned.is_ok() {
+        noted
+    } else {
+        Noted::default()
     }
 }
 

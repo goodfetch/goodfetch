@@ -181,6 +181,32 @@ impl SharedPoliteness {
         *cached = Some((configuration.clone(), politeness.clone()));
         Ok(politeness)
     }
+
+    /// Opens an in-memory Politeness owned directly by a Run's admission.
+    fn open_own(&self) -> (Politeness, OwnPoliteness) {
+        Politeness::own(&self.options)
+    }
+
+    /// Opens an actor-served in-memory Politeness under the engine's store owner.
+    fn open_in_memory(&self) -> Result<Politeness, PolitenessError> {
+        Politeness::in_memory(&self.options, &self.owner)
+    }
+
+    /// Opens the shared file Politeness and registers `on_storage_failures` for
+    /// its folder.
+    async fn file_for_run(
+        &self,
+        on_storage_failures: &OnStorageFailures,
+    ) -> Result<Politeness, PolitenessError> {
+        let file = self.file().await?;
+        on_storage_failures(file.storage_failures(), self.path.parent());
+        Ok(file)
+    }
+
+    /// Serves a Run's own Politeness on the engine's store actor owner.
+    fn serve_own(&self, own: OwnPoliteness) -> Result<(), PolitenessError> {
+        own.serve_on(&self.owner)
+    }
 }
 
 /// A Run's Politeness of its own (`politeness.sharing = run`), as its
@@ -287,11 +313,11 @@ impl RunPoliteness {
                     if let OwnHolding::Before = *holding {
                         // Its admission holds it once it opens, which its
                         // driver does before any of its tasks waits on it.
-                        let (politeness, own) = Politeness::own(&this.shared.options);
+                        let (politeness, own) = this.shared.open_own();
                         *holding = OwnHolding::Waiting(Box::new(own));
                         return Ok(politeness);
                     }
-                    return Politeness::in_memory(&this.shared.options, &this.shared.owner);
+                    return this.shared.open_in_memory();
                 }
                 if let Some(config) = &store_config {
                     let store = this.shared.store(config, settings).await?;
@@ -300,9 +326,7 @@ impl RunPoliteness {
                     }
                     return Ok(store);
                 }
-                let file = this.shared.file().await?;
-                (this.on_storage_failures)(file.storage_failures(), this.shared.path.parent());
-                Ok(file)
+                this.shared.file_for_run(&this.on_storage_failures).await
             })
             .await?
             .clone();
@@ -332,6 +356,6 @@ impl RunPoliteness {
     ///
     /// When the actor cannot start.
     pub(crate) fn serve(&self, own: OwnPoliteness) -> Result<(), PolitenessError> {
-        own.serve_on(&self.0.shared.owner)
+        self.0.shared.serve_own(own)
     }
 }

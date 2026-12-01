@@ -513,6 +513,27 @@ impl InMemory {
         self.cached
             .push_back((location.to_owned(), Arc::clone(copy)));
     }
+
+    /// Returns the in-flight [`Reading`] for `location`, starting one when none
+    /// is in flight.
+    fn acquire(&mut self, location: &str) -> Reading {
+        Arc::clone(self.in_flight.entry(location.to_owned()).or_default())
+    }
+
+    /// Removes `location`'s in-flight [`Reading`] once only the map and this
+    /// dropping hold still point to it.
+    fn release(&mut self, location: &str, reading: &Reading) {
+        // Every hold is taken and dropped under the lock, so the count seen
+        // here is exact: the map's and this hold's.
+        if self
+            .in_flight
+            .get(location)
+            .is_some_and(|held| Arc::ptr_eq(held, reading))
+            && Arc::strong_count(reading) == 2
+        {
+            self.in_flight.remove(location);
+        }
+    }
 }
 
 /// A reader's hold on its origin's [`Reading`]: dropped, by the reader's
@@ -528,7 +549,7 @@ impl Held {
     /// A hold on `location`'s reading in `in_memory`, `memory` locked, which
     /// starts one when none is in flight.
     fn on(memory: &Memory, in_memory: &mut InMemory, location: &str) -> Self {
-        let reading = Arc::clone(in_memory.in_flight.entry(location.to_owned()).or_default());
+        let reading = in_memory.acquire(location);
         Self {
             memory: Arc::clone(memory),
             location: location.to_owned(),
@@ -536,10 +557,17 @@ impl Held {
         }
     }
 
-    fn reading(&self) -> &Reading {
+    async fn get_or_try_init<F, Fut>(&self, init: F) -> Result<Arc<Fetched>, NotRead>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Arc<Fetched>, NotRead>>,
+    {
         self.reading
             .as_ref()
             .expect("invariant: a hold keeps its reading until it drops")
+            .get_or_try_init(init)
+            .await
+            .map(Arc::clone)
     }
 }
 
@@ -548,16 +576,8 @@ impl Drop for Held {
         let Some(mut in_memory) = self.memory.lock_on_drop() else {
             return;
         };
-        // Every hold is taken and dropped under the lock, so the count seen
-        // here is exact: the map's and this hold's.
-        if let Some(reading) = self.reading.take()
-            && in_memory
-                .in_flight
-                .get(&self.location)
-                .is_some_and(|held| Arc::ptr_eq(held, &reading))
-            && Arc::strong_count(&reading) == 2
-        {
-            in_memory.in_flight.remove(&self.location);
+        if let Some(reading) = self.reading.take() {
+            in_memory.release(&self.location, &reading);
         }
     }
 }
@@ -602,7 +622,6 @@ impl RunCopies {
             Held::on(&self.memory, &mut in_memory, key)
         };
         let copy = held
-            .reading()
             .get_or_try_init(|| async {
                 if let Some(answer) = stored(state, key).await {
                     return Ok(Arc::new(answer.fetched()));
@@ -611,8 +630,7 @@ impl RunCopies {
                 keep(state, key, &answer).await;
                 Ok(Arc::new(answer.fetched()))
             })
-            .await
-            .map(Arc::clone)?;
+            .await?;
         // Cached while the hold lasts, so a later reader finds it in memory
         // or in the run state.
         lock(&self.memory).cache(key, &copy);

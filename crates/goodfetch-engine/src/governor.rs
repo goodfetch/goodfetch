@@ -65,7 +65,7 @@ pub use storage::{
 pub use system::System;
 
 use plugins::Plugins;
-use storage::{Disks, Folders, Settled};
+use storage::{Folders, Settled};
 
 use controller::{Bounds, Controller, Decision, Limits, Reading};
 use shares::Shares;
@@ -78,7 +78,7 @@ pub struct Governor {
     plugins: Plugins,
     info: watch::Receiver<Option<SystemInfo>>,
     /// Where it reads filesystems; none when it never samples.
-    disks: Option<Disks>,
+    system: Option<System>,
     folders: Folders,
     storage: watch::Receiver<Arc<StorageSample>>,
     /// How many storage samples it has begun.
@@ -181,7 +181,7 @@ impl Governor {
         let (settling, settled) = watch::channel(Settled::built_in());
         let (resorting, last_resort) = watch::channel(LastResort::default());
         let folders = Folders::owned(state_owner);
-        let disks = system.disks.clone();
+        let sampled_system = system.clone();
         let sampler = Sampler {
             system: system.counting(work),
             defaults: defaults(&settings),
@@ -208,7 +208,7 @@ impl Governor {
             shares,
             plugins,
             info,
-            disks: Some(disks),
+            system: Some(sampled_system),
             folders,
             storage,
             begun,
@@ -226,7 +226,7 @@ impl Governor {
             shares: Shares::new(ceilings),
             plugins: Plugins::default(),
             info: watch::channel(None).1,
-            disks: None,
+            system: None,
             folders: Folders::default(),
             storage: watch::channel(Arc::new(StorageSample::default())).1,
             begun: watch::channel(0).1,
@@ -276,7 +276,7 @@ impl Governor {
     /// blocking policy.
     pub fn storage_at(&self, path: &Path) -> Option<Filesystem> {
         let settled = *self.settled.borrow();
-        self.disks.as_ref()?.at(path, &settled)
+        self.system.as_ref()?.disk_at(path, &settled)
     }
 
     /// A Run joins with `share`, its `governor.run_share` in percent of
@@ -482,7 +482,7 @@ impl Sampler {
             self.shares.sampled(decision.level, decision.source);
             self.shares.set_targets(decision.admits);
             if decision.level == GovernorLevel::Critical {
-                for process in self.shares.browsers().shed_at_critical() {
+                for process in self.shares.shed_browsers_at_critical() {
                     tracing::info!(process, "memory is critical: the governor sheds a browser");
                 }
             }
@@ -527,7 +527,7 @@ impl Sampler {
         let system = self.system.clone();
         let cgroup = Arc::clone(cgroup);
         let (browser_ids, mut processes): (Vec<u64>, Vec<u32>) =
-            self.shares.browsers().processes().into_iter().unzip();
+            self.shares.browser_processes().into_iter().unzip();
         let browser_count = browser_ids.len();
         let (plugin_ids, plugin_processes): (Vec<u64>, Vec<u32>) =
             self.plugins.processes().into_iter().unzip();
@@ -540,7 +540,7 @@ impl Sampler {
         let (sample, read) = self
             .blocking
             .blocking(move || {
-                let sample = system.disks.sample(number, &folders, &settled);
+                let sample = system.sample_disks(number, &folders, &settled);
                 (sample, system.read(&cgroup, &inputs, &processes))
             })
             .await;
@@ -551,7 +551,7 @@ impl Sampler {
             .into_iter()
             .zip(browser_reads.iter().copied())
             .collect();
-        self.shares.browsers().measured(&browser_footprints);
+        self.shares.measured_browsers(&browser_footprints);
         let plugin_footprints: Vec<(u64, u64)> = plugin_ids
             .into_iter()
             .zip(plugin_reads.iter().copied())

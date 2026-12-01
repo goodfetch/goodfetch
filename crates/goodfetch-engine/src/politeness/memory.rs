@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::time::SystemTime;
 
 use super::{
-    Ending, IN_MEMORY_ENDPOINT, InTurn, KeyState, Permit, PermitRule, Step, Take, Taken, Turn,
-    Verdict, WAKE_GRACE, Wake, milliseconds,
+    Ending, IN_MEMORY_ENDPOINT, InTurn, KeyState, Permit, PermitRule, Step, Taken, Turn, Verdict,
+    WAKE_GRACE, Wake, milliseconds,
 };
 
 /// The values a Politeness of one Run's own keeps for its contributions,
@@ -110,11 +110,13 @@ impl Store {
     /// nothing is reclaimed. `rule` is `take`'s, its type known.
     pub(super) fn taken<R: PermitRule>(
         &mut self,
-        take: &Take<'_>,
+        key: &str,
+        run_id: &str,
+        now: SystemTime,
+        in_turn: InTurn,
         rule: &R,
     ) -> (Taken, Option<Turn>) {
-        let (key, holder, now, in_turn) = (&*take.key, &*take.holder, take.now, take.in_turn);
-        let in_flight = self.taken_room(key, &holder.run_id, now);
+        let in_flight = self.taken_room(key, run_id, now);
         let mut state = R::State::load_from(&self.tables, key, rule.reads(Step::Take));
         let mut turn = None;
         let taken = match rule.admit(&state, in_flight, now) {
@@ -138,12 +140,12 @@ impl Store {
                 if in_turn.waits()
                     && let Some(waiters) = self.waiters.get_mut(key)
                 {
-                    waiters.retain(|waiter| waiter.run_id != holder.run_id);
+                    waiters.retain(|waiter| waiter.run_id != run_id);
                 }
                 if in_turn == InTurn::Keeps {
                     // As the file's: out of the turns, it joins at their
                     // back, for the next give back to wake in its turn.
-                    self.wait_in_turn(key, &holder.run_id, now);
+                    self.wait_in_turn(key, run_id, now);
                 }
                 Taken::Granted(Permit {
                     id,
@@ -156,7 +158,7 @@ impl Store {
             Verdict::Refused(until) => Taken::Refused(until),
             Verdict::Busy => {
                 if in_turn.waits() {
-                    turn = self.wait_in_turn(key, &holder.run_id, now);
+                    turn = self.wait_in_turn(key, run_id, now);
                 }
                 Taken::Wait(None)
             }

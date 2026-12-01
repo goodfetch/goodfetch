@@ -70,7 +70,7 @@ impl BrowserCache {
                     downloaded: false,
                 });
             }
-            if let Some(layer) = fetching.offline {
+            if let Err(layer) = fetching.check_online() {
                 return Err(self.runtime_offline(&runtime.id, pinned_by, layer));
             }
             if !self.writable().await {

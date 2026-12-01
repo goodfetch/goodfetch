@@ -795,7 +795,7 @@ impl<R: PermitRule> Erased for R {
     }
 
     fn taken_in_memory(&self, store: &mut memory::Store, take: &Take<'_>) -> (Taken, Option<Turn>) {
-        store.taken(take, self)
+        store.taken(&take.key, &take.holder.run_id, take.now, take.in_turn, self)
     }
 
     fn given_back_in_memory(

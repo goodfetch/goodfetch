@@ -289,6 +289,66 @@ impl Holding {
         held.limit == self.stored.id && held.period == self.period
     }
 
+    /// Whether it is a currency Limit on `usage_kind`.
+    fn is_currency_cap(&self, usage_kind: &str) -> bool {
+        self.stored.usage_kind == usage_kind && self.stored.currency.is_some()
+    }
+
+    /// Checks that this Limit has capacity left at `now` for a run to start.
+    fn ensure_room_to_start(
+        &self,
+        ledger: &Ledger,
+        connection: &mut Option<Connection>,
+        authority: Option<&Arc<dyn SliceAuthority>>,
+        now: Timestamp,
+    ) -> Result<(), Refusal> {
+        let left = match authority {
+            Some(authority) => authority.left(&self.stored, now)?,
+            None => ledger.left_on(connection, &self.stored, now)?,
+        };
+        if left == 0 {
+            return Err(reached(&self.stored, now));
+        }
+        Ok(())
+    }
+
+    /// Takes a Slice of at least `need` for this Limit and returns the [`Held`]
+    /// slice, appending any crossed thresholds to `source.crossings`.
+    fn take_slice(
+        &self,
+        source: &mut SliceSource<'_>,
+        holder: &Holder,
+        sizing: SliceSizing,
+        need: u64,
+        now: Timestamp,
+    ) -> Result<Held, Refusal> {
+        let taken = if let Some(authority) = source.authority {
+            authority.take_slice(&self.stored, holder, now, sizing, need)?
+        } else {
+            let (slice, crossed) = source.ledger.take_slice_with_thresholds(
+                source.connection,
+                &self.stored,
+                holder,
+                now,
+                sizing,
+                need,
+                source.thresholds,
+            )?;
+            source.crossings.extend(crossed);
+            slice
+        };
+        let Some(slice) = taken else {
+            return Err(reached(&self.stored, now));
+        };
+        Ok(Held {
+            limit: self.stored.id,
+            period: self.period.clone(),
+            id: slice.id,
+            size: slice.size,
+            used: 0,
+        })
+    }
+
     /// What is left of the Slices of `held` that are of it and its period.
     fn room(&self, held: &[Held]) -> u64 {
         held.iter()
@@ -296,6 +356,15 @@ impl Holding {
             .map(|held| held.size - held.used)
             .sum()
     }
+}
+
+/// The backing store and threshold sink used to take a Slice for a [`Holding`].
+struct SliceSource<'a> {
+    ledger: &'a Ledger,
+    connection: &'a mut Option<Connection>,
+    authority: Option<&'a Arc<dyn SliceAuthority>>,
+    thresholds: &'a [u64],
+    crossings: &'a mut Vec<ThresholdCrossing>,
 }
 
 /// The Limits a run holds in memory, from one read of the ledger to the
@@ -462,13 +531,7 @@ impl Charging {
             ..
         } = self;
         for holding in limits.holding()?.iter() {
-            let left = match resolved_authority {
-                Some(authority) => authority.left(&holding.stored, now)?,
-                None => ledger.left_on(connection, &holding.stored, now)?,
-            };
-            if left == 0 {
-                return Err(reached(&holding.stored, now));
-            }
+            holding.ensure_room_to_start(ledger, connection, resolved_authority.as_ref(), now)?;
         }
         Ok(())
     }
@@ -769,9 +832,9 @@ impl Charging {
         }
         let holding = self.limits.holding().ok()?;
         Some(
-            holding.iter().any(|limit| {
-                limit.stored.usage_kind == usage_kind && limit.stored.currency.is_some()
-            }),
+            holding
+                .iter()
+                .any(|limit| limit.is_currency_cap(usage_kind)),
         )
     }
 
@@ -793,7 +856,7 @@ impl Charging {
         let holding = self.limits.holding()?;
         Ok(holding
             .iter()
-            .any(|limit| limit.stored.usage_kind == usage_kind && limit.stored.currency.is_some()))
+            .any(|limit| limit.is_currency_cap(usage_kind)))
     }
 
     /// Who allows the run to pay for `usage_kind` in `currency` (ADRs 0041
@@ -1058,36 +1121,19 @@ impl Charging {
             thresholds,
             ..
         } = self;
+        let mut source = SliceSource {
+            ledger,
+            connection,
+            authority: resolved_authority.as_ref(),
+            thresholds,
+            crossings,
+        };
         for holding in limits.capping(usage_kind, currency, now)? {
             let room = holding.room(held);
             if room >= amount {
                 continue;
             }
-            let taken = if let Some(authority) = resolved_authority {
-                authority.take_slice(&holding.stored, holder, now, *sizing, amount - room)?
-            } else {
-                let (slice, crossed) = ledger.take_slice_with_thresholds(
-                    connection,
-                    &holding.stored,
-                    holder,
-                    now,
-                    *sizing,
-                    amount - room,
-                    thresholds,
-                )?;
-                crossings.extend(crossed);
-                slice
-            };
-            let Some(slice) = taken else {
-                return Err(reached(&holding.stored, now));
-            };
-            held.push(Held {
-                limit: holding.stored.id,
-                period: holding.period.clone(),
-                id: slice.id,
-                size: slice.size,
-                used: 0,
-            });
+            held.push(holding.take_slice(&mut source, holder, *sizing, amount - room, now)?);
         }
         Ok(())
     }

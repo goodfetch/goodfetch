@@ -194,6 +194,9 @@ fn describe(setting: &ExplainedSetting) -> String {
             to.layer.as_str()
         ));
     }
+    if let Some(note) = &setting.note {
+        origin.push(note.clone());
+    }
     if !setting.applied {
         let products: Vec<&str> = setting
             .products

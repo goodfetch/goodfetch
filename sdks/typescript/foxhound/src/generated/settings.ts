@@ -333,6 +333,40 @@ export interface FoxhoundSettings {
     readonly extractor?: string;
   };
   readonly crawl?: {
+    readonly analysis?: {
+      /**
+       * What `crawl.analysis.max_pending_bytes` counts. `waiting` counts complete pages until their analysis and handler finish. `all_bodies` also counts every body from the moment the Run commits to fetching it, at `network.max_body_size` until its real size is known: the bodies kept then never pass the budget, at most budget ÷ `network.max_body_size` requests download at once, a hedge's second copy is sent only when the budget has room for it, and a rendered page's document obeys `network.max_body_size` too. A body a browser hands over is judged once the engine has it and is not counted before, whereas the engine's own HTTP client reads piece by piece and stops at the limit. `all_bodies` with a per-body limit larger than the budget, or with no budget, is refused when the crawl starts.
+       *
+       * `crawl.analysis.budget_scope`.
+       */
+      readonly budgetScope?: "waiting" | "all_bodies";
+      /**
+       * The most bytes of fetched pages this Run lets wait for analysis. Past it, the Run starts no new request until analysis catches up. Under `waiting`, requests already started still finish, so the bytes held can pass it by their bodies, each at most `network.max_body_size`, and one request always goes through when nothing waits. It counts the bytes of bodies only: not what analysis builds from them, nor bytes still in the network stack or inside a browser; the Resource governor measures the engine's memory. Unset bounds waiting pages only by the handler slots.
+       *
+       * `crawl.analysis.max_pending_bytes`.
+       */
+      readonly maxPendingBytes?: number | null;
+    };
+    readonly browser?: {
+      /**
+       * Whether a crawl releases a healthy browser page back to its Session as a Spare page so the Session's next request navigates it instead of opening a new page target: on by default (ADR 0143). Off opens and closes one page target per request.
+       *
+       * `crawl.browser.page_reuse`.
+       */
+      readonly pageReuse?: boolean;
+      /**
+       * What a Spare page holds while it waits for its Session's next request (ADR 0143). `live`, the default, keeps the last document loaded and closes the page if that document starts a main-frame navigation on its own; `blank` navigates it to `about:blank` at release.
+       *
+       * `crawl.browser.spare_page`.
+       */
+      readonly sparePage?: "live" | "blank";
+      /**
+       * How long a Spare page waits with no request before closing: 30 s by default (ADR 0143). Unset (`null`), it stays open until its Session retires, its browser is recycled, or the Resource governor closes it.
+       *
+       * `crawl.browser.spare_page_idle`.
+       */
+      readonly sparePageIdle?: number | null;
+    };
     /**
      * The media types a Label's handler takes, each `type/subtype`, `type/*` or `*\/*`, set for the Run or for one of its Labels, whose own list wins for its requests: `text/html` and `application/xhtml+xml` by default. A response that would reach the handler (a 2xx, or a status `crawl.handle_statuses` lists) of another type ends its request `skipped` with the reason `content_type` before its body is read, never retried. The type is the response's `Content-Type` essence, or, when it names none, the type the pinned Chromium's MIME sniffer gives its first 1,024 bytes; a response with neither a type nor a body is an empty HTML document. An accepted type that is not HTML or XHTML reaches the handler with its body in its response and a page holding no document, whose document calls fail with `response_not_document`. A handler's own navigations are not checked. A value that is no list of media ranges is refused with `setting_invalid` when the crawl starts.
      *
@@ -1086,7 +1120,7 @@ export interface FoxhoundSettings {
   };
   readonly network?: {
     /**
-     * The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
+     * The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply, and a crawl's rendered document under `crawl.analysis.budget_scope: all_bodies`. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
      *
      * `network.max_body_size`.
      */
@@ -2255,6 +2289,40 @@ export interface CrawlSettings {
     readonly extractor?: string;
   };
   readonly crawl?: {
+    readonly analysis?: {
+      /**
+       * What `crawl.analysis.max_pending_bytes` counts. `waiting` counts complete pages until their analysis and handler finish. `all_bodies` also counts every body from the moment the Run commits to fetching it, at `network.max_body_size` until its real size is known: the bodies kept then never pass the budget, at most budget ÷ `network.max_body_size` requests download at once, a hedge's second copy is sent only when the budget has room for it, and a rendered page's document obeys `network.max_body_size` too. A body a browser hands over is judged once the engine has it and is not counted before, whereas the engine's own HTTP client reads piece by piece and stops at the limit. `all_bodies` with a per-body limit larger than the budget, or with no budget, is refused when the crawl starts.
+       *
+       * `crawl.analysis.budget_scope`.
+       */
+      readonly budgetScope?: "waiting" | "all_bodies";
+      /**
+       * The most bytes of fetched pages this Run lets wait for analysis. Past it, the Run starts no new request until analysis catches up. Under `waiting`, requests already started still finish, so the bytes held can pass it by their bodies, each at most `network.max_body_size`, and one request always goes through when nothing waits. It counts the bytes of bodies only: not what analysis builds from them, nor bytes still in the network stack or inside a browser; the Resource governor measures the engine's memory. Unset bounds waiting pages only by the handler slots.
+       *
+       * `crawl.analysis.max_pending_bytes`.
+       */
+      readonly maxPendingBytes?: number | null;
+    };
+    readonly browser?: {
+      /**
+       * Whether a crawl releases a healthy browser page back to its Session as a Spare page so the Session's next request navigates it instead of opening a new page target: on by default (ADR 0143). Off opens and closes one page target per request.
+       *
+       * `crawl.browser.page_reuse`.
+       */
+      readonly pageReuse?: boolean;
+      /**
+       * What a Spare page holds while it waits for its Session's next request (ADR 0143). `live`, the default, keeps the last document loaded and closes the page if that document starts a main-frame navigation on its own; `blank` navigates it to `about:blank` at release.
+       *
+       * `crawl.browser.spare_page`.
+       */
+      readonly sparePage?: "live" | "blank";
+      /**
+       * How long a Spare page waits with no request before closing: 30 s by default (ADR 0143). Unset (`null`), it stays open until its Session retires, its browser is recycled, or the Resource governor closes it.
+       *
+       * `crawl.browser.spare_page_idle`.
+       */
+      readonly sparePageIdle?: number | null;
+    };
     /**
      * The media types a Label's handler takes, each `type/subtype`, `type/*` or `*\/*`, set for the Run or for one of its Labels, whose own list wins for its requests: `text/html` and `application/xhtml+xml` by default. A response that would reach the handler (a 2xx, or a status `crawl.handle_statuses` lists) of another type ends its request `skipped` with the reason `content_type` before its body is read, never retried. The type is the response's `Content-Type` essence, or, when it names none, the type the pinned Chromium's MIME sniffer gives its first 1,024 bytes; a response with neither a type nor a body is an empty HTML document. An accepted type that is not HTML or XHTML reaches the handler with its body in its response and a page holding no document, whose document calls fail with `response_not_document`. A handler's own navigations are not checked. A value that is no list of media ranges is refused with `setting_invalid` when the crawl starts.
      *
@@ -3008,7 +3076,7 @@ export interface CrawlSettings {
   };
   readonly network?: {
     /**
-     * The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
+     * The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply, and a crawl's rendered document under `crawl.analysis.budget_scope: all_bodies`. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
      *
      * `network.max_body_size`.
      */
@@ -4090,6 +4158,7 @@ const SPELLING: Spelling = {
   browserCache: ["browser_cache", {
     maxUnusedAge: "max_unused_age",
     readOnly: "read_only",
+    verify: "verify",
   }],
   cache: ["cache", {
     maxAgeCeiling: "max_age_ceiling",
@@ -4145,6 +4214,15 @@ const SPELLING: Spelling = {
     extractor: "extractor",
   }],
   crawl: ["crawl", {
+    analysis: ["analysis", {
+      budgetScope: "budget_scope",
+      maxPendingBytes: "max_pending_bytes",
+    }],
+    browser: ["browser", {
+      pageReuse: "page_reuse",
+      sparePage: "spare_page",
+      sparePageIdle: "spare_page_idle",
+    }],
     contentTypes: "content_types",
     continuous: ["continuous", {
       enabled: "enabled",

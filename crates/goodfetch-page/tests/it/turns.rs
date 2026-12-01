@@ -51,11 +51,21 @@ const HISTORY: &str = "2.navigation.test";
 struct CaptureBrowserPages(Arc<OnceLock<Arc<dyn BrowserPages>>>);
 
 impl HandlerPages for CaptureBrowserPages {
-    fn value(&self, _run: &RunId, _session: &SessionId) -> PageValue {
+    fn value(
+        &self,
+        _run: &RunId,
+        _session: &SessionId,
+        _opening: goodfetch_page::page_value::PageOpening<'_>,
+    ) -> PageValue {
         PageValue::empty()
     }
 
-    fn observer(&self, _run: &RunId, _session: &SessionId) -> Option<Observer> {
+    fn observer(
+        &self,
+        _run: &RunId,
+        _session: &SessionId,
+        _opening: goodfetch_page::page_value::PageOpening<'_>,
+    ) -> Option<Observer> {
         None
     }
 

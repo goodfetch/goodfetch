@@ -64,14 +64,13 @@ impl On<'_> {
         };
         let started = run.browser.identity.clock().now();
         let (request, hand_over) = self.effective_request(self.hand_over).await;
-        // The navigation's page takes the attempt's value as it opens.
-        let handed_over = tiers.hand_over(Arc::clone(&hand_over));
         let fetching = first.client(tiers, http);
         // Provenance names the tier that sent the first request (#2421).
         let sent_on = fetching.sent_on(FetchTier::Http);
         let (cancel, cancelled) = oneshot::channel::<()>();
         let (navigated, mut navigation) = oneshot::channel::<Navigated>();
         let (sending, mut sent) = oneshot::channel::<()>();
+        let (nav_hand_over, nav_cancel) = hand_over.with_navigation_cancelled();
         // A request a hidden link reached is a decoy on any browser tier:
         // its race opens no navigation, which loses as a browser run of it
         // ends.
@@ -82,7 +81,7 @@ impl On<'_> {
                     Navigation {
                         run: Arc::clone(run),
                         tiers: tiers.clone(),
-                        hand_over: Arc::clone(&hand_over),
+                        hand_over: Arc::new(nav_hand_over),
                         pooled: self.in_browser.clone(),
                         crawl_request: request.into_owned(),
                         context: self.context.clone(),
@@ -127,6 +126,11 @@ impl On<'_> {
         let ended = first_to_win(document, (&mut navigation, decoy.map(Lost::Decoy)), lease).await;
         // The loser is cancelled: the first request's connection closed as
         // its future dropped, and a navigation not yet sent is never sent.
+        // Mark the losing navigation branch cancelled before releasing its
+        // unused reservation so a late document callback cannot charge bytes.
+        if !matches!(ended.won, Won::Navigation(..)) {
+            nav_cancel.cancel();
+        }
         drop(cancel);
         if !matches!(ended.won, Won::Navigation(..)) {
             navigation.close();
@@ -134,6 +138,7 @@ impl On<'_> {
                 tiers.close_browser(&page_id).await;
             }
         }
+        self.hand_over.attempt_bytes.release_unused_reservation();
         record_race(
             &run.browser.trace,
             &Race {
@@ -150,7 +155,6 @@ impl On<'_> {
         let (answer, by_first) = self
             .after_race(&first, (tiers, sent_on, tiering.blocking_off), ended)
             .await;
-        drop(handed_over);
         let from_transport = by_first && first.sends_from == SendsFrom::Transport;
         let latency = latency.map(|latency| (raced.clone(), latency));
         (answer, (latency, from_transport))
@@ -206,7 +210,13 @@ impl On<'_> {
                 )
                 .await;
                 let answer = self.handle(&page_id, FetchTier::Browser, response).await;
-                tiers.close_browser(&page_id).await;
+                tiers
+                    .release_browser(
+                        &run.browser.identity,
+                        &page_id,
+                        matches!(answer, Answer::Handled(_)),
+                    )
+                    .await;
                 (answer, false)
             }
         }
@@ -271,6 +281,9 @@ impl On<'_> {
                 // stages anew: what the first run staged goes with it.
                 self.lease.renew(self.lease.length());
                 self.lease.restage();
+                if let Some(ended) = self.reserve_for_escalation().await {
+                    return (ended, false);
+                }
                 let answer = self
                     .browser(tiers, &BROWSER, Chosen::Escalated(call), blocking_off)
                     .await;
@@ -279,6 +292,9 @@ impl On<'_> {
             None if self.moves(&answer, &FETCHED, Chosen::Raced) => {
                 self.lease.renew(self.lease.length());
                 self.lease.restage();
+                if let Some(ended) = self.reserve_for_escalation().await {
+                    return (ended, false);
+                }
                 let answer = self
                     .browser(tiers, &BROWSER, Chosen::Escalated(BLOCKED), blocking_off)
                     .await;

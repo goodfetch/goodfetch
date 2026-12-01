@@ -2261,3 +2261,45 @@ async fn run_egress_relay_endpoint_table(
     session_owner.cancel();
     Ok(json!({ "ok": true }))
 }
+
+/// The relay's synthetic authentication probe challenges with 407 when no
+/// credentials are given and answers `200 OK` directly once valid credentials
+/// are provided, opening zero network connections and recording zero refusals
+/// (#1895).
+#[tokio::test]
+async fn auth_probe_challenges_without_credentials_and_answers_ok_with_credentials_without_network()
+{
+    let probe_url = super::serve::AUTH_PROBE_URL;
+    let probe_host = super::serve::AUTH_PROBE_HOST;
+    let relaying = relaying(every_host(), Upstream::Direct);
+    let network = Scripted::new(None, Far::Site);
+    let told = Told::default();
+
+    let unauthenticated = format!("GET {probe_url} HTTP/1.1\r\nHost: {probe_host}\r\n\r\n");
+    let (answer, served) = through(&unauthenticated, &[], &relaying, &network, &told).await;
+    assert_eq!(served, Served::Unauthenticated);
+    assert!(
+        answer.starts_with("HTTP/1.1 407"),
+        "expected 407 challenge, got {answer:?}"
+    );
+    assert_eq!(network.connections().len(), 0);
+
+    let authenticated = format!(
+        "GET {probe_url} HTTP/1.1\r\nHost: {probe_host}\r\nProxy-Authorization: {}\r\n\r\n",
+        authorization()
+    );
+    let (answer, served) = through(&authenticated, &[], &relaying, &network, &told).await;
+    assert_eq!(served, Served::Relayed { up: 0, down: 0 });
+    assert!(
+        answer.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 OK for authenticated probe, got {answer:?}"
+    );
+    assert!(
+        network.connections().is_empty(),
+        "auth probe must not open any external connection"
+    );
+    assert!(
+        told.refused.lock().unwrap().is_empty(),
+        "auth probe must not record an egress refusal"
+    );
+}

@@ -4,7 +4,11 @@
 
 use rstest::rstest;
 
-use super::bypassed;
+use super::BypassRules;
+
+fn bypassed(bypass: Option<&str>, url: &str) -> bool {
+    BypassRules::parse(bypass).matches(url)
+}
 
 /// Covers: story:5-88, setting:proxy.bypass
 #[rstest]

@@ -135,202 +135,206 @@ Limits that fail the merge gate. Generated from [`ci/quality-register.toml`](ci/
 
 Blocking internal invariants (`tier = "enforced"`). Historical per-row measurement notes live in [ADR 0140](docs/adr/0140-every-shared-per-unit-path-has-one-owner-module-a-cost-contract-of-counted-work-and-a-benchmark.md).
 
-| Row | Path | Family | Scaling | Runs at | Contract | Today | Tolerance | Exception |
-|---|---|---|---|---|---|---|---|---|
-| `F1.parses` | F1 | B1, B4 | `marginal_slope` | `counts_fast` | ≤ 1 (0 streaming) | 1 | 0 | — |
-| `F1.selector_compilations` | F1 | B1 | `marginal_slope` | `counts_fast` | 0 per added page (marginal slope; startup compile tracked on F1.selector_compilations.startup) | 0 | 0 | — |
-| `F1.readability_runs` | F1 | B1 | `marginal_slope` | `counts_fast` | ≤ 1 | 1 | 0 | — |
-| `F1.file_opens` | F1 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F1.locale_form_builds` | F1 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F1.rule_list_builds` | F1 | B4 | `per_run` | `counts_fast` | at most one per host the cache misses: on B4's one-host cells, 1 for the crawl (#2186) | 1 | 0 | — |
-| `F1.rule_tests` | F1 | B4 | `marginal_slope` | `counts_fast` | the figure of spec #2164's tuned run | 1 | 0 | — |
-| `F2.transactions` | F2 | B1 | `marginal_slope` | `counts_fast` | ≤ 2 per added attempt (marginal slope; fixed Run transactions on F2.transactions.run) | 1.616 | 0 | — |
-| `F2.syncs` | F2 | B1 | `marginal_slope` | `counts_fast` | ≤ 1 per added attempt at full (marginal slope; fixed Run syncs on F2.syncs.run) | 1 | 0 | — |
-| `F2.prepares` | F2 | B1 | `marginal_slope` | `counts_deep` | 0 | 0 | 0 | — |
-| `F2.writer_reads` | F2 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F2.configuration_reads` | F2 | B1 | `per_run` | `counts_fast` | 1 per Run (engine startup snapshot tracked on F2.configuration_reads.engine) | 1 | 0 | — |
-| `F2.prunes` | F2 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F3.invariant_reads` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F3.compilations` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F3.prepares` | F3 | B1 | `marginal_slope` | `counts_deep` | 0 | 0 | 0 | — |
-| `F3.transactions` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F3.lease_reads` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F3.state_reads` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F4.declaration_reads` | F4 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F4.validator_builds` | F4 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F4.validations` | F4 | B1 | `marginal_slope` | `counts_fast` | ≤ 1, and 1 more | 1 | 0 | — |
-| `F4.transactions` | F4 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `C1.encodes` | C1 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | 0 | — |
-| `C1.sends` | C1 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | 0 | — |
-| `C1.file_opens` | C1 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `C2.commands` | C2 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | 0 | — |
-| `C2.world_creations` | C2 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `C2.read_commands` | C2 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | 0 | — |
-| `C3.script_sends` | C3 | B2 | `marginal_slope` | `counts_fast` | 0 | 1 | 0 | X11 |
-| `C3.check_commands` | C3 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | 0 | X11 |
-| `C4.detection_reads` | C4 | B2 | `marginal_slope` | `counts_fast` | ≤ 2 | 2 | 0 | — |
-| `C4.compilations` | C4 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `C4.script_compilations` | C4 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `C5.file_opens` | C5 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `C5.answers` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | 0 | — |
-| `C5.compilations` | C5 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `C7.contexts_created` | C7 | B2 | `per_run` | `counts_fast` | ≤ 1 | 1 | 0 | — |
-| `E1.encodes` | E1 | B3 | `marginal_slope` | `counts_fast` | 1 | 1 | 0 | — |
-| `E1.store_reads` | E1 | B3 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `E2.configuration_reads` | E2 | B3 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `E2.opens` | E2 | B3 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `E3.statements` | E3 | B3 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `E3.opens` | E3 | B3 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `E4.configuration_reads` | E4 | B3 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `E4.static_opens` | E4 | B3 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `E5.file_opens` | E5 | B1, B2 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `E6.transactions` | E6 | B1, B2 | `marginal_slope` | `counts_fast` | 0 (ADR 0142's contract for a key one Run uses, or Runs of one engine share) | 0 | 0 | — |
-| `E6.opens` | E6 | B1, B2 | `marginal_slope` | `counts_deep` | 0 | 0 | 0 | — |
+| Row | Path | Family | Scaling | Runs at | Contract | Today | Direction | Tolerance | Exception |
+|---|---|---|---|---|---|---|---|---|---|
+| `F1.parses` | F1 | B1, B4 | `marginal_slope` | `counts_fast` | ≤ 1 (0 streaming) | 1 | must not grow | 0 | — |
+| `F1.selector_compilations` | F1 | B1 | `marginal_slope` | `counts_fast` | 0 per added page (marginal slope; startup compile tracked on F1.selector_compilations.startup) | 0 | must not grow | 0 | — |
+| `F1.readability_runs` | F1 | B1 | `marginal_slope` | `counts_fast` | ≤ 1 | 1 | must not grow | 0 | — |
+| `F1.file_opens` | F1 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F1.locale_form_builds` | F1 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F1.rule_list_builds` | F1 | B4 | `per_run` | `counts_fast` | at most one per host the cache misses: on B4's one-host cells, 1 for the crawl (#2186) | 1 | must not grow | 0 | — |
+| `F1.rule_tests` | F1 | B4 | `marginal_slope` | `counts_fast` | the figure of spec #2164's tuned run | 1 | must not grow | 0 | — |
+| `F2.transactions` | F2 | B1 | `marginal_slope` | `counts_fast` | ≤ 2 per added attempt (marginal slope; fixed Run transactions on F2.transactions.run) | 2 | must not grow | 0 | — |
+| `F2.syncs` | F2 | B1 | `marginal_slope` | `counts_fast` | ≤ 1 per added attempt at full (marginal slope; fixed Run syncs on F2.syncs.run) | 1 | must not grow | 0 | — |
+| `F2.prepares` | F2 | B1 | `marginal_slope` | `counts_deep` | 0 | 0 | must not grow | 0 | — |
+| `F2.writer_reads` | F2 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F2.configuration_reads` | F2 | B1 | `per_run` | `counts_fast` | 1 per Run (engine startup snapshot tracked on F2.configuration_reads.engine) | 1 | must not grow | 0 | — |
+| `F2.prunes` | F2 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F3.invariant_reads` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F3.compilations` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F3.prepares` | F3 | B1 | `marginal_slope` | `counts_deep` | 0 | 0 | must not grow | 0 | — |
+| `F3.transactions` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F3.lease_reads` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F3.state_reads` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F4.declaration_reads` | F4 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F4.validator_builds` | F4 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F4.validations` | F4 | B1 | `marginal_slope` | `counts_fast` | ≤ 1, and 1 more | 1 | must not grow | 0 | — |
+| `F4.transactions` | F4 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `C1.encodes` | C1 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `C1.sends` | C1 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `C1.file_opens` | C1 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `C2.commands` | C2 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `C2.world_creations` | C2 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `C2.read_commands` | C2 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `C3.script_sends` | C3 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `C3.check_commands` | C3 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `C4.detection_reads` | C4 | B2 | `marginal_slope` | `counts_fast` | ≤ 2 | 2 | must not grow | 0 | — |
+| `C4.compilations` | C4 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `C4.script_compilations` | C4 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `C5.file_opens` | C5 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `C5.answers` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `C5.compilations` | C5 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `C7.contexts_created` | C7 | B2 | `per_run` | `counts_fast` | ≤ 1 | 1 | must not grow | 0 | — |
+| `C7.runner_registrations` | C7 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `C7.release_commands` | C7 | B2 | `marginal_slope` | `counts_fast` | 0 (1 under `spare_page: blank`) | B2 0, B2 pool_spare_blank 1 | must not grow | 0 | — |
+| `E1.encodes` | E1 | B3 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `E1.store_reads` | E1 | B3 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `E2.configuration_reads` | E2 | B3 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `E2.opens` | E2 | B3 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `E3.statements` | E3 | B3 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `E3.opens` | E3 | B3 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `E4.configuration_reads` | E4 | B3 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `E4.static_opens` | E4 | B3 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `E5.file_opens` | E5 | B1, B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `E6.transactions` | E6 | B1, B2 | `marginal_slope` | `counts_fast` | 0 (ADR 0142's contract for a key one Run uses, or Runs of one engine share) | 0 | must not grow | 0 | — |
+| `E6.opens` | E6 | B1, B2 | `marginal_slope` | `counts_deep` | 0 | 0 | must not grow | 0 | — |
 
-### Telemetry and measured rows
+### Measured, not yet enforced
 
 Ratcheted and trend rows (`tier = "telemetry"`) tracked pre-`0.1.0`.
 
-| Row | Path | Family | Scaling | Runs at | Contract | Today | Tolerance | Exception |
-|---|---|---|---|---|---|---|---|---|
-| `F1.selector_compilations.startup` | F1 | B1 | `per_engine` | `counts_fast` | ≤ 1 per engine (handler/XPath first-use compile) | 1 | 0 | — |
-| `F1.plugin_serializations` | F1 | B1 | `marginal_slope` | `counts_fast` | ≤ 1 | 0 | 0 | — |
-| `F1.plugin_answer_parses` | F1 | B1 | `marginal_slope` | `counts_fast` | ≤ 1 | 0 | 0 | — |
-| `F1.tree_copies` | F1 | B1, B4 | `marginal_slope` | `counts_fast` | ≤ 1 (2 in B4's `single_attempt` cell, whose one main-content attempt reads the cleaned tree in place; the owner, 2026-11-16, #2639's option A) | B1 1, B4 1, B4 single_attempt 2 | 0 | — |
-| `F1.share_readability_runs` | F1 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F1.block_classifications` | F1 | B1 | `marginal_slope` | `counts_fast` | ≤ 1 | 1 | 0 | — |
-| `F1.analysis_handoffs` | F1 | B1, B4 | `marginal_slope` | `counts_fast` | at most 1, and 0 when no reader needs a tree (#2189) | 1 | 0 | — |
-| `F2.transactions.run` | F2 | B1 | `per_run` | `counts_fast` | ≤ 6 per Run | 4 | 0 | — |
-| `F2.syncs.run` | F2 | B1 | `per_run` | `counts_fast` | ≤ 18 per Run | 18 | 0 | — |
-| `F2.page_waits` | F2 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F2.page_waits.full` | F2 | B1 | `marginal_slope` | `counts_fast` | ≤ 2 | 1 | 0 | — |
-| `F2.batches` | F2 | B1 | `per_run` | `counts_fast` | ≤ 2 | 2 | 0 | — |
-| `F2.evidence_reads` | F2 | B1 | `marginal_slope` | `counts_fast` | no cap (ratchet) | 0.429 | 0 | — |
-| `F2.admission_evidence` | F2 | B1 | `marginal_slope` | `counts_fast` | no cap (ratchet) | 0.924 | 0 | — |
-| `F2.page_learning` | F2 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F2.learning_off_evidence` | F2 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F2.configuration_reads.engine` | F2 | B1 | `per_engine` | `counts_fast` | 1 per engine | 1 | 0 | — |
-| `F3.invariant_reads.hop` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F3.invariant_reads.sitemap` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F3.compilations.hop` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F3.compilations.sitemap` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F3.compilations.payload` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F3.prepares.hop` | F3 | B1 | `marginal_slope` | `counts_deep` | 0 | 0 | 0 | — |
-| `F3.prepares.sitemap` | F3 | B1 | `marginal_slope` | `counts_deep` | 0 | 0 | 0 | — |
-| `F3.transactions.hop` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F3.transactions.sitemap` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F3.payload_serializations` | F3 | B1 | `marginal_slope` | `counts_fast` | 1 | 1 | 0 | — |
-| `F3.validations` | F3 | B1 | `marginal_slope` | `counts_fast` | 1 | 1 | 0 | — |
-| `F3.actor_round_trips` | F3 | B1 | `marginal_slope` | `counts_fast` | ≤ 1 | 1 | 0 | — |
-| `F3.second_copy_round_trips` | F3 | B1 | `marginal_slope` | `counts_fast` | ≤ 1 | 1 | 0 | — |
-| `F3.politeness_read_round_trips` | F3 | B1 | `marginal_slope` | `counts_fast` | ≤ 2 | 2 | 0 | — |
-| `F3.hop_round_trips` | F3 | B1 | `marginal_slope` | `counts_fast` | ≤ 1 | 1 | 0 | — |
-| `F3.hop_round_trips.end` | F3 | B1 | `marginal_slope` | `counts_fast` | ≤ 1 | 1 | 0 | — |
-| `F3.in_flight_serializations` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F3.lease_reads.spilled` | F3 | B1 | `marginal_slope` | `counts_fast` | ≤ 1 | 0.353 | 0 | — |
-| `F3.revisits_due_window_reads` | F3 | B1 | `marginal_slope` | `counts_fast` | ≤ 1 | 1 | 0 | — |
-| `F3.counted_work_constructions` | F3 | B1 | `marginal_slope` | `counts_deep` | 0 | 0 | 0 | — |
-| `F4.serializations` | F4 | B1 | `marginal_slope` | `counts_fast` | 1 | 1 | 0 | — |
-| `F4.deep_copies` | F4 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F4.constant_lookups` | F4 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `C1.log_sends_off` | C1 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `C1.event_visits` | C1 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | 0 | — |
-| `C1.pending_orphans` | C1 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `C1.event_decodes` | C1 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | 0 | — |
-| `C1.decodes` | C1 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | 0 | — |
-| `C1.page_events_no_listener` | C1 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `C2.document_worlds` | C2 | B2 | `marginal_slope` | `counts_fast` | ≤ 1 | 0 | 0 | — |
-| `C2.serialization_commands` | C2 | B2 | `marginal_slope` | `counts_fast` | 2 | 2 | 0 | — |
-| `C2.owner_round_trips` | C2 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | 0 | — |
-| `C3.commands` | C3 | B2 | `marginal_slope` | `counts_fast` | no cap yet (ADR 0140, open question 2) | click 5, fill 2, press 4; a scroll collection's scroll, human-like input and typing not run yet (#807, #1018, #1022) | 0 | — |
-| `C3.owner_round_trips` | C3 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | 0 | — |
-| `C4.provenance_entries` | C4 | B2 | `marginal_slope` | `counts_fast` | 1 | 1.334 | 0 | X12 |
-| `C5.fetch_messages_no_rule` | C5 | B2 | `marginal_slope` | `counts_fast` | 0 | 3.5 | 0 | X18 |
-| `C5.spawns` | C5 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `C5.matches` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | 0.667 | 0 | — |
-| `C5.entries` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | 0 | — |
-| `C7.pool_walks` | C7 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `C7.opening_commands` | C7 | B2 | `marginal_slope` | `counts_fast` | no cap (ratchet) | 13 | 0 | — |
-| `C7.page_tasks` | C7 | B2 | `marginal_slope` | `counts_fast` | no cap (ratchet) | 11 | 0 | — |
-| `E1.deep_copies` | E1 | B3 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `E1.decodes` | E1 | B3 | `marginal_slope` | `counts_fast` | 1 | 1 | 0 | — |
-| `E1.instructions` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the figure after #1577 (ADR 0134) | B3 14950.05, B3 default 15264.2, B3 log_off 15261.74; stdio cells; default and log_off parts temporary under X41 | 0.5 % | X41 |
-| `E1.instructions_large` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the figure after #1577 (ADR 0134) | 1053425.29 | 0.5 % | — |
-| `E1.allocations` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the figure after #1577 (ADR 0134) | 9.47 | 0.5 % | — |
-| `E1.allocations_large` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the figure after #1577 (ADR 0134) | 25.13 | 0.5 % | — |
-| `E1.bytes_allocated` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the figure after #1577 (ADR 0134) | B3 2092.41, B3 default 2189.88, B3 log_off 2189.88; stdio cells; default and log_off parts temporary under X41 | 0.5 % | X41 |
-| `E1.bytes_allocated_large` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the figure after #1577 (ADR 0134) | 449037.13 | 0.5 % | — |
-| `E1.instructions.websocket` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the WebSocket figure (#3629, ADR 0134) | 24191.48 | 0.5 % | — |
-| `E1.instructions_large.websocket` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the WebSocket figure (#3629, ADR 0134) | 1588903.04 | 0.5 % | — |
-| `E1.allocations.websocket` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the WebSocket figure (#3629, ADR 0134) | 11.34 | 0.5 % | — |
-| `E1.allocations_large.websocket` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the WebSocket figure (#3629, ADR 0134) | 25.13 | 0.5 % | — |
-| `E1.bytes_allocated.websocket` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the WebSocket figure (#3629, ADR 0134) | 2337.88 | 0.5 % | — |
-| `E1.bytes_allocated_large.websocket` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the WebSocket figure (#3629, ADR 0134) | 449037.13 | 0.5 % | — |
-| `E2.prepares` | E2 | B3 | `marginal_slope` | `counts_deep` | 0 | 0 | 0 | — |
-| `E2.prunes` | E2 | B3 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `E2.transactions` | E2 | B3 | `marginal_slope` | `counts_fast` | 1 | 1 | 0 | — |
-| `E2.syncs` | E2 | B3 | `marginal_slope` | `counts_fast` | no cap (ratchet) | 2.1 | 0 | — |
-| `E2.log_opens` | E2 | B3 | `per_run` | `counts_fast` | 1 | 1 | 0 | — |
-| `E2.log_transactions` | E2 | B3 | `per_run` | `counts_fast` | ≤ 2 | 2 | 0 | — |
-| `E2.log_prepares` | E2 | B3 | `per_run` | `counts_deep` | no cap (ratchet) | 21 | 0 | — |
-| `E3.slice_transactions` | E3 | B3 | `marginal_slope` | `counts_fast` | 1 | 1 | 0 | — |
-| `E3.prepares` | E3 | B3 | `marginal_slope` | `counts_deep` | 0 | 0 | 0 | — |
-| `E4.meminfo_opens` | E4 | B3 | `marginal_slope` | `counts_fast` | ≤ 1 | 1 | 0 | — |
-| `E4.process_reads` | E4 | B3 | `marginal_slope` | `counts_fast` | 1 | 1 | 0 | — |
-| `E5.spawns` | E5 | B1, B2 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `E5.run_file_opens` | E5 | B1, B2 | `per_run` | `counts_fast` | ≤ 4 | 2 | 0 | — |
-| `E5.run_spawns` | E5 | B1, B2 | `per_run` | `counts_fast` | 1 | 1 | 0 | — |
-| `E5.formatting_off` | E5 | B1, B2 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `E6.undelegated_transactions` | E6 | B1 | `marginal_slope` | `counts_fast` | ≤ 3 per attempt beside a Run's own and its origins' transactions (`E6.run_transactions` ≤ 3 per Run, `E6.origin_transactions` ≤ 3 per origin): ADR 0140's cap of 3 transactions on the file per attempt (owner, 2026-11-17 and 2026-11-29) | 3 | 0 | — |
-| `E6.delegations` | E6 | B1 | `per_run` | `counts_fast` | 1 | 1 | 0 | — |
-| `E6.delegation_transactions` | E6 | B1 | `marginal_slope` | `counts_fast` | ≤ 1 | 1 | 0 | — |
-| `E6.run_transactions` | E6 | B1 | `per_run` | `counts_fast` | ≤ 4, approved by the owner on 2026-11-22 (#1899's pull request): the file's open (2), the stop's withdrawal of the Run's waiters and its idle Delegation given back, 3 at `politeness.delegation: false`, which takes none | 4 | 0 | — |
-| `E6.origin_transactions` | E6 | B1 | `per_origin` | `counts_fast` | ≤ 3, approved by the owner on 2026-11-22 (#1899's pull request): the copy read and, once fetched, written (2, `two_origins` 4 over its 2 origins), and at `politeness.delegation: false` the Crawl-delay read outside a Delegation, whether or not it changed the row (3) | 3 | 0 | — |
-| `E6.shared_transactions` | E6 | B1 | `marginal_slope` | `counts_fast` | ≤ 3: ADR 0140's one cap of 3 transactions on the file per attempt (owner, 2026-11-17), which replaced ADR 0142's at most 2 on a key engines share | 2.924 | 0 | — |
-| `E6.script_sends` | E6 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `E6.robots_parses` | E6 | B1 | `per_origin` | `counts_fast` | 1 | 1 | 0 | — |
-| `E6.robots_reads` | E6 | B1 | `per_origin` | `counts_fast` | 1 | 1 | 0 | — |
-| `E6.off_work` | E6 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `E6.private_transactions` | E6 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F1.bytes_allocated` | F1 | perf | `marginal_slope` | `perf` | ≤ 2 (ADR 0134) | 234.45 | 0 | X3 |
-| `F1.analysis_handoffs.handler` | F1 | B1 | `marginal_slope` | `counts_fast` | one per read of the kept tree | 2 | 0 | — |
-| `F1.host_cache_entries` | F1 | B4 | `per_run` | `counts_fast` | ≤ 1,024 (`filter_lists.host_cache`) | 1024 | 0 | — |
-| `F1.host_cache_bytes` | F1 | B4 | `per_run` | `counts_fast` | reported, then a ceiling from spec #2164's measured figure | 705536 (689 KiB at 1,024 hosts, under 16 MiB, so the default bound stays 1,024) | 0 | — |
-| `F1.clean_up_instructions` | F1 | B4 | `marginal_slope` | `counts_deep` | at most 40 % of spec #2164's base, which is this row's first figure (#2191) | 887064.563 | 0.5 % | — |
-| `F1.selector_compilation_instructions` | F1 | B4 | `per_run` | `counts_deep` | no cap (ratchet) | 118302 | 0.5 % | — |
-| `F1.generic_set_instructions` | F1 | B4 | `per_run` | `counts_deep` | no cap (ratchet) | 11088372 | 0.5 % | — |
-| `C2.closed_root_commands` | C2 | B2 | `marginal_slope` | `counts_fast` | ≤ 3 | not run yet (#726) | 0 | — |
-| `C2.live_view_commands` | C2 | B2 | `marginal_slope` | `counts_fast` | no cap (ratchet) | not run yet (#1683) | 0 | — |
-| `E1.handled_page_wire_share` | E1 | B1 | `marginal_slope` | `counts_deep` | no cap (the owner reads it) | 11.524 | 0.5 % | — |
-| `C5.cache_lookups` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | not run yet (#796) | 0 | — |
-| `C5.cache_file_opens` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | not run yet (#796) | 0 | — |
-| `C5.cache_body_writes` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | not run yet (#796) | 0 | — |
-| `C5.body_reads` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | not run yet (#1291) | 0 | — |
-| `C5.charset_refetches` | C5 | B2 | `marginal_slope` | `counts_fast` | ≤ 1 | not run yet (#1783) | 0 | — |
-| `C5.pauses_at_defaults` | C5 | B2 | `marginal_slope` | `counts_fast` | no cap: a Filter list is a rule, and this path's contract counts per paused request | not run yet (#1895); read in the code, not run: 1 per request and 1 more per document | 0 | — |
-| `C7.hop_pages_opened` | C7 | B2 | `marginal_slope` | `counts_fast` | set by the rule of where `auto` sends its HTTP from | not run yet (#2294); read in the code, not run: 1 | 0 | — |
-| `C7.hop_commands` | C7 | B2 | `marginal_slope` | `counts_fast` | set by the same rule | not run yet (#2294); read in the code, not run: 19 with a window, 20 headless (+2 from `stop_subresources` before `Target.closeTarget`, #1636) | 0 | — |
-| `C7.hop_pauses` | C7 | B2 | `marginal_slope` | `counts_fast` | set by the same rule | not run yet (#2294); read in the code, not run: 2 | 0 | — |
-| `E4.cpu_stat_opens` | E4 | B3 | `marginal_slope` | `counts_fast` | ≤ 1 | not run yet (#1306) | 0 | — |
-| `F2.effect_syncs` | F2 | B1 | `marginal_slope` | `counts_fast` | 1 | not run yet (#1550) | 0 | — |
-| `F5.messages_no_hook` | F5 | B1 | `marginal_slope` | `counts_fast` | 0 | not run yet (#1481) | 0 | — |
-| `F5.calls` | F5 | B1 | `marginal_slope` | `counts_fast` | 1 each | not run yet (#1481) | 0 | — |
-| `F5.builds` | F5 | B1 | `marginal_slope` | `counts_fast` | 0 | not run yet (#1481) | 0 | — |
-| `F6.opens` | F6 | B1 | `marginal_slope` | `counts_fast` | 0 | not run yet (#1121) | 0 | — |
-| `F6.transactions` | F6 | B1 | `marginal_slope` | `counts_fast` | 1 | not run yet (#1121) | 0 | — |
-| `F6.writer_reads` | F6 | B1 | `marginal_slope` | `counts_fast` | 0 | not run yet (#1121) | 0 | — |
-| `C6.file_opens` | C6 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `C6.compilations` | C6 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `C6.spawns` | C6 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `C6.acknowledgements` | C6 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | 0 | — |
-| `C6.seals` | C6 | B2 | `marginal_slope` | `counts_fast` | 1 | not run yet (#1646) | 0 | — |
-| `drift.reference` | meta | perf | `marginal_slope` | `perf` | ≤ 1.10 (#1577's tuned build, then each release tag), or a figure's `[[accepted]]` value in `ci/perf-reference.toml` (ADR 0140's note of 2026-11-13) | pinned at `5d900125e`, #1577's tuned build (`ci/perf-reference.toml`, #2281); first compared on #2281's full gate | 0 | X40 |
-| `frontier.heap_per_url` | meta | perf | `marginal_slope` | `perf` | ≤ 8 (ADR 0134) | 5.24 (#2169, with the batch's visits memory holds until they are written; 4.14 without memory) | 0 | — |
-| `frontier.heap_growth_per_url` | meta | perf | `marginal_slope` | `perf` | ≤ 8 (ADR 0142) | 0.02 (#2169) | 0 | — |
-| `frontier.heap_before_spill` | meta | perf | `marginal_slope` | `perf` | ≤ 95 (ADR 0142) | 85.89 (#2169) | 0 | — |
-| `run_state.heap_past_spill` | meta | perf | `marginal_slope` | `perf` | ≤ 110 (ADR 0142: the budget + 10 %) | 101.49 (#2169) | 0 | — |
-| `frontier.admission_ns_per_url` | meta | perf | `marginal_slope` | `perf` | none until the owner sets one (#2318) | Foxhound 22,649 and 10,377 at 1,000,000 (peak 84.08 MiB, held 64.27 MiB, 1,584,897 spilled lookups), 23,109 and 8,062 at 10,000,000 (peak 94.52 MiB, held 64.45 MiB, 37,607,515); Spider `disk` on 132,088 and 123,417, then 134,742 and 132,837 (peak 37.67 MiB); `disk` off 501 and 476, then 762 and 737 (peak 672.08 MiB); one run per cell, 1-minute load 3 to 45 on the gate host | 0 | — |
-| `coverage.project` | meta | perf | `marginal_slope` | `perf` | none: a ratchet (ADR 0072) | 88.61 % | 0.5 % | — |
+| Row | Path | Family | Scaling | Runs at | Contract | Today | Direction | Tolerance | Exception |
+|---|---|---|---|---|---|---|---|---|---|
+| `F1.selector_compilations.startup` | F1 | B1 | `per_engine` | `counts_fast` | ≤ 1 per engine (handler/XPath first-use compile) | 1 | must not grow | 0 | — |
+| `F1.plugin_serializations` | F1 | B1 | `marginal_slope` | `counts_fast` | ≤ 1 | 0 | must not grow | 0 | — |
+| `F1.plugin_answer_parses` | F1 | B1 | `marginal_slope` | `counts_fast` | ≤ 1 | 0 | must not grow | 0 | — |
+| `F1.tree_copies` | F1 | B1, B4 | `marginal_slope` | `counts_fast` | ≤ 1 (2 in B4's `single_attempt` cell, whose one main-content attempt reads the cleaned tree in place; the owner, 2026-11-16, #2639's option A) | B1 1, B4 1, B4 single_attempt 2 | must not grow | 0 | — |
+| `F1.share_readability_runs` | F1 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F1.block_classifications` | F1 | B1 | `marginal_slope` | `counts_fast` | ≤ 1 | 1 | must not grow | 0 | — |
+| `F1.analysis_handoffs` | F1 | B1, B4 | `marginal_slope` | `counts_fast` | at most 1, and 0 when no reader needs a tree (#2189) | 1 | must not grow | 0 | — |
+| `F2.transactions.run` | F2 | B1 | `per_run` | `counts_fast` | ≤ 6 per Run | 4 | must not grow | 0 | — |
+| `F2.syncs.run` | F2 | B1 | `per_run` | `counts_fast` | ≤ 18 per Run | 18 | must not grow | 0 | — |
+| `F2.page_waits` | F2 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F2.page_waits.full` | F2 | B1 | `marginal_slope` | `counts_fast` | ≤ 2 | 1 | must not grow | 0 | — |
+| `F2.batches` | F2 | B1 | `per_run` | `counts_fast` | ≤ 2 | 2 | must not grow | 0 | — |
+| `F2.evidence_reads` | F2 | B1 | `marginal_slope` | `counts_fast` | no cap (ratchet) | 0.429 | must not grow | 0 | — |
+| `F2.admission_evidence` | F2 | B1 | `marginal_slope` | `counts_fast` | no cap (ratchet) | 0.924 | must not grow | 0 | — |
+| `F2.page_learning` | F2 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F2.learning_off_evidence` | F2 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F2.configuration_reads.engine` | F2 | B1 | `per_engine` | `counts_fast` | 1 per engine | 1 | must not grow | 0 | — |
+| `F3.invariant_reads.hop` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F3.invariant_reads.sitemap` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F3.compilations.hop` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F3.compilations.sitemap` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F3.compilations.payload` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F3.prepares.hop` | F3 | B1 | `marginal_slope` | `counts_deep` | 0 | 0 | must not grow | 0 | — |
+| `F3.prepares.sitemap` | F3 | B1 | `marginal_slope` | `counts_deep` | 0 | 0 | must not grow | 0 | — |
+| `F3.transactions.hop` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F3.transactions.sitemap` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F3.payload_serializations` | F3 | B1 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `F3.validations` | F3 | B1 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `F3.actor_round_trips` | F3 | B1 | `marginal_slope` | `counts_fast` | ≤ 1 | 1 | must not grow | 0 | — |
+| `F3.second_copy_round_trips` | F3 | B1 | `marginal_slope` | `counts_fast` | ≤ 1 | 1 | must not grow | 0 | — |
+| `F3.politeness_read_round_trips` | F3 | B1 | `marginal_slope` | `counts_fast` | ≤ 2 | 2 | must not grow | 0 | — |
+| `F3.hop_round_trips` | F3 | B1 | `marginal_slope` | `counts_fast` | ≤ 1 | 1 | must not grow | 0 | — |
+| `F3.hop_round_trips.end` | F3 | B1 | `marginal_slope` | `counts_fast` | ≤ 1 | 1 | must not grow | 0 | — |
+| `F3.in_flight_serializations` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F3.lease_reads.spilled` | F3 | B1 | `marginal_slope` | `counts_fast` | ≤ 1 | 0.353 | must not grow | 0 | — |
+| `F3.revisits_due_window_reads` | F3 | B1 | `marginal_slope` | `counts_fast` | ≤ 1 | 1 | must not grow | 0 | — |
+| `F3.counted_work_constructions` | F3 | B1 | `marginal_slope` | `counts_deep` | 0 | 0 | must not grow | 0 | — |
+| `F4.serializations` | F4 | B1 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `F4.deep_copies` | F4 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F4.constant_lookups` | F4 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `C1.log_sends_off` | C1 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `C1.event_visits` | C1 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `C1.pending_orphans` | C1 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `C1.event_decodes` | C1 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `C1.decodes` | C1 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `C1.page_events_no_listener` | C1 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `C2.document_worlds` | C2 | B2 | `marginal_slope` | `counts_fast` | ≤ 1 | 0 | must not grow | 0 | — |
+| `C2.serialization_commands` | C2 | B2 | `marginal_slope` | `counts_fast` | 2 | 2 | must not grow | 0 | — |
+| `C2.owner_round_trips` | C2 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `C3.commands` | C3 | B2 | `marginal_slope` | `counts_fast` | no cap yet (ADR 0140, open question 2) | click 5, fill 2, press 4; a scroll collection's scroll, human-like input and typing not run yet (#807, #1018, #1022) | must not grow | 0 | — |
+| `C3.owner_round_trips` | C3 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `C4.provenance_entries` | C4 | B2 | `marginal_slope` | `counts_fast` | 1 | 1.334 | must not grow | 0 | X12 |
+| `C5.fetch_messages_no_rule` | C5 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `C5.spawns` | C5 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `C5.matches` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | 0.667 | must not grow | 0 | — |
+| `C5.entries` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `C7.pool_walks` | C7 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `C7.opening_commands` | C7 | B2 | `marginal_slope` | `counts_fast` | no cap (ratchet) | 13 | must not grow | 0 | — |
+| `C7.page_tasks` | C7 | B2 | `marginal_slope` | `counts_fast` | no cap (ratchet) | 11 | must not grow | 0 | — |
+| `C7.relay_auth_pages` | C7 | B2 | `per_run` | `counts_fast` | ≤ 1 | 1 | must not grow | 0 | — |
+| `C7.cache_digests` | C7 | B2 | `per_run` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `E1.deep_copies` | E1 | B3 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `E1.decodes` | E1 | B3 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `E1.instructions` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the figure after #1577 (ADR 0134) | B3 14950.05, B3 default 15264.2, B3 log_off 15261.74; stdio cells; default and log_off parts temporary under X41 | must not grow | 0.5 % | X41 |
+| `E1.instructions_large` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the figure after #1577 (ADR 0134) | 1053425.29 | must not grow | 0.5 % | — |
+| `E1.allocations` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the figure after #1577 (ADR 0134) | 9.47 | must not grow | 0.5 % | — |
+| `E1.allocations_large` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the figure after #1577 (ADR 0134) | 25.13 | must not grow | 0.5 % | — |
+| `E1.bytes_allocated` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the figure after #1577 (ADR 0134) | B3 2092.41, B3 default 2189.88, B3 log_off 2189.88; stdio cells; default and log_off parts temporary under X41 | must not grow | 0.5 % | X41 |
+| `E1.bytes_allocated_large` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the figure after #1577 (ADR 0134) | 449037.13 | must not grow | 0.5 % | — |
+| `E1.instructions.websocket` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the WebSocket figure (#3629, ADR 0134) | 24191.48 | must not grow | 0.5 % | — |
+| `E1.instructions_large.websocket` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the WebSocket figure (#3629, ADR 0134) | 1588903.04 | must not grow | 0.5 % | — |
+| `E1.allocations.websocket` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the WebSocket figure (#3629, ADR 0134) | 11.34 | must not grow | 0.5 % | — |
+| `E1.allocations_large.websocket` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the WebSocket figure (#3629, ADR 0134) | 25.13 | must not grow | 0.5 % | — |
+| `E1.bytes_allocated.websocket` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the WebSocket figure (#3629, ADR 0134) | 2337.88 | must not grow | 0.5 % | — |
+| `E1.bytes_allocated_large.websocket` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the WebSocket figure (#3629, ADR 0134) | 449037.13 | must not grow | 0.5 % | — |
+| `E2.prepares` | E2 | B3 | `marginal_slope` | `counts_deep` | 0 | 0 | must not grow | 0 | — |
+| `E2.prunes` | E2 | B3 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `E2.transactions` | E2 | B3 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `E2.syncs` | E2 | B3 | `marginal_slope` | `counts_fast` | no cap (ratchet) | 2.1 | must not grow | 0 | — |
+| `E2.log_opens` | E2 | B3 | `per_run` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `E2.log_transactions` | E2 | B3 | `per_run` | `counts_fast` | ≤ 2 | 2 | must not grow | 0 | — |
+| `E2.log_prepares` | E2 | B3 | `per_run` | `counts_deep` | no cap (ratchet) | 21 | must not grow | 0 | — |
+| `E3.slice_transactions` | E3 | B3 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `E3.prepares` | E3 | B3 | `marginal_slope` | `counts_deep` | 0 | 0 | must not grow | 0 | — |
+| `E4.meminfo_opens` | E4 | B3 | `marginal_slope` | `counts_fast` | ≤ 1 | 1 | must not grow | 0 | — |
+| `E4.process_reads` | E4 | B3 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `E5.spawns` | E5 | B1, B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `E5.run_file_opens` | E5 | B1, B2 | `per_run` | `counts_fast` | ≤ 4 | 2 | must not grow | 0 | — |
+| `E5.run_spawns` | E5 | B1, B2 | `per_run` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `E5.formatting_off` | E5 | B1, B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `E6.undelegated_transactions` | E6 | B1 | `marginal_slope` | `counts_fast` | ≤ 3 per attempt beside a Run's own and its origins' transactions (`E6.run_transactions` ≤ 3 per Run, `E6.origin_transactions` ≤ 3 per origin): ADR 0140's cap of 3 transactions on the file per attempt (owner, 2026-11-17 and 2026-11-29) | 3 | must not grow | 0 | — |
+| `E6.delegations` | E6 | B1 | `per_run` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `E6.delegation_transactions` | E6 | B1 | `marginal_slope` | `counts_fast` | ≤ 1 | 1 | must not grow | 0 | — |
+| `E6.run_transactions` | E6 | B1 | `per_run` | `counts_fast` | ≤ 4, approved by the owner on 2026-11-22 (#1899's pull request): the file's open (2), the stop's withdrawal of the Run's waiters and its idle Delegation given back, 3 at `politeness.delegation: false`, which takes none | 4 | must not grow | 0 | — |
+| `E6.origin_transactions` | E6 | B1 | `per_origin` | `counts_fast` | ≤ 3, approved by the owner on 2026-11-22 (#1899's pull request): the copy read and, once fetched, written (2, `two_origins` 4 over its 2 origins), and at `politeness.delegation: false` the Crawl-delay read outside a Delegation, whether or not it changed the row (3) | 3 | must not grow | 0 | — |
+| `E6.shared_transactions` | E6 | B1 | `marginal_slope` | `counts_fast` | ≤ 3: ADR 0140's one cap of 3 transactions on the file per attempt (owner, 2026-11-17), which replaced ADR 0142's at most 2 on a key engines share | 2.924 | must not grow | 0 | — |
+| `E6.script_sends` | E6 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `E6.robots_parses` | E6 | B1 | `per_origin` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `E6.robots_reads` | E6 | B1 | `per_origin` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `E6.off_work` | E6 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `E6.private_transactions` | E6 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F1.bytes_allocated` | F1 | perf | `marginal_slope` | `perf` | ≤ 2 (ADR 0134) | 234.45 | must not grow | 0 | X3 |
+| `F1.analysis_handoffs.handler` | F1 | B1 | `marginal_slope` | `counts_fast` | one per read of the kept tree | 2 | must not grow | 0 | — |
+| `F1.host_cache_entries` | F1 | B4 | `per_run` | `counts_fast` | ≤ 1,024 (`filter_lists.host_cache`) | 1024 | must not grow | 0 | — |
+| `F1.host_cache_bytes` | F1 | B4 | `per_run` | `counts_fast` | reported, then a ceiling from spec #2164's measured figure | 705536 (689 KiB at 1,024 hosts, under 16 MiB, so the default bound stays 1,024) | must not grow | 0 | — |
+| `F1.clean_up_instructions` | F1 | B4 | `marginal_slope` | `counts_deep` | at most 40 % of spec #2164's base, which is this row's first figure (#2191) | 887064.563 | must not grow | 0.5 % | — |
+| `F1.selector_compilation_instructions` | F1 | B4 | `per_run` | `counts_deep` | no cap (ratchet) | 118302 | must not grow | 0.5 % | — |
+| `F1.generic_set_instructions` | F1 | B4 | `per_run` | `counts_deep` | no cap (ratchet) | 11088372 | must not grow | 0.5 % | — |
+| `C2.closed_root_commands` | C2 | B2 | `marginal_slope` | `counts_fast` | ≤ 3 | not run yet (#726) | must not grow | 0 | — |
+| `C2.live_view_commands` | C2 | B2 | `marginal_slope` | `counts_fast` | no cap (ratchet) | not run yet (#1683) | must not grow | 0 | — |
+| `E1.handled_page_wire_share` | E1 | B1 | `marginal_slope` | `counts_deep` | no cap (the owner reads it) | 11.524 | must not grow | 0.5 % | — |
+| `C5.cache_lookups` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | not run yet (#796) | must not grow | 0 | — |
+| `C5.cache_file_opens` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | not run yet (#796) | must not grow | 0 | — |
+| `C5.cache_body_writes` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | not run yet (#796) | must not grow | 0 | — |
+| `C5.body_reads` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | not run yet (#1291) | must not grow | 0 | — |
+| `C5.charset_refetches` | C5 | B2 | `marginal_slope` | `counts_fast` | ≤ 1 | not run yet (#1783) | must not grow | 0 | — |
+| `C5.pauses_at_defaults` | C5 | B2 | `marginal_slope` | `counts_fast` | no cap: a Filter list is a rule, and this path's contract counts per paused request | 1.167 | must not grow | 0 | — |
+| `C7.hop_pages_opened` | C7 | B2 | `marginal_slope` | `counts_fast` | set by the rule of where `auto` sends its HTTP from | 0 | must not grow | 0 | — |
+| `C7.hop_commands` | C7 | B2 | `marginal_slope` | `counts_fast` | set by the same rule | 4 | must not grow | 0 | — |
+| `C7.hop_pauses` | C7 | B2 | `marginal_slope` | `counts_fast` | set by the same rule | 2 | must not grow | 0 | — |
+| `E4.cpu_stat_opens` | E4 | B3 | `marginal_slope` | `counts_fast` | ≤ 1 | not run yet (#1306) | must not grow | 0 | — |
+| `F2.effect_syncs` | F2 | B1 | `marginal_slope` | `counts_fast` | 1 | not run yet (#1550) | must not grow | 0 | — |
+| `F5.messages_no_hook` | F5 | B1 | `marginal_slope` | `counts_fast` | 0 | not run yet (#1481) | must not grow | 0 | — |
+| `F5.calls` | F5 | B1 | `marginal_slope` | `counts_fast` | 1 each | not run yet (#1481) | must not grow | 0 | — |
+| `F5.builds` | F5 | B1 | `marginal_slope` | `counts_fast` | 0 | not run yet (#1481) | must not grow | 0 | — |
+| `F6.opens` | F6 | B1 | `marginal_slope` | `counts_fast` | 0 | not run yet (#1121) | must not grow | 0 | — |
+| `F6.transactions` | F6 | B1 | `marginal_slope` | `counts_fast` | 1 | not run yet (#1121) | must not grow | 0 | — |
+| `F6.writer_reads` | F6 | B1 | `marginal_slope` | `counts_fast` | 0 | not run yet (#1121) | must not grow | 0 | — |
+| `C6.file_opens` | C6 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `C6.compilations` | C6 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `C6.spawns` | C6 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `C6.acknowledgements` | C6 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `C6.seals` | C6 | B2 | `marginal_slope` | `counts_fast` | 1 | not run yet (#1646) | must not grow | 0 | — |
+| `drift.reference` | meta | perf | `marginal_slope` | `perf` | ≤ 1.10 (#1577's tuned build, then each release tag), or a figure's `[[accepted]]` value in `ci/perf-reference.toml` (ADR 0140's note of 2026-11-13) | pinned at `5d900125e`, #1577's tuned build (`ci/perf-reference.toml`, #2281); first compared on #2281's full gate | must not grow | 0 | X40 |
+| `frontier.heap_per_url` | meta | perf | `marginal_slope` | `perf` | ≤ 8 (ADR 0134) | 5.24 (#2169, with the batch's visits memory holds until they are written; 4.14 without memory) | must not grow | 0 | — |
+| `frontier.heap_growth_per_url` | meta | perf | `marginal_slope` | `perf` | ≤ 8 (ADR 0142) | 0.02 (#2169) | must not grow | 0 | — |
+| `frontier.heap_before_spill` | meta | perf | `marginal_slope` | `perf` | ≤ 95 (ADR 0142) | 85.89 (#2169) | must not grow | 0 | — |
+| `run_state.heap_past_spill` | meta | perf | `marginal_slope` | `perf` | ≤ 110 (ADR 0142: the budget + 10 %) | 101.49 (#2169) | must not grow | 0 | — |
+| `frontier.admission_ns_per_url` | meta | perf | `marginal_slope` | `perf` | none until the owner sets one (#2318) | Foxhound 22,649 and 10,377 at 1,000,000 (peak 84.08 MiB, held 64.27 MiB, 1,584,897 spilled lookups), 23,109 and 8,062 at 10,000,000 (peak 94.52 MiB, held 64.45 MiB, 37,607,515); Spider `disk` on 132,088 and 123,417, then 134,742 and 132,837 (peak 37.67 MiB); `disk` off 501 and 476, then 762 and 737 (peak 672.08 MiB); one run per cell, 1-minute load 3 to 45 on the gate host | must not grow | 0 | — |
+| `coverage.project` | meta | perf | `marginal_slope` | `perf` | none: a ratchet (ADR 0072) | 88.61 % | must not fall | 0.5 % | — |
 
 ### Exceptions
 
@@ -339,12 +343,8 @@ Dated gaps between today's code and ADR 0140 contracts. Each expires automatical
 | ID | Rule | Path | Reason | Owner | Expires | Removed by |
 |---|---|---|---|---|---|---|
 | X3 | `F1.bytes_allocated` | F1 | 234.45 bytes allocated per body byte against ADR 0134's 2 | Jean-Baptiste Manillier | 2027-01-30 | #2289 names its ticket or the reason it stays; if it stays, as X1 |
-| X11 | `C3.script_sends`, `C3.check_commands` | C3 | every check sends `check.js`'s 9,631 bytes (`goodfetch-page/src/guard.rs:205`) | Jean-Baptiste Manillier | 2027-01-30 | #1893 |
 | X12 | `C4.provenance_entries` | C4 | a Consent prompt's outcome writes a Provenance entry of its own beside the built-in detector's (`consent.rs:604`). `C4.detection_reads` left X12 with #3239 at its Contract (`≤ 2`, Today `2`: the Consent prompt runner's start per document and `recovery`'s one composed read) and `C4.compilations` left X12 with #3240 at its Contract (`0`, Today `0`: Page check URL matchers compile once when their Session opens) | Jean-Baptiste Manillier | 2027-01-30 | no ticket: `C4.detection_reads` (#3239) and `C4.compilations` (#3240) reached their Contracts; a Consent prompt's outcome entry (ADR 0048) stays beside the built-in detector's until the owner chooses a changed Contract at #1932 or at the notice 21 days before the date, as for X1 |
-| X18 | `C5.fetch_messages_no_rule` | C5 | every page pauses every request for the egress check, the domain policy and the relay's 407 (`goodfetch-page/src/interception.rs:576`, `:1084`); those are security guarantees of ADRs 0014 and 0017 until the relay enforces them | Jean-Baptiste Manillier | 2027-01-30 | #1895 |
 | X20 | ADR 0071's +5 % comparison and ADR 0134's ceilings | all | `GATING` is `Informational` (ADR 0134): a waiver, which ends at #1933's merge or on this date, whichever comes first (extended by the owner on 2026-11-10, grilling of G-09, Qc: #1577's pull request merged on 2026-11-07 and the ceilings wait for #1932) | Jean-Baptiste Manillier | 2027-01-30 | #1933 |
-| X33 | work no row counts yet | C3 | found by the audit #1884 (2026-11-03): the guard's world is cleared only after a failed command, so the first check in a new document fails and sends `check.js` again (C3-1, `goodfetch-page/src/driver.rs:1154`, `:1184`, `guard.rs:221`); each check of a wait makes an isolated world (C3-2, `driver.rs:1511` from `guard.rs:543`); a check that finds its target hidden copies every applied hiding rule and sends them all (C3-3, `hiding.rs:317`, `:434`); every page call copies its `OpenPage`, and each attempt and wait check copies the `PageDriver` (C3-4, `sessions.rs:924`, `driver.rs:1641`); a click sends `disarm.js`, a picked fill `set_value.js` and a press its own function's source beside `check.js` (C3-5, `guard.rs:379`, `:427`, `:370`) | Jean-Baptiste Manillier | 2027-01-30 | #1893 |
-| X35 | work no row counts yet | C5 | found by the audit #1884 (2026-11-03): a paused request, a paused response or a `Fetch.authRequired` whose verdict waits for the navigation gate or a Permit gets a task of its own, every other being answered by the Page's reader since #2269 (C5-1, `goodfetch-page/src/interception/pipeline.rs`'s `request_waits`, `response_waits`, `authentication_waits`); a route's settled request spawns a watcher (C5-2, `pipeline.rs:822`); every service worker request appends a Run-trace entry, allowed or not, its task gone since #2269 (C5-3, `pipeline.rs`'s `trace_service_worker`); a request's URL is parsed 3 to 4 times, the egress check's parse thrown away (C5-5, `interception/steps.rs:124`, `pipeline.rs:1032`, `:1086`, `interception.rs:226`); `proxy.bypass` is parsed again per hop and per document response (C5-6, `proxy/bypass.rs:15`); a route's `fetch` rebuilds the Run's response limits and encodes its body to Base64 twice (C5-7, `pipeline.rs:710`, `:752`, `:1820`); a request to a relay-terminated host sends one `Network.getCookies` more (C5-8, `pipeline.rs:1039`); a Borrowed browser, and a launched Session no egress relay is under (#2435), looks up each paused request's host with no reuse, a change ADR 0056's rebinding check governs (C5-9, `goodfetch-engine/src/http_client.rs`'s `lookup`; `goodfetch-page/src/sessions.rs`'s `open_in_interception`); a Filter-list block encodes its details twice for an error then dropped (C5-10, `pipeline.rs:1646`) | Jean-Baptiste Manillier | 2027-01-30 | #1895 |
 | X40 | `drift.reference` | F2 | two figures of `goodfetch-frontier`'s enqueue bench sit over 1.10 times the pinned reference `5d900125e`, measured on #3326's head `29485a1b6`: `frontier::enqueue/hundred_thousand_urls` 765474 global-maximum bytes (reference 659708) and 471291982 total bytes (391467115). The eight admission and staging figures measured with them came back within 1.10 on #3326's full gate of 2026-11-24, and their entries left. Each is held to its measured figure by an `[[accepted]]` entry in `ci/perf-reference.toml`; the coordinator's decision of 2026-11-23 under the register's rule of 2026-11-21 | Jean-Baptiste Manillier | 2027-01-30 | #3488 |
 | X41 | `E1.instructions`, `E1.bytes_allocated` | E1 | stdio cells `default` and `log_off` of B3 read over their limits under Callgrind/DHAT (`E1.instructions` 15264.2 / 15261.74 vs 14950.05; `E1.bytes_allocated` 2189.88 vs 2092.41); dedicated `E1.*.websocket` rows now hold WebSocket ceilings separately (#3629) | Jean-Baptiste Manillier | 2027-01-30 | #3628 |
 

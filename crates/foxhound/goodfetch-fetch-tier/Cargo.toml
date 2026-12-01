@@ -73,6 +73,11 @@ zstd.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "time", "net"] }
 goodfetch-dev-workspace-hack.workspace = true
 
+# The pending-bytes counter's loom tests (src/pending_bytes.rs), built only
+# by `just loom`, which sets `--cfg goodfetch_loom` (ADR 0060; spec #2194).
+[target.'cfg(goodfetch_loom)'.dev-dependencies]
+loom.workspace = true
+
 # ADR 0071: instruction counts under Callgrind, heap metrics under DHAT.
 [[bench]]
 name = "instructions"

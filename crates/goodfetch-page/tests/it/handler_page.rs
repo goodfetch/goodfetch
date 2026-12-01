@@ -226,7 +226,8 @@ impl Program {
     }
 
     /// Reads until the engine sent a request `method`, such as
-    /// `route.handle`, and answers the first one: the whole message.
+    /// `route.handle`, and removes and answers the first one: the whole
+    /// message, so a later call waits for the next request of that method.
     #[expect(
         clippy::disallowed_methods,
         reason = "a real browser answers in real time, so the wait's deadline is real time (ADR 0060)"
@@ -234,12 +235,10 @@ impl Program {
     pub(crate) async fn until_request(&mut self, method: &str) -> Value {
         let until = Instant::now() + SETTLE_DEADLINE;
         loop {
-            let asked = self
-                .events
-                .iter()
-                .find(|message| message["method"] == json!(method) && message.get("id").is_some());
-            if let Some(asked) = asked {
-                return asked.clone();
+            if let Some(index) = self.events.iter().position(|message| {
+                message["method"] == json!(method) && message.get("id").is_some()
+            }) {
+                return self.events.remove(index);
             }
             let read = self.read(until).await;
             assert!(

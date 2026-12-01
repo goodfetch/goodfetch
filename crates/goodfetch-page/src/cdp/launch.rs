@@ -36,8 +36,8 @@ use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::CallError;
 use goodfetch_engine::browser_cache::{
     BrowserCache, BrowserChoice, BrowserSource, BuildPlatform, CHROME_HEADLESS_SHELL,
-    CacheLocation, CacheMode, HeldArtifact, Pins, Platform, PlatformNotice, browser_source,
-    installed_browser,
+    CacheLocation, CacheMode, HeldArtifact, Pins, Platform, PlatformNotice, VerifyMode,
+    browser_source, installed_browser,
 };
 use goodfetch_engine::children::Children;
 use goodfetch_engine::clock::Clock;
@@ -54,7 +54,7 @@ use goodfetch_engine::settings::{Resolved, RunSettings, get_or_default};
 use goodfetch_engine::transport;
 use goodfetch_protocol::browser_cache::{
     BROWSER_EXECUTABLE_PATH, BROWSER_NOT_INSTALLED, BrowserNotInstalledDetails, MissingBrowser,
-    READ_ONLY,
+    READ_ONLY, VERIFY,
 };
 #[cfg(target_os = "linux")]
 use goodfetch_protocol::page::BROWSER_HEADLESS;
@@ -288,6 +288,22 @@ pub(crate) async fn is_installed(
     }
 }
 
+/// The [`BrowserCache`] configured for `on` in `home`, honoring
+/// `browser_cache.read_only` and `browser_cache.verify` and counting full
+/// content digests on `on`'s `CountedWork` (`C7.cache_digests`).
+fn browser_cache(on: &RunIdentity, home: &Home) -> BrowserCache {
+    let settings = on.settings().map(RunSettings::resolved);
+    let read_only = get_or_default(settings, &READ_ONLY);
+    let verify: &str = get_or_default(settings, &VERIFY);
+    BrowserCache::new(
+        &CacheLocation::new(home.root(), home.browsers_path().map(Path::to_path_buf)),
+        on.owner().blocking_threads(),
+    )
+    .in_mode(CacheMode::of(read_only))
+    .with_verify(VerifyMode::of(verify))
+    .with_work(on.metrics().counted_work().clone())
+}
+
 /// The browser's executable, the build it holds while it runs, and its
 /// kind, as `goodfetch.browser.running`'s `browser` label names it: the
 /// pinned release's headless shell under `browser.headless_shell`, which
@@ -340,12 +356,7 @@ async fn executable(
             } else {
                 (name, "chrome_for_testing")
             };
-            let read_only = get_or_default(on.settings().map(RunSettings::resolved), &READ_ONLY);
-            let cache = BrowserCache::new(
-                &CacheLocation::new(home.root(), home.browsers_path().map(Path::to_path_buf)),
-                on.owner().blocking_threads(),
-            )
-            .in_mode(CacheMode::of(read_only));
+            let cache = browser_cache(on, home);
             let pinned = pins.browser(name, platform).ok_or_else(|| {
                 CallError::new(
                     &BROWSER_NOT_INSTALLED,

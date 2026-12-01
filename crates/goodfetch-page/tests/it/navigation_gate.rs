@@ -1022,3 +1022,142 @@ fn a_prerendered_page_passes_wait_for_url_page_check_and_the_gate() {
         );
     });
 }
+
+/// Navigates `program.page` to `url`, waits for its `route.handle`, runs
+/// optional `(method, params)` against that `route_id` (falling through when
+/// `None`), replies `{}` to the handler, and returns the path the route saw
+/// alongside the `page.goto` answer.
+async fn routed_goto(
+    program: &mut Program,
+    url: &str,
+    action: Option<(&str, Value)>,
+) -> (Option<String>, Value) {
+    let page = program.page.clone();
+    let navigating = program
+        .request("page.goto", &json!({ "page_id": page, "url": url }))
+        .await;
+    let handle = program.until_request("route.handle").await;
+    let seen = handle["params"]["request"]["url"]
+        .as_str()
+        .and_then(path_of)
+        .map(str::to_owned);
+    if let Some((method, mut params)) = action {
+        params["route_id"] = handle["params"]["route_id"].clone();
+        let answered = program.call(method, &params).await;
+        assert!(answered.get("result").is_some(), "{method}: {answered}");
+    }
+    program.reply(&handle, json!({})).await;
+    (seen, program.answer(navigating).await)
+}
+
+/// Step 6 (the page's navigation gate) runs after step 2 (routes) in the
+/// interception's written order (ADR 0085, #2373):
+///
+/// - A main-frame navigation a route rewrites is admitted by the gate for
+///   the rewritten URL, not the original.
+/// - A navigation the gate refuses—whether requested directly or rewritten
+///   by a route—is refused after the route ran and never reaches the site.
+/// - A route's `fulfill` ends at step 2 before step 6's gate is consulted.
+///
+/// Covers: story:5-42, operation:page.goto, operation:page.route, operation:route.continue, operation:route.fulfill, error:site_preferences_refused
+#[test]
+fn routes_run_before_the_navigation_gate() {
+    let gate = RecordingGate::new();
+    gate.refuse("/route-gate-refused", SitePreference::RobotsTxt);
+    gate.refuse("/route-gate-fulfilled", SitePreference::RobotsTxt);
+    with_handler_page(&gate, Map::new(), async |program| {
+        let page = program.page.clone();
+        for pattern in [
+            "**/route-rewrite-from",
+            "**/route-gate-refused",
+            "**/route-rewrite-to-refused",
+            "**/route-gate-fulfilled",
+        ] {
+            program
+                .request(
+                    "page.route",
+                    &json!({ "page_id": page, "url": { "kind": "glob", "pattern": pattern } }),
+                )
+                .await;
+        }
+
+        let rewrite_from = program.proving_ground.url(HISTORY, "/route-rewrite-from");
+        let rewrite_to = program.proving_ground.url(HISTORY, "/b");
+        let (seen_rewrite, answered_rewrite) = routed_goto(
+            program,
+            &rewrite_from,
+            Some(("route.continue", json!({ "url": rewrite_to }))),
+        )
+        .await;
+        let admitted_rewrite = admitted_since(&gate, 0);
+        let sent_rewrite = sent_since(&gate, 0);
+
+        let refused_url = program.proving_ground.url(HISTORY, "/route-gate-refused");
+        let (seen_direct_refused, answered_direct_refused) =
+            routed_goto(program, &refused_url, None).await;
+
+        let rewrite_to_refused = program
+            .proving_ground
+            .url(HISTORY, "/route-rewrite-to-refused");
+        let (seen_rewrite_refused, answered_rewrite_refused) = routed_goto(
+            program,
+            &rewrite_to_refused,
+            Some(("route.continue", json!({ "url": refused_url }))),
+        )
+        .await;
+
+        let fulfilled_url = program.proving_ground.url(HISTORY, "/route-gate-fulfilled");
+        let (seen_fulfilled, answered_fulfilled) = routed_goto(
+            program,
+            &fulfilled_url,
+            Some((
+                "route.fulfill",
+                json!({
+                    "status": 200,
+                    "content_type": "text/html",
+                    "body": "PHA+ZnVsZmlsbGVkPC9wPg==",
+                }),
+            )),
+        )
+        .await;
+
+        let expected_refusal = (
+            json!("site_preferences_refused"),
+            json!("robots_txt"),
+            Some("/route-gate-refused".to_owned()),
+        );
+        let gate_saw_fulfilled = gate
+            .admitted()
+            .iter()
+            .any(|nav| path_of(&nav.url) == Some("/route-gate-fulfilled"));
+
+        assert_eq!(seen_rewrite.as_deref(), Some("/route-rewrite-from"));
+        assert_eq!(answered_rewrite["result"]["response"]["status"], json!(200));
+        assert_eq!(
+            admitted_rewrite,
+            vec![("/b".to_owned(), NavigationKind::Document)]
+        );
+        assert!(sent_rewrite.iter().any(|p| p == "/b"));
+        assert!(!sent_rewrite.iter().any(|p| p == "/route-rewrite-from"));
+        assert!(program.requested(HISTORY, "/b"));
+        assert!(!program.requested(HISTORY, "/route-rewrite-from"));
+
+        assert_eq!(seen_direct_refused.as_deref(), Some("/route-gate-refused"));
+        assert_eq!(refusal(&answered_direct_refused), expected_refusal);
+        assert_eq!(
+            seen_rewrite_refused.as_deref(),
+            Some("/route-rewrite-to-refused")
+        );
+        assert_eq!(refusal(&answered_rewrite_refused), expected_refusal);
+        assert!(!program.requested(HISTORY, "/route-gate-refused"));
+        assert!(!program.requested(HISTORY, "/route-rewrite-to-refused"));
+
+        assert_eq!(seen_fulfilled.as_deref(), Some("/route-gate-fulfilled"));
+        assert_eq!(
+            answered_fulfilled["result"]["response"]["status"],
+            json!(200)
+        );
+        assert!(!gate_saw_fulfilled);
+        assert!(!program.requested(HISTORY, "/route-gate-fulfilled"));
+    });
+}

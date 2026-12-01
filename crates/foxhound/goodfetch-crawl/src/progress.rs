@@ -34,13 +34,12 @@ use goodfetch_protocol::catalog::Setting;
 use goodfetch_protocol::foxhound::crawl::{
     CRAWL_ANALYSIS_MAX_PENDING_BYTES, CRAWL_HANDLER_CONCURRENCY,
 };
-use goodfetch_protocol::foxhound::outcomes::OutcomeKind;
 use goodfetch_protocol::foxhound::progress::{
     ANALYSIS_PENDING_BYTES, BACKOFF, CrawlConcurrency, DOMAIN_CONCURRENCY, DOMAIN_DELAY, GOVERNOR,
     HANDLER_CONCURRENCY, HELD_DOMAINS, HeldDomain, InFlightPhase, InFlightRequest, POLITENESS_FILE,
     RATE_CAP, RequestProgress, SESSION, WaitGroup,
 };
-use goodfetch_protocol::foxhound::report::{CountOf, SitemapReport, SourceReport};
+use goodfetch_protocol::foxhound::report::{SitemapReport, SourceReport};
 use goodfetch_protocol::foxhound::settings::{
     POLITENESS_BACKOFF_MAX, POLITENESS_DOMAIN_CONCURRENCY, POLITENESS_DOMAIN_DELAY,
     POLITENESS_RETRY_AFTER_MAX,
@@ -664,19 +663,6 @@ fn put(
     }
 }
 
-/// The requests of `kind` that `counted` counts ended: how many, and how
-/// many under each skip reason, Error code or Block cause.
-fn ended_as(counted: &Tally, kind: &OutcomeKind) -> (u64, Vec<CountOf>) {
-    let by: Vec<CountOf> = counted
-        .ended(kind)
-        .map(|(name, count)| CountOf {
-            name: name.to_owned(),
-            count,
-        })
-        .collect();
-    (by.iter().map(|of| of.count).sum(), by)
-}
-
 impl CrawlProgress {
     /// Fills a live crawl's part of `progress` from `part`, the requests
     /// in flight and the counts of its Run state at one change, with no
@@ -686,34 +672,8 @@ impl CrawlProgress {
             return false;
         };
         let (in_flight, listed) = part.listed(|_| true);
-        let (succeeded, _) = ended_as(counted, &OutcomeKind::Succeeded);
-        let (failed, by_error_code) = ended_as(counted, &OutcomeKind::Failed);
-        let (skipped, by_skip_reason) = ended_as(counted, &OutcomeKind::Skipped);
-        let (blocked, by_block_cause) = ended_as(counted, &OutcomeKind::Blocked);
-        let (unchanged, _) = ended_as(counted, &OutcomeKind::Unchanged);
-        let (gone, _) = ended_as(counted, &OutcomeKind::Gone);
-        let requests = RequestProgress {
-            pending: counted.pending(in_flight.len()),
-            fetching: 0,
-            handling: 0,
-            in_human_pause: 0,
-            succeeded,
-            failed,
-            skipped,
-            blocked,
-            unchanged,
-            gone,
-            by_skip_reason,
-            by_error_code,
-            by_block_cause,
-        };
-        put(
-            progress,
-            (&in_flight, listed),
-            requests,
-            counted.sitemaps(),
-            &counted.sources_snapshot(),
-        );
+        let (requests, sitemaps, sources) = counted.progress_snapshot(in_flight.len());
+        put(progress, (&in_flight, listed), requests, sitemaps, sources);
         true
     }
 }

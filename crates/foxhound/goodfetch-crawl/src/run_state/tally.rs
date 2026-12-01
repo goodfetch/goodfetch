@@ -18,7 +18,8 @@ use std::sync::Arc;
 
 use goodfetch_frontier::{sitemap, syndication};
 use goodfetch_protocol::foxhound::outcomes::OutcomeKind;
-use goodfetch_protocol::foxhound::report::{SitemapReport, SourceReport};
+use goodfetch_protocol::foxhound::progress::RequestProgress;
+use goodfetch_protocol::foxhound::report::{CountOf, SitemapReport, SourceReport};
 use rusqlite::Connection;
 
 use crate::work_items::{self, Changed, CountedAs};
@@ -125,7 +126,7 @@ impl Tally {
     /// The ended requests of `kind`, by what each counts under, in the
     /// order of those names, with how many there are of each: those that
     /// count at least one.
-    pub(crate) fn ended(&self, kind: &OutcomeKind) -> impl Iterator<Item = (&str, u64)> {
+    pub(super) fn ended(&self, kind: &OutcomeKind) -> impl Iterator<Item = (&str, u64)> {
         self.ended
             .get(kind)
             .into_iter()
@@ -136,14 +137,49 @@ impl Tally {
             })
     }
 
-    /// Each sitemap seed's report, in the order the seeds were given.
-    pub(crate) fn sitemaps(&self) -> &[SitemapReport] {
-        &self.sitemaps
+    /// The requests of `kind` this tally counts ended: how many, and how
+    /// many under each skip reason, Error code or Block cause.
+    fn ended_as(&self, kind: &OutcomeKind) -> (u64, Vec<CountOf>) {
+        let by: Vec<CountOf> = self
+            .ended(kind)
+            .map(|(name, count)| CountOf {
+                name: name.to_owned(),
+                count,
+            })
+            .collect();
+        (by.iter().map(|of| of.count).sum(), by)
     }
 
-    /// Each syndication source's report, in the order the sources were added.
-    pub(crate) fn sources_snapshot(&self) -> Vec<SourceReport> {
-        self.sources.to_vec()
+    /// Projects this tally into the live crawl progress counts and its
+    /// sitemap and syndication reports for `in_flight` leased requests,
+    /// leaving `fetching`, `handling` and `in_human_pause` at zero for the
+    /// caller to fill from its live in-flight list.
+    pub(crate) fn progress_snapshot(
+        &self,
+        in_flight: usize,
+    ) -> (RequestProgress, &[SitemapReport], &[SourceReport]) {
+        let (succeeded, _) = self.ended_as(&OutcomeKind::Succeeded);
+        let (failed, by_error_code) = self.ended_as(&OutcomeKind::Failed);
+        let (skipped, by_skip_reason) = self.ended_as(&OutcomeKind::Skipped);
+        let (blocked, by_block_cause) = self.ended_as(&OutcomeKind::Blocked);
+        let (unchanged, _) = self.ended_as(&OutcomeKind::Unchanged);
+        let (gone, _) = self.ended_as(&OutcomeKind::Gone);
+        let requests = RequestProgress {
+            pending: self.pending(in_flight),
+            fetching: 0,
+            handling: 0,
+            in_human_pause: 0,
+            succeeded,
+            failed,
+            skipped,
+            blocked,
+            unchanged,
+            gone,
+            by_skip_reason,
+            by_error_code,
+            by_block_cause,
+        };
+        (requests, &self.sitemaps, &self.sources)
     }
 }
 

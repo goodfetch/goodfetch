@@ -37,6 +37,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use encoding_rs::Encoding;
+use goodfetch_encoding::{Kind, content_type};
 use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
@@ -50,6 +51,9 @@ use goodfetch_frontier::backoff_classes::Met;
 use goodfetch_protocol::connection::WaitedFor;
 use goodfetch_protocol::dns::IpFamily;
 use goodfetch_protocol::foxhound::fetch::FetchTier;
+use goodfetch_protocol::page::proxy::{
+    PROXY_AUTH_FAILED, PROXY_UNAVAILABLE, ProxyAuthFailedDetails, ProxyUnavailableDetails,
+};
 use goodfetch_protocol::page::{
     NAVIGATION_FAILED, NavigationFailedDetails, RESPONSE_TRUNCATED, ResponseTruncatedDetails,
 };
@@ -57,20 +61,15 @@ use goodfetch_protocol::settings::{TIMEOUT_FIRST_BYTE, TIMEOUT_NAVIGATION};
 use goodfetch_protocol::tls::CertificateFailure;
 use url::Url;
 
-use crate::charset::Streamed;
-use crate::content_types::{Accepts, declared, typed};
+use crate::charset::{Stream, Streamed};
+use crate::content_types::{Accepts, declared, is_document, typed};
 use crate::decoding;
 use crate::headers::Headers;
 use crate::sniffing::MAX_BYTES_TO_SNIFF;
-use crate::untouched::{Passed, UntouchedReaders};
+use crate::untouched::{Passed, UntouchedPass, UntouchedReaders};
 
-mod failure;
-mod own_read;
 #[cfg(test)]
 mod tests;
-
-pub use failure::FetchFailure;
-use own_read::OwnRead;
 
 /// One hop of a fetch: one request as it leaves.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -976,4 +975,146 @@ fn truncated(url: &str, received: usize, expected: Option<u64>) -> CallError {
             expected,
         },
     )
+}
+
+/// A fetch that failed: the error its attempt ends with, written once
+/// here, and the transport's failure when one made it, which says what
+/// the hop met to whoever retries or paces on it, so no one reads the
+/// error's details back (ADR 0127).
+#[derive(Clone, Debug)]
+pub struct FetchFailure {
+    error: CallError,
+    transport: Option<TransportFailure>,
+}
+
+impl FetchFailure {
+    /// The failure of a hop to `url` that `transport` gave no whole answer
+    /// to, through `proxy` when its transport leaves through one.
+    #[must_use]
+    pub fn of(transport: TransportFailure, url: &str, proxy: Option<&Url>) -> Self {
+        Self {
+            error: transport.error_through(url, proxy),
+            transport: Some(transport),
+        }
+    }
+
+    /// The error the attempt ends with.
+    #[must_use]
+    pub fn error(&self) -> &CallError {
+        &self.error
+    }
+
+    /// The error the attempt ends with, the failure given up.
+    #[must_use]
+    pub fn into_error(self) -> CallError {
+        self.error
+    }
+
+    /// The transport's failure, when one made it: none for an answer the
+    /// crawl refuses, a deadline or a limit.
+    #[must_use]
+    pub fn transport(&self) -> Option<&TransportFailure> {
+        self.transport.as_ref()
+    }
+}
+
+impl From<CallError> for FetchFailure {
+    fn from(error: CallError) -> Self {
+        Self {
+            error,
+            transport: None,
+        }
+    }
+}
+
+impl TransportFailure {
+    /// [`TransportFailure::error`] for a hop that left through `proxy`: a
+    /// failure of the proxy's own ends the attempt with the proxy's Error
+    /// code, never `navigation_failed` (ADRs 0053 and 0017): a 407 with
+    /// `proxy_auth_failed`, not retryable, and a tunnel it refused or a
+    /// proxy that could not be reached with `proxy_unavailable`.
+    fn error_through(&self, url: &str, proxy: Option<&Url>) -> CallError {
+        let Some(proxy) = proxy else {
+            return self.error(url);
+        };
+        let server = format!(
+            "{}://{}{}",
+            proxy.scheme(),
+            proxy.host_str().unwrap_or_default(),
+            proxy
+                .port_or_known_default()
+                .map(|port| format!(":{port}"))
+                .unwrap_or_default()
+        );
+        match self {
+            Self::ProxyAuthenticationRequired => CallError::new(
+                &PROXY_AUTH_FAILED,
+                format!(
+                    "The proxy {server} answered `407 Proxy Authentication Required` to the fetch of {url}."
+                ),
+                &ProxyAuthFailedDetails {
+                    proxy: server,
+                    url: url.to_owned(),
+                    username: Some(proxy.username().to_owned()).filter(|name| !name.is_empty()),
+                },
+            ),
+            Self::TunnelRefused | Self::ProxyUnreachable => {
+                let error = self.network_error();
+                CallError::new(
+                    &PROXY_UNAVAILABLE,
+                    format!("The proxy {server} failed the fetch of {url}: {error}."),
+                    &ProxyUnavailableDetails {
+                        proxy: server,
+                        url: Some(url.to_owned()),
+                        error: Some(error.to_owned()),
+                    },
+                )
+            }
+            _ => self.error(url),
+        }
+    }
+}
+
+/// What reads a crawl request's own document as its decoded bytes arrive:
+/// its text, and the readers' pass over the text handed out (issue 2188).
+struct OwnRead {
+    stream: Stream,
+    /// Boxed: the read is held across the body's awaits, and each of the
+    /// futures above a fetch, some holding several, would carry the pass.
+    pass: Option<Box<UntouchedPass>>,
+}
+
+impl OwnRead {
+    /// The read of `own`, of the type its head `declared`: none when that
+    /// type is no HTML or XHTML.
+    fn of((own, declared): (OwnDocument<'_>, &str)) -> Option<Self> {
+        let (essence, charset) = content_type(declared);
+        is_document(&essence).then(|| Self {
+            stream: Stream::new(Kind::of(&essence), charset, own.encoding),
+            pass: own.readers.and_then(UntouchedReaders::pass).map(Box::new),
+        })
+    }
+
+    /// Reads `decoded`, the body decoded so far.
+    fn advance(&mut self, decoded: &[u8]) {
+        let Self { stream, pass } = self;
+        stream.advance(decoded, &mut |text| {
+            if let Some(pass) = pass.as_mut() {
+                pass.write(text);
+            }
+        });
+    }
+
+    /// The text of `body`, the whole body decoded, and what the pass read
+    /// of it; neither when the text is still to find.
+    fn finish(self, body: &Bytes) -> (Option<Streamed>, Option<Passed>) {
+        let Self { stream, mut pass } = self;
+        let text = stream.finish(body, &mut |text| {
+            if let Some(pass) = pass.as_mut() {
+                pass.write(text);
+            }
+        });
+        let passed = text.as_ref().and(pass).map(|pass| pass.end());
+        (text, passed)
+    }
 }

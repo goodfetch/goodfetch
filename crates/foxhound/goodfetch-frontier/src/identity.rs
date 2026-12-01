@@ -14,9 +14,10 @@
 
 use std::borrow::Cow;
 
+use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::egress::{Judgment, Policy, Request, RequestKind, judge};
 use goodfetch_engine::run_state::RunStateTables;
-use goodfetch_protocol::foxhound::frontier::HttpMethod;
+use goodfetch_protocol::foxhound::frontier::{HttpMethod, NotAddedReason};
 use goodfetch_protocol::foxhound::outcomes::SkipReason;
 use rusqlite::{Connection, OptionalExtension as _};
 use url::Url;
@@ -77,6 +78,38 @@ pub enum Hop {
 }
 
 impl Fixed {
+    /// Checks whether a learned rule refuses this request's keyed URL.
+    pub(crate) fn rule_refusal(
+        &self,
+        connection: &Connection,
+        learning: bool,
+        held: Option<&LearnedRules>,
+    ) -> rusqlite::Result<Option<(NotAddedReason, i64)>> {
+        rules::refuses(connection, &self.url, learning, held)
+    }
+
+    /// Teaches or defers admission evidence for this request's keyed URL.
+    pub(crate) fn teach_admitted(
+        &self,
+        connection: &Connection,
+        from: Option<&Url>,
+        writes: bool,
+        work: Option<&CountedWork>,
+        defer: Option<&dyn Fn(Url, Option<Url>)>,
+    ) -> rusqlite::Result<()> {
+        let from = from.map(keyed);
+        if let Some(enqueue) = defer {
+            if writes {
+                enqueue(self.url.clone(), from);
+            }
+            return Ok(());
+        }
+        if let Some(work) = work {
+            work.count(Row::PageLearning);
+        }
+        rules::admitted(connection, &self.url, from.as_ref(), work)
+    }
+
     /// The learned identity of this request, with the rules that changed it,
     /// when the learned rules of the run file `connection` holds, or
     /// memory's, `held`, change it.

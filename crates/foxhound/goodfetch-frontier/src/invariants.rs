@@ -257,8 +257,8 @@ impl Invariants {
         fixed.identities(connection, self.bounds.learning, holding.as_deref())
     }
 
-    /// Checks whether a learned rule refuses `key_url`, recording the merge
-    /// against `url` when it does.
+    /// Checks whether a learned rule refuses `fixed`'s keyed URL, recording the
+    /// merge against `url` when it does.
     ///
     /// # Errors
     ///
@@ -266,12 +266,12 @@ impl Invariants {
     pub(crate) fn rule_refuses(
         &self,
         connection: &Connection,
-        key_url: &Url,
+        fixed: &identity::Fixed,
         url: &str,
         holding: Option<&Holding<'_>>,
     ) -> rusqlite::Result<Option<NotAddedReason>> {
         let held = holding.and_then(Holding::rules);
-        let Some((reason, rule)) = rules::refuses(connection, key_url, self.bounds.learning, held)?
+        let Some((reason, rule)) = fixed.rule_refusal(connection, self.bounds.learning, held)?
         else {
             return Ok(None);
         };
@@ -517,23 +517,26 @@ impl Invariants {
     pub(crate) fn admission_evidence(
         &self,
         connection: &Connection,
-        (key, from): (&Url, Option<&Url>),
+        (fixed, from): (&identity::Fixed, Option<&Url>),
         writes: bool,
     ) -> rusqlite::Result<()> {
         if !self.bounds.learning {
             return Ok(());
         }
-        let from = from.map(identity::keyed);
-        if let Some(behind) = self.behind.get() {
-            if writes {
-                behind.admitted(key.clone(), from);
+        let enqueue = |url, from| {
+            if let Some(behind) = self.behind.get() {
+                behind.admitted(url, from);
             }
-            return Ok(());
-        }
-        if let Some(work) = self.work() {
-            work.count(Row::PageLearning);
-        }
-        rules::admitted(connection, key, from.as_ref(), self.work())
+        };
+        fixed.teach_admitted(
+            connection,
+            from,
+            writes,
+            self.work(),
+            self.behind
+                .get()
+                .map(|_| &enqueue as &dyn Fn(Url, Option<Url>)),
+        )
     }
 
     /// The visits the Run's writer has not committed, once the Run holds

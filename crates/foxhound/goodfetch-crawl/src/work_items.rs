@@ -1203,11 +1203,11 @@ fn write_outcome(write: &mut EndWrite<'_>, id: &str, ending: Ending) -> rusqlite
     // A sitemap's fetch is no crawl request: its sitemap's counts, or why
     // it could not be read, are its ending (ADR 0102).
     if sitemap::is_fetch(connection, id)? {
-        changed.fetches_ended += 1;
+        changed.record_fetch_ended();
         return sitemap::ended(connection, id, &ending);
     }
     if syndication::is_fetch(connection, id)? {
-        changed.fetches_ended += 1;
+        changed.record_fetch_ended();
         return syndication::ended(connection, id, &ending);
     }
     let (url, label, depth, attempts): (String, String, u32, u32) = connection
@@ -1247,7 +1247,7 @@ fn write_outcome(write: &mut EndWrite<'_>, id: &str, ending: Ending) -> rusqlite
     // The work item had no counted outcome: it was leased or pending, a
     // re-admission having taken its last one out of the counts.
     count(connection, &ending, 1)?;
-    changed.ended.push(counted_as(&ending));
+    changed.record_ended(&ending);
     let outcome = CrawlRequestOutcome {
         position,
         request: OutcomeRequest {
@@ -1340,6 +1340,49 @@ impl Changed {
         self.added += added;
         self.sitemap_seed |= sitemap_seed;
         self.syndication_seed |= syndication_seed;
+    }
+
+    /// Records one completed sitemap or syndication source fetch.
+    pub(super) fn record_fetch_ended(&mut self) {
+        self.fetches_ended += 1;
+    }
+
+    /// Records one ended crawl request under its outcome count key.
+    fn record_ended(&mut self, ending: &Ending) {
+        self.ended.push(counted_as(ending));
+    }
+
+    /// Records one previously ended crawl request moved back to pending.
+    fn record_reopened(&mut self, ending: &Ending) {
+        self.reopened.push(counted_as(ending));
+    }
+
+    /// Records one failed sitemap or syndication fetch moved back to pending.
+    fn record_fetch_reopened(&mut self) {
+        self.fetches_reopened += 1;
+    }
+
+    /// Applies every outcome count delta in this change through `on_outcome`
+    /// and returns the net delta to remaining work items plus any updated
+    /// sitemap and syndication reports.
+    pub(crate) fn apply_outcomes(
+        self,
+        mut on_outcome: impl FnMut(&CountedAs, i64),
+    ) -> (i64, Option<Vec<SitemapReport>>, Option<Vec<SourceReport>>) {
+        let signed = |count: u64| i64::try_from(count).unwrap_or(i64::MAX);
+        let ended_count = u64::try_from(self.ended.len()).unwrap_or(u64::MAX);
+        let reopened_count = u64::try_from(self.reopened.len()).unwrap_or(u64::MAX);
+        let left_delta =
+            signed(self.added) + signed(self.fetches_reopened) + signed(reopened_count)
+                - signed(self.fetches_ended)
+                - signed(ended_count);
+        for ended in &self.ended {
+            on_outcome(ended, 1);
+        }
+        for reopened in &self.reopened {
+            on_outcome(reopened, -1);
+        }
+        (left_delta, self.sitemaps, self.sources)
     }
 
     /// Counts what another job, or another part of the same one, `other`,
@@ -1518,7 +1561,7 @@ pub(crate) fn give_back(
             .prepare_cached("UPDATE work_items SET status = ?1 WHERE id = ?2")
             .and_then(|mut cached| cached.execute((PENDING, id)))?;
         count(connection, &outcome.ending, -1)?;
-        changed.reopened.push(counted_as(&outcome.ending));
+        changed.record_reopened(&outcome.ending);
         given.push(id.clone());
     }
     Ok(given)
@@ -1624,9 +1667,9 @@ pub(crate) fn readmit(
         match latest_outcome(connection, id)? {
             Some(outcome) => {
                 count(connection, &outcome.ending, -1)?;
-                changed.reopened.push(counted_as(&outcome.ending));
+                changed.record_reopened(&outcome.ending);
             }
-            None => changed.fetches_reopened += 1,
+            None => changed.record_fetch_reopened(),
         }
     }
     Ok(ids.into_iter().map(|(_, id)| id).collect())

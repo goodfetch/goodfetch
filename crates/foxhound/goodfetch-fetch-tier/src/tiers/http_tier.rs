@@ -41,11 +41,12 @@ use crate::cached;
 use crate::chain::Following;
 use crate::cookies::{Jars, WithJar};
 use crate::driver::{
-    FetchBounds, FetchFailure, FetchOptions, Fetched, Hop, Transport, fetch, fetch_with,
+    FetchBounds, FetchFailure, FetchOptions, Fetched, Hop, OwnDocument, Transport, fetch,
+    fetch_with,
 };
 use crate::gate::{Admitted, HandOver, Lease, RobotsTxtFetch};
 use crate::proxied::SessionProxies;
-use crate::redundant::Redundant;
+use crate::redundant::{OfRun, Redundant, Requester};
 use crate::sync::Mutex;
 use crate::transports::{
     AddressCheck, BridgeUpstream, BrowserFetch, LocalSource, Reqwest, TransportConfig,
@@ -681,14 +682,38 @@ impl HttpTier {
         }
     }
 
-    /// The fetch timeouts and body limits this tier waits and reads under.
-    pub(super) fn bounds(&self) -> &FetchBounds {
-        &self.bounds
+    /// Fetches a crawl request's lead hop through this Run's coalescing and
+    /// hedging layer under this tier's timeouts and body limits.
+    pub(super) fn fetch_lead_hop<'a>(
+        &'a self,
+        transport: &'a dyn Transport,
+        of_run: OfRun<'a>,
+        hop: (&'a Hop, Option<OwnDocument<'a>>),
+        requester: &'a Requester<'a>,
+    ) -> impl std::future::Future<Output = Result<Fetched, FetchFailure>> + 'a {
+        self.redundant
+            .fetch(transport, &self.bounds, of_run, hop, requester)
     }
 
-    /// This Run's coalescing and hedging layer.
-    pub(super) fn redundant(&self) -> &Redundant {
-        &self.redundant
+    /// Fetches a follow-up or secret-bearing hop for a crawl request's own
+    /// document under this tier's timeouts and body limits.
+    pub(super) fn fetch_own_hop<'a>(
+        &'a self,
+        transport: &'a dyn Transport,
+        hop: &'a Hop,
+        clock: &'a Clock,
+        own: OwnDocument<'a>,
+    ) -> impl std::future::Future<Output = Result<Fetched, FetchFailure>> + 'a {
+        fetch_with(
+            transport,
+            hop,
+            &self.bounds,
+            clock,
+            FetchOptions {
+                own: Some(own),
+                ..FetchOptions::default()
+            },
+        )
     }
 
     /// Builds the transport for a secret-bearing crawl hop: replays through

@@ -73,21 +73,13 @@ impl Tally {
     /// or failed fetch it made pending again came back, and the sitemap
     /// seeds' reports are those it read, when it changed them.
     pub(crate) fn change(&mut self, changed: Changed) {
-        let signed = |count: u64| i64::try_from(count).unwrap_or(i64::MAX);
-        self.left += signed(changed.added) + signed(changed.fetches_reopened)
-            - signed(changed.fetches_ended);
-        for ended in &changed.ended {
-            self.left -= 1;
-            self.count(ended, 1);
-        }
-        for reopened in &changed.reopened {
-            self.left += 1;
-            self.count(reopened, -1);
-        }
-        if let Some(sitemaps) = changed.sitemaps {
+        let (left_delta, sitemaps, sources) =
+            changed.apply_outcomes(|counted, by| self.count(counted, by));
+        self.left += left_delta;
+        if let Some(sitemaps) = sitemaps {
             self.sitemaps = sitemaps.into();
         }
-        if let Some(sources) = changed.sources {
+        if let Some(sources) = sources {
             self.sources = sources.into();
         }
     }

@@ -112,11 +112,6 @@ impl Fixed {
         &self.plain
     }
 
-    /// Its URL's key, as a URL.
-    pub(crate) fn url(&self) -> &Url {
-        &self.url
-    }
-
     /// The identity with the key of `merged`, its URL's key as the learned
     /// rules leave it, in place of its own; none for a declared key.
     pub(super) fn learned(&self, merged: &Url) -> Option<String> {

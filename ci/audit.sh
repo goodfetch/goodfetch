@@ -110,9 +110,9 @@ discover_competitor_targets() {
   local dir
   for dir in "$repository"/goodfetch-bench/competitors/*; do
     [[ -f "$dir/competitor.toml" ]] || continue
-    [[ -f "$dir/Cargo.toml" && -f "$dir/Cargo.lock" ]] && printf 'rust=%s\n' "$dir/Cargo.toml"
-    [[ -f "$dir/pnpm-lock.yaml" ]] && printf 'npm=%s\n' "$dir/pnpm-lock.yaml"
-    [[ -f "$dir/uv.lock" ]] && printf 'python=%s\n' "$dir/uv.lock"
+    if [[ -f "$dir/Cargo.toml" && -f "$dir/Cargo.lock" ]]; then printf 'rust=%s\n' "$dir/Cargo.toml"; fi
+    if [[ -f "$dir/pnpm-lock.yaml" ]]; then printf 'npm=%s\n' "$dir/pnpm-lock.yaml"; fi
+    if [[ -f "$dir/uv.lock" ]]; then printf 'python=%s\n' "$dir/uv.lock"; fi
   done
 }
 

@@ -673,9 +673,9 @@ fetch:
     cargo fetch --locked
     for d in goodfetch-bench/competitors/*; do \
       [[ -f "$d/competitor.toml" ]] || continue; \
-      [[ -f "$d/Cargo.toml" ]] && cargo fetch --locked --manifest-path "$d/Cargo.toml"; \
-      [[ -f "$d/pnpm-lock.yaml" ]] && pnpm install --frozen-lockfile --dir "$d"; \
-      [[ -f "$d/uv.lock" ]] && uv sync --frozen --directory "$d"; \
+      if [[ -f "$d/Cargo.toml" ]]; then cargo fetch --locked --manifest-path "$d/Cargo.toml"; fi; \
+      if [[ -f "$d/pnpm-lock.yaml" ]]; then pnpm install --frozen-lockfile --dir "$d"; fi; \
+      if [[ -f "$d/uv.lock" ]]; then uv sync --frozen --directory "$d"; fi; \
     done
     # The Rust advisories' proof (ci/proofs/run.sh) runs cargo-deny offline
     # over this fixture, which locks a crate no workspace takes.

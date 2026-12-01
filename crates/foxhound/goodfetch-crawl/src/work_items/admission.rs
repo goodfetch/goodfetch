@@ -141,6 +141,7 @@ fn from_sitemap<'a>(adding: sitemap::Adding<'a>, hints: &SitemapHintPolicy) -> A
 /// its fetch's outcome is the one write its read asks for (#2167); answers
 /// them keyed, in order, as they wait for their domains' queues, or `None`
 /// when its lease no longer held. What it did counts in `changed`.
+#[inline(never)]
 pub(crate) fn read_sitemap(
     connection: &Connection,
     invariants: &goodfetch_frontier::Invariants,

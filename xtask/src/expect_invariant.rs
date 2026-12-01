@@ -151,14 +151,57 @@ impl<'ast> Visit<'ast> for Checker<'_> {
             }) = &call.args[0]
             && !lit.value().starts_with(INVARIANT_PREFIX)
         {
-            let line = call.method.span().start().line;
-            self.findings.push(Finding::new(
-                "expect-invariant",
-                format!("{}:{line}", self.path),
-                "`.expect(\"...\")` in production code must start with `\"invariant: \"` (STYLE.md)",
-            ));
+            self.push_finding(call.method.span().start().line);
         }
         visit::visit_expr_method_call(self, call);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        self.scan_tokens(mac.tokens.clone());
+        visit::visit_macro(self, mac);
+    }
+}
+
+impl Checker<'_> {
+    fn push_finding(&mut self, line: usize) {
+        self.findings.push(Finding::new(
+            "expect-invariant",
+            format!("{}:{line}", self.path),
+            "`.expect(\"...\")` in production code must start with `\"invariant: \"` (STYLE.md)",
+        ));
+    }
+
+    fn scan_tokens(&mut self, tokens: proc_macro2::TokenStream) {
+        let mut iter = tokens.into_iter().peekable();
+        let mut prev_was_dot = false;
+        while let Some(tree) = iter.next() {
+            match tree {
+                proc_macro2::TokenTree::Group(group) => {
+                    self.scan_tokens(group.stream());
+                    prev_was_dot = false;
+                }
+                proc_macro2::TokenTree::Punct(punct)
+                    if punct.as_char() == '.' && punct.spacing() == proc_macro2::Spacing::Alone =>
+                {
+                    prev_was_dot = true;
+                }
+                proc_macro2::TokenTree::Ident(ident) => {
+                    if prev_was_dot
+                        && ident == "expect"
+                        && let Some(proc_macro2::TokenTree::Group(group)) = iter.peek()
+                        && group.delimiter() == proc_macro2::Delimiter::Parenthesis
+                        && let Ok(lit) = syn::parse2::<syn::LitStr>(group.stream())
+                        && !lit.value().starts_with(INVARIANT_PREFIX)
+                    {
+                        self.push_finding(ident.span().start().line);
+                    }
+                    prev_was_dot = false;
+                }
+                proc_macro2::TokenTree::Punct(_) | proc_macro2::TokenTree::Literal(_) => {
+                    prev_was_dot = false;
+                }
+            }
+        }
     }
 }
 
@@ -361,6 +404,25 @@ mod tests {
         check_file("crates/example/src/lib.rs", source, &mut findings).expect("parse fixture");
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].subject, "crates/example/src/lib.rs:5");
+    }
+
+    #[test]
+    fn expect_inside_macro_invocation_is_checked() {
+        let source = r#"
+            async fn f(a: Option<usize>, b: Option<usize>) {
+                tokio::select! {
+                    _ = async {} => {
+                        let _ = a.expect("invariant: ok");
+                        let _ = b.expect("missing");
+                    }
+                }
+            }
+        "#;
+        let mut findings = Vec::new();
+        check_file("crates/example/src/lib.rs", source, &mut findings).expect("parse fixture");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].kind, "expect-invariant");
+        assert_eq!(findings[0].subject, "crates/example/src/lib.rs:6");
     }
 
     #[test]

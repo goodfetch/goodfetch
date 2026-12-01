@@ -703,12 +703,10 @@ impl Layer {
             .or_else(|| self.collie_definitions.get(name))
     }
 
-    /// The definition of the type `name` from Collie's client package, else
-    /// this layer's own.
-    pub(super) fn definition_with_collie(&self, name: &str) -> Option<&Value> {
-        self.collie_definitions
-            .get(name)
-            .or_else(|| self.definitions.get(name))
+    /// The definition of the type `name` from Collie's client package, if it
+    /// defines one.
+    pub(super) fn collie_definition(&self, name: &str) -> Option<&Value> {
+        self.collie_definitions.get(name)
     }
 
     /// The catalog default of the setting `key`, if this layer defines one.

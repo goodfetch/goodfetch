@@ -162,7 +162,7 @@ pub(super) fn generate(layer: &Layer) -> Result<Generated> {
         let path = client_type.map_or_else(
             || {
                 let module = if layer
-                    .definition_with_collie(name)
+                    .collie_definition(name)
                     .and_then(OpenValues::of)
                     .is_some()
                 {

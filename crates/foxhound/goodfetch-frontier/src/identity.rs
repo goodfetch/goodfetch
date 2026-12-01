@@ -140,7 +140,7 @@ pub(crate) const VISITOR: &str = "SELECT crawl_request FROM visited WHERE identi
 
 /// The crawl request `identity` was admitted for, or reached by a
 /// redirect; `None` while the visited set lacks it.
-pub(super) fn visitor(connection: &Connection, identity: &str) -> rusqlite::Result<Option<String>> {
+fn visitor(connection: &Connection, identity: &str) -> rusqlite::Result<Option<String>> {
     connection
         .prepare_cached(VISITOR)?
         .query_row([identity], |row| row.get(0))
@@ -246,7 +246,7 @@ pub(crate) fn visit_all(
     Ok(())
 }
 
-pub(super) fn learn_identity(
+fn learn_identity(
     connection: &Connection,
     identity: &str,
     rule: i64,
@@ -470,7 +470,7 @@ impl<'a> VisitedStore<'a> {
     /// # Errors
     ///
     /// When the run file cannot be read.
-    pub fn redirect_hop(
+    pub(crate) fn redirect_hop(
         &self,
         scope: &Scope,
         policy: &Policy,
@@ -498,7 +498,7 @@ impl<'a> VisitedStore<'a> {
     /// # Errors
     ///
     /// When the run file cannot be read.
-    pub fn rewrite(
+    pub(crate) fn rewrite(
         &self,
         scope: &Scope,
         policy: &Policy,

@@ -397,7 +397,7 @@ proptest! {
                     ..
                 }
             );
-            prop_assert!(is_dup, "expected Duplicate after redirect_reached, got {:?}", direct_after);
+            prop_assert!(is_dup, "expected Duplicate after admit_reached, got {:?}", direct_after);
         }
     }
 

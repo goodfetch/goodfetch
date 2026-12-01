@@ -34,11 +34,20 @@ if [[ $requested == checkpoint ]]; then
   shift
   exec cargo run --quiet --bin xtask -- perf checkpoint "$@"
 fi
-counting=no recipe="just perf"
+counting=no all_targets=no recipe="just perf"
+forward_args=()
 if [[ $requested == --counted-rows ]]; then
   counting=yes recipe="just counted-rows"
+  forward_args=(--counted-rows)
+elif [[ $requested == --all ]]; then
+  all_targets=yes
+  base=${2:-}
+  forward_args=(--all)
+  [[ -z "$base" ]] || forward_args+=("$base")
+else
+  base=$requested
+  [[ -z "$base" ]] || forward_args=("$base")
 fi
-base=$requested
 change=(--local)
 if [[ $counting == yes ]]; then
   base=""
@@ -70,7 +79,7 @@ if [[ "$(uname -s)" != Linux ]]; then
     --volume goodfetch-perf-cargo:/usr/local/cargo/registry \
     --env GIT_CONFIG_COUNT=1 --env GIT_CONFIG_KEY_0=safe.directory --env GIT_CONFIG_VALUE_0='*' \
     ${GOODFETCH_PERF_PULL_REQUEST:+--env GOODFETCH_PERF_PULL_REQUEST} \
-    "$CI_IMAGE" ci/perf.sh ${requested:+"$requested"}
+    "$CI_IMAGE" ci/perf.sh ${forward_args[@]+"${forward_args[@]}"}
 fi
 
 # The rows of counted work (ADR 0140):
@@ -121,8 +130,13 @@ fi
 command -v valgrind >/dev/null 2>&1 || skip "$recipe" "Valgrind is not installed on this host"
 command -v gungraun-runner >/dev/null 2>&1 || skip "just perf" "gungraun-runner is not installed on this host"
 
-selection=$(cargo run --quiet --bin xtask -- affected "${change[@]}")
-targets=$(output_value bench-targets "$selection")
+if [[ $all_targets == yes ]]; then
+  targets=$(cargo metadata --format-version 1 --no-deps \
+    | jq -r '[.packages[] | .name as $p | .targets[] | select(.kind | index("bench")) | "\($p)/\(.name)"] | sort | join(",")')
+else
+  selection=$(cargo run --quiet --bin xtask -- affected "${change[@]}")
+  targets=$(output_value bench-targets "$selection")
+fi
 records_args=()
 if [[ -z "$requested" && -x "$root/ci/gate-records.sh" ]]; then
   records_dir=$("$root/ci/gate-records.sh" 2>/dev/null || true)

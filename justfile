@@ -1228,6 +1228,23 @@ flake-check runner test_id *args:
       --cargo-profile "{{ test_profile }}" \
       "$@"
 
+# Automated `T3` red-run triage (ADR 0064 & ADR 0135, spec #4188 / #4217):
+# runs 5 isolated replays of only `<test_id>`; if flaky, files/updates a
+# `flaky-test` issue for same-day `quarantine.toml` and skips bisect; if
+# deterministic, runs single-test `git bisect --first-parent` from the last
+# green `T3` commit to `HEAD` and emits a structured culprit report.
+[positional-arguments]
+t3-triage runner test_id *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    runner=$1
+    test_id=$2
+    shift 2
+    exec cargo run --quiet --bin xtask -- t3-triage \
+      --runner "$runner" \
+      --test "$test_id" \
+      "$@"
+
 # Produces (or appends with `--write`) a validated `quarantine.toml` entry
 # linked to an open `flaky-test` issue using captured flake evidence (#4204).
 [positional-arguments]
@@ -2370,14 +2387,36 @@ simulation:
       exit 0
     fi
     # Each seed runs once; a `for` loop with no `break` retries nothing
-    # (xtask no-retry).
+    # (xtask no-retry). In T3 (`GOODFETCH_SWARM_T3=1`), seeds rotate from a
+    # fresh base seed (printed for replay) with Swarm Testing active; T1/T2
+    # stay on fixed deterministic seeds 1..=16.
     red=()
-    for seed in $(seq 1 16); do
-      echo "The Simulation from seed $seed of 16:"
+    sim_filter='test(/^simulation::/)'
+    if [[ ${GOODFETCH_SWARM_T3:-0} == 1 ]]; then
+      sim_filter='test(/^simulation::.*fault_plans$/)'
+      if [[ -n ${GOODFETCH_SWARM_BASE_SEED:-} ]]; then
+        base_seed=$GOODFETCH_SWARM_BASE_SEED
+      else
+        raw_hex=$(od -An -tx1 -N7 /dev/urandom 2>/dev/null | tr -d '[:space:]' || printf '%x' "$(date +%s)")
+        base_seed=$((0x${raw_hex} & 0x1fffffffffffff))
+        ((base_seed > 0)) || base_seed=1
+      fi
+      echo "T3 Swarm DST mode: rotating 16 seeds starting at base_seed=$base_seed"
+      seeds=()
+      for offset in $(seq 0 15); do
+        seeds+=($((base_seed + offset)))
+      done
+    else
+      seeds=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
+    fi
+    idx=0
+    for seed in "${seeds[@]}"; do
+      idx=$((idx + 1))
+      echo "The Simulation from seed $seed ($idx of ${#seeds[@]}):"
       GOODFETCH_TEST_SEED="$seed" GOODFETCH_TEST_SUITE=pre-merge GOODFETCH_MODEL_TRACES="$traces" \
         RUSTFLAGS="${RUSTFLAGS:-} --cfg tokio_unstable" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/simulation" \
         cargo nextest run --locked "${packages[@]}" --test it --cargo-profile {{ test_profile }} \
-        -E 'test(/^simulation::/)' || red+=("$seed")
+        -E "$sim_filter" || red+=("$seed")
     done
     # Each trace is validated once, whatever the others' verdicts.
     unmatched=()
@@ -2752,6 +2791,16 @@ _quick-record by head base form status:
     cargo run --quiet --bin xtask -- gate quick record --records "$(ci/gate-records.sh)" --by {{ by }} \
       --head "{{ head }}" --base "{{ base }}" --form {{ form }} --status {{ status }} --now "$(date +%s)" \
       --environment "$variables" ${zizmor_token:+--zizmor-online}
+
+# Event-driven, zero-cron `T3` full-workspace safety net (ADR 0135, spec #4188
+# / #4213, D1): runs with `fail-fast = false`, fails closed under 65 GB free
+# disk or a held `quiet share` lock, and resets `N/10 merges since last green
+# T3` on green. `--mode quiet-window` (default) covers all suites plus
+# `counts --deep`, `xtask perf`, and isolated `Daemon soak`; `--mode
+# disjoint-cores` reserves 16 cores / 64 GiB RAM via `cgroup v2` for functional
+# suites and 32-target fuzzing.
+t3-run *args:
+    ci/t3-run.sh {{ args }}
 
 # The incremental gate's backstop (ADR 0135), started by hand on `main`'s
 # head, since no cron or timer runs tests (ADR 0135's note of 2026-11-26),

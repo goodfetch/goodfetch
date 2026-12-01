@@ -50,8 +50,133 @@
 # in.
 set -euo pipefail
 
+dry_run=false
+if [[ ${1:-} == --dry-run ]]; then
+  dry_run=true
+  shift
+fi
+if [[ ${GOODFETCH_FUZZ_DRY_RUN:-0} == 1 ]]; then
+  dry_run=true
+fi
+
+in_t3=false
+if [[ ${GOODFETCH_FUZZ_IN_T3:-0} == 1 ]]; then
+  in_t3=true
+fi
+
 ref=${1:-origin/main}
-logs=${GOODFETCH_FUZZ_LOG:-$HOME/fuzz-nightly}
+if [[ -n ${GOODFETCH_FUZZ_LOG:-} ]]; then
+  logs=$GOODFETCH_FUZZ_LOG
+elif $in_t3; then
+  common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || printf '%s\n' "$HOME")
+  logs="$common/goodfetch-fuzz-corpora"
+else
+  logs=$HOME/fuzz-nightly
+fi
+corpus_max_mb=${GOODFETCH_FUZZ_CORPUS_MAX_MB:-2048}
+cargo_home=${CARGO_HOME:-$HOME/.cargo}
+rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
+
+# Runs an untrusted fuzz build/target step with a minimal environment and
+# optional `goodfetch-fuzz` user isolation (`#2564`). Retires `nice 19` /
+# `ionice -c 3` when running inside a `T3` window (`GOODFETCH_FUZZ_IN_T3=1`).
+untrusted() {
+  local keep=() name names=(PATH LANG LC_ALL CARGO_BUILD_JOBS) lower=() as=()
+  if ! $in_t3; then
+    lower=(nice -n 19)
+    if command -v ionice >/dev/null; then lower+=(ionice -c 3); fi
+  fi
+  if [[ -n $fuzz_user ]]; then
+    as=(sudo -n -u "$fuzz_user" --)
+    keep=(USER="$fuzz_user" LOGNAME="$fuzz_user" TMPDIR="$night/tmp")
+  else
+    names+=(USER LOGNAME TMPDIR)
+  fi
+  for name in "${names[@]}"; do
+    [[ -z ${!name:-} ]] || keep+=("$name=${!name}")
+  done
+  ${as[@]+"${as[@]}"} env -i ${keep[@]+"${keep[@]}"} HOME="$night/home" CARGO_HOME="$cargo_home" \
+    RUSTUP_HOME="$rustup_home" ${lower[@]+"${lower[@]}"} "$@"
+}
+
+# Verifies that `fuzz_user` can execute commands and cannot read any credential
+# file (`.env`, `.git-credentials`, `gh/hosts.yml`).
+check_fuzz_credentials() {
+  local repo_root=$1 mode=$2 secret
+  if [[ -n $fuzz_user ]] && ! untrusted true; then
+    if [[ $mode == dry ]]; then
+      echo "error: $fuzz_user cannot run the untrusted steps: run ci/fuzz-user.sh" >&2
+    else
+      echo "== $fuzz_user cannot run the untrusted steps: run ci/fuzz-user.sh"
+      result "fail (cannot run as $fuzz_user)"
+    fi
+    return 1
+  fi
+  for secret in "${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-${HOME:-}/.config}/gh}/hosts.yml" \
+    "${HOME:-}/.git-credentials" "$repo_root/.env"; do
+    if [[ -e $secret ]] && untrusted cat -- "$secret" >/dev/null 2>&1; then
+      if [[ $mode == dry ]]; then
+        echo "error: the untrusted steps can read $secret: run them as a user that cannot (ci/fuzz-user.sh)" >&2
+      else
+        echo "== the untrusted steps can read $secret: run them as a user that cannot (ci/fuzz-user.sh)"
+        result "fail (the untrusted steps can read $secret)"
+      fi
+      return 1
+    fi
+  done
+}
+
+# Populates `crates`, `names`, `keys`, and `count` from every tracked
+# `cargo-fuzz = true` manifest under `$1`.
+discover_fuzz_targets() {
+  local repo_dir=$1 manifest name
+  crates=() names=() keys=()
+  while IFS= read -r manifest; do
+    grep -q '^cargo-fuzz = true' "$repo_dir/$manifest" || continue
+    while IFS= read -r name; do
+      crates+=("$(dirname "$manifest")")
+      names+=("$name")
+      keys+=("$(basename "$(dirname "$(dirname "$manifest")")")/$name")
+    done < <(awk '/^\[\[bin\]\]/ { bin = 1; next } /^\[/ { bin = 0 }
+      bin && /^name *= *"/ { sub(/^name *= *"/, ""); sub(/".*/, ""); print }' "$repo_dir/$manifest")
+  done < <(git -C "$repo_dir" ls-files -- 'fuzz/Cargo.toml' '*/fuzz/Cargo.toml')
+  count=${#names[@]}
+}
+
+if $dry_run; then
+  root=$(git rev-parse --show-toplevel)
+  fuzz_user=${GOODFETCH_FUZZ_USER-goodfetch-fuzz}
+  night=$(mktemp -d)
+  mkdir -p "$night/home" "$night/tmp"
+  trap 'rm -rf "$night"' EXIT
+  check_fuzz_credentials "$root" dry || exit 1
+  discover_fuzz_targets "$root"
+  if ((count == 0)); then
+    echo "error: no fuzz target discovered" >&2
+    exit 1
+  fi
+  crate_count=$(printf '%s\n' "${crates[@]}" | sort -u | wc -l | tr -d ' ')
+  if $in_t3; then
+    priority=normal
+    cores=${GOODFETCH_FUZZ_CORES:-${GOODFETCH_GATE_CORES:-16}}
+  else
+    priority=nice19
+    cores=${GOODFETCH_FUZZ_CORES:-4}
+  fi
+  echo "fuzz_dry_run=pass"
+  echo "fuzz_user=${fuzz_user:-current-user}"
+  echo "priority=$priority"
+  echo "cores=$cores"
+  echo "corpus_dir=$logs/corpus"
+  echo "corpus_max_mb=$corpus_max_mb"
+  echo "crates=$crate_count"
+  echo "targets=$count"
+  for key in "${keys[@]}"; do
+    echo "target=$key"
+  done
+  exit 0
+fi
+
 mkdir -p "$logs"
 day=$(date -u +%F)
 exec >>"$logs/$day.log" 2>&1
@@ -141,24 +266,6 @@ step() {
 # to the job user's, which every user can read. As `fuzz_user`, it is named
 # by USER and LOGNAME, and its TMPDIR is a folder of the night's; sudo runs
 # it in the step's process group (ci/fuzz-user.sh's `!use_pty`).
-cargo_home=${CARGO_HOME:-$HOME/.cargo}
-rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
-untrusted() {
-  local keep=() name names=(PATH LANG LC_ALL CARGO_BUILD_JOBS) lower=(nice -n 19) as=()
-  if [[ -n $fuzz_user ]]; then
-    as=(sudo -n -u "$fuzz_user" --)
-    keep=(USER="$fuzz_user" LOGNAME="$fuzz_user" TMPDIR="$night/tmp")
-  else
-    names+=(USER LOGNAME TMPDIR)
-  fi
-  for name in "${names[@]}"; do
-    [[ -z ${!name:-} ]] || keep+=("$name=${!name}")
-  done
-  if command -v ionice >/dev/null; then lower+=(ionice -c 3); fi
-  ${as[@]+"${as[@]}"} env -i ${keep[@]+"${keep[@]}"} HOME="$night/home" CARGO_HOME="$cargo_home" \
-    RUSTUP_HOME="$rustup_home" "${lower[@]}" "$@"
-}
-
 holder=$(gate_worktree_holder "$lock")
 if [[ -n $holder ]]; then
   echo "== skipped: process $holder holds $worktree"
@@ -192,7 +299,11 @@ else
 fi
 cd "$worktree"
 toolchain=$(sed -n 's/^toolchain = "\(.*\)"$/\1/p' ci/sanitizer-toolchain.toml)
-cores=${GOODFETCH_FUZZ_CORES:-4}
+if $in_t3; then
+  cores=${GOODFETCH_FUZZ_CORES:-${GOODFETCH_GATE_CORES:-16}}
+else
+  cores=${GOODFETCH_FUZZ_CORES:-4}
+fi
 seconds=${GOODFETCH_FUZZ_SECONDS:-3600}
 night="$logs/$day"
 rm -rf "$night"
@@ -214,34 +325,12 @@ fi
 # No untrusted step may read the files that hold the job's credentials. A
 # night that cannot run as `fuzz_user`, or whose untrusted steps can read one
 # of them, ends here, before anything builds.
-if [[ -n $fuzz_user ]] && ! untrusted true; then
-  echo "== $fuzz_user cannot run the untrusted steps: run ci/fuzz-user.sh"
-  result "fail (cannot run as $fuzz_user)"
-  exit 1
-fi
-for secret in "${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-${HOME:-}/.config}/gh}/hosts.yml" \
-  "${HOME:-}/.git-credentials" "$root/.env"; do
-  if [[ -e $secret ]] && untrusted cat -- "$secret" >/dev/null 2>&1; then
-    echo "== the untrusted steps can read $secret: run them as a user that cannot (ci/fuzz-user.sh)"
-    result "fail (the untrusted steps can read $secret)"
-    exit 1
-  fi
-done
+check_fuzz_credentials "$root" live || exit 1
 
 # The targets, from the fuzz crates' manifests: `crates[i]` is the fuzz
 # crate's folder, `names[i]` the target, `keys[i]` `<crate>/<target>`, the
 # crate named by the folder that holds `fuzz/`.
-crates=() names=() keys=()
-while IFS= read -r manifest; do
-  grep -q '^cargo-fuzz = true' "$manifest" || continue
-  while IFS= read -r name; do
-    crates+=("$(dirname "$manifest")")
-    names+=("$name")
-    keys+=("$(basename "$(dirname "$(dirname "$manifest")")")/$name")
-  done < <(awk '/^\[\[bin\]\]/ { bin = 1; next } /^\[/ { bin = 0 }
-    bin && /^name *= *"/ { sub(/^name *= *"/, ""); sub(/".*/, ""); print }' "$manifest")
-done < <(git ls-files -- 'fuzz/Cargo.toml' '*/fuzz/Cargo.toml')
-count=${#names[@]}
+discover_fuzz_targets "$worktree"
 if ((count == 0)); then
   echo "== no fuzz target"
   result fail "targets=0"
@@ -328,6 +417,40 @@ for ((i = 0; i < count; i++)); do
     --fuzz-dir fuzz --target-dir "$worktree/target/fuzz/$crate" "${names[$i]}" "$logs/corpus/$key" ||
     echo "warning: cmin of $key failed; its corpus stays unpruned"
 done
+
+# Enforce automatic disk-bound corpus pruning (`GOODFETCH_FUZZ_CORPUS_MAX_MB`,
+# default 2048 MB) in a single portable O(N log N) pass so persistent corpora
+# on the 500 GB volume stay bounded on both Linux and macOS/BSD.
+if [[ -d $logs/corpus ]] && [[ $corpus_max_mb =~ ^[0-9]+$ ]] && ((corpus_max_mb > 0)); then
+  perl -MFile::Find -e '
+    use strict;
+    use warnings;
+    my ($dir, $max_mb) = @ARGV;
+    my $limit = $max_mb * 1024 * 1024;
+    my @files;
+    my $total = 0;
+    find(sub {
+      return unless -f $_ && !-l $_;
+      my @st = stat($_) or return;
+      push @files, [$st[9], $st[7], $File::Find::name];
+      $total += $st[7];
+    }, $dir);
+    exit 0 if $total <= $limit;
+    my $before_mb = int(($total + 1048575) / 1048576);
+    print "== corpus size ${before_mb} MB exceeds ${max_mb} MB bound; pruning oldest entries\n";
+    @files = sort { $a->[0] <=> $b->[0] || $a->[2] cmp $b->[2] } @files;
+    my $pruned = 0;
+    for my $entry (@files) {
+      last if $total <= $limit;
+      if (unlink $entry->[2]) {
+        $total -= $entry->[1];
+        $pruned++;
+      }
+    }
+    my $after_mb = int(($total + 1048575) / 1048576);
+    print "== pruned $pruned corpus file(s); corpus now ${after_mb} MB\n";
+  ' "$logs/corpus" "$corpus_max_mb"
+fi
 
 # Shrinks each crash and keeps it: each entry of `kept` is `<i>:<input>`,
 # target `i`'s kept input.

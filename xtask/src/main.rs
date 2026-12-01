@@ -20,6 +20,7 @@ mod api_baseline;
 mod api_check;
 mod artifacts;
 mod base_console;
+mod bisect;
 mod browser_releases;
 mod budgets;
 mod ceiling;
@@ -528,6 +529,12 @@ enum Command {
     /// read units of the folders given, none read in the last `--keep-hours`,
     /// only while their file systems have less free space than that line.
     SweepTarget(sweep_target::Arguments),
+    /// Automated `T3` red-run triage (`just t3-triage <runner> <test-id>`;
+    /// ADR 0064 & ADR 0135, `#4217`): 5x isolated flake filter followed by
+    /// single-test `git bisect --first-parent` for deterministic regressions.
+    T3Triage(bisect::T3TriageArguments),
+    /// Automatically triages failing test cases from `T3` JUnit XML outputs.
+    TriageFromJunit(bisect::TriageFromJunitArguments),
     /// The Performance targets report (ADR 0134): each target's figure on
     /// this machine, met or missed, never published and gating nothing.
     Targets {
@@ -709,9 +716,16 @@ enum ResultsCommand {
     /// `live-check` issue per Live check that failed or was inconclusive
     /// three times in a row.
     Scan {
-        /// A checkout of the results store.
+        /// Results store directory; defaults to `GOODFETCH_RESULTS_DIR` or
+        /// `<git-common-dir>/goodfetch-test-results`.
         #[arg(long)]
-        store: PathBuf,
+        store: Option<PathBuf>,
+        /// Optional path to write a local Markdown health and quarantine summary.
+        #[arg(long)]
+        summary: Option<PathBuf>,
+        /// Scan locally and emit the quarantine report without calling GitHub's API.
+        #[arg(long)]
+        local_only: bool,
         /// The repository whose issues the scan keeps, and GitHub's API.
         #[command(flatten)]
         github: github::Arguments,
@@ -910,6 +924,8 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         }
         Command::Stress { command } => stress::run(command, environment),
         Command::SweepTarget(arguments) => sweep_target::run(&arguments, environment),
+        Command::T3Triage(arguments) => bisect::run(&arguments, environment),
+        Command::TriageFromJunit(arguments) => bisect::run_from_junit(&arguments, environment),
         Command::Targets { command } => targets::run(command, environment),
         Command::Telemetry => Ok(check::report(&telemetry::check(root)?)),
         Command::TestSeams => Ok(check::report(&test_seams::check(root)?)),
@@ -962,27 +978,12 @@ fn run_results(command: ResultsCommand, environment: &Environment) -> anyhow::Re
             print_failed(&attempt.source(environment, &artifacts), &platform)
         }
         ResultsCommand::Ingest(arguments) => run_results_ingest(*arguments, environment),
-        ResultsCommand::Index { store, test, tree } => {
-            let store_dir = results::resolve_store_dir(
-                &environment.root,
-                store.as_deref(),
-                environment.results_dir.as_deref(),
-            );
-            for row in results::read_index(&store_dir)? {
-                if let Some(filter) = &test
-                    && !row.key.test_id.contains(filter)
-                {
-                    continue;
-                }
-                if let Some(filter) = &tree
-                    && row.key.tree_hash != *filter
-                {
-                    continue;
-                }
-                output::line(&serde_json::to_string(&row)?);
-            }
-            Ok(ExitCode::SUCCESS)
-        }
+        ResultsCommand::Index { store, test, tree } => run_results_index(
+            store.as_deref(),
+            test.as_deref(),
+            tree.as_deref(),
+            environment,
+        ),
         ResultsCommand::LiveCheck { documents, junit } => {
             let documents: Vec<PathBuf> = documents.iter().map(path).collect();
             results::write_live_checks(&documents, &path(&junit))?;
@@ -1017,13 +1018,67 @@ fn run_results(command: ResultsCommand, environment: &Environment) -> anyhow::Re
             output::line(&format!("commit={commit}"));
             Ok(ExitCode::SUCCESS)
         }
-        ResultsCommand::Scan { store, github } => Ok(check::report(&scan::scan(
-            &environment.root,
-            &path(&store),
-            &github.api(environment.token()),
-            &github.repository,
-        )?)),
+        ResultsCommand::Scan {
+            store,
+            summary,
+            local_only,
+            github,
+        } => run_results_scan(
+            store.as_deref(),
+            summary.as_deref(),
+            local_only,
+            &github,
+            environment,
+        ),
     }
+}
+
+fn run_results_index(
+    store: Option<&std::path::Path>,
+    test: Option<&str>,
+    tree: Option<&str>,
+    environment: &Environment,
+) -> anyhow::Result<ExitCode> {
+    let store_dir =
+        results::resolve_store_dir(&environment.root, store, environment.results_dir.as_deref());
+    for row in results::read_index(&store_dir)? {
+        if let Some(filter) = test
+            && !row.key.test_id.contains(filter)
+        {
+            continue;
+        }
+        if let Some(filter) = tree
+            && row.key.tree_hash != filter
+        {
+            continue;
+        }
+        output::line(&serde_json::to_string(&row)?);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_results_scan(
+    store: Option<&std::path::Path>,
+    summary: Option<&std::path::Path>,
+    local_only: bool,
+    github: &github::Arguments,
+    environment: &Environment,
+) -> anyhow::Result<ExitCode> {
+    let store_dir =
+        results::resolve_store_dir(&environment.root, store, environment.results_dir.as_deref());
+    let summary_path = summary.map(|file| environment.path(file));
+    if local_only {
+        let report = scan::scan_local(&store_dir, summary_path.as_deref())?;
+        output::line(report.render_markdown_summary().trim_end());
+        return Ok(ExitCode::SUCCESS);
+    }
+    Ok(check::report(&scan::scan(
+        &environment.root,
+        &store_dir,
+        &github.api(environment.token()),
+        &github.repository,
+        summary_path.as_deref(),
+    )?))
 }
 
 /// Prints a failed attempt's tests as a diagnostic job matrix (ADR 0064).

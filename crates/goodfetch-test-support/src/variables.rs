@@ -113,6 +113,18 @@ pub const DROP_KEPT_FOLDER_VARIABLE: &str = "GOODFETCH_TEST_DROP_KEPT_FOLDER";
 /// cache holds the shell, and a test that needs the full build skips.
 pub const NO_GUI_SESSION_VARIABLE: &str = "GOODFETCH_TEST_NO_GUI_SESSION";
 
+/// Activates `T3` rotating-seed Swarm Testing in generative Simulation
+/// fault-plan scenarios (`=1`; ADR 0060, spec `#4188` / `#4216`).
+pub const SWARM_T3_VARIABLE: &str = "GOODFETCH_SWARM_T3";
+
+/// Activates `T3` rotating-seed extended `proptest` exploration (`=1`;
+/// spec `#4188` / `#4216`).
+pub const PROPTEST_ROTATING_VARIABLE: &str = "GOODFETCH_PROPTEST_ROTATING";
+
+/// Case-count override read only during `T3` rotating `proptest` exploration
+/// (clamped to `>= 256`; ignored in `T1`/`T2`, ADR 0060 / `#4216`).
+pub const PROPTEST_CASES_VARIABLE: &str = "PROPTEST_CASES";
+
 /// Where Playwright keeps its browsers when it is not its default folder
 /// (the CI image sets it), from which the tests' Browser cache takes the
 /// Chrome for Testing build Playwright pins.
@@ -187,6 +199,9 @@ impl Variables {
             CLAUDE_CODE_DOWNLOADS_VARIABLE,
             LIGHTPANDA_DOWNLOADS_VARIABLE,
             CHROME_FOR_TESTING_DOWNLOADS_VARIABLE,
+            SWARM_T3_VARIABLE,
+            PROPTEST_ROTATING_VARIABLE,
+            PROPTEST_CASES_VARIABLE,
         ]
         .into_iter()
         .chain(USER_FOLDER_VARIABLES)
@@ -253,6 +268,75 @@ impl Variables {
             })
             .transpose()
     }
+
+    /// Whether `T3` Swarm Testing is enabled (`GOODFETCH_SWARM_T3=1`).
+    #[must_use]
+    pub fn swarm_t3(&self) -> bool {
+        self.get(SWARM_T3_VARIABLE)
+            .is_some_and(|value| value.trim() == "1")
+    }
+
+    /// Whether `T3` rotating `proptest` exploration is enabled
+    /// (`GOODFETCH_PROPTEST_ROTATING=1`).
+    #[must_use]
+    pub fn proptest_rotating(&self) -> bool {
+        self.get(PROPTEST_ROTATING_VARIABLE)
+            .is_some_and(|value| value.trim() == "1")
+    }
+
+    /// Parses `PROPTEST_CASES` when present, failing fast on non-positive or
+    /// non-integer values.
+    pub fn proptest_cases(&self) -> Result<Option<u32>, ProptestCasesError> {
+        self.get(PROPTEST_CASES_VARIABLE)
+            .map(|raw| {
+                let trimmed = raw.trim();
+                let parsed: u32 = trimmed.parse().map_err(|_| ProptestCasesError {
+                    value: raw.to_owned(),
+                })?;
+                if parsed == 0 {
+                    return Err(ProptestCasesError {
+                        value: raw.to_owned(),
+                    });
+                }
+                Ok(parsed)
+            })
+            .transpose()
+    }
+
+    /// Derives a distinct per-test rotating seed for `T3` exploration by
+    /// mixing the rotating base seed (`GOODFETCH_TEST_SEED` if set, otherwise
+    /// a process-wide rotating seed drawn once from wall time) with
+    /// `name_hash(test)`, masked to `MAX_SEED`.
+    pub fn rotating_seed(&self, test: &str) -> Result<u64, SeedError> {
+        let base = if self.get(SEED_VARIABLE).is_some() {
+            self.seed(test)?
+        } else {
+            process_rotating_seed()
+        };
+        let mixed = name_hash(test)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add(base);
+        Ok((mixed ^ (mixed >> 11)) & MAX_SEED)
+    }
+}
+
+fn process_rotating_seed() -> u64 {
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SEED.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1_u64, |d| u64::try_from(d.as_nanos()).unwrap_or(1));
+        let pid = u64::from(std::process::id());
+        let seed = ((nanos ^ pid.wrapping_mul(0x517c_c1b7_2722_0a95)) & MAX_SEED).max(1);
+        #[expect(
+            clippy::print_stderr,
+            reason = "prints the rotating proptest seed once per process for replay (ADR 0060)"
+        )]
+        {
+            eprintln!("goodfetch-proptest-rotating-seed={seed}");
+        }
+        seed
+    })
 }
 
 impl<K: Into<String>, V: Into<String>> FromIterator<(K, V)> for Variables {
@@ -350,6 +434,15 @@ pub struct SuiteError {
 #[error("{CALLGRIND_AT_ONCE_VARIABLE} is `{value}`, not a whole number of 1 or more")]
 #[non_exhaustive]
 pub struct CallgrindAtOnceError {
+    /// The value it holds.
+    pub value: String,
+}
+
+/// `PROPTEST_CASES` is no whole number of 1 or more.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{PROPTEST_CASES_VARIABLE} is `{value}`, not a whole number of 1 or more")]
+#[non_exhaustive]
+pub struct ProptestCasesError {
     /// The value it holds.
     pub value: String,
 }

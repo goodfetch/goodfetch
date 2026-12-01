@@ -172,6 +172,7 @@ mod skew_script;
 mod static_pie;
 mod stress;
 mod sweep_target;
+mod t3_triage;
 mod targets;
 mod telemetry;
 mod test_health;

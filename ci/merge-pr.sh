@@ -419,6 +419,7 @@ read_pull_request() {
   git fetch --quiet origin "$base"
   git fetch --quiet origin main
   "$(dirname "$0")/merge-cap.sh" ${cap[@]+"${cap[@]}"}
+  "$(dirname "$0")/t3-debt.sh" status --ref origin/main || true
   git fetch --quiet origin "pull/$number/head"
   if [[ $(git rev-parse FETCH_HEAD) != "$head" ]]; then
     echo "error: pull request #$number moved while it was read; run the command again" >&2
@@ -806,6 +807,7 @@ gh pr merge "$number" --merge --match-head-commit "$head" \
 
 Signed-off-by: $(git config user.name) <$(git config user.email)>"
 echo "Merged #$number at $head"
+"$here/t3-debt.sh" record-merge || true
 
 # The next gate's stress run reads its base's listings from here, the base
 # being the tip of the base branch it must contain: this merge, whose tree is

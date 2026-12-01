@@ -162,3 +162,159 @@ fn cross_compile_fails_on_planted_compile_errors(
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+struct StampFixture {
+    dir: TempDir,
+    stand_in: std::path::PathBuf,
+    xdg_data: std::path::PathBuf,
+    xwin_cache: std::path::PathBuf,
+    docker_digest: std::path::PathBuf,
+    zig_ver_file: std::path::PathBuf,
+}
+
+impl StampFixture {
+    fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = minimal_workspace(
+            "pub fn answer() -> u32 { 42 }\n",
+            "#[test]\nfn ok() {}\n",
+            "fn main() {}\n",
+        );
+        let root = dir.path();
+        let stand_in = root.join("stand-in");
+        std::fs::create_dir_all(&stand_in).unwrap();
+
+        let write_exec = |path: &Path, body: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        write_exec(&stand_in.join("cargo"), "#!/bin/sh\nexit 0\n");
+        write_exec(
+            &stand_in.join("rustc"),
+            "#!/bin/sh\necho 'rustc 1.90.0 (test)'\n",
+        );
+
+        let docker_digest = root.join("docker-digest");
+        std::fs::write(&docker_digest, "sha256:digest-v1\n").unwrap();
+        write_exec(
+            &stand_in.join("docker"),
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in\n  info) exit 0 ;;\n  image)\n    shift\n    if [ \"$1\" = \"inspect\" ]; then\n      for arg in \"$@\"; do\n        case \"$arg\" in\n          *'{{{{.Id}}}}'*) cat \"{}\"; exit 0 ;;\n        esac\n      done\n      exit 0\n    fi ;;\n  run) exit 0 ;;\nesac\nexit 0\n",
+                docker_digest.display()
+            ),
+        );
+
+        let toolchain_text =
+            std::fs::read_to_string(repo_root().join("ci/musl/toolchain.sh")).unwrap();
+        let extract_var = |name: &str| -> String {
+            toolchain_text
+                .lines()
+                .find_map(|l| l.strip_prefix(&format!("export {name}=")))
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+        let xdg_data = root.join("xdg-data");
+        let musl_tc = xdg_data.join(format!(
+            "goodfetch/musl-toolchain/zig-{}-cargo-zigbuild-{}",
+            extract_var("ZIG_VERSION"),
+            extract_var("CARGO_ZIGBUILD_VERSION")
+        ));
+        let zig_ver_file = root.join("zig-ver");
+        std::fs::write(&zig_ver_file, "0.17.1-v1\n").unwrap();
+        write_exec(
+            &musl_tc.join("zig/zig"),
+            &format!("#!/bin/sh\ncat \"{}\"\n", zig_ver_file.display()),
+        );
+        write_exec(
+            &musl_tc.join("bin/cargo-zigbuild"),
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'cargo-zigbuild 0.24.1'; fi\nexit 0\n",
+        );
+
+        let xwin_cache = root.join("xwin-cache");
+        std::fs::create_dir_all(&xwin_cache).unwrap();
+        std::fs::write(xwin_cache.join("manifest.json"), b"{\"v\":1}\n").unwrap();
+
+        Self {
+            dir,
+            stand_in,
+            xdg_data,
+            xwin_cache,
+            docker_digest,
+            zig_ver_file,
+        }
+    }
+
+    fn run(&self) -> std::process::Output {
+        let path_env = std::env::join_paths(
+            std::iter::once(self.stand_in.clone())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        Command::new("bash")
+            .arg(repo_root().join("ci/cross-compile.sh"))
+            .current_dir(self.dir.path())
+            .env("PATH", &path_env)
+            .env("XDG_DATA_HOME", &self.xdg_data)
+            .env("GOODFETCH_XWIN_CACHE", &self.xwin_cache)
+            .env("CARGO_TARGET_DIR", self.dir.path().join("target"))
+            .env_remove("GOODFETCH_CROSS_COMPILE_DIRECT")
+            .env_remove("GOODFETCH_GATE_TIMING_FILE")
+            .output()
+            .expect("run ci/cross-compile.sh")
+    }
+}
+
+#[test]
+fn cross_compile_stamp_invalidation_empties_only_mutated_target_directory() {
+    let fixture = StampFixture::new();
+    let root = fixture.dir.path();
+
+    let out = fixture.run();
+    assert!(
+        out.status.success(),
+        "initial run failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let musl_sentinel = root.join("target/x86_64-unknown-linux-musl/sentinel");
+    let win_sentinel = root.join("target/windows-check/sentinel");
+    let kennel_sentinel = root.join("target/aarch64-apple-darwin/sentinel");
+    for s in [&musl_sentinel, &win_sentinel, &kennel_sentinel] {
+        std::fs::create_dir_all(s.parent().unwrap()).unwrap();
+        std::fs::write(s, b"keep").unwrap();
+    }
+
+    // Unchanged inputs preserve all sentinels.
+    assert!(fixture.run().status.success());
+    assert!(musl_sentinel.exists());
+    assert!(win_sentinel.exists());
+    assert!(kennel_sentinel.exists());
+
+    // Mutate musl zig version -> empties ONLY musl dir.
+    std::fs::write(&fixture.zig_ver_file, "0.17.1-v2\n").unwrap();
+    assert!(fixture.run().status.success());
+    assert!(!musl_sentinel.exists());
+    assert!(win_sentinel.exists());
+    assert!(kennel_sentinel.exists());
+
+    // Mutate Windows container digest -> empties ONLY windows-check.
+    std::fs::write(&musl_sentinel, b"keep").unwrap();
+    std::fs::write(&fixture.docker_digest, "sha256:digest-v2\n").unwrap();
+    assert!(fixture.run().status.success());
+    assert!(musl_sentinel.exists());
+    assert!(!win_sentinel.exists());
+    assert!(kennel_sentinel.exists());
+
+    // Mutate xwin SDK cache manifest -> empties ONLY windows-check.
+    std::fs::write(&win_sentinel, b"keep").unwrap();
+    std::fs::write(fixture.xwin_cache.join("manifest.json"), b"{\"v\":2}\n").unwrap();
+    assert!(fixture.run().status.success());
+    assert!(musl_sentinel.exists());
+    assert!(!win_sentinel.exists());
+    assert!(kennel_sentinel.exists());
+}

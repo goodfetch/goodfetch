@@ -413,3 +413,69 @@ fn in_ci_without_gtk_the_run_fails_rather_than_leave_the_graphical_crate_out() {
     );
     assert!(workspace.read("target/skipped.txt").is_none());
 }
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn mutating_kennel_macos_toolchain_stamp_empties_only_kennel_cross_target_dir() {
+    let workspace = excluding();
+    let folder = workspace.path().join("stand-in");
+    let toolchain_file = folder.join("toolchain");
+    std::fs::write(&toolchain_file, "1.90.0-x86_64-unknown-linux-gnu\n").unwrap();
+    let rustup = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"show\" ]; then cat \"{}\"; exit 0; fi\n\
+         echo x86_64-unknown-linux-gnu\n\
+         echo aarch64-apple-darwin\n",
+        toolchain_file.display()
+    );
+    workspace.write("stand-in/rustup", rustup.as_bytes());
+    std::fs::set_permissions(
+        folder.join("rustup"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    // First run writes stamp.
+    let run = clippy_excluded(&workspace, &[]);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+
+    workspace.write("target/aarch64-apple-darwin/sentinel", b"keep");
+    workspace.write("target/x86_64-unknown-linux-musl/sentinel", b"keep");
+    workspace.write("target/windows-check/sentinel", b"keep");
+
+    // Unchanged toolchain keeps all sentinels.
+    let run = clippy_excluded(&workspace, &[]);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    assert!(
+        workspace
+            .read("target/aarch64-apple-darwin/sentinel")
+            .is_some()
+    );
+    assert!(
+        workspace
+            .read("target/x86_64-unknown-linux-musl/sentinel")
+            .is_some()
+    );
+    assert!(workspace.read("target/windows-check/sentinel").is_some());
+
+    // Mutate toolchain -> empties ONLY target/aarch64-apple-darwin.
+    std::fs::write(&toolchain_file, "1.91.0-x86_64-unknown-linux-gnu\n").unwrap();
+    let run = clippy_excluded(&workspace, &[]);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    assert!(
+        workspace
+            .read("target/aarch64-apple-darwin/sentinel")
+            .is_none(),
+        "kennel cross target dir must be emptied on toolchain change"
+    );
+    assert!(
+        workspace
+            .read("target/x86_64-unknown-linux-musl/sentinel")
+            .is_some(),
+        "musl dir must stay intact"
+    );
+    assert!(
+        workspace.read("target/windows-check/sentinel").is_some(),
+        "windows-check dir must stay intact"
+    );
+}

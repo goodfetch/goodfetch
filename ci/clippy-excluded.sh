@@ -28,8 +28,11 @@
 set -euo pipefail
 
 root=$(pwd -P)
+ci_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=kennel/scripts/prerequisites.sh
-source "$(dirname "${BASH_SOURCE[0]}")/../kennel/scripts/prerequisites.sh"
+source "$ci_dir/../kennel/scripts/prerequisites.sh"
+# shellcheck source=ci/target-stamp.sh
+source "$ci_dir/target-stamp.sh"
 
 lint() {
   local folder=$1 lock narrowed=() missing
@@ -57,6 +60,11 @@ lint() {
     if [[ -n $missing ]]; then
       kennel_skip "$root" "ci/clippy-excluded.sh $folder" "Clippy on the Kennel for macOS, since $missing"
     else
+      local kennel_rustup kennel_rustc kennel_stamp
+      kennel_rustup=$(rustup show active-toolchain 2>/dev/null || true)
+      kennel_rustc=$(rustc -vV 2>/dev/null | tr '\n' '|' || true)
+      kennel_stamp=$(printf 'target=%s\nrustup=%s\nrustc=%s' "$kennel_cross" "$kennel_rustup" "$kennel_rustc")
+      target_stamp_ensure "$root/target/$kennel_cross" "$kennel_stamp"
       cargo clippy "${lock[@]}" --target "$kennel_cross" --target-dir "$root/target" \
         --workspace --all-targets --all-features -- -D warnings
     fi

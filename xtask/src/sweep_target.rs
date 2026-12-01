@@ -77,8 +77,9 @@ const STRESS_BASE: &str = "stress-base";
 const RELATIME_LAG: Duration = Duration::from_hours(24);
 
 /// How deep under the target folder a profile folder is looked for: a
-/// target triple's (`<triple>/<profile>`), the MSRV's (`msrv/<profile>`) and
-/// a fixture build's (`tmp/<fixture>/target/<profile>`).
+/// target triple's (`<triple>/<profile>`), the MSRV's (`msrv/<profile>`),
+/// the Windows check build folder's (`windows-check/<triple>/<profile>`),
+/// and a fixture build's (`tmp/<fixture>/target/<profile>`).
 const MAX_DEPTH: usize = 4;
 
 #[derive(clap::Args)]

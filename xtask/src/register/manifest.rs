@@ -349,7 +349,7 @@ impl Contract {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Today {
     #[serde(default)]
-    pub(crate) value: Option<f64>,
+    value: Option<f64>,
     #[serde(default)]
     by_family: BTreeMap<String, f64>,
     #[serde(default)]
@@ -529,7 +529,7 @@ pub(crate) struct Row {
     #[serde(default)]
     direction: Direction,
     contract: Contract,
-    pub(crate) today: Today,
+    today: Today,
     #[serde(default)]
     pub(crate) tolerance: f64,
     #[serde(default)]

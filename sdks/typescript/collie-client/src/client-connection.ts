@@ -452,10 +452,11 @@ export class ClientConnection implements AsyncDisposable {
   static async open(options: ClientConnectionOptions): Promise<ClientConnection> {
     const connection = new ClientConnection(options);
     try {
-      const hooks = await traceContextHooks();
+      const hooksLoading = traceContextHooks();
+      await connection.#hello(options);
+      const hooks = await hooksLoading;
       connection.#traceContext = hooks.source;
       connection.#traceRunner = hooks.run;
-      await connection.#hello(options);
       await connection.#setLimits(options.limits ?? [], options.signal);
     } catch (error) {
       await connection.#end();

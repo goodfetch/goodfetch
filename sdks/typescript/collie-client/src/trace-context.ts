@@ -4,13 +4,13 @@
 // continues in the engine; and the reverse for incoming requests from the
 // engine to an SDK handler, making the engine's Trace context active around
 // the handler so its spans nest under the engine's. Without the package, no
-// request carries one and nothing fails. The package is loaded once, before
-// a Connection's `hello`, and read as each call is made, in the caller's
-// context. Only `traceparent` and `tracestate` are sent or read, never
-// Baggage, in the request's `_meta`, which no public type names. The SDK
-// opens no span of its own. The Connection's own Subscription, shared by
-// every stream of the events it publishes, belongs to no one caller, so its
-// request carries none.
+// request carries one and nothing fails. Loading starts once per process when
+// a Connection opens, finishes before its first post-`hello` call, and is
+// read as each call is made, in the caller's context. Only `traceparent` and
+// `tracestate` are sent or read, never Baggage, in the request's `_meta`,
+// which no public type names. The SDK opens no span of its own. The
+// Connection's own Subscription, shared by every stream of the events it
+// publishes, belongs to no one caller, so its request carries none.
 import { isRecord, META } from "./framing.ts";
 
 /**

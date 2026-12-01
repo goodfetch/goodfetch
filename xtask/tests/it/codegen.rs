@@ -60,6 +60,7 @@ fn generated_files(workspace: &Workspace) -> Vec<(String, String)> {
         ),
         (SCRIPT_SCHEMA.to_owned(), workspace.read_text(SCRIPT_SCHEMA)),
         (SKEW_JOBS.to_owned(), workspace.read_text(SKEW_JOBS)),
+        ("TESTING.md".to_owned(), workspace.read_text("TESTING.md")),
     ];
     let mut pending: Vec<String> = GENERATED_FOLDERS
         .iter()

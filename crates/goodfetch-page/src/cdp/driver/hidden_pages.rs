@@ -35,11 +35,18 @@ impl HiddenPages {
     /// The page `page` of the context `context` closed, if it was hidden.
     pub(super) fn closed(&self, context: &browser::BrowserContextID, page: &target::TargetID) {
         let mut contexts = self.lock();
-        if let Some(pages) = contexts.get_mut(context) {
-            pages.remove(page);
-            if pages.is_empty() {
-                contexts.remove(context);
-            }
+        remove(&mut contexts, context, page);
+    }
+
+    /// As [`Self::closed`], for `Drop` clean-up that must not double-panic
+    /// while unwinding.
+    pub(super) fn closed_on_drop(
+        &self,
+        context: &browser::BrowserContextID,
+        page: &target::TargetID,
+    ) {
+        if let Some(mut contexts) = self.0.lock_on_drop() {
+            remove(&mut contexts, context, page);
         }
     }
 
@@ -47,5 +54,20 @@ impl HiddenPages {
     /// the list.
     pub(super) fn take(&self, context: &browser::BrowserContextID) -> BTreeSet<target::TargetID> {
         self.lock().remove(context).unwrap_or_default()
+    }
+
+    /// How many hidden pages are still tracked across all browser contexts.
+    #[cfg(test)]
+    pub(super) fn count(&self) -> usize {
+        self.lock().values().map(BTreeSet::len).sum()
+    }
+}
+
+fn remove(contexts: &mut ByContext, context: &browser::BrowserContextID, page: &target::TargetID) {
+    if let Some(pages) = contexts.get_mut(context) {
+        pages.remove(page);
+        if pages.is_empty() {
+            contexts.remove(context);
+        }
     }
 }

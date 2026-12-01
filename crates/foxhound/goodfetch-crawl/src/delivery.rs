@@ -91,9 +91,9 @@ use goodfetch_engine::runs::Ending;
 use goodfetch_engine::runs::outcome::record_outcome;
 use goodfetch_engine::settings::{Resolved, RunSettings};
 use goodfetch_fetch_tier::{
-    ConditionalRevisit, ContentTypes, FetchAdmission, FetchTiers, HandOver, HopChecks, HttpFrom,
-    HttpTier, KeptResponsesConfig, LocalSource, ReservedSend, RunHandOver, RunTier, TierChoice,
-    UntouchedDemand, UntouchedReaders,
+    AttemptBytes, ConditionalRevisit, ContentTypes, FetchAdmission, FetchTiers, HandOver,
+    HopChecks, HttpFrom, HttpTier, KeptResponsesConfig, LocalSource, ReservedSend, RunHandOver,
+    RunTier, TierChoice, UntouchedDemand, UntouchedReaders,
 };
 use goodfetch_frontier::Bounds;
 use goodfetch_frontier::lastmod_trust::TrustThresholds;
@@ -116,8 +116,8 @@ use goodfetch_protocol::foxhound::continuous::{
     SITEMAP_NEWS_DEFAULT_MAX_MS, SITEMAP_NEWS_DEFAULT_MIN_MS,
 };
 use goodfetch_protocol::foxhound::crawl::{
-    CLIENT_GONE, CRAWL_CONTENT_TYPES, CRAWL_KEEP_ALIVE, CrawlRequestHandled, HANDLER_LOST,
-    LEASE_LOST, TIMEOUT_HANDLER, WORK_ITEM_QUEUED, WORK_ITEM_RETRIED,
+    ANALYSIS_HELD_SECONDS, CLIENT_GONE, CRAWL_CONTENT_TYPES, CRAWL_KEEP_ALIVE, CrawlRequestHandled,
+    HANDLER_LOST, LEASE_LOST, TIMEOUT_HANDLER, WORK_ITEM_QUEUED, WORK_ITEM_RETRIED,
 };
 use goodfetch_protocol::foxhound::fetch::{
     DEFAULT_KEPT_RESPONSES_MAX_SIZE, FETCH_ENCODING, FETCH_KEPT_RESPONSES_MAX_SIZE,
@@ -165,8 +165,8 @@ use crate::partition::DomainHandoffSnapshot;
 use crate::policy::{CrawlPolicy, resumed_domain_policy};
 use crate::progress::{self, InFlight, Room, SharedInFlight};
 use crate::run_state::{
-    Asking, Chosen, Drawing, Drawn, DrawnSession, Local, Message, Opening, PartitionCommand,
-    PermitAsk, QueuedEnd, Ran, RunState, StateError, Stored, Unkeyed, Within,
+    AnalysisBudget, Asking, Chosen, Drawing, Drawn, DrawnSession, Local, Message, Opening,
+    PartitionCommand, PermitAsk, QueuedEnd, Ran, RunState, StateError, Stored, Unkeyed, Within,
 };
 use crate::serving::{Crawls, Opened, Server};
 use crate::tier_choice::{self, AttemptPlan, ForcedWallTest, Sampling, TierChoices, Unit};
@@ -393,6 +393,10 @@ pub(crate) async fn drive(
     .await;
     let fetching = (&fetching, &handing);
     let choices = choices.sampled_as(sampling(settings.resolved()));
+    let sweep = SweepRun {
+        tiers: tiers.clone(),
+        run_id: run.browser.identity.id().clone(),
+    };
     Box::pin(deliver(
         &run,
         &mut servers,
@@ -401,7 +405,21 @@ pub(crate) async fn drive(
         fetching,
     ))
     .await;
+    drop(sweep);
     crawls.close(run.browser.identity.id()).await;
+}
+
+/// Drops any remaining [`FetchTiers`] table entries for a crawl Run when its
+/// driver exits or cancels abruptly.
+struct SweepRun {
+    tiers: FetchTiers,
+    run_id: goodfetch_protocol::run::RunId,
+}
+
+impl Drop for SweepRun {
+    fn drop(&mut self) {
+        self.tiers.sweep_run(&self.run_id);
+    }
 }
 
 /// How forced non-browser tiers run their one-shot consent wall probe for
@@ -1170,6 +1188,18 @@ async fn deliver(
     let Some((mut admission, mut state)) = opened(run, settings, choices, arrivals).await else {
         return;
     };
+    state.set_analysis_budget(AnalysisBudget::of(
+        handing.pending_bytes.scope(),
+        handing.pending_bytes.max_pending_bytes(),
+        handing.pending_bytes.max_body_size(),
+        handing.pending_bytes.clone(),
+    ));
+    let held_seconds = run
+        .browser
+        .identity
+        .metrics()
+        .f64_counter(&ANALYSIS_HELD_SECONDS);
+    let mut held_since: Option<Instant> = None;
     let mut handoffs = PartitionHandoffs::open(
         &mut admission,
         std::mem::take(&mut arrivals.initial_held_domains),
@@ -1242,7 +1272,14 @@ async fn deliver(
             )
             .await
             {
-                Idled::Ended => return,
+                Idled::Ended => {
+                    flush_analysis_held(
+                        run.browser.identity.clock().now(),
+                        &mut held_since,
+                        &held_seconds,
+                    );
+                    return;
+                }
                 Idled::Again(reason) => {
                     halt = reason;
                     continue;
@@ -1251,19 +1288,87 @@ async fn deliver(
             }
         }
         let free = halt.is_none() && has_room(servers, read.policy);
+        let in_flight_total = active_in_flight(servers);
+        let needed_bodies = if state.undrawn() > 0 {
+            state.next_undrawn_bodies()
+        } else if fetching.races && state.analysis_budget().fits_when_empty(2) {
+            2
+        } else {
+            1
+        };
+        let budget_held = if halt.is_none() && free && !starved {
+            if state
+                .analysis_budget()
+                .allows_plan(in_flight_total, needed_bodies)
+            {
+                state.analysis_budget().disarm_wake();
+                false
+            } else {
+                state.analysis_budget().arm_wake();
+                if state
+                    .analysis_budget()
+                    .allows_plan(in_flight_total, needed_bodies)
+                {
+                    state.analysis_budget().disarm_wake();
+                    continue;
+                }
+                true
+            }
+        } else {
+            state.analysis_budget().disarm_wake();
+            false
+        };
+        let now = run.browser.identity.clock().now();
+        flush_analysis_held(now, &mut held_since, &held_seconds);
+        if budget_held
+            && (state.undrawn() > 0 || admission.ready_at(now).is_some_and(|ready| ready <= now))
+        {
+            held_since = Some(now);
+        }
         let wake = wake_with_websub(
             run,
-            next_wake_at(run, &read, &admission, &state, free && !starved),
+            next_wake_at(
+                run,
+                &read,
+                &admission,
+                &state,
+                free && !starved && !budget_held,
+            ),
             websub.as_deref(),
         );
         let shown = (resolved, read.policy);
-        let room = [halt.is_some(), free, starved];
-        show(run, &mut admission, shown, servers, room, &state, in_flight).await;
+        let handlers = if halt.is_some() {
+            progress::HandlerRoom::Held
+        } else if free {
+            progress::HandlerRoom::Free
+        } else {
+            progress::HandlerRoom::Full
+        };
+        let gates = progress::RoomGates {
+            handlers,
+            starved,
+            budget_held,
+        };
+        show(
+            run,
+            &mut admission,
+            shown,
+            servers,
+            gates,
+            &state,
+            in_flight,
+        )
+        .await;
         let settles = !settling.is_empty();
         let has_websub = websub.is_some();
         tokio::select! {
             biased;
             () = run.browser.identity.owner().cancelled() => {
+                flush_analysis_held(
+                    run.browser.identity.clock().now(),
+                    &mut held_since,
+                    &held_seconds,
+                );
                 pages.shutdown().await;
                 abandoned(&mut settling).await;
                 admission.close().await;
@@ -1294,6 +1399,7 @@ async fn deliver(
                     Box::pin(settled(run, read, state, servers, websub.as_deref(), ended)).await;
                 settling.push(settlement);
             }
+            () = state.analysis_budget().notified(), if budget_held => {}
             () = sleep_until(run.browser.identity.clock(), wake), if wake.is_some() => {}
             () = run.browser.governor.share().turn(WorkKind::Http), if free && starved => {}
             // With no attempt running, nothing else settles a Session of
@@ -1394,6 +1500,28 @@ async fn bring_source_forward_on_push(run: &CrawlRun, state: &mut RunState, work
     }
 }
 
+/// Total attempts actively running across all serving Connections (excluding
+/// leased items parked in `undrawn` awaiting Session draw, so `waiting` with
+/// `max_pending_bytes == 0` can still redraw an undrawn item when nothing runs).
+fn active_in_flight(servers: &[Serving]) -> usize {
+    servers.iter().map(|server| server.in_flight).sum()
+}
+
+/// Flushes elapsed time held back by the analysis byte budget into
+/// `goodfetch.crawl.analysis_held_seconds`.
+fn flush_analysis_held(
+    now: Instant,
+    held_since: &mut Option<Instant>,
+    held_seconds: &goodfetch_engine::metrics::F64Counter,
+) {
+    if let Some(since) = held_since.take() {
+        let elapsed = now.saturating_duration_since(since).as_secs_f64();
+        if elapsed > 0.0 {
+            held_seconds.add(elapsed);
+        }
+    }
+}
+
 /// Whether one of `servers` serves with fewer attempts in flight than
 /// `policy`'s handler concurrency.
 fn has_room(servers: &mut [Serving], policy: CrawlPolicy) -> bool {
@@ -1404,14 +1532,14 @@ fn has_room(servers: &mut [Serving], policy: CrawlPolicy) -> bool {
 
 /// Sets the crawl's live parts of its Run's progress (ADR 0102) as its
 /// `servers` stand, given whether it stops, whether a serving Connection
-/// has room and whether the governor starves it, with its admission's rate
-/// cap.
+/// has room, whether the governor starves it, and whether the analysis byte
+/// budget holds it, with its admission's rate cap.
 async fn show(
     run: &CrawlRun,
     admission: &mut Admission,
     (resolved, policy): (&Resolved, CrawlPolicy),
     servers: &mut [Serving],
-    [stopping, free, starved]: [bool; 3],
+    mut gates: progress::RoomGates,
     state: &RunState,
     in_flight: &SharedInFlight,
 ) {
@@ -1419,7 +1547,10 @@ async fn show(
     let handlers = servers.iter().map(|server| server.in_flight).sum();
     let now = run.browser.identity.clock().now();
     let rate = admission.rate_held(now);
-    let room = progress::room(stopping || !serving, free, starved, rate);
+    if !serving {
+        gates.handlers = progress::HandlerRoom::Held;
+    }
+    let room = progress::room(gates, rate);
     let concurrency = policy.handler_concurrency;
     let queued = admission.queued(now, HELD_DOMAINS);
     let waiting_for_session = state.undrawn_domains();
@@ -1959,10 +2090,11 @@ impl Fetching<'_> {
         &self,
         (run, of_run): (&std::sync::Arc<CrawlRun>, &std::sync::Arc<RunHandOver>),
         (leased, lease, watch): (&Leased, &WorkItemLease, &Watch),
-        (second_copies, fetch_admission, reserved_send): (
+        (second_copies, fetch_admission, reserved_send, attempt_bytes): (
             SecondCopies,
             FetchAdmission,
             ReservedSend,
+            AttemptBytes,
         ),
         site_files: Option<&HttpTier>,
         conditional_revisit: Option<ConditionalRevisit>,
@@ -1971,6 +2103,7 @@ impl Fetching<'_> {
         std::sync::Arc::new(HandOver {
             of_run: std::sync::Arc::clone(of_run),
             crawl_request: leased.crawl_request.id.clone(),
+            lease_epoch: leased.lease_epoch,
             domain_key: leased.waiting.key.clone(),
             second_copies,
             lease: handler_lease(run, (leased, lease, watch), &self.in_flight),
@@ -2002,6 +2135,8 @@ impl Fetching<'_> {
             secret_headers: BTreeMap::new(),
             browser_stop: goodfetch_fetch_tier::BrowserStop::default(),
             browser_chain: goodfetch_fetch_tier::BrowserChain::default(),
+            attempt_bytes,
+            navigation_cancelled: None,
         })
     }
 
@@ -2200,6 +2335,10 @@ fn attach_warc(
     (tiering, reader)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "single leasing pass coordinating analysis budget, governor admission, session draw, and attempt start"
+)]
 async fn lease_to_servers(
     run: &std::sync::Arc<CrawlRun>,
     run_leases: &Leases,
@@ -2209,6 +2348,7 @@ async fn lease_to_servers(
     servers: &mut [Serving],
     pages: &mut Pages,
 ) -> Result<(), StateError> {
+    let mut in_flight_total = active_in_flight(servers);
     for (place, server) in servers.iter_mut().enumerate() {
         if !server.serves() || server.in_flight >= policy.handler_concurrency {
             continue;
@@ -2221,12 +2361,48 @@ async fn lease_to_servers(
             run.browser.governor.share().pass(WorkKind::Http);
             return Ok(());
         }
-        let room = policy.handler_concurrency - server.in_flight;
+        let bodies_per_lease = if undrawn > 0 {
+            pooled.state.next_undrawn_bodies()
+        } else if pooled.fetching.races && pooled.state.analysis_budget().fits_when_empty(2) {
+            2
+        } else {
+            1
+        };
+        let room = pooled.state.analysis_budget().max_leases(
+            in_flight_total,
+            policy.handler_concurrency - server.in_flight,
+            bodies_per_lease,
+        );
+        if room == 0 {
+            run.browser.governor.share().pass(WorkKind::Http);
+            return Ok(());
+        }
         let mut permits = http_admissions(run, room, undrawn);
         if permits.is_empty() {
             return Ok(());
         }
-        let served = served(run, admission, permits.len(), &mut pooled).await?;
+        // Reserve analysis budget BEFORE claiming from Politeness/Frontier so
+        // a concurrent hedge winning the last slot never parks a freshly
+        // leased item in `undrawn` or misreports a budget wait as `session`.
+        let reserved_bytes = if undrawn > 0 {
+            pooled.state.reserve_undrawn(permits.len())
+        } else {
+            std::iter::from_fn(|| {
+                pooled
+                    .state
+                    .analysis_budget()
+                    .try_reserve(bodies_per_lease, false)
+            })
+            .take(permits.len())
+            .collect()
+        };
+        if reserved_bytes.is_empty() {
+            drop(permits);
+            run.browser.governor.share().pass(WorkKind::Http);
+            return Ok(());
+        }
+        let served = served(run, admission, reserved_bytes, &mut pooled).await?;
+        in_flight_total += served.len();
         let notices = pooled.state.pool().drain_notices();
         for rotated in notices.rotated {
             warn_rotated(run, rotated).await;
@@ -2248,6 +2424,7 @@ async fn lease_to_servers(
                 chosen,
                 transport,
                 site_files,
+                attempt_bytes,
             } = drawn;
             let lease = run_leases.grant(
                 crate::lease::request_ref(&leased.crawl_request),
@@ -2276,7 +2453,7 @@ async fn lease_to_servers(
             let hand_over = fetching.hand_over(
                 (run, pooled.handing),
                 (&leased, &lease, &watch),
-                (copies, admission.clone(), reserved_send),
+                (copies, admission.clone(), reserved_send, attempt_bytes),
                 reader.as_ref(),
                 conditional_revisit,
             );
@@ -3811,9 +3988,10 @@ async fn fill(
 async fn admit(
     run: &CrawlRun,
     admission: &mut Admission,
-    room: usize,
+    reserved_bytes: Vec<goodfetch_fetch_tier::AttemptBytes>,
     pooled: &mut Pooled<'_>,
 ) -> Result<Vec<Drawn>, StateError> {
+    let room = reserved_bytes.len();
     let now = run.browser.identity.clock().now();
     let mut ids = Vec::new();
     let mut keys = Vec::new();
@@ -3871,9 +4049,10 @@ async fn admit(
     }
     let asked: Vec<(String, String)> = ids.into_iter().zip(keys).collect();
     let drawn = if asked.is_empty() {
+        drop(reserved_bytes);
         Vec::new()
     } else {
-        leased_and_drawn(run, charges, asked.clone(), pooled).await?
+        leased_and_drawn(run, charges, asked.clone(), reserved_bytes, pooled).await?
     };
     // A work item a rule learned later merged after the gate took it is
     // no longer pending: it gives its domain's turn back unsent.
@@ -3901,12 +4080,19 @@ async fn leased_and_drawn(
     run: &CrawlRun,
     charges: UnjournaledCharges,
     asked: Vec<(String, String)>,
+    reserved_bytes: Vec<goodfetch_fetch_tier::AttemptBytes>,
     pooled: &mut Pooled<'_>,
 ) -> Result<Vec<Drawn>, StateError> {
     let drawing = drawing(run, pooled);
     pooled
         .state
-        .lease(&run.browser.charging, charges, asked, &drawing)
+        .lease(
+            &run.browser.charging,
+            charges,
+            asked,
+            reserved_bytes,
+            &drawing,
+        )
         .await
 }
 
@@ -3924,21 +4110,21 @@ fn http_admissions(run: &CrawlRun, room: usize, undrawn: usize) -> Vec<Permit> {
         .collect()
 }
 
-/// At most `room` work items to start now, each with its Sessions drawn:
-/// while any leased waits for a Session of the browser client to have
-/// room or for a browser-page place, those drawn again, in their turn;
+/// At most `reserved_bytes.len()` work items to start now, each with its
+/// Sessions drawn: while any leased waits for a Session of the browser client
+/// to have room or for a browser-page place, those drawn again, in their turn;
 /// else those [`admit`] admits now (#2178).
 async fn served(
     run: &CrawlRun,
     admission: &mut Admission,
-    room: usize,
+    reserved_bytes: Vec<goodfetch_fetch_tier::AttemptBytes>,
     pooled: &mut Pooled<'_>,
 ) -> Result<Vec<Drawn>, StateError> {
     if pooled.state.undrawn() == 0 {
-        return admit(run, admission, room, pooled).await;
+        return admit(run, admission, reserved_bytes, pooled).await;
     }
     let drawing = drawing(run, pooled);
-    Ok(pooled.state.redraw(&drawing, room))
+    Ok(pooled.state.redraw(&drawing, reserved_bytes))
 }
 
 /// What the Run's settings say of a draw in `pooled`, at the Run's wall

@@ -20,12 +20,13 @@ use serde_json::{Value, json};
 use super::{Checks, Site};
 use crate::protocol::connection::{Connection, Gone};
 use crate::protocol::foxhound::{CRAWL_REQUEST_HANDLE, CRAWL_START};
-use crate::protocol::target::DEADLINE;
+use crate::protocol::target::{DEADLINE, EngineTarget};
 
 mod bounded;
 pub(super) mod cached;
 mod chain;
 mod edge;
+pub(super) mod recording;
 mod upkeep;
 
 /// The task whose page the crawl fetches: labelled `gzip`.
@@ -67,104 +68,157 @@ pub(crate) enum Case {
     VerifyReportsATamperedBody,
     PartitionClearLeavesTheOthersServed,
     DomainClearLeavesTheOthersServed,
+    DomainErasureDeletesDomainAndSubdomains,
+    ReplaysProvingGroundCrawl,
+    PolitenessUnchangedAndRobotsFromFile,
+    MissingCrawlRequestNotRecorded,
 }
 
 impl Case {
+    const CASES: &[(&str, Self)] = &[
+        (
+            "a-request-fetched-over-http-hands-its-handler-the-document-on-a-page",
+            Self::HttpTierHandsTheDocumentOnAPage,
+        ),
+        (
+            "a-cut-body-fails-its-attempt-with-response-truncated-and-never-reaches-the-handler",
+            Self::CutBodiesFailTheirAttempt,
+        ),
+        (
+            "an-http2-cut-body-fails-its-attempt-with-response-truncated-and-never-reaches-the-handler",
+            Self::Http2CutBodyFailsItsAttempt,
+        ),
+        (
+            "a-body-its-connections-close-delimits-reaches-the-handler-whole",
+            Self::CloseDelimitedBodyIsWhole,
+        ),
+        (
+            "a-request-the-site-never-processed-is-sent-once-more-and-counted-nowhere",
+            Self::UnprocessedRequestIsResent,
+        ),
+        (
+            "a-redirect-loop-fails-with-too-many-redirects-at-a-cost-of-fetch-redirect-max-and-one-requests",
+            Self::RedirectLoopCostsItsCountAndOne,
+        ),
+        (
+            "each-redirect-status-sends-its-next-hop-with-the-method-and-body-fetch-specifies",
+            Self::RedirectsSendTheFetchMethods,
+        ),
+        (
+            "an-authorization-header-is-dropped-across-origins-and-kept-on-the-same-origin",
+            Self::AuthorizationDroppedAcrossOrigins,
+        ),
+        (
+            "a-3xx-fetch-does-not-follow-fails-with-response-not-ok-unless-crawl-handle-statuses-lists-it",
+            Self::OtherRedirectsAreNotOk,
+        ),
+        (
+            "each-redirect-hop-goes-through-the-navigation-gate",
+            Self::HopsGoThroughTheGate,
+        ),
+        (
+            "a-redirect-to-an-admitted-key-or-out-of-scope-ends-skipped",
+            Self::HopsGoThroughTheFrontier,
+        ),
+        (
+            "a-redirect-the-scope-the-domain-policy-or-the-address-check-refuses-ends-skipped-live",
+            Self::RefusedHopsEndSkipped,
+        ),
+        (
+            "a-redirects-retry-after-delays-its-next-hop-or-past-the-bound-fails-with-response-unavailable",
+            Self::RedirectRetryAfter,
+        ),
+        (
+            "requests-held-past-politeness-retry-after-max-end-failed-and-retry-failed-re-admits-them",
+            Self::HeldPastTheBoundAreRetried,
+        ),
+        (
+            "a-refresh-stub-within-fetch-refresh-max-delay-hands-the-handler-its-target",
+            Self::RefreshStubs,
+        ),
+        (
+            "with-cache-mode-off-every-request-reaches-the-site",
+            Self::CacheOffReachesTheSite,
+        ),
+        (
+            "a-fresh-response-is-served-from-the-cache-with-no-request",
+            Self::FreshResponseIsServed,
+        ),
+        (
+            "a-stale-response-is-revalidated-and-a-304-serves-its-stored-body",
+            Self::StaleResponseIsRevalidated,
+        ),
+        (
+            "a-response-varying-on-cookie-is-served-only-for-its-cookie",
+            Self::VaryCookieIsKeyed,
+        ),
+        (
+            "under-revalidate-a-post-reaches-the-site-each-time",
+            Self::RevalidatePostReachesTheSite,
+        ),
+        (
+            "replay-serves-a-post-again-to-the-same-json-in-another-key-order",
+            Self::ReplayServesAJsonPost,
+        ),
+        (
+            "replay-serves-a-form-post-again-to-its-fields-in-another-order-each-names-values-in-theirs",
+            Self::ReplayServesAFormPost,
+        ),
+        (
+            "past-cache-max-size-the-least-recently-used-entries-leave-and-the-bodies-kept-stay-within-it",
+            Self::SizeCapEvictsTheLeastRecentlyUsed,
+        ),
+        (
+            "an-entry-older-than-cache-max-age-ceiling-is-served-in-no-mode",
+            Self::AgeCeilingServesNothingOlder,
+        ),
+        (
+            "at-the-low-storage-level-nothing-new-is-stored-and-what-is-held-is-served",
+            Self::LowStorageStoresNothingNew,
+        ),
+        (
+            "at-the-critical-storage-level-no-run-starts-and-nothing-held-is-lost",
+            Self::CriticalStorageStartsNoRun,
+        ),
+        (
+            "discarding-a-run-deletes-its-cache-entries-and-no-other-runs",
+            Self::DiscardDeletesTheRunsEntries,
+        ),
+        (
+            "cache-verify-reports-an-entry-whose-body-was-tampered-with",
+            Self::VerifyReportsATamperedBody,
+        ),
+        (
+            "cache-clear-of-a-partition-leaves-the-other-entries-served",
+            Self::PartitionClearLeavesTheOthersServed,
+        ),
+        (
+            "cache-clear-of-a-domain-leaves-the-other-domains-entries-served",
+            Self::DomainClearLeavesTheOthersServed,
+        ),
+        (
+            "erasing-a-domain-deletes-its-entries-and-subdomains-and-leaves-no-canary",
+            Self::DomainErasureDeletesDomainAndSubdomains,
+        ),
+        (
+            "a-replaying-crawl-visits-the-same-pages-and-commits-the-same-records-with-the-proving-ground-receiving-nothing",
+            Self::ReplaysProvingGroundCrawl,
+        ),
+        (
+            "a-replaying-crawl-takes-no-politeness-delay-or-backoff-leaves-shared-politeness-unchanged-and-reads-robots-txt-from-the-file",
+            Self::PolitenessUnchangedAndRobotsFromFile,
+        ),
+        (
+            "a-crawl-request-the-recording-lacks-ends-as-response-not-recorded-and-is-listed-in-the-report",
+            Self::MissingCrawlRequestNotRecorded,
+        ),
+    ];
+
     /// The case `id` names, if it is one of the fetch suite's.
     pub(super) fn from_id(id: &str) -> Option<Self> {
-        match id {
-            "a-request-fetched-over-http-hands-its-handler-the-document-on-a-page" => {
-                Some(Self::HttpTierHandsTheDocumentOnAPage)
-            }
-            "a-cut-body-fails-its-attempt-with-response-truncated-and-never-reaches-the-handler" => {
-                Some(Self::CutBodiesFailTheirAttempt)
-            }
-            "an-http2-cut-body-fails-its-attempt-with-response-truncated-and-never-reaches-the-handler" => {
-                Some(Self::Http2CutBodyFailsItsAttempt)
-            }
-            "a-body-its-connections-close-delimits-reaches-the-handler-whole" => {
-                Some(Self::CloseDelimitedBodyIsWhole)
-            }
-            "a-request-the-site-never-processed-is-sent-once-more-and-counted-nowhere" => {
-                Some(Self::UnprocessedRequestIsResent)
-            }
-            "a-redirect-loop-fails-with-too-many-redirects-at-a-cost-of-fetch-redirect-max-and-one-requests" => {
-                Some(Self::RedirectLoopCostsItsCountAndOne)
-            }
-            "each-redirect-status-sends-its-next-hop-with-the-method-and-body-fetch-specifies" => {
-                Some(Self::RedirectsSendTheFetchMethods)
-            }
-            "an-authorization-header-is-dropped-across-origins-and-kept-on-the-same-origin" => {
-                Some(Self::AuthorizationDroppedAcrossOrigins)
-            }
-            "a-3xx-fetch-does-not-follow-fails-with-response-not-ok-unless-crawl-handle-statuses-lists-it" => {
-                Some(Self::OtherRedirectsAreNotOk)
-            }
-            "each-redirect-hop-goes-through-the-navigation-gate" => {
-                Some(Self::HopsGoThroughTheGate)
-            }
-            "a-redirect-to-an-admitted-key-or-out-of-scope-ends-skipped" => {
-                Some(Self::HopsGoThroughTheFrontier)
-            }
-            "a-redirect-the-scope-the-domain-policy-or-the-address-check-refuses-ends-skipped-live" => {
-                Some(Self::RefusedHopsEndSkipped)
-            }
-            "a-redirects-retry-after-delays-its-next-hop-or-past-the-bound-fails-with-response-unavailable" => {
-                Some(Self::RedirectRetryAfter)
-            }
-            "requests-held-past-politeness-retry-after-max-end-failed-and-retry-failed-re-admits-them" => {
-                Some(Self::HeldPastTheBoundAreRetried)
-            }
-            "a-refresh-stub-within-fetch-refresh-max-delay-hands-the-handler-its-target" => {
-                Some(Self::RefreshStubs)
-            }
-            "with-cache-mode-off-every-request-reaches-the-site" => {
-                Some(Self::CacheOffReachesTheSite)
-            }
-            "a-fresh-response-is-served-from-the-cache-with-no-request" => {
-                Some(Self::FreshResponseIsServed)
-            }
-            "a-stale-response-is-revalidated-and-a-304-serves-its-stored-body" => {
-                Some(Self::StaleResponseIsRevalidated)
-            }
-            "a-response-varying-on-cookie-is-served-only-for-its-cookie" => {
-                Some(Self::VaryCookieIsKeyed)
-            }
-            "under-revalidate-a-post-reaches-the-site-each-time" => {
-                Some(Self::RevalidatePostReachesTheSite)
-            }
-            "replay-serves-a-post-again-to-the-same-json-in-another-key-order" => {
-                Some(Self::ReplayServesAJsonPost)
-            }
-            "replay-serves-a-form-post-again-to-its-fields-in-another-order-each-names-values-in-theirs" => {
-                Some(Self::ReplayServesAFormPost)
-            }
-            "past-cache-max-size-the-least-recently-used-entries-leave-and-the-bodies-kept-stay-within-it" => {
-                Some(Self::SizeCapEvictsTheLeastRecentlyUsed)
-            }
-            "an-entry-older-than-cache-max-age-ceiling-is-served-in-no-mode" => {
-                Some(Self::AgeCeilingServesNothingOlder)
-            }
-            "at-the-low-storage-level-nothing-new-is-stored-and-what-is-held-is-served" => {
-                Some(Self::LowStorageStoresNothingNew)
-            }
-            "at-the-critical-storage-level-no-run-starts-and-nothing-held-is-lost" => {
-                Some(Self::CriticalStorageStartsNoRun)
-            }
-            "discarding-a-run-deletes-its-cache-entries-and-no-other-runs" => {
-                Some(Self::DiscardDeletesTheRunsEntries)
-            }
-            "cache-verify-reports-an-entry-whose-body-was-tampered-with" => {
-                Some(Self::VerifyReportsATamperedBody)
-            }
-            "cache-clear-of-a-partition-leaves-the-other-entries-served" => {
-                Some(Self::PartitionClearLeavesTheOthersServed)
-            }
-            "cache-clear-of-a-domain-leaves-the-other-domains-entries-served" => {
-                Some(Self::DomainClearLeavesTheOthersServed)
-            }
-            _ => None,
-        }
+        Self::CASES
+            .iter()
+            .find_map(|&(name, case)| (name == id).then_some(case))
     }
 
     /// Runs the case on `connection` against `site`, the target's
@@ -173,10 +227,11 @@ impl Case {
     pub(super) fn run(
         self,
         connection: &mut Connection,
-        home: Option<&str>,
+        target: &EngineTarget,
         site: &Site,
         checks: &mut Checks,
     ) -> Result<(), Gone> {
+        let home = target.environment.get("GOODFETCH_HOME").map(String::as_str);
         match self {
             Self::HttpTierHandsTheDocumentOnAPage => http_tier(connection, site, checks),
             Self::CutBodiesFailTheirAttempt => edge::cut_bodies(connection, site, checks),
@@ -223,6 +278,20 @@ impl Case {
             }
             Self::DomainClearLeavesTheOthersServed => {
                 upkeep::domain_clear(connection, site, checks)
+            }
+            Self::DomainErasureDeletesDomainAndSubdomains => {
+                upkeep::domain_erasure(connection, target, site, checks)
+            }
+            Self::ReplaysProvingGroundCrawl => {
+                recording::replays_proving_ground_crawl(connection, home, site, checks)
+            }
+            Self::PolitenessUnchangedAndRobotsFromFile => {
+                recording::politeness_unchanged_and_robots_from_file(connection, home, site, checks)
+            }
+            Self::MissingCrawlRequestNotRecorded => {
+                recording::missing_request_fails_not_recorded_and_reports(
+                    connection, home, site, checks,
+                )
             }
         }
     }

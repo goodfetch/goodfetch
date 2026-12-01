@@ -54,13 +54,22 @@ impl CdpPage {
 
     /// Removes the init script `script`; a page gone has none left.
     pub(crate) async fn remove_init_script(&self, script: InitScriptId) {
-        let removed = self
-            .taken(&page::RemoveScriptToEvaluateOnNewDocumentParams {
-                identifier: script.0,
-            })
-            .await;
-        if let Err(failure) = removed {
+        if let Err(failure) = self.try_remove_init_script(script).await {
             tracing::debug!(%failure, "a page went before its init script was removed");
         }
+    }
+
+    /// Removes the init script `script`, returning an error if the browser
+    /// refused or dropped the command (used at release to close the page on
+    /// failed removal, ADR 0143; #2182).
+    pub(crate) async fn try_remove_init_script(
+        &self,
+        script: InitScriptId,
+    ) -> Result<(), super::NotTaken> {
+        self.taken(&page::RemoveScriptToEvaluateOnNewDocumentParams {
+            identifier: script.0,
+        })
+        .await
+        .map(drop)
     }
 }

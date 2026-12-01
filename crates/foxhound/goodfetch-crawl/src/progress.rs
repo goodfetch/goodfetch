@@ -31,12 +31,14 @@ use goodfetch_engine::run_state::run_row;
 use goodfetch_engine::runs::{PartValue, ProgressPart, TypedPart, TypedParts};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_protocol::catalog::Setting;
-use goodfetch_protocol::foxhound::crawl::CRAWL_HANDLER_CONCURRENCY;
+use goodfetch_protocol::foxhound::crawl::{
+    CRAWL_ANALYSIS_MAX_PENDING_BYTES, CRAWL_HANDLER_CONCURRENCY,
+};
 use goodfetch_protocol::foxhound::outcomes::OutcomeKind;
 use goodfetch_protocol::foxhound::progress::{
-    BACKOFF, CrawlConcurrency, DOMAIN_CONCURRENCY, DOMAIN_DELAY, GOVERNOR, HANDLER_CONCURRENCY,
-    HELD_DOMAINS, HeldDomain, InFlightPhase, InFlightRequest, POLITENESS_FILE, RATE_CAP,
-    RequestProgress, SESSION, WaitGroup,
+    ANALYSIS_PENDING_BYTES, BACKOFF, CrawlConcurrency, DOMAIN_CONCURRENCY, DOMAIN_DELAY, GOVERNOR,
+    HANDLER_CONCURRENCY, HELD_DOMAINS, HeldDomain, InFlightPhase, InFlightRequest, POLITENESS_FILE,
+    RATE_CAP, RequestProgress, SESSION, WaitGroup,
 };
 use goodfetch_protocol::foxhound::report::{CountOf, SitemapReport, SourceReport};
 use goodfetch_protocol::foxhound::settings::{
@@ -79,6 +81,9 @@ pub(crate) enum Room {
     Full,
     /// The Resource governor admits nothing new (ADR 0040).
     Starved,
+    /// Pending fetched bodies reached `crawl.analysis.max_pending_bytes`
+    /// (spec #2194).
+    AnalysisPendingBytes,
     /// The Run's rate cap, `admission.max_requests_per_minute`, admits
     /// nothing before this moment; none for a cap of 0, which admits
     /// nothing.
@@ -87,21 +92,37 @@ pub(crate) enum Room {
     None,
 }
 
-/// Whether the due requests no domain holds may go: none while the Run
-/// stops or no Connection serves it (`held`), else as the serving
-/// Connections' room (`free`), the governor (`starved`) and the Run's rate
-/// cap (`rate`) say.
-pub(crate) fn room(held: bool, free: bool, starved: bool, rate: Option<RateHeld>) -> Room {
-    if held {
-        Room::None
-    } else if !free {
-        Room::Full
-    } else if starved {
-        Room::Starved
-    } else if let Some(rate) = rate {
-        Room::RateCapped(rate.until)
-    } else {
-        Room::Free
+/// Serving-connection handler availability resolved ahead of governor and
+/// analysis-budget gates in [`room`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum HandlerRoom {
+    /// The Run is stopping or no serving Connection is attached.
+    Held,
+    /// Every attached Connection is at its handler concurrency limit.
+    Full,
+    /// At least one serving Connection has a free handler slot.
+    Free,
+}
+
+/// Independent admission-gate state resolved in priority order by [`room`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RoomGates {
+    pub(crate) handlers: HandlerRoom,
+    /// The Resource governor starves new HTTP admissions.
+    pub(crate) starved: bool,
+    /// The analysis pending-bytes budget is holding new Leases back.
+    pub(crate) budget_held: bool,
+}
+
+/// Whether the due requests no domain holds may go, resolving `gates` in
+/// priority order before the Run's rate cap (`rate`).
+pub(crate) fn room(gates: RoomGates, rate: Option<RateHeld>) -> Room {
+    match gates.handlers {
+        HandlerRoom::Held => Room::None,
+        HandlerRoom::Full => Room::Full,
+        HandlerRoom::Free if gates.starved => Room::Starved,
+        HandlerRoom::Free if gates.budget_held => Room::AnalysisPendingBytes,
+        HandlerRoom::Free => rate.map_or(Room::Free, |rate| Room::RateCapped(rate.until)),
     }
 }
 
@@ -171,6 +192,11 @@ pub(crate) async fn show_waits(
                     None,
                 ),
                 Room::Starved => (GOVERNOR, None, None),
+                Room::AnalysisPendingBytes => (
+                    ANALYSIS_PENDING_BYTES,
+                    setting(resolved, &CRAWL_ANALYSIS_MAX_PENDING_BYTES),
+                    None,
+                ),
                 Room::RateCapped(until) => (
                     RATE_CAP,
                     setting(resolved, &ADMISSION_MAX_REQUESTS_PER_MINUTE),

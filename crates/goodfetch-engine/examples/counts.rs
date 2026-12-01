@@ -347,7 +347,7 @@ fn run_messages(
     if cell.carriage == Carriage::HttpRpc {
         assert_eq!(
             sent.outgoing,
-            TRAFFIC.small + TRAFFIC.large + 2,
+            TRAFFIC.small + TRAFFIC.large + 2 * TRAFFIC.plugin + 2,
             "every POST /v1/rpc request answered"
         );
         assert!(sent.events >= 2, "GET /v1/events streamed the Run's events");

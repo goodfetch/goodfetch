@@ -126,7 +126,7 @@ use crate::page_owner::PageOwners;
 use crate::page_reads;
 use crate::page_value::{
     BrowserPages, BrowserSampleFacts, CosmeticSelectors, DiscoveredByClicking, EngineFetch,
-    EngineFetched, FetchedBody, HandlerPages, HeldPlace, Opening, OwnFetch, PageValue,
+    EngineFetched, FetchedBody, HandlerPages, HeldPlace, Opening, OwnFetch, PageOpening, PageValue,
     PooledSession, ProgramPages, ServedFormatsAhead,
 };
 use crate::placeholders::{HeaderPlaceholders, Placeholders};
@@ -547,11 +547,23 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
                 &PAGE_ON,
                 move |params: PageOnParams, context: CallContext| {
                     let for_model = context.surface().acts_for_model();
+                    let needs_fetch = matches!(
+                        params.event,
+                        goodfetch_protocol::page::events::PageEventName::Response
+                            | goodfetch_protocol::page::events::PageEventName::RequestFinished
+                    );
+                    let owner = needs_fetch
+                        .then(|| listening.get(&params.page_id))
+                        .flatten();
                     let listened = listening
                         .events(&params.page_id)
                         .map(|events| events.listen(params.event, for_model));
                     async move {
-                        listened?.serve(context.stream()).await?;
+                        let listened = listened?;
+                        if let Some(owner) = owner {
+                            owner.interception().ensure_fetch().await?;
+                        }
+                        listened.serve(context.stream()).await?;
                         Ok::<PageOnEnded, CallError>(PageOnEnded {})
                     }
                 },
@@ -562,6 +574,7 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             &PAGE_WAIT_FOR_REQUEST_FINISHED,
             move |params: WaitForRequestFinishedParams, context: CallContext| {
                 let for_model = context.surface().acts_for_model();
+                let owner = waiting.get(&params.page_id);
                 let armed = waiting.events(&params.page_id).and_then(|events| {
                     let pattern = params.url.as_ref().map(pattern_of).transpose()?;
                     let deadline = events.wait_deadline(params.timeout)?;
@@ -575,7 +588,13 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
                 let pages = finishing.clone();
                 in_call(
                     (PAGE_WAIT_FOR_REQUEST_FINISHED.name, context.form()),
-                    async move { pages.waited(&params.page_id, armed?, &context).await },
+                    async move {
+                        let armed = armed?;
+                        if let Some(owner) = owner {
+                            owner.interception().ensure_fetch().await?;
+                        }
+                        pages.waited(&params.page_id, armed, &context).await
+                    },
                 )
             },
         ))
@@ -760,6 +779,7 @@ fn with_session_handlers(
                         &params.session_id,
                         &params.settings,
                         &HeldPlace::default(),
+                        PageOpening::from_attempt(params.attempt.as_ref()),
                         &context,
                     ))
                     .await?;
@@ -814,7 +834,8 @@ fn with_route_handlers(
         .with_handler(Handler::new(
             &PAGE_ROUTE,
             move |params: PageRouteParams, context: CallContext| {
-                let armed = owners.get(&params.page_id).map_or_else(
+                let owner = owners.get(&params.page_id);
+                let armed = owner.as_ref().map_or_else(
                     || Err(sessions::page_closed(&params.page_id)),
                     |owner| {
                         Interception::arm(
@@ -825,25 +846,46 @@ fn with_route_handlers(
                         )
                     },
                 );
-                async move { armed?.ended().await }
+                async move {
+                    let armed = armed?;
+                    if let Some(owner) = owner {
+                        owner.interception().ensure_fetch().await?;
+                    }
+                    armed.ended().await
+                }
             },
         ))
         .with_handler(Handler::new(
             &SESSION_ROUTE,
             move |params: SessionRouteParams, context: CallContext| {
-                let armed = sessions
-                    .interception_of(&params.session_id)
-                    .and_then(|session| {
+                let session = sessions.interception_of(&params.session_id);
+                let armed = session.as_ref().map_or_else(
+                    |error| Err(error.clone()),
+                    |session| {
                         Interception::arm(
-                            Scope::Session(&session),
+                            Scope::Session(session),
                             &params.url,
                             context.client(),
                             context.id(),
                         )
-                    });
-                async move { armed?.ended().await }
+                    },
+                );
+                async move {
+                    let armed = armed?;
+                    if let Ok(session) = session {
+                        session.ensure_fetch_all().await?;
+                    }
+                    armed.ended().await
+                }
             },
         ));
+    with_route_answer_handlers(contribution, interception)
+}
+
+fn with_route_answer_handlers(
+    contribution: Contribution,
+    interception: &Interception,
+) -> Contribution {
     let (continuing, falling_back, fulfilling, aborting, fetching) = (
         interception.clone(),
         interception.clone(),
@@ -1033,6 +1075,7 @@ async fn open_default_page(
     let opened = Box::pin(pages.sessions.new_default_page(
         &params.run_id,
         &params.settings,
+        params.attempt.as_ref(),
         &context,
     ))
     .await?;
@@ -1233,11 +1276,10 @@ enum Navigating {
 }
 
 /// A page [`Opener`] opened whose navigation has not answered yet: dropped
-/// so, as when its opening is cancelled, it closes on a task of its Run,
-/// its navigation with it.
+/// so, as when its opening is cancelled, it closes on a task of its Session's
+/// owner (ADR 0143, ADR 0146), its navigation with it.
 struct ClosingOnDrop {
     sessions: Sessions,
-    run: Arc<BrowserRun>,
     page_id: Option<PageId>,
 }
 
@@ -1253,12 +1295,7 @@ impl Drop for ClosingOnDrop {
         let Some(page_id) = self.page_id.take() else {
             return;
         };
-        let sessions = self.sessions.clone();
-        self.run.identity.spawn(async move {
-            if let Err(error) = sessions.close_page(&page_id, false).await {
-                tracing::debug!(%error, page_id = %page_id.0, "a cancelled handler's browser page was closed already");
-            }
-        });
+        self.sessions.close_page_detached(&page_id);
     }
 }
 
@@ -1266,6 +1303,9 @@ impl Drop for ClosingOnDrop {
 /// handed out by `BrowserPages::fetch` until the caller reads or aborts it
 /// (issue 1632).
 struct EnginePendingBody {
+    sessions: crate::sessions::Sessions,
+    session: SessionId,
+    reuse: crate::page_value::ReleaseOptions,
     engine_page: Option<crate::sessions::EnginePage>,
     pending: Option<browser_fetch::PendingBody>,
 }
@@ -1286,17 +1326,26 @@ impl crate::page_value::PendingBodyDriver for EnginePendingBody {
                     "the browser closed the request's page",
                 ));
             };
-            let result = {
+            let result = crate::cdp::driver::counted_as_hop(async {
                 let (driver, document_continued) = engine_page.fetch_parts();
                 pending.read(driver, document_continued).await
-            };
-            engine_page.close().await;
-            result.map(|body| match body {
-                browser_fetch::Body::Whole(bytes) => FetchedBody::Whole(bytes),
-                browser_fetch::Body::Cut { received, expected } => {
-                    FetchedBody::Cut { received, expected }
-                }
             })
+            .await;
+            match result {
+                Ok(browser_fetch::Body::Whole(bytes)) => {
+                    self.sessions
+                        .release_hop_page(&self.session, engine_page, self.reuse);
+                    Ok(FetchedBody::Whole(bytes))
+                }
+                Ok(browser_fetch::Body::Cut { received, expected }) => {
+                    engine_page.close().await;
+                    Ok(FetchedBody::Cut { received, expected })
+                }
+                Err(error) => {
+                    engine_page.close().await;
+                    Err(error)
+                }
+            }
         })
     }
 
@@ -1335,15 +1384,21 @@ impl BrowserPages for Opener {
             // Boxed: opening holds a live Run's lookup and a browser
             // context's opening (clippy's `large_futures`, reached on
             // Windows too).
-            let opened =
-                Box::pin(self.pages.sessions.new_pool_page(run_id, pooled, context)).await?;
+            let opening = PageOpening::own(own.attempt);
+            let opened = Box::pin(self.pages.sessions.new_pool_page(
+                run_id,
+                pooled,
+                own.page_reuse,
+                opening,
+                context,
+            ))
+            .await?;
             let page_id = opened.page_id;
             let page = self.pages.sessions.page(&page_id).await?;
             // Dropped before its navigation answered (or on setup error), the
             // page closes and releases its governor permit.
             let closing = ClosingOnDrop {
                 sessions: self.pages.sessions.clone(),
-                run: Arc::clone(&page.run),
                 page_id: Some(page_id.clone()),
             };
             // The document its navigation reaches is its crawl request's
@@ -1351,7 +1406,10 @@ impl BrowserPages for Opener {
             if let Some(reader) = page.driver.reader() {
                 reader.expect_own();
             }
-            let own_secret_headers = self.pages.product.own_secret_headers(run_id, &page.session);
+            let own_secret_headers =
+                self.pages
+                    .product
+                    .own_secret_headers(run_id, &page.session, opening);
             let own_placeholders = if own_secret_headers.is_empty() {
                 None
             } else {
@@ -1421,21 +1479,33 @@ impl BrowserPages for Opener {
         &'a self,
         run_id: &'a RunId,
         pooled: &'a PooledSession,
+        attempt: Option<&'a goodfetch_protocol::page::PageAttempt>,
         context: &'a CallContext,
     ) -> Opening<'a, Result<(), CallError>> {
         Box::pin(async move {
-            Box::pin(self.pages.sessions.pool_session(run_id, pooled, context))
-                .await
-                .map(|_| ())
+            Box::pin(self.pages.sessions.pool_session(
+                run_id,
+                pooled,
+                PageOpening::own(attempt),
+                context,
+            ))
+            .await
+            .map(|_| ())
         })
     }
 
     fn close<'a>(&'a self, page_id: &'a PageId) -> Opening<'a, ()> {
-        Box::pin(async move {
-            if let Err(error) = self.pages.sessions.close_page(page_id, false).await {
-                tracing::debug!(%error, page_id = %page_id.0, "a handler's browser page was closed already");
-            }
-        })
+        self.pages.sessions.close_page_detached(page_id);
+        Box::pin(std::future::ready(()))
+    }
+
+    fn release<'a>(
+        &'a self,
+        page_id: &'a PageId,
+        options: crate::page_value::ReleaseOptions,
+    ) -> Opening<'a, ()> {
+        self.pages.sessions.release_pool_page(page_id, options);
+        Box::pin(std::future::ready(()))
     }
 
     fn document_request<'a>(
@@ -1529,7 +1599,7 @@ impl BrowserPages for Opener {
             let session = self
                 .pages
                 .sessions
-                .pool_session(run_id, pooled, context)
+                .pool_session(run_id, pooled, PageOpening::Program, context)
                 .await?;
             let (run, own) = self.pages.sessions.own_settings(&session)?;
             let side = self.pages.sessions.interception_of(&session)?;
@@ -1555,16 +1625,19 @@ impl BrowserPages for Opener {
                 read: browser_fetch::BodyRead::Whole,
                 placeholders: None,
             };
-            // A cancelled fetch closes the engine's page as it drops.
+            // A cancelled fetch closes the engine's page as it drops; a clean
+            // hop returns it to the Session's kept hop pages under `page_reuse`
+            // (ADR 0143; #3266).
             let mut engine_page = self
                 .pages
                 .sessions
-                .engine_page(&session, &value, EngineWork::Request)
+                .hop_engine_page(&session, &value, request.reuse.reuse)
                 .await?;
-            let opened = {
-                let (driver, document_continued) = engine_page.fetch_parts();
-                browser_fetch::open(driver, document_continued, &steps, &sent).await
-            };
+            let opened = crate::cdp::driver::counted_as_hop(async {
+                let (driver, document_continued, isolated) = engine_page.hop_fetch_parts();
+                browser_fetch::open(driver, document_continued, isolated, &steps, &sent).await
+            })
+            .await;
             let opened = match opened {
                 Ok(opened) => opened,
                 Err(error) => {
@@ -1574,10 +1647,17 @@ impl BrowserPages for Opener {
             };
             let (response, body, forwarded) = match opened {
                 browser_fetch::Opened::Ready { fetched, forwarded } => {
-                    engine_page.close().await;
                     let body = match fetched.body {
-                        browser_fetch::Body::Whole(bytes) => FetchedBody::Whole(bytes),
+                        browser_fetch::Body::Whole(bytes) => {
+                            self.pages.sessions.release_hop_page(
+                                &session,
+                                engine_page,
+                                request.reuse,
+                            );
+                            FetchedBody::Whole(bytes)
+                        }
                         browser_fetch::Body::Cut { received, expected } => {
+                            engine_page.close().await;
                             FetchedBody::Cut { received, expected }
                         }
                     };
@@ -1591,6 +1671,9 @@ impl BrowserPages for Opener {
                     response,
                     FetchedBody::Pending(crate::page_value::PendingBody::new(Box::new(
                         EnginePendingBody {
+                            sessions: self.pages.sessions.clone(),
+                            session,
+                            reuse: request.reuse,
                             engine_page: Some(engine_page),
                             pending: Some(*pending),
                         },
@@ -1918,6 +2001,7 @@ impl Pages {
                 target,
             )
             .await?;
+            page.owner.interception().ensure_fetch_if_wanted().await?;
         }
         let navigated = page
             .life
@@ -2297,7 +2381,7 @@ impl Pages {
         // says, beside the call, never before it (ADR 0086).
         if let Some(reader) = sessions::robots_txt::Reader::of(
             &self.sessions,
-            &params.page_id,
+            page.owner.request_part().page_id.subscribe(),
             &page.session,
             &page.driver.value(),
             (&page.run, page.owner.tasks()),
@@ -2498,6 +2582,7 @@ impl Pages {
         self.consent_verdict(page_id, &page, false, context).await?;
         self.judge_unjudged(&page, page_id, None, context).await?;
         self.wall_ask_verdict(page_id, &page, context).await?;
+        page.owner.interception().ensure_fetch_if_wanted().await?;
         Ok(page)
     }
 
@@ -2814,7 +2899,10 @@ impl Pages {
         let for_model = context.is_some_and(|ctx| ctx.surface().acts_for_model());
         let document = page
             .life
-            .call(PageEvent::read(for_model), page_reads::document(&cdp))
+            .call(
+                PageEvent::read(for_model),
+                page_reads::document(&cdp, page.run.identity.settings()),
+            )
             .await?;
         let request = params.formats;
         let (_, session) = self.sessions.own_settings(&page.session)?;

@@ -1696,9 +1696,6 @@ async fn discard(params: RunParams, context: CallContext) -> Result<RunDiscarded
         .discard(run_id.clone())
         .await
         .map_err(|error| run_error(error, &context))?;
-    context.engine().response_cache().forget_run(&run_id).await.map_err(|error| {
-        internal(format!("the Run `{run_id}` was discarded, but the Response cache keeps what it fetched: {error}; `cache clear --run-id {run_id}` deletes it"))
-    })?;
     if let Err(error) = context
         .engine()
         .broadcast_erasure(ErasureTarget::Run {
@@ -1779,6 +1776,7 @@ async fn resume(params: RunResumeParams, context: CallContext) -> Result<RunStar
         })
         .await
         .map_err(|error| settings_error(&error, &context))?;
+    crate::response_limits::check_analysis_budget(settings.resolved())?;
     // A roll-back is recorded as the caller's (ADR 0002's note of #2322).
     let rollback = params.rollback.then(|| RollbackBy {
         actor: Actor::Person {

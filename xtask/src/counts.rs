@@ -261,7 +261,7 @@ const LARGE: &str = "large_params";
 
 /// Every row with a counter. Adding one here, with its counter and its
 /// plant in the family's benchmark, is what gives a row its command.
-const ROWS: [Row; 165] = [
+static ROWS: [Row; 173] = [
     Row {
         name: "F1.parses",
         family: "B1",
@@ -668,6 +668,70 @@ const ROWS: [Row; 165] = [
         family: "B2",
         unit: "pages_opened",
         happens: true,
+        valgrind: None,
+    },
+    // Consent prompt runner registrations per page target created (ADR 0143;
+    // #2182): once per target, never re-registered on Spare-page reuse.
+    Row {
+        name: "C7.runner_registrations",
+        family: "B2",
+        unit: "pages_opened",
+        happens: true,
+        valgrind: None,
+    },
+    // CDP commands sent to release a page back to its Session as a Spare page
+    // (ADR 0143; #2182): 0 under `live`, 1 under `spare_page: blank`.
+    Row {
+        name: "C7.release_commands",
+        family: "B2",
+        unit: "pages_released",
+        happens: false,
+        valgrind: None,
+    },
+    // Hidden page targets created per browser-fetch HTTP hop after a Session's
+    // first hop under `auto` (ADR 0143; #3266): 0 with `page_reuse` on.
+    Row {
+        name: "C7.hop_pages_opened",
+        family: "B2",
+        unit: "hops",
+        happens: false,
+        valgrind: None,
+    },
+    // CDP commands sent per browser-fetch HTTP hop after a Session's first hop
+    // (ADR 0143; #3266): 4 (`Page.navigate`, `Fetch.continueRequest`,
+    // `Fetch.getResponseBody`, `Fetch.continueResponse`).
+    Row {
+        name: "C7.hop_commands",
+        family: "B2",
+        unit: "hops",
+        happens: false,
+        valgrind: None,
+    },
+    // `Fetch.requestPaused` events answered per browser-fetch HTTP hop
+    // (ADR 0143; #3266): 2 (request stage and response stage).
+    Row {
+        name: "C7.hop_pauses",
+        family: "B2",
+        unit: "hops",
+        happens: false,
+        valgrind: None,
+    },
+    // The hidden page opened once per clean relayed Session to supply the
+    // egress relay's 407 credentials so its program pages pause nothing (#1895).
+    Row {
+        name: "C7.relay_auth_pages",
+        family: "B2",
+        unit: "sessions_opened",
+        happens: false,
+        valgrind: None,
+    },
+    // Full content digests of a held build's files in the Browser cache per
+    // browser launch (#2180): 0 on B2's pool cell with a matching record.
+    Row {
+        name: "C7.cache_digests",
+        family: "B2",
+        unit: "launches",
+        happens: false,
         valgrind: None,
     },
     Row {
@@ -1155,8 +1219,15 @@ const ROWS: [Row; 165] = [
     Row {
         name: "C5.fetch_messages_no_rule",
         family: "B2",
-        unit: "requests",
+        unit: "no_rule_requests",
         happens: false,
+        valgrind: None,
+    },
+    Row {
+        name: "C5.pauses_at_defaults",
+        family: "B2",
+        unit: "default_requests",
+        happens: true,
         valgrind: None,
     },
     Row {

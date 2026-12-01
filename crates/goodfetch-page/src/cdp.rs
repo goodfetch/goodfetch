@@ -14,12 +14,11 @@
 //! marked Chromium only (ADR 0146's note of 2026-11-11). A primitive is
 //! anything of the module the rest of the crate calls that sends the
 //! browser a command or reads its events: [`CdpPage`]'s, and the driver's
-//! own. What sends nothing takes no row: [`CdpPage::of`],
-//! [`CdpPage::session`] and [`CdpPage::frame`] name a page, its target's
-//! session or one of its frames, and [`CdpPage::counting`],
-//! [`CdpPage::work`], [`CdpPage::main_frame`] and [`CdpPage::raised`] read
-//! what the driver holds. The Playwright column names what its driver's
-//! protocol offers a client. The list, one row a primitive:
+//! own. What sends nothing takes no row: [`CdpPage::of`] and
+//! [`CdpPage::frame`] name a page or one of its frames, and
+//! [`CdpPage::counting`], [`CdpPage::work`], [`CdpPage::main_frame`] and
+//! [`CdpPage::raised`] read what the driver holds. The Playwright column names
+//! what its driver's protocol offers a client. The list, one row a primitive:
 //!
 //! | Primitive | CDP | `WebDriver BiDi` | Playwright's driver |
 //! |---|---|---|---|

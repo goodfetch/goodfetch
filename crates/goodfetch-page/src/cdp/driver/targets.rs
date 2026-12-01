@@ -18,6 +18,11 @@ impl PageDriver {
         (self.session.clone(), self.frame.clone())
     }
 
+    /// The page's own target session and its event subscription from now.
+    pub(in crate::cdp) fn main_events(&self) -> (TargetSession, Subscription) {
+        (self.session.clone(), self.events())
+    }
+
     /// Whether `session` is the page's own target session.
     pub(crate) fn is_main_session(&self, session: &TargetSession) -> bool {
         *session == self.session

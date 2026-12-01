@@ -90,10 +90,8 @@ impl CdpPage {
     /// The page's own target session and what it tells of its children from
     /// now.
     pub(crate) fn main_child_events(&self) -> (TargetSession, ChildEvents) {
-        (
-            self.page.main_document_key().0,
-            ChildEvents(self.page.events()),
-        )
+        let (session, events) = self.page.main_events();
+        (session, ChildEvents(events))
     }
 
     /// What `parent`, the page's target or one of its frames', tells of its

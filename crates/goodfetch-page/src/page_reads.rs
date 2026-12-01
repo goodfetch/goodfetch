@@ -648,39 +648,33 @@ impl Turn {
         call: &str,
         await_promise: bool,
     ) -> Result<Option<R>, Unanswered> {
-        if let Some((session, frame_id, context)) = self.target_frame.clone() {
-            let bundle = self
-                .guard_bundle_in(Some(&session), &frame_id, context, installer)
-                .await?;
-            return match self
-                .cdp
-                .call_on_handle_no_args_on::<R>(&session, &bundle, call, await_promise)
-                .await
-            {
-                Ok(Ok(value)) => Ok(value),
-                Ok(Err(thrown)) => Err(Unanswered::Failed(CallError::protocol(
-                    ProtocolFailure::InternalError,
-                    format!("the guard's script threw in the page: {}", thrown.0),
-                ))),
-                Err(not_taken) => {
-                    self.handle_not_taken(Some(&session), &frame_id, &not_taken, context)
-                        .await
-                }
+        let target_frame = self.target_frame.clone();
+        let (target, frame, context, called) =
+            if let Some((session, frame_id, context)) = &target_frame {
+                let bundle = self
+                    .guard_bundle_in(Some(session), frame_id, *context, installer)
+                    .await?;
+                let called = self
+                    .cdp
+                    .call_on_handle_no_args_on::<R>(session, &bundle, call, await_promise)
+                    .await;
+                (Some(session), frame_id.as_str(), *context, called)
+            } else {
+                let (context, bundle) = self.guard_bundle(installer).await?;
+                let called = self
+                    .cdp
+                    .call_on_handle_no_args::<R>(&bundle, call, await_promise)
+                    .await;
+                (None, self.cdp.main_frame(), context, called)
             };
-        }
-        let (context, bundle) = self.guard_bundle(installer).await?;
-        match self
-            .cdp
-            .call_on_handle_no_args::<R>(&bundle, call, await_promise)
-            .await
-        {
+        match called {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(thrown)) => Err(Unanswered::Failed(CallError::protocol(
                 ProtocolFailure::InternalError,
                 format!("the guard's script threw in the page: {}", thrown.0),
             ))),
             Err(not_taken) => {
-                self.handle_not_taken(None, self.cdp.main_frame(), &not_taken, context)
+                self.handle_not_taken(target, frame, &not_taken, context)
                     .await
             }
         }

@@ -82,10 +82,8 @@ impl CdpPage {
     /// The page's own target session and the events the Consent prompt runner
     /// follows on it from now.
     pub(crate) fn main_consent_events(&self) -> (TargetSession, ConsentEvents) {
-        (
-            self.page.main_document_key().0,
-            ConsentEvents(self.page.events()),
-        )
+        let (session, events) = self.page.main_events();
+        (session, ConsentEvents(events))
     }
 
     /// The events the Consent prompt runner follows of `session`, the

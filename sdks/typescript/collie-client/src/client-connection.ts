@@ -354,7 +354,7 @@ export class ClientConnection implements AsyncDisposable {
   readonly #closingLink = new AbortController();
   #ended = false;
   #closing: Promise<void> | undefined;
-  /** Reads the Trace context each call the program makes carries (ADR 0132), set before `hello`. */
+  /** Reads the Trace context each call the program makes carries (ADR 0132), set after `hello`, before the first post-`hello` call. */
   #traceContext: TraceContextSource = () => undefined;
   /** Runs incoming SDK handler calls under the request's `_meta` Trace context (ADR 0132). */
   #traceRunner: TraceContextRunner = (_context, work) => work();

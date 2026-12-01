@@ -72,7 +72,7 @@ let loading: Promise<TraceContextHooks> | undefined;
  * is not installed.
  */
 export function traceContextHooks(): Promise<TraceContextHooks> {
-  loading ??= import(/* @vite-ignore */ OPENTELEMETRY_API).then(hooksOf, () => NONE_HOOKS);
+  loading ??= import(/* @vite-ignore */ OPENTELEMETRY_API).then(hooksOf).catch(() => NONE_HOOKS);
   return loading;
 }
 

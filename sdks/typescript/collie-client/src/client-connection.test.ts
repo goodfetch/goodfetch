@@ -28,7 +28,7 @@ async function failure(promise: Promise<unknown>): Promise<unknown> {
   throw new Error("expected promise to reject");
 }
 
-describe("ClientConnection.open() with cold traceContextHooks()", () => {
+describe("ClientConnection.open", () => {
   test("arms timeout.connect for hello before cold trace-context loading settles", async () => {
     vi.resetModules();
     const { ClientConnection } = await import("./client-connection.ts");

@@ -2,11 +2,15 @@
 //! current-thread Tokio runtime, one whose blocking pool a test can hold,
 //! and proptest's configuration for the running suite on the test's seed.
 
+use std::any::Any;
+use std::fmt;
 use std::time::Duration;
 
-use proptest::test_runner::{Config, RngSeed};
+use proptest::test_runner::{
+    Config, FailurePersistence, FileFailurePersistence, PersistedSeed, RngSeed,
+};
 
-use crate::variables::{Suite, Variables, current_test};
+use crate::variables::{SUITE_VARIABLE, Suite, Variables, current_test};
 
 /// A current-thread Tokio runtime whose clock starts paused, so code that
 /// waits takes no real time.
@@ -123,6 +127,42 @@ pub fn proptest_config() -> Config {
         .unwrap_or_else(|error| panic!("proptest's configuration cannot be read: {error}"))
 }
 
+/// Replays committed `proptest-regressions` files without mutating or creating
+/// files in the source tree during automated suite/gate runs.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ReadOnlyFilePersistence(FileFailurePersistence);
+
+impl FailurePersistence for ReadOnlyFilePersistence {
+    fn load_persisted_failures2(&self, source_file: Option<&'static str>) -> Vec<PersistedSeed> {
+        self.0.load_persisted_failures2(source_file)
+    }
+
+    fn save_persisted_failure2(
+        &mut self,
+        _source_file: Option<&'static str>,
+        _seed: PersistedSeed,
+        _shrunken_value: &dyn fmt::Debug,
+    ) {
+        // Intentional no-op: automated suite runs must not dirty tracked
+        // `proptest-regressions` files in the checkout.
+    }
+
+    fn box_clone(&self) -> Box<dyn FailurePersistence> {
+        Box::new(self.clone())
+    }
+
+    fn eq(&self, other: &dyn FailurePersistence) -> bool {
+        other
+            .as_any()
+            .downcast_ref::<Self>()
+            .is_some_and(|rhs| self == rhs)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 /// Builds a proptest [`Config`] from `variables` for `test`.
 ///
 /// In `T1`/`T2` (`GOODFETCH_PROPTEST_ROTATING` unset or not `1`), uses the
@@ -130,6 +170,9 @@ pub fn proptest_config() -> Config {
 /// Pre-merge/Release) and ignores `PROPTEST_CASES`. In `T3` rotating mode
 /// (`GOODFETCH_PROPTEST_ROTATING=1`), mixes the rotating seed with `test` so
 /// distinct tests explore distinct streams and enforces `cases >= 256`.
+/// Whenever `GOODFETCH_TEST_SUITE` is set (any `just test` / gate run),
+/// failure persistence stays read-only so committed regression files are
+/// replayed without dirtying the working tree.
 ///
 /// # Errors
 ///
@@ -139,6 +182,11 @@ pub fn proptest_config_from(
     test: &str,
 ) -> Result<Config, ProptestConfigError> {
     let suite = variables.suite()?;
+    let failure_persistence = if variables.get(SUITE_VARIABLE).is_some() {
+        Some(Box::new(ReadOnlyFilePersistence::default()) as Box<dyn FailurePersistence>)
+    } else {
+        Config::default().failure_persistence
+    };
     if variables.proptest_rotating() {
         let seed = variables.rotating_seed(test)?;
         let requested_cases = variables.proptest_cases()?;
@@ -148,11 +196,15 @@ pub fn proptest_config_from(
         return Ok(Config {
             cases,
             rng_seed: RngSeed::Fixed(seed),
+            failure_persistence,
             ..Config::default()
         });
     }
     let seed = variables.seed(test)?;
-    Ok(proptest_config_for(suite, seed))
+    Ok(Config {
+        failure_persistence,
+        ..proptest_config_for(suite, seed)
+    })
 }
 
 /// 16 cases in the Quick suite and 256 above it, on this fixed seed (`T1`/`T2`).

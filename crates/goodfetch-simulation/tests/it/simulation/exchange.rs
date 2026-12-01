@@ -74,6 +74,17 @@ fn exchange(
     leak: Leak,
     injections: Vec<Injection>,
 ) -> Result<Exchange, String> {
+    exchange_with_swarm(seed, start, messages, leak, injections, false)
+}
+
+fn exchange_with_swarm(
+    seed: u64,
+    start: SystemTime,
+    messages: u64,
+    leak: Leak,
+    injections: Vec<Injection>,
+    swarm: bool,
+) -> Result<Exchange, String> {
     let log = Rc::new(RefCell::new(ObservationLog::new()));
     let captured = CapturedLog::default();
     let writer = captured.clone();
@@ -82,7 +93,11 @@ fn exchange(
         move || writer.clone(),
     );
     let outcome = tracing::subscriber::with_default(subscriber, || {
-        let mut simulation = Simulation::new(seed, start);
+        let mut simulation = if swarm {
+            Simulation::new_swarm(seed, start)
+        } else {
+            Simulation::new(seed, start)
+        };
         simulation.host(SERVER, serve);
         let client_log = Rc::clone(&log);
         simulation.client(CLIENT, move |host| {
@@ -381,9 +396,19 @@ fn run_plan(plan: &FaultPlan, start: SystemTime) -> Result<(), String> {
 #[test]
 fn slowed_links_fault_plans() {
     let env = TestEnv::new();
+    let swarm = env.swarm_t3();
 
-    let checked = generator(&env)
-        .check::<ServerFaults<true>, _>(1..8, |plan| run_plan(plan, env.start_time()));
+    let checked = generator(&env).check::<ServerFaults<true>, _>(1..8, |plan| {
+        exchange_with_swarm(
+            plan.seed,
+            env.start_time(),
+            MESSAGES,
+            Leak::None,
+            injections(plan)?,
+            swarm,
+        )
+        .map(|_| ())
+    });
 
     if let Err(failure) = checked {
         panic!("{failure}");

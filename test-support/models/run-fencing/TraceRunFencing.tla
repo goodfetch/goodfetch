@@ -81,6 +81,20 @@ RefuseCommitLine ==
              [] OTHER -> FALSE
     /\ Consume
 
+\* Checkpoints carry no `goodfetch::lease` event; a live copy checkpoints its
+\* current state before another copy resumes from it under a newer run epoch,
+\* enabling multi-host concurrent-fencing traces (`ResumeFrom`) without losing
+\* any of the nine RunFencing invariants.
+UntracedCheckpoint ==
+    /\ IsEvent("take_epoch")
+    /\ \E c \in Copies :
+        /\ run_epoch[c] > 0
+        /\ \/ checkpoint[c].run_epoch # run_epoch[c]
+           \/ checkpoint[c].done # done[c]
+           \/ checkpoint[c].lease_epoch # lease_epoch[c]
+        /\ Checkpoint(c)
+    /\ UNCHANGED l
+
 \* A trace of one writer's leases, with no `take_epoch` line, starts its
 \* copy at the trace's run epoch.
 UntracedStart ==
@@ -96,5 +110,6 @@ TraceNext ==
     \/ LeaseLine("release", Expire)
     \/ LeaseLine("commit", Commit)
     \/ RefuseCommitLine
+    \/ UntracedCheckpoint
     \/ UntracedStart
 ====

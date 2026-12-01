@@ -29,6 +29,8 @@ mod identity;
 mod invariants;
 pub mod lastmod_trust;
 mod learn;
+#[cfg(test)]
+mod metamorphic;
 pub mod payload;
 mod politeness;
 mod queues;

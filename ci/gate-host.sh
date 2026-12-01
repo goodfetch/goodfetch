@@ -217,13 +217,13 @@ gate_maybe_enter_cgroup() {
   fi
   if [[ $gate_host_os == Linux ]]; then
     if command -v systemd-run >/dev/null 2>&1 &&
-      systemd-run --user --scope --quiet \
+      systemd-run --user --scope --quiet --slice=goodfetch-gate.slice \
         -p "AllowedCPUs=$gate_cpus" \
         -p "MemoryAccounting=yes" \
         -p "MemoryHigh=${gate_memory_high_gb}G" \
         -- true 2>/dev/null; then
-      echo "Gate isolation: Linux cgroup v2 scope (AllowedCPUs=$gate_cpus, MemoryAccounting=yes, MemoryHigh=${gate_memory_high_gb}G, NEXTEST_TEST_THREADS=$gate_nextest_threads, CARGO_BUILD_JOBS=$gate_cargo_jobs)"
-      exec systemd-run --user --scope --quiet --same-dir \
+      echo "Gate isolation: Linux cgroup v2 scope (slice=goodfetch-gate.slice, AllowedCPUs=$gate_cpus, MemoryAccounting=yes, MemoryHigh=${gate_memory_high_gb}G, NEXTEST_TEST_THREADS=$gate_nextest_threads, CARGO_BUILD_JOBS=$gate_cargo_jobs)"
+      exec systemd-run --user --scope --quiet --same-dir --slice=goodfetch-gate.slice \
         -p "AllowedCPUs=$gate_cpus" \
         -p "MemoryAccounting=yes" \
         -p "MemoryHigh=${gate_memory_high_gb}G" \

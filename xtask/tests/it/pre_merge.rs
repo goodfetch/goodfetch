@@ -119,13 +119,14 @@ const ALL_BESIDE_CALLS: [&str; 9] = [
 /// The calls `just pre-merge quick` makes, in their order: last, xtask's
 /// codegen tests, which run when the change reaches what only they check
 /// (issue 2892).
-const QUICK_CALLS: [&str; 11] = [
+const QUICK_CALLS: [&str; 12] = [
     "dco",
     "commit-messages",
     "floor-guard",
     "commit-leaks",
     "audit",
     "notices",
+    "cross-compile",
     "lint",
     "_suite quick all",
     "counts --fast",
@@ -512,7 +513,7 @@ fn the_quick_gate_follows_its_plan_and_records_each_step_it_runs() {
     let run = pre_merge(&workspace, &stand_in, &["quick"]);
 
     assert_eq!(run.code, Some(1), "{}", run.stderr);
-    let ran: Vec<&str> = QUICK_CALLS[..6]
+    let ran: Vec<&str> = QUICK_CALLS[..7]
         .iter()
         .copied()
         .chain([
@@ -543,6 +544,7 @@ fn the_quick_gate_follows_its_plan_and_records_each_step_it_runs() {
         "commit-leaks",
         "audit",
         "notices",
+        "cross-compile",
         "quick",
         "counts-fast",
         "journeys-tasks",
@@ -565,7 +567,7 @@ fn a_hosted_job_runs_the_hosted_steps_and_leaves_the_others_to_their_layers(
 ) {
     let workspace = Workspace::from_fixture("empty");
     let stand_in = stand_in_just(&workspace);
-    let left: Vec<(&str, &str, &str, &str)> = QUICK_CALLS[..6]
+    let left: Vec<(&str, &str, &str, &str)> = QUICK_CALLS[..7]
         .iter()
         .copied()
         .chain(["counts-fast"])
@@ -2287,6 +2289,7 @@ fn pre_merge_wraps_t1_and_t2_in_linux_cgroup_v2_scope_with_12_cores_and_memory_h
     assert!(
         logged.contains("--user")
             && logged.contains("--scope")
+            && logged.contains("--slice=goodfetch-gate.slice")
             && logged.contains("AllowedCPUs=0-11")
             && logged.contains("MemoryAccounting=yes")
             && logged.contains("MemoryHigh=45G"),

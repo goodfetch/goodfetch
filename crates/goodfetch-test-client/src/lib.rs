@@ -15,6 +15,7 @@ mod daemon_client;
 mod handler_request;
 mod hello;
 mod home;
+pub mod journey_steps;
 mod run_trace;
 
 pub use attached::Attached;

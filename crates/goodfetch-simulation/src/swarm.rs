@@ -28,16 +28,20 @@ pub enum FaultKind {
     Partition,
     Heal,
     Latency,
+    Drop,
+    JumpWall,
 }
 
 impl FaultKind {
     /// Every fault kind supported by the Simulation, in deterministic order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Crash,
         Self::Restart,
         Self::Partition,
         Self::Heal,
         Self::Latency,
+        Self::Drop,
+        Self::JumpWall,
     ];
 }
 
@@ -49,6 +53,8 @@ impl fmt::Display for FaultKind {
             Self::Partition => "Partition",
             Self::Heal => "Heal",
             Self::Latency => "Latency",
+            Self::Drop => "Drop",
+            Self::JumpWall => "JumpWall",
         };
         f.write_str(name)
     }
@@ -99,8 +105,14 @@ impl SwarmConfig {
         if entropy.next_u64() & 1 == 1 {
             active_faults.insert(FaultKind::Latency);
         }
+        if entropy.next_u64() & 1 == 1 {
+            active_faults.insert(FaultKind::Drop);
+        }
+        if entropy.next_u64() & 1 == 1 {
+            active_faults.insert(FaultKind::JumpWall);
+        }
         if active_faults.is_empty() {
-            match entropy.next_u64() % 3 {
+            match entropy.next_u64() % 5 {
                 0 => {
                     active_faults.insert(FaultKind::Partition);
                     active_faults.insert(FaultKind::Heal);
@@ -108,8 +120,14 @@ impl SwarmConfig {
                 1 => {
                     active_faults.insert(FaultKind::Restart);
                 }
-                _ => {
+                2 => {
                     active_faults.insert(FaultKind::Latency);
+                }
+                3 => {
+                    active_faults.insert(FaultKind::Drop);
+                }
+                _ => {
+                    active_faults.insert(FaultKind::JumpWall);
                 }
             }
         }
@@ -190,6 +208,16 @@ mod tests {
             subsets.iter().any(|set| set.len() < FaultKind::ALL.len()),
             "expected at least one seed to disable some fault kinds"
         );
+        for kind in FaultKind::ALL {
+            assert!(
+                subsets.iter().any(|set| set.contains(&kind)),
+                "expected at least one seed to include {kind}"
+            );
+            assert!(
+                subsets.iter().any(|set| !set.contains(&kind)),
+                "expected at least one seed to exclude {kind}"
+            );
+        }
     }
 
     #[test]

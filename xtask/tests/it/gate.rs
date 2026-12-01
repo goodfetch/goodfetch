@@ -1172,13 +1172,14 @@ const HOSTED_OWNED: [&str; 4] = ["lint", "quick", "journeys-tasks", "codegen-tes
 
 /// The quick form's steps (`xtask gate steps --form quick`): the plan lists
 /// every step, and `ci/pre-merge.sh quick` runs these.
-const QUICK_FORM: [&str; 10] = [
+const QUICK_FORM: [&str; 11] = [
     "dco",
     "commit-messages",
     "floor-guard",
     "commit-leaks",
     "audit",
     "notices",
+    "cross-compile",
     "lint",
     "quick",
     "journeys-tasks",

@@ -27,6 +27,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "stream_differential"
+path = "fuzz_targets/stream_differential.rs"
+test = false
+doc = false
+bench = false
+
 # Goodfetch's forks of `dom_smoothie`, `rs-trafilatura` and the two crates
 # rs-trafilatura reads trees with, as the workspace's `[patch.crates-io]`
 # carries them.

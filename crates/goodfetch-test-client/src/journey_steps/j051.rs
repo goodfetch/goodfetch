@@ -8,7 +8,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use goodfetch_test_client::HomeLayout;
+use crate::HomeLayout;
 use goodfetch_test_support::{
     BROWSERS_PATH_VARIABLE, JourneyRun, ProvingGroundDescription, Tool, browser_cache, cli, tools,
 };
@@ -29,7 +29,7 @@ const DIGEST_V2: &str = "sha256:222222222222222222222222222222222222222222222222
     clippy::too_many_lines,
     reason = "a Journey variant helper runs its steps and checks in catalog order (TESTING.md, Journeys)"
 )]
-pub(super) fn run_plugin_resume_journey<C>(run: &mut JourneyRun<C>) {
+pub fn run_plugin_resume_journey<C>(run: &mut JourneyRun<C>) {
     let layout = HomeLayout::of(run.env().home());
     let policy_path = layout.operator_policy();
     let proving_ground = run

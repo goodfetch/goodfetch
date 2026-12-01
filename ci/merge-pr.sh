@@ -202,6 +202,84 @@ record_gate_timing() {
   rm -f "$timing_events"
 }
 
+# Compact structured failure summary written alongside `<run>.log` and
+# `<run>.status` on any non-zero gate exit so callers (`merger` / fix workers)
+# get failed step names, failing test names, and the last 40 lines of each
+# failed step log without manual log diving.
+write_failure_summary() {
+  local exit_status=$1 summary="$run.summary.txt" wt="${worktree:-}"
+  local failed_steps=() kind name _dur rc step_log line entry step_name
+  if [[ -f $timing_events ]]; then
+    while IFS=$'\t' read -r kind name _dur rc; do
+      if [[ $kind == step && $rc =~ ^-?[0-9]+$ && $rc != 0 ]]; then
+        failed_steps+=("$name (exit $rc)")
+      fi
+    done <"$timing_events"
+  fi
+  {
+    echo "pr: #$number"
+    echo "head: ${head:-unknown}"
+    echo "gate: ${gate:-read-pr}"
+    echo "exit_status: $exit_status"
+    echo "log: $run.log"
+    echo ""
+    echo "failed_steps:"
+    if ((${#failed_steps[@]} > 0)); then
+      printf '  - %s\n' "${failed_steps[@]}"
+    else
+      echo "  (none recorded)"
+    fi
+    echo ""
+    echo "failing_tests:"
+    local test_names=""
+    local log_sources=()
+    if [[ -n $wt && -d $wt/target/steps ]]; then
+      while IFS= read -r step_log; do
+        log_sources+=("$step_log")
+      done < <(find "$wt/target/steps" -maxdepth 1 -type f -name '*.log' 2>/dev/null | sort)
+    fi
+    [[ -f $run.log ]] && log_sources+=("$run.log")
+    if ((${#log_sources[@]} > 0)); then
+      test_names=$(
+        perl -ne '
+          if (/^\s*FAIL\s+\[[^\]]*\]\s+(\S+\s+\S+)/) { print "$1\n"; }
+          elsif (/^\s*test\s+(\S+)\s+\.\.\.\s+FAILED\b/) { print "$1\n"; }
+          elsif (/^\s*FAILED\s+(\S+::\S+)/) { print "$1\n"; }
+          elsif (/^\s*FAIL\s+(\S+\.(?:test|spec)\.[jt]sx?)/) { print "$1\n"; }
+        ' "${log_sources[@]}" 2>/dev/null | LC_ALL=C sort -u | head -n 50 || true
+      )
+    fi
+    if [[ -n $test_names ]]; then
+      while IFS= read -r line; do
+        echo "  - $line"
+      done <<<"$test_names"
+    else
+      echo "  (none detected)"
+    fi
+    local wrote_step_tail=0
+    if ((${#failed_steps[@]} > 0)) && [[ -n $wt && -d $wt/target/steps ]]; then
+      for entry in "${failed_steps[@]}"; do
+        step_name=${entry%% *}
+        step_log="$wt/target/steps/$step_name.log"
+        if [[ -f $step_log ]]; then
+          echo ""
+          echo "=== step log: $step_name (last 40 lines) ==="
+          tail -n 40 "$step_log" || true
+          wrote_step_tail=1
+        fi
+      done
+    fi
+    if ((wrote_step_tail == 0)) && [[ -f $run.log ]]; then
+      echo ""
+      echo "=== gate log (last 40 lines) ==="
+      tail -n 40 "$run.log" || true
+    fi
+  } >"$summary" 2>/dev/null || true
+  if [[ -s $summary ]]; then
+    echo "Structured failure summary: $summary" >&2
+  fi
+}
+
 # The gate's end, however it comes: after a gate that ran, pass or fail, and
 # before the lock is released, the build units no gate read since the day
 # before this gate started go, which `relatime` keeps telling apart
@@ -213,6 +291,9 @@ locked=""
 on_exit() {
   local status=$?
   trap '' TERM HUP INT
+  if ((status != 0)); then
+    write_failure_summary "$status"
+  fi
   record_gate_timing "$status"
   if [[ -n $started ]]; then
     (cd "$worktree" && cargo run --quiet --locked --bin xtask -- sweep-target --read-since "$started") ||
@@ -464,12 +545,22 @@ read_pull_request() {
 # Pre-lock pre-filter (spec #4185, issue 4196): verifies sign-offs, commit
 # messages, floor-guard, and commit secret scans against the pull request head
 # before acquiring the exclusive merge worktree lock, so pushes that bypassed
-# local hooks fail immediately without stalling the merge queue.
+# local hooks fail immediately without stalling the merge queue. When the pull
+# request modifies `xtask/src/floor_guard/`, `floor-guard` is deferred from
+# `origin/main`'s pre-lock check to the merged gate worktree (where it still
+# runs unconditionally with the PR's updated rules).
 pre_lock_filter() {
-  local check failed=() started_filter
+  local check failed=() started_filter defer_floor_guard=false
   gate="pre-filter"
   started_filter=$(date -u +%s)
+  if [[ -n $(git diff --name-only "origin/$base...$head" -- xtask/src/floor_guard/) ]]; then
+    defer_floor_guard=true
+    echo "Pre-lock pre-filter: deferring \`floor-guard\` to the merged gate worktree because pull request #$number modifies \`xtask/src/floor_guard/\`"
+  fi
   for check in dco commit-messages floor-guard commit-leaks; do
+    if [[ $check == floor-guard && $defer_floor_guard == true ]]; then
+      continue
+    fi
     if ! just "$check" "origin/$base" "$head"; then
       failed+=("$check")
     fi

@@ -5,6 +5,9 @@
 // `first`, `last`, `nth`, nested `locator`) in one synchronous DOM pass.
 // oxlint-disable-next-line no-unused-vars -- composed into engine page scripts by Rust
 function resolveLocator(scope, selector, steps, shown) {
+  const closedRoots = globalThis[Symbol.for("goodfetch.guard.closedRoots")];
+  const shadowOf = (node) => node.shadowRoot ?? closedRoots?.get(node) ?? null;
+
   // oxlint-disable-next-line unicorn/consistent-function-scoping -- composed as one function expression by Rust
   const ancestors = (node) => {
     const chain = [];
@@ -61,16 +64,20 @@ function resolveLocator(scope, selector, steps, shown) {
       }
       const all = node.querySelectorAll("*");
       for (let index = 0; index < all.length; index += 1) {
-        if (all[index].shadowRoot) {
+        const sr = shadowOf(all[index]);
+        if (sr) {
           pierced = true;
-          visit(all[index].shadowRoot);
+          visit(sr);
         }
       }
     };
     visit(root);
-    if (root instanceof Element && root.shadowRoot) {
-      pierced = true;
-      visit(root.shadowRoot);
+    if (root instanceof Element) {
+      const sr = shadowOf(root);
+      if (sr) {
+        pierced = true;
+        visit(sr);
+      }
     }
     return pierced && found.length > 1 ? found.toSorted(compareOrder) : found;
   };
@@ -82,7 +89,6 @@ function resolveLocator(scope, selector, steps, shown) {
       .replace(/\s+/g, " ")
       .trim();
 
-  // oxlint-disable-next-line unicorn/consistent-function-scoping -- composed as one function expression by Rust
   const collectText = (node, parts) => {
     if (node.nodeType === Node.TEXT_NODE) {
       parts.push(node.nodeValue ?? "");
@@ -105,8 +111,9 @@ function resolveLocator(scope, selector, steps, shown) {
         }
         return;
       }
-      if (node.shadowRoot) {
-        collectText(node.shadowRoot, parts);
+      const sr = shadowOf(node);
+      if (sr) {
+        collectText(sr, parts);
         return;
       }
     }

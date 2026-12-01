@@ -52,6 +52,7 @@ mod browsers;
 pub mod callgrind;
 mod canaries;
 mod cargo_consumer;
+mod certified_fake_cdp;
 mod claude_code;
 mod cli;
 mod colour;
@@ -156,6 +157,10 @@ pub use canaries::{
 };
 pub use cargo_consumer::{
     CargoRun, Consumer, ConsumerError, cargo_command, cargo_consumer, cargo_install,
+};
+pub use certified_fake_cdp::{
+    CdpExchange, CdpPipeAction, CdpPipeHook, CertifiedFakeCdp, CertifiedFakeCdpWs,
+    RecordedCdpCommand,
 };
 pub use claude_code::{ClaudeCodeError, PluginValidation, claude_code_copy, validate_plugin};
 pub use cli::{

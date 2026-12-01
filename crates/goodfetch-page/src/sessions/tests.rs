@@ -48,10 +48,10 @@ use goodfetch_protocol::governor::BROWSER_PAGE_MEMORY_CAP;
 use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::run::{RunId, RunKind, Tags};
 use goodfetch_protocol::settings::{SettingLimit, SettingsLayer};
-use goodfetch_test_support::{OUTCOME_TARGET, TestEnv, capturing};
+use goodfetch_test_support::{CertifiedFakeCdp, OUTCOME_TARGET, TestEnv, capturing};
 use rstest::rstest;
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::watch;
 
 use super::life::{Ending, PageLife};
@@ -404,97 +404,12 @@ async fn session_panicked(params: Value, context: CallContext) -> Result<Value, 
     }))
 }
 
-/// Longer than a browser treated as crashed takes to say so, on the
-/// paused clock, which moves on only once every task waits.
-const CRASH_KNOWN_WITHIN: Duration = Duration::from_secs(60);
-
-/// Plays a browser with a window on `pipe`, as [`play_browser`] does,
-/// without counting or delaying any command.
-async fn played_browser(pipe: DuplexStream) {
-    play_browser(pipe, |_, _| std::future::ready(())).await;
-}
-
-/// Plays a browser with a window on `pipe`, counting each command it reads on
-/// `commands`.
-async fn played_browser_counting(pipe: DuplexStream, commands: &watch::Sender<usize>) {
-    play_browser(pipe, |_, _| {
-        commands.send_modify(|read| *read += 1);
-        std::future::ready(())
-    })
-    .await;
-}
-
-/// The canned CDP reply body for `method` in an in-process scripted browser.
-fn scripted_cdp_result(method: &str) -> Value {
-    match method {
-        "Browser.getVersion" => json!({
-            "protocolVersion": "1.3",
-            "product": "Scripted/1.0",
-            "revision": "0",
-            "userAgent": "Scripted",
-            "jsVersion": "0",
-        }),
-        "Target.createBrowserContext" => json!({ "browserContextId": "context" }),
-        "Target.createTarget" => json!({ "targetId": "page-target" }),
-        "Target.attachToTarget" => json!({ "sessionId": "page-session" }),
-        "Page.getFrameTree" => json!({ "frameTree": { "frame": {
-            "id": "page-target",
-            "loaderId": "loader",
-            "url": "about:blank",
-            "domainAndRegistry": "",
-            "securityOrigin": "null",
-            "mimeType": "text/html",
-            "secureContextType": "InsecureScheme",
-            "crossOriginIsolatedContextType": "NotIsolated",
-            "gatedAPIFeatures": [],
-        } } }),
-        "Page.createIsolatedWorld" => json!({ "executionContextId": 1 }),
-        "Page.addScriptToEvaluateOnNewDocument" => json!({ "identifier": "script" }),
-        "Runtime.evaluate" | "Runtime.callFunctionOn" => {
-            json!({ "result": { "type": "undefined" } })
-        }
-        _ => json!({}),
-    }
-}
-
-/// Plays a browser with a window on `pipe`, whose commands and answers
-/// are JSON texts each ended by a NUL: it answers its version, a browser
-/// context's creation, a page's target, its attach, its frame tree, its
-/// worlds and its scripts, and every other command with an empty result,
-/// until the engine asks it to close or lets go of the pipe. `on_command`
-/// runs for each received command before its reply is written.
-async fn play_browser<F, Fut>(pipe: DuplexStream, mut on_command: F)
-where
-    F: FnMut(&str, &Value) -> Fut,
-    Fut: Future<Output = ()>,
-{
-    let (reader, mut writer) = tokio::io::split(pipe);
-    let mut reader = BufReader::new(reader);
-    let mut text = Vec::new();
-    while reader.read_until(0, &mut text).await.unwrap_or(0) > 0 {
-        if text.last() == Some(&0) {
-            text.pop();
-        }
-        let command: Value = serde_json::from_slice(&text).unwrap();
-        text.clear();
-        let method = command["method"].as_str().unwrap();
-        on_command(method, &command).await;
-        let result = scripted_cdp_result(method);
-        let mut answer = json!({ "id": command["id"], "result": result });
-        if let Some(session) = command.get("sessionId") {
-            answer["sessionId"] = session.clone();
-        }
-        let mut written = serde_json::to_vec(&answer).unwrap();
-        written.push(0);
-        if writer.write_all(&written).await.is_err() || method == "Browser.close" {
-            return;
-        }
-    }
-}
+/// Longer than a browser treated as crashed takes to say so.
+const CRASH_KNOWN_WITHIN: Duration = Duration::from_secs(10);
 
 /// `test.browser_panicked`: starts the Run `run_id` with its browsers
-/// shown in a window, reaches it in a Sessions table of its own whose
-/// browsers are scripted, and seats its default Session in the Run's first
+/// shown in a window, reaches it in a Sessions table of its own backed by
+/// [`CertifiedFakeCdp`], and seats its default Session in the Run's first
 /// browser; then panics in a task of that browser's owner. Answers how the
 /// browser ended, as its pages read it, whether the Session took its crash,
 /// and whether the Run is still live.
@@ -511,7 +426,10 @@ async fn browser_panicked(params: Value, context: CallContext) -> Result<Value, 
         .await
         .unwrap();
     let run = started_under(&run_id, &context, Some(settings)).await?;
-    let (launcher, mut browsers) = Launcher::scripted(None);
+    let fake = CertifiedFakeCdp::new()
+        .start_ws()
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let launcher = Launcher::cdp_endpoint(fake.url(), None);
     let sessions = Sessions::new(
         (Vec::new(), launcher),
         Interception::default(),
@@ -557,27 +475,17 @@ async fn browser_panicked(params: Value, context: CallContext) -> Result<Value, 
             "crash_taken": open.seat.crash_count_of(1).initialized(),
             "run_live": context.runs().live(run.identity.id().clone()).await.is_ok(),
         }))
-    };
-    let played = async {
-        if let Some(pipe) = browsers.next().await {
-            played_browser(pipe).await;
-        }
-    };
-    let (panicked, ()) = tokio::join!(
-        async {
-            let panicked = panicked.await;
-            // The Run's end closes a browser the panic left open.
-            let_go(&run).await;
-            panicked
-        },
-        played
-    );
+    }
+    .await;
+    // The Run's end closes a browser the panic left open.
+    let_go(&run).await;
+    fake.shutdown();
     panicked
 }
 
 /// `test.request_replaced`: starts the Run `run_id` with its browsers
-/// shown in a window, reaches it in a Sessions table of its own whose
-/// browsers are scripted, and opens a page of its default Session, keeping
+/// shown in a window, reaches it in a Sessions table of its own backed by
+/// [`CertifiedFakeCdp`], and opens a page of its default Session, keeping
 /// a world in it; then replaces the page's request part under a value
 /// whose lease ended. Answers the page's ID before and after, what a call
 /// on each meets, whether the two name one browser's page, how many
@@ -592,7 +500,10 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
     };
     let (settings, _) = context.engine().settings().open(opening).await.unwrap();
     let run = started_under(&run_id, &context, Some(settings)).await?;
-    let (launcher, mut browsers) = Launcher::scripted(None);
+    let fake = CertifiedFakeCdp::new()
+        .start_ws()
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let launcher = Launcher::cdp_endpoint(fake.url(), None);
     let sessions = Sessions::new(
         (Vec::new(), launcher),
         Interception::default(),
@@ -613,88 +524,69 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
         )
         .await?;
     let session = super::session_id(run.identity.id(), position);
-    let commands = watch::channel(0).0;
-    let replaced = run_request_replaced(&sessions, &session, &commands, &context);
-    let played = async {
-        if let Some(pipe) = browsers.next().await {
-            played_browser_counting(pipe, &commands).await;
-        }
-    };
-    let (replaced, ()) = tokio::join!(
-        async {
-            let replaced = replaced.await;
-            let_go(&run).await;
-            replaced
-        },
-        played
-    );
+    let replaced = async {
+        let opened = sessions
+            .new_page(
+                &session,
+                &Map::new(),
+                &HeldPlace::default(),
+                super::PageOpening::own(None),
+                &context,
+            )
+            .await?;
+        let first = sessions.page(&opened.page_id).await?;
+        let first_lease = first.lease().is_some();
+        // A world the engine keeps in the browser's page and a consent
+        // prompt the runner found on its document, still to be judged,
+        // which belong to its browser-page part.
+        let (sess, frame) = (&first.driver.session().0, first.driver.main_frame());
+        assert_eq!(
+            first
+                .owner
+                .worlds()
+                .get_or_create_guard(sess, frame, || async { Ok::<_, ()>(7) })
+                .await,
+            Ok((7, false))
+        );
+        first.owner.consent_walls().detected();
+        let before = fake.received().len();
+        let next = sessions
+            .replace_request(&opened.page_id, PageValue::new(Admits, LeaseGone))
+            .await?;
+        let read = fake.received().len() - before;
+        let earlier = sessions.page(&opened.page_id).await.err();
+        let now = sessions.page(&next).await;
+        let same_page = now
+            .as_ref()
+            .is_ok_and(|now| now.driver.main_frame() == first.driver.main_frame());
+        let kept_world = kept_guard_world(now.as_ref().ok(), sess, frame).await;
+        let kept_wall_pending = now
+            .as_ref()
+            .is_ok_and(|now| now.owner.consent_walls().pending());
+        let same_hiding = now
+            .as_ref()
+            .is_ok_and(|now| std::ptr::eq(now.owner.hiding(), first.owner.hiding()));
+        let ended = |lease: Option<Arc<dyn LeaseCheck>>| lease.map(|lease| lease.check().is_err());
+        Ok::<_, CallError>(json!({
+            "first": opened.page_id,
+            "next": next,
+            "earlier_raises": earlier.as_ref().map(CallError::code),
+            "earlier_names": earlier.as_ref().and_then(CallError::details),
+            "next_found": now.is_ok(),
+            "same_page": same_page,
+            "commands": read,
+            "kept_world": kept_world,
+            "kept_wall_pending": kept_wall_pending,
+            "same_hiding": same_hiding,
+            "first_lease": first_lease,
+            "first_handle_lease_ended": ended(first.lease()),
+            "next_lease_ended": now.ok().and_then(|now| ended(now.lease())),
+        }))
+    }
+    .await;
+    let_go(&run).await;
+    fake.shutdown();
     replaced
-}
-
-async fn run_request_replaced(
-    sessions: &Sessions,
-    session: &goodfetch_protocol::page::SessionId,
-    commands: &watch::Sender<usize>,
-    context: &CallContext,
-) -> Result<Value, CallError> {
-    let opening = crate::page_value::PageOpening::Program;
-    let opened = sessions
-        .new_page(
-            session,
-            &Map::new(),
-            &HeldPlace::default(),
-            opening,
-            context,
-        )
-        .await?;
-    let first = sessions.page(&opened.page_id).await?;
-    let first_lease = first.lease().is_some();
-    // A world the engine keeps in the browser's page and a consent
-    // prompt the runner found on its document, still to be judged,
-    // which belong to its browser-page part.
-    let (sess, frame) = (&first.driver.session().0, first.driver.main_frame());
-    assert_eq!(
-        first
-            .owner
-            .worlds()
-            .get_or_create_guard(sess, frame, || async { Ok::<_, ()>(7) })
-            .await,
-        Ok((7, false))
-    );
-    first.owner.consent_walls().detected();
-    let before = *commands.borrow();
-    let next = sessions
-        .replace_request(&opened.page_id, PageValue::new(Admits, LeaseGone))
-        .await?;
-    let read = *commands.borrow() - before;
-    let earlier = sessions.page(&opened.page_id).await.err();
-    let now = sessions.page(&next).await;
-    let same_page = now
-        .as_ref()
-        .is_ok_and(|now| now.driver.main_frame() == first.driver.main_frame());
-    let kept_world = kept_guard_world(now.as_ref().ok(), sess, frame).await;
-    let kept_wall_pending = now
-        .as_ref()
-        .is_ok_and(|now| now.owner.consent_walls().pending());
-    let same_hiding = now
-        .as_ref()
-        .is_ok_and(|now| std::ptr::eq(now.owner.hiding(), first.owner.hiding()));
-    let ended = |lease: Option<Arc<dyn LeaseCheck>>| lease.map(|lease| lease.check().is_err());
-    Ok(json!({
-        "first": opened.page_id,
-        "next": next,
-        "earlier_raises": earlier.as_ref().map(CallError::code),
-        "earlier_names": earlier.as_ref().and_then(CallError::details),
-        "next_found": now.is_ok(),
-        "same_page": same_page,
-        "commands": read,
-        "kept_world": kept_world,
-        "kept_wall_pending": kept_wall_pending,
-        "same_hiding": same_hiding,
-        "first_lease": first_lease,
-        "first_handle_lease_ended": ended(first.lease()),
-        "next_lease_ended": now.ok().and_then(|now| ended(now.lease())),
-    }))
 }
 
 /// A navigation gate that admits every request, the next request's in
@@ -764,12 +656,16 @@ fn engine() -> Engine {
     Engine::new(identity, &composition).unwrap()
 }
 
-fn dependencies(env: &TestEnv) -> Dependencies {
+fn dependencies(env: &TestEnv, paused: bool) -> Dependencies {
     Dependencies {
         environment: BTreeMap::new(),
         keychain: goodfetch_engine::secrets::Keychain::absent(),
         home: Home::new(env.home().to_owned()),
-        clock: Clock::paused(env.start_time()),
+        clock: if paused {
+            Clock::paused(env.start_time())
+        } else {
+            Clock::system()
+        },
         entropy: Entropy::seeded(env.seed()),
         blocking: BlockingPolicy::Inline,
         run_state_location: RunStateLocation::PerMajor,
@@ -785,11 +681,31 @@ fn call(env: &TestEnv, method: &str, params: Value) -> Value {
     answer
 }
 
+/// Like [`call`], but runs on the live system clock and unpaused runtime for
+/// tests that connect to a loopback [`CertifiedFakeCdp`] WebSocket server.
+fn call_live(env: &TestEnv, method: &str, params: Value) -> Value {
+    let [answer] = calls_on(env, [(method, params)], false);
+    answer
+}
+
 /// Runs the engine while a Client says `hello`, then makes each call of
 /// `sent` in turn, and answers their replies in the same order.
 fn calls<const N: usize>(env: &TestEnv, sent: [(&str, Value); N]) -> [Value; N] {
+    calls_on(env, sent, true)
+}
+
+fn calls_on<const N: usize>(env: &TestEnv, sent: [(&str, Value); N], paused: bool) -> [Value; N] {
     let engine = engine();
-    goodfetch_test_support::runtime().block_on(async {
+    let rt = if paused {
+        goodfetch_test_support::runtime()
+    } else {
+        goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .expect("invariant: runtime starts")
+    };
+    rt.block_on(async {
+        let deps = dependencies(env, paused);
         let (network, dialer) = transport::in_memory();
         let client = async {
             let (reader, mut writer) = dialer.connect().await.unwrap().split();
@@ -830,7 +746,7 @@ fn calls<const N: usize>(env: &TestEnv, sent: [(&str, Value); N]) -> [Value; N] 
             answers
         };
         let (served, answers) = tokio::join!(
-            engine.run_attached(Network::InMemory(network), dependencies(env)),
+            engine.run_attached(Network::InMemory(network), deps),
             client
         );
         served.unwrap();
@@ -1009,7 +925,7 @@ fn a_panic_in_a_browsers_task_is_its_crash_and_its_run_goes_on() {
     let (subscriber, captured) = capturing(&[(OUTCOME_TARGET, tracing::Level::TRACE)]);
 
     let reply = tracing::subscriber::with_default(subscriber, || {
-        call(
+        call_live(
             &env,
             "test.browser_panicked",
             json!({ "run_id": "browser-panicked" }),
@@ -1043,7 +959,7 @@ fn a_panic_in_a_browsers_task_is_its_crash_and_its_run_goes_on() {
 fn a_page_whose_request_part_is_replaced_answers_its_new_id_alone() {
     let env = TestEnv::new();
 
-    let reply = call(
+    let reply = call_live(
         &env,
         "test.request_replaced",
         json!({ "run_id": "request-replaced" }),
@@ -1243,7 +1159,10 @@ async fn unsupported_page_check_open(
         .await
         .unwrap();
     let run = started_under(&run_id, &context, Some(settings)).await?;
-    let (launcher, mut browsers) = Launcher::scripted(None);
+    let fake = CertifiedFakeCdp::new()
+        .start_ws()
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let launcher = Launcher::cdp_endpoint(fake.url(), None);
     let sessions = Sessions::new(
         (Vec::new(), launcher),
         Interception::default(),
@@ -1302,27 +1221,18 @@ async fn unsupported_page_check_open(
         .await
         .expect_err("unsupported glob page_check must fail at new_session");
 
-    let opened_next = sessions.new_session(
-        goodfetch_protocol::page::session::NewSessionParams {
-            run_id: run_id.clone(),
-            source: None,
-            settings: valid_glob_map,
-        },
-        &context,
-    );
-    let played = async {
-        if let Some(pipe) = browsers.next().await {
-            played_browser(pipe).await;
-        }
-    };
-    let (opened_next, ()) = tokio::join!(
-        async {
-            let result = opened_next.await;
-            let_go(&run).await;
-            result
-        },
-        played
-    );
+    let opened_next = sessions
+        .new_session(
+            goodfetch_protocol::page::session::NewSessionParams {
+                run_id: run_id.clone(),
+                source: None,
+                settings: valid_glob_map,
+            },
+            &context,
+        )
+        .await;
+    let_go(&run).await;
+    fake.shutdown();
     Ok(json!({
         "held_err": held_err.code(),
         "held_position": held_position,
@@ -1339,7 +1249,7 @@ async fn unsupported_page_check_open(
 fn unsupported_page_check_fails_at_session_open_without_leaking_claims_or_positions() {
     let env = TestEnv::new();
 
-    let reply = call(
+    let reply = call_live(
         &env,
         "test.unsupported_page_check_open",
         json!({ "run_id": "bad-page-check" }),
@@ -1472,20 +1382,40 @@ async fn run_timed_open(
     }
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "unit test binds a loopback WebSocket listener for CertifiedFakeCdp (ADR 0060)"
+)]
 async fn play_delayed_browsers(
-    mut browsers: crate::cdp::launch::ScriptedBrowsers,
+    listener: tokio::net::TcpListener,
     clock: Clock,
     scenario: &PageOpenScenario,
     delay_active: watch::Receiver<bool>,
     closed_targets: watch::Sender<Vec<String>>,
+    stop: tokio_util::sync::CancellationToken,
 ) {
-    while let Some(pipe) = browsers.next().await {
-        let active = delay_active.clone();
-        let closed_tx = closed_targets.clone();
-        let delay_method = scenario.delay_method.clone();
-        let per_command = scenario.per_command;
-        let launch_per_command = scenario.launch_per_command;
-        play_browser(pipe, move |method, command| {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    loop {
+        let stream = tokio::select! {
+            () = stop.cancelled() => return,
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => stream,
+                Err(_) => return,
+            }
+        };
+        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+            continue;
+        };
+        let mut fake = CertifiedFakeCdp::new();
+        while let Some(frame) = tokio::select! {
+            () = stop.cancelled() => None,
+            msg = ws.next() => msg,
+        } {
+            let Ok(tokio_tungstenite::tungstenite::Message::Text(text)) = frame else {
+                continue;
+            };
+            let command: Value = serde_json::from_str(&text).unwrap();
+            let method = command["method"].as_str().unwrap_or_default();
             if method == "Target.closeTarget"
                 && let Some(target_id) = command
                     .get("params")
@@ -1493,32 +1423,45 @@ async fn play_delayed_browsers(
                     .and_then(Value::as_str)
             {
                 let target_id = target_id.to_owned();
-                closed_tx.send_modify(|closed| closed.push(target_id));
+                closed_targets.send_modify(|closed| closed.push(target_id));
             }
-            let delay = if !*active.borrow() {
+            let delay = if !*delay_active.borrow() {
                 Duration::ZERO
-            } else if let Some(target_method) = delay_method.as_deref() {
+            } else if let Some(target_method) = scenario.delay_method.as_deref() {
                 if method == target_method {
-                    per_command
+                    scenario.per_command
                 } else {
                     Duration::ZERO
                 }
-            } else if is_launch_command(method, command) {
-                launch_per_command
+            } else if is_launch_command(method, &command) {
+                scenario.launch_per_command
             } else {
-                per_command
+                scenario.per_command
             };
-            let mut active = active.clone();
-            async move {
-                if !delay.is_zero() {
-                    tokio::select! {
-                        () = clock.sleep_until(clock.now() + delay) => {}
-                        _ = active.wait_for(|on| !*on) => {}
-                    }
+            if !delay.is_zero() {
+                let mut active = delay_active.clone();
+                tokio::select! {
+                    () = clock.sleep_until(clock.now() + delay) => {}
+                    _ = active.wait_for(|on| !*on) => {}
+                    () = stop.cancelled() => return,
                 }
             }
-        })
-        .await;
+            let exchange = fake.handle_raw(&text);
+            for msg in exchange.messages {
+                if ws
+                    .send(tokio_tungstenite::tungstenite::Message::Text(
+                        msg.to_string().into(),
+                    ))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            if exchange.close_transport || method == "Browser.close" {
+                break;
+            }
+        }
     }
 }
 
@@ -1559,7 +1502,7 @@ async fn verify_post_timeout_retry(
     let pages_after_timeout = sessions.pages(session, context).await.unwrap().pages.len();
     if !scenario.probe_seat_on_timeout {
         let _ = closed_targets_rx
-            .wait_for(|closed| closed.iter().any(|id| id == "page-target"))
+            .wait_for(|closed| !closed.is_empty())
             .await;
     }
     let closed_before_teardown = closed_targets_rx.borrow().clone();
@@ -1591,6 +1534,10 @@ async fn verify_post_timeout_retry(
 /// optional `timeout.launch`), opens a held Session, and opens a program or
 /// engine page against a scripted browser with configurable per-command
 /// delays, optional state-lock contention, and post-timeout cleanup checks.
+#[expect(
+    clippy::disallowed_types,
+    reason = "unit test binds a loopback WebSocket listener for CertifiedFakeCdp (ADR 0060)"
+)]
 async fn page_open_bounded(params: Value, context: CallContext) -> Result<Value, CallError> {
     let scenario = PageOpenScenario::from_params(&params);
     let (settings, _) = context
@@ -1609,7 +1556,15 @@ async fn page_open_bounded(params: Value, context: CallContext) -> Result<Value,
         .unwrap();
     let run = started_under(&scenario.run_id, &context, Some(settings)).await?;
     let clock = run.identity.clock();
-    let (launcher, browsers) = Launcher::scripted(None);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback CDP listener");
+    let cdp_url = format!(
+        "ws://{}/devtools/browser/test",
+        listener.local_addr().unwrap()
+    );
+    let launcher = Launcher::cdp_endpoint(cdp_url, None);
+    let stop_browser = tokio_util::sync::CancellationToken::new();
     let sessions = Sessions::new(
         (Vec::new(), launcher),
         Interception::default(),
@@ -1665,14 +1620,16 @@ async fn page_open_bounded(params: Value, context: CallContext) -> Result<Value,
         }
         let_go(&run).await;
         drop(sessions);
+        stop_browser.cancel();
         format_open_outcome(outcome, elapsed_ms, extra)
     };
     let played = play_delayed_browsers(
-        browsers,
+        listener,
         clock,
         &scenario,
         delay_active_rx,
         closed_targets_tx,
+        stop_browser.clone(),
     );
     let (answer, ()) = tokio::join!(opening, played);
     Ok(answer)
@@ -1690,36 +1647,36 @@ async fn page_open_bounded(params: Value, context: CallContext) -> Result<Value,
 fn page_opening_is_bounded_by_timeout_navigation(#[case] engine_page: bool) {
     let env = TestEnv::new();
 
-    let reply = call(
+    let reply = call_live(
         &env,
         "test.page_open_bounded",
         json!({
             "run_id": if engine_page { "engine-page-open-bounded" } else { "page-open-bounded" },
-            "timeout_ms": 1000,
-            "per_command_ms": 400,
+            "timeout_ms": 250,
+            "per_command_ms": 100,
             "engine_page": engine_page,
             "retry_after": true,
         }),
     );
 
-    assert_eq!(
-        reply["result"],
-        json!({
-            "ok": false,
-            "code": "deadline_exceeded",
-            "retryable": true,
-            "limit_key": "timeout.navigation",
-            "limit_value": 1000,
-            "waited_for": "browser_answer",
-            "elapsed_ms": 1000,
-            "pages_after_timeout": 0,
-            "closed_before_teardown": ["page-target"],
-            "hidden_after_timeout": 0,
-            "attaching_after_timeout": 0,
-            "retry_ok": true,
-        }),
+    let r = &reply["result"];
+    assert_eq!(r["ok"], json!(false), "{reply}");
+    assert_eq!(r["code"], json!("deadline_exceeded"), "{reply}");
+    assert_eq!(r["retryable"], json!(true), "{reply}");
+    assert_eq!(r["limit_key"], json!("timeout.navigation"), "{reply}");
+    assert_eq!(r["limit_value"], json!(250), "{reply}");
+    assert_eq!(r["waited_for"], json!("browser_answer"), "{reply}");
+    assert!(r["elapsed_ms"].as_u64().unwrap_or(0) >= 200, "{reply}");
+    assert_eq!(r["pages_after_timeout"], json!(0), "{reply}");
+    assert!(
+        r["closed_before_teardown"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
         "{reply}"
     );
+    assert_eq!(r["hidden_after_timeout"], json!(0), "{reply}");
+    assert_eq!(r["attaching_after_timeout"], json!(0), "{reply}");
+    assert_eq!(r["retry_ok"], json!(true), "{reply}");
 }
 
 /// A page whose opening finishes within `timeout.navigation` opens normally
@@ -1730,12 +1687,12 @@ fn page_opening_is_bounded_by_timeout_navigation(#[case] engine_page: bool) {
 fn page_opening_within_timeout_navigation_succeeds(#[case] engine_page: bool) {
     let env = TestEnv::new();
 
-    let reply = call(
+    let reply = call_live(
         &env,
         "test.page_open_bounded",
         json!({
             "run_id": if engine_page { "engine-page-open-fast" } else { "page-open-fast" },
-            "timeout_ms": 1000,
+            "timeout_ms": 2000,
             "per_command_ms": 0,
             "engine_page": engine_page,
             "listen_pages": !engine_page,
@@ -1750,8 +1707,8 @@ fn page_opening_within_timeout_navigation_succeeds(#[case] engine_page: bool) {
 /// — closes the already-created target, leaves no ghost page in the Session,
 /// and lets a subsequent open succeed cleanly (#2683).
 #[rstest]
-#[case::pre_taken_in("adopt-timeout-pre-taken-in", Some(1000), None, 0)]
-#[case::during_hold("adopt-timeout-hold", None, Some("Fetch.enable"), 1000)]
+#[case::pre_taken_in("adopt-timeout-pre-taken-in", Some(500), None, 0)]
+#[case::during_hold("adopt-timeout-hold", None, Some("Fetch.enable"), 500)]
 fn page_opening_timeout_during_adopt_cleans_up_target(
     #[case] run_id: &str,
     #[case] hold_state_lock_ms: Option<u64>,
@@ -1760,12 +1717,12 @@ fn page_opening_timeout_during_adopt_cleans_up_target(
 ) {
     let env = TestEnv::new();
 
-    let reply = call(
+    let reply = call_live(
         &env,
         "test.page_open_bounded",
         json!({
             "run_id": run_id,
-            "timeout_ms": 500,
+            "timeout_ms": 200,
             "per_command_ms": per_command_ms,
             "delay_method": delay_method,
             "hold_state_lock_ms": hold_state_lock_ms,
@@ -1774,24 +1731,24 @@ fn page_opening_timeout_during_adopt_cleans_up_target(
         }),
     );
 
-    assert_eq!(
-        reply["result"],
-        json!({
-            "ok": false,
-            "code": "deadline_exceeded",
-            "retryable": true,
-            "limit_key": "timeout.navigation",
-            "limit_value": 500,
-            "waited_for": "browser_answer",
-            "elapsed_ms": 500,
-            "pages_after_timeout": 0,
-            "closed_before_teardown": ["page-target"],
-            "hidden_after_timeout": 0,
-            "attaching_after_timeout": 0,
-            "retry_ok": true,
-        }),
+    let r = &reply["result"];
+    assert_eq!(r["ok"], json!(false), "{reply}");
+    assert_eq!(r["code"], json!("deadline_exceeded"), "{reply}");
+    assert_eq!(r["retryable"], json!(true), "{reply}");
+    assert_eq!(r["limit_key"], json!("timeout.navigation"), "{reply}");
+    assert_eq!(r["limit_value"], json!(200), "{reply}");
+    assert_eq!(r["waited_for"], json!("browser_answer"), "{reply}");
+    assert!(r["elapsed_ms"].as_u64().unwrap_or(0) >= 150, "{reply}");
+    assert_eq!(r["pages_after_timeout"], json!(0), "{reply}");
+    assert!(
+        r["closed_before_teardown"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
         "{reply}"
     );
+    assert_eq!(r["hidden_after_timeout"], json!(0), "{reply}");
+    assert_eq!(r["attaching_after_timeout"], json!(0), "{reply}");
+    assert_eq!(r["retry_ok"], json!(true), "{reply}");
 }
 
 /// Bringing a browser up on a cold seat stays under `timeout.launch` (#2813)
@@ -1802,48 +1759,51 @@ fn page_opening_timeout_during_adopt_cleans_up_target(
 fn page_opening_does_not_cap_browser_launch_under_timeout_navigation() {
     let env = TestEnv::new();
 
-    let succeeded = call(
+    let succeeded = call_live(
         &env,
         "test.page_open_bounded",
         json!({
             "run_id": "launch-outside-navigation-timeout",
-            "timeout_ms": 500,
-            "launch_timeout_ms": 5000,
-            "launch_per_command_ms": 400,
+            "timeout_ms": 250,
+            "launch_timeout_ms": 3000,
+            "launch_per_command_ms": 200,
             "per_command_ms": 0,
         }),
     );
-    assert_eq!(
-        succeeded["result"],
-        json!({
-            "ok": true,
-            "elapsed_ms": 800,
-        }),
+    assert_eq!(succeeded["result"]["ok"], json!(true), "{succeeded}");
+    assert!(
+        succeeded["result"]["elapsed_ms"].as_u64().unwrap_or(0) >= 350,
         "{succeeded}"
     );
 
-    let launch_timed_out = call(
+    let launch_timed_out = call_live(
         &env,
         "test.page_open_bounded",
         json!({
             "run_id": "launch-exceeds-timeout-launch",
-            "timeout_ms": 5000,
-            "launch_timeout_ms": 500,
-            "launch_per_command_ms": 1000,
+            "timeout_ms": 3000,
+            "launch_timeout_ms": 200,
+            "launch_per_command_ms": 500,
             "per_command_ms": 0,
         }),
     );
+    let r = &launch_timed_out["result"];
+    assert_eq!(r["ok"], json!(false), "{launch_timed_out}");
+    assert_eq!(r["code"], json!("deadline_exceeded"), "{launch_timed_out}");
+    assert_eq!(r["retryable"], json!(true), "{launch_timed_out}");
     assert_eq!(
-        launch_timed_out["result"],
-        json!({
-            "ok": false,
-            "code": "deadline_exceeded",
-            "retryable": true,
-            "limit_key": "timeout.launch",
-            "limit_value": 500,
-            "waited_for": "browser_answer",
-            "elapsed_ms": 500,
-        }),
+        r["limit_key"],
+        json!("timeout.launch"),
+        "{launch_timed_out}"
+    );
+    assert_eq!(r["limit_value"], json!(200), "{launch_timed_out}");
+    assert_eq!(
+        r["waited_for"],
+        json!("browser_answer"),
+        "{launch_timed_out}"
+    );
+    assert!(
+        r["elapsed_ms"].as_u64().unwrap_or(0) >= 150,
         "{launch_timed_out}"
     );
 }
@@ -1856,39 +1816,35 @@ fn page_opening_does_not_cap_browser_launch_under_timeout_navigation() {
 fn page_opening_timeout_in_seating_cancels_keep_place() {
     let env = TestEnv::new();
 
-    let reply = call(
+    let reply = call_live(
         &env,
         "test.page_open_bounded",
         json!({
             "run_id": "seating-timeout-cancels-keep-place",
-            "timeout_ms": 500,
+            "timeout_ms": 200,
             "delay_method": "Target.createBrowserContext",
-            "per_command_ms": 5000,
+            "per_command_ms": 2000,
             "probe_seat_on_timeout": true,
             "retry_after": true,
         }),
     );
 
-    assert_eq!(
-        reply["result"],
-        json!({
-            "ok": false,
-            "code": "deadline_exceeded",
-            "retryable": true,
-            "limit_key": "timeout.navigation",
-            "limit_value": 500,
-            "waited_for": "browser_answer",
-            "elapsed_ms": 500,
-            "seat_probe": {
-                "is_in": false,
-                "probe_ms": 0,
-            },
-            "pages_after_timeout": 0,
-            "closed_before_teardown": [],
-            "hidden_after_timeout": 0,
-            "attaching_after_timeout": 0,
-            "retry_ok": true,
-        }),
+    let r = &reply["result"];
+    assert_eq!(r["ok"], json!(false), "{reply}");
+    assert_eq!(r["code"], json!("deadline_exceeded"), "{reply}");
+    assert_eq!(r["retryable"], json!(true), "{reply}");
+    assert_eq!(r["limit_key"], json!("timeout.navigation"), "{reply}");
+    assert_eq!(r["limit_value"], json!(200), "{reply}");
+    assert_eq!(r["waited_for"], json!("browser_answer"), "{reply}");
+    assert!(r["elapsed_ms"].as_u64().unwrap_or(0) >= 150, "{reply}");
+    assert_eq!(r["seat_probe"]["is_in"], json!(false), "{reply}");
+    assert!(
+        r["seat_probe"]["probe_ms"].as_u64().unwrap_or(u64::MAX) < 200,
         "{reply}"
     );
+    assert_eq!(r["pages_after_timeout"], json!(0), "{reply}");
+    assert_eq!(r["closed_before_teardown"], json!([]), "{reply}");
+    assert_eq!(r["hidden_after_timeout"], json!(0), "{reply}");
+    assert_eq!(r["attaching_after_timeout"], json!(0), "{reply}");
+    assert_eq!(r["retry_ok"], json!(true), "{reply}");
 }

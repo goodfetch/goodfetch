@@ -637,7 +637,18 @@ impl Sessions {
         // comes after the interception, which must hold its first request.
         let identity =
             fingerprint_method::children(open.fingerprint.as_ref(), &CdpPage::of(driver));
-        let mut handlers = vec![held.children, identity, consent];
+        let oopif_worlds = driver.worlds().clone();
+        let track_oopifs: page_children::OnChild = Arc::new(move |child| {
+            if child.kind == page_children::ChildKind::Frame {
+                oopif_worlds.register_oopif(
+                    child.session.0.clone(),
+                    child.parent.0.clone(),
+                    child.target.clone(),
+                );
+            }
+            Box::pin(async { true })
+        });
+        let mut handlers = vec![held.children, identity, consent, track_oopifs];
         handlers.extend(in_frames);
         page_children::follow(&CdpPage::of(driver), (tasks, run.identity.span()), handlers).await?;
         Ok(held.routed)

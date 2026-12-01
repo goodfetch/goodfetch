@@ -3,7 +3,7 @@
 //! feature on its paths that can be switched off, once with no viewer
 //! (C6's `no_viewer`; the other cells have none either), once with a Page
 //! check, once with a Route and a `page.on` listener on its page, once on a
-//! browser pool's pages (C7: a pool its scripted launcher
+//! browser pool's pages (C7: a pool its loopback `CdpEndpoint` launcher
 //! starts, its pages opened and closed through `BrowserPages`) and once on
 //! the pool's pages of an `identified` Session, which signs each request it
 //! sends (C5, #1551), and prints what each counted as one JSON line, which `xtask counts`

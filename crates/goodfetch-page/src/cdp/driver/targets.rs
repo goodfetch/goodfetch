@@ -10,7 +10,7 @@ use goodfetch_engine::CallError;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 
 use super::{PageDriver, UNBOUNDED, world};
-use crate::errors::Unanswered;
+use crate::errors::{Call, Unanswered};
 
 impl PageDriver {
     /// The page's own session.
@@ -32,6 +32,17 @@ impl PageDriver {
         params: &C,
     ) -> Result<C::Returns, Failure> {
         self.browser.try_send(Some(session), params).await
+    }
+
+    /// Sends `params` on `session` within the deadline of `call`, recorded in
+    /// the Run trace; a failure raises the code of `call` (ADR 0127).
+    pub(crate) async fn command_for_on<C: Command>(
+        &self,
+        session: &TargetSession,
+        params: &C,
+        call: &Call,
+    ) -> Result<C::Returns, CallError> {
+        self.browser.send(Some(session), params, call).await
     }
 
     /// Sends `params` on `session`, within the limit of a command of the

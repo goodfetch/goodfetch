@@ -32,7 +32,7 @@ use goodfetch_protocol::settings::{
 };
 
 use super::handles;
-use super::layer::{Deprecation, ErrorCode, Layer, RetryAfter, Stability};
+use super::layer::{Deprecation, ErrorCode, Layer, PluginKindShape, RetryAfter, Stability};
 use super::naming::{pascal, snake};
 use super::open_values::{self, OpenValues};
 use super::{EXPERIMENTAL, Generated, TypesFile};
@@ -161,11 +161,7 @@ pub(super) fn generate(layer: &Layer) -> Result<Generated> {
             points_in_time::client_type(name).or_else(|| durations::client_type(name));
         let path = client_type.map_or_else(
             || {
-                let module = if layer
-                    .collie_definition(name)
-                    .and_then(OpenValues::of)
-                    .is_some()
-                {
+                let module = if layer.definition(name).and_then(OpenValues::of).is_some() {
                     OPEN_VALUES
                 } else {
                     "models"
@@ -953,7 +949,10 @@ pub(super) fn plugins(layer: &Layer) -> String {
     let types: BTreeSet<String> = layer
         .plugin_kinds
         .iter()
-        .filter_map(|kind| kind.single_method())
+        .filter_map(|kind| match kind.shape() {
+            PluginKindShape::Single(method) => Some(method),
+            PluginKindShape::Multi(_) => None,
+        })
         .flat_map(|method| [method.params.0.clone(), method.result.0.clone()])
         .collect();
     let mut text = header(&format!(
@@ -987,7 +986,7 @@ pub(super) fn plugins(layer: &Layer) -> String {
     }
     for kind in &layer.plugin_kinds {
         let stem = pascal(&kind.name);
-        if let Some(method) = kind.single_method() {
+        if let PluginKindShape::Single(method) = kind.shape() {
             let result_ann = if kind.name == "notification" {
                 format!("{} | None", method.result.0)
             } else {
@@ -1031,7 +1030,7 @@ fn push_plugin_options_and_specs(text: &mut String, layer: &Layer, product: &str
         "\n\nclass {async_opts}({async_base}):\n    \"\"\"Generated `connect()` keyword options for {product}'s async SDK handlers (ADR 0104).\"\"\"\n\n"
     );
     for kind in &layer.plugin_kinds {
-        if kind.single_method().is_some() {
+        if matches!(kind.shape(), PluginKindShape::Single(_)) {
             let stem = pascal(&kind.name);
             let _ = writeln!(
                 text,
@@ -1045,7 +1044,7 @@ fn push_plugin_options_and_specs(text: &mut String, layer: &Layer, product: &str
         "\n\nclass {sync_opts}({sync_base}):\n    \"\"\"Generated `connect()` keyword options for {product}'s sync SDK handlers (ADR 0104).\"\"\"\n\n"
     );
     for kind in &layer.plugin_kinds {
-        if kind.single_method().is_some() {
+        if matches!(kind.shape(), PluginKindShape::Single(_)) {
             let stem = pascal(&kind.name);
             let _ = writeln!(
                 text,
@@ -1063,7 +1062,7 @@ fn push_plugin_options_and_specs(text: &mut String, layer: &Layer, product: &str
         "\n\n{specs_name}: Final[tuple[SdkHandlerSpec, ...]] = (\n"
     );
     for kind in &layer.plugin_kinds {
-        if let Some(method) = kind.single_method() {
+        if let PluginKindShape::Single(method) = kind.shape() {
             let wire_method = format!("{}.{}", kind.name, method.name);
             let none_means_delivered = if kind.name == "notification" {
                 "True"

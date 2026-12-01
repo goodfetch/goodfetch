@@ -49,11 +49,13 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
-use crate::browsers::{BrowserCacheError, browser_builds, empty_browser_cache};
+use crate::browsers::{BrowserCacheError, browser_builds, browser_cache, empty_browser_cache};
+use crate::cli::{Cli, cli};
 use crate::env::{TestEnv, command};
 use crate::process::Process;
-use crate::proving_ground::{ProvingGround, ProvingGroundError};
+use crate::proving_ground::{ProvingGround, ProvingGroundDescription, ProvingGroundError};
 use crate::proving_ground_format::ROUTES;
+use crate::pty::{Pty, pty};
 use crate::variables::{ENGINE_VARIABLE, RESULT_DOCUMENTS_VARIABLE, Variables};
 
 /// The runtime a Rust variant records.
@@ -700,6 +702,45 @@ impl<C> JourneyRun<C> {
     /// step pinned `on = "cli"` runs in any variant.
     pub fn command(&self) -> assert_cmd::Command {
         command(&self.env, &self.engine)
+    }
+
+    /// The variant's `GOODFETCH_HOME` directory.
+    pub fn home(&self) -> &Path {
+        self.env.home()
+    }
+
+    /// The variant's temporary test directory.
+    pub fn folder(&self) -> &Path {
+        self.env.folder()
+    }
+
+    /// A structured CLI invocation of this variant's executable in its isolated home.
+    pub fn cli(&self) -> Cli<'_> {
+        cli(&self.env, &self.engine)
+    }
+
+    /// A PTY invocation of this variant's executable in its isolated home.
+    pub fn pty(&self) -> Pty<'_> {
+        pty(&self.env, &self.engine)
+    }
+
+    /// Resolves the installed Chrome for Testing cache for this variant's environment.
+    ///
+    /// # Errors
+    ///
+    /// When no installed Browser cache can be resolved.
+    pub fn installed_browser_cache(&self) -> Result<PathBuf, BrowserCacheError> {
+        browser_cache(&self.env)
+    }
+
+    /// The Proving ground's description, when this Journey started one.
+    pub fn proving_ground_description(&self) -> Option<&ProvingGroundDescription> {
+        self.proving_ground.as_ref().map(ProvingGround::description)
+    }
+
+    /// Builds a Proving ground URL for `(host, path)`, when this Journey started one.
+    pub fn proving_ground_url(&self, host: &str, path: &str) -> Option<String> {
+        self.proving_ground.as_ref().map(|pg| pg.url(host, path))
     }
 
     /// Merges `egress.private_ranges` and `network.resolve` for the Proving

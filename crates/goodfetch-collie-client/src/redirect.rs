@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use goodfetch_protocol::connection::{HELLO, HelloParams, HelloResult};
@@ -17,9 +17,94 @@ use tokio_util::task::TaskTracker;
 use crate::call_bounds::CallBounds;
 use crate::error::Error;
 use crate::handler::Streams;
+use crate::rpc::{CallId, Deadline, Heard, Outgoing, OutgoingParams, Sender, start};
 use crate::transport::{self, Endpoint, ExposedDaemon, Network};
 
-use super::{CallId, Deadline, Heard, Outgoing, OutgoingParams, Sender, start};
+/// Shared, once-initialised slot holding a Connection's [`Redirector`] once
+/// `hello` completes on a Daemon connection (ADR 0055).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RedirectSlot(Arc<OnceLock<Arc<Redirector>>>);
+
+impl RedirectSlot {
+    /// An empty slot to which a [`Redirector`] may be attached after `hello`.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Attaches a [`Redirector`] built from `config` once, ignoring later calls.
+    pub(crate) fn attach(&self, config: RedirectConfig) {
+        let _already = self.0.set(Arc::new(Redirector::new(config)));
+    }
+
+    /// Whether a [`Redirector`] has been attached.
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.0.get().is_some()
+    }
+
+    /// Opens a temporary WebSocket channel to `advertise_url` when a redirector
+    /// is attached, or returns `original`.
+    pub(crate) async fn open_channel(
+        &self,
+        advertise_url: &str,
+        timeout: Option<Deadline>,
+        original: Error,
+    ) -> Result<CloseOnDrop, Error> {
+        let Some(redirector) = self.0.get() else {
+            return Err(original);
+        };
+        redirector
+            .open_channel(advertise_url, timeout, original)
+            .await
+    }
+
+    /// Follows a `run_moved` redirect once when a redirector is attached, or
+    /// returns `original`.
+    pub(crate) async fn follow_once(
+        &self,
+        advertise_url: &str,
+        method: Arc<str>,
+        params: OutgoingParams,
+        timeout: Option<Deadline>,
+        engine_cancels: bool,
+        original: Error,
+    ) -> Result<Value, Error> {
+        let Some(redirector) = self.0.get() else {
+            return Err(original);
+        };
+        redirector
+            .follow_once(
+                advertise_url,
+                method,
+                params,
+                timeout,
+                engine_cancels,
+                original,
+            )
+            .await
+    }
+
+    /// Spawns a single-hop streaming redirect when a redirector is attached, or
+    /// returns `original`.
+    pub(crate) fn spawn_stream_redirect(
+        &self,
+        advertise_url: String,
+        method: Arc<str>,
+        params: Arc<Value>,
+        queue_capacity: usize,
+        original: Error,
+    ) -> Result<oneshot::Receiver<Result<RedirectedStream, Error>>, Error> {
+        let Some(redirector) = self.0.get() else {
+            return Err(original);
+        };
+        Ok(redirector.spawn_stream_redirect(
+            advertise_url,
+            method,
+            params,
+            queue_capacity,
+            original,
+        ))
+    }
+}
 
 /// Reads the current engine log level without coupling `rpc` to `sync`.
 pub(crate) type ReadLogLevel = Arc<dyn Fn() -> LogLevel + Send + Sync>;
@@ -103,7 +188,7 @@ impl Drop for CancelOnDrop {
 
 /// Follows a `run_moved` redirect to the named Group member's `advertise_url`
 /// once over WebSocket, greeting with the Connection's `hello` (ADR 0055).
-pub(crate) struct Redirector {
+struct Redirector {
     network: Network,
     hello: HelloParams,
     log_level: ReadLogLevel,

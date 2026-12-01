@@ -20,9 +20,8 @@ use goodfetch_protocol::page::request::PAGE_REQUEST;
 use goodfetch_protocol::run::RUN_START;
 use serde_json::{Value, json};
 
-use super::super::fetch_tiers::cached::HOST as CACHE_HOST;
 use super::super::navigation::call;
-use super::super::{Checks, Site, new_page};
+use super::super::{CACHE_HOST, Checks, Site, new_page};
 use super::{finish_report, request_body, total_received, write_fixture};
 use crate::canaries::held_under;
 use crate::protocol::connection::{Connection, Gone};

@@ -46,7 +46,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::error::Error;
 use crate::logging;
 use crate::published::{CREDITS, Interest, Membership, Published, REGRANT, Received, Taken};
-use crate::rpc::{Heard, Outgoing, OutgoingParams, RedirectedStream, Sender};
+use crate::redirect::{RedirectSlot, RedirectedStream};
+use crate::rpc::{Heard, Outgoing, OutgoingParams, Sender};
 use crate::trace_context;
 pub(crate) use opened::Opens;
 use opened::{Opened, Opening};
@@ -108,6 +109,7 @@ struct Flow {
     /// An error to hand before anything else: the call was never sent.
     refused: Option<Error>,
     sender: Sender,
+    redirect_slot: RedirectSlot,
     source: Source,
     /// Saved `(method, params)` for a single `run_moved` redirect before any
     /// item is received (ADR 0055); `None` on non-daemon connections, after
@@ -166,15 +168,14 @@ impl<T> EventStream<T> {
     /// closed value, send nothing, and the stream hands that error once.
     pub(crate) fn open(
         sender: Sender,
+        redirect_slot: RedirectSlot,
         method: &str,
         params: Result<Value, Error>,
         event: &'static str,
         build: Build<T>,
     ) -> Self {
-        // The call's id, then at most a batch for each credit granted.
-        let (notified, heard) = mpsc::channel(CREDITS as usize + 1);
         let source = Source::Own(Batches::default());
-        let flow = Flow::open(sender, method, params, event, notified, heard, source);
+        let flow = Flow::open(sender, redirect_slot, method, params, event, source);
         Self {
             reads: Reads::Flow(flow, build),
         }
@@ -187,23 +188,14 @@ impl<T> EventStream<T> {
     /// nothing, and the stream hands that error once.
     pub(crate) fn opening(
         sender: Sender,
+        redirect_slot: RedirectSlot,
         method: &str,
         params: Result<Value, Error>,
         opens: Opens,
         build: BuildOpened<T>,
     ) -> Self {
-        // The call's id, then at most a batch for each credit granted.
-        let (notified, heard) = mpsc::channel(CREDITS as usize + 1);
         let source = Source::Own(Batches::default());
-        let flow = Flow::open(
-            sender,
-            method,
-            params,
-            opens.opener,
-            notified,
-            heard,
-            source,
-        );
+        let flow = Flow::open(sender, redirect_slot, method, params, opens.opener, source);
         Self {
             reads: Reads::Opening(Opening::new(flow, opens), build),
         }
@@ -221,8 +213,6 @@ impl<T> EventStream<T> {
         interest: Interest,
         build: Build<T>,
     ) -> Self {
-        // The call's id: it streams nothing itself.
-        let (notified, heard) = mpsc::channel(1);
         let event = interest.event;
         let source = if params.is_ok() {
             let (membership, taken) = published.join(interest);
@@ -235,11 +225,10 @@ impl<T> EventStream<T> {
         };
         let flow = Flow::open(
             published.sender(),
+            RedirectSlot::new(),
             method,
             params,
             event,
-            notified,
-            heard,
             source,
         );
         Self {
@@ -343,21 +332,28 @@ impl Flow {
     /// `heard`, unless `params` is an error.
     fn open(
         sender: Sender,
+        redirect_slot: RedirectSlot,
         method: &str,
         params: Result<Value, Error>,
         event: &'static str,
-        notified: mpsc::Sender<Heard>,
-        heard: mpsc::Receiver<Heard>,
         source: Source,
     ) -> Self {
         let (reply, replied) = oneshot::channel();
         let streams_itself = matches!(source, Source::Own(_));
+        // The call's id, then at most a batch for each credit granted; a
+        // published stream only hears its call's id.
+        let capacity = if streams_itself {
+            CREDITS as usize + 1
+        } else {
+            1
+        };
+        let (notified, heard) = mpsc::channel(capacity);
         let mut redirect = None;
         let refused = match params {
             Ok(mut params) => {
                 trace_context::carry(&mut params, sender.trace_context());
                 let method_arc: Arc<str> = Arc::from(method);
-                let call_params = if streams_itself && sender.redirector().is_some() {
+                let call_params = if streams_itself && redirect_slot.is_enabled() {
                     let shared = Arc::new(params);
                     redirect = Some((Arc::clone(&method_arc), Arc::clone(&shared)));
                     OutgoingParams::Shared(shared)
@@ -386,6 +382,7 @@ impl Flow {
             ended: false,
             refused,
             sender,
+            redirect_slot,
             source,
             redirect,
             redirecting: None,
@@ -639,20 +636,26 @@ impl Flow {
         };
         self.reply = None;
         if let Ok(Err(error)) = replied {
-            if error.code() == ErrorCode::RUN_MOVED
+            let error = if error.code() == ErrorCode::RUN_MOVED
                 && let Some(advertise_url) = error.detail_text("advertise_url").map(str::to_owned)
-                && let Some(redirector) = self.sender.redirector()
                 && let Some((method, params)) = self.redirect.take()
             {
-                self.redirecting = Some(redirector.spawn_stream_redirect(
+                match self.redirect_slot.spawn_stream_redirect(
                     advertise_url,
                     method,
                     params,
                     CREDITS as usize + 1,
                     error,
-                ));
-                return Poll::Ready(EndOrRedirect::Redirected);
-            }
+                ) {
+                    Ok(rx) => {
+                        self.redirecting = Some(rx);
+                        return Poll::Ready(EndOrRedirect::Redirected);
+                    }
+                    Err(error) => error,
+                }
+            } else {
+                error
+            };
             self.ended = true;
             if self.owns_sender {
                 self.sender.close();

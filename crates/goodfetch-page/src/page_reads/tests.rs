@@ -1508,3 +1508,130 @@ fn rendered_document_obeys_max_body_size_under_all_bodies_and_succeeds_under_wai
         connection.await;
     });
 }
+
+/// Focusing a child frame on a [`Turn`] routes follow-up calls (`call_guard`,
+/// `call_guard_no_args`, `call_typed`) to that child frame, and the next
+/// [`Turn::check`] automatically resets focus back to the main frame.
+#[test]
+fn turn_focus_child_frame_routes_follow_ups_and_check_resets_to_main_frame() {
+    use super::Turn;
+    use crate::gesture_order::GestureOrder;
+
+    #[derive(Debug, Eq, PartialEq, serde::Deserialize)]
+    struct ContextReply {
+        value: i64,
+    }
+
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let cdp = CdpPage::of(&driver);
+        let mut browser = FakeBrowser::default();
+
+        let (mut order, _asks) = GestureOrder::new();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        order.ask(tx);
+        let granted = rx.await.expect("gesture turn granted");
+        let mut turn = Turn::granted(
+            cdp.clone(),
+            driver.worlds().clone(),
+            "locator.click",
+            granted,
+        );
+
+        let (child_ctx, _) = driver
+            .worlds()
+            .get_or_create_guard("oopif-child", "child-frame", || async { Ok::<_, ()>(42) })
+            .await
+            .expect("register child guard world");
+        turn.focus_child_frame(
+            TargetSession("oopif-child".to_owned()),
+            "child-frame".to_owned(),
+            child_ctx,
+        );
+
+        let child_guard: Option<ContextReply> = drive(
+            &mut played,
+            &mut connection,
+            turn.call_guard("(() => ({}))()", "function(a){return a}", &(), false),
+            &mut browser,
+        )
+        .await
+        .ok()
+        .expect("call_guard in focused child frame");
+        assert_eq!(child_guard, Some(ContextReply { value: 42 }));
+
+        let child_no_args: Option<ContextReply> = drive(
+            &mut played,
+            &mut connection,
+            turn.call_guard_no_args("(() => ({}))()", "function(){return 1}", false),
+            &mut browser,
+        )
+        .await
+        .ok()
+        .expect("call_guard_no_args in focused child frame");
+        assert_eq!(child_no_args, Some(ContextReply { value: 42 }));
+
+        let child_typed: Option<i64> = drive(
+            &mut played,
+            &mut connection,
+            turn.call_typed("function(){return 1}", &()),
+            &mut browser,
+        )
+        .await
+        .ok()
+        .expect("call_typed in focused child frame");
+        assert_eq!(child_typed, Some(42));
+        assert_eq!(browser.guard_installs, vec![("oopif-child".to_owned(), 42)]);
+        assert_eq!(browser.called, vec![("oopif-child".to_owned(), 42)]);
+
+        // `Turn::check` clears child-frame focus and runs in the main frame.
+        let main_check: Option<ContextReply> = drive(
+            &mut played,
+            &mut connection,
+            turn.check("(() => ({}))()", "function(a){return a}", &()),
+            &mut browser,
+        )
+        .await
+        .ok()
+        .expect("check runs in main frame");
+        assert_eq!(main_check, Some(ContextReply { value: 1 }));
+
+        // Follow-up calls after `Turn::check` also target the main frame.
+        let after_check_typed: Option<i64> = drive(
+            &mut played,
+            &mut connection,
+            turn.call_typed("function(){return 1}", &()),
+            &mut browser,
+        )
+        .await
+        .ok()
+        .expect("call_typed after check runs in main frame");
+        assert_eq!(after_check_typed, Some(1));
+        assert_eq!(
+            browser.called,
+            vec![
+                ("oopif-child".to_owned(), 42),
+                (replay::SESSION.to_owned(), 1),
+            ]
+        );
+        assert_eq!(
+            browser.guard_installs,
+            vec![
+                ("oopif-child".to_owned(), 42),
+                (replay::SESSION.to_owned(), 1),
+            ]
+        );
+        assert_eq!(
+            browser
+                .handle_calls
+                .iter()
+                .map(|(s, _, _)| s.as_str())
+                .collect::<Vec<_>>(),
+            vec!["oopif-child", "oopif-child", replay::SESSION]
+        );
+
+        drop((turn, cdp, driver, played));
+        connection.await;
+    });
+}

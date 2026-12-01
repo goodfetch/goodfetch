@@ -533,7 +533,6 @@ async fn attempt(
         if remaining.is_zero() {
             return Err(deadline_error(&request, last, budget.spent()));
         }
-        turn.set_target_frame(None);
         let target = request.handle.map_or_else(
             || Target::Locator(request.locator.selector, request.locator.steps),
             Target::Handle,
@@ -1347,7 +1346,7 @@ async fn probe_isolated_action(
             *x += ox;
             *y += oy;
         }
-        turn.set_target_frame(Some((child.session, child.frame_id, ctx)));
+        turn.focus_child_frame(child.session, child.frame_id, ctx);
         return Some(seen);
     }
     None

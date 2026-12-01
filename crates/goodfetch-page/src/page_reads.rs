@@ -515,10 +515,15 @@ impl Turn {
         }
     }
 
-    /// Sets or clears the active child-frame target `(session, frame_id, context)`
-    /// for follow-up calls on this turn.
-    pub(crate) fn set_target_frame(&mut self, target: Option<(TargetSession, String, i64)>) {
-        self.target_frame = target;
+    /// Focuses follow-up calls on this turn onto the matched child frame
+    /// `(session, frame_id, context)` until the next [`Self::check`].
+    pub(crate) fn focus_child_frame(
+        &mut self,
+        session: TargetSession,
+        frame_id: String,
+        context: i64,
+    ) {
+        self.target_frame = Some((session, frame_id, context));
     }
 
     /// Returns the guard isolated world context of the page's main frame.
@@ -578,6 +583,7 @@ impl Turn {
         call: &str,
         argument: &A,
     ) -> Result<Option<R>, Unanswered> {
+        self.target_frame = None;
         let (context, bundle) = self.guard_bundle(installer).await?;
         self.cdp.work().count(Row::ActionCheckCommands);
         self.called_on_bundle(

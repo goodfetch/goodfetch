@@ -221,7 +221,7 @@ lint:
     step --after cargo-lock --after kennel-lock clippy-excluded 'ci/clippy-excluded.sh'
     # External competitor lockfiles discovered declaratively from
     # `goodfetch-bench/competitors/*/competitor.toml` (spec #4144).
-    step competitors-install 'bash -euo pipefail -c "for d in goodfetch-bench/competitors/*; do [[ -f \"\$d/competitor.toml\" ]] || continue; [[ -f \"\$d/pnpm-lock.yaml\" ]] && pnpm install --frozen-lockfile --reporter=silent --dir \"\$d\"; [[ -f \"\$d/uv.lock\" ]] && uv sync --frozen --quiet --directory \"\$d\"; done"'
+    step competitors-install 'bash -euo pipefail -c "for d in goodfetch-bench/competitors/*; do [[ -f \"\$d/competitor.toml\" ]] || continue; if [[ -f \"\$d/pnpm-lock.yaml\" ]]; then pnpm install --frozen-lockfile --reporter=silent --dir \"\$d\"; fi; if [[ -f \"\$d/uv.lock\" ]]; then uv sync --frozen --quiet --directory \"\$d\"; fi; done"'
     step --after xtask --after competitors-install xtask-notices 'cargo run --quiet --bin xtask -- notices --competitors-dir goodfetch-bench/competitors'
     # The Kennel's manifest's lints, `rust-version` and shared dependency
     # versions against the root's (ADR 0141).
@@ -674,9 +674,9 @@ fetch:
     cargo fetch --locked
     for d in goodfetch-bench/competitors/*; do \
       [[ -f "$d/competitor.toml" ]] || continue; \
-      [[ -f "$d/Cargo.toml" ]] && cargo fetch --locked --manifest-path "$d/Cargo.toml"; \
-      [[ -f "$d/pnpm-lock.yaml" ]] && pnpm install --frozen-lockfile --dir "$d"; \
-      [[ -f "$d/uv.lock" ]] && uv sync --frozen --directory "$d"; \
+      if [[ -f "$d/Cargo.toml" ]]; then cargo fetch --locked --manifest-path "$d/Cargo.toml"; fi; \
+      if [[ -f "$d/pnpm-lock.yaml" ]]; then pnpm install --frozen-lockfile --dir "$d"; fi; \
+      if [[ -f "$d/uv.lock" ]]; then uv sync --frozen --directory "$d"; fi; \
     done
     # The Rust advisories' proof (ci/proofs/run.sh) runs cargo-deny offline
     # over this fixture, which locks a crate no workspace takes.
@@ -900,6 +900,26 @@ test suite *packages:
     done
     skips=$(ci/nextest-skips.sh "$exclusions")
     while IFS= read -r argument; do [[ -z "$argument" ]] || skip_nextest+=("$argument"); done <<< "$skips"
+    # Bound pytest-xdist workers to the host/gate budget (`ci/gate-host.sh`
+    # exports `NEXTEST_TEST_THREADS`; `GOODFETCH_PYTEST_WORKERS` overrides or
+    # disables xdist with `0`). Capped at 8 so parallel engine/browser
+    # subprocesses stay within the gate's memory and CPU slice.
+    pytest_workers=()
+    if [[ -n "${GOODFETCH_PYTEST_WORKERS:-}" ]]; then
+      pytest_workers=(-n "$GOODFETCH_PYTEST_WORKERS" --dist=loadgroup)
+    else
+      pw="${NEXTEST_TEST_THREADS:-}"
+      if [[ "$pw" =~ ^[0-9]+$ ]]; then
+        pw=$((10#$pw))
+      else
+        pw=0
+      fi
+      if (( pw < 1 )); then
+        if [[ -n "${CI:-}" ]]; then pw=8; else pw=4; fi
+      fi
+      (( pw > 8 )) && pw=8
+      pytest_workers=(-n "$pw" --dist=loadgroup)
+    fi
     # A selection may hold no test of a suite yet (NEXTEST_NO_TESTS=pass);
     # every test it holds still runs.
     case "{{ suite }}" in
@@ -929,7 +949,7 @@ test suite *packages:
         fi
         # pytest exits 5 when it collects no test, as before any Python test exists.
         if $python; then
-          uv run pytest --timeout=15 "${pytest_order[@]}" --ignore-glob='*/tests/integration/*' --ignore-glob='*/tests/journeys/*' ${pytest[@]+"${pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} || [[ $? -eq 5 ]]
+          uv run pytest "${pytest_workers[@]}" --timeout=15 "${pytest_order[@]}" --ignore-glob='*/tests/integration/*' --ignore-glob='*/tests/journeys/*' ${pytest[@]+"${pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} || [[ $? -eq 5 ]]
         fi
         ;;
       pre-merge|t2|release)
@@ -971,6 +991,7 @@ test suite *packages:
           [[ $first_failure -ne 0 ]] || first_failure=$2
         }
         nextest=0
+        used_insta=false
         if $rust && [[ ${#select_nextest[@]} -gt 0 ]]; then
           # `cargo insta test` hands nextest no filterset, so a selection runs
           # nextest itself: the selected tests' snapshots are still checked,
@@ -978,6 +999,7 @@ test suite *packages:
           NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo nextest run "${packages[@]}" --profile "$nextest_profile" \
             --cargo-profile {{ test_profile }} "${select_nextest[@]}" ${skip_nextest[@]+"${skip_nextest[@]}"} || nextest=$?
         elif $rust; then
+          used_insta=true
           NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo insta test "${packages[@]}" --check --unreferenced "$unreferenced" \
             --test-runner nextest --nextest-profile "$nextest_profile" --profile {{ test_profile }} \
             --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || nextest=$?
@@ -1074,7 +1096,22 @@ test suite *packages:
           fi
         fi
         if [[ $nextest -ne 0 ]]; then
-          if [[ $nextest -ne 100 ]]; then
+          # Direct `cargo nextest run` exits 100 on test failures and another
+          # code on build/runner crashes. `cargo insta test --test-runner nextest`
+          # collapses any non-zero nextest exit (including 100) and its own
+          # post-run snapshot checks into exit 1; only treat exit 1 from
+          # `cargo insta` as a JUnit-reported test failure when this run's
+          # fresh JUnit file recorded at least one `<failure>` or `<error>`
+          # (so compile errors, runner crashes, missing JUnit, or unreferenced-
+          # snapshot rejections after a green test run still fail closed as
+          # `nextest-crash:1`).
+          nextest_junit="target/nextest/${nextest_profile}/junit.xml"
+          junit_recorded_failure=false
+          if $used_insta && [[ $nextest -eq 1 && -f "$nextest_junit" ]] \
+            && grep -qE '<(failure|error)([[:space:]>])' "$nextest_junit"; then
+            junit_recorded_failure=true
+          fi
+          if [[ $nextest -ne 100 ]] && ! $junit_recorded_failure; then
             mkdir -p target
             echo "nextest-crash:$nextest" >> target/non-junit-failure.txt
           fi
@@ -1093,7 +1130,7 @@ test suite *packages:
             || runner_failed Playwright $?
         fi
         if $python; then
-          uv run pytest "${pytest_order[@]}" ${pytest[@]+"${pytest[@]}"} ${select_pytest[@]+"${select_pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} \
+          uv run pytest "${pytest_workers[@]}" "${pytest_order[@]}" ${pytest[@]+"${pytest[@]}"} ${select_pytest[@]+"${select_pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} \
             || { code=$?; [[ $code -eq 5 ]] || runner_failed pytest "$code"; }
         fi
         if [[ -f "target/docs-samples/manifest.json" ]] && ! printf '%s\n' "${failed_runners[@]-}" | grep -qxE 'doctests|Vitest'; then

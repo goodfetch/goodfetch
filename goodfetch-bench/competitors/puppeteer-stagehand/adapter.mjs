@@ -9,7 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
-import puppeteer from "puppeteer-core";
+import { launch } from "puppeteer-core";
 
 function discoverChromeBinary() {
   const envBin = process.env.CHROME_BIN || process.env.GOODFETCH_CHROME_BIN;
@@ -114,7 +114,7 @@ async function runTrial(spec, sharedBrowserState) {
         elapsed_ms: performance.now() - started,
       };
     }
-    browser = await puppeteer.launch({
+    browser = await launch({
       executablePath,
       headless: true,
       args: resolverArgsForSpec(spec),

@@ -223,7 +223,8 @@ pub(crate) fn is_heavy_test(runner: Runner, test: &TestId, test_file: Option<&st
     match runner {
         Runner::Playwright => true,
         Runner::Nextest => is_heavy_nextest(test) || test_file.is_some_and(is_heavy_path),
-        Runner::Vitest | Runner::Pytest => test_file.is_some_and(is_heavy_path),
+        Runner::Vitest => test_file.is_some_and(is_heavy_vitest_path),
+        Runner::Pytest => test_file.is_some_and(is_heavy_path),
     }
 }
 
@@ -303,6 +304,23 @@ fn has_segment_prefix(name: &str, prefixes: &[&str]) -> bool {
         .any(|prefix| name.starts_with(prefix) || name.contains(&format!("::{prefix}")))
 }
 
+/// Classifies a Vitest test file path against `vitest.config.ts`'s project
+/// layout: `unit` tests live under `src/**/*.test.ts` (lightweight `T2`),
+/// whereas `integration` (`**/tests/**/*.test.ts`), `install`
+/// (`*.install.test.ts`), `component` (`*.test.tsx`, Playwright Browser Mode),
+/// and `visual` (`*.visual.test.ts[x]`) projects are heavy (`T3`).
+fn is_heavy_vitest_path(path: &str) -> bool {
+    if is_heavy_path(path) {
+        return true;
+    }
+    let normalized = path.replace('\\', "/").to_ascii_lowercase();
+    normalized.starts_with("tests/")
+        || normalized.contains("/tests/")
+        || normalized.ends_with(".install.test.ts")
+        || normalized.ends_with(".test.tsx")
+        || normalized.ends_with(".visual.test.ts")
+}
+
 fn is_heavy_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.contains("/e2e/")
@@ -321,8 +339,8 @@ fn is_heavy_path(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Runner, TestId, playwright_pattern, playwright_patterns_within, vitest_exclude_pattern,
-        vitest_pattern, vitest_patterns_within,
+        Runner, TestId, is_heavy_test, playwright_pattern, playwright_patterns_within,
+        vitest_exclude_pattern, vitest_pattern, vitest_patterns_within,
     };
 
     #[test]
@@ -378,5 +396,55 @@ mod tests {
         let chunked = vitest_patterns_within(&[&first, &second], one.len()).unwrap();
         assert_eq!(chunked, vec![one.clone(), vitest_pattern(&[&second])]);
         assert!(vitest_patterns_within(&[&first], one.len() - 1).is_err());
+    }
+
+    #[test]
+    fn vitest_heavy_classification_matches_vitest_projects() {
+        let id = TestId::parse(Runner::Vitest, "suite > case").unwrap();
+
+        let lightweight_paths = [
+            "sdks/typescript/collie/src/collie.test.ts",
+            "adapters/collie/ai-sdk/src/index.test.ts",
+            "bench/src/stats.test.ts",
+            "website/src/search.test.ts",
+            "test-support/typescript/src/daemon.test.ts",
+        ];
+        for path in lightweight_paths {
+            assert!(
+                !is_heavy_test(Runner::Vitest, &id, Some(path)),
+                "expected lightweight T2 classification for `{path}`"
+            );
+        }
+
+        let heavy_paths = [
+            "sdks/typescript/collie/tests/attached.test.ts",
+            "sdks/typescript/foxhound/tests/code-free.test.ts",
+            "adapters/foxhound/ai-sdk/tests/live.test.ts",
+            "test-support/typescript/tests/daemon.test.ts",
+            "sdks/typescript/collie/tests/install.install.test.ts",
+            "test-support/typescript/tests/browser-state.test.tsx",
+            "website/src/hero.visual.test.ts",
+            "tests/smoke.test.ts",
+        ];
+        for path in heavy_paths {
+            assert!(
+                is_heavy_test(Runner::Vitest, &id, Some(path)),
+                "expected heavy T3 classification for `{path}`"
+            );
+        }
+
+        let pytest_id = TestId::parse(
+            Runner::Pytest,
+            "sdks/python/collie/tests/test_unit.py::test_ok",
+        )
+        .unwrap();
+        assert!(
+            !is_heavy_test(
+                Runner::Pytest,
+                &pytest_id,
+                Some("sdks/python/collie/tests/test_unit.py"),
+            ),
+            "Vitest `/tests/` rule must not classify Python unit tests as heavy"
+        );
     }
 }

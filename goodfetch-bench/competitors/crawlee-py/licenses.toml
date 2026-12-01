@@ -1,0 +1,23 @@
+# The license exceptions of Crawlee Python's competitor adapter (`goodfetch-bench`),
+# which `xtask notices --competitors-dir` reads: every other package of this
+# adapter's `uv.lock` is held to ADR 0018's allowlist. Each entry is one package
+# at one version whose metadata states its license in no SPDX expression the check
+# can read, or states one off the allowlist; its `license` is read from the
+# package's own license file, and it is accepted for this competitor adapter
+# alone, which runs only on the benchmark host and never ships. A lock update that
+# moves a version checks the package again, and an entry no locked package uses
+# fails the check. Agent decision, pending owner review.
+
+[[package]]
+ecosystem = "python"
+name = "colorama"
+version = "0.4.6"
+license = "BSD-3-Clause"
+reason = "states no SPDX license field in METADATA; its LICENSE.txt file is BSD-3-Clause, as its BSD License classifier says"
+
+[[package]]
+ecosystem = "python"
+name = "webencodings"
+version = "0.6.1"
+license = "BSD-3-Clause"
+reason = "states no SPDX license field in METADATA; its LICENSE file is BSD-3-Clause, as its BSD License classifier says"

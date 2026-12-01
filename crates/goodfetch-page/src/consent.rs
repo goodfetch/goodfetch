@@ -174,8 +174,7 @@ impl Consent {
             })
             .await;
         let cdp = CdpPage::of(driver);
-        let session = driver.session().clone();
-        let events = cdp.consent_events(&session);
+        let (session, events) = cdp.main_consent_events();
         let state_owner = run.identity.owner().state_owner();
         let shared = Arc::new(Shared {
             driver: driver.clone(),
@@ -190,7 +189,7 @@ impl Consent {
             pending_accept_snapshot: Mutex::new(None),
             runner: Arc::clone(runner),
             frames: Mutex::owned(
-                Frames::new(driver.session().clone(), driver.main_frame().clone()),
+                Frames::new(session.clone(), driver.main_frame().clone()),
                 state_owner,
             ),
             sheets: Arc::clone(sheets),
@@ -290,7 +289,7 @@ async fn listen(shared: Arc<Shared>, session: TargetSession, mut events: Consent
         react(&shared, &session, event).await;
     }
     // The page's own target is gone: so is any wall it left.
-    if session == *shared.driver.session() {
+    if shared.driver.is_main_session(&session) {
         shared.walls.new_document();
     }
 }
@@ -308,7 +307,7 @@ async fn react(shared: &Arc<Shared>, session: &TargetSession, event: ConsentEven
                 .navigated(session, &navigated.frame, &navigated.loader);
             // A new document in the page's main frame leaves the last one's
             // wall behind.
-            if *session == *shared.driver.session() && navigated.main {
+            if shared.driver.is_main_session(session) && navigated.main {
                 shared.walls.new_document();
             }
             let shared = Arc::clone(shared);
@@ -615,7 +614,7 @@ async fn recorded(shared: &Shared, frame: &Frame, outcome: &Outcome) {
 
 /// Whether `frame` is the page's main frame.
 fn main(shared: &Shared, frame: &Frame) -> bool {
-    frame.session == *shared.driver.session() && frame.id == *shared.driver.main_frame()
+    shared.driver.is_main_frame(&frame.session, &frame.id)
 }
 
 /// Whether `frame`'s document is its frame's current one.

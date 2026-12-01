@@ -26,7 +26,7 @@ use tokio::sync::watch;
 use crate::sync::Mutex;
 
 /// Opaque per-frame generation token returned by
-/// [`PageWorlds::page_function`] and held internally by
+/// [`PageWorlds::main_page_function`] and held internally by
 /// [`PageWorlds::get_or_create_guard`] so an in-flight
 /// `Page.createIsolatedWorld` or walker install never caches a context ID or
 /// handle after that frame navigated or detached (or its session detached),
@@ -36,8 +36,11 @@ pub(crate) struct WorldGeneration(u64);
 
 /// The worlds the engine keeps in one Page's documents; its clones share
 /// them.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct PageWorlds(Arc<Mutex<State>>);
+#[derive(Clone, Debug)]
+pub(crate) struct PageWorlds {
+    main_session: Arc<str>,
+    state: Arc<Mutex<State>>,
+}
 
 /// An active out-of-process iframe target attached under a Page.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,6 +107,17 @@ impl GuardWaiter {
     }
 }
 
+/// State-layer outcome of [`State::acquire_guard`], decoupled from [`PageWorlds`]'s
+/// `Arc` wrapper so `GuardCreator` construction stays outside the lock.
+enum GuardAcquireStep {
+    Ready(i64),
+    Wait(GuardWaiter),
+    Create {
+        generation: WorldGeneration,
+        tx: GuardWaitTx,
+    },
+}
+
 /// Outcome of asking [`PageWorlds`] for a frame's guard isolated world:
 /// already cached, currently being created by a peer task (wait on the
 /// waiter), or unclaimed (this caller creates it once and calls
@@ -137,26 +151,12 @@ impl GuardCreator {
     /// frame's current document before this call (`C2.world_creations`).
     fn finish(mut self, context: i64) -> bool {
         let tx = self.tx.take();
-        let (already_created, kept) = {
-            let mut state = self.worlds.0.lock();
-            if let Some(entry) = state
-                .sessions
-                .get_mut(&self.session)
-                .and_then(|frames| frames.get_mut(&self.frame))
-                && entry.generation == self.generation
-            {
-                entry.guard.in_flight = None;
-                let already = entry.guard.created_in_document;
-                if entry.guard.context != Some(context) {
-                    entry.guard.context = Some(context);
-                    entry.guard.bundle = None;
-                }
-                entry.guard.created_in_document = true;
-                (already, true)
-            } else {
-                (false, false)
-            }
-        };
+        let (already_created, kept) = self.worlds.state.lock().finish_guard(
+            &self.session,
+            &self.frame,
+            self.generation,
+            context,
+        );
         if let Some(tx) = tx {
             let next = if kept {
                 GuardWaitState::Ready(context)
@@ -174,14 +174,8 @@ impl Drop for GuardCreator {
         let Some(tx) = self.tx.take() else {
             return;
         };
-        if let Some(mut state) = self.worlds.0.lock_on_drop()
-            && let Some(entry) = state
-                .sessions
-                .get_mut(&self.session)
-                .and_then(|frames| frames.get_mut(&self.frame))
-            && entry.generation == self.generation
-        {
-            entry.guard.in_flight = None;
+        if let Some(mut state) = self.worlds.state.lock_on_drop() {
+            state.cancel_guard(&self.session, &self.frame, self.generation);
         }
         let _ = tx.send(GuardWaitState::Retry);
     }
@@ -220,14 +214,18 @@ struct PageFunctionWorld {
 }
 
 impl State {
+    fn entry_existing_mut(&mut self, session: &str, frame: &str) -> Option<&mut FrameWorld> {
+        self.sessions
+            .get_mut(session)
+            .and_then(|frames| frames.get_mut(frame))
+    }
+
     fn entry_mut(&mut self, session: &str, frame: &str) -> &mut FrameWorld {
         if let Some(frames) = self.sessions.get(session)
             && frames.contains_key(frame)
         {
             return self
-                .sessions
-                .get_mut(session)
-                .and_then(|frames| frames.get_mut(frame))
+                .entry_existing_mut(session, frame)
                 .expect("invariant: checked frame presence above");
         }
         self.next_generation = self.next_generation.wrapping_add(1);
@@ -242,9 +240,344 @@ impl State {
                 page_function: PageFunctionWorld::default(),
             })
     }
+
+    fn acquire_guard(&mut self, session: &str, frame: &str) -> GuardAcquireStep {
+        let entry = self.entry_mut(session, frame);
+        if let Some(context) = entry.guard.context {
+            return GuardAcquireStep::Ready(context);
+        }
+        if let Some((_, rx)) = &entry.guard.in_flight {
+            return GuardAcquireStep::Wait(GuardWaiter(rx.clone()));
+        }
+        let generation = entry.generation;
+        let (tx, rx) = watch::channel(GuardWaitState::Pending);
+        entry.guard.in_flight = Some((tx.clone(), rx));
+        GuardAcquireStep::Create { generation, tx }
+    }
+
+    fn finish_guard(
+        &mut self,
+        session: &str,
+        frame: &str,
+        generation: WorldGeneration,
+        context: i64,
+    ) -> (bool, bool) {
+        let Some(entry) = self.entry_existing_mut(session, frame) else {
+            return (false, false);
+        };
+        if entry.generation != generation {
+            return (false, false);
+        }
+        entry.guard.in_flight = None;
+        let already = entry.guard.created_in_document;
+        if entry.guard.context != Some(context) {
+            entry.guard.context = Some(context);
+            entry.guard.bundle = None;
+        }
+        entry.guard.created_in_document = true;
+        (already, true)
+    }
+
+    fn cancel_guard(&mut self, session: &str, frame: &str, generation: WorldGeneration) {
+        if let Some(entry) = self.entry_existing_mut(session, frame)
+            && entry.generation == generation
+        {
+            entry.guard.in_flight = None;
+        }
+    }
+
+    fn guard_bundle(
+        &mut self,
+        session: &str,
+        frame: &str,
+    ) -> (Option<i64>, Option<Arc<str>>, WorldGeneration) {
+        let entry = self.entry_mut(session, frame);
+        (
+            entry.guard.context,
+            entry.guard.bundle.clone(),
+            entry.generation,
+        )
+    }
+
+    fn keep_guard_bundle(
+        &mut self,
+        session: &str,
+        frame: &str,
+        context: i64,
+        bundle: Arc<str>,
+        generation: WorldGeneration,
+    ) -> bool {
+        let Some(entry) = self.entry_existing_mut(session, frame) else {
+            return false;
+        };
+        if entry.generation != generation || entry.guard.context != Some(context) {
+            return false;
+        }
+        let already_installed = entry.guard.bundle_installed_in_document;
+        entry.guard.bundle = Some(bundle);
+        entry.guard.bundle_installed_in_document = true;
+        already_installed
+    }
+
+    fn guard_bundle_for_context(
+        &mut self,
+        session: &str,
+        frame: &str,
+        context: i64,
+    ) -> (Option<Arc<str>>, WorldGeneration) {
+        let entry = self.entry_mut(session, frame);
+        let bundle = (entry.guard.context == Some(context))
+            .then(|| entry.guard.bundle.clone())
+            .flatten();
+        (bundle, entry.generation)
+    }
+
+    fn keep_guard_bundle_for_context(
+        &mut self,
+        session: &str,
+        frame: &str,
+        context: i64,
+        bundle: Arc<str>,
+        generation: WorldGeneration,
+    ) -> bool {
+        let Some(entry) = self.entry_existing_mut(session, frame) else {
+            return false;
+        };
+        if entry.generation != generation {
+            return false;
+        }
+        let already_installed = entry.guard.bundle_installed_in_document;
+        entry.guard.context = Some(context);
+        entry.guard.bundle = Some(bundle);
+        entry.guard.created_in_document = true;
+        entry.guard.bundle_installed_in_document = true;
+        already_installed
+    }
+
+    fn forget_guard(&mut self, session: &str, frame: &str, context: i64) {
+        if let Some(entry) = self.entry_existing_mut(session, frame)
+            && entry.guard.context == Some(context)
+        {
+            entry.guard.context = None;
+            entry.guard.bundle = None;
+        }
+    }
+
+    fn page_function(
+        &mut self,
+        session: &str,
+        frame: &str,
+    ) -> (Option<i64>, Option<Arc<str>>, WorldGeneration) {
+        let entry = self.entry_mut(session, frame);
+        (
+            entry.page_function.context,
+            entry.page_function.walker.clone(),
+            entry.generation,
+        )
+    }
+
+    fn keep_page_function_world(
+        &mut self,
+        session: &str,
+        frame: &str,
+        context: i64,
+        generation: WorldGeneration,
+    ) -> bool {
+        let Some(entry) = self.entry_existing_mut(session, frame) else {
+            return false;
+        };
+        if entry.generation != generation {
+            return false;
+        }
+        let already_created = entry.page_function.created_in_document;
+        if entry.page_function.context != Some(context) {
+            entry.page_function.context = Some(context);
+            entry.page_function.walker = None;
+        }
+        entry.page_function.created_in_document = true;
+        already_created
+    }
+
+    fn keep_page_function_walker(
+        &mut self,
+        session: &str,
+        frame: &str,
+        context: i64,
+        walker: Arc<str>,
+        generation: WorldGeneration,
+    ) -> bool {
+        let Some(entry) = self.entry_existing_mut(session, frame) else {
+            return false;
+        };
+        if entry.generation != generation || entry.page_function.context != Some(context) {
+            return false;
+        }
+        entry.page_function.walker = Some(walker);
+        true
+    }
+
+    fn forget_page_function(&mut self, session: &str, frame: &str, context: i64) {
+        if let Some(entry) = self.entry_existing_mut(session, frame)
+            && entry.page_function.context == Some(context)
+        {
+            entry.page_function.context = None;
+            entry.page_function.walker = None;
+        }
+    }
+
+    fn register_oopif(&mut self, session: String, parent: String, target: String) {
+        self.oopifs.insert(
+            session.clone(),
+            OopifEntry {
+                session,
+                parent,
+                target,
+            },
+        );
+    }
+
+    fn oopifs(&self) -> Vec<OopifEntry> {
+        self.oopifs.values().cloned().collect()
+    }
+
+    fn detach_session(&mut self, session: &str) -> Vec<GuardWaitTx> {
+        self.oopifs.remove(session);
+        self.sessions
+            .remove(session)
+            .into_iter()
+            .flat_map(BTreeMap::into_values)
+            .filter_map(|mut entry| entry.guard.in_flight.take().map(|(tx, _)| tx))
+            .collect()
+    }
+
+    fn drop_frame(&mut self, session: &str, frame: &str) -> Option<GuardWaitTx> {
+        let mut removed = None;
+        if let Some(frames) = self.sessions.get_mut(session) {
+            removed = frames.remove(frame);
+            if frames.is_empty() {
+                self.sessions.remove(session);
+            }
+        }
+        removed.and_then(|mut entry| entry.guard.in_flight.take().map(|(tx, _)| tx))
+    }
 }
 
 impl PageWorlds {
+    /// Creates a registry bound to the page's own target `main_session`.
+    pub(crate) fn for_page(main_session: impl Into<Arc<str>>) -> Self {
+        Self {
+            main_session: main_session.into(),
+            state: Arc::new(Mutex::new(State::default())),
+        }
+    }
+
+    /// Returns a view of this same shared registry whose default session is
+    /// `session` (for an out-of-process child frame's [`PageDriver`]).
+    pub(crate) fn for_session(&self, session: impl Into<Arc<str>>) -> Self {
+        Self {
+            main_session: session.into(),
+            state: Arc::clone(&self.state),
+        }
+    }
+
+    /// Returns the guard world context for `frame` on the page's main session,
+    /// creating it once via `create` with single-flight deduplication.
+    pub(crate) async fn get_or_create_main_guard<F, Fut, E>(
+        &self,
+        frame: &str,
+        create: F,
+    ) -> Result<(i64, bool), E>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<i64, E>>,
+    {
+        self.get_or_create_guard(&self.main_session, frame, create)
+            .await
+    }
+
+    /// The guard's isolated world context and installed helper bundle handle
+    /// in `frame` on the page's main session, paired with its generation.
+    pub(crate) fn main_guard_bundle(
+        &self,
+        frame: &str,
+    ) -> (Option<i64>, Option<Arc<str>>, WorldGeneration) {
+        self.guard_bundle(&self.main_session, frame)
+    }
+
+    /// Keeps `bundle` for `context` in `frame` on the page's main session.
+    pub(crate) fn keep_main_guard_bundle(
+        &self,
+        frame: &str,
+        context: i64,
+        bundle: Arc<str>,
+        generation: WorldGeneration,
+    ) -> bool {
+        self.keep_guard_bundle(&self.main_session, frame, context, bundle, generation)
+    }
+
+    /// Forgets the guard's world `context` and its bundle handle in `frame` on
+    /// the page's main session.
+    pub(crate) fn forget_main_guard(&self, frame: &str, context: i64) {
+        self.forget_guard(&self.main_session, frame, context);
+    }
+
+    /// The page-functions isolated world context and installed walker handle
+    /// in `frame` on the page's main session, when kept, paired with that
+    /// frame's current generation token.
+    pub(crate) fn main_page_function(
+        &self,
+        frame: &str,
+    ) -> (Option<i64>, Option<Arc<str>>, WorldGeneration) {
+        self.state.lock().page_function(&self.main_session, frame)
+    }
+
+    /// Keeps `context` as the page-functions isolated world in `frame` on the
+    /// page's main session, unless that frame navigated or detached (or its
+    /// session detached) since `generation` was read.
+    ///
+    /// Returns `true` if a page-functions world had already been created for
+    /// this frame's current document before this call (counted on
+    /// `C2.world_creations`).
+    pub(crate) fn keep_main_page_function_world(
+        &self,
+        frame: &str,
+        context: i64,
+        generation: WorldGeneration,
+    ) -> bool {
+        self.state
+            .lock()
+            .keep_page_function_world(&self.main_session, frame, context, generation)
+    }
+
+    /// Keeps `walker`, the remote-object handle of the installed walker
+    /// bundle, for `context` in `frame` on the page's main session, unless
+    /// that frame navigated/detached or `context` was replaced since
+    /// `generation`.
+    pub(crate) fn keep_main_page_function_walker(
+        &self,
+        frame: &str,
+        context: i64,
+        walker: Arc<str>,
+        generation: WorldGeneration,
+    ) -> bool {
+        self.state.lock().keep_page_function_walker(
+            &self.main_session,
+            frame,
+            context,
+            walker,
+            generation,
+        )
+    }
+
+    /// Forgets the page-functions world `context` and its walker handle in
+    /// `frame` on the page's main session (e.g. after Chromium dropped it),
+    /// unless another call has kept a newer context since.
+    pub(crate) fn forget_main_page_function(&self, frame: &str, context: i64) {
+        self.state
+            .lock()
+            .forget_page_function(&self.main_session, frame, context);
+    }
+
     /// Returns the guard world context for `frame` on `session`, creating it
     /// once via `create` with single-flight deduplication across concurrent
     /// callers (ADR 0140's C4, case C4-2).
@@ -285,24 +618,18 @@ impl PageWorlds {
     /// [`GuardAcquire::Create`] for the one caller that should send
     /// `Page.createIsolatedWorld` (ADR 0140's C4, case C4-2).
     fn acquire_guard(&self, session: &str, frame: &str) -> GuardAcquire {
-        let mut state = self.0.lock();
-        let entry = state.entry_mut(session, frame);
-        if let Some(context) = entry.guard.context {
-            return GuardAcquire::Ready(context);
+        let step = self.state.lock().acquire_guard(session, frame);
+        match step {
+            GuardAcquireStep::Ready(context) => GuardAcquire::Ready(context),
+            GuardAcquireStep::Wait(waiter) => GuardAcquire::Wait(waiter),
+            GuardAcquireStep::Create { generation, tx } => GuardAcquire::Create(GuardCreator {
+                worlds: self.clone(),
+                session: session.to_owned(),
+                frame: frame.to_owned(),
+                generation,
+                tx: Some(tx),
+            }),
         }
-        if let Some((_, rx)) = &entry.guard.in_flight {
-            return GuardAcquire::Wait(GuardWaiter(rx.clone()));
-        }
-        let generation = entry.generation;
-        let (tx, rx) = watch::channel(GuardWaitState::Pending);
-        entry.guard.in_flight = Some((tx.clone(), rx));
-        GuardAcquire::Create(GuardCreator {
-            worlds: self.clone(),
-            session: session.to_owned(),
-            frame: frame.to_owned(),
-            generation,
-            tx: Some(tx),
-        })
     }
 
     /// The guard's isolated world context and installed helper bundle handle
@@ -313,13 +640,7 @@ impl PageWorlds {
         session: &str,
         frame: &str,
     ) -> (Option<i64>, Option<Arc<str>>, WorldGeneration) {
-        let mut state = self.0.lock();
-        let entry = state.entry_mut(session, frame);
-        (
-            entry.guard.context,
-            entry.guard.bundle.clone(),
-            entry.generation,
-        )
+        self.state.lock().guard_bundle(session, frame)
     }
 
     /// Keeps `bundle`, the remote-object handle of the installed guard helper
@@ -337,21 +658,9 @@ impl PageWorlds {
         bundle: Arc<str>,
         generation: WorldGeneration,
     ) -> bool {
-        let mut state = self.0.lock();
-        let Some(entry) = state
-            .sessions
-            .get_mut(session)
-            .and_then(|frames| frames.get_mut(frame))
-        else {
-            return false;
-        };
-        if entry.generation != generation || entry.guard.context != Some(context) {
-            return false;
-        }
-        let already_installed = entry.guard.bundle_installed_in_document;
-        entry.guard.bundle = Some(bundle);
-        entry.guard.bundle_installed_in_document = true;
-        already_installed
+        self.state
+            .lock()
+            .keep_guard_bundle(session, frame, context, bundle, generation)
     }
 
     /// The kept guard bundle handle for an explicit guard world `context` in
@@ -363,12 +672,9 @@ impl PageWorlds {
         frame: &str,
         context: i64,
     ) -> (Option<Arc<str>>, WorldGeneration) {
-        let mut state = self.0.lock();
-        let entry = state.entry_mut(session, frame);
-        let bundle = (entry.guard.context == Some(context))
-            .then(|| entry.guard.bundle.clone())
-            .flatten();
-        (bundle, entry.generation)
+        self.state
+            .lock()
+            .guard_bundle_for_context(session, frame, context)
     }
 
     /// Keeps `bundle` for an explicit guard world `context` in `frame` on
@@ -385,132 +691,16 @@ impl PageWorlds {
         bundle: Arc<str>,
         generation: WorldGeneration,
     ) -> bool {
-        let mut state = self.0.lock();
-        let Some(entry) = state
-            .sessions
-            .get_mut(session)
-            .and_then(|frames| frames.get_mut(frame))
-        else {
-            return false;
-        };
-        if entry.generation != generation {
-            return false;
-        }
-        let already_installed = entry.guard.bundle_installed_in_document;
-        entry.guard.context = Some(context);
-        entry.guard.bundle = Some(bundle);
-        entry.guard.created_in_document = true;
-        entry.guard.bundle_installed_in_document = true;
-        already_installed
+        self.state
+            .lock()
+            .keep_guard_bundle_for_context(session, frame, context, bundle, generation)
     }
 
     /// Forgets the guard's world `context` and its bundle handle in `frame` on
     /// `session` (e.g. after Chromium dropped it), unless another call has
     /// kept a newer context since.
     pub(crate) fn forget_guard(&self, session: &str, frame: &str, context: i64) {
-        let mut state = self.0.lock();
-        if let Some(entry) = state
-            .sessions
-            .get_mut(session)
-            .and_then(|frames| frames.get_mut(frame))
-            && entry.guard.context == Some(context)
-        {
-            entry.guard.context = None;
-            entry.guard.bundle = None;
-        }
-    }
-
-    /// The page-functions isolated world context and installed walker handle
-    /// in `frame` on `session`, when kept, paired with that frame's current
-    /// generation token.
-    pub(crate) fn page_function(
-        &self,
-        session: &str,
-        frame: &str,
-    ) -> (Option<i64>, Option<Arc<str>>, WorldGeneration) {
-        let mut state = self.0.lock();
-        let entry = state.entry_mut(session, frame);
-        (
-            entry.page_function.context,
-            entry.page_function.walker.clone(),
-            entry.generation,
-        )
-    }
-
-    /// Keeps `context` as the page-functions isolated world in `frame` on
-    /// `session`, unless that frame navigated or detached (or its session
-    /// detached) since `generation` was read.
-    ///
-    /// Returns `true` if a page-functions world had already been created for
-    /// this frame's current document before this call (counted on
-    /// `C2.world_creations`).
-    pub(crate) fn keep_page_function_world(
-        &self,
-        session: &str,
-        frame: &str,
-        context: i64,
-        generation: WorldGeneration,
-    ) -> bool {
-        let mut state = self.0.lock();
-        let Some(entry) = state
-            .sessions
-            .get_mut(session)
-            .and_then(|frames| frames.get_mut(frame))
-        else {
-            return false;
-        };
-        if entry.generation != generation {
-            return false;
-        }
-        let already_created = entry.page_function.created_in_document;
-        if entry.page_function.context != Some(context) {
-            entry.page_function.context = Some(context);
-            entry.page_function.walker = None;
-        }
-        entry.page_function.created_in_document = true;
-        already_created
-    }
-
-    /// Keeps `walker`, the remote-object handle of the installed walker
-    /// bundle, for `context` in `frame` on `session`, unless that frame
-    /// navigated/detached or `context` was replaced since `generation`.
-    pub(crate) fn keep_page_function_walker(
-        &self,
-        session: &str,
-        frame: &str,
-        context: i64,
-        walker: Arc<str>,
-        generation: WorldGeneration,
-    ) -> bool {
-        let mut state = self.0.lock();
-        let Some(entry) = state
-            .sessions
-            .get_mut(session)
-            .and_then(|frames| frames.get_mut(frame))
-        else {
-            return false;
-        };
-        if entry.generation != generation || entry.page_function.context != Some(context) {
-            return false;
-        }
-        entry.page_function.walker = Some(walker);
-        true
-    }
-
-    /// Forgets the page-functions world `context` and its walker handle in
-    /// `frame` on `session` (e.g. after Chromium dropped it), unless another
-    /// call has kept a newer context since.
-    pub(crate) fn forget_page_function(&self, session: &str, frame: &str, context: i64) {
-        let mut state = self.0.lock();
-        if let Some(entry) = state
-            .sessions
-            .get_mut(session)
-            .and_then(|frames| frames.get_mut(frame))
-            && entry.page_function.context == Some(context)
-        {
-            entry.page_function.context = None;
-            entry.page_function.walker = None;
-        }
+        self.state.lock().forget_guard(session, frame, context);
     }
 
     /// Drops the worlds kept for `frame` on `session` after a cross-document
@@ -527,52 +717,24 @@ impl PageWorlds {
 
     /// Records an attached out-of-process iframe target on this page.
     pub(crate) fn register_oopif(&self, session: String, parent: String, target: String) {
-        let mut state = self.0.lock();
-        state.oopifs.insert(
-            session.clone(),
-            OopifEntry {
-                session,
-                parent,
-                target,
-            },
-        );
+        self.state.lock().register_oopif(session, parent, target);
     }
 
     /// Snapshot of currently attached out-of-process iframe targets on this page.
     pub(crate) fn oopifs(&self) -> Vec<OopifEntry> {
-        self.0.lock().oopifs.values().cloned().collect()
+        self.state.lock().oopifs()
     }
 
     /// Drops all worlds kept on `session` after `Target.detachedFromTarget`.
     pub(crate) fn session_detached(&self, session: &str) {
-        let waiters: Vec<GuardWaitTx> = {
-            let mut state = self.0.lock();
-            state.oopifs.remove(session);
-            state
-                .sessions
-                .remove(session)
-                .into_iter()
-                .flat_map(BTreeMap::into_values)
-                .filter_map(|mut entry| entry.guard.in_flight.take().map(|(tx, _)| tx))
-                .collect()
-        };
+        let waiters = self.state.lock().detach_session(session);
         for tx in waiters {
             let _ = tx.send(GuardWaitState::Retry);
         }
     }
 
     fn drop_frame(&self, session: &str, frame: &str) {
-        let waiter = {
-            let mut state = self.0.lock();
-            let mut removed = None;
-            if let Some(frames) = state.sessions.get_mut(session) {
-                removed = frames.remove(frame);
-                if frames.is_empty() {
-                    state.sessions.remove(session);
-                }
-            }
-            removed.and_then(|mut entry| entry.guard.in_flight.take().map(|(tx, _)| tx))
-        };
+        let waiter = self.state.lock().drop_frame(session, frame);
         if let Some(tx) = waiter {
             let _ = tx.send(GuardWaitState::Retry);
         }
@@ -585,7 +747,7 @@ mod tests {
 
     use tokio::sync::{Notify, oneshot};
 
-    use super::PageWorlds;
+    use super::{OopifEntry, PageWorlds};
 
     async fn cached_guard(worlds: &PageWorlds, session: &str, frame: &str) -> Option<i64> {
         worlds
@@ -601,7 +763,7 @@ mod tests {
     fn get_or_create_guard_coalesces_concurrent_creators() {
         let rt = goodfetch_test_support::runtime();
         rt.block_on(async {
-            let worlds = PageWorlds::default();
+            let worlds = PageWorlds::for_page("page");
             let started = Arc::new(Notify::new());
             let (release_tx, release_rx) = oneshot::channel::<i64>();
             let mut release_rx = Some(release_rx);
@@ -660,7 +822,7 @@ mod tests {
     fn get_or_create_guard_wakes_waiters_on_failure_or_navigation() {
         let rt = goodfetch_test_support::runtime();
         rt.block_on(async {
-            let worlds = PageWorlds::default();
+            let worlds = PageWorlds::for_page("page");
 
             let fail_started = Arc::new(Notify::new());
             let (fail_tx, fail_rx) = oneshot::channel::<()>();
@@ -756,7 +918,7 @@ mod tests {
     fn unrelated_frame_or_session_events_do_not_drop_in_flight_keep_guard() {
         let rt = goodfetch_test_support::runtime();
         rt.block_on(async {
-            let worlds = PageWorlds::default();
+            let worlds = PageWorlds::for_page("page");
             assert_eq!(cached_guard(&worlds, "page", "main").await, None);
 
             let (tx, rx) = oneshot::channel::<i64>();
@@ -794,7 +956,7 @@ mod tests {
     fn same_frame_or_session_invalidation_rejects_stale_in_flight_keep_guard() {
         let rt = goodfetch_test_support::runtime();
         rt.block_on(async {
-            let worlds = PageWorlds::default();
+            let worlds = PageWorlds::for_page("page");
 
             // Same-frame navigation while in flight, with a newer creation completing first.
             let (old_tx, old_rx) = oneshot::channel::<i64>();
@@ -854,7 +1016,7 @@ mod tests {
     fn page_function_world_and_walker_stay_independent_and_drop_on_navigation() {
         let rt = goodfetch_test_support::runtime();
         rt.block_on(async {
-            let worlds = PageWorlds::default();
+            let worlds = PageWorlds::for_page("page");
 
             // Guard world creation does not mark page-functions world created.
             assert_eq!(
@@ -864,44 +1026,41 @@ mod tests {
                 Ok((10, false))
             );
 
-            let (pf_ctx, pf_walker, pf_gen) = worlds.page_function("page", "main");
+            let (pf_ctx, pf_walker, pf_gen) = worlds.main_page_function("main");
             assert_eq!(pf_ctx, None);
             assert!(pf_walker.is_none());
 
-            assert!(!worlds.keep_page_function_world("page", "main", 20, pf_gen));
-            assert!(worlds.keep_page_function_walker(
-                "page",
+            assert!(!worlds.keep_main_page_function_world("main", 20, pf_gen));
+            assert!(worlds.keep_main_page_function_walker(
                 "main",
                 20,
                 Arc::from("walker-20"),
                 pf_gen
             ));
 
-            let (kept_ctx, kept_walker, _) = worlds.page_function("page", "main");
+            let (kept_ctx, kept_walker, _) = worlds.main_page_function("main");
             assert_eq!(kept_ctx, Some(20));
             assert_eq!(kept_walker.as_deref(), Some("walker-20"));
             // Guard world stays intact.
             assert_eq!(cached_guard(&worlds, "page", "main").await, Some(10));
 
             // Forgetting the page-functions context clears its walker too, without touching guard.
-            worlds.forget_page_function("page", "main", 20);
-            assert_eq!(worlds.page_function("page", "main").0, None);
-            assert!(worlds.page_function("page", "main").1.is_none());
+            worlds.forget_main_page_function("main", 20);
+            assert_eq!(worlds.main_page_function("main").0, None);
+            assert!(worlds.main_page_function("main").1.is_none());
             assert_eq!(cached_guard(&worlds, "page", "main").await, Some(10));
 
             // Recreating within the same document reports `already_created = true`.
-            let (_, _, same_gen) = worlds.page_function("page", "main");
-            assert!(worlds.keep_page_function_world("page", "main", 21, same_gen));
+            let (_, _, same_gen) = worlds.main_page_function("main");
+            assert!(worlds.keep_main_page_function_world("main", 21, same_gen));
             // Stale walker for old context 20 is rejected.
-            assert!(!worlds.keep_page_function_walker(
-                "page",
+            assert!(!worlds.keep_main_page_function_walker(
                 "main",
                 20,
                 Arc::from("walker-20"),
                 same_gen
             ));
-            assert!(worlds.keep_page_function_walker(
-                "page",
+            assert!(worlds.keep_main_page_function_walker(
                 "main",
                 21,
                 Arc::from("walker-21"),
@@ -912,21 +1071,262 @@ mod tests {
             // and resets `created_in_document` so the next document starts clean.
             worlds.frame_navigated("page", "main");
             assert_eq!(cached_guard(&worlds, "page", "main").await, None);
-            let (next_ctx, next_walker, next_gen) = worlds.page_function("page", "main");
+            let (next_ctx, next_walker, next_gen) = worlds.main_page_function("main");
             assert_eq!(next_ctx, None);
             assert!(next_walker.is_none());
             assert_ne!(next_gen, same_gen);
             // Stale in-flight keeps from old generation are rejected.
-            assert!(!worlds.keep_page_function_world("page", "main", 22, same_gen));
-            assert!(!worlds.keep_page_function_walker(
-                "page",
+            assert!(!worlds.keep_main_page_function_world("main", 22, same_gen));
+            assert!(!worlds.keep_main_page_function_walker(
                 "main",
                 21,
                 Arc::from("walker-21"),
                 same_gen
             ));
             // First creation on the new document reports `already_created = false`.
-            assert!(!worlds.keep_page_function_world("page", "main", 30, next_gen));
+            assert!(!worlds.keep_main_page_function_world("main", 30, next_gen));
         });
+    }
+
+    /// `PageWorlds::for_page` and `PageWorlds::for_session` share the same
+    /// backing state while routing main-session helpers to their respective
+    /// bound sessions.
+    #[test]
+    fn for_page_and_for_session_share_registry_with_distinct_main_sessions() {
+        let rt = goodfetch_test_support::runtime();
+        rt.block_on(async {
+            let page = PageWorlds::for_page("page-1");
+            let child = page.for_session("oopif-1");
+
+            // Guard worlds on the same frame name stay isolated by bound session.
+            assert_eq!(
+                page.get_or_create_main_guard("main", || async { Ok::<_, ()>(10) })
+                    .await,
+                Ok((10, false))
+            );
+            assert_eq!(
+                child
+                    .get_or_create_main_guard("main", || async { Ok::<_, ()>(20) })
+                    .await,
+                Ok((20, false))
+            );
+
+            let (page_ctx, page_bundle, page_gen) = page.main_guard_bundle("main");
+            assert_eq!(page_ctx, Some(10));
+            assert!(page_bundle.is_none());
+            assert!(!page.keep_main_guard_bundle("main", 10, Arc::from("page-bundle"), page_gen));
+
+            let (child_ctx, child_bundle, child_gen) = child.main_guard_bundle("main");
+            assert_eq!(child_ctx, Some(20));
+            assert!(child_bundle.is_none());
+            assert!(!child.keep_main_guard_bundle(
+                "main",
+                20,
+                Arc::from("child-bundle"),
+                child_gen
+            ));
+
+            // Both views observe the shared registry under explicit session keys.
+            assert_eq!(
+                page.guard_bundle("oopif-1", "main").1.as_deref(),
+                Some("child-bundle")
+            );
+            assert_eq!(
+                child.guard_bundle("page-1", "main").1.as_deref(),
+                Some("page-bundle")
+            );
+
+            // Main-session page-function helpers also stay scoped per view.
+            let (_, _, page_pf_gen) = page.main_page_function("main");
+            let (_, _, child_pf_gen) = child.main_page_function("main");
+            assert!(!page.keep_main_page_function_world("main", 100, page_pf_gen));
+            assert!(page.keep_main_page_function_walker(
+                "main",
+                100,
+                Arc::from("page-walker"),
+                page_pf_gen
+            ));
+            assert!(!child.keep_main_page_function_world("main", 200, child_pf_gen));
+            assert!(child.keep_main_page_function_walker(
+                "main",
+                200,
+                Arc::from("child-walker"),
+                child_pf_gen
+            ));
+
+            page.forget_main_guard("main", 10);
+            assert_eq!(page.main_guard_bundle("main").0, None);
+            assert_eq!(child.main_guard_bundle("main").0, Some(20));
+
+            child.forget_main_page_function("main", 200);
+            assert_eq!(child.main_page_function("main").0, None);
+            assert_eq!(page.main_page_function("main").0, Some(100));
+
+            // Detaching the child session through the parent view drops the child's worlds.
+            page.session_detached("oopif-1");
+            assert_eq!(child.main_guard_bundle("main").0, None);
+            assert_eq!(page.main_page_function("main").0, Some(100));
+        });
+    }
+
+    /// Guard bundle and explicit-context helpers enforce generation/context
+    /// matching and track `bundle_installed_in_document` across document life.
+    #[test]
+    fn guard_bundle_and_explicit_context_invariants() {
+        let rt = goodfetch_test_support::runtime();
+        rt.block_on(async {
+            let worlds = PageWorlds::for_page("page-1");
+            assert_eq!(
+                worlds
+                    .get_or_create_main_guard("main", || async { Ok::<_, ()>(10) })
+                    .await,
+                Ok((10, false))
+            );
+            let (ctx, bundle, gen1) = worlds.main_guard_bundle("main");
+            assert_eq!(ctx, Some(10));
+            assert!(bundle.is_none());
+
+            // Mismatched context is rejected without storing a bundle.
+            assert!(!worlds.keep_main_guard_bundle("main", 99, Arc::from("wrong"), gen1));
+            assert!(worlds.main_guard_bundle("main").1.is_none());
+
+            // Matching context stores bundle; second install reports already_installed.
+            assert!(!worlds.keep_main_guard_bundle("main", 10, Arc::from("b1"), gen1));
+            assert_eq!(worlds.main_guard_bundle("main").1.as_deref(), Some("b1"));
+            assert!(worlds.keep_main_guard_bundle("main", 10, Arc::from("b2"), gen1));
+            assert_eq!(worlds.main_guard_bundle("main").1.as_deref(), Some("b2"));
+
+            // Explicit-context lookup returns bundle only for the matching context.
+            assert_eq!(
+                worlds
+                    .guard_bundle_for_context("page-1", "main", 10)
+                    .0
+                    .as_deref(),
+                Some("b2")
+            );
+            assert!(
+                worlds
+                    .guard_bundle_for_context("page-1", "main", 11)
+                    .0
+                    .is_none()
+            );
+
+            // Explicit-context keep registers a fresh context on a clean frame.
+            let (existing, child_gen) = worlds.guard_bundle_for_context("oopif-1", "sub", 55);
+            assert!(existing.is_none());
+            assert!(!worlds.keep_guard_bundle_for_context(
+                "oopif-1",
+                "sub",
+                55,
+                Arc::from("sub-bundle"),
+                child_gen
+            ));
+            assert_eq!(
+                worlds
+                    .guard_bundle_for_context("oopif-1", "sub", 55)
+                    .0
+                    .as_deref(),
+                Some("sub-bundle")
+            );
+            assert_eq!(cached_guard(&worlds, "oopif-1", "sub").await, Some(55));
+
+            // Stale generation after navigation is rejected, and new document starts clean.
+            worlds.frame_navigated("oopif-1", "sub");
+            assert!(!worlds.keep_guard_bundle_for_context(
+                "oopif-1",
+                "sub",
+                55,
+                Arc::from("stale"),
+                child_gen
+            ));
+            let (after_nav, next_gen) = worlds.guard_bundle_for_context("oopif-1", "sub", 55);
+            assert!(after_nav.is_none());
+            assert_ne!(next_gen, child_gen);
+            assert!(!worlds.keep_guard_bundle_for_context(
+                "oopif-1",
+                "sub",
+                56,
+                Arc::from("fresh"),
+                next_gen
+            ));
+        });
+    }
+
+    /// Dropping one frame preserves sibling frames in the same session,
+    /// dropping all frames resets them cleanly, and detaching an OOPIF session
+    /// removes its OOPIF entry and worlds while leaving other OOPIFs intact.
+    #[test]
+    fn frame_detach_preserves_siblings_and_session_detach_drops_oopifs() {
+        let worlds = PageWorlds::for_page("page-1");
+        worlds.register_oopif(
+            "oopif-1".to_owned(),
+            "page-1".to_owned(),
+            "target-1".to_owned(),
+        );
+        worlds.register_oopif(
+            "oopif-2".to_owned(),
+            "page-1".to_owned(),
+            "target-2".to_owned(),
+        );
+        assert_eq!(
+            worlds.oopifs(),
+            vec![
+                OopifEntry {
+                    session: "oopif-1".to_owned(),
+                    parent: "page-1".to_owned(),
+                    target: "target-1".to_owned(),
+                },
+                OopifEntry {
+                    session: "oopif-2".to_owned(),
+                    parent: "page-1".to_owned(),
+                    target: "target-2".to_owned(),
+                },
+            ]
+        );
+
+        let (_, _, gen_a) = worlds.main_page_function("frame-a");
+        let (_, _, gen_b) = worlds.main_page_function("frame-b");
+        assert!(!worlds.keep_main_page_function_world("frame-a", 1, gen_a));
+        assert!(!worlds.keep_main_page_function_world("frame-b", 2, gen_b));
+
+        // Dropping one frame clears it while preserving its sibling in the same session.
+        worlds.frame_detached("page-1", "frame-a");
+        let (ctx_a, _, next_gen_a) = worlds.main_page_function("frame-a");
+        assert_eq!(ctx_a, None);
+        assert_ne!(next_gen_a, gen_a);
+        assert_eq!(worlds.main_page_function("frame-b").0, Some(2));
+
+        // Dropping the remaining frame clears it and resets its document state.
+        worlds.frame_detached("page-1", "frame-b");
+        let (ctx_b, _, next_gen_b) = worlds.main_page_function("frame-b");
+        assert_eq!(ctx_b, None);
+        assert_ne!(next_gen_b, gen_b);
+        assert!(!worlds.keep_main_page_function_world("frame-b", 3, next_gen_b));
+
+        // Detaching an OOPIF session removes its OOPIF entry and worlds while
+        // leaving other OOPIFs untouched.
+        let (_, _, oopif_gen) = worlds.guard_bundle("oopif-1", "child");
+        assert!(!worlds.keep_guard_bundle_for_context(
+            "oopif-1",
+            "child",
+            7,
+            Arc::from("oopif-bundle"),
+            oopif_gen
+        ));
+        assert_eq!(worlds.guard_bundle("oopif-1", "child").0, Some(7));
+
+        worlds.session_detached("oopif-1");
+        let (oopif_ctx, oopif_bundle, next_oopif_gen) = worlds.guard_bundle("oopif-1", "child");
+        assert_eq!(oopif_ctx, None);
+        assert!(oopif_bundle.is_none());
+        assert_ne!(next_oopif_gen, oopif_gen);
+        assert_eq!(
+            worlds.oopifs(),
+            vec![OopifEntry {
+                session: "oopif-2".to_owned(),
+                parent: "page-1".to_owned(),
+                target: "target-2".to_owned(),
+            }]
+        );
     }
 }

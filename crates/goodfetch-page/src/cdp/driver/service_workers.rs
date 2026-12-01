@@ -42,8 +42,8 @@ use goodfetch_engine::run_identity::RunIdentity;
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
+use super::identity::{Emulated, metadata};
 use super::{Browser, PageDriver};
-use crate::cdp::{CdpPage, Emulated};
 
 /// The target type of a service worker.
 const SERVICE_WORKER: &str = "service_worker";
@@ -421,7 +421,7 @@ async fn hold_then_run(
     {
         let driver =
             PageDriver::service_worker(browser.clone(), session.clone(), context, info.target_id);
-        if let Err(error) = CdpPage::of(&driver).emulate_worker_opening(&mask).await {
+        if let Err(error) = driver.emulate_worker_opening(&mask).await {
             tracing::debug!(%error, "a worker went before it took its Session's Fingerprint method's values");
         }
     }
@@ -528,10 +528,7 @@ impl ServiceWorkerChoices {
         let masked = self.mask_of(context).and_then(|mask| mask.user_agent);
         match masked {
             Some(agent) => Some(Shown {
-                hints: agent
-                    .client_hints
-                    .as_ref()
-                    .map(crate::cdp::masking::metadata),
+                hints: agent.client_hints.as_ref().map(metadata),
                 user_agent: agent.user_agent,
                 accept_language: agent.accept_language,
             }),

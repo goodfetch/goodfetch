@@ -40,6 +40,14 @@ pub(crate) struct ChildFrameTarget {
 }
 
 impl CdpPage {
+    /// Discovers author closed shadow roots in the page's main document and
+    /// registers them in the guard's isolated world `context`.
+    ///
+    /// Returns `true` if at least one closed author shadow root was registered.
+    pub(crate) async fn sync_main_closed_shadow_roots(&self, context: i64) -> bool {
+        self.sync_closed_shadow_roots_in(None, context).await
+    }
+
     /// Discovers author closed shadow roots in the document of `session` via
     /// `DOM.getDocument(depth: -1, pierce: true)` and registers them in the
     /// guard's isolated world `context` via `DOM.resolveNode`. Never modifies
@@ -51,10 +59,19 @@ impl CdpPage {
         session: &TargetSession,
         context: i64,
     ) -> bool {
+        self.sync_closed_shadow_roots_in(Some(session), context)
+            .await
+    }
+
+    async fn sync_closed_shadow_roots_in(
+        &self,
+        target: Option<&TargetSession>,
+        context: i64,
+    ) -> bool {
         let Ok(doc) = self
             .page
-            .command_on(
-                session,
+            .command_target(
+                target,
                 &dom::GetDocumentParams {
                     depth: Some(-1),
                     pierce: Some(true),
@@ -75,8 +92,8 @@ impl CdpPage {
         for (host_backend_id, root_backend_id) in pairs {
             let host_obj = self
                 .page
-                .command_on(
-                    session,
+                .command_target(
+                    target,
                     &dom::ResolveNodeParams {
                         node_id: None,
                         backend_node_id: Some(host_backend_id),
@@ -89,8 +106,8 @@ impl CdpPage {
                 .and_then(|resolved| resolved.object.object_id);
             let root_obj = self
                 .page
-                .command_on(
-                    session,
+                .command_target(
+                    target,
                     &dom::ResolveNodeParams {
                         node_id: None,
                         backend_node_id: Some(root_backend_id),
@@ -105,8 +122,8 @@ impl CdpPage {
             if let (Some(host_id), Some(root_id)) = (host_obj.as_ref(), root_obj.as_ref()) {
                 let called = self
                     .page
-                    .command_on(
-                        session,
+                    .command_target(
+                        target,
                         &runtime::CallFunctionOnParams {
                             function_declaration: REGISTER_CLOSED_ROOT.to_owned(),
                             object_id: Some(host_id.clone()),
@@ -135,13 +152,13 @@ impl CdpPage {
             if let Some(id) = host_obj {
                 let _ = self
                     .page
-                    .command_on(session, &runtime::ReleaseObjectParams { object_id: id })
+                    .command_target(target, &runtime::ReleaseObjectParams { object_id: id })
                     .await;
             }
             if let Some(id) = root_obj {
                 let _ = self
                     .page
-                    .command_on(session, &runtime::ReleaseObjectParams { object_id: id })
+                    .command_target(target, &runtime::ReleaseObjectParams { object_id: id })
                     .await;
             }
         }
@@ -152,7 +169,6 @@ impl CdpPage {
     /// subframes in the main session's frame tree and cross-origin OOPIFs
     /// tracked in [`PageWorlds`].
     pub(crate) async fn child_frames(&self) -> Vec<ChildFrameTarget> {
-        let main_session = self.page.session().clone();
         let oopifs = self.page.worlds().oopifs();
         let mut oopif_map: BTreeMap<String, OopifInfo> = BTreeMap::new();
         for entry in &oopifs {
@@ -186,11 +202,8 @@ impl CdpPage {
             .collect();
 
         // 1. Same-origin child frames in the main session's frame tree.
-        if let Ok(tree) = self
-            .page
-            .command_on(&main_session, &page::GetFrameTreeParams {})
-            .await
-            && let Some(children) = &tree.frame_tree.child_frames
+        if let Ok((main_session, frame_tree)) = self.page.main_frame_tree().await
+            && let Some(children) = &frame_tree.child_frames
         {
             for child in children {
                 collect_same_origin_children(

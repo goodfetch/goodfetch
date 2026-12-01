@@ -355,7 +355,7 @@ impl PageHiding {
         let cdp = CdpPage::of(driver);
         let events = cdp.hiding_events();
         cdp.take_styles_opening().await?;
-        sheets.styled(driver.session());
+        sheets.styled_main();
         identity.spawn(follow(events, Arc::clone(&page)));
         Ok(Some(page))
     }
@@ -393,7 +393,7 @@ async fn follow(mut events: HidingEvents, page: Arc<PageHiding>) {
                             waited.identity.clock().sleep(RUNNER_WAIT).await;
                             let released = waited
                                 .sheets
-                                .release(waited.driver.session(), &frame, Some(&loader))
+                                .release_in_page(&frame, Some(&loader))
                                 .await;
                             if let Err(failure) = released {
                                 tracing::debug!(%failure, "a document's live hiding did not start: its document went");
@@ -435,7 +435,7 @@ async fn follow(mut events: HidingEvents, page: Arc<PageHiding>) {
 impl PageHiding {
     /// Resets per-document hiding state when `frame` commits a new document.
     async fn navigated(&self, frame: &FrameId, loader: &str) {
-        self.sheets.navigated(self.driver.session(), frame, loader);
+        self.sheets.navigated_in_page(frame, loader);
         let order = self.refreshes.fetch_add(1, Ordering::AcqRel);
         let mut frames = self.frames.lock().await;
         frames.navigated_order.insert(frame.clone(), order);
@@ -554,8 +554,8 @@ impl PageHiding {
                 .css_rules(&classes, &ids)
         };
         self.sheets
-            .set(
-                (self.driver.session(), frame),
+            .set_in_page(
+                frame,
                 Part::Hiding,
                 hiding::sheet(&rules, lifted),
                 Some(order),
@@ -1024,7 +1024,7 @@ mod tests {
 
                 // Release the sheet (as Consent's first pass settling does).
                 sheets
-                    .release(driver.session(), driver.main_frame(), None)
+                    .release_in_page(driver.main_frame(), None)
                     .await
                     .expect("sheet release");
 
@@ -1219,7 +1219,7 @@ mod tests {
                 //    must still create & write its stylesheet and report `[".ad", ".banner"]`.
                 tokio::time::timeout(
                     limit,
-                    sheets.release(driver.session(), driver.main_frame(), Some("loader-2")),
+                    sheets.release_in_page(driver.main_frame(), Some("loader-2")),
                 )
                 .await
                 .expect("step 5a: release doc 2 timed out")

@@ -38,7 +38,7 @@ use goodfetch_engine::tls::{
     CertificateChanged, CertificateExceptions, ClientCertificates, ExceptionUsed, PinBook, Trust,
     read_certificates,
 };
-use goodfetch_fetch_tier::{Hop, Reuse, Transport, TransportFailure};
+use goodfetch_fetch_tier::{FetchFailure, Hop, Reuse, Transport, TransportFailure};
 use goodfetch_protocol::audit::AuditVerified;
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::SettingsLayer;
@@ -491,7 +491,7 @@ fn an_invalid_certificate_ends_the_hop_unsent_and_passes_under_its_exception(
         refused,
         TransportFailure::CertificateInvalid(CertificateFailure::Known(failure))
     );
-    let error = refused.error(&format!("https://{host}/"));
+    let error = FetchFailure::of(refused, &format!("https://{host}/"), None).into_error();
     let details = error.details().cloned().unwrap_or_default();
     assert_eq!(
         (
@@ -586,8 +586,12 @@ fn a_pinned_host_presenting_another_key_is_stopped_before_anything_is_sent(#[cas
         };
         assert_eq!(stopped.host, expired);
         assert_ne!(stopped.pinned, Some(stopped.presented));
-        let error = TransportFailure::CertificateChanged(stopped.clone())
-            .error(&format!("https://{expired}/"));
+        let error = FetchFailure::of(
+            TransportFailure::CertificateChanged(stopped.clone()),
+            &format!("https://{expired}/"),
+            None,
+        )
+        .into_error();
         assert_eq!(
             (error.code(), error.retryable()),
             ("certificate_changed", false)
@@ -791,7 +795,8 @@ fn a_domains_trusted_authority_passes_its_certificates_and_no_other_domains(
     let Err(other) = other else {
         panic!("another domain's certificate is refused: {other:?}");
     };
-    let error = other.error("https://catalog.test/catalog/1");
+    let error =
+        FetchFailure::of(other.clone(), "https://catalog.test/catalog/1", None).into_error();
     assert_eq!(
         (
             error.code(),
@@ -888,7 +893,9 @@ fn a_key_reference_that_gives_no_value_fails_the_hop_before_any_handshake(
         panic!("an unset key variable gives no client certificate: {failed:?}");
     };
     assert_eq!(
-        failed.error(&format!("https://{MUTUAL}/")).code(),
+        FetchFailure::of(failed.clone(), &format!("https://{MUTUAL}/"), None)
+            .error()
+            .code(),
         "secret_unavailable",
         "{failed:?}"
     );
@@ -984,7 +991,7 @@ fn a_host_reached_through_an_exception_gets_no_client_certificate(
     let Err(refused) = refused else {
         panic!("no client certificate goes to a host reached through an exception: {refused:?}");
     };
-    let error = refused.error(&format!("https://{MUTUAL}/"));
+    let error = FetchFailure::of(refused.clone(), &format!("https://{MUTUAL}/"), None).into_error();
     assert_eq!(
         (
             error.code(),

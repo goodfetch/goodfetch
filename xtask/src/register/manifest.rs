@@ -4,6 +4,10 @@
 //! `xtask floor-guard`, `xtask codegen`, `xtask affected`, `xtask gate`, and
 //! `xtask compare`. `TESTING.md`'s Quality register tables are generated from
 //! this manifest by `xtask codegen` and never parsed back.
+//!
+//! Size: one concern, the typed Quality register manifest: its schema types,
+//! validation, Markdown table rendering, and floor-guard limit comparison all
+//! operate directly on `QualityRegisterManifest` and its private fields.
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"

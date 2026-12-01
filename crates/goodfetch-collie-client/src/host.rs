@@ -396,7 +396,12 @@ impl<Id> ConnectionHost<Id> {
         } else {
             Ok(params)
         };
-        Call::new(self.connection.sender(), method, params)
+        Call::new(
+            self.connection.sender(),
+            self.connection.redirect_slot(),
+            method,
+            params,
+        )
     }
 
     /// The raw call of `operation` on the handle's value (ADR 0099), of
@@ -419,7 +424,12 @@ impl<Id> ConnectionHost<Id> {
             closed: Box::new(move || connection.is_closed()),
             note: None,
         };
-        RawCall::new(self.connection.sender(), operation, Some(value))
+        RawCall::new(
+            self.connection.sender(),
+            self.connection.redirect_slot(),
+            operation,
+            Some(value),
+        )
     }
 }
 
@@ -652,11 +662,21 @@ impl HeldRun {
         T: DeserializeOwned + Send + 'static,
         P: Serialize + Send + 'static,
     {
-        Call::new(self.connection.sender(), method, params)
+        Call::new(
+            self.connection.sender(),
+            self.connection.redirect_slot(),
+            method,
+            params,
+        )
     }
 
     fn open_raw(&self, operation: &str, value: Option<RawValue>) -> RawCall {
-        RawCall::new(self.connection.sender(), operation, value)
+        RawCall::new(
+            self.connection.sender(),
+            self.connection.redirect_slot(),
+            operation,
+            value,
+        )
     }
 
     fn open_query<T, P>(&self, method: &'static str, params: Result<P, Error>) -> Query<T, P>
@@ -664,7 +684,12 @@ impl HeldRun {
         T: DeserializeOwned + Send + 'static,
         P: Serialize + Send + 'static,
     {
-        Query::new(self.connection.sender(), method, params)
+        Query::new(
+            self.connection.sender(),
+            self.connection.redirect_slot(),
+            method,
+            params,
+        )
     }
 
     fn open_listen<T>(
@@ -674,7 +699,14 @@ impl HeldRun {
         event: &'static str,
         decode: Box<dyn Fn(Value) -> Result<T, Error> + Send + Sync>,
     ) -> EventStream<T> {
-        EventStream::open(self.connection.sender(), method, params, event, decode)
+        EventStream::open(
+            self.connection.sender(),
+            self.connection.redirect_slot(),
+            method,
+            params,
+            event,
+            decode,
+        )
     }
 
     fn open_listen_opening<T>(
@@ -684,7 +716,14 @@ impl HeldRun {
         opens: Opens,
         build: Box<dyn Fn(Value, EventStream<Value>) -> Result<T, Error> + Send + Sync>,
     ) -> EventStream<T> {
-        EventStream::opening(self.connection.sender(), method, params, opens, build)
+        EventStream::opening(
+            self.connection.sender(),
+            self.connection.redirect_slot(),
+            method,
+            params,
+            opens,
+            build,
+        )
     }
 
     fn open_listen_published<T>(
@@ -702,7 +741,12 @@ impl HeldRun {
         method: &'static str,
         params: P,
     ) -> Call<Value, P> {
-        Call::new(self.connection.sender(), method, Ok(params))
+        Call::new(
+            self.connection.sender(),
+            self.connection.redirect_slot(),
+            method,
+            Ok(params),
+        )
     }
 
     fn save_file<T>(

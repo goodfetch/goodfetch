@@ -50,9 +50,7 @@ use crate::environment::{CALLGRIND_AT_ONCE_VARIABLE, Environment};
 use crate::output;
 use crate::perf::{self, Figure, Measured};
 use crate::products;
-use crate::register::manifest::{
-    Limit, QualityRegister, Row as RegisterRow, RunsAt, Scaling, Tier,
-};
+use crate::register::manifest::{Limit, QualityRegister, Row as RegisterRow, RunsAt, Tier};
 
 /// A benchmark family: the one target whose run reads every row it counts.
 struct Family {
@@ -1699,17 +1697,19 @@ struct Cell {
 pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<ExitCode> {
     // A cap that is no whole number of 1 or more fails before anything runs.
     arguments.callgrind_at_once(environment)?;
-    let should_prove = resolve_prove(arguments, environment)?;
-    if arguments.prove_if_changed.is_some() && !should_prove {
+    let ProveDecision::Run {
+        prove: should_prove,
+    } = arguments.resolve_prove(environment)?
+    else {
         return Ok(ExitCode::SUCCESS);
-    }
+    };
     if arguments.strace {
         return strace::run(arguments, should_prove, environment);
     }
     let mode = arguments.mode();
     let root = environment.root.as_path();
     let register = QualityRegister::read(root)?;
-    let uncounted = uncounted(&register.rows, arguments, mode);
+    let uncounted = uncounted(&register, arguments, mode);
     if !uncounted.is_empty() {
         return Ok(check::report(&uncounted));
     }
@@ -1730,7 +1730,7 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
         }
         bail!("{planted} is no counted row of what runs");
     }
-    let unheld = unheld(&rows, &register.rows);
+    let unheld = unheld(&rows, &register);
     if !unheld.is_empty() {
         return Ok(check::report(&unheld));
     }
@@ -1757,7 +1757,7 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
         arguments,
         environment,
     )?;
-    if should_run_deep_strace(arguments, mode)
+    if arguments.should_run_deep_strace(mode)
         && strace::run(arguments, false, environment)? != ExitCode::SUCCESS
     {
         findings.push(Finding::new(
@@ -1769,21 +1769,11 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
     Ok(check::report(&findings))
 }
 
-fn resolve_prove(arguments: &Arguments, environment: &Environment) -> Result<bool> {
-    if arguments.prove {
-        return Ok(true);
-    }
-    let Some(base) = &arguments.prove_if_changed else {
-        return Ok(false);
-    };
-    let changed = changed_files_since(&environment.root, base)?;
-    if changed.iter().any(|path| is_counter_infra_path(path)) {
-        return Ok(true);
-    }
-    output::line(&format!(
-        "counts: skipping --prove (no counter-infrastructure inputs changed since {base})"
-    ));
-    Ok(false)
+/// Whether `xtask counts` should skip altogether (conditional `--prove-if-changed`
+/// with no counter-infrastructure edits) or run with or without `--prove`.
+enum ProveDecision {
+    Skip,
+    Run { prove: bool },
 }
 
 /// Whether `path` (repository-relative, forward-slash separated) is part of the
@@ -1835,26 +1825,13 @@ fn select_rows<'a>(
                 row.valgrind.is_none()
                     && register
                         .resolve_counted(row.name)
-                        .is_none_or(|(reg, _)| reg.runs_at == RunsAt::CountsFast)
+                        .is_none_or(|(reg, _)| reg.is_runs_at(RunsAt::CountsFast))
             }
             RunMode::Deep => register
                 .resolve_counted(row.name)
-                .is_none_or(|(reg, _)| reg.runs_at == RunsAt::CountsDeep),
+                .is_none_or(|(reg, _)| reg.is_runs_at(RunsAt::CountsDeep)),
         })
         .collect()
-}
-
-fn should_run_deep_strace(arguments: &Arguments, mode: RunMode) -> bool {
-    cfg!(target_os = "linux")
-        && mode == RunMode::Deep
-        && arguments.executable.is_empty()
-        && arguments.path.is_none()
-        && arguments.row.is_none()
-        && arguments.plant.is_none()
-        && arguments
-            .family
-            .as_deref()
-            .is_none_or(|family| family == "B1" || family == "B2")
 }
 
 /// Key for built executables: a family may need distinct binaries in `--deep`
@@ -1941,29 +1918,23 @@ impl RowBucket {
 /// Each enforced row of the register's counted work, of a family and name
 /// this run asks for, that [`ROWS`] has no counter for: it would go uncounted
 /// and pass.
-fn uncounted(held: &[RegisterRow], arguments: &Arguments, mode: RunMode) -> Vec<Finding> {
-    held.iter()
-        .filter(|row| row.tier == Tier::Enforced && row.is_counts_family())
-        .filter(|row| match mode {
-            RunMode::Fast => row.runs_at == RunsAt::CountsFast,
-            RunMode::Deep => row.runs_at == RunsAt::CountsDeep,
-            RunMode::Default | RunMode::Valgrind => true,
-        })
-        .filter(|row| {
-            row.family
-                .as_slice()
-                .iter()
-                .any(|family| arguments.selects_row(family, &row.id))
-        })
-        .filter(|row| {
-            !row.counted_as()
-                .iter()
-                .all(|name| ROWS.iter().any(|counter| counter.name == name))
-        })
-        .map(|row| {
+fn uncounted(register: &QualityRegister, arguments: &Arguments, mode: RunMode) -> Vec<Finding> {
+    let runs_at = match mode {
+        RunMode::Fast => Some(RunsAt::CountsFast),
+        RunMode::Deep => Some(RunsAt::CountsDeep),
+        RunMode::Default | RunMode::Valgrind => None,
+    };
+    register
+        .uncounted_enforced_row_ids(
+            runs_at,
+            |family, id| arguments.selects_row(family, id),
+            |name| ROWS.iter().any(|counter| counter.name == name),
+        )
+        .into_iter()
+        .map(|id| {
             Finding::new(
                 "row-without-counter",
-                &row.id,
+                id,
                 "the register enforces this row, and `xtask counts`' ROWS has no counter for it",
             )
         })
@@ -1972,13 +1943,9 @@ fn uncounted(held: &[RegisterRow], arguments: &Arguments, mode: RunMode) -> Vec<
 
 /// Each of `rows`, the counters this run reads, that no row of the register
 /// holds.
-fn unheld(rows: &[&Row], held: &[RegisterRow]) -> Vec<Finding> {
+fn unheld(rows: &[&Row], register: &QualityRegister) -> Vec<Finding> {
     rows.iter()
-        .filter(|counter| {
-            !held
-                .iter()
-                .any(|row| row.counted_as().iter().any(|name| name == counter.name))
-        })
+        .filter(|counter| !register.holds_counter(counter.name))
         .map(|counter| {
             Finding::new(
                 "counter-without-row",
@@ -2194,6 +2161,36 @@ fn run_valgrind_target(
 }
 
 impl Arguments {
+    fn resolve_prove(&self, environment: &Environment) -> Result<ProveDecision> {
+        if self.prove {
+            return Ok(ProveDecision::Run { prove: true });
+        }
+        let Some(base) = &self.prove_if_changed else {
+            return Ok(ProveDecision::Run { prove: false });
+        };
+        let changed = changed_files_since(&environment.root, base)?;
+        if changed.iter().any(|path| is_counter_infra_path(path)) {
+            return Ok(ProveDecision::Run { prove: true });
+        }
+        output::line(&format!(
+            "counts: skipping --prove (no counter-infrastructure inputs changed since {base})"
+        ));
+        Ok(ProveDecision::Skip)
+    }
+
+    fn should_run_deep_strace(&self, mode: RunMode) -> bool {
+        cfg!(target_os = "linux")
+            && mode == RunMode::Deep
+            && self.executable.is_empty()
+            && self.path.is_none()
+            && self.row.is_none()
+            && self.plant.is_none()
+            && self
+                .family
+                .as_deref()
+                .is_none_or(|family| family == "B1" || family == "B2")
+    }
+
     fn mode(&self) -> RunMode {
         if self.fast {
             RunMode::Fast
@@ -2294,7 +2291,7 @@ impl Arguments {
                         && row.valgrind.is_none()
                         && register
                             .resolve_counted(row.name)
-                            .is_some_and(|(reg, _)| reg.runs_at == RunsAt::CountsDeep)
+                            .is_some_and(|(reg, _)| reg.is_runs_at(RunsAt::CountsDeep))
                 });
                 let profile = if mode == RunMode::Deep
                     || (mode == RunMode::Default && family.name == "B4" && family_has_deep)
@@ -2741,7 +2738,7 @@ fn affine_marginal_slope(
     count: u64,
     units: u64,
 ) -> Option<(u64, u64, u64, u64)> {
-    if reg_row.scaling != Scaling::MarginalSlope {
+    if !reg_row.uses_marginal_slope() {
         return None;
     }
     let base_count = *cell.baseline_counts.get(row.name)?;

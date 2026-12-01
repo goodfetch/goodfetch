@@ -954,8 +954,7 @@ pub(super) fn plugins(layer: &Layer) -> String {
     let types: BTreeSet<String> = layer
         .plugin_kinds
         .iter()
-        .filter(|kind| kind.methods.len() == 1)
-        .flat_map(|kind| &kind.methods)
+        .filter_map(|kind| kind.single_method())
         .flat_map(|method| [method.params.0.clone(), method.result.0.clone()])
         .collect();
     let mut text = header(&format!(
@@ -989,7 +988,7 @@ pub(super) fn plugins(layer: &Layer) -> String {
     }
     for kind in &layer.plugin_kinds {
         let stem = pascal(&kind.name);
-        if let [method] = kind.methods.as_slice() {
+        if let Some(method) = kind.single_method() {
             let result_ann = if kind.name == "notification" {
                 format!("{} | None", method.result.0)
             } else {
@@ -1033,7 +1032,7 @@ fn push_plugin_options_and_specs(text: &mut String, layer: &Layer, product: &str
         "\n\nclass {async_opts}({async_base}):\n    \"\"\"Generated `connect()` keyword options for {product}'s async SDK handlers (ADR 0104).\"\"\"\n\n"
     );
     for kind in &layer.plugin_kinds {
-        if kind.methods.len() == 1 {
+        if kind.single_method().is_some() {
             let stem = pascal(&kind.name);
             let _ = writeln!(
                 text,
@@ -1047,7 +1046,7 @@ fn push_plugin_options_and_specs(text: &mut String, layer: &Layer, product: &str
         "\n\nclass {sync_opts}({sync_base}):\n    \"\"\"Generated `connect()` keyword options for {product}'s sync SDK handlers (ADR 0104).\"\"\"\n\n"
     );
     for kind in &layer.plugin_kinds {
-        if kind.methods.len() == 1 {
+        if kind.single_method().is_some() {
             let stem = pascal(&kind.name);
             let _ = writeln!(
                 text,
@@ -1065,7 +1064,7 @@ fn push_plugin_options_and_specs(text: &mut String, layer: &Layer, product: &str
         "\n\n{specs_name}: Final[tuple[SdkHandlerSpec, ...]] = (\n"
     );
     for kind in &layer.plugin_kinds {
-        if let [method] = kind.methods.as_slice() {
+        if let Some(method) = kind.single_method() {
             let wire_method = format!("{}.{}", kind.name, method.name);
             let none_means_delivered = if kind.name == "notification" {
                 "True"

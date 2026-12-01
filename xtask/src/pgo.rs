@@ -27,6 +27,7 @@ mod order;
 mod refresh;
 #[cfg(target_os = "linux")]
 mod touch;
+mod training;
 mod validate;
 
 /// Where the committed profile and order file of a target are.

@@ -61,7 +61,7 @@ use goodfetch_engine::ledger::{ChargeError, RunCharging, UnjournaledCharges};
 use goodfetch_engine::local_addresses::{SessionAddresses, Unavailable};
 use goodfetch_engine::run_state::{BatchRows, BatchWriter, RunStateError};
 use goodfetch_fetch_tier::{
-    AttemptBytes, Choosing, HeldPlace, HttpFrom, PooledSession, RunTier, TierChoice,
+    AttemptBytes, Choosing, HeldPlace, HttpFrom, PendingBytes, PooledSession, RunTier, TierChoice,
 };
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::session_pool::ServingSession;
@@ -94,9 +94,27 @@ pub(crate) mod teacher;
 pub(crate) use asks::{
     Asked, Asking, Escalated, Message, PartitionCommand, PermitAsk, Question, mailbox,
 };
-pub(crate) use budget::AnalysisBudget;
+use budget::AnalysisBudget;
 pub(crate) use stored::{Opening, QueuedEnd, Ran, Stored, Unkeyed, Within};
 pub(crate) use tally::Tally;
+
+/// Whether the Run's pending-analysis byte budget admits the next dispatch
+/// turn, holds it until pending bytes decrease, or detected a concurrent
+/// release during wake arming and asks the loop to re-check immediately
+/// (spec #2194).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AnalysisAdmission {
+    /// Budget admits dispatch (or dispatch is currently gated on something
+    /// else); any pending wake flag has been disarmed.
+    Allowed,
+    /// Budget cannot admit the next attempt; the wake flag is armed and the
+    /// caller should wait on [`RunState::wait_for_analysis_budget`].
+    Held,
+    /// Pending bytes dropped between the initial check and arming the wake;
+    /// the wake flag has been disarmed and the caller should loop immediately
+    /// to attempt dispatch.
+    RetryCheck,
+}
 
 /// Why the crawl's Run state did not take an operation.
 #[derive(Debug, thiserror::Error)]
@@ -466,14 +484,97 @@ impl RunState {
         }
     }
 
-    /// Installs the Run's pending-analysis byte budget on this Run state.
-    pub(crate) fn set_analysis_budget(&mut self, budget: AnalysisBudget) {
-        self.analysis_budget = budget;
+    /// Configures the Run's pending-analysis byte budget from `pending`.
+    pub(crate) fn configure_analysis_budget(&mut self, pending: PendingBytes) {
+        self.analysis_budget = AnalysisBudget::of(
+            pending.scope(),
+            pending.max_pending_bytes(),
+            pending.max_body_size(),
+            pending,
+        );
     }
 
-    /// The Run's pending-analysis byte budget.
-    pub(crate) fn analysis_budget(&self) -> &AnalysisBudget {
-        &self.analysis_budget
+    /// How many bodies the next attempt to dispatch needs reserved together
+    /// under the analysis byte budget: the next undrawn item's plan when one
+    /// waits, 2 when tier racing is enabled and two bodies fit in an empty
+    /// budget, else 1.
+    pub(crate) fn needed_analysis_bodies(&self, races: bool) -> u64 {
+        if !self.undrawn.is_empty() {
+            self.next_undrawn_bodies()
+        } else if races && self.analysis_budget.fits_when_empty(2) {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Checks whether the pending-analysis byte budget admits an attempt
+    /// needing `needed_bodies` when `active_in_flight` attempts are active and
+    /// the loop `can_dispatch`, maintaining the Dekker arm/recheck/disarm wake
+    /// protocol so no budget release is missed between check and select.
+    pub(crate) fn check_analysis_admission(
+        &self,
+        active_in_flight: usize,
+        needed_bodies: u64,
+        can_dispatch: bool,
+    ) -> AnalysisAdmission {
+        if !can_dispatch {
+            self.analysis_budget.disarm_wake();
+            return AnalysisAdmission::Allowed;
+        }
+        if self
+            .analysis_budget
+            .allows_plan(active_in_flight, needed_bodies)
+        {
+            self.analysis_budget.disarm_wake();
+            return AnalysisAdmission::Allowed;
+        }
+        self.analysis_budget.arm_wake();
+        if self
+            .analysis_budget
+            .allows_plan(active_in_flight, needed_bodies)
+        {
+            self.analysis_budget.disarm_wake();
+            return AnalysisAdmission::RetryCheck;
+        }
+        AnalysisAdmission::Held
+    }
+
+    /// Resolves when pending analysis bytes decrease after
+    /// [`check_analysis_admission`](Self::check_analysis_admission) returned
+    /// [`AnalysisAdmission::Held`].
+    pub(crate) async fn wait_for_analysis_budget(&self) {
+        self.analysis_budget.notified().await;
+    }
+
+    /// How many new Leases (each holding `bodies_per_lease` bodies together)
+    /// the pending-analysis byte budget admits now, capped by `room`, given
+    /// `in_flight` active attempts.
+    pub(crate) fn max_analysis_leases(
+        &self,
+        in_flight: usize,
+        room: usize,
+        bodies_per_lease: u64,
+    ) -> usize {
+        self.analysis_budget
+            .max_leases(in_flight, room, bodies_per_lease)
+    }
+
+    /// Pre-reserves analysis budget slots for up to `count` attempts before
+    /// claiming or redrawing: undrawn items use their planned body count in
+    /// queue order, while fresh claims reserve `bodies_per_lease` bodies each.
+    pub(crate) fn reserve_analysis_leases(
+        &self,
+        count: usize,
+        bodies_per_lease: u64,
+    ) -> Vec<AttemptBytes> {
+        if self.undrawn.is_empty() {
+            std::iter::from_fn(|| self.analysis_budget.try_reserve(bodies_per_lease, false))
+                .take(count)
+                .collect()
+        } else {
+            self.reserve_undrawn(count)
+        }
     }
 
     /// Records a transport-refusal sample-comparison re-admission for
@@ -897,7 +998,7 @@ impl RunState {
 
     /// Pre-reserves analysis budget slots for up to `room` undrawn work items
     /// in queue order before calling [`redraw`](Self::redraw).
-    pub(crate) fn reserve_undrawn(&self, room: usize) -> Vec<AttemptBytes> {
+    fn reserve_undrawn(&self, room: usize) -> Vec<AttemptBytes> {
         let mut reserved = Vec::new();
         for planned in self.undrawn.iter().take(room) {
             let (bodies, keep) = chosen_bodies(&planned.chosen);
@@ -943,7 +1044,7 @@ impl RunState {
 
     /// How many bodies the next undrawn work item's plan holds together (or 1
     /// when none is undrawn).
-    pub(crate) fn next_undrawn_bodies(&self) -> u64 {
+    fn next_undrawn_bodies(&self) -> u64 {
         self.undrawn
             .front()
             .map_or(1, |planned| chosen_bodies(&planned.chosen).0)

@@ -1,15 +1,15 @@
 # How work is picked
 
-Work follows the ticket graph (owner, 2026-11-23: « Il faut que ce soit implémenté comme implement spec de Matt Pocock et que ça suive le graphe des tickets, sans bloqueur, sans milestone », [ADR 0136](../adr/0136-each-implement-spec-run-is-one-whole-spec-and-milestones-are-ticket-metadata-and-owner-checkpoints.md)'s note of that day). The order of steps this file held until then, the order of Features' lines and the holds this file alone kept ended that day; this file's `git log` has them. This file holds no status: the tracker does.
+Work follows the ticket graph: native blocked-by links and active file-overlap checks govern startability, with milestone-aware sequencing permitted whenever directed by the owner (owner, 2026-11-30: « rollout-order.md et owner-standing-rules.md interdisent de séquencer par milestone enleve cela », updating the 2026-11-23 rule in [ADR 0136](../adr/0136-each-implement-spec-run-is-one-whole-spec-and-milestones-are-ticket-metadata-and-owner-checkpoints.md)). The old step order, Features' line order, and file-only holds ended on 2026-11-23; this file's `git log` has them. This file holds no status: the tracker does.
 
 **What holds a ticket back.** Beyond the [Frontier](issue-tracker.md#delivery-milestones)'s labels and assignee, two things:
 
 - **An open blocked-by link.** Every "before" that code or a measurement requires is a native blocked-by link on the ticket that waits. A wait a run finds that the tracker does not show becomes one the same hour (the [Implementation loop](issue-tracker.md#implementation-loop)), so the next pick sees it.
 - **A file in work.** Two writers never edit one file at the same time: a run or relay starts only when the tickets it takes share no file with a run or relay in progress, and the agent that starts it says which files it checked.
 
-A milestone, a line of Features, or a file that an open ticket names but no one is editing holds nothing. The one exception is the owner's scope: the specs kept ready below wait until the owner names one into the work.
+A line of Features, or a file that an open ticket names but no one is editing, holds nothing. Two scope rules come from the owner: the specs kept ready below wait until the owner names one into the work, and milestone-aware sequencing (for example, finishing an earlier milestone before starting a later one) applies whenever the owner directs it.
 
-**What goes first.** A ticket is startable when it is on the Frontier and no file in work holds it. Among the startable work, the spec or ticket whose startable tickets unblock the most open tickets goes first: the open tickets reachable from them through blocking links, counted transitively. Each run stays one `/implement-spec` of a whole spec, and a slot that frees takes the next pick at once; `TESTING.md`'s [Checks by role](../testing/checks-by-role.md) sets how many slots run.
+**What goes first.** A ticket is startable when it is on the Frontier and no file in work holds it. When the owner directs milestone-aware sequencing, eligible work in the active milestone(s) goes first; among equally eligible startable work, the spec or ticket whose startable tickets unblock the most open tickets goes first: the open tickets reachable from them through blocking links, counted transitively. Each run stays one `/implement-spec` of a whole spec, and a slot that frees takes the next pick at once; `TESTING.md`'s [Checks by role](../testing/checks-by-role.md) sets how many slots run.
 
 ## Features' lines
 

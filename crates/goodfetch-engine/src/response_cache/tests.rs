@@ -1410,14 +1410,14 @@ async fn flush_uses_clears_flushing_on_skip_open_error_and_stopped_writer() {
     // 1. Missing index (`kept.is_none() && !file.exists()`): skipped without creating the file.
     let missing_env = TestEnv::new();
     let missing_cache = cache(&missing_env);
-    missing_cache.store.file().uses.lock().flushing = true;
+    missing_cache.uses.lock().flushing = true;
     missing_cache.flush_uses();
     missing_cache
         .store
         .write(Some(()), |_, _| Ok(()))
         .await
         .unwrap();
-    assert!(!missing_cache.store.file().uses.lock().flushing);
+    assert!(!missing_cache.uses.lock().flushing);
     assert!(!folder(&missing_env).join("index.sqlite").exists());
 
     // After recovery, a stored entry's hit still schedules and flushes `used_at`.
@@ -1449,10 +1449,10 @@ async fn flush_uses_clears_flushing_on_skip_open_error_and_stopped_writer() {
     let open_err_env = TestEnv::new();
     std::fs::create_dir_all(folder(&open_err_env).join("index.sqlite")).unwrap();
     let open_err_cache = cache(&open_err_env);
-    open_err_cache.store.file().uses.lock().flushing = true;
+    open_err_cache.uses.lock().flushing = true;
     open_err_cache.flush_uses();
     let _ = open_err_cache.store.write(None, |_, _| Ok(())).await;
-    assert!(!open_err_cache.store.file().uses.lock().flushing);
+    assert!(!open_err_cache.uses.lock().flushing);
 
     // 3. Closed/stopped writer (`try_write` returns `false`).
     let stopped_env = TestEnv::new();
@@ -1464,9 +1464,9 @@ async fn flush_uses_clears_flushing_on_skip_open_error_and_stopped_writer() {
         CountedWork::default(),
     );
     owner.stop().await;
-    stopped_cache.store.file().uses.lock().flushing = true;
+    stopped_cache.uses.lock().flushing = true;
     stopped_cache.flush_uses();
-    assert!(!stopped_cache.store.file().uses.lock().flushing);
+    assert!(!stopped_cache.uses.lock().flushing);
 }
 
 /// Synchronous `Caching::of` with a caching mode does not panic when called

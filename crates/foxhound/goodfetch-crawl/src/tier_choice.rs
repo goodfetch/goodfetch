@@ -872,9 +872,7 @@ impl Unit {
     fn holds(&self, tier: &FetchTier) -> bool {
         match self {
             Self::Learned { tier: learned, .. } => learned == tier,
-            Self::Split { segments, .. } => segments
-                .iter()
-                .any(|segment| segment.tier.as_ref() == Some(tier)),
+            Self::Split { segments, .. } => segments.iter().any(|segment| segment.holds(tier)),
             Self::Sampling { .. } | Self::Walled { .. } | Self::Forced { .. } => false,
         }
     }
@@ -931,10 +929,7 @@ impl Unit {
             } => Some(Plan::On(FetchTier::Browser)),
             Self::Split { segments, .. } => {
                 match segments.iter().find(|kept| kept.name == segment) {
-                    Some(Segment {
-                        tier: Some(tier), ..
-                    }) => Some(Plan::On(tier.clone())),
-                    Some(Segment { tier: None, .. }) => Some(Plan::Sample),
+                    Some(kept) => Some(kept.plan()),
                     None if segments.len() < MAX_SEGMENTS => None,
                     // The rest share the Label's choice.
                     None => Some(Plan::On(FetchTier::Browser)),
@@ -1042,9 +1037,7 @@ impl Unit {
         for sample in samples {
             Segment::take(&mut segments, sample, count);
         }
-        let some_matched = segments
-            .iter()
-            .any(|kept| kept.tier != Some(FetchTier::Browser));
+        let some_matched = segments.iter().any(Segment::is_cheaper_than_browser);
         if segments.len() > 1 && some_matched {
             Self::Split {
                 segments,
@@ -1079,6 +1072,26 @@ fn kept_with(kept: &mut Option<Replay>, replayed: Option<Replay>) {
 }
 
 impl Segment {
+    /// Whether this segment's chosen tier is `tier`.
+    fn holds(&self, tier: &FetchTier) -> bool {
+        self.tier.as_ref() == Some(tier)
+    }
+
+    /// Whether this segment matched a tier cheaper than `browser` (or is still
+    /// sampling toward one).
+    fn is_cheaper_than_browser(&self) -> bool {
+        self.tier != Some(FetchTier::Browser)
+    }
+
+    /// What this segment plans for a request: its chosen tier, or another
+    /// sample while its choice is still being made.
+    fn plan(&self) -> Plan {
+        match &self.tier {
+            Some(tier) => Plan::On(tier.clone()),
+            None => Plan::Sample,
+        }
+    }
+
     /// Takes `sample` among `segments`, opening its segment while fewer
     /// than [`MAX_SEGMENTS`] are kept.
     fn take(segments: &mut Vec<Self>, sample: &Sample, count: usize) {

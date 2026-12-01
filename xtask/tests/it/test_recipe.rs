@@ -39,6 +39,8 @@ struct Run {
     /// `GOODFETCH_TEST_SUITE` as the test runner saw it: the suite name, or
     /// `unset`; `None` when no runner started.
     suite_variable: Option<String>,
+    /// Contents of `target/non-junit-failure.txt` after the run, if created.
+    non_junit_failure: Option<String>,
     output: String,
 }
 
@@ -80,7 +82,7 @@ fn create_fixture_workspace(repository: &Path) -> Workspace {
         "sdks/python/collie/tests/integration/test_five_word_port.py",
         "sdks/python/collie-client/pyproject.toml",
         "sdks/python/foxhound/pyproject.toml",
-        "bench/package.json",
+        "evals/package.json",
         "adapters/foxhound/custom/package.json",
         "crates/foxhound/goodfetch-custom-future/Cargo.toml",
     ] {
@@ -142,6 +144,15 @@ case "$1" in
   insta | nextest)
     echo "${{GOODFETCH_TEST_TOOLS-unset}}" >"{variable}"
     echo "${{GOODFETCH_TEST_SUITE-unset}}" >"{suite_variable}"
+    if [ -n "${{GOODFETCH_TEST_STANDIN_JUNIT_PATH:-}}" ]; then
+      mkdir -p "$(dirname "$GOODFETCH_TEST_STANDIN_JUNIT_PATH")"
+      printf '%s\n' "${{GOODFETCH_TEST_STANDIN_JUNIT_BODY:-}}" >"$GOODFETCH_TEST_STANDIN_JUNIT_PATH"
+    fi
+    exit "${{GOODFETCH_TEST_STANDIN_EXIT:-0}}"
+    ;;
+  test)
+    if [ "${{GOODFETCH_TEST_STANDIN_DOCTEST_PASS:-0}}" = 1 ]; then exit 0; fi
+    exit 2
     ;;
   *) exit 2 ;;
 esac
@@ -178,6 +189,11 @@ esac
         suite_variable: std::fs::read_to_string(&suite_variable)
             .ok()
             .map(|text| text.trim().to_owned()),
+        non_junit_failure: std::fs::read_to_string(
+            workspace.path().join("target/non-junit-failure.txt"),
+        )
+        .ok()
+        .map(|text| text.trim().to_owned()),
         output: format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -375,5 +391,97 @@ fn test_recipe_rejects_unknown_suite_before_building_tools() {
         !run.starts_the_test_runner(),
         "unknown suite must not start a test runner:\n{}",
         run.calls.join("\n")
+    );
+}
+
+#[test]
+fn cargo_insta_exit_one_with_junit_failure_does_not_record_nextest_crash() {
+    let junit = r#"<testsuites><testsuite name="sample::it"><testcase name="known"><failure message="boom"/></testcase></testsuite></testsuites>"#;
+    let run = test_recipe_with(
+        "t2",
+        &["sample"],
+        &[
+            ("GOODFETCH_TEST_STANDIN_EXIT", "1"),
+            (
+                "GOODFETCH_TEST_STANDIN_JUNIT_PATH",
+                "target/nextest/t2/junit.xml",
+            ),
+            ("GOODFETCH_TEST_STANDIN_JUNIT_BODY", junit),
+            ("GOODFETCH_TEST_STANDIN_DOCTEST_PASS", "1"),
+        ],
+    );
+
+    assert_eq!(run.code, Some(100), "{}", run.output);
+    assert_eq!(
+        run.non_junit_failure, None,
+        "cargo insta exit 1 with a JUnit <failure> must not be marked nextest-crash:\n{}",
+        run.output
+    );
+}
+
+#[rstest]
+#[case::missing_junit("1", "", "")]
+#[case::passing_junit_only(
+    "1",
+    "target/nextest/t2/junit.xml",
+    r#"<testsuites><testsuite name="sample::it"><testcase name="ok"/></testsuite></testsuites>"#
+)]
+#[case::crash_signal_even_with_junit_failure(
+    "139",
+    "target/nextest/t2/junit.xml",
+    r#"<testsuites><testsuite name="sample::it"><testcase name="known"><failure message="boom"/></testcase></testsuite></testsuites>"#
+)]
+fn cargo_insta_non_junit_or_crash_exit_records_nextest_crash(
+    #[case] exit_code: &str,
+    #[case] junit_path: &str,
+    #[case] junit_body: &str,
+) {
+    let mut env = vec![
+        ("GOODFETCH_TEST_STANDIN_EXIT", exit_code),
+        ("GOODFETCH_TEST_STANDIN_DOCTEST_PASS", "1"),
+    ];
+    if !junit_path.is_empty() {
+        env.push(("GOODFETCH_TEST_STANDIN_JUNIT_PATH", junit_path));
+        env.push(("GOODFETCH_TEST_STANDIN_JUNIT_BODY", junit_body));
+    }
+    let run = test_recipe_with("t2", &["sample"], &env);
+
+    assert_eq!(run.code, Some(100), "{}", run.output);
+    assert_eq!(
+        run.non_junit_failure.as_deref(),
+        Some(format!("nextest-crash:{exit_code}").as_str()),
+        "{}",
+        run.output
+    );
+}
+
+#[test]
+fn direct_nextest_exit_one_still_records_nextest_crash() {
+    let selection_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(selection_file.path(), "nextest\ttest(foo)\n").unwrap();
+    let junit = r#"<testsuites><testsuite name="sample::it"><testcase name="known"><failure message="boom"/></testcase></testsuite></testsuites>"#;
+    let run = test_recipe_with(
+        "t2",
+        &["sample"],
+        &[
+            (
+                "GOODFETCH_TEST_SELECTION",
+                selection_file.path().to_str().unwrap(),
+            ),
+            ("GOODFETCH_TEST_STANDIN_EXIT", "1"),
+            (
+                "GOODFETCH_TEST_STANDIN_JUNIT_PATH",
+                "target/nextest/t2/junit.xml",
+            ),
+            ("GOODFETCH_TEST_STANDIN_JUNIT_BODY", junit),
+        ],
+    );
+
+    assert_eq!(run.code, Some(100), "{}", run.output);
+    assert_eq!(
+        run.non_junit_failure.as_deref(),
+        Some("nextest-crash:1"),
+        "direct `cargo nextest run` exiting 1 must still be treated as a crash:\n{}",
+        run.output
     );
 }

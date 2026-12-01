@@ -46,3 +46,62 @@ pub(crate) fn read_through_file(path: &Path) -> Result<(), HostError> {
     })?;
     Ok(())
 }
+
+/// Captures the calling process's cumulative user and kernel CPU time in
+/// nanoseconds using native OS APIs (`getrusage` on Unix, `GetProcessTimes` on
+/// Windows).
+///
+/// Returns `(user_ns, sys_ns)`.
+#[expect(
+    unsafe_code,
+    reason = "reads OS process CPU time via libc::getrusage on Unix and GetProcessTimes on Windows"
+)]
+#[must_use]
+pub fn self_cpu_time_ns() -> (u64, u64) {
+    #[cfg(unix)]
+    {
+        // SAFETY: `rusage` is plain C data where all-zeros is valid.
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: `usage` is a valid writable pointer for the duration of the syscall.
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) } != 0 {
+            return (0, 0);
+        }
+        let tv_to_ns = |tv: libc::timeval| -> u64 {
+            let secs = u64::try_from(tv.tv_sec).unwrap_or(0);
+            let usecs = u64::try_from(tv.tv_usec).unwrap_or(0);
+            secs.saturating_mul(1_000_000_000)
+                .saturating_add(usecs.saturating_mul(1_000))
+        };
+        (tv_to_ns(usage.ru_utime), tv_to_ns(usage.ru_stime))
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        // SAFETY: `GetCurrentProcess` returns a pseudo-handle that needs no closing,
+        // and all four `FILETIME` pointers are valid writable stack locations.
+        let ok = unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &raw mut creation,
+                &raw mut exit,
+                &raw mut kernel,
+                &raw mut user,
+            )
+        };
+        if ok == 0 {
+            return (0, 0);
+        }
+        let ft_to_ns = |ft: FILETIME| -> u64 {
+            let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+            // Windows FILETIME ticks are 100-nanosecond intervals.
+            ticks.saturating_mul(100)
+        };
+        (ft_to_ns(user), ft_to_ns(kernel))
+    }
+}

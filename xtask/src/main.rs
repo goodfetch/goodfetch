@@ -30,7 +30,6 @@ mod chromium;
 mod clients;
 mod codegen;
 mod commit_messages;
-mod compare;
 mod compat;
 mod containment;
 mod counts;
@@ -220,14 +219,6 @@ enum Command {
         /// now are recorded there.
         #[arg(long)]
         records: Option<std::path::PathBuf>,
-    },
-    /// The comparison matrix (ADRs 0134 and 0138): each scenario's cells,
-    /// Foxhound against Spider, Crawlee and Scrapy, crawling the Proving
-    /// ground's 1,000-page site on one machine, every metric reported only
-    /// once every trial did the same work.
-    Compare {
-        #[command(subcommand)]
-        command: compare::Command,
     },
     /// The Compatibility corpus under `compat/` (ADR 0066).
     Compat {
@@ -914,7 +905,6 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::ReleaseSuite { command } => release_suite::run(command, environment),
         Command::Repeat(arguments) => repeat::run(arguments, environment),
         Command::Results { command } => run_results(command, environment),
-        Command::Compare { command } => compare::run(command, environment),
         Command::Rss { command } => rss::run(command, environment),
         Command::SdkApi => sdk_api::run(root),
         Command::SdkManifests => Ok(check::report(&sdk_manifests::check(root)?)),

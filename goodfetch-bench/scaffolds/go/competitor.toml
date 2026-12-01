@@ -1,0 +1,44 @@
+name = "scaffold-go"
+display_name = "Go Scaffold"
+ecosystem = "go"
+tier = "scaffold"
+version = "1.0.0"
+lockfile = "go.mod"
+license = "MIT OR Apache-2.0"
+lifecycles = ["cold", "warm"]
+
+[build_cmd]
+default = ["go", "build", "-o", "{target_dir}/scaffolds/go/scaffold-go{exe_suffix}", "{dir}/main.go"]
+
+[run_cmd]
+default = ["{target_dir}/scaffolds/go/scaffold-go{exe_suffix}"]
+
+[profiles.base_matched]
+allocator = "go-runtime"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Pure Go stdlib HTTP/1.1 scaffold with zero external module dependencies."
+
+[profiles.peak_matched]
+allocator = "go-runtime"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Pure Go stdlib HTTP/1.1 scaffold with zero external module dependencies."
+
+[scenarios.raw]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.polite]
+supported = true
+guarantees = ["respects-robots-txt", "no-browser-on-http"]
+
+[scenarios.rendered]
+supported = false
+not_supported_reason = "Minimal Go HTTP scaffold does not include a headless JavaScript engine."
+
+[scenarios.browser]
+supported = false
+not_supported_reason = "Minimal Go HTTP scaffold does not drive a browser."

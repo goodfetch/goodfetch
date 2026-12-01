@@ -334,6 +334,9 @@ impl Drop for ErasureSyncHold {
 #[derive(Clone, Debug)]
 pub struct ResponseCache {
     store: Arc<KeptStore<CacheFile>>,
+    /// The hits' uses not written yet, shared with [`CacheFile`] and
+    /// [`FlushGuard`] so drop clears `flushing` without exposing the file.
+    uses: Arc<Mutex<Uses>>,
     /// Set once the index was found of a version this engine cannot read.
     without: Arc<OnceLock<()>>,
     /// Set while a non-lead Group member's deferred startup erasure sync is
@@ -368,7 +371,7 @@ struct CacheFile {
     /// Numbers this engine's partial body files.
     partials: Mutex<u64>,
     /// The hits' uses not written yet.
-    uses: Mutex<Uses>,
+    uses: Arc<Mutex<Uses>>,
 }
 
 /// The hits' uses not written yet, and whether a flush of them is on its
@@ -384,27 +387,27 @@ struct Uses {
 /// missing-index skips, open/`BEGIN IMMEDIATE` errors, and dropped unexecuted
 /// jobs without stomping on a later hit's flush.
 struct FlushGuard {
-    store: Option<Arc<KeptStore<CacheFile>>>,
+    uses: Option<Arc<Mutex<Uses>>>,
 }
 
 impl FlushGuard {
-    fn new(store: &Arc<KeptStore<CacheFile>>) -> Self {
+    fn new(uses: &Arc<Mutex<Uses>>) -> Self {
         Self {
-            store: Some(Arc::clone(store)),
+            uses: Some(Arc::clone(uses)),
         }
     }
 
     fn disarm(&mut self) {
-        self.store = None;
+        self.uses = None;
     }
 }
 
 impl Drop for FlushGuard {
     fn drop(&mut self) {
-        if let Some(store) = self.store.take()
-            && !std::thread::panicking()
+        if let Some(uses) = self.uses.take()
+            && let Some(mut uses) = uses.lock_if_live()
         {
-            store.file().uses.lock().flushing = false;
+            uses.flushing = false;
         }
     }
 }
@@ -434,14 +437,15 @@ impl ResponseCache {
         work: CountedWork,
     ) -> Self {
         let state_owner = owner.state_owner();
+        let uses = Arc::new(Mutex::owned(Uses::default(), state_owner.clone()));
         let file = CacheFile {
             index: folder.join(INDEX),
             folder,
             vfs,
             work,
             bodies_made: OnceLock::new(),
-            partials: Mutex::owned(0, state_owner.clone()),
-            uses: Mutex::owned(Uses::default(), state_owner),
+            partials: Mutex::owned(0, state_owner),
+            uses: Arc::clone(&uses),
         };
         Self {
             store: Arc::new(KeptStore::of(
@@ -449,6 +453,7 @@ impl ResponseCache {
                 "response-cache-writer",
                 Arc::clone(&owner),
             )),
+            uses,
             without: Arc::default(),
             erasure_sync_pending: Arc::new(AtomicBool::new(false)),
             owner,
@@ -857,7 +862,7 @@ impl ResponseCache {
     /// without starting a task per hit (`C5.spawns`, ADR 0140).
     fn flush_uses(&self) {
         let cache = self.clone();
-        let mut guard = FlushGuard::new(&self.store);
+        let mut guard = FlushGuard::new(&self.uses);
         let _ = self.store.try_write(
             move |file, connection| {
                 sqlite_store::immediate(connection, |connection| {

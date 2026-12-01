@@ -41,8 +41,6 @@ export RUSTC_WRAPPER := if GOODFETCH_SCCACHE != "" { justfile_directory() / "ci/
 
 # In CI, test builds use the `ci-test` Cargo profile (ADR 0061).
 test_profile := if env("CI", "") != "" { "ci-test" } else { "test" }
-# Where `just compare` builds Spider (see that recipe).
-compare_spider_builds := env("GOODFETCH_COMPARE_SPIDER_BUILDS", "target/compare-spider")
 
 # The exercise audit's verdict in the Pre-merge and Release suites (ADR 0072):
 # `gate`, so a declaring test that never reached its Feature fails them;
@@ -201,22 +199,9 @@ lint:
     # The Collie client crate, which takes no OpenTelemetry crate: the
     # SDK's `opentelemetry` feature reads the Trace context (ADR 0132).
     step cargo-deny-client 'ci/tool.sh cargo-deny cargo deny --manifest-path crates/goodfetch-collie-client/Cargo.toml --config ci/deny/collie-client.toml --all-features --exclude-dev check -A unused-wrapper bans'
-    # Spider's side of `just compare`, no workspace member, which no
-    # gate builds: its lock's licenses, its `chrome` feature's included,
-    # read without a build (ADR 0134).
-    step cargo-deny-spider 'ci/tool.sh cargo-deny cargo deny --all-features --manifest-path xtask/compare-spider/Cargo.toml --config deny.toml check -A license-not-encountered licenses'
-    # crawlee-rs's side, no workspace member either, read the same way.
-    step cargo-deny-crawlee-rs 'ci/tool.sh cargo-deny cargo deny --manifest-path xtask/compare-crawlee-rs/Cargo.toml --config deny.toml check -A license-not-encountered licenses'
-    # pagesift's side, the same.
-    step cargo-deny-pagesift 'ci/tool.sh cargo-deny cargo deny --manifest-path xtask/compare-pagesift/Cargo.toml --config deny.toml check -A license-not-encountered licenses'
-    # OpenSpider's side, the same.
-    step cargo-deny-openspider 'ci/tool.sh cargo-deny cargo deny --manifest-path xtask/compare-openspider/Cargo.toml --config deny.toml check -A license-not-encountered licenses'
-    # fastCRW's driver side, the same; fastCRW's server (AGPL-3.0) is in no
-    # lock of this repository: `just compare` installs it from its own.
-    step cargo-deny-fastcrw 'ci/tool.sh cargo-deny cargo deny --manifest-path xtask/compare-fastcrw/Cargo.toml --config deny.toml check -A license-not-encountered licenses'
-    # crawlberg's side, the same, its `browser` feature included.
-    step cargo-deny-crawlberg 'ci/tool.sh cargo-deny cargo deny --manifest-path xtask/compare-crawlberg/Cargo.toml --config deny.toml check -A license-not-encountered licenses'
-    step cargo-deny-chromiumoxide 'ci/tool.sh cargo-deny cargo deny --manifest-path xtask/compare-chromiumoxide/Cargo.toml --config deny.toml check -A license-not-encountered licenses'
+    # External Rust competitor adapters discovered declaratively from
+    # `goodfetch-bench/competitors/*/competitor.toml` (spec #4144).
+    step cargo-deny-competitors 'bash -euo pipefail -c "for d in goodfetch-bench/competitors/*; do [[ -f \"\$d/competitor.toml\" && -f \"\$d/Cargo.toml\" ]] || continue; ci/tool.sh cargo-deny cargo deny --all-features --manifest-path \"\$d/Cargo.toml\" --config deny.toml check -A license-not-encountered licenses; done"'
     # The Kennel's workspace (ADR 0141), read without a build: its lock's
     # licenses against the root allowlist, and its bans and sources with its
     # own deny.toml.
@@ -234,15 +219,10 @@ lint:
     step --after cargo-lock clippy 'cargo clippy --workspace --all-targets --all-features -- -D warnings'
     # The first-party crates the workspace excludes, the forks under vendor/ aside.
     step --after cargo-lock --after kennel-lock clippy-excluded 'ci/clippy-excluded.sh'
-    # Crawlee's, Scrapy's and the Collie scenario's arms' sides, no
-    # workspace member either: their locks' licenses against the same
-    # allowlist, read from what their frozen installs leave beside them, with
-    # each side's own exceptions (ADR 0138).
-    step compare-crawlee-install 'pnpm install --frozen-lockfile --reporter=silent --dir xtask/compare-crawlee'
-    step compare-scrapy-install 'uv sync --frozen --quiet --directory xtask/compare-scrapy'
-    step compare-collie-arms-install 'pnpm install --frozen-lockfile --reporter=silent --dir xtask/compare-collie-arms'
-    step --after compare-collie-arms-install compare-collie-arms-typecheck 'pnpm --dir xtask/compare-collie-arms run --silent typecheck'
-    step --after xtask --after compare-crawlee-install --after compare-scrapy-install --after compare-collie-arms-install xtask-notices 'cargo run --quiet --bin xtask -- notices --side xtask/compare-crawlee --side xtask/compare-scrapy --side xtask/compare-collie-arms'
+    # External competitor lockfiles discovered declaratively from
+    # `goodfetch-bench/competitors/*/competitor.toml` (spec #4144).
+    step competitors-install 'bash -euo pipefail -c "for d in goodfetch-bench/competitors/*; do [[ -f \"\$d/competitor.toml\" ]] || continue; if [[ -f \"\$d/pnpm-lock.yaml\" ]]; then pnpm install --frozen-lockfile --reporter=silent --dir \"\$d\"; fi; if [[ -f \"\$d/uv.lock\" ]]; then uv sync --frozen --quiet --directory \"\$d\"; fi; done"'
+    step --after xtask --after competitors-install xtask-notices 'cargo run --quiet --bin xtask -- notices --competitors-dir goodfetch-bench/competitors'
     # The Kennel's manifest's lints, `rust-version` and shared dependency
     # versions against the root's (ADR 0141).
     step --after xtask xtask-kennel-manifest 'cargo run --quiet --bin xtask -- kennel-manifest'
@@ -691,19 +671,15 @@ mutants-sdks sdk="all":
 # Makes every download the pull-request tier needs, before the egress deny.
 fetch:
     cargo fetch --locked
-    cargo fetch --locked --manifest-path xtask/compare-spider/Cargo.toml
-    cargo fetch --locked --manifest-path xtask/compare-crawlee-rs/Cargo.toml
-    cargo fetch --locked --manifest-path xtask/compare-pagesift/Cargo.toml
-    cargo fetch --locked --manifest-path xtask/compare-openspider/Cargo.toml
-    cargo fetch --locked --manifest-path xtask/compare-fastcrw/Cargo.toml
-    cargo fetch --locked --manifest-path xtask/compare-crawlberg/Cargo.toml
-    cargo fetch --locked --manifest-path xtask/compare-chromiumoxide/Cargo.toml
+    for d in goodfetch-bench/competitors/*; do \
+      [[ -f "$d/competitor.toml" ]] || continue; \
+      if [[ -f "$d/Cargo.toml" ]]; then cargo fetch --locked --manifest-path "$d/Cargo.toml"; fi; \
+      if [[ -f "$d/pnpm-lock.yaml" ]]; then pnpm install --frozen-lockfile --dir "$d"; fi; \
+      if [[ -f "$d/uv.lock" ]]; then uv sync --frozen --directory "$d"; fi; \
+    done
     # The Rust advisories' proof (ci/proofs/run.sh) runs cargo-deny offline
     # over this fixture, which locks a crate no workspace takes.
     cargo fetch --locked --manifest-path ci/proofs/advisories/Cargo.toml
-    pnpm install --frozen-lockfile --dir xtask/compare-crawlee
-    pnpm install --frozen-lockfile --dir xtask/compare-collie-arms
-    uv sync --frozen --directory xtask/compare-scrapy
     cd kennel && cargo fetch --locked
     ci/fuzz-check.sh fetch
     pnpm install --frozen-lockfile
@@ -1014,6 +990,7 @@ test suite *packages:
           [[ $first_failure -ne 0 ]] || first_failure=$2
         }
         nextest=0
+        used_insta=false
         if $rust && [[ ${#select_nextest[@]} -gt 0 ]]; then
           # `cargo insta test` hands nextest no filterset, so a selection runs
           # nextest itself: the selected tests' snapshots are still checked,
@@ -1021,6 +998,7 @@ test suite *packages:
           NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo nextest run "${packages[@]}" --profile "$nextest_profile" \
             --cargo-profile {{ test_profile }} "${select_nextest[@]}" ${skip_nextest[@]+"${skip_nextest[@]}"} || nextest=$?
         elif $rust; then
+          used_insta=true
           NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo insta test "${packages[@]}" --check --unreferenced "$unreferenced" \
             --test-runner nextest --nextest-profile "$nextest_profile" --profile {{ test_profile }} \
             --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || nextest=$?
@@ -1117,7 +1095,22 @@ test suite *packages:
           fi
         fi
         if [[ $nextest -ne 0 ]]; then
-          if [[ $nextest -ne 100 ]]; then
+          # Direct `cargo nextest run` exits 100 on test failures and another
+          # code on build/runner crashes. `cargo insta test --test-runner nextest`
+          # collapses any non-zero nextest exit (including 100) and its own
+          # post-run snapshot checks into exit 1; only treat exit 1 from
+          # `cargo insta` as a JUnit-reported test failure when this run's
+          # fresh JUnit file recorded at least one `<failure>` or `<error>`
+          # (so compile errors, runner crashes, missing JUnit, or unreferenced-
+          # snapshot rejections after a green test run still fail closed as
+          # `nextest-crash:1`).
+          nextest_junit="target/nextest/${nextest_profile}/junit.xml"
+          junit_recorded_failure=false
+          if $used_insta && [[ $nextest -eq 1 && -f "$nextest_junit" ]] \
+            && grep -qE '<(failure|error)([[:space:]>])' "$nextest_junit"; then
+            junit_recorded_failure=true
+          fi
+          if [[ $nextest -ne 100 ]] && ! $junit_recorded_failure; then
             mkdir -p target
             echo "nextest-crash:$nextest" >> target/non-junit-failure.txt
           fi
@@ -1703,191 +1696,6 @@ rss-propose *scenarios:
     cargo run --quiet --bin xtask -- rss measure {{ scenarios }} --runs 20 --tools target/rss/test-tools.json --out target/rss/propose.jsonl
     cargo run --quiet --bin xtask -- rss propose --peaks target/rss/propose.jsonl
 
-# The comparison matrix (ADRs 0134 and 0138; the owner's comments of
-# 2026-10-30 on #1577), on one machine with nothing else running: each
-# scenario sets every tool to its closest equivalent configuration and the
-# report writes that mapping, a cell saying so where a tool cannot do the
-# scenario and marking pending each Foxhound value that does not exist yet.
-# Five scenarios: 1, raw; 2, durable (killed once half the site is served,
-# then resumed); 3, polite, on the Proving ground's 50-domain site; 4,
-# extraction of each page's title and Main content to the tool's dataset,
-# on the Proving ground's article site, each page held to its right answer
-# (#2136: a Foxhound trial that differs is refused, a competitor's is
-# labelled), with a second Foxhound row whose Filter lists are off; 5,
-# headless browser, on its script-rendered site. Five more run scenario
-# 1's settings and carry no bar (#2316): `realistic`, on the realistic-page
-# site, pages of tens of kilobytes with 30 to 100 links; `long`, over a
-# 100,000-page site, its timed trials only; `raw-64` and `raw-256`, at 64
-# and 256 requests at once; and `crawl-like` (#2284), the article site over
-# TLS and HTTP/2 behind the Proving ground's `rtt-20` profile, each tool
-# trusting its local authority. Foxhound against Spider
-# 2.53.9 (xtask/compare-spider, no workspace member: its HTTP mode, and its
-# `chrome` feature's executable for scenario 5, and its `extraction`
-# feature's, which reads each page with `llm_readability`, for scenario 4;
-# its main rows read its
-# pages at the smallest channel capacity that loses none, and its
-# sensitivity rows, each labelled, run the capacity of 4,096 it had before,
-# its default features, its `bloom` feature and the allocator its README
-# recommends, each a build of its own), both built with the
-# release profile (`profile` changes it for a quicker try), Crawlee 3.18.2
-# on Node.js (xtask/compare-crawlee: `CheerioCrawler`, and
-# `PlaywrightCrawler` for scenario 5), Scrapy 2.19.0 on CPython
-# (xtask/compare-scrapy, with scrapy-playwright for scenario 5),
-# crawlee-rs at a pinned commit (xtask/compare-crawlee-rs: its
-# `HtmlCrawler`, built like Spider's side; it has no browser crawler, so
-# scenario 5 says so), pagesift 1.3.0 (xtask/compare-pagesift: its
-# `Scraper`'s crawl, built like Spider's side, its browser engine for
-# scenario 5) and OpenSpider at its release v1.0.0-rc.1's commit
-# (xtask/compare-openspider: its engine's spider crawl, built like
-# Spider's side; its crawl file holds nothing yet when a kill lands
-# halfway, so scenario 2 says so; it has no per-domain pace, so scenario 3
-# says so; and it keeps at most 6 requests in flight on a host, so the
-# 64 and 256 cells say so), fastCRW 0.44.2 (xtask/compare-fastcrw: a driver of its
-# server, `crw-server`, AGPL-3.0, installed from crates.io with the lock it
-# ships beside the driver and run, never linked, a crawl job of its HTTP
-# API polled until it ends; it keeps its jobs in memory, follows links on
-# one origin, fetches one page at a time and crawls at most 1,000 pages, so
-# scenarios 2 and 3, `long` and the 64 and 256 cells say so, and it reaches
-# the hostile pages' hosts through the Proving ground's open proxy) and
-# crawlberg 1.13.0 (xtask/compare-crawlberg: its engine's streaming crawl,
-# MIT, built like Spider's side, its Chrome backend for scenario 5; it keeps
-# its frontier in memory and follows page links on its first page's host
-# alone, so scenarios 2 and 3 say so), each
-# side installed from its own lock, outside the Products'. Scenario 5's tools
-# all run the Chrome for Testing build Foxhound pins, as Playwright
-# installed it (`pnpm exec playwright install chromium`). A cell a tool
-# cannot run says why: 10 trials of each measured cell in random order,
-# each tool in a fresh process against a fresh Proving ground at 16
-# requests at once over the scenario's 1,000-page site, unless the scenario
-# names another site or concurrency; then the sizes cell, scenario 1's main
-# rows over the sites of 100, 1,000 and 10,000 pages, every tool's at 16
-# requests at once and Foxhound's and Spider's at 1 and 64, for their peak
-# memory (spec #2165).
-# Foxhound is built for the Rust target it ships for here (the static musl
-# one on Linux, ADR 0024), Spider for the host's; every executable is
-# dropped from the page cache before each trial.
-# Every metric is measured from outside the tools (the OS's accounting of
-# the waited-for children, /proc samples of the process tree, the Proving
-# ground's observations, the data folder left), then each cell's system
-# calls and syncs are counted under strace, and scenario 1's and scenario
-# 4's instructions per page under Callgrind
-# (`foxhound.spider_instruction_ratio` and scenario 4's two ratios, ADR
-# 0140), each run's output kept in target/compare/callgrind/, which the
-# reports repository files with the run (TESTING.md); `--growth` adds the 100,000-page crawls whose resident memory is
-# read at 1,000, 10,000 and 100,000 pages (hours). Once every trial passed
-# the same-work check, it writes each cell's median and spread of every
-# metric, with Foxhound's standings against each competitor, to
-# target/compare/report.md and report.json, `local-controlled`, measured on
-# the machine `--machine "<name>"` names, with the command that reruns it;
-# otherwise it fails naming the trial. A host without strace or Valgrind
-# reports that cell as not run. A pre-flight first runs each cell once under each
-# tool the run runs it under, and fails before the first timed trial at a
-# broken one; `just compare <profile> --redo [--cell <scenario>/<cell>]`
-# measures again, into the trials file, the cells it reads as not measured
-# or those named, then writes the report (issue 2521); without `--redo`,
-# `--cell` limits a run to the cells it names, every part over those
-# alone (issue 2200). The Collie scenario (issue 2282) runs Collie
-# over raw JSON-RPC, with its TypeScript SDK program arm beside it (issue
-# 2406), against Playwright, Guard on, and the arms, Puppeteer 25.17.0's locators
-# and page methods, Stagehand 4.4.0 with no model and agent-browser
-# 0.43.0's command line (xtask/compare-collie-arms, its own lock) and
-# chromiumoxide 0.9.1
-# (xtask/compare-chromiumoxide, a Rust program built like Spider's side),
-# all attached to one Chrome for
-# Testing xtask launched through a relay that counts each tool's CDP
-# commands, on the Proving ground's actionability.test and portal.test
-# pages in its cells, and gives per action the commands, CPU and wall time,
-# each tool's peak memory, the pages each got right, which Collie row each
-# arm is read against and `collie.playwright_command_ratio` against its
-# register row's Today;
-# `--scenario collie` runs it alone. It gates nothing and is no Live check;
-# each timed trial waits for the quiet check (its cores idle, no CPU or
-# memory pressure, nothing left of the previous trial), and
-# `--quiet-until <time>` stops the run at that time on a machine still
-# failing it (issue 3352).
-# The handled scenario (issue 2317) crawls the article site with a program's
-# handler on each page, which reads its twenty fields, pushes them as one
-# Record and enqueues its links: Foxhound's is a TypeScript program on its
-# SDK (xtask/compare-foxhound, a member of the repository's pnpm workspace),
-# run by Node.js with Foxhound's executable its Attached engine, and the
-# same program in Rust on its Rust SDK, `goodfetch-foxhound`'s
-# `compare-handled` example, its engine linked in (issue 2858); Spider's is
-# its `handled` build.
-# Spider's, crawlee-rs's, pagesift's, OpenSpider's, fastCRW's, crawlberg's
-# and chromiumoxide's crates and the sides' packages are downloaded once,
-# free. Spider's nine builds, crawlee-rs's, pagesift's, OpenSpider's,
-# fastCRW's (its server's build in fastcrw-server, the server installed into
-# the side's profile folder), crawlberg's, chromiumoxide's and the Rust
-# program's (in foxhound-rust) go to target/compare-spider/, or to the folder GOODFETCH_COMPARE_SPIDER_BUILDS
-# names: one outside every checkout keeps them from one measurement to the
-# next, whichever worktree measures and whatever sweeps its target/ (Cargo
-# still rebuilds what a changed side needs). Each build's executables are
-# read from the folder Cargo writes the profile to: `debug/` for `dev` and
-# `test`, `release/` for `release` and `bench`, the profile's own name for
-# every other. fastCRW's server is installed into the same one, and xtask
-# takes the profile and maps it to that folder the same way.
-# xtask is built once and runs from its copy in the target folder's
-# compare/xtask: a build in the checkout while the matrix runs, for hours,
-# relinks or sweeps its debug executable, never the one measuring.
-# Runs the comparison matrix on this machine.
-[positional-arguments]
-compare profile="release" *args:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    folder={{ if profile == "dev" { "debug" } else if profile == "test" { "debug" } else if profile == "bench" { "release" } else { profile } }}
-    {{ if os() == "linux" { "ci/musl/install.sh" } else { "true" } }}
-    cargo build --quiet --locked --bin xtask
-    target=$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)
-    mkdir -p "$target/compare"
-    cp "$target/debug/xtask" "$target/compare/xtask"
-    xtask=$target/compare/xtask
-    "$xtask" test-tools build --cargo-profile {{ profile }} --shipped-target --out "$PWD/target/compare/test-tools.json"
-    cargo build --quiet --locked --manifest-path xtask/compare-spider/Cargo.toml --profile {{ profile }} --target-dir {{ compare_spider_builds }}/spider
-    cargo build --quiet --locked --manifest-path xtask/compare-spider/Cargo.toml --profile {{ profile }} --features chrome --target-dir {{ compare_spider_builds }}/spider-chrome
-    cargo build --quiet --locked --manifest-path xtask/compare-spider/Cargo.toml --profile {{ profile }} --features defaults --target-dir {{ compare_spider_builds }}/spider-defaults
-    cargo build --quiet --locked --manifest-path xtask/compare-spider/Cargo.toml --profile {{ profile }} --features bloom --target-dir {{ compare_spider_builds }}/spider-bloom
-    cargo build --quiet --locked --manifest-path xtask/compare-spider/Cargo.toml --profile {{ profile }} --features jemalloc --target-dir {{ compare_spider_builds }}/spider-jemalloc
-    cargo build --quiet --locked --manifest-path xtask/compare-spider/Cargo.toml --profile {{ profile }} --features extraction --target-dir {{ compare_spider_builds }}/spider-extraction
-    cargo build --quiet --locked --manifest-path xtask/compare-spider/Cargo.toml --profile {{ profile }} --features extraction,mimalloc --target-dir {{ compare_spider_builds }}/spider-extraction-mimalloc
-    cargo build --quiet --locked --manifest-path xtask/compare-spider/Cargo.toml --profile {{ profile }} --features smart --target-dir {{ compare_spider_builds }}/spider-smart
-    cargo build --quiet --locked --manifest-path xtask/compare-spider/Cargo.toml --profile {{ profile }} --features handled --target-dir {{ compare_spider_builds }}/spider-handled
-    cargo build --quiet --locked --manifest-path xtask/compare-crawlee-rs/Cargo.toml --profile {{ profile }} --target-dir {{ compare_spider_builds }}/crawlee-rs
-    cargo build --quiet --locked --manifest-path xtask/compare-pagesift/Cargo.toml --profile {{ profile }} --target-dir {{ compare_spider_builds }}/pagesift
-    cargo build --quiet --locked --manifest-path xtask/compare-openspider/Cargo.toml --profile {{ profile }} --target-dir {{ compare_spider_builds }}/openspider
-    cargo --config xtask/compare-fastcrw/server-profile.toml install --quiet --locked --force crw-server --version =0.44.2 --features cdp --profile {{ profile }} --target-dir {{ compare_spider_builds }}/fastcrw-server --root {{ compare_spider_builds }}/fastcrw/"$folder"
-    cargo build --quiet --locked --manifest-path xtask/compare-fastcrw/Cargo.toml --profile {{ profile }} --target-dir {{ compare_spider_builds }}/fastcrw
-    cargo build --quiet --locked --manifest-path xtask/compare-crawlberg/Cargo.toml --profile {{ profile }} --target-dir {{ compare_spider_builds }}/crawlberg
-    cargo build --quiet --locked --manifest-path xtask/compare-chromiumoxide/Cargo.toml --profile {{ profile }} --target-dir {{ compare_spider_builds }}/chromiumoxide
-    cargo build --quiet --locked -p goodfetch-foxhound --example compare-handled --profile {{ profile }} --target-dir {{ compare_spider_builds }}/foxhound-rust
-    pnpm install --frozen-lockfile --reporter=silent --dir xtask/compare-crawlee
-    uv sync --frozen --quiet --directory xtask/compare-scrapy
-    pnpm install --frozen-lockfile --reporter=silent --filter goodfetch-compare-collie...
-    pnpm install --frozen-lockfile --reporter=silent --filter goodfetch-compare-foxhound...
-    pnpm install --frozen-lockfile --reporter=silent --dir xtask/compare-collie-arms
-    "$xtask" compare run --tools target/compare/test-tools.json --spider-builds {{ compare_spider_builds }} --spider-profile {{ profile }} "${@:2}"
-
-# Admission's time per URL at 1 and 10 million URLs (#2318), with no bar
-# until the owner sets one: the Frontier's `admission` example at the Run
-# state's default memory budget, and Spider with its `disk` feature on (the
-# main rows' build, in spider/) and off (spider-without-disk/), each the
-# only child of `xtask rss probe`, with every answer checked so each
-# visited set is exact. `--urls <n>`, repeated, sets the counts and
-# `--side <name>` the sides. It writes target/compare/admission/, gates
-# nothing and is no Live check; run it when the 1-minute load is under 4.
-# Spider with `disk` on writes each URL past its first 15,000 to SQLite one
-# statement at a time, so its 10 million take hours.
-# Times admission per URL at scale, Foxhound's against Spider's.
-[positional-arguments]
-compare-admission *args:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    cargo build --quiet --locked --bin xtask
-    cargo build --quiet --locked --release -p goodfetch-frontier --example admission
-    cargo build --quiet --locked --manifest-path xtask/compare-spider/Cargo.toml --release --target-dir {{ compare_spider_builds }}/spider
-    cargo build --quiet --locked --manifest-path xtask/compare-spider/Cargo.toml --release --no-default-features --target-dir {{ compare_spider_builds }}/spider-without-disk
-    target=$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)
-    "$target/debug/xtask" compare admission --foxhound "$target/release/examples/admission" --spider {{ compare_spider_builds }}/spider/release/goodfetch-compare-spider --spider-without-disk {{ compare_spider_builds }}/spider-without-disk/release/goodfetch-compare-spider "$@"
-
 # The Kennel (ADR 0141), from the repository. On macOS: its release
 # executable in `Kennel.app`, signed ad hoc under the stable bundle
 # identifier `dev.goodfetch.kennel` (a rebuild keeps the desktop-notice
@@ -1971,7 +1779,6 @@ targets:
 # Retrains the release build's committed profile and order file.
 pgo-refresh *arguments:
     ci/musl/install.sh
-    pnpm install --frozen-lockfile --reporter=silent --filter goodfetch-compare-collie...
     cargo run --quiet --bin xtask -- pgo refresh {{ arguments }}
 
 # Times a plain release build against the profile-guided one on scenario 1
@@ -1981,7 +1788,6 @@ pgo-refresh *arguments:
 # Times the profile-guided release build against a plain one.
 pgo-validate trials="9":
     ci/musl/install.sh
-    pnpm install --frozen-lockfile --reporter=silent --filter goodfetch-compare-collie...
     cargo run --quiet --bin xtask -- test-tools build --cargo-profile release --shipped-target --out "$PWD/target/pgo/guided-tools.json" --tool collie --tool foxhound --tool proving_ground
     GOODFETCH_PGO=off CARGO_TARGET_DIR="$PWD/target/pgo/plain-target" cargo run --quiet --bin xtask -- test-tools build --cargo-profile release --shipped-target --out "$PWD/target/pgo/plain-tools.json" --tool collie --tool foxhound
     cargo run --quiet --bin xtask -- pgo validate --plain target/pgo/plain-tools.json --guided target/pgo/guided-tools.json --proving-ground target/pgo/guided-tools.json --trials {{ trials }}
@@ -2244,34 +2050,12 @@ v8-corruption phase="test":
 notices *arguments:
     cargo run --quiet --bin xtask -- notices {{ arguments }}
 
-# The security advisories of the Cargo, pnpm and uv lockfiles (the
-# workspace's, and the sides of `just compare`: Spider's xtask/compare-spider,
-# crawlee-rs's xtask/compare-crawlee-rs, pagesift's xtask/compare-pagesift,
-# OpenSpider's xtask/compare-openspider, fastCRW's driver's
-# xtask/compare-fastcrw (its server's own lock, in its crate, is not read),
-# crawlberg's xtask/compare-crawlberg,
-# Crawlee's xtask/compare-crawlee, Scrapy's xtask/compare-scrapy and the
-# Collie scenario's arms' xtask/compare-collie-arms and
-# xtask/compare-chromiumoxide), against
-# the advisory snapshot ci/advisories.toml pins (ADR 0064), offline:
-# cargo-deny's and cargo-audit's over RustSec's pinned commit, OSV-Scanner's
-# over OSV's pinned npm and PyPI databases (ci/audit.sh), every lockfile at
-# once after one fetch of the snapshot. Its first run downloads the snapshot
-# into target/advisories/; a fail is always the commit's.
+# The security advisories of the Cargo, pnpm and uv lockfiles (the workspace's
+# and external competitor adapters discovered declaratively from
+# `goodfetch-bench/competitors/*/competitor.toml`), against the advisory
+# snapshot ci/advisories.toml pins (ADR 0064), offline.
 audit:
-    ci/audit.sh each rust \
-      rust=xtask/compare-spider/Cargo.toml \
-      rust=xtask/compare-crawlee-rs/Cargo.toml \
-      rust=xtask/compare-pagesift/Cargo.toml \
-      rust=xtask/compare-openspider/Cargo.toml \
-      rust=xtask/compare-fastcrw/Cargo.toml \
-      rust=xtask/compare-crawlberg/Cargo.toml \
-      rust=xtask/compare-chromiumoxide/Cargo.toml \
-      npm=xtask/compare-crawlee/pnpm-lock.yaml \
-      npm=xtask/compare-collie-arms/pnpm-lock.yaml \
-      python=xtask/compare-scrapy/uv.lock \
-      rust=kennel/Cargo.toml \
-      npm python
+    ci/audit.sh all-with-competitors rust rust=kennel/Cargo.toml npm python
 
 # The live advisory audit, a Live check (ADR 0064) that runs daily on
 # `main`'s head (from the server's cron while the hosted workflows are off):
@@ -2965,19 +2749,25 @@ mcp-inspector artifact="all":
     esac
     node --experimental-strip-types conformance/mcp/run-inspector.mjs "{{ artifact }}"
 
+# Unified cross-platform benchmarking harness (ADRs 0025, 0071, 0087; specs #4140-#4145).
+# Dispatches Layer 1 atomic microbenchmarks, Layer 2 ablation/open-loop/extraction,
+# and Layer 3 competitive benchmarks/validation/release-gate without affecting
+# `just quick` or `just merge`:
+#   just bench micro <family>[/<case>] [--mode counted|wall|both] [--allow-dev-slot] [--page-cache cold|warm] [--require-valgrind] [--profile] [--json <path>]
+#   just bench extraction [--pages <n>] [--seed <seed>] [--local-corpus <dir>] [--json <path>]
+#   just bench open-loop [--target daemon-rpc|goodfetch-mcp|live-view|collie-pool|politeness-jitter] [--schedule constant-rate|poisson] [--rate <rps>] [--requests <n>] [--trials <n>] [--json <path>]
+#   just bench ablation --product foxhound|collie [--feature <name>] [--mode wall|counted|both] [--allow-dev-slot] [--dry-run] [--json <path>]
+#   just bench validate <competitor-or-dir>
+#   just bench compare [--tier core|full] [--competitor <name>...] [--scenario <name>...] [--blocks <n>] [--json <path>]
+#   just bench release-gate <input.json> [--mode release|patch-correctness-only]
+bench *args:
+    cargo run --release -p goodfetch-bench --bin goodfetch-bench -- {{ args }}
+
 # Runs the benchmark release-gate decision in patch correctness-only mode
-# (ADRs 0025, 0030, 0032, 0094; issue 176). Exits 0 on pass, 1 on block,
-# 75 on inconclusive (e.g. host-gate refusal).
+# (ADRs 0025, 0030, 0032, 0094; spec #4144). Exits 0 on pass, 1 on block/failed,
+# 75 on insufficient_data (e.g. host-gate refusal or missing inputs).
 bench-release-gate-patch input:
-    node bench/src/cli.ts release-gate "{{ input }}" --mode patch-correctness-only
-
-# Builds the pinned Spider competitor adapter from xtask/compare-spider (issue 181).
-bench-build-spider:
-    cargo build --manifest-path xtask/compare-spider/Cargo.toml --locked --release --target-dir "{{ compare_spider_builds }}"
-
-# Builds the pinned Colly (Go, async mode) competitor adapter (issue 181).
-bench-build-colly:
-    cd bench/adapters/colly && go build -o ../../../target/bench-colly .
+    cargo run --release -p goodfetch-bench --bin goodfetch-bench -- release-gate "{{ input }}" --mode patch-correctness-only
 
 _skips-report:
     #!/usr/bin/env bash

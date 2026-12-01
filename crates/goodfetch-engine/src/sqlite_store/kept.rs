@@ -73,11 +73,6 @@ impl<F: StoreFile> KeptStore<F> {
         }
     }
 
-    /// The store's file.
-    pub(crate) fn file(&self) -> &F {
-        &self.file
-    }
-
     /// Starts the writer actor now if it is not running, so later writes on a
     /// Shared path pay no actor start (ADR 0140).
     pub(crate) fn start(&self) {

@@ -440,6 +440,41 @@ impl Shared {
         self.keep_alive || self.holds.held()
     }
 
+    async fn authenticates(&self, token: &str, exposed: bool) -> TokenAcceptance {
+        if same_token(token, &self.token) {
+            return TokenAcceptance::Program;
+        }
+        if exposed {
+            if self.program_tokens.authenticates(token).await {
+                return TokenAcceptance::Program;
+            }
+            if let Some(setup) = &self.setup
+                && setup.accepts_setup_code_at_hello(token)
+            {
+                return TokenAcceptance::SetupOnly;
+            }
+        }
+        TokenAcceptance::Rejected
+    }
+
+    fn requires_setup(&self) -> bool {
+        self.setup.as_ref().is_some_and(DaemonSetup::requires_setup)
+    }
+
+    async fn complete_setup(
+        &self,
+        code: &str,
+        surface: Surface,
+    ) -> Result<DaemonSetupResult, CallError> {
+        let Some(setup) = &self.setup else {
+            return Err(setup_required_error(
+                SetupRefusal::AlreadyCompleted,
+                "this Daemon does not require one-time setup",
+            ));
+        };
+        setup.complete(code, surface).await
+    }
+
     /// Whether no Client that holds off a handover is connected and no Run
     /// is live.
     async fn nothing_holds_off_a_handover(&self) -> bool {
@@ -585,29 +620,11 @@ impl DaemonSide for ConnectionSide {
 
     fn authenticates(&self, token: &str, exposed: bool) -> Answering<'_, TokenAcceptance> {
         let token = token.to_owned();
-        Box::pin(async move {
-            if same_token(&token, &self.shared.token) {
-                return TokenAcceptance::Program;
-            }
-            if exposed {
-                if self.shared.program_tokens.authenticates(&token).await {
-                    return TokenAcceptance::Program;
-                }
-                if let Some(setup) = &self.shared.setup
-                    && setup.accepts_setup_code_at_hello(&token)
-                {
-                    return TokenAcceptance::SetupOnly;
-                }
-            }
-            TokenAcceptance::Rejected
-        })
+        Box::pin(async move { self.shared.authenticates(&token, exposed).await })
     }
 
     fn requires_setup(&self) -> bool {
-        self.shared
-            .setup
-            .as_ref()
-            .is_some_and(DaemonSetup::requires_setup)
+        self.shared.requires_setup()
     }
 
     fn complete_setup(
@@ -615,15 +632,7 @@ impl DaemonSide for ConnectionSide {
         code: String,
         surface: Surface,
     ) -> Answering<'_, Result<DaemonSetupResult, CallError>> {
-        Box::pin(async move {
-            let Some(setup) = &self.shared.setup else {
-                return Err(setup_required_error(
-                    SetupRefusal::AlreadyCompleted,
-                    "this Daemon does not require one-time setup",
-                ));
-            };
-            setup.complete(&code, surface).await
-        })
+        Box::pin(async move { self.shared.complete_setup(&code, surface).await })
     }
 
     fn closing(&self) -> &Closing {

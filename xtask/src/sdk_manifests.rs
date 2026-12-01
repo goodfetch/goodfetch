@@ -215,6 +215,11 @@ impl Member {
         self.words.join("_")
     }
 
+    /// Whether other SDKs with the same receiver are expected to have this member too.
+    fn is_shared(&self) -> bool {
+        self.only.is_none()
+    }
+
     /// Its package and receiver as every SDK names them, the line being
     /// `language`'s: `collie-client` for `@goodfetch/collie-client`,
     /// `goodfetch-collie-client` and `goodfetch_collie_client`, and
@@ -453,11 +458,7 @@ fn check_others(manifest: &Listed, listed: &[Listed], findings: &mut Vec<Finding
                 .or_default()
                 .insert(&member.words);
         }
-        for member in manifest
-            .members
-            .iter()
-            .filter(|member| member.only.is_none())
-        {
+        for member in manifest.members.iter().filter(|member| member.is_shared()) {
             let shared = member.shared_receiver(manifest.language);
             let Some(held) = words.get(&shared) else {
                 continue;

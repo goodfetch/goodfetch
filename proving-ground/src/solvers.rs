@@ -227,6 +227,11 @@ pub(crate) fn hosts() -> impl Iterator<Item = &'static str> {
 }
 
 impl Solvers {
+    /// Clears opened solver accounts and call history for a fresh attempt.
+    pub(crate) fn reset(&self) {
+        *self.0.lock() = State::default();
+    }
+
     /// Opens the account `body` describes, on its service, and answers its
     /// name and key.
     pub(crate) fn open(&self, seed: u64, body: &Bytes) -> Reply {

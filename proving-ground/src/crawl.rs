@@ -258,6 +258,17 @@ impl Families {
         }
     }
 
+    /// Resets per-attempt crawl family state (traps, limits, facets, tiers,
+    /// statuses, rungs) so attempt `t-1` never leaks into attempt `t`.
+    pub(crate) fn reset(&self) {
+        self.statuses.reset();
+        self.traps.reset();
+        self.limits.reset();
+        self.facets.reset();
+        self.tiers.reset();
+        self.rungs.reset();
+    }
+
     /// Answers a request to a Crawl family's host name; `None` when the host
     /// is another family's.
     pub(crate) fn respond(
@@ -326,6 +337,13 @@ pub(crate) fn url_identity_page(
 /// pages, as `size` is written in a path; none when it names no such site.
 pub(crate) fn article_answers(seed: u64, size: &str) -> Option<crate::interface::ArticleAnswers> {
     comparison::article_answers(seed, size)
+}
+
+/// The right answer of each of the first `pages` pages of each family of
+/// the comparison's extraction corpus, as `pages` is written in a path;
+/// none when it names no page count of the corpus.
+pub(crate) fn corpus_answers(seed: u64, pages: &str) -> Option<crate::interface::CorpusAnswers> {
+    comparison::corpus_answers(seed, pages)
 }
 
 /// The family whose host name, or one of whose task host names, `host` is.
@@ -462,6 +480,11 @@ fn numbered(id: &str, prefix: &str, digits: usize, last: u64) -> Option<u64> {
 struct Counts(Mutex<BTreeMap<String, u64>>);
 
 impl Counts {
+    /// Clears all per-host counts.
+    fn reset(&self) {
+        self.0.lock().clear();
+    }
+
     /// Adds one to `host`'s count and returns the new count.
     fn add(&self, host: &str) -> u64 {
         let mut counts = self.0.lock();

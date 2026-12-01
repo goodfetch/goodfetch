@@ -52,8 +52,9 @@ use crate::listener_queue::ListenerQueue;
 use crate::logging;
 use crate::published::Published;
 use crate::raw_call::RawCall;
+use crate::redirect::{RedirectConfig, RedirectSlot};
 use crate::relink::Relinking;
-use crate::rpc::{self, Heard, Outgoing, OutgoingParams, RedirectConfig, Sender};
+use crate::rpc::{self, Heard, Outgoing, OutgoingParams, Sender};
 use crate::sync::{AtomicBool, Mutex, MutexGuard};
 use crate::trace_context::{self, TraceContextSource};
 use crate::transport::{self, Endpoint, Network};
@@ -172,6 +173,9 @@ pub struct ClientConnection(Core);
 #[derive(Debug)]
 struct Inner {
     sender: Sender,
+    /// Shared slot for the `run_moved` redirect follower attached after `hello`
+    /// on Daemon connections (ADR 0055).
+    redirect: RedirectSlot,
     /// The streams of the engine's requests the program serves.
     streams: Streams,
     /// Its own Subscription, which the streams of the events the engine
@@ -315,6 +319,7 @@ impl ClientConnection {
         let log_level = Arc::new(Mutex::new(hello.log_level.unwrap_or_default()));
         let connection = Self(Core(Arc::new(Inner {
             sender,
+            redirect: RedirectSlot::new(),
             streams,
             published,
             handle,
@@ -422,36 +427,43 @@ impl ClientConnection {
             _ => None,
         };
         let log_level = Arc::clone(&self.0.0.log_level);
-        self.0
-            .0
-            .sender
-            .set_redirector(Arc::new(rpc::Redirector::new(RedirectConfig {
-                network,
-                hello,
-                log_level: Arc::new(move || *log_level.lock()),
-                streams: self.0.0.streams.clone(),
-                bounds,
-                ca_file,
-                connect_timeout,
-                runtime: self.0.0.handle.clone(),
-                tracker: self.0.0.tasks.clone(),
-            })));
+        self.0.0.redirect.attach(RedirectConfig {
+            network,
+            hello,
+            log_level: Arc::new(move || *log_level.lock()),
+            streams: self.0.0.streams.clone(),
+            bounds,
+            ca_file,
+            connect_timeout,
+            runtime: self.0.0.handle.clone(),
+            tracker: self.0.0.tasks.clone(),
+        });
     }
 
     /// The call of `method` with `params`, whose reply reads as `T`.
     pub fn call<T: DeserializeOwned>(&self, method: &str, params: &impl Serialize) -> Call<T> {
-        Call::new(self.sender(), method, typed_params(method, params))
+        Call::new(
+            self.sender(),
+            self.redirect_slot(),
+            method,
+            typed_params(method, params),
+        )
     }
 
     /// The raw call of `operation` (ADR 0099), its params and its result
     /// the wire's JSON, which awaiting sends: the Products' `call`.
     pub fn raw_call(&self, operation: &str) -> RawCall {
-        RawCall::new(self.sender(), operation, None)
+        RawCall::new(self.sender(), self.redirect_slot(), operation, None)
     }
 
     /// The query of `method` with `params`, whose answer reads as `T`.
     pub fn query<T: DeserializeOwned>(&self, method: &str, params: &impl Serialize) -> Query<T> {
-        Query::new(self.sender(), method, typed_params(method, params))
+        Query::new(
+            self.sender(),
+            self.redirect_slot(),
+            method,
+            typed_params(method, params),
+        )
     }
 
     /// Sends the call of `method` with `params`, a sequence that streams
@@ -469,6 +481,7 @@ impl ClientConnection {
     ) -> EventStream<T> {
         EventStream::open(
             self.sender(),
+            self.redirect_slot(),
             method,
             typed_params(method, params),
             item,
@@ -516,6 +529,11 @@ impl ClientConnection {
     /// The handle the calls of the Connection's handles go through.
     pub(crate) fn sender(&self) -> Sender {
         self.0.sender()
+    }
+
+    /// The Connection's `run_moved` redirect slot (ADR 0055).
+    pub(crate) fn redirect_slot(&self) -> RedirectSlot {
+        self.0.redirect_slot()
     }
 
     /// The save of a file to the program's `path` through the call of
@@ -784,7 +802,12 @@ impl Core {
         method: &str,
         params: &impl Serialize,
     ) -> Call<T> {
-        Call::new(self.sender(), method, typed_params(method, params))
+        Call::new(
+            self.sender(),
+            self.redirect_slot(),
+            method,
+            typed_params(method, params),
+        )
     }
 
     /// Sends the call of `method` with `params`, a sequence streaming `item` notifications.
@@ -796,6 +819,7 @@ impl Core {
     ) -> EventStream<T> {
         EventStream::open(
             self.sender(),
+            self.redirect_slot(),
             method,
             typed_params(method, params),
             item,
@@ -811,6 +835,7 @@ impl Core {
     ) -> EventStream<Vec<u8>> {
         EventStream::open(
             self.sender(),
+            self.redirect_slot(),
             method,
             typed_params(method, params),
             CHUNK,
@@ -844,6 +869,10 @@ impl Core {
 
     pub(crate) fn sender(&self) -> Sender {
         self.0.sender.clone()
+    }
+
+    pub(crate) fn redirect_slot(&self) -> RedirectSlot {
+        self.0.redirect.clone()
     }
 
     pub(crate) fn published(&self) -> &Published {
@@ -909,7 +938,7 @@ impl Core {
     ) -> Result<Value, Error> {
         let method_arc: Arc<str> = Arc::from(method);
         let deadline = timeout.map(call::kept_by_client);
-        let (call_params, redirect_saved) = if self.0.sender.redirector().is_some() {
+        let (call_params, redirect_saved) = if self.0.redirect.is_enabled() {
             let shared = Arc::new(params);
             (
                 OutgoingParams::Shared(Arc::clone(&shared)),
@@ -947,10 +976,11 @@ impl Core {
                     && error.code() == ErrorCode::RUN_MOVED
                     && let Some(advertise_url) =
                         error.detail_text("advertise_url").map(str::to_owned)
-                    && let Some(redirector) = self.0.sender.redirector()
                     && let Some((redir_method, shared)) = redirect_saved =>
             {
-                let guard = redirector
+                let guard = self
+                    .0
+                    .redirect
                     .open_channel(&advertise_url, deadline, error)
                     .await?;
                 saving.sender = guard.sender().clone();

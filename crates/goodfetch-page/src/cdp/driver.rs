@@ -2205,8 +2205,7 @@ impl PageDriver {
         let endpoint = relay.endpoint();
         let (username, password) = (endpoint.username.to_owned(), endpoint.password.to_owned());
         relay
-            .auth_primed()
-            .get_or_try_init(|| {
+            .ensure_auth_primed(|| {
                 OPENING.scope(false, async move {
                     let browser = &self.browser;
                     let opening = browser.opening();
@@ -2251,7 +2250,6 @@ impl PageDriver {
                 })
             })
             .await
-            .map(|&()| ())
     }
 
     /// Runs the one-request relay authentication handshake on the hidden target

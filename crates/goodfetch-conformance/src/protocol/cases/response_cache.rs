@@ -24,11 +24,11 @@ use goodfetch_protocol::run::RUN_START;
 use serde_json::{Value, json};
 
 use super::consent::walls::major_of;
-use super::fetch_tiers::cached::HOST;
 use super::navigation::{answered, call};
 use super::proxies::server as proxy_server;
-use super::routes::received;
-use super::{Checks, Site, finish_run, new_page, run_trace, start_run};
+use super::{
+    CACHE_HOST as HOST, Checks, Site, finish_run, new_page, received, run_trace, start_run,
+};
 use crate::canaries;
 use crate::protocol::connection::{Connection, Gone, code_of};
 use crate::protocol::target::EngineTarget;

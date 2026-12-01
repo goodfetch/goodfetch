@@ -36,9 +36,6 @@ mod clients;
 mod clippy_excluded;
 mod codegen;
 mod commit_messages;
-mod compare;
-#[cfg(unix)]
-mod compare_recipe;
 mod compat;
 #[cfg(unix)]
 mod compiler_cache;

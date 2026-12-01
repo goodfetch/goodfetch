@@ -103,8 +103,7 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
         .try_fold(Lines::default(), |total, report| total.plus(report.lines))
         .context("adding up the reports' lines")?;
     let figure = total.percent();
-    let recorded = row.today.value;
-    let today_display = row.today.display();
+    let (recorded, today_display) = row.today_summary();
     output::line(&format!(
         "{ROW}: {figure:.2} % of {} lines, the row holds {today_display}",
         total.found

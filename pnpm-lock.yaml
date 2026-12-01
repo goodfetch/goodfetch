@@ -518,52 +518,6 @@ importers:
         specifier: 1.0.0
         version: 1.0.0(@cfworker/json-schema@4.1.6)(@valibot/to-json-schema@1.5.0(valibot@1.5.0(typescript@7.0.2)))(arktype@2.1.28)(supports-color@8.1.1)(valibot@1.5.0(typescript@7.0.2))(zod-to-json-schema@3.25.2(zod@4.6.7))(zod@4.6.7)
 
-  bench:
-    dependencies:
-      '@goodfetch/collie':
-        specifier: workspace:*
-        version: link:../sdks/typescript/collie
-      '@goodfetch/foxhound':
-        specifier: workspace:*
-        version: link:../sdks/typescript/foxhound
-      ajv:
-        specifier: 8.20.0
-        version: 8.20.0
-      playwright:
-        specifier: 'catalog:'
-        version: 1.64.1
-    devDependencies:
-      '@goodfetch/test-support':
-        specifier: workspace:*
-        version: link:../test-support/typescript
-      '@types/node':
-        specifier: 'catalog:'
-        version: 26.6.5
-      typescript:
-        specifier: 'catalog:'
-        version: 7.0.2
-      vitest:
-        specifier: 'catalog:'
-        version: 5.0.5(@opentelemetry/api@1.10.0)(@types/node@26.6.5)(@vitest/browser-playwright@5.0.5)(@vitest/coverage-v8@5.0.5)(@vitest/ui@5.0.5)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(yaml@2.9.1))
-
-  bench/adapters/agent-browser: {}
-
-  bench/adapters/colly: {}
-
-  bench/adapters/crawlee-js: {}
-
-  bench/adapters/firecrawl: {}
-
-  bench/adapters/playwright:
-    dependencies:
-      playwright:
-        specifier: 'catalog:'
-        version: 1.64.1
-
-  bench/adapters/spider: {}
-
-  bench/adapters/stagehand: {}
-
   conformance/mcp:
     devDependencies:
       '@goodfetch/test-support':
@@ -581,6 +535,18 @@ importers:
       '@modelcontextprotocol/sdk':
         specifier: 1.32.2
         version: 1.32.2(@cfworker/json-schema@4.1.6)(supports-color@8.1.1)(zod@4.6.7)
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.5
+      typescript:
+        specifier: 'catalog:'
+        version: 7.0.2
+      vitest:
+        specifier: 'catalog:'
+        version: 5.0.5(@opentelemetry/api@1.10.0)(@types/node@26.6.5)(@vitest/browser-playwright@5.0.5)(@vitest/coverage-v8@5.0.5)(@vitest/ui@5.0.5)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(yaml@2.9.1))
+
+  evals:
+    devDependencies:
       '@types/node':
         specifier: 'catalog:'
         version: 26.6.5
@@ -953,38 +919,6 @@ importers:
       vitest:
         specifier: 'catalog:'
         version: 5.0.5(@opentelemetry/api@1.10.0)(@types/node@26.6.5)(@vitest/browser-playwright@5.0.5)(@vitest/coverage-v8@5.0.5)(@vitest/ui@5.0.5)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(yaml@2.9.1))
-
-  xtask/compare-collie:
-    dependencies:
-      '@goodfetch/collie':
-        specifier: workspace:*
-        version: link:../../sdks/typescript/collie
-      '@goodfetch/collie-client':
-        specifier: workspace:*
-        version: link:../../sdks/typescript/collie-client
-      playwright:
-        specifier: 'catalog:'
-        version: 1.64.1
-    devDependencies:
-      '@types/node':
-        specifier: 'catalog:'
-        version: 26.6.5
-      typescript:
-        specifier: 'catalog:'
-        version: 7.0.2
-
-  xtask/compare-foxhound:
-    dependencies:
-      '@goodfetch/foxhound':
-        specifier: workspace:*
-        version: link:../../sdks/typescript/foxhound
-    devDependencies:
-      '@types/node':
-        specifier: 'catalog:'
-        version: 26.6.5
-      typescript:
-        specifier: 'catalog:'
-        version: 7.0.2
 
 packages:
 

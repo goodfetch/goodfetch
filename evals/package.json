@@ -1,0 +1,19 @@
+{
+  "name": "@goodfetch/evals",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Goodfetch AI and Skill Evaluations (ADR 0065): standalone from system benchmarks; never published.",
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

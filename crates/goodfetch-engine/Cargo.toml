@@ -222,6 +222,8 @@ harness = false
 
 [package.metadata.cargo-shear]
 ignored = ["bindgen"]
+# Included via `#[path]` or `include!()` rather than linked directly as crate modules.
+ignored-paths = ["benches/audit.rs", "benches/governor.rs", "generated/special_purpose.rs"]
 
 # Its tests start the Proving ground through the test tool manifest, so a
 # change to it runs them (TESTING.md, Commands).

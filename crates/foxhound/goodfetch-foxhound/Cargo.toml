@@ -168,8 +168,8 @@ pkg-fmt = "txz"
 bin-dir = "{ bin }{ binary-ext }"
 
 [package.metadata.cargo-shear]
-# The dev-dependency on itself only turns its executable on for its tests.
-ignored = ["goodfetch-foxhound"]
+# Included via `#[path]` or `include!()` rather than linked directly as crate modules.
+ignored-paths = ["benches/plants.rs", "generated/*.rs"]
 
 [[bin]]
 name = "goodfetch-foxhound"

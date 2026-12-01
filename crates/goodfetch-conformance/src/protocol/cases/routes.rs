@@ -26,10 +26,11 @@ use goodfetch_protocol::response_limits::{NETWORK_MAX_BODY_SIZE, RESPONSE_LIMIT_
 use goodfetch_protocol::run::RUN_FINISH;
 use serde_json::{Value, json};
 
-use super::clean_up::{HOST as CLEAN_UP_HOST, TRACKER};
-use super::fetch_tiers::cached::HOST as CACHE_HOST;
 use super::navigation::{answered, url_on};
-use super::{Checks, Site, finish_run, new_page, start_run};
+use super::{
+    CACHE_HOST, CLEAN_UP_HOST, CLEAN_UP_TRACKER as TRACKER, Checks, Site, finish_run, new_page,
+    received, start_run,
+};
 use crate::protocol::connection::{Connection, Gone, code_of};
 use crate::protocol::target::BROWSER_DEADLINE;
 use crate::proving_ground::ObservedRequest;
@@ -227,6 +228,18 @@ impl Routes {
             .collect()
     }
 
+    /// How many `route.handle` requests had a URL ending with `suffix`.
+    fn count_handled_ending_with(&self, suffix: &str) -> usize {
+        self.handled
+            .iter()
+            .filter(|params| {
+                params["request"]["url"]
+                    .as_str()
+                    .is_some_and(|url| url.ends_with(suffix))
+            })
+            .count()
+    }
+
     /// Whether the harness has already received an answer for request `id`.
     fn is_answered(&self, id: i64) -> bool {
         self.answers.contains_key(&id)
@@ -316,11 +329,6 @@ fn base64(text: &str) -> String {
 /// An HTML page's `route.fulfill` params.
 fn html(body: &str) -> Value {
     json!({ "status": 200, "content_type": "text/html", "body": base64(body) })
-}
-
-/// How many requests to `host` for `target` the Proving ground received.
-pub(super) fn received(site: &Site, host: &str, target: &str) -> usize {
-    requests_to(site, host, target).len()
 }
 
 /// The requests to `host` for `target` the Proving ground received.
@@ -1141,15 +1149,7 @@ fn populate_routed_cache(
         "fulfilled subresource load",
         checks,
     )?;
-    let seen_routed = handler
-        .handled
-        .iter()
-        .filter(|params| {
-            params["request"]["url"]
-                .as_str()
-                .is_some_and(|url| url.ends_with("/asset/route-cache-routed.js"))
-        })
-        .count();
+    let seen_routed = handler.count_handled_ending_with("/asset/route-cache-routed.js");
     finish_run(connection, run_id)?;
     checks.check(
         "first Run populates plain, routed and rewritten assets while fulfill never hits the site",

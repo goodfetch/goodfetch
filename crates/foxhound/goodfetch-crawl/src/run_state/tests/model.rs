@@ -2532,7 +2532,7 @@ fn run_state_all_bodies_tier_race_downgrade_and_hedge_pre_reserve() {
 
     use crate::hooks::Hooks;
     use crate::labels::Declared;
-    use crate::run_state::{AnalysisBudget, Chosen, Drawing};
+    use crate::run_state::{AnalysisAdmission, Chosen, Drawing};
     use crate::tier_choice::ForcedWallTest;
 
     let mut subject = Subject::new((Level::Batch, 64 * 1024), Bound::LOOSE, &[0, 1]);
@@ -2540,8 +2540,10 @@ fn run_state_all_bodies_tier_race_downgrade_and_hedge_pre_reserve() {
     assert_eq!(sealed.len(), 2);
 
     let pending = PendingBytes::untracked_with(BudgetScope::AllBodies, Some(1_536), 1_024);
-    let budget = AnalysisBudget::of(BudgetScope::AllBodies, Some(1_536), 1_024, pending.clone());
-    subject.crawl().state.set_analysis_budget(budget);
+    subject
+        .crawl()
+        .state
+        .configure_analysis_budget(pending.clone());
 
     let governor = Governor::unsampled();
     let share = governor.join(1);
@@ -2569,19 +2571,27 @@ fn run_state_all_bodies_tier_race_downgrade_and_hedge_pre_reserve() {
     // Concurrent hedge consumes the only 1024 B slot: pre-reservation fails
     // before claiming/drawing, keeping undrawn == 0 (F1c).
     let hedge = pending.try_reserve_hedge().expect("hedge takes sole slot");
+    assert_eq!(
+        subject.crawl().state.check_analysis_admission(0, 1, true),
+        AnalysisAdmission::Held
+    );
     assert!(
         subject
             .crawl()
             .state
-            .analysis_budget()
-            .try_reserve(1, false)
-            .is_none()
+            .reserve_analysis_leases(1, 1)
+            .is_empty()
     );
     assert_eq!(subject.crawl().state.undrawn(), 0);
     drop(hedge);
+    assert_eq!(
+        subject.crawl().state.check_analysis_admission(0, 1, true),
+        AnalysisAdmission::Allowed
+    );
 
-    // Now reserve 1 body (since !fits_when_empty(2)) and plan+draw item 0.
-    assert!(!subject.crawl().state.analysis_budget().fits_when_empty(2));
+    // Now reserve 1 body (since 2 * max_body > budget downgrades racing) and plan+draw item 0.
+    let needed = subject.crawl().state.needed_analysis_bodies(true);
+    assert_eq!(needed, 1);
     let id0 = {
         let conn = subject.reader();
         conn.query_row("SELECT id FROM work_items ORDER BY id LIMIT 1", [], |row| {
@@ -2592,8 +2602,8 @@ fn run_state_all_bodies_tier_race_downgrade_and_hedge_pre_reserve() {
     let reserved = subject
         .crawl()
         .state
-        .analysis_budget()
-        .try_reserve(1, false)
+        .reserve_analysis_leases(1, needed)
+        .pop()
         .expect("1 body fits");
     let leased0 = {
         let crawl = subject.crawl.as_mut().unwrap();
@@ -2624,23 +2634,25 @@ fn run_state_all_bodies_tier_race_downgrade_and_hedge_pre_reserve() {
 #[test]
 fn run_state_waiting_zero_budget_allows_undrawn_redraw() {
     use goodfetch_engine::governor::Governor;
-    use goodfetch_fetch_tier::{HttpFrom, PendingBytes, RunTier};
+    use goodfetch_fetch_tier::{BudgetScope, HttpFrom, PendingBytes, RunTier};
     use goodfetch_protocol::foxhound::fetch::FetchTier;
     use goodfetch_protocol::governor::WorkKind;
     use goodfetch_session_pool::PoolSettings;
 
     use crate::hooks::Hooks;
     use crate::labels::Declared;
-    use crate::run_state::{AnalysisBudget, Drawing};
+    use crate::run_state::{AnalysisAdmission, Drawing};
     use crate::tier_choice::ForcedWallTest;
 
     let mut subject = Subject::new((Level::Batch, 64 * 1024), Bound::LOOSE, &[0]);
     let sealed = subject.seal();
     assert_eq!(sealed.len(), 1);
 
-    let pending_zero = PendingBytes::untracked();
-    let zero_budget = AnalysisBudget::new(Some(0), pending_zero);
-    subject.crawl().state.set_analysis_budget(zero_budget);
+    let pending_zero = PendingBytes::untracked_with(BudgetScope::Waiting, Some(0), 0);
+    subject
+        .crawl()
+        .state
+        .configure_analysis_budget(pending_zero);
 
     let governor = Governor::unsampled();
     let share = governor.join(1);
@@ -2678,8 +2690,8 @@ fn run_state_waiting_zero_budget_allows_undrawn_redraw() {
     let reserved = subject
         .crawl()
         .state
-        .analysis_budget()
-        .try_reserve(1, false)
+        .reserve_analysis_leases(1, 1)
+        .pop()
         .unwrap();
     let leased1 = {
         let crawl = subject.crawl.as_mut().unwrap();
@@ -2701,16 +2713,16 @@ fn run_state_waiting_zero_budget_allows_undrawn_redraw() {
     }
     assert_eq!(subject.crawl().state.undrawn(), 1);
     // With 0 active server attempts (undrawn excluded!), budget == 0 still allows redraw.
-    let needed = subject.crawl().state.next_undrawn_bodies();
-    assert!(
+    let needed = subject.crawl().state.needed_analysis_bodies(false);
+    assert_eq!(
         subject
             .crawl()
             .state
-            .analysis_budget()
-            .allows_plan(0, needed)
+            .check_analysis_admission(0, needed, true),
+        AnalysisAdmission::Allowed
     );
     drop(held_places);
-    let redraw_reserved = subject.crawl().state.reserve_undrawn(1);
+    let redraw_reserved = subject.crawl().state.reserve_analysis_leases(1, needed);
     assert_eq!(redraw_reserved.len(), 1);
     let redrawn = subject
         .crawl()

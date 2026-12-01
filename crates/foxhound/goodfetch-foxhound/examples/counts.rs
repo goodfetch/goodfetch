@@ -1309,9 +1309,11 @@ struct Prepared {
 struct AffineBaseline {
     pages: u64,
     attempts: u64,
+    records: u64,
     selector_compilations: u64,
     transactions: u64,
     syncs: u64,
+    validations: u64,
 }
 
 /// What one cell counted.
@@ -2360,12 +2362,18 @@ fn baseline_of(cell: &Cell) -> AffineBaseline {
     AffineBaseline {
         pages: shorter_pages + shorter.crawled.besides,
         attempts: shorter.crawled.attempts,
+        records: if cell.name == RECORDS_OFF_CELL {
+            0
+        } else {
+            shorter_pages
+        },
         selector_compilations: shorter
             .work
             .read(Row::PageSelectorCompilations)
             .saturating_sub(shorter_before),
         transactions: shorter.work.read(Row::RunTransactions),
         syncs: shorter.syncs,
+        validations: shorter.work.read(Row::RecordValidations),
     }
 }
 
@@ -2386,11 +2394,13 @@ fn baseline_json(baseline: Option<&AffineBaseline>) -> (Value, Value) {
             json!({
                 "pages": base.pages,
                 "attempts": base.attempts,
+                "records": base.records,
             }),
             json!({
                 Row::PageSelectorCompilations.name(): base.selector_compilations,
                 Row::RunTransactions.name(): base.transactions,
                 SYNCS: base.syncs,
+                Row::RecordValidations.name(): base.validations,
             }),
         ),
         None => (json!({}), json!({})),

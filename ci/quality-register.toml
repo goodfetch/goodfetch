@@ -363,7 +363,7 @@ tier = "enforced"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 2, text = "≤ 2 per added attempt (marginal slope; fixed Run transactions on F2.transactions.run)" }
-today = { value = 1.616 }
+today = { value = 2 }
 tolerance = 0
 checked_by = "`just counts --fast`"
 

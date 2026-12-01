@@ -886,7 +886,7 @@ impl BrowserPages for ScriptedBrowser {
                     "found": found,
                 })));
             }
-            if function == goodfetch_frontier::trap_links::READ {
+            if function.contains(goodfetch_frontier::trap_links::READ) {
                 let elements: Vec<Value> = page
                     .links
                     .iter()

@@ -42,6 +42,7 @@ mod egress;
 mod environment;
 mod evict_caches;
 mod existing_code;
+mod expect_invariant;
 mod features;
 mod fixture_size;
 mod flake_check;
@@ -290,6 +291,9 @@ enum Command {
         #[command(subcommand)]
         command: existing_code::Command,
     },
+    /// Fails on any production `.expect("...")` string literal under `crates/`
+    /// that does not start with `"invariant: "` (STYLE.md).
+    ExpectInvariant,
     /// The incremental local gate (ADR 0135): which steps of `just
     /// pre-merge all` a run on a descendant of a gated head reruns, and
     /// each step's recorded result.
@@ -866,6 +870,7 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::Egress { command } => egress::run(command, environment),
         Command::EvictCaches(arguments) => evict_caches::run(&arguments, environment),
         Command::ExistingCode { command } => existing_code::run(command, environment),
+        Command::ExpectInvariant => Ok(check::report(&expect_invariant::check(root)?)),
         Command::Features { command } => features::run(command, environment),
         Command::FlakeCheck(arguments) => flake_check::run(&arguments, environment),
         Command::LoadProofs { command } => load_proofs::run(command, environment),

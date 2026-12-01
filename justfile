@@ -735,7 +735,9 @@ build profile="dev":
     pnpm -r --if-present run build
     uv build --all-packages --out-dir target/python-dist
 
-# Runs one suite's tests without lints: `quick`, `pre-merge` or `release`.
+# Runs one suite's tests without lints: `quick`, `pre-merge`, `t2` or `release`
+# (`t2` runs nextest's `t2` profile under the `pre-merge` canonical suite,
+# ADR 0061 and TESTING.md).
 # Packages, when given, narrow the tests: a crate's name the Rust tests
 # (`-p <crate>`), a pnpm package's folder Vitest's and Playwright's, a uv
 # package's folder pytest's; a runner given none of its packages is skipped.
@@ -788,7 +790,10 @@ test suite *packages:
     # folders and its own files.
     vitest_folders=(${vitest[@]+"${vitest[@]}"})
     vitest+=(${vitest_files[@]+"${vitest_files[@]}"})
-    # Every runner's tests read the suite from GOODFETCH_TEST_SUITE, and find
+    # Every runner's tests read the canonical suite (`quick`, `pre-merge`, or
+    # `release`) from GOODFETCH_TEST_SUITE — operational tier `t2` maps to the
+    # `pre-merge` canonical suite (ADR 0061 and TESTING.md) while selecting
+    # nextest's `t2` profile below — and find
     # the commit's executables through the test tool manifest (ADRs 0062 and
     # 0094): those the workspace has, built here with the tests' profile. The
     # Quick suite builds none and leaves GOODFETCH_TEST_TOOLS unset, a stale
@@ -801,7 +806,14 @@ test suite *packages:
     # for one fails at once, naming `just test` (`tools()`).
     # Each Rust Journey variant writes its result document, `<id>@<surface>.json`,
     # into target/result-documents/ (ADR 0063).
-    export GOODFETCH_TEST_SUITE="{{ suite }}"
+    case "{{ suite }}" in
+      quick | pre-merge | release) export GOODFETCH_TEST_SUITE="{{ suite }}" ;;
+      t2) export GOODFETCH_TEST_SUITE=pre-merge ;;
+      *)
+        echo "error: the suite is quick, pre-merge, t2 or release, not {{ suite }}" >&2
+        exit 2
+        ;;
+    esac
     if [[ "{{ suite }}" == quick ]]; then
       unset GOODFETCH_TEST_TOOLS
     else

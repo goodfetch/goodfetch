@@ -670,6 +670,7 @@ impl ClientConnection {
         crate::markers::warn_operation(CONFIG_EXPLAIN.name);
         Query::new(
             self.sender(),
+            self.redirect_slot(),
             CONFIG_EXPLAIN.name,
             Ok(ConfigExplainParams {
                 project: self.project().cloned(),

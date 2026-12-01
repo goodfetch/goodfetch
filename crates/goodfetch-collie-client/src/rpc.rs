@@ -25,14 +25,11 @@
 //! after the last item read with the credits it still had; every other one
 //! fails with `connection_lost`, never sent again (ADR 0079).
 //!
-//! Size: JSON-RPC request correlation, call bounds, reconnect state, and
-//! redirector attachment share one `Sender`/`correlate` loop.
+//! Size: JSON-RPC request correlation, call bounds, and reconnect state
+//! share one `Sender`/`correlate` loop.
 
 mod again;
 mod notification;
-mod redirect;
-
-pub(crate) use self::redirect::{RedirectConfig, RedirectedStream, Redirector};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::poll_fn;
@@ -259,9 +256,6 @@ pub(crate) struct Sender {
     /// What reads the Trace context each call carries, when the SDK has
     /// one (ADR 0132).
     trace_context_source: Option<Arc<dyn TraceContextSource>>,
-    /// Follows `run_moved` redirects to a Group member's `advertise_url` once
-    /// (ADR 0055).
-    redirector: Arc<OnceLock<Arc<Redirector>>>,
 }
 
 impl Sender {
@@ -377,16 +371,6 @@ impl Sender {
         self.hand(Command::Relink(Arc::new(relinking), instance));
     }
 
-    /// Sets the `run_moved` redirect follower on this Connection after `hello`.
-    pub(crate) fn set_redirector(&self, redirector: Arc<Redirector>) {
-        let _already = self.redirector.set(redirector);
-    }
-
-    /// Returns the `run_moved` redirect follower, when set.
-    pub(crate) fn redirector(&self) -> Option<&Arc<Redirector>> {
-        self.redirector.get()
-    }
-
     /// Ends the Connection without waiting.
     pub(crate) fn close(&self) {
         self.hand(Command::Close);
@@ -438,7 +422,6 @@ pub(crate) fn start(
         ended,
         opener: OpeningProcess::current(),
         trace_context_source,
-        redirector: Arc::new(OnceLock::new()),
     }
 }
 

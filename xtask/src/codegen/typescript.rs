@@ -24,7 +24,7 @@ use goodfetch_protocol::settings::{
 };
 
 use super::handles::{self, Form, Handle, HandleId, Member, Overload};
-use super::layer::{Deprecation, Layer, Stability};
+use super::layer::{Deprecation, Layer, PluginKind, PluginKindShape, Stability};
 use super::naming::{camel, pascal};
 use super::{Generated, TypesFile};
 
@@ -549,8 +549,8 @@ pub(super) fn plugins(layer: &Layer) -> String {
     let types: BTreeSet<String> = layer
         .plugin_kinds
         .iter()
-        .flat_map(|kind| &kind.methods)
-        .flat_map(|method| [method.params.0.clone(), method.result.0.clone()])
+        .flat_map(PluginKind::type_names)
+        .map(|name| name.0.clone())
         .collect();
     let mut text = format!("{HEADER}\n");
     if layer.product == Product::Collie && !layer.plugin_kinds.is_empty() {
@@ -576,37 +576,40 @@ pub(super) fn plugins(layer: &Layer) -> String {
         let handler_name = format!("{}Handler", pascal(&kind.name));
         text.push('\n');
         text.push_str(&doc("", &kind.description, kind.stability, None));
-        if let [method] = kind.methods.as_slice() {
-            let return_type = if kind.name == "notification" {
-                format!(
-                    "{} | void | Promise<{} | void>",
-                    method.result.0, method.result.0
-                )
-            } else {
-                format!("{} | Promise<{}>", method.result.0, method.result.0)
-            };
-            let _ = writeln!(
-                text,
-                "export type {handler_name} = (request: {}, options: CallOptions) => {return_type};",
-                method.params.0,
-            );
-        } else {
-            let _ = writeln!(text, "export interface {handler_name} {{");
-            for (index, method) in kind.methods.iter().enumerate() {
-                if index > 0 {
-                    text.push('\n');
-                }
-                text.push_str(&doc("  ", &method.description, Stability::Stable, None));
+        match kind.shape() {
+            PluginKindShape::Single(method) => {
+                let return_type = if kind.name == "notification" {
+                    format!(
+                        "{} | void | Promise<{} | void>",
+                        method.result.0, method.result.0
+                    )
+                } else {
+                    format!("{} | Promise<{}>", method.result.0, method.result.0)
+                };
                 let _ = writeln!(
                     text,
-                    "  {}(request: {}, options: CallOptions): {} | Promise<{}>;",
-                    camel(&method.name),
+                    "export type {handler_name} = (request: {}, options: CallOptions) => {return_type};",
                     method.params.0,
-                    method.result.0,
-                    method.result.0,
                 );
             }
-            text.push_str("}\n");
+            PluginKindShape::Multi(methods) => {
+                let _ = writeln!(text, "export interface {handler_name} {{");
+                for (index, method) in methods.iter().enumerate() {
+                    if index > 0 {
+                        text.push('\n');
+                    }
+                    text.push_str(&doc("  ", &method.description, Stability::Stable, None));
+                    let _ = writeln!(
+                        text,
+                        "  {}(request: {}, options: CallOptions): {} | Promise<{}>;",
+                        camel(&method.name),
+                        method.params.0,
+                        method.result.0,
+                        method.result.0,
+                    );
+                }
+                text.push_str("}\n");
+            }
         }
     }
     push_plugin_options_and_specs(&mut text, layer);
@@ -647,7 +650,7 @@ fn push_plugin_options_and_specs(text: &mut String, layer: &Layer) {
         layer.product.name()
     );
     for kind in &layer.plugin_kinds {
-        if let [method] = kind.methods.as_slice() {
+        if let Some(method) = kind.single_method() {
             let option = camel(&kind.option_snake());
             let wire_method = format!("{}.{}", kind.name, method.name);
             let _ = writeln!(

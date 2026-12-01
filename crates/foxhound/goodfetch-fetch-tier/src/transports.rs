@@ -456,13 +456,11 @@ impl Reqwest {
     /// its per-host TLS trust and exceptions, and its client certificates
     /// (issue 1657).
     pub(crate) fn bridge_upstream(&self) -> BridgeUpstream {
-        BridgeUpstream {
-            addresses: self.address_check(),
-            local: self.connect.local().cloned(),
-            device: self.connect.device().clone(),
-            trust: self.trust.clone(),
-            client_certificates: self.client_certificates.clone(),
-        }
+        self.connect.bridge_upstream(
+            self.address_check(),
+            self.trust.clone(),
+            self.client_certificates.clone(),
+        )
     }
 
     /// The client `hop` goes out on among `clients`, as `reuse` allows.

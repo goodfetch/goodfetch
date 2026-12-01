@@ -31,8 +31,8 @@ use goodfetch_protocol::run::RUN_FINISH;
 use serde_json::{Value, json};
 
 use super::launch::{IDENTITY_HOST, reports};
-use super::routes::{glob, received};
-use super::{Checks, Site, finish_run, new_page, run_trace, start_run};
+use super::routes::glob;
+use super::{Checks, Site, finish_run, new_page, received, run_trace, start_run};
 use crate::protocol::connection::{Connection, Gone};
 use crate::protocol::target::{BROWSER_DEADLINE, EngineTarget};
 use crate::proving_ground::ReceivedRequests;

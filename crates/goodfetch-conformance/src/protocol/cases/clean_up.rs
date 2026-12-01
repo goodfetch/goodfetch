@@ -40,7 +40,7 @@ use crate::protocol::connection::{Connection, Gone};
 use crate::protocol::target::EngineTarget;
 
 /// The host the pages are served on.
-pub(super) const HOST: &str = "clean-up.test";
+pub(super) use super::CLEAN_UP_HOST as HOST;
 
 /// The host of `/cross-site`'s frame, another site, which the browser loads
 /// in a process of its own.
@@ -55,7 +55,7 @@ const OWN: [&str; 3] = ["/css/site.css", "/js/site.js", "/img/photo.gif"];
 /// (Fanboy Annoyance); the tracker and the annoyance are the site's own
 /// scripts.
 pub(super) const AD: &str = "/img/top-ad-sidebar.gif";
-pub(super) const TRACKER: &str = "/js/adobe-analytics.js";
+pub(super) use super::CLEAN_UP_TRACKER as TRACKER;
 pub(super) const ANNOYANCE: &str = "/js/copy_text.js";
 /// A document EasyList blocks wherever it is (`/page/bouncy.php?$document`).
 const BLOCKED_DOCUMENT: &str = "/page/bouncy.php?id=1";

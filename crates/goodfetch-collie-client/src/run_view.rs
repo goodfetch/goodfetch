@@ -110,7 +110,12 @@ impl RunView {
         } else {
             Ok(params)
         };
-        Call::new(self.core.sender(), method, params)
+        Call::new(
+            self.core.sender(),
+            self.core.redirect_slot(),
+            method,
+            params,
+        )
     }
 
     /// Reads a Run's progress: what it does and why it waits. Without `after`,
@@ -250,7 +255,13 @@ impl futures_core::Stream for ViewProgress {
                 })
             };
             Mutex::new(
-                Call::new(following.core.sender(), RUN_PROGRESS_READ.name, params).into_future(),
+                Call::new(
+                    following.core.sender(),
+                    following.core.redirect_slot(),
+                    RUN_PROGRESS_READ.name,
+                    params,
+                )
+                .into_future(),
             )
         });
         let answer = ready!(read.get_mut().as_mut().poll(context));
@@ -288,7 +299,12 @@ impl KeyValueStoreView {
         } else {
             Ok(params)
         };
-        Call::new(self.core.sender(), method, params)
+        Call::new(
+            self.core.sender(),
+            self.core.redirect_slot(),
+            method,
+            params,
+        )
     }
 
     fn key_params(&self, key: String) -> KeyValueStoreKeyParams {

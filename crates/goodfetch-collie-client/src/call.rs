@@ -23,6 +23,7 @@ use serde_json::Value;
 use tokio::sync::oneshot;
 
 use crate::error::Error;
+use crate::redirect::RedirectSlot;
 use crate::rpc::{CallId, Deadline, KeptBy, Outgoing, OutgoingParams, Sender};
 use crate::trace_context::{self, TraceContext};
 
@@ -98,9 +99,14 @@ pub struct Call<T, P = Value> {
 impl<T: DeserializeOwned, P> Call<T, P> {
     /// The call of `method` with `params` over `sender`, its reply read
     /// as `T`.
-    pub(crate) fn new(sender: Sender, method: &str, params: Result<P, Error>) -> Self {
+    pub(crate) fn new(
+        sender: Sender,
+        redirect: RedirectSlot,
+        method: &str,
+        params: Result<P, Error>,
+    ) -> Self {
         Self {
-            request: Request::new(sender, method, params),
+            request: Request::new(sender, redirect, method, params),
             timeout: Timeout::Default,
             wire: None,
             attempt: None,
@@ -288,9 +294,14 @@ pub struct Query<T, P = Value> {
 impl<T: DeserializeOwned, P> Query<T, P> {
     /// The query of `method` with `params` over `sender`, its answer read
     /// as `T`.
-    pub(crate) fn new(sender: Sender, method: &str, params: Result<P, Error>) -> Self {
+    pub(crate) fn new(
+        sender: Sender,
+        redirect: RedirectSlot,
+        method: &str,
+        params: Result<P, Error>,
+    ) -> Self {
         Self {
-            request: Request::new(sender, method, params),
+            request: Request::new(sender, redirect, method, params),
             read: read(),
         }
     }
@@ -353,6 +364,7 @@ impl<T: Send + 'static, P: Serialize + Send + 'static> IntoFuture for Query<T, P
 /// What a call or a query sends.
 struct Request<P> {
     sender: Sender,
+    redirect: RedirectSlot,
     method: Arc<str>,
     params: Result<P, Error>,
     note: Option<Note>,
@@ -360,9 +372,10 @@ struct Request<P> {
 }
 
 impl<P> Request<P> {
-    fn new(sender: Sender, method: &str, params: Result<P, Error>) -> Self {
+    fn new(sender: Sender, redirect: RedirectSlot, method: &str, params: Result<P, Error>) -> Self {
         Self {
             sender,
+            redirect,
             method: Arc::from(method),
             params,
             note: None,
@@ -398,7 +411,7 @@ impl<P: Serialize> Request<P> {
         edit(&mut params);
         trace_context::carry(&mut params, trace_context);
         let (reply, replied) = oneshot::channel();
-        let (call_method, call_params, redirect_saved) = if self.sender.redirector().is_some() {
+        let (call_method, call_params, redirect_saved) = if self.redirect.is_enabled() {
             let shared = Arc::new(params);
             (
                 Arc::clone(&self.method),
@@ -430,10 +443,9 @@ impl<P: Serialize> Request<P> {
                 if error.code() == ErrorCode::RUN_MOVED
                     && let Some(advertise_url) =
                         error.detail_text("advertise_url").map(str::to_owned)
-                    && let Some(redirector) = self.sender.redirector()
                     && let Some((method, shared)) = redirect_saved =>
             {
-                redirector
+                self.redirect
                     .follow_once(
                         &advertise_url,
                         method,

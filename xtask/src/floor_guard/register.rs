@@ -3,7 +3,7 @@
 //! the merge base to the head, by the register's Rules: tightening is silent,
 //! loosening is loud, and a change whose direction cannot be read is loud.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use anyhow::{Context as _, Result, anyhow};
@@ -11,9 +11,7 @@ use regex::Regex;
 
 use crate::check::Finding;
 use crate::markdown;
-use crate::register::manifest::{
-    Contract, Direction, EnforcedCheck, Exception, QualityRegister, Row, SECTION, Tier, Today,
-};
+use crate::register::manifest::{ExceptionRegression, QualityRegister, SECTION};
 
 /// The sections of `TESTING.md` whose every line is a rule of the Floor's,
 /// compared as text.
@@ -142,164 +140,34 @@ fn rule_loosened(base: &str, head: &str) -> bool {
 }
 
 fn enforced_checks(base: &QualityRegister, head: &QualityRegister, findings: &mut Vec<Finding>) {
-    let head_by_dim: BTreeMap<&str, &EnforcedCheck> = head
-        .enforced_checks
-        .iter()
-        .map(|check| (check.dimension.as_str(), check))
-        .collect();
-    for was in &base.enforced_checks {
-        let Some(now) = head_by_dim.get(was.dimension.as_str()) else {
-            findings.push(weakened(
-                &was.dimension,
-                "an enforced row was removed or demoted",
-            ));
-            continue;
-        };
-        if rule_loosened(&was.rule, &now.rule) {
-            findings.push(weakened(&was.dimension, "its Rule got looser"));
-        }
-        if was.checked_by != now.checked_by || was.checked_by_display != now.checked_by_display {
-            findings.push(weakened(&was.dimension, "its Checked by changed"));
-        }
-        if was.runs_at != now.runs_at {
-            findings.push(weakened(&was.dimension, "its Runs at changed"));
-        }
+    for (dimension, reason) in head.enforced_check_regressions_from(base, rule_loosened) {
+        findings.push(weakened(dimension, reason));
     }
 }
 
 fn rows(base: &QualityRegister, head: &QualityRegister, findings: &mut Vec<Finding>) {
-    let head_by_id: BTreeMap<&str, &Row> =
-        head.rows.iter().map(|row| (row.id.as_str(), row)).collect();
-    for was in &base.rows {
-        let Some(now) = head_by_id.get(was.id.as_str()) else {
-            let reason = match was.tier {
-                Tier::Enforced => "an enforced row was removed or demoted",
-                Tier::Telemetry => "a measured row was removed",
-            };
-            findings.push(weakened(&was.id, reason));
-            continue;
-        };
-        if was.tier == Tier::Enforced && now.tier != Tier::Enforced {
-            findings.push(weakened(&was.id, "an enforced row was removed or demoted"));
-        }
-        if was.direction != now.direction {
-            findings.push(weakened(&was.id, "its Direction changed"));
-        }
-        if contract_loosened(&was.contract, &now.contract, was.direction) {
-            findings.push(weakened(&was.id, "its Contract got looser"));
-        }
-        if today_worsened(&was.today, &now.today, was.direction) {
-            findings.push(weakened(&was.id, "its Today figure got worse"));
-        }
-        if now.tolerance > was.tolerance + f64::EPSILON {
-            findings.push(weakened(&was.id, "its tolerance got looser"));
-        }
-        if was.tier == Tier::Enforced && was.runs_at != now.runs_at {
-            findings.push(weakened(&was.id, "its Runs at changed"));
-        }
-        if was.tier == Tier::Enforced && was.checked_by_text() != now.checked_by_text() {
-            findings.push(weakened(&was.id, "its Checked by changed"));
-        }
+    for (id, reason) in head.row_regressions_from(base) {
+        findings.push(weakened(id, reason));
     }
-}
-
-fn contract_loosened(was: &Contract, now: &Contract, direction: Direction) -> bool {
-    if was == now {
-        return false;
-    }
-    match (was.max, now.max) {
-        (Some(was_max), Some(now_max)) if (was_max - now_max).abs() > f64::EPSILON => {
-            match direction {
-                Direction::MustNotGrow => now_max > was_max,
-                Direction::MustNotFall => now_max < was_max,
-            }
-        }
-        (Some(_), None) => true,
-        (Some(_), Some(_)) | (None, None) => was.text != now.text,
-        (None, Some(_)) => false,
-    }
-}
-
-fn figure_worsened(was: f64, now: f64, direction: Direction) -> bool {
-    if (was - now).abs() <= f64::EPSILON {
-        return false;
-    }
-    match direction {
-        Direction::MustNotGrow => now > was,
-        Direction::MustNotFall => now < was,
-    }
-}
-
-fn map_worsened(
-    was: &BTreeMap<String, f64>,
-    now: &BTreeMap<String, f64>,
-    direction: Direction,
-) -> bool {
-    for (key, was_val) in was {
-        match now.get(key) {
-            None => return true,
-            Some(now_val) if figure_worsened(*was_val, *now_val, direction) => return true,
-            Some(_) => {}
-        }
-    }
-    false
-}
-
-fn today_worsened(was: &Today, now: &Today, direction: Direction) -> bool {
-    if was == now {
-        return false;
-    }
-    // Going from unmeasured (`not_run_yet` / no numeric figures) to measured is
-    // tightening (adoption), never a loosening.
-    if !was.has_figure() {
-        return false;
-    }
-    // Losing all numeric figures is a loosening.
-    if !now.has_figure() {
-        return true;
-    }
-    if let Some(was_val) = was.value {
-        match now.value {
-            None => return true,
-            Some(now_val) if figure_worsened(was_val, now_val, direction) => return true,
-            Some(_) => {}
-        }
-    }
-    if map_worsened(&was.by_family, &now.by_family, direction)
-        || map_worsened(&was.by_cell, &now.by_cell, direction)
-        || map_worsened(&was.by_kind, &now.by_kind, direction)
-    {
-        return true;
-    }
-    false
 }
 
 fn exceptions(base: &QualityRegister, head: &QualityRegister, findings: &mut Vec<Finding>) {
-    let base_by_id: BTreeMap<&str, &Exception> = base
-        .exceptions
-        .iter()
-        .map(|ex| (ex.id.as_str(), ex))
-        .collect();
-    for now in &head.exceptions {
-        let Some(was) = base_by_id.get(now.id.as_str()) else {
-            findings.push(Finding::new(
-                "exception-added",
-                now.id.as_str(),
-                "a new Exception needs the owner, or a first measure's adoption, and a `Quality-change` trailer naming it",
-            ));
-            continue;
-        };
-        // ISO dates order lexicographically.
-        let extended = now.expires > was.expires;
-        let was_rules: BTreeSet<&str> = was.rules.iter().map(String::as_str).collect();
-        let now_rules: BTreeSet<&str> = now.rules.iter().map(String::as_str).collect();
-        let widened = !now_rules.is_subset(&was_rules);
-        if extended || widened {
-            findings.push(Finding::new(
-                "exception-weakened",
-                now.id.as_str(),
-                "an Exception was extended; that needs the owner, and a `Quality-change` trailer naming it",
-            ));
+    for (id, regression) in head.exception_regressions_from(base) {
+        match regression {
+            ExceptionRegression::Added => {
+                findings.push(Finding::new(
+                    "exception-added",
+                    id,
+                    "a new Exception needs the owner, or a first measure's adoption, and a `Quality-change` trailer naming it",
+                ));
+            }
+            ExceptionRegression::Weakened => {
+                findings.push(Finding::new(
+                    "exception-weakened",
+                    id,
+                    "an Exception was extended; that needs the owner, and a `Quality-change` trailer naming it",
+                ));
+            }
         }
     }
 }

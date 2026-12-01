@@ -218,8 +218,8 @@ pkg-fmt = "txz"
 bin-dir = "{ bin }{ binary-ext }"
 
 [package.metadata.cargo-shear]
-# The dev-dependency on itself only turns its executable on for its tests.
-ignored = ["goodfetch-collie"]
+# Included via `include!()` or starter templates not linked into the crate graph.
+ignored-paths = ["generated/*.rs", "starters/**/*.rs"]
 
 [[bin]]
 name = "goodfetch-collie"

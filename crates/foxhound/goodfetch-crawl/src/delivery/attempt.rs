@@ -744,17 +744,6 @@ pub(super) struct Attempt {
 /// The answer of an attempt that needs the crawl's HTTP tier, which could
 /// not be built: its `what` was not fetched, retried as a failed
 /// navigation.
-/// The Record stage runs once, on the answer that counts: a handled,
-/// unskipped one, when the Run has Record-stage Hooks.
-async fn record_stage_once(on: &On<'_>, answer: Answer) -> Answer {
-    match answer {
-        Answer::Handled(handled) if handled.skipped.is_none() && on.hooks.at_record_stage() => {
-            record_stage::passed(on, handled).await
-        }
-        answer => answer,
-    }
-}
-
 fn without_http_tier(what: &str) -> Answer {
     Answer::failed(AttemptFailure::named(
         NAVIGATION_FAILED.name,
@@ -992,11 +981,69 @@ impl<'t> ServedLight<'t> {
         }
     }
 
-    /// The page's ID.
-    fn page_id(&self) -> &PageId {
+    fn id(&self) -> &PageId {
         self.page_id
             .as_ref()
             .expect("invariant: a light_browser page is held until it is closed")
+    }
+
+    /// Checks whether a redirected navigation reached an already-visited final
+    /// URL ([`check_browser_reached_page`]).
+    async fn check_reached(
+        &self,
+        hand_over: &Arc<HandOver>,
+        navigated: &goodfetch_protocol::page::Navigated,
+    ) -> Option<Arc<[Redirected]>> {
+        check_browser_reached_page(self.tiers, hand_over, self.id(), navigated).await
+    }
+
+    /// Returns a content-type refusal skip if interception stopped this page's
+    /// document before its body was read ([`refused_type`]).
+    async fn refused_type(&self, run: &RunIdentity, leased: &Leased) -> Option<Answer> {
+        refused_type(self.tiers, self.id(), run, leased).await
+    }
+
+    /// The encoding the browser read the page's document in ([`read_by_browser`]).
+    fn read_encoding(&self, response: Option<&PageResponse>) -> Option<EncodingProvenance> {
+        read_by_browser(self.tiers, self.id(), response)
+    }
+
+    /// Any TLS certificate exception recorded on `url` for this page.
+    fn light_exception(&self, url: &str) -> Option<CertificateExceptionMark> {
+        self.tiers.light_exception(self.id(), url)
+    }
+
+    /// Builds `crawl_request.handle` parameters for this live `light_browser` page.
+    fn handle_params(
+        &self,
+        run: &CrawlRun,
+        leased: &Leased,
+        session: &ServingSession,
+        response: Option<PageResponse>,
+    ) -> CrawlRequestHandleParams {
+        build_handle_params(
+            run,
+            leased,
+            session,
+            FetchTier::LightBrowser,
+            self.id().clone(),
+            response,
+        )
+    }
+
+    /// The call that escalated this page during handling, if any.
+    fn escalated(&self) -> Option<&'static str> {
+        self.tiers.light_escalated(self.id())
+    }
+
+    /// The URL this page ended on after handling, if recorded.
+    fn ended_at(&self) -> Option<String> {
+        self.tiers.browser_ended_at(self.id())
+    }
+
+    /// The browser sample facts collected for this page.
+    async fn sample_facts(&self) -> BrowserSampleFacts {
+        self.tiers.browser_sample_facts(self.id()).await
     }
 
     /// Closes the page on its tiers and releases Lightpanda's open-page slot.
@@ -1199,12 +1246,20 @@ impl On<'_> {
                 None,
             ) => without_http_tier("request"),
         };
-        (
-            record_stage_once(self, answer).await,
-            sampled,
-            forced,
-            raced,
-        )
+        (self.record_stage_once(answer).await, sampled, forced, raced)
+    }
+
+    /// The Record stage runs once, on the answer that counts: a handled,
+    /// unskipped one, when the Run has Record-stage Hooks.
+    async fn record_stage_once(&self, answer: Answer) -> Answer {
+        match answer {
+            Answer::Handled(handled)
+                if handled.skipped.is_none() && self.hooks.at_record_stage() =>
+            {
+                record_stage::passed(self.hook_target(), handled).await
+            }
+            answer => answer,
+        }
     }
 
     /// Where the run `how` names on `choice` met a block (`escalation`):
@@ -1274,16 +1329,7 @@ impl On<'_> {
         page_id: PageId,
         response: Option<PageResponse>,
     ) -> CrawlRequestHandleParams {
-        CrawlRequestHandleParams {
-            run_id: self.run.browser.identity.id().clone(),
-            crawl_request: self.leased.crawl_request.clone(),
-            attempt: self.leased.attempt,
-            lease_epoch: self.leased.lease_epoch,
-            session: self.session.clone(),
-            tier,
-            page_id,
-            response,
-        }
+        build_handle_params(self.run, self.leased, self.session, tier, page_id, response)
     }
 
     pub(super) fn hook_target(&self) -> hook_call::HookTarget<'_> {
@@ -2230,15 +2276,11 @@ impl On<'_> {
         };
         hand_over.fetch_admission.give_back();
         let served = ServedLight::new(tiers, page_id);
-        if let Some(answer) = self
-            .check_browser_reached(tiers, &hand_over, served.page_id(), &navigated, how)
-            .await
-        {
-            return Err(answer);
+        if let Some(redirects) = served.check_reached(&hand_over, &navigated).await {
+            self.note_redirects(&redirects, how);
+            return Err(Answer::Refused(SkipReason::Duplicate));
         }
-        if let Some(refused) =
-            refused_type(tiers, served.page_id(), &run.browser.identity, leased).await
-        {
+        if let Some(refused) = served.refused_type(&run.browser.identity, leased).await {
             return Err(refused);
         }
         let after = after_fetch(navigated.response.is_some(), true);
@@ -2246,7 +2288,7 @@ impl On<'_> {
             served.close().await;
             return Err(ended);
         }
-        let encoding = read_by_browser(tiers, served.page_id(), navigated.response.as_ref());
+        let encoding = served.read_encoding(navigated.response.as_ref());
         let document = navigated.response.clone().map(|response| Document {
             response,
             forwarded: false,
@@ -2255,7 +2297,7 @@ impl On<'_> {
         let certificate_exception = navigated
             .response
             .as_ref()
-            .and_then(|response| tiers.light_exception(served.page_id(), &response.url));
+            .and_then(|response| served.light_exception(&response.url));
         let recorded = tier_provenance(choice, how);
         record_tier(
             &run.browser.trace,
@@ -2275,15 +2317,11 @@ impl On<'_> {
             .response
             .as_ref()
             .map(|response| response.url.clone());
-        let params = self.params(
-            FetchTier::LightBrowser,
-            served.page_id().clone(),
-            navigated.response,
-        );
+        let params = served.handle_params(run, leased, self.session, navigated.response);
         let answer = self.page_ready(&params).await;
-        let escalated = tiers.light_escalated(served.page_id());
-        let ended_at = tiers.browser_ended_at(served.page_id());
-        let sample_facts = tiers.browser_sample_facts(served.page_id()).await;
+        let escalated = served.escalated();
+        let ended_at = served.ended_at();
+        let sample_facts = served.sample_facts().await;
         let lesson = self.light_redirects_lesson(&answer, &hand_over, how);
         served.close().await;
         Ok(HttpRun {
@@ -2805,21 +2843,9 @@ impl On<'_> {
         navigated: &goodfetch_protocol::page::Navigated,
         how: Chosen,
     ) -> Option<Answer> {
-        let redirects = hand_over.browser_chain.redirects();
-        if redirects.is_empty() {
-            return None;
-        }
-        if let Some(response) = &navigated.response
-            && let Some(hop) = hand_over
-                .browser_chain
-                .final_hop(&hand_over.crawl_request, &response.url)
-            && let Ok(goodfetch_frontier::Hop::Duplicate) = hand_over.of_run.hops.reached(hop).await
-        {
-            self.note_redirects(&redirects, how);
-            tiers.close_browser(page_id).await;
-            return Some(Answer::Refused(SkipReason::Duplicate));
-        }
-        None
+        let redirects = check_browser_reached_page(tiers, hand_over, page_id, navigated).await?;
+        self.note_redirects(&redirects, how);
+        Some(Answer::Refused(SkipReason::Duplicate))
     }
 
     /// Opens this attempt's browser page under its lease, with Filter-list
@@ -3146,6 +3172,53 @@ impl On<'_> {
         });
         Ok(unchanged && self.revisit.on_unchanged == RevisitOnUnchanged::Skip)
     }
+}
+
+/// Builds `crawl_request.handle` parameters for an attempt on `tier` and
+/// `page_id` with its document `response`.
+fn build_handle_params(
+    run: &CrawlRun,
+    leased: &Leased,
+    session: &ServingSession,
+    tier: FetchTier,
+    page_id: PageId,
+    response: Option<PageResponse>,
+) -> CrawlRequestHandleParams {
+    CrawlRequestHandleParams {
+        run_id: run.browser.identity.id().clone(),
+        crawl_request: leased.crawl_request.clone(),
+        attempt: leased.attempt,
+        lease_epoch: leased.lease_epoch,
+        session: session.clone(),
+        tier,
+        page_id,
+        response,
+    }
+}
+
+/// Checks whether a redirected browser or `light_browser` navigation reached an
+/// already-visited final URL via [`HopChecks::reached`] (ADR 0120); closes
+/// `page_id` and returns the followed redirects when duplicate.
+async fn check_browser_reached_page(
+    tiers: &FetchTiers,
+    hand_over: &Arc<HandOver>,
+    page_id: &PageId,
+    navigated: &goodfetch_protocol::page::Navigated,
+) -> Option<Arc<[Redirected]>> {
+    let redirects = hand_over.browser_chain.redirects();
+    if redirects.is_empty() {
+        return None;
+    }
+    if let Some(response) = &navigated.response
+        && let Some(hop) = hand_over
+            .browser_chain
+            .final_hop(&hand_over.crawl_request, &response.url)
+        && let Ok(goodfetch_frontier::Hop::Duplicate) = hand_over.of_run.hops.reached(hop).await
+    {
+        tiers.close_browser(page_id).await;
+        return Some(redirects);
+    }
+    None
 }
 
 /// The skip of the attempt whose browser page `page_id` the interception

@@ -1,8 +1,8 @@
 //! The dependency-direction check over the Cargo workspace's manifests: the
 //! directions STYLE.md's crate rules make the compiler enforce.
 //! - `goodfetch-test-support` depends on no Goodfetch crate, and every other
-//!   crate but `goodfetch-test-client` takes it only as a dev-dependency
-//!   (ADR 0062).
+//!   crate but `goodfetch-test-client` and `goodfetch-bench` (`publish = false`,
+//!   ADR 0087) takes it only as a dev-dependency (ADR 0062).
 //! - `goodfetch-test-client` depends on no Goodfetch crate but
 //!   `goodfetch-protocol` and `goodfetch-test-support`, every other crate
 //!   takes it only as a dev-dependency, and `goodfetch-protocol` never takes
@@ -332,13 +332,15 @@ fn takes_none(package: &Package, member: Option<&Dependency>, findings: &mut Vec
     }
 }
 
-/// `goodfetch-test-support`, which `goodfetch-test-client` alone takes as
-/// a normal dependency, the test adapters, which no crate does, and
+/// `goodfetch-test-support`, which `goodfetch-test-client` and
+/// `goodfetch-bench` (`publish = false`, ADR 0087) alone take as a normal
+/// dependency, the test adapters, which no crate does, and
 /// `goodfetch-dev-workspace-hack`, which stays in `[dev-dependencies]` and
 /// out of `goodfetch-protocol` (ADR 0094).
 fn takes_test_crates_as_dev_only(package: &Package, findings: &mut Vec<Finding>) {
     if package.name != TEST_SUPPORT
         && package.name != TEST_CLIENT
+        && package.name != BENCH
         && takes_outside_dev(package, TEST_SUPPORT)
     {
         findings.push(Finding::new(

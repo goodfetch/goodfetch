@@ -1,0 +1,297 @@
+//! Unified cross-platform `goodfetch-bench` CLI binary (ADRs 0025, 0071, 0087;
+//! spec #4142).
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "goodfetch-bench is a standalone CLI tool whose stdout prints benchmark summaries/JSON and stderr prints diagnostics (STYLE.md)"
+)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "goodfetch-bench CLI is the binary entry point reading environment variables and writing worker files synchronously (STYLE.md)"
+)]
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use goodfetch_bench::bricks::{BrickRunOptions, all_bricks, resolve_target};
+use goodfetch_bench::runner::{MicroRunRequest, run_micro};
+use goodfetch_bench::schema::{MeasurementMode, TrialMode};
+use goodfetch_bench::types::PageCacheMode;
+use goodfetch_bench::valgrind::ValgrindPolicy;
+use goodfetch_engine::heap::Counting;
+use goodfetch_protocol::settings::BROWSERS_PATH_VARIABLE;
+
+/// Wraps the OS system allocator so `goodfetch_engine::heap::live()` measures
+/// exact live heap bytes in `memory/engine-heap` and `memory/daemon-soak`
+/// while preserving standard `malloc`/`free` calls for Valgrind DHAT.
+#[global_allocator]
+static ALLOCATOR: Counting<std::alloc::System> = Counting::new(std::alloc::System);
+
+#[derive(Parser)]
+#[command(
+    name = "goodfetch-bench",
+    about = "Unified cross-platform benchmarking harness for Foxhound and Collie"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run one Layer 1 atomic microbenchmark family or `<family>/<case>`.
+    Micro(MicroArgs),
+    /// Internal isolated worker process spawned by `HostBackend` / Valgrind / `samply`.
+    #[command(name = "__worker", hide = true)]
+    Worker(WorkerArgs),
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CliPageCache {
+    Cold,
+    Warm,
+    Unchanged,
+}
+
+impl From<CliPageCache> for PageCacheMode {
+    fn from(value: CliPageCache) -> Self {
+        match value {
+            CliPageCache::Cold => Self::Cold,
+            CliPageCache::Warm => Self::Warm,
+            CliPageCache::Unchanged => Self::Unchanged,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CliWorkerMode {
+    Counted,
+    Wall,
+}
+
+impl From<CliWorkerMode> for TrialMode {
+    fn from(value: CliWorkerMode) -> Self {
+        match value {
+            CliWorkerMode::Counted => Self::Counted,
+            CliWorkerMode::Wall => Self::Wall,
+        }
+    }
+}
+
+#[derive(Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap CLI flag struct exposes independent boolean CLI switches"
+)]
+struct MicroArgs {
+    /// Target brick family or `<family>/<case>` (omit with `--list`).
+    target: Option<String>,
+    /// List all available Layer 1 brick families and cases.
+    #[arg(long)]
+    list: bool,
+    /// Measurement mode (`counted`, `wall`, or `both`).
+    #[arg(long, value_enum, default_value_t = MeasurementMode::Counted)]
+    mode: MeasurementMode,
+    /// Opt into `dev-isolated` execution class (`publishable = false`).
+    #[arg(long)]
+    allow_dev_slot: bool,
+    /// Allow `dev-isolated` wall runs to emit an `invalidated_host` artifact
+    /// instead of failing closed when quiet-host gates breach.
+    #[arg(long)]
+    allow_invalidated_artifact: bool,
+    /// OS page-cache conditioning mode (`cold`, `warm`, or `unchanged`).
+    #[arg(long, value_enum, default_value_t = CliPageCache::Unchanged)]
+    page_cache: CliPageCache,
+    /// Fail closed with `unsupported_on_os("valgrind")` if Valgrind is unavailable.
+    #[arg(long)]
+    require_valgrind: bool,
+    /// Skip Valgrind Callgrind/DHAT (run native `CountedWork` + `CountingVfs` only).
+    #[arg(long)]
+    skip_valgrind: bool,
+    /// Capture an on-demand Flame Graph (`samply` or platform profiler) in `wall` mode.
+    #[arg(long)]
+    profile: bool,
+    /// Write the structured trial JSON artifact to this path.
+    #[arg(long)]
+    json: Option<PathBuf>,
+    /// Optional scale parameter override (for example `10000000` for Frontier 10M).
+    #[arg(long)]
+    scale: Option<u64>,
+    /// Explicit comma-separated quiet-share core indices for `dev-isolated` wall runs.
+    #[arg(long, value_delimiter = ',')]
+    quiet_cores: Vec<u32>,
+    /// Override exclusive host lock file path (for isolated test invocations).
+    #[arg(long, hide = true)]
+    lock_path: Option<PathBuf>,
+    /// Override worker executable path for `counted` mode.
+    #[arg(long, hide = true)]
+    counted_worker_bin: Option<PathBuf>,
+    /// Override worker executable path for `wall` mode.
+    #[arg(long, hide = true)]
+    wall_worker_bin: Option<PathBuf>,
+    /// Override `valgrind` executable path.
+    #[arg(long, hide = true)]
+    valgrind_bin: Option<PathBuf>,
+    /// Linux container image for transparent off-Linux Valgrind routing.
+    #[arg(long)]
+    valgrind_container_image: Option<String>,
+    /// Explicit Cargo build profile label recorded in `HostIdentity`.
+    #[arg(long)]
+    build_profile: Option<String>,
+}
+
+#[derive(Args)]
+struct WorkerArgs {
+    /// Full `<family>/<case>` brick identifier.
+    #[arg(long)]
+    brick: String,
+    /// Active measurement mode (`counted` or `wall`).
+    #[arg(long, value_enum)]
+    mode: CliWorkerMode,
+    /// Destination path for the worker JSON output payload.
+    #[arg(long)]
+    out: PathBuf,
+    /// Optional scale override.
+    #[arg(long)]
+    scale: Option<u64>,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Micro(args) => run_micro_cli(args),
+        Command::Worker(args) => run_worker_cli(&args),
+    }
+}
+
+fn run_micro_cli(args: MicroArgs) -> ExitCode {
+    if args.list {
+        for brick in all_bricks() {
+            println!("{:<34} {}", brick.id(), brick.description);
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let Some(target) = args.target else {
+        eprintln!("error: missing `<family>[/<case>]` target (pass `--list` to inspect targets)");
+        return ExitCode::from(2);
+    };
+
+    let valgrind_policy = match (args.require_valgrind, args.skip_valgrind) {
+        (true, true) => {
+            eprintln!("error: `--require-valgrind` cannot be combined with `--skip-valgrind`");
+            return ExitCode::from(2);
+        }
+        (true, false) => ValgrindPolicy::Require,
+        (false, true) => ValgrindPolicy::Skip,
+        (false, false) => ValgrindPolicy::Auto,
+    };
+
+    let reproduction_command = std::env::args().collect::<Vec<_>>().join(" ");
+    let request = MicroRunRequest {
+        target,
+        mode: args.mode,
+        allow_dev_slot: args.allow_dev_slot,
+        allow_invalidated_artifact: args.allow_invalidated_artifact,
+        page_cache: args.page_cache.into(),
+        valgrind_policy,
+        profile: args.profile,
+        json_out: args.json,
+        scale_override: args.scale,
+        quiet_cores: args.quiet_cores,
+        lock_path: args.lock_path,
+        counted_worker_bin: args.counted_worker_bin,
+        wall_worker_bin: args.wall_worker_bin,
+        valgrind_bin: args.valgrind_bin,
+        valgrind_container_image: args.valgrind_container_image,
+        build_profile: args.build_profile,
+        reproduction_command,
+    };
+
+    match run_micro(&request) {
+        Ok(artifact) => {
+            if request.json_out.is_none() {
+                match serde_json::to_string_pretty(&artifact) {
+                    Ok(json) => println!("{json}"),
+                    Err(err) => {
+                        eprintln!("error: failed to serialize trial artifact: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                println!(
+                    "goodfetch-bench micro `{}` ({}, {}, {} trial(s)) -> {}",
+                    artifact.target,
+                    artifact.mode.label(),
+                    artifact.execution_class.label(),
+                    artifact.trials.len(),
+                    request
+                        .json_out
+                        .as_deref()
+                        .map_or_else(|| "stdout".to_owned(), |p| p.display().to_string())
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_worker_cli(args: &WorkerArgs) -> ExitCode {
+    let bricks = match resolve_target(&args.brick) {
+        Ok(list) if list.len() == 1 => list,
+        Ok(_) => {
+            eprintln!(
+                "error: worker `--brick` must name a single `<family>/<case>`, got `{}`",
+                args.brick
+            );
+            return ExitCode::from(2);
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let browsers_path = std::env::var_os(BROWSERS_PATH_VARIABLE)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let goodfetch_home = std::env::var_os("GOODFETCH_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+
+    let options = BrickRunOptions {
+        mode: args.mode.into(),
+        scale_override: args.scale,
+        browsers_path,
+        goodfetch_home,
+    };
+    let output = match (bricks[0].run)(&options) {
+        Ok(out) => out,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match serde_json::to_string(&output) {
+        Ok(json) => {
+            if let Err(err) = std::fs::write(&args.out, json) {
+                eprintln!(
+                    "error: writing worker output `{}`: {err}",
+                    args.out.display()
+                );
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: serializing worker output: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}

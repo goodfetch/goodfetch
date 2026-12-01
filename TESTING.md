@@ -33,6 +33,7 @@ How Goodfetch is tested: every surface, at every level. Each rule comes with its
 27. [Goodfetch Chromium](docs/testing/goodfetch-chromium.md): the Chromium build gate, the Control build and Goodfetch's tests of the build; read it when touching the Chromium build.
 28. [Free tiers and local secrets](docs/testing/free-tiers-and-local-secrets.md): free tiers, the AI Gateway and local secrets in tests and CI; read it when a test needs an account, a credit or a secret.
 29. [Benchmarking host contract](docs/testing/benchmarking-host-contract.md): the exclusive host lock, `strict-exclusive` vs `dev-isolated` execution classes, per-OS isolation and capability disclosures, pre-checks, `HostIdentity` report fields and fail-closed diagnostics; read it before running timed benchmarks.
+30. [Merging](docs/testing/merging.md): local gate mechanics, `just merge`, tiered `T0`–`T4` execution, event-driven `T3` safety net, spec-branch pull request rules and Release suite dispatch; read it when merging a pull request, running a gate or changing gate/CI settings.
 
 Sections 1 to 7, 11 and 12 are decided in [ADR 0062](docs/adr/0062-tests-sit-beside-their-code-and-share-one-test-support-written-once.md), apart from section 2's rule that a test is never retried, which [ADR 0064](docs/adr/0064-tests-are-never-retried-and-unpinned-checks-run-as-live-checks.md) wrote in place of the line ADR 0062 moved there.
 
@@ -402,3 +403,5 @@ Dated gaps between today's code and ADR 0140 contracts. Each expires automatical
 ## [Free tiers and local secrets](docs/testing/free-tiers-and-local-secrets.md)
 
 ## [Benchmarking host contract](docs/testing/benchmarking-host-contract.md)
+
+## [Merging](docs/testing/merging.md)

@@ -134,14 +134,11 @@ impl<'a> Params<'a> {
         self.0.work.count(Row::MessageDecodes);
         let mut noted = Noted::default();
         let mut json = serde_json::Deserializer::from_str(self.0.json);
-        let params = P::deserialize(Strict {
-            inner: &mut json,
-            outer: Outer::Params(&mut noted),
-        })
-        .and_then(|params| json.end().map(|()| params))
-        .map_err(|error| {
-            CallError::protocol(ProtocolFailure::InvalidParams, without_position(&error))
-        })?;
+        let params = P::deserialize(Strict::new(&mut json, Outer::params(&mut noted)))
+            .and_then(|params| json.end().map(|()| params))
+            .map_err(|error| {
+                CallError::protocol(ProtocolFailure::InvalidParams, without_position(&error))
+            })?;
         // Only a pass through the params' own members found what dispatch
         // takes; after any other, as into a type that ignores them,
         // dispatch reads them itself.
@@ -176,11 +173,7 @@ impl<'a> Params<'a> {
 fn scan_noted(params: &str) -> Noted<'_> {
     let mut noted = Noted::default();
     let mut json = serde_json::Deserializer::from_str(params);
-    let scanned = Strict {
-        inner: &mut json,
-        outer: Outer::Params(&mut noted),
-    }
-    .deserialize_any(IgnoredAny);
+    let scanned = Strict::new(&mut json, Outer::params(&mut noted)).deserialize_any(IgnoredAny);
     if scanned.is_ok() {
         noted
     } else {
@@ -195,318 +188,6 @@ const PAGE_ID: &str = "page_id";
 /// The key of a call's locator.
 const LOCATOR: &str = "locator";
 
-/// Where a read notes what is taken of the params before their handler.
-enum Outer<'t, 'de> {
-    /// A value inside them, which holds nothing taken.
-    Inside,
-    /// The params themselves: their `_meta`, their IDs and the page they
-    /// name.
-    Params(&'t mut Noted<'de>),
-    /// Their locator: the page it names.
-    Locator(&'t mut Noted<'de>),
-}
-
-/// A deserializer whose structs and maps, at every depth, read only from
-/// objects; `outer` for the params themselves, whose `_meta`, IDs and page
-/// it notes there, their `_meta` skipped, and for their locator.
-struct Strict<'t, 'de, D> {
-    inner: D,
-    outer: Outer<'t, 'de>,
-}
-
-/// A visitor that reads every nested value strictly.
-struct Wrap<'t, 'de, V> {
-    visitor: V,
-    outer: Outer<'t, 'de>,
-}
-
-/// A visitor that reads only an object, its members strictly.
-struct Object<'t, 'de, V> {
-    visitor: V,
-    outer: Outer<'t, 'de>,
-}
-
-macro_rules! forward_strictly {
-    ($($method:ident)*) => {
-        $(
-            fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
-                self.inner.$method(Wrap { visitor, outer: Outer::Inside })
-            }
-        )*
-    };
-}
-
-impl<'de, D: Deserializer<'de>> Deserializer<'de> for Strict<'_, 'de, D> {
-    type Error = D::Error;
-
-    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
-        self.inner.deserialize_any(Wrap {
-            visitor,
-            outer: self.outer,
-        })
-    }
-
-    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
-        self.inner.deserialize_option(Wrap {
-            visitor,
-            outer: self.outer,
-        })
-    }
-
-    fn deserialize_newtype_struct<V: Visitor<'de>>(
-        self,
-        name: &'static str,
-        visitor: V,
-    ) -> Result<V::Value, D::Error> {
-        self.inner.deserialize_newtype_struct(
-            name,
-            Wrap {
-                visitor,
-                outer: self.outer,
-            },
-        )
-    }
-
-    fn deserialize_struct<V: Visitor<'de>>(
-        self,
-        _name: &'static str,
-        _fields: &'static [&'static str],
-        visitor: V,
-    ) -> Result<V::Value, D::Error> {
-        self.deserialize_map(visitor)
-    }
-
-    fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
-        self.inner.deserialize_any(Object {
-            visitor,
-            outer: self.outer,
-        })
-    }
-
-    fn deserialize_unit_struct<V: Visitor<'de>>(
-        self,
-        name: &'static str,
-        visitor: V,
-    ) -> Result<V::Value, D::Error> {
-        self.inner.deserialize_unit_struct(
-            name,
-            Wrap {
-                visitor,
-                outer: Outer::Inside,
-            },
-        )
-    }
-
-    fn deserialize_tuple<V: Visitor<'de>>(
-        self,
-        length: usize,
-        visitor: V,
-    ) -> Result<V::Value, D::Error> {
-        self.inner.deserialize_tuple(
-            length,
-            Wrap {
-                visitor,
-                outer: Outer::Inside,
-            },
-        )
-    }
-
-    fn deserialize_tuple_struct<V: Visitor<'de>>(
-        self,
-        name: &'static str,
-        length: usize,
-        visitor: V,
-    ) -> Result<V::Value, D::Error> {
-        self.inner.deserialize_tuple_struct(
-            name,
-            length,
-            Wrap {
-                visitor,
-                outer: Outer::Inside,
-            },
-        )
-    }
-
-    fn deserialize_enum<V: Visitor<'de>>(
-        self,
-        name: &'static str,
-        variants: &'static [&'static str],
-        visitor: V,
-    ) -> Result<V::Value, D::Error> {
-        self.inner.deserialize_enum(
-            name,
-            variants,
-            Wrap {
-                visitor,
-                outer: Outer::Inside,
-            },
-        )
-    }
-
-    forward_strictly! {
-        deserialize_bool deserialize_i8 deserialize_i16 deserialize_i32 deserialize_i64
-        deserialize_i128 deserialize_u8 deserialize_u16 deserialize_u32 deserialize_u64
-        deserialize_u128 deserialize_f32 deserialize_f64 deserialize_char deserialize_str
-        deserialize_string deserialize_bytes deserialize_byte_buf deserialize_unit
-        deserialize_seq deserialize_identifier
-    }
-
-    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
-        match self.outer {
-            // A locator the handler's type skips still names the page.
-            Outer::Locator(_) => self.inner.deserialize_any(Wrap {
-                visitor,
-                outer: self.outer,
-            }),
-            Outer::Inside | Outer::Params(_) => self.inner.deserialize_ignored_any(Wrap {
-                visitor,
-                outer: Outer::Inside,
-            }),
-        }
-    }
-
-    fn is_human_readable(&self) -> bool {
-        self.inner.is_human_readable()
-    }
-}
-
-macro_rules! forward_visits {
-    ($($method:ident: $type:ty)*) => {
-        $(
-            fn $method<E: de::Error>(self, value: $type) -> Result<V::Value, E> {
-                self.visitor.$method(value)
-            }
-        )*
-    };
-}
-
-impl<'de, V: Visitor<'de>> Visitor<'de> for Wrap<'_, 'de, V> {
-    type Value = V::Value;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.visitor.expecting(formatter)
-    }
-
-    forward_visits! {
-        visit_bool: bool visit_i8: i8 visit_i16: i16 visit_i32: i32 visit_i64: i64
-        visit_i128: i128 visit_u8: u8 visit_u16: u16 visit_u32: u32 visit_u64: u64
-        visit_u128: u128 visit_f32: f32 visit_f64: f64 visit_char: char
-        visit_str: &str visit_borrowed_str: &'de str visit_string: String
-        visit_bytes: &[u8] visit_borrowed_bytes: &'de [u8] visit_byte_buf: Vec<u8>
-    }
-
-    fn visit_none<E: de::Error>(self) -> Result<V::Value, E> {
-        self.visitor.visit_none()
-    }
-
-    fn visit_unit<E: de::Error>(self) -> Result<V::Value, E> {
-        self.visitor.visit_unit()
-    }
-
-    fn visit_some<D: Deserializer<'de>>(self, inner: D) -> Result<V::Value, D::Error> {
-        self.visitor.visit_some(Strict {
-            inner,
-            outer: self.outer,
-        })
-    }
-
-    fn visit_newtype_struct<D: Deserializer<'de>>(self, inner: D) -> Result<V::Value, D::Error> {
-        self.visitor.visit_newtype_struct(Strict {
-            inner,
-            outer: self.outer,
-        })
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, items: A) -> Result<V::Value, A::Error> {
-        self.visitor.visit_seq(Items(items))
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, members: A) -> Result<V::Value, A::Error> {
-        self.visitor.visit_map(Members {
-            inner: members,
-            outer: self.outer,
-            note: None,
-        })
-    }
-
-    fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<V::Value, A::Error> {
-        self.visitor.visit_enum(Variant(data))
-    }
-}
-
-/// Every value but an object is refused, as serde words what it did not
-/// expect.
-impl<'de, V: Visitor<'de>> Visitor<'de> for Object<'_, 'de, V> {
-    type Value = V::Value;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.visitor.expecting(formatter)
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, members: A) -> Result<V::Value, A::Error> {
-        self.visitor.visit_map(Members {
-            inner: members,
-            outer: self.outer,
-            note: None,
-        })
-    }
-}
-
-/// A seed that reads its value strictly, noting in it what `outer` says.
-struct Seed<'t, 'de, S> {
-    seed: S,
-    outer: Outer<'t, 'de>,
-}
-
-impl<S> Seed<'_, '_, S> {
-    /// `seed`, read strictly, for a value that holds nothing taken.
-    fn inside(seed: S) -> Self {
-        Self {
-            seed,
-            outer: Outer::Inside,
-        }
-    }
-}
-
-impl<'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for Seed<'_, 'de, S> {
-    type Value = S::Value;
-
-    fn deserialize<D: Deserializer<'de>>(self, inner: D) -> Result<S::Value, D::Error> {
-        self.seed.deserialize(Strict {
-            inner,
-            outer: self.outer,
-        })
-    }
-}
-
-/// An array's items, each read strictly.
-struct Items<A>(A);
-
-impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for Items<A> {
-    type Error = A::Error;
-
-    fn next_element_seed<T: DeserializeSeed<'de>>(
-        &mut self,
-        seed: T,
-    ) -> Result<Option<T::Value>, A::Error> {
-        self.0.next_element_seed(Seed::inside(seed))
-    }
-
-    fn size_hint(&self) -> Option<usize> {
-        self.0.size_hint()
-    }
-}
-
-/// An object's members, each value read strictly; the params' own skip
-/// their `_meta`, noting it, their IDs and the page they name where they
-/// are taken, and their locator's note the page it names.
-struct Members<'t, 'de, A> {
-    inner: A,
-    outer: Outer<'t, 'de>,
-    /// What the member whose key was just read is noted as, if anything.
-    note: Option<Note>,
-}
-
 /// A member noted where it is taken.
 #[derive(Clone, Copy)]
 enum Note {
@@ -520,17 +201,277 @@ enum Note {
     Located,
 }
 
-impl<'de, A: MapAccess<'de>> MapAccess<'de> for Members<'_, 'de, A> {
+/// Where a read notes what is taken of the params before their handler.
+enum Outer<'t, 'de> {
+    /// A value inside them, which holds nothing taken.
+    Inside,
+    /// The params themselves: their `_meta`, their IDs and the page they
+    /// name, with the pending note for the member whose key was just read.
+    Params {
+        noted: &'t mut Noted<'de>,
+        note: Option<Note>,
+    },
+    /// Their locator: the page it names, with its pending member note.
+    Locator {
+        noted: &'t mut Noted<'de>,
+        note: Option<Note>,
+    },
+}
+
+impl<'t, 'de> Outer<'t, 'de> {
+    fn params(noted: &'t mut Noted<'de>) -> Self {
+        Self::Params { noted, note: None }
+    }
+
+    fn locator(noted: &'t mut Noted<'de>) -> Self {
+        Self::Locator { noted, note: None }
+    }
+}
+
+/// A strict serde adapter whose structs and maps, at every depth, read only
+/// from objects; `outer` tracks the params themselves (noting `_meta`, IDs and
+/// page, skipping `_meta`) and their locator. When `OBJECT_ONLY` is true, its
+/// `Visitor` refuses every value other than a JSON object.
+struct Strict<'t, 'de, T, const OBJECT_ONLY: bool = false> {
+    inner: T,
+    outer: Outer<'t, 'de>,
+}
+
+impl<'t, 'de, T> Strict<'t, 'de, T, false> {
+    fn new(inner: T, outer: Outer<'t, 'de>) -> Self {
+        Self { inner, outer }
+    }
+
+    fn inside(inner: T) -> Self {
+        Self {
+            inner,
+            outer: Outer::Inside,
+        }
+    }
+}
+
+impl<'t, 'de, T> Strict<'t, 'de, T, true> {
+    fn object(inner: T, outer: Outer<'t, 'de>) -> Self {
+        Self { inner, outer }
+    }
+
+    fn object_inside(inner: T) -> Self {
+        Self {
+            inner,
+            outer: Outer::Inside,
+        }
+    }
+}
+
+macro_rules! forward_strictly {
+    ($($method:ident)*) => {
+        $(
+            fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
+                self.inner.$method(Strict::inside(visitor))
+            }
+        )*
+    };
+}
+
+impl<'de, D: Deserializer<'de>> Deserializer<'de> for Strict<'_, 'de, D> {
+    type Error = D::Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
+        self.inner.deserialize_any(Strict::new(visitor, self.outer))
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
+        self.inner
+            .deserialize_option(Strict::new(visitor, self.outer))
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, D::Error> {
+        self.inner
+            .deserialize_newtype_struct(name, Strict::new(visitor, self.outer))
+    }
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, D::Error> {
+        self.deserialize_map(visitor)
+    }
+
+    fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
+        self.inner
+            .deserialize_any(Strict::object(visitor, self.outer))
+    }
+
+    fn deserialize_unit_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, D::Error> {
+        self.inner
+            .deserialize_unit_struct(name, Strict::inside(visitor))
+    }
+
+    fn deserialize_tuple<V: Visitor<'de>>(
+        self,
+        length: usize,
+        visitor: V,
+    ) -> Result<V::Value, D::Error> {
+        self.inner
+            .deserialize_tuple(length, Strict::inside(visitor))
+    }
+
+    fn deserialize_tuple_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        length: usize,
+        visitor: V,
+    ) -> Result<V::Value, D::Error> {
+        self.inner
+            .deserialize_tuple_struct(name, length, Strict::inside(visitor))
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, D::Error> {
+        self.inner
+            .deserialize_enum(name, variants, Strict::inside(visitor))
+    }
+
+    forward_strictly! {
+        deserialize_bool deserialize_i8 deserialize_i16 deserialize_i32 deserialize_i64
+        deserialize_i128 deserialize_u8 deserialize_u16 deserialize_u32 deserialize_u64
+        deserialize_u128 deserialize_f32 deserialize_f64 deserialize_char deserialize_str
+        deserialize_string deserialize_bytes deserialize_byte_buf deserialize_unit
+        deserialize_seq deserialize_identifier
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
+        match self.outer {
+            // A locator the handler's type skips still names the page.
+            Outer::Locator { .. } => self.inner.deserialize_any(Strict::new(visitor, self.outer)),
+            Outer::Inside | Outer::Params { .. } => {
+                self.inner.deserialize_ignored_any(Strict::inside(visitor))
+            }
+        }
+    }
+
+    fn is_human_readable(&self) -> bool {
+        self.inner.is_human_readable()
+    }
+}
+
+macro_rules! forward_visits {
+    ($($method:ident: $type:ty)*) => {
+        $(
+            fn $method<E: de::Error>(self, value: $type) -> Result<V::Value, E> {
+                self.inner.$method(value)
+            }
+        )*
+    };
+}
+
+impl<'de, V: Visitor<'de>> Visitor<'de> for Strict<'_, 'de, V, false> {
+    type Value = V::Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.inner.expecting(formatter)
+    }
+
+    forward_visits! {
+        visit_bool: bool visit_i8: i8 visit_i16: i16 visit_i32: i32 visit_i64: i64
+        visit_i128: i128 visit_u8: u8 visit_u16: u16 visit_u32: u32 visit_u64: u64
+        visit_u128: u128 visit_f32: f32 visit_f64: f64 visit_char: char
+        visit_str: &str visit_borrowed_str: &'de str visit_string: String
+        visit_bytes: &[u8] visit_borrowed_bytes: &'de [u8] visit_byte_buf: Vec<u8>
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<V::Value, E> {
+        self.inner.visit_none()
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<V::Value, E> {
+        self.inner.visit_unit()
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, inner: D) -> Result<V::Value, D::Error> {
+        self.inner.visit_some(Strict::new(inner, self.outer))
+    }
+
+    fn visit_newtype_struct<D: Deserializer<'de>>(self, inner: D) -> Result<V::Value, D::Error> {
+        self.inner
+            .visit_newtype_struct(Strict::new(inner, self.outer))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, items: A) -> Result<V::Value, A::Error> {
+        self.inner.visit_seq(Strict::inside(items))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, members: A) -> Result<V::Value, A::Error> {
+        self.inner.visit_map(Strict::new(members, self.outer))
+    }
+
+    fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<V::Value, A::Error> {
+        self.inner.visit_enum(Strict::inside(data))
+    }
+}
+
+/// Every value but an object is refused, as serde words what it did not
+/// expect.
+impl<'de, V: Visitor<'de>> Visitor<'de> for Strict<'_, 'de, V, true> {
+    type Value = V::Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.inner.expecting(formatter)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, members: A) -> Result<V::Value, A::Error> {
+        self.inner.visit_map(Strict::new(members, self.outer))
+    }
+}
+
+impl<'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for Strict<'_, 'de, S> {
+    type Value = S::Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, inner: D) -> Result<S::Value, D::Error> {
+        self.inner.deserialize(Strict::new(inner, self.outer))
+    }
+}
+
+impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for Strict<'_, 'de, A> {
+    type Error = A::Error;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, A::Error> {
+        self.inner.next_element_seed(Strict::inside(seed))
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        self.inner.size_hint()
+    }
+}
+
+impl<'de, A: MapAccess<'de>> MapAccess<'de> for Strict<'_, 'de, A> {
     type Error = A::Error;
 
     fn next_key_seed<K: DeserializeSeed<'de>>(
         &mut self,
         seed: K,
     ) -> Result<Option<K::Value>, A::Error> {
-        let (noted, params) = match &mut self.outer {
+        let (noted, note, params) = match &mut self.outer {
             Outer::Inside => return self.inner.next_key_seed(seed),
-            Outer::Params(noted) => (noted, true),
-            Outer::Locator(noted) => (noted, false),
+            Outer::Params { noted, note } => (noted, note, true),
+            Outer::Locator { noted, note } => (noted, note, false),
         };
         loop {
             let Some(Key(key)) = self.inner.next_key_seed(KeySeed)? else {
@@ -541,7 +482,7 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for Members<'_, 'de, A> {
                 noted.found.meta = Some(self.inner.next_value()?);
                 continue;
             }
-            self.note = match (params, key.as_ref()) {
+            *note = match (params, key.as_ref()) {
                 (true, PAGE_ID) => Some(Note::Page),
                 (true, LOCATOR) => Some(Note::Locator),
                 (true, key) => ID_FIELDS
@@ -560,16 +501,17 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for Members<'_, 'de, A> {
     }
 
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, A::Error> {
-        let (Some(note), Outer::Params(noted) | Outer::Locator(noted)) =
-            (self.note.take(), &mut self.outer)
-        else {
-            return self.inner.next_value_seed(Seed::inside(seed));
+        let (noted, note) = match &mut self.outer {
+            Outer::Inside => return self.inner.next_value_seed(Strict::inside(seed)),
+            Outer::Params { noted, note } | Outer::Locator { noted, note } => (noted, note.take()),
+        };
+        let Some(note) = note else {
+            return self.inner.next_value_seed(Strict::inside(seed));
         };
         if let Note::Locator = note {
-            return self.inner.next_value_seed(Seed {
-                seed,
-                outer: Outer::Locator(noted),
-            });
+            return self
+                .inner
+                .next_value_seed(Strict::new(seed, Outer::locator(noted)));
         }
         // A noted value is taken where it is and read on into the
         // handler's type from there, as serde_json reads any value: the
@@ -583,11 +525,8 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for Members<'_, 'de, A> {
             Note::Locator => {}
         }
         let mut json = serde_json::Deserializer::from_str(value.get());
-        seed.deserialize(Strict {
-            inner: &mut json,
-            outer: Outer::Inside,
-        })
-        .map_err(|error| de::Error::custom(without_position(&error)))
+        seed.deserialize(Strict::inside(&mut json))
+            .map_err(|error| de::Error::custom(without_position(&error)))
     }
 
     fn size_hint(&self) -> Option<usize> {
@@ -595,35 +534,29 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for Members<'_, 'de, A> {
     }
 }
 
-/// An enum's variant, its content read strictly.
-struct Variant<A>(A);
-
-impl<'de, A: EnumAccess<'de>> EnumAccess<'de> for Variant<A> {
+impl<'t, 'de, A: EnumAccess<'de>> EnumAccess<'de> for Strict<'t, 'de, A> {
     type Error = A::Error;
-    type Variant = Content<A::Variant>;
+    type Variant = Strict<'t, 'de, A::Variant>;
 
     fn variant_seed<V: DeserializeSeed<'de>>(
         self,
         seed: V,
     ) -> Result<(V::Value, Self::Variant), A::Error> {
-        self.0
+        self.inner
             .variant_seed(seed)
-            .map(|(variant, content)| (variant, Content(content)))
+            .map(|(variant, content)| (variant, Strict::inside(content)))
     }
 }
 
-/// A variant's content, read strictly.
-struct Content<A>(A);
-
-impl<'de, A: VariantAccess<'de>> VariantAccess<'de> for Content<A> {
+impl<'de, A: VariantAccess<'de>> VariantAccess<'de> for Strict<'_, 'de, A> {
     type Error = A::Error;
 
     fn unit_variant(self) -> Result<(), A::Error> {
-        self.0.unit_variant()
+        self.inner.unit_variant()
     }
 
     fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, A::Error> {
-        self.0.newtype_variant_seed(Seed::inside(seed))
+        self.inner.newtype_variant_seed(Strict::inside(seed))
     }
 
     fn tuple_variant<V: Visitor<'de>>(
@@ -631,13 +564,7 @@ impl<'de, A: VariantAccess<'de>> VariantAccess<'de> for Content<A> {
         length: usize,
         visitor: V,
     ) -> Result<V::Value, A::Error> {
-        self.0.tuple_variant(
-            length,
-            Wrap {
-                visitor,
-                outer: Outer::Inside,
-            },
-        )
+        self.inner.tuple_variant(length, Strict::inside(visitor))
     }
 
     fn struct_variant<V: Visitor<'de>>(
@@ -645,13 +572,8 @@ impl<'de, A: VariantAccess<'de>> VariantAccess<'de> for Content<A> {
         fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, A::Error> {
-        self.0.struct_variant(
-            fields,
-            Object {
-                visitor,
-                outer: Outer::Inside,
-            },
-        )
+        self.inner
+            .struct_variant(fields, Strict::object_inside(visitor))
     }
 }
 

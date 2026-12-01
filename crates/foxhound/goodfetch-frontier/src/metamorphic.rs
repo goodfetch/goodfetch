@@ -331,12 +331,16 @@ proptest! {
             let start_added = matches!(via_redirect, Enqueued::Added { .. });
             prop_assert!(start_added);
 
-            let store = VisitedStore::new(&conn);
             let mut saw_duplicate = false;
             for hop_url in &hop_urls {
-                let answer = store
-                    .redirect_hop(&scope, &policy, "req-redir", (hop_url, &method, None))
-                    .expect("redirect_hop");
+                let answer = identity::admit_hop(
+                    &conn,
+                    (&scope, None),
+                    &policy,
+                    "req-redir",
+                    (hop_url, &method, None),
+                )
+                .expect("admit_hop");
                 if answer == Hop::Duplicate {
                     saw_duplicate = true;
                     break;
@@ -368,9 +372,14 @@ proptest! {
 
             let store = VisitedStore::new(&conn);
             for hop_url in &hop_urls {
-                let answer = store
-                    .redirect_hop(&scope, &policy, "req-redir", (hop_url, &method, None))
-                    .expect("redirect_hop");
+                let answer = identity::admit_hop(
+                    &conn,
+                    (&scope, None),
+                    &policy,
+                    "req-redir",
+                    (hop_url, &method, None),
+                )
+                .expect("admit_hop");
                 prop_assert_eq!(answer, Hop::Follow);
             }
             let final_url = hop_urls.last().expect("at least one hop");

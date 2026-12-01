@@ -14,7 +14,6 @@
 
 use std::borrow::Cow;
 
-use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::egress::{Judgment, Policy, Request, RequestKind, judge};
 use goodfetch_engine::run_state::RunStateTables;
 use goodfetch_protocol::foxhound::frontier::{HttpMethod, NotAddedReason};
@@ -88,26 +87,10 @@ impl Fixed {
         rules::refuses(connection, &self.url, learning, held)
     }
 
-    /// Teaches or defers admission evidence for this request's keyed URL.
-    pub(crate) fn teach_admitted(
-        &self,
-        connection: &Connection,
-        from: Option<&Url>,
-        writes: bool,
-        work: Option<&CountedWork>,
-        defer: Option<&dyn Fn(Url, Option<Url>)>,
-    ) -> rusqlite::Result<()> {
-        let from = from.map(keyed);
-        if let Some(enqueue) = defer {
-            if writes {
-                enqueue(self.url.clone(), from);
-            }
-            return Ok(());
-        }
-        if let Some(work) = work {
-            work.count(Row::PageLearning);
-        }
-        rules::admitted(connection, &self.url, from.as_ref(), work)
+    /// Returns this request's keyed URL paired with the keyed referring URL
+    /// `from`, ready for admission-evidence learning or deferred batch noting.
+    pub(crate) fn admitted_urls(&self, from: Option<&Url>) -> (Url, Option<Url>) {
+        (self.url.clone(), from.map(keyed))
     }
 
     /// The learned identity of this request, with the rules that changed it,
@@ -503,7 +486,7 @@ impl<'a> VisitedStore<'a> {
     /// # Errors
     ///
     /// When the run file cannot be read.
-    pub(crate) fn redirect_hop(
+    fn redirect_hop(
         &self,
         scope: &Scope,
         policy: &Policy,

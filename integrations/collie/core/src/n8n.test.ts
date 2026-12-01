@@ -486,13 +486,56 @@ describe("@goodfetch/n8n-nodes-collie", () => {
       ).toBe(true);
 
       // Empty or dotted webhook-id is rejected.
+      for (const badId of ["", "evt.1"]) {
+        expect(
+          await verifyStandardWebhookSignature({
+            rawBody: body,
+            headers: {
+              "webhook-id": badId,
+              "webhook-timestamp": String(now),
+              "webhook-signature": signStandardWebhookV1(secret, badId, now, body),
+            },
+            secret,
+            nowSeconds: now,
+          }),
+        ).toBe(false);
+      }
+
+      // Non-canonical Base64 secret (unpadded or non-zero trailing pad bits) and signature are rejected.
+      const unpaddedSecretRaw = secretRaw.replace(/=+$/, "");
+      const validDigest = validSig.slice("v1,".length);
+      const unpaddedSig = `v1,${validDigest.replace(/=+$/, "")}`;
       expect(
         await verifyStandardWebhookSignature({
           rawBody: body,
           headers: {
-            "webhook-id": "evt.1",
+            "webhook-id": "evt_1",
             "webhook-timestamp": String(now),
-            "webhook-signature": signStandardWebhookV1(secret, "evt.1", now, body),
+            "webhook-signature": validSig,
+          },
+          secret: `whsec_${unpaddedSecretRaw}`,
+          nowSeconds: now,
+        }),
+      ).toBe(false);
+      expect(
+        await verifyStandardWebhookSignature({
+          rawBody: body,
+          headers: {
+            "webhook-id": "evt_1",
+            "webhook-timestamp": String(now),
+            "webhook-signature": signStandardWebhookV1("whsec_AA==", "evt_1", now, body),
+          },
+          secret: "whsec_AB==",
+          nowSeconds: now,
+        }),
+      ).toBe(false);
+      expect(
+        await verifyStandardWebhookSignature({
+          rawBody: body,
+          headers: {
+            "webhook-id": "evt_1",
+            "webhook-timestamp": String(now),
+            "webhook-signature": unpaddedSig,
           },
           secret,
           nowSeconds: now,

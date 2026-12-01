@@ -544,11 +544,6 @@ impl ProductConnection {
         wait(&self.handle, async move { linked.close().await })
     }
 
-    /// The `hello` of a connection that needs `needs`, carrying the level
-    /// the program's subscriber records for the engine on the calling
-    /// thread (ADR 0078). The linked engine's own events reach that
-    /// subscriber directly, under their own targets, so it sends no
-    /// `$/log` and the level changes nothing it does.
     /// Opens a planned [`Opening`] to either a linked engine or a Daemon
     /// (with handover retry and `EngineChoice::Auto` linked fallback).
     async fn open_planned(opening: Opening) -> Result<Self, Error> {

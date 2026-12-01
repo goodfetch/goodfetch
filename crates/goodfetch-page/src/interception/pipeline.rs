@@ -92,10 +92,12 @@ pub(crate) enum Sender {
     Frame(watch::Receiver<PageId>),
     /// A site's service worker's, which belongs to no page, of the Session
     /// `session`: each one is recorded in the Run trace's request `log`
-    /// (ADR 0121).
+    /// (ADR 0121) and checks the Session's `pending` navigations for carried
+    /// navigation permits.
     ServiceWorker {
         session: SessionId,
         log: Arc<RequestLog>,
+        pending: Arc<Pending>,
     },
     /// A shared worker's, which belongs to no page: each one refused is
     /// recorded in the Run trace at once.
@@ -179,10 +181,6 @@ pub(super) struct PageContext {
     /// Source domain bounds checked on top-level navigations at step 3
     /// (ADR 0056; ticket #745).
     source_domains: Option<(SessionId, Arc<SourceDomains>)>,
-    /// The Session's pending main-frame navigations, carried by service worker
-    /// pipelines so they can take a page's navigation permit without linking
-    /// `PageState` back to `Pending`.
-    pending: Option<Arc<Pending>>,
     /// Shared Human pause approval registry for model/Recipe unlisted-domain
     /// navigation prompts (ADR 0056; ticket #745).
     approvals: Option<(Approvals, Arc<BrowserRun>, String)>,
@@ -302,7 +300,6 @@ impl PageContext {
             proxy_permit: Mutex::owned(None, owner.clone()),
             lookups: None,
             source_domains: None,
-            pending: None,
             approvals: None,
             sent_at: Mutex::owned(BTreeMap::new(), owner.clone()),
             log: Arc::new(RequestLog::new(&run.lists.trace)),
@@ -340,15 +337,6 @@ impl PageContext {
         Self {
             source_domains: source_domains.map(|bounds| (session_id, bounds)),
             approvals,
-            ..self
-        }
-    }
-
-    /// The same, carrying the Session's pending navigations for service worker
-    /// admission.
-    pub(super) fn with_pending(self, pending: Arc<Pending>) -> Self {
-        Self {
-            pending: Some(pending),
             ..self
         }
     }
@@ -2077,16 +2065,13 @@ impl PageContext {
         &self,
         held: &Held,
     ) -> Result<Option<Arc<PageState>>, (Refusal, Option<Arc<PageState>>)> {
-        if !matches!(self.sender, Sender::ServiceWorker { .. })
-            || self.driver.value().gate().is_none()
-        {
+        let Sender::ServiceWorker { pending, .. } = &self.sender else {
+            return Ok(None);
+        };
+        if self.driver.value().gate().is_none() {
             return Ok(None);
         }
-        let Some(carried) = self
-            .pending
-            .as_ref()
-            .and_then(|pending| pending.take(held.url()))
-        else {
+        let Some(carried) = pending.take(held.url()) else {
             return Ok(None);
         };
         let driver = carried
@@ -2274,7 +2259,7 @@ impl PageContext {
         let navigation = self.main_document(paused);
         if self.sender.records_at_once() {
             self.record_refusal(paused.url(), paused.method(), refused.failure());
-        } else if let Sender::ServiceWorker { session, log } = &self.sender {
+        } else if let Sender::ServiceWorker { session, log, .. } = &self.sender {
             let failure = refused.failure();
             record_outcome(self.run.identity(), &failure.code);
             log.service_worker_request(&ServiceWorkerRequest {
@@ -2959,7 +2944,7 @@ impl PageContext {
     /// sent on or refused with `failure` (ADR 0121); a page's request is
     /// its page's events'.
     fn trace_service_worker(&self, held: &Held, failure: Option<RequestFailure>) {
-        let Sender::ServiceWorker { session, log } = &self.sender else {
+        let Sender::ServiceWorker { session, log, .. } = &self.sender else {
             return;
         };
         if let Some(error) = failure.as_ref().and_then(|failure| failure.error.as_ref()) {

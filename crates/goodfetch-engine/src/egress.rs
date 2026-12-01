@@ -471,8 +471,7 @@ impl Policy {
                 && name.is_some_and(|name| self.private_hosts.contains(name)))
     }
 
-    /// Judges `key`, a host as [`host_name::key`] leaves it, a name when
-    /// `name`, under the domain policy.
+    /// Judges `host` against the blocked and allowed domain lists.
     ///
     /// # Errors
     ///
@@ -487,6 +486,12 @@ impl Policy {
         Ok(())
     }
 
+    /// Judges `key`, a host as [`host_name::key`] leaves it, a name when
+    /// `name`, under the domain policy.
+    ///
+    /// # Errors
+    ///
+    /// The setting that would allow it, or `None` when `key` is not a valid IP.
     fn judge_host(&self, key: &str, name: bool) -> Result<(), Option<&'static str>> {
         let host = if name {
             Host::Domain(key)

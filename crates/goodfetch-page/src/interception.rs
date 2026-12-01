@@ -355,7 +355,6 @@ impl Shared {
         &self,
         (driver, sender): (PageDriver, Sender),
         state: Arc<PageState>,
-        pending: Arc<Pending>,
         (policy, blocking, lookups): (Policy, steps::Blocking, Option<Arc<Lookups>>),
         run: RunPowers,
     ) -> Arc<PageContext> {
@@ -370,8 +369,7 @@ impl Shared {
                 Refusals::default(),
                 run,
             )
-            .with_lookups(lookups)
-            .with_pending(pending),
+            .with_lookups(lookups),
         )
     }
 
@@ -2126,13 +2124,13 @@ impl Interception {
                         Worker::Service => Sender::ServiceWorker {
                             session: session.id.clone(),
                             log,
+                            pending: Arc::clone(&session.pending),
                         },
                         Worker::Shared => Sender::SharedWorker,
                     };
                     let context = shared.worker_context(
                         (driver, sender),
                         state,
-                        Arc::clone(&session.pending),
                         (policy, blocking, lookups),
                         run.clone(),
                     );

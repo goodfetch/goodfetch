@@ -523,20 +523,19 @@ impl Invariants {
         if !self.bounds.learning {
             return Ok(());
         }
-        let enqueue = |url, from| {
-            if let Some(behind) = self.behind.get() {
-                behind.admitted(url, from);
+        if let Some(behind) = self.behind.get() {
+            if writes {
+                let (key, from) = fixed.admitted_urls(from);
+                behind.admitted(key, from);
             }
-        };
-        fixed.teach_admitted(
-            connection,
-            from,
-            writes,
-            self.work(),
-            self.behind
-                .get()
-                .map(|_| &enqueue as &dyn Fn(Url, Option<Url>)),
-        )
+            return Ok(());
+        }
+        let work = self.work();
+        if let Some(work) = work {
+            work.count(Row::PageLearning);
+        }
+        let (key, from) = fixed.admitted_urls(from);
+        rules::admitted(connection, &key, from.as_ref(), work)
     }
 
     /// The visits the Run's writer has not committed, once the Run holds

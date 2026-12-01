@@ -33,8 +33,8 @@
 //! sheds a browser under a Session that is opening its first page.
 //!
 //! Size: one concern, a Run's browsers and the seats its Sessions hold in
-//! them, kept whole so seating, recycling, moving and closing run through
-//! one seat actor in arrival order.
+//! them, kept whole so seating, recycling, moving, evacuating and closing run
+//! one whole operation at a time through one seat actor.
 
 mod rules;
 
@@ -671,15 +671,15 @@ impl Pool {
     }
 
     /// Seats `seat_number` in a browser under `placement`: the first of the Run
-    /// with room, or one launched for it, incrementing its `opening` count
-    /// atomically so it stays non-idle until the caller's [`Opening`] drops.
+    /// with room, or one launched for it, returning the RAII [`Opening`] guard
+    /// that keeps it non-idle until dropped.
     fn place(
         &self,
         seat_number: u64,
         placement: &BrowserPlacement,
         window: Window,
         evacuator: Evacuator,
-    ) -> (u64, Arc<LocalBrowser>) {
+    ) -> (u64, Arc<LocalBrowser>, Opening) {
         let mut browsers = lock(&self.shared.browsers);
         let found = rules::place(
             browsers.list.iter().map(|(number, pooled)| {
@@ -737,7 +737,14 @@ impl Pool {
         let browser = Arc::clone(&pooled.browser);
         Self::begin_opening_in(&mut browsers, number);
         self.settle(&mut browsers, number);
-        (number, browser)
+        (
+            number,
+            browser,
+            Opening {
+                pool: self.clone(),
+                number,
+            },
+        )
     }
 
     fn begin_opening(&self, number: u64) {
@@ -1272,10 +1279,6 @@ impl Opening {
         pool.begin_opening(number);
         Self { pool, number }
     }
-
-    fn already_counted(pool: Pool, number: u64) -> Self {
-        Self { pool, number }
-    }
 }
 
 impl Drop for Opening {
@@ -1340,7 +1343,7 @@ struct SeatShared {
     /// The actor that alone holds its [`Place`] (STYLE.md: state with one
     /// owner is an actor): seating it, moving it out of a recycled browser,
     /// closing it and evacuating a closing browser each run whole, one at a
-    /// time, in the order they were asked.
+    /// time, draining queued evacuations deterministically ahead of commands.
     place: mpsc::Sender<PlaceCommand>,
     /// Keepalive sender for browser-close evacuation notifications; browsers
     /// hold weak handles ([`Evacuator`]) downgraded from this sender.
@@ -2044,9 +2047,10 @@ async fn keep_place(
     };
     loop {
         let input = tokio::select! {
-            command = commands.recv() => command.map(Input::Command),
-            evacuation = evacuations.recv() => evacuation.map(|(n, a)| Input::Evacuate(n, a)),
+            biased;
             () = ended.cancelled() => None,
+            evacuation = evacuations.recv() => evacuation.map(|(n, a)| Input::Evacuate(n, a)),
+            command = commands.recv() => command.map(Input::Command),
         };
         let Some(input) = input else {
             break;
@@ -2218,10 +2222,9 @@ impl SeatShared {
         let evacuator = Evacuator {
             tx: self.evacuate.downgrade(),
         };
-        let (number, browser) =
+        let (number, browser, opening) =
             self.pool
                 .place(self.number, &self.placement, self.window, evacuator);
-        let opening = Opening::already_counted(self.pool.clone(), number);
         let driver = Arc::new(SessionDriver::new(
             Behind::Launched(browser),
             self.egress.clone(),

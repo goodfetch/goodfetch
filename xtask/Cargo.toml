@@ -69,5 +69,9 @@ goodfetch-dev-workspace-hack.workspace = true
 [package.metadata.goodfetch]
 runs = ["goodfetch-collie", "goodfetch-foxhound", "goodfetch-proving-ground"]
 
+[package.metadata.cargo-shear]
+# Included via `include!()` or fixture sources read by integration tests.
+ignored-paths = ["generated/test_facts.rs", "tests/it/fixtures/**/*.rs"]
+
 [lints]
 workspace = true

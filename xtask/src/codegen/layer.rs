@@ -240,12 +240,18 @@ pub(super) struct PluginMethod {
     pub(super) result: TypeName,
 }
 
+/// Whether a Plugin kind exposes a single handler method or a multi-method interface.
+pub(super) enum PluginKindShape<'a> {
+    Single(&'a PluginMethod),
+    Multi(&'a [PluginMethod]),
+}
+
 #[derive(Debug, Deserialize)]
 pub(super) struct PluginKind {
     pub(super) name: String,
     pub(super) product: Product,
     pub(super) description: String,
-    pub(super) methods: Vec<PluginMethod>,
+    methods: Vec<PluginMethod>,
     #[serde(default)]
     pub(super) chosen_by: Option<String>,
     #[serde(default)]
@@ -262,6 +268,28 @@ pub(super) struct PluginKind {
 }
 
 impl PluginKind {
+    /// The sole method of a single-method Plugin kind, or `None` for multi-method kinds.
+    pub(super) fn single_method(&self) -> Option<&PluginMethod> {
+        match self.methods.as_slice() {
+            [method] => Some(method),
+            _ => None,
+        }
+    }
+
+    /// Whether this Plugin kind exposes a single handler method or a multi-method interface.
+    pub(super) fn shape(&self) -> PluginKindShape<'_> {
+        match self.methods.as_slice() {
+            [method] => PluginKindShape::Single(method),
+            methods => PluginKindShape::Multi(methods),
+        }
+    }
+
+    /// Every schema type name referenced as a parameter or result by this kind's methods.
+    pub(super) fn type_names(&self) -> impl Iterator<Item = &TypeName> {
+        self.methods
+            .iter()
+            .flat_map(|method| [&method.params, &method.result])
+    }
     /// The `snake_case` `connect()` option name for this kind (e.g.
     /// `browser_backends`, `extractors`, or `<name>s` by default).
     pub(super) fn option_snake(&self) -> String {
@@ -761,8 +789,8 @@ fn roots(
         .map(reference);
     let methods = plugin_kinds
         .iter()
-        .flat_map(|kind| &kind.methods)
-        .flat_map(|method| [reference(&method.params), reference(&method.result)]);
+        .flat_map(PluginKind::type_names)
+        .map(reference);
     let handler_requests = handler_requests
         .iter()
         .flat_map(|request| [reference(&request.params), reference(&request.result)]);

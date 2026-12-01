@@ -130,11 +130,26 @@ impl fmt::Display for Limit {
 pub(crate) struct QualityRegister {
     pub(crate) version: u32,
     #[serde(default, rename = "enforced_check")]
-    pub(crate) enforced_checks: Vec<EnforcedCheck>,
+    enforced_checks: Vec<EnforcedCheck>,
     #[serde(default, rename = "exception")]
-    pub(crate) exceptions: Vec<Exception>,
+    exceptions: Vec<Exception>,
     #[serde(default, rename = "row")]
-    pub(crate) rows: Vec<Row>,
+    rows: Vec<Row>,
+}
+
+/// Comparison result between a benchmark ceiling in `xtask perf` and the
+/// register row naming that benchmark.
+pub(crate) enum BenchmarkCeiling {
+    Missing,
+    Matches,
+    Differs { row_id: String, contract: String },
+}
+
+/// Kind of regression detected on an `[[exception]]` entry between base and head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExceptionRegression {
+    Added,
+    Weakened,
 }
 
 /// One policy/lint check enforced at the merge gate.
@@ -292,6 +307,37 @@ impl Contract {
             None => "no cap (ratchet)".to_owned(),
         }
     }
+
+    fn ceiling_max_u64(&self) -> Option<u64> {
+        self.max
+            .filter(|v| v.is_finite() && *v >= 0.0 && v.fract().abs() < 1e-9)
+            .map(|v| {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "checked non-negative integral f64"
+                )]
+                let int = v.round() as u64;
+                int
+            })
+    }
+
+    fn loosened_from(&self, was: &Self, direction: Direction) -> bool {
+        if was == self {
+            return false;
+        }
+        match (was.max, self.max) {
+            (Some(was_max), Some(now_max)) if (was_max - now_max).abs() > f64::EPSILON => {
+                match direction {
+                    Direction::MustNotGrow => now_max > was_max,
+                    Direction::MustNotFall => now_max < was_max,
+                }
+            }
+            (Some(_), None) => true,
+            (Some(_), Some(_)) | (None, None) => was.text != self.text,
+            (None, Some(_)) => false,
+        }
+    }
 }
 
 /// The row's recorded Today figure(s).
@@ -301,15 +347,40 @@ pub(crate) struct Today {
     #[serde(default)]
     pub(crate) value: Option<f64>,
     #[serde(default)]
-    pub(crate) by_family: BTreeMap<String, f64>,
+    by_family: BTreeMap<String, f64>,
     #[serde(default)]
-    pub(crate) by_cell: BTreeMap<String, f64>,
+    by_cell: BTreeMap<String, f64>,
     #[serde(default)]
-    pub(crate) by_kind: BTreeMap<String, f64>,
+    by_kind: BTreeMap<String, f64>,
     #[serde(default)]
     pub(crate) not_run_yet: Option<String>,
     #[serde(default)]
     pub(crate) note: Option<String>,
+}
+
+fn figure_worsened(was: f64, now: f64, direction: Direction) -> bool {
+    if (was - now).abs() <= f64::EPSILON {
+        return false;
+    }
+    match direction {
+        Direction::MustNotGrow => now > was,
+        Direction::MustNotFall => now < was,
+    }
+}
+
+fn map_worsened(
+    was: &BTreeMap<String, f64>,
+    now: &BTreeMap<String, f64>,
+    direction: Direction,
+) -> bool {
+    for (key, was_val) in was {
+        match now.get(key) {
+            None => return true,
+            Some(now_val) if figure_worsened(*was_val, *now_val, direction) => return true,
+            Some(_) => {}
+        }
+    }
+    false
 }
 
 impl Today {
@@ -319,6 +390,64 @@ impl Today {
             || !self.by_family.is_empty()
             || !self.by_cell.is_empty()
             || !self.by_kind.is_empty()
+    }
+
+    /// Whether `kind` is a recorded per-kind Today figure.
+    pub(crate) fn has_kind(&self, kind: &str) -> bool {
+        self.by_kind.contains_key(kind)
+    }
+
+    /// The counter names `xtask counts` matches against a row with `row_id`:
+    /// either `[row_id]` or `[<row_id>.<kind>, ...]` for per-kind rows.
+    pub(crate) fn counted_names(&self, row_id: &str) -> Vec<String> {
+        if self.by_kind.is_empty() {
+            vec![row_id.to_owned()]
+        } else {
+            self.by_kind
+                .keys()
+                .map(|kind| format!("{row_id}.{kind}"))
+                .collect()
+        }
+    }
+
+    /// The recorded Today figure for `(family, cell)` (or for `<id>.<kind>`
+    /// via `kind`), if one exists.
+    pub(crate) fn figure_for(&self, family: &str, cell: &str, kind: Option<&str>) -> Option<f64> {
+        if let Some(kind) = kind {
+            return self.by_kind.get(kind).copied();
+        }
+        let cell_key = format!("{family}/{cell}");
+        self.by_cell
+            .get(&cell_key)
+            .copied()
+            .or_else(|| self.by_family.get(family).copied())
+            .or(self.value)
+    }
+
+    /// Whether any recorded Today figure worsened from `was` to `self` under `direction`.
+    pub(crate) fn worsened_from(&self, was: &Self, direction: Direction) -> bool {
+        if was == self {
+            return false;
+        }
+        // Going from unmeasured (`not_run_yet` / no numeric figures) to measured is
+        // tightening (adoption), never a loosening.
+        if !was.has_figure() {
+            return false;
+        }
+        // Losing all numeric figures is a loosening.
+        if !self.has_figure() {
+            return true;
+        }
+        if let Some(was_val) = was.value {
+            match self.value {
+                None => return true,
+                Some(now_val) if figure_worsened(was_val, now_val, direction) => return true,
+                Some(_) => {}
+            }
+        }
+        map_worsened(&was.by_family, &self.by_family, direction)
+            || map_worsened(&was.by_cell, &self.by_cell, direction)
+            || map_worsened(&was.by_kind, &self.by_kind, direction)
     }
 
     /// The primary numeric figures checked against `contract.max` (excludes
@@ -385,17 +514,17 @@ impl Today {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Row {
-    pub(crate) id: String,
+    id: String,
     pub(crate) path: String,
-    pub(crate) family: Families,
+    family: Families,
     pub(crate) unit: String,
     pub(crate) metric: String,
     pub(crate) tier: Tier,
-    pub(crate) runs_at: RunsAt,
-    pub(crate) scaling: Scaling,
+    runs_at: RunsAt,
+    scaling: Scaling,
     #[serde(default)]
-    pub(crate) direction: Direction,
-    pub(crate) contract: Contract,
+    direction: Direction,
+    contract: Contract,
     pub(crate) today: Today,
     #[serde(default)]
     pub(crate) tolerance: f64,
@@ -412,15 +541,7 @@ impl Row {
     /// `[self.id]` or `[<id>.<kind>, ...]` for per-kind rows such as
     /// `C3.commands`.
     pub(crate) fn counted_as(&self) -> Vec<String> {
-        if self.today.by_kind.is_empty() {
-            vec![self.id.clone()]
-        } else {
-            self.today
-                .by_kind
-                .keys()
-                .map(|kind| format!("{}.{kind}", self.id))
-                .collect()
-        }
+        self.today.counted_names(&self.id)
     }
 
     /// The command(s) checking this row (backtick code spans).
@@ -433,33 +554,227 @@ impl Row {
     /// Effective limit for `(family, cell)` (or for `<id>.<kind>` via `kind`):
     /// Today figure when measured, else `contract.max`.
     pub(crate) fn limit_for(&self, family: &str, cell: &str, kind: Option<&str>) -> Option<Limit> {
-        if let Some(kind) = kind {
-            return self
+        let raw = match kind {
+            Some(_) => self.today.figure_for(family, cell, kind)?,
+            None => self
                 .today
-                .by_kind
-                .get(kind)
-                .copied()
-                .and_then(Limit::from_f64);
-        }
-        let cell_key = format!("{family}/{cell}");
-        let raw = self
-            .today
-            .by_cell
-            .get(&cell_key)
-            .copied()
-            .or_else(|| self.today.by_family.get(family).copied())
-            .or(self.today.value)
-            .or(self.contract.max)?;
+                .figure_for(family, cell, None)
+                .or(self.contract.max)?,
+        };
         Limit::from_f64(raw)
     }
 
     /// Whether this row is a benchmark-family counted row (B1..B4).
     pub(crate) fn is_counts_family(&self) -> bool {
-        self.family.as_slice().iter().any(|family| {
+        self.matches_family(|family| {
             family
                 .strip_prefix('B')
                 .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
         })
+    }
+
+    /// Whether any benchmark family on this row satisfies `predicate`.
+    pub(crate) fn matches_family(&self, predicate: impl Fn(&str) -> bool) -> bool {
+        self.family
+            .as_slice()
+            .iter()
+            .any(|family| predicate(family))
+    }
+
+    /// Whether this row runs at `runs_at`.
+    pub(crate) fn is_runs_at(&self, runs_at: RunsAt) -> bool {
+        self.runs_at == runs_at
+    }
+
+    /// Whether this row uses affine marginal slope scaling.
+    pub(crate) fn uses_marginal_slope(&self) -> bool {
+        self.scaling == Scaling::MarginalSlope
+    }
+
+    /// The scalar Today value (if recorded) and its formatted display string.
+    pub(crate) fn today_summary(&self) -> (Option<f64>, String) {
+        (self.today.value, self.today.display())
+    }
+
+    fn matches_id(&self, id: &str) -> bool {
+        self.id == id
+    }
+
+    fn has_kind(&self, kind: &str) -> bool {
+        self.today.has_kind(kind)
+    }
+
+    fn is_competitive_ratio(&self) -> bool {
+        FORBIDDEN_COMPETITIVE_ROWS.contains(&self.id.as_str())
+            || self.id.starts_with("foxhound.spider_")
+            || self.id == "collie.playwright_command_ratio"
+    }
+
+    fn competitive_ratio_id(&self) -> Option<&str> {
+        self.is_competitive_ratio().then_some(self.id.as_str())
+    }
+
+    fn for_each_enforced_command(&self, f: &mut impl FnMut(&str, &str)) {
+        if self.tier != Tier::Enforced {
+            return;
+        }
+        for command in code_spans(self.checked_by_text()) {
+            f(&self.id, command);
+        }
+    }
+
+    fn unwaived_over_contract(&self, waived: &BTreeSet<&str>) -> Option<(&str, f64, f64)> {
+        let cap = self.contract.max?;
+        if waived.contains(self.id.as_str()) {
+            return None;
+        }
+        let over = self
+            .today
+            .contract_checked_figures()
+            .into_iter()
+            .find(|figure| *figure > cap)?;
+        Some((self.id.as_str(), over, cap))
+    }
+
+    fn check_benchmark_ceiling(
+        &self,
+        subject: &str,
+        max: u64,
+        matches: &impl Fn(&str, &str) -> bool,
+    ) -> Option<BenchmarkCeiling> {
+        let span = self.benchmark.as_deref()?;
+        if !matches(subject, span) {
+            return None;
+        }
+        if self.contract.ceiling_max_u64() == Some(max) {
+            Some(BenchmarkCeiling::Matches)
+        } else {
+            Some(BenchmarkCeiling::Differs {
+                row_id: self.id.clone(),
+                contract: self.contract.display(),
+            })
+        }
+    }
+
+    fn unheld_benchmark_id(&self, is_held: &impl Fn(&str) -> bool) -> Option<&str> {
+        let span = self.benchmark.as_deref()?;
+        let unheld =
+            (span.starts_with("heap::") || span.starts_with("size-limit/")) && !is_held(span);
+        unheld.then_some(self.id.as_str())
+    }
+
+    fn uncounted_enforced_id(
+        &self,
+        runs_at: Option<RunsAt>,
+        selects: &impl Fn(&str, &str) -> bool,
+        has_counter: &impl Fn(&str) -> bool,
+    ) -> Option<&str> {
+        if self.tier != Tier::Enforced || !self.is_counts_family() {
+            return None;
+        }
+        if let Some(expected) = runs_at
+            && self.runs_at != expected
+        {
+            return None;
+        }
+        if !self.matches_family(|family| selects(family, &self.id)) {
+            return None;
+        }
+        let missing = !self.counted_as().iter().all(|name| has_counter(name));
+        missing.then_some(self.id.as_str())
+    }
+
+    fn validate_basics<'a>(&'a self, seen_rows: &mut BTreeSet<&'a str>) -> Result<()> {
+        if self.id.trim().is_empty() {
+            bail!("a [[row]] entry has an empty id");
+        }
+        if !seen_rows.insert(self.id.as_str()) {
+            bail!("duplicate [[row]] id `{}`", self.id);
+        }
+        if !self.tolerance.is_finite() || self.tolerance < 0.0 {
+            bail!("row `{}` has invalid tolerance {}", self.id, self.tolerance);
+        }
+        Ok(())
+    }
+
+    fn validate_exception(&self, exceptions_by_id: &BTreeMap<&str, &Exception>) -> Result<()> {
+        let Some(ex_id) = &self.exception else {
+            return Ok(());
+        };
+        let Some(exception) = exceptions_by_id.get(ex_id.as_str()) else {
+            bail!("row `{}` references unknown exception `{ex_id}`", self.id);
+        };
+        let names_row = exception.rules.iter().any(|rule| {
+            rule == &self.id
+                || self
+                    .id
+                    .strip_prefix(rule.as_str())
+                    .is_some_and(|rest| rest.starts_with('.'))
+        });
+        if !names_row {
+            bail!(
+                "row `{}` references exception `{ex_id}`, whose rules {:?} do not name it",
+                self.id,
+                exception.rules
+            );
+        }
+        Ok(())
+    }
+
+    fn regressions_against<'a>(&'a self, head_rows: &[Self]) -> Vec<(&'a str, &'static str)> {
+        let Some(now) = head_rows.iter().find(|row| row.id == self.id) else {
+            let reason = match self.tier {
+                Tier::Enforced => "an enforced row was removed or demoted",
+                Tier::Telemetry => "a measured row was removed",
+            };
+            return vec![(self.id.as_str(), reason)];
+        };
+        let mut out = Vec::new();
+        if self.tier == Tier::Enforced && now.tier != Tier::Enforced {
+            out.push((self.id.as_str(), "an enforced row was removed or demoted"));
+        }
+        if self.direction != now.direction {
+            out.push((self.id.as_str(), "its Direction changed"));
+        }
+        if now.contract.loosened_from(&self.contract, self.direction) {
+            out.push((self.id.as_str(), "its Contract got looser"));
+        }
+        if now.today.worsened_from(&self.today, self.direction) {
+            out.push((self.id.as_str(), "its Today figure got worse"));
+        }
+        if now.tolerance > self.tolerance + f64::EPSILON {
+            out.push((self.id.as_str(), "its tolerance got looser"));
+        }
+        if self.tier == Tier::Enforced && self.runs_at != now.runs_at {
+            out.push((self.id.as_str(), "its Runs at changed"));
+        }
+        if self.tier == Tier::Enforced && self.checked_by_text() != now.checked_by_text() {
+            out.push((self.id.as_str(), "its Checked by changed"));
+        }
+        out
+    }
+
+    fn write_markdown_row(&self, out: &mut String) {
+        let tolerance = if self.tolerance > 0.0 {
+            format!("{} %", format_number(self.tolerance * 100.0))
+        } else {
+            "0".to_owned()
+        };
+        let exception = self.exception.as_deref().unwrap_or("—");
+        let _ = writeln!(
+            out,
+            "| `{}` | {} | {} | `{}` | `{}` | {} | {} | {} | {} | {} |",
+            escape_cell(&self.id),
+            escape_cell(&self.path),
+            escape_cell(&self.family.display()),
+            self.scaling.label(),
+            self.runs_at.label(),
+            escape_cell(&self.contract.display()),
+            escape_cell(&self.today.display()),
+            self.direction.label(),
+            tolerance,
+            escape_cell(exception),
+        );
     }
 }
 
@@ -492,15 +807,7 @@ impl QualityRegister {
         }
         let mut seen_rows = BTreeSet::new();
         for row in &self.rows {
-            if row.id.trim().is_empty() {
-                bail!("a [[row]] entry has an empty id");
-            }
-            if !seen_rows.insert(row.id.as_str()) {
-                bail!("duplicate [[row]] id `{}`", row.id);
-            }
-            if !row.tolerance.is_finite() || row.tolerance < 0.0 {
-                bail!("row `{}` has invalid tolerance {}", row.id, row.tolerance);
-            }
+            row.validate_basics(&mut seen_rows)?;
         }
         let mut exceptions_by_id = BTreeMap::new();
         for exception in &self.exceptions {
@@ -515,32 +822,14 @@ impl QualityRegister {
             }
         }
         for row in &self.rows {
-            if let Some(ex_id) = &row.exception {
-                let Some(exception) = exceptions_by_id.get(ex_id.as_str()) else {
-                    bail!("row `{}` references unknown exception `{ex_id}`", row.id);
-                };
-                let names_row = exception.rules.iter().any(|rule| {
-                    rule == &row.id
-                        || row
-                            .id
-                            .strip_prefix(rule.as_str())
-                            .is_some_and(|rest| rest.starts_with('.'))
-                });
-                if !names_row {
-                    bail!(
-                        "row `{}` references exception `{ex_id}`, whose rules {:?} do not name it",
-                        row.id,
-                        exception.rules
-                    );
-                }
-            }
+            row.validate_exception(&exceptions_by_id)?;
         }
         Ok(())
     }
 
     /// Looks up a row by exact id.
     pub(crate) fn row(&self, id: &str) -> Option<&Row> {
-        self.rows.iter().find(|row| row.id == id)
+        self.rows.iter().find(|row| row.matches_id(id))
     }
 
     /// Looks up a row matching a counted name (`F1.parses` or `C3.commands.click`),
@@ -554,7 +843,7 @@ impl QualityRegister {
         }
         if let Some((base, kind)) = name.rsplit_once('.')
             && let Some(row) = self.row(base)
-            && row.today.by_kind.contains_key(kind)
+            && row.has_kind(kind)
         {
             return Some((row, Some(kind)));
         }
@@ -565,6 +854,163 @@ impl QualityRegister {
     pub(crate) fn limit(&self, name: &str, family: &str, cell: &str) -> Option<Limit> {
         let (row, kind) = self.resolve_counted(name)?;
         row.limit_for(family, cell, kind)
+    }
+
+    /// Row IDs of any forbidden competitive Spider/Playwright ratio rows present
+    /// in the internal Quality register.
+    pub(crate) fn competitive_ratio_row_ids(&self) -> Vec<&str> {
+        self.rows
+            .iter()
+            .filter_map(Row::competitive_ratio_id)
+            .collect()
+    }
+
+    /// Visits every `(subject, command)` pair for enforced checks and enforced rows.
+    pub(crate) fn for_each_enforced_command(&self, mut f: impl FnMut(&str, &str)) {
+        for check in &self.enforced_checks {
+            for command in &check.checked_by {
+                f(&check.dimension, command);
+            }
+        }
+        for row in &self.rows {
+            row.for_each_enforced_command(&mut f);
+        }
+    }
+
+    /// Visits every `(id, expires, removed_by)` triple for declared Exceptions.
+    pub(crate) fn for_each_exception(&self, mut f: impl FnMut(&str, &str, &str)) {
+        for exception in &self.exceptions {
+            f(&exception.id, &exception.expires, &exception.removed_by);
+        }
+    }
+
+    /// Whether at least one row covers Shared path `path_id`.
+    pub(crate) fn has_path(&self, path_id: &str) -> bool {
+        self.rows.iter().any(|row| row.path == path_id)
+    }
+
+    /// Each row whose Today figure exceeds `contract.max` without a waiving Exception.
+    pub(crate) fn unwaived_rows_above_contract(&self) -> Vec<(&str, f64, f64)> {
+        let waived: BTreeSet<&str> = self
+            .exceptions
+            .iter()
+            .flat_map(|ex| ex.rules.iter().map(String::as_str))
+            .collect();
+        self.rows
+            .iter()
+            .filter_map(|row| row.unwaived_over_contract(&waived))
+            .collect()
+    }
+
+    /// Checks whether a register row names `subject`'s benchmark and agrees with `max`.
+    pub(crate) fn check_benchmark_ceiling(
+        &self,
+        subject: &str,
+        max: u64,
+        matches: impl Fn(&str, &str) -> bool,
+    ) -> BenchmarkCeiling {
+        self.rows
+            .iter()
+            .find_map(|row| row.check_benchmark_ceiling(subject, max, &matches))
+            .unwrap_or(BenchmarkCeiling::Missing)
+    }
+
+    /// Row IDs whose `heap::` or `size-limit/` benchmark has no ceiling held by `is_held`.
+    pub(crate) fn unheld_benchmark_row_ids(&self, is_held: impl Fn(&str) -> bool) -> Vec<&str> {
+        self.rows
+            .iter()
+            .filter_map(|row| row.unheld_benchmark_id(&is_held))
+            .collect()
+    }
+
+    /// Enforced counted-family row IDs matching `runs_at` and `selects` that lack a counter.
+    pub(crate) fn uncounted_enforced_row_ids(
+        &self,
+        runs_at: Option<RunsAt>,
+        selects: impl Fn(&str, &str) -> bool,
+        has_counter: impl Fn(&str) -> bool,
+    ) -> Vec<&str> {
+        self.rows
+            .iter()
+            .filter_map(|row| row.uncounted_enforced_id(runs_at, &selects, &has_counter))
+            .collect()
+    }
+
+    /// Whether any row in the register counts `name`.
+    pub(crate) fn holds_counter(&self, name: &str) -> bool {
+        self.rows
+            .iter()
+            .any(|row| row.counted_as().iter().any(|counted| counted == name))
+    }
+
+    /// Enforced-check regressions in `self` relative to `base`.
+    pub(crate) fn enforced_check_regressions_from<'a>(
+        &self,
+        base: &'a Self,
+        rule_loosened: impl Fn(&str, &str) -> bool,
+    ) -> Vec<(&'a str, &'static str)> {
+        let head_by_dim: BTreeMap<&str, &EnforcedCheck> = self
+            .enforced_checks
+            .iter()
+            .map(|check| (check.dimension.as_str(), check))
+            .collect();
+        let mut regressions = Vec::new();
+        for was in &base.enforced_checks {
+            let Some(now) = head_by_dim.get(was.dimension.as_str()) else {
+                regressions.push((
+                    was.dimension.as_str(),
+                    "an enforced row was removed or demoted",
+                ));
+                continue;
+            };
+            if rule_loosened(&was.rule, &now.rule) {
+                regressions.push((was.dimension.as_str(), "its Rule got looser"));
+            }
+            if was.checked_by != now.checked_by || was.checked_by_display != now.checked_by_display
+            {
+                regressions.push((was.dimension.as_str(), "its Checked by changed"));
+            }
+            if was.runs_at != now.runs_at {
+                regressions.push((was.dimension.as_str(), "its Runs at changed"));
+            }
+        }
+        regressions
+    }
+
+    /// Row regressions in `self` relative to `base`.
+    pub(crate) fn row_regressions_from<'a>(&self, base: &'a Self) -> Vec<(&'a str, &'static str)> {
+        base.rows
+            .iter()
+            .flat_map(|was| was.regressions_against(&self.rows))
+            .collect()
+    }
+
+    /// Exception additions or weakenings in `self` relative to `base`.
+    pub(crate) fn exception_regressions_from(
+        &self,
+        base: &Self,
+    ) -> Vec<(&str, ExceptionRegression)> {
+        let base_by_id: BTreeMap<&str, &Exception> = base
+            .exceptions
+            .iter()
+            .map(|ex| (ex.id.as_str(), ex))
+            .collect();
+        let mut regressions = Vec::new();
+        for now in &self.exceptions {
+            let Some(was) = base_by_id.get(now.id.as_str()) else {
+                regressions.push((now.id.as_str(), ExceptionRegression::Added));
+                continue;
+            };
+            // ISO dates order lexicographically.
+            let extended = now.expires > was.expires;
+            let was_rules: BTreeSet<&str> = was.rules.iter().map(String::as_str).collect();
+            let now_rules: BTreeSet<&str> = now.rules.iter().map(String::as_str).collect();
+            let widened = !now_rules.is_subset(&was_rules);
+            if extended || widened {
+                regressions.push((now.id.as_str(), ExceptionRegression::Weakened));
+            }
+        }
+        regressions
     }
 
     /// Renders compact Markdown tables for `TESTING.md` (between codegen
@@ -647,26 +1093,7 @@ fn write_row_table(out: &mut String, rows: &[&Row]) {
     );
     out.push_str("|---|---|---|---|---|---|---|---|---|---|\n");
     for row in rows {
-        let tolerance = if row.tolerance > 0.0 {
-            format!("{} %", format_number(row.tolerance * 100.0))
-        } else {
-            "0".to_owned()
-        };
-        let exception = row.exception.as_deref().unwrap_or("—");
-        let _ = writeln!(
-            out,
-            "| `{}` | {} | {} | `{}` | `{}` | {} | {} | {} | {} | {} |",
-            escape_cell(&row.id),
-            escape_cell(&row.path),
-            escape_cell(&row.family.display()),
-            row.scaling.label(),
-            row.runs_at.label(),
-            escape_cell(&row.contract.display()),
-            escape_cell(&row.today.display()),
-            row.direction.label(),
-            tolerance,
-            escape_cell(exception),
-        );
+        row.write_markdown_row(out);
     }
 }
 

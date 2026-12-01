@@ -15,6 +15,7 @@ Rust client crate's `start_options.rs` are its twins.
 
 from collections.abc import Mapping
 from datetime import timedelta
+from pathlib import Path
 
 import anyio
 import pytest
@@ -137,7 +138,10 @@ async def test_a_start_sends_every_option_and_a_cancelled_one_sends_cancel(
 @pytest.mark.parametrize("with_daemon", [True])
 @three_ways
 async def test_a_start_timeout_stops_the_run_and_other_inputs_conflict(
-    way: Way, env: Mapping[str, str], client_case: ClientCaseRecord
+    way: Way,
+    env: Mapping[str, str],
+    client_case: ClientCaseRecord,
+    tmp_path: Path,
 ) -> None:
     """The Daemon of the same commit stops, resumes and refuses as the options say."""
     collie = await open_collie(way, env, engine="daemon")
@@ -147,10 +151,11 @@ async def test_a_start_timeout_stops_the_run_and_other_inputs_conflict(
     await resumed.finish()
     zero = await failure(collie.start(timeout=timedelta(0)))
 
+    recording_path = tmp_path / "recordings" / "a.warc"
     first = await collie.start(
         run_id="planned",
         plan="plans/a.json",
-        recording=Recording(mode=RecordingMode.record, path="recordings/a.warc"),
+        recording=Recording(mode=RecordingMode.record, path=str(recording_path)),
         accept_plugin_change=["shop-prices"],
         timeout=None,
     )

@@ -184,8 +184,26 @@ pub(crate) fn is_heavy_test(runner: Runner, test: &TestId, test_file: Option<&st
                 || heavy_binary
                 || heavy_file
         }
-        Runner::Vitest | Runner::Pytest => test_file.is_some_and(is_heavy_path),
+        Runner::Vitest => test_file.is_some_and(is_heavy_vitest_path),
+        Runner::Pytest => test_file.is_some_and(is_heavy_path),
     }
+}
+
+/// Classifies a Vitest test file path against `vitest.config.ts`'s project
+/// layout: `unit` tests live under `src/**/*.test.ts` (lightweight `T2`),
+/// whereas `integration` (`**/tests/**/*.test.ts`), `install`
+/// (`*.install.test.ts`), `component` (`*.test.tsx`, Playwright Browser Mode),
+/// and `visual` (`*.visual.test.ts[x]`) projects are heavy (`T3`).
+fn is_heavy_vitest_path(path: &str) -> bool {
+    if is_heavy_path(path) {
+        return true;
+    }
+    let normalized = path.replace('\\', "/").to_ascii_lowercase();
+    normalized.starts_with("tests/")
+        || normalized.contains("/tests/")
+        || normalized.ends_with(".install.test.ts")
+        || normalized.ends_with(".test.tsx")
+        || normalized.ends_with(".visual.test.ts")
 }
 
 fn is_heavy_path(path: &str) -> bool {
@@ -201,4 +219,59 @@ fn is_heavy_path(path: &str) -> bool {
         || lower.contains("/visual/")
         || lower.contains("lazyfs")
         || lower.contains("soak")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vitest_heavy_classification_matches_vitest_projects() {
+        let id = TestId::parse(Runner::Vitest, "suite > case").unwrap();
+
+        let lightweight_paths = [
+            "sdks/typescript/collie/src/collie.test.ts",
+            "adapters/collie/ai-sdk/src/index.test.ts",
+            "bench/src/stats.test.ts",
+            "website/src/search.test.ts",
+            "test-support/typescript/src/daemon.test.ts",
+        ];
+        for path in lightweight_paths {
+            assert!(
+                !is_heavy_test(Runner::Vitest, &id, Some(path)),
+                "expected lightweight T2 classification for `{path}`"
+            );
+        }
+
+        let heavy_paths = [
+            "sdks/typescript/collie/tests/attached.test.ts",
+            "sdks/typescript/foxhound/tests/code-free.test.ts",
+            "adapters/foxhound/ai-sdk/tests/live.test.ts",
+            "test-support/typescript/tests/daemon.test.ts",
+            "sdks/typescript/collie/tests/install.install.test.ts",
+            "test-support/typescript/tests/browser-state.test.tsx",
+            "website/src/hero.visual.test.ts",
+            "tests/smoke.test.ts",
+        ];
+        for path in heavy_paths {
+            assert!(
+                is_heavy_test(Runner::Vitest, &id, Some(path)),
+                "expected heavy T3 classification for `{path}`"
+            );
+        }
+
+        let pytest_id = TestId::parse(
+            Runner::Pytest,
+            "sdks/python/collie/tests/test_unit.py::test_ok",
+        )
+        .unwrap();
+        assert!(
+            !is_heavy_test(
+                Runner::Pytest,
+                &pytest_id,
+                Some("sdks/python/collie/tests/test_unit.py"),
+            ),
+            "Vitest `/tests/` rule must not classify Python unit tests as heavy"
+        );
+    }
 }

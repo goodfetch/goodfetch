@@ -73,6 +73,16 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How its commits reach the disk: as a synced per-user store's, but for its
 /// tables' commit, unsynced (#2117).
+///
+/// Safety invariant (D4, #4220): `sqlite_wal::enter` switches the new file to
+/// WAL mode and syncs page 1 before `opening: Synchronous::Off` runs
+/// `Schema::create` in a single `IMMEDIATE` transaction into the WAL. A power
+/// cut before the first entry can only drop, tear, or reorder unsynced WAL
+/// frames (or the unsynced `-wal` directory entry); SQLite's cumulative WAL
+/// frame checksums reject any partial transaction and reopen cleanly to the
+/// synced empty WAL database, where the next open recreates the schema
+/// idempotently with zero acknowledged entries lost. Proven across seeded
+/// `CrashVfs` power cuts in `audit::tests`.
 const DURABILITY: Durability = Durability {
     opening: Synchronous::Off,
     ..Durability::SYNCED
@@ -790,13 +800,20 @@ impl Store {
         let cutoff = SignedDuration::try_from(retention)
             .ok()
             .and_then(|retention| now.checked_sub(retention).ok());
-        let Some(cutoff) = cutoff.filter(|_| held.connection.is_some() || self.path.exists())
-        else {
+        let Some(cutoff) = cutoff else {
             return Ok(None);
         };
         let failed = |error: &dyn std::fmt::Display| self.failed(error);
         let cached = held.tail;
-        let connection = self.connection(&mut held.connection, &mut held.opened)?;
+        let connection = if let Some(connection) = held.connection.as_mut() {
+            connection
+        } else {
+            let Some(connection) = self.open_existing(!held.opened)? else {
+                return Ok(None);
+            };
+            held.opened = true;
+            held.connection.insert(connection)
+        };
         let committed = self.immediate(connection, |transaction| {
             let Some((through, last_pruned_hash)) = self.older_than(transaction, cutoff)? else {
                 return Ok(None);
@@ -1057,16 +1074,15 @@ impl Store {
 
     /// As [`AuditLog::verify`], on a connection of its own.
     fn verify(&self) -> Result<AuditVerified, AuditError> {
-        if !self.path.exists() {
+        let Some(connection) = self.open_existing(false)? else {
             let first_broken = self.read_head().map(|_| 1);
             return Ok(AuditVerified {
                 intact: first_broken.is_none(),
                 entries: 0,
                 first_broken,
             });
-        }
+        };
         let failed = |error: &dyn std::fmt::Display| self.failed(error);
-        let connection = self.open(false)?;
         #[expect(
             clippy::disallowed_methods,
             reason = "the Audit log store opens a one-off read connection for this scan (ADR 0138)"
@@ -1107,11 +1123,10 @@ impl Store {
 
     /// As [`AuditLog::export`], on a connection of its own.
     fn export(&self) -> Result<Vec<ExportedAuditEntry>, AuditError> {
-        if !self.path.exists() {
+        let Some(connection) = self.open_existing(false)? else {
             return Ok(Vec::new());
-        }
+        };
         let failed = |error: &dyn std::fmt::Display| self.failed(error);
-        let connection = self.open(false)?;
         #[expect(
             clippy::disallowed_methods,
             reason = "the Audit log store opens a one-off read connection for this scan (ADR 0138)"
@@ -1135,11 +1150,10 @@ impl Store {
 
     /// As [`AuditLog::entries_after`], on a connection of its own.
     fn entries_after(&self, after: u64) -> Result<Vec<AuditEntry>, AuditError> {
-        if !self.path.exists() {
+        let Some(connection) = self.open_existing(false)? else {
             return Ok(Vec::new());
-        }
+        };
         let failed = |error: &dyn std::fmt::Display| self.failed(error);
-        let connection = self.open(false)?;
         #[expect(
             clippy::disallowed_methods,
             reason = "the Audit log store opens a one-off read connection for this scan (ADR 0138)"
@@ -1177,6 +1191,28 @@ impl Store {
         serde_json::from_slice(&bytes).ok()
     }
 
+    /// Opens an existing store without creating one when absent. When
+    /// `self.vfs` is set, checks existence strictly through the VFS rather
+    /// than the real OS filesystem, without double-opening through `CountingVfs`.
+    fn open_existing(&self, first: bool) -> Result<Option<Connection>, AuditError> {
+        if self.vfs.is_none() && !self.path.exists() {
+            return Ok(None);
+        }
+        match self.open_with(first, Folder::Exists, Access::ReadWrite) {
+            Ok(connection) => Ok(Some(connection)),
+            Err(OpenError::Unopened(error))
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen) =>
+            {
+                Ok(None)
+            }
+            Err(OpenError::Format(refusal)) => Err(AuditError::Format {
+                found: refusal.found,
+                compatibility: refusal.compatibility,
+            }),
+            Err(other) => Err(self.failed(&other)),
+        }
+    }
+
     /// Opens the store, creating it and its tables when it does not exist,
     /// and refuses one of another major. A new log's tables, and its WAL's
     /// header, commit unsynced: no entry is in them yet, and the commit of
@@ -1185,38 +1221,45 @@ impl Store {
     /// commits count once a log; any other, the writer's again after a
     /// failure or a reader's, counts on the entry's rows (ADR 0140's E2).
     fn open(&self, first: bool) -> Result<Connection, AuditError> {
-        let (opens, set_up) = if first {
-            (Row::AuditLogOpens, Row::AuditLogTransactions)
-        } else {
-            (Row::AuditOpens, Row::AuditTransactions)
-        };
-        self.work.count(opens);
-        let connection = File::new(&self.path, self.vfs.as_deref())
-            .open(&Opening {
-                folder: Folder::Make,
-                access: Access::Create,
-                wait: Wait::Busy(BUSY_TIMEOUT),
-                durability: DURABILITY,
-                // Beneath every caller, so the set-up's commits count too
-                // (ADR 0140), on the log's row or the entry's.
-                counting: Some(Counting {
-                    work: &self.work,
-                    opens: None,
-                    transactions: set_up,
-                    counts_switch: true,
-                }),
-                schema: Some(Schema {
-                    format: &AUDIT_LOG,
-                    statements: &[SCHEMA],
-                }),
-            })
+        self.open_with(first, Folder::Make, Access::Create)
             .map_err(|error| match error {
                 OpenError::Format(refusal) => AuditError::Format {
                     found: refusal.found,
                     compatibility: refusal.compatibility,
                 },
                 other => self.failed(&other),
-            })?;
+            })
+    }
+
+    fn open_with(
+        &self,
+        first: bool,
+        folder: Folder,
+        access: Access,
+    ) -> Result<Connection, OpenError> {
+        let (opens, set_up) = if first {
+            (Row::AuditLogOpens, Row::AuditLogTransactions)
+        } else {
+            (Row::AuditOpens, Row::AuditTransactions)
+        };
+        let connection = File::new(&self.path, self.vfs.as_deref()).open(&Opening {
+            folder,
+            access,
+            wait: Wait::Busy(BUSY_TIMEOUT),
+            durability: DURABILITY,
+            // Beneath every caller, so the set-up's opens and commits count
+            // too (ADR 0140), on the log's row or the entry's.
+            counting: Some(Counting {
+                work: &self.work,
+                opens: Some(opens),
+                transactions: set_up,
+                counts_switch: true,
+            }),
+            schema: Some(Schema {
+                format: &AUDIT_LOG,
+                statements: &[SCHEMA],
+            }),
+        })?;
         // Every commit after the set-up is an entry's or a prune's.
         Counting {
             work: &self.work,
@@ -1225,7 +1268,7 @@ impl Store {
             counts_switch: true,
         }
         .count_commits(&connection)
-        .map_err(|error| self.failed(&error))?;
+        .map_err(OpenError::Sqlite)?;
         Ok(connection)
     }
 

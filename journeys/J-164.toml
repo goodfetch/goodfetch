@@ -1,0 +1,59 @@
+#:schema ./journey.schema.json
+# Golden scenario 06, area 6's Foxhound spec (#582, ticket #1052).
+id = "J-164"
+title = "Crawl static, script-rendered and scrolling pages with one handler"
+goal = """
+A crawl developer crawls a site mixing static, script-rendered and \
+infinite-scroll pages with one handler, blocking images and fonts with \
+`browser.block_resources` so the browser runs only where needed. Static \
+pages MUST commit Records whose Provenance names `http`, script-rendered \
+pages MUST escalate from `http` to `browser` without counting a retry, \
+the scrolling page's first JSON call MUST be read from a kept response \
+with the Proving ground receiving the page and the call once each (both \
+on `browser` and once learned onto `discovered_api`), no image or font \
+MUST be requested by a browser page, a page with no quote MUST never \
+end `succeeded`, and a path disallowed for `goodfetch-foxhound` in \
+`robots.txt` MUST be skipped without reaching the site (ADRs 0020, \
+0086, 0093, 0110 and 0117)."""
+area = 6
+product = "foxhound"
+status = "active"
+covers = [
+  "story:5-114",
+  "story:5-115",
+  "story:5-131",
+  "story:6-257",
+  "story:6-260",
+  "story:6-261",
+  "row:CO-15",
+  "row:SA-18",
+]
+
+[proving_ground]
+seed = 164
+
+[surfaces]
+sdk-rust = "M2"
+sdk-typescript = "M2"
+sdk-python = "M2"
+
+[[steps]]
+text = "Run one mixed-tier crawl with a single handler over static, script-rendered, pictured, scrolling, empty and robots-disallowed Proving ground pages with `browser.block_resources` blocking images and fonts"
+
+[[steps]]
+text = "Read the Run's committed Records with Provenance, request outcomes and the Proving ground's observed requests"
+
+[[expect]]
+text = "Each static page's Provenance says `http` (forced on the static Label and compared after sampling on the mixed Label)"
+
+[[expect]]
+text = "Each script-rendered page escalated to `browser` without counting a retry"
+
+[[expect]]
+text = "The scrolling page's first JSON call is read from a kept response with the Proving ground receiving the page and the call once each, on `browser` and once learned onto `discovered_api`"
+
+[[expect]]
+text = "No image or font is requested by a browser page"
+
+[[expect]]
+text = "A page with no quote never ends `succeeded`, and a robots-disallowed path for `goodfetch-foxhound` is skipped without reaching the site"

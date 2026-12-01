@@ -92,9 +92,7 @@ use clap::Parser as _;
 
 use crate::browser_builds::BrowserBuilds;
 use crate::command::{Command, Copy, FirefoxProfile, NetworkProfile, Serve, Shaper, Tasks};
-use crate::interface::ServeLine;
 use crate::network::{Loss, Network, Profile};
-use crate::network_fixture::NetworkFixtures;
 use crate::online::Online;
 use crate::server::{Server, StopSignal};
 use crate::site::Site;
@@ -225,32 +223,9 @@ async fn serve(
 ) -> Result<()> {
     let upstream = server.address();
     let reached = network.proxy_address().unwrap_or(upstream);
-    let (chain, facilitator) = server.site().payment_fixtures();
-    let fixtures = NetworkFixtures::bind(
-        reached.ip(),
-        seed,
-        server.observations(),
-        server.proxy_tls(),
-        chain,
-        facilitator,
-    )
-    .await?;
-    let addresses = fixtures.report()?;
-    server
-        .site()
-        .set_facilitator_url(addresses.facilitator.clone());
-    server.observations().set_network_fixtures(
-        serde_json::to_value(&addresses).context("reporting the network fixtures")?,
-    );
-    let line = ServeLine {
-        address: reached,
-        version: version::VERSION.to_owned(),
-        seed,
-        hosts: server.site().host_names().map(str::to_owned).collect(),
-        certificate_authority: server.site().certificate_authority().to_owned(),
-        fixtures: addresses,
-        network: serde_json::to_value(network.report()).context("reporting the network profile")?,
-    };
+    let network_report =
+        serde_json::to_value(network.report()).context("reporting the network profile")?;
+    let (fixtures, line) = server.bind_fixtures(reached, seed, network_report).await?;
     output::line(&line)?;
     tokio::select! {
         () = server.run(stop_signal) => {}

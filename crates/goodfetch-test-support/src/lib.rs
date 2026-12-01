@@ -52,6 +52,7 @@ mod browsers;
 pub mod callgrind;
 mod canaries;
 mod cargo_consumer;
+mod certified_fake_cdp;
 mod claude_code;
 mod cli;
 mod colour;
@@ -157,6 +158,10 @@ pub use canaries::{
 pub use cargo_consumer::{
     CargoRun, Consumer, ConsumerError, cargo_command, cargo_consumer, cargo_install,
 };
+pub use certified_fake_cdp::{
+    CdpExchange, CdpPipeAction, CdpPipeHook, CertifiedFakeCdp, CertifiedFakeCdpWs,
+    RecordedCdpCommand,
+};
 pub use claude_code::{ClaudeCodeError, PluginValidation, claude_code_copy, validate_plugin};
 pub use cli::{
     Cli, CliError, CliJson, CliOutput, Mode, Stream, cli, record_command, record_command_in,
@@ -168,8 +173,8 @@ pub use command_tree::{
 pub use counting_vfs::CountingVfs;
 pub use crash_dumps::{CRASH_DUMP_VARIABLE, CrashDumps};
 pub use crash_vfs::{
-    AfterCrashError, Crash, CrashKind, CrashVfs, CrashVfsError, CrashedFile, IoFault, Landed,
-    after_crash,
+    AfterCrashError, Crash, CrashKind, CrashVfs, CrashVfsError, CrashedDirectory, CrashedFile,
+    IoFault, Landed, LandedDir, after_crash,
 };
 pub use daemon::{DAEMON_DEADLINE, Daemon, DaemonDescription, DaemonError};
 pub use description::{Description, schemas};
@@ -284,8 +289,9 @@ pub use recordings::{
 pub use resident::{peak_resident_bytes, private_resident_bytes_of};
 pub use resolver::{Lookup, LookupFailure, ResolverHandle, ScriptedResolver};
 pub use runtime::{
-    proptest_config, proptest_config_for, real_time_runtime, runtime,
-    runtime_with_one_blocking_thread, with_the_blocking_pool_held,
+    ProptestConfigError, T3_MIN_PROPTEST_CASES, proptest_config, proptest_config_for,
+    proptest_config_from, real_time_runtime, runtime, runtime_with_one_blocking_thread,
+    with_the_blocking_pool_held,
 };
 pub use runtime_file::{
     DAEMON_SERVING_LOCK, DAEMON_SOCKET, DaemonEndpoint, RUNTIME_FILE, RuntimeFile,
@@ -339,9 +345,10 @@ pub use variables::{
     CLAUDE_CODE_DOWNLOADS_VARIABLE, CallgrindAtOnceError, DNS_NAMESPACE_VARIABLE,
     DROP_KEPT_FOLDER_VARIABLE, ENGINE_VARIABLE, FAULT_PLAN_VARIABLE, LAZYFS_FOLDER_VARIABLE,
     LAZYFS_VARIABLE, LIGHTPANDA_DOWNLOADS_VARIABLE, LOCAL_MODELS_DOWNLOADS_VARIABLE, MAX_SEED,
-    MODEL_TRACES_VARIABLE, NO_GUI_SESSION_VARIABLE, OLDER_ENGINE_VARIABLE, RECORDS_VARIABLE,
-    RESULT_DOCUMENTS_VARIABLE, SEED_VARIABLE, SUITE_VARIABLE, SeedError, Suite, SuiteError,
-    TOOLS_VARIABLE, TOXIPROXY_DOWNLOADS_VARIABLE, Variables, case_logs, current_test, model_traces,
+    MODEL_TRACES_VARIABLE, NO_GUI_SESSION_VARIABLE, OLDER_ENGINE_VARIABLE, PROPTEST_CASES_VARIABLE,
+    PROPTEST_ROTATING_VARIABLE, ProptestCasesError, RECORDS_VARIABLE, RESULT_DOCUMENTS_VARIABLE,
+    SEED_VARIABLE, SUITE_VARIABLE, SWARM_T3_VARIABLE, SeedError, Suite, SuiteError, TOOLS_VARIABLE,
+    TOXIPROXY_DOWNLOADS_VARIABLE, Variables, case_logs, current_test, model_traces,
 };
 pub use webhook_signatures::{
     SignedVector, VerificationCase, VerificationOutcome, WebhookSignatures, webhook_signatures,

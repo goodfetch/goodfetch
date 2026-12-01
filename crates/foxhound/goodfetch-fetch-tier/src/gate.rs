@@ -3,12 +3,13 @@
 //! per-domain Politeness and the robots.txt of the host each navigation
 //! goes to, and Collie's `LeaseCheck`, the attempt's own.
 //!
-//! While an attempt's handler runs, the attempt hands its Run's pages over
-//! ([`FetchTiers::hand_over`](crate::FetchTiers::hand_over)): every page
-//! that opens in the Run's Sessions meanwhile takes the value of the
-//! attempt handed over last, and every page opened from it takes its
-//! opener's. The gate then admits each navigation, redirect hop,
-//! `page.request` and service worker's navigation request of such a page:
+//! While an attempt runs, [`FetchTiers::attempt_pages`](crate::FetchTiers::attempt_pages)
+//! binds its pages under `(crawl_request_id, lease_epoch)`: its own crawl
+//! page, every page its handler opens carrying that pair, and every popup
+//! opened from them take that attempt's value; a page opened without the pair
+//! is a program's page and takes neither gate nor lease. The gate then admits
+//! each navigation, redirect hop, `page.request` and service worker's
+//! navigation request of such a page:
 //!
 //! - **Its permit.** A request to the attempt's own domain key goes under
 //!   the Permit the attempt's admission holds, its document having arrived
@@ -99,15 +100,17 @@ use goodfetch_engine::run_trace::RequestLog;
 use goodfetch_frontier::DomainKeys;
 use goodfetch_page::BrowserRun;
 use goodfetch_page::page_value::{
-    Admission, DocumentJudgment, DocumentResponse, Navigation, NavigationGate, NavigationKind,
-    Permit, RedirectAction, RedirectJudgment, RedirectResponse, Refusal, Sending,
+    Admission, Answered, DocumentJudgment, DocumentResponse, Navigation, NavigationGate,
+    NavigationKind, Permit, RedirectAction, RedirectJudgment, RedirectResponse, Refusal, Sending,
 };
 use goodfetch_protocol::effect::EffectAttempt;
 use goodfetch_protocol::foxhound::crawl::{
-    RESPONSE_UNAVAILABLE, RETRY_AFTER_UNPARSABLE, UnparsableRetryAfter,
+    ATTEMPT_ENDED, RESPONSE_UNAVAILABLE, RETRY_AFTER_UNPARSABLE, UnparsableRetryAfter,
 };
 use goodfetch_protocol::foxhound::frontier::HttpMethod;
 use goodfetch_protocol::foxhound::outcomes::SkipReason;
+use goodfetch_protocol::governor::WorkKind;
+use goodfetch_protocol::page::PageAttempt;
 use goodfetch_protocol::settings::page_check::PageCheck;
 use serde_json::json;
 use url::Url;
@@ -115,12 +118,14 @@ use url::Url;
 use crate::chain::{self, Following, Gating, HopGate, Next, Redirected, Skip, Stop};
 use crate::content_types::ContentTypes;
 use crate::discovered_api::Capture;
-use crate::driver::{Hop, judged};
+use crate::driver::Hop;
 use crate::headers::Headers;
+use crate::pending_bytes::{AttemptBytes, PendingBytes, PendingBytesGuard};
 use crate::site_preferences::{
     self, AfterRobotsTxt, Reading, RefusedBy, Request, RobotsTxtCopies, SitePreferences,
 };
 use crate::transports::AddressCheck;
+use crate::transports::judged;
 use crate::use_signals::UseSignals;
 
 /// Fetches a site file at a location for a Run, a robots.txt or an AI-use
@@ -163,6 +168,19 @@ pub struct ConditionalRevisit {
     pub last_modified: Option<String>,
 }
 
+/// Handle to mark a tier-race navigation branch cancelled so late browser
+/// document reads do not charge bytes after the losing branch's reservation
+/// was released (spec #2194).
+#[derive(Clone, Debug)]
+pub struct NavigationCancel(Arc<crate::sync::AtomicBool>);
+
+impl NavigationCancel {
+    /// Marks the associated navigation branch cancelled.
+    pub fn cancel(&self) {
+        self.0.store(true, crate::sync::Ordering::SeqCst);
+    }
+}
+
 /// What a crawl's attempt hands over with its pages, built once per
 /// attempt: what every attempt of its Run hands over alike, and what its
 /// own request adds. Every tier the attempt runs on takes it whole.
@@ -172,6 +190,8 @@ pub struct HandOver {
     pub of_run: Arc<RunHandOver>,
     /// The ID of its crawl request.
     pub crawl_request: String,
+    /// The lease epoch of this attempt of its crawl request.
+    pub lease_epoch: u64,
     /// The domain key of its crawl request, whose Permit its admission
     /// holds.
     pub domain_key: String,
@@ -241,6 +261,13 @@ pub struct HandOver {
     /// (ADR 0118), enforcing `fetch.redirect.max` and reporting hops to the
     /// Frontier.
     pub browser_chain: BrowserChain,
+    /// Per-attempt ledger of pending analysis bytes owned by [`AttemptPages`](crate::AttemptPages)
+    /// (spec #2194).
+    pub attempt_bytes: AttemptBytes,
+    /// Per-navigation cancellation flag set when a tier-race navigation loses,
+    /// preventing late document reads from charging or recording bytes after
+    /// the losing branch's reservation was released (spec #2194).
+    pub navigation_cancelled: Option<Arc<crate::sync::AtomicBool>>,
 }
 
 /// A redirect hop of a crawl request, as the actor that owns its crawl's
@@ -308,6 +335,9 @@ pub struct RunHandOver {
     /// `politeness.domain.adaptive_delay`: on, each hop's latency is
     /// recorded for its domain key, for every sharing run.
     pub adaptive_delay: bool,
+    /// `politeness.domain.concurrency`: when `Some(1)` on a Run's own
+    /// in-memory Politeness, no other request can overtake a reserved send.
+    pub domain_concurrency: Option<u64>,
     /// The Run's delay between starts and its rate: the crawl request's
     /// own send waits for its delay after its domain's last send and for
     /// a token of its domain's sends, every sharing run's together.
@@ -333,6 +363,8 @@ pub struct RunHandOver {
     /// Redirect and refresh-following settings compiled once at crawl start
     /// (ADRs 0118 and 0138).
     pub following: Following,
+    /// The Run's atomic counter of bytes waiting for analysis (spec #2194).
+    pub pending_bytes: PendingBytes,
 }
 
 /// Crawl-level stop reason recorded when the browser tier's navigation gate
@@ -507,10 +539,21 @@ impl FetchAdmission {
         Self(Arc::new(AdmissionCell::new(Some(admission))))
     }
 
-    /// Gives the admission back, if no clone did yet.
-    pub fn give_back(&self) {
+    /// Gives the admission back, if no clone did yet, returning whether a live
+    /// admission was released.
+    pub fn give_back(&self) -> bool {
         let admission = self.0.lock().take();
+        let released = admission.is_some();
         drop(admission);
+        released
+    }
+
+    /// Holds `admission` in place of any prior one, as when a redirect or
+    /// refresh hop takes a fresh HTTP admission after the previous hop gave
+    /// its own back before analysis (#3246).
+    pub fn replace(&self, admission: HttpAdmission) {
+        let previous = self.0.lock().replace(admission);
+        drop(previous);
     }
 }
 
@@ -566,6 +609,36 @@ impl HandOver {
         &self.of_run.run
     }
 
+    /// The `(crawl_request_id, lease_epoch)` pair identifying this attempt.
+    #[must_use]
+    pub fn attempt(&self) -> PageAttempt {
+        PageAttempt {
+            crawl_request_id: self.crawl_request.clone(),
+            lease_epoch: self.lease_epoch,
+        }
+    }
+
+    /// A copy of this hand-over bound to a per-navigation cancellation flag
+    /// (used by a tier race's browser branch so late document callbacks do not
+    /// charge bytes after the loser is cancelled).
+    #[must_use]
+    pub fn with_navigation_cancelled(&self) -> (Self, NavigationCancel) {
+        let flag = Arc::new(crate::sync::AtomicBool::new(false));
+        let hand_over = Self {
+            navigation_cancelled: Some(Arc::clone(&flag)),
+            ..self.clone()
+        };
+        (hand_over, NavigationCancel(flag))
+    }
+
+    /// Whether this hand-over belongs to a cancelled race navigation.
+    #[must_use]
+    pub fn is_navigation_cancelled(&self) -> bool {
+        self.navigation_cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(crate::sync::Ordering::SeqCst))
+    }
+
     /// A copy of this hand-over carrying `secret_headers` from the attempt's
     /// `before_request` Hooks (ADRs 0092 and 0104).
     #[must_use]
@@ -619,6 +692,9 @@ impl HandOver {
     ///
     /// Dropping the future ends the wait; it holds nothing else.
     pub(crate) async fn wait_until(&self, url: &str, until: SystemTime) {
+        if self.of_run.replaying() {
+            return;
+        }
         let _waiting = self.lease.permit_wait(url);
         let clock = self.run().identity.clock();
         if let Ok(wait) = until.duration_since(clock.wall()) {
@@ -683,9 +759,13 @@ impl HandOver {
     /// later of it and the start already recorded is kept. A `lead` send
     /// first waits for its delay after the key's last send and, in a rated
     /// run, for a token of the key's sends, renewing the lease meanwhile.
-    /// On a Politeness held in memory, the attempt's first `lead` send
-    /// instead waits for the moment its grant reserved with both taken, and
-    /// its send is noted without waiting on the store (#2171).
+    /// On a Politeness held in memory (or a Delegated key), the attempt's
+    /// first `lead` send instead waits for the moment its grant reserved
+    /// with both taken and notes its true send without waiting on the store
+    /// (#2171), escalating to a synchronous `settle_late_send` check only
+    /// when a concurrent or shared request could have overtaken the
+    /// reservation (material lateness past `pace.overtake_threshold()`, and
+    /// never on `politeness.sharing: run` with `concurrency == 1`).
     ///
     /// # Errors
     ///
@@ -694,30 +774,64 @@ impl HandOver {
     /// Politeness stopped: the request's caller then
     /// sends nothing, so no request reaches a site with its start unrecorded
     /// and its delay unchecked (#2321).
-    async fn sent(&self, url: &str, lead: bool) -> Result<(), CallError> {
+    pub(crate) async fn sent(&self, url: &str, lead: bool) -> Result<(), CallError> {
         let of_run = &self.of_run;
         let Some(politeness) = &of_run.politeness else {
             return Ok(());
         };
         let run = &of_run.run.identity;
         let key = of_run.keys.key(url);
-        if let Some(send_at) = lead.then(|| self.reserved_send.take()).flatten() {
+        let late_reserved = if let Some(send_at) = lead.then(|| self.reserved_send.take()).flatten()
+        {
             if let Ok(wait) = send_at.duration_since(run.clock().wall())
                 && !wait.is_zero()
             {
                 let _waiting = self.lease.permit_wait(url);
                 run.clock().sleep(wait).await;
             }
-            return goodfetch_frontier::settled_at_send(politeness, &key, run.clock(), send_at)
-                .await
-                .map_err(|error| {
-                    tracing::warn!(%error, run_id = %run.id(), "a request's start at its send was not recorded: it is not sent");
-                    unrecorded(url, &error)
-                });
-        }
+            let can_be_overtaken =
+                !(politeness.held_in_memory() && of_run.domain_concurrency == Some(1));
+            let late = run
+                .clock()
+                .wall()
+                .duration_since(send_at)
+                .unwrap_or_default();
+            if can_be_overtaken
+                && of_run
+                    .pace
+                    .overtake_threshold()
+                    .is_some_and(|threshold| late >= threshold)
+            {
+                Some(send_at)
+            } else {
+                return goodfetch_frontier::settled_at_send(politeness, &key, run.clock(), send_at)
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!(%error, run_id = %run.id(), "a request's start at its send was not recorded: it is not sent");
+                        unrecorded(url, &error)
+                    });
+            }
+        } else {
+            None
+        };
         let pace = lead.then_some(of_run.pace);
         loop {
-            match goodfetch_frontier::started_at_send(politeness, &key, run.clock(), pace).await {
+            let attempt = match late_reserved {
+                Some(send_at) => {
+                    goodfetch_frontier::settle_late_send(
+                        politeness,
+                        &key,
+                        run.clock(),
+                        send_at,
+                        of_run.pace,
+                    )
+                    .await
+                }
+                None => {
+                    goodfetch_frontier::started_at_send(politeness, &key, run.clock(), pace).await
+                }
+            };
+            match attempt {
                 Ok(Some(until)) => {
                     let _waiting = self.lease.permit_wait(url);
                     if let Ok(wait) = until.duration_since(run.clock().wall()) {
@@ -778,10 +892,16 @@ impl RunHandOver {
     /// Records `hop`'s `latency` for its domain key, for every run sharing
     /// it, while the Run's adaptive delay is on.
     pub(crate) async fn answered(&self, hop: &Hop, latency: Duration) {
+        self.answered_url(hop.url.as_str(), latency).await;
+    }
+
+    /// Records the `latency` of a response from `url` for its domain key, for
+    /// every run sharing it, while the Run's adaptive delay is on (#1621).
+    pub(crate) async fn answered_url(&self, url: &str, latency: Duration) {
         let Some(politeness) = self.politeness.as_ref().filter(|_| self.adaptive_delay) else {
             return;
         };
-        let key = self.keys.key(hop.url.as_str());
+        let key = self.keys.key(url);
         if let Err(error) = goodfetch_frontier::latency_measured(politeness, &key, latency).await {
             tracing::warn!(%error, run_id = %self.run.identity.id(), "a response's latency was not recorded for its domain");
         }
@@ -873,6 +993,44 @@ impl LeaseCheck for Lease {
     }
 }
 
+/// A lease check for a page opening whose `(crawl_request_id, lease_epoch)`
+/// names no live attempt: fails closed with `attempt_ended` so a stale or
+/// ended handler attempt can never open an ungated page.
+#[derive(Debug)]
+pub(crate) struct EndedLease {
+    crawl_request_id: String,
+    lease_epoch: u64,
+}
+
+impl EndedLease {
+    pub(crate) fn new(attempt: &PageAttempt) -> Self {
+        Self {
+            crawl_request_id: attempt.crawl_request_id.clone(),
+            lease_epoch: attempt.lease_epoch,
+        }
+    }
+}
+
+impl LeaseCheck for EndedLease {
+    fn check(&self) -> Result<(), LeaseEnded> {
+        Err(LeaseEnded::Released)
+    }
+
+    fn withheld(&self, ended: LeaseEnded, method: &str) -> CallError {
+        CallError::new(
+            &ATTEMPT_ENDED,
+            format!(
+                "the attempt `{}` (epoch {}) already ended ({ended}), so it sent nothing more (`{method}` withheld)",
+                self.crawl_request_id, self.lease_epoch
+            ),
+            &json!({
+                "crawl_request_id": self.crawl_request_id,
+                "lease_epoch": self.lease_epoch,
+            }),
+        )
+    }
+}
+
 impl NavigationGate for Gate {
     fn admit<'a>(&'a self, navigation: &'a Navigation) -> Admission<'a> {
         Box::pin(async move {
@@ -907,8 +1065,17 @@ impl NavigationGate for Gate {
                         }));
                         return Err(Refusal::Egress(refused));
                     }
-                    match self.admitted(&url).await {
+                    let own_document = navigation.kind == NavigationKind::OwnDocument;
+                    match self.admitted_for(&url, own_document).await {
                         Ok(permit) => {
+                            if own_document
+                                && self.0.of_run.keys.key(url.as_str()) == self.0.domain_key
+                                && let Err(error) = self.0.sent(url.as_str(), true).await
+                            {
+                                let message = error.message().to_owned();
+                                self.0.browser_stop.record(Stop::failed(error));
+                                return Err(Refusal::Aborted { message });
+                            }
                             if let Some(hop) = pending {
                                 self.0.browser_chain.commit_pending(hop);
                             }
@@ -940,6 +1107,17 @@ impl NavigationGate for Gate {
             if Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) {
                 // Warned of where it failed.
                 let _ = self.0.sent(url, false).await;
+            }
+        })
+    }
+
+    /// Records the response's send-to-answer `latency` for its domain key, for
+    /// every run sharing it, while `politeness.domain.adaptive_delay` is on
+    /// (#1621).
+    fn answered<'a>(&'a self, url: &'a str, latency: Duration) -> Answered<'a> {
+        Box::pin(async move {
+            if Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) {
+                self.0.of_run.answered_url(url, latency).await;
             }
         })
     }
@@ -1181,19 +1359,33 @@ impl Gate {
     /// Admits a request to `url`, or refuses it by the site's preferences
     /// ([`SitePreferences::judged`]).
     pub(crate) async fn admitted(&self, url: &Url) -> Result<Permit, site_preferences::NotAllowed> {
+        self.admitted_for(url, false).await
+    }
+
+    /// Admits a request to `url`, skipping a fresh own-key start/token when
+    /// `own_document` is `true` because Frontier admission already took the
+    /// crawl request's Permit and reserved its start (#1621).
+    async fn admitted_for(
+        &self,
+        url: &Url,
+        own_document: bool,
+    ) -> Result<Permit, site_preferences::NotAllowed> {
         let hand_over = &self.0.of_run;
         let run = &hand_over.run.identity;
         let preferences = &hand_over.site_preferences;
         let key = hand_over.keys.key(url.as_str());
         let own = key == self.0.domain_key;
+        let replaying = hand_over.replaying();
         // Only another key's start runs from this last start: the attempt's
-        // own key takes its start after the file's last one at once.
-        let before = if own {
+        // own key takes its start after the file's last one at once. Under
+        // replay, no request reaches a site so no Politeness permit or wait
+        // is taken (ADR 0105).
+        let before = if own || replaying {
             None
         } else {
             self.last_start(&key).await
         };
-        let permit = if own {
+        let permit = if own || replaying {
             Permit::unlimited()
         } else {
             self.beside(&key).await
@@ -1208,12 +1400,20 @@ impl Gate {
                 self.0.site_file(location)
             })
             .await?;
-        let crawl_delay = allowed.crawl_delay.unwrap_or_default();
-        let start = self
-            .start(&key, own, before, reading.as_ref(), crawl_delay)
-            .await;
-        if let Some(wait) = start.and_then(|start| start.duration_since(run.clock().wall()).ok()) {
-            run.clock().sleep(wait).await;
+        if !replaying {
+            let crawl_delay = allowed.crawl_delay.unwrap_or_default();
+            let start = if own_document && own {
+                self.start_after_robots_txt(&key, reading.as_ref(), crawl_delay)
+                    .await
+            } else {
+                self.start(&key, own, before, reading.as_ref(), crawl_delay)
+                    .await
+            };
+            if let Some(wait) =
+                start.and_then(|start| start.duration_since(run.clock().wall()).ok())
+            {
+                run.clock().sleep(wait).await;
+            }
         }
         // Stamped before the request leaves, so their ways to the site take
         // no part in a gap here. A gap can still fall short of the delay by
@@ -1223,16 +1423,40 @@ impl Gate {
         Ok(permit)
     }
 
+    /// The post-robots.txt start for a request of `key` whose admission already
+    /// handled its own permit/rate (`OwnDocument` or another domain key whose
+    /// `beside` Permit spaced it), or when no Politeness is open.
+    async fn start_after_robots_txt(
+        &self,
+        key: &str,
+        read: Option<&Reading>,
+        crawl_delay: Duration,
+    ) -> Option<SystemTime> {
+        let hand_over = &self.0.of_run;
+        let spacing = hand_over.domain_delay.max(crawl_delay);
+        match read?
+            .start_after(
+                hand_over.politeness.as_ref(),
+                &hand_over.run.identity,
+                key,
+                spacing,
+            )
+            .await
+        {
+            AfterRobotsTxt::At(start) => Some(start),
+            AfterRobotsTxt::Kept => None,
+        }
+    }
+
     /// When a request of `key` admitted now starts, taken for every run
     /// sharing the domain at once, so that two handlers' requests never
-    /// read the same last start and go together (ADR 0086): after the
-    /// robots.txt it `read`, while the fetch of it is less than the delay
-    /// before, the delay between starts and the Crawl-delay after that
-    /// fetch's response arrived and after the last start
-    /// ([`Reading::start_after`]); else, on the attempt's own key, the
-    /// same after the last start; on another key, whose Permit its
-    /// domain's rule already spaced, the Crawl-delay after the start
-    /// `before` it.
+    /// read the same last start and go together (ADR 0086): on the attempt's
+    /// own key, paced by post-robots.txt spacing, delay, Crawl-delay,
+    /// adaptive delay and rate in one Politeness step (`start_paced`, #1621);
+    /// on another key, whose Permit its domain's rule already spaced, after
+    /// any fresh robots.txt fetch ([`Reading::start_after`]) or the
+    /// Crawl-delay after the start `before` it, advancing the send bucket
+    /// when rated.
     async fn start(
         &self,
         key: &str,
@@ -1243,33 +1467,57 @@ impl Gate {
     ) -> Option<SystemTime> {
         let hand_over = &self.0.of_run;
         let run = &hand_over.run.identity;
-        let spacing = hand_over.domain_delay.max(crawl_delay);
-        if let Some(read) = read
-            && let AfterRobotsTxt::At(start) = read
-                .start_after(hand_over.politeness.as_ref(), run, key, spacing)
-                .await
-        {
+        if own {
+            let Some(politeness) = hand_over.politeness.as_ref() else {
+                return self.start_after_robots_txt(key, read, crawl_delay).await;
+            };
+            let wall = run.clock().wall();
+            let crawl = (!crawl_delay.is_zero()).then_some(crawl_delay);
+            let robots_txt = read.map(|read| (read.location().as_str(), read.fetched()));
+            return goodfetch_frontier::start_paced(
+                politeness,
+                key,
+                wall,
+                crawl,
+                hand_over.pace,
+                robots_txt,
+            )
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(%error, run_id = %run.id(), "a handler's navigation start was not taken");
+            })
+            .ok()
+            .or_else(|| {
+                let spacing = hand_over.domain_delay.max(crawl_delay);
+                (!spacing.is_zero())
+                    .then(|| {
+                        read.and_then(Reading::fetched)
+                            .map(|fetched| fetched + spacing)
+                    })
+                    .flatten()
+            });
+        }
+        if let Some(start) = self.start_after_robots_txt(key, read, crawl_delay).await {
+            if hand_over.pace.is_rated()
+                && let Some(politeness) = hand_over.politeness.as_ref()
+                && let Err(error) =
+                    goodfetch_frontier::started_again(politeness, key, start, Some(hand_over.pace))
+                        .await
+            {
+                tracing::warn!(%error, run_id = %run.id(), "a handler's navigation start after robots.txt was not recorded");
+            }
             return Some(start);
         }
         // No run shares the domain, and no last start is known: the request
         // goes once its robots.txt's spacing passed.
         let politeness = hand_over.politeness.as_ref()?;
         let wall = run.clock().wall();
-        // The start its spacing runs from, when it takes its start at once.
-        let after = own.then(|| wall.checked_sub(spacing).unwrap_or(wall));
-        if let Some(after) = after {
-            return goodfetch_frontier::start_after(politeness, key, after, spacing)
-                .await
-                .inspect_err(|error| {
-                    tracing::warn!(%error, run_id = %run.id(), "a handler's navigation start was not taken");
-                })
-                .ok();
-        }
         let start = before
             .map(|before| before + crawl_delay)
             .filter(|start| *start > wall);
+        let pace = hand_over.pace.is_rated().then_some(hand_over.pace);
         if let Err(error) =
-            goodfetch_frontier::started_again(politeness, key, start.unwrap_or(wall)).await
+            goodfetch_frontier::started_again(politeness, key, start.unwrap_or(wall), pace).await
         {
             tracing::warn!(%error, run_id = %run.id(), "a handler's navigation start was not recorded");
         }
@@ -1323,7 +1571,7 @@ impl Gate {
             )
             .await?;
         if let (Some(at), Some(politeness)) = (reading.fetched(), &hand_over.politeness)
-            && let Err(error) = goodfetch_frontier::started_again(politeness, key, at).await
+            && let Err(error) = goodfetch_frontier::started_again(politeness, key, at, None).await
         {
             tracing::warn!(%error, run_id = %run.id(), "a robots.txt fetch's start was not recorded");
         }
@@ -1494,6 +1742,32 @@ impl HopGate for ChainGate {
                     Ok(())
                 }
             }
+        })
+    }
+
+    fn body_waiting(&self, bytes: u64) -> Option<PendingBytesGuard> {
+        self.hand_over.attempt_bytes.body_waiting(bytes)
+    }
+
+    fn body_fetched(&self, bytes: u64) -> Option<PendingBytesGuard> {
+        Some(self.hand_over.attempt_bytes.body_fetched(bytes))
+    }
+
+    fn release_fetch_admission(&self) {
+        self.hand_over.fetch_admission.give_back();
+    }
+
+    fn acquire_fetch_admission<'a>(&'a self, hop: &'a Hop) -> Gating<'a, ()> {
+        Box::pin(async move {
+            let _waiting = self.hand_over.lease.permit_wait(hop.url.as_str());
+            let permit = self
+                .hand_over
+                .run()
+                .governor
+                .share()
+                .admit(WorkKind::Http)
+                .await;
+            self.hand_over.fetch_admission.replace(permit);
         })
     }
 }

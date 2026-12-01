@@ -9,13 +9,13 @@
 use std::fmt;
 use std::time::Duration;
 
-use goodfetch_protocol::catalog::ErrorGroup;
-use goodfetch_protocol::connection::{HelloParams, ProductVersion, Surface};
+use goodfetch_protocol::catalog::{ErrorGroup, Product};
+use goodfetch_protocol::connection::{HELLO, HelloParams, ProductVersion, Surface};
 use goodfetch_protocol::jsonrpc::{
     ErrorData, ErrorObject, ErrorResponse, Notification, Request, RequestId, Response, Version,
 };
 use goodfetch_protocol::page::{PAGE_GOTO, PageOpened};
-use goodfetch_protocol::result_document::CaseCheck;
+use goodfetch_protocol::result_document::{CaseCheck, Evidence, OracleAnswer};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -94,6 +94,8 @@ pub(crate) struct Connection {
     started: Started,
     next_id: i64,
     exchanged: Vec<Value>,
+    /// What `hello` exchanged, saved once the opening finishes.
+    opening: Vec<Value>,
     /// Whether its `hello` named a surface that acts for a model.
     for_model: bool,
     /// The IDs a reply could not carry back since the suite last took them.
@@ -115,6 +117,7 @@ impl Connection {
             started,
             next_id: 1,
             exchanged: Vec::new(),
+            opening: Vec::new(),
             for_model: false,
             unanswered: Vec::new(),
             sides: Sides {
@@ -136,14 +139,31 @@ impl Connection {
         }
     }
 
-    /// Whether it acts for a model, as its `hello` said.
-    pub(crate) fn acts_for_model(&self) -> bool {
-        self.for_model
+    /// Sends `hello`, announcing `product` from `surface`, records whether
+    /// this Connection acts for a model, and returns the target's answer.
+    pub(crate) fn send_hello(&mut self, product: Product, surface: Surface) -> Result<Value, Gone> {
+        let params = HelloParams {
+            needs: Some(product),
+            ..self.hello_params(surface)
+        };
+        let params = serde_json::to_value(params).expect("invariant: `hello` serializes");
+        let id = self.request(HELLO, &params)?;
+        self.for_model = surface.acts_for_model();
+        Ok(self.first_answer(id)?.message)
     }
 
-    /// Marks it as acting for a model, or not, once its `hello` is sent.
-    pub(crate) fn set_for_model(&mut self, for_model: bool) {
-        self.for_model = for_model;
+    /// Adds `hosts` to `settings.egress.private_ranges` when this Connection
+    /// does not act for a model and `settings` did not list its own ranges.
+    pub(crate) fn allow_private_ranges(&self, settings: &mut Value, hosts: &[&String]) {
+        if self.for_model {
+            return;
+        }
+        if !settings["egress"].is_object() {
+            settings["egress"] = json!({});
+        }
+        if settings["egress"].get("private_ranges").is_none() {
+            settings["egress"]["private_ranges"] = json!(hosts);
+        }
     }
 
     /// The token of the Daemon reached, if any.
@@ -302,7 +322,7 @@ impl Connection {
     }
 
     /// Answers the engine's request `id` with `result`. A message with no ID
-    /// to answer takes no reply and fails the case ([`Self::take_unanswered`]),
+    /// to answer takes no reply and fails the case ([`Self::finish_case`]),
     /// which goes on over a Connection that is still fine.
     pub(crate) fn reply(&mut self, id: &Value, result: &Value) -> Result<(), Gone> {
         let Some(id) = self.id_of(id) else {
@@ -385,7 +405,7 @@ impl Connection {
 
     /// A failed check for each message the case just run had to answer and
     /// could not, for want of an ID.
-    pub(crate) fn take_unanswered(&mut self) -> Vec<CaseCheck> {
+    fn drain_unanswered(&mut self) -> Vec<CaseCheck> {
         std::mem::take(&mut self.unanswered)
             .into_iter()
             .map(|id| CaseCheck {
@@ -401,14 +421,47 @@ impl Connection {
         Ok(Self::new(self.started.another(target)?))
     }
 
-    /// Adds `messages`, exchanged on another Connection, to this one's.
-    pub(crate) fn keep(&mut self, messages: Vec<Value>) {
-        self.exchanged.extend(messages);
+    /// Saves the messages exchanged so far as the Connection's `hello`
+    /// opening, so a later `hello` case can open its evidence with them.
+    pub(crate) fn save_opening(&mut self) {
+        self.opening = std::mem::take(&mut self.exchanged);
     }
 
-    /// The messages exchanged since the last call, oldest first.
-    pub(crate) fn take_exchanged(&mut self) -> Vec<Value> {
-        std::mem::take(&mut self.exchanged)
+    /// Moves the messages and unanswered-ID records of `other` into this
+    /// Connection's evidence.
+    pub(crate) fn absorb(&mut self, other: &mut Self) {
+        self.exchanged.append(&mut other.exchanged);
+        self.unanswered.append(&mut other.unanswered);
+    }
+
+    /// Drains this Connection's unanswered-ID checks and exchanged messages
+    /// into a case's evidence, prepending the saved `hello` opening when
+    /// `include_opening` is true.
+    pub(crate) fn finish_case(
+        &mut self,
+        include_opening: bool,
+        oracle_answers: Vec<OracleAnswer>,
+    ) -> (Vec<CaseCheck>, Evidence) {
+        let unanswered = self.drain_unanswered();
+        let mut messages = std::mem::take(&mut self.exchanged);
+        if include_opening {
+            messages.splice(0..0, self.opening.iter().cloned());
+        }
+        (
+            unanswered,
+            Evidence {
+                messages,
+                oracle_answers,
+                ..Evidence::default()
+            },
+        )
+    }
+
+    /// Moves this Connection's unanswered-ID checks and exchanged messages
+    /// into `checks` and `messages`.
+    pub(crate) fn flush_into(&mut self, checks: &mut Vec<CaseCheck>, messages: &mut Vec<Value>) {
+        checks.extend(self.drain_unanswered());
+        messages.append(&mut self.exchanged);
     }
 
     /// Kills the target's process at once, as a crash would; false when

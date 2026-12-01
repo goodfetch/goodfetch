@@ -80,7 +80,7 @@ impl NetworkFixtures {
         facilitator_handle: Facilitator,
     ) -> Result<Self> {
         let host = reachable(site);
-        let zone = Arc::new(Zone::new(observations.hosts().keys(), host));
+        let zone = Arc::new(Zone::new(observations.host_names(), host));
         let mut proxies = vec![
             ForwardProxy::bind(host, Proxy::single("open", Access::Open)).await?,
             ForwardProxy::bind_tls(host, Proxy::single("open_tls", Access::Open), tls).await?,
@@ -268,12 +268,7 @@ async fn watch(
         let Ok(destination) = stream.local_addr() else {
             continue;
         };
-        observations.connection_record().accepted(
-            observations.stamp(),
-            "target",
-            source,
-            destination,
-        );
+        observations.record_accepted("target", source, destination);
         let stop = stop.clone();
         tracker.spawn(async move {
             tokio::select! {
@@ -300,12 +295,7 @@ async fn listen(udp: UdpSocket, observations: Arc<Observations>, stop: Cancellat
         let Ok((length, source)) = received else {
             continue;
         };
-        observations.connection_record().udp_datagram(
-            observations.stamp(),
-            source,
-            destination,
-            length,
-        );
+        observations.record_udp_datagram(source, destination, length);
     }
 }
 

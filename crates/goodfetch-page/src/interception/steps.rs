@@ -15,7 +15,7 @@ use goodfetch_clean_up_rules::matching::{self, Choices, ResourceKind, Verdict};
 use goodfetch_clean_up_rules::never_block::NeverBlock;
 use goodfetch_clean_up_rules::rules::FilterLists;
 use goodfetch_counted_work::{CountedWork, Row};
-use goodfetch_engine::egress::{self, Judgment, Policy, Refused, RequestKind};
+use goodfetch_engine::egress::{Gate, Judged, Policy, Refused, RequestKind};
 use goodfetch_engine::request_signing::{RequestSigner, SignedHeaders};
 use goodfetch_protocol::page::request::SecretHeader;
 use url::Url;
@@ -144,6 +144,23 @@ pub(crate) fn send_on(
     additions: Additions<'_>,
     fetch: bool,
 ) -> Result<Sent, Stopped> {
+    send_on_with(paused, policy, blocking, additions, fetch, false).map(|(sent, _)| sent)
+}
+
+/// As [`send_on`], also returning the [`Judged`] URL produced by step 3's
+/// egress check so a caller without an egress relay can check resolved
+/// addresses without parsing or judging the URL a second time (C5-5, #1895).
+///
+/// # Errors
+///
+/// The domain policy's refusal, or a block: the request goes no further.
+pub(crate) fn send_on_judged<'url, 'policy>(
+    paused: &Paused<'url>,
+    policy: &'policy Policy,
+    blocking: &Blocking,
+    additions: Additions<'_>,
+    fetch: bool,
+) -> Result<(Sent, Option<Judged<'url, 'policy>>), Stopped> {
     send_on_with(paused, policy, blocking, additions, fetch, false)
 }
 
@@ -157,29 +174,32 @@ pub(crate) fn send_on_replaying(
     additions: Additions<'_>,
     fetch: bool,
 ) -> Result<Sent, Stopped> {
-    send_on_with(paused, policy, blocking, additions, fetch, true)
+    send_on_with(paused, policy, blocking, additions, fetch, true).map(|(sent, _)| sent)
 }
 
-fn send_on_with(
-    paused: &Paused<'_>,
-    policy: &Policy,
+fn send_on_with<'url, 'policy>(
+    paused: &Paused<'url>,
+    policy: &'policy Policy,
     blocking: &Blocking,
     additions: Additions<'_>,
     fetch: bool,
     replaying: bool,
-) -> Result<Sent, Stopped> {
+) -> Result<(Sent, Option<Judged<'url, 'policy>>), Stopped> {
     // Step 3: the egress check and the domain policy (skipped while
     // replaying so private addresses recorded in the file are answered
     // without egress refusal or DNS lookup, ADR 0105).
-    if !replaying {
-        let request = egress::Request {
-            url: paused.url,
-            kind: paused.egress,
-        };
-        if let Judgment::Refused(refused) = egress::judge(&request, policy) {
-            return Err(Stopped::Refused(refused));
-        }
-    }
+    let judged = if replaying {
+        None
+    } else {
+        Some(
+            Gate::Session {
+                policy,
+                kind: paused.egress,
+            }
+            .judge(paused.url)
+            .map_err(Stopped::Refused)?,
+        )
+    };
     // Step 4: the never-block list, the Filter lists and
     // `browser.block_resources`.
     if blocking.lists.is_some() {
@@ -198,15 +218,18 @@ fn send_on_with(
     );
     match verdict {
         Verdict::StandIn { mime, body, .. } if !fetch => {
-            return Ok(Sent::StandIn(Fulfill {
-                id: paused.id.clone(),
-                status: 200,
-                headers: vec![Header {
-                    name: "Content-Type".to_owned(),
-                    value: mime,
-                }],
-                body,
-            }));
+            return Ok((
+                Sent::StandIn(Fulfill {
+                    id: paused.id.clone(),
+                    status: 200,
+                    headers: vec![Header {
+                        name: "Content-Type".to_owned(),
+                        value: mime,
+                    }],
+                    body,
+                }),
+                judged,
+            ));
         }
         verdict if !verdict.sends_on() => {
             return Err(Stopped::Blocked {
@@ -239,14 +262,17 @@ fn send_on_with(
         paused.overrides.headers.as_deref().map(ordered_entries)
     };
     // Step 8: the network.
-    Ok(Sent::Continue(ContinueRequest {
-        id: paused.id.clone(),
-        url: paused.overrides.url.clone(),
-        method: paused.overrides.method.clone(),
-        post_data: paused.overrides.post_data.clone(),
-        headers,
-        intercept_response: fetch,
-    }))
+    Ok((
+        Sent::Continue(ContinueRequest {
+            id: paused.id.clone(),
+            url: paused.overrides.url.clone(),
+            method: paused.overrides.method.clone(),
+            post_data: paused.overrides.post_data.clone(),
+            headers,
+            intercept_response: fetch,
+        }),
+        judged,
+    ))
 }
 
 /// The headers `paused` is sent on with, its overrides' or its own, plus

@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use goodfetch_protocol::result_document::OracleOutcome;
 use serde::Serialize;
 
-use crate::register::document;
+use crate::register::QualityRegister;
 
 use super::super::report::{Figure, Unit, cell_text, float, median, spread};
 use super::super::trials::{
@@ -190,19 +190,18 @@ fn right(trials: &[&CollieTrial]) -> Option<Tally> {
     })
 }
 
-/// The row's Today in TESTING.md's `register`.
+/// The row's Today in `ci/quality-register.toml` (`Today::NoRow` once the
+/// competitive ratio leaves the internal register under ADR 0140).
 fn today(register: &str) -> Today {
-    let Some(register) = document::Register::read(register) else {
+    let Ok(register) = QualityRegister::parse(register) else {
         return Today::NoRow;
     };
-    let rows = register.rows();
-    let Some(row) = rows.iter().find(|row| row.name() == RATIO_ROW) else {
+    let Some(row) = register.row(RATIO_ROW) else {
         return Today::NoRow;
     };
-    let text = row.cell("Today");
-    document::figure(text).map_or_else(
+    row.today.value.map_or_else(
         || Today::NoFigure {
-            text: text.to_owned(),
+            text: row.today.display(),
         },
         |today| Today::Figure { today },
     )

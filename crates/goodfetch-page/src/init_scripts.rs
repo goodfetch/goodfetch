@@ -204,6 +204,37 @@ impl InitScripts {
         });
     }
 
+    /// Removes every init script armed during the request from the page and
+    /// from every attached out-of-process iframe, returning `false` if any
+    /// removal command failed so release closes the page (ADR 0143; #2182).
+    pub(crate) async fn remove_for_release(&self) -> bool {
+        let earlier = std::mem::take(&mut lock(&self.shared.frames).live);
+        if earlier.is_empty() {
+            return true;
+        }
+        let leaving = self.begin();
+        let results = join_all(earlier.into_values().map(|live| self.try_removed(live))).await;
+        drop(leaving);
+        results.into_iter().all(std::convert::identity)
+    }
+
+    /// Removes the script `live` from the page and from every iframe that
+    /// holds it, returning `true` only if every removal command succeeded.
+    async fn try_removed(&self, live: Live) -> bool {
+        let mut ok = self
+            .shared
+            .cdp
+            .try_remove_init_script(live.script)
+            .await
+            .is_ok();
+        for (cdp, script) in live.held {
+            if cdp.try_remove_init_script(script).await.is_err() {
+                ok = false;
+            }
+        }
+        ok
+    }
+
     /// Adds the live scripts to the frame `cdp` reaches until it is `gone`,
     /// held before it runs.
     async fn attached(&self, cdp: CdpPage, gone: CancellationToken) {

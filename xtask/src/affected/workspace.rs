@@ -28,6 +28,10 @@ pub(crate) struct Workspace {
     /// projects look for them.
     pub(crate) visual_tests: Vec<RepoPath>,
     pub(crate) models: Vec<Model>,
+    /// Crates configured in `ci/miri.toml` (`[[module]] crate = "..."`).
+    pub(crate) miri_crates: BTreeSet<String>,
+    /// Crates configured in `ci/loom.toml` (`[[module]] crate = "..."`).
+    pub(crate) loom_crates: BTreeSet<String>,
     pub(crate) kennel: Kennel,
 }
 
@@ -114,6 +118,8 @@ pub(crate) fn read(cargo: &OsStr, root: &Path) -> Result<Workspace> {
     visual_tests.sort();
     let crates = crates(cargo, root)?;
     let kennel = kennel(cargo, root, &crates)?;
+    let miri_crates = manifest_crates(&root.join("ci/miri.toml"))?;
+    let loom_crates = manifest_crates(&root.join("ci/loom.toml"))?;
     Ok(Workspace {
         crates,
         packages,
@@ -131,8 +137,33 @@ pub(crate) fn read(cargo: &OsStr, root: &Path) -> Result<Workspace> {
                     .collect(),
             })
             .collect(),
+        miri_crates,
+        loom_crates,
         kennel,
     })
+}
+
+#[derive(Deserialize)]
+struct ModuleManifest {
+    #[serde(default)]
+    module: Vec<ModuleEntry>,
+}
+
+#[derive(Deserialize)]
+struct ModuleEntry {
+    #[serde(rename = "crate")]
+    krate: String,
+}
+
+fn manifest_crates(path: &Path) -> Result<BTreeSet<String>> {
+    if !path.is_file() {
+        return Ok(BTreeSet::new());
+    }
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let parsed: ModuleManifest =
+        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    Ok(parsed.module.into_iter().map(|entry| entry.krate).collect())
 }
 
 /// What the Kennel's workspace takes from `crates`, the root's, read from

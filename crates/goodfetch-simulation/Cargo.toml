@@ -23,6 +23,7 @@ goodfetch-workspace-hack.workspace = true
 goodfetch-test-support.workspace = true
 proptest.workspace = true
 proptest-state-machine.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 tracing.workspace = true
 

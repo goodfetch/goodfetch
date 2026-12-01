@@ -226,7 +226,7 @@ fn crawled(env: &TestEnv, metrics: Metrics, blocking: BlockingPolicy) -> Handled
                     if handled.after.len() == 2 {
                         send(
                             &mut writer,
-                            &json!({ "jsonrpc": "2.0", "id": handle, "result": { "records": [] } }),
+                            &json!({ "jsonrpc": "2.0", "id": handle, "result": {} }),
                         )
                         .await;
                     }

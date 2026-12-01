@@ -47,6 +47,7 @@ fn starting() -> Contribution {
     Contribution::new("test-start").with_handler(Handler::new(
         &START,
         |params: Value, context: CallContext| async move {
+            let detached = params["detached"] == json!(true);
             let started = context
                 .runs()
                 .start(Start {
@@ -64,14 +65,42 @@ fn starting() -> Contribution {
                     checkpoint_interval: None,
                     timeout: None,
                     settings: None,
-                    detached: params["detached"] == json!(true),
+                    detached,
                 })
                 .await
                 .unwrap();
-            let Started::New(run) = started else {
-                panic!("the Run began before");
-            };
-            Ok::<Value, CallError>(json!({ "run_id": run.identity.id().to_string() }))
+            match started {
+                Started::New(run) => Ok::<Value, CallError>(json!({
+                    "run_id": run.identity.id().to_string(),
+                    "started_as": "new",
+                })),
+                Started::Interrupted(run_id) => {
+                    let resumed = context
+                        .runs()
+                        .resume(crate::runs::Resume {
+                            run_id,
+                            checkpoint: None,
+                            checkpoint_interval: None,
+                            timeout: None,
+                            settings: None,
+                            retry_failed: false,
+                            redeclared: true,
+                            detached,
+                            accept_plugin_change: Vec::new(),
+                            accepted_by: None,
+                        })
+                        .await
+                        .unwrap();
+                    let crate::runs::Resumed::New { run, .. } = resumed else {
+                        panic!("expected resumed Run");
+                    };
+                    Ok(json!({
+                        "run_id": run.identity.id().to_string(),
+                        "started_as": "resumed",
+                    }))
+                }
+                Started::Ended(_) => panic!("the Run already ended"),
+            }
         },
     ))
 }
@@ -442,6 +471,74 @@ fn a_detached_run_on_the_daemon_outlives_the_connection_that_started_it() {
     assert_eq!(
         (live, kept, index_row(&env, "left")["lifecycle"].clone()),
         (json!(1), json!("finished"), json!("stopped"))
+    );
+}
+
+/// A detached start that resumes an interrupted Run on the Daemon leaves
+/// the resumed Run belonging to no Connection, so closing the SDK
+/// Connection that resumed it leaves it running (ADRs 0078 and 0102).
+///
+/// Covers: story:3-174
+#[test]
+fn a_detached_start_resuming_an_interrupted_run_on_the_daemon_outlives_its_connection() {
+    let env = TestEnv::new();
+
+    let (_, (started_as, live, finished)) = daemon(
+        &engine_with(Product::Collie, Some(starting())),
+        &env,
+        the_pick(),
+        |dialer| async move {
+            let mut first = opened(&dialer, sdk_hello()).await;
+            call(
+                &mut first,
+                1,
+                "test.start",
+                json!({ "run_id": "resumed-detached", "detached": true }),
+            )
+            .await;
+            call(
+                &mut first,
+                2,
+                "run.pause",
+                json!({ "run_id": "resumed-detached" }),
+            )
+            .await;
+            first.close().await;
+            while first.next().await.is_some() {}
+
+            let mut second = opened(&dialer, sdk_hello()).await;
+            let resumed = call(
+                &mut second,
+                1,
+                "test.start",
+                json!({ "run_id": "resumed-detached", "detached": true }),
+            )
+            .await;
+            second.close().await;
+            while second.next().await.is_some() {}
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+
+            let mut checker = opened(&dialer, cli_hello()).await;
+            let status = call(&mut checker, 1, "daemon.status", json!({})).await;
+            let finished = call(
+                &mut checker,
+                2,
+                "run.finish",
+                json!({ "run_id": "resumed-detached" }),
+            )
+            .await;
+            checker.close().await;
+            (
+                resumed["result"]["started_as"].clone(),
+                status["result"]["live_runs"].clone(),
+                finished["result"]["lifecycle"].clone(),
+            )
+        },
+    );
+
+    assert_eq!(
+        (started_as, live, finished),
+        (json!("resumed"), json!(1), json!("finished"))
     );
 }
 

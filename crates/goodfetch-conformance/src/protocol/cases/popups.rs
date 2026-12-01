@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use goodfetch_protocol::connection::{CANCEL, CLOSED};
+use goodfetch_protocol::connection::CLOSED;
 use goodfetch_protocol::events::{CREDIT, EVENTS_SUBSCRIBE};
 use goodfetch_protocol::page::events as page_events;
 use goodfetch_protocol::page::events::PAGE_ON;
@@ -20,7 +20,7 @@ use goodfetch_protocol::page::{LOCATOR_CLICK, PAGE_GOTO};
 use serde_json::{Value, json};
 
 use super::exchange::Exchange;
-use super::{Checks, Site, finish_run, new_page, start_run};
+use super::{Checks, Site, new_page, start_run};
 use crate::protocol::connection::{Connection, Gone, code_of};
 
 /// How long a listener armed late is watched for a popup it must not get.
@@ -60,11 +60,13 @@ impl Case {
 /// it; one armed after it opened does not, and `session.pages` lists it.
 fn armed_before(connection: &mut Connection, site: &Site, checks: &mut Checks) -> Result<(), Gone> {
     let run_id = "conformance-popups";
+    let popup_url = site.access_url("/popup");
     checks.check(
         "the Proving ground serves the access family",
-        site.access_origin.is_some(),
+        popup_url.is_some(),
     );
-    let (Some(origin), Some(catalog)) = (site.access_origin.clone(), site.page_url.clone()) else {
+    let (Some(popup_url), Some(catalog)) = (popup_url, site.catalog_url().map(ToOwned::to_owned))
+    else {
         return Ok(());
     };
     start_run(connection, site, run_id, &json!({}), checks)?;
@@ -77,7 +79,7 @@ fn armed_before(connection: &mut Connection, site: &Site, checks: &mut Checks) -
     let mut exchange = Exchange::new(connection).with_events(subscription);
     let went = exchange.call(
         PAGE_GOTO.name,
-        &json!({ "page_id": page, "url": format!("{origin}/popup") }),
+        &json!({ "page_id": page, "url": popup_url }),
     )?;
     checks.check(
         "the popup page loads",
@@ -86,7 +88,7 @@ fn armed_before(connection: &mut Connection, site: &Site, checks: &mut Checks) -
     let listening = exchange.listen(PAGE_ON.name, &json!({ "page_id": page, "event": "popup" }))?;
     // This listener, and the two below, end with the Run: the case claims
     // nothing of their ends.
-    exchange.connection.request(
+    exchange.request(
         SESSION_ON.name,
         &json!({ "session_id": session, "event": "page" }),
     )?;
@@ -107,9 +109,7 @@ fn armed_before(connection: &mut Connection, site: &Site, checks: &mut Checks) -
     );
 
     // A listener armed once the popup opened gets none.
-    exchange
-        .connection
-        .notify(CANCEL, &json!({ "id": listening }))?;
+    exchange.cancel(listening)?;
     exchange.answer(listening)?;
     let popups_before = exchange.count(PAGE_POPUP.name);
     exchange.listen(PAGE_ON.name, &json!({ "page_id": page, "event": "popup" }))?;
@@ -127,14 +127,12 @@ fn armed_before(connection: &mut Connection, site: &Site, checks: &mut Checks) -
     drive_and_close(
         &mut exchange,
         [&page, &popup_page, &session],
-        &origin,
+        &popup_url,
         &catalog,
         checks,
     )?;
-    exchange
-        .connection
-        .notify(CANCEL, &json!({ "id": subscription }))?;
-    finish_run(exchange.connection, run_id)
+    exchange.cancel(subscription)?;
+    exchange.finish_run(run_id)
 }
 
 /// Drives the popup of `page` in `session` as any page, then closes it
@@ -142,7 +140,7 @@ fn armed_before(connection: &mut Connection, site: &Site, checks: &mut Checks) -
 fn drive_and_close(
     exchange: &mut Exchange<'_>,
     [page, popup_page, session]: [&Value; 3],
-    origin: &str,
+    popup_url: &str,
     catalog: &str,
     checks: &mut Checks,
 ) -> Result<(), Gone> {
@@ -166,7 +164,7 @@ fn drive_and_close(
     let after = exchange.call(SESSION_PAGES.name, &json!({ "session_id": session }))?;
     let later = exchange.call(
         PAGE_GOTO.name,
-        &json!({ "page_id": popup_page, "url": format!("{origin}/popup") }),
+        &json!({ "page_id": popup_page, "url": popup_url }),
     )?;
     checks.check(
         "`page.close` closes the popup, which emits `close`, and closing it again changes nothing",

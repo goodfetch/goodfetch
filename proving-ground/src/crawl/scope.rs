@@ -34,6 +34,9 @@
 //!   script fills `n` MiB (1 to 1024, else 64) of a buffer it keeps, so the
 //!   page's memory, and its browser's, grows by that much: the Resource
 //!   governor's cases read it (ADR 0040).
+//! - `not-scope.test/suffix`, linked from nowhere, is an article on a host
+//!   that shares the suffix `scope.test` without being a subdomain of it, so
+//!   domain-erasure cases prove label-boundary isolation (ADR 0046).
 //!
 //! Every other page is an article with its ID; any other path is `404`.
 //! No task names the family: the engine's scope cases read it.
@@ -50,11 +53,12 @@ pub(super) const FAMILY: &str = "scope";
 pub(super) const HOST: &str = "scope.test";
 
 /// Every host name of the family.
-pub(super) const HOSTS: [&str; 5] = [
+pub(super) const HOSTS: [&str; 6] = [
     HOST,
     "www.scope.test",
     "shop.scope.test",
     "scope-sister.test",
+    "not-scope.test",
     "elsewhere.test",
 ];
 
@@ -63,6 +67,9 @@ const FAMILY_PLACE: u64 = 33;
 
 /// The generator place of the cached page's title, after the pages'.
 const CACHED_PLACE: u64 = 7;
+
+/// The generator place of the unlinked suffix-sharing host's title.
+const SUFFIX_PLACE: u64 = 8;
 
 /// Each page but the index: its scheme, host and path, and its ID.
 const PAGES: [(&str, &str, &str, &str); 6] = [
@@ -107,6 +114,10 @@ pub(super) fn respond(visit: &Visit<'_>) -> Page {
             let title = name(visit.seed, &[FAMILY_PLACE, CACHED_PLACE]);
             Page::ok(article("S-CACHED", &title, &[]))
                 .header("cache-control", "max-age=3600".to_owned())
+        }
+        ("not-scope.test", "/suffix") => {
+            let title = name(visit.seed, &[FAMILY_PLACE, SUFFIX_PLACE]);
+            Page::ok(article("S-SUFFIX", &title, &[]))
         }
         (host, path) => PAGES
             .iter()

@@ -476,3 +476,418 @@ fn moving_the_bases_tree_removes_what_an_earlier_build_left_in_it() {
     assert_eq!(again.code, 0, "{}", again.stderr);
     assert!(!left.exists());
 }
+
+#[cfg(unix)]
+fn walkback_cargo(workspace: &Workspace) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use crate::perf::{bench_summary, metric};
+
+    let real = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let summary_base = |val: u64| {
+        bench_summary(
+            "crates/foxhound/goodfetch-frontier",
+            "instructions::frontier::push",
+            None,
+            &[metric("Ir", None, Some(val))],
+        )
+    };
+    let summary_head = |old: u64, new: u64| {
+        bench_summary(
+            "crates/foxhound/goodfetch-frontier",
+            "instructions::frontier::push",
+            None,
+            &[metric("Ir", Some(old), Some(new))],
+        )
+    };
+    let folder = workspace.path().join("stand-in");
+    std::fs::create_dir_all(&folder).unwrap();
+    for val in [1000, 1030] {
+        std::fs::write(
+            folder.join(format!("base-{val}.jsonl")),
+            format!("{}\n", summary_base(val)),
+        )
+        .unwrap();
+        std::fs::write(
+            folder.join(format!("head-{val}-1061.jsonl")),
+            format!("{}\n", summary_head(val, 1061)),
+        )
+        .unwrap();
+    }
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = fetch ]; then exit 0; fi
+if [ "$1" != bench ]; then exec "{real}" "$@"; fi
+case "$*" in
+  *--no-run*) exit 0 ;;
+  *--save-baseline=*)
+    cost=$(sed -n 's/.*COST=\([0-9]*\).*/\1/p' crates/foxhound/goodfetch-frontier/src/lib.rs)
+    echo "$cost" > "{folder}/measured-base-cost"
+    cat "{folder}/base-$cost.jsonl"
+    ;;
+  *--baseline=*)
+    base_cost=$(cat "{folder}/measured-base-cost")
+    cat "{folder}/head-$base_cost-1061.jsonl"
+    ;;
+esac
+"#,
+        folder = folder.display()
+    );
+    let cargo = folder.join("cargo");
+    std::fs::write(&cargo, script).unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    cargo
+}
+
+#[cfg(unix)]
+fn reference_cache_cargo(workspace: &Workspace) -> (std::path::PathBuf, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use crate::perf::{bench_summary, metric};
+
+    let real = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let folder = workspace.path().join("stand-in");
+    std::fs::create_dir_all(&folder).unwrap();
+    let ref_log = folder.join("ref-bench.log");
+    let base_summary = bench_summary(
+        "crates/foxhound/goodfetch-frontier",
+        "instructions::frontier::push",
+        None,
+        &[metric("Ir", None, Some(1000))],
+    );
+    let head_summary = bench_summary(
+        "crates/foxhound/goodfetch-frontier",
+        "instructions::frontier::push",
+        None,
+        &[metric("Ir", Some(1000), Some(1000))],
+    );
+    std::fs::write(folder.join("base.jsonl"), format!("{base_summary}\n")).unwrap();
+    std::fs::write(folder.join("head.jsonl"), format!("{head_summary}\n")).unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = fetch ]; then exit 0; fi
+if [ "$1" != bench ]; then exec "{real}" "$@"; fi
+case "$CARGO_TARGET_DIR" in
+  */perf-reference) echo "$*" >> "{ref_log}" ;;
+esac
+case "$*" in
+  *--no-run*) exit 0 ;;
+  *--baseline=*) cat "{folder}/head.jsonl" ;;
+  *) cat "{folder}/base.jsonl" ;;
+esac
+"#,
+        folder = folder.display(),
+        ref_log = ref_log.display(),
+    );
+    let cargo = folder.join("cargo");
+    std::fs::write(&cargo, script).unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (cargo, ref_log)
+}
+
+/// Synthetic Git repository proof for Spec #4141 / #4161:
+/// Two sequential `+3%` regressions separated by a `quick` merge (no `perf`
+/// record) would each stay under `+5%` against their immediate parent, but
+/// `perf.base` walks back to the last green full/T3 commit (`c0`) so `xtask
+/// perf build --records` + `xtask perf run` compares `c2` (`1061`, `+6.1%`)
+/// directly against `c0` (`1000`) and reports the cumulative regression!
+#[cfg(unix)]
+#[test]
+fn perf_base_walkback_catches_two_sequential_three_percent_regressions_across_quick_merge() {
+    let workspace = Workspace::from_fixture("empty");
+    crate_with_bench(&workspace, "instructions");
+    workspace.write(
+        "crates/foxhound/goodfetch-frontier/src/lib.rs",
+        b"// COST=1000\n",
+    );
+    let c0 = workspace.commit_all();
+    workspace.write(
+        "crates/foxhound/goodfetch-frontier/src/lib.rs",
+        b"// COST=1030\n",
+    );
+    let c1 = workspace.commit_all();
+    workspace.write(
+        "crates/foxhound/goodfetch-frontier/src/lib.rs",
+        b"// COST=1061\n",
+    );
+    let _c2 = workspace.commit_all();
+
+    let records = workspace.path().join("gate-records");
+    std::fs::create_dir_all(&records).unwrap();
+    // An unsigned `.tsv` record must be ignored per ADR 0135's HMAC-SHA256
+    // signed-record invariant: `perf.base` must NOT walk back to `c0`.
+    std::fs::write(
+        records.join(format!("{c0}.tsv")),
+        format!("base\t{c0}\nhost\ttest\nperf\tpass\t{c0}\ttree\t1\tmerge\n"),
+    )
+    .unwrap();
+
+    let cargo = walkback_cargo(&workspace);
+    let unsigned_built = workspace.xtask_with_env(
+        &[
+            "perf",
+            "build",
+            "--base",
+            &c1,
+            "--bench-targets",
+            "goodfetch-frontier/instructions",
+            "--records",
+            records.to_str().unwrap(),
+        ],
+        &[("CARGO", cargo.as_os_str())],
+    );
+    assert_eq!(unsigned_built.code, 0, "{}", unsigned_built.stderr);
+    let unsigned_plan: Value =
+        serde_json::from_str(&workspace.read_text("target/perf/plan.json")).unwrap();
+    assert_eq!(
+        unsigned_plan["base"], c1,
+        "unsigned gate record must be ignored and never walk back perf.base"
+    );
+
+    // Now write properly HMAC-SHA256 signed records using the host's gate key.
+    crate::gate::write_signed_record(
+        &workspace,
+        &records,
+        &c0,
+        &[
+            &format!("base\t{c0}"),
+            "host\ttest",
+            &format!("perf\tpass\t{c0}\ttree\t1\tmerge"),
+        ],
+    );
+    crate::gate::write_signed_record(
+        &workspace,
+        &records,
+        &c1,
+        &[
+            &format!("base\t{c0}"),
+            "host\ttest",
+            &format!("lint\tpass\t{c1}\ttree\t2\tmerge"),
+        ],
+    );
+
+    let built = workspace.xtask_with_env(
+        &[
+            "perf",
+            "build",
+            "--base",
+            &c1,
+            "--bench-targets",
+            "goodfetch-frontier/instructions",
+            "--records",
+            records.to_str().unwrap(),
+        ],
+        &[("CARGO", cargo.as_os_str())],
+    );
+    assert_eq!(built.code, 0, "{}", built.stderr);
+
+    let plan: Value = serde_json::from_str(&workspace.read_text("target/perf/plan.json")).unwrap();
+    assert_eq!(plan["base"], c0, "perf.base walkback must resolve c1 -> c0");
+
+    let run = workspace.xtask_with_env(&["perf", "run"], &[("CARGO", cargo.as_os_str())]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(
+        run.stdout.contains("+6.10%") || run.stdout.contains("+6.1%"),
+        "expected cumulative +6.1% regression over walked-back c0:\n{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout.contains("over"),
+        "expected threshold trip over walked-back c0:\n{}",
+        run.stdout
+    );
+}
+
+/// Host-fingerprinted local drift-reference cache proof (amended ADR 0071, #4161):
+/// 1. First build+run measures the pinned reference and writes the host-local JSON cache.
+/// 2. Second build+run with the exact same `(cpu_model, kernel, rustc_version, ci_image_digest)`
+///    reuses the cached reference with ZERO reference `cargo bench` invocations.
+/// 3. Third build+run with a changed fingerprint field automatically invalidates and re-measures.
+#[cfg(unix)]
+#[test]
+fn drift_reference_cache_reuses_on_identical_fingerprint_and_invalidates_on_change() {
+    let workspace = Workspace::from_fixture("empty");
+    crate_with_bench(&workspace, "instructions");
+    let c0 = workspace.commit_all();
+    workspace.write(
+        "ci/perf-reference.toml",
+        format!("revision = \"{c0}\"\n").as_bytes(),
+    );
+    let _c1 = workspace.commit_all();
+
+    let (cargo, ref_log) = reference_cache_cargo(&workspace);
+    let cache_file = workspace.path().join("local-cache/ref.json");
+    let fp1 = r#"{"cpu_model":"AMD EPYC 7763","kernel":"Linux 6.8.0","rustc_version":"rustc 1.99.0","ci_image_digest":"goodfetch-ci:aaaa1111bbbb2222"}"#;
+    let fp2 = r#"{"cpu_model":"AMD EPYC 7763","kernel":"Linux 6.8.0","rustc_version":"rustc 1.99.1","ci_image_digest":"goodfetch-ci:aaaa1111bbbb2222"}"#;
+
+    let run_cycle = |fp: &str| {
+        let built = workspace.xtask_with_env(
+            &[
+                "perf",
+                "build",
+                "--base",
+                &c0,
+                "--bench-targets",
+                "goodfetch-frontier/instructions",
+                "--reference-cache",
+                cache_file.to_str().unwrap(),
+                "--host-fingerprint",
+                fp,
+            ],
+            &[("CARGO", cargo.as_os_str())],
+        );
+        assert_eq!(built.code, 0, "{}", built.stderr);
+        let ran = workspace.xtask_with_env(
+            &[
+                "perf",
+                "run",
+                "--reference-cache",
+                cache_file.to_str().unwrap(),
+                "--host-fingerprint",
+                fp,
+            ],
+            &[("CARGO", cargo.as_os_str())],
+        );
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        built
+    };
+
+    let _ = run_cycle(fp1);
+    assert!(cache_file.is_file(), "cache JSON must be created locally");
+    let cold_calls = std::fs::read_to_string(&ref_log).unwrap().lines().count();
+    assert!(
+        cold_calls >= 2,
+        "cold run must build and run reference: {cold_calls}"
+    );
+
+    let warm_build = run_cycle(fp1);
+    assert!(
+        warm_build.stderr.contains("reusing host-local cache"),
+        "{}",
+        warm_build.stderr
+    );
+    let warm_calls = std::fs::read_to_string(&ref_log).unwrap().lines().count();
+    assert_eq!(
+        warm_calls, cold_calls,
+        "identical fingerprint must reuse cache"
+    );
+
+    let changed_build = run_cycle(fp2);
+    assert!(
+        changed_build.stderr.contains("host fingerprint mismatch"),
+        "{}",
+        changed_build.stderr
+    );
+    let invalidated_calls = std::fs::read_to_string(&ref_log).unwrap().lines().count();
+    assert!(
+        invalidated_calls > warm_calls,
+        "changed fingerprint must invalidate cache"
+    );
+}
+
+/// Verifies that the host-local drift-reference cache:
+/// 1. Records targets absent at `ref_commit` so a post-reference bench target
+///    on HEAD hits the cache on subsequent runs instead of perpetually missing.
+/// 2. Returns an explicit cache-invalidation error during `xtask perf run` if
+///    the cache disappears after a cached `xtask perf build` skipped checkout.
+#[cfg(unix)]
+#[test]
+fn drift_reference_cache_tracks_absent_targets_and_errors_on_mid_run_eviction() {
+    let workspace = Workspace::from_fixture("empty");
+    crate_with_bench(&workspace, "instructions");
+    let c0 = workspace.commit_all();
+    workspace.write(
+        "ci/perf-reference.toml",
+        format!("revision = \"{c0}\"\n").as_bytes(),
+    );
+    workspace.write(
+        "crates/foxhound/goodfetch-frontier/benches/post_ref_only.rs",
+        b"fn main() {}\n",
+    );
+    let _c1 = workspace.commit_all();
+
+    let (cargo, ref_log) = reference_cache_cargo(&workspace);
+    let cache_file = workspace.path().join("local-cache/ref.json");
+    let fp = r#"{"cpu_model":"AMD EPYC 7763","kernel":"Linux 6.8.0","rustc_version":"rustc 1.99.0","ci_image_digest":"goodfetch-ci:aaaa1111bbbb2222"}"#;
+    let targets = "goodfetch-frontier/instructions goodfetch-frontier/post_ref_only";
+
+    // Cold run: `post_ref_only` does not exist at `c0` and is recorded as absent.
+    let cold_build = workspace.xtask_with_env(
+        &[
+            "perf",
+            "build",
+            "--base",
+            &c0,
+            "--bench-targets",
+            targets,
+            "--reference-cache",
+            cache_file.to_str().unwrap(),
+            "--host-fingerprint",
+            fp,
+        ],
+        &[("CARGO", cargo.as_os_str())],
+    );
+    assert_eq!(cold_build.code, 0, "{}", cold_build.stderr);
+    let cold_run = workspace.xtask_with_env(
+        &[
+            "perf",
+            "run",
+            "--reference-cache",
+            cache_file.to_str().unwrap(),
+            "--host-fingerprint",
+            fp,
+        ],
+        &[("CARGO", cargo.as_os_str())],
+    );
+    assert_eq!(cold_run.code, 0, "{}", cold_run.stderr);
+    let cold_calls = std::fs::read_to_string(&ref_log).unwrap().lines().count();
+
+    // Warm run with the same post-reference target must hit cache with zero reference calls.
+    let warm_build = workspace.xtask_with_env(
+        &[
+            "perf",
+            "build",
+            "--base",
+            &c0,
+            "--bench-targets",
+            targets,
+            "--reference-cache",
+            cache_file.to_str().unwrap(),
+            "--host-fingerprint",
+            fp,
+        ],
+        &[("CARGO", cargo.as_os_str())],
+    );
+    assert_eq!(warm_build.code, 0, "{}", warm_build.stderr);
+    assert!(
+        warm_build.stderr.contains("reusing host-local cache"),
+        "{}",
+        warm_build.stderr
+    );
+    assert_eq!(
+        std::fs::read_to_string(&ref_log).unwrap().lines().count(),
+        cold_calls,
+        "post-reference absent target must not trigger a cache miss"
+    );
+
+    // If the cache disappears between a cached `perf build` and `perf run`,
+    // `perf run` must fail with an explicit invalidation error.
+    std::fs::remove_file(&cache_file).unwrap();
+    let evicted_run = workspace.xtask_with_env(
+        &[
+            "perf",
+            "run",
+            "--reference-cache",
+            cache_file.to_str().unwrap(),
+            "--host-fingerprint",
+            fp,
+        ],
+        &[("CARGO", cargo.as_os_str())],
+    );
+    assert_ne!(evicted_run.code, 0, "mid-run cache eviction must fail");
+    assert!(
+        evicted_run.stderr.contains("cache invalidated"),
+        "expected explicit cache-invalidation error:\n{}",
+        evicted_run.stderr
+    );
+}

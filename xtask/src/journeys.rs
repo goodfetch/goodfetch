@@ -48,6 +48,9 @@
 //! runners' filters for chosen variants (see [`select`]). `report` prints
 //! each variant's outcome on `main`'s latest Release run, and an owner
 //! test's "Journeys to try" (see [`report`]).
+//!
+//! Size: one concern — the Journey catalog CLI, validation rules, and task-list
+//! checks; selection, listings, report, and variant matching live in submodules.
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
@@ -184,19 +187,28 @@ pub(crate) struct Select {
     /// A Journey's ID, such as `J-001`.
     #[arg(long = "id", value_parser = parse_id)]
     ids: Vec<JourneyId>,
-    /// A surface of ADR 0063, or `foxhound-cli`.
-    #[arg(long = "surface", value_parser = parse_surface)]
+    /// A surface of ADR 0063, `foxhound-cli`, or an aligned test-slice alias
+    /// (`sdk-ts`, `sdk-py`, `mcp`).
+    #[arg(long = "surface", value_parser = parse_surface_or_alias)]
     surfaces: Vec<String>,
     /// The milestone a variant is due at, `M1` to `M4`.
     #[arg(long = "milestone", value_parser = parse_milestone)]
     milestones: Vec<Milestone>,
     /// The number of the ADR 0037 area whose spec owns the Journey.
-    #[arg(long = "area")]
+    #[arg(long = "area", visible_alias = "module")]
     areas: Vec<u8>,
     /// The Product whose executable a variant drives, `collie` or
     /// `foxhound`: its Journey's, and Foxhound for `foxhound-cli`.
     #[arg(long = "product", value_parser = parse_product)]
     products: Vec<Product>,
+    /// A single Journey ID (`J-001`) or variant ID (`J-001@cli`), aligned with
+    /// `just test-slice --test`.
+    #[arg(long = "test")]
+    test: Option<String>,
+    /// Select only Smoke journeys (`smoke = true` in the Journey catalog;
+    /// spec `#4187`, `#4209`).
+    #[arg(long)]
+    smoke: bool,
     /// A variant to leave out, `J-NNN@<surface>`, of an active Journey.
     #[arg(long = "exclude")]
     excluded: Vec<VariantId>,
@@ -214,22 +226,51 @@ fn parse_id(text: &str) -> Result<JourneyId, String> {
     JourneyId::try_from(text.to_owned()).map_err(|error| error.to_string())
 }
 
-fn parse_surface(text: &str) -> Result<String, String> {
-    if variants::is_surface(text) {
+fn parse_surface_or_alias(text: &str) -> Result<String, String> {
+    if matches!(text, "sdk-ts" | "sdk-py" | "mcp") || variants::is_surface(text) {
         Ok(text.to_owned())
     } else {
         Err(format!(
-            "`{text}` is no surface of ADR 0063, nor `foxhound-cli`"
+            "`{text}` is no surface of ADR 0063, nor `foxhound-cli`, `sdk-ts`, `sdk-py`, or `mcp`"
         ))
     }
 }
 
-fn parse_product(text: &str) -> Result<Product, String> {
+/// Resolves runner filters for active Journey variants matching the given
+/// criteria, shared by `xtask test-slice --milestone` (#4208).
+pub(crate) fn select_filters(
+    root: &Path,
+    products: &[Product],
+    surfaces: &[String],
+    milestones: &[Milestone],
+    areas: &[u8],
+) -> Result<Vec<(crate::runners::Runner, String)>> {
+    let journeys = working_journeys(root)?;
+    let choice = select::Choice {
+        ids: Vec::new(),
+        surfaces: select::expand_surface_aliases(surfaces),
+        milestones: milestones.to_vec(),
+        areas: areas.to_vec(),
+        products: products.to_vec(),
+        excluded: Vec::new(),
+        smoke_only: false,
+    };
+    let active: Vec<variants::Variant<'_>> = journeys
+        .iter()
+        .filter(|journey| journey.status == Status::Active)
+        .flat_map(variants::of)
+        .collect();
+    let chosen = select::chosen(active, &choice);
+    let (filters, _) = select::filters(&chosen);
+    Ok(filters)
+}
+
+pub(crate) fn parse_product(text: &str) -> Result<Product, String> {
     Product::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(text))
         .map_err(|_| format!("`{text}` is not collie or foxhound"))
 }
 
-fn parse_milestone(text: &str) -> Result<Milestone, String> {
+pub(crate) fn parse_milestone(text: &str) -> Result<Milestone, String> {
     Milestone::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(text))
         .map_err(|_| format!("`{text}` is not M1, M2, M3 or M4"))
 }
@@ -823,13 +864,26 @@ fn select_command(arguments: &Select, environment: &Environment) -> Result<ExitC
         Some(tag) => tagged_journeys(&environment.root, tag)?,
         None => working_journeys(&environment.root)?,
     };
+    let mut ids = arguments.ids.clone();
+    let mut surfaces = select::expand_surface_aliases(&arguments.surfaces);
+    if let Some(test) = &arguments.test {
+        if let Some((raw_id, raw_surface)) = test.split_once('@') {
+            ids.push(parse_id(raw_id).map_err(|error| anyhow::anyhow!(error))?);
+            let parsed_surface =
+                parse_surface_or_alias(raw_surface).map_err(|error| anyhow::anyhow!(error))?;
+            surfaces.extend(select::expand_surface_aliases(&[parsed_surface]));
+        } else {
+            ids.push(parse_id(test).map_err(|error| anyhow::anyhow!(error))?);
+        }
+    }
     let choice = select::Choice {
-        ids: arguments.ids.clone(),
-        surfaces: arguments.surfaces.clone(),
+        ids,
+        surfaces,
         milestones: arguments.milestones.clone(),
         areas: arguments.areas.clone(),
         products: arguments.products.clone(),
         excluded: arguments.excluded.clone(),
+        smoke_only: arguments.smoke,
     };
     let active: Vec<variants::Variant<'_>> = journeys
         .iter()
@@ -842,7 +896,7 @@ fn select_command(arguments: &Select, environment: &Environment) -> Result<ExitC
         ));
         return Ok(ExitCode::from(1));
     }
-    let chosen = select::chosen(active, &choice);
+    let mut chosen = select::chosen(active, &choice);
     if chosen.is_empty() {
         output::error("error: no variant of an active Journey matches the flags");
         return Ok(ExitCode::from(1));
@@ -862,6 +916,12 @@ fn select_command(arguments: &Select, environment: &Environment) -> Result<ExitC
         if untested.len() == chosen.len() {
             output::error("error: no chosen variant has a test, so nothing would run");
             return Ok(ExitCode::from(1));
+        }
+        // In `--smoke` mode, emit filters only for currently-implemented
+        // variants so M2/M3 variants expand automatically as their tests land
+        // without invoking runners with empty tag/marker filters.
+        if arguments.smoke {
+            chosen.retain(|variant| carried.contains_key(&variant.id()));
         }
     }
     let (filters, unrun) = select::filters(&chosen);

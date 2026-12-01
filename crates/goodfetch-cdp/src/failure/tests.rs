@@ -1,13 +1,9 @@
 use rstest::rstest;
-use serde_json::json;
 
 use super::{Failure, PartyText, Refusal};
 
 fn refusal(message: &str) -> Refusal {
-    match Failure::refused(
-        "Page.navigate",
-        &json!({ "code": -32000, "message": message }),
-    ) {
+    match Failure::refused_parts("Page.navigate", -32000, message) {
         Failure::Refused { refusal, .. } => refusal,
         other => panic!("not a refusal: {other:?}"),
     }
@@ -34,7 +30,7 @@ fn each_message_of_the_browser_becomes_its_refusal(
 #[test]
 fn an_error_with_no_message_is_unrecognized() {
     assert!(matches!(
-        Failure::refused("Target.createTarget", &json!({})),
+        Failure::refused_parts("Target.createTarget", 0, ""),
         Failure::Refused {
             refusal: Refusal::Unrecognized,
             code: 0,
@@ -47,9 +43,10 @@ fn an_error_with_no_message_is_unrecognized() {
 /// cookie in an answer that did not read, reaches no message a call raises
 /// from it: each failure formats it redacted (ADR 0127).
 #[rstest]
-#[case::refused(Failure::refused(
+#[case::refused(Failure::refused_parts(
     "Network.getCookies",
-    &json!({ "code": -32000, "message": "bad cookie session=hunter2" })
+    -32000,
+    "bad cookie session=hunter2"
 ))]
 #[case::unreadable(Failure::Unreadable {
     method: std::borrow::Cow::Borrowed("Network.getCookies"),

@@ -1,3 +1,4 @@
+// Fenced-block language validation is covered end-to-end by language-check.test.ts.
 import { describe, expect, test } from "vitest";
 import { directivesUsed } from "./strict-markdown.ts";
 

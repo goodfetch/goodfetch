@@ -8,7 +8,6 @@
 //! conformance suite identically against both `CertifiedFakeCdp` (`hermetic`)
 //! and pinned real Chrome for Testing (`browser`) in `goodfetch-conformance`.
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
 
 use serde_json::{Map, Value, json};
 
@@ -194,41 +193,6 @@ impl CertifiedFakeCdp {
         self.targets
             .get(&session.target_id)
             .map(|target| target.frame_id.as_str())
-    }
-
-    /// Starts a loopback WebSocket server backed by `self`, matching the
-    /// transport of `chrome_for_testing_debugged`.
-    ///
-    /// # Errors
-    ///
-    /// When the loopback listener cannot bind.
-    pub fn start_ws(self) -> io::Result<CertifiedFakeCdpWs> {
-        CertifiedFakeCdpWs::start(self, None)
-    }
-
-    /// Starts a loopback WebSocket server backed by `self` with a
-    /// transport-level [`CdpPipeHook`] (for flooding events, withholding
-    /// frames, or forcing abrupt disconnects without faking JS evaluation).
-    ///
-    /// # Errors
-    ///
-    /// When the loopback listener cannot bind.
-    pub fn start_ws_with_hook(self, hook: CdpPipeHook) -> io::Result<CertifiedFakeCdpWs> {
-        CertifiedFakeCdpWs::start(self, Some(hook))
-    }
-
-    /// Starts a loopback WebSocket server that constructs a fresh
-    /// [`CertifiedFakeCdp`] (and optional [`CdpPipeHook`]) per accepted
-    /// browser connection, for multi-browser pool / recycle tests.
-    ///
-    /// # Errors
-    ///
-    /// When the loopback listener cannot bind.
-    pub fn start_ws_factory<F>(factory: F) -> io::Result<CertifiedFakeCdpWs>
-    where
-        F: FnMut(usize) -> (Self, Option<CdpPipeHook>) + Send + 'static,
-    {
-        CertifiedFakeCdpWs::start_factory(factory)
     }
 
     pub(super) fn maybe_hook(

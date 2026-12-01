@@ -267,10 +267,7 @@ fn build_command(
             cmd
         }
         Runner::Vitest => {
-            let pattern = format!(
-                "^(?:{})$",
-                runners::alternation(std::iter::once(test.as_str().to_owned()))
-            );
+            let pattern = runners::vitest_pattern(&[test]);
             let vitest_seed = order_seed & VITEST_SEED_MASK;
             let mut cmd = Command::new("pnpm");
             cmd.args([

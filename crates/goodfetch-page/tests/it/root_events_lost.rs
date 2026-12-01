@@ -69,7 +69,7 @@ struct AfterTheFlood {
 /// own root events on the first `Input.dispatchMouseEvent` and reports browser
 /// launches/closes on `telling`.
 fn start_flooding_pool(telling: watch::Sender<Seen>) -> CertifiedFakeCdpWs {
-    CertifiedFakeCdp::start_ws_factory(move |index| {
+    CertifiedFakeCdpWs::start_factory(move |index| {
         if index == 0 {
             let telling = telling.clone();
             let hook = Box::new(

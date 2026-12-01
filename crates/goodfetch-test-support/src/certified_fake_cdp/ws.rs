@@ -31,7 +31,28 @@ pub struct CertifiedFakeCdpWs {
 }
 
 impl CertifiedFakeCdpWs {
-    pub(super) fn start(cdp: CertifiedFakeCdp, hook: Option<CdpPipeHook>) -> io::Result<Self> {
+    /// Starts a loopback WebSocket server backed by `cdp`, matching the
+    /// transport of `chrome_for_testing_debugged`.
+    ///
+    /// # Errors
+    ///
+    /// When the loopback listener cannot bind.
+    pub fn start(cdp: CertifiedFakeCdp) -> io::Result<Self> {
+        Self::start_inner(cdp, None)
+    }
+
+    /// Starts a loopback WebSocket server backed by `cdp` with a
+    /// transport-level [`CdpPipeHook`] (for flooding events, withholding
+    /// frames, or forcing abrupt disconnects without faking JS evaluation).
+    ///
+    /// # Errors
+    ///
+    /// When the loopback listener cannot bind.
+    pub fn start_with_hook(cdp: CertifiedFakeCdp, hook: CdpPipeHook) -> io::Result<Self> {
+        Self::start_inner(cdp, Some(hook))
+    }
+
+    fn start_inner(cdp: CertifiedFakeCdp, hook: Option<CdpPipeHook>) -> io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let address = listener.local_addr()?;
         listener.set_nonblocking(true)?;
@@ -63,7 +84,14 @@ impl CertifiedFakeCdpWs {
         })
     }
 
-    pub(super) fn start_factory<F>(mut factory: F) -> io::Result<Self>
+    /// Starts a loopback WebSocket server that constructs a fresh
+    /// [`CertifiedFakeCdp`] (and optional [`CdpPipeHook`]) per accepted
+    /// browser connection, for multi-browser pool / recycle tests.
+    ///
+    /// # Errors
+    ///
+    /// When the loopback listener cannot bind.
+    pub fn start_factory<F>(mut factory: F) -> io::Result<Self>
     where
         F: FnMut(usize) -> (CertifiedFakeCdp, Option<CdpPipeHook>) + Send + 'static,
     {

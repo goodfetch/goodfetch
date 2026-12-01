@@ -41,7 +41,8 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::transport::{self, Network};
 use goodfetch_recording_gate::RecordingGate;
 use goodfetch_test_support::{
-    Canaries, CertifiedFakeCdp, Output, ProvingGround, SecretKind, TestEnv, browser_cache,
+    Canaries, CertifiedFakeCdp, CertifiedFakeCdpWs, Output, ProvingGround, SecretKind, TestEnv,
+    browser_cache,
 };
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -1329,9 +1330,8 @@ fn http_credentials_requires_https_masks_basic_header_and_skips_fetch_when_unset
     {
         let env2 = TestEnv::new();
         let cache2 = browser_cache(&env2).expect("Chrome for Testing is installed");
-        let fake_cdp = CertifiedFakeCdp::new()
-            .start_ws()
-            .expect("CertifiedFakeCdp starts");
+        let fake_cdp =
+            CertifiedFakeCdpWs::start(CertifiedFakeCdp::new()).expect("CertifiedFakeCdp starts");
         let cdp_url = fake_cdp.url().to_owned();
         let engine = real_collie_engine(RecordingGate::new());
         real_runtime().block_on(async {

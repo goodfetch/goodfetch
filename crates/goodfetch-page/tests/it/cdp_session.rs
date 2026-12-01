@@ -51,7 +51,9 @@ use goodfetch_protocol::page::SessionId;
 use goodfetch_protocol::run::RunId;
 use goodfetch_recording_gate::RecordingGate;
 use goodfetch_test_client::{Hello, HomeLayout};
-use goodfetch_test_support::{CertifiedFakeCdp, ProvingGround, TestEnv, browser_cache};
+use goodfetch_test_support::{
+    CertifiedFakeCdp, CertifiedFakeCdpWs, ProvingGround, TestEnv, browser_cache,
+};
 use rusqlite::Connection;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -397,9 +399,7 @@ fn cdp_session_relays_raw_commands_refuses_escape_audits_marks_unguarded_and_blo
 fn cdp_session_raises_capability_unavailable_on_firefox_and_webkit() {
     for product in ["Firefox/135.0", "WebKit/619.1"] {
         let home = tempfile::tempdir().unwrap();
-        let fake_cdp = CertifiedFakeCdp::new()
-            .with_product(product)
-            .start_ws()
+        let fake_cdp = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new().with_product(product))
             .expect("CertifiedFakeCdp WebSocket starts");
         let cdp_url = fake_cdp.url().to_owned();
         let eng = engine(Metrics::none(), Launcher::Executable);

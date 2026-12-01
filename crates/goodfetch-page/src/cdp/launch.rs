@@ -1244,7 +1244,7 @@ mod tests {
 
     use goodfetch_cdp::Failure;
     use goodfetch_counted_work::CountedWork;
-    use goodfetch_test_support::{CdpPipeAction, CertifiedFakeCdp, TestEnv};
+    use goodfetch_test_support::{CdpPipeAction, CertifiedFakeCdp, CertifiedFakeCdpWs, TestEnv};
     use serde_json::json;
     use tokio::sync::watch;
     use tokio_util::sync::CancellationToken;
@@ -1262,8 +1262,9 @@ mod tests {
         let env = TestEnv::new();
         let stopping = CancellationToken::new();
         let stopping_in_hook = stopping.clone();
-        let fake = CertifiedFakeCdp::new()
-            .start_ws_with_hook(Box::new(move |cmd, _cdp| match cmd.method.as_str() {
+        let fake = CertifiedFakeCdpWs::start_with_hook(
+            CertifiedFakeCdp::new(),
+            Box::new(move |cmd, _cdp| match cmd.method.as_str() {
                 "Page.enable" => {
                     stopping_in_hook.cancel();
                     CdpPipeAction::Withhold
@@ -1273,8 +1274,9 @@ mod tests {
                     close_transport: false,
                 },
                 _ => CdpPipeAction::Forward,
-            }))
-            .expect("CertifiedFakeCdp WebSocket starts");
+            }),
+        )
+        .expect("CertifiedFakeCdp WebSocket starts");
         let rt = goodfetch_runtime::current_thread()
             .enable_all()
             .build()

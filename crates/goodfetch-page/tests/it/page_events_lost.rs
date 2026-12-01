@@ -14,7 +14,9 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::transport::{self, Network};
 use goodfetch_page::Launcher;
-use goodfetch_test_support::{CdpPipeAction, CertifiedFakeCdp, OUTCOME_TARGET, capturing};
+use goodfetch_test_support::{
+    CdpPipeAction, CertifiedFakeCdp, CertifiedFakeCdpWs, OUTCOME_TARGET, capturing,
+};
 use serde_json::{Map, Value, json};
 
 use crate::session_counts::session::{Client, RUN, dependencies, engine};
@@ -82,8 +84,9 @@ struct Flooded {
 /// flood, then calls on the page once the navigation ended.
 fn flooded() -> Flooded {
     let home = tempfile::tempdir().expect("the OS gives a temporary folder");
-    let fake = CertifiedFakeCdp::new()
-        .start_ws_with_hook(Box::new(|cmd, cdp| {
+    let fake = CertifiedFakeCdpWs::start_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(|cmd, cdp| {
             if cmd.method == "Page.navigate" && cmd.params["url"] == URL {
                 let frame_id = cmd
                     .session_id
@@ -97,8 +100,9 @@ fn flooded() -> Flooded {
                 };
             }
             CdpPipeAction::Forward
-        }))
-        .expect("CertifiedFakeCdp WebSocket starts");
+        }),
+    )
+    .expect("CertifiedFakeCdp WebSocket starts");
     let launcher = Launcher::cdp_endpoint(fake.url(), None);
     let engine = engine(Metrics::none(), launcher);
     let (subscriber, captured) = capturing(&[(OUTCOME_TARGET, tracing::Level::TRACE)]);

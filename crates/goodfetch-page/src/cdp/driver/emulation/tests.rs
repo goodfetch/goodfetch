@@ -2,7 +2,6 @@
 //! re-apply after a Lent page's attach ends (ADR 0089; ticket #3289).
 
 use goodfetch_cdp::SessionId as TargetSession;
-use goodfetch_engine::CallError;
 use goodfetch_protocol::page::emulation::{
     BrowserPermission, DeviceScaleFactor, Geolocation, NetworkThrottle, Viewport,
 };
@@ -11,16 +10,8 @@ use serde_json::{Value, json};
 
 use super::{grant_permissions_command, page_commands};
 use crate::cdp::driver::replay::{self, SESSION};
-use crate::cdp::driver::{Browser, Connect, PageDriver, SessionDriver, SessionEgress};
+use crate::cdp::driver::{Browser, PageDriver};
 use crate::emulation::{ColorScheme, SessionEmulation, SessionMode};
-
-struct Played(Browser);
-
-impl Connect for Played {
-    fn connect(&self) -> impl Future<Output = Result<Browser, CallError>> + Send {
-        std::future::ready(Ok(self.0.clone()))
-    }
-}
 
 /// Covers: story:5-59
 #[test]
@@ -90,18 +81,11 @@ fn reapply_after_attach_restores_every_emulation_command() {
             }),
             mode: SessionMode::Headless,
         };
-        let session_driver = SessionDriver::new(
-            Played(browser.clone()),
-            SessionEgress::default(),
-            emulation,
-            None,
-        );
-
         let (_, result, sent) = tokio::join!(
             driver.run(),
             async {
-                let res = session_driver.reapply_after_attach(&page).await;
-                drop((session_driver, page, browser));
+                let res = page.reapply_after_attach(&emulation).await;
+                drop((page, browser));
                 res
             },
             async {

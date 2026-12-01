@@ -1737,7 +1737,7 @@ impl Sessions {
             None
         };
         let seat = match (borrowed, local_cdp) {
-            (None, Some(ws_url)) => pool.local_cdp_seat(ws_url, TaskStarter::clone(&owner)),
+            (None, Some(ws_url)) => Seat::local_cdp(&pool, ws_url, TaskStarter::clone(&owner)),
             _ => open_seat(
                 &pool,
                 borrowed,
@@ -2079,7 +2079,8 @@ impl Sessions {
             runs.last += 1;
             let position = runs.last;
             let session = session_id(run.identity.id(), position);
-            let seat = runs.pool.relayed_seat(
+            let seat = Seat::relayed(
+                &runs.pool,
                 browser,
                 Some((browser_context_id.clone(), is_default_context)),
                 SessionEgress::default(),
@@ -4293,13 +4294,15 @@ async fn reopened_session(
     let (seat, attributes) = match &borrowed {
         Some(target) => (
             match &target.running_browser_key {
-                Some(data_dir) => pool.running_browser_seat(
+                Some(data_dir) => Seat::running_browser(
+                    pool,
                     data_dir.clone(),
                     target.cdp_url.clone(),
                     egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
                     TaskStarter::clone(&owner),
                 ),
-                None => pool.borrowed_seat(
+                None => Seat::borrowed(
+                    pool,
                     target.cdp_url.clone(),
                     egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
                     TaskStarter::clone(&owner),
@@ -4308,7 +4311,8 @@ async fn reopened_session(
             BORROWED,
         ),
         None => (
-            pool.seat_with_carried(
+            Seat::with_carried(
+                pool,
                 placement(run, &settings, fingerprint.as_ref(), gpc, None),
                 egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
                 emulation,
@@ -5386,16 +5390,20 @@ fn open_seat(
 ) -> Seat {
     match borrowed {
         Some(target) => match &target.running_browser_key {
-            Some(data_dir) => {
-                pool.running_browser_seat(data_dir.clone(), target.cdp_url.clone(), egress, tasks)
-            }
-            None => pool.borrowed_seat(target.cdp_url.clone(), egress, tasks),
+            Some(data_dir) => Seat::running_browser(
+                pool,
+                data_dir.clone(),
+                target.cdp_url.clone(),
+                egress,
+                tasks,
+            ),
+            None => Seat::borrowed(pool, target.cdp_url.clone(), egress, tasks),
         },
         None => match carried.filter(|carried| !carried.is_empty()) {
             Some(carried) => {
-                pool.seat_with_carried(placement, egress, emulation, carried.clone(), tasks)
+                Seat::with_carried(pool, placement, egress, emulation, carried.clone(), tasks)
             }
-            None => pool.seat(placement, egress, emulation, tasks),
+            None => Seat::new(pool, placement, egress, emulation, tasks),
         },
     }
 }

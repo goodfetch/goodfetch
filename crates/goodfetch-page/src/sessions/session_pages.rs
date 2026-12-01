@@ -655,7 +655,7 @@ impl Sessions {
         let popup_of = Some(opener.track_popup());
         let in_browser = open.seat.popup_in(opener.in_browser.browser(), &driver);
         let driver = driver
-            .for_session(SessionEgress {
+            .with_egress(SessionEgress {
                 proxy: open.proxy.clone(),
                 relay: open.relay.clone(),
                 http_credentials: open.http_credentials.clone(),

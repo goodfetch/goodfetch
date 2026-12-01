@@ -86,7 +86,7 @@ impl Watcher {
 
     /// Closes and drains any capture ask whose send already reserved a permit
     /// before the page's reader ended (issue 2594).
-    pub(crate) async fn close(&mut self) {
+    pub(super) async fn close(&mut self) {
         self.asked.close();
         while let Some(answer) = self.asked.recv().await {
             let _ = answer.send(());
@@ -122,7 +122,7 @@ impl Origins {
     /// handed it so far, so an origin the browser reported before an answer
     /// the caller already holds is listed, however far the reader's task
     /// lagged. A watcher that went has nothing more to add.
-    pub(crate) async fn caught_up(&self) {
+    pub(super) async fn caught_up(&self) {
         let watchers = self.watched().watchers.clone();
         for watcher in watchers {
             let (answer, answered) = oneshot::channel();

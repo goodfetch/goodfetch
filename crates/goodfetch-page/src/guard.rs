@@ -1270,7 +1270,7 @@ async fn probe_isolated_action(
 
     // 1. Closed author shadow roots in the main frame.
     if let Ok(main_ctx) = turn.main_guard_world().await
-        && cdp.sync_closed_shadow_roots(cdp.session(), main_ctx).await
+        && cdp.sync_main_closed_shadow_roots(main_ctx).await
         && let Ok(Some(seen)) = turn.call_typed::<_, Seen>(&CHECK_SCRIPT, &probe_arg).await
         && !matches!(
             seen,
@@ -1353,6 +1353,26 @@ async fn probe_isolated_action(
     None
 }
 
+/// Calls `CHECK_SCRIPT` on the page's main frame for an isolated wait probe,
+/// forgetting `ctx` in [`PageWorlds`] if `ContextGone`.
+async fn call_main_isolated_wait<A: serde::Serialize + Sync>(
+    cdp: &CdpPage,
+    ctx: i64,
+    probe_arg: &A,
+) -> Option<Seen> {
+    match cdp
+        .call_in_world::<_, Seen>(ctx, &CHECK_SCRIPT, probe_arg)
+        .await
+    {
+        Ok(Ok(seen)) => seen,
+        Err(not_taken) if not_taken.context_gone() => {
+            cdp.forget_main_guard_world(ctx);
+            None
+        }
+        Ok(Err(_)) | Err(_) => None,
+    }
+}
+
 /// Calls `CHECK_SCRIPT` on `(session, frame_id, ctx)` for an isolated wait
 /// probe, forgetting `ctx` in [`PageWorlds`] if `Unanswered::WorldGone`.
 async fn call_isolated_wait<A: serde::Serialize + Sync>(
@@ -1399,47 +1419,25 @@ async fn probe_isolated_wait(
             (None, None),
             Duration::ZERO,
         );
-        let main_synced =
-            if let Ok(main_ctx) = cdp.guard_world_on((cdp.session(), cdp.main_frame())).await {
-                cdp.sync_closed_shadow_roots(cdp.session(), main_ctx).await
-            } else {
-                false
-            };
+        let main_synced = if let Ok(main_ctx) = cdp.main_guard_world().await {
+            cdp.sync_main_closed_shadow_roots(main_ctx).await
+        } else {
+            false
+        };
         let children = cdp.child_frames().await;
         if !main_synced && children.is_empty() {
             return None;
         }
         let mut total: u64 = if main_synced {
-            let main_ctx = cdp
-                .guard_world_on((cdp.session(), cdp.main_frame()))
-                .await
-                .ok()?;
-            match call_isolated_wait(
-                page,
-                &cdp,
-                cdp.session(),
-                cdp.main_frame(),
-                main_ctx,
-                &count_arg,
-            )
-            .await
-            {
+            let main_ctx = cdp.main_guard_world().await.ok()?;
+            match call_main_isolated_wait(&cdp, main_ctx, &count_arg).await {
                 Some(Seen::Ready { count: Some(count) }) => count,
                 _ => 0,
             }
         } else if let Seen::Ready { count: Some(count) } = *initial_seen {
             count
-        } else if let Ok(main_ctx) = cdp.guard_world_on((cdp.session(), cdp.main_frame())).await {
-            match call_isolated_wait(
-                page,
-                &cdp,
-                cdp.session(),
-                cdp.main_frame(),
-                main_ctx,
-                &count_arg,
-            )
-            .await
-            {
+        } else if let Ok(main_ctx) = cdp.main_guard_world().await {
+            match call_main_isolated_wait(&cdp, main_ctx, &count_arg).await {
                 Some(Seen::Ready { count: Some(count) }) => count,
                 _ => 0,
             }
@@ -1480,17 +1478,10 @@ async fn probe_isolated_wait(
     );
 
     if matches!(step, Step::Hidden | Step::Detached) {
-        if let Ok(main_ctx) = cdp.guard_world_on((cdp.session(), cdp.main_frame())).await
-            && cdp.sync_closed_shadow_roots(cdp.session(), main_ctx).await
-            && let Some(waiting @ Seen::Waiting { .. }) = call_isolated_wait(
-                page,
-                &cdp,
-                cdp.session(),
-                cdp.main_frame(),
-                main_ctx,
-                &probe_arg,
-            )
-            .await
+        if let Ok(main_ctx) = cdp.main_guard_world().await
+            && cdp.sync_main_closed_shadow_roots(main_ctx).await
+            && let Some(waiting @ Seen::Waiting { .. }) =
+                call_main_isolated_wait(&cdp, main_ctx, &probe_arg).await
         {
             return Some(waiting);
         }
@@ -1528,17 +1519,9 @@ async fn probe_isolated_wait(
         None
     };
 
-    if let Ok(main_ctx) = cdp.guard_world_on((cdp.session(), cdp.main_frame())).await
-        && cdp.sync_closed_shadow_roots(cdp.session(), main_ctx).await
-        && let Some(seen) = call_isolated_wait(
-            page,
-            &cdp,
-            cdp.session(),
-            cdp.main_frame(),
-            main_ctx,
-            &probe_arg,
-        )
-        .await
+    if let Ok(main_ctx) = cdp.main_guard_world().await
+        && cdp.sync_main_closed_shadow_roots(main_ctx).await
+        && let Some(seen) = call_main_isolated_wait(&cdp, main_ctx, &probe_arg).await
         && let Some(ready) = record(seen)
     {
         return Some(ready);

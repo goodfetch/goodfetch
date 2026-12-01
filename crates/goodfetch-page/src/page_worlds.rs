@@ -37,7 +37,10 @@ pub(crate) struct WorldGeneration(u64);
 /// The worlds the engine keeps in one Page's documents; its clones share
 /// them.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct PageWorlds(Arc<Mutex<State>>);
+pub(crate) struct PageWorlds {
+    main_session: Arc<str>,
+    state: Arc<Mutex<State>>,
+}
 
 /// An active out-of-process iframe target attached under a Page.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,7 +141,7 @@ impl GuardCreator {
     fn finish(mut self, context: i64) -> bool {
         let tx = self.tx.take();
         let (already_created, kept) = {
-            let mut state = self.worlds.0.lock();
+            let mut state = self.worlds.state.lock();
             if let Some(entry) = state
                 .sessions
                 .get_mut(&self.session)
@@ -174,7 +177,7 @@ impl Drop for GuardCreator {
         let Some(tx) = self.tx.take() else {
             return;
         };
-        if let Some(mut state) = self.worlds.0.lock_on_drop()
+        if let Some(mut state) = self.worlds.state.lock_on_drop()
             && let Some(entry) = state
                 .sessions
                 .get_mut(&self.session)
@@ -245,6 +248,101 @@ impl State {
 }
 
 impl PageWorlds {
+    /// Creates a registry bound to the page's own target `main_session`.
+    pub(crate) fn for_page(main_session: impl Into<Arc<str>>) -> Self {
+        Self {
+            main_session: main_session.into(),
+            state: Arc::new(Mutex::new(State::default())),
+        }
+    }
+
+    /// Returns a view of this same shared registry whose default session is
+    /// `session` (for an out-of-process child frame's [`PageDriver`]).
+    pub(crate) fn for_session(&self, session: impl Into<Arc<str>>) -> Self {
+        Self {
+            main_session: session.into(),
+            state: Arc::clone(&self.state),
+        }
+    }
+
+    /// Returns the guard world context for `frame` on the page's main session,
+    /// creating it once via `create` with single-flight deduplication.
+    pub(crate) async fn get_or_create_main_guard<F, Fut, E>(
+        &self,
+        frame: &str,
+        create: F,
+    ) -> Result<(i64, bool), E>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<i64, E>>,
+    {
+        self.get_or_create_guard(&self.main_session, frame, create)
+            .await
+    }
+
+    /// The guard's isolated world context and installed helper bundle handle
+    /// in `frame` on the page's main session, paired with its generation.
+    pub(crate) fn main_guard_bundle(
+        &self,
+        frame: &str,
+    ) -> (Option<i64>, Option<Arc<str>>, WorldGeneration) {
+        self.guard_bundle(&self.main_session, frame)
+    }
+
+    /// Keeps `bundle` for `context` in `frame` on the page's main session.
+    pub(crate) fn keep_main_guard_bundle(
+        &self,
+        frame: &str,
+        context: i64,
+        bundle: Arc<str>,
+        generation: WorldGeneration,
+    ) -> bool {
+        self.keep_guard_bundle(&self.main_session, frame, context, bundle, generation)
+    }
+
+    /// Forgets the guard's world `context` and its bundle handle in `frame` on
+    /// the page's main session.
+    pub(crate) fn forget_main_guard(&self, frame: &str, context: i64) {
+        self.forget_guard(&self.main_session, frame, context);
+    }
+
+    /// The page-functions isolated world context and installed walker handle
+    /// in `frame` on the page's main session, paired with its generation.
+    pub(crate) fn main_page_function(
+        &self,
+        frame: &str,
+    ) -> (Option<i64>, Option<Arc<str>>, WorldGeneration) {
+        self.page_function(&self.main_session, frame)
+    }
+
+    /// Keeps `context` as the page-functions isolated world in `frame` on the
+    /// page's main session.
+    pub(crate) fn keep_main_page_function_world(
+        &self,
+        frame: &str,
+        context: i64,
+        generation: WorldGeneration,
+    ) -> bool {
+        self.keep_page_function_world(&self.main_session, frame, context, generation)
+    }
+
+    /// Keeps `walker` for `context` in `frame` on the page's main session.
+    pub(crate) fn keep_main_page_function_walker(
+        &self,
+        frame: &str,
+        context: i64,
+        walker: Arc<str>,
+        generation: WorldGeneration,
+    ) -> bool {
+        self.keep_page_function_walker(&self.main_session, frame, context, walker, generation)
+    }
+
+    /// Forgets the page-functions world `context` and its walker handle in
+    /// `frame` on the page's main session.
+    pub(crate) fn forget_main_page_function(&self, frame: &str, context: i64) {
+        self.forget_page_function(&self.main_session, frame, context);
+    }
+
     /// Returns the guard world context for `frame` on `session`, creating it
     /// once via `create` with single-flight deduplication across concurrent
     /// callers (ADR 0140's C4, case C4-2).
@@ -285,7 +383,7 @@ impl PageWorlds {
     /// [`GuardAcquire::Create`] for the one caller that should send
     /// `Page.createIsolatedWorld` (ADR 0140's C4, case C4-2).
     fn acquire_guard(&self, session: &str, frame: &str) -> GuardAcquire {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         let entry = state.entry_mut(session, frame);
         if let Some(context) = entry.guard.context {
             return GuardAcquire::Ready(context);
@@ -313,7 +411,7 @@ impl PageWorlds {
         session: &str,
         frame: &str,
     ) -> (Option<i64>, Option<Arc<str>>, WorldGeneration) {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         let entry = state.entry_mut(session, frame);
         (
             entry.guard.context,
@@ -337,7 +435,7 @@ impl PageWorlds {
         bundle: Arc<str>,
         generation: WorldGeneration,
     ) -> bool {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         let Some(entry) = state
             .sessions
             .get_mut(session)
@@ -363,7 +461,7 @@ impl PageWorlds {
         frame: &str,
         context: i64,
     ) -> (Option<Arc<str>>, WorldGeneration) {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         let entry = state.entry_mut(session, frame);
         let bundle = (entry.guard.context == Some(context))
             .then(|| entry.guard.bundle.clone())
@@ -385,7 +483,7 @@ impl PageWorlds {
         bundle: Arc<str>,
         generation: WorldGeneration,
     ) -> bool {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         let Some(entry) = state
             .sessions
             .get_mut(session)
@@ -408,7 +506,7 @@ impl PageWorlds {
     /// `session` (e.g. after Chromium dropped it), unless another call has
     /// kept a newer context since.
     pub(crate) fn forget_guard(&self, session: &str, frame: &str, context: i64) {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         if let Some(entry) = state
             .sessions
             .get_mut(session)
@@ -428,7 +526,7 @@ impl PageWorlds {
         session: &str,
         frame: &str,
     ) -> (Option<i64>, Option<Arc<str>>, WorldGeneration) {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         let entry = state.entry_mut(session, frame);
         (
             entry.page_function.context,
@@ -451,7 +549,7 @@ impl PageWorlds {
         context: i64,
         generation: WorldGeneration,
     ) -> bool {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         let Some(entry) = state
             .sessions
             .get_mut(session)
@@ -482,7 +580,7 @@ impl PageWorlds {
         walker: Arc<str>,
         generation: WorldGeneration,
     ) -> bool {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         let Some(entry) = state
             .sessions
             .get_mut(session)
@@ -501,7 +599,7 @@ impl PageWorlds {
     /// `frame` on `session` (e.g. after Chromium dropped it), unless another
     /// call has kept a newer context since.
     pub(crate) fn forget_page_function(&self, session: &str, frame: &str, context: i64) {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         if let Some(entry) = state
             .sessions
             .get_mut(session)
@@ -527,7 +625,7 @@ impl PageWorlds {
 
     /// Records an attached out-of-process iframe target on this page.
     pub(crate) fn register_oopif(&self, session: String, parent: String, target: String) {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         state.oopifs.insert(
             session.clone(),
             OopifEntry {
@@ -540,13 +638,13 @@ impl PageWorlds {
 
     /// Snapshot of currently attached out-of-process iframe targets on this page.
     pub(crate) fn oopifs(&self) -> Vec<OopifEntry> {
-        self.0.lock().oopifs.values().cloned().collect()
+        self.state.lock().oopifs.values().cloned().collect()
     }
 
     /// Drops all worlds kept on `session` after `Target.detachedFromTarget`.
     pub(crate) fn session_detached(&self, session: &str) {
         let waiters: Vec<GuardWaitTx> = {
-            let mut state = self.0.lock();
+            let mut state = self.state.lock();
             state.oopifs.remove(session);
             state
                 .sessions
@@ -563,7 +661,7 @@ impl PageWorlds {
 
     fn drop_frame(&self, session: &str, frame: &str) {
         let waiter = {
-            let mut state = self.0.lock();
+            let mut state = self.state.lock();
             let mut removed = None;
             if let Some(frames) = state.sessions.get_mut(session) {
                 removed = frames.remove(frame);

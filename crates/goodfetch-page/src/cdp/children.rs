@@ -87,9 +87,13 @@ impl CdpPage {
         !self.page.is_local_cdp()
     }
 
-    /// The session of the page's own target, its first children's parent.
-    pub(crate) fn session(&self) -> &TargetSession {
-        self.page.session()
+    /// The page's own target session and what it tells of its children from
+    /// now.
+    pub(crate) fn main_child_events(&self) -> (TargetSession, ChildEvents) {
+        (
+            self.page.main_document_key().0,
+            ChildEvents(self.page.events()),
+        )
     }
 
     /// What `parent`, the page's target or one of its frames', tells of its

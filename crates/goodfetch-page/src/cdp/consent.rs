@@ -79,6 +79,15 @@ impl ConsentEvents {
 }
 
 impl CdpPage {
+    /// The page's own target session and the events the Consent prompt runner
+    /// follows on it from now.
+    pub(crate) fn main_consent_events(&self) -> (TargetSession, ConsentEvents) {
+        (
+            self.page.main_document_key().0,
+            ConsentEvents(self.page.events()),
+        )
+    }
+
     /// The events the Consent prompt runner follows of `session`, the
     /// page's target or one of its out-of-process frames', from now.
     pub(crate) fn consent_events(&self, session: &TargetSession) -> ConsentEvents {
@@ -119,6 +128,29 @@ impl CdpPage {
             .opening_command(&page::EnableParams::default())
             .await
             .map(drop)
+    }
+
+    /// Returns the guard's isolated world in the page's main frame, reusing
+    /// the context kept in [`PageWorlds`] or coalescing with any in-flight
+    /// creation (ADR 0140's C4, case C4-2).
+    ///
+    /// # Errors
+    ///
+    /// When the main frame or its document went.
+    pub(crate) async fn main_guard_world(&self) -> Result<i64, NotTaken> {
+        let frame = self.page.main_frame();
+        self.page
+            .worlds()
+            .get_or_create_main_guard(frame, || self.guard_world(frame))
+            .await
+            .map(|(context, _)| context)
+    }
+
+    /// Forgets a stale guard world `context` kept for the page's main frame.
+    pub(crate) fn forget_main_guard_world(&self, context: i64) {
+        self.page
+            .worlds()
+            .forget_main_guard(self.page.main_frame(), context);
     }
 
     /// Returns the guard's isolated world in the current document of `frame`

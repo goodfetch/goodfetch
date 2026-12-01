@@ -1942,6 +1942,10 @@ pub(crate) struct PageDriver {
     /// What the call driving it spent of its own deadline before its work
     /// began ([`Self::having_spent`]).
     spent: Duration,
+    /// Shared worlds registry scoped to this driver's child session when
+    /// created by [`Self::on_child`]; `None` on the main page driver so
+    /// cloning a main driver adds zero `Arc` refcount traffic (case C3-4).
+    child_worlds: Option<PageWorlds>,
     shared: Arc<PageShared>,
 }
 
@@ -1966,6 +1970,7 @@ impl PageDriver {
             browser,
             session,
             spent: Duration::ZERO,
+            child_worlds: None,
             shared: Arc::new(PageShared {
                 page_reader,
                 egress,
@@ -2818,9 +2823,11 @@ impl PageDriver {
     }
 
     /// The isolated worlds registry shared across this page and its
-    /// out-of-process frames.
+    /// out-of-process frames, scoped to this driver's target session.
     pub(crate) fn worlds(&self) -> &PageWorlds {
-        self.page_reader.worlds()
+        self.child_worlds
+            .as_ref()
+            .unwrap_or_else(|| self.page_reader.worlds())
     }
 
     /// The driver of the page's child target on `session`: its commands go
@@ -2828,8 +2835,10 @@ impl PageDriver {
     /// main frame is never one of its own frames.
     pub(crate) fn on_child(&self, session: TargetSession) -> Self {
         self.page_reader.watch_session(&session);
+        let child_worlds = Some(self.page_reader.worlds().for_session(session.0.clone()));
         Self {
             session,
+            child_worlds,
             ..self.clone()
         }
     }

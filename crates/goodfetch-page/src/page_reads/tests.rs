@@ -1389,7 +1389,7 @@ fn typed_reads_preserve_thrown_exceptions_for_primitives_and_rejected_promises()
             &mut played,
             &mut connection,
             driver.call_in_typed::<_, i64>(
-                driver.session(),
+                &driver.main_document_key().0,
                 1,
                 "function(){return Promise.reject();}",
                 &(),

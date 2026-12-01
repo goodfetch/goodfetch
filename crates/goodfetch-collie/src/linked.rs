@@ -466,7 +466,7 @@ impl ProductConnection {
         needs: Product,
         options: ConnectOptions,
     ) -> Result<Self, Error> {
-        Opening::of(engine, needs, options)?.open().await
+        Self::open_planned(Opening::of(engine, needs, options)?).await
     }
 
     /// Opens a connection as [`ProductConnection::connect`] does, blocking
@@ -479,7 +479,7 @@ impl ProductConnection {
     pub fn connect_blocking(engine: Composed, options: ConnectOptions) -> Result<Self, Error> {
         let opening = Opening::of(engine, engine.product, options)?;
         let handle = opening.handle.clone();
-        wait(&handle, opening.open())
+        wait(&handle, Self::open_planned(opening))
     }
 
     /// The client crate's connection, which each Product's connection
@@ -549,12 +549,93 @@ impl ProductConnection {
     /// thread (ADR 0078). The linked engine's own events reach that
     /// subscriber directly, under their own targets, so it sends no
     /// `$/log` and the level changes nothing it does.
-    pub(crate) fn hello(needs: Product) -> HelloParams {
-        HelloParams {
-            needs: Some(needs),
-            log_level: Some(engine_log_level()),
-            form: Some(goodfetch_protocol::connection::Form::Rust),
-            ..HelloParams::new(Surface::Rust, version())
+    /// Opens a planned [`Opening`] to either a linked engine or a Daemon
+    /// (with handover retry and `EngineChoice::Auto` linked fallback).
+    async fn open_planned(opening: Opening) -> Result<Self, Error> {
+        let Opening {
+            runtime,
+            handle,
+            engine,
+            hello,
+            target,
+            asked,
+        } = opening;
+        match target {
+            Target::Linked(dependencies) => {
+                Self::open(runtime, handle, engine, hello, *dependencies, asked, None).await
+            }
+            Target::Daemon { daemon, home, auto } => {
+                let clock = Clock::system();
+                let started = clock.now();
+                let mut daemon = *daemon;
+                loop {
+                    let timeout = refusable::rest(asked.timeout, clock, started)?;
+                    let opened = Self::open_daemon(
+                        runtime.clone(),
+                        handle.clone(),
+                        &daemon,
+                        home.as_ref(),
+                        hello.clone(),
+                        timeout,
+                        &asked,
+                    )
+                    .await;
+                    let refused = match opened {
+                        Ok(opened) => return opened.reached(asked).await,
+                        Err(error) => refusable::past_deadline(asked.timeout, error),
+                    };
+                    let (Some(handed_over), Some(home_dir)) = (daemon.pid(), home.as_ref()) else {
+                        return Err(refused);
+                    };
+                    let Some(handover) = refusable::refusal(&refused) else {
+                        return Err(refused);
+                    };
+                    if handover {
+                        daemon = refusable::pick_of(
+                            home_dir,
+                            handed_over,
+                            started,
+                            asked.timeout,
+                            clock,
+                            &handle,
+                        )
+                        .await?;
+                        continue;
+                    }
+                    let product = engine.product;
+                    let given = refused.fix().unwrap_or_default();
+                    let fix = format!("{given} {}", refusable::linked_fix(product))
+                        .trim()
+                        .to_owned();
+                    let Some(environment) = auto else {
+                        return Err(refused.with_fix(fix));
+                    };
+                    let dependencies = dependencies(environment)?;
+                    let url = daemon.url();
+                    let (code, message) = (refused.code(), refused.message());
+                    tracing::warn!(
+                        target: CLIENT,
+                        "{} runs on its linked engine instead of the Daemon at {url}, which refused it with {code}: {message} {fix}",
+                        product.name(),
+                    );
+                    let fallback = EngineFallback {
+                        cause: format!(
+                            "The Daemon at {url} refused this Client with {code}: {message}"
+                        ),
+                        fix,
+                    };
+                    return Self::open(
+                        runtime,
+                        handle,
+                        engine,
+                        hello,
+                        dependencies,
+                        asked,
+                        Some(fallback),
+                    )
+                    .await;
+                }
+            }
         }
     }
 
@@ -771,6 +852,16 @@ enum Target {
     },
 }
 
+/// Base `hello` params for a Rust client needing `needs`.
+pub(crate) fn hello_params(needs: Product) -> HelloParams {
+    HelloParams {
+        needs: Some(needs),
+        log_level: Some(engine_log_level()),
+        form: Some(goodfetch_protocol::connection::Form::Rust),
+        ..HelloParams::new(Surface::Rust, version())
+    }
+}
+
 impl Opening {
     /// The connection `options` open, whose `hello` needs `needs`, to the
     /// engine they choose, `engine` when it is the linked one.
@@ -785,7 +876,7 @@ impl Opening {
         let hello = HelloParams {
             settings,
             handlers,
-            ..ProductConnection::hello(needs)
+            ..hello_params(needs)
         };
         let auto = matches!(choice, EngineChoice::Auto);
         let found = home(&environment);
@@ -831,37 +922,6 @@ impl Opening {
             target,
             asked,
         })
-    }
-
-    /// Opens the connection on its runtime.
-    async fn open(self) -> Result<ProductConnection, Error> {
-        let Self {
-            runtime,
-            handle,
-            engine,
-            hello,
-            target,
-            asked,
-        } = self;
-        match target {
-            Target::Linked(dependencies) => {
-                ProductConnection::open(runtime, handle, engine, hello, *dependencies, asked, None)
-                    .await
-            }
-            Target::Daemon { daemon, home, auto } => {
-                let refusable = refusable::Refusable {
-                    runtime,
-                    handle,
-                    engine,
-                    hello,
-                    home,
-                    auto,
-                    asked,
-                    clock: Clock::system(),
-                };
-                refusable.open(*daemon).await
-            }
-        }
     }
 }
 

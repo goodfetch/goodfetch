@@ -358,7 +358,11 @@ pub(crate) fn refusal(
 pub(crate) fn bearer(headers: &hyper::header::HeaderMap) -> Option<&str> {
     let value = headers.get(hyper::header::AUTHORIZATION)?.to_str().ok()?;
     let (scheme, token) = value.split_once(' ')?;
-    scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let trimmed = token.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
 }
 
 /// Whether an HTTP request's `Host`, with or without a port, names an IP

@@ -800,7 +800,13 @@ impl Machine<'_> {
             connected.close();
             return health.map(Some);
         }
-        let Some(found) = foreground::reach(self)? else {
+        let Some(found) = foreground::reach(
+            self.settings,
+            self.environment,
+            &self.files(),
+            self.identity,
+        )?
+        else {
             return Ok(None);
         };
         let Some(mut connected) = self.open_foreground(found)? else {
@@ -842,7 +848,12 @@ impl Machine<'_> {
     /// `None` when none answers there, or when `daemon.address` is one no
     /// Daemon can listen at.
     pub(super) fn foreground(&self) -> Result<Option<Connected>, Failure> {
-        match foreground::reach(self) {
+        match foreground::reach(
+            self.settings,
+            self.environment,
+            &self.files(),
+            self.identity,
+        ) {
             Ok(Some(found)) => self.open_foreground(found),
             Ok(None) | Err(Failure::Refused { .. }) => Ok(None),
             Err(failure) => Err(failure),

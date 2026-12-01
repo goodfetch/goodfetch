@@ -13,7 +13,7 @@ use rstest::rstest;
 use std::net::SocketAddr;
 
 use super::{
-    Authorities, Hosts, Origins, Refusal, names_an_address, new_token, refusal, same_token,
+    Authorities, Hosts, Origins, Refusal, bearer, names_an_address, new_token, refusal, same_token,
 };
 
 /// A token is 64 lowercase hex digits, 256 bits, and no two are alike.
@@ -33,6 +33,23 @@ fn a_token_is_256_bits_of_hex_and_each_one_is_new() {
         ),
         (64, true, false)
     );
+}
+
+#[rstest]
+#[case::valid("Bearer secret-token", Some("secret-token"))]
+#[case::lowercase_scheme("bearer secret-token", Some("secret-token"))]
+#[case::padded("Bearer   secret-token  ", Some("secret-token"))]
+#[case::whitespace_only("Bearer   ", None)]
+#[case::empty_after_space("Bearer ", None)]
+#[case::no_space("Bearer", None)]
+#[case::other_scheme("Basic dXNlcjpwYXNz", None)]
+fn bearer_requires_non_empty_token(#[case] header: &str, #[case] expected: Option<&str>) {
+    let mut headers = hyper::header::HeaderMap::new();
+    headers.insert(
+        hyper::header::AUTHORIZATION,
+        hyper::header::HeaderValue::from_str(header).unwrap(),
+    );
+    assert_eq!(bearer(&headers), expected);
 }
 
 /// Only the token itself is the same token: not one differing in its first

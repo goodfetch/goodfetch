@@ -40,7 +40,7 @@ use url::Url;
 
 use crate::ablation::collie::{
     AD_HOSTS, ColliePage, CollieRow, GUARD_PENDING_TICKET, PAGE_LOAD_HOST,
-    locate_pinned_chrome_cache, run_collie_worker,
+    locate_pinned_chrome_cache, run_collie_worker, run_in_memory_engine,
 };
 use crate::ablation::{check_rpc_ok, rpc_call};
 use crate::adapter::{
@@ -483,36 +483,23 @@ fn run_foxhound_linked_crawl(
         },
     };
 
-    let runtime = build_runtime(label, 2, 2)?;
-    runtime.block_on(async {
-        let (network, dialer) = transport::in_memory();
-        let mut server_set = JoinSet::new();
-        server_set
-            .spawn(async move { engine.run_attached(Network::InMemory(network), deps).await });
-
-        let (reader, writer) = dialer
-            .connect()
-            .await
-            .map_err(|err| MicroError::WorkerFailed {
-                brick: label.to_owned(),
-                detail: format!("dialing Foxhound engine failed: {err}"),
-            })?
-            .split();
-
-        let outcome = drive_foxhound_crawl(
-            reader,
-            writer,
-            start_url,
-            settings,
-            read_dataset,
-            expected_pages,
-            label,
-        )
-        .await?;
-        drop(dialer);
-        let _ = server_set.join_next().await;
-        Ok(outcome)
-    })
+    run_in_memory_engine(
+        engine,
+        deps,
+        label,
+        "dialing Foxhound engine failed",
+        |reader, writer| {
+            drive_foxhound_crawl(
+                reader,
+                writer,
+                start_url,
+                settings,
+                read_dataset,
+                expected_pages,
+                label,
+            )
+        },
+    )
 }
 
 fn run_foxhound_attached_crawl(

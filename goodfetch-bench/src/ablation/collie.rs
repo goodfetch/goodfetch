@@ -551,6 +551,26 @@ fn run_collie_page_load(
         },
     };
 
+    run_in_memory_engine(
+        engine,
+        deps,
+        label,
+        "dialing linked Collie engine failed",
+        |reader, writer| drive_collie_jsonrpc(reader, writer, target_url, settings, label),
+    )
+}
+
+pub(crate) fn run_in_memory_engine<T, F, Fut>(
+    engine: Engine,
+    deps: Dependencies,
+    label: &str,
+    dial_context: &str,
+    drive: F,
+) -> Result<T, MicroError>
+where
+    F: FnOnce(transport::ConnectionReader, transport::ConnectionWriter) -> Fut,
+    Fut: std::future::Future<Output = Result<T, MicroError>>,
+{
     let runtime = build_runtime(label, 2, 2)?;
     runtime.block_on(async {
         let (network, dialer) = transport::in_memory();
@@ -563,11 +583,11 @@ fn run_collie_page_load(
             .await
             .map_err(|err| MicroError::WorkerFailed {
                 brick: label.to_owned(),
-                detail: format!("dialing linked Collie engine failed: {err}"),
+                detail: format!("{dial_context}: {err}"),
             })?
             .split();
 
-        let res = drive_collie_jsonrpc(reader, writer, target_url, settings, label).await;
+        let res = drive(reader, writer).await;
         drop(dialer);
         let _ = server_set.join_next().await;
         res

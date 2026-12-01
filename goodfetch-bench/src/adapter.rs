@@ -352,20 +352,7 @@ pub fn run_cold_trial(
     page_cache: PageCacheMode,
     pinned_cores: &[u32],
 ) -> Result<AdapterTrialExecution, AdapterError> {
-    let os = TargetOs::current();
-    let mut argv = competitor.manifest.run_cmd.resolve_argv_with_allocator(
-        os,
-        &competitor.dir,
-        &competitor.workspace_root,
-        &profile.allocator,
-    );
-    if argv.is_empty() {
-        return Err(AdapterError::Protocol {
-            competitor: competitor.manifest.name.clone(),
-            detail: format!("run_cmd is empty for OS `{}`", os.label()),
-        });
-    }
-    let program = resolve_command_program(&argv[0], &competitor.manifest.name)?;
+    let (os, program, mut cli_flags) = resolve_competitor_run_command(competitor, profile)?;
 
     let temp_dir = TempDir::new().map_err(|source| AdapterError::Io {
         context: "creating temporary cold trial directory".to_owned(),
@@ -381,8 +368,6 @@ pub fn run_cold_trial(
         context: format!("writing `{}`", spec_path.display()),
         source,
     })?;
-
-    let mut cli_flags: Vec<String> = argv.drain(1..).collect();
     cli_flags.extend(profile.run_args.iter().cloned());
     cli_flags.push("--spec".to_owned());
     cli_flags.push(spec_path.to_string_lossy().into_owned());
@@ -744,12 +729,10 @@ fn resolve_command_program(raw: &str, competitor: &str) -> Result<PathBuf, Adapt
     })
 }
 
-fn spawn_warm_child(
-    backend: &dyn HostBackend,
+fn resolve_competitor_run_command(
     competitor: &LoadedCompetitor,
     profile: &ProfileMapping,
-    page_cache: PageCacheMode,
-) -> Result<Child, AdapterError> {
+) -> Result<(TargetOs, PathBuf, Vec<String>), AdapterError> {
     let os = TargetOs::current();
     let mut argv = competitor.manifest.run_cmd.resolve_argv_with_allocator(
         os,
@@ -764,8 +747,18 @@ fn spawn_warm_child(
         });
     }
     let program = resolve_command_program(&argv[0], &competitor.manifest.name)?;
+    let cli_flags: Vec<String> = argv.drain(1..).collect();
+    Ok((os, program, cli_flags))
+}
+
+fn spawn_warm_child(
+    backend: &dyn HostBackend,
+    competitor: &LoadedCompetitor,
+    profile: &ProfileMapping,
+    page_cache: PageCacheMode,
+) -> Result<Child, AdapterError> {
+    let (os, program, mut cli_flags) = resolve_competitor_run_command(competitor, profile)?;
     backend.prepare_page_cache(&program, page_cache)?;
-    let mut cli_flags: Vec<String> = argv.drain(1..).collect();
     cli_flags.extend(profile.run_args.iter().cloned());
     cli_flags.push("--warm".to_owned());
 

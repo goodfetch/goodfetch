@@ -10,15 +10,19 @@
 //!    WebSocket viewer receiving `LiveView` `frame` messages and sending
 //!    `acknowledge`.
 //! 4. `collie-pool`: real `goodfetch-engine::Engine` composed with
-//!    `goodfetch_page::contribution_with` and `Launcher::scripted`, exercising
-//!    Collie's real browser/session pool (`run.new_session` / `session.new_page`
-//!    / `page.close`).
+//!    `goodfetch_page::contribution_with` and `Launcher::cdp_endpoint` over a
+//!    loopback WebSocket CDP server, exercising Collie's real browser/session
+//!    pool (`run.new_session` / `session.new_page` / `page.close`).
 //! 5. `politeness-jitter`: real multi-domain `goodfetch-engine::politeness`
 //!    scheduler with `MemoryTables`-persisted delay state measuring
 //!    `actual_send - earliest_allowed` delay jitter.
 //!
 //! Size: one concern, the five real workspace service drivers and lock-free
 //! JSON-RPC/actor transport helpers behind `goodfetch-bench open-loop`.
+#![expect(
+    clippy::disallowed_types,
+    reason = "goodfetch-bench open-loop collie-pool benchmark binds a loopback WebSocket CDP server on 127.0.0.1:0 for Launcher::cdp_endpoint (ADR 0060)"
+)]
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -27,9 +31,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use futures_util::stream::FuturesUnordered;
 use futures_util::{SinkExt as _, StreamExt as _};
-use goodfetch_cdp::Framer;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds, LiveViewAt, Succession};
 use goodfetch_engine::entropy::Entropy;
@@ -52,8 +54,8 @@ use goodfetch_mcp::resources::ResourceStore;
 use goodfetch_mcp::server::{McpServer, ServerOptions};
 use goodfetch_mcp::transports::serve_io;
 use goodfetch_page::blocks::{Block, BlockClassifier};
-use goodfetch_page::page_value::{BrowserPages, HandlerPages, Observer, PageValue};
-use goodfetch_page::{Launcher, Party, ScriptedBrowsers};
+use goodfetch_page::page_value::{BrowserPages, HandlerPages, Observer, PageOpening, PageValue};
+use goodfetch_page::{Launcher, Party};
 use goodfetch_protocol::catalog::{PROTOCOL_VERSION, Product};
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::daemon::DaemonEndpoint;
@@ -63,10 +65,8 @@ use goodfetch_protocol::run::RunId;
 use rusqlite::Connection as SqliteConnection;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{
-    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
-    DuplexStream,
-};
+use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::Message;
@@ -377,6 +377,29 @@ async fn run_daemon_rpc_trial(
     let client = JsonRpcClient::spawn(reader, writer, "open-loop/daemon-rpc", &mut bg_set);
     let _ = client.call_raw(0, hello_json_line()).await?;
 
+    let samples = run_jsonrpc_open_loop(
+        &client,
+        offsets_ns,
+        concurrency,
+        "open-loop/daemon-rpc",
+        "engine.info",
+    )
+    .await?;
+
+    drop(client);
+    drop(dialer);
+    bg_set.abort_all();
+    while bg_set.join_next().await.is_some() {}
+    Ok(samples)
+}
+
+async fn run_jsonrpc_open_loop(
+    client: &JsonRpcClient,
+    offsets_ns: &[u64],
+    concurrency: usize,
+    brick: &'static str,
+    method: &'static str,
+) -> Result<Vec<ArrivalSample>, MicroError> {
     let concurrency_gate = Arc::new(Semaphore::new(concurrency.clamp(1, 32)));
     let origin = now_instant();
     let in_flight = Arc::new(InFlightCounter::default());
@@ -398,12 +421,12 @@ async fn run_daemon_rpc_trial(
                     .acquire_owned()
                     .await
                     .map_err(|err| MicroError::WorkerFailed {
-                        brick: "open-loop/daemon-rpc".to_owned(),
-                        detail: format!("daemon-rpc concurrency semaphore closed: {err}"),
+                        brick: brick.to_owned(),
+                        detail: format!("{brick} concurrency semaphore closed: {err}"),
                     })?;
             let started_ns = duration_to_ns(origin.elapsed());
             let line = format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{req_id},\"method\":\"engine.info\",\"params\":{{}}}}"
+                "{{\"jsonrpc\":\"2.0\",\"id\":{req_id},\"method\":\"{method}\",\"params\":{{}}}}"
             );
             let reply = client_ref.call_raw(req_id, line).await?;
             let finished_ns = duration_to_ns(origin.elapsed());
@@ -420,13 +443,8 @@ async fn run_daemon_rpc_trial(
         });
     }
 
-    let mut samples = collect_join_set(requests_set, "open-loop/daemon-rpc").await?;
+    let mut samples = collect_join_set(requests_set, brick).await?;
     samples.sort_by_key(|s| s.request_index);
-
-    drop(client);
-    drop(dialer);
-    bg_set.abort_all();
-    while bg_set.join_next().await.is_some() {}
     Ok(samples)
 }
 
@@ -511,51 +529,14 @@ async fn run_mcp_trial(
     });
 
     let client = setup_mcp_client(&dialer, &mut bg_set).await?;
-    let concurrency_gate = Arc::new(Semaphore::new(concurrency.clamp(1, 32)));
-    let origin = now_instant();
-    let in_flight = Arc::new(InFlightCounter::default());
-    let mut requests_set: JoinSet<Result<ArrivalSample, MicroError>> = JoinSet::new();
-
-    for (index, &scheduled_ns) in offsets_ns.iter().enumerate() {
-        let target_instant = origin + Duration::from_nanos(scheduled_ns);
-        tokio::time::sleep_until(tokio::time::Instant::from_std(target_instant)).await;
-
-        let depth = in_flight.enter();
-        let client_ref = client.clone();
-        let gate_ref = Arc::clone(&concurrency_gate);
-        let in_flight_ref = Arc::clone(&in_flight);
-        let req_id = u64::try_from(index).unwrap_or(0) + 1;
-
-        requests_set.spawn(async move {
-            let _permit =
-                gate_ref
-                    .acquire_owned()
-                    .await
-                    .map_err(|err| MicroError::WorkerFailed {
-                        brick: "open-loop/goodfetch-mcp".to_owned(),
-                        detail: format!("goodfetch-mcp concurrency semaphore closed: {err}"),
-                    })?;
-            let started_ns = duration_to_ns(origin.elapsed());
-            let line = format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{req_id},\"method\":\"tools/list\",\"params\":{{}}}}"
-            );
-            let reply = client_ref.call_raw(req_id, line).await?;
-            let finished_ns = duration_to_ns(origin.elapsed());
-            in_flight_ref.leave();
-            std::hint::black_box(reply);
-            Ok(ArrivalSample::from_timestamps(
-                u64::try_from(index).unwrap_or(0),
-                scheduled_ns,
-                started_ns,
-                finished_ns,
-                depth,
-                None,
-            ))
-        });
-    }
-
-    let mut samples = collect_join_set(requests_set, "open-loop/goodfetch-mcp").await?;
-    samples.sort_by_key(|s| s.request_index);
+    let samples = run_jsonrpc_open_loop(
+        &client,
+        offsets_ns,
+        concurrency,
+        "open-loop/goodfetch-mcp",
+        "tools/list",
+    )
+    .await?;
 
     drop(client);
     drop(dialer);
@@ -936,11 +917,16 @@ async fn run_live_view_trial(offsets_ns: &[u64]) -> Result<Vec<ArrivalSample>, M
 struct BenchPoolPages(Arc<OnceLock<Arc<dyn BrowserPages>>>);
 
 impl HandlerPages for BenchPoolPages {
-    fn value(&self, _run: &RunId, _session: &SessionId) -> PageValue {
+    fn value(&self, _run: &RunId, _session: &SessionId, _opening: PageOpening<'_>) -> PageValue {
         PageValue::empty()
     }
 
-    fn observer(&self, _run: &RunId, _session: &SessionId) -> Option<Observer> {
+    fn observer(
+        &self,
+        _run: &RunId,
+        _session: &SessionId,
+        _opening: PageOpening<'_>,
+    ) -> Option<Observer> {
         None
     }
 
@@ -956,8 +942,8 @@ impl BlockClassifier for NoBlockClassifier {
         None
     }
 
-    fn markers(&self, _status: u16) -> Vec<&'static str> {
-        Vec::new()
+    fn markers(&self, _status: u16) -> &'static [&'static str] {
+        &[]
     }
 }
 
@@ -965,7 +951,18 @@ async fn setup_collie_pool_session(
     home: &Path,
     bg_set: &mut JoinSet<()>,
 ) -> Result<(JsonRpcClient, InMemoryDialer, String), MicroError> {
-    let (launcher, started) = Launcher::scripted(Some(std::process::id()));
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|source| MicroError::Io {
+            context: "binding loopback CDP listener for collie-pool".to_owned(),
+            source,
+        })?;
+    let cdp_addr = listener.local_addr().map_err(|source| MicroError::Io {
+        context: "reading loopback CDP listener addr".to_owned(),
+        source,
+    })?;
+    let cdp_url = format!("ws://{cdp_addr}/devtools/browser/bench");
+    let launcher = Launcher::cdp_endpoint(&cdp_url, Some(std::process::id()));
     let identity = Identity {
         product: Product::Collie,
         product_version: ProductVersion::parse("0.0.0").expect("invariant: valid semver"),
@@ -989,7 +986,7 @@ async fn setup_collie_pool_session(
         let _ = engine.run_attached(Network::InMemory(network), deps).await;
     });
     bg_set.spawn(async move {
-        serve_scripted_browsers(started).await;
+        serve_cdp_browsers(listener).await;
     });
 
     let (reader, writer) = dialer
@@ -1114,18 +1111,13 @@ async fn run_collie_pool_trial(
     Ok(samples)
 }
 
-async fn serve_scripted_browsers(mut launched: ScriptedBrowsers) {
-    let mut browsers = FuturesUnordered::new();
-    loop {
-        tokio::select! {
-            pipe = launched.next() => match pipe {
-                Some(pipe) => browsers.push(serve_scripted_browser_pipe(pipe)),
-                None => break,
-            },
-            Some(()) = browsers.next(), if !browsers.is_empty() => {}
-        }
+async fn serve_cdp_browsers(listener: TcpListener) {
+    let mut conns = JoinSet::new();
+    while let Ok((stream, _)) = listener.accept().await {
+        conns.spawn(serve_cdp_browser_socket(stream));
     }
-    while browsers.next().await.is_some() {}
+    conns.abort_all();
+    while conns.join_next().await.is_some() {}
 }
 
 struct ScriptedCdpCounters {
@@ -1244,65 +1236,63 @@ fn scripted_cdp_result(method: &str, msg: &Value, counters: &mut ScriptedCdpCoun
     }
 }
 
-async fn serve_scripted_browser_pipe(mut io: DuplexStream) {
-    let mut framer = Framer::default();
-    let mut buf = vec![0u8; 64 * 1024];
+async fn serve_cdp_browser_socket(stream: TcpStream) {
+    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+        return;
+    };
     let mut counters = ScriptedCdpCounters::default();
-    loop {
-        while let Some(frame) = framer
-            .next_frame()
-            .expect("invariant: goodfetch-cdp client writes valid frames")
+    while let Some(Ok(frame)) = ws.next().await {
+        let payload = match frame {
+            Message::Text(text) => text.to_string(),
+            Message::Binary(bytes) => match String::from_utf8(bytes.to_vec()) {
+                Ok(text) => text,
+                Err(_) => return,
+            },
+            Message::Close(_) => return,
+            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => continue,
+        };
+        let Ok(msg) = serde_json::from_str::<Value>(&payload) else {
+            return;
+        };
+        let id = msg.get("id").cloned().unwrap_or_else(|| json!(0));
+        let session_id = msg.get("sessionId").cloned();
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let result = scripted_cdp_result(method, &msg, &mut counters);
+        let mut reply_obj = json!({ "id": id, "result": result });
+        if let Some(sid) = session_id.as_ref() {
+            reply_obj["sessionId"] = sid.clone();
+        }
+        let reply = serde_json::to_string(&reply_obj).expect("invariant: CDP reply serializes");
+        if ws.send(Message::Text(reply.into())).await.is_err() {
+            return;
+        }
+        if method == "Page.navigate"
+            && let Some(sid) = session_id
         {
-            let Ok(msg) = serde_json::from_slice::<Value>(&frame) else {
-                return;
-            };
-            let id = msg.get("id").cloned().unwrap_or_else(|| json!(0));
-            let session_id = msg.get("sessionId").cloned();
-            let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
-            let result = scripted_cdp_result(method, &msg, &mut counters);
-            let mut reply_obj = json!({ "id": id, "result": result });
-            if let Some(sid) = session_id.as_ref() {
-                reply_obj["sessionId"] = sid.clone();
-            }
-            let mut reply =
-                serde_json::to_vec(&reply_obj).expect("invariant: CDP reply serializes");
-            reply.push(0);
-            if io.write_all(&reply).await.is_err() {
-                return;
-            }
-            if method == "Page.navigate"
-                && let Some(sid) = session_id
-            {
-                let events = [
-                    json!({
-                        "method": "Page.lifecycleEvent",
-                        "sessionId": sid,
-                        "params": {
-                            "frameId": "frame-root",
-                            "loaderId": "loader-1",
-                            "name": "load",
-                            "timestamp": 0.0,
-                        },
-                    }),
-                    json!({
-                        "method": "Page.loadEventFired",
-                        "sessionId": sid,
-                        "params": { "timestamp": 0.0 },
-                    }),
-                ];
-                for event in events {
-                    let mut encoded =
-                        serde_json::to_vec(&event).expect("invariant: CDP event serializes");
-                    encoded.push(0);
-                    if io.write_all(&encoded).await.is_err() {
-                        return;
-                    }
+            let events = [
+                json!({
+                    "method": "Page.lifecycleEvent",
+                    "sessionId": sid,
+                    "params": {
+                        "frameId": "frame-root",
+                        "loaderId": "loader-1",
+                        "name": "load",
+                        "timestamp": 0.0,
+                    },
+                }),
+                json!({
+                    "method": "Page.loadEventFired",
+                    "sessionId": sid,
+                    "params": { "timestamp": 0.0 },
+                }),
+            ];
+            for event in events {
+                let encoded =
+                    serde_json::to_string(&event).expect("invariant: CDP event serializes");
+                if ws.send(Message::Text(encoded.into())).await.is_err() {
+                    return;
                 }
             }
-        }
-        match io.read(&mut buf).await {
-            Ok(0) | Err(_) => return,
-            Ok(n) => framer.push(&buf[..n]),
         }
     }
 }

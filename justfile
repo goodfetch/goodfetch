@@ -1140,10 +1140,6 @@ test suite *packages:
           exit "$first_failure"
         fi
         ;;
-      *)
-        echo "error: the suite is quick, pre-merge, t2 or release, not {{ suite }}" >&2
-        exit 2
-        ;;
     esac
 
 # Updates snapshots only through each tool's own command, never by hand

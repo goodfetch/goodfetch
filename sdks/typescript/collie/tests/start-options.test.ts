@@ -10,6 +10,8 @@
 // another Plan file or Response recording is `run_conflict` naming each.
 // The Rust client crate's `start_options.rs` and Python's
 // `test_start_options.py` are its twins.
+import path from "node:path";
+
 import { Collie, RunConflictError, SettingInvalidError } from "@goodfetch/collie";
 import {
   failure,
@@ -115,7 +117,7 @@ describe("A start's options on the Daemon of the same commit", () => {
     {
       tags: ["client_case/start-takes-every-option", "daemon", "story:11-50", "story:11-132"],
     },
-    async ({ env, clientCase }) => {
+    async ({ env, testEnv, clientCase }) => {
       // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       await using collie = await Collie.connect({ env, engine: "daemon" });
       const timed = await collie.start({ runId: "timed", timeout: 1 });
@@ -127,7 +129,7 @@ describe("A start's options on the Daemon of the same commit", () => {
       const first = await collie.start({
         runId: "planned",
         plan: "plans/a.json",
-        recording: { mode: "record", path: "recordings/a.warc" },
+        recording: { mode: "record", path: path.join(testEnv.home, "recordings", "a.warc") },
         acceptPluginChange: ["shop-prices"],
         timeout: null,
       });

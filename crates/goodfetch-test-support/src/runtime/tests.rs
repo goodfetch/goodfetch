@@ -1,6 +1,7 @@
+use std::str::FromStr as _;
 use std::time::Duration;
 
-use proptest::test_runner::RngSeed;
+use proptest::test_runner::{Config, PersistedSeed, RngSeed};
 use rstest::rstest;
 
 use crate::variables::{
@@ -98,4 +99,68 @@ fn runtime_runs_on_a_paused_clock() {
     });
 
     assert_eq!(waited, Duration::from_secs(3600));
+}
+
+#[rstest]
+#[case::t2_pre_merge(&[(SUITE_VARIABLE, "pre-merge")])]
+#[case::quick_suite(&[(SUITE_VARIABLE, "quick")])]
+#[case::t3_rotating(&[(SUITE_VARIABLE, "pre-merge"), (PROPTEST_ROTATING_VARIABLE, "1")])]
+fn suite_runs_replay_committed_proptest_regressions_without_writing_files(
+    #[case] pairs: &[(&str, &str)],
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let src_dir = dir.path().join("src");
+    let reg_dir = dir.path().join("proptest-regressions");
+    let src_file = src_dir.join("sample.rs");
+    let reg_file = reg_dir.join("sample.txt");
+    let committed_line = "cc 0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20\n";
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "synchronous unit test fixture filesystem setup"
+    )]
+    {
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&reg_dir).unwrap();
+        std::fs::write(src_dir.join("lib.rs"), "").unwrap();
+        std::fs::write(&src_file, "").unwrap();
+        std::fs::write(&reg_file, committed_line).unwrap();
+    }
+
+    let src_static: &'static str =
+        Box::leak(src_file.to_str().unwrap().to_owned().into_boxed_str());
+    let variables = Variables::from_iter(pairs.iter().copied());
+    let mut persistence = proptest_config_from(&variables, "sample::prop")
+        .unwrap()
+        .failure_persistence
+        .expect("suite runs keep failure_persistence enabled for replay");
+
+    let loaded = persistence.load_persisted_failures2(Some(src_static));
+    let expected_seed =
+        PersistedSeed::from_str(committed_line.trim()).expect("valid persisted seed");
+    assert_eq!(loaded, vec![expected_seed]);
+
+    let new_seed = PersistedSeed::from_str(
+        "cc fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0efeeedecebeae9e8e7e6e5e4e3e2e1e0",
+    )
+    .expect("valid persisted seed");
+    persistence.save_persisted_failure2(Some(src_static), new_seed, &"boom");
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "synchronous unit test reads fixture file to assert no writes occurred"
+    )]
+    let after = std::fs::read_to_string(&reg_file).unwrap();
+    assert_eq!(
+        after, committed_line,
+        "suite run must not dirty proptest-regressions on failure"
+    );
+}
+
+#[test]
+fn direct_run_without_suite_variable_keeps_default_proptest_persistence() {
+    let config = proptest_config_from(&Variables::default(), "sample::prop").unwrap();
+    assert_eq!(
+        config.failure_persistence,
+        Config::default().failure_persistence
+    );
 }

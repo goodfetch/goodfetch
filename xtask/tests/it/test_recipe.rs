@@ -36,6 +36,9 @@ struct Run {
     /// `GOODFETCH_TEST_TOOLS` as the test runner saw it: the manifest's
     /// path, or `unset`; `None` when no runner started.
     tools_variable: Option<String>,
+    /// `GOODFETCH_TEST_SUITE` as the test runner saw it: the suite name, or
+    /// `unset`; `None` when no runner started.
+    suite_variable: Option<String>,
     output: String,
 }
 
@@ -58,21 +61,8 @@ impl Run {
     }
 }
 
-/// Runs `just test <suite> <packages...>` in a fixture workspace, with a stale
-/// manifest path in `GOODFETCH_TEST_TOOLS` and extra `env` overrides, as a
-/// shell that ran `just test` earlier may hold one. The stand-in `cargo`
-/// answers `metadata` with one library crate, `quarantine exclude` with no
-/// exclusion and `os-services check` with no skipped service, writes the
-/// manifest a `test-tools build` asks for, records the variable when the test
-/// runner starts, and fails on any later command, which ends the recipe after
-/// what this module checks.
-fn test_recipe_with(suite: &str, packages: &[&str], env: &[(&str, &str)]) -> Run {
+fn create_fixture_workspace(repository: &Path) -> Workspace {
     let workspace = Workspace::from_fixture("empty");
-    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .canonicalize()
-        .unwrap();
     for script in SCRIPTS {
         let copy = workspace.path().join(script);
         std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
@@ -107,10 +97,29 @@ fn test_recipe_with(suite: &str, packages: &[&str], env: &[(&str, &str)]) -> Run
     workspace.git(&["init", "--quiet"]);
     workspace.git(&["add", "--all"]);
     workspace.git(&["commit", "--quiet", "--no-verify", "--message", "fixture"]);
+    workspace
+}
+
+/// Runs `just test <suite> <packages...>` in a fixture workspace, with a stale
+/// manifest path in `GOODFETCH_TEST_TOOLS` and extra `env` overrides, as a
+/// shell that ran `just test` earlier may hold one. The stand-in `cargo`
+/// answers `metadata` with one library crate, `quarantine exclude` with no
+/// exclusion and `os-services check` with no skipped service, writes the
+/// manifest a `test-tools build` asks for, records the variable when the test
+/// runner starts, and fails on any later command, which ends the recipe after
+/// what this module checks.
+fn test_recipe_with(suite: &str, packages: &[&str], env: &[(&str, &str)]) -> Run {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let workspace = create_fixture_workspace(&repository);
     let stand_in = workspace.path().join("stand-in");
     std::fs::create_dir_all(&stand_in).unwrap();
     let calls = stand_in.join("calls");
     let variable = stand_in.join("tools-variable");
+    let suite_variable = stand_in.join("suite-variable");
     write_executable(
         &stand_in.join("cargo"),
         &format!(
@@ -130,12 +139,16 @@ case "$1" in
       *) : ;;
     esac
     ;;
-  insta | nextest) echo "${{GOODFETCH_TEST_TOOLS-unset}}" >"{variable}" ;;
+  insta | nextest)
+    echo "${{GOODFETCH_TEST_TOOLS-unset}}" >"{variable}"
+    echo "${{GOODFETCH_TEST_SUITE-unset}}" >"{suite_variable}"
+    ;;
   *) exit 2 ;;
 esac
 "#,
             calls = calls.display(),
-            variable = variable.display()
+            variable = variable.display(),
+            suite_variable = suite_variable.display()
         ),
     );
     for runner in ["pnpm", "uv"] {
@@ -160,6 +173,9 @@ esac
             .map(str::to_owned)
             .collect(),
         tools_variable: std::fs::read_to_string(&variable)
+            .ok()
+            .map(|text| text.trim().to_owned()),
+        suite_variable: std::fs::read_to_string(&suite_variable)
             .ok()
             .map(|text| text.trim().to_owned()),
         output: format!(
@@ -317,4 +333,47 @@ fn test_selection_builds_all_tools() {
         .test_tools_build_call()
         .unwrap_or_else(|| panic!("no test-tools build call:\n{}", run.output));
     assert!(!build.contains("--tool "), "got: {build}");
+}
+
+#[rstest]
+#[case::quick("quick", "quick", "quick")]
+#[case::pre_merge("pre-merge", "pre-merge", "ci")]
+#[case::t2("t2", "pre-merge", "t2")]
+#[case::release("release", "release", "ci")]
+fn test_recipe_exports_canonical_suite_and_selects_nextest_profile(
+    #[case] suite_arg: &str,
+    #[case] expected_env: &str,
+    #[case] expected_profile: &str,
+) {
+    let run = test_recipe(suite_arg);
+
+    assert_eq!(
+        run.suite_variable.as_deref(),
+        Some(expected_env),
+        "just test {suite_arg} exported wrong GOODFETCH_TEST_SUITE:\n{}",
+        run.output
+    );
+    let expected_flag = format!("--nextest-profile {expected_profile}");
+    assert!(
+        run.calls.iter().any(|call| call.contains(&expected_flag)),
+        "just test {suite_arg} did not pass `{expected_flag}`:\n{}",
+        run.calls.join("\n")
+    );
+}
+
+#[test]
+fn test_recipe_rejects_unknown_suite_before_building_tools() {
+    let run = test_recipe("unknown-suite");
+
+    assert_eq!(run.code, Some(2), "{}", run.output);
+    assert!(
+        !run.builds_the_tools(),
+        "unknown suite must fail before building tools:\n{}",
+        run.calls.join("\n")
+    );
+    assert!(
+        !run.starts_the_test_runner(),
+        "unknown suite must not start a test runner:\n{}",
+        run.calls.join("\n")
+    );
 }

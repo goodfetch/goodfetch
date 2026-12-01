@@ -6,8 +6,7 @@ use std::path::Path;
 use goodfetch_protocol::result_document::ResultDocument;
 use goodfetch_test_support::JourneyRun;
 
-#[path = "j052_steps.rs"]
-mod j052_steps;
+use super::j052_steps;
 
 const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
 

@@ -2453,6 +2453,108 @@ fn pre_lock_filter_refuses_bad_commits_before_acquiring_the_merge_lock(#[case] f
     );
 }
 
+/// When a pull request modifies `xtask/src/floor_guard/`, `pre_lock_filter`
+/// defers `floor-guard` from `origin/main`'s older binary to the merged gate
+/// worktree while still running `dco`, `commit-messages`, and `commit-leaks`
+/// before acquiring the lock.
+#[test]
+fn pre_lock_filter_defers_floor_guard_when_pr_modifies_floor_guard_source() {
+    let (workspace, _) = pull_request();
+    workspace.write(
+        "xtask/src/floor_guard/rules.rs",
+        b"// updated floor-guard rule\n",
+    );
+    commit_all(&workspace, "Update floor-guard rule");
+    let head = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    workspace.git(&["update-ref", &format!("refs/pull/{NUMBER}/head"), &head]);
+    let stand_in = stand_ins(&workspace, &head);
+    // Even if origin/main's pre-filter `floor-guard` would fail, it must be
+    // deferred to the merged gate worktree rather than blocking pre-lock.
+    std::fs::write(stand_in.join("prefilter-fails"), "floor-guard\n").unwrap();
+
+    let run = merge(
+        &workspace,
+        &stand_in,
+        &[("GOODFETCH_GATE_MIN_FREE_GB", "0")],
+    );
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout
+            .contains("deferring `floor-guard` to the merged gate worktree"),
+        "expected floor-guard deferral note in stdout:\n{}",
+        run.stdout
+    );
+    assert!(
+        !run.calls
+            .iter()
+            .any(|call| call.starts_with("just floor-guard ")),
+        "pre-lock filter must not run origin/main's `just floor-guard`: {:?}",
+        run.calls
+    );
+    for required in ["dco", "commit-messages", "commit-leaks"] {
+        assert!(
+            run.calls
+                .iter()
+                .any(|call| call == &format!("just {required} origin/main {head}")),
+            "pre-lock filter must still run `{required}`: {:?}",
+            run.calls
+        );
+    }
+    assert!(
+        run.calls
+            .iter()
+            .any(|call| call.starts_with("just pre-merge ")),
+        "merged gate worktree must still run `just pre-merge`: {:?}",
+        run.calls
+    );
+}
+
+/// On any non-zero gate exit, `ci/merge-pr.sh` writes a compact
+/// `<run>.summary.txt` alongside `<run>.log` and `<run>.status` with failed
+/// step names, failing test names, and the last 40 lines of the log.
+#[test]
+fn merge_gate_writes_structured_failure_summary_on_red_gate() {
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    std::fs::write(
+        stand_in.join("timing-events"),
+        "step\tlint\t12\t0\nstep\tt2-suite\t45\t101\n",
+    )
+    .unwrap();
+    std::fs::write(stand_in.join("failing"), "").unwrap();
+
+    let run = merge(
+        &workspace,
+        &stand_in,
+        &[("GOODFETCH_GATE_MIN_FREE_GB", "0")],
+    );
+
+    assert_eq!(run.code, Some(3), "{}{}", run.stdout, run.stderr);
+    let logs_dir = workspace.path().join(".git/goodfetch-gate-logs");
+    let summaries: Vec<PathBuf> = std::fs::read_dir(&logs_dir)
+        .expect("gate logs dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.to_string_lossy().ends_with(".summary.txt"))
+        .collect();
+    assert_eq!(
+        summaries.len(),
+        1,
+        "expected one .summary.txt alongside .log/.status in {}",
+        logs_dir.display()
+    );
+    let summary = std::fs::read_to_string(&summaries[0]).expect("read summary");
+    assert!(
+        summary.contains(&format!("pr: #{NUMBER}"))
+            && summary.contains("exit_status: 3")
+            && summary.contains("t2-suite (exit 101)")
+            && summary.contains("failing_tests:")
+            && summary.contains("=== gate log (last 40 lines) ==="),
+        "unexpected structured failure summary:\n{summary}"
+    );
+}
+
 /// Gate timing telemetry (`T-A0`, spec #4185, issue 4197): every `ci/merge-pr.sh`
 /// invocation (passed, pre-filter rejected, and failed gate step) writes a
 /// structured JSONL record that `xtask budgets --timings` summarizes across

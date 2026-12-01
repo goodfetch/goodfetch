@@ -11,12 +11,13 @@ use std::fs;
 use std::path::Path;
 
 use goodfetch_protocol::result_document::{LoadedDocument, Outcome, read as read_result_document};
-use goodfetch_test_client::HomeLayout;
 use goodfetch_test_support::{
     BROWSERS_PATH_VARIABLE, JourneyRun, OciRegistryStandIn, Tool, cli,
     lay_out_proving_ground_entry, pty, tools,
 };
 use serde_json::{Value, json};
+
+use crate::HomeLayout;
 
 const STEP_INSTALL: &str = "Install a process Plugin that proves one declared capability, fails another and omits a third from a local OCI registry";
 const STEP_TEST: &str = "Run `plugin test` from the installed executable using a Proving ground supplied through `GOODFETCH_BROWSERS_PATH` under `egress.offline`";
@@ -55,11 +56,15 @@ fn write_operator_policy(
 /// Runs J-075's install, `plugin test` and `plugin list` steps on `run`,
 /// shared between `J-075@cli` (Collie) and `J-075@foxhound-cli` (Foxhound)
 /// (ADR 0094).
+///
+/// # Panics
+///
+/// Panics if any CLI invocation or assertion fails.
 #[expect(
     clippy::too_many_lines,
     reason = "a Journey variant helper runs its steps and checks in catalog order (TESTING.md, Journeys)"
 )]
-pub(super) fn run_plugin_test_journey<C>(run: &mut JourneyRun<C>) {
+pub fn run_plugin_test_journey<C>(run: &mut JourneyRun<C>) {
     let layout = HomeLayout::of(run.env().home());
     let policy_path = layout.operator_policy();
 

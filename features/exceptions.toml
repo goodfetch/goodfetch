@@ -44,14 +44,14 @@ link = "ci/pre-merge.sh"
 [[exception]]
 feature = "story:1-63"
 evidence = "check"
-reason = "Only the cache-warming job on `main` mounts the cache folder writable; pull-request jobs mount it read-only (ADR 0135)."
-link = ".github/workflows/cache-warming.yml#warm"
+reason = "Local gate runs manage warm caches inside the gate host's persistent target volume; hosted PR cache-warming was retired with ADR 0135."
+link = "ci/pre-merge.sh"
 
 [[exception]]
 feature = "story:1-66"
 evidence = "check"
-reason = "rnd/README.md carries the archive banner, and the lab job runs only when rnd/ changes and is not among the required checks."
-link = ".github/workflows/lab.yml#lab"
+reason = "rnd/README.md carries the archive banner; rnd/ stays outside required Product gates (ADR 0135)."
+link = "rnd/README.md"
 
 [[exception]]
 feature = "story:1-71"

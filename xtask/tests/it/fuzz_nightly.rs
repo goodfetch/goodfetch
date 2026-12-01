@@ -756,9 +756,10 @@ fn without_a_clone_a_crash_stays_on_the_host_and_the_ticket_says_where() {
     );
 }
 
-/// `#4215`: dry-run inside `T3` discovers all 32 repository fuzz targets
-/// across 10 crates, retires `nice 19` (`priority=normal`), and enforces
-/// credential isolation (`goodfetch-fuzz` cannot read `.env` or `gh` `hosts.yml`).
+/// `#4215` / `#4228`: dry-run inside `T3` discovers all 33 repository fuzz
+/// targets across 10 crates, retires `nice 19` (`priority=normal`), and
+/// enforces credential isolation (`goodfetch-fuzz` cannot read `.env` or `gh`
+/// `hosts.yml`).
 #[test]
 fn dry_run_discovers_all_32_fuzz_targets_and_enforces_credential_isolation() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -812,12 +813,12 @@ exit 0
     );
     assert!(ok_stdout.contains("priority=normal\n"), "{ok_stdout}");
     assert!(ok_stdout.contains("crates=10\n"), "{ok_stdout}");
-    assert!(ok_stdout.contains("targets=32\n"), "{ok_stdout}");
+    assert!(ok_stdout.contains("targets=33\n"), "{ok_stdout}");
     let target_lines = ok_stdout
         .lines()
         .filter(|line| line.starts_with("target="))
         .count();
-    assert_eq!(target_lines, 32, "{ok_stdout}");
+    assert_eq!(target_lines, 33, "{ok_stdout}");
 
     // Stand-in `sudo` where `goodfetch-fuzz` CAN read `hosts.yml` -> must fail closed.
     let leaky_bin = dir.path().join("leaky-bin");

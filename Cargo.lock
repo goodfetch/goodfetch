@@ -4041,6 +4041,7 @@ dependencies = [
  "goodfetch-workspace-hack",
  "proptest",
  "proptest-state-machine",
+ "rusqlite",
  "serde",
  "tokio",
  "tracing",
@@ -4154,6 +4155,7 @@ dependencies = [
  "goodfetch-protocol",
  "goodfetch-test-support",
  "goodfetch-workspace-hack",
+ "rusqlite",
  "serde_json",
 ]
 

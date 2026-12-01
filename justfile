@@ -93,6 +93,7 @@ lint-documents:
     step --after xtask xtask-register 'cargo run --quiet --bin xtask -- register check'
     step --after xtask xtask-features 'cargo run --quiet --bin xtask -- features check'
     step --after xtask xtask-wording 'cargo run --quiet --bin xtask -- wording'
+    step --after xtask xtask-nextest-parity 'cargo run --quiet --bin xtask -- nextest-parity'
     step --after xtask xtask-journeys 'cargo run --quiet --bin xtask -- journeys check'
     step --after xtask xtask-docs-samples '{{ just_executable() }} docs-samples'
     step repository-files 'ci/repository-files.sh'

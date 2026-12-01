@@ -155,8 +155,12 @@ impl Book {
     /// Marks every body as being judged by its Run's end, which then
     /// writes their judgement with the book unlocked, and gives their
     /// entries. A body already marked is marked again: an end whose write
-    /// was dropped left it for the next end to judge.
+    /// was dropped left it for the next end to judge. Also clears `answered`
+    /// for this ending Run so a later start/resume of the same Run ID on the
+    /// same Connection reads `journal` or `reconciled` instead of
+    /// `effect_key_reused` (ADR 0106).
     fn judging(&mut self) -> Vec<i64> {
+        self.answered.clear();
         self.bodies
             .iter_mut()
             .map(|body| {
@@ -174,8 +178,10 @@ impl Book {
             .position(|body| body.entry == entry && !body.judging)
     }
 
-    /// Takes out the bodies of `entries`, whose judgement was written.
+    /// Takes out the bodies of `entries`, whose judgement was written, and
+    /// clears `answered` for this ending Run.
     fn judged(&mut self, entries: &[i64]) -> Vec<Body> {
+        self.answered.clear();
         let (judged, kept) = std::mem::take(&mut self.bodies)
             .into_iter()
             .partition(|body| entries.contains(&body.entry));
@@ -712,11 +718,7 @@ impl Effects {
         // later start/resume of the same Run ID on the same Connection (such
         // as on a TestEngine, ADR 0106) reads `journal` or `reconciled`
         // instead of `effect_key_reused`.
-        let entries = {
-            let mut book = run_shelf.book.lock().await;
-            book.answered.clear();
-            book.judging()
-        };
+        let entries = run_shelf.book.lock().await.judging();
         if entries.is_empty() {
             return;
         }
@@ -727,11 +729,7 @@ impl Effects {
         {
             tracing::warn!(%error, run_id = %run.id(), "the Effects still running at the Run's end were not judged: their next declaration judges them");
         }
-        let cut = {
-            let mut book = run_shelf.book.lock().await;
-            book.answered.clear();
-            book.judged(&entries)
-        };
+        let cut = run_shelf.book.lock().await.judged(&entries);
         for body in &cut {
             body.owner.end_effect();
         }

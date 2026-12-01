@@ -309,12 +309,12 @@ impl Sessions {
                         page_id = %life.page_id().0,
                         "a task of the page's owner panicked: the engine closes the page alone"
                     );
-                    Sessions::drop_dead_spare(&open, &driver.target());
+                    open.spares.drop_dead_target(&driver.target());
                     let ending = (Ending::Panicked(panicked), ENGINE_PANICKED.name);
                     return sessions.close_alone(&run, &life, &driver, ending).await;
                 }
             };
-            Sessions::drop_dead_spare(&open, &driver.target());
+            open.spares.drop_dead_target(&driver.target());
             let ending = match &lost {
                 Lost::RendererCrashed => Ending::RendererCrash,
                 Lost::Destroyed => {

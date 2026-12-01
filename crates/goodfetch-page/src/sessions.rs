@@ -51,6 +51,7 @@ mod memory;
 pub(crate) mod robots_txt;
 mod session_pages;
 mod spare;
+mod spare_store;
 #[cfg(test)]
 mod tests;
 
@@ -323,7 +324,7 @@ struct Session {
     /// Its pages, which it holds until it ends.
     pages: HeldPages,
     /// Spare browser pages held between crawl requests (ADR 0143; #2182).
-    spares: spare::SessionSpares,
+    spares: spare_store::SessionSpares,
     /// Kept hidden browser-fetch hop pages held between HTTP hops (ADR 0143; #3266).
     hop_pages: hop::SessionHopPages,
     /// Its Run's shared in-flight Spare-page eviction count.
@@ -1314,7 +1315,7 @@ impl Sessions {
             });
             let open = Arc::new(Session {
                 pages: HeldPages::owned(owner.state_owner()),
-                spares: spare::SessionSpares::owned(owner.state_owner()),
+                spares: spare_store::SessionSpares::owned(owner.state_owner()),
                 hop_pages: hop::SessionHopPages::owned(owner.state_owner()),
                 evicting_spares: runs.evicting_spares.clone(),
                 owner,
@@ -1702,7 +1703,7 @@ impl Sessions {
         };
         let held = Arc::new(Session {
             pages: HeldPages::owned(owner.state_owner()),
-            spares: spare::SessionSpares::owned(owner.state_owner()),
+            spares: spare_store::SessionSpares::owned(owner.state_owner()),
             hop_pages: hop::SessionHopPages::owned(owner.state_owner()),
             evicting_spares,
             owner,
@@ -1997,7 +1998,7 @@ impl Sessions {
             let open = Arc::new(Session {
                 owner,
                 pages: HeldPages::default(),
-                spares: spare::SessionSpares::owned(state_owner.clone()),
+                spares: spare_store::SessionSpares::owned(state_owner.clone()),
                 hop_pages: hop::SessionHopPages::owned(state_owner),
                 evicting_spares: runs.evicting_spares.clone(),
                 run: Arc::clone(&run),
@@ -2773,7 +2774,7 @@ impl Sessions {
                 &spare.last_page_id,
                 spare::SpareCloseReason::SessionRetired,
             );
-            spare::close_spare_parts(spare);
+            spare_store::close_spare_parts(spare);
             let _ = spare.page.life.end(ending);
         }
         let hop_pages = open.hop_pages.end();
@@ -3223,7 +3224,7 @@ impl Sessions {
             for (_, open) in &ended {
                 sessions.page_owners.close(&open.pages.end());
                 for spare in open.spares.end() {
-                    spare::close_spare_parts(&spare);
+                    spare_store::close_spare_parts(&spare);
                     drop(spare);
                 }
                 for kept in open.hop_pages.end() {
@@ -3966,7 +3967,7 @@ async fn reopened_session(
     warn_gpc(run, &session, gpc).await;
     Ok(Session {
         pages: HeldPages::owned(owner.state_owner()),
-        spares: spare::SessionSpares::owned(owner.state_owner()),
+        spares: spare_store::SessionSpares::owned(owner.state_owner()),
         hop_pages: hop::SessionHopPages::owned(owner.state_owner()),
         evicting_spares: evicting_spares.clone(),
         owner,

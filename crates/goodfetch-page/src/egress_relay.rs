@@ -509,10 +509,18 @@ impl EgressRelay {
         })
     }
 
-    /// The one-time relay authentication priming cell for this Session's
-    /// browser context (#1895).
-    pub(crate) fn auth_primed(&self) -> &tokio::sync::OnceCell<()> {
-        &self.auth_primed
+    /// Runs `prime` at most once (successfully) to prime this Session's
+    /// browser context with relay authentication credentials (#1895).
+    ///
+    /// # Errors
+    ///
+    /// Propagates the error returned by `prime`.
+    pub(crate) async fn ensure_auth_primed<F, Fut, E>(&self, prime: F) -> Result<(), E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), E>>,
+    {
+        self.auth_primed.get_or_try_init(prime).await.map(|&()| ())
     }
 
     /// The local addresses its connections leave from, when the Session

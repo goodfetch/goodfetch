@@ -358,16 +358,7 @@ pub(super) async fn dispatch(mut events: InterceptionEvents, context: Arc<PageCo
             break;
         };
         match event {
-            InterceptionEvent::Loaded => {
-                if matches!(context.sender, Sender::Page(_)) {
-                    // The navigation's last hop ends with the page's `load`.
-                    drop(lock(&context.permit).take());
-                    drop(lock(&context.proxy_permit).take());
-                    context.clear_recorded_responses();
-                    lock(&context.in_flight_requests).clear();
-                    context.state.navigation.ended();
-                }
-            }
+            InterceptionEvent::Loaded => context.on_loaded(),
             InterceptionEvent::NavigationStarted {
                 frame,
                 url,
@@ -402,10 +393,7 @@ pub(super) async fn dispatch(mut events: InterceptionEvents, context: Arc<PageCo
                     redirect,
                 );
             }
-            InterceptionEvent::LoadingFailed(failed) => {
-                context.loading_failed(&failed);
-                lock(&context.in_flight_requests).remove(failed.network_id());
-            }
+            InterceptionEvent::LoadingFailed(failed) => context.loading_failed(&failed),
             InterceptionEvent::ResponseExtra {
                 network_id,
                 set_cookie,
@@ -431,11 +419,7 @@ pub(super) async fn dispatch(mut events: InterceptionEvents, context: Arc<PageCo
     }
     // The target went: no `fetch` it sent on gets a response now, and what
     // the reader answers itself ends as the browser fails its answers.
-    lock(&context.responses).clear();
-    lock(&context.storing).clear();
-    lock(&context.sent_at).clear();
-    lock(&context.in_flight_requests).clear();
-    context.clear_recorded_responses();
+    context.clear_on_close();
     while answering.answers.next().await.is_some() {}
 }
 
@@ -1907,6 +1891,29 @@ impl PageContext {
         }
     }
 
+    /// Ends the current navigation hop on the page's `load` event: releases
+    /// navigation permits and clears per-load tracking.
+    fn on_loaded(&self) {
+        if matches!(self.sender, Sender::Page(_)) {
+            // The navigation's last hop ends with the page's `load`.
+            drop(lock(&self.permit).take());
+            drop(lock(&self.proxy_permit).take());
+            self.clear_recorded_responses();
+            lock(&self.in_flight_requests).clear();
+            self.state.navigation.ended();
+        }
+    }
+
+    /// Clears pending response, timing, and in-flight tracking once the target
+    /// has closed and no more interception events will arrive.
+    fn clear_on_close(&self) {
+        lock(&self.responses).clear();
+        lock(&self.storing).clear();
+        lock(&self.sent_at).clear();
+        lock(&self.in_flight_requests).clear();
+        self.clear_recorded_responses();
+    }
+
     /// Ends what waited on the request that `failed` failed: a `fetch` that
     /// sent it on gets no response, and the hop of the main frame's
     /// navigation gives its Permits back.
@@ -1933,6 +1940,7 @@ impl PageContext {
         drop(permit);
         self.proxy_hop_failed(failed);
         self.refused_by_relay(failed);
+        lock(&self.in_flight_requests).remove(failed.network_id());
     }
 
     /// Leaves for the waiting navigation, or the page's next call, the

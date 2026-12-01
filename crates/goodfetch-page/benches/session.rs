@@ -940,6 +940,57 @@ impl Requests {
             _ => Vec::new(),
         }
     }
+
+    /// The events the browser sends once it answered `method` with `params`:
+    /// a navigation's document pauses as it leaves, and each answer to a paused
+    /// request moves that request on.
+    fn moved_on(
+        &mut self,
+        method: &str,
+        session_id: Option<&str>,
+        params: &Value,
+        (frame_id, hop): (&str, bool),
+        units: &Units,
+    ) -> Vec<Value> {
+        if method == "Fetch.enable" {
+            if let Some(session_id) = session_id {
+                self.fetch_enabled.insert(session_id.to_owned());
+            }
+            return Vec::new();
+        }
+        if method == "Page.navigate" {
+            let url = params["url"].as_str().unwrap_or_default();
+            if url.starts_with(BUILDS_OWN) || url == "about:blank" {
+                return Vec::new();
+            }
+            if url == AUTH_PROBE_URL {
+                return self.pause_auth_probe(url);
+            }
+            if session_id.is_some_and(|session_id| self.fetch_enabled.contains(session_id)) {
+                return self.pause(url, "Document", url, frame_id, hop, units);
+            }
+            return self.navigate_unpaused(url, frame_id, units);
+        }
+        if method == "Fetch.continueRequest" {
+            let is_probe = params["requestId"]
+                .as_str()
+                .and_then(|id| self.paused.get(id))
+                .is_some_and(|request| request.url == AUTH_PROBE_URL);
+            if !is_probe {
+                units.continued.fetch_add(1, Ordering::Relaxed);
+                if signed(params) {
+                    units.signed.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        match params["requestId"].as_str() {
+            Some(id) if method.starts_with("Fetch.") => {
+                let intercept_response = params["interceptResponse"] == json!(true);
+                self.answered(method, id, intercept_response, units)
+            }
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// A Block classification whose rules read a 200's document for a marker, as
@@ -1262,57 +1313,6 @@ fn called(params: &Value, document: &str) -> (Value, Vec<Value>) {
         return (value(json!("started")), reports);
     }
     (json!({ "result": { "type": "undefined" } }), Vec::new())
-}
-
-/// The events the browser sends once it answered `method` with `params`:
-/// a navigation's document pauses as it leaves, and each answer to a paused
-/// request moves that request on.
-fn moved_on(
-    method: &str,
-    session_id: Option<&str>,
-    params: &Value,
-    (frame_id, hop): (&str, bool),
-    requests: &mut Requests,
-    units: &Units,
-) -> Vec<Value> {
-    if method == "Fetch.enable" {
-        if let Some(session_id) = session_id {
-            requests.fetch_enabled.insert(session_id.to_owned());
-        }
-        return Vec::new();
-    }
-    if method == "Page.navigate" {
-        let url = params["url"].as_str().unwrap_or_default();
-        if url.starts_with(BUILDS_OWN) || url == "about:blank" {
-            return Vec::new();
-        }
-        if url == AUTH_PROBE_URL {
-            return requests.pause_auth_probe(url);
-        }
-        if session_id.is_some_and(|session_id| requests.fetch_enabled.contains(session_id)) {
-            return requests.pause(url, "Document", url, frame_id, hop, units);
-        }
-        return requests.navigate_unpaused(url, frame_id, units);
-    }
-    if method == "Fetch.continueRequest" {
-        let is_probe = params["requestId"]
-            .as_str()
-            .and_then(|id| requests.paused.get(id))
-            .is_some_and(|request| request.url == AUTH_PROBE_URL);
-        if !is_probe {
-            units.continued.fetch_add(1, Ordering::Relaxed);
-            if signed(params) {
-                units.signed.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-    match params["requestId"].as_str() {
-        Some(id) if method.starts_with("Fetch.") => {
-            let intercept_response = params["interceptResponse"] == json!(true);
-            requests.answered(method, id, intercept_response, units)
-        }
-        _ => Vec::new(),
-    }
 }
 
 /// Whether a `Fetch.continueRequest` with `params` sends its request on with
@@ -1853,12 +1853,11 @@ async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>) {
         );
         if first {
             let on_hop = session_id.is_some_and(|session| attachments.hop.contains(session));
-            extra_events.extend(moved_on(
+            extra_events.extend(requests.moved_on(
                 method,
                 session_id,
                 &command["params"],
                 (&frame_id, on_hop),
-                &mut requests,
                 &counts.units,
             ));
             let on_background = session_id.is_some_and(|s| attachments.background.contains(s));

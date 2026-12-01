@@ -245,21 +245,23 @@ pub(crate) fn seen(
     })
 }
 
-/// Adds `identities` to the visited set for `crawl_request`.
+/// Adds `identities` to the visited set for `crawl_request`, returning its
+/// learned identity and rule when the learned rules changed it.
 ///
 /// # Errors
 ///
 /// When the run file cannot be written.
-pub(crate) fn visit_all(
+pub(crate) fn visit_all<'a>(
     connection: &Connection,
-    identities: &Identities<'_>,
+    identities: &'a Identities<'_>,
     crawl_request: &str,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<Option<(&'a str, i64)>> {
     visit(connection, &identities.plain, crawl_request)?;
-    if let Some((learned, rules)) = &identities.learned {
-        learn_identity(connection, learned, rules[rules.len() - 1], crawl_request)?;
+    let learned = identities.learned();
+    if let Some((learned, rule)) = learned {
+        learn_identity(connection, learned, rule, crawl_request)?;
     }
-    Ok(())
+    Ok(learned)
 }
 
 fn learn_identity(
@@ -555,9 +557,9 @@ impl<'a> VisitedStore<'a> {
         if duplicate(&found, crawl_request) {
             return Ok(Hop::Duplicate);
         }
-        visit_all(self.connection, &reached, crawl_request)?;
+        let learned = visit_all(self.connection, &reached, crawl_request)?;
         if let Some(holding) = &mut holding {
-            holding.written(reached.plain(), reached.learned(), crawl_request);
+            holding.written(reached.plain(), learned, crawl_request);
         }
         Ok(Hop::Follow)
     }
@@ -608,9 +610,9 @@ impl<'a> VisitedStore<'a> {
             identities,
         } = pending;
         let mut holding = self.unwritten.map(UnwrittenVisits::lock);
-        visit_all(self.connection, &identities, &crawl_request)?;
+        let learned = visit_all(self.connection, &identities, &crawl_request)?;
         if let Some(holding) = &mut holding {
-            holding.written(identities.plain(), identities.learned(), &crawl_request);
+            holding.written(identities.plain(), learned, &crawl_request);
         }
         pending.done();
         Ok(())

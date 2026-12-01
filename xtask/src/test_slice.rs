@@ -649,10 +649,9 @@ fn plan_vitest(
         if test.ends_with(".test.ts") {
             args.push(test.clone());
         } else if test.contains(" > ") {
-            args.extend([
-                "-t".to_owned(),
-                runners::alternation(std::iter::once(test.clone())),
-            ]);
+            let pattern = TestId::parse(Runner::Vitest, test)
+                .map_or_else(|_| test.clone(), |id| runners::vitest_pattern(&[&id]));
+            args.extend(["-t".to_owned(), pattern]);
         } else {
             args.extend(["-t".to_owned(), test.clone()]);
         }
@@ -788,10 +787,8 @@ fn plan_playwright(arguments: &Arguments, wants_collie: bool) -> Option<Invocati
         if test.ends_with(".spec.ts") {
             args.push(test.clone());
         } else if test.contains(" › ") {
-            let pattern = TestId::parse(Runner::Playwright, test).map_or_else(
-                |_| runners::alternation(std::iter::once(test.replace(" › ", " "))),
-                |id| runners::playwright_pattern(&[&id]),
-            );
+            let pattern = TestId::parse(Runner::Playwright, test)
+                .map_or_else(|_| test.clone(), |id| runners::playwright_pattern(&[&id]));
             args.extend(["-g".to_owned(), pattern]);
         } else {
             args.extend(["-g".to_owned(), test.clone()]);

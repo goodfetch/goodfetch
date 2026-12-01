@@ -951,9 +951,8 @@ async fn setup_collie_pool_session(
     home: &Path,
     bg_set: &mut JoinSet<()>,
 ) -> Result<(JsonRpcClient, InMemoryDialer, CertifiedFakeCdpWs, String), MicroError> {
-    let fake_cdp = CertifiedFakeCdp::new()
-        .start_ws()
-        .map_err(|source| MicroError::Io {
+    let fake_cdp =
+        CertifiedFakeCdpWs::start(CertifiedFakeCdp::new()).map_err(|source| MicroError::Io {
             context: "starting CertifiedFakeCdp WebSocket for collie-pool open-loop".to_owned(),
             source,
         })?;

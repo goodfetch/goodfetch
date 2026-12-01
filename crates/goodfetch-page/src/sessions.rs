@@ -48,7 +48,7 @@ mod index;
 mod life;
 pub(crate) mod lifecycle;
 mod memory;
-pub(crate) mod robots_txt;
+mod robots_txt;
 mod session_pages;
 mod spare;
 mod spare_store;
@@ -58,7 +58,7 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use goodfetch_engine::browser_cache::{PinnedArtifact, Pins};
@@ -110,6 +110,7 @@ use goodfetch_protocol::tls::{
 use goodfetch_protocol::usage::PROXY_BYTES;
 use serde_json::{Map, Value, json};
 use tokio::sync::OnceCell;
+use tracing::Instrument as _;
 
 use crate::sync::AsyncMutex as Mutex;
 
@@ -127,12 +128,14 @@ use crate::approvals::{
     caller_actor_label, record_login_audit, source_requires_approval,
 };
 use crate::browser_run::BrowserRun;
-use crate::cdp::CREATE_TARGET;
 use crate::cdp::borrowed::{CdpUrl, resolve_of};
 use crate::cdp::carried::Carried;
-use crate::cdp::driver::{PageDriver, SessionEgress, Visibility, counted_as_opening};
+use crate::cdp::driver::{
+    OnPopup, PageDriver, PopupHandler, SessionEgress, Visibility, counted_as_opening,
+};
 use crate::cdp::launch::{Launcher, Window};
 use crate::cdp::live_view::WatchedTabs;
+use crate::cdp::{CREATE_TARGET, TargetId};
 use crate::consent::Consent;
 use crate::consent::gpc::GpcPlan;
 use crate::dialogs::Dialogs;
@@ -144,11 +147,16 @@ use crate::errors::{cancelled, invalid_transition};
 use crate::fingerprint_method::FingerprintPlan;
 use crate::hiding::SessionHiding;
 use crate::human_input;
-use crate::interception::{HeldBrowser, Interception, Lookups, RunPowers, SessionInterception};
+use crate::interception::{
+    EngineRequests, HeldBrowser, Interception, Lookups, RunPowers, SessionInterception,
+};
 use crate::page_events;
 use crate::page_functions::Injections;
 use crate::page_owner::{PageOwner, PageOwners};
-use crate::page_value::{HandlerPages, HeldPlace, PageOpening, PageValue, PooledSession};
+use crate::page_value::{
+    HandlerPages, HeldPlace, Observer, PageOpening, PageValue, PooledSession, Reader,
+    ReleaseOptions,
+};
 use crate::pool::{BrowserPlacement, InBrowser, LocalFailure, OpenBudget, Placement, Pool, Seat};
 use crate::proxy::{self, Opening, SessionProxy};
 use crate::recovery::{Checking, Declared};
@@ -359,7 +367,7 @@ struct Session {
     /// On a Borrowed browser, the main frames of every page it held, whose
     /// popups alone are its own; none elsewhere, where its browser context
     /// holds only its pages.
-    held_frames: Option<session_pages::HeldFrames>,
+    held_frames: Option<HeldFrames>,
     /// Its marks of main-world injections in Provenance, each once.
     injections: Injections,
     /// How its pages mask their browser's fingerprint, when it is
@@ -431,6 +439,103 @@ struct Session {
 struct SavedState {
     storage: BTreeMap<String, Vec<(String, String)>>,
     last: Carried,
+}
+
+/// On a Borrowed browser, the main frames of every page a Session held:
+/// only their popups are the Session's, since the person's own windows share
+/// its browser context (ADR 0056).
+#[derive(Clone, Default)]
+struct HeldFrames(Arc<crate::sync::AsyncMutex<BTreeSet<TargetId>>>);
+
+/// What a Session does with the page targets its browser context's pages
+/// open: in a browser context of its own, each is its popup; on a Borrowed
+/// browser, only one a page it held opened.
+struct SessionPopups {
+    sessions: Sessions,
+    session: SessionId,
+    /// On a Borrowed browser, the frames it held.
+    held: Option<HeldFrames>,
+}
+
+impl PopupHandler for SessionPopups {
+    fn holds(&self, opener: TargetId) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+        let held = self.held.clone();
+        Box::pin(async move {
+            match held {
+                Some(held) => held.0.lock().await.contains(&opener),
+                None => true,
+            }
+        })
+    }
+
+    fn take_in(
+        &self,
+        driver: PageDriver,
+        opener: TargetId,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+        let (sessions, session) = (self.sessions.clone(), self.session.clone());
+        Box::pin(async move { sessions.popup(&session, driver, &opener, true).await })
+    }
+
+    fn take_in_lent(
+        &self,
+        driver: PageDriver,
+        lent_page: TargetId,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+        let (sessions, session) = (self.sessions.clone(), self.session.clone());
+        Box::pin(async move { sessions.popup(&session, driver, &lent_page, false).await })
+    }
+}
+
+impl Session {
+    /// Error raised when a weak handle to `session` can no longer be upgraded
+    /// because the Session was closed and dropped.
+    pub(super) fn closed_error(session: &SessionId) -> CallError {
+        session_closed(session)
+    }
+
+    /// Opens a page of this Session that the engine drives itself, apart from
+    /// the Session's pages (ADR 0020, ADR 0040).
+    pub(super) async fn open_engine_page(
+        &self,
+        value: &PageValue,
+        work: EngineWork,
+    ) -> Result<EnginePage, CallError> {
+        let races = match work {
+            EngineWork::ArrivingDocument => true,
+            EngineWork::Request => {
+                self.interception.navigation_pending()
+                    || self.pages.find(|page| page.life.navigating()).is_some()
+            }
+        };
+        if let Some(failed) = &self.reopen_failed {
+            return Err(failed.clone());
+        }
+        self.life.call().await?;
+        lease_holds(value)?;
+        let clock = self.run.identity.clock();
+        let mut budget = OpenBudget::new(page_open_deadline(&self.run.identity), clock);
+        let (driver, in_browser) =
+            match Box::pin(self.seat.new_engine_page(races, &mut budget)).await {
+                Ok(opened) => opened,
+                Err(error) => return Err(self.life.settled(error).await),
+            };
+        Ok(EnginePage {
+            driver: driver
+                .with_value(value.clone(), self.run.identity.clock())
+                .with_progress(self.run.progress.clone(), self.run.identity.clock()),
+            in_browser: Some(in_browser),
+            owner: TaskStarter::clone(&self.owner),
+            document_continued: false,
+            isolated: false,
+        })
+    }
+
+    /// Whether this Session serves an engine page for `value` now, with no
+    /// wait: it is open and serves calls, and `value`'s lease holds.
+    pub(super) fn serves_value(&self, value: &PageValue) -> bool {
+        self.reopen_failed.is_none() && self.life.serves() && lease_holds(value).is_ok()
+    }
 }
 
 /// A fresh Session a program opened, in a browser the engine launched.
@@ -1330,7 +1435,7 @@ impl Sessions {
                 relay,
                 http_credentials,
                 reopen_failed: None,
-                held_frames: borrowed.map(|_| session_pages::HeldFrames::default()),
+                held_frames: borrowed.map(|_| HeldFrames::default()),
                 injections: Injections::default(),
                 fingerprint,
                 human_input,
@@ -1718,7 +1823,7 @@ impl Sessions {
             relay,
             http_credentials,
             reopen_failed: None,
-            held_frames: borrowed.map(|_| session_pages::HeldFrames::default()),
+            held_frames: borrowed.map(|_| HeldFrames::default()),
             injections: Injections::default(),
             fingerprint,
             human_input,
@@ -2012,7 +2117,7 @@ impl Sessions {
                 relay: None,
                 http_credentials: None,
                 reopen_failed: None,
-                held_frames: Some(session_pages::HeldFrames::default()),
+                held_frames: Some(HeldFrames::default()),
                 injections: Injections::default(),
                 fingerprint: None,
                 human_input: None,
@@ -2948,46 +3053,306 @@ impl Sessions {
             .index
             .session(session)
             .ok_or_else(|| self.closed_session(session))?;
-        let races = match work {
-            EngineWork::ArrivingDocument => true,
-            EngineWork::Request => {
-                open.interception.navigation_pending()
-                    || open.pages.find(|page| page.life.navigating()).is_some()
-            }
-        };
-        if let Some(failed) = &open.reopen_failed {
-            return Err(failed.clone());
-        }
-        open.life.call().await?;
-        lease_holds(value)?;
-        let clock = open.run.identity.clock();
-        let mut budget = OpenBudget::new(page_open_deadline(&open.run.identity), clock);
-        let (driver, in_browser) =
-            match Box::pin(open.seat.new_engine_page(races, &mut budget)).await {
-                Ok(opened) => opened,
-                Err(error) => return Err(open.life.settled(error).await),
-            };
-        Ok(EnginePage {
-            driver: driver
-                .with_value(value.clone(), open.run.identity.clock())
-                .with_progress(open.run.progress.clone(), open.run.identity.clock()),
-            in_browser: Some(in_browser),
-            owner: TaskStarter::clone(&open.owner),
-            document_continued: false,
-            isolated: false,
-        })
+        open.open_engine_page(value, work).await
     }
 
-    /// Whether the open Session `session` serves the engine's own page for
-    /// a page carrying `value` now, with no wait: it is open and serves
-    /// calls, and `value`'s lease holds. A fetch from its engine's page that
-    /// failed while it no longer did failed in the engine, not at the site.
-    pub(crate) fn serves(&self, session: &SessionId, value: &PageValue) -> bool {
-        let serving = self
+    /// Starts a robots.txt Provenance reading for a `page.request` response on
+    /// `page` when the Run's `site_preferences.read_robots_txt_for_navigation`
+    /// is on (ADR 0086).
+    pub(crate) fn read_robots_txt_for_response(
+        &self,
+        page: &OpenPage,
+        steps: EngineRequests,
+        url: &str,
+    ) {
+        let open = self
+            .index
+            .session(&page.session)
+            .map_or_else(Weak::new, |open| Arc::downgrade(&open));
+        if let Some(reader) = robots_txt::Reader::of(
+            open,
+            page.owner.request_part().page_id.subscribe(),
+            &page.session,
+            &page.driver.value(),
+            (&page.run, page.owner.tasks()),
+        ) {
+            reader.read(steps, url);
+        }
+    }
+
+    /// Hands the page targets the pages of `driver`'s browser context open
+    /// to the Session `session`, `open`, which on a Borrowed browser now
+    /// holds `driver`'s main frame too.
+    async fn follow_popups(&self, session: &SessionId, open: &Session, driver: &PageDriver) {
+        if let Some(held) = &open.held_frames {
+            held.0.lock().await.insert(driver.target());
+        }
+        let popups: OnPopup = Arc::new(SessionPopups {
+            sessions: self.clone(),
+            session: session.clone(),
+            held: open.held_frames.clone(),
+        });
+        driver.follow_popups(popups);
+    }
+
+    /// Returns a hidden engine page for a browser-fetch HTTP hop on `session`,
+    /// reusing a kept hop page from `open.hop_pages` when `reuse` is true and
+    /// one is healthy, or opening a fresh hidden engine page otherwise
+    /// (ADR 0143; #3266).
+    pub(crate) async fn hop_engine_page(
+        &self,
+        session: &SessionId,
+        value: &PageValue,
+        reuse: bool,
+    ) -> Result<EnginePage, CallError> {
+        let open = self
             .index
             .session(session)
-            .is_some_and(|open| open.reopen_failed.is_none() && open.life.serves());
-        serving && lease_holds(value).is_ok()
+            .ok_or_else(|| self.closed_session(session))?;
+        hop::hop_engine_page(&open, value, reuse).await
+    }
+
+    /// Releases a hidden hop page after a browser-fetch HTTP hop finished
+    /// cleanly with a whole body: keeps it on `session`'s `hop_pages` when
+    /// `options.reuse` is true and the page, Session, and browser are healthy,
+    /// or closes it detached otherwise (ADR 0143; #3266).
+    pub(crate) fn release_hop_page(
+        &self,
+        session: &SessionId,
+        engine_page: EnginePage,
+        options: ReleaseOptions,
+    ) {
+        let Some(open) = self.index.session(session) else {
+            engine_page.close_detached();
+            return;
+        };
+        hop::release_hop_page(&open, engine_page, options);
+    }
+
+    /// Releases a crawl handler's browser page `page_id` back to its Session
+    /// as a Spare page when `options` and the page's health allow it,
+    /// otherwise closes it off the caller's path (ADR 0143; #2182).
+    pub(crate) fn release_pool_page(&self, page_id: &PageId, options: ReleaseOptions) {
+        let Some(page) = self.index.page(page_id) else {
+            return;
+        };
+        let Some(open) = self.index.session(&page.session) else {
+            return;
+        };
+        let healthy = options.reuse
+            && options.healthy
+            && page.life.open()
+            && !page.driver.is_lost()
+            && !page.in_browser.is_held()
+            && !page.owner.dialogs().has_open_dialog()
+            && !page.has_open_popup()
+            && open.life.serves()
+            && !page.in_browser.is_recycled()
+            && !page.owner.events().started_download();
+        if !healthy {
+            if options.reuse && options.healthy && page.in_browser.is_recycled() {
+                spare::record_spare_close(
+                    &open.run,
+                    &page.session,
+                    page_id,
+                    spare::SpareCloseReason::BrowserRecycled,
+                );
+            }
+            self.close_page_detached(page_id);
+            return;
+        }
+        // Check governor demand right now: if memory is under pressure, the
+        // Run owes browser pages, or another Session of this Run is waiting,
+        // close immediately instead of holding a Spare page.
+        if let Some(reason) = spare::release_demand_reason(&open) {
+            spare::record_spare_close(&open.run, &page.session, page_id, reason);
+            let guard = open.evicting_spares.begin();
+            self.close_page_detached_inner(page_id, Some(guard));
+            return;
+        }
+        if page.life.release_to_spare().is_err() {
+            self.close_page_detached(page_id);
+            return;
+        }
+        // Remove the released Page ID from the open-page tables synchronously
+        // so any subsequent call on the old Page ID immediately raises `closed`.
+        let _ = self.index.remove_page(page_id);
+        let _ = self.page_owners.take(page_id);
+        spare::park_spare_page(&open, &page, page_id, options);
+    }
+
+    /// Tries to take the newest healthy Spare page from `open` (`session`) for
+    /// its next request carrying `value`, `reader`, and `observer` (ADR 0143).
+    /// Returns `Some(new_page_id)` on reuse, or `None` when no usable Spare
+    /// page is available so the caller opens a fresh page target.
+    async fn try_take_spare_page(
+        &self,
+        session: &SessionId,
+        open: &Arc<Session>,
+        value: &PageValue,
+        reader: Option<Reader>,
+        observer: Option<Observer>,
+    ) -> Result<Option<PageId>, CallError> {
+        let page_check = open.checking(value.page_check())?;
+        let needs_fetch = value.gate().is_some() || reader.is_some() || observer.is_some();
+        let Some((spare, next)) = spare::take_ready_spare(open, &self.state, needs_fetch).await
+        else {
+            return Ok(None);
+        };
+        let owner = spare.page.owner.for_request(&next);
+        let renamed = spare
+            .page
+            .for_next_request(owner.clone(), Arc::clone(&page_check));
+        owner.request_part().replace_request(next.clone());
+        owner.events().replace_observer(observer);
+        spare
+            .page
+            .life
+            .renamed(next.clone(), value.lease().cloned());
+        open.interception.replace_worker_value(value.clone());
+        spare.page.driver.replace_value(value.clone());
+        spare.page.driver.replace_reader(reader);
+        self.page_owners.kept(next.clone(), owner);
+        if !open.pages.hold(next.clone(), renamed) {
+            self.page_owners.close(std::slice::from_ref(&next));
+            spare::close_spare_page(
+                open,
+                spare,
+                Some(spare::SpareCloseReason::SessionRetired),
+                None,
+            );
+            return Ok(None);
+        }
+        if !self.index.kept(&next, (session, open)) {
+            self.page_owners.close(std::slice::from_ref(&next));
+            let _ = self.index.remove_page(&next);
+            spare::close_spare_page(
+                open,
+                spare,
+                Some(spare::SpareCloseReason::SessionRetired),
+                None,
+            );
+            return Ok(None);
+        }
+        spare.page.in_browser.record_request_served();
+        Ok(Some(next))
+    }
+
+    /// Evicts the oldest Spare page across all Sessions of `run_id` with
+    /// `reason`, returning `true` if one was evicted.
+    fn evict_oldest_spare(
+        &self,
+        run_id: &RunId,
+        reason: spare::SpareCloseReason,
+        evicting: &EvictingSpares,
+    ) -> bool {
+        let sessions = self.index.sessions_of(run_id);
+        let oldest = sessions
+            .into_iter()
+            .filter_map(|(_, open)| {
+                let order = open.spares.oldest_order()?;
+                Some((order, open))
+            })
+            .min_by_key(|(order, _)| *order);
+        let Some((order, open)) = oldest else {
+            return false;
+        };
+        let Some(spare) = open.spares.take_by_order(order) else {
+            return false;
+        };
+        let guard = evicting.begin();
+        spare::close_spare_page(&open, spare, Some(reason), Some(guard));
+        true
+    }
+
+    /// Watches the Run's governor pressure, owed browser-page count, and
+    /// browser pool recycling so Spare pages close promptly under memory
+    /// pressure, governor demand, or browser recycling (ADR 0143; #2182).
+    fn watch_spares(&self, run: &Arc<BrowserRun>, pool: &Pool, evicting: EvictingSpares) {
+        let sessions = self.clone();
+        let run_owned = Arc::clone(run);
+        let mut pressure = run.governor.share().sample_pressure();
+        let mut recycled = pool.recycled();
+        let stopping = run.identity.owner().child_token();
+        let run_id = run.identity.id().clone();
+        let span = run.identity.span().clone();
+        run.identity.spawn(
+            async move {
+                let share = run_owned.governor.share();
+                let evict_for_memory_pressure = || {
+                    for (_, open) in sessions.index.sessions_of(&run_id) {
+                        for spare in open.spares.take_all() {
+                            let guard = evicting.begin();
+                            spare::close_spare_page(
+                                &open,
+                                spare,
+                                Some(spare::SpareCloseReason::MemoryPressure),
+                                Some(guard),
+                            );
+                        }
+                        for kept in open.hop_pages.take_all() {
+                            hop::close_kept_hop_page(&open, kept);
+                        }
+                    }
+                };
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = stopping.cancelled() => return,
+                        changed = pressure.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            let (level, source) = *pressure.borrow_and_update();
+                            if is_memory_pressure(level, source) {
+                                evict_for_memory_pressure();
+                            }
+                        }
+                        () = share.owes_more() => {
+                            let (level, source) = *pressure.borrow();
+                            if is_memory_pressure(level, source) {
+                                evict_for_memory_pressure();
+                                continue;
+                            }
+                            let owed = share.owes_detail();
+                            let mut already = evicting.count();
+                            let total = owed.total();
+                            while already < total {
+                                let reason = if already < owed.for_lowered_target {
+                                    spare::SpareCloseReason::LoweredCount
+                                } else {
+                                    spare::SpareCloseReason::OtherRun
+                                };
+                                if !sessions.evict_oldest_spare(&run_id, reason, &evicting) {
+                                    break;
+                                }
+                                already += 1;
+                            }
+                        }
+                        changed = recycled.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            let _ = *recycled.borrow_and_update();
+                            for (_, open) in sessions.index.sessions_of(&run_id) {
+                                for spare in open.spares.take_recycled() {
+                                    spare::close_spare_page(
+                                        &open,
+                                        spare,
+                                        Some(spare::SpareCloseReason::BrowserRecycled),
+                                        None,
+                                    );
+                                }
+                                for kept in open.hop_pages.take_recycled() {
+                                    hop::close_kept_hop_page(&open, kept);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .instrument(span),
+        );
     }
 
     /// The page `page_id` this engine holds; `page_crashed` again for a
@@ -3982,9 +4347,7 @@ async fn reopened_session(
         relay,
         http_credentials,
         reopen_failed,
-        held_frames: borrowed
-            .as_ref()
-            .map(|_| session_pages::HeldFrames::default()),
+        held_frames: borrowed.as_ref().map(|_| HeldFrames::default()),
         injections: Injections::default(),
         fingerprint,
         human_input,

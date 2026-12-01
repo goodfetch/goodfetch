@@ -48,7 +48,9 @@ use goodfetch_protocol::governor::BROWSER_PAGE_MEMORY_CAP;
 use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::run::{RunId, RunKind, Tags};
 use goodfetch_protocol::settings::{SettingLimit, SettingsLayer};
-use goodfetch_test_support::{CertifiedFakeCdp, OUTCOME_TARGET, TestEnv, capturing};
+use goodfetch_test_support::{
+    CertifiedFakeCdp, CertifiedFakeCdpWs, OUTCOME_TARGET, TestEnv, capturing,
+};
 use rstest::rstest;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -426,8 +428,7 @@ async fn browser_panicked(params: Value, context: CallContext) -> Result<Value, 
         .await
         .unwrap();
     let run = started_under(&run_id, &context, Some(settings)).await?;
-    let fake = CertifiedFakeCdp::new()
-        .start_ws()
+    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
         .expect("CertifiedFakeCdp WebSocket starts");
     let launcher = Launcher::cdp_endpoint(fake.url(), None);
     let sessions = Sessions::new(
@@ -500,8 +501,7 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
     };
     let (settings, _) = context.engine().settings().open(opening).await.unwrap();
     let run = started_under(&run_id, &context, Some(settings)).await?;
-    let fake = CertifiedFakeCdp::new()
-        .start_ws()
+    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
         .expect("CertifiedFakeCdp WebSocket starts");
     let launcher = Launcher::cdp_endpoint(fake.url(), None);
     let sessions = Sessions::new(
@@ -539,12 +539,12 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
         // A world the engine keeps in the browser's page and a consent
         // prompt the runner found on its document, still to be judged,
         // which belong to its browser-page part.
-        let (sess, frame) = (&first.driver.session().0, first.driver.main_frame());
+        let frame = first.driver.main_frame();
         assert_eq!(
             first
                 .owner
                 .worlds()
-                .get_or_create_guard(sess, frame, || async { Ok::<_, ()>(7) })
+                .get_or_create_main_guard(frame, || async { Ok::<_, ()>(7) })
                 .await,
             Ok((7, false))
         );
@@ -559,7 +559,7 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
         let same_page = now
             .as_ref()
             .is_ok_and(|now| now.driver.main_frame() == first.driver.main_frame());
-        let kept_world = kept_guard_world(now.as_ref().ok(), sess, frame).await;
+        let kept_world = kept_guard_world(now.as_ref().ok(), frame).await;
         let kept_wall_pending = now
             .as_ref()
             .is_ok_and(|now| now.owner.consent_walls().pending());
@@ -1102,11 +1102,11 @@ fn a_run_whose_browser_reader_task_panics_ends_failed_within_the_deadline() {
 }
 
 /// Reads the guard world currently cached on `page` without creating one.
-async fn kept_guard_world(page: Option<&super::OpenPage>, sess: &str, frame: &str) -> Option<i64> {
+async fn kept_guard_world(page: Option<&super::OpenPage>, frame: &str) -> Option<i64> {
     let page = page?;
     page.owner
         .worlds()
-        .get_or_create_guard(sess, frame, || async { Err(()) })
+        .get_or_create_main_guard(frame, || async { Err(()) })
         .await
         .ok()
         .map(|(context, _)| context)
@@ -1159,8 +1159,7 @@ async fn unsupported_page_check_open(
         .await
         .unwrap();
     let run = started_under(&run_id, &context, Some(settings)).await?;
-    let fake = CertifiedFakeCdp::new()
-        .start_ws()
+    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
         .expect("CertifiedFakeCdp WebSocket starts");
     let launcher = Launcher::cdp_endpoint(fake.url(), None);
     let sessions = Sessions::new(

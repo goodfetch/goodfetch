@@ -75,7 +75,7 @@ pub use document::{
 };
 pub use driver::{
     Body, CallFailure, FetchBounds, FetchFailure, Fetched, Finishing, Hop, Reuse, Sending, Sent,
-    Transport, TransportFailure, fetch, met,
+    Transport, TransportFailure, fetch,
 };
 pub use gate::{
     BrowserChain, BrowserStop, ChainHop, ConditionalRevisit, FetchAdmission, HandOver, HopAnswer,

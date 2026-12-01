@@ -157,9 +157,7 @@ impl<T, P> Call<T, P> {
     /// Changes the params before they are sent: an option's builder
     /// method.
     pub(crate) fn edit(mut self, edit: impl FnOnce(&mut P)) -> Self {
-        if let Ok(params) = &mut self.request.params {
-            edit(params);
-        }
+        self.request.edit(edit);
         self
     }
 
@@ -167,17 +165,13 @@ impl<T, P> Call<T, P> {
     /// error `edit` returns, which it then answers without sending: an
     /// option's builder method that checks its value, as `settings` does.
     pub(crate) fn try_edit(mut self, edit: impl FnOnce(&mut P) -> Result<(), Error>) -> Self {
-        if let Ok(params) = &mut self.request.params
-            && let Err(error) = edit(params)
-        {
-            self.request.params = Err(error);
-        }
+        self.request.try_edit(edit);
         self
     }
 
     /// Runs `note` with the reply's JSON once it has come.
     pub(crate) fn note(mut self, note: impl FnOnce(&Value) + Send + 'static) -> Self {
-        self.request.note = Some(Box::new(note));
+        self.request.set_note(note);
         self
     }
 
@@ -187,7 +181,7 @@ impl<T, P> Call<T, P> {
         mut self,
         settled: impl FnOnce() -> Option<Value> + Send + 'static,
     ) -> Self {
-        self.request.settled = Some(Box::new(settled));
+        self.request.set_settled(settled);
         self
     }
 
@@ -259,18 +253,16 @@ impl<T: Send + 'static, P: Serialize + Send + 'static> IntoFuture for Call<T, P>
             }),
             _ => None,
         };
-        let trace_context = request.sender.trace_context();
+        let sent = request.send_into_future(deadline, move |params| {
+            if wire.is_some() {
+                set_wire_timeout(params, timeout);
+            }
+            if let Some(attempt) = &attempt {
+                set_wire_attempt(params, attempt);
+            }
+        });
         Box::pin(async move {
-            let outcome = request
-                .send(trace_context, deadline, |params| {
-                    if wire.is_some() {
-                        set_wire_timeout(params, timeout);
-                    }
-                    if let Some(attempt) = &attempt {
-                        set_wire_attempt(params, attempt);
-                    }
-                })
-                .await;
+            let outcome = sent.await;
             let reply = match after {
                 Some(hook) => hook(outcome).await?,
                 None => outcome?,
@@ -311,9 +303,7 @@ impl<T, P> Query<T, P> {
     /// Changes the params before they are sent: an option's builder
     /// method, as `config.explain`'s `keys`.
     pub(crate) fn edit(mut self, edit: impl FnOnce(&mut P)) -> Self {
-        if let Ok(params) = &mut self.request.params {
-            edit(params);
-        }
+        self.request.edit(edit);
         self
     }
 
@@ -356,8 +346,8 @@ impl<T: Send + 'static, P: Serialize + Send + 'static> IntoFuture for Query<T, P
 
     fn into_future(self) -> Self::IntoFuture {
         let Self { request, read } = self;
-        let trace_context = request.sender.trace_context();
-        Box::pin(async move { read(request.send(trace_context, None, |_| ()).await?) })
+        let sent = request.send_into_future(None, |_| ());
+        Box::pin(async move { read(sent.await?) })
     }
 }
 
@@ -381,6 +371,41 @@ impl<P> Request<P> {
             note: None,
             settled: None,
         }
+    }
+
+    fn edit(&mut self, edit: impl FnOnce(&mut P)) {
+        if let Ok(params) = &mut self.params {
+            edit(params);
+        }
+    }
+
+    fn try_edit(&mut self, edit: impl FnOnce(&mut P) -> Result<(), Error>) {
+        if let Ok(params) = &mut self.params
+            && let Err(error) = edit(params)
+        {
+            self.params = Err(error);
+        }
+    }
+
+    fn set_note(&mut self, note: impl FnOnce(&Value) + Send + 'static) {
+        self.note = Some(Box::new(note));
+    }
+
+    fn set_settled(&mut self, settled: impl FnOnce() -> Option<Value> + Send + 'static) {
+        self.settled = Some(Box::new(settled));
+    }
+}
+
+impl<P: Serialize + Send + 'static> Request<P> {
+    /// Captures the calling thread's Trace context synchronously and returns
+    /// the future that sends the request (ADR 0132).
+    fn send_into_future(
+        self,
+        timeout: Option<Deadline>,
+        edit: impl FnOnce(&mut Value) + Send + 'static,
+    ) -> impl Future<Output = Result<Value, Error>> + Send + 'static {
+        let trace_context = self.sender.trace_context();
+        self.send(trace_context, timeout, edit)
     }
 }
 

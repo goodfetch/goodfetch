@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
-use goodfetch_test_support::CertifiedFakeCdp;
+use goodfetch_test_support::{CertifiedFakeCdp, CertifiedFakeCdpWs};
 use serde_json::{Value, json};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
@@ -473,8 +473,7 @@ pub(crate) fn run_cdp_conformance_suite(ws_url: &str) {
 /// (`hermetic` tier).
 #[test]
 fn certified_fake_cdp_passes_the_cdp_conformance_suite() {
-    let server = CertifiedFakeCdp::new()
-        .start_ws()
+    let server = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
         .expect("start CertifiedFakeCdp WebSocket server");
     run_cdp_conformance_suite(server.url());
     assert!(

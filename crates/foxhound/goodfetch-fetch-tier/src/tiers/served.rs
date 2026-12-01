@@ -1,0 +1,1993 @@
+//! Served-page lifecycle registry, per-attempt ownership guards, browser-read
+//! state, and `discovered_api` replay cursor (ADRs 0020, 0093, 0110, 0119,
+//! 0143 and 0148).
+//!
+//! Size: one concern — [`Served`] and the per-attempt / per-page tables it
+//! locks together (`Pages`, `AttemptKey`, `AttemptPages`, `ServedPage`,
+//! `LightPage`, `BrowserRead`, and `ReplayCursor`), kept in one module so
+//! every table invariant, lock-on-drop reclamation path, and encapsulated
+//! mutation stays under one owner.
+
+use std::borrow::Borrow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use bytes::Bytes;
+use encoding_rs::Encoding;
+use goodfetch_counted_work::Row;
+use goodfetch_engine::CallError;
+use goodfetch_engine::deadline::Enclosing;
+use goodfetch_engine::run_identity::RunIdentity;
+use goodfetch_engine::settings::Resolved;
+use goodfetch_page::BrowserRun;
+use goodfetch_page::blocks::Block;
+use goodfetch_page::page_value::{BrowserPages, ReleaseOptions, ServedDocument, SparePageMode};
+use goodfetch_page::url_pattern::UrlPattern;
+use goodfetch_protocol::foxhound::crawl::{
+    CRAWL_BROWSER_PAGE_REUSE, CRAWL_BROWSER_SPARE_PAGE, CRAWL_BROWSER_SPARE_PAGE_IDLE,
+};
+use goodfetch_protocol::foxhound::fetch::FetchTier;
+use goodfetch_protocol::foxhound::provenance::{CertificateExceptionMark, EncodingProvenance};
+use goodfetch_protocol::page::{BodyHandle, PageAttempt, PageId, PageResponse, SessionId};
+use goodfetch_protocol::run::RunId;
+use tokio::sync::oneshot;
+use url::Url;
+
+use super::decoding::{Classified, Opened, PageFacts};
+use super::http_tier::HttpTier;
+use super::provenance::{blocked, classifies_blocks, mark, page_response};
+use crate::cached;
+use crate::chain::Redirected;
+use crate::charset::Read;
+use crate::choice::{TierChoice, Unserved, unserved};
+use crate::discovered_api::{Plan, Replay};
+use crate::document::{Matched, SelectorInvalid};
+use crate::driver::Transport;
+use crate::gate::HandOver;
+use crate::kept_responses::KeptResponses;
+use crate::light_browser::{LightBrowser, LightSession};
+use crate::pending_bytes::{AttemptBytes, PendingBytesGuard};
+use crate::sync::{AsyncMutex, Mutex, MutexGuard};
+use crate::untouched;
+use crate::use_signals::UseSignals;
+
+/// Locks `mutex`, panicking and ending its owner if an earlier panic
+/// interrupted its state (ADR 0148).
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock()
+}
+
+/// Shared state backing [`super::FetchTiers`]: open served pages, live attempt
+/// hand-overs, browser-page hook, Lightpanda sessions/pages, and optional
+/// in-memory test/benchmark transport override.
+#[derive(Default)]
+pub(in crate::tiers) struct Served {
+    pages: Mutex<Pages>,
+    /// Live crawl attempts keyed by `(RunId, crawl_request_id, lease_epoch)`.
+    handed: Mutex<BTreeMap<AttemptKey, AttemptEntry>>,
+    /// How the browser tier opens Collie's pages, which the page crate
+    /// hands over once the engine is composed.
+    browser: OnceLock<Arc<dyn BrowserPages>>,
+    /// The light-browser tier's Lightpanda build, prepared at its first
+    /// run (ADR 0020), and one running `lightpanda serve` per Session (issue
+    /// 1653).
+    light: LightBrowser,
+    /// Live Lightpanda CDP pages open in `goodfetch-page` (issue 1653),
+    /// guarded here so `Layout` and `Gesture` calls escalate or return
+    /// `browser_required` and `page.request` runs through the Session's HTTP
+    /// transport without opening a second target in Lightpanda.
+    light_pages: Mutex<BTreeMap<PageId, LightPage>>,
+    /// What every Run's HTTP tier sends its hops with in place of reqwest:
+    /// the fetch tiers' test seam (ADR 0129's primitive), which a
+    /// benchmark fills with pages served from memory (ADR 0134); `None` in
+    /// every Product.
+    transport: Option<Arc<dyn Transport>>,
+}
+
+/// A live `light_browser` page tracked by [`Served`].
+pub(super) struct LightPage {
+    choice: TierChoice,
+    escalated: Option<&'static str>,
+    http: HttpTier,
+    hand_over: Arc<HandOver>,
+    bodies: BTreeMap<String, BodyHandle>,
+    requests: u64,
+    session: Arc<LightSession>,
+    /// Held until `close_light` finishes closing the target in Lightpanda.
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// Whether `crawl.browser.page_reuse` is enabled for `run` (ADR 0143).
+pub(super) fn page_reuse_enabled(run: &RunIdentity) -> bool {
+    run.settings()
+        .is_none_or(|settings| settings.resolved().get::<bool>(&CRAWL_BROWSER_PAGE_REUSE))
+}
+
+/// Computes [`ReleaseOptions`] from `run`'s `crawl.browser.*` settings and
+/// whether the attempt ended cleanly (ADR 0143; #2182).
+pub(super) fn release_options(run: &RunIdentity, healthy: bool) -> ReleaseOptions {
+    let Some(settings) = run.settings() else {
+        return ReleaseOptions {
+            healthy,
+            ..ReleaseOptions::default()
+        };
+    };
+    release_options_from_resolved(settings.resolved(), healthy)
+}
+
+/// Computes [`ReleaseOptions`] from a resolved settings snapshot (ADR 0143).
+pub(super) fn release_options_from_resolved(resolved: &Resolved, healthy: bool) -> ReleaseOptions {
+    let reuse = resolved.get::<bool>(&CRAWL_BROWSER_PAGE_REUSE);
+    let spare_page = match resolved.get::<&str>(&CRAWL_BROWSER_SPARE_PAGE) {
+        "blank" => SparePageMode::Blank,
+        _ => SparePageMode::Live,
+    };
+    let idle_timeout = resolved.get::<Option<Duration>>(&CRAWL_BROWSER_SPARE_PAGE_IDLE);
+    ReleaseOptions {
+        reuse,
+        healthy,
+        spare_page,
+        idle_timeout,
+    }
+}
+
+/// The `goodfetch-page` Session ID backing a crawl pool Session's Lightpanda
+/// server, kept distinct from the pool Session's Chromium Session ID so both
+/// can coexist during sampling and escalation.
+pub(super) fn light_session_id(pooled: &SessionId) -> SessionId {
+    SessionId(format!("{}.light", pooled.0))
+}
+
+/// What the document reader learned of one browser page's documents.
+#[derive(Clone, Default)]
+struct BrowserRead {
+    /// The type of its crawl request's own document, when its Label does
+    /// not take it: its request ends `skipped`.
+    refused: Option<String>,
+    /// The encoding its crawl request's own document was read in, and
+    /// where that came from; none when only the browser's guess read it.
+    own: Option<Read>,
+    /// While the page holds no document: what its response was.
+    not_document: Option<NotDocument>,
+    /// The URL of the last main-frame document it reached, its own or a
+    /// later one a script or the handler navigated to.
+    ended_at: Option<String>,
+    /// Kept responses collected for this browser page's attempt, so
+    /// `response.body` serves them (ADRs 0110 and 0121).
+    kept_responses: Option<(KeptResponses, Arc<BrowserRun>)>,
+}
+
+/// A response a browser page holds instead of a document.
+#[derive(Clone)]
+pub(in crate::tiers) struct NotDocument {
+    /// Its type.
+    content_type: String,
+    /// The browser's ID of its request, by which `response.body` asks.
+    request_id: String,
+    /// Its body, after any content coding.
+    body: Bytes,
+    /// The Run its body is stored in once `response.body` asks.
+    run: Arc<BrowserRun>,
+}
+
+impl NotDocument {
+    pub(in crate::tiers) fn content_type(&self) -> &str {
+        &self.content_type
+    }
+
+    pub(in crate::tiers) fn matches_request(&self, request_id: &str) -> bool {
+        self.request_id == request_id
+    }
+
+    pub(in crate::tiers) fn into_store_parts(self) -> (Arc<BrowserRun>, String, Bytes) {
+        (self.run, self.request_id, self.body)
+    }
+}
+
+/// Snapshot of a live `light_browser` page needed to dispatch one call.
+pub(in crate::tiers) struct LightCallState {
+    choice: TierChoice,
+    escalated: Option<&'static str>,
+    http: HttpTier,
+    hand_over: Arc<HandOver>,
+    stored_body: Option<BodyHandle>,
+}
+
+impl LightCallState {
+    pub(in crate::tiers) fn escalated(&self) -> Option<&'static str> {
+        self.escalated
+    }
+
+    pub(in crate::tiers) fn choice(&self) -> &TierChoice {
+        &self.choice
+    }
+
+    pub(in crate::tiers) fn into_request_parts(self) -> (Arc<HandOver>, HttpTier) {
+        (self.hand_over, self.http)
+    }
+
+    pub(in crate::tiers) fn into_stored_body(self) -> Option<BodyHandle> {
+        self.stored_body
+    }
+}
+
+/// Snapshot of a browser page's non-document and kept-response state.
+pub(in crate::tiers) struct BrowserPageState {
+    not_document: Option<NotDocument>,
+    kept_responses: Option<(KeptResponses, Arc<BrowserRun>)>,
+}
+
+impl BrowserPageState {
+    pub(in crate::tiers) fn into_parts(
+        self,
+    ) -> (
+        Option<NotDocument>,
+        Option<(KeptResponses, Arc<BrowserRun>)>,
+    ) {
+        (self.not_document, self.kept_responses)
+    }
+}
+
+/// Next step yielded by [`ReplayCursor::next_call`].
+pub(in crate::tiers) enum CursorNext {
+    Call(Url),
+    Exhausted,
+    Broken,
+    Failed(CallError),
+}
+
+/// Serialized progress of replaying a `discovered_api` page's current document.
+pub(in crate::tiers) struct ReplayCursor {
+    state: CursorState,
+}
+
+enum CursorState {
+    Active {
+        replay: Box<Replay>,
+        /// The call already pulled from `replay.next_call()` whose fetch or
+        /// delivery has not completed yet. Kept on the cursor so dropping
+        /// `step_one` mid-await leaves it available for the next read to retry
+        /// without advancing `replay` into `end_series()`.
+        in_flight: Option<Url>,
+    },
+    Exhausted,
+    Broken,
+    Failed(CallError),
+}
+
+impl ReplayCursor {
+    /// Starts a cursor for `initial` (`None` when the document URL did not
+    /// parse, treated as exhausted).
+    pub(in crate::tiers) fn new(initial: Option<Replay>) -> Self {
+        Self {
+            state: match initial {
+                Some(replay) => CursorState::Active {
+                    replay: Box::new(replay),
+                    in_flight: None,
+                },
+                None => CursorState::Exhausted,
+            },
+        }
+    }
+
+    pub(in crate::tiers) fn reset(&mut self, replay: Replay) {
+        self.state = CursorState::Active {
+            replay: Box::new(replay),
+            in_flight: None,
+        };
+    }
+
+    /// Returns the next (or retried in-flight) call URL, or the cursor's
+    /// terminal state.
+    pub(in crate::tiers) fn next_call(&mut self) -> CursorNext {
+        match &mut self.state {
+            CursorState::Active { replay, in_flight } => {
+                if let Some(call) = in_flight.clone() {
+                    CursorNext::Call(call)
+                } else if let Some(call) = replay.next_call() {
+                    *in_flight = Some(call.clone());
+                    CursorNext::Call(call)
+                } else {
+                    self.state = CursorState::Exhausted;
+                    CursorNext::Exhausted
+                }
+            }
+            CursorState::Exhausted => CursorNext::Exhausted,
+            CursorState::Broken => CursorNext::Broken,
+            CursorState::Failed(error) => CursorNext::Failed(error.clone()),
+        }
+    }
+
+    /// Records a successfully delivered JSON response for the in-flight call.
+    pub(in crate::tiers) fn mark_answered(&mut self, json: &serde_json::Value) {
+        if let CursorState::Active { replay, in_flight } = &mut self.state {
+            *in_flight = None;
+            replay.answered(json);
+        }
+    }
+
+    /// Handles a non-terminal call failure; returns `true` when the series can
+    /// end cleanly and replay continues, `false` when the cursor is now broken.
+    pub(in crate::tiers) fn mark_call_failure(&mut self) -> bool {
+        if let CursorState::Active { replay, in_flight } = &mut self.state
+            && replay.can_end_on_failure()
+        {
+            *in_flight = None;
+            replay.failed();
+            return true;
+        }
+        self.state = CursorState::Broken;
+        false
+    }
+
+    pub(in crate::tiers) fn mark_failed(&mut self, error: CallError) {
+        self.state = CursorState::Failed(error);
+    }
+
+    pub(in crate::tiers) fn mark_broken(&mut self) {
+        self.state = CursorState::Broken;
+    }
+}
+
+/// Replay state returned to `calls::replayed::replay` on a navigation.
+pub(in crate::tiers) type NavigationReplay = (
+    Plan,
+    Option<KeptResponses>,
+    Arc<AsyncMutex<ReplayCursor>>,
+    Arc<BrowserRun>,
+);
+
+/// Replay state returned to `calls::replayed::kept_response(s)`.
+pub(in crate::tiers) type KeptReplayState = (
+    KeptResponses,
+    Arc<AsyncMutex<ReplayCursor>>,
+    Arc<BrowserRun>,
+);
+
+impl Served {
+    pub(super) fn with_transport(transport: Arc<dyn Transport>) -> Self {
+        Self {
+            transport: Some(transport),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn transport_override(&self) -> Option<&Arc<dyn Transport>> {
+        self.transport.as_ref()
+    }
+
+    pub(super) fn browser(&self) -> Option<&Arc<dyn BrowserPages>> {
+        self.browser.get()
+    }
+
+    pub(super) fn set_browser(&self, pages: Arc<dyn BrowserPages>) {
+        // A second composition of the same value keeps the first's pages.
+        let _ = self.browser.set(pages);
+    }
+
+    pub(super) fn light(&self) -> &LightBrowser {
+        &self.light
+    }
+
+    /// Registers one crawl attempt under `(RunId, crawl_request_id, lease_epoch)`
+    /// and returns the [`AttemptPages`] guard that owns every page opened for it
+    /// until dropped.
+    pub(super) fn register_attempt(self: &Arc<Self>, hand_over: Arc<HandOver>) -> AttemptPages {
+        let key = AttemptKey::from_hand_over(&hand_over);
+        let run = Arc::clone(hand_over.run());
+        let attempt_bytes = hand_over.attempt_bytes.clone();
+        lock(&self.handed).insert(
+            key.clone(),
+            AttemptEntry {
+                hand_over,
+                next_own_token: 0,
+                own_hand_overs: Vec::new(),
+            },
+        );
+        lock(&self.pages)
+            .by_attempt
+            .insert(key.clone(), OwnedPages::default());
+        AttemptPages {
+            served: Arc::clone(self),
+            key,
+            run,
+            attempt_bytes,
+        }
+    }
+
+    /// Live entry counts across [`Served`]'s per-attempt and per-page tables.
+    pub(super) fn table_counts(&self) -> TableCounts {
+        let handed = lock(&self.handed).len();
+        let (
+            by_attempt,
+            open,
+            links,
+            use_signals,
+            encodings,
+            browser,
+            own_browser_owners,
+            replays,
+            pending_bytes,
+        ) = {
+            let pages = lock(&self.pages);
+            (
+                pages.by_attempt.len(),
+                pages.open.len(),
+                pages.links.len(),
+                pages.use_signals.len(),
+                pages.encodings.len(),
+                pages.browser.len(),
+                pages.own_browser_owners.len(),
+                pages.replays.len(),
+                pages.pending_bytes.len(),
+            )
+        };
+        let light_pages = lock(&self.light_pages).len();
+        TableCounts {
+            handed,
+            by_attempt,
+            open,
+            links,
+            use_signals,
+            encodings,
+            browser,
+            own_browser_owners,
+            replays,
+            pending_bytes,
+            light_pages,
+        }
+    }
+
+    /// Inserts a newly opened document-tier page and binds it to its owning
+    /// attempt.
+    pub(super) fn open_served_page(
+        &self,
+        (tier, choice, hand_over): (&HttpTier, &TierChoice, &Arc<HandOver>),
+        opened: Opened,
+        (url, status, headers, body): (&Url, u16, crate::headers::Headers, Bytes),
+        (escalated, certificate_exception, origin, forwarded): (
+            Option<&'static str>,
+            Option<CertificateExceptionMark>,
+            Option<goodfetch_protocol::foxhound::provenance::ResponseOrigin>,
+            bool,
+        ),
+        (redirects, deferred_cache, body_guard): (
+            Vec<Redirected>,
+            cached::DeferredStores,
+            Option<PendingBytesGuard>,
+        ),
+    ) -> PageId {
+        let (document, not_document, encoding, read, links, use_signals, untouched, classified) =
+            opened.into_parts();
+        let mut pages = lock(&self.pages);
+        pages.next += 1;
+        let page_id = PageId(format!("document-{}", pages.next));
+        let mut response = page_response(url, status, headers, format!("{}-response", page_id.0));
+        response.encoding = read.map(|read| read.encoding.name().to_owned());
+        pages.open.insert(
+            page_id.clone(),
+            Arc::new(ServedPage {
+                history: vec![document.url.clone()],
+                at: 0,
+                document,
+                status,
+                http: tier.clone(),
+                choice: choice.clone(),
+                escalated,
+                requests: 0,
+                bodies: BTreeMap::new(),
+                not_document,
+                read,
+                untouched,
+                classified,
+                own: Some((response, body)),
+                certificate_exception,
+                origin,
+                forwarded,
+                hand_over: Arc::clone(hand_over),
+                redirects: redirects.into(),
+                pending_cache: deferred_cache,
+            }),
+        );
+        pages.record_opened(&page_id, encoding, links, use_signals);
+        if let Some(guard) = body_guard {
+            pages.pending_bytes.insert(page_id.clone(), guard);
+        }
+        let lookup = BorrowedAttemptKey::from_hand_over(hand_over);
+        if let Some(owned) = pages.by_attempt.get_mut(lookup.as_lookup()) {
+            owned.served.insert(page_id.clone());
+        }
+        page_id
+    }
+
+    /// Registers a newly opened `light_browser` page and links it to its
+    /// owning attempt.
+    pub(super) fn register_light_page(
+        &self,
+        page_id: &PageId,
+        choice: &TierChoice,
+        http: HttpTier,
+        hand_over: &Arc<HandOver>,
+        session: Arc<LightSession>,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) {
+        lock(&self.light_pages).insert(
+            page_id.clone(),
+            LightPage {
+                choice: choice.clone(),
+                escalated: None,
+                http,
+                hand_over: Arc::clone(hand_over),
+                bodies: BTreeMap::new(),
+                requests: 0,
+                session,
+                _permit: permit,
+            },
+        );
+        let lookup = BorrowedAttemptKey::from_hand_over(hand_over);
+        if let Some(owned) = lock(&self.pages).by_attempt.get_mut(lookup.as_lookup()) {
+            owned.light.insert(page_id.clone());
+        }
+    }
+
+    pub(super) fn light_escalated(&self, page_id: &PageId) -> Option<&'static str> {
+        lock(&self.light_pages)
+            .get(page_id)
+            .and_then(|page| page.escalated)
+    }
+
+    pub(super) fn light_exception(
+        &self,
+        page_id: &PageId,
+        url: &str,
+    ) -> Option<CertificateExceptionMark> {
+        let parsed = Url::parse(url).ok()?;
+        if parsed.scheme() != "https" {
+            return None;
+        }
+        let host = parsed.host_str()?;
+        let pages = lock(&self.light_pages);
+        let page = pages.get(page_id)?;
+        page.session.exception(host).as_ref().map(mark)
+    }
+
+    pub(super) fn take_light_page(&self, page_id: &PageId) -> Option<LightPage> {
+        lock(&self.light_pages).remove(page_id)
+    }
+
+    pub(super) fn release_light(&self, page_id: &PageId) {
+        self.detach_browser_page(page_id);
+        let Some(held) = lock(&self.light_pages).remove(page_id) else {
+            return;
+        };
+        if let Some(pages) = self.browser.get()
+            && !held.hand_over.run().identity.owner().is_cancelled()
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            let pages = Arc::clone(pages);
+            let page_id = page_id.clone();
+            let run = Arc::clone(held.hand_over.run());
+            run.identity.spawn(async move {
+                pages.close(&page_id).await;
+                drop(held);
+            });
+            return;
+        }
+        drop(held);
+    }
+
+    pub(super) fn facts(&self, page_id: &PageId) -> Option<PageFacts> {
+        let pages = lock(&self.pages);
+        let page = pages.open.get(page_id)?;
+        Some(PageFacts {
+            response: page.own.as_ref().map(|(response, _)| response.clone()),
+            not_document: page.not_document.clone(),
+            encoding: page.encoding(),
+            certificate_exception: page.certificate_exception.clone(),
+            origin: page.origin.clone(),
+            forwarded: page.forwarded,
+            use_signals: pages.use_signals.get(page_id).cloned().unwrap_or_default(),
+            escalated: page.escalated,
+            removed_fields: page.document.removed_fields.load(),
+            signature: page.untouched.signed().map(|(signature, _)| signature),
+            discovered_feeds: page.untouched.discovered_feeds().to_vec(),
+        })
+    }
+
+    pub(super) fn page_links(&self, page_id: &PageId) -> crate::headers::Headers {
+        lock(&self.pages)
+            .links
+            .get(page_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(super) fn open_for_links(
+        &self,
+        page_id: &PageId,
+    ) -> Option<(Arc<ServedDocument>, &'static Encoding, Arc<untouched::Read>)> {
+        let pages = lock(&self.pages);
+        pages.open.get(page_id).map(|page| {
+            let encoding = pages
+                .encodings
+                .get(page_id)
+                .copied()
+                .unwrap_or(encoding_rs::UTF_8);
+            (
+                Arc::clone(&page.document),
+                encoding,
+                Arc::clone(&page.untouched),
+            )
+        })
+    }
+
+    pub(super) fn open_for_fields(
+        &self,
+        page_id: &PageId,
+    ) -> Option<(Arc<ServedDocument>, Arc<untouched::Read>)> {
+        let pages = lock(&self.pages);
+        pages
+            .open
+            .get(page_id)
+            .map(|page| (Arc::clone(&page.document), Arc::clone(&page.untouched)))
+    }
+
+    pub(super) fn replay_on(&self, page_id: &PageId, plan: Plan) {
+        let mut pages = lock(&self.pages);
+        let Some(page) = pages.open.get(page_id) else {
+            return;
+        };
+        let kept = page.hand_over.kept_config.as_ref().map(|config| {
+            let kept = KeptResponses::new(
+                page.hand_over.crawl_request.clone(),
+                config.clone(),
+                Some(goodfetch_engine::run_trace::RequestLog::new(
+                    &page.hand_over.run().trace,
+                )),
+            );
+            kept.bind_page(page_id);
+            kept
+        });
+        let initial = Url::parse(&page.document.url)
+            .ok()
+            .map(|document| plan.replay(&document));
+        let cursor = Arc::new(AsyncMutex::owned(
+            ReplayCursor::new(initial),
+            page.hand_over.run().identity.owner().state_owner(),
+        ));
+        pages.replays.insert(
+            page_id.clone(),
+            Replaying {
+                plan,
+                waiters: Vec::new(),
+                kept,
+                cursor,
+            },
+        );
+    }
+
+    pub(super) fn is_served_page(&self, page_id: &PageId) -> bool {
+        lock(&self.pages).open.contains_key(page_id)
+    }
+
+    pub(super) fn is_light_page(&self, page_id: &PageId) -> bool {
+        lock(&self.light_pages).contains_key(page_id)
+    }
+
+    pub(super) fn record_own_browser_page(
+        &self,
+        lookup: BorrowedAttemptKey<'_>,
+        page_id: &PageId,
+        hand_over: &HandOver,
+    ) {
+        let mut pages = lock(&self.pages);
+        let owner_key = pages
+            .by_attempt
+            .get_key_value(lookup.as_lookup())
+            .map(|(key, _)| key.clone());
+        if let (Some(key), Some(owned)) = (owner_key, pages.by_attempt.get_mut(lookup.as_lookup()))
+        {
+            owned.own_browser.insert(page_id.clone());
+            if let Some(kept) = &hand_over.kept_responses {
+                owned.browser.insert(page_id.clone());
+                pages
+                    .browser
+                    .entry(page_id.clone())
+                    .or_default()
+                    .kept_responses = Some((kept.clone(), Arc::clone(hand_over.run())));
+            }
+            pages.own_browser_owners.insert(page_id.clone(), key);
+        }
+    }
+
+    pub(super) fn browser_refused(&self, page_id: &PageId) -> Option<String> {
+        lock(&self.pages)
+            .browser
+            .get(page_id)
+            .and_then(|read| read.refused.clone())
+    }
+
+    pub(super) fn browser_encoding(
+        &self,
+        page_id: &PageId,
+        encoding: Option<&str>,
+    ) -> Option<EncodingProvenance> {
+        let own = lock(&self.pages)
+            .browser
+            .get(page_id)
+            .and_then(|read| read.own);
+        let encoding = encoding
+            .map(str::to_owned)
+            .or_else(|| own.map(|read| read.encoding.name().to_owned()))?;
+        Some(EncodingProvenance {
+            encoding,
+            source: own.map(|read| read.source.provenance()),
+        })
+    }
+
+    pub(super) fn browser_ended_at(&self, page_id: &PageId) -> Option<String> {
+        lock(&self.pages)
+            .browser
+            .get(page_id)
+            .and_then(|read| read.ended_at.clone())
+    }
+
+    pub(super) fn browser_kept_responses(&self, page_id: &PageId) -> Option<KeptResponses> {
+        lock(&self.pages)
+            .browser
+            .get(page_id)
+            .and_then(|read| read.kept_responses.as_ref().map(|(kept, _)| kept.clone()))
+    }
+
+    /// Looks up the live [`HandOver`] for `(run, attempt)`, preferring the
+    /// active `own_hand_over` (carrying per-navigation `KeptResponses`) when
+    /// `own` is true.
+    pub(super) fn lookup_attempt(
+        &self,
+        run: &RunId,
+        attempt: &PageAttempt,
+        own: bool,
+    ) -> Option<Arc<HandOver>> {
+        let lookup = BorrowedAttemptKey::from_attempt(run, attempt);
+        let handed = lock(&self.handed);
+        let entry = handed.get(lookup.as_lookup())?;
+        if own && let Some((_, own_hand_over)) = entry.own_hand_overs.last() {
+            return Some(Arc::clone(own_hand_over));
+        }
+        Some(Arc::clone(&entry.hand_over))
+    }
+
+    pub(super) fn document(&self, page_id: &PageId) -> Option<Arc<ServedDocument>> {
+        lock(&self.pages)
+            .open
+            .get(page_id)
+            .map(|page| Arc::clone(&page.document))
+    }
+
+    pub(super) fn enclosing(&self, page_id: &PageId) -> Option<Enclosing> {
+        let hand_over = lock(&self.pages)
+            .open
+            .get(page_id)
+            .map(|page| Arc::clone(&page.hand_over))?;
+        hand_over.lease.enclosing()
+    }
+
+    /// Updates a browser page's learned state while its owning attempt is live.
+    fn learn_browser(
+        &self,
+        hand_over: &HandOver,
+        page_id: &PageId,
+        change: impl FnOnce(&mut BrowserRead),
+    ) {
+        let lookup = BorrowedAttemptKey::from_hand_over(hand_over);
+        let mut pages = lock(&self.pages);
+        let Some(owned) = pages.by_attempt.get_mut(lookup.as_lookup()) else {
+            return;
+        };
+        owned.browser.insert(page_id.clone());
+        change(pages.browser.entry(page_id.clone()).or_default());
+    }
+
+    pub(super) fn learn_browser_ended_at(&self, hand_over: &HandOver, page_id: &PageId, url: &str) {
+        self.learn_browser(hand_over, page_id, |read| {
+            read.ended_at = Some(url.to_owned());
+        });
+    }
+
+    pub(super) fn learn_browser_refused(
+        &self,
+        hand_over: &HandOver,
+        page_id: &PageId,
+        refused: String,
+    ) {
+        self.learn_browser(hand_over, page_id, |read| {
+            read.refused = Some(refused);
+        });
+    }
+
+    pub(super) fn learn_browser_not_document(
+        &self,
+        hand_over: &HandOver,
+        page_id: &PageId,
+        content_type: String,
+        request_id: String,
+        body: Bytes,
+        run: Arc<BrowserRun>,
+    ) {
+        let not_document = NotDocument {
+            content_type,
+            request_id,
+            body,
+            run,
+        };
+        self.learn_browser(hand_over, page_id, |read| {
+            read.not_document = Some(not_document);
+        });
+    }
+
+    pub(super) fn clear_browser_not_document(&self, hand_over: &HandOver, page_id: &PageId) {
+        self.learn_browser(hand_over, page_id, |read| {
+            read.not_document = None;
+        });
+    }
+
+    pub(super) fn record_browser_own_document(
+        &self,
+        hand_over: &HandOver,
+        page_id: &PageId,
+        found: Option<Read>,
+        guard: PendingBytesGuard,
+    ) {
+        let lookup = BorrowedAttemptKey::from_hand_over(hand_over);
+        let mut pages = lock(&self.pages);
+        if let Some(owned) = pages.by_attempt.get_mut(lookup.as_lookup()) {
+            owned.browser.insert(page_id.clone());
+            let read = pages.browser.entry(page_id.clone()).or_default();
+            read.not_document = None;
+            read.own = found;
+            pages.pending_bytes.insert(page_id.clone(), guard);
+        }
+    }
+
+    /// The served page `page_id`, while it is open.
+    pub(in crate::tiers) fn served_page(&self, page_id: &PageId) -> Option<Arc<ServedPage>> {
+        lock(&self.pages).open.get(page_id).map(Arc::clone)
+    }
+
+    /// Closes the served page `page_id`, answering what it held as it closed.
+    pub(in crate::tiers) fn close(&self, page_id: &PageId) -> Option<PageFacts> {
+        let mut pages = lock(&self.pages);
+        pages.links.remove(page_id);
+        pages.encodings.remove(page_id);
+        if let Some(replaying) = pages.replays.remove(page_id)
+            && let Some(kept) = replaying.kept
+        {
+            kept.end();
+        }
+        pages.pending_bytes.remove(page_id);
+        let use_signals = pages.use_signals.remove(page_id).unwrap_or_default();
+        let page = Arc::unwrap_or_clone(pages.open.remove(page_id)?);
+        let lookup = BorrowedAttemptKey::from_hand_over(&page.hand_over);
+        if let Some(owned) = pages.by_attempt.get_mut(lookup.as_lookup()) {
+            owned.served.remove(page_id);
+        }
+        Some(PageFacts {
+            encoding: page.encoding(),
+            response: page.own.map(|(response, _)| response),
+            not_document: page.not_document,
+            certificate_exception: page.certificate_exception,
+            origin: page.origin,
+            forwarded: page.forwarded,
+            use_signals,
+            escalated: page.escalated,
+            removed_fields: page.document.removed_fields.load(),
+            signature: page.untouched.signed().map(|(signature, _)| signature),
+            discovered_feeds: page.untouched.discovered_feeds().to_vec(),
+        })
+    }
+
+    /// Removes `page_id` from `pages.browser` and any owning attempt's
+    /// tracking sets, ending its kept-responses collector if present.
+    pub(super) fn detach_browser_page(&self, page_id: &PageId) {
+        let kept = {
+            let mut pages = lock(&self.pages);
+            if let Some(key) = pages.own_browser_owners.remove(page_id)
+                && let Some(owned) = pages.by_attempt.get_mut(&key)
+            {
+                owned.own_browser.remove(page_id);
+                owned.browser.remove(page_id);
+                owned.light.remove(page_id);
+            }
+            pages.pending_bytes.remove(page_id);
+            pages
+                .browser
+                .remove(page_id)
+                .and_then(|read| read.kept_responses)
+                .map(|(kept, _)| kept)
+        };
+        if let Some(kept) = kept {
+            kept.end();
+        }
+    }
+
+    /// Reclaims every table entry owned by `key` when its [`AttemptPages`]
+    /// guard drops (normally, on panic, or on abrupt Run stop).
+    fn reclaim_attempt(&self, key: &AttemptKey, run: &Arc<BrowserRun>) {
+        if let Some(mut handed) = self.handed.lock_on_drop() {
+            handed.remove(key);
+        }
+        let mut kept_to_end = Vec::new();
+        let owned = if let Some(mut pages) = self.pages.lock_on_drop() {
+            pages.by_attempt.remove(key).inspect(|owned| {
+                pages.reclaim_owned(owned, &mut kept_to_end);
+            })
+        } else {
+            None
+        };
+        for kept in kept_to_end {
+            kept.end();
+        }
+        let Some(owned) = owned else {
+            return;
+        };
+        let mut held_light: BTreeMap<PageId, LightPage> = BTreeMap::new();
+        if (!owned.light.is_empty() || !owned.own_browser.is_empty())
+            && let Some(mut light_pages) = self.light_pages.lock_on_drop()
+        {
+            for page_id in owned.light.iter().chain(owned.own_browser.iter()) {
+                if let Some(page) = light_pages.remove(page_id) {
+                    held_light.insert(page_id.clone(), page);
+                }
+            }
+        }
+        let browser_pages = self.browser.get().map(Arc::clone);
+        let can_spawn =
+            !run.identity.owner().is_cancelled() && tokio::runtime::Handle::try_current().is_ok();
+        if let Some(pages) = browser_pages.filter(|_| can_spawn) {
+            for page_id in owned.own_browser {
+                let pages = Arc::clone(&pages);
+                let light = held_light.remove(&page_id);
+                run.identity.spawn(async move {
+                    pages.close(&page_id).await;
+                    drop(light);
+                });
+            }
+        }
+        drop(held_light);
+    }
+
+    /// Sweeps every remaining table entry belonging to `run_id` when its
+    /// crawl Run ends (safe to call from `Drop` during panic unwinding, ADR 0148).
+    pub(super) fn sweep_run(&self, run_id: &RunId) {
+        if let Some(mut handed) = self.handed.lock_on_drop() {
+            handed.retain(|key, _| !key.matches_run(run_id));
+        }
+        let mut kept_to_end = Vec::new();
+        if let Some(mut pages) = self.pages.lock_on_drop() {
+            let keys: Vec<AttemptKey> = pages
+                .by_attempt
+                .keys()
+                .filter(|key| key.matches_run(run_id))
+                .cloned()
+                .collect();
+            for key in keys {
+                if let Some(owned) = pages.by_attempt.remove(&key) {
+                    pages.reclaim_owned(&owned, &mut kept_to_end);
+                }
+            }
+            let stray_open: Vec<PageId> = pages
+                .open
+                .iter()
+                .filter(|(_, page)| page.hand_over.run().identity.id() == run_id)
+                .map(|(page_id, _)| page_id.clone())
+                .collect();
+            for page_id in stray_open {
+                pages.open.remove(&page_id);
+                pages.links.remove(&page_id);
+                pages.encodings.remove(&page_id);
+                pages.replays.remove(&page_id);
+                pages.use_signals.remove(&page_id);
+                pages.pending_bytes.remove(&page_id);
+            }
+            let stray_owners: Vec<PageId> = pages
+                .own_browser_owners
+                .iter()
+                .filter(|(_, key)| key.matches_run(run_id))
+                .map(|(page_id, _)| page_id.clone())
+                .collect();
+            for page_id in stray_owners {
+                pages.own_browser_owners.remove(&page_id);
+                pages.pending_bytes.remove(&page_id);
+                if let Some(read) = pages.browser.remove(&page_id)
+                    && let Some((kept, _)) = read.kept_responses
+                {
+                    kept_to_end.push(kept);
+                }
+            }
+            let stray_browser: Vec<PageId> = pages
+                .browser
+                .iter()
+                .filter(|(_, read)| {
+                    read.kept_responses
+                        .as_ref()
+                        .is_some_and(|(_, run)| run.identity.id() == run_id)
+                        || read
+                            .not_document
+                            .as_ref()
+                            .is_some_and(|doc| doc.run.identity.id() == run_id)
+                })
+                .map(|(page_id, _)| page_id.clone())
+                .collect();
+            for page_id in stray_browser {
+                pages.pending_bytes.remove(&page_id);
+                if let Some(read) = pages.browser.remove(&page_id)
+                    && let Some((kept, _)) = read.kept_responses
+                {
+                    kept_to_end.push(kept);
+                }
+            }
+        }
+        for kept in kept_to_end {
+            kept.end();
+        }
+        let mut held_light = Vec::new();
+        let mut stray_light_ids = Vec::new();
+        if let Some(mut light_pages) = self.light_pages.lock_on_drop() {
+            let stray_light: Vec<PageId> = light_pages
+                .iter()
+                .filter(|(_, page)| page.hand_over.run().identity.id() == run_id)
+                .map(|(page_id, _)| page_id.clone())
+                .collect();
+            for page_id in stray_light {
+                if let Some(page) = light_pages.remove(&page_id) {
+                    stray_light_ids.push(page_id);
+                    held_light.push(page);
+                }
+            }
+        }
+        if !stray_light_ids.is_empty()
+            && let Some(mut pages) = self.pages.lock_on_drop()
+        {
+            for page_id in &stray_light_ids {
+                pages.pending_bytes.remove(page_id);
+            }
+        }
+        drop(held_light);
+    }
+
+    /// The ID of the next `page.request` of the served page `page_id`.
+    pub(in crate::tiers) fn next_request(&self, page_id: &PageId) -> String {
+        let mut pages = lock(&self.pages);
+        let number = pages.open.get_mut(page_id).map_or(0, |page| {
+            let page = Arc::make_mut(page);
+            page.requests += 1;
+            page.requests
+        });
+        format!("{}-request-{number}", page_id.0)
+    }
+
+    /// Keeps `body`, the response body of the served page `page_id`'s
+    /// request `request_id`, for `response.body`.
+    pub(in crate::tiers) fn keep_body(&self, page_id: &PageId, request_id: &str, body: BodyHandle) {
+        if let Some(page) = lock(&self.pages).open.get_mut(page_id) {
+            Arc::make_mut(page)
+                .bodies
+                .insert(request_id.to_owned(), body);
+        }
+    }
+
+    /// Puts the document `opened`, which a navigation of the served page
+    /// `page_id` reached, in its old one's place, where `at` says in the
+    /// page's history.
+    pub(in crate::tiers) fn navigated(&self, page_id: &PageId, opened: Opened, at: History) {
+        let (document, not_document, encoding, read, links, use_signals, untouched, _classified) =
+            opened.into_parts();
+        let mut pages = lock(&self.pages);
+        let Some(page) = pages.open.get_mut(page_id) else {
+            return;
+        };
+        let page = Arc::make_mut(page);
+        match at {
+            History::Pushed => {
+                page.history.truncate(page.at + 1);
+                page.history.push(document.url.clone());
+                page.at = page.history.len() - 1;
+            }
+            History::At(entry) => {
+                page.at = entry;
+                if let Some(url) = page.history.get_mut(entry) {
+                    url.clone_from(&document.url);
+                }
+            }
+        }
+        page.document = document;
+        page.not_document = not_document;
+        page.read = read;
+        page.untouched = untouched;
+        page.classified = Classified::NotRead;
+        pages.record_opened(page_id, encoding, links, use_signals);
+    }
+
+    /// The error of `call` on the served page `page_id`, which its tier
+    /// cannot serve exactly: under `auto` the page is escalated, by its
+    /// first such call; under a forced tier `browser_required`. `waits`
+    /// when the call waits for content the document lacks.
+    pub(in crate::tiers) fn unserved(
+        &self,
+        page_id: &PageId,
+        call: &'static str,
+        waits: bool,
+    ) -> CallError {
+        let mut pages = lock(&self.pages);
+        let Some(page) = pages.open.get_mut(page_id) else {
+            return CallError::new(
+                &goodfetch_protocol::connection::CLOSED,
+                format!("the page `{}` is closed", page_id.0),
+                &serde_json::json!({ "page_id": page_id }),
+            );
+        };
+        let first = page.escalated.unwrap_or(call);
+        match unserved(&page.choice, first, waits) {
+            Unserved::Escalated(error) => {
+                if page.escalated.is_none() {
+                    Arc::make_mut(page).escalated = Some(first);
+                }
+                error
+            }
+            Unserved::Refused(error) => error,
+        }
+    }
+
+    /// The Block cause of `document`, which `response` answered for
+    /// `run`, as the Product's Block classification tells it (ADR 0035),
+    /// with the `blocked` its crawl request ends with when nothing moves
+    /// it, read on the CPU pool, and counted on `F1.block_classifications`.
+    /// `None` for a document no rule classifies, under
+    /// `fetch.block_classification` off, which reads none (ADR 0138), or
+    /// before the engine's pages were handed over.
+    pub(in crate::tiers) async fn classified(
+        &self,
+        run: &RunIdentity,
+        response: PageResponse,
+        document: Arc<ServedDocument>,
+    ) -> Option<(Block, CallError)> {
+        if !classifies_blocks(run) {
+            return None;
+        }
+        let pages = Arc::clone(self.browser.get()?);
+        run.metrics()
+            .counted_work()
+            .count(Row::PageBlockClassifications);
+        let received = run.clock().wall();
+        let (block, response) = run
+            .owner()
+            .analysis(run.metrics().counted_work(), move || {
+                let block = pages.classify(&response, &document.html);
+                block.map(|block| (block, response))
+            })
+            .await?;
+        Some((block.clone(), blocked(block, &response, received)))
+    }
+
+    /// The non-document response and kept responses held for the browser page
+    /// `page_id`, if any.
+    pub(in crate::tiers) fn browser_page_state(
+        &self,
+        page_id: &PageId,
+    ) -> Option<BrowserPageState> {
+        let pages = lock(&self.pages);
+        let read = pages.browser.get(page_id)?;
+        Some(BrowserPageState {
+            not_document: read.not_document.clone(),
+            kept_responses: read.kept_responses.clone(),
+        })
+    }
+
+    /// Snapshot of the live `light_browser` page `page_id` for call dispatch,
+    /// including a kept `page.request` body if `body_request_id` matches one.
+    pub(in crate::tiers) fn light_page_call(
+        &self,
+        page_id: &PageId,
+        body_request_id: Option<&str>,
+    ) -> Option<LightCallState> {
+        let pages = lock(&self.light_pages);
+        let page = pages.get(page_id)?;
+        let stored_body = body_request_id.and_then(|id| page.bodies.get(id).cloned());
+        Some(LightCallState {
+            choice: page.choice.clone(),
+            escalated: page.escalated,
+            http: page.http.clone(),
+            hand_over: Arc::clone(&page.hand_over),
+            stored_body,
+        })
+    }
+
+    /// Allocates the next `page.request` ID on the live `light_browser` page
+    /// `page_id`, or `closed` if it has already closed.
+    pub(in crate::tiers) fn next_light_request(
+        &self,
+        page_id: &PageId,
+    ) -> Result<String, CallError> {
+        let mut pages = lock(&self.light_pages);
+        let Some(page) = pages.get_mut(page_id) else {
+            return Err(CallError::new(
+                &goodfetch_protocol::connection::CLOSED,
+                format!("the page `{}` is closed", page_id.0),
+                &serde_json::json!({ "page_id": page_id }),
+            ));
+        };
+        page.requests += 1;
+        Ok(format!("light-request-{}", page.requests))
+    }
+
+    /// Keeps `body`, the response body of `page_id`'s `page.request`
+    /// `request_id`, for `response.body`.
+    pub(in crate::tiers) fn keep_light_body(
+        &self,
+        page_id: &PageId,
+        request_id: String,
+        body: BodyHandle,
+    ) {
+        if let Some(page) = lock(&self.light_pages).get_mut(page_id) {
+            page.bodies.insert(request_id, body);
+        }
+    }
+
+    /// Whether `page_id` is a live `light_browser` page and records `call`
+    /// as its escalation under `auto` or returns `browser_required` when
+    /// forced.
+    pub(in crate::tiers) fn unserved_light(
+        &self,
+        page_id: &PageId,
+        call: &'static str,
+    ) -> CallError {
+        let mut pages = lock(&self.light_pages);
+        let Some(page) = pages.get_mut(page_id) else {
+            return CallError::new(
+                &goodfetch_protocol::connection::CLOSED,
+                format!("the page `{}` is closed", page_id.0),
+                &serde_json::json!({ "page_id": page_id }),
+            );
+        };
+        let first = page.escalated.unwrap_or(call);
+        match unserved(&page.choice, first, false) {
+            Unserved::Escalated(error) => {
+                if page.escalated.is_none() {
+                    page.escalated = Some(first);
+                }
+                error
+            }
+            Unserved::Refused(error) => error,
+        }
+    }
+
+    /// Arms a `page.wait_for_*` waiter on the `discovered_api` page `page_id`,
+    /// returning `false` if the page has no replay plan.
+    pub(in crate::tiers) fn arm_waiter(
+        &self,
+        page_id: &PageId,
+        pattern: UrlPattern,
+        answer: oneshot::Sender<Replayed>,
+    ) -> bool {
+        let mut pages = lock(&self.pages);
+        let Some(replaying) = pages.replays.get_mut(page_id) else {
+            return false;
+        };
+        replaying
+            .waiters
+            .retain(|waiter| !waiter.answer.is_closed());
+        replaying.waiters.push(Waiter { pattern, answer });
+        true
+    }
+
+    /// Reads the replay plan, collector, cursor, and Run needed to replay
+    /// calls after a navigation on `page_id`.
+    pub(in crate::tiers) fn navigation_replay(&self, page_id: &PageId) -> Option<NavigationReplay> {
+        let pages = lock(&self.pages);
+        let replaying = pages.replays.get(page_id)?;
+        let run = Arc::clone(&pages.open.get(page_id)?.document.run);
+        Some((
+            replaying.plan.clone(),
+            replaying.kept.clone(),
+            Arc::clone(&replaying.cursor),
+            run,
+        ))
+    }
+
+    /// Resolves the kept-responses collector, cursor, and Run for
+    /// `crawl_request.kept_response(s)` on `page_id`, returning `Err(Some(call))`
+    /// if the page already escalated or `Err(None)` if no collector exists.
+    pub(in crate::tiers) fn resolve_kept_replay(
+        &self,
+        page_id: &PageId,
+    ) -> Result<KeptReplayState, Option<&'static str>> {
+        let pages = lock(&self.pages);
+        match pages.open.get(page_id) {
+            Some(page) if page.escalated.is_some() => Err(page.escalated),
+            Some(page) => match pages.replays.get(page_id) {
+                Some(replaying) => match &replaying.kept {
+                    Some(kept) => Ok((
+                        kept.clone(),
+                        Arc::clone(&replaying.cursor),
+                        Arc::clone(&page.document.run),
+                    )),
+                    None => Err(None),
+                },
+                None => Err(None),
+            },
+            None => Err(None),
+        }
+    }
+
+    /// Reads the stored or capped body of a kept response on a
+    /// `discovered_api` page for `response.body`.
+    pub(in crate::tiers) fn replayed_kept_body(
+        &self,
+        page_id: &PageId,
+        request_id: &str,
+        run: &Arc<BrowserRun>,
+    ) -> Option<crate::kept_responses::KeptBodyFuture> {
+        let kept = lock(&self.pages)
+            .replays
+            .get(page_id)
+            .and_then(|replaying| replaying.kept.clone())?;
+        kept.body(request_id, run)
+    }
+
+    /// Whether a wait is armed on the served page `page_id`.
+    pub(in crate::tiers) fn has_armed_waiters(&self, page_id: &PageId) -> bool {
+        lock(&self.pages)
+            .replays
+            .get(page_id)
+            .is_some_and(|replaying| {
+                replaying
+                    .waiters
+                    .iter()
+                    .any(|waiter| !waiter.answer.is_closed())
+            })
+    }
+
+    /// Whether any live armed waiter on `page_id` matches `url`.
+    pub(in crate::tiers) fn matches_waiter(&self, page_id: &PageId, url: &str) -> bool {
+        lock(&self.pages)
+            .replays
+            .get(page_id)
+            .is_some_and(|replaying| {
+                replaying
+                    .waiters
+                    .iter()
+                    .any(|waiter| !waiter.answer.is_closed() && waiter.pattern.matches(url))
+            })
+    }
+
+    /// Tells every wait armed on `page_id` matching `url` (or all armed waits
+    /// when `url` is `None`) what came of the replay.
+    pub(in crate::tiers) fn tell_waiters(
+        &self,
+        page_id: &PageId,
+        url: Option<&str>,
+        replayed: &Replayed,
+    ) {
+        let mut pages = lock(&self.pages);
+        let Some(replaying) = pages.replays.get_mut(page_id) else {
+            return;
+        };
+        let (matched, waiting): (Vec<Waiter>, Vec<Waiter>) = match url {
+            Some(url) => replaying
+                .waiters
+                .drain(..)
+                .partition(|waiter| waiter.pattern.matches(url)),
+            None => (std::mem::take(&mut replaying.waiters), Vec::new()),
+        };
+        replaying.waiters = waiting;
+        for waiter in matched {
+            let _ = waiter.answer.send(replayed.clone());
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert_test_discovered_api_page(
+        &self,
+        page_id: &PageId,
+        document: Arc<ServedDocument>,
+        http: HttpTier,
+        hand_over: Arc<HandOver>,
+    ) {
+        lock(&self.pages).open.insert(
+            page_id.clone(),
+            Arc::new(ServedPage {
+                document,
+                status: 200,
+                http,
+                choice: TierChoice {
+                    tier: FetchTier::DiscoveredApi,
+                    forced: Some(crate::choice::Forced { label: None }),
+                },
+                escalated: None,
+                requests: 0,
+                bodies: BTreeMap::new(),
+                history: vec!["http://127.0.0.1/feed".to_owned()],
+                at: 0,
+                not_document: None,
+                read: None,
+                untouched: Arc::new(untouched::Read::default()),
+                classified: Classified::NotRead,
+                own: None,
+                certificate_exception: None,
+                origin: None,
+                forwarded: false,
+                hand_over,
+                redirects: Arc::from([]),
+                pending_cache: cached::DeferredStores::default(),
+            }),
+        );
+    }
+}
+
+/// Borrowed lookup view for [`AttemptKey`] so read-path `BTreeMap` lookups
+/// allocate zero `String`s on Shared paths F1 and C7 (STYLE.md).
+pub(super) trait AttemptKeyLookup {
+    fn key_parts(&self) -> (&str, &str, u64);
+}
+
+impl PartialEq for dyn AttemptKeyLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn AttemptKeyLookup + '_ {}
+
+impl PartialOrd for dyn AttemptKeyLookup + '_ {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for dyn AttemptKeyLookup + '_ {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key_parts().cmp(&other.key_parts())
+    }
+}
+
+/// Borrowed attempt key used for zero-allocation lookups against
+/// `BTreeMap<AttemptKey, _>`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BorrowedAttemptKey<'a> {
+    run_id: &'a str,
+    crawl_request_id: &'a str,
+    lease_epoch: u64,
+}
+
+impl<'a> BorrowedAttemptKey<'a> {
+    pub(super) fn from_hand_over(hand_over: &'a HandOver) -> Self {
+        Self {
+            run_id: hand_over.run().identity.id().as_str(),
+            crawl_request_id: hand_over.crawl_request.as_str(),
+            lease_epoch: hand_over.lease_epoch,
+        }
+    }
+
+    fn from_attempt(run_id: &'a RunId, attempt: &'a PageAttempt) -> Self {
+        Self {
+            run_id: run_id.as_str(),
+            crawl_request_id: attempt.crawl_request_id.as_str(),
+            lease_epoch: attempt.lease_epoch,
+        }
+    }
+
+    fn as_lookup(&self) -> &(dyn AttemptKeyLookup + 'a) {
+        self
+    }
+}
+
+impl AttemptKeyLookup for BorrowedAttemptKey<'_> {
+    fn key_parts(&self) -> (&str, &str, u64) {
+        (self.run_id, self.crawl_request_id, self.lease_epoch)
+    }
+}
+
+/// Key identifying one live crawl attempt in [`super::FetchTiers`].
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct AttemptKey {
+    run_id: Arc<str>,
+    crawl_request_id: Arc<str>,
+    lease_epoch: u64,
+}
+
+impl Clone for AttemptKey {
+    fn clone(&self) -> Self {
+        Self {
+            run_id: Arc::clone(&self.run_id),
+            crawl_request_id: Arc::clone(&self.crawl_request_id),
+            lease_epoch: self.lease_epoch,
+        }
+    }
+}
+
+impl AttemptKey {
+    fn from_hand_over(hand_over: &HandOver) -> Self {
+        Self {
+            run_id: Arc::from(hand_over.run().identity.id().as_str()),
+            crawl_request_id: Arc::from(hand_over.crawl_request.as_str()),
+            lease_epoch: hand_over.lease_epoch,
+        }
+    }
+
+    fn matches_run(&self, run_id: &RunId) -> bool {
+        self.run_id.as_ref() == run_id.as_str()
+    }
+}
+
+impl AttemptKeyLookup for AttemptKey {
+    fn key_parts(&self) -> (&str, &str, u64) {
+        (&self.run_id, &self.crawl_request_id, self.lease_epoch)
+    }
+}
+
+impl<'a> Borrow<dyn AttemptKeyLookup + 'a> for AttemptKey {
+    fn borrow(&self) -> &(dyn AttemptKeyLookup + 'a) {
+        self
+    }
+}
+
+/// Live hand-over state for one crawl attempt.
+struct AttemptEntry {
+    hand_over: Arc<HandOver>,
+    /// Monotonic token counter for active [`OwnOpening`] guards on this attempt.
+    next_own_token: u64,
+    /// Active hand-overs during `open_browser_session` or `browser_opening`,
+    /// keyed by monotonic token so out-of-order drops during a tier race plus
+    /// escalation never clear a newer opening's `own_hand_over`.
+    own_hand_overs: Vec<(u64, Arc<HandOver>)>,
+}
+
+/// Scoped guard registering an active `own_hand_over` for one attempt while its
+/// own browser session or crawl page opens.
+pub(super) struct OwnOpening {
+    served: Arc<Served>,
+    entry: Option<(AttemptKey, u64)>,
+}
+
+impl OwnOpening {
+    pub(super) fn enter(
+        served: &Arc<Served>,
+        lookup: BorrowedAttemptKey<'_>,
+        hand_over: Arc<HandOver>,
+    ) -> Self {
+        let mut handed = lock(&served.handed);
+        let key = handed
+            .get_key_value(lookup.as_lookup())
+            .map(|(key, _)| key.clone());
+        let entry = key.and_then(|key| {
+            let slot = handed.get_mut(&key)?;
+            let token = slot.next_own_token;
+            slot.next_own_token += 1;
+            slot.own_hand_overs.push((token, hand_over));
+            Some((key, token))
+        });
+        Self {
+            served: Arc::clone(served),
+            entry,
+        }
+    }
+}
+
+impl Drop for OwnOpening {
+    fn drop(&mut self) {
+        if let Some((key, token)) = self.entry.take()
+            && let Some(mut handed) = self.served.handed.lock_on_drop()
+            && let Some(entry) = handed.get_mut(&key)
+        {
+            entry.own_hand_overs.retain(|(active, _)| *active != token);
+        }
+    }
+}
+
+/// The pages currently owned by one live attempt across every tier.
+#[derive(Default)]
+struct OwnedPages {
+    /// Served document-tier pages (`pages.open`, `links`, `encodings`,
+    /// `use_signals`, `replays`).
+    served: BTreeSet<PageId>,
+    /// Browser reader entries (`pages.browser`), including the attempt's own
+    /// browser/light page, handler-opened pages, and popups.
+    browser: BTreeSet<PageId>,
+    /// The attempt's own browser pages opened via `FetchTiers::browser*` or
+    /// `FetchTiers::open_light`, closed on guard drop if not already released
+    /// or closed.
+    own_browser: BTreeSet<PageId>,
+    /// Live Lightpanda pages in `Served::light_pages`.
+    light: BTreeSet<PageId>,
+}
+
+/// Ownership guard for one crawl attempt's pages across every tier.
+///
+/// Created once per attempt via [`super::FetchTiers::attempt_pages`] and dropped when
+/// the attempt ends (normally, on panic, or on abrupt Run stop), reclaiming
+/// every table entry owned by that attempt.
+#[must_use = "the attempt's pages and table entries are reclaimed when this is dropped"]
+pub struct AttemptPages {
+    served: Arc<Served>,
+    key: AttemptKey,
+    run: Arc<BrowserRun>,
+    attempt_bytes: AttemptBytes,
+}
+
+/// RAII guard returned by [`AttemptPages::scoped_hand_over`] that restores the
+/// attempt's previous [`HandOver`] when dropped (safe on cancellation or panic
+/// unwinding, ADR 0148).
+#[must_use = "the attempt's previous hand-over is restored when this is dropped"]
+pub struct HandOverScope {
+    served: Arc<Served>,
+    key: AttemptKey,
+    previous: Option<Arc<HandOver>>,
+}
+
+impl Drop for HandOverScope {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take()
+            && let Some(mut handed) = self.served.handed.lock_on_drop()
+            && let Some(entry) = handed.get_mut(&self.key)
+        {
+            entry.hand_over = previous;
+        }
+    }
+}
+
+impl AttemptPages {
+    /// Updates the attempt's live [`HandOver`] (for example, once
+    /// `before_request` Hooks add secret headers).
+    pub fn update_hand_over(&self, hand_over: Arc<HandOver>) {
+        if let Some(entry) = lock(&self.served.handed).get_mut(&self.key) {
+            entry.hand_over = hand_over;
+        }
+    }
+
+    /// Replaces the attempt's live [`HandOver`] for the lifetime of the
+    /// returned guard (for example, attaching a browser-sample `Capture`),
+    /// restoring the previous [`HandOver`] on exit, cancellation, or panic.
+    pub fn scoped_hand_over(&self, hand_over: Arc<HandOver>) -> HandOverScope {
+        let previous = lock(&self.served.handed)
+            .get_mut(&self.key)
+            .map(|entry| std::mem::replace(&mut entry.hand_over, hand_over));
+        HandOverScope {
+            served: Arc::clone(&self.served),
+            key: self.key.clone(),
+            previous,
+        }
+    }
+}
+
+impl Drop for AttemptPages {
+    fn drop(&mut self) {
+        self.served.reclaim_attempt(&self.key, &self.run);
+        self.attempt_bytes.release_all();
+    }
+}
+
+/// Live entry counts across [`super::FetchTiers`]'s per-attempt and per-page tables.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TableCounts {
+    /// Live entries in `Served::handed`.
+    pub handed: usize,
+    /// Live attempt ownership entries in `Pages::by_attempt`.
+    pub by_attempt: usize,
+    /// Live served document-tier pages in `Pages::open`.
+    pub open: usize,
+    /// Live `Link` header entries in `Pages::links`.
+    pub links: usize,
+    /// Live AI-use signal entries in `Pages::use_signals`.
+    pub use_signals: usize,
+    /// Live document encoding entries in `Pages::encodings`.
+    pub encodings: usize,
+    /// Live browser-reader entries in `Pages::browser`.
+    pub browser: usize,
+    /// Live reverse-ownership entries in `Pages::own_browser_owners`.
+    pub own_browser_owners: usize,
+    /// Live replay plans in `Pages::replays`.
+    pub replays: usize,
+    /// Live pending-bytes guards in `Pages::pending_bytes`.
+    pub pending_bytes: usize,
+    /// Live Lightpanda pages in `Served::light_pages`.
+    pub light_pages: usize,
+}
+
+impl TableCounts {
+    /// Whether every table holds zero entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Default)]
+struct Pages {
+    /// The number of the next page served.
+    next: u64,
+    /// Pages currently owned by each live attempt.
+    by_attempt: BTreeMap<AttemptKey, OwnedPages>,
+    /// Each open page's state, shared with the calls that read it: a
+    /// change after a call took it copies it, never a call (E1-5).
+    open: BTreeMap<PageId, Arc<ServedPage>>,
+    /// The `Link` header fields of each open page that had any, where
+    /// its `rel=canonical` may be.
+    links: BTreeMap<PageId, crate::headers::Headers>,
+    /// The AI-use signals each open page's response carried.
+    use_signals: BTreeMap<PageId, UseSignals>,
+    /// The encoding each open page's document was decoded in.
+    encodings: BTreeMap<PageId, &'static Encoding>,
+    /// What the browser tier's document reader learned of each browser
+    /// page a handler holds (ADR 0119).
+    browser: BTreeMap<PageId, BrowserRead>,
+    /// Reverse index from an attempt's own browser/light page to its owning
+    /// attempt, so normal `close_browser` / `release_browser` removes it from
+    /// `by_attempt` and never double-closes a released Spare page on drop.
+    own_browser_owners: BTreeMap<PageId, AttemptKey>,
+    /// The plan each `discovered_api` page replays its calls by, and the
+    /// waits armed on it (ADR 0020).
+    replays: BTreeMap<PageId, Replaying>,
+    /// The pending-analysis byte guard held by each open served page until it
+    /// closes or its attempt's [`AttemptPages`] guard drops (spec #2194).
+    pending_bytes: BTreeMap<PageId, PendingBytesGuard>,
+}
+
+impl Pages {
+    fn reclaim_owned(&mut self, owned: &OwnedPages, kept_to_end: &mut Vec<KeptResponses>) {
+        for page_id in &owned.served {
+            self.open.remove(page_id);
+            self.links.remove(page_id);
+            self.encodings.remove(page_id);
+            self.replays.remove(page_id);
+            self.use_signals.remove(page_id);
+            self.pending_bytes.remove(page_id);
+        }
+        for page_id in owned
+            .browser
+            .iter()
+            .chain(owned.own_browser.iter())
+            .chain(owned.light.iter())
+        {
+            self.pending_bytes.remove(page_id);
+            if let Some(read) = self.browser.remove(page_id)
+                && let Some((kept, _)) = read.kept_responses
+            {
+                kept_to_end.push(kept);
+            }
+        }
+        for page_id in &owned.own_browser {
+            self.own_browser_owners.remove(page_id);
+        }
+    }
+
+    /// Keeps what the served page `page_id` reads of its document beside it:
+    /// its encoding, links and AI-use signals.
+    fn record_opened(
+        &mut self,
+        page_id: &PageId,
+        encoding: &'static Encoding,
+        links: crate::headers::Headers,
+        use_signals: UseSignals,
+    ) {
+        self.encodings.insert(page_id.clone(), encoding);
+        if links.is_empty() {
+            self.links.remove(page_id);
+        } else {
+            self.links.insert(page_id.clone(), links);
+        }
+        if use_signals == UseSignals::default() {
+            self.use_signals.remove(page_id);
+        } else {
+            self.use_signals.insert(page_id.clone(), use_signals);
+        }
+    }
+}
+
+/// The calls a `discovered_api` page replays, the waits armed for them, its
+/// kept-responses collector (when `fetch.kept_responses.urls` is set) and its
+/// current document's replay cursor.
+struct Replaying {
+    plan: Plan,
+    waiters: Vec<Waiter>,
+    kept: Option<KeptResponses>,
+    cursor: Arc<AsyncMutex<ReplayCursor>>,
+}
+
+/// A `page.wait_for_response` armed on a `discovered_api` page: answered
+/// with the first replayed call its pattern matches, or told none came.
+struct Waiter {
+    pattern: UrlPattern,
+    answer: oneshot::Sender<Replayed>,
+}
+
+/// What a wait is told of the calls replayed for it.
+#[derive(Clone)]
+pub(in crate::tiers) enum Replayed {
+    /// The call its pattern matched.
+    Answered(Box<goodfetch_protocol::page::events::PageExchange>),
+    /// That call's answer passed a limit: `response_limit_exceeded`.
+    PastALimit(goodfetch_engine::response_limits::LimitExceeded),
+    /// That call was refused by the Run's egress policy: `egress_refused`.
+    Refused(CallError),
+    /// None came, so it escalates.
+    NoneCame,
+}
+
+/// Why a page's links could not be read.
+#[derive(Debug)]
+pub enum LinksUnread {
+    /// The locator's selector is no CSS selector.
+    Selector(SelectorInvalid),
+    /// The browser page's read failed with this Error code.
+    Page(CallError),
+}
+
+/// The elements a locator matched in a served page's document, with what
+/// their links resolve against.
+#[derive(Clone, Debug)]
+pub struct ServedLinks {
+    /// The URL the document was reached at.
+    pub url: String,
+    /// The document's base URL.
+    pub base_url: String,
+    /// The encoding it was decoded in.
+    pub encoding: &'static Encoding,
+    /// Each element matched, in document order.
+    pub elements: Vec<Matched>,
+}
+
+/// A page served from a document: the document, the tier that fetched it
+/// and how that tier was chosen, the call that escalated it, if one did,
+/// and the bodies of the responses its `page.request`s got.
+#[derive(Clone)]
+pub(in crate::tiers) struct ServedPage {
+    document: Arc<ServedDocument>,
+    /// The status its document was answered with.
+    status: u16,
+    http: HttpTier,
+    choice: TierChoice,
+    /// The first call its tier could not serve, under `auto`.
+    escalated: Option<&'static str>,
+    /// Its `page.request`s and navigations so far.
+    requests: u64,
+    bodies: BTreeMap<String, BodyHandle>,
+    /// The URLs of its history's entries, oldest first, and the entry it
+    /// is at.
+    history: Vec<String>,
+    at: usize,
+    /// The type of its response when that is no HTML document (ADR
+    /// 0119): the page then holds none.
+    not_document: Option<String>,
+    /// The encoding its document was read in and where that came from;
+    /// none for a page holding no document.
+    read: Option<Read>,
+    /// What the readers of its untouched page read of its crawl request's
+    /// own document, while the page holds it; nothing once a navigation
+    /// replaced it.
+    untouched: Arc<untouched::Read>,
+    /// The Block cause its document's hand-off to the CPU pool classified
+    /// (issue 2189); not classified once a navigation replaced the
+    /// document.
+    classified: Classified,
+    /// The response of its crawl request's own document and its body,
+    /// stored in the Run's folder only once `response.body` asks for it.
+    own: Option<(PageResponse, Bytes)>,
+    /// The invalid-certificate exception its document's host was reached
+    /// through (ADR 0042).
+    certificate_exception: Option<CertificateExceptionMark>,
+    /// The Response recording or Response cache that answered in place of
+    /// the network (ADRs 0046 and 0105, issue 802).
+    origin: Option<goodfetch_protocol::foxhound::provenance::ResponseOrigin>,
+    /// Whether an HTTP or HTTPS forward proxy forwarded its crawl request's
+    /// own document itself (ADR 0053).
+    forwarded: bool,
+    /// What the attempt it belongs to handed over: the navigation gate and
+    /// the lease its navigations and `page.request`s go through.
+    hand_over: Arc<HandOver>,
+    /// Each redirect hop its crawl request's chain followed to its
+    /// document, in order, which the Frontier learns from (ADR 0120).
+    redirects: Arc<[Redirected]>,
+    /// Deferred Response cache entries held until Block classification and
+    /// Page check pass (ADRs 0006 and 0046, issue 795).
+    pending_cache: cached::DeferredStores,
+}
+
+impl ServedPage {
+    /// The encoding its document was read in and where it came from, as
+    /// Provenance records them (ADR 0119); `None` for a page holding no
+    /// document, and on `light_browser`, where Lightpanda decoded the
+    /// document itself, in an encoding the engine does not learn.
+    fn encoding(&self) -> Option<EncodingProvenance> {
+        self.read
+            .filter(|_| self.choice.tier != FetchTier::LightBrowser)
+            .map(|read| EncodingProvenance {
+                encoding: read.encoding.name().to_owned(),
+                source: Some(read.source.provenance()),
+            })
+    }
+
+    pub(in crate::tiers) fn document(&self) -> &Arc<ServedDocument> {
+        &self.document
+    }
+
+    pub(super) fn status(&self) -> u16 {
+        self.status
+    }
+
+    pub(in crate::tiers) fn http(&self) -> &HttpTier {
+        &self.http
+    }
+
+    pub(in crate::tiers) fn choice(&self) -> &TierChoice {
+        &self.choice
+    }
+
+    pub(in crate::tiers) fn escalated(&self) -> Option<&'static str> {
+        self.escalated
+    }
+
+    pub(in crate::tiers) fn not_document(&self) -> Option<&str> {
+        self.not_document.as_deref()
+    }
+
+    pub(super) fn untouched(&self) -> &Arc<untouched::Read> {
+        &self.untouched
+    }
+
+    pub(super) fn classified(&self) -> &Classified {
+        &self.classified
+    }
+
+    pub(in crate::tiers) fn hand_over(&self) -> &Arc<HandOver> {
+        &self.hand_over
+    }
+
+    pub(super) fn redirects(&self) -> &Arc<[Redirected]> {
+        &self.redirects
+    }
+
+    pub(super) fn pending_cache(&self) -> &cached::DeferredStores {
+        &self.pending_cache
+    }
+
+    pub(in crate::tiers) fn body(&self, request_id: &str) -> Option<&BodyHandle> {
+        self.bodies.get(request_id)
+    }
+
+    pub(super) fn own_response(&self) -> Option<&PageResponse> {
+        self.own.as_ref().map(|(response, _)| response)
+    }
+
+    pub(in crate::tiers) fn own_body_for(
+        &self,
+        request_id: &str,
+    ) -> Option<(Arc<BrowserRun>, String, String, Bytes)> {
+        let (response, body) = self.own.as_ref()?;
+        (response.request_id == request_id).then(|| {
+            (
+                Arc::clone(&self.document.run),
+                response.url.clone(),
+                response.request_id.clone(),
+                body.clone(),
+            )
+        })
+    }
+
+    /// Resolves a relative history entry (`0` = reload, `-1` = back, `+1` = forward).
+    pub(in crate::tiers) fn history_entry(&self, delta: isize) -> Option<(String, History)> {
+        let index = self.at.checked_add_signed(delta)?;
+        self.history
+            .get(index)
+            .map(|url| (url.clone(), History::At(index)))
+    }
+}
+
+/// Where a navigation's document goes in its served page's history.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::tiers) enum History {
+    /// A new entry after the one the page was at: `goto`.
+    Pushed,
+    /// This entry: `reload`, `goBack` and `goForward`.
+    At(usize),
+}

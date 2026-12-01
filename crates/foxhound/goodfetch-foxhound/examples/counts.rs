@@ -267,7 +267,7 @@ const PREPARES: [(&str, &str); 3] = [
     ("F3.prepares.hop", "goodfetch_frontier::identity::admit_hop"),
     (
         "F3.prepares.sitemap",
-        "goodfetch_crawl::work_items::read_sitemap",
+        "goodfetch_crawl::work_items::admission::read_sitemap",
     ),
 ];
 

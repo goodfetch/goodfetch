@@ -14,7 +14,7 @@ use goodfetch_engine::egress::Policy;
 use goodfetch_engine::tls::{CertificateExceptions, Trust};
 use goodfetch_protocol::page::SessionId;
 
-use super::SessionTransports;
+use super::http_tier::SessionTransports;
 use crate::transports::{LocalSource, TransportConfig};
 
 /// The Run's transport configuration.
@@ -46,7 +46,7 @@ fn session(id: &str) -> SessionId {
 }
 
 fn kept_count(sessions: &SessionTransports) -> usize {
-    sessions.built.lock().transports.len()
+    sessions.kept_count()
 }
 
 /// After the last Session holding a local source closes, the tier holds no
@@ -114,13 +114,9 @@ fn loopback_browser_run_tier(
     use goodfetch_engine::browser_cache::BuildPlatform;
     use goodfetch_page::document_request::DocumentRequest;
 
-    use super::{HttpTier, Jars};
-    use crate::chain::Following;
-    use crate::driver::{FetchBounds, Transport};
-    use crate::redundant::Redundant;
-    use crate::transports::{Reqwest, TransportIdentity};
+    use super::HttpTier;
+    use crate::transports::TransportIdentity;
 
-    let bounds = FetchBounds::of(resolved);
     let mut cfg = config();
     cfg.egress = Policy::new(&["*"], &[] as &[&str])
         .unwrap()
@@ -128,35 +124,7 @@ fn loopback_browser_run_tier(
         .unwrap();
     let doc = DocumentRequest::of_build("141.0.7390.54-linux64", BuildPlatform::LinuxX64).unwrap();
     let presents = Some(TransportIdentity::Browser(doc));
-    let reqwest = Reqwest::new(cfg.clone())
-        .unwrap()
-        .presenting(presents.clone());
-    let addresses = reqwest.address_check();
-    let bridge_upstream = reqwest.bridge_upstream();
-    let base: Arc<dyn Transport> = Arc::new(reqwest);
-    let run_tier = HttpTier {
-        transport: Arc::clone(&base),
-        uncached: Arc::clone(&base),
-        site_transport: base,
-        backend: None,
-        egress: cfg.egress.clone(),
-        addresses,
-        bridge_upstream,
-        bounds: bounds.clone(),
-        redundant: Arc::new(Redundant::owned(
-            resolved,
-            goodfetch_engine::sync::StateOwner::new(|| {}),
-        )),
-        following: Following::of(resolved),
-        sessions: Arc::new(SessionTransports::new(cfg, presents, None)),
-        jars: Arc::new(Jars::new(Clock::system())),
-        proxies: None,
-        session_proxy: None,
-        caching: None,
-        jar: None,
-        warc: None,
-    };
-    (run_tier, bounds)
+    HttpTier::with_config(resolved, cfg, presents)
 }
 
 /// Two Sessions of one Run bound through [`HttpTier::of_session`] with
@@ -182,13 +150,13 @@ async fn two_sessions_of_one_run_with_different_locales_present_their_own_accept
     use tokio::net::TcpListener;
     use url::Url;
 
-    use crate::driver::{Hop, fetch};
+    use crate::driver::Hop;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
     let resolved = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
-    let (run_tier, bounds) = loopback_browser_run_tier(&resolved);
+    let (run_tier, _bounds) = loopback_browser_run_tier(&resolved);
 
     let french_id = session("s-fr");
     let german_id = session("s-de");
@@ -220,9 +188,9 @@ async fn two_sessions_of_one_run_with_different_locales_present_their_own_accept
         captured
     };
     let client = async {
-        let fr_res = fetch(french.transport.as_ref(), &hop, &bounds, &clock).await;
+        let fr_res = french.fetch_hop(&hop, &clock).await;
         assert!(fr_res.is_ok(), "{fr_res:?}");
-        let de_res = fetch(german.transport.as_ref(), &hop, &bounds, &clock).await;
+        let de_res = german.fetch_hop(&hop, &clock).await;
         assert!(de_res.is_ok(), "{de_res:?}");
     };
     let (raw_requests, ()) = tokio::join!(server, client);
@@ -734,7 +702,7 @@ async fn release_options_reads_crawl_browser_settings_from_resolved_run() {
 
     let default_run = LiveRun::start().await;
     assert_eq!(
-        super::release_options(&default_run.parts.identity, true),
+        super::served::release_options(&default_run.parts.identity, true),
         ReleaseOptions {
             reuse: true,
             healthy: true,
@@ -768,7 +736,7 @@ async fn release_options_reads_crawl_browser_settings_from_resolved_run() {
     )
     .unwrap();
     assert_eq!(
-        super::release_options_from_resolved(&cleared, false),
+        super::served::release_options_from_resolved(&cleared, false),
         ReleaseOptions {
             reuse: false,
             healthy: false,
@@ -799,7 +767,7 @@ async fn release_options_reads_crawl_browser_settings_from_resolved_run() {
     )
     .unwrap();
     assert_eq!(
-        super::release_options_from_resolved(&custom_idle, true),
+        super::served::release_options_from_resolved(&custom_idle, true),
         ReleaseOptions {
             reuse: true,
             healthy: true,
@@ -942,10 +910,7 @@ async fn attempt_guard_drop_and_popups_leave_no_browser_table_entries() {
     let hand_over = test_hand_over(&of_run, &second_copies, "req-1", 1, Arc::new(LiveLease));
     let tiers = FetchTiers::new();
     let guard = tiers.attempt_pages(Arc::clone(&hand_over));
-    let reader = reading::BrowserReader {
-        served: Arc::clone(&tiers.served),
-        hand_over: Arc::clone(&hand_over),
-    };
+    let reader = reading::BrowserReader::new(Arc::clone(&tiers.served), Arc::clone(&hand_over));
     let headers = vec![("content-type".to_owned(), "text/html".to_owned())];
     for (page, req, own) in [
         ("page-own", "req-own", true),
@@ -1493,7 +1458,7 @@ mod replayed_tests {
     use goodfetch_page::url_pattern::UrlPattern;
     use goodfetch_protocol::catalog::Product;
     use goodfetch_protocol::connection::CALL_CANCELLED;
-    use goodfetch_protocol::foxhound::fetch::{FetchTier, KeptResponseUrl};
+    use goodfetch_protocol::foxhound::fetch::KeptResponseUrl;
     use goodfetch_protocol::governor::WorkKind;
     use goodfetch_protocol::page::PageId;
     use goodfetch_protocol::page::events::{BODY_UNAVAILABLE, RESPONSE_BODY};
@@ -1504,9 +1469,7 @@ mod replayed_tests {
     use url::Url;
 
     use super::{LiveRun, loopback_browser_run_tier};
-    use crate::cached::DeferredStores;
     use crate::chain::Following;
-    use crate::choice::{Forced, TierChoice};
     use crate::content_types::ContentTypes;
     use crate::discovered_api::{Call as ApiCall, Plan, infer};
     use crate::driver::{Body, Hop, Reuse, Sending, Sent, Transport};
@@ -1517,8 +1480,8 @@ mod replayed_tests {
     use crate::headers::Headers;
     use crate::kept_responses::KeptResponsesConfig;
     use crate::site_preferences::{RobotsTxtCopies, SitePreferences};
-    use crate::tiers::{Classified, FetchTiers, ServedPage, calls, lock};
-    use crate::untouched::{Read as UntouchedRead, UntouchedDemand, UntouchedReaders};
+    use crate::tiers::{FetchTiers, calls};
+    use crate::untouched::{UntouchedDemand, UntouchedReaders};
 
     struct WholeBody(Option<Bytes>);
 
@@ -1596,9 +1559,14 @@ mod replayed_tests {
             pace: Pace::of(resolved),
             site_preferences: SitePreferences::of(resolved),
             robots_txt: RobotsTxtCopies::of(&run.identity, &run.own_robots_txt),
-            egress: Arc::new(http.egress.clone()),
+            egress: Arc::new(
+                goodfetch_engine::egress::Policy::new(&["*"], &[] as &[&str])
+                    .unwrap()
+                    .with_private_ranges(&["127.0.0.1"])
+                    .unwrap(),
+            ),
             hops: Arc::new(AllowHops),
-            addresses: Some(http.addresses.clone()),
+            addresses: Some(http.address_check()),
             following: Following::of(resolved),
             pending_bytes: crate::PendingBytes::for_run(run.identity.metrics()),
         });
@@ -1662,9 +1630,7 @@ mod replayed_tests {
         )
         .unwrap();
         let (mut http, _) = loopback_browser_run_tier(&resolved);
-        http.transport = Arc::clone(&transport);
-        http.uncached = Arc::clone(&transport);
-        http.site_transport = Arc::clone(&transport);
+        http.with_test_transport(Arc::clone(&transport));
         let run = BrowserRun::of(&live.parts, &live.engine);
         let hand_over = build_test_hand_over(live, &run, &http, &resolved, kept_config);
         let page_id = PageId("document-1".to_owned());
@@ -1679,34 +1645,9 @@ mod replayed_tests {
             removed_fields: Arc::new(RemovedFieldsSlot::default()),
         });
         let tiers = FetchTiers::serving(transport);
-        lock(&tiers.served.pages).open.insert(
-            page_id.clone(),
-            Arc::new(ServedPage {
-                document,
-                status: 200,
-                http,
-                choice: TierChoice {
-                    tier: FetchTier::DiscoveredApi,
-                    forced: Some(Forced { label: None }),
-                },
-                escalated: None,
-                requests: 0,
-                bodies: BTreeMap::new(),
-                history: vec!["http://127.0.0.1/feed".to_owned()],
-                at: 0,
-                not_document: None,
-                read: None,
-                untouched: Arc::new(UntouchedRead::default()),
-                classified: Classified::NotRead,
-                own: None,
-                certificate_exception: None,
-                origin: None,
-                forwarded: false,
-                hand_over,
-                redirects: Arc::from([]),
-                pending_cache: DeferredStores::default(),
-            }),
-        );
+        tiers
+            .served
+            .insert_test_discovered_api_page(&page_id, document, http, hand_over);
         tiers.replay_on(&page_id, plan);
         (tiers, page_id)
     }
@@ -1931,10 +1872,8 @@ fn browser_reader_cleans_pending_bytes_and_enforces_max_body_size() {
         let hand_over = Arc::new(hand_over);
         let attempt_pages = tiers.attempt_pages(Arc::clone(&hand_over));
 
-        let reader = super::reading::BrowserReader {
-            served: Arc::clone(&tiers.served),
-            hand_over: Arc::clone(&hand_over),
-        };
+        let reader =
+            super::reading::BrowserReader::new(Arc::clone(&tiers.served), Arc::clone(&hand_over));
         let page_id = PageId("browser-page-1".to_owned());
         let headers = vec![("content-type".to_owned(), "text/html".to_owned())];
         let doc = ReadDocument {
@@ -1964,10 +1903,8 @@ fn browser_reader_cleans_pending_bytes_and_enforces_max_body_size() {
         ho_big.attempt_bytes = pending.try_reserve_attempt(1, false).unwrap();
         let ho_big = Arc::new(ho_big);
         let guard_big = tiers.attempt_pages(Arc::clone(&ho_big));
-        let reader_big = super::reading::BrowserReader {
-            served: Arc::clone(&tiers.served),
-            hand_over: Arc::clone(&ho_big),
-        };
+        let reader_big =
+            super::reading::BrowserReader::new(Arc::clone(&tiers.served), Arc::clone(&ho_big));
         let page_big = PageId("browser-page-big".to_owned());
         let doc_big = ReadDocument {
             page_id: &page_big,

@@ -2598,7 +2598,7 @@ async fn start_partitioned_crawl(
 
     let mut slots = Vec::with_capacity(chosen_members.len());
     for (idx, member) in chosen_members.into_iter().enumerate() {
-        let part_idx = u32::try_from(idx).expect("partition index fits u32");
+        let part_idx = u32::try_from(idx).expect("invariant: partition index fits u32");
         let part_run_id = RunId::parse(&format!("{}-p{part_idx}", crawl_id.as_str()))
             .unwrap_or_else(|_| generate_crawl_id(now));
         slots.push(PartitionSlot {

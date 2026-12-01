@@ -231,10 +231,12 @@ pub(crate) fn exclusions(root: &Path) -> Result<BTreeMap<&'static str, Vec<Strin
     // but the listed ones.
     let vitest = tests(Runner::Vitest);
     if !vitest.is_empty() {
-        let names = runners::alternation(vitest.iter().map(|test| test.as_str().to_owned()));
         push(
             Runner::Vitest,
-            format!("--testNamePattern=^(?!(?:{names})$)"),
+            format!(
+                "--testNamePattern={}",
+                runners::vitest_exclude_pattern(&vitest)
+            ),
         );
     }
 

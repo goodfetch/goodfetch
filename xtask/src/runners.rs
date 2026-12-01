@@ -90,37 +90,130 @@ impl fmt::Display for TestId {
 /// The pattern that matches exactly `tests` of Playwright, which matches a
 /// pattern against the project, the file and the titles joined by spaces.
 pub(crate) fn playwright_pattern(tests: &[&TestId]) -> String {
-    let (before, after) = PLAYWRIGHT_AROUND;
-    let paths = tests
-        .iter()
-        .map(|test| playwright_alternative(test))
-        .collect::<Vec<_>>()
-        .join("|");
-    format!("{before}{paths}{after}")
+    wrap_pattern(
+        tests.iter().map(|test| playwright_alternative(test)),
+        PLAYWRIGHT_AROUND,
+    )
+}
+
+/// Playwright patterns matching `tests`, in order, each at most `max_bytes`
+/// bytes long, so every test appears in exactly one pattern.
+pub(crate) fn playwright_patterns_within(
+    tests: &[&TestId],
+    max_bytes: usize,
+) -> Result<Vec<String>> {
+    chunk_patterns(
+        tests.iter().map(|test| playwright_alternative(test)),
+        PLAYWRIGHT_AROUND,
+        max_bytes,
+    )
+}
+
+/// The pattern that matches exactly `tests` of Vitest by their full names.
+pub(crate) fn vitest_pattern(tests: &[&TestId]) -> String {
+    wrap_pattern(
+        tests.iter().map(|test| vitest_alternative(test)),
+        VITEST_AROUND,
+    )
+}
+
+/// The pattern that matches every Vitest test except `tests`.
+pub(crate) fn vitest_exclude_pattern(tests: &[&TestId]) -> String {
+    wrap_pattern(
+        tests.iter().map(|test| vitest_alternative(test)),
+        VITEST_EXCLUDE_AROUND,
+    )
+}
+
+/// Vitest patterns matching `tests`, in order, each at most `max_bytes`
+/// bytes long, so every test appears in exactly one pattern.
+pub(crate) fn vitest_patterns_within(tests: &[&TestId], max_bytes: usize) -> Result<Vec<String>> {
+    chunk_patterns(
+        tests.iter().map(|test| vitest_alternative(test)),
+        VITEST_AROUND,
+        max_bytes,
+    )
 }
 
 /// What a Playwright pattern of tests puts before and after their
 /// alternatives, joined by `|`, so that each matches a whole path.
-pub(crate) const PLAYWRIGHT_AROUND: (&str, &str) = ("(?:^| )(?:", ")(?: |$)");
+const PLAYWRIGHT_AROUND: (&str, &str) = ("(?:^| )(?:", ")(?: |$)");
 
-/// A Playwright test's alternative in such a pattern: its path, literal.
-pub(crate) fn playwright_alternative(test: &TestId) -> String {
-    alternation(std::iter::once(test.0.replace(" › ", " ")))
+/// What a Vitest inclusion pattern puts before and after its alternatives.
+const VITEST_AROUND: (&str, &str) = ("^(?:", ")$");
+
+/// What a Vitest exclusion pattern puts before and after its alternatives.
+const VITEST_EXCLUDE_AROUND: (&str, &str) = ("^(?!(?:", ")$)");
+
+/// A Playwright test's alternative in a pattern: its path, literal.
+fn playwright_alternative(test: &TestId) -> String {
+    escape_regex_literal(&test.0.replace(" › ", " "))
 }
 
-/// The texts as a JavaScript regular expression's alternatives, each literal.
-pub(crate) fn alternation(texts: impl Iterator<Item = String>) -> String {
-    texts
-        .map(|text| {
-            text.chars()
-                .flat_map(|character| {
-                    let escaped = "\\^$.|?*+()[]{}".contains(character);
-                    escaped.then_some('\\').into_iter().chain([character])
-                })
-                .collect::<String>()
+/// A Vitest test's alternative in a pattern: its full name, literal.
+fn vitest_alternative(test: &TestId) -> String {
+    escape_regex_literal(test.as_str())
+}
+
+/// Escapes JavaScript regular expression metacharacters in `text`.
+fn escape_regex_literal(text: &str) -> String {
+    text.chars()
+        .flat_map(|character| {
+            let escaped = "\\^$.|?*+()[]{}".contains(character);
+            escaped.then_some('\\').into_iter().chain([character])
         })
-        .collect::<Vec<_>>()
-        .join("|")
+        .collect()
+}
+
+/// The alternatives joined by `|` as a JavaScript regular expression.
+fn alternation(texts: impl Iterator<Item = String>) -> String {
+    texts.collect::<Vec<_>>().join("|")
+}
+
+/// Wraps `alternatives`, joined by `|`, with `before` and `after`.
+fn wrap_pattern(
+    alternatives: impl Iterator<Item = String>,
+    (before, after): (&str, &str),
+) -> String {
+    let joined = alternation(alternatives);
+    format!("{before}{joined}{after}")
+}
+
+/// Returns whether appending `|{alternative}{after}` to `open` fits in `max_bytes`.
+fn fits_in_open(open: &str, alternative: &str, after: &str, max_bytes: usize) -> bool {
+    open.len() + 1 + alternative.len() + after.len() <= max_bytes
+}
+
+/// Packs `alternatives`, in order, into `before<alt1|alt2|…>after` patterns
+/// each at most `max_bytes` bytes long.
+fn chunk_patterns(
+    alternatives: impl IntoIterator<Item = String>,
+    (before, after): (&str, &str),
+    max_bytes: usize,
+) -> Result<Vec<String>> {
+    let mut patterns = Vec::new();
+    let mut open = String::new();
+    for alternative in alternatives {
+        if !open.is_empty() {
+            if fits_in_open(&open, &alternative, after, max_bytes) {
+                open.push('|');
+                open.push_str(&alternative);
+                continue;
+            }
+            open.push_str(after);
+            patterns.push(std::mem::take(&mut open));
+        }
+        if before.len() + alternative.len() + after.len() > max_bytes {
+            bail!("`{alternative}` alone passes the {max_bytes} bytes one pattern may hold");
+        }
+        open.push_str(before);
+        open.push_str(&alternative);
+    }
+    if !open.is_empty() {
+        open.push_str(after);
+        patterns.push(open);
+    }
+    Ok(patterns)
 }
 
 /// Classifies whether a test belongs to the heavy (`browser`, `container`,
@@ -129,64 +222,86 @@ pub(crate) fn alternation(texts: impl Iterator<Item = String>) -> String {
 pub(crate) fn is_heavy_test(runner: Runner, test: &TestId, test_file: Option<&str>) -> bool {
     match runner {
         Runner::Playwright => true,
-        Runner::Nextest => {
-            let name = test.nextest_name();
-            let binary = test.nextest_binary();
-            let has_prefix = |prefixes: &[&str]| {
-                prefixes
-                    .iter()
-                    .any(|prefix| name.starts_with(prefix) || name.contains(&format!("::{prefix}")))
-            };
-            let heavy_name_prefix = has_prefix(&[
-                "lazyfs::",
-                "soak::",
-                "journeys::",
-                "browser_",
-                "browsers::",
-                "light_browser::",
-                "background_traffic::",
-                "container::",
-                "docker::",
-                "launch::",
-                "proxy::",
-                "service_manager::",
-                "virtual_display::",
-                "compile_fail::",
-            ]);
-            let heavy_sink_container = binary == "goodfetch-sink::it"
-                && has_prefix(&[
-                    "containers::",
-                    "postgres::",
-                    "cloud_stores::",
-                    "mysql_duckdb_smtp::",
-                    "sftp_ftp::",
-                ]);
-            let heavy_collie_browser = binary == "goodfetch-collie::it"
-                && has_prefix(&[
-                    "navigation_egress::",
-                    "request_kinds::",
-                    "page::",
-                    "page_events::",
-                    "locator::",
-                    "sessions::",
-                    "source_build::",
-                ]);
-            let heavy_binary = matches!(
-                binary,
-                "goodfetch-proving-ground::it"
-                    | "goodfetch-conformance::it"
-                    | "goodfetch-foxhound-compile-fail::it"
-            );
-            let heavy_file = test_file.is_some_and(is_heavy_path);
-            heavy_name_prefix
-                || heavy_sink_container
-                || heavy_collie_browser
-                || heavy_binary
-                || heavy_file
-        }
+        Runner::Nextest => is_heavy_nextest(test) || test_file.is_some_and(is_heavy_path),
         Runner::Vitest => test_file.is_some_and(is_heavy_vitest_path),
         Runner::Pytest => test_file.is_some_and(is_heavy_path),
     }
+}
+
+fn is_heavy_nextest(test: &TestId) -> bool {
+    let name = test.nextest_name();
+    let binary = test.nextest_binary();
+    is_heavy_nextest_name(name)
+        || is_heavy_sink_container(binary, name)
+        || is_heavy_collie_browser(binary, name)
+        || is_heavy_nextest_binary(binary)
+}
+
+fn is_heavy_nextest_name(name: &str) -> bool {
+    has_segment_prefix(
+        name,
+        &[
+            "lazyfs::",
+            "soak::",
+            "journeys::",
+            "browser_",
+            "browsers::",
+            "light_browser::",
+            "background_traffic::",
+            "container::",
+            "docker::",
+            "launch::",
+            "proxy::",
+            "service_manager::",
+            "virtual_display::",
+            "compile_fail::",
+        ],
+    )
+}
+
+fn is_heavy_sink_container(binary: &str, name: &str) -> bool {
+    binary == "goodfetch-sink::it"
+        && has_segment_prefix(
+            name,
+            &[
+                "containers::",
+                "postgres::",
+                "cloud_stores::",
+                "mysql_duckdb_smtp::",
+                "sftp_ftp::",
+            ],
+        )
+}
+
+fn is_heavy_collie_browser(binary: &str, name: &str) -> bool {
+    binary == "goodfetch-collie::it"
+        && has_segment_prefix(
+            name,
+            &[
+                "navigation_egress::",
+                "request_kinds::",
+                "page::",
+                "page_events::",
+                "locator::",
+                "sessions::",
+                "source_build::",
+            ],
+        )
+}
+
+fn is_heavy_nextest_binary(binary: &str) -> bool {
+    matches!(
+        binary,
+        "goodfetch-proving-ground::it"
+            | "goodfetch-conformance::it"
+            | "goodfetch-foxhound-compile-fail::it"
+    )
+}
+
+fn has_segment_prefix(name: &str, prefixes: &[&str]) -> bool {
+    prefixes
+        .iter()
+        .any(|prefix| name.starts_with(prefix) || name.contains(&format!("::{prefix}")))
 }
 
 /// Classifies a Vitest test file path against `vitest.config.ts`'s project
@@ -223,7 +338,65 @@ fn is_heavy_path(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Runner, TestId, is_heavy_test, playwright_pattern, playwright_patterns_within,
+        vitest_exclude_pattern, vitest_pattern, vitest_patterns_within,
+    };
+
+    #[test]
+    fn playwright_pattern_escapes_metacharacters_and_joins_segments() {
+        let first = TestId::parse(Runner::Playwright, "e2e/home.spec.ts › Home (v1)").unwrap();
+        let second = TestId::parse(Runner::Playwright, "e2e/nav.spec.ts › Go [fast]").unwrap();
+        assert_eq!(
+            playwright_pattern(&[&first, &second]),
+            r"(?:^| )(?:e2e/home\.spec\.ts Home \(v1\)|e2e/nav\.spec\.ts Go \[fast\])(?: |$)"
+        );
+    }
+
+    #[test]
+    fn playwright_patterns_within_splits_at_byte_limit_and_preserves_order() {
+        let first = TestId::parse(Runner::Playwright, "a.spec.ts › one").unwrap();
+        let second = TestId::parse(Runner::Playwright, "b.spec.ts › two").unwrap();
+        let third = TestId::parse(Runner::Playwright, "c.spec.ts › three").unwrap();
+
+        assert_eq!(
+            playwright_patterns_within(&[], 64).unwrap(),
+            Vec::<String>::new()
+        );
+
+        let single = playwright_pattern(&[&first]);
+        let two = playwright_pattern(&[&first, &second]);
+        let patterns = playwright_patterns_within(&[&first, &second, &third], two.len()).unwrap();
+        assert_eq!(patterns, vec![two, playwright_pattern(&[&third])]);
+        assert!(
+            patterns
+                .iter()
+                .all(|pattern| pattern.len() <= playwright_pattern(&[&first, &second]).len())
+        );
+
+        let err = playwright_patterns_within(&[&first], single.len() - 1).unwrap_err();
+        assert!(err.to_string().contains("passes the"), "{err}");
+    }
+
+    #[test]
+    fn vitest_patterns_anchor_include_exclude_and_chunk() {
+        let first = TestId::parse(Runner::Vitest, "client.test.ts > reconnect (fast)").unwrap();
+        let second = TestId::parse(Runner::Vitest, "client.test.ts > retry [1]").unwrap();
+
+        assert_eq!(
+            vitest_pattern(&[&first]),
+            r"^(?:client\.test\.ts > reconnect \(fast\))$"
+        );
+        assert_eq!(
+            vitest_exclude_pattern(&[&first, &second]),
+            r"^(?!(?:client\.test\.ts > reconnect \(fast\)|client\.test\.ts > retry \[1\])$)"
+        );
+
+        let one = vitest_pattern(&[&first]);
+        let chunked = vitest_patterns_within(&[&first, &second], one.len()).unwrap();
+        assert_eq!(chunked, vec![one.clone(), vitest_pattern(&[&second])]);
+        assert!(vitest_patterns_within(&[&first], one.len() - 1).is_err());
+    }
 
     #[test]
     fn vitest_heavy_classification_matches_vitest_projects() {

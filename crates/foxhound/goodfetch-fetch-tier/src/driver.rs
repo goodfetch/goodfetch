@@ -342,7 +342,7 @@ pub enum TransportFailure {
     /// error of its own, its network error named as the browser names it
     /// (ADR 0020): the browser resends and decodes itself, so it is never
     /// sent again.
-    Browser(BrowserFailure),
+    Browser(CallFailure),
     /// A replaying Run's Response recording lacked the request: refused as
     /// `response_not_recorded`, never retried and never sent (ADR 0105).
     Recorded(CallFailure),
@@ -376,41 +376,6 @@ impl std::fmt::Debug for CallFailure {
     }
 }
 
-/// The error the browser of the browser-fetch tier ended a hop with, two
-/// of them equal when their codes and messages are.
-#[derive(Clone)]
-pub struct BrowserFailure(pub CallError);
-
-impl PartialEq for BrowserFailure {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.code() == other.0.code() && self.0.message() == other.0.message()
-    }
-}
-
-impl Eq for BrowserFailure {}
-
-impl std::fmt::Debug for BrowserFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("BrowserFailure")
-            .field("code", &self.0.code())
-            .field("message", &self.0.message())
-            .finish()
-    }
-}
-
-/// What an HTTP tier's hop met, as the backoff classes read it (spec
-/// #579): its answer's status and `Proxy-Status`, the proxy having
-/// forwarded the hop itself when `forwarded` (an `http:` URL sent to an
-/// HTTP proxy), so that only then can the field name the proxy's own error.
-pub fn met(status: u16, headers: &Headers, forwarded: bool) -> Met<'_> {
-    Met::Response {
-        status,
-        proxy_status: headers.get("proxy-status"),
-        forwarded,
-    }
-}
-
 impl TransportFailure {
     /// The failure as a hop to `url` reports it: an egress refusal names
     /// the hop's URL, whatever URL the library's error carried; any other
@@ -436,7 +401,7 @@ impl TransportFailure {
     }
 
     /// The network error Chrome names the same failure with.
-    pub fn network_error(&self) -> &'static str {
+    pub(crate) fn network_error(&self) -> &'static str {
         match self {
             Self::Egress(_) | Self::Recorded(_) => "net::ERR_BLOCKED_BY_CLIENT",
             Self::NameNotResolved => "net::ERR_NAME_NOT_RESOLVED",
@@ -469,11 +434,11 @@ impl TransportFailure {
     /// certificate's own error, the error the Session's proxy did not open
     /// with, and `navigation_failed` with its network
     /// error for every other failure, retryable (ADR 0118).
-    pub fn error(&self, url: &str) -> CallError {
+    pub(crate) fn error(&self, url: &str) -> CallError {
         match self {
             Self::Egress(refused) => return refused.error(),
-            Self::Browser(failure) => return failure.0.clone(),
-            Self::ClientCertificate(failure)
+            Self::Browser(failure)
+            | Self::ClientCertificate(failure)
             | Self::Proxy(failure)
             | Self::Recorded(failure)
             | Self::Backend(failure) => {
@@ -610,7 +575,7 @@ pub struct FetchBounds {
 impl FetchBounds {
     /// The timeouts and limits a Run's resolved settings give, whose
     /// timeout keys always hold a duration.
-    pub fn of(settings: &Resolved) -> Self {
+    pub(crate) fn of(settings: &Resolved) -> Self {
         Self {
             first_byte: Deadline::of(settings, &TIMEOUT_FIRST_BYTE)
                 .expect("invariant: `timeout.first_byte` resolves to a duration"),
@@ -645,7 +610,7 @@ pub async fn fetch(
     bounds: &FetchBounds,
     clock: &Clock,
 ) -> Result<Fetched, FetchFailure> {
-    fetch_on(transport, hop, Reuse::Allowed, bounds, clock, None, None).await
+    fetch_on(transport, hop, bounds, clock, FetchOptions::default()).await
 }
 
 /// How a crate-internal fetch differs from [`fetch`].
@@ -693,16 +658,7 @@ pub(crate) async fn fetch_with(
     clock: &Clock,
     options: FetchOptions<'_>,
 ) -> Result<Fetched, FetchFailure> {
-    fetch_on(
-        transport,
-        hop,
-        options.reuse,
-        bounds,
-        clock,
-        options.own,
-        options.keep,
-    )
-    .await
+    fetch_on(transport, hop, bounds, clock, options).await
 }
 
 /// Network-layer document headers Chromium appends after the `Fetch` stage,
@@ -796,17 +752,16 @@ fn unaccepted_fetched(url: Url, sent: Sent, refused: String) -> Fetched {
     }
 }
 
-/// [`fetch`] whose first send goes on a connection `reuse` allows, of an
-/// `own` document and `keep` cap as [`fetch_with`] says.
+/// [`fetch`] under `options`: connection reuse, an `own` document, and a
+/// `keep` cap as [`fetch_with`] says.
 async fn fetch_on(
     transport: &dyn Transport,
     hop: &Hop,
-    reuse: Reuse,
     bounds: &FetchBounds,
     clock: &Clock,
-    own: Option<OwnDocument<'_>>,
-    keep: Option<usize>,
+    options: FetchOptions<'_>,
 ) -> Result<Fetched, FetchFailure> {
+    let FetchOptions { reuse, own, keep } = options;
     let url = hop.url.as_str();
     let accepts = own.map(|own| own.accepts);
     let asked = asked(transport, hop);

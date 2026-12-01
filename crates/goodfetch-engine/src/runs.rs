@@ -3408,7 +3408,8 @@ impl Runs {
         let value = loop {
             let ready = {
                 let current = changes.borrow_and_update();
-                (current.last || after.is_none_or(|after| current.position() > after))
+                current
+                    .ready_after(after)
                     .then(|| current.unencoded(&run_id, clock.point_in_time()))
             };
             if let Some(value) = ready {
@@ -4757,9 +4758,7 @@ impl Registry {
             }
             Command::Checkpointed(run_id, checkpoint) => {
                 if let Some(live) = self.live.get_mut(&run_id) {
-                    let time = checkpoint.time;
-                    live.progress
-                        .change(|progressing| progressing.checkpoint_at = Some(time));
+                    live.progress.record_checkpoint(checkpoint.time);
                     live.checkpoint = Some(*checkpoint);
                 }
             }
@@ -5067,9 +5066,7 @@ impl Registry {
                 .map_or(StorageLevel::Normal, |storage| storage.level);
             if storage.level != was {
                 live.storage = Some(storage.clone());
-                let carried = storage.clone();
-                live.progress
-                    .change(|progressing| progressing.storage = Some(carried));
+                live.progress.set_storage(storage.clone());
             }
             if storage.level >= StorageLevel::Low && live.warned_low.insert(storage.folder.clone())
             {
@@ -5356,14 +5353,7 @@ impl Registry {
                 ..
             } = live;
             drop(lock);
-            progress.change(|progressing| {
-                if let Some(report) = ended.report() {
-                    progressing.lifecycle = report.lifecycle;
-                    progressing.stop_reason.clone_from(&report.stop_reason);
-                }
-                progressing.writer = RunWriter::Absent;
-                progressing.last = true;
-            });
+            progress.mark_ended(ended.report());
             self.setup.metrics.run_ended(kind, ended.report());
             waiters.send_replace(Some(ended.clone()));
         }
@@ -5858,7 +5848,7 @@ impl Registry {
                 return;
             };
             opening::write_index(&index, row).await;
-            progress.change(|progressing| progressing.message = Some(message));
+            progress.set_message(message);
             let value = progress
                 .subscribe()
                 .borrow()

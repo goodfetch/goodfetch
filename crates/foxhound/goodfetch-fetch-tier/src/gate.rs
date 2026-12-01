@@ -295,18 +295,18 @@ pub type HopAnswer<'a> = Gating<'a, Result<goodfetch_frontier::Hop, RunStateErro
 /// Run, in its [`RunHandOver`].
 pub trait HopChecks: Send + Sync {
     /// Where `hop` leads its request, as the Frontier judges a redirect
-    /// hop (`goodfetch_frontier::redirect_hop`): out of the scope, to a
+    /// hop (`goodfetch_frontier::VisitedStore::redirect_hop`): out of the scope, to a
     /// host the domain policy refuses, to a key another request holds, or
     /// on.
     fn check(&self, hop: ChainHop) -> HopAnswer<'_>;
 
     /// Where `hop` leads its request when rewritten by a route or Hook,
     /// judged against the Run's scope and domain policy without checking
-    /// duplicate visits (`goodfetch_frontier::rewrite`, ADR 0104).
+    /// duplicate visits (`goodfetch_frontier::VisitedStore::rewrite`, ADR 0104).
     fn rewrite(&self, hop: ChainHop) -> HopAnswer<'_>;
 
     /// Records `hop`'s URL, its chain's final one, under its key as
-    /// visited, as the Frontier does (`goodfetch_frontier::redirect_reached`):
+    /// visited, as the Frontier does (`goodfetch_frontier::VisitedStore::admit_reached`):
     /// `Duplicate` when another request holds the key by now, else
     /// `Follow`.
     fn reached(&self, hop: ChainHop) -> HopAnswer<'_>;

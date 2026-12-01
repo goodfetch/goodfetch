@@ -47,7 +47,7 @@ use goodfetch_engine::transport::{
 };
 use goodfetch_page::Launcher;
 use goodfetch_protocol::home::AUDIT_LOG;
-use goodfetch_test_support::CertifiedFakeCdp;
+use goodfetch_test_support::{CertifiedFakeCdp, CertifiedFakeCdpWs};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -228,8 +228,7 @@ fn read_audit_kinds(home: &Path) -> Vec<String> {
 #[test]
 fn page_lend_scopes_targets_validates_handshake_and_restores_state() {
     let home = tempfile::tempdir().unwrap();
-    let fake = CertifiedFakeCdp::new()
-        .start_ws()
+    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
         .expect("CertifiedFakeCdp WebSocket starts");
     let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
 
@@ -583,9 +582,7 @@ fn page_lend_scopes_targets_validates_handshake_and_restores_state() {
 fn page_lend_on_firefox_raises_capability_unavailable() {
     for product in ["Firefox/130.0", "WebKit/619.1"] {
         let home = tempfile::tempdir().unwrap();
-        let fake = CertifiedFakeCdp::new()
-            .with_product(product)
-            .start_ws()
+        let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new().with_product(product))
             .expect("CertifiedFakeCdp WebSocket starts");
         let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
 
@@ -629,8 +626,7 @@ fn page_lend_on_firefox_raises_capability_unavailable() {
 #[test]
 fn lend_effect_window_marks_pre_and_mid_lend_effects_uncertain() {
     let home = tempfile::tempdir().unwrap();
-    let fake = CertifiedFakeCdp::new()
-        .start_ws()
+    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
         .expect("CertifiedFakeCdp WebSocket starts");
     let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
 
@@ -686,8 +682,7 @@ fn lend_effect_window_marks_pre_and_mid_lend_effects_uncertain() {
     fake.shutdown();
 
     // Resume the Run and re-declare both keys -> both must raise effect_uncertain.
-    let fake2 = CertifiedFakeCdp::new()
-        .start_ws()
+    let fake2 = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
         .expect("CertifiedFakeCdp WebSocket starts");
     let eng2 = engine(Metrics::none(), Launcher::cdp_endpoint(fake2.url(), None));
     live_runtime().block_on(async {

@@ -57,8 +57,8 @@ use goodfetch_protocol::home::{AUDIT_LOG, RUN_TRACE_PAUSES};
 use goodfetch_recording_gate::RecordingGate;
 use goodfetch_test_client::HomeLayout;
 use goodfetch_test_support::{
-    Canaries, CdpPipeAction, CertifiedFakeCdp, Output, ProvingGround, SecretKind, TestEnv,
-    browser_cache, chrome_for_testing_debugged,
+    Canaries, CdpPipeAction, CertifiedFakeCdp, CertifiedFakeCdpWs, Output, ProvingGround,
+    SecretKind, TestEnv, browser_cache, chrome_for_testing_debugged,
 };
 use rusqlite::Connection;
 use serde_json::{Map, Value, json};
@@ -733,9 +733,8 @@ fn human_pause_stops_enclosing_clocks_holds_gestures_allows_reads_and_queues_sec
     // 650ms (> 400ms) while paused on a fast `CertifiedFakeCdp` session.
     let env_run = TestEnv::new();
     let cache_run = browser_cache(&env_run).expect("Chrome for Testing is installed");
-    let fake_cdp = CertifiedFakeCdp::new()
-        .start_ws()
-        .expect("CertifiedFakeCdp starts");
+    let fake_cdp =
+        CertifiedFakeCdpWs::start(CertifiedFakeCdp::new()).expect("CertifiedFakeCdp starts");
     let cdp_url = fake_cdp.url().to_owned();
     let engine_run = real_collie_engine(RecordingGate::new());
 
@@ -1063,15 +1062,17 @@ fn human_pause_suspends_wait_enforces_action_respects_schedule_cap_and_handles_b
     {
         let env = TestEnv::new();
         let cache = browser_cache(&env).expect("Chrome for Testing is installed");
-        let fake_cdp = CertifiedFakeCdp::new()
-            .start_ws_with_hook(Box::new(|cmd, _cdp| {
+        let fake_cdp = CertifiedFakeCdpWs::start_with_hook(
+            CertifiedFakeCdp::new(),
+            Box::new(|cmd, _cdp| {
                 if cmd.method == "Input.dispatchKeyEvent" {
                     CdpPipeAction::Withhold
                 } else {
                     CdpPipeAction::Forward
                 }
-            }))
-            .expect("CertifiedFakeCdp starts");
+            }),
+        )
+        .expect("CertifiedFakeCdp starts");
         let cdp_url = fake_cdp.url().to_owned();
         let engine = real_collie_engine(RecordingGate::new());
 
@@ -1268,9 +1269,8 @@ fn human_pause_suspends_wait_enforces_action_respects_schedule_cap_and_handles_b
     {
         let env = TestEnv::new();
         let cache = browser_cache(&env).expect("Chrome for Testing is installed");
-        let fake_cdp = CertifiedFakeCdp::new()
-            .start_ws()
-            .expect("CertifiedFakeCdp starts");
+        let fake_cdp =
+            CertifiedFakeCdpWs::start(CertifiedFakeCdp::new()).expect("CertifiedFakeCdp starts");
         let cdp_url = fake_cdp.url().to_owned();
         let mut fake_cdp = Some(fake_cdp);
         let engine = real_collie_engine(RecordingGate::new());

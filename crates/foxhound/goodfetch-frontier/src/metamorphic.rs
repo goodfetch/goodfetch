@@ -21,7 +21,7 @@ use url::Url;
 use crate::admit::{Candidate, admit};
 use crate::bounds::{self, Bounds};
 use crate::domain_key::DomainKeys;
-use crate::identity::{self, Declared, Hop, redirect_hop, redirect_reached, url_key};
+use crate::identity::{self, Declared, Hop, VisitedStore, url_key};
 use crate::invariants::Invariants;
 use crate::queues::{DomainQueues, LANE_FIRST_VISIT};
 use crate::rules;
@@ -331,9 +331,11 @@ proptest! {
             let start_added = matches!(via_redirect, Enqueued::Added { .. });
             prop_assert!(start_added);
 
+            let store = VisitedStore::new(&conn);
             let mut saw_duplicate = false;
             for hop_url in &hop_urls {
-                let answer = redirect_hop(&conn, &scope, &policy, "req-redir", hop_url, &method, None)
+                let answer = store
+                    .redirect_hop(&scope, &policy, "req-redir", (hop_url, &method, None))
                     .expect("redirect_hop");
                 if answer == Hop::Duplicate {
                     saw_duplicate = true;
@@ -343,7 +345,7 @@ proptest! {
             prop_assert!(saw_duplicate, "redirect to already-visited canonical target must deduplicate");
         }
 
-        // Order 2: A -> ... -> C first (`redirect_reached`), then direct visit to C must be Duplicate.
+        // Order 2: A -> ... -> C first (`admit_reached`), then direct visit to C must be Duplicate.
         {
             let conn = run_file();
             let scope = any_host_scope();
@@ -364,14 +366,17 @@ proptest! {
             let start_added = matches!(via_redirect, Enqueued::Added { .. });
             prop_assert!(start_added);
 
+            let store = VisitedStore::new(&conn);
             for hop_url in &hop_urls {
-                let answer = redirect_hop(&conn, &scope, &policy, "req-redir", hop_url, &method, None)
+                let answer = store
+                    .redirect_hop(&scope, &policy, "req-redir", (hop_url, &method, None))
                     .expect("redirect_hop");
                 prop_assert_eq!(answer, Hop::Follow);
             }
             let final_url = hop_urls.last().expect("at least one hop");
-            let reached = redirect_reached(&conn, "req-redir", final_url, &method, None)
-                .expect("redirect_reached");
+            let reached = store
+                .admit_reached("req-redir", (final_url, &method, None))
+                .expect("admit_reached");
             prop_assert_eq!(reached, Hop::Follow);
 
             let direct_after = admit(
@@ -392,7 +397,7 @@ proptest! {
                     ..
                 }
             );
-            prop_assert!(is_dup, "expected Duplicate after redirect_reached, got {:?}", direct_after);
+            prop_assert!(is_dup, "expected Duplicate after admit_reached, got {:?}", direct_after);
         }
     }
 

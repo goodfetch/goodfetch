@@ -18,8 +18,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use goodfetch_engine::dns::{HostMapping, ResolverConfiguration};
 use goodfetch_engine::egress::Policy;
 use goodfetch_fetch_tier::{
-    Hop, HttpProfile, LocalSource, Reqwest, Reuse, Transport, TransportConfig, TransportFailure,
-    Wreq,
+    FetchFailure, Hop, HttpProfile, LocalSource, Reqwest, Reuse, Transport, TransportConfig,
+    TransportFailure, Wreq,
 };
 use goodfetch_protocol::dns::IpFamily;
 use goodfetch_test_support::{ProvingGround, ReceivedRequests, TestEnv};
@@ -175,10 +175,11 @@ fn a_name_answering_only_the_family_a_session_lacks_fails_with_the_family_held(
     });
     let observations = proving_ground.observations().unwrap();
 
-    let code = failure
-        .as_ref()
-        .err()
-        .map(|failure| failure.error(hop.url.as_str()).code());
+    let code = failure.as_ref().err().map(|failure| {
+        FetchFailure::of(failure.clone(), hop.url.as_str(), None)
+            .into_error()
+            .code()
+    });
     assert_eq!(
         (failure, code, sources_of(&observations, "/catalog/2"),),
         (

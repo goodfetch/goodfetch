@@ -735,6 +735,14 @@ impl Calls {
         }
     }
 
+    /// Waits for the next call whose deadline passed, or answers `None` when
+    /// no call currently has a deadline.
+    async fn next_expired(&mut self) -> Option<i64> {
+        poll_fn(|context| self.deadlines.poll_expired(context))
+            .await
+            .map(tokio_util::time::delay_queue::Expired::into_inner)
+    }
+
     /// Fails the call `id`, whose deadline passed: one queued with that
     /// deadline, never sent on the link it waits for, and one sent with the
     /// Client's timeout, cancelled when the engine cancels it.
@@ -993,8 +1001,8 @@ async fn serve(
             command = commands.recv() => if !calls.command(command) {
                 return Served::Closed;
             },
-            Some(expired) = poll_fn(|context| calls.deadlines.poll_expired(context)) => {
-                calls.expire(expired.into_inner());
+            Some(id) = calls.next_expired() => {
+                calls.expire(id);
             }
             line = input.next_line() => match line {
                 Ok(Some(line)) => calls.answer(&line, streams),

@@ -501,10 +501,10 @@ pub(super) struct Layer {
     pub(super) collie_types: BTreeSet<String>,
     /// The definitions of `collie_types`, which say where they hold points
     /// in time.
-    pub(super) collie_definitions: Map<String, Value>,
+    collie_definitions: Map<String, Value>,
     /// Each setting's default, by name, which the Python handles document
     /// a call's own `timeout` with (ADR 0080).
-    pub(super) setting_defaults: BTreeMap<String, Value>,
+    setting_defaults: BTreeMap<String, Value>,
     /// The settings this layer's Product honours, which its scopes'
     /// `settings` options are typed with.
     pub(super) settings: Vec<Setting>,
@@ -701,6 +701,19 @@ impl Layer {
         self.definitions
             .get(name)
             .or_else(|| self.collie_definitions.get(name))
+    }
+
+    /// The definition of the type `name` from Collie's client package, else
+    /// this layer's own.
+    pub(super) fn definition_with_collie(&self, name: &str) -> Option<&Value> {
+        self.collie_definitions
+            .get(name)
+            .or_else(|| self.definitions.get(name))
+    }
+
+    /// The catalog default of the setting `key`, if this layer defines one.
+    pub(super) fn setting_default(&self, key: &str) -> Option<&Value> {
+        self.setting_defaults.get(key)
     }
 
     /// Every type the layer's entries reach: those it takes from Collie's

@@ -67,7 +67,7 @@ fn judging_and_judged_clear_answered_for_ending_run() {
     assert!(!book.idle());
 
     let entries = book.judging();
-    assert!(entries.is_empty());
+    assert_eq!(entries, Vec::<i64>::new());
     assert!(book.idle());
 
     book.record_answered("ns".to_owned(), "k2".to_owned(), owner);

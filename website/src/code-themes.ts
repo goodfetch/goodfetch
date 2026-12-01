@@ -61,7 +61,7 @@ function meeting(colour: string, text: string, background: string): string {
   return text;
 }
 
-/** `theme`, with each token colour under 4.5:1 on its background moved toward its text colour. */
+/** `theme`, with translucent token opacities (`< 1`) stripped and each token colour under 4.5:1 on its background moved toward its text colour. */
 export function legible(theme: PrismTheme): PrismTheme {
   const { color: text, backgroundColor: background } = theme.plain;
   if (text === undefined || background === undefined) {

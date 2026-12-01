@@ -2800,9 +2800,10 @@ fn t2_chunked_suite_excludes_top_level_non_rust_packages_from_rust_chunks() {
     workspace.write("website/package.json", b"{}\n");
     workspace.write("bench/package.json", b"{}\n");
     workspace.write("pypkg/pyproject.toml", b"[project]\n");
+    workspace.write("README.md", b"# readme\n");
 
     let stand_in = stand_in_just(&workspace);
-    let members = "crate-a crate-b crate-c website bench pypkg sdks/typescript/collie";
+    let members = "crate-a crate-b crate-c website bench pypkg README.md sdks/typescript/collie";
     let part_plan = plan(
         &workspace,
         "earlier",

@@ -24,6 +24,8 @@ if TYPE_CHECKING:
     from goodfetch_test_support.environment import TestEnv
     from goodfetch_test_support.proving_ground import ProvingGround
 
+pytestmark = pytest.mark.xdist_group("docs-samples-foxhound")
+
 REPO_ROOT = Path(__file__).resolve().parents[5]
 MANIFEST_DIR = REPO_ROOT / "target" / "docs-samples"
 MANIFEST_PATH = MANIFEST_DIR / "manifest.json"

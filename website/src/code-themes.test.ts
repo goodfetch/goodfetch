@@ -48,6 +48,21 @@ describe("legible", () => {
     );
     expect(theme.styles[0]?.style.fontStyle).toBe("italic");
   });
+
+  test("preserves opacity 1 and strips translucent opacity while darkening low-contrast colours", () => {
+    const synthetic: PrismTheme = {
+      plain: { color: "#111111", backgroundColor: "#ffffff" },
+      styles: [
+        { types: ["opaque"], style: { color: "#111111", opacity: 1 } },
+        { types: ["faded"], style: { color: "#999999", opacity: 0.7 } },
+      ],
+    };
+
+    const result = legible(synthetic);
+    expect(result.styles[0]?.style).toEqual({ color: "#111111", opacity: 1 });
+    expect(result.styles[1]?.style.opacity).toBeUndefined();
+    expect(contrast(result.styles[1]?.style.color ?? "", "#ffffff")).toBeGreaterThanOrEqual(4.5);
+  });
 });
 
 describe("contrast", () => {

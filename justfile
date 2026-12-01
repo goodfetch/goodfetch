@@ -929,14 +929,19 @@ test suite *packages:
     # subprocesses stay within the gate's memory and CPU slice.
     pytest_workers=()
     if [[ -n "${GOODFETCH_PYTEST_WORKERS:-}" ]]; then
-      pytest_workers=(-n "$GOODFETCH_PYTEST_WORKERS")
+      pytest_workers=(-n "$GOODFETCH_PYTEST_WORKERS" --dist=loadgroup)
     else
       pw="${NEXTEST_TEST_THREADS:-}"
-      if [[ ! "$pw" =~ ^[0-9]+$ || "$pw" -lt 1 ]]; then
+      if [[ "$pw" =~ ^[0-9]+$ ]]; then
+        pw=$((10#$pw))
+      else
+        pw=0
+      fi
+      if (( pw < 1 )); then
         if [[ -n "${CI:-}" ]]; then pw=8; else pw=4; fi
       fi
       (( pw > 8 )) && pw=8
-      pytest_workers=(-n "$pw")
+      pytest_workers=(-n "$pw" --dist=loadgroup)
     fi
     # A selection may hold no test of a suite yet (NEXTEST_NO_TESTS=pass);
     # every test it holds still runs.

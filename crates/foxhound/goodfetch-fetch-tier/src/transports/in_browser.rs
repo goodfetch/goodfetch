@@ -29,7 +29,7 @@ use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::run::RunId;
 
 use crate::driver::{
-    Body, BrowserFailure, Finishing, Hop, Reuse, Sending, Sent, Transport, TransportFailure,
+    Body, CallFailure, Finishing, Hop, Reuse, Sending, Sent, Transport, TransportFailure,
 };
 
 /// Browser-fetch, sending from the browser context of one pool Session.
@@ -91,7 +91,7 @@ impl Transport for BrowserFetch {
                     &self.context,
                 )
                 .await
-                .map_err(|error| TransportFailure::Browser(BrowserFailure(error)))?;
+                .map_err(|error| TransportFailure::Browser(CallFailure(error)))?;
             Ok(Sent {
                 status: fetched.status,
                 headers: fetched.headers.into_iter().collect(),
@@ -119,7 +119,7 @@ impl Body for Handed {
                 Some(FetchedBody::Pending(pending)) => pending
                     .read()
                     .await
-                    .map_err(|error| TransportFailure::Browser(BrowserFailure(error)))?,
+                    .map_err(|error| TransportFailure::Browser(CallFailure(error)))?,
                 Some(ready) => ready,
             };
             match body {

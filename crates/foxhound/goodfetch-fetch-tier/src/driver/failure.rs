@@ -66,7 +66,7 @@ impl TransportFailure {
     /// code, never `navigation_failed` (ADRs 0053 and 0017): a 407 with
     /// `proxy_auth_failed`, not retryable, and a tunnel it refused or a
     /// proxy that could not be reached with `proxy_unavailable`.
-    pub(super) fn error_through(&self, url: &str, proxy: Option<&Url>) -> CallError {
+    fn error_through(&self, url: &str, proxy: Option<&Url>) -> CallError {
         let Some(proxy) = proxy else {
             return self.error(url);
         };

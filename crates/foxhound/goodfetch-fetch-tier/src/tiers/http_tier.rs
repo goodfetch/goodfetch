@@ -1,0 +1,1243 @@
+//! A Run's HTTP tier and per-Session transport management (spec #579; ADRs
+//! 0020, 0021, 0044, 0046, 0087, 0093, 0105 and 0122): builds [`HttpTier`],
+//! manages per-Session local-source reqwest pools ([`SessionTransports`]),
+//! proxy/locale/cookie/cache/WARC transport decoration, and `robots.txt` /
+//! AI-use signal-file fetches.
+//!
+//! Size: one concern — [`HttpTier`], its transport-decoration pipeline, and
+//! [`SessionTransports`], which share `HttpTier`'s private transport fields
+//! and keep every decorator order (`WithLocale`, `Caching`, `WithJar`,
+//! `WarcCapture`, `FetchBackendTransport`) inside one owner.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use goodfetch_engine::clock::Clock;
+use goodfetch_engine::dns::{HostMapping, ResolverSource};
+use goodfetch_engine::egress::Policy;
+use goodfetch_engine::happy_eyeballs::Delays;
+use goodfetch_engine::response_cache::Caching;
+use goodfetch_engine::robots_txt::{Answer, MAX_SIZE};
+use goodfetch_engine::run_identity::RunIdentity;
+use goodfetch_engine::runs::{ReportWarnings, RunKeys};
+use goodfetch_engine::settings::{Effective, Resolved};
+use goodfetch_engine::tls::{CertificateExceptions, ClientCertificates, PinBook, Trust};
+use goodfetch_engine::{CALLER, CallContext, CallError, EngineContext};
+use goodfetch_page::BrowserRun;
+use goodfetch_page::document_request::{DocumentRequest, Unread};
+use goodfetch_page::page_value::{BrowserPages, PageValue, PooledSession, ReleaseOptions};
+use goodfetch_protocol::catalog::{Product, Setting};
+use goodfetch_protocol::foxhound::fetch::{FETCH_BACKEND, FetchTier, IDENTIFIED_CONTACT};
+use goodfetch_protocol::foxhound::report::BROWSER_VERSION_UNREAD;
+use goodfetch_protocol::page::SessionId;
+use goodfetch_protocol::page::emulation::BROWSER_LOCALE;
+use goodfetch_protocol::page::proxy::{PROXY_COUNTRY, PROXY_KIND, PROXY_PROVIDER, PROXY_SERVER};
+use goodfetch_protocol::run::RunWarning;
+use goodfetch_protocol::tls::{TLS_ACCEPT_INVALID_CERTS, TLS_CLIENT_CERTIFICATES};
+use url::Url;
+
+use crate::backend::FetchBackendTransport;
+use crate::cached;
+use crate::chain::Following;
+use crate::cookies::{Jars, WithJar};
+use crate::driver::{
+    FetchBounds, FetchFailure, FetchOptions, Fetched, Hop, Transport, fetch, fetch_with,
+};
+use crate::gate::{Admitted, HandOver, Lease, RobotsTxtFetch};
+use crate::proxied::SessionProxies;
+use crate::redundant::Redundant;
+use crate::sync::Mutex;
+use crate::transports::{
+    AddressCheck, BridgeUpstream, BrowserFetch, LocalSource, Reqwest, TransportConfig,
+    TransportIdentity,
+};
+
+/// The `proxy.*` keys that send a Run's Sessions through a proxy.
+const PROXY_KEYS: [&Setting; 3] = [&PROXY_SERVER, &PROXY_PROVIDER, &PROXY_KIND];
+
+/// The first `proxy.*` key `settings` send the Run's Sessions through a
+/// proxy with, and how it is set.
+pub(super) fn proxied(settings: &Resolved) -> Option<(&'static str, &Effective)> {
+    PROXY_KEYS.iter().find_map(|setting| {
+        settings
+            .effective(setting)
+            .filter(|effective| !effective.value.is_null())
+            .map(|effective| (setting.name, effective))
+    })
+}
+
+/// Hands the Run's report the warning that the installed browser's version
+/// was not read, so its Sessions' own transport presents no browser
+/// identity (ADR 0021).
+async fn warn_version_unread((run, warnings): (&RunIdentity, &ReportWarnings), unread: &Unread) {
+    let warning = RunWarning {
+        code: BROWSER_VERSION_UNREAD.to_owned(),
+        message: unread.to_string(),
+        sessions: Vec::new(),
+        folder: None,
+    };
+    if let Err(error) = warnings.warn(warning).await {
+        tracing::warn!(%error, run_id = %run.id(), "the warning that the installed browser's version was not read was not kept");
+    }
+}
+
+/// The invalid-certificate exceptions of `settings`' `tls.accept_invalid_certs`
+/// for the Run of `run`, whose Secrets `keys` hold, pinning in the person's
+/// known-certificates store of `engine`; none, logged, when an entry names
+/// no host.
+fn exceptions_of(
+    (run, keys): (&RunIdentity, &RunKeys),
+    engine: &EngineContext,
+    settings: &Resolved,
+) -> CertificateExceptions {
+    let book = PinBook {
+        store: engine.known_certificates().clone(),
+        person: CALLER.to_owned(),
+        run_id: Some(run.id().clone()),
+        audit: Arc::new(engine.audit().clone()),
+        clock: run.clock(),
+    };
+    CertificateExceptions::listed(
+        settings.value(&TLS_ACCEPT_INVALID_CERTS),
+        book,
+        keys.secrets().exception_hosts(),
+    )
+    .unwrap_or_else(|error| {
+        tracing::warn!(%error, "`tls.accept_invalid_certs` names no host, so it makes no exception");
+        CertificateExceptions::default()
+    })
+}
+
+/// Builds the Run's configured Fetch backend transport when `fetch.backend`
+/// is set and no test seam overrides the transport (spec #597).
+fn configured_backend(
+    has_transport_override: bool,
+    run: &Arc<BrowserRun>,
+    settings: &Resolved,
+    addresses: &AddressCheck,
+    bounds: &FetchBounds,
+    fallback: Arc<dyn Transport>,
+) -> Option<Arc<FetchBackendTransport>> {
+    if has_transport_override {
+        return None;
+    }
+    let name = settings.value(&FETCH_BACKEND).as_str()?;
+    if name.is_empty() {
+        return None;
+    }
+    let timeout = if bounds.first_byte.duration() < bounds.navigation.duration() {
+        bounds.first_byte.clone()
+    } else {
+        bounds.navigation.clone()
+    };
+    Some(Arc::new(FetchBackendTransport::new(
+        name.to_owned(),
+        Arc::clone(run),
+        settings.clone(),
+        addresses.clone(),
+        timeout,
+        fallback,
+    )))
+}
+
+/// The HTTP tier of one Run: its transport, whose connections its hops
+/// share, and the engine's timeouts its fetches wait under.
+#[derive(Clone)]
+pub struct HttpTier {
+    /// reqwest, or browser-fetch in a Session that may move to the browser,
+    /// answering from `caching` first.
+    transport: Arc<dyn Transport>,
+    /// `transport` without `caching`, which a pool Session's own caching
+    /// is put over.
+    uncached: Arc<dyn Transport>,
+    /// The engine's own fallback HTTP transport (reqwest, `SessionProxies`, or
+    /// the test seam), passed to `configured_backend` and `of_session`'s
+    /// `backend.for_session` when no proxy or per-session local transport is
+    /// bound.
+    site_transport: Arc<dyn Transport>,
+    /// The Run's configured Fetch backend transport (`fetch.backend`), when
+    /// set (spec #597; ADRs 0033 and 0104).
+    backend: Option<Arc<FetchBackendTransport>>,
+    /// The Run's egress policy, which every transport judges each URL by.
+    egress: Policy,
+    /// The address check of the tier's reqwest connections, run ahead of a
+    /// request whatever transport then sends it.
+    addresses: AddressCheck,
+    /// The upstream connection policy the light-browser bridge uses for this
+    /// tier's Session (local address + per-host TLS settings, issue 1657).
+    bridge_upstream: BridgeUpstream,
+    /// The timeouts its fetches wait under and the limits they read under.
+    bounds: FetchBounds,
+    /// Its Run's hedges and requests in flight, which no other Run shares.
+    redundant: Arc<Redundant>,
+    /// What its requests' redirect chains follow.
+    following: Following,
+    /// The reqwest transports of the Run's Sessions that hold their own
+    /// local addresses, which every clone shares.
+    sessions: Arc<SessionTransports>,
+    /// The cookie jars of the Run's Sessions that send their HTTP
+    /// themselves, which every clone shares.
+    jars: Arc<Jars>,
+    /// The proxies of the Run's Sessions, when it sets one, which every
+    /// clone shares (#1640).
+    proxies: Option<Arc<SessionProxies>>,
+    /// The proxied transport of the specific Session [`HttpTier::of_session`]
+    /// bound this tier to, when the Run uses a proxy (spec #600).
+    session_proxy: Option<Arc<crate::proxied::Proxied>>,
+    /// What its transports answer from before they send, unless the Run
+    /// only sends (ADR 0046).
+    caching: Option<Arc<Caching>>,
+    /// The Session's cookie jar when [`HttpTier::keeping_cookies_of`] wrapped
+    /// the transport, kept so [`HttpTier::deferred_transport`] preserves it.
+    jar: Option<Arc<crate::cookies::Jar>>,
+    /// Per-attempt WARC capture tap when `warc.enabled` is true (ADRs 0105
+    /// and 0122; spec #582).
+    warc: Option<crate::warc::WarcCapture>,
+}
+
+/// The reqwest transport of each local source an open Session of the Run sends
+/// from (ADR 0044), built on its first use, so the hops of Sessions that share
+/// one share its connections. Each source stays kept only while at least one
+/// open Session holds it: when the last Session holding a source closes
+/// ([`SessionTransports::forget`]), the source's transport is dropped so a
+/// closed source keeps neither its connection pool nor its resolver
+/// (STYLE.md, bounded memory; #2369).
+pub(super) struct SessionTransports {
+    /// The Run's transport configuration, its `local` replaced for each.
+    config: TransportConfig,
+    /// The identity each presents: its Sessions' browser document request or
+    /// `identified` user agent and signer.
+    presents: Option<TransportIdentity>,
+    /// The host's `LANG` captured at engine start (ADR 0059), for Sessions
+    /// whose `browser.locale` is unset.
+    host_lang: Option<String>,
+    built: Mutex<Built>,
+}
+
+/// One kept local source: its shared transport and the open Sessions that
+/// currently hold it.
+struct KeptSource {
+    transport: (Arc<Reqwest>, AddressCheck),
+    holders: BTreeSet<SessionId>,
+}
+
+/// The transports a Run's open Sessions hold, indexed by local source and by
+/// open Session so closing a Session drops its source once no open Session
+/// holds it.
+#[derive(Default)]
+struct Built {
+    transports: BTreeMap<LocalSource, KeptSource>,
+    sessions: BTreeMap<SessionId, LocalSource>,
+}
+
+/// A Session's own local source with its built transport and address check.
+type OwnSessionTransport<'a> = (&'a LocalSource, Arc<Reqwest>, AddressCheck);
+
+impl SessionTransports {
+    #[cfg(test)]
+    pub(super) fn new(
+        config: TransportConfig,
+        presents: Option<TransportIdentity>,
+        host_lang: Option<String>,
+    ) -> Self {
+        Self {
+            config,
+            presents,
+            host_lang,
+            built: Mutex::new(Built::default()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn kept_count(&self) -> usize {
+        self.built.lock().transports.len()
+    }
+
+    fn owned(
+        config: TransportConfig,
+        presents: Option<TransportIdentity>,
+        host_lang: Option<String>,
+        owner: goodfetch_engine::sync::StateOwner,
+    ) -> Self {
+        Self {
+            config,
+            presents,
+            host_lang,
+            built: Mutex::owned(Built::default(), owner),
+        }
+    }
+
+    /// The local source, transport and address check of `session` when
+    /// `local` differs from the Run's own local source; `None` when the
+    /// Run's own transport already sends from `local`.
+    ///
+    /// # Errors
+    ///
+    /// A message when its transport cannot be built.
+    fn for_session<'a>(
+        &self,
+        session: &SessionId,
+        local: Option<&'a LocalSource>,
+    ) -> Result<Option<OwnSessionTransport<'a>>, String> {
+        let Some(local) = local.filter(|local| self.config.local.as_ref() != Some(*local)) else {
+            return Ok(None);
+        };
+        let (transport, addresses) = self.of(session, local)?;
+        Ok(Some((local, transport, addresses)))
+    }
+
+    /// The transport of `local` held for `session`, built when no open Session
+    /// holds `local` yet.
+    ///
+    /// # Errors
+    ///
+    /// A message when its transport cannot be built.
+    pub(super) fn of(
+        &self,
+        session: &SessionId,
+        local: &LocalSource,
+    ) -> Result<(Arc<Reqwest>, AddressCheck), String> {
+        let mut built = self.built.lock();
+        if built.sessions.get(session) == Some(local)
+            && let Some(kept) = built.transports.get(local)
+        {
+            return Ok(kept.transport.clone());
+        }
+        if let Some(previous) = built.sessions.remove(session) {
+            Self::detach(&mut built.transports, &previous, session);
+        }
+        if let Some(kept) = built.transports.get_mut(local) {
+            kept.holders.insert(session.clone());
+            let transport = kept.transport.clone();
+            built.sessions.insert(session.clone(), local.clone());
+            tracing::trace!(
+                target: "goodfetch::session_transports",
+                action = "attached",
+                kept = built.transports.len(),
+                open_sessions = built.sessions.len(),
+                "a Session shared a kept local source transport"
+            );
+            return Ok(transport);
+        }
+        let transport = Reqwest::new(TransportConfig {
+            local: Some(local.clone()),
+            ..self.config.clone()
+        })
+        .map_err(|error| error.to_string())?
+        .presenting(self.presents.clone());
+        let addresses = transport.address_check();
+        let transport = (Arc::new(transport), addresses);
+        built.transports.insert(
+            local.clone(),
+            KeptSource {
+                transport: transport.clone(),
+                holders: BTreeSet::from([session.clone()]),
+            },
+        );
+        built.sessions.insert(session.clone(), local.clone());
+        tracing::trace!(
+            target: "goodfetch::session_transports",
+            action = "built",
+            kept = built.transports.len(),
+            open_sessions = built.sessions.len(),
+            "built a local source transport for a Session"
+        );
+        Ok(transport)
+    }
+
+    /// Detaches `session` from its local source, dropping that source's
+    /// transport once no open Session holds it.
+    pub(super) fn forget(&self, session: &SessionId) {
+        let mut built = self.built.lock();
+        let Some(local) = built.sessions.remove(session) else {
+            return;
+        };
+        let dropped = Self::detach(&mut built.transports, &local, session);
+        tracing::trace!(
+            target: "goodfetch::session_transports",
+            action = if dropped { "dropped" } else { "detached" },
+            kept = built.transports.len(),
+            open_sessions = built.sessions.len(),
+            "forgot a closed Session's local source"
+        );
+    }
+
+    /// Removes `session` from `local`'s holders, removing `local` from
+    /// `transports` and answering `true` when it was the last holder.
+    fn detach(
+        transports: &mut BTreeMap<LocalSource, KeptSource>,
+        local: &LocalSource,
+        session: &SessionId,
+    ) -> bool {
+        let remove = transports.get_mut(local).is_some_and(|kept| {
+            kept.holders.remove(session);
+            kept.holders.is_empty()
+        });
+        if remove {
+            transports.remove(local);
+        }
+        remove
+    }
+}
+
+/// Why a Run's [`HttpTier`] could not be built (issue 2497).
+#[derive(Debug)]
+pub enum BuiltError {
+    /// A typed protocol error (such as `setting_invalid` or a Secret
+    /// provider error) whose own code and details end the Run.
+    Call(CallError),
+    /// A transport or environment fault whose message ends the Run as
+    /// `run_state_unavailable`.
+    Unavailable(String),
+}
+
+/// The identity `run`'s HTTP transport presents on each hop (ADRs 0021, 0045
+/// and 0090; issues 2315 and 2497).
+async fn transport_identity(
+    browser: Option<&Arc<dyn BrowserPages>>,
+    run: &Arc<BrowserRun>,
+    context: &CallContext,
+    host_lang: Option<&str>,
+    settings: &Resolved,
+) -> Result<Option<TransportIdentity>, CallError> {
+    if let Some(plan) = goodfetch_page::run_signing_plan(settings, context)? {
+        let signer = goodfetch_page::open_signing_plan(run, &plan, context).await?;
+        let product = Product::Foxhound.executable_name();
+        let version = &context.identity().product_version;
+        let user_agent = match settings.value(&IDENTIFIED_CONTACT).as_str() {
+            Some(contact) => format!("{product}/{version} (+{contact})"),
+            None => format!("{product}/{version}"),
+        };
+        return Ok(Some(TransportIdentity::Identified { user_agent, signer }));
+    }
+    let request = match browser {
+        Some(pages) => match pages.document_request(&run.identity).await {
+            Ok(request) => request,
+            Err(unread) => {
+                warn_version_unread((&run.identity, &run.warnings), &unread).await;
+                None
+            }
+        },
+        None => None,
+    };
+    let locale = settings
+        .value(&BROWSER_LOCALE)
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    Ok(request.map(|doc| TransportIdentity::Browser(doc.with_locale(locale, host_lang))))
+}
+
+/// A transport wrapper that overrides the presented `accept-language` header
+/// for a `standard` Session whose `browser.locale` differs from the Run's
+/// default (ADR 0021; issue 2533).
+struct WithLocale {
+    transport: Arc<dyn Transport>,
+    accept_language: String,
+}
+
+impl Transport for WithLocale {
+    fn send<'a>(
+        &'a self,
+        hop: &'a Hop,
+        reuse: crate::driver::Reuse,
+    ) -> crate::driver::Sending<'a, crate::driver::Sent> {
+        self.transport.send(hop, reuse)
+    }
+
+    fn presents(&self, url: &Url) -> crate::headers::Headers {
+        let mut headers = self.transport.presents(url);
+        headers.replace_in_place("accept-language", &self.accept_language);
+        headers
+    }
+
+    fn sign(&self, url: &Url) -> Option<goodfetch_engine::request_signing::SignedHeaders> {
+        self.transport.sign(url)
+    }
+
+    fn proxy(&self) -> Option<Url> {
+        self.transport.proxy()
+    }
+
+    fn tier(&self) -> FetchTier {
+        self.transport.tier()
+    }
+}
+
+/// Builds the Run's Response-cache wrapper, carrying its Secret masks and
+/// optional proxy country.
+fn build_caching(
+    run: &BrowserRun,
+    context: &CallContext,
+    settings: &Resolved,
+) -> Option<Arc<Caching>> {
+    Caching::of(
+        context
+            .engine()
+            .response_source_for(run.identity.id(), settings)
+            .active_effects(run.send_window.active_bodies()),
+        CALLER,
+        run.identity.id().clone(),
+        run.identity.clock(),
+    )
+    .map(|caching| {
+        let caching = caching.with_masks(run.keys.secrets().mask().masks().clone());
+        match settings.value(&PROXY_COUNTRY).as_str() {
+            Some(country) if !country.is_empty() => caching.with_country(country),
+            _ => caching,
+        }
+    })
+}
+
+/// `transport` answering from `caching` first, when the Run does not only
+/// send.
+fn answering(caching: Option<&Arc<Caching>>, transport: &Arc<dyn Transport>) -> Arc<dyn Transport> {
+    match caching {
+        Some(caching) => cached::over(caching, Arc::clone(transport)),
+        None => Arc::clone(transport),
+    }
+}
+
+/// Wraps `transport` with `warc`'s tap when `warc.content` is `all` (so
+/// non-document HTTP requests such as `robots.txt` and `page.request` are
+/// captured in addition to documents and redirect hops).
+fn wrap_warc_if_all(
+    warc: Option<&crate::warc::WarcCapture>,
+    transport: Arc<dyn Transport>,
+) -> Arc<dyn Transport> {
+    match warc {
+        Some(capture)
+            if capture.content == goodfetch_protocol::foxhound::warc::WarcContent::All =>
+        {
+            crate::warc::wrap(capture.clone(), transport)
+        }
+        _ => transport,
+    }
+}
+
+/// How many redirects a robots.txt fetch follows: RFC 9309 §2.3.1.2's
+/// least.
+const ROBOTS_TXT_REDIRECTS: usize = goodfetch_engine::robots_txt::MAX_REDIRECTS;
+
+impl HttpTier {
+    /// Builds a Run's [`HttpTier`], using `transport_override` in place of
+    /// reqwest when the fetch tiers serve from an in-memory test/benchmark
+    /// transport.
+    pub(super) async fn build(
+        browser: Option<&Arc<dyn BrowserPages>>,
+        transport_override: Option<&Arc<dyn Transport>>,
+        run: &Arc<BrowserRun>,
+        context: &CallContext,
+        settings: &Resolved,
+        local: Option<LocalSource>,
+    ) -> Result<Self, BuiltError> {
+        let engine = context.engine();
+        let identity = &run.identity;
+        let egress =
+            Policy::of(settings).map_err(|error| BuiltError::Unavailable(error.to_string()))?;
+        let trust = Trust::of(settings, identity.owner()).await;
+        let client_certificates = ClientCertificates::listed(
+            settings.value(&TLS_CLIENT_CERTIFICATES),
+            run.keys.secrets().clone(),
+            settings
+                .effective(&TLS_CLIENT_CERTIFICATES)
+                .map(|effective| effective.layer),
+            Some(identity.id().clone()),
+        )
+        .map_err(|error| BuiltError::Unavailable(error.to_string()))?;
+        let config = TransportConfig {
+            trust,
+            exceptions: exceptions_of((identity, &run.keys), engine, settings),
+            client_certificates: Some(client_certificates),
+            proxy: None,
+            resolve: HostMapping::of(settings),
+            egress: egress.clone(),
+            clock: identity.clock(),
+            resolver: ResolverSource::system(),
+            local,
+            delays: Delays::of(settings),
+        };
+        // Every Session of the Run shares one transport identity: for an
+        // `identified` Run its product User-Agent and Web Bot Auth signer
+        // (ADRs 0021, 0045 and 0090; issue 2497), otherwise the document
+        // request of the browser build its Sessions would launch.
+        let presents = transport_identity(browser, run, context, engine.host_lang(), settings)
+            .await
+            .map_err(BuiltError::Call)?;
+        let reqwest = Reqwest::new(config.clone())
+            .map_err(|error| BuiltError::Unavailable(error.to_string()))?
+            .presenting(presents.clone());
+        let addresses = reqwest.address_check();
+        let bridge_upstream = reqwest.bridge_upstream();
+        let (site_transport, proxies): (Arc<dyn Transport>, _) = match transport_override {
+            Some(transport) => (Arc::clone(transport), None),
+            None if proxied(settings).is_some() => {
+                let proxies = SessionProxies::new(
+                    run,
+                    settings,
+                    config.clone(),
+                    presents.clone(),
+                    Arc::new(reqwest),
+                );
+                (proxies.of_run(), Some(Arc::new(proxies)))
+            }
+            None => (Arc::new(reqwest), None),
+        };
+        let bounds = FetchBounds::of(settings);
+        let backend = configured_backend(
+            transport_override.is_some(),
+            run,
+            settings,
+            &addresses,
+            &bounds,
+            Arc::clone(&site_transport),
+        );
+        let uncached: Arc<dyn Transport> = match &backend {
+            Some(backend) => Arc::clone(backend) as Arc<dyn Transport>,
+            None => Arc::clone(&site_transport),
+        };
+        let caching = build_caching(run, context, settings);
+        let state_owner = run.identity.owner().state_owner();
+        Ok(Self {
+            addresses,
+            bridge_upstream,
+            transport: answering(caching.as_ref(), &uncached),
+            uncached,
+            site_transport,
+            backend,
+            caching,
+            jar: None,
+            proxies,
+            session_proxy: None,
+            egress,
+            bounds,
+            redundant: Arc::new(Redundant::owned(settings, state_owner.clone())),
+            following: Following::of(settings),
+            sessions: Arc::new(SessionTransports::owned(
+                config,
+                presents,
+                engine.host_lang().map(str::to_owned),
+                state_owner,
+            )),
+            jars: Arc::new(Jars::new(identity.clock())),
+            warc: None,
+        })
+    }
+
+    /// Returns a clone whose transport sends through browser-fetch from inside
+    /// `pooled`'s browser context (ADR 0020).
+    pub(super) fn in_browser(
+        &self,
+        pages: Arc<dyn BrowserPages>,
+        run: &RunIdentity,
+        pooled: &PooledSession,
+        hand_over: &Arc<HandOver>,
+        context: &CallContext,
+        reuse: ReleaseOptions,
+    ) -> Self {
+        let transport: Arc<dyn Transport> = Arc::new(BrowserFetch {
+            pages,
+            run_id: run.id().clone(),
+            pooled: pooled.clone(),
+            value: PageValue::new(Admitted, Lease::new(Arc::clone(hand_over))),
+            context: context.clone(),
+            egress: self.egress.clone(),
+            reuse,
+        });
+        // The browser decodes what it fetches, which the Response cache
+        // never stores, so it answers none of its hops.
+        Self {
+            uncached: Arc::clone(&transport),
+            transport: wrap_warc_if_all(self.warc.as_ref(), transport),
+            backend: None,
+            caching: None,
+            ..self.clone()
+        }
+    }
+
+    /// Whether a Fetch backend is configured on this tier.
+    pub(super) fn has_backend(&self) -> bool {
+        self.backend.is_some()
+    }
+
+    /// The upstream connection policy the light-browser bridge uses for this
+    /// tier's Session.
+    pub(super) fn bridge_upstream(&self) -> BridgeUpstream {
+        self.bridge_upstream.clone()
+    }
+
+    /// What this tier's redirect chains follow.
+    pub(in crate::tiers) fn following(&self) -> &Following {
+        &self.following
+    }
+
+    /// Redirect-following policy for a handler's own navigation on a document
+    /// tier: identical to [`Self::following`] except refresh directives are
+    /// never followed (ADR 0118).
+    pub(in crate::tiers) fn following_without_refresh(&self) -> Following {
+        Following {
+            refresh: false,
+            ..self.following.clone()
+        }
+    }
+
+    /// The fetch timeouts and body limits this tier waits and reads under.
+    pub(super) fn bounds(&self) -> &FetchBounds {
+        &self.bounds
+    }
+
+    /// This Run's coalescing and hedging layer.
+    pub(super) fn redundant(&self) -> &Redundant {
+        &self.redundant
+    }
+
+    /// Builds the transport for a secret-bearing crawl hop: replays through
+    /// `serve_transport` when replaying, otherwise uses the engine's uncached
+    /// transport with Session cookies and optional WARC tap so plaintext
+    /// Secrets never enter a Fetch backend, coalescing, or Response cache
+    /// (ADR 0033).
+    pub(super) fn secret_hop_transport(
+        &self,
+        serve_transport: &Arc<dyn Transport>,
+    ) -> Arc<dyn Transport> {
+        if self.replaying() {
+            return Arc::clone(serve_transport);
+        }
+        let uncached = self
+            .backend
+            .as_ref()
+            .map_or_else(|| Arc::clone(&self.uncached), |backend| backend.fallback());
+        let base: Arc<dyn Transport> = if let Some(jar) = &self.jar {
+            Arc::new(WithJar {
+                transport: uncached,
+                jar: Arc::clone(jar),
+            })
+        } else {
+            uncached
+        };
+        match &self.warc {
+            Some(capture) => crate::warc::wrap(capture.clone(), base),
+            None => base,
+        }
+    }
+
+    /// Sends one hop on this tier's active transport under its bounds.
+    pub(in crate::tiers) async fn fetch_hop(
+        &self,
+        hop: &Hop,
+        clock: &Clock,
+    ) -> Result<Fetched, FetchFailure> {
+        fetch(self.transport.as_ref(), hop, &self.bounds, clock).await
+    }
+
+    /// Sends one hop of a served page's `page.request`, bypassing any Fetch
+    /// backend when `bypass_backend` is true (Effects and Secret-bearing
+    /// requests; ADRs 0092, 0104 and 0106).
+    pub(in crate::tiers) async fn send_page_request(
+        &self,
+        hop: &Hop,
+        clock: &Clock,
+        bypass_backend: bool,
+    ) -> Result<Fetched, FetchFailure> {
+        let transport = if bypass_backend {
+            self.engine_transport()
+        } else {
+            Arc::clone(&self.transport)
+        };
+        fetch(transport.as_ref(), hop, &self.bounds, clock).await
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_config(
+        resolved: &Resolved,
+        cfg: TransportConfig,
+        presents: Option<TransportIdentity>,
+    ) -> (Self, FetchBounds) {
+        let bounds = FetchBounds::of(resolved);
+        let reqwest = Reqwest::new(cfg.clone())
+            .expect("invariant: test loopback transport config is valid")
+            .presenting(presents.clone());
+        let addresses = reqwest.address_check();
+        let bridge_upstream = reqwest.bridge_upstream();
+        let base: Arc<dyn Transport> = Arc::new(reqwest);
+        let tier = Self {
+            transport: Arc::clone(&base),
+            uncached: Arc::clone(&base),
+            site_transport: base,
+            backend: None,
+            egress: cfg.egress.clone(),
+            addresses,
+            bridge_upstream,
+            bounds: bounds.clone(),
+            redundant: Arc::new(Redundant::owned(
+                resolved,
+                goodfetch_engine::sync::StateOwner::new(|| {}),
+            )),
+            following: Following::of(resolved),
+            sessions: Arc::new(SessionTransports::new(cfg, presents, None)),
+            jars: Arc::new(Jars::new(Clock::system())),
+            proxies: None,
+            session_proxy: None,
+            caching: None,
+            jar: None,
+            warc: None,
+        };
+        (tier, bounds)
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_test_transport(&mut self, transport: Arc<dyn Transport>) {
+        self.transport = Arc::clone(&transport);
+        self.uncached = Arc::clone(&transport);
+        self.site_transport = transport;
+    }
+
+    /// The tier as the pool Session `session`, holding the local addresses
+    /// `local` and resolved `browser.locale` `locale`, sends on it: its
+    /// connections and DNS queries leave from `local` (ADR 0044), from the
+    /// Run's for `None`; when the Run sets a proxy, its hops go through the
+    /// proxy the Session took on its first hop, which it holds until it
+    /// retires (#1640); and on a `standard` Session, a Session-specific
+    /// `locale` overrides the Run's presented `Accept-Language` on its
+    /// documents, redirect hops and robots.txt reads (ADR 0021; issue 2533).
+    ///
+    /// # Errors
+    ///
+    /// A message when its transport cannot be built.
+    pub fn of_session(
+        &self,
+        session: &SessionId,
+        proxy_kind: Option<goodfetch_protocol::page::proxy::ProxyKind>,
+        local: Option<&LocalSource>,
+        locale: Option<&str>,
+    ) -> Result<HttpTier, String> {
+        let (own, direct, addresses, bridge_upstream) =
+            match self.sessions.for_session(session, local)? {
+                Some((local, transport, addresses)) => {
+                    let bridge_upstream = transport.bridge_upstream();
+                    (
+                        Some(local),
+                        Some(transport as Arc<dyn Transport>),
+                        addresses,
+                        bridge_upstream,
+                    )
+                }
+                None => (
+                    None,
+                    None,
+                    self.addresses.clone(),
+                    self.bridge_upstream.clone(),
+                ),
+            };
+        let (mut uncached, session_proxy, backend, mut rebuilt) = if let Some(backend) =
+            &self.backend
+        {
+            let session_proxy = self
+                .proxies
+                .as_ref()
+                .map(|proxies| proxies.of(session, proxy_kind, own.cloned(), direct.clone()));
+            let fallback: Arc<dyn Transport> = match (&session_proxy, direct) {
+                (Some(proxy), _) => Arc::clone(proxy) as Arc<dyn Transport>,
+                (None, Some(direct)) => direct,
+                (None, None) => Arc::clone(&self.site_transport),
+            };
+            let bound =
+                Arc::new(backend.for_session(addresses.clone(), session_proxy.clone(), fallback));
+            let uncached: Arc<dyn Transport> = Arc::clone(&bound) as Arc<dyn Transport>;
+            (uncached, session_proxy, Some(bound), true)
+        } else {
+            match (&self.proxies, direct) {
+                (Some(proxies), direct) => {
+                    let bound = proxies.of(session, proxy_kind, own.cloned(), direct);
+                    let session_proxy = Arc::clone(&bound);
+                    (bound as Arc<dyn Transport>, Some(session_proxy), None, true)
+                }
+                (None, Some(direct)) => (direct, None, None, true),
+                (None, None) => (Arc::clone(&self.uncached), None, None, false),
+            }
+        };
+        let accept_language = match locale {
+            Some(locale)
+                if matches!(self.sessions.presents, Some(TransportIdentity::Browser(_))) =>
+            {
+                Some(DocumentRequest::accept_language_for(
+                    Some(locale),
+                    self.sessions.host_lang.as_deref(),
+                ))
+            }
+            _ => None,
+        };
+        if let Some(accept_language) = accept_language {
+            uncached = Arc::new(WithLocale {
+                transport: uncached,
+                accept_language,
+            });
+            rebuilt = true;
+        }
+        if !rebuilt {
+            // The Run's own transport, already answering from its source.
+            return Ok(HttpTier {
+                addresses,
+                bridge_upstream,
+                ..self.clone()
+            });
+        }
+        let cached = answering(self.caching.as_ref(), &uncached);
+        let with_jar: Arc<dyn Transport> = match &self.jar {
+            Some(jar) => Arc::new(WithJar {
+                transport: cached,
+                jar: Arc::clone(jar),
+            }),
+            None => cached,
+        };
+        Ok(HttpTier {
+            transport: wrap_warc_if_all(self.warc.as_ref(), with_jar),
+            uncached,
+            backend,
+            addresses,
+            bridge_upstream,
+            session_proxy,
+            ..self.clone()
+        })
+    }
+
+    /// Whether this Session's proxy has not finished opening yet (spec #600;
+    /// ADR 0102).
+    #[must_use]
+    pub fn needs_session_open(&self) -> bool {
+        self.session_proxy
+            .as_ref()
+            .is_some_and(|proxy| !proxy.is_open())
+    }
+
+    /// Opens this Session's proxy now if it has not opened yet, returning any
+    /// proxy open [`CallError`] (such as `proxy_unavailable` or
+    /// `setting_invalid`) without re-opening on the subsequent fetch (spec
+    /// #600; ADR 0102).
+    ///
+    /// # Errors
+    ///
+    /// A proxy open [`CallError`] when opening the Session's proxy failed.
+    pub async fn open_session(&self) -> Result<(), CallError> {
+        let Some(proxy) = &self.session_proxy else {
+            return Ok(());
+        };
+        match proxy.ensure_open().await {
+            Err(crate::driver::TransportFailure::Proxy(failure)) => Err(failure.0),
+            Ok(()) | Err(_) => Ok(()),
+        }
+    }
+
+    /// The tier as the pool Session `session` sends on it itself: its
+    /// hops carry the cookies the answers to its earlier hops set, a
+    /// redirect's among them, and keep those their own answers set (RFC
+    /// 6265), in a jar no other Session reads (ADR 0021); those it sends
+    /// with a cookie or a credential, or whose answer sets one, are
+    /// answered from and kept in its own partition of the Response cache,
+    /// which no other Session reads (ADR 0046).
+    #[must_use]
+    pub fn keeping_cookies_of(&self, session: &SessionId) -> HttpTier {
+        let own = self
+            .caching
+            .as_ref()
+            .map(|caching| caching.of_session(session));
+        let jar = self.jars.of(session);
+        let base: Arc<dyn Transport> = Arc::new(WithJar {
+            transport: answering(own.as_ref(), &self.uncached),
+            jar: Arc::clone(&jar),
+        });
+        HttpTier {
+            transport: wrap_warc_if_all(self.warc.as_ref(), base),
+            caching: own,
+            jar: Some(jar),
+            ..self.clone()
+        }
+    }
+
+    /// Attaches a per-attempt WARC capture tap to this tier (ADRs 0105 and
+    /// 0122; spec #582). Document fetches and their redirect hops are always
+    /// captured; non-document HTTP fetches (`robots.txt`, `page.request`) are
+    /// captured when `capture.content` is `all`.
+    #[must_use]
+    pub fn with_warc_capture(&self, capture: crate::warc::WarcCapture) -> HttpTier {
+        let base = answering(self.caching.as_ref(), &self.uncached);
+        let with_jar: Arc<dyn Transport> = match &self.jar {
+            Some(jar) => Arc::new(WithJar {
+                transport: base,
+                jar: Arc::clone(jar),
+            }),
+            None => base,
+        };
+        HttpTier {
+            transport: wrap_warc_if_all(Some(&capture), with_jar),
+            warc: Some(capture),
+            ..self.clone()
+        }
+    }
+
+    /// A transport for one served document fetch whose cache stores wait in
+    /// the returned [`cached::DeferredStores`] until Block classification and
+    /// Page check pass (ADRs 0006 and 0046, issue 795).
+    pub(super) fn deferred_transport(&self) -> (Arc<dyn Transport>, cached::DeferredStores) {
+        let (base, deferred) = match &self.caching {
+            None => {
+                let with_jar: Arc<dyn Transport> = match &self.jar {
+                    Some(jar) => Arc::new(WithJar {
+                        transport: Arc::clone(&self.uncached),
+                        jar: Arc::clone(jar),
+                    }),
+                    None => Arc::clone(&self.uncached),
+                };
+                (with_jar, cached::DeferredStores::default())
+            }
+            Some(caching) => {
+                let deferred = cached::DeferredStores::default();
+                let cached_transport =
+                    cached::over_deferred(caching, Arc::clone(&self.uncached), deferred.clone());
+                let with_jar: Arc<dyn Transport> = match &self.jar {
+                    Some(jar) => Arc::new(WithJar {
+                        transport: cached_transport,
+                        jar: Arc::clone(jar),
+                    }),
+                    None => cached_transport,
+                };
+                (with_jar, deferred)
+            }
+        };
+        let transport = match &self.warc {
+            Some(capture) => crate::warc::wrap(capture.clone(), base),
+            None => base,
+        };
+        (transport, deferred)
+    }
+
+    /// Returns a clone whose Fetch backend transport is bound to `lease` and
+    /// `label_settings` so every `fetch.request` checks and never outlives the
+    /// attempt's lease (ADRs 0033 and 0080) and bypasses the Fetch backend for
+    /// logged-in or `session.http_credentials` Labels (story 7-205).
+    pub(crate) fn with_attempt(
+        &self,
+        lease: Arc<dyn goodfetch_engine::lease::LeaseCheck>,
+        label_settings: &goodfetch_engine::settings::Values,
+    ) -> Self {
+        let Some(backend) = &self.backend else {
+            return self.clone();
+        };
+        let bound = Arc::new(backend.for_attempt(lease, label_settings));
+        let uncached: Arc<dyn Transport> = Arc::clone(&bound) as Arc<dyn Transport>;
+        let cached = answering(self.caching.as_ref(), &uncached);
+        let transport: Arc<dyn Transport> = match &self.jar {
+            Some(jar) => Arc::new(WithJar {
+                transport: cached,
+                jar: Arc::clone(jar),
+            }),
+            None => cached,
+        };
+        Self {
+            transport: wrap_warc_if_all(self.warc.as_ref(), transport),
+            uncached,
+            backend: Some(bound),
+            ..self.clone()
+        }
+    }
+
+    /// Returns a clone whose HTTP transport uses the engine's own client
+    /// rather than any configured Fetch backend, preserving caching and the
+    /// Session's cookie jar (used by `light_browser` pages so handler
+    /// `page.request` calls never route through `fetch.backend`, issue 1103).
+    #[must_use]
+    pub(crate) fn without_backend(&self) -> Self {
+        let Some(backend) = &self.backend else {
+            return self.clone();
+        };
+        let uncached = backend.fallback();
+        let cached = answering(self.caching.as_ref(), &uncached);
+        let transport: Arc<dyn Transport> = match &self.jar {
+            Some(jar) => Arc::new(WithJar {
+                transport: cached,
+                jar: Arc::clone(jar),
+            }),
+            None => cached,
+        };
+        Self {
+            transport: wrap_warc_if_all(self.warc.as_ref(), transport),
+            uncached,
+            backend: None,
+            ..self.clone()
+        }
+    }
+
+    /// The Session's engine HTTP transport, bypassing any Fetch backend while
+    /// keeping the Session's cookie jar, Response recording / cache, and
+    /// `warc.content: all` capture: used by `page.request` inside a declared
+    /// Effect (ADR 0106) and by site-level files (`robots.txt`,
+    /// `/.well-known/tdmrep.json`, RSL licenses; ADRs 0086, 0105 and 0122).
+    pub(crate) fn engine_transport(&self) -> Arc<dyn Transport> {
+        let Some(backend) = &self.backend else {
+            return Arc::clone(&self.transport);
+        };
+        let fallback = answering(self.caching.as_ref(), &backend.fallback());
+        let with_jar: Arc<dyn Transport> = match &self.jar {
+            Some(jar) => Arc::new(WithJar {
+                transport: fallback,
+                jar: Arc::clone(jar),
+            }),
+            None => fallback,
+        };
+        wrap_warc_if_all(self.warc.as_ref(), with_jar)
+    }
+
+    /// The tier Provenance names for a document this tier fetched under
+    /// the tier choice `chosen` (ADR 0023): the tier that sent its hops,
+    /// `browser_fetch` from inside the Session's browser and `http` on a
+    /// transport of its own, whoever chose it; `chosen` itself where it
+    /// names more than who sends, as `discovered_api` and `light_browser`
+    /// do.
+    #[must_use]
+    pub fn sent_on(&self, chosen: FetchTier) -> FetchTier {
+        match chosen {
+            FetchTier::Http | FetchTier::BrowserFetch => self.transport.tier(),
+            other => other,
+        }
+    }
+
+    /// Forgets the pool Session `session`, retired: its cookie jar, its
+    /// local-source transport (once no open Session holds that source, #2369),
+    /// its proxy and its own partition of the Response cache end with it (ADR
+    /// 0046), the Run warned when it outlived its provider's sticky
+    /// lifetime (#1640).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future may leave the partition undeleted, which the
+    /// Run's discard deletes, or the warning unwritten; the jar, the local
+    /// source and the proxy are forgotten before its first `.await`.
+    pub async fn forget_session(&self, session: &SessionId) {
+        self.jars.forget(session);
+        self.sessions.forget(session);
+        let proxy = self
+            .proxies
+            .as_ref()
+            .and_then(|proxies| proxies.forget(session));
+        if let Some(caching) = &self.caching {
+            caching.forget(session).await;
+        }
+        if let Some(proxy) = proxy {
+            proxy.warn_if_outlived().await;
+        }
+    }
+
+    /// Whether this Run replays a Response recording (ADR 0105).
+    pub fn replaying(&self) -> bool {
+        self.caching
+            .as_ref()
+            .is_some_and(|caching| caching.replaying())
+    }
+
+    /// The address check of the tier's connections, which judges a crawl
+    /// request's URL, and the addresses its name resolves to, before
+    /// anything is sent for it (ADR 0017).
+    pub fn address_check(&self) -> AddressCheck {
+        self.addresses.clone()
+    }
+
+    /// [`HttpTier::robots_txt`] as the navigation gate fetches robots.txt.
+    pub fn robots_txt_fetch(&self) -> RobotsTxtFetch {
+        let tier = self.clone();
+        Arc::new(move |run, location| {
+            let tier = tier.clone();
+            Box::pin(async move { tier.robots_txt(&run, &location).await })
+        })
+    }
+
+    /// Fetches the AI-use signal file at `url` for `run`, `TDMRep`'s
+    /// well-known file or an RSL license, as [`HttpTier::robots_txt`]
+    /// fetches robots.txt: its body, its first 500 KiB, when it answers
+    /// `2xx`; `None` otherwise.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future closes the fetch's connection.
+    pub async fn signal_file(&self, run: &RunIdentity, url: &Url) -> Option<Vec<u8>> {
+        match self.robots_txt(run, url).await {
+            Answer::Response { status, body } if (200..300).contains(&status) => Some(body),
+            _ => None,
+        }
+    }
+
+    /// Fetches the robots.txt at `location` for `run` (ADR 0086), following
+    /// up to five redirects as RFC 9309 §2.3.1.2 asks: a `3xx` with a valid
+    /// `Location` past them answers as itself, which is unavailable (no rules
+    /// apply, recorded in the Run's Provenance); a `3xx` naming no valid
+    /// `Location` or a failed fetch answers unreachable with its reason. Only
+    /// its first 500 KiB are read and decoded, all RFC 9309 has a crawler
+    /// parse, under the Run's limits (ADR 0067).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future closes the fetch's connection.
+    pub async fn robots_txt(&self, run: &RunIdentity, location: &Url) -> Answer {
+        let transport = self.engine_transport();
+        let mut url = location.clone();
+        let mut redirects = 0;
+        loop {
+            let fetched = match fetch_with(
+                transport.as_ref(),
+                &Hop::get(url.clone()),
+                &self.bounds,
+                &run.clock(),
+                FetchOptions {
+                    keep: Some(MAX_SIZE),
+                    ..FetchOptions::default()
+                },
+            )
+            .await
+            {
+                Ok(fetched) => fetched,
+                Err(failure) => {
+                    if failure.error().code() == goodfetch_protocol::run::RESPONSE_NOT_RECORDED.name
+                    {
+                        // Under replay, a robots.txt the recording lacks is
+                        // already listed as a miss and reads as no rules
+                        // (ADR 0105).
+                        return Answer::Response {
+                            status: 404,
+                            body: Vec::new(),
+                        };
+                    }
+                    return Answer::Unreachable(failure.error().message().to_owned());
+                }
+            };
+            let next = (300..400)
+                .contains(&fetched.status)
+                .then(|| {
+                    fetched
+                        .headers
+                        .get("location")
+                        .and_then(|to| url.join(to).ok())
+                })
+                .flatten();
+            match next {
+                Some(next) if redirects < ROBOTS_TXT_REDIRECTS => {
+                    redirects += 1;
+                    url = next;
+                }
+                Some(_) => {
+                    return Answer::Response {
+                        status: fetched.status,
+                        body: Vec::new(),
+                    };
+                }
+                None if (300..400).contains(&fetched.status) => {
+                    return Answer::Unreachable(format!("answered {}", fetched.status));
+                }
+                None => {
+                    return Answer::Response {
+                        status: fetched.status,
+                        body: fetched.body.to_vec(),
+                    };
+                }
+            }
+        }
+    }
+}

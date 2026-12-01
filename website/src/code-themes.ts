@@ -69,13 +69,19 @@ export function legible(theme: PrismTheme): PrismTheme {
   }
   return {
     plain: theme.plain,
-    styles: theme.styles.map(({ types, style }) => ({
-      types,
-      style:
-        style.color === undefined
-          ? style
-          : { ...style, color: meeting(style.color, text, background) },
-    })),
+    styles: theme.styles.map(({ types, style }) => {
+      // Translucent token rules (such as GitHub's `namespace` at opacity 0.7)
+      // composite onto the block background and drop 4.5:1 colours below WCAG AA.
+      const { opacity, ...rest } = style;
+      const base = opacity !== undefined && opacity < 1 ? rest : style;
+      return {
+        types,
+        style:
+          base.color === undefined
+            ? base
+            : { ...base, color: meeting(base.color, text, background) },
+      };
+    }),
   };
 }
 

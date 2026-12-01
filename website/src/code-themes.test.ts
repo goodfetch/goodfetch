@@ -18,6 +18,10 @@ describe("codeThemes", { tags: ["story:1-116"] }, () => {
       const under = [...colours(theme)].filter(([, colour]) => contrast(colour, background) < 4.5);
       expect(under).toEqual([]);
       expect(contrast(theme.plain.color ?? "", background)).toBeGreaterThanOrEqual(4.5);
+      const translucent = theme.styles.filter(
+        ({ style }) => style.opacity !== undefined && style.opacity < 1,
+      );
+      expect(translucent).toEqual([]);
     });
   }
 });

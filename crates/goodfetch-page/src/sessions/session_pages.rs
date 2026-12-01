@@ -16,8 +16,6 @@
 //! drop cleanup), popup hand-off, target watching, and `session.pages`/
 //! `page.close` share the Session's page-table and admission invariants.
 
-use std::collections::BTreeSet;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -46,7 +44,7 @@ use super::{
     OpenPage, OpenPageInner, Session, Sessions, State, action_timeout, events_run,
     interception_run, wait_deadline,
 };
-use crate::cdp::driver::{OnPopup, PageDriver, PopupHandler, SessionEgress};
+use crate::cdp::driver::{PageDriver, SessionEgress};
 use crate::cdp::{CdpPage, TargetId};
 use crate::consent;
 use crate::consent_walls::Walls;
@@ -112,7 +110,9 @@ impl Unadopted {
         }
     }
 
-    fn take(&mut self) -> (PageDriver, InBrowser) {
+    /// Consumes this guard, disarming its drop-close cleanup and returning the
+    /// opened `(PageDriver, InBrowser)` for immediate transfer into [`TakenIn`].
+    fn into_parts(mut self) -> (PageDriver, InBrowser) {
         self.page
             .take()
             .expect("invariant: unadopted page taken once")
@@ -263,52 +263,6 @@ impl PageListeners {
     }
 }
 
-/// On a Borrowed browser, the main frames of every page a Session held:
-/// only their popups are the Session's, since the person's own windows share
-/// its browser context (ADR 0056).
-#[derive(Clone, Default)]
-pub(super) struct HeldFrames(Arc<crate::sync::AsyncMutex<BTreeSet<TargetId>>>);
-
-/// What a Session does with the page targets its browser context's pages
-/// open: in a browser context of its own, each is its popup; on a Borrowed
-/// browser, only one a page it held opened.
-struct SessionPopups {
-    sessions: Sessions,
-    session: SessionId,
-    /// On a Borrowed browser, the frames it held.
-    held: Option<HeldFrames>,
-}
-
-impl PopupHandler for SessionPopups {
-    fn holds(&self, opener: TargetId) -> Pin<Box<dyn Future<Output = bool> + Send>> {
-        let held = self.held.clone();
-        Box::pin(async move {
-            match held {
-                Some(held) => held.0.lock().await.contains(&opener),
-                None => true,
-            }
-        })
-    }
-
-    fn take_in(
-        &self,
-        driver: PageDriver,
-        opener: TargetId,
-    ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
-        let (sessions, session) = (self.sessions.clone(), self.session.clone());
-        Box::pin(async move { sessions.popup(&session, driver, &opener, true).await })
-    }
-
-    fn take_in_lent(
-        &self,
-        driver: PageDriver,
-        lent_page: TargetId,
-    ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
-        let (sessions, session) = (self.sessions.clone(), self.session.clone());
-        Box::pin(async move { sessions.popup(&session, driver, &lent_page, false).await })
-    }
-}
-
 /// One listener of a Session's `page` event, counted while it lives; not
 /// yet counted when its Session was not open as its call arrived.
 pub(crate) struct Listening(Option<PageListeners>);
@@ -398,7 +352,7 @@ impl Sessions {
     pub(super) async fn take_in(&self, adopting: Adopting) -> Result<Adopted, CallError> {
         let Adopting {
             open,
-            page: mut unadopted,
+            page: unadopted,
             admission,
             events: stream,
             observer,
@@ -409,7 +363,7 @@ impl Sessions {
         let session = super::session_id(run.identity.id(), open.position);
         let action_timeout = action_timeout(&run.identity);
         let page = self.next_page_id().await;
-        let (driver, in_browser) = unadopted.take();
+        let (driver, in_browser) = unadopted.into_parts();
         let browser = in_browser.browser();
         // The owner's tasks, which start before it does, its parts' among
         // them: their following ends with the page if the page is never
@@ -436,7 +390,7 @@ impl Sessions {
         let routed = self
             .hold(
                 (&mut taken_in, &session, (&tasks, &starting)),
-                (&driver, open.as_ref()),
+                (&driver, &open),
                 (refusals, in_frames, pointer),
             )
             .await?;
@@ -544,7 +498,7 @@ impl Sessions {
             &SessionId,
             (&TaskStarter, &RunIdentity),
         ),
-        (driver, open): (&PageDriver, &Session),
+        (driver, open): (&PageDriver, &Arc<Session>),
         (refusals, in_frames, pointer): (Refusals, Vec<OnChild>, PointerAsks),
     ) -> Result<watch::Receiver<usize>, CallError> {
         let (run, settings) = (&open.run, &open.settings);
@@ -567,7 +521,7 @@ impl Sessions {
         // main frame receives, beside its navigation, never before it (ADR
         // 0086).
         let reader = robots_txt::Reader::of(
-            self,
+            Arc::downgrade(open),
             taken_in.served.subscribe(),
             session,
             &driver.value(),
@@ -577,8 +531,12 @@ impl Sessions {
         // A page with a document reader verifies chunked or coded documents on
         // the charset path with a single second GET (ADR 0118, D13, #1783).
         let refetch = driver.reader().is_some().then(|| {
-            Arc::new(charset_refetch::Refetcher::of(self, session, driver, run))
-                as Arc<dyn CharsetRefetch>
+            Arc::new(charset_refetch::Refetcher::of(
+                Arc::downgrade(open),
+                session,
+                driver,
+                run,
+            )) as Arc<dyn CharsetRefetch>
         });
         let bodies = taken_in
             .events
@@ -654,28 +612,13 @@ impl Sessions {
         Ok(held.routed)
     }
 
-    /// Hands the page targets the pages of `driver`'s browser context open
-    /// to the Session `session`, `open`, which on a Borrowed browser now
-    /// holds `driver`'s main frame too.
-    async fn follow_popups(&self, session: &SessionId, open: &Session, driver: &PageDriver) {
-        if let Some(held) = &open.held_frames {
-            held.0.lock().await.insert(driver.target());
-        }
-        let popups: OnPopup = Arc::new(SessionPopups {
-            sessions: self.clone(),
-            session: session.clone(),
-            held: open.held_frames.clone(),
-        });
-        driver.follow_popups(popups);
-    }
-
     /// Takes in `driver`'s popup (or library-created tab on a Lent page when
     /// `announce_popup` is false), which the page whose target is `opener`
     /// opened in the Session `session`, as a page of the Session, and
     /// announces it on its opener when `announce_popup` is true: whether it
     /// did. A popup of a page the engine no longer holds, or of a Session
     /// gone, is not taken in.
-    async fn popup(
+    pub(super) async fn popup(
         &self,
         session: &SessionId,
         driver: PageDriver,

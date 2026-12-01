@@ -15,13 +15,14 @@ use std::io::{self, BufRead};
 
 use anyhow::{Context as _, Result};
 
-use crate::{compat, deploy_templates, features, license_allowlist, products, wording};
+use crate::{compat, deploy_templates, features, license_allowlist, products, register, wording};
 
 /// Fixed files and folders `xtask codegen` reads directly or builds through
 /// Cargo, besides the per-module slices and structural rules checked in
 /// [`is_input`].
-const FIXED_INPUTS: [&str; 45] = [
-    // Workspace manifests, lockfiles, toolchain, cargo-deny and license allowlist.
+const FIXED_INPUTS: [&str; 48] = [
+    // Workspace manifests, lockfiles, toolchain, cargo-deny, license allowlist
+    // and typed Quality register.
     "Cargo.toml",
     "Cargo.lock",
     "rust-toolchain.toml",
@@ -30,6 +31,7 @@ const FIXED_INPUTS: [&str; 45] = [
     super::DENY,
     super::deny::COLLIE,
     license_allowlist::PATH,
+    register::MANIFEST,
     wording::LIST,
     // `xtask` codegen implementation and the helpers it imports.
     "xtask/Cargo.toml",
@@ -49,6 +51,8 @@ const FIXED_INPUTS: [&str; 45] = [
     "xtask/src/markdown.rs",
     "xtask/src/product_version.rs",
     "xtask/src/products.rs",
+    "xtask/src/register.rs",
+    "xtask/src/register",
     "xtask/src/release_suite.rs",
     "xtask/src/release_suite",
     "xtask/src/rust_source.rs",

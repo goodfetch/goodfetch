@@ -10,6 +10,9 @@
 //! at the network layer too, with no relaunch. The domain policy is judged
 //! there again, for the connections no interception sees.
 //!
+//! Size: one concern, the per-Session loopback egress relay lifecycle,
+//! credentials, TLS termination handle, and refusal/outcome recording.
+//!
 //! [`EgressRelay::endpoint`] is `relay_for(session)`: a loopback address
 //! and the Session's own credentials, which the engine's interception
 //! gives the browser when it asks (Chromium's `Fetch.authRequired`), so no
@@ -135,6 +138,9 @@ pub(crate) struct EgressRelay {
     /// The local addresses its connections leave from, when the Session
     /// has them.
     local: Option<SessionAddresses>,
+    /// Primed once per Session's browser context when a clean page skips
+    /// `Fetch.enable`, so the browser caches the relay's credentials (#1895).
+    auth_primed: tokio::sync::OnceCell<()>,
     _closed_when_dropped: DropGuard,
 }
 
@@ -364,6 +370,36 @@ pub(crate) fn relayed(settings: &ResolvedSettings) -> bool {
     settings.get(&SECURITY_RAW_CDP_EGRESS_PROXY)
 }
 
+struct UnpackedChain {
+    upstream: Upstream,
+    address: Option<(String, u16)>,
+    bypasses: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    met: Option<MetTold>,
+    judged: Option<EndpointPolicy>,
+    upstream_in_tls: bool,
+}
+
+fn unpack_chain(chain: Option<Chain>) -> UnpackedChain {
+    match chain {
+        None => UnpackedChain {
+            upstream: Upstream::Direct,
+            address: None,
+            bypasses: Box::new(|_| false),
+            met: None,
+            judged: None,
+            upstream_in_tls: false,
+        },
+        Some(c) => UnpackedChain {
+            upstream: c.upstream,
+            address: Some(c.address),
+            bypasses: c.bypasses,
+            met: Some(c.met),
+            judged: c.judged,
+            upstream_in_tls: c.tls,
+        },
+    }
+}
+
 impl EgressRelay {
     /// Opens the relay of a Session of `run`'s Run, chained through `chain`
     /// when the Session has an upstream proxy, its connections leaving from
@@ -380,25 +416,14 @@ impl EgressRelay {
         tls: RelayTls,
         local: Option<Local>,
     ) -> io::Result<Self> {
-        type Bypasses = Box<dyn Fn(&str) -> bool + Send + Sync>;
-        let (upstream, address, bypasses, met, judged, upstream_in_tls) = match chain {
-            None => (
-                Upstream::Direct,
-                None,
-                Box::new(|_: &str| false) as Bypasses,
-                None,
-                None,
-                false,
-            ),
-            Some(chain) => (
-                chain.upstream,
-                Some(chain.address),
-                chain.bypasses,
-                Some(chain.met),
-                chain.judged,
-                chain.tls,
-            ),
-        };
+        let UnpackedChain {
+            upstream,
+            address,
+            bypasses,
+            met,
+            judged,
+            upstream_in_tls,
+        } = unpack_chain(chain);
         let password = new_token().map_err(io::Error::other)?;
         let authorization = format!(
             "Basic {}",
@@ -479,8 +504,15 @@ impl EgressRelay {
             examiner: OnceLock::new(),
             clock,
             local: addresses,
+            auth_primed: tokio::sync::OnceCell::new(),
             _closed_when_dropped: stop.drop_guard(),
         })
+    }
+
+    /// The one-time relay authentication priming cell for this Session's
+    /// browser context (#1895).
+    pub(crate) fn auth_primed(&self) -> &tokio::sync::OnceCell<()> {
+        &self.auth_primed
     }
 
     /// The local addresses its connections leave from, when the Session
@@ -542,6 +574,13 @@ impl EgressRelay {
     /// `tls.trusted_cas`.
     pub(crate) fn exception(&self, host: &str) -> Option<ExceptionUsed> {
         lock(&self.record.terminated).get(host).cloned().flatten()
+    }
+
+    /// Whether the relay has any TLS invalid-certificate exception configured,
+    /// so callers can skip URL parsing and cookie checks on normal Sessions
+    /// (ADR 0042, #1895).
+    pub(crate) fn has_exceptions(&self) -> bool {
+        self.terminating.is_some()
     }
 
     /// Whether the relay terminates `host`'s connections for an

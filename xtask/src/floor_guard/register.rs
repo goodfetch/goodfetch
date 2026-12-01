@@ -1,97 +1,29 @@
-//! The Quality register of `TESTING.md` as the floor guard reads it, and what
-//! weakens it from the merge base to the head, by the register's Rules:
-//! tightening is silent, loosening is loud, and a change whose direction cannot
-//! be read is loud.
+//! The Quality register (`ci/quality-register.toml`) and Floor text sections
+//! (`TESTING.md`) as the floor guard reads them, and what weakens them from
+//! the merge base to the head, by the register's Rules: tightening is silent,
+//! loosening is loud, and a change whose direction cannot be read is loud.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow};
 use regex::Regex;
 
 use crate::check::Finding;
-use crate::markdown::Table;
-use crate::register::document::{COUNTED_WORK, Document, ENFORCED, EXCEPTIONS, MEASURED};
+use crate::markdown;
+use crate::register::manifest::{
+    Contract, Direction, EnforcedCheck, Exception, QualityRegister, Row, SECTION, Tier, Today,
+};
 
-/// The sections whose every line is a rule of the Floor's, compared as text.
+/// The sections of `TESTING.md` whose every line is a rule of the Floor's,
+/// compared as text.
 const TEXT_SECTIONS: [&str; 3] = ["Floor", "Recorded changes", "Rules"];
 const GATE_FILES_BULLET: &str = "- **No edit to the gate's own files**";
 
-/// A table's rows by their first cell, each row's cells by its column's name.
-type Rows = BTreeMap<String, BTreeMap<String, String>>;
-
-pub(crate) struct Register {
-    /// Each text section's lines, with how often each stands there.
+/// The Floor text sections and gate-file list extracted from `TESTING.md`.
+pub(crate) struct TestingSections {
     text: BTreeMap<&'static str, BTreeMap<String, usize>>,
-    enforced: Rows,
-    /// The Enforced section's counted work: rows of the Measured table's
-    /// shape, promoted.
-    counted: Rows,
-    measured: Rows,
-    exceptions: Rows,
     gate_files: Vec<String>,
-}
-
-/// The first table of the section under `heading`, which must hold `columns`.
-fn table(document: &Document<'_>, heading: &str, columns: &[&str]) -> Result<Rows> {
-    if document.section(heading).is_none() {
-        bail!("the register has no `{heading}` section");
-    }
-    let table = document
-        .table(heading)
-        .ok_or_else(|| anyhow!("`{heading}` holds no table"))?;
-    rows(&table, heading, columns)
-}
-
-/// The table under the `heading` line of the register, which must hold
-/// `columns`; none when the register has no such heading. `section` is the
-/// section its errors name it by, the one the register holds it under.
-fn subtable(
-    document: &Document<'_>,
-    section: &str,
-    heading: &str,
-    columns: &[&str],
-) -> Result<Rows> {
-    if document.section(heading).is_none() {
-        return Ok(Rows::new());
-    }
-    let table = document
-        .table(heading)
-        .ok_or_else(|| anyhow!("`{section}` holds no table"))?;
-    rows(&table, section, columns)
-}
-
-/// The rows of `table`, of the section under `section`, which must hold
-/// `columns`. A row's name loses the backticks a Quality-change trailer
-/// would not write.
-fn rows(table: &Table<'_>, section: &str, columns: &[&str]) -> Result<Rows> {
-    for column in columns {
-        if table.column(column).is_none() {
-            bail!("`{section}`'s table has no `{column}` column");
-        }
-    }
-    let mut rows = Rows::new();
-    for row in &table.rows {
-        if row.cells.len() != table.header.len() {
-            bail!(
-                "a row of `{section}` has {} cells where its table has {}: {}",
-                row.cells.len(),
-                table.header.len(),
-                row.line
-            );
-        }
-        let name = row.cells[0].trim_matches('`').to_owned();
-        rows.insert(
-            name,
-            table
-                .header
-                .iter()
-                .zip(&row.cells)
-                .map(|(column, cell)| ((*column).to_owned(), (*cell).to_owned()))
-                .collect(),
-        );
-    }
-    Ok(rows)
 }
 
 /// The paths the Floor's bullet on the gate's own files names, each a file or,
@@ -111,16 +43,16 @@ fn gate_files(floor: &[&str]) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Reads a `TESTING.md`; `None` when it holds no register.
-pub(crate) fn read(testing: &str) -> Result<Option<Register>> {
-    let Some(document) = Document::find(testing) else {
+/// Reads the `### Floor`, `### Recorded changes`, and `### Rules` sections of
+/// `TESTING.md`; `None` when `TESTING.md` holds no `## Quality register`.
+pub(crate) fn read_testing_sections(testing: &str) -> Result<Option<TestingSections>> {
+    let Some(register_lines) = markdown::section(testing.lines(), SECTION) else {
         return Ok(None);
     };
     let mut text = BTreeMap::new();
-    let mut gate_files = Vec::new();
+    let mut files = Vec::new();
     for section in TEXT_SECTIONS {
-        let lines = document
-            .section(&format!("### {section}"))
+        let lines = markdown::section(register_lines.iter().copied(), &format!("### {section}"))
             .ok_or_else(|| anyhow!("the register has no `### {section}` section"))?;
         let mut counted: BTreeMap<String, usize> = BTreeMap::new();
         for line in lines.iter().filter(|line| !line.trim().is_empty()) {
@@ -128,29 +60,16 @@ pub(crate) fn read(testing: &str) -> Result<Option<Register>> {
         }
         text.insert(section, counted);
         if section == "Floor" {
-            gate_files = self::gate_files(&lines);
+            files = gate_files(&lines);
         }
     }
-    Ok(Some(Register {
+    Ok(Some(TestingSections {
         text,
-        enforced: table(&document, ENFORCED, &["Rule", "Checked by", "Runs at"])
-            .context("reading the Enforced table")?,
-        counted: subtable(
-            &document,
-            ENFORCED,
-            COUNTED_WORK,
-            &["Contract", "Today", "Direction"],
-        )
-        .context("reading the Enforced section's counted work")?,
-        measured: table(&document, MEASURED, &["Contract", "Today", "Direction"])
-            .context("reading the Measured table")?,
-        exceptions: table(&document, EXCEPTIONS, &["ID", "Rule", "Expires"])
-            .context("reading the Exceptions table")?,
-        gate_files,
+        gate_files: files,
     }))
 }
 
-impl Register {
+impl TestingSections {
     /// Whether the Floor's bullet names this path as one of the gate's files.
     pub(crate) fn is_gate_file(&self, path: &str) -> bool {
         self.gate_files.iter().any(|file| {
@@ -161,50 +80,11 @@ impl Register {
             }
         })
     }
-
-    fn cell<'a>(row: &'a BTreeMap<String, String>, column: &str) -> &'a str {
-        row.get(column).map_or("", String::as_str)
-    }
 }
 
-/// A limit's leading number: `≤ 1 (0 streaming)` is 1, `no cap` none.
-fn number(cell: &str) -> Option<f64> {
-    static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^[≤≥<>=~\s]*(\d+(?:\.\d+)?)")
-            .expect("invariant: the guard's patterns are valid")
-    });
-    NUMBER.captures(cell)?[1].parse().ok()
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Direction {
-    /// A maximum: raising it loosens it.
-    MustNotGrow,
-    /// A minimum: lowering it loosens it.
-    MustNotFall,
-}
-
-/// Whether a limit's cell got looser. Text that holds no number on either side
-/// says nothing about a limit when `text_is_free`, and is otherwise loud.
-fn loosened(base: &str, head: &str, direction: Direction, text_is_free: bool) -> bool {
-    if base == head {
-        return false;
-    }
-    match (number(base), number(head)) {
-        (Some(was), Some(now)) if (was - now).abs() > f64::EPSILON => match direction {
-            Direction::MustNotGrow => now > was,
-            Direction::MustNotFall => now < was,
-        },
-        // The same figure with other words around it.
-        (Some(_), _) => true,
-        (None, Some(_)) => false,
-        (None, None) => !text_is_free,
-    }
-}
-
-/// The names in an Exception's Rule cell.
-fn names(cell: &str) -> BTreeSet<&str> {
-    cell.split(',').map(str::trim).collect()
+/// Parses a `ci/quality-register.toml` manifest for the floor guard.
+pub(crate) fn read_manifest(toml_text: &str) -> Result<QualityRegister> {
+    QualityRegister::parse(toml_text).context("parsing the Quality register manifest")
 }
 
 fn weakened(row: &str, why: &str) -> Finding {
@@ -217,118 +97,207 @@ fn weakened(row: &str, why: &str) -> Finding {
     )
 }
 
-/// The moves that weaken `head` against `base`.
-pub(super) fn findings(base: &Register, head: &Register) -> Vec<Finding> {
+/// Findings for any change to the `Floor`, `Recorded changes`, or `Rules` text
+/// sections between `base` and `head`.
+pub(super) fn text_section_findings(
+    base: &TestingSections,
+    head: &TestingSections,
+) -> Vec<Finding> {
     let mut findings = Vec::new();
     for section in TEXT_SECTIONS {
-        let same = base.text.get(section) == head.text.get(section);
-        if !same {
+        if base.text.get(section) != head.text.get(section) {
             findings.push(weakened(section, &format!("`### {section}` changed")));
         }
     }
-    enforced(base, head, &mut findings);
-    measured(base, head, &mut findings);
+    findings
+}
+
+/// The moves that weaken `head` against `base` in `ci/quality-register.toml`.
+pub(super) fn manifest_findings(base: &QualityRegister, head: &QualityRegister) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    enforced_checks(base, head, &mut findings);
+    rows(base, head, &mut findings);
     exceptions(base, head, &mut findings);
     findings
 }
 
-fn enforced(base: &Register, head: &Register, findings: &mut Vec<Finding>) {
-    for (name, was) in &base.enforced {
-        let Some(now) = head.enforced.get(name) else {
-            findings.push(weakened(name, "an enforced row was removed or demoted"));
+/// Leading number in a policy check's `rule` string (e.g. `0 warnings`, `≤ 2`).
+fn leading_number(text: &str) -> Option<f64> {
+    static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[≤≥<>=~\s]*(\d+(?:\.\d+)?)")
+            .expect("invariant: the guard's patterns are valid")
+    });
+    NUMBER.captures(text)?[1].parse().ok()
+}
+
+fn rule_loosened(base: &str, head: &str) -> bool {
+    if base == head {
+        return false;
+    }
+    match (leading_number(base), leading_number(head)) {
+        (Some(was), Some(now)) if (was - now).abs() > f64::EPSILON => now > was,
+        (Some(_), _) | (None, None) => true,
+        (None, Some(_)) => false,
+    }
+}
+
+fn enforced_checks(base: &QualityRegister, head: &QualityRegister, findings: &mut Vec<Finding>) {
+    let head_by_dim: BTreeMap<&str, &EnforcedCheck> = head
+        .enforced_checks
+        .iter()
+        .map(|check| (check.dimension.as_str(), check))
+        .collect();
+    for was in &base.enforced_checks {
+        let Some(now) = head_by_dim.get(was.dimension.as_str()) else {
+            findings.push(weakened(
+                &was.dimension,
+                "an enforced row was removed or demoted",
+            ));
             continue;
         };
-        if loosened(
-            Register::cell(was, "Rule"),
-            Register::cell(now, "Rule"),
-            Direction::MustNotGrow,
-            false,
-        ) {
-            findings.push(weakened(name, "its Rule got looser"));
+        if rule_loosened(&was.rule, &now.rule) {
+            findings.push(weakened(&was.dimension, "its Rule got looser"));
         }
-        for column in ["Checked by", "Runs at"] {
-            if Register::cell(was, column) != Register::cell(now, column) {
-                findings.push(weakened(name, &format!("its {column} changed")));
+        if was.checked_by != now.checked_by || was.checked_by_display != now.checked_by_display {
+            findings.push(weakened(&was.dimension, "its Checked by changed"));
+        }
+        if was.runs_at != now.runs_at {
+            findings.push(weakened(&was.dimension, "its Runs at changed"));
+        }
+    }
+}
+
+fn rows(base: &QualityRegister, head: &QualityRegister, findings: &mut Vec<Finding>) {
+    let head_by_id: BTreeMap<&str, &Row> =
+        head.rows.iter().map(|row| (row.id.as_str(), row)).collect();
+    for was in &base.rows {
+        let Some(now) = head_by_id.get(was.id.as_str()) else {
+            let reason = match was.tier {
+                Tier::Enforced => "an enforced row was removed or demoted",
+                Tier::Telemetry => "a measured row was removed",
+            };
+            findings.push(weakened(&was.id, reason));
+            continue;
+        };
+        if was.tier == Tier::Enforced && now.tier != Tier::Enforced {
+            findings.push(weakened(&was.id, "an enforced row was removed or demoted"));
+        }
+        if was.direction != now.direction {
+            findings.push(weakened(&was.id, "its Direction changed"));
+        }
+        if contract_loosened(&was.contract, &now.contract, was.direction) {
+            findings.push(weakened(&was.id, "its Contract got looser"));
+        }
+        if today_worsened(&was.today, &now.today, was.direction) {
+            findings.push(weakened(&was.id, "its Today figure got worse"));
+        }
+        if now.tolerance > was.tolerance + f64::EPSILON {
+            findings.push(weakened(&was.id, "its tolerance got looser"));
+        }
+        if was.tier == Tier::Enforced && was.runs_at != now.runs_at {
+            findings.push(weakened(&was.id, "its Runs at changed"));
+        }
+        if was.tier == Tier::Enforced && was.checked_by_text() != now.checked_by_text() {
+            findings.push(weakened(&was.id, "its Checked by changed"));
+        }
+    }
+}
+
+fn contract_loosened(was: &Contract, now: &Contract, direction: Direction) -> bool {
+    if was == now {
+        return false;
+    }
+    match (was.max, now.max) {
+        (Some(was_max), Some(now_max)) if (was_max - now_max).abs() > f64::EPSILON => {
+            match direction {
+                Direction::MustNotGrow => now_max > was_max,
+                Direction::MustNotFall => now_max < was_max,
             }
         }
+        (Some(_), None) => true,
+        (Some(_), Some(_)) | (None, None) => was.text != now.text,
+        (None, Some(_)) => false,
     }
 }
 
-/// The measured rows, and the counted ones the Enforced section holds, each
-/// held to its ratchet wherever it stands at the head.
-fn measured(base: &Register, head: &Register, findings: &mut Vec<Finding>) {
-    for (name, was) in &base.measured {
-        // Promotion tightens: an enforced row names it, or the counted work
-        // holds it with its figures.
-        let Some(now) = head.measured.get(name).or_else(|| head.counted.get(name)) else {
-            if !head.enforced.keys().any(|row| row == name) {
-                findings.push(weakened(name, "a measured row was removed"));
-            }
-            continue;
-        };
-        ratchet(name, was, now, findings);
+fn figure_worsened(was: f64, now: f64, direction: Direction) -> bool {
+    if (was - now).abs() <= f64::EPSILON {
+        return false;
     }
-    for (name, was) in &base.counted {
-        let Some(now) = head.counted.get(name) else {
-            findings.push(weakened(name, "an enforced row was removed or demoted"));
-            continue;
-        };
-        ratchet(name, was, now, findings);
+    match direction {
+        Direction::MustNotGrow => now > was,
+        Direction::MustNotFall => now < was,
     }
 }
 
-/// What weakens a counted row's limits from `was` to `now`.
-fn ratchet(
-    name: &str,
-    was: &BTreeMap<String, String>,
-    now: &BTreeMap<String, String>,
-    findings: &mut Vec<Finding>,
-) {
-    let direction = if Register::cell(was, "Direction").contains("fall") {
-        Direction::MustNotFall
-    } else {
-        Direction::MustNotGrow
-    };
-    if loosened(
-        Register::cell(was, "Contract"),
-        Register::cell(now, "Contract"),
-        direction,
-        false,
-    ) {
-        findings.push(weakened(name, "its Contract got looser"));
+fn map_worsened(
+    was: &BTreeMap<String, f64>,
+    now: &BTreeMap<String, f64>,
+    direction: Direction,
+) -> bool {
+    for (key, was_val) in was {
+        match now.get(key) {
+            None => return true,
+            Some(now_val) if figure_worsened(*was_val, *now_val, direction) => return true,
+            Some(_) => {}
+        }
     }
-    // "after #1583" becomes a figure, or waits on something else.
-    if loosened(
-        Register::cell(was, "Today"),
-        Register::cell(now, "Today"),
-        direction,
-        true,
-    ) {
-        findings.push(weakened(name, "its Today figure got worse"));
-    }
-    if Register::cell(was, "Direction") != Register::cell(now, "Direction") {
-        findings.push(weakened(name, "its Direction changed"));
-    }
+    false
 }
 
-fn exceptions(base: &Register, head: &Register, findings: &mut Vec<Finding>) {
-    for (id, now) in &head.exceptions {
-        let Some(was) = base.exceptions.get(id) else {
+fn today_worsened(was: &Today, now: &Today, direction: Direction) -> bool {
+    if was == now {
+        return false;
+    }
+    // Going from unmeasured (`not_run_yet` / no numeric figures) to measured is
+    // tightening (adoption), never a loosening.
+    if !was.has_figure() {
+        return false;
+    }
+    // Losing all numeric figures is a loosening.
+    if !now.has_figure() {
+        return true;
+    }
+    if let Some(was_val) = was.value {
+        match now.value {
+            None => return true,
+            Some(now_val) if figure_worsened(was_val, now_val, direction) => return true,
+            Some(_) => {}
+        }
+    }
+    if map_worsened(&was.by_family, &now.by_family, direction)
+        || map_worsened(&was.by_cell, &now.by_cell, direction)
+        || map_worsened(&was.by_kind, &now.by_kind, direction)
+    {
+        return true;
+    }
+    false
+}
+
+fn exceptions(base: &QualityRegister, head: &QualityRegister, findings: &mut Vec<Finding>) {
+    let base_by_id: BTreeMap<&str, &Exception> = base
+        .exceptions
+        .iter()
+        .map(|ex| (ex.id.as_str(), ex))
+        .collect();
+    for now in &head.exceptions {
+        let Some(was) = base_by_id.get(now.id.as_str()) else {
             findings.push(Finding::new(
                 "exception-added",
-                id.as_str(),
+                now.id.as_str(),
                 "a new Exception needs the owner, or a first measure's adoption, and a `Quality-change` trailer naming it",
             ));
             continue;
         };
-        // ISO dates order as text.
-        let extended = Register::cell(now, "Expires") > Register::cell(was, "Expires");
-        let widened =
-            !names(Register::cell(now, "Rule")).is_subset(&names(Register::cell(was, "Rule")));
+        // ISO dates order lexicographically.
+        let extended = now.expires > was.expires;
+        let was_rules: BTreeSet<&str> = was.rules.iter().map(String::as_str).collect();
+        let now_rules: BTreeSet<&str> = now.rules.iter().map(String::as_str).collect();
+        let widened = !now_rules.is_subset(&was_rules);
         if extended || widened {
             findings.push(Finding::new(
                 "exception-weakened",
-                id.as_str(),
+                now.id.as_str(),
                 "an Exception was extended; that needs the owner, and a `Quality-change` trailer naming it",
             ));
         }

@@ -5,7 +5,7 @@ use std::fmt;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use serde_json::Value;
+use bytes::Bytes;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::failure::Failure;
@@ -14,7 +14,7 @@ use crate::failure::Failure;
 /// came, by its timeout or its drop, it tells the driver, which takes the
 /// command out of its pending map.
 pub(super) struct Waiting {
-    answered: oneshot::Receiver<Result<Value, Failure>>,
+    answered: oneshot::Receiver<Result<Bytes, Failure>>,
     /// Where it tells the driver: one word in it stands for any number of
     /// callers that left, as the driver then looks at every command.
     left: mpsc::Sender<()>,
@@ -26,7 +26,7 @@ impl Waiting {
     /// The wait for the answer `answered` brings, which tells `left` when
     /// it ends first.
     pub(super) fn new(
-        answered: oneshot::Receiver<Result<Value, Failure>>,
+        answered: oneshot::Receiver<Result<Bytes, Failure>>,
         left: mpsc::Sender<()>,
     ) -> Self {
         Self {
@@ -36,8 +36,8 @@ impl Waiting {
         }
     }
 
-    /// The command's answer, once the browser gives it.
-    pub(super) async fn answer(&mut self) -> Result<Value, Failure> {
+    /// The command's raw JSON result bytes, once the browser gives them.
+    pub(super) async fn answer(&mut self) -> Result<Bytes, Failure> {
         let answer = (&mut self.answered).await;
         self.over = true;
         answer.map_err(|_| Failure::Disconnected)?

@@ -116,15 +116,31 @@ impl Session {
         }
     }
 
-    /// Waits for the next crawl request and answers it with one Record of
-    /// `pages` naming its URL.
+    /// Waits for the next crawl request, pushes one Record of `pages` naming
+    /// its URL via `crawl_request.push`, and replies `{}`.
     fn answer_next(&mut self) {
         self.until(|session| !session.requests.is_empty());
         let request = self.requests.pop_front().unwrap();
-        let url = request["params"]["crawl_request"]["url"].clone();
+        let params = &request["params"];
+        let url = params["crawl_request"]["url"].clone();
+        let push_id = format!("push-{}", request["id"]);
+        self.send(
+            &push_id,
+            "crawl_request.push",
+            &json!({
+                "run_id": params["run_id"],
+                "crawl_request_id": params["crawl_request"]["id"],
+                "lease_epoch": params["lease_epoch"],
+                "dataset": "pages",
+                "records": [{ "url": url }],
+            }),
+        );
+        self.until(|session| session.replies.contains_key(&push_id));
+        let pushed = self.replies.remove(&push_id).unwrap();
+        assert!(pushed.get("result").is_some(), "{pushed}");
         self.engine.send(&json!({
             "jsonrpc": "2.0", "id": request["id"],
-            "result": { "records": [{ "dataset": "pages", "data": { "url": url } }] },
+            "result": {},
         }));
     }
 

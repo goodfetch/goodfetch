@@ -51,7 +51,9 @@ fn every_step_the_check_script_waits_on_reads_as_the_guards() {
         .copied()
         .filter(|step| {
             !matches!(
-                Seen::read(&json!({ "state": "waiting", "step": step, "observed": "" })),
+                serde_json::from_value::<Seen>(
+                    json!({ "state": "waiting", "step": step, "observed": "" })
+                ),
                 Ok(Seen::Waiting { step: read, .. }) if read.as_str() == *step
             )
         })
@@ -63,7 +65,9 @@ fn every_step_the_check_script_waits_on_reads_as_the_guards() {
 /// The guard reads a step the script does not name as no step at all.
 #[test]
 fn a_step_the_guard_does_not_know_does_not_read() {
-    let seen = Seen::read(&json!({ "state": "waiting", "step": "shown", "observed": "" }));
+    let seen = serde_json::from_value::<Seen>(
+        json!({ "state": "waiting", "step": "shown", "observed": "" }),
+    );
 
     assert!(seen.is_err());
 }
@@ -144,6 +148,12 @@ async fn run_press_and_hold(fail_drag: bool) -> (Result<Landed, String>, Vec<(St
                         }
                         "Page.createIsolatedWorld" => {
                             played.send(&[replay::answer(&command, json!({ "executionContextId": 1 }))]).await;
+                        }
+                        "Runtime.evaluate" => {
+                            played.send(&[replay::answer(
+                                &command,
+                                json!({ "result": { "type": "object", "objectId": "guard-1" } }),
+                            )]).await;
                         }
                         "Runtime.callFunctionOn" => {
                             played.send(&[replay::answer(
@@ -265,6 +275,10 @@ fn click_request<'a>(
 /// Drives `guard::act` against a scripted CDP page on a paused clock so
 /// deadline slicing, post-deadline refusal, and `last` preservation are
 /// verified deterministically without real wall-clock waits.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single scripted CDP harness for guard check, disarm, and deadline-slicing tests"
+)]
 async fn run_act_scripted(timeout: Duration, checks: Vec<ScriptedCheck>) -> ActRun {
     let clock = Clock::paused(SystemTime::UNIX_EPOCH);
     let env = TestEnv::new();
@@ -330,6 +344,14 @@ async fn run_act_scripted(timeout: Duration, checks: Vec<ScriptedCheck>) -> ActR
                         "Page.createIsolatedWorld" => {
                             played
                                 .send(&[replay::answer(&command, json!({ "executionContextId": 1 }))])
+                                .await;
+                        }
+                        "Runtime.evaluate" => {
+                            played
+                                .send(&[replay::answer(
+                                    &command,
+                                    json!({ "result": { "type": "object", "objectId": "guard-1" } }),
+                                )])
                                 .await;
                         }
                         "Runtime.callFunctionOn" => {

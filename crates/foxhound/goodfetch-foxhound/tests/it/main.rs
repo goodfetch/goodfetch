@@ -145,6 +145,7 @@ fn opened_by(mut engine: Attached, hello: Hello) -> Attached {
 
 mod addresses;
 mod admission;
+mod analysis_budget;
 mod answered_calls;
 mod attached;
 mod backoff_classes;
@@ -211,6 +212,8 @@ mod learned_rules;
 mod light_browser;
 mod limits;
 mod mcp;
+mod metamorphic;
+mod metamorphic_browser;
 mod navigation_gate;
 mod needs_you;
 #[cfg(all(
@@ -257,6 +260,7 @@ mod skill_install;
 mod soak;
 mod sql_tab;
 mod staging;
+mod starts;
 mod tier_race;
 mod trap_links;
 mod unbuilt_settings;

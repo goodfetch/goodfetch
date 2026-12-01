@@ -166,6 +166,157 @@ fn a_consent_domain_allowed_before_a_power_cut_is_still_allowed_after_it() {
     );
 }
 
+/// A Checkpoint acknowledged before a power cut is intact on disk and resumable
+/// after it: its temporary SQLite backup was synced, renamed into place, and
+/// its folder synced before `run.checkpoint` answered (ADR 0002, #4221).
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test verifies Checkpoint metadata and removes the live run folder on its own thread, outside any async worker"
+)]
+fn a_checkpoint_acknowledged_before_a_power_cut_is_intact_and_resumable_after_it() {
+    let env = TestEnv::for_lazyfs();
+    let checkpoint = env.home().join("checkpoints").join("cut.sqlite");
+    let location = checkpoint.display().to_string();
+    let home = LazyFs::mount(&env, env.home()).unwrap();
+    let mut engine = Attached::start(&env, COLLIE);
+    engine.send(&hello(Product::Collie));
+    let _ = engine.next();
+    let started = engine.ask(
+        1,
+        "run.start",
+        &json!({ "run_id": "checkpoint-cut", "tags": ["checkpointed"] }),
+    );
+    let checkpointed = engine.ask(
+        2,
+        "run.checkpoint",
+        &json!({ "run_id": "checkpoint-cut", "location": location }),
+    );
+    let expected_size = checkpointed["result"]["size"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("run.checkpoint failed: {checkpointed}"));
+
+    engine.kill();
+    home.clear_cache().unwrap();
+    drop(home);
+    let _home = LazyFs::mount(&env, env.home()).unwrap();
+
+    let kept_size = std::fs::metadata(&checkpoint).unwrap().len();
+    let (integrity, run_id, tags) = {
+        let connection = Connection::open(&checkpoint).unwrap();
+        let integrity: String = connection
+            .pragma_query_value(None, "integrity_check", |row| row.get(0))
+            .unwrap();
+        let run_id: String = connection
+            .query_row("SELECT run_id FROM run", [], |row| row.get(0))
+            .unwrap();
+        let tags: Vec<String> = connection
+            .prepare("SELECT tag FROM tags ORDER BY position")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        (integrity, run_id, tags)
+    };
+
+    // Remove the live run folder so `run.resume` restores strictly from the
+    // Checkpoint file that survived the power cut.
+    let run_folder = HomeLayout::of(env.home()).run_folder("checkpoint-cut");
+    if run_folder.exists() {
+        std::fs::remove_dir_all(&run_folder).unwrap();
+    }
+
+    let mut engine = Attached::start(&env, COLLIE);
+    engine.send(&hello(Product::Collie));
+    let _ = engine.next();
+    let resumed = engine.ask(
+        3,
+        "run.resume",
+        &json!({ "run_id": "checkpoint-cut", "checkpoint": location }),
+    );
+    let _ = engine.finish();
+
+    assert_eq!(
+        (
+            &started["result"]["started_as"],
+            kept_size,
+            integrity.as_str(),
+            run_id.as_str(),
+            tags,
+            &resumed["result"]["started_as"],
+        ),
+        (
+            &json!("new"),
+            expected_size,
+            "ok",
+            "checkpoint-cut",
+            vec!["checkpointed".to_owned()],
+            &json!("resumed"),
+        ),
+        "{checkpointed} {resumed}"
+    );
+}
+
+/// An Audit log entry and its head file acknowledged before a power cut survive
+/// `kill()` + `clear_cache()` on the real Collie binary: the head file bytes on
+/// disk match what was acknowledged, and a restarted engine's `audit.verify`
+/// reports the chain intact (ADR 0002, ADR 0016, #4221).
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test reads the Audit head file back across a remount, outside any async worker"
+)]
+fn an_audit_log_and_head_acknowledged_before_a_power_cut_verify_intact_after_it() {
+    let env = TestEnv::for_lazyfs();
+    let head_path = env.home().join(goodfetch_protocol::home::AUDIT_LOG_HEAD);
+    let home = LazyFs::mount(&env, env.home()).unwrap();
+    let mut engine = Attached::start(&env, COLLIE);
+    engine.send(&hello(Product::Collie));
+    let _ = engine.next();
+    let started = engine.ask(
+        1,
+        "run.start",
+        &json!({
+            "run_id": "audit-cut",
+            "settings": { "egress": { "private_ranges": ["127.0.0.1/32"] } },
+        }),
+    );
+    let written_head = std::fs::read_to_string(&head_path).unwrap_or_else(|error| {
+        panic!("audit head missing after audited run.start ({started}): {error}")
+    });
+
+    engine.kill();
+    home.clear_cache().unwrap();
+    drop(home);
+    let _home = LazyFs::mount(&env, env.home()).unwrap();
+
+    let kept_head = std::fs::read_to_string(&head_path).unwrap();
+    let mut engine = Attached::start(&env, COLLIE);
+    engine.send(&hello(Product::Collie));
+    let _ = engine.next();
+    let verified = engine.ask(2, "audit.verify", &json!({}));
+    let _ = engine.finish();
+
+    assert_eq!(
+        (
+            &started["result"]["started_as"],
+            kept_head,
+            &verified["result"]["intact"],
+            &verified["result"]["entries"],
+            &verified["result"]["first_broken"],
+        ),
+        (
+            &json!("new"),
+            written_head,
+            &json!(true),
+            &json!(1),
+            &json!(null),
+        ),
+        "{started} {verified}"
+    );
+}
+
 /// A `hello` from the CLI, a person's surface, which may answer a consent
 /// wall.
 fn from_the_cli() -> Value {

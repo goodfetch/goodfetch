@@ -206,7 +206,7 @@ fn crawl_catalog_page(
                 }),
             );
             items.push(waited["result"]["count"].clone());
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
@@ -919,7 +919,7 @@ fn fetch_backend_spend_is_reserved_at_maximum_and_refused_past_currency_limit() 
             "settings": run_settings,
             "limits": [{ "usage_kind": "plugin_units", "currency": "USD", "amount": 30_000 }],
         }),
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     assert_eq!(
         (
@@ -978,7 +978,7 @@ fn assert_no_backend_reserves_nothing(
             ),
             "limits": [{ "usage_kind": "plugin_units", "currency": "USD", "amount": 1 }],
         }),
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     assert_eq!(
         no_backend_report["result"]["lifecycle"],
@@ -1082,7 +1082,7 @@ fn assert_post_retry_and_effect_bypass(
                 }),
             );
             assert_eq!(closed["result"]["judged"], "done", "{closed}");
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(
@@ -1148,7 +1148,7 @@ fn assert_hedge_get_not_post(
             if handle["crawl_request"]["url"] == last_quick {
                 proving_ground.set_time_step(95).unwrap();
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(
@@ -1199,7 +1199,7 @@ fn assert_coalesce_get_not_post(
             "labels": { "article": {} },
             "settings": concurrent_settings,
         }),
-        &mut |_| json!({ "result": { "records": [] } }),
+        &mut |_| json!({ "result": {} }),
     );
     assert_eq!(
         finished_get["result"]["lifecycle"],
@@ -1226,7 +1226,7 @@ fn assert_coalesce_get_not_post(
             "labels": { "article": {} },
             "settings": concurrent_settings,
         }),
-        &mut |_| json!({ "result": { "records": [] } }),
+        &mut |_| json!({ "result": {} }),
     );
     assert_eq!(
         finished_post["result"]["lifecycle"],
@@ -1388,7 +1388,7 @@ fn hung_fetch_backend_fails_deadline_exceeded_naming_tier_timeout_and_never_outl
                 }),
             );
             goto_error = reply["error"].clone();
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(lease_finished["result"]["lifecycle"], json!("finished"));
@@ -1569,7 +1569,7 @@ fn secret_placeholder_hop_never_calls_fetch_backend() {
             }
             let head = inside.call("page.response", &json!({ "page_id": msg["page_id"] }));
             page_headers = head["result"]["headers"].clone();
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(
@@ -1683,7 +1683,7 @@ fn enqueued_bearer_placeholder_never_calls_fetch_backend() {
         &mut |inside: &mut Inside<'_>, msg: &Value| {
             let head = inside.call("page.response", &json!({ "page_id": msg["page_id"] }));
             page_headers = head["result"]["headers"].clone();
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(
@@ -1790,7 +1790,7 @@ fn forced_non_http_tiers_never_call_fetch_backend() {
                     "{run_id}: page.request must succeed: {reply}"
                 );
                 request_headers = reply["result"]["headers"].clone();
-                json!({ "result": { "records": [] } })
+                json!({ "result": {} })
             },
         );
         assert_eq!(
@@ -2198,7 +2198,7 @@ fn crawl_start_requires_proved_fetch_backend_capabilities_and_collie_does_not_em
                 "site_preferences": { "respect_robots_txt": false },
             }),
         ),
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     assert_eq!(
         finished["result"]["lifecycle"],

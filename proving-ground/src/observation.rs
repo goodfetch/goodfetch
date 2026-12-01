@@ -33,8 +33,8 @@
 //! `unrecorded_requests` and in their host's bytes, and at most
 //! [`FINDING_LIMIT`] findings, later ones counted in `unrecorded_findings`.
 //!
-//! Size: one concern — server-side observations of connections, requests,
-//! handshakes, bytes, reports and findings recorded into `GET /observations`.
+//! Size: one concern, the Proving ground's server-side observation store and
+//! its per-connection recorder, byte accounting, and `/observations` document.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
@@ -44,7 +44,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::client_hello::ClientHello;
 use crate::clock::Stopwatch;
-use crate::connection_record::{self, ConnectionRecord, Stamp};
+use crate::connection_record::{
+    self, Carried, ConnectionRecord, Outcome, RelayId, RelayRequest, Stamp,
+};
 use crate::interface::OWN_TARGETS;
 use crate::online::Verdict;
 use crate::sync::Mutex;
@@ -551,9 +553,9 @@ impl Observations {
             .count() as u64
     }
 
-    /// The host names observed, each with its task, if any.
-    pub(crate) fn hosts(&self) -> &BTreeMap<String, Option<String>> {
-        &self.hosts
+    /// The host names observed, in order.
+    pub(crate) fn host_names(&self) -> impl Iterator<Item = &str> {
+        self.hosts.keys().map(String::as_str)
     }
 
     /// The task of the host `authority` names, if the Proving ground serves
@@ -574,16 +576,61 @@ impl Observations {
     }
 
     /// The time step and the time now.
-    pub(crate) fn stamp(&self) -> Stamp {
+    fn stamp(&self) -> Stamp {
         Stamp {
             time_step: self.time_step(),
             at_microseconds: self.stopwatch.microseconds(),
         }
     }
 
-    /// The connection record.
-    pub(crate) fn connection_record(&self) -> &ConnectionRecord {
-        &self.record
+    /// Records a connection `listener` accepted and returns its ID.
+    pub(crate) fn record_accepted(
+        &self,
+        listener: &'static str,
+        source: SocketAddr,
+        destination: SocketAddr,
+    ) -> u64 {
+        self.record
+            .accepted(self.stamp(), listener, source, destination)
+    }
+
+    /// Records a forward-proxy relay, stamped with the current time step.
+    pub(crate) fn record_relay(
+        &self,
+        request: RelayRequest,
+        destination: Option<SocketAddr>,
+        source: Option<SocketAddr>,
+        outcome: Outcome,
+    ) -> Option<RelayId> {
+        self.record
+            .relay(self.stamp(), request, destination, source, outcome)
+    }
+
+    /// Records how a forward-proxy relay ended and the bytes it carried.
+    pub(crate) fn record_relay_ended(
+        &self,
+        relay: Option<RelayId>,
+        outcome: Outcome,
+        bytes: Carried,
+    ) {
+        self.record.ended(relay, outcome, bytes);
+    }
+
+    /// Records a query the DNS fixture received.
+    pub(crate) fn record_dns_query(&self, source: SocketAddr, name: &str, record_type: &str) {
+        self.record
+            .dns_query(self.stamp(), source, name, record_type);
+    }
+
+    /// Records a datagram the UDP fixture received.
+    pub(crate) fn record_udp_datagram(
+        &self,
+        source: SocketAddr,
+        destination: SocketAddr,
+        length: usize,
+    ) {
+        self.record
+            .udp_datagram(self.stamp(), source, destination, length);
     }
 
     fn state(&self) -> crate::sync::MutexGuard<'_, State> {

@@ -9,10 +9,9 @@
 //! Size: one concern, the contract of a crawl's start and of its handler
 //! exchange, whose params, answers and their schemas share these types.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -22,15 +21,19 @@ use crate::catalog::{
     ValueKind, schema_of,
 };
 use crate::connection::WaitedFor;
-use crate::foxhound::dataset::{DatasetDeclaration, RecordData};
+use crate::foxhound::dataset::DatasetDeclaration;
 use crate::foxhound::declaration::CrawlDeclaration;
+pub use crate::foxhound::declaration::ExtractionFields;
 use crate::foxhound::fetch::FetchTier;
-use crate::foxhound::frontier::{Enqueued, HttpBody, HttpMethod};
+use crate::foxhound::frontier::Enqueued;
+pub use crate::foxhound::frontier::{
+    CrawlRequest, RequestSeed, Seed, Seeds, SitemapRule, SitemapSeed, SyndicationSeed,
+};
 use crate::foxhound::hook::CrawlHookDeclaration;
+pub use crate::foxhound::outcomes::{RESPONSE_UNAVAILABLE, ResponseUnavailableDetails};
+pub use crate::foxhound::record::PushedRecord;
 use crate::foxhound::report::CrawlRunReport;
 use crate::foxhound::session_pool::ServingSession;
-use crate::page::read::PageField;
-use crate::page::request::SecretHeader;
 use crate::page::route::UrlMatcher;
 use crate::page::{FormatsRequest, PageId, PageResponse};
 use crate::run::{RUN_ID_PATTERN, RunId, RunLimit, RunParams, RunStarted, Tags};
@@ -82,199 +85,6 @@ pub struct StartedPartition {
     /// The Group member this Partition was placed on.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub member: String,
-}
-
-/// What a crawl starts from (ADR 0093): a request, a sitemap seed, or a
-/// syndication seed, which seeds the entries of an RSS or Atom feed.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(untagged)]
-pub enum Seed {
-    /// One request.
-    Request(RequestSeed),
-    /// The entries of a sitemap, or of the sitemaps a site's robots.txt
-    /// names.
-    Sitemap(SitemapSeed),
-    /// The entries of an RSS 2.0, RSS 1.0 or Atom 1.0 syndication feed
-    /// (ADR 0139).
-    Syndication(SyndicationSeed),
-}
-
-/// A syndication feed seed (ADRs 0093, 0119 and 0139): `syndication` names an
-/// RSS 2.0, RSS 1.0 or Atom 1.0 feed. The engine reads it once the Run is
-/// running, through the domain policy, Politeness and robots.txt, running no
-/// handler; each entry's link is checked as an enqueue is, at depth 0, with
-/// the Label of the first rule whose pattern matches its URL and no Payload,
-/// and one no rule matches is not added, with `no_rule`, while one outside the
-/// scope is not added, with `out_of_scope`. The seed widens the crawl's scope
-/// by the host of the URL it names. In a batch crawl it is read once.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct SyndicationSeed {
-    /// The URL of the RSS 2.0, RSS 1.0 or Atom 1.0 feed.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub syndication: String,
-    /// The rules that give each entry its Label, in order: the first whose
-    /// pattern matches the entry's URL wins.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub rules: Vec<SitemapRule>,
-}
-
-/// A sitemap seed (ADRs 0093 and 0120; CO-10): `sitemap` names a sitemap,
-/// or a site's robots.txt (its path `/robots.txt`), whose `Sitemap:` lines
-/// are read. The engine reads it, and every sitemap index it nests, once
-/// the Run is running, through the domain policy, Politeness and robots.txt,
-/// running no handler; each entry is checked as an enqueue is, at depth 0,
-/// with the Label of the first rule whose pattern matches its URL and no
-/// Payload, and one no rule matches is not added, with `no_rule`. The seed
-/// widens the crawl's scope by the host of the URL it names, and an entry
-/// outside the scope is not added, with `out_of_scope`, so a robots.txt
-/// seed admits its own host's entries from a sitemap on another host it
-/// names, and no other host's.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct SitemapSeed {
-    /// The URL of the sitemap, or of the site's robots.txt.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub sitemap: String,
-    /// The rules that give each entry its Label, in order: the first whose
-    /// pattern matches the entry's URL wins.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub rules: Vec<SitemapRule>,
-}
-
-/// One rule of a sitemap seed: a URL pattern, a glob as
-/// `crawl.scope.include` takes them, matched in the engine, and the Label
-/// it gives the entries it matches, which take no Payload.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct SitemapRule {
-    /// The URL pattern.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub pattern: String,
-    /// The Label of the entries it matches.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub label: String,
-}
-
-/// One request a crawl starts from (ADR 0093): a URL, the Label that picks
-/// its handler and its Payload, and how it is sent and identified.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RequestSeed {
-    /// Its URL.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub url: String,
-    /// Its Label.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub label: String,
-    /// The data the program attaches for its handler.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub payload: Option<Value>,
-    /// Its priority among the requests of its domain: higher goes first,
-    /// and a priority never orders requests of different domains (ADR
-    /// 0004); 0 by default.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub priority: i64,
-    // ADR 0038: wire request structs declare their fields inline rather than
-    // flattening a shared helper so `deny_unknown_fields` and flat JSON Schema
-    // definitions stay intact alongside `CrawlRequestEnqueueParams`.
-    // jscpd:ignore-start
-    /// Whether it goes ahead of every request its domain holds pending,
-    /// whatever their priority, as Crawlee's `forefront` (ADR 0005): of two
-    /// such requests, the later goes first; `false` by default.
-    #[serde(default, skip_serializing_if = "is_false")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub forefront: bool,
-    /// The method it is sent with: `GET` by default.
-    #[serde(default, skip_serializing_if = "HttpMethod::is_get")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub method: HttpMethod,
-    /// Extra request headers sent with the request (ADR 0093). Forbidden
-    /// headers (`Host`, `Cookie`, `Authorization`, `Proxy-*`, method
-    /// overrides; ADR 0033) are refused with `header_forbidden`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub headers: BTreeMap<String, String>,
-    /// Extra request headers whose values hold Secret placeholders (ADRs 0092
-    /// and 0104): resolved last at interception step 7, checked against the
-    /// request's URL on every hop that keeps them, and never exposed to Hooks,
-    /// routes, logs or a program's Fetch backend. `Authorization` is allowed
-    /// here only when its whole value is a Secret placeholder, optionally
-    /// after an auth scheme such as `Bearer `, and is dropped on every
-    /// cross-origin hop (ADR 0118).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub secret_headers: BTreeMap<String, SecretHeader>,
-    /// The body it is sent with, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub body: Option<HttpBody>,
-    /// Its identity in the Frontier, declared by the program in place of
-    /// its method, its URL's key and its body's hash: a canonicalization
-    /// of the program's own, which always wins (ADR 0005).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub key: Option<String>,
-    // jscpd:ignore-end
-}
-
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde's `skip_serializing_if` passes a reference"
-)]
-fn is_false(flag: &bool) -> bool {
-    !*flag
-}
-
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde's `skip_serializing_if` passes a reference"
-)]
-fn is_zero(priority: &i64) -> bool {
-    *priority == 0
-}
-
-/// A crawl's seeds, at least one (ADR 0102).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(transparent)]
-pub struct Seeds(Vec<Seed>);
-
-impl Seeds {
-    /// The seeds `seeds`, in the order given, or none when `seeds` is
-    /// empty: a crawl starts from at least one.
-    pub fn new(seeds: Vec<Seed>) -> Option<Self> {
-        (!seeds.is_empty()).then_some(Self(seeds))
-    }
-
-    /// Each seed, in the order given.
-    pub fn iter(&self) -> impl Iterator<Item = &Seed> {
-        self.0.iter()
-    }
-}
-
-impl<'de> Deserialize<'de> for Seeds {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Self::new(Vec::<Seed>::deserialize(deserializer)?)
-            .ok_or_else(|| serde::de::Error::custom("a crawl starts from at least one seed"))
-    }
-}
-
-impl JsonSchema for Seeds {
-    fn schema_name() -> Cow<'static, str> {
-        "Seeds".into()
-    }
-
-    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let seed = generator.subschema_for::<Seed>();
-        json_schema!({
-            "description": "A crawl's seeds, at least one.",
-            "type": "array",
-            "items": seed,
-            "minItems": 1,
-        })
-    }
 }
 
 /// One Label a crawl declares (ADRs 0082 and 0093): its Payload's schema
@@ -506,95 +316,6 @@ pub struct CrawlExtraction {
     pub fields: ExtractionFields,
 }
 
-/// A code-free crawl's named fields, by name, in the order its start
-/// declared them, which each page's Record writes them in and a map would
-/// sort: of two declared under one name, the first's place keeps the
-/// later's field, as a JSON object keeps the later.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ExtractionFields {
-    by_name: BTreeMap<String, PageField>,
-    declared: Vec<String>,
-}
-
-impl ExtractionFields {
-    /// Each field, by name.
-    #[must_use]
-    pub fn by_name(&self) -> &BTreeMap<String, PageField> {
-        &self.by_name
-    }
-
-    /// The fields' names, in the order declared.
-    #[must_use]
-    pub fn declared(&self) -> &[String] {
-        &self.declared
-    }
-
-    /// Whether it holds no field.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.declared.is_empty()
-    }
-}
-
-impl FromIterator<(String, PageField)> for ExtractionFields {
-    fn from_iter<I: IntoIterator<Item = (String, PageField)>>(fields: I) -> Self {
-        let mut read = Self::default();
-        for (name, field) in fields {
-            if read.by_name.insert(name.clone(), field).is_none() {
-                read.declared.push(name);
-            }
-        }
-        read
-    }
-}
-
-impl Serialize for ExtractionFields {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_map(self.declared.iter().map(|name| (name, &self.by_name[name])))
-    }
-}
-
-impl<'de> Deserialize<'de> for ExtractionFields {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Fields;
-
-        impl<'de> serde::de::Visitor<'de> for Fields {
-            type Value = ExtractionFields;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("an object of fields by name")
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut fields: A,
-            ) -> Result<ExtractionFields, A::Error> {
-                std::iter::from_fn(|| fields.next_entry().transpose()).collect()
-            }
-        }
-
-        deserializer.deserialize_map(Fields)
-    }
-}
-
-impl JsonSchema for ExtractionFields {
-    fn inline_schema() -> bool {
-        BTreeMap::<String, PageField>::inline_schema()
-    }
-
-    fn schema_name() -> Cow<'static, str> {
-        BTreeMap::<String, PageField>::schema_name()
-    }
-
-    fn schema_id() -> Cow<'static, str> {
-        BTreeMap::<String, PageField>::schema_id()
-    }
-
-    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        BTreeMap::<String, PageField>::json_schema(generator)
-    }
-}
-
 /// Which pages a code-free crawl fetches beyond its seeds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -713,35 +434,6 @@ pub struct CrawlStartParams {
     pub partitions: Option<Partitions>,
 }
 
-/// One work item of a crawl as its handler receives it (ADR 0093).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct CrawlRequest {
-    /// Its ID within the Run.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub id: String,
-    /// Its URL.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub url: String,
-    /// Its Label.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub label: String,
-    /// Its Payload.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub payload: Option<Value>,
-    /// The method it is sent with.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub method: HttpMethod,
-    /// Extra request headers carried from its seed or enqueue, if any.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub headers: BTreeMap<String, String>,
-    /// The body it is sent with, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub body: Option<HttpBody>,
-}
-
 /// What `crawl_request.handle` gives the handler: one attempt of one work
 /// item, under its lease.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -779,18 +471,6 @@ pub struct CrawlRequestHandleParams {
     pub response: Option<PageResponse>,
 }
 
-/// One Record a handler pushed into a Dataset (ADR 0103).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct PushedRecord {
-    /// The Dataset's name.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub dataset: String,
-    /// The Record.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub data: RecordData,
-}
-
 /// A handler's skip of its request: `ctx.skip(message)` (ADR 0093).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -800,24 +480,22 @@ pub struct HandlerSkip {
     pub message: String,
 }
 
-/// What a handler answers once its attempt returned: the outputs it staged,
-/// which commit once, under the attempt's lease (ADR 0003), or its skip.
+/// What a handler answers once its attempt returned: its skip, or its
+/// declared expected Record total (ADR 0020); Records reach the engine
+/// through `crawl_request.push` (ADR 0103) and commit once with the
+/// attempt under its lease (ADR 0003).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CrawlRequestHandled {
-    /// The Records it pushed, in order.
-    #[serde(default)]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub records: Vec<PushedRecord>,
     /// Its handler's skip: the request ends `skipped` with the reason
     /// `handler`, and the attempt's Records are discarded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub skipped: Option<HandlerSkip>,
     /// The total number of Records this page declared, when the handler read
-    /// one (ADR 0020): when the Records the attempt staged (pushed plus
-    /// `records`) do not match it on a learned tier, the Label's tier choice
-    /// on the domain is invalidated so the next request samples again.
+    /// one (ADR 0020): when the Records the attempt pushed do not match it on
+    /// a learned tier, the Label's tier choice on the domain is invalidated so
+    /// the next request samples again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub expected_records: Option<u64>,
@@ -883,7 +561,7 @@ pub const CRAWL_SERVE: Operation = Operation {
 /// `crawl_request.handle`.
 pub const CRAWL_REQUEST_HANDLE: HandlerRequest = HandlerRequest {
     name: "crawl_request.handle",
-    description: "Asks the program's handler to process one attempt of a work item under its lease. Its answer carries the Records the attempt staged, committed once while the lease holds, or the handler's skip, which ends the request `skipped`; a failure, or no answer before the lease ends, commits nothing, and the work item is retried under the Run's policy, while a failure with the Error code `blocked` ends it `blocked` with the Block cause its details name. A failure with the Error code `call_cancelled` by the program with nothing closed (details `{\"by\": \"program\"}`) gives the request back, the program's own stop (ADR 0093): it returns to pending with no attempt counted and is delivered again. When the lease ends first, the engine sends `$/cancel` for the request; an answer that still comes is a late commit, refused with `lease_lost`.",
+    description: "Asks the program's handler to process one attempt of a work item under its lease. Records pushed through `crawl_request.push` during the attempt commit once when the handler returns while the lease holds, unless its answer carries a skip, which ends the request `skipped` and discards them; a failure, or no answer before the lease ends, commits nothing, and the work item is retried under the Run's policy, while a failure with the Error code `blocked` ends it `blocked` with the Block cause its details name. A failure with the Error code `call_cancelled` by the program with nothing closed (details `{\"by\": \"program\"}`) gives the request back, the program's own stop (ADR 0093): it returns to pending with no attempt counted and is delivered again. When the lease ends first, the engine sends `$/cancel` for the request; an answer that still comes is a late commit, refused with `lease_lost`.",
     params: schema_of::<CrawlRequestHandleParams>,
     result: schema_of::<CrawlRequestHandled>,
     stability: Stability::Experimental,
@@ -922,18 +600,6 @@ pub struct HandlerFailedDetails {
 pub const RETRY_REQUESTED: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "retry_requested",
     description: "The handler asked for its attempt to run again, with `ctx.retry(message)`, whose message this is; the attempt committed nothing, and its request is retried under `crawl.retry.max`. When the retries run out, the request ends `failed` with this error.",
-    group: ErrorGroup::Page,
-    retryable: true,
-    exit_code: None,
-    arrived_in: ARRIVED_IN,
-};
-
-/// A site failing for now, or a crawl request held unsent: past the bound
-/// on its `Retry-After`, or with a start the Politeness file could not
-/// record (ADRs 0093, 0118 and 0086).
-pub const RESPONSE_UNAVAILABLE: ErrorCodeDefinition = ErrorCodeDefinition {
-    name: "response_unavailable",
-    description: "The site is failing for now: its 5xx or 408 response stayed after the retries ran out, or its `Retry-After` asked for a time further away than `politeness.retry_after.max`, so nothing is sent to its domain before then and nothing waits for it. A request whose start could not be recorded for its domain's Politeness is held unsent with it too, since its delay could not be kept. The details name the response's `status` (`null` for a request held unsent), the time the site asked for as `retry_after` when it asked, and a `fix`. `run.retry_failed` re-admits the request once the site is back.",
     group: ErrorGroup::Page,
     retryable: true,
     exit_code: None,
@@ -1023,28 +689,6 @@ pub struct CrawlNotImportableDetails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub export: Option<String>,
-}
-
-/// What `response_unavailable` details (ADR 0118).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ResponseUnavailableDetails {
-    /// The URL of the request; absent for a request Politeness held unsent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub url: Option<String>,
-    /// The response's HTTP status; `null` for a request held unsent.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub status: Option<u16>,
-    /// The time the site's `Retry-After` asks for, in RFC 3339, read in
-    /// either of its forms; `null` when it asks for none.
-    #[serde(default, with = "crate::point_in_time::nullable")]
-    #[schemars(with = "Option<String>", extend("format" = "date-time", "arrived_in" = "0.1"))]
-    pub retry_after: Option<std::time::SystemTime>,
-    /// What to do about it, such as re-admitting the request once the site
-    /// is back.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub fix: Option<String>,
 }
 
 /// What `label_unknown` details.
@@ -1296,6 +940,105 @@ pub const CRAWL_DOMAIN_ORDER: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// `crawl.analysis.max_pending_bytes`'s default: 16 MiB (spec #2194).
+pub const DEFAULT_ANALYSIS_MAX_PENDING_BYTES: u64 = 16 * 1024 * 1024;
+
+/// `crawl.analysis.max_pending_bytes` (spec #2194).
+pub const CRAWL_ANALYSIS_MAX_PENDING_BYTES: Setting = Setting {
+    name: "crawl.analysis.max_pending_bytes",
+    description: "The most bytes of fetched pages this Run lets wait for analysis. Past it, the Run starts no new request until analysis catches up. Under `waiting`, requests already started still finish, so the bytes held can pass it by their bodies, each at most `network.max_body_size`, and one request always goes through when nothing waits. It counts the bytes of bodies only: not what analysis builds from them, nor bytes still in the network stack or inside a browser; the Resource governor measures the engine's memory. Unset bounds waiting pages only by the handler slots.",
+    kind: ValueKind::Count,
+    default: sixteen_mebibytes,
+    clearable: true,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `crawl.analysis.budget_scope` value for counting complete pages waiting for analysis.
+pub const BUDGET_SCOPE_WAITING: &str = "waiting";
+
+/// `crawl.analysis.budget_scope` value for reserving every body upfront at `network.max_body_size`.
+pub const BUDGET_SCOPE_ALL_BODIES: &str = "all_bodies";
+
+/// What `crawl.analysis.max_pending_bytes` counts (spec #2194).
+pub const ANALYSIS_BUDGET_SCOPES: &[&str] = &[BUDGET_SCOPE_WAITING, BUDGET_SCOPE_ALL_BODIES];
+
+/// `crawl.analysis.budget_scope` (spec #2194).
+pub const CRAWL_ANALYSIS_BUDGET_SCOPE: Setting = Setting {
+    name: "crawl.analysis.budget_scope",
+    description: "What `crawl.analysis.max_pending_bytes` counts. `waiting` counts complete pages until their analysis and handler finish. `all_bodies` also counts every body from the moment the Run commits to fetching it, at `network.max_body_size` until its real size is known: the bodies kept then never pass the budget, at most budget ÷ `network.max_body_size` requests download at once, a hedge's second copy is sent only when the budget has room for it, and a rendered page's document obeys `network.max_body_size` too. A body a browser hands over is judged once the engine has it and is not counted before, whereas the engine's own HTTP client reads piece by piece and stops at the limit. `all_bodies` with a per-body limit larger than the budget, or with no budget, is refused when the crawl starts.",
+    kind: ValueKind::Choice(ANALYSIS_BUDGET_SCOPES),
+    default: waiting_scope,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// What a Spare page holds while it waits for its Session's next request
+/// (ADR 0143).
+pub const SPARE_PAGES: &[&str] = &["live", "blank"];
+
+/// `crawl.browser.page_reuse` (ADR 0143).
+pub const CRAWL_BROWSER_PAGE_REUSE: Setting = Setting {
+    name: "crawl.browser.page_reuse",
+    description: "Whether a crawl releases a healthy browser page back to its Session as a Spare page so the Session's next request navigates it instead of opening a new page target: on by default (ADR 0143). Off opens and closes one page target per request.",
+    kind: ValueKind::Boolean,
+    default: yes,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `crawl.browser.spare_page` (ADR 0143).
+pub const CRAWL_BROWSER_SPARE_PAGE: Setting = Setting {
+    name: "crawl.browser.spare_page",
+    description: "What a Spare page holds while it waits for its Session's next request (ADR 0143). `live`, the default, keeps the last document loaded and closes the page if that document starts a main-frame navigation on its own; `blank` navigates it to `about:blank` at release.",
+    kind: ValueKind::Choice(SPARE_PAGES),
+    default: live_spare_page,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `crawl.browser.spare_page_idle` (ADR 0143).
+pub const CRAWL_BROWSER_SPARE_PAGE_IDLE: Setting = Setting {
+    name: "crawl.browser.spare_page_idle",
+    description: "How long a Spare page waits with no request before closing: 30 s by default (ADR 0143). Unset (`null`), it stays open until its Session retires, its browser is recycled, or the Resource governor closes it.",
+    kind: ValueKind::Duration,
+    default: thirty_seconds,
+    clearable: true,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+fn live_spare_page() -> Value {
+    Value::from("live")
+}
+
+fn thirty_seconds() -> Value {
+    Value::from(30_000_u64)
+}
+
 fn fewest_in_flight() -> Value {
     Value::from("fewest_in_flight")
 }
@@ -1314,6 +1057,14 @@ fn two() -> Value {
 
 fn sixteen() -> Value {
     Value::from(16_u64)
+}
+
+fn sixteen_mebibytes() -> Value {
+    Value::from(DEFAULT_ANALYSIS_MAX_PENDING_BYTES)
+}
+
+fn waiting_scope() -> Value {
+    Value::String("waiting".to_owned())
 }
 
 fn no() -> Value {
@@ -1357,6 +1108,42 @@ pub const WORK_ITEM_RETRIED: Metric = Metric {
     unit: "{work_item}",
     labels: &[],
     stability: Stability::Stable,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `goodfetch.crawl.analysis_pending_bytes`: the bytes of fetched pages
+/// waiting for analysis and their handlers (spec #2194; ADR 0050).
+pub const ANALYSIS_PENDING_BYTES: Metric = Metric {
+    name: "goodfetch.crawl.analysis_pending_bytes",
+    description: "The bytes of fetched pages waiting for analysis and their handlers across the live crawl Runs, summed over them.",
+    instrument: Instrument::UpDownCounter,
+    unit: "By",
+    labels: &[],
+    stability: Stability::Experimental,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `goodfetch.crawl.analysis_held_seconds`: the time crawl admission spent
+/// held back by `crawl.analysis.max_pending_bytes` (spec #2194; ADR 0050).
+pub const ANALYSIS_HELD_SECONDS: Metric = Metric {
+    name: "goodfetch.crawl.analysis_held_seconds",
+    description: "The time crawl Runs spent with admission held back by `crawl.analysis.max_pending_bytes`.",
+    instrument: Instrument::Counter,
+    unit: "s",
+    labels: &[],
+    stability: Stability::Experimental,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `goodfetch.crawl.analysis_pending_bytes_peak`: the most bytes of fetched
+/// pages waiting for analysis a crawl Run held at once (spec #2194; ADR 0050).
+pub const ANALYSIS_PENDING_BYTES_PEAK: Metric = Metric {
+    name: "goodfetch.crawl.analysis_pending_bytes_peak",
+    description: "The most bytes of fetched pages waiting for analysis and their handlers a crawl Run held at once.",
+    instrument: Instrument::Gauge,
+    unit: "By",
+    labels: &[],
+    stability: Stability::Experimental,
     arrived_in: ARRIVED_IN,
 };
 
@@ -1407,7 +1194,6 @@ pub const ENTRIES: Entries = Entries {
     error_codes: &[
         HANDLER_FAILED,
         RETRY_REQUESTED,
-        RESPONSE_UNAVAILABLE,
         RESPONSE_NOT_OK,
         HANDLER_LOST,
         CLIENT_GONE,
@@ -1424,7 +1210,14 @@ pub const ENTRIES: Entries = Entries {
         PARTITIONS_EXCEED_GROUP_MEMBERS,
     ],
     plugin_kinds: &[],
-    metrics: &[WORK_ITEM_QUEUED, WORK_ITEM_LEASED, WORK_ITEM_RETRIED],
+    metrics: &[
+        WORK_ITEM_QUEUED,
+        WORK_ITEM_LEASED,
+        WORK_ITEM_RETRIED,
+        ANALYSIS_PENDING_BYTES,
+        ANALYSIS_HELD_SECONDS,
+        ANALYSIS_PENDING_BYTES_PEAK,
+    ],
     settings: &[
         TIMEOUT_HANDLER,
         CRAWL_HANDLE_STATUSES,
@@ -1436,7 +1229,12 @@ pub const ENTRIES: Entries = Entries {
         CRAWL_HANDLER_CONCURRENCY,
         CRAWL_DOMAIN_KEYS,
         CRAWL_DOMAIN_ORDER,
+        CRAWL_ANALYSIS_MAX_PENDING_BYTES,
+        CRAWL_ANALYSIS_BUDGET_SCOPE,
         CRAWL_KEEP_ALIVE,
+        CRAWL_BROWSER_PAGE_REUSE,
+        CRAWL_BROWSER_SPARE_PAGE,
+        CRAWL_BROWSER_SPARE_PAGE_IDLE,
     ],
     hook_stages: &[],
     shared_type_values: &[],

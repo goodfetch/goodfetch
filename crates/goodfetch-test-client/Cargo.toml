@@ -13,6 +13,7 @@ publish = false
 [dependencies]
 goodfetch-protocol.workspace = true
 goodfetch-test-support.workspace = true
+rusqlite.workspace = true
 serde_json.workspace = true
 goodfetch-workspace-hack.workspace = true
 

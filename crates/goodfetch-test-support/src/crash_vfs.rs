@@ -9,12 +9,16 @@
 //! restarted process's would. It also injects I/O errors and a full disk at
 //! chosen operations.
 //!
-//! Files live in memory under the path SQLite opens them with, so a test
-//! touches no real file and behaves alike on every OS. Creating and deleting
-//! a file take effect at once and survive any crash. The locks and shared
-//! memory serve several connections of one process, so WAL databases work.
-//! The VFS claims no device characteristic: SQLite then expects any sector
-//! to tear and writes to land out of order.
+//! Files live in memory under the path SQLite or direct file helpers open them
+//! with, so a test touches no real file and behaves alike on every OS. Each
+//! parent directory tracks its own unsynced `create`, `rename`, and `unlink`
+//! mutations until synced (by [`CrashVfs::sync_dir`] or by SQLite's first
+//! `xSync` of a newly created file, matching `os_unix.c`'s `UNIXFILE_DIRSYNC`):
+//! a process crash keeps unsynced directory mutations, while a power cut drops
+//! or reverts them from the seed. The locks and shared memory serve several
+//! connections of one process, so WAL databases work. The VFS claims no device
+//! characteristic: SQLite then expects any sector to tear and writes to land
+//! out of order.
 #![expect(
     clippy::disallowed_types,
     reason = "SQLite calls a VFS from any connection's thread: one Mutex guards the whole \
@@ -25,20 +29,26 @@
     reason = "test-only support fixture: a panicking test leaves in-memory VFS state inspectable for cleanup"
 )]
 
+mod dir;
+mod sqlite;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fmt;
-use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chacha20::ChaCha20Rng;
 use chacha20::rand_core::Rng as _;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
-use sqlite_plugin::flags::{AccessFlags, CreateMode, LockLevel, OpenMode, OpenOpts, ShmLockMode};
+use sqlite_plugin::flags::LockLevel;
 use sqlite_plugin::vars;
-use sqlite_plugin::vfs::{RegisterOpts, Vfs, VfsHandle, VfsResult, register_static};
+use sqlite_plugin::vfs::{RegisterOpts, VfsResult, register_static};
 
 use crate::seeded;
+use dir::{DirChange, Directory, InodeId, draw_landed_dir, join_path, normalize_dir, split_parent};
+use sqlite::{SharedMemory, SqliteVfs};
+
+pub use dir::{CrashedDirectory, LandedDir};
 
 /// A crash VFS registered under its name. Clones share one in-memory disk.
 #[derive(Clone)]
@@ -112,36 +122,80 @@ impl CrashVfs {
     /// are not. One workload runs the same operations in the same order
     /// each time, so an index found once names the same operation again.
     pub fn operations(&self) -> u64 {
-        lock(&self.disk).operations
+        lock(&self.disk).operation_count()
     }
 
     /// How many syncs the VFS has run, as a counted benchmark reads them
     /// (ADR 0140).
     pub fn syncs(&self) -> u64 {
-        lock(&self.disk).syncs
+        lock(&self.disk).sync_count()
     }
 
     /// Injects `fault` at the I/O operation numbered `index`, from 0 at
     /// registration (see [`CrashVfs::operations`]). A later call for the
     /// same index replaces the fault.
     pub fn fail_at(&self, index: u64, fault: IoFault) {
-        lock(&self.disk).faults.insert(index, fault);
+        lock(&self.disk).fail_at(index, fault);
     }
 
     /// Frees the disk an [`IoFault::Full`] filled, as a person freeing space
     /// does: writes that grow a file succeed again.
     pub fn free_space(&self) {
-        lock(&self.disk).full = false;
+        lock(&self.disk).free_space();
     }
 
     /// Crashes the instance: every file the code under test opened before
     /// now fails each I/O, and a database opened afterwards (the next
     /// process, as [`after_crash`] opens it) sees what the crash left on the
-    /// disk. A process crash keeps every unsynced write; a power cut drops,
-    /// tears or reorders each file's unsynced writes as the seed chooses,
-    /// and always loses at least one of them. Returns what landed.
+    /// disk. A process crash keeps every unsynced write and directory entry
+    /// mutation; a power cut drops, tears or reorders each file's unsynced
+    /// writes and drops or reverts each directory's unsynced `create`,
+    /// `rename`, and `unlink` mutations as the seed chooses, always losing at
+    /// least one of them. Returns what landed.
     pub fn crash(&self, kind: CrashKind) -> Crash {
         lock(&self.disk).crash(kind)
+    }
+
+    /// Creates or overwrites `path` with `bytes`. A newly created file records
+    /// an unsynced `create` in its parent directory, and `bytes` remain
+    /// unsynced until [`CrashVfs::sync_file`] is called.
+    pub fn write_file(&self, path: &str, bytes: &[u8]) {
+        lock(&self.disk).write_file(path, bytes);
+    }
+
+    /// Syncs the file data of `path` without syncing its parent directory.
+    /// Returns `false` if `path` does not exist.
+    pub fn sync_file(&self, path: &str) -> bool {
+        lock(&self.disk).sync_file(path)
+    }
+
+    /// Renames `from` to `to`, recording an unsynced `rename` in the shared
+    /// parent directory (or an unsynced `unlink` and `create` across different
+    /// parent directories). Returns `false` if `from` does not exist.
+    pub fn rename_file(&self, from: &str, to: &str) -> bool {
+        lock(&self.disk).rename_file(from, to)
+    }
+
+    /// Unlinks `path`, recording an unsynced `unlink` in its parent directory.
+    /// Returns `false` if `path` does not exist.
+    pub fn unlink_file(&self, path: &str) -> bool {
+        lock(&self.disk).unlink_file(path)
+    }
+
+    /// Syncs parent directory `dir`, making all pending `create`, `rename`,
+    /// and `unlink` mutations in `dir` durable across a power cut.
+    pub fn sync_dir(&self, dir: &str) {
+        lock(&self.disk).sync_dir(dir);
+    }
+
+    /// Whether a file currently exists at `path`.
+    pub fn exists(&self, path: &str) -> bool {
+        lock(&self.disk).lookup_inode(path).is_some()
+    }
+
+    /// The current bytes of `path`, if it exists.
+    pub fn read_file(&self, path: &str) -> Option<Vec<u8>> {
+        lock(&self.disk).read_file(path)
     }
 }
 
@@ -168,13 +222,16 @@ pub enum CrashKind {
 }
 
 /// What a crash left: for each file with unsynced changes (writes and
-/// truncations), in path order, which of them landed.
+/// truncations) and each parent directory with unsynced mutations (`create`,
+/// `rename`, `unlink`), in path order, which of them landed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Crash {
     /// The kind of crash.
     pub kind: CrashKind,
     /// The files that had unsynced changes.
     pub files: Vec<CrashedFile>,
+    /// The parent directories that had unsynced entry mutations.
+    pub directories: Vec<CrashedDirectory>,
 }
 
 /// One file's unsynced changes at a crash.
@@ -316,8 +373,18 @@ const SHM_LOCKS: usize = 8;
 
 /// The in-memory disk behind one registered VFS.
 struct Disk {
-    /// Every file, by the path SQLite opened it with.
-    files: BTreeMap<String, File>,
+    /// File bytes by inode, independent of directory entry names.
+    inodes: BTreeMap<InodeId, File>,
+    /// Per-parent-directory durable and live entries plus unsynced journals.
+    directories: BTreeMap<String, Directory>,
+    /// Newly created inodes whose parent directory has not yet been synced
+    /// (models SQLite `os_unix.c`'s `UNIXFILE_DIRSYNC`).
+    pending_dir_sync: BTreeSet<InodeId>,
+    /// Reference counts of live SQLite handles per inode so garbage collection
+    /// keeps unlinked-while-open inodes alive until closed.
+    open_inodes: BTreeMap<InodeId, usize>,
+    /// Next inode identifier to allocate.
+    next_inode: u64,
     /// The files deleted when closed, which a crash deletes too.
     temporary: BTreeSet<String>,
     /// The lock each open handle holds on each file.
@@ -345,10 +412,15 @@ struct Disk {
 /// File names and sizes, never their bytes or the shared memory's.
 impl fmt::Debug for Disk {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let sizes: BTreeMap<&str, usize> = self
-            .files
+        let sizes: BTreeMap<String, usize> = self
+            .directories
             .iter()
-            .map(|(path, file)| (path.as_str(), file.current.len()))
+            .flat_map(|(dir, directory)| {
+                directory.current.iter().filter_map(|(name, inode)| {
+                    let size = self.inodes.get(inode)?.current.len();
+                    Some((join_path(dir, name), size))
+                })
+            })
             .collect();
         formatter
             .debug_struct("Disk")
@@ -362,7 +434,11 @@ impl fmt::Debug for Disk {
 impl Disk {
     fn new(seed: u64) -> Self {
         Self {
-            files: BTreeMap::new(),
+            inodes: BTreeMap::new(),
+            directories: BTreeMap::new(),
+            pending_dir_sync: BTreeSet::new(),
+            open_inodes: BTreeMap::new(),
+            next_inode: 0,
             temporary: BTreeSet::new(),
             locks: BTreeMap::new(),
             shared_memory: BTreeMap::new(),
@@ -375,6 +451,167 @@ impl Disk {
             faults: BTreeMap::new(),
             full: false,
         }
+    }
+
+    fn operation_count(&self) -> u64 {
+        self.operations
+    }
+
+    fn sync_count(&self) -> u64 {
+        self.syncs
+    }
+
+    fn fail_at(&mut self, index: u64, fault: IoFault) {
+        self.faults.insert(index, fault);
+    }
+
+    fn free_space(&mut self) {
+        self.full = false;
+    }
+
+    fn sync_dir(&mut self, dir: &str) {
+        self.syncs += 1;
+        self.sync_dir_inner(dir);
+    }
+
+    fn read_file(&self, path: &str) -> Option<Vec<u8>> {
+        let inode = self.lookup_inode(path)?;
+        self.inodes.get(&inode).map(|file| file.current.clone())
+    }
+
+    fn alloc_inode(&mut self) -> InodeId {
+        let id = InodeId(self.next_inode);
+        self.next_inode += 1;
+        self.inodes.insert(id, File::default());
+        id
+    }
+
+    fn lookup_inode(&self, path: &str) -> Option<InodeId> {
+        let (dir, name) = split_parent(path);
+        self.directories.get(&dir)?.current.get(&name).copied()
+    }
+
+    fn write_file(&mut self, path: &str, bytes: &[u8]) {
+        let inode = if let Some(inode) = self.lookup_inode(path) {
+            inode
+        } else {
+            let inode = self.alloc_inode();
+            let (dir, name) = split_parent(path);
+            let directory = self.directories.entry(dir).or_default();
+            directory.current.insert(name.clone(), inode);
+            directory.unsynced.push(DirChange::Create { name, inode });
+            self.pending_dir_sync.insert(inode);
+            inode
+        };
+        let file = self
+            .inodes
+            .get_mut(&inode)
+            .expect("invariant: directory entry references an allocated inode");
+        if !file.current.is_empty() {
+            let truncate = Change::Truncate { size: 0 };
+            truncate.apply(&mut file.current);
+            file.unsynced.push(truncate);
+        }
+        if !bytes.is_empty() {
+            let write = Change::Write {
+                offset: 0,
+                data: bytes.to_vec(),
+            };
+            write.apply(&mut file.current);
+            file.unsynced.push(write);
+        }
+    }
+
+    fn sync_file(&mut self, path: &str) -> bool {
+        let Some(inode) = self.lookup_inode(path) else {
+            return false;
+        };
+        let Some(file) = self.inodes.get_mut(&inode) else {
+            return false;
+        };
+        file.durable.clone_from(&file.current);
+        file.unsynced.clear();
+        self.syncs += 1;
+        true
+    }
+
+    fn rename_file(&mut self, from: &str, to: &str) -> bool {
+        let (from_dir, from_name) = split_parent(from);
+        let (to_dir, to_name) = split_parent(to);
+        let Some(inode) = self
+            .directories
+            .get(&from_dir)
+            .and_then(|directory| directory.current.get(&from_name).copied())
+        else {
+            return false;
+        };
+        if from_dir == to_dir {
+            if from_name == to_name {
+                return true;
+            }
+            let directory = self.directories.entry(from_dir).or_default();
+            directory.current.remove(&from_name);
+            directory.current.insert(to_name.clone(), inode);
+            directory.unsynced.push(DirChange::Rename {
+                from: from_name,
+                to: to_name,
+            });
+        } else {
+            let source = self.directories.entry(from_dir).or_default();
+            source.current.remove(&from_name);
+            source.unsynced.push(DirChange::Unlink { name: from_name });
+            let destination = self.directories.entry(to_dir).or_default();
+            destination.current.insert(to_name.clone(), inode);
+            destination.unsynced.push(DirChange::Create {
+                name: to_name,
+                inode,
+            });
+        }
+        true
+    }
+
+    fn unlink_file(&mut self, path: &str) -> bool {
+        let (dir, name) = split_parent(path);
+        let is_temporary = self.temporary.remove(path);
+        let Some(directory) = self.directories.get_mut(&dir) else {
+            return false;
+        };
+        if directory.current.remove(&name).is_none() {
+            return false;
+        }
+        if is_temporary {
+            directory.durable.remove(&name);
+        } else {
+            directory.unsynced.push(DirChange::Unlink { name });
+        }
+        self.garbage_collect_inodes();
+        true
+    }
+
+    fn sync_dir_inner(&mut self, dir: &str) {
+        let normalized = normalize_dir(dir);
+        if let Some(directory) = self.directories.get_mut(&normalized) {
+            directory.sync();
+            for inode in directory.current.values() {
+                self.pending_dir_sync.remove(inode);
+            }
+        }
+        self.garbage_collect_inodes();
+    }
+
+    fn garbage_collect_inodes(&mut self) {
+        let mut live: BTreeSet<InodeId> = self.open_inodes.keys().copied().collect();
+        for directory in self.directories.values() {
+            live.extend(directory.current.values().copied());
+            live.extend(directory.durable.values().copied());
+            for change in &directory.unsynced {
+                if let DirChange::Create { inode, .. } = change {
+                    live.insert(*inode);
+                }
+            }
+        }
+        self.inodes.retain(|inode, _| live.contains(inode));
+        self.pending_dir_sync.retain(|inode| live.contains(inode));
     }
 
     /// Counts one I/O operation and injects its fault: an
@@ -393,12 +630,12 @@ impl Disk {
         }
     }
 
-    /// Fails with `SQLITE_FULL` when the disk is full and `path` would
+    /// Fails with `SQLITE_FULL` when the disk is full and `inode` would
     /// grow to `size` bytes.
-    fn refuse_growth(&self, path: &str, size: usize) -> VfsResult<()> {
+    fn refuse_growth(&self, inode: InodeId, size: usize) -> VfsResult<()> {
         let grows = self
-            .files
-            .get(path)
+            .inodes
+            .get(&inode)
             .is_some_and(|file| size > file.current.len());
         if self.full && grows {
             Err(vars::SQLITE_FULL)
@@ -408,8 +645,41 @@ impl Disk {
     }
 
     fn crash(&mut self, kind: CrashKind) -> Crash {
+        // Land unsynced file bytes in deterministic path order before resolving
+        // directory mutations, so existing file seeds remain deterministic.
+        // Include inodes referenced only in `directory.unsynced` (`DirChange::Create`)
+        // so a resurrected file never survives a power cut with unlanded writes.
+        let mut path_for_inode: BTreeMap<InodeId, String> = BTreeMap::new();
+        for (dir, directory) in &self.directories {
+            for (name, inode) in &directory.current {
+                path_for_inode
+                    .entry(*inode)
+                    .or_insert_with(|| join_path(dir, name));
+            }
+            for (name, inode) in &directory.durable {
+                path_for_inode
+                    .entry(*inode)
+                    .or_insert_with(|| join_path(dir, name));
+            }
+            for change in &directory.unsynced {
+                if let DirChange::Create { name, inode } = change {
+                    path_for_inode
+                        .entry(*inode)
+                        .or_insert_with(|| join_path(dir, name));
+                }
+            }
+        }
+        let mut ordered_inodes: Vec<(String, InodeId)> = path_for_inode
+            .into_iter()
+            .map(|(inode, path)| (path, inode))
+            .collect();
+        ordered_inodes.sort();
+
         let mut files = Vec::new();
-        for (path, file) in &mut self.files {
+        for (path, inode) in ordered_inodes {
+            let Some(file) = self.inodes.get_mut(&inode) else {
+                continue;
+            };
             if file.unsynced.is_empty() {
                 continue;
             }
@@ -419,18 +689,48 @@ impl Disk {
             };
             file.land(&landed);
             files.push(CrashedFile {
-                path: path.clone(),
+                path,
                 unsynced: file.unsynced.len(),
                 landed,
             });
             file.unsynced.clear();
         }
+
+        let mut directories = Vec::new();
+        for (dir_path, directory) in &mut self.directories {
+            if directory.unsynced.is_empty() {
+                continue;
+            }
+            let unsynced = directory.unsynced.len();
+            let landed = match kind {
+                CrashKind::Process => LandedDir::All,
+                CrashKind::PowerCut => draw_landed_dir(&mut self.stream, unsynced),
+            };
+            directory.land(&landed);
+            directories.push(CrashedDirectory {
+                path: dir_path.clone(),
+                unsynced,
+                landed,
+            });
+        }
+
         for path in std::mem::take(&mut self.temporary) {
-            self.files.remove(&path);
+            let (dir, name) = split_parent(&path);
+            if let Some(directory) = self.directories.get_mut(&dir) {
+                directory.current.remove(&name);
+                directory.durable.remove(&name);
+            }
         }
         self.locks.clear();
+        self.open_inodes.clear();
+        self.pending_dir_sync.clear();
+        self.garbage_collect_inodes();
         self.instance += 1;
-        Crash { kind, files }
+        Crash {
+            kind,
+            files,
+            directories,
+        }
     }
 }
 
@@ -523,400 +823,6 @@ fn write_at(bytes: &mut Vec<u8>, offset: usize, data: &[u8]) {
         bytes.resize(end, 0);
     }
     bytes[offset..end].copy_from_slice(data);
-}
-
-/// A database's shared memory: its regions and its lock slots.
-#[derive(Debug, Default)]
-struct SharedMemory {
-    regions: Vec<Region>,
-    shared: [BTreeSet<u64>; SHM_LOCKS],
-    exclusive: [Option<u64>; SHM_LOCKS],
-    mapped_by: BTreeSet<u64>,
-}
-
-/// One region of shared memory. SQLite reads and writes it through the
-/// address it was given, so the memory is never borrowed again from Rust
-/// once that address is taken, `Debug` included.
-struct Region {
-    _memory: Vec<u8>,
-    address: usize,
-    size: usize,
-}
-
-/// Its address and size, never its bytes.
-impl fmt::Debug for Region {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Region")
-            .field("address", &format_args!("{:#x}", self.address))
-            .field("size", &self.size)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Region {
-    fn new(size: usize) -> Self {
-        let mut memory = vec![0_u8; size];
-        let address = memory.as_mut_ptr().expose_provenance();
-        Self {
-            _memory: memory,
-            address,
-            size,
-        }
-    }
-
-    fn pointer(&self) -> Option<NonNull<u8>> {
-        NonNull::new(std::ptr::with_exposed_provenance_mut(self.address))
-    }
-}
-
-/// An open file, as SQLite holds it.
-#[derive(Debug)]
-struct Handle {
-    id: u64,
-    /// The instance that opened it.
-    instance: u64,
-    path: String,
-    readonly: bool,
-    delete_on_close: bool,
-}
-
-impl Handle {
-    /// The key of the shared memory this handle maps.
-    fn memory_key(&self) -> (u64, String) {
-        (self.instance, self.path.clone())
-    }
-}
-
-impl VfsHandle for Handle {
-    fn readonly(&self) -> bool {
-        self.readonly
-    }
-
-    fn in_memory(&self) -> bool {
-        false
-    }
-}
-
-/// The VFS SQLite calls; it shares its disk with the [`CrashVfs`].
-struct SqliteVfs {
-    disk: Arc<Mutex<Disk>>,
-}
-
-impl Disk {
-    /// Fails with `code` when `handle` belongs to a crashed instance, whose
-    /// every I/O fails.
-    fn refuse_crashed(&self, handle: &Handle, code: i32) -> VfsResult<()> {
-        if handle.instance == self.instance {
-            Ok(())
-        } else {
-            Err(code)
-        }
-    }
-
-    fn file(&mut self, path: &str) -> VfsResult<&mut File> {
-        self.files.get_mut(path).ok_or(vars::SQLITE_IOERR)
-    }
-
-    fn other_locks<'a>(&'a self, handle: &'a Handle) -> impl Iterator<Item = LockLevel> + 'a {
-        self.locks
-            .get(&handle.path)
-            .into_iter()
-            .flatten()
-            .filter(move |(id, _)| **id != handle.id)
-            .map(|(_, level)| *level)
-    }
-
-    fn set_lock(&mut self, handle: &Handle, level: LockLevel) {
-        let locks = self.locks.entry(handle.path.clone()).or_default();
-        if level == LockLevel::Unlocked {
-            locks.remove(&handle.id);
-        } else {
-            locks.insert(handle.id, level);
-        }
-    }
-
-    fn lock_of(&self, handle: &Handle) -> LockLevel {
-        self.locks
-            .get(&handle.path)
-            .and_then(|locks| locks.get(&handle.id))
-            .copied()
-            .unwrap_or(LockLevel::Unlocked)
-    }
-}
-
-impl Vfs for SqliteVfs {
-    type Handle = Handle;
-
-    fn open(&self, path: Option<&str>, opts: OpenOpts) -> VfsResult<Self::Handle> {
-        let mut disk = lock(&self.disk);
-        disk.operate(vars::SQLITE_CANTOPEN)?;
-        let id = disk.next_id;
-        disk.next_id += 1;
-        let path = path.map_or_else(|| format!("temporary-{id}"), str::to_owned);
-        let mode = opts.mode();
-        let exists = disk.files.contains_key(&path);
-        match mode {
-            OpenMode::ReadOnly
-            | OpenMode::ReadWrite {
-                create: CreateMode::None,
-            } if !exists => {
-                return Err(vars::SQLITE_CANTOPEN);
-            }
-            OpenMode::ReadWrite {
-                create: CreateMode::MustCreate,
-            } if exists => return Err(vars::SQLITE_CANTOPEN),
-            _ => {}
-        }
-        disk.files.entry(path.clone()).or_default();
-        if opts.delete_on_close() {
-            disk.temporary.insert(path.clone());
-        }
-        Ok(Handle {
-            id,
-            instance: disk.instance,
-            path,
-            readonly: mode.is_readonly(),
-            delete_on_close: opts.delete_on_close(),
-        })
-    }
-
-    fn delete(&self, path: &str) -> VfsResult<()> {
-        let mut disk = lock(&self.disk);
-        disk.operate(vars::SQLITE_IOERR_DELETE)?;
-        disk.files
-            .remove(path)
-            .map(|_| ())
-            .ok_or(vars::SQLITE_IOERR_DELETE_NOENT)
-    }
-
-    fn access(&self, path: &str, _flags: AccessFlags) -> VfsResult<bool> {
-        let mut disk = lock(&self.disk);
-        disk.operate(vars::SQLITE_IOERR_ACCESS)?;
-        Ok(disk.files.contains_key(path))
-    }
-
-    fn file_size(&self, handle: &mut Self::Handle) -> VfsResult<usize> {
-        let mut disk = lock(&self.disk);
-        disk.refuse_crashed(handle, vars::SQLITE_IOERR_FSTAT)?;
-        disk.operate(vars::SQLITE_IOERR_FSTAT)?;
-        Ok(disk.file(&handle.path)?.current.len())
-    }
-
-    fn truncate(&self, handle: &mut Self::Handle, size: usize) -> VfsResult<()> {
-        let mut disk = lock(&self.disk);
-        disk.refuse_crashed(handle, vars::SQLITE_IOERR_TRUNCATE)?;
-        disk.operate(vars::SQLITE_IOERR_TRUNCATE)?;
-        disk.refuse_growth(&handle.path, size)?;
-        let file = disk.file(&handle.path)?;
-        let change = Change::Truncate { size };
-        change.apply(&mut file.current);
-        file.unsynced.push(change);
-        Ok(())
-    }
-
-    fn write(&self, handle: &mut Self::Handle, offset: usize, data: &[u8]) -> VfsResult<usize> {
-        let mut disk = lock(&self.disk);
-        disk.refuse_crashed(handle, vars::SQLITE_IOERR_WRITE)?;
-        disk.operate(vars::SQLITE_IOERR_WRITE)?;
-        disk.refuse_growth(&handle.path, offset + data.len())?;
-        let file = disk.file(&handle.path)?;
-        let change = Change::Write {
-            offset,
-            data: data.to_vec(),
-        };
-        change.apply(&mut file.current);
-        file.unsynced.push(change);
-        Ok(data.len())
-    }
-
-    fn read(&self, handle: &mut Self::Handle, offset: usize, data: &mut [u8]) -> VfsResult<usize> {
-        let mut disk = lock(&self.disk);
-        disk.refuse_crashed(handle, vars::SQLITE_IOERR_READ)?;
-        disk.operate(vars::SQLITE_IOERR_READ)?;
-        let current = &disk.file(&handle.path)?.current;
-        let available = current.get(offset..).unwrap_or_default();
-        let count = available.len().min(data.len());
-        data[..count].copy_from_slice(&available[..count]);
-        Ok(count)
-    }
-
-    fn sync(&self, handle: &mut Self::Handle) -> VfsResult<()> {
-        let mut disk = lock(&self.disk);
-        disk.refuse_crashed(handle, vars::SQLITE_IOERR_FSYNC)?;
-        disk.operate(vars::SQLITE_IOERR_FSYNC)?;
-        disk.syncs += 1;
-        let file = disk.file(&handle.path)?;
-        file.durable.clone_from(&file.current);
-        file.unsynced.clear();
-        Ok(())
-    }
-
-    fn lock(&self, handle: &mut Self::Handle, level: LockLevel) -> VfsResult<()> {
-        let mut disk = lock(&self.disk);
-        disk.refuse_crashed(handle, vars::SQLITE_IOERR_LOCK)?;
-        if disk.lock_of(handle) >= level {
-            return Ok(());
-        }
-        let strongest_other = disk.other_locks(handle).max();
-        let busy = match level {
-            LockLevel::Unlocked => false,
-            LockLevel::Shared => strongest_other >= Some(LockLevel::Pending),
-            LockLevel::Reserved => strongest_other >= Some(LockLevel::Reserved),
-            LockLevel::Pending | LockLevel::Exclusive => {
-                if strongest_other >= Some(LockLevel::Pending) {
-                    return Err(vars::SQLITE_BUSY);
-                }
-                // A writer waiting for readers holds PENDING, so no new
-                // reader starts.
-                disk.set_lock(handle, LockLevel::Pending);
-                level == LockLevel::Exclusive && strongest_other >= Some(LockLevel::Shared)
-            }
-        };
-        if busy {
-            return Err(vars::SQLITE_BUSY);
-        }
-        disk.set_lock(handle, level);
-        Ok(())
-    }
-
-    fn unlock(&self, handle: &mut Self::Handle, level: LockLevel) -> VfsResult<()> {
-        let mut disk = lock(&self.disk);
-        disk.refuse_crashed(handle, vars::SQLITE_IOERR_UNLOCK)?;
-        if disk.lock_of(handle) > level {
-            disk.set_lock(handle, level);
-        }
-        Ok(())
-    }
-
-    fn check_reserved_lock(&self, handle: &mut Self::Handle) -> VfsResult<bool> {
-        let disk = lock(&self.disk);
-        disk.refuse_crashed(handle, vars::SQLITE_IOERR_CHECKRESERVEDLOCK)?;
-        Ok(disk
-            .locks
-            .get(&handle.path)
-            .into_iter()
-            .flatten()
-            .any(|(_, level)| *level >= LockLevel::Reserved))
-    }
-
-    fn close(&self, handle: Self::Handle) -> VfsResult<()> {
-        let mut disk = lock(&self.disk);
-        disk.set_lock(&handle, LockLevel::Unlocked);
-        // A crashed instance's temporary files went with the crash.
-        if handle.delete_on_close && handle.instance == disk.instance {
-            disk.files.remove(&handle.path);
-            disk.temporary.remove(&handle.path);
-        }
-        Ok(())
-    }
-
-    fn device_characteristics(&self, _handle: &mut Self::Handle) -> VfsResult<i32> {
-        // None: a sector may be torn, and writes may land out of order.
-        Ok(0)
-    }
-
-    fn shm_map(
-        &self,
-        handle: &mut Self::Handle,
-        region_idx: usize,
-        region_size: usize,
-        extend: bool,
-    ) -> VfsResult<Option<NonNull<u8>>> {
-        let mut disk = lock(&self.disk);
-        disk.refuse_crashed(handle, vars::SQLITE_IOERR_SHMMAP)?;
-        let memory = disk.shared_memory.entry(handle.memory_key()).or_default();
-        if memory.regions.len() <= region_idx {
-            if !extend {
-                return Ok(None);
-            }
-            memory
-                .regions
-                .resize_with(region_idx + 1, || Region::new(region_size));
-        }
-        memory.mapped_by.insert(handle.id);
-        Ok(memory.regions[region_idx].pointer())
-    }
-
-    fn shm_lock(
-        &self,
-        handle: &mut Self::Handle,
-        offset: u32,
-        count: u32,
-        mode: ShmLockMode,
-    ) -> VfsResult<()> {
-        let mut disk = lock(&self.disk);
-        disk.refuse_crashed(handle, vars::SQLITE_IOERR_SHMLOCK)?;
-        let memory = disk
-            .shared_memory
-            .get_mut(&handle.memory_key())
-            .ok_or(vars::SQLITE_IOERR_SHMLOCK)?;
-        let start = usize::try_from(offset).map_err(|_| vars::SQLITE_IOERR_SHMLOCK)?;
-        let end = start + usize::try_from(count).map_err(|_| vars::SQLITE_IOERR_SHMLOCK)?;
-        let slots = start..end.min(SHM_LOCKS);
-        let id = handle.id;
-        match mode {
-            ShmLockMode::LockShared => {
-                if slots
-                    .clone()
-                    .any(|slot| memory.exclusive[slot].is_some_and(|owner| owner != id))
-                {
-                    return Err(vars::SQLITE_BUSY);
-                }
-                for slot in slots {
-                    memory.shared[slot].insert(id);
-                }
-            }
-            ShmLockMode::LockExclusive => {
-                if slots.clone().any(|slot| {
-                    memory.exclusive[slot].is_some_and(|owner| owner != id)
-                        || memory.shared[slot].iter().any(|owner| *owner != id)
-                }) {
-                    return Err(vars::SQLITE_BUSY);
-                }
-                for slot in slots {
-                    memory.exclusive[slot] = Some(id);
-                }
-            }
-            ShmLockMode::UnlockShared => {
-                for slot in slots {
-                    memory.shared[slot].remove(&id);
-                }
-            }
-            ShmLockMode::UnlockExclusive => {
-                for slot in slots {
-                    if memory.exclusive[slot] == Some(id) {
-                        memory.exclusive[slot] = None;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn shm_barrier(&self, _handle: &mut Self::Handle) {
-        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-    }
-
-    fn shm_unmap(&self, handle: &mut Self::Handle, _delete: bool) -> VfsResult<()> {
-        // The memory goes with its last mapper, never before: another
-        // connection may still read it through its address.
-        let mut disk = lock(&self.disk);
-        let Some(memory) = disk.shared_memory.get_mut(&handle.memory_key()) else {
-            return Ok(());
-        };
-        memory.mapped_by.remove(&handle.id);
-        for slot in 0..SHM_LOCKS {
-            memory.shared[slot].remove(&handle.id);
-            if memory.exclusive[slot] == Some(handle.id) {
-                memory.exclusive[slot] = None;
-            }
-        }
-        if memory.mapped_by.is_empty() {
-            disk.shared_memory.remove(&handle.memory_key());
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]

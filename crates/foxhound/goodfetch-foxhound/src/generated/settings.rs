@@ -286,6 +286,108 @@ pub mod crawl {
         }
     }
 
+    /// The `crawl.analysis.*` settings.
+    pub mod analysis {
+
+        /// What `crawl.analysis.max_pending_bytes` counts. `waiting` counts complete pages until their analysis and handler finish. `all_bodies` also counts every body from the moment the Run commits to fetching it, at `network.max_body_size` until its real size is known: the bodies kept then never pass the budget, at most budget ÷ `network.max_body_size` requests download at once, a hedge's second copy is sent only when the budget has room for it, and a rendered page's document obeys `network.max_body_size` too. A body a browser hands over is judged once the engine has it and is not counted before, whereas the engine's own HTTP client reads piece by piece and stops at the limit. `all_bodies` with a per-body limit larger than the budget, or with no budget, is refused when the crawl starts.
+        ///
+        /// `crawl.analysis.budget_scope`.
+        pub const BUDGET_SCOPE: crate::settings::Setting<BudgetScope> =
+            crate::settings::Setting::new(
+                "crawl.analysis.budget_scope",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
+
+        /// The most bytes of fetched pages this Run lets wait for analysis. Past it, the Run starts no new request until analysis catches up. Under `waiting`, requests already started still finish, so the bytes held can pass it by their bodies, each at most `network.max_body_size`, and one request always goes through when nothing waits. It counts the bytes of bodies only: not what analysis builds from them, nor bytes still in the network stack or inside a browser; the Resource governor measures the engine's memory. Unset bounds waiting pages only by the handler slots.
+        ///
+        /// `crawl.analysis.max_pending_bytes`. `None` clears it.
+        pub const MAX_PENDING_BYTES: crate::settings::Setting<Option<u64>> =
+            crate::settings::Setting::new(
+                "crawl.analysis.max_pending_bytes",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
+
+        /// A word a setting of this module takes, as the catalog spells it.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum BudgetScope {
+            /// `waiting`.
+            Waiting,
+            /// `all_bodies`.
+            AllBodies,
+        }
+
+        impl ::goodfetch_protocol::catalog::SettingWord for BudgetScope {
+            fn word(&self) -> &'static str {
+                match self {
+                    Self::Waiting => "waiting",
+                    Self::AllBodies => "all_bodies",
+                }
+            }
+        }
+    }
+
+    /// The `crawl.browser.*` settings.
+    pub mod browser {
+
+        /// Whether a crawl releases a healthy browser page back to its Session as a Spare page so the Session's next request navigates it instead of opening a new page target: on by default (ADR 0143). Off opens and closes one page target per request.
+        ///
+        /// `crawl.browser.page_reuse`.
+        pub const PAGE_REUSE: crate::settings::Setting<bool> = crate::settings::Setting::new(
+            "crawl.browser.page_reuse",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+
+        /// What a Spare page holds while it waits for its Session's next request (ADR 0143). `live`, the default, keeps the last document loaded and closes the page if that document starts a main-frame navigation on its own; `blank` navigates it to `about:blank` at release.
+        ///
+        /// `crawl.browser.spare_page`.
+        pub const SPARE_PAGE: crate::settings::Setting<SparePage> = crate::settings::Setting::new(
+            "crawl.browser.spare_page",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+
+        /// How long a Spare page waits with no request before closing: 30 s by default (ADR 0143). Unset (`null`), it stays open until its Session retires, its browser is recycled, or the Resource governor closes it.
+        ///
+        /// `crawl.browser.spare_page_idle`. `None` clears it.
+        pub const SPARE_PAGE_IDLE: crate::settings::Setting<Option<::std::time::Duration>> =
+            crate::settings::Setting::new(
+                "crawl.browser.spare_page_idle",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
+
+        /// A word a setting of this module takes, as the catalog spells it.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum SparePage {
+            /// `live`.
+            Live,
+            /// `blank`.
+            Blank,
+        }
+
+        impl ::goodfetch_protocol::catalog::SettingWord for SparePage {
+            fn word(&self) -> &'static str {
+                match self {
+                    Self::Live => "live",
+                    Self::Blank => "blank",
+                }
+            }
+        }
+    }
+
     /// The `crawl.continuous.*` settings.
     pub mod continuous {
 
@@ -717,7 +819,7 @@ pub mod crawl {
 /// The `dataset.*` settings.
 pub mod dataset {
 
-    /// Whether the crawl keeps Records (ADR 0103): each Record a handler answers or pushes, or a code-free crawl reads from a page, checked against its Dataset's schema and committed with its attempt. On by default. Off, for a crawl that only fetches and follows, no Record is validated, encoded or committed, and a code-free crawl reads no format or field for one; a Record named for a Dataset the crawl does not declare is still refused with `dataset_unknown`. Each succeeded request's outcome says `records_off`, `run.records` reads none, and the Run report's warning `records_off` says why; it is recorded in the Audit log and listed in the run's result.
+    /// Whether the crawl keeps Records (ADR 0103): each Record a handler pushes, or a code-free crawl reads from a page, checked against its Dataset's schema and committed with its attempt. On by default. Off, for a crawl that only fetches and follows, no Record is validated, encoded or committed, and a code-free crawl reads no format or field for one; a Record named for a Dataset the crawl does not declare is still refused with `dataset_unknown`. Each succeeded request's outcome says `records_off`, `run.records` reads none, and the Run report's warning `records_off` says why; it is recorded in the Audit log and listed in the run's result.
     ///
     /// `dataset.records`.
     pub const RECORDS: crate::settings::Setting<bool> = crate::settings::Setting::new(

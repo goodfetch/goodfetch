@@ -111,6 +111,8 @@ pub(crate) struct RunPowers {
 pub(crate) struct SessionProxy {
     server: ProxyServer,
     bypass: Option<String>,
+    /// Pre-compiled `proxy.bypass` rules (C5-6), parsed once on open.
+    bypass_rules: bypass::BypassRules,
     username: Option<String>,
     password: Option<SecretString>,
     /// The loopback relay of a SOCKS5 proxy with credentials, and of every
@@ -547,9 +549,12 @@ impl SessionProxy {
         let limits = ProxyLimits::open(settings, run, account)
             .await
             .map_err(|reason| invalid(settings, &POLITENESS_PROXY_CONCURRENCY, reason))?;
+        let bypass = text(&PROXY_BYPASS);
+        let bypass_rules = bypass::BypassRules::parse(bypass.as_deref());
         Ok(Some(Self {
             server,
-            bypass: text(&PROXY_BYPASS),
+            bypass,
+            bypass_rules,
             username,
             password,
             relay,
@@ -642,12 +647,15 @@ impl SessionProxy {
         let limits = ProxyLimits::open(settings, run, account)
             .await
             .map_err(|reason| invalid(settings, &POLITENESS_PROXY_CONCURRENCY, reason))?;
+        let bypass = settings
+            .get::<Option<&str>>(&PROXY_BYPASS)
+            .map(str::to_owned);
+        let bypass_rules = bypass::BypassRules::parse(bypass.as_deref());
         Ok(Self {
             limits,
             server: chosen.server.clone(),
-            bypass: settings
-                .get::<Option<&str>>(&PROXY_BYPASS)
-                .map(str::to_owned),
+            bypass,
+            bypass_rules,
             username: chosen.username.clone(),
             password,
             relay: Some(relay),
@@ -752,12 +760,15 @@ impl SessionProxy {
         let limits = ProxyLimits::open(settings, run, account)
             .await
             .map_err(|reason| invalid(settings, &POLITENESS_PROXY_CONCURRENCY, reason))?;
+        let bypass = settings
+            .get::<Option<&str>>(&PROXY_BYPASS)
+            .map(str::to_owned);
+        let bypass_rules = bypass::BypassRules::parse(bypass.as_deref());
         Ok(Self {
             limits,
             server,
-            bypass: settings
-                .get::<Option<&str>>(&PROXY_BYPASS)
-                .map(str::to_owned),
+            bypass,
+            bypass_rules,
             username: acquired.username,
             password,
             relay: Some(relay),
@@ -988,7 +999,7 @@ impl SessionProxy {
     /// Whether a request to `url` goes around the proxy, as its
     /// `proxy.bypass` says.
     pub(crate) fn bypasses(&self, url: &str) -> bool {
-        bypass::bypassed(self.bypass.as_deref(), url)
+        self.bypass_rules.matches(url)
     }
 
     /// Whether a request to `url` is forwarded directly by an HTTP or HTTPS
@@ -996,9 +1007,10 @@ impl SessionProxy {
     /// sent through a SOCKS proxy): the only case where the proxy itself
     /// can write a `Proxy-Status` member on a response that reaches callers.
     pub(crate) fn forwarded(&self, url: &str) -> bool {
-        url::Url::parse(url).is_ok_and(|url| url.scheme() == "http")
-            && !self.bypasses(url)
-            && !self.server.scheme.is_socks()
+        !self.server.scheme.is_socks()
+            && url::Url::parse(url).is_ok_and(|parsed| {
+                parsed.scheme() == "http" && !self.bypass_rules.matches_url(&parsed)
+            })
     }
 
     /// A response to `url` through the proxy, carrying the `Proxy-Status`
@@ -1010,8 +1022,9 @@ impl SessionProxy {
     /// connection, so a site's own `Proxy-Status` naming the relay is still
     /// the site's, whatever another connection met.
     pub(crate) fn response<'a>(&self, url: &str, proxy_status: Option<&'a str>) -> Answer<'a> {
-        let plain = url::Url::parse(url).is_ok_and(|url| url.scheme() == "http");
-        let proxied = plain && !self.bypasses(url);
+        let proxied = url::Url::parse(url).is_ok_and(|parsed| {
+            parsed.scheme() == "http" && !self.bypass_rules.matches_url(&parsed)
+        });
         let socks = self.server.scheme.is_socks();
         let relays = socks
             && proxy_status.is_some_and(party::relays)

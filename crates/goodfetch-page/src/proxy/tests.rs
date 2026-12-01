@@ -28,6 +28,7 @@ fn proxy(server: &str, bypass: Option<&str>) -> SessionProxy {
     SessionProxy {
         server: ProxyServer::parse(server).unwrap(),
         bypass: bypass.map(str::to_owned),
+        bypass_rules: super::bypass::BypassRules::parse(bypass),
         username: None,
         password: None,
         relay: None,

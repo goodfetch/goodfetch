@@ -42,6 +42,8 @@ mod compiler_cache;
 mod containment;
 #[cfg(unix)]
 mod counts;
+#[cfg(unix)]
+mod cross_compile;
 mod dco;
 mod deny_products;
 mod dependency_direction;
@@ -63,6 +65,8 @@ mod feature_generators;
 mod features;
 mod features_report;
 mod fixture_size;
+#[cfg(unix)]
+mod flake_check;
 mod floor_guard;
 mod fuzz_nightly;
 mod gate;
@@ -165,10 +169,13 @@ mod skew_script;
 mod static_pie;
 mod stress;
 mod sweep_target;
+mod t3_triage;
 mod targets;
 mod telemetry;
 mod test_health;
 mod test_recipe;
+mod test_seams;
+mod test_tiers;
 mod test_tools;
 mod tlc;
 mod watchlist;

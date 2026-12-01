@@ -42,8 +42,8 @@
 //!
 //! **The resolved-address check (ADR 0017):** a URL the egress policy
 //! refuses opens no connection, nor does the address a URL names in place
-//! of a host, in any spelling, which no resolver answers (the driver's
-//! `judged`). Going direct, every address the resolver answers is judged in
+//! of a host, in any spelling, which no resolver answers ([`judged`]).
+//! Going direct, every address the resolver answers is judged in
 //! the connector, on each connection's own lookup, before the connection
 //! tries any of them, so neither a name answering a public and a private
 //! address nor one whose answer turns private between connections reaches
@@ -107,9 +107,7 @@ use rustls::sign::CertifiedKey;
 use secrecy::ExposeSecret as _;
 use url::Url;
 
-use crate::driver::{
-    Body, CallFailure, Hop, Reuse, Sending, Sent, Transport, TransportFailure, judged,
-};
+use crate::driver::{Body, CallFailure, Hop, Reuse, Sending, Sent, Transport, TransportFailure};
 use crate::headers::Headers;
 
 mod connect;
@@ -981,6 +979,65 @@ impl Resolver {
             failure @ (ResolveFailure::NotResolved | ResolveFailure::Family { .. }) => failure,
         })
     }
+
+    /// Judges `url` as a transport connection to it would be judged.
+    /// A name that resolves to no address passes: its fetch then fails
+    /// with `name_not_resolved`.
+    async fn check(&self, url: &Url) -> Result<(), Refused> {
+        judged(url, &self.egress)?;
+        match self.resolved(url).await {
+            Ok(()) | Err(ResolveFailure::NotResolved | ResolveFailure::Family { .. }) => Ok(()),
+            Err(ResolveFailure::Egress(refused)) => Err(refused),
+        }
+    }
+
+    /// The addresses a connection to `url`'s host may use, each judged as
+    /// the transport's own connections are.
+    async fn connectable(&self, url: &Url) -> Result<Vec<IpAddr>, Option<Refused>> {
+        judged(url, &self.egress).map_err(Some)?;
+        match url.host() {
+            Some(url::Host::Ipv4(address)) => Ok(vec![IpAddr::V4(address)]),
+            Some(url::Host::Ipv6(address)) => Ok(vec![IpAddr::V6(address)]),
+            Some(url::Host::Domain(name)) => lookup(
+                (self.dns.clone(), self.route),
+                Some(self.egress.clone()),
+                None,
+                name.to_owned(),
+            )
+            .await
+            .map(|addresses| addresses.iter().map(SocketAddr::ip).collect())
+            .map_err(|failure| match failure {
+                ResolveFailure::Egress(refused) => Some(refused),
+                ResolveFailure::NotResolved | ResolveFailure::Family { .. } => None,
+            }),
+            None => Err(None),
+        }
+    }
+}
+
+/// Judges a hop to `url` under the Session's egress policy `egress` before
+/// anything is sent (ADR 0017): its URL, and the address the URL names in
+/// place of a host, which no resolver answers: a transport connects to it
+/// without a lookup, and a proxy, which would connect to it, is never sent
+/// it.
+///
+/// # Errors
+///
+/// [`Refused`] by the domain policy, or by the address check for an address
+/// a page may not reach.
+pub(crate) fn judged(url: &Url, egress: &Policy) -> Result<(), Refused> {
+    let judged = Gate::Session {
+        policy: egress,
+        kind: RequestKind::Fetch,
+    }
+    .judge(url.as_str())?;
+    let address = match url.host() {
+        Some(url::Host::Ipv4(address)) => IpAddr::V4(address),
+        Some(url::Host::Ipv6(address)) => IpAddr::V6(address),
+        _ => return Ok(()),
+    };
+    let port = url.port_or_known_default().unwrap_or_default();
+    judged.addresses(&[SocketAddr::new(address, port)])
 }
 
 /// The addresses `dns` gives `name` on `route`, the `network.resolve`
@@ -1067,11 +1124,7 @@ impl AddressCheck {
     ///
     /// Dropping the future drops its lookup.
     pub async fn check(&self, url: &Url) -> Result<(), Refused> {
-        judged(url, &self.0.egress)?;
-        match self.0.resolved(url).await {
-            Ok(()) | Err(ResolveFailure::NotResolved | ResolveFailure::Family { .. }) => Ok(()),
-            Err(ResolveFailure::Egress(refused)) => Err(refused),
-        }
+        self.0.check(url).await
     }
 
     /// The addresses a connection to `url`'s host may use, each judged as
@@ -1088,24 +1141,7 @@ impl AddressCheck {
     ///
     /// Dropping the future drops its lookup.
     pub(crate) async fn connectable(&self, url: &Url) -> Result<Vec<IpAddr>, Option<Refused>> {
-        judged(url, &self.0.egress).map_err(Some)?;
-        match url.host() {
-            Some(url::Host::Ipv4(address)) => Ok(vec![IpAddr::V4(address)]),
-            Some(url::Host::Ipv6(address)) => Ok(vec![IpAddr::V6(address)]),
-            Some(url::Host::Domain(name)) => lookup(
-                (self.0.dns.clone(), self.0.route),
-                Some(self.0.egress.clone()),
-                None,
-                name.to_owned(),
-            )
-            .await
-            .map(|addresses| addresses.iter().map(SocketAddr::ip).collect())
-            .map_err(|failure| match failure {
-                ResolveFailure::Egress(refused) => Some(refused),
-                ResolveFailure::NotResolved | ResolveFailure::Family { .. } => None,
-            }),
-            None => Err(None),
-        }
+        self.0.connectable(url).await
     }
 }
 

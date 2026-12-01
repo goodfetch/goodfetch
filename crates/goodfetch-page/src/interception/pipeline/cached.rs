@@ -37,7 +37,7 @@ use goodfetch_engine::mask::Scope;
 use goodfetch_engine::response_cache::{
     CacheRequest, EntryScope, KeptOut, ResponseHead, Source, Stale,
 };
-use goodfetch_engine::response_limits::{Decoding, Limits};
+use goodfetch_engine::response_limits::Decoding;
 use goodfetch_engine::response_recording::not_recorded_error;
 use goodfetch_protocol::page::PageResponse;
 use goodfetch_protocol::page::route::{AbortReason, RouteFetched};
@@ -418,16 +418,18 @@ impl PageContext {
                 };
                 let map = header_map(&headers);
                 let decoded = Bytes::from(decoded);
+                let body_base64 = BASE64.encode(&decoded);
                 let reply = Reply::Fetched(RouteFetched {
                     status,
                     status_text: String::new(),
                     headers: map,
-                    body: BASE64.encode(&decoded),
+                    body: body_base64.clone(),
                 });
                 *stage = Stage::Fetched(Taken::Body {
                     status,
                     headers,
                     body: decoded,
+                    body_base64,
                 });
                 (Ok(reply), None)
             }
@@ -867,7 +869,8 @@ impl PageContext {
             .state
             .blocks
             .markers(head.status)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|marker| contains_ascii_case_insensitive(body, marker.as_bytes()))
             .collect();
         let markup = matched.join("\n");
@@ -918,8 +921,7 @@ impl PageContext {
             .iter()
             .filter(|(name, _)| name == CONTENT_ENCODING)
             .map(|(_, value)| value.as_str());
-        let mut decoding =
-            Decoding::new(url, codings, Limits::of_run(self.run.identity().settings()));
+        let mut decoding = Decoding::new(url, codings, self.response_limits);
         let decoded = decoding.push(body).and_then(|()| decoding.finish());
         let decoded = match decoded {
             Ok(decoded) => decoded,

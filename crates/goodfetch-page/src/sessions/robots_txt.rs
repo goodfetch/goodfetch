@@ -37,6 +37,7 @@ use goodfetch_protocol::site_preferences::{
     SITE_PREFERENCES_PURPOSE, SITE_PREFERENCES_READ_ROBOTS_TXT_FOR_NAVIGATION,
 };
 use serde_json::{Value, json};
+use tokio::sync::watch;
 use url::Url;
 
 use super::{EngineWork, Sessions};
@@ -58,7 +59,7 @@ const _: () = assert!(REDIRECTS as usize == robots_txt::MAX_REDIRECTS);
 #[derive(Clone)]
 pub(crate) struct Reader {
     sessions: Sessions,
-    page_id: PageId,
+    page_id: watch::Receiver<PageId>,
     session: SessionId,
     value: PageValue,
     run: Arc<BrowserRun>,
@@ -84,7 +85,7 @@ impl Reader {
     /// judge (ADR 0087).
     pub(crate) fn of(
         sessions: &Sessions,
-        page_id: &PageId,
+        page_id: watch::Receiver<PageId>,
         session: &SessionId,
         value: &PageValue,
         (run, tasks): (&Arc<BrowserRun>, &RunIdentity),
@@ -103,7 +104,7 @@ impl Reader {
             .into();
         (reads && value.gate().is_none()).then(|| Self {
             sessions: sessions.clone(),
-            page_id: page_id.clone(),
+            page_id,
             session: session.clone(),
             value: value.clone(),
             run: Arc::clone(run),
@@ -136,8 +137,9 @@ impl Reader {
                     .copy_or_fetch(&location, reader.fetch(&steps, &location, limits)),
             )
             .await;
+            let page_id = reader.page_id.borrow().clone();
             let reading = Reading {
-                page_id: &reader.page_id,
+                page_id: &page_id,
                 session: &reader.session,
                 url: &url,
                 location: &location,

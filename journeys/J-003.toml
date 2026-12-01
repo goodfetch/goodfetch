@@ -9,6 +9,7 @@ and it MUST keep a screenshot and a PDF of each page it rendered."""
 area = 6
 product = "foxhound"
 status = "active"
+smoke = true
 covers = ["row:SA-05", "row:CO-15", "row:CO-20", "row:CO-21", "row:SA-09"]
 
 [proving_ground]

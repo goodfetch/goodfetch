@@ -17,7 +17,7 @@ use goodfetch_protocol::page::cdp_session::{
 };
 use goodfetch_protocol::page::session::{SESSION_CLOSE, SessionParams};
 use goodfetch_protocol::page::session_pages::{PAGE_CLOSE, PageCloseParams};
-use goodfetch_protocol::page::{BodyHandle, Locator, PageId, SessionId};
+use goodfetch_protocol::page::{BodyHandle, Locator, PageAttempt, PageId, SessionId};
 use goodfetch_protocol::run::{
     Checkpoint as WireCheckpoint, Lifecycle, RECORDING_SAVE_AS, RUN_ABORT, RecordingSaveAsParams,
     RecordingSaved, RunAbortParams, RunId, RunReport,
@@ -47,6 +47,9 @@ pub(crate) struct Host<Id> {
     /// none for the Run's own handle, whose replies say whether the Run
     /// ended.
     value: Option<Arc<HeldValue>>,
+    /// The crawl attempt bound to a handler's Session/Page handle, attached
+    /// to page-opening calls (`session.new_page`, `run.new_page`).
+    attempt: Option<PageAttempt>,
 }
 
 impl Host<RunId> {
@@ -58,11 +61,17 @@ impl Host<RunId> {
             id: run.run_id.clone(),
             run,
             value: None,
+            attempt: None,
         }
     }
 }
 
 impl<Id> Host<Id> {
+    /// Binds `attempt` to this host so page-opening calls carry it.
+    pub(crate) fn with_attempt(mut self, attempt: Option<PageAttempt>) -> Self {
+        self.attempt = attempt;
+        self
+    }
     /// The ID that names the handle's value.
     pub(crate) fn id(&self) -> &Id {
         &self.id
@@ -142,6 +151,13 @@ impl<Id> Host<Id> {
         P: Serialize + Send + 'static,
     {
         let call = self.run.open_call(method, self.open(params));
+        let call = if let Some(attempt) = &self.attempt
+            && method == "session.new_page"
+        {
+            call.wire_attempt(attempt.clone())
+        } else {
+            call
+        };
         let call = match self.note() {
             Some(note) => call.note(note),
             None => call,
@@ -298,6 +314,7 @@ impl<Id> Host<Id> {
             id,
             run: Arc::clone(&self.run),
             value: Some(Arc::new(value)),
+            attempt: self.attempt.clone(),
         }
     }
 

@@ -241,7 +241,11 @@ impl HookPageCallBack {
             "page.block_url" => self.block_url(&params),
             "page.evaluate" => self.evaluate(params).await,
             "page.body" => {
-                let document = page_reads::document(&CdpPage::of(&self.page.driver)).await?;
+                let document = page_reads::document(
+                    &CdpPage::of(&self.page.driver),
+                    self.page.run.identity.settings(),
+                )
+                .await?;
                 Ok(json!({ "url": document.url, "html": &*document.html }))
             }
             other => Err(call_back_refused(&format!(

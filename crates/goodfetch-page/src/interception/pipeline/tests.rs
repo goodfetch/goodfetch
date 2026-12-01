@@ -15,20 +15,21 @@ use goodfetch_engine::response_cache::{Caching, EntryScope, ResponseHead};
 use goodfetch_protocol::connection::Form;
 use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::page::events::PageEventName;
+use goodfetch_protocol::page::route::RouteId;
 use goodfetch_test_support::{TestEnv, runtime};
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
 use super::cached::Storing;
-use super::{Held, PageContext, Sender, Taken};
+use super::{Held, PageContext, Sender, Stage, Taken};
 use crate::cdp::driver::PageDriver;
 use crate::cdp::driver::replay::{self, Played, answer, event};
 use crate::cdp::{CdpPage, InterceptionEvent, PausedRequest};
-use crate::interception::answers::Answers;
+use crate::interception::answers::{Answer, Answers};
 use crate::interception::navigations::PendingNavigation;
 use crate::interception::steps::{Blocking, Overrides};
 use crate::interception::{
-    EngineRequests, Learned, LeftFailure, PageState, RunPowers, SessionInterception,
+    EngineRequests, Learned, LeftFailure, PageState, RunPowers, SessionInterception, lock,
 };
 use crate::live_run::{LiveRun, played_page};
 use crate::page_events::tests::read_body_handle;
@@ -221,6 +222,13 @@ fn page_context(
         wall_refetch_domain: Mutex::new(None),
         set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
         blocks: Arc::new(crate::blocks::NoBlocks),
+        fetch_wanted: AtomicBool::new(true),
+        fetch_active: tokio::sync::OnceCell::from(()),
+        deferred_driver: Mutex::new(None),
+        deferred_frames: Mutex::new(crate::interception::DeferredFrames {
+            fetch_enabled: true,
+            frames: Vec::new(),
+        }),
     });
     let run = RunPowers::new(
         live.run.identity.clone(),
@@ -734,6 +742,7 @@ fn fulfilled_paths_stage_wire_bytes_for_cache_revalidation_and_route_fetch() {
             status: 200,
             headers: Vec::new(),
             body: Bytes::from_static(&SHIFT_JIS),
+            body_base64: data_encoding::BASE64.encode(&SHIFT_JIS),
         };
         tokio::join!(
             h.context.send_on_fetched(&held_body, &taken_body),
@@ -832,4 +841,648 @@ fn answered_from_store_short_body_stages_cut_and_raises_response_truncated() {
     });
 
     assert_eq!(code, "response_truncated");
+}
+
+#[derive(Debug, Default)]
+struct RecordingLatencyGate {
+    admitted: Mutex<Vec<(String, crate::page_value::NavigationKind)>>,
+    sent: Mutex<Vec<String>>,
+    answered: Mutex<Vec<(String, std::time::Duration)>>,
+}
+
+impl NavigationGate for RecordingLatencyGate {
+    fn admit<'a>(&'a self, navigation: &'a Navigation) -> Admission<'a> {
+        self.admitted
+            .lock()
+            .push((navigation.url.clone(), navigation.kind));
+        Box::pin(async { Ok(Permit::unlimited()) })
+    }
+
+    fn sending<'a>(&'a self, url: &'a str) -> crate::page_value::Sending<'a> {
+        self.sent.lock().push(url.to_owned());
+        Box::pin(async {})
+    }
+
+    fn answered<'a>(
+        &'a self,
+        url: &'a str,
+        latency: std::time::Duration,
+    ) -> crate::page_value::Answered<'a> {
+        self.answered.lock().push((url.to_owned(), latency));
+        Box::pin(async {})
+    }
+
+    fn judge_document<'a>(&'a self, _response: &'a DocumentResponse<'a>) -> DocumentJudgment<'a> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn reads_document_body(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Debug)]
+struct SharedLatencyGate(Arc<RecordingLatencyGate>);
+
+impl NavigationGate for SharedLatencyGate {
+    fn admit<'a>(&'a self, navigation: &'a Navigation) -> Admission<'a> {
+        self.0.admit(navigation)
+    }
+
+    fn sending<'a>(&'a self, url: &'a str) -> crate::page_value::Sending<'a> {
+        self.0.sending(url)
+    }
+
+    fn answered<'a>(
+        &'a self,
+        url: &'a str,
+        latency: std::time::Duration,
+    ) -> crate::page_value::Answered<'a> {
+        NavigationGate::answered(&*self.0, url, latency)
+    }
+
+    fn judge_document<'a>(&'a self, response: &'a DocumentResponse<'a>) -> DocumentJudgment<'a> {
+        self.0.judge_document(response)
+    }
+
+    fn reads_document_body(&self) -> bool {
+        self.0.reads_document_body()
+    }
+}
+
+async fn send_paused(cdp: &CdpPage, played: &mut Played, params: Value) -> PausedRequest {
+    let mut stream = cdp.paused_events(false);
+    assert!(played.send(&[event("Fetch.requestPaused", params)]).await);
+    let Some(InterceptionEvent::Paused(paused)) = stream.next().await else {
+        panic!("expected requestPaused");
+    };
+    paused
+}
+
+fn paused_request_params(req_id: &str, net_id: &str, target: &str) -> Value {
+    json!({
+        "requestId": req_id,
+        "networkId": net_id,
+        "frameId": replay::FRAME,
+        "resourceType": "Document",
+        "request": {
+            "url": target,
+            "method": "GET",
+            "headers": {},
+            "initialPriority": "VeryHigh",
+            "referrerPolicy": "strict-origin-when-cross-origin",
+        },
+    })
+}
+
+/// The pipeline measures send-to-response latency on the Run's clock and
+/// reports the concrete duration through `NavigationGate::answered` (#1621).
+#[test]
+fn navigation_gate_receives_measured_answered_latency() {
+    let latency = std::time::Duration::from_millis(250);
+    let answered = runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let gate = Arc::new(RecordingLatencyGate::default());
+        let value = PageValue::new(SharedLatencyGate(Arc::clone(&gate)), AlwaysHoldLease);
+        let (driver, mut played, mut connection) = played_page();
+        let driver = driver.with_value(value, live.run.identity.clock());
+        let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        let events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let context = page_context(&live, &driver, &events, cell.subscribe(), None);
+        let cdp = CdpPage::of(&driver);
+        let url = "https://pacing.test/articles/1";
+
+        let run_case = async {
+            let req = send_paused(
+                &cdp,
+                &mut played,
+                paused_request_params("req-1", "net-1", url),
+            )
+            .await;
+            tokio::join!(
+                context.intercept(req),
+                ack_command(&mut played, "Fetch.continueRequest"),
+            );
+
+            tokio::time::advance(latency).await;
+
+            let resp = send_paused(
+                &cdp,
+                &mut played,
+                paused_response_params(
+                    "req-1",
+                    "net-1",
+                    replay::FRAME,
+                    url,
+                    200,
+                    &[("Content-Type", "text/html")],
+                ),
+            )
+            .await;
+            tokio::join!(
+                context.responded(&resp),
+                reply_body_and_next(
+                    &mut played,
+                    "Fetch.continueResponse",
+                    Some(b"<html></html>")
+                ),
+            );
+        };
+
+        tokio::select! {
+            biased;
+            () = run_case => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+
+        let answered = gate.answered.lock().clone();
+        drop((context, cdp, events, driver, played, live));
+        tokio::join!(engine, connection);
+        answered
+    });
+
+    assert_eq!(
+        answered,
+        vec![("https://pacing.test/articles/1".to_owned(), latency)]
+    );
+}
+
+/// Only the first main-frame request of a crawl request's own fetch is marked
+/// `NavigationKind::OwnDocument`, and its immediate post-`continueRequest`
+/// `NavigationGate::sending` is skipped so `Gate::admit`'s lead settlement is
+/// never duplicated (#1621).
+#[test]
+fn navigation_gate_marks_own_document_once_and_skips_duplicate_sending() {
+    use crate::page_value::NavigationKind;
+
+    let (admitted, sent) = runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let gate = Arc::new(RecordingLatencyGate::default());
+        let value = PageValue::new(SharedLatencyGate(Arc::clone(&gate)), AlwaysHoldLease);
+        let (driver, mut played, mut connection) = played_page();
+        let driver = driver.with_value(value, live.run.identity.clock());
+        let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        let events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let context = page_context(&live, &driver, &events, cell.subscribe(), None);
+        let cdp = CdpPage::of(&driver);
+        let url = "https://pacing.test/articles/1";
+        assert!(context.state.set_own(
+            crate::page_value::OwnFetch {
+                url,
+                method: "GET",
+                headers: None,
+                body: None,
+                bypass_cache: false,
+                filter_lists_off: false,
+                page_reuse: false,
+                attempt: None,
+            },
+            None,
+        ));
+
+        let run_case = async {
+            let first_req = send_paused(
+                &cdp,
+                &mut played,
+                paused_request_params("req-1", "net-1", url),
+            )
+            .await;
+            tokio::join!(
+                context.intercept(first_req),
+                ack_command(&mut played, "Fetch.continueRequest"),
+            );
+
+            // A second non-redirect navigation while `own` is still set (e.g. a
+            // script navigation) must NOT reuse `OwnDocument` and MUST notify `sending`.
+            let second_req = send_paused(
+                &cdp,
+                &mut played,
+                paused_request_params("req-2", "net-2", "https://pacing.test/articles/2"),
+            )
+            .await;
+            tokio::join!(
+                context.intercept(second_req),
+                ack_command(&mut played, "Fetch.continueRequest"),
+            );
+        };
+
+        tokio::select! {
+            biased;
+            () = run_case => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+
+        let admitted = gate.admitted.lock().clone();
+        let sent = gate.sent.lock().clone();
+        drop((context, cdp, events, driver, played, live));
+        tokio::join!(engine, connection);
+        (admitted, sent)
+    });
+
+    assert_eq!(
+        admitted,
+        vec![
+            (
+                "https://pacing.test/articles/1".to_owned(),
+                NavigationKind::OwnDocument
+            ),
+            (
+                "https://pacing.test/articles/2".to_owned(),
+                NavigationKind::Document
+            ),
+        ]
+    );
+    assert_eq!(sent, vec!["https://pacing.test/articles/2".to_owned()]);
+}
+
+/// `route.fetch()` on a gated main-frame navigation reports send-to-response
+/// latency through `NavigationGate::answered` and removes the `sent_at` entry
+/// (#1621).
+#[test]
+fn route_fetch_on_gated_navigation_reports_answered_and_clears_sent_at() {
+    let latency = std::time::Duration::from_millis(175);
+    let (answered, remaining_sent_at) = runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let gate = Arc::new(RecordingLatencyGate::default());
+        let value = PageValue::new(SharedLatencyGate(Arc::clone(&gate)), AlwaysHoldLease);
+        let (driver, mut played, mut connection) = played_page();
+        let driver = driver.with_value(value, live.run.identity.clock());
+        let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        let events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let context = page_context(&live, &driver, &events, cell.subscribe(), None);
+        let cdp = CdpPage::of(&driver);
+        let url = "https://pacing.test/articles/fetch";
+
+        let run_case = async {
+            let req = send_paused(
+                &cdp,
+                &mut played,
+                paused_request_params("req-fetch", "net-fetch", url),
+            )
+            .await;
+            let mut held = Held {
+                paused: req,
+                overrides: Overrides::default(),
+                navigation: true,
+                own_fetch: false,
+            };
+            let mut stage = Stage::Unanswered;
+            let route_id = RouteId("route-1".to_owned());
+
+            let act_fut = context.act(
+                &mut held,
+                &route_id,
+                &mut stage,
+                Answer::Fetch(Overrides::default()),
+            );
+            let cdp_fut = async {
+                ack_command(&mut played, "Fetch.continueRequest").await;
+                tokio::time::advance(latency).await;
+                let resp = send_paused(
+                    &cdp,
+                    &mut played,
+                    paused_response_params(
+                        "req-fetch",
+                        "net-fetch",
+                        replay::FRAME,
+                        url,
+                        200,
+                        &[("Content-Type", "text/html")],
+                    ),
+                )
+                .await;
+                let waiting = lock(&context.responses)
+                    .remove(resp.id())
+                    .expect("Answer::Fetch must register a response waiter");
+                let _ = waiting.response.send(resp);
+                let take = played.command().await;
+                assert_eq!(take["method"], "Fetch.takeResponseBodyAsStream");
+                assert!(
+                    played
+                        .send(&[answer(&take, json!({ "stream": "stream-1" }))])
+                        .await
+                );
+                let read = played.command().await;
+                assert_eq!(read["method"], "IO.read");
+                assert!(
+                    played
+                        .send(&[answer(
+                            &read,
+                            json!({ "data": "<html></html>", "eof": true })
+                        )])
+                        .await
+                );
+                ack_command(&mut played, "IO.close").await;
+            };
+            let ((reply, routed), ()) = tokio::join!(act_fut, cdp_fut);
+            assert!(reply.is_ok(), "route.fetch must succeed: {reply:?}");
+            assert!(routed.is_none());
+        };
+
+        tokio::select! {
+            biased;
+            () = run_case => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+
+        let answered = gate.answered.lock().clone();
+        let remaining = lock(&context.sent_at).len();
+        drop((context, cdp, events, driver, played, live));
+        tokio::join!(engine, connection);
+        (answered, remaining)
+    });
+
+    assert_eq!(
+        answered,
+        vec![("https://pacing.test/articles/fetch".to_owned(), latency)]
+    );
+    assert_eq!(remaining_sent_at, 0);
+}
+
+/// Builds a `PageState` in clean non-`Fetch` mode (uninitialized
+/// `fetch_active`) with `driver` retained in `deferred_driver` and any initial
+/// out-of-process `deferred_frames`.
+fn clean_non_fetch_state(
+    context: &PageContext,
+    driver: &PageDriver,
+    deferred_frames: Vec<PageDriver>,
+) -> Arc<PageState> {
+    Arc::new(PageState {
+        routes: Arc::default(),
+        session: Arc::clone(&context.state.session),
+        own_settings: context.state.own_settings.clone(),
+        failure: LeftFailure::default(),
+        session_failure: Arc::clone(&context.state.session_failure),
+        cosmetic: None,
+        engine_requests: context.state.engine_requests.clone(),
+        pending: Arc::clone(&context.state.pending),
+        navigation: PendingNavigation::default(),
+        navigating: None,
+        files: Mutex::new(None),
+        own: Mutex::new(None),
+        lists_on: false,
+        filter_lists_off: AtomicBool::new(false),
+        lists_version: None,
+        scriptlets: None,
+        retrying: AtomicBool::new(false),
+        navigation_cache_hit: AtomicBool::new(false),
+        lists_blocked: AtomicU64::new(0),
+        lists_blocked_wall: AtomicU64::new(0),
+        removed_fields: std::sync::atomic::AtomicU16::new(0),
+        learned: Arc::new(Learned::default()),
+        hook_blocked: Mutex::new(Vec::new()),
+        has_hook_blocks: AtomicBool::new(false),
+        on_document: None,
+        charset_refetch: None,
+        bodies: crate::page_events::PageBodies::default(),
+        discovery: Mutex::new(None),
+        caching: None,
+        pending_cache: Mutex::new(None),
+        wall_refetch_domain: Mutex::new(None),
+        set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
+        blocks: Arc::new(crate::blocks::NoBlocks),
+        fetch_wanted: AtomicBool::new(false),
+        fetch_active: tokio::sync::OnceCell::new(),
+        deferred_driver: Mutex::new(Some(driver.clone())),
+        deferred_frames: Mutex::new(crate::interception::DeferredFrames {
+            fetch_enabled: false,
+            frames: deferred_frames,
+        }),
+    })
+}
+
+fn non_fetch_redirect_events() -> [Value; 2] {
+    [
+        json!({
+            "method": "Network.requestWillBeSent",
+            "sessionId": replay::SESSION,
+            "params": {
+                "requestId": "net-redir-1",
+                "loaderId": "loader-1",
+                "documentURL": "https://example.test/start",
+                "request": {
+                    "url": "https://example.test/start",
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "VeryHigh",
+                    "referrerPolicy": "strict-origin-when-cross-origin"
+                },
+                "timestamp": 1.0,
+                "wallTime": 1.0,
+                "initiator": { "type": "other" },
+                "redirectHasExtraInfo": true,
+                "type": "Document",
+                "frameId": replay::FRAME
+            }
+        }),
+        json!({
+            "method": "Network.responseReceivedExtraInfo",
+            "sessionId": replay::SESSION,
+            "params": {
+                "requestId": "net-redir-1",
+                "blockedCookies": [],
+                "headers": { "Location": "file:///etc/passwd" },
+                "resourceIPAddressSpace": "Public",
+                "statusCode": 302
+            }
+        }),
+    ]
+}
+
+/// Regression for M3 + S-1 (#1895): when `pipeline::dispatch` runs on a clean
+/// relayed page without `Fetch.enable` (`fetch_active` uninitialized),
+/// non-`Fetch` handlers still enforce `NavigationScheduled` scheme refusals,
+/// `NavigationStarted`/`Loaded` pending-navigation tracking, and 3xx non-HTTP
+/// `Location` redirect scheme refusals via `Network.requestWillBeSent` and
+/// `Network.responseReceivedExtraInfo`.
+#[test]
+fn clean_non_fetch_dispatch_enforces_scheduled_schemes_pending_navigations_and_3xx_redirects() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-clean".to_owned()));
+        let page_events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let cdp = CdpPage::of(&driver);
+        let events = cdp.paused_events(true);
+
+        let context = page_context(&live, &driver, &page_events, cell.subscribe(), None);
+        let state = clean_non_fetch_state(&context, &driver, Vec::new());
+        state.pending.join(&state);
+        let clean_context = Arc::new(PageContext::new(
+            driver.clone(),
+            Sender::Page(cell.subscribe()),
+            Arc::clone(&state),
+            Answers::default(),
+            context.policy.clone(),
+            context.blocking.clone(),
+            Refusals::default(),
+            context.run.clone(),
+        ));
+        live.run
+            .identity
+            .spawn(super::dispatch(events, Arc::clone(&clean_context)));
+
+        let run_case = async {
+            assert!(
+                played
+                    .send(&[json!({
+                        "method": "Page.frameStartedNavigating",
+                        "sessionId": replay::SESSION,
+                        "params": {
+                            "frameId": replay::FRAME,
+                            "url": "https://example.test/",
+                            "loaderId": "loader-1",
+                            "navigationType": "differentDocument"
+                        }
+                    })])
+                    .await
+            );
+            driver.after_events(async {}).await;
+            tokio::task::yield_now().await;
+            assert!(state.pending.any(), "navigation_pending must be true");
+
+            assert!(
+                played
+                    .send(&[json!({
+                        "method": "Page.frameScheduledNavigation",
+                        "sessionId": replay::SESSION,
+                        "params": {
+                            "frameId": replay::FRAME,
+                            "delay": 0.0,
+                            "reason": "metaTagRefresh",
+                            "url": "file:///etc/passwd"
+                        }
+                    })])
+                    .await
+            );
+            driver.after_events(async {}).await;
+            tokio::task::yield_now().await;
+            let scheduled_err = lock(&state.failure)
+                .take()
+                .expect("scheduled file:// navigation must leave egress_refused");
+            assert_eq!(scheduled_err.code(), "egress_refused");
+
+            assert!(played.send(&non_fetch_redirect_events()).await);
+            driver.after_events(async {}).await;
+            tokio::task::yield_now().await;
+            let redirect_err = lock(&state.failure)
+                .take()
+                .expect("3xx redirect to file:// must leave egress_refused");
+            assert_eq!(redirect_err.code(), "egress_refused");
+
+            assert!(
+                played
+                    .send(&[json!({
+                        "method": "Page.loadEventFired",
+                        "sessionId": replay::SESSION,
+                        "params": { "timestamp": 2.0 }
+                    })])
+                    .await
+            );
+            driver.after_events(async {}).await;
+            tokio::task::yield_now().await;
+            assert!(!state.pending.any(), "Loaded must clear navigation_pending");
+        };
+
+        tokio::select! {
+            biased;
+            () = run_case => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+
+        drop((
+            clean_context,
+            context,
+            page_events,
+            cdp,
+            driver,
+            played,
+            live,
+        ));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// Regression for C1 (#1895): if `PageState::ensure_fetch()` fails on its first
+/// `Fetch.enable` CDP call, `fetch_active` stays uninitialized and
+/// `deferred_driver` is preserved so the next `ensure_fetch()` retries
+/// `Fetch.enable` and drains any deferred child frames.
+#[test]
+fn ensure_fetch_retries_after_cdp_error_and_drains_deferred_frames() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-retry".to_owned()));
+        let page_events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let child_driver = driver.on_child(goodfetch_cdp::SessionId("frame-session-1".to_owned()));
+        let context = page_context(&live, &driver, &page_events, cell.subscribe(), None);
+        let state = clean_non_fetch_state(&context, &driver, vec![child_driver]);
+
+        let run_case = async {
+            let first = async { state.ensure_fetch().await };
+            let cdp_fail = async {
+                let cmd = played.command().await;
+                assert_eq!(cmd["method"], "Fetch.enable");
+                assert!(
+                    played
+                        .send(&[json!({
+                            "id": cmd["id"],
+                            "error": { "code": -32000, "message": "transient error" }
+                        })])
+                        .await
+                );
+            };
+            let (first_res, ()) = tokio::join!(first, cdp_fail);
+            assert!(
+                first_res.is_err(),
+                "first ensure_fetch must propagate CDP error"
+            );
+            assert!(
+                !state.is_fetch_active(),
+                "fetch_active must remain uninitialized on error"
+            );
+
+            let second = async { state.ensure_fetch().await };
+            let cdp_ok = async {
+                let page_cmd = played.command().await;
+                assert_eq!(page_cmd["method"], "Fetch.enable");
+                assert_eq!(page_cmd["sessionId"], replay::SESSION);
+                assert!(played.send(&[answer(&page_cmd, json!({}))]).await);
+
+                let frame_cmd = played.command().await;
+                assert_eq!(frame_cmd["method"], "Fetch.enable");
+                assert_eq!(frame_cmd["sessionId"], "frame-session-1");
+                assert!(played.send(&[answer(&frame_cmd, json!({}))]).await);
+            };
+            let (second_res, ()) = tokio::join!(second, cdp_ok);
+            assert!(
+                second_res.is_ok(),
+                "second ensure_fetch must succeed: {second_res:?}"
+            );
+            assert!(state.is_fetch_active());
+            assert!(lock(&state.deferred_frames).fetch_enabled);
+            assert!(lock(&state.deferred_frames).frames.is_empty());
+        };
+
+        tokio::select! {
+            biased;
+            () = run_case => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+
+        drop((context, page_events, state, driver, played, live));
+        tokio::join!(engine, connection);
+    });
 }

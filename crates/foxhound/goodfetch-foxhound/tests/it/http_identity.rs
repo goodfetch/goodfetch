@@ -79,7 +79,7 @@ fn header<'a>(headers: &'a Headers, name: &str) -> Option<&'a str> {
 
 /// A handler that answers no Record.
 fn reads_nothing() -> impl FnMut(&mut Inside<'_>, &Value) -> Value {
-    |_, _| json!({ "result": { "records": [] } })
+    |_, _| json!({ "result": {} })
 }
 
 /// On a plain HTTP site and on one in a secure context, where a browser
@@ -245,7 +245,7 @@ fn http2_priority_follows_protocol_hops_and_caller_override() {
                 );
                 assert_eq!(answer["result"]["status"], 200, "{answer}");
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -360,7 +360,7 @@ fn a_requests_own_headers_stay_over_the_sessions() {
                 }),
             );
             assert_eq!(answer["result"]["status"], 200, "{answer}");
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -461,7 +461,7 @@ fn a_page_request_on_the_http_tier_matches_one_from_a_browser_page(#[case] host:
                 }),
             );
             assert_eq!(own["result"]["status"], 200, "{own}");
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -674,7 +674,7 @@ fn a_standard_sessions_http_tier_matches_browser_accept_language_for_locale() {
                 );
                 assert_eq!(answer["result"]["status"], 200, "{answer}");
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());

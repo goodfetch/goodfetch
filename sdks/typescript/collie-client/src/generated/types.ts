@@ -6099,6 +6099,12 @@ export interface ExplainedSetting {
    */
   lockedBy?: SettingsLayer | null;
   /**
+   * Derived context for the effective value, when two settings combine into
+   * a concrete figure (for example, `crawl.analysis.budget_scope: all_bodies`
+   * reporting `at most N requests download at once`; spec #2194).
+   */
+  note?: string | null;
+  /**
    * For the run layer, where the value came from.
    */
   origin?: RunOrigin | null;
@@ -9187,6 +9193,12 @@ export interface NeedsYouRemoveRefetchDomainParams {
  */
 export interface NewPageParams {
   /**
+   * The crawl attempt whose handler opens the page: the page takes that
+   * attempt's navigation gate and Lease check. Absent, the page is the
+   * program's own, with neither (ADR 0087).
+   */
+  attempt?: PageAttempt | null;
+  /**
    * The Run.
    */
   runId: RunId;
@@ -9202,6 +9214,24 @@ export interface NewPageParams {
   };
 }
 /**
+ * The crawl attempt a page is opened for: a handler's
+ * `page.session().new_page()` or `run.new_page` naming its attempt
+ * (ADR 0087; ADR 0093). Only a crawl's Run has attempts.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PageAttempt".
+ */
+export interface PageAttempt {
+  /**
+   * The ID of the crawl request whose attempt opens the page.
+   */
+  crawlRequestId: string;
+  /**
+   * The attempt's lease epoch, as `crawl_request.handle` gave it.
+   */
+  leaseEpoch: number;
+}
+/**
  * What `session.new_page` takes: the Session, and the page's own
  * settings.
  *
@@ -9209,6 +9239,12 @@ export interface NewPageParams {
  * via the `definition` "NewSessionPageParams".
  */
 export interface NewSessionPageParams {
+  /**
+   * The crawl attempt whose handler opens the page: the page takes that
+   * attempt's navigation gate and Lease check. Absent, the page is the
+   * program's own, with neither (ADR 0087).
+   */
+  attempt?: PageAttempt | null;
   /**
    * The Session.
    */

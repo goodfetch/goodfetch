@@ -10,7 +10,7 @@ Decided in [ADR 0066](../adr/0066-upgrades-are-tested-from-a-frozen-corpus-and-s
 
 ### The Compatibility corpus
 
-- **A new format lands with its `compat/<format>/head/` set and its scenario**: a `compat-<format>` example in the package that owns the format, which `xtask compat write` runs with the folder to write into.
+- **A new format lands with its `compat/<format>/head/` set and its scenario**: registered in the consolidated `compat-writer` example (`crates/foxhound/goodfetch-foxhound/examples/compat-writer/`), or a standalone `compat-<format>` example, which `xtask compat write` runs with the folder to write into.
 - **Never edit a fixture by hand.** Regenerate `head/` with `xtask compat write`; `xtask compat check` fails on drift, and on a writer whose second run writes other bytes than its first: it runs each writer twice. A passing check notes, for each writer, `note[identical]` with the digest both runs wrote, so its log is never empty and two checks' logs show whether their output was identical.
 - **Never change a frozen set** (`compat/<format>/<major>.<minor>/`). If the reading of an old file must change, change its snapshot in a reviewed pull request whose changelog entry says so.
   _Why:_ a frozen file is what a released version really wrote.

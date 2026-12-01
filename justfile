@@ -91,6 +91,7 @@ lint-documents:
     step --after xtask xtask-register 'cargo run --quiet --bin xtask -- register check'
     step --after xtask xtask-features 'cargo run --quiet --bin xtask -- features check'
     step --after xtask xtask-wording 'cargo run --quiet --bin xtask -- wording'
+    step --after xtask xtask-nextest-parity 'cargo run --quiet --bin xtask -- nextest-parity'
     step --after xtask xtask-journeys 'cargo run --quiet --bin xtask -- journeys check'
     step --after xtask xtask-docs-samples '{{ just_executable() }} docs-samples'
     step repository-files 'ci/repository-files.sh'
@@ -192,7 +193,7 @@ lint:
     step zizmor 'ci/tool.sh zizmor zizmor --config zizmor.yml --persona=regular .github/workflows .github/actions'
     step actionlint 'ci/tool.sh actionlint actionlint'
     step gitleaks 'ci/tool.sh gitleaks ci/canary-rule.sh'
-    step shellcheck 'ci/tool.sh shellcheck shellcheck ci/*.sh ci/compiler-cache/sccache ci/deny/*.sh ci/egress/*.sh ci/host/*.sh ci/hosted/*.sh ci/musl/*.sh ci/musl/cargo ci/musl/link-cc ci/musl/stable-metadata/sccache ci/release/*.sh ci/release/deploy-smoke/*.sh ci/results/*.sh ci/runner/*.sh ci/source-build/*.sh ci/test-health/*.sh ci/vm/*.sh ci/visual/*.sh ci/proofs/run.sh ci/proofs/live.sh install/*.sh kennel/scripts/*.sh proving-ground/deploy/*.sh scripts/seccomp-profile.sh .githooks/pre-commit .githooks/pre-push'
+    step shellcheck 'ci/tool.sh shellcheck shellcheck ci/*.sh ci/compiler-cache/sccache ci/deny/*.sh ci/egress/*.sh ci/host/*.sh ci/hosted/*.sh ci/musl/*.sh ci/musl/cargo ci/musl/link-cc ci/musl/stable-metadata/sccache ci/release/*.sh ci/release/deploy-smoke/*.sh ci/results/*.sh ci/runner/*.sh ci/source-build/*.sh ci/test-health/*.sh ci/vm/*.sh ci/visual/*.sh ci/windows/*.sh ci/proofs/run.sh ci/proofs/live.sh install/*.sh kennel/scripts/*.sh proving-ground/deploy/*.sh scripts/seccomp-profile.sh .githooks/pre-commit .githooks/pre-push'
     step cargo-deny 'ci/tool.sh cargo-deny cargo deny check -A unused-wrapper -A license-not-encountered bans licenses sources'
     step cargo-deny-products 'ci/tool.sh cargo-deny ci/deny/products.sh'
     # The Collie client crate, which takes no OpenTelemetry crate: the
@@ -239,6 +240,8 @@ lint:
     step --after xtask xtask-mocking-lockfile 'cargo run --quiet --bin xtask -- mocking-lockfile'
     step --after xtask xtask-telemetry 'cargo run --quiet --bin xtask -- telemetry'
     step --after xtask xtask-no-retry 'cargo run --quiet --bin xtask -- no-retry'
+    step --after xtask xtask-test-seams 'cargo run --quiet --bin xtask -- test-seams'
+    step --after xtask xtask-test-tiers 'cargo run --quiet --bin xtask -- test-tiers'
     step --after xtask xtask-received-requests 'cargo run --quiet --bin xtask -- received-requests'
     step --after xtask xtask-recordings 'cargo run --quiet --bin xtask -- recordings check'
     step --after xtask xtask-mask-writers 'cargo run --quiet --bin xtask -- mask-writers'
@@ -343,9 +346,25 @@ features-audit scope="ran" verdict=exercise_audit:
     fi
     exit "$status"
 
+# Multi-axis test slicing across cargo nextest, Vitest, pytest, and Playwright
+# by `--product`, `--surface`, `--cost`, `--module`/`--area`, `--milestone`, or
+# `--test` (spec #4187, #4208). Pass `--dry-run` to print resolved runner
+# commands without running them. Direct runner invocations stay unchanged.
+[positional-arguments]
+test-slice *arguments:
+    cargo run --quiet --bin xtask -- test-slice "$@"
+
+# Conformance test slice with the same aligned `--product`, `--surface`,
+# `--cost`, `--module`/`--area`, `--milestone`, `--test`, and `--dry-run` flags
+# as `just test-slice` and `just journeys` (spec #4187, #4208).
+[positional-arguments]
+conformance *arguments:
+    cargo run --quiet --bin xtask -- test-slice --conformance "$@"
+
 # Runs chosen Journey variants through `just test pre-merge` (ADRs 0063 and
-# 0066): `--id J-001`, `--surface cli`, `--milestone M1`, `--area 3` and
-# `--product collie`, each repeatable; values of one flag add variants,
+# 0066): `--id J-001`, `--surface cli`, `--milestone M1`, `--area 3`,
+# `--product collie`, `--test J-001@cli`, and `--smoke` (the 8 Smoke journeys),
+# each repeatable where applicable; values of one flag add variants,
 # different flags intersect. `--exclude J-001@cli`, repeatable, removes one.
 # `--engine <path>` runs them against that executable, for both Products.
 # `--tag <tag>` (with `--engine`) runs the tag's own Journey tests and helpers,
@@ -708,9 +727,13 @@ test suite *packages:
     # `--shuffled-all` (the incremental gate, ADR 0135): Vitest, Playwright
     # and pytest run every test, as over the whole workspace, so their order
     # is the full run's; the crates given narrow nextest alone.
+    # `--non-rust-only` (spec #4186, #4202): runs only Vitest, Playwright and
+    # pytest once after chunked Rust crate batches finish.
     shuffled_all=false
+    non_rust_only=false
     for package in {{ packages }}; do
       if [[ "$package" == --shuffled-all ]]; then shuffled_all=true
+      elif [[ "$package" == --non-rust-only ]]; then non_rust_only=true
       elif [[ -f "$package/package.json" ]]; then vitest+=("$package/")
       elif [[ -f "$package/pyproject.toml" ]]; then pytest+=("$package")
       # A test file that no package owns, as the incremental gate passes
@@ -733,6 +756,9 @@ test suite *packages:
     if $shuffled_all; then
       vitest=() pytest=() vitest_files=() playwright_files=()
       typescript=true python=true vitest_given=true playwright_given=true
+    fi
+    if $non_rust_only; then
+      rust=false
     fi
     # Vitest takes the package folders and its own files; Playwright the
     # folders and its own files.
@@ -890,21 +916,27 @@ test suite *packages:
         fi
         # pytest exits 5 when it collects no test, as before any Python test exists.
         if $python; then
-          uv run pytest --timeout=60 "${pytest_order[@]}" --ignore-glob='*/tests/integration/*' --ignore-glob='*/tests/journeys/*' ${pytest[@]+"${pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} || [[ $? -eq 5 ]]
+          uv run pytest --timeout=15 "${pytest_order[@]}" --ignore-glob='*/tests/integration/*' --ignore-glob='*/tests/journeys/*' ${pytest[@]+"${pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} || [[ $? -eq 5 ]]
         fi
         ;;
-      pre-merge|release)
+      pre-merge|t2|release)
         # Each test nextest runs leaves its exercise record here, which
         # `just features-audit` reads (ADR 0072) with the run's JUnit file;
         # a run starts with neither.
         {{ just_executable() }} _clear-exercise-records
         export GOODFETCH_TEST_RECORDS="$PWD/target/test-records"
+        nextest_profile=ci
+        [[ "{{ suite }}" != t2 ]] || nextest_profile=t2
         # A quarantined test that owns an insta snapshot does not run, so its
         # snapshot looks unreferenced: while nextest skips any quarantined
         # test, unreferenced snapshots warn instead of failing (TESTING.md,
-        # Snapshots).
+        # Snapshots). Under `t2` (partial `[profile.t2]` excluding non-hermetic
+        # `tests/it/` modules that own committed snapshots), unreferenced
+        # snapshots are ignored and judged only in full `pre-merge`/`release`.
         unreferenced=reject
-        if [[ ${#skip_nextest[@]} -gt 0 ]]; then
+        if [[ "{{ suite }}" == t2 ]]; then
+          unreferenced=ignore
+        elif [[ ${#skip_nextest[@]} -gt 0 ]]; then
           unreferenced=warn
           echo "insta: unreferenced snapshots warn while the quarantine list skips a nextest test"
         fi
@@ -930,11 +962,11 @@ test suite *packages:
           # `cargo insta test` hands nextest no filterset, so a selection runs
           # nextest itself: the selected tests' snapshots are still checked,
           # never written, and unreferenced ones are judged when all run.
-          NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo nextest run "${packages[@]}" --profile ci \
+          NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo nextest run "${packages[@]}" --profile "$nextest_profile" \
             --cargo-profile {{ test_profile }} "${select_nextest[@]}" ${skip_nextest[@]+"${skip_nextest[@]}"} || nextest=$?
         elif $rust; then
           NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo insta test "${packages[@]}" --check --unreferenced "$unreferenced" \
-            --test-runner nextest --nextest-profile ci --profile {{ test_profile }} \
+            --test-runner nextest --nextest-profile "$nextest_profile" --profile {{ test_profile }} \
             --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || nextest=$?
           # nextest runs no doctests; cargo-insta's own doctest pass would take
           # nextest's profile flag, which `cargo test` refuses. `cargo test
@@ -1020,6 +1052,8 @@ test suite *packages:
             cleanup_doc_env
             trap - EXIT
             if [[ $doc_status -ne 0 ]]; then
+              mkdir -p target
+              echo "doctests:$doc_status" >> target/non-junit-failure.txt
               runner_failed doctests "$doc_status"
             fi
           else
@@ -1027,6 +1061,10 @@ test suite *packages:
           fi
         fi
         if [[ $nextest -ne 0 ]]; then
+          if [[ $nextest -ne 100 ]]; then
+            mkdir -p target
+            echo "nextest-crash:$nextest" >> target/non-junit-failure.txt
+          fi
           if [[ -z "${GOODFETCH_TEST_KEEP_GOING:-}" ]]; then
             echo "nextest failed with status $nextest; Vitest, Playwright and pytest do not run after it" >&2
             exit 100
@@ -1045,7 +1083,7 @@ test suite *packages:
           uv run pytest "${pytest_order[@]}" ${pytest[@]+"${pytest[@]}"} ${select_pytest[@]+"${select_pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} \
             || { code=$?; [[ $code -eq 5 ]] || runner_failed pytest "$code"; }
         fi
-        if [[ ${#failed_runners[@]} -eq 0 && -f "target/docs-samples/manifest.json" ]]; then
+        if [[ -f "target/docs-samples/manifest.json" ]] && ! printf '%s\n' "${failed_runners[@]-}" | grep -qxE 'doctests|Vitest'; then
           docs_check_args=()
           if [[ -f "target/docs-site/language-check.json" ]]; then
             docs_check_args+=(--language-check target/docs-site/language-check.json)
@@ -1057,7 +1095,7 @@ test suite *packages:
           done
           if [[ ${#docs_check_args[@]} -gt 0 ]]; then
             cargo run --quiet --bin xtask -- docs-samples check "${docs_check_args[@]}" \
-              || runner_failed docs-samples-check $?
+              || { code=$?; mkdir -p target; echo "docs-samples-check:$code" >> target/non-junit-failure.txt; runner_failed docs-samples-check "$code"; }
           fi
         fi
         if [[ ${#failed_runners[@]} -gt 0 ]]; then
@@ -1067,7 +1105,7 @@ test suite *packages:
         fi
         ;;
       *)
-        echo "error: the suite is quick, pre-merge or release, not {{ suite }}" >&2
+        echo "error: the suite is quick, pre-merge, t2 or release, not {{ suite }}" >&2
         exit 2
         ;;
     esac
@@ -1147,6 +1185,58 @@ snapshots *arguments:
 repeat count *selection:
     {{ just_executable() }} _test-tools
     {{ just_executable() }} _repeat "$@"
+
+# Fast diagnostic 5x isolated replay of one failing test across nextest,
+# vitest, playwright, or pytest under locked `retries = 0` (ADR 0064;
+# spec #4186, #4204): reports pass/fail split and exact seeds without ever
+# altering a gate verdict or gate record.
+[positional-arguments]
+flake-check runner test_id *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    runner=$1
+    test_id=$2
+    shift 2
+    {{ just_executable() }} _test-tools
+    export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
+    exec cargo run --quiet --bin xtask -- flake-check \
+      --runner "$runner" \
+      --test "$test_id" \
+      --cargo-profile "{{ test_profile }}" \
+      "$@"
+
+# Automated `T3` red-run triage (ADR 0064 & ADR 0135, spec #4188 / #4217):
+# runs 5 isolated replays of only `<test_id>`; if flaky, files/updates a
+# `flaky-test` issue for same-day `quarantine.toml` and skips bisect; if
+# deterministic, runs single-test `git bisect --first-parent` from the last
+# green `T3` commit to `HEAD` and emits a structured culprit report.
+[positional-arguments]
+t3-triage runner test_id *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    runner=$1
+    test_id=$2
+    shift 2
+    exec cargo run --quiet --bin xtask -- t3-triage \
+      --runner "$runner" \
+      --test "$test_id" \
+      "$@"
+
+# Produces (or appends with `--write`) a validated `quarantine.toml` entry
+# linked to an open `flaky-test` issue using captured flake evidence (#4204).
+[positional-arguments]
+quarantine-triage runner test_id issue *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    runner=$1
+    test_id=$2
+    issue=$3
+    shift 3
+    exec cargo run --quiet --bin xtask -- quarantine triage \
+      --runner "$runner" \
+      --id "$test_id" \
+      --issue "$issue" \
+      "$@"
 
 # `just repeat` once the test tool manifest is built: the stress run builds
 # it once for all its counts.
@@ -1233,9 +1323,10 @@ _repeat count *selection:
     done
     exit "$status"
 
-# The stress run before merge (ADR 0064): each test the change since `base`
-# (the merge base with `origin/main` by default) adds or changes runs 20
-# times, and each test it takes off the quarantine list 200 times, through
+# The stress run before merge (ADR 0064): each lightweight test the change since
+# `base` (the merge base with `origin/main` by default) adds or changes runs 20
+# times in `T2` (heavy tests deferred to `T3`), and each test it takes off the
+# quarantine list runs 200 times (lightweight) or 50 times (heavy), through
 # `just repeat`, in the order the tree under test seeds. `xtask stress select`
 # chooses them; the base's listings are those the cache-warming job saved,
 # else listed from a checkout of the base. Each count's JUnit files go to
@@ -1253,12 +1344,12 @@ _repeat count *selection:
 # passes `merged`: every commit since `base` is on `main` already, each judged
 # by its own gate, so a test or member gone since is noted, not refused.
 #
-# `just merge`'s full gate passes as `base` the head of the last full gate
-# whose stress run passed, when a test reads what `main` gained since (the
-# plan's `stress.base`, `xtask gate plan`): the tests the quick merges since
-# then added or changed run here too, and the deleted tests, with the trailers
-# that accept them, are read from that head (ADR 0135's amendment of
-# 2026-11-10).
+# Tiered PR-scoped lightweight stress testing (ADR 0064, amended 2026-11-30;
+# spec #4186, #4205): defaults to `--tier t2` (lightweight hermetic tests of
+# the current PR diff against `git merge-base origin/main HEAD`, 20x
+# `--until-red`), deferring heavy browser/container/E2E tests to asynchronous
+# `T3` (`GOODFETCH_STRESS_TIER=t3`). Cumulative `stress.base` walkback is
+# retired.
 # Stresses new and changed tests: `just stress [base] [since] [earned] [merged] [within…]`.
 [positional-arguments]
 stress base="" since="" earned="" merged="" *within:
@@ -1267,6 +1358,7 @@ stress base="" since="" earned="" merged="" *within:
     shift 4
     base="{{ base }}"
     [[ -n "$base" ]] || base=$(git merge-base origin/main HEAD)
+    tier="${GOODFETCH_STRESS_TIER:-t2}"
     narrowing=()
     for member in "$@"; do narrowing+=(--within "$member"); done
     [[ -z "{{ since }}" ]] || narrowing+=(--since "{{ since }}")
@@ -1279,7 +1371,7 @@ stress base="" since="" earned="" merged="" *within:
     {{ just_executable() }} _test-tools
     export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
     selection=$(cargo run --quiet --bin xtask -- stress select --base "$base" \
-      --saved "$target/stress-listings" --cargo-profile {{ test_profile }} \
+      --tier "$tier" --saved "$target/stress-listings" --cargo-profile {{ test_profile }} \
       ${narrowing[@]+"${narrowing[@]}"})
     echo "Stressed tests (<count>, <runner>, <test ID>):"
     echo "$selection"
@@ -1459,6 +1551,7 @@ release:
     rm -f target/skipped.txt
     trap '"$just" _skips-report' EXIT
     "$just" lint
+    "$just" semver-checks
     "$just" test quick
     "$just" test release
     "$just" features-audit
@@ -1655,22 +1748,27 @@ pgo-validate trials="9":
     cargo run --quiet --bin xtask -- pgo validate --plain target/pgo/plain-tools.json --guided target/pgo/guided-tools.json --proving-ground target/pgo/guided-tools.json --trials {{ trials }}
 
 # The Counted work of each row of the Quality register on its benchmark,
-# against its limit (ADR 0140; TESTING.md, Quality register); `--prove` plants
-# one extra unit of each row's work and fails on a counter that misses it.
+# against its limit (ADR 0140; TESTING.md, Quality register): `--fast` runs
+# deterministic in-memory `CountedWork` + `CountingVfs` invariants natively
+# across OSes with zero Valgrind/`strace`/`--prove`; `--deep` runs Callgrind,
+# DHAT (`bench` profile including B4 median-of-3), `E1.handled_page_wire_share`
+# and Linux `strace`; `--prove` (or `--prove-if-changed <rev>`) plants one
+# extra unit of each row's work and fails on a counter that misses it.
 counts *args:
     cargo run --quiet --bin xtask -- counts {{ args }}
 
 # The counted performance figures of what changed, against `base` (the merge
-# base with `origin/main` by default), with CI's thresholds (ADR 0071); the
-# Quality register's counted rows are `just counted-rows`'. Natively on
-# Linux, in the pinned CI image through Docker or Podman elsewhere, and
-# listed as skipped without either (ci/perf.sh).
-perf base="":
-    ci/perf.sh {{ base }}
+# base with `origin/main` by default), with CI's thresholds (ADR 0071), or
+# `just perf drift-scan` / `just perf checkpoint` for the local E-Divisive
+# checkpoint series (amended ADR 0071); the Quality register's counted rows
+# are `just counted-rows`'. Natively on Linux, in the pinned CI image through
+# Docker or Podman elsewhere, and listed as skipped without either (ci/perf.sh).
+perf *args:
+    ci/perf.sh {{ args }}
 
 # The Quality register's counted rows alone, as the gate runs them, a step
-# of their own beside perf's: each row against its limit and against a
-# planted unit of its work, the plain rows, then under strace and Callgrind
+# of their own beside perf's: `counts --fast`, then `counts --deep`, and
+# conditional `--prove-if-changed` when counter-infrastructure inputs changed
 # (ADR 0140; ci/perf.sh), where perf runs and is skipped where it is.
 counted-rows:
     ci/perf.sh --counted-rows
@@ -1682,6 +1780,13 @@ counted-rows:
 # either (ci/linux.sh).
 linux:
     ci/linux.sh
+
+# Early cross-compile guard (ADR 0135; spec #4185, issue 4195): compiles every
+# workspace test binary (including all `tests/it/` binaries) without running
+# tests, checks benchmark targets, and runs `cargo check` for Linux musl and
+# Windows targets.
+cross-compile:
+    ci/cross-compile.sh
 
 # The workspace built for Windows x64 (x86_64-pc-windows-msvc) with
 # cargo-xwin, clippy over it, and the Pre-merge suite's Rust tests under
@@ -2050,14 +2155,36 @@ simulation:
       exit 0
     fi
     # Each seed runs once; a `for` loop with no `break` retries nothing
-    # (xtask no-retry).
+    # (xtask no-retry). In T3 (`GOODFETCH_SWARM_T3=1`), seeds rotate from a
+    # fresh base seed (printed for replay) with Swarm Testing active; T1/T2
+    # stay on fixed deterministic seeds 1..=16.
     red=()
-    for seed in $(seq 1 16); do
-      echo "The Simulation from seed $seed of 16:"
+    sim_filter='test(/^simulation::/)'
+    if [[ ${GOODFETCH_SWARM_T3:-0} == 1 ]]; then
+      sim_filter='test(/^simulation::.*fault_plans$/)'
+      if [[ -n ${GOODFETCH_SWARM_BASE_SEED:-} ]]; then
+        base_seed=$GOODFETCH_SWARM_BASE_SEED
+      else
+        raw_hex=$(od -An -tx1 -N7 /dev/urandom 2>/dev/null | tr -d '[:space:]' || printf '%x' "$(date +%s)")
+        base_seed=$((0x${raw_hex} & 0x1fffffffffffff))
+        ((base_seed > 0)) || base_seed=1
+      fi
+      echo "T3 Swarm DST mode: rotating 16 seeds starting at base_seed=$base_seed"
+      seeds=()
+      for offset in $(seq 0 15); do
+        seeds+=($((base_seed + offset)))
+      done
+    else
+      seeds=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
+    fi
+    idx=0
+    for seed in "${seeds[@]}"; do
+      idx=$((idx + 1))
+      echo "The Simulation from seed $seed ($idx of ${#seeds[@]}):"
       GOODFETCH_TEST_SEED="$seed" GOODFETCH_TEST_SUITE=pre-merge GOODFETCH_MODEL_TRACES="$traces" \
         RUSTFLAGS="${RUSTFLAGS:-} --cfg tokio_unstable" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/simulation" \
         cargo nextest run --locked "${packages[@]}" --test it --cargo-profile {{ test_profile }} \
-        -E 'test(/^simulation::/)' || red+=("$seed")
+        -E "$sim_filter" || red+=("$seed")
     done
     # Each trace is validated once, whatever the others' verdicts.
     unmatched=()
@@ -2172,9 +2299,8 @@ compiler-cache:
 # The full gate's units that only the gate host runs, on this worktree's HEAD
 # before `just merge` of a pull request that will take it (the 2026-11-13
 # retro: six of nine full gates failed on defects the branch could show
-# without the gate's lock): the counted rows and the stress run, planned and
-# recorded as the full gate's are, its stress run against the head of the
-# last full gate whose stress run passed (`xtask gate plan`'s `stress.base`).
+# without the gate's lock): the counted rows and the PR-scoped stress run,
+# planned and recorded as the full gate's are.
 # Each result goes into the record every worktree shares
 # (ci/gate-records.sh), by the layer `preflight`, so `just merge`'s full gate
 # on the same tree reuses it; a red step ends no step after it, and the end
@@ -2224,14 +2350,16 @@ hooks:
 # the base's tip when it lacks it (ADR 0135's amendment of 2026-11-17), in a
 # clean checkout in the gate's own worktree (AGENTS.md, "Merging"): `just
 # pre-merge docs` when it is documents alone (`xtask affected`'s
-# `gate=docs`), and `just pre-merge quick` for every other change, a spec's
-# last pull request included. Only the owner asks for the full gate, `just
-# pre-merge all`, which starts with `just quick all`'s lint and runs the
-# Quick suite's tests in its Pre-merge suite: `just merge <number> --full`
+# `gate=docs`), `just pre-merge quick` (`T1`) when no test reads the change
+# (`gate=quick`), and `just pre-merge t2` (`T2` no-new-red ratchet mode, D2;
+# pass `--observe-t2` during the initial 3-5 merge observation window) when
+# a test reads the change (`gate=full`). Only the owner asks for the full
+# gate, `just pre-merge all`, which starts with `just quick all`'s lint and
+# runs the Quick suite's tests in its Pre-merge suite: `just merge <number> --full`
 # (ADR 0135's note of 2026-11-26). It refuses once 10 merges have landed on
 # `main` since the backstop's last green run (ci/merge-cap.sh) unless the
 # owner passes `--past-cap`: `just merge <number> --past-cap`. It refuses to start a gate
-# under GOODFETCH_GATE_MIN_FREE_GB (30) free on the file system of the gate's
+# under GOODFETCH_GATE_MIN_FREE_GB (65) free on the file system of the gate's
 # `target/` or, on Linux, a full gate unless GOODFETCH_LAZYFS names the LazyFS
 # build `just stress` needs, keeps a failing gate's log and test results in the common Git
 # folder's `goodfetch-gate-failures/` for 30 days, and sweeps the gate's
@@ -2275,9 +2403,9 @@ _test-tools *arguments:
     cargo run --quiet --bin xtask -- test-tools build --cargo-profile {{ test_profile }} --out "$PWD/target/test-tools.json" "$@"
 
 # Removes the exercise records and the nextest JUnit file of an earlier
-# Pre-merge or Release run, which `just features-audit` would read.
+# Pre-merge, T2 or Release run, which `just features-audit` would read.
 _clear-exercise-records:
-    rm -rf target/test-records target/nextest/ci/junit.xml
+    rm -rf target/test-records target/nextest/ci/junit.xml target/nextest/t2/junit.xml target/non-junit-failure.txt
 
 # One suite's tests over the whole workspace with `all`, else over what changed.
 _suite suite all="":
@@ -2343,7 +2471,7 @@ _visual-elsewhere:
     @mkdir -p target
     @echo "visual projects: skipped, they run only in the pinned Playwright image (CI's visual job, ADR 0073)" >>target/skipped.txt
 
-# The steps a form of `just pre-merge` runs (`all`, `changed`, `quick`,
+# The steps a form of `just pre-merge` runs (`all`, `changed`, `quick`, `t2`,
 # `batch`, `docs` or `preflight`), in their order, with each one's `just` command, which
 # ci/pre-merge.sh follows (`xtask gate steps`, ADR 0135).
 _gate-steps form:
@@ -2375,6 +2503,25 @@ _gate-plan form="all" layer="merge":
 _gate-record by head step status *evidence:
     cargo run --quiet --bin xtask -- gate record --records "$(ci/gate-records.sh)" --by {{ by }} --head {{ head }} \
       --now "$(date +%s)" --step {{ step }} --status {{ status }} {{ evidence }}
+
+# Evaluates the `t2-integration` bounded circuit breaker (`#4202`): exits 0
+# to continue or 1 when tripped (> 15 new failing tests excluding
+# `ci/known-failures.toml`, >= 3 failing packages, or an infrastructure fault).
+_gate-circuit-breaker *args:
+    cargo run --quiet --bin xtask -- gate circuit-breaker {{ args }}
+
+# Evaluates T2 JUnit XML outcomes against `ci/known-failures.toml` in
+# no-new-red ratchet mode (`D2`, spec #4187 / #4212): exits 0 when every
+# failure is accounted for (or `--observe-t2` is active) and emits
+# `note[ratchet-cleanup]` reminders whenever a listed failure now passes.
+_gate-evaluate-ratchet *args:
+    cargo run --quiet --bin xtask -- gate evaluate-ratchet {{ args }}
+
+# Automatically ingests passing and failing JUnit XML outputs from a local T1
+# or T2 gate run into the persistent local history store (`GOODFETCH_RESULTS_DIR`,
+# defaulting to `<git-common-dir>/goodfetch-test-results`; spec #4186, #4203).
+_gate-ingest-results form status:
+    cargo run --quiet --bin xtask -- results ingest --local --store "$(ci/results/store-dir.sh)" --form {{ form }} --status {{ status }}
 
 # Checks a gate run's signed verdict before `just merge` merges it (ADR 0135):
 # every unit of every required step of `form` holds a signed green result on
@@ -2412,6 +2559,16 @@ _quick-record by head base form status:
     cargo run --quiet --bin xtask -- gate quick record --records "$(ci/gate-records.sh)" --by {{ by }} \
       --head "{{ head }}" --base "{{ base }}" --form {{ form }} --status {{ status }} --now "$(date +%s)" \
       --environment "$variables" ${zizmor_token:+--zizmor-online}
+
+# Event-driven, zero-cron `T3` full-workspace safety net (ADR 0135, spec #4188
+# / #4213, D1): runs with `fail-fast = false`, fails closed under 65 GB free
+# disk or a held `quiet share` lock, and resets `N/10 merges since last green
+# T3` on green. `--mode quiet-window` (default) covers all suites plus
+# `counts --deep`, `xtask perf`, and isolated `Daemon soak`; `--mode
+# disjoint-cores` reserves 16 cores / 64 GiB RAM via `cgroup v2` for functional
+# suites and 32-target fuzzing.
+t3-run *args:
+    ci/t3-run.sh {{ args }}
 
 # The incremental gate's backstop (ADR 0135), started by hand on `main`'s
 # head, since no cron or timer runs tests (ADR 0135's note of 2026-11-26),

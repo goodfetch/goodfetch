@@ -173,9 +173,18 @@ impl<'connection> Watch<'connection> {
         }
     }
 
+    fn request(&mut self, method: &str, params: &Value) -> Result<i64, Gone> {
+        self.connection.request(method, params)
+    }
+
     fn call(&mut self, method: &str, params: &Value) -> Result<Value, Gone> {
         let id = self.connection.request(method, params)?;
         self.answer(id)
+    }
+
+    /// Finishes the Run `run_id` directly on the underlying Connection.
+    fn finish_run(self, run_id: &str) -> Result<(), Gone> {
+        finish_run(self.connection, run_id)
     }
 
     /// Serves the engine until the page at `page` reported whether a worker
@@ -352,15 +361,15 @@ fn under_the_interception(
     for event in ["request", "response"] {
         watch.listen(&json!(page.page_id), event)?;
     }
-    let session_route = watch.connection.request(
+    let session_route = watch.request(
         SESSION_ROUTE.name,
         &json!({ "session_id": page.session_id, "url": glob("**/service-worker/**") }),
     )?;
-    let page_route = watch.connection.request(
+    let page_route = watch.request(
         PAGE_ROUTE.name,
         &json!({ "page_id": page.page_id, "url": glob("**/service-worker/**") }),
     )?;
-    let cached_response = watch.connection.request(
+    let cached_response = watch.request(
         PAGE_WAIT_FOR_RESPONSE.name,
         &json!({ "page_id": page.page_id, "url": glob("**/service-worker/cached.json*") }),
     )?;
@@ -539,9 +548,9 @@ fn blocked(connection: &mut Connection, site: &Site, checks: &mut Checks) -> Res
     start_run(connection, site, run_id, &settings(), checks)?;
     let mut watch = Watch::new(connection);
     let Some(page) = blocked_page(&mut watch, run_id, checks)? else {
-        return finish_run(watch.connection, run_id);
+        return watch.finish_run(run_id);
     };
-    let page_route = watch.connection.request(
+    let page_route = watch.request(
         PAGE_ROUTE.name,
         &json!({ "page_id": page.page_id, "url": glob("**/service-worker/**") }),
     )?;
@@ -661,7 +670,7 @@ fn answered_by_a_worker_misses_the_cache(
         start_run(connection, site, &run_id, &settings, checks)?;
         let mut watch = Watch::new(connection);
         let Some(page) = blocked_page(&mut watch, &run_id, checks)? else {
-            return finish_run(watch.connection, &run_id);
+            return watch.finish_run(&run_id);
         };
         watch.call(
             PAGE_GOTO.name,

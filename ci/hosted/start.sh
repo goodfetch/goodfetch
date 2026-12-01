@@ -33,7 +33,7 @@ workspace=${GITHUB_WORKSPACE:-$(pwd)}
 # path the job restored it to from the cache the Release suite saves on
 # `main` (#3380); `just fetch` downloads it there when the cache missed.
 chrome_for_testing="$HOME/.cache/goodfetch/chrome-for-testing"
-mkdir -p "$chrome_for_testing"
+mkdir -p "$chrome_for_testing" "$workspace/target"
 
 # A job that runs the Products' plugin tests sets
 # GOODFETCH_FETCH_CLAUDE_CODE=yes, so `just fetch` in the container downloads

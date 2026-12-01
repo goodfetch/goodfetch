@@ -821,7 +821,10 @@ fn bridge_sink_end_to_end_run_admits_audits_charges_and_reports() {
         &[json!({ "url": page_url, "label": "catalog" })],
         &json!({ "catalog": {} }),
         &sink_settings,
-        &mut |_, _| json!({ "result": { "records": [{ "dataset": "pages", "value": { "title": "Widget" } }] } }),
+        &mut |inside, handle| {
+            inside.push(handle, "pages", json!({ "title": "Widget" }));
+            json!({ "result": {} })
+        },
     );
     assert_eq!(
         finished["result"]["lifecycle"],

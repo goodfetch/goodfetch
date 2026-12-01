@@ -763,6 +763,13 @@ impl Response {
         self.inner.wait(self.inner.text())
     }
 
+    /// The blocking face of `inner`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn from_async(inner: crate::Response) -> Self {
+        Self::new(inner)
+    }
+
     /// Its body parsed as JSON into `T`, as [`crate::Response::json`]
     /// parses it: UTF-8 whatever its charset, a leading BOM ignored.
     ///

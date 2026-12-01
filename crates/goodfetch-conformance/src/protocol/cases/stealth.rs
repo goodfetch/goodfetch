@@ -234,8 +234,7 @@ fn probe(
         REPORT_WAIT,
         POLL,
         || {
-            site.proving_ground
-                .observations()
+            site.try_observations()
                 .map(|observations| since(&observations, &reported, sent))
         },
         Probed::complete,

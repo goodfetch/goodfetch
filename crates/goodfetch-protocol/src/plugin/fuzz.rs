@@ -45,7 +45,8 @@ pub fn fuzz_plugin_manifest(data: &[u8]) {
         "the version read first is the manifest's"
     );
     let written = serde_json::to_vec(&manifest).expect("invariant: a manifest serializes");
-    let mut again = PluginManifest::read(&written).expect("a manifest that read reads back");
+    let mut again =
+        PluginManifest::read(&written).expect("invariant: a manifest that read reads back");
     assert_eq!(
         again.settings_schema.is_some(),
         manifest.settings_schema.is_some(),
@@ -70,7 +71,7 @@ pub fn fuzz_plugin_messages(data: &[u8]) {
         };
         let written = serde_json::to_vec(&message).expect("invariant: a message serializes");
         let again: Message =
-            serde_json::from_slice(&written).expect("a message that read reads back");
+            serde_json::from_slice(&written).expect("invariant: a message that read reads back");
         assert_eq!(
             std::mem::discriminant(&again),
             std::mem::discriminant(&message),

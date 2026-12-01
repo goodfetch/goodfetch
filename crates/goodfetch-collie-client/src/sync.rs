@@ -47,7 +47,7 @@ impl<T> Mutex<T> {
     pub(crate) fn lock(&self) -> MutexGuard<'_, T> {
         self.0
             .lock()
-            .expect("state interrupted by an earlier panic")
+            .expect("invariant: state interrupted by an earlier panic")
     }
 
     /// Takes the lock if intact; returns `None` if an earlier panic
@@ -71,7 +71,7 @@ impl<T> Mutex<T> {
     pub(crate) fn get_mut(&mut self) -> &mut T {
         self.0
             .get_mut()
-            .expect("state interrupted by an earlier panic")
+            .expect("invariant: state interrupted by an earlier panic")
     }
 
     /// Mutable access inside `Drop`: skips interrupted state without
@@ -112,7 +112,7 @@ impl<T> StaticMutex<T> {
     pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, T> {
         self.0
             .lock()
-            .expect("state interrupted by an earlier panic")
+            .expect("invariant: state interrupted by an earlier panic")
     }
 }
 

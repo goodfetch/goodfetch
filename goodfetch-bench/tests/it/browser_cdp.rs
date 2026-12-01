@@ -41,8 +41,8 @@ fn browser_cdp_brick_runs_real_goodfetch_cdp_in_counted_mode(
         .expect("counted")
         .counted_work;
     assert!(
-        work.get("C1.cdp_encodes").copied().unwrap_or(0) > 0,
-        "{target} must drive real goodfetch-cdp::Connection producing C1.cdp_encodes: {work:?}"
+        work.get("C1.encodes").copied().unwrap_or(0) > 0,
+        "{target} must drive real goodfetch-cdp::Connection producing C1.encodes: {work:?}"
     );
 
     if target == "browser-cdp/c2-isolated-world" {

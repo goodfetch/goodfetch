@@ -595,7 +595,7 @@ fn run_c5_fetch_vs_relay(options: &BrickRunOptions) -> Result<WorkerOutput, Micr
         block_resources: Vec::new(),
     };
     let never_block = NeverBlock::default();
-    let egress_policy = EgressPolicy::new(&["*.l1-dev.invalid"], &["blocked.l1-dev.invalid"])
+    let egress_policy = EgressPolicy::new(&["l1-dev.invalid"], &["blocked.l1-dev.invalid"])
         .map_err(|err| MicroError::WorkerFailed {
             brick: "browser-cdp/c5-fetch-vs-relay".to_owned(),
             detail: format!("building EgressPolicy failed: {err}"),

@@ -155,17 +155,28 @@ fn specimen_bytes(case: &str) -> Bytes {
     Bytes::from(generate_dev_html_specimen("http-fetch", case, 24, false).into_bytes())
 }
 
-async fn spawn_http1_server(
+#[derive(Clone, Copy)]
+enum HttpServerProto {
+    Http1,
+    Http2,
+}
+
+async fn spawn_http_server(
+    proto: HttpServerProto,
     body: Bytes,
 ) -> Result<(SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<()>), MicroError> {
+    let label = match proto {
+        HttpServerProto::Http1 => "HTTP/1.1",
+        HttpServerProto::Http2 => "HTTP/2",
+    };
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|source| MicroError::Io {
-            context: "binding loopback HTTP/1.1 listener".to_owned(),
+            context: format!("binding loopback {label} listener"),
             source,
         })?;
     let addr = listener.local_addr().map_err(|source| MicroError::Io {
-        context: "reading loopback HTTP/1.1 listener addr".to_owned(),
+        context: format!("reading loopback {label} listener addr"),
         source,
     })?;
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
@@ -188,14 +199,23 @@ async fn spawn_http1_server(
                                         .status(StatusCode::OK)
                                         .header("content-type", "text/html; charset=utf-8")
                                         .body(Full::new(body))
-                                        .expect("invariant: valid HTTP/1.1 response"),
+                                        .expect("invariant: valid HTTP response"),
                                 )
                             }
                         });
-                        let _ = server_http1::Builder::new()
-                            .keep_alive(true)
-                            .serve_connection(io, svc)
-                            .await;
+                        match proto {
+                            HttpServerProto::Http1 => {
+                                let _ = server_http1::Builder::new()
+                                    .keep_alive(true)
+                                    .serve_connection(io, svc)
+                                    .await;
+                            }
+                            HttpServerProto::Http2 => {
+                                let _ = server_http2::Builder::new(TokioExecutor::new())
+                                    .serve_connection(io, svc)
+                                    .await;
+                            }
+                        }
                     });
                 }
             }
@@ -205,53 +225,16 @@ async fn spawn_http1_server(
     Ok((addr, stop_tx, handle))
 }
 
+async fn spawn_http1_server(
+    body: Bytes,
+) -> Result<(SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<()>), MicroError> {
+    spawn_http_server(HttpServerProto::Http1, body).await
+}
+
 async fn spawn_http2_server(
     body: Bytes,
 ) -> Result<(SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<()>), MicroError> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|source| MicroError::Io {
-            context: "binding loopback HTTP/2 listener".to_owned(),
-            source,
-        })?;
-    let addr = listener.local_addr().map_err(|source| MicroError::Io {
-        context: "reading loopback HTTP/2 listener addr".to_owned(),
-        source,
-    })?;
-    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
-    let handle = tokio::spawn(async move {
-        let mut conns = JoinSet::new();
-        loop {
-            tokio::select! {
-                _ = &mut stop_rx => break,
-                accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else { break; };
-                    let _ = stream.set_nodelay(true);
-                    let payload = body.clone();
-                    conns.spawn(async move {
-                        let io = TokioIo::new(stream);
-                        let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
-                            let body = payload.clone();
-                            async move {
-                                Ok::<_, std::convert::Infallible>(
-                                    Response::builder()
-                                        .status(StatusCode::OK)
-                                        .header("content-type", "text/html; charset=utf-8")
-                                        .body(Full::new(body))
-                                        .expect("invariant: valid HTTP/2 response"),
-                                )
-                            }
-                        });
-                        let _ = server_http2::Builder::new(TokioExecutor::new())
-                            .serve_connection(io, svc)
-                            .await;
-                    });
-                }
-            }
-        }
-        conns.abort_all();
-    });
-    Ok((addr, stop_tx, handle))
+    spawn_http_server(HttpServerProto::Http2, body).await
 }
 
 fn build_loopback_tls_configs() -> Result<(TlsAcceptor, TlsConnector), MicroError> {
@@ -388,6 +371,13 @@ fn run_h1_reuse(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
                 .header("host", &host)
                 .body(Full::new(Bytes::new()))
                 .expect("invariant: valid request");
+            sender
+                .ready()
+                .await
+                .map_err(|err| MicroError::WorkerFailed {
+                    brick: "http-fetch/h1-reuse".to_owned(),
+                    detail: format!("HTTP/1.1 connection not ready before request {idx}: {err}"),
+                })?;
             let resp = sender
                 .send_request(req)
                 .await

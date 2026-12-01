@@ -192,11 +192,12 @@ fn run_admit_ram(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> 
     let small = total.saturating_sub(heavy);
 
     let now = Instant::now();
-    let mut queues = DomainQueues::new(DomainKeys::default(), QUEUE_BOUND, Entropy::seeded(1));
+    let queue_bound = heavy.max(QUEUE_BOUND);
+    let mut queues = DomainQueues::new(DomainKeys::default(), queue_bound, Entropy::seeded(1));
     let mut enqueued = 0u64;
 
     for page in 0..heavy {
-        let url = format!("https://www.heavy.{DEV_HOST_SUFFIX}{DEV_PATH_PREFIX}/pages/{page}");
+        let url = format!("https://www.heavy-l1-dev.invalid{DEV_PATH_PREFIX}pages/{page}");
         let key = queues.key(&url);
         queues.enqueue(Waiting {
             id: url,
@@ -210,7 +211,7 @@ fn run_admit_ram(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> 
     }
 
     for domain in 0..small {
-        let url = format!("https://shop-{domain}.{DEV_HOST_SUFFIX}{DEV_PATH_PREFIX}/item/0");
+        let url = format!("https://shop-{domain}-l1-dev.invalid{DEV_PATH_PREFIX}item/0");
         let key = queues.key(&url);
         queues.enqueue(Waiting {
             id: url,
@@ -237,7 +238,7 @@ fn run_admit_ram(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> 
         "remaining_domains".to_owned(),
         serde_json::json!(remaining_domains),
     );
-    extra.insert("queue_bound".to_owned(), serde_json::json!(QUEUE_BOUND));
+    extra.insert("queue_bound".to_owned(), serde_json::json!(queue_bound));
 
     Ok(WorkerOutput {
         family: "frontier".to_owned(),

@@ -82,7 +82,7 @@ fn frontier_spill_runs_in_wall_mode() {
 #[case::durability_off("storage-sqlite/durability-off", false)]
 #[case::durability_fast("storage-sqlite/durability-fast", false)]
 #[case::durability_batch("storage-sqlite/durability-batch", true)]
-#[case::durability_periodic("storage-sqlite/durability-periodic", true)]
+#[case::durability_periodic("storage-sqlite/durability-periodic", false)]
 #[case::durability_full("storage-sqlite/durability-full", true)]
 #[case::batch_sizing("storage-sqlite/batch-sizing", true)]
 #[case::fsync_latency("storage-sqlite/fsync-latency", true)]

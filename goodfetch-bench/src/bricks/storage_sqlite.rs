@@ -183,7 +183,7 @@ fn run_real_durability(
     let handle = runtime.handle();
     let before = TokioMetricsSnapshot::capture(handle);
 
-    let (written, commit_gen) = runtime.block_on(async {
+    let (written, commit_gen, open_syncs) = runtime.block_on(async {
         let owner = TaskOwner::root(BlockingPolicy::Threads);
         let opts = open_run_state_options(&vfs, durability, work.clone());
         let state = RunState::open(db_path.clone(), &opts, vec![BENCH_TABLES], 1, &owner)
@@ -192,6 +192,7 @@ fn run_real_durability(
                 brick: brick.clone(),
                 detail: format!("RunState::open failed: {err}"),
             })?;
+        let open_syncs = vfs.syncs();
 
         let mut total_written = 0u64;
         let step = u64::try_from(group_size.max(1)).unwrap_or(1);
@@ -234,10 +235,11 @@ fn run_real_durability(
         let commit_gen = *state.commits().borrow();
         drop(state);
         owner.wait().await;
-        Ok::<(u64, u64), MicroError>((total_written, commit_gen))
+        Ok::<(u64, u64, u64), MicroError>((total_written, commit_gen, open_syncs))
     })?;
 
     let after = TokioMetricsSnapshot::capture(handle);
+    let write_syncs = vfs.syncs().saturating_sub(open_syncs);
     let mut extra = BTreeMap::new();
     extra.insert("durability".to_owned(), serde_json::json!(label));
     extra.insert("group_size".to_owned(), serde_json::json!(group_size));
@@ -245,7 +247,8 @@ fn run_real_durability(
         "commit_generation".to_owned(),
         serde_json::json!(commit_gen),
     );
-    extra.insert("vfs_syncs".to_owned(), serde_json::json!(vfs.syncs()));
+    extra.insert("open_vfs_syncs".to_owned(), serde_json::json!(open_syncs));
+    extra.insert("vfs_syncs".to_owned(), serde_json::json!(write_syncs));
     extra.insert("vfs_opens".to_owned(), serde_json::json!(vfs.opens()));
 
     Ok(WorkerOutput {
@@ -255,7 +258,7 @@ fn run_real_durability(
         unit_label: "commits".to_owned(),
         counted_work: snapshot_counted_work(&work),
         counting_vfs: CountingVfsMetrics {
-            syncs: vfs.syncs(),
+            syncs: write_syncs,
             opens: vfs.opens(),
         },
         tokio_runtime: Some(before.delta_to(after)),

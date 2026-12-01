@@ -137,9 +137,9 @@ fn run_profiler_command(
             let stderr = String::from_utf8_lossy(&out.stderr);
             let detail = stderr
                 .lines()
-                .next()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
                 .unwrap_or("profiler exited non-zero without producing output")
-                .trim()
                 .to_owned();
             ProfileArtifact {
                 profiler: profiler_name.to_owned(),

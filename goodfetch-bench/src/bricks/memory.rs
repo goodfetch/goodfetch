@@ -231,6 +231,14 @@ async fn send_rpc_call(
             }
             return Ok(msg);
         }
+        if msg.get("id").is_some_and(Value::is_null)
+            && let Some(err) = msg.get("error")
+        {
+            return Err(MicroError::WorkerFailed {
+                brick: brick.to_owned(),
+                detail: format!("engine rejected JSON-RPC request `{method}`: {err}"),
+            });
+        }
     }
 }
 
@@ -793,10 +801,14 @@ async fn drive_sequential_runs_client(
         }
     }
     if as_daemon {
+        let stop_id = u64::try_from(total_runs)
+            .unwrap_or(1)
+            .saturating_mul(2)
+            .saturating_add(2);
         let _stop = send_rpc_call(
             &mut writer,
             &mut lines,
-            u64::MAX - 1,
+            stop_id,
             "daemon.stop",
             json!({}),
             brick,

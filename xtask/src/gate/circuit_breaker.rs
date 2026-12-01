@@ -350,25 +350,8 @@ fn detect_infra_fault(input: &BreakerInput<'_>) -> Option<InfraFault> {
 }
 
 fn collect_xml_paths(inputs: &[PathBuf], environment: &Environment) -> Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    for raw in inputs {
-        let path = environment.path(raw);
-        if path.is_dir() {
-            for entry in std::fs::read_dir(&path)
-                .with_context(|| format!("reading JUnit directory {}", path.display()))?
-            {
-                let entry = entry?;
-                let child = entry.path();
-                if child.extension().is_some_and(|ext| ext == "xml") {
-                    files.push(child);
-                }
-            }
-        } else if path.exists() {
-            files.push(path);
-        }
-    }
-    files.sort();
-    Ok(files)
+    let resolved: Vec<PathBuf> = inputs.iter().map(|raw| environment.path(raw)).collect();
+    super::collect_xml_files(&resolved)
 }
 
 fn canonical_test_id(test: &str) -> String {

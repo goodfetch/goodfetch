@@ -218,6 +218,29 @@ pub(crate) enum Command {
     /// trips on > 15 new failing tests (excluding `ci/known-failures.toml`),
     /// >= 3 independent failing packages, or an infrastructure fault.
     CircuitBreaker(circuit_breaker::Arguments),
+    /// Evaluates JUnit test outcomes against `ci/known-failures.toml` in
+    /// no-new-red ratchet mode (`D2`, spec `#4187` / `#4212`): known failures
+    /// do not block, any unlisted failure fails unless `--observe-t2` is set,
+    /// and newly-passing entries emit `note[ratchet-cleanup]` reminders.
+    EvaluateRatchet {
+        /// JUnit XML files or directories containing `.xml` files.
+        #[arg(long = "junit")]
+        junit: Vec<std::path::PathBuf>,
+        /// Observation-window ramp toggle (3-5 merges): report new failures
+        /// without blocking the merge.
+        #[arg(long)]
+        observe_t2: bool,
+        /// Exit status of the evaluated step; a non-zero exit with no JUnit
+        /// failure accounted for in `ci/known-failures.toml` fails closed
+        /// unless `--observe-t2` is set.
+        #[arg(long, default_value_t = 0)]
+        exit_status: i32,
+        /// Whether a non-JUnit sub-step (such as doctests or a compile/crash
+        /// exit) failed alongside JUnit-producing runners; always fails closed
+        /// unless `--observe-t2` is set.
+        #[arg(long)]
+        non_test_failure: bool,
+    },
 }
 
 /// What `xtask gate plan` takes.
@@ -308,7 +331,11 @@ pub(super) fn resolve_key(
 pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCode> {
     let root = environment.root.as_path();
     match command {
-        Command::Steps { form } => output::line(steps::render(form).trim_end()),
+        Command::Steps { form } => {
+            let version = crate::product_version::read(root)
+                .unwrap_or_else(|_| steps::PRE_RELEASE_ZERO.to_owned());
+            output::line(steps::render_for_version(form, &version).trim_end());
+        }
         Command::Plan(arguments) => plan_run(environment, &arguments)?,
         Command::Record(arguments) => record::run(arguments, environment)?,
         Command::Verify {
@@ -376,8 +403,60 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         Command::CircuitBreaker(arguments) => {
             return circuit_breaker::run(&arguments, environment);
         }
+        Command::EvaluateRatchet {
+            junit,
+            observe_t2,
+            exit_status,
+            non_test_failure,
+        } => {
+            let paths: Vec<std::path::PathBuf> =
+                junit.iter().map(|path| environment.path(path)).collect();
+            return verdict::evaluate_ratchet(
+                root,
+                &paths,
+                observe_t2,
+                exit_status,
+                non_test_failure,
+            );
+        }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Collects `.xml` files from explicit file or directory paths (recursively),
+/// returning a deterministically sorted, deduplicated list.
+pub(super) fn collect_xml_files(inputs: &[std::path::PathBuf]) -> Result<Vec<std::path::PathBuf>> {
+    fn walk(path: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<()> {
+        if !path.exists() {
+            return Ok(());
+        }
+        if path.is_file() {
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
+            {
+                out.push(path.to_path_buf());
+            }
+            return Ok(());
+        }
+        if path.is_dir() {
+            for entry in std::fs::read_dir(path)
+                .with_context(|| format!("reading JUnit directory {}", path.display()))?
+            {
+                let entry = entry?;
+                walk(&entry.path(), out)?;
+            }
+        }
+        Ok(())
+    }
+
+    let mut files = Vec::new();
+    for path in inputs {
+        walk(path, &mut files)?;
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
 }
 
 fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {

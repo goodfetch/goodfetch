@@ -259,6 +259,7 @@ lint:
     step --after xtask xtask-mocking-lockfile 'cargo run --quiet --bin xtask -- mocking-lockfile'
     step --after xtask xtask-telemetry 'cargo run --quiet --bin xtask -- telemetry'
     step --after xtask xtask-no-retry 'cargo run --quiet --bin xtask -- no-retry'
+    step --after xtask xtask-test-tiers 'cargo run --quiet --bin xtask -- test-tiers'
     step --after xtask xtask-received-requests 'cargo run --quiet --bin xtask -- received-requests'
     step --after xtask xtask-recordings 'cargo run --quiet --bin xtask -- recordings check'
     step --after xtask xtask-mask-writers 'cargo run --quiet --bin xtask -- mask-writers'
@@ -363,9 +364,25 @@ features-audit scope="ran" verdict=exercise_audit:
     fi
     exit "$status"
 
+# Multi-axis test slicing across cargo nextest, Vitest, pytest, and Playwright
+# by `--product`, `--surface`, `--cost`, `--module`/`--area`, `--milestone`, or
+# `--test` (spec #4187, #4208). Pass `--dry-run` to print resolved runner
+# commands without running them. Direct runner invocations stay unchanged.
+[positional-arguments]
+test-slice *arguments:
+    cargo run --quiet --bin xtask -- test-slice "$@"
+
+# Conformance test slice with the same aligned `--product`, `--surface`,
+# `--cost`, `--module`/`--area`, `--milestone`, `--test`, and `--dry-run` flags
+# as `just test-slice` and `just journeys` (spec #4187, #4208).
+[positional-arguments]
+conformance *arguments:
+    cargo run --quiet --bin xtask -- test-slice --conformance "$@"
+
 # Runs chosen Journey variants through `just test pre-merge` (ADRs 0063 and
-# 0066): `--id J-001`, `--surface cli`, `--milestone M1`, `--area 3` and
-# `--product collie`, each repeatable; values of one flag add variants,
+# 0066): `--id J-001`, `--surface cli`, `--milestone M1`, `--area 3`,
+# `--product collie`, `--test J-001@cli`, and `--smoke` (the 8 Smoke journeys),
+# each repeatable where applicable; values of one flag add variants,
 # different flags intersect. `--exclude J-001@cli`, repeatable, removes one.
 # `--engine <path>` runs them against that executable, for both Products.
 # `--tag <tag>` (with `--engine`) runs the tag's own Journey tests and helpers,
@@ -921,21 +938,27 @@ test suite *packages:
         fi
         # pytest exits 5 when it collects no test, as before any Python test exists.
         if $python; then
-          uv run pytest --timeout=60 "${pytest_order[@]}" --ignore-glob='*/tests/integration/*' --ignore-glob='*/tests/journeys/*' ${pytest[@]+"${pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} || [[ $? -eq 5 ]]
+          uv run pytest --timeout=15 "${pytest_order[@]}" --ignore-glob='*/tests/integration/*' --ignore-glob='*/tests/journeys/*' ${pytest[@]+"${pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} || [[ $? -eq 5 ]]
         fi
         ;;
-      pre-merge|release)
+      pre-merge|t2|release)
         # Each test nextest runs leaves its exercise record here, which
         # `just features-audit` reads (ADR 0072) with the run's JUnit file;
         # a run starts with neither.
         {{ just_executable() }} _clear-exercise-records
         export GOODFETCH_TEST_RECORDS="$PWD/target/test-records"
+        nextest_profile=ci
+        [[ "{{ suite }}" != t2 ]] || nextest_profile=t2
         # A quarantined test that owns an insta snapshot does not run, so its
         # snapshot looks unreferenced: while nextest skips any quarantined
         # test, unreferenced snapshots warn instead of failing (TESTING.md,
-        # Snapshots).
+        # Snapshots). Under `t2` (partial `[profile.t2]` excluding non-hermetic
+        # `tests/it/` modules that own committed snapshots), unreferenced
+        # snapshots are ignored and judged only in full `pre-merge`/`release`.
         unreferenced=reject
-        if [[ ${#skip_nextest[@]} -gt 0 ]]; then
+        if [[ "{{ suite }}" == t2 ]]; then
+          unreferenced=ignore
+        elif [[ ${#skip_nextest[@]} -gt 0 ]]; then
           unreferenced=warn
           echo "insta: unreferenced snapshots warn while the quarantine list skips a nextest test"
         fi
@@ -961,11 +984,11 @@ test suite *packages:
           # `cargo insta test` hands nextest no filterset, so a selection runs
           # nextest itself: the selected tests' snapshots are still checked,
           # never written, and unreferenced ones are judged when all run.
-          NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo nextest run "${packages[@]}" --profile ci \
+          NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo nextest run "${packages[@]}" --profile "$nextest_profile" \
             --cargo-profile {{ test_profile }} "${select_nextest[@]}" ${skip_nextest[@]+"${skip_nextest[@]}"} || nextest=$?
         elif $rust; then
           NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo insta test "${packages[@]}" --check --unreferenced "$unreferenced" \
-            --test-runner nextest --nextest-profile ci --profile {{ test_profile }} \
+            --test-runner nextest --nextest-profile "$nextest_profile" --profile {{ test_profile }} \
             --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || nextest=$?
           # nextest runs no doctests; cargo-insta's own doctest pass would take
           # nextest's profile flag, which `cargo test` refuses. `cargo test
@@ -1051,6 +1074,8 @@ test suite *packages:
             cleanup_doc_env
             trap - EXIT
             if [[ $doc_status -ne 0 ]]; then
+              mkdir -p target
+              echo "doctests:$doc_status" >> target/non-junit-failure.txt
               runner_failed doctests "$doc_status"
             fi
           else
@@ -1058,6 +1083,10 @@ test suite *packages:
           fi
         fi
         if [[ $nextest -ne 0 ]]; then
+          if [[ $nextest -ne 100 ]]; then
+            mkdir -p target
+            echo "nextest-crash:$nextest" >> target/non-junit-failure.txt
+          fi
           if [[ -z "${GOODFETCH_TEST_KEEP_GOING:-}" ]]; then
             echo "nextest failed with status $nextest; Vitest, Playwright and pytest do not run after it" >&2
             exit 100
@@ -1076,7 +1105,7 @@ test suite *packages:
           uv run pytest "${pytest_order[@]}" ${pytest[@]+"${pytest[@]}"} ${select_pytest[@]+"${select_pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} \
             || { code=$?; [[ $code -eq 5 ]] || runner_failed pytest "$code"; }
         fi
-        if [[ ${#failed_runners[@]} -eq 0 && -f "target/docs-samples/manifest.json" ]]; then
+        if [[ -f "target/docs-samples/manifest.json" ]] && ! printf '%s\n' "${failed_runners[@]-}" | grep -qxE 'doctests|Vitest'; then
           docs_check_args=()
           if [[ -f "target/docs-site/language-check.json" ]]; then
             docs_check_args+=(--language-check target/docs-site/language-check.json)
@@ -1088,7 +1117,7 @@ test suite *packages:
           done
           if [[ ${#docs_check_args[@]} -gt 0 ]]; then
             cargo run --quiet --bin xtask -- docs-samples check "${docs_check_args[@]}" \
-              || runner_failed docs-samples-check $?
+              || { code=$?; mkdir -p target; echo "docs-samples-check:$code" >> target/non-junit-failure.txt; runner_failed docs-samples-check "$code"; }
           fi
         fi
         if [[ ${#failed_runners[@]} -gt 0 ]]; then
@@ -1098,7 +1127,7 @@ test suite *packages:
         fi
         ;;
       *)
-        echo "error: the suite is quick, pre-merge or release, not {{ suite }}" >&2
+        echo "error: the suite is quick, pre-merge, t2 or release, not {{ suite }}" >&2
         exit 2
         ;;
     esac
@@ -1527,6 +1556,7 @@ release:
     rm -f target/skipped.txt
     trap '"$just" _skips-report' EXIT
     "$just" lint
+    "$just" semver-checks
     "$just" test quick
     "$just" test release
     "$just" features-audit
@@ -2512,10 +2542,12 @@ hooks:
 # the base's tip when it lacks it (ADR 0135's amendment of 2026-11-17), in a
 # clean checkout in the gate's own worktree (AGENTS.md, "Merging"): `just
 # pre-merge docs` when it is documents alone (`xtask affected`'s
-# `gate=docs`), and `just pre-merge quick` for every other change, a spec's
-# last pull request included. Only the owner asks for the full gate, `just
-# pre-merge all`, which starts with `just quick all`'s lint and runs the
-# Quick suite's tests in its Pre-merge suite: `just merge <number> --full`
+# `gate=docs`), `just pre-merge quick` (`T1`) when no test reads the change
+# (`gate=quick`), and `just pre-merge t2` (`T2` no-new-red ratchet mode, D2;
+# pass `--observe-t2` during the initial 3-5 merge observation window) when
+# a test reads the change (`gate=full`). Only the owner asks for the full
+# gate, `just pre-merge all`, which starts with `just quick all`'s lint and
+# runs the Quick suite's tests in its Pre-merge suite: `just merge <number> --full`
 # (ADR 0135's note of 2026-11-26). It refuses once 10 merges have landed on
 # `main` since the backstop's last green run (ci/merge-cap.sh) unless the
 # owner passes `--past-cap`: `just merge <number> --past-cap`. It refuses to start a gate
@@ -2563,9 +2595,9 @@ _test-tools *arguments:
     cargo run --quiet --bin xtask -- test-tools build --cargo-profile {{ test_profile }} --out "$PWD/target/test-tools.json" "$@"
 
 # Removes the exercise records and the nextest JUnit file of an earlier
-# Pre-merge or Release run, which `just features-audit` would read.
+# Pre-merge, T2 or Release run, which `just features-audit` would read.
 _clear-exercise-records:
-    rm -rf target/test-records target/nextest/ci/junit.xml
+    rm -rf target/test-records target/nextest/ci/junit.xml target/nextest/t2/junit.xml target/non-junit-failure.txt
 
 # One suite's tests over the whole workspace with `all`, else over what changed.
 _suite suite all="":
@@ -2631,7 +2663,7 @@ _visual-elsewhere:
     @mkdir -p target
     @echo "visual projects: skipped, they run only in the pinned Playwright image (CI's visual job, ADR 0073)" >>target/skipped.txt
 
-# The steps a form of `just pre-merge` runs (`all`, `changed`, `quick`,
+# The steps a form of `just pre-merge` runs (`all`, `changed`, `quick`, `t2`,
 # `batch`, `docs` or `preflight`), in their order, with each one's `just` command, which
 # ci/pre-merge.sh follows (`xtask gate steps`, ADR 0135).
 _gate-steps form:
@@ -2669,6 +2701,13 @@ _gate-record by head step status *evidence:
 # `ci/known-failures.toml`, >= 3 failing packages, or an infrastructure fault).
 _gate-circuit-breaker *args:
     cargo run --quiet --bin xtask -- gate circuit-breaker {{ args }}
+
+# Evaluates T2 JUnit XML outcomes against `ci/known-failures.toml` in
+# no-new-red ratchet mode (`D2`, spec #4187 / #4212): exits 0 when every
+# failure is accounted for (or `--observe-t2` is active) and emits
+# `note[ratchet-cleanup]` reminders whenever a listed failure now passes.
+_gate-evaluate-ratchet *args:
+    cargo run --quiet --bin xtask -- gate evaluate-ratchet {{ args }}
 
 # Automatically ingests passing and failing JUnit XML outputs from a local T1
 # or T2 gate run into the persistent local history store (`GOODFETCH_RESULTS_DIR`,

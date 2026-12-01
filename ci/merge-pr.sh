@@ -7,16 +7,17 @@
 # `just codegen` writes on that merge when a conflict only in codegen's
 # folders was settled or either side touched a codegen input (its notes of
 # 2026-11-26 and 2026-11-29), it runs one gate and merges only when it passes.
-# Which gate (ADR 0135's note of 2026-11-26: the full gate only when the
-# owner asks for it):
+# Which gate (ADR 0135's notes of 2026-11-26 and 2026-11-30, D2):
 #   - `just pre-merge all`, the full gate, which starts with `just quick
 #     all`'s lint and runs the Quick suite's tests in its Pre-merge suite,
 #     only when the owner passes `--full`, whatever the change;
 #   - otherwise `just pre-merge docs` when `xtask affected` finds the change
-#     is documents alone (`gate=docs`), and `just pre-merge quick` for every
-#     other change (`gate=quick` or `gate=full`), a spec's last pull request
-#     included. No branch name and no count of merges or of a spec's open
-#     sub-issues picks the full gate.
+#     is documents alone (`gate=docs`), `just pre-merge quick` (`T1`) when no
+#     test reads the change (`gate=quick`), and `just pre-merge t2` (`T2`
+#     no-new-red ratchet mode, D2; pass `--observe-t2` during the initial
+#     3-5 merge observation window) when a test reads the change (`gate=full`).
+#     No branch name and no count of merges or of a spec's open sub-issues
+#     picks the full gate.
 # Every gate runs all its units on the gate host: it reads no hosted run of
 # the pull-request workflow (ADR 0135's note of 2026-11-25).
 # The gate's log and the merge's message name the gate that ran and why, and
@@ -40,7 +41,7 @@
 # the lock.
 set -euo pipefail
 
-usage="usage: ci/merge-pr.sh <pull request number> [--past-cap] [--full]"
+usage="usage: ci/merge-pr.sh <pull request number> [--past-cap] [--full] [--observe-t2]"
 # Only the command itself passes this, to start the gate: what names the
 # gate's files, `<run>.log` and `<run>.status`.
 run=""
@@ -50,16 +51,18 @@ if [[ ${1:-} == --detached ]]; then
 fi
 number=${1:?$usage}
 shift
-# The options as given, which the gate started below takes too, both the
-# owner's alone: `--past-cap`, the way past the merge cap, and `--full`, the
-# request for the full gate.
+# The options as given, which the gate started below takes too: `--past-cap`
+# (owner-only), `--full` (owner-only), and `--observe-t2` (T2 observation
+# window ramp, 3-5 merges before switching T2 to blocking default; D2).
 options=("$@")
 cap=()
 full=""
+observe_t2=""
 for option in ${options[@]+"${options[@]}"}; do
   case $option in
     --past-cap) cap=(--past-cap) ;;
     --full) full=1 ;;
+    --observe-t2) observe_t2=1 ;;
     *)
       echo "error: $usage" >&2
       exit 2
@@ -717,8 +720,12 @@ elif [[ $affected == quick ]]; then
   gate=quick
   ran="\`just pre-merge quick\` (no test, benchmark, model, container or Evaluation reads the change)"
 else
-  gate=quick
-  ran="\`just pre-merge quick\` (a test reads the change, and the full gate runs only when the owner asks for it with \`--full\`; the Pre-merge suite, perf, the stress run, the visual tests, the Linux-only tests and the full gate's other steps did not run)"
+  gate=t2
+  if [[ -n $observe_t2 ]]; then
+    ran="\`just pre-merge t2\` (a test reads the change; T2 no-new-red ratchet mode with \`--observe-t2\` observation window, D2; full-gate-only steps such as perf, visual, Linux-only and heavy tests run only when the owner asks for \`--full\`)"
+  else
+    ran="\`just pre-merge t2\` (a test reads the change; T2 no-new-red ratchet mode, D2; full-gate-only steps such as perf, visual, Linux-only and heavy tests run only when the owner asks for \`--full\`)"
+  fi
 fi
 echo "The gate is ${ran%,}"
 # The gate runs every unit itself: it neither waits for, nor reads, nor
@@ -742,8 +749,12 @@ set -m
   # fails the gate.
   COMPILER_CACHE_REQUIRED=1 "$compiler_cache"
   just fetch
-  if [[ $gate == quick || $gate == docs ]]; then
-    just pre-merge "$gate"
+  if [[ $gate == quick || $gate == docs || $gate == t2 ]]; then
+    if [[ $gate == t2 && -n $observe_t2 ]]; then
+      GOODFETCH_OBSERVE_T2=1 just pre-merge "$gate"
+    else
+      just pre-merge "$gate"
+    fi
   else
     # What the pull request's "Performance change" section and its owner's
     # acceptance comment accept, read at this head for `just perf` (ADR 0134).
@@ -773,8 +784,8 @@ fi
 # of every required step holds a signed green result on `head` or reused from
 # an earlier signed run on an ancestor with that ancestor's tree. The merge
 # commit names every earlier run it reused, not only the nearest.
-if [[ $gate == all || $gate == quick ]]; then
-  if ! verdict=$(cd "$worktree" && just _gate-verify "$gate" "$head"); then
+if [[ $gate == all || $gate == quick || $gate == t2 ]]; then
+  if ! verdict=$(cd "$worktree" && if [[ $gate == t2 && -n $observe_t2 ]]; then GOODFETCH_OBSERVE_T2=1 just _gate-verify "$gate" "$head"; else just _gate-verify "$gate" "$head"; fi); then
     verdict_epoch=$(date -u +%s)
     echo "error: the gate's verdict of $head did not hold; refusing to merge" >&2
     keep_failed_gate

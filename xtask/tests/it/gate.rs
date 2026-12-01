@@ -313,10 +313,16 @@ pub(crate) fn gated_repository(extra: &[(&str, &str)]) -> (Workspace, tempfile::
     (workspace, folder, records)
 }
 
-/// The steps of the quick form the full gate's Pre-merge suite covers: the
-/// Quick suite and xtask's codegen tests, whose every test it runs.
+/// The steps of the quick form the full gate covers: the Quick suite, xtask's
+/// codegen tests (covered by Pre-merge), and `counts-fast` (covered by `counts`).
 fn covered_in_the_full_gate() -> BTreeSet<String> {
-    BTreeSet::from(["codegen-tests".to_owned(), "quick".to_owned()])
+    BTreeSet::from([
+        "codegen-tests".to_owned(),
+        "counts-fast".to_owned(),
+        "quick".to_owned(),
+        "smoke-journeys".to_owned(),
+        "t2-suite".to_owned(),
+    ])
 }
 
 /// A first run on the fixture's `change` head, with perf, TLC and the

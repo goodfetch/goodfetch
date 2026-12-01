@@ -43,7 +43,7 @@ fn listed(workspace: &Workspace, form: &str) -> Vec<Listed> {
 /// runs the exercise audit after its suite. No full form runs the Quick
 /// suite, whose every test the Pre-merge suite runs (ADR 0135's amendment of
 /// 2026-11-22).
-const ALL_HOST_CALLS: [&str; 20] = [
+const ALL_HOST_CALLS: [&str; 19] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -53,7 +53,6 @@ const ALL_HOST_CALLS: [&str; 20] = [
     "cross-compile",
     "lint",
     "feature-combinations",
-    "semver-checks",
     "deslop-please",
     "fuzz-check",
     "proofs",
@@ -67,7 +66,7 @@ const ALL_HOST_CALLS: [&str; 20] = [
 ];
 
 /// The calls `just pre-merge` alone makes on the host, in their order.
-const CHANGED_HOST_CALLS: [&str; 20] = [
+const CHANGED_HOST_CALLS: [&str; 19] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -77,7 +76,6 @@ const CHANGED_HOST_CALLS: [&str; 20] = [
     "cross-compile",
     "lint",
     "feature-combinations",
-    "semver-checks",
     "deslop-please",
     "fuzz-check",
     "proofs",
@@ -91,8 +89,7 @@ const CHANGED_HOST_CALLS: [&str; 20] = [
 ];
 
 /// The calls of the steps the full gate and `just pre-merge` alone run beside
-/// the host's, TLC's with `all` in the full gate, without it alone, and the
-/// Windows step's, which runs once they and the host's have ended.
+/// the host's, TLC's with `all` in the full gate, without it alone.
 const BESIDE_CALLS: [&str; 10] = [
     "perf",
     "counted-rows",
@@ -106,7 +103,7 @@ const BESIDE_CALLS: [&str; 10] = [
     "windows",
 ];
 
-/// The full gate's calls beside the host's and after them, sorted.
+/// The full gate's calls beside the host's, sorted.
 const ALL_BESIDE_CALLS: [&str; 9] = [
     "_tlc all",
     "counted-rows",
@@ -122,7 +119,7 @@ const ALL_BESIDE_CALLS: [&str; 9] = [
 /// The calls `just pre-merge quick` makes, in their order: last, xtask's
 /// codegen tests, which run when the change reaches what only they check
 /// (issue 2892).
-const QUICK_CALLS: [&str; 10] = [
+const QUICK_CALLS: [&str; 11] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -131,6 +128,7 @@ const QUICK_CALLS: [&str; 10] = [
     "notices",
     "lint",
     "_suite quick all",
+    "counts --fast",
     "journeys-tasks --check",
     "codegen-tests",
 ];
@@ -173,6 +171,7 @@ fn plan(
     for step in listed(workspace, "all")
         .into_iter()
         .chain(listed(workspace, "quick"))
+        .chain(listed(workspace, "t2"))
         .filter(|step| step.kind != "command" && seen.insert(step.name.clone()))
     {
         let (action, members, why) = actions.iter().find(|(name, ..)| *name == step.name).map_or(
@@ -236,10 +235,8 @@ if [ "$1" = _gate-steps ]; then
   if [ -f "{listing}" ]; then cat "{listing}"; exit 0; fi
   exec "{xtask}" gate steps --form "$2"
 fi
-if [ "$1" = _gate-circuit-breaker ]; then
-  shift
-  exec "{xtask}" gate circuit-breaker "$@"
-fi
+if [ "$1" = _gate-circuit-breaker ]; then shift; exec "{xtask}" gate circuit-breaker "$@"; fi
+if [ "$1" = _gate-evaluate-ratchet ]; then shift; exec "{xtask}" gate evaluate-ratchet "$@"; fi
 if [ "$1" = _gate-plan ]; then
   if [ -f "{plan}" ]; then cat "{plan}"; else cat "{default_plan}"; fi
 fi
@@ -394,6 +391,7 @@ fn pre_merge_with_env(
         .filter(|call| {
             !call.starts_with("_gate-steps ")
                 && !call.starts_with("_gate-circuit-breaker ")
+                && !call.starts_with("_gate-evaluate-ratchet ")
                 && !call.starts_with("_gate-ingest-results ")
         })
         .partition(is_gate);
@@ -519,6 +517,7 @@ fn the_quick_gate_follows_its_plan_and_records_each_step_it_runs() {
         .copied()
         .chain([
             "test quick --shuffled-all a b website/pages.spec.ts",
+            "counts --fast",
             "journeys-tasks --check",
         ])
         .collect();
@@ -545,6 +544,7 @@ fn the_quick_gate_follows_its_plan_and_records_each_step_it_runs() {
         "audit",
         "notices",
         "quick",
+        "counts-fast",
         "journeys-tasks",
     ]
     .iter()
@@ -567,7 +567,9 @@ fn a_hosted_job_runs_the_hosted_steps_and_leaves_the_others_to_their_layers(
     let stand_in = stand_in_just(&workspace);
     let left: Vec<(&str, &str, &str, &str)> = QUICK_CALLS[..6]
         .iter()
-        .map(|step| (*step, "left", "-", "the local layer owns it"))
+        .copied()
+        .chain(["counts-fast"])
+        .map(|step| (step, "left", "-", "the local layer owns it"))
         .collect();
     let hosted_plan = plan(&workspace, "none", "planned", "-", "-", &left);
     std::fs::write(stand_in.join("plan"), hosted_plan).unwrap();
@@ -697,7 +699,7 @@ fn a_red_check_leaves_every_other_check_of_the_quick_and_docs_forms_running(
 
 /// The steps a full gate records, in the order it records them: the host's
 /// as each ends, then the steps beside once it has waited for them.
-const RECORDED_STEPS: [&str; 28] = [
+const RECORDED_STEPS: [&str; 27] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -707,7 +709,6 @@ const RECORDED_STEPS: [&str; 28] = [
     "cross-compile",
     "lint",
     "feature-combinations",
-    "semver-checks",
     "deslop-please",
     "fuzz-check",
     "proofs",
@@ -731,7 +732,7 @@ const RECORDED_STEPS: [&str; 28] = [
 /// A full gate's calls on the host when its Pre-merge suite's tests fail
 /// outright: a green gate's, without the exercise audit, which runs only
 /// after green tests or after nextest's tests alone failed (status 100).
-const HOST_CALLS_WITHOUT_THE_AUDIT: [&str; 19] = [
+const HOST_CALLS_WITHOUT_THE_AUDIT: [&str; 18] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -741,7 +742,6 @@ const HOST_CALLS_WITHOUT_THE_AUDIT: [&str; 19] = [
     "cross-compile",
     "lint",
     "feature-combinations",
-    "semver-checks",
     "deslop-please",
     "fuzz-check",
     "proofs",
@@ -1008,7 +1008,7 @@ fn on_the_host(run: Run) -> Vec<String> {
 #[case::no_members_for_a_part(
     "pre-merge.action=run\npre-merge.members=-\n",
     "pre-merge.action=part\n",
-    16,
+    15,
     "`pre-merge.members=`"
 )]
 #[case::no_reason_for_a_reuse(
@@ -1020,10 +1020,10 @@ fn on_the_host(run: Run) -> Vec<String> {
 #[case::no_members_for_a_part_of_the_stress_run(
     "stress.action=run\nstress.members=-\n",
     "stress.action=part\n",
-    18,
+    17,
     "`stress.members=`"
 )]
-#[case::no_action_for_a_step_beside("perf.action=run\n", "", 16, "`perf.action=`")]
+#[case::no_action_for_a_step_beside("perf.action=run\n", "", 15, "`perf.action=`")]
 fn a_plan_without_a_key_or_with_it_twice_ends_the_gate_at_the_step_that_needs_it(
     #[case] from: &str,
     #[case] to: &str,
@@ -2592,5 +2592,201 @@ fn t1_and_t2_gates_automatically_ingest_local_junit_on_both_pass_and_fail() {
     assert!(
         !stale_xml.exists(),
         "gate start must clear stale target/nextest/ci/junit.xml"
+    );
+}
+
+fn run_t2_with_junit(known_manifest: &[u8], junit_xml: &str, exit_code: i32, observe: bool) -> Run {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write("ci/known-failures.toml", known_manifest);
+    let stand_in = stand_in_just(&workspace);
+    let junit_payload = stand_in.join("t2-junit.xml");
+    std::fs::write(&junit_payload, junit_xml).unwrap();
+    let just_path = stand_in.join("just");
+    let original = std::fs::read_to_string(&just_path).unwrap();
+    let hook = format!(
+        "if [ \"$*\" = \"_suite t2 all\" ]; then\n  mkdir -p target/nextest/t2\n  cp \"{}\" target/nextest/t2/junit.xml\n  exit {exit_code}\nfi\n",
+        junit_payload.display()
+    );
+    let patched = original.replacen(
+        "if [ \"$1\" = _gate-steps ]; then",
+        &format!("{hook}if [ \"$1\" = _gate-steps ]; then"),
+        1,
+    );
+    std::fs::write(&just_path, patched).unwrap();
+    let mut envs = vec![
+        ("GOODFETCH_GATE_CGROUP", "off"),
+        ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+    ];
+    if observe {
+        envs.push(("GOODFETCH_OBSERVE_T2", "1"));
+    }
+    pre_merge_with_env(&workspace, &stand_in, &["t2"], &envs)
+}
+
+const SAMPLE_KNOWN_MANIFEST: &[u8] = br#"
+[[failure]]
+runner = "nextest"
+id = "goodfetch-engine::it lease::known_bug"
+issue = 4257
+recorded_at = "2026-11-30"
+reason = "Captured in D9 baseline."
+
+[[failure]]
+runner = "nextest"
+id = "goodfetch-engine::it lease::fixed_now"
+issue = 4258
+recorded_at = "2026-11-30"
+reason = "Captured in D9 baseline."
+"#;
+
+#[test]
+fn t2_ratchet_allows_known_failures_and_emits_cleanup_reminder() {
+    let known_only_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="goodfetch-engine::it" tests="2" failures="1">
+    <testcase classname="goodfetch-engine::it" name="lease::known_bug"><failure message="boom"/></testcase>
+    <testcase classname="goodfetch-engine::it" name="lease::fixed_now"/>
+  </testsuite>
+</testsuites>"#;
+    let pass_known = run_t2_with_junit(SAMPLE_KNOWN_MANIFEST, known_only_xml, 100, false);
+    assert_eq!(
+        pass_known.code,
+        Some(0),
+        "known failure only must pass in T2 no-new-red mode:\nstdout:{}\nstderr:{}",
+        pass_known.stdout,
+        pass_known.stderr
+    );
+    assert!(
+        pass_known.stdout.contains("note[ratchet-cleanup]")
+            && pass_known.stdout.contains("lease::fixed_now")
+            && pass_known.stdout.contains("(#4258)"),
+        "expected ratchet cleanup reminder with Display IssueRef:\nstdout:{}\nstderr:{}",
+        pass_known.stdout,
+        pass_known.stderr
+    );
+    assert!(
+        pass_known.stdout.contains("note[known-failure]")
+            && pass_known.stdout.contains("lease::known_bug")
+            && pass_known.stdout.contains("(#4257)"),
+        "expected known-failure note with Display IssueRef:\nstdout:{}\nstderr:{}",
+        pass_known.stdout,
+        pass_known.stderr
+    );
+}
+
+#[test]
+fn t2_ratchet_blocks_unlisted_new_failure() {
+    let new_red_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="goodfetch-engine::it" tests="1" failures="1">
+    <testcase classname="goodfetch-engine::it" name="lease::brand_new_red"><failure message="boom"/></testcase>
+  </testsuite>
+</testsuites>"#;
+    let blocked = run_t2_with_junit(SAMPLE_KNOWN_MANIFEST, new_red_xml, 100, false);
+    assert_ne!(
+        blocked.code,
+        Some(0),
+        "unlisted failure must block T2 merge:\nstdout:{}\nstderr:{}",
+        blocked.stdout,
+        blocked.stderr
+    );
+    assert!(
+        blocked.stderr.contains("error[new-failure]")
+            && blocked.stderr.contains("lease::brand_new_red"),
+        "expected error[new-failure] for unlisted test:\nstdout:{}\nstderr:{}",
+        blocked.stdout,
+        blocked.stderr
+    );
+}
+
+#[test]
+fn t2_ratchet_observe_t2_allows_unlisted_failure_non_blocking() {
+    let new_red_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="goodfetch-engine::it" tests="1" failures="1">
+    <testcase classname="goodfetch-engine::it" name="lease::brand_new_red"><failure message="boom"/></testcase>
+  </testsuite>
+</testsuites>"#;
+    let observed = run_t2_with_junit(SAMPLE_KNOWN_MANIFEST, new_red_xml, 100, true);
+    assert_eq!(
+        observed.code,
+        Some(0),
+        "--observe-t2 must keep T2 non-blocking during observation ramp:\nstdout:{}\nstderr:{}",
+        observed.stdout,
+        observed.stderr
+    );
+    assert!(
+        observed.stdout.contains("note[observe-t2]")
+            && observed.stdout.contains("lease::brand_new_red"),
+        "expected note[observe-t2] for observed failure:\nstdout:{}\nstderr:{}",
+        observed.stdout,
+        observed.stderr
+    );
+}
+
+/// A stale known failure in `target/nextest/t2/junit.xml` from `t2-suite` must
+/// NEVER mask a new failure in `smoke-journeys` (`F4`, spec `#4187`).
+#[test]
+fn smoke_journeys_ratchet_does_not_inherit_stale_t2_suite_known_failures() {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write("ci/known-failures.toml", SAMPLE_KNOWN_MANIFEST);
+    let stand_in = stand_in_just(&workspace);
+    let t2_xml = stand_in.join("t2-known.xml");
+    std::fs::write(
+        &t2_xml,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="goodfetch-engine::it" tests="1" failures="1">
+    <testcase classname="goodfetch-engine::it" name="lease::known_bug"><failure message="known"/></testcase>
+  </testsuite>
+</testsuites>"#,
+    )
+    .unwrap();
+    let smoke_xml = stand_in.join("smoke-new.xml");
+    std::fs::write(
+        &smoke_xml,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="goodfetch-collie::it" tests="1" failures="1">
+    <testcase classname="goodfetch-collie::it" name="journeys::j001::cli"><failure message="smoke red"/></testcase>
+  </testsuite>
+</testsuites>"#,
+    )
+    .unwrap();
+    let just_path = stand_in.join("just");
+    let original = std::fs::read_to_string(&just_path).unwrap();
+    let hook = format!(
+        "if [ \"$*\" = \"_suite t2 all\" ]; then\n  mkdir -p target/nextest/t2\n  cp \"{}\" target/nextest/t2/junit.xml\n  exit 100\nfi\nif [ \"$*\" = \"journeys --smoke --junit target/smoke-junit\" ]; then\n  mkdir -p target/smoke-junit\n  cp \"{}\" target/smoke-junit/nextest.xml\n  exit 100\nfi\n",
+        t2_xml.display(),
+        smoke_xml.display()
+    );
+    let patched = original.replacen(
+        "if [ \"$1\" = _gate-steps ]; then",
+        &format!("{hook}if [ \"$1\" = _gate-steps ]; then"),
+        1,
+    );
+    std::fs::write(&just_path, patched).unwrap();
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
+    );
+    assert_ne!(
+        run.code,
+        Some(0),
+        "new failure in smoke-journeys must block T2 even when t2-suite had a known failure:\nstdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("error[new-failure]") && run.stderr.contains("journeys::j001::cli"),
+        "expected error[new-failure] for smoke journey:\nstdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
     );
 }

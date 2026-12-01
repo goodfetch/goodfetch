@@ -364,3 +364,100 @@ fn select_with_listings_routes_mcp_skills_adapter_and_integration_surfaces() {
         outcome.stderr
     );
 }
+
+/// `--smoke` selects only Journeys marked `smoke = true`, and with `--listings`
+/// emits runner filters only for currently-implemented smoke variants (#4209).
+#[test]
+fn smoke_flag_selects_only_smoke_journeys_and_implemented_variants() {
+    let workspace = Workspace::from_fixture("journeys");
+    workspace.edit(
+        "journeys/J-001.toml",
+        "status = \"active\"",
+        "status = \"active\"\nsmoke = true",
+    );
+    workspace.write(
+        "listings/nextest.json",
+        br#"{ "rust-suites": { "goodfetch-collie::it": { "package-name": "goodfetch-collie", "kind": "test", "binary-name": "it", "testcases": { "journeys::j001::cli": {} } } } }"#,
+    );
+    workspace.write("listings/vitest.json", b"[]");
+    workspace.write("listings/playwright.json", br#"{"suites":[]}"#);
+    workspace.write("listings/pytest.json", br#"{"tests":[]}"#);
+
+    let without_listings = select(&workspace, &["--smoke"]);
+    assert_eq!(without_listings.code, 0, "{}", without_listings.stderr);
+    assert_eq!(
+        filters(&without_listings),
+        pairs(&[
+            (
+                "nextest",
+                format!("--filterset={J001_CLI} | {J001_FOXHOUND_CLI}"),
+            ),
+            ("vitest", J001_SDK_TYPESCRIPT.to_owned()),
+        ])
+    );
+
+    let with_listings = select(&workspace, &["--smoke", "--listings", "listings"]);
+    assert_eq!(with_listings.code, 0, "{}", with_listings.stderr);
+    assert_eq!(
+        filters(&with_listings),
+        pairs(&[("nextest", format!("--filterset={J001_CLI}"))])
+    );
+    assert!(
+        with_listings
+            .stderr
+            .contains("note[no-test] J-001@sdk-typescript"),
+        "{}",
+        with_listings.stderr
+    );
+}
+
+/// The real repository catalog marks the exact 8 Smoke journeys (`J-001`,
+/// `J-002`, `J-003`, `J-005`, `J-010`, `J-013`, `J-027`, `J-043`) with
+/// `smoke = true` and passes `xtask journeys check` against the regenerated
+/// schema (#4209).
+#[test]
+fn repository_smoke_core_resolves_exact_eight_journeys() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits directly under workspace root");
+    let check = std::process::Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .current_dir(repo_root)
+        .args(["journeys", "check"])
+        .output()
+        .expect("running xtask journeys check");
+    assert!(
+        check.status.success(),
+        "xtask journeys check failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    let selected = std::process::Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .current_dir(repo_root)
+        .args(["journeys", "select", "--smoke"])
+        .output()
+        .expect("running xtask journeys select --smoke");
+    assert!(
+        selected.status.success(),
+        "xtask journeys select --smoke failed:\nstderr:\n{}",
+        String::from_utf8_lossy(&selected.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&selected.stdout);
+    let expected = [
+        "j001", "j002", "j003", "j005", "j010", "j013", "j027", "j043",
+    ];
+    for id in expected {
+        assert!(
+            stdout.contains(&format!("journeys::{id}::")),
+            "expected smoke journey `{id}` in:\n{stdout}"
+        );
+    }
+    // Ensure no other Journey ID slipped into the smoke core.
+    for token in stdout.split("journeys::").skip(1) {
+        let id = token.split("::").next().unwrap_or_default();
+        assert!(
+            expected.contains(&id),
+            "unexpected non-smoke journey `{id}` in:\n{stdout}"
+        );
+    }
+}

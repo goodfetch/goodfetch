@@ -81,9 +81,12 @@ const NARROWED: [Narrowed; 45] = [
         member: Some(XTASK),
     },
     // What one step of those a run on another tree may reuse runs or reads.
-    read_by("ci/perf.sh", &[Step::Perf, Step::Counts]),
+    read_by("ci/perf.sh", &[Step::Perf, Step::Counts, Step::CountsFast]),
     read_by("ci/perf-reference.toml", &[Step::Perf]),
-    read_by("ci/quality-register.toml", &[Step::Perf, Step::Counts]),
+    read_by(
+        "ci/quality-register.toml",
+        &[Step::Perf, Step::Counts, Step::CountsFast],
+    ),
     read_by("ci/linux.sh", &[Step::Linux]),
     // ci/vm/common.sh, which ci/perf.sh and ci/linux.sh source, reads the pin.
     read_by(
@@ -113,7 +116,10 @@ const NARROWED: [Narrowed; 45] = [
     read_by("ci/gitleaks.toml", &[]),
     read_by("ci/commit-leaks.sh", &[]),
     read_by("ci/commit-messages.toml", &[]),
-    read_by("ci/known-failures.toml", &[]),
+    read_by(
+        "ci/known-failures.toml",
+        &[Step::T2Suite, Step::SmokeJourneys],
+    ),
     read_by("ci/audit.sh", &[]),
     read_by("ci/advisories.toml", &[]),
     read_by("ci/feature-combinations.sh", &[]),
@@ -209,10 +215,18 @@ impl Touched {
         let named = || paths.iter().filter_map(narrowed);
         Self {
             gate_input: gate_input(paths).map(|path| path.as_str().to_owned()),
-            jobs: [Job::PreMerge, Job::Perf, Job::Visual, Job::Tlc, Job::Kennel]
-                .into_iter()
-                .filter(|job| selection.selects(*job))
-                .collect(),
+            jobs: [
+                Job::PreMerge,
+                Job::Perf,
+                Job::Visual,
+                Job::Tlc,
+                Job::Miri,
+                Job::Loom,
+                Job::Kennel,
+            ]
+            .into_iter()
+            .filter(|job| selection.selects(*job))
+            .collect(),
             steps: named()
                 .flat_map(|entry| entry.steps.iter().copied())
                 .collect(),
@@ -543,6 +557,8 @@ pub(crate) fn plan(
                 )
             } else if step.covered_by() == Some(Step::PreMerge) {
                 plan_covered(step, (head, earlier, touched), &pre_merge, &in_hand)
+            } else if let Some(planned_covered) = covered(step, head.form) {
+                planned_covered
             } else {
                 plan_step(step, head, earlier, touched, &BTreeSet::new())
             }
@@ -596,11 +612,11 @@ fn plan_covered(
         );
     }
     let all_held = !head.members.is_empty() && head.members.iter().all(|m| in_hand.contains(m));
-    let covered_here = if step.per_member() {
-        all_held
-    } else {
+    let covered_here = if step == Step::CodegenTests {
         // xtask's Pre-merge unit runs its codegen tests.
         in_hand.contains(XTASK)
+    } else {
+        all_held
     };
     if covered_here {
         return carrying_nothing(step, Action::Covered { by: Step::PreMerge });

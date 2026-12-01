@@ -802,7 +802,10 @@ mod tests {
 
         // 2. Stalled child that never prints a startup line times out and is killed.
         let stalled = dir.path().join("stall-pg");
-        write_exec(&stalled, "#!/bin/sh\necho 'still booting' >&2\nsleep 30\n");
+        write_exec(
+            &stalled,
+            "#!/bin/sh\necho 'still booting' >&2\nexec sleep 30\n",
+        );
         let err = RunningProvingGround::start_with_timeout(&stalled, 1, Duration::from_millis(150))
             .err()
             .expect("stalled child must time out");

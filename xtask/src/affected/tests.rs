@@ -94,6 +94,8 @@ fn fixture() -> Workspace {
         packages: packages(),
         visual_tests: vec![RepoPath::new("widgets/src/screens/run.visual.test.tsx")],
         models: Vec::new(),
+        miri_crates: BTreeSet::new(),
+        loom_crates: BTreeSet::new(),
         kennel: Kennel {
             dependencies: names(&["goodfetch-protocol"]),
             runs: names(&["goodfetch-test-support", "goodfetch-collie"]),
@@ -1211,5 +1213,109 @@ fn package_readme_change_selects_docs_job() {
     assert!(
         rendered.contains("\"docs\""),
         "package README edit must select Job::Docs:\n{rendered}"
+    );
+}
+
+/// Under D2 (spec `#4187`, `#4212`), `T2` affected selection covers Rust,
+/// TypeScript, Python, conformance, docs, and path-triggered formal checks
+/// (`TLC`, `Miri`, `loom`).
+#[rstest]
+#[case::rust_crate(
+    "crates/goodfetch-engine/src/lib.rs",
+    "crates",
+    "goodfetch-engine",
+    "full"
+)]
+#[case::typescript_sdk(
+    "sdks/typescript/collie/src/index.ts",
+    "vitest-packages",
+    "sdks/typescript/collie",
+    "full"
+)]
+#[case::python_sdk(
+    "sdks/python/collie/src/collie/__init__.py",
+    "pytest-packages",
+    "sdks/python/collie",
+    "full"
+)]
+#[case::conformance_crate(
+    "crates/goodfetch-conformance/src/lib.rs",
+    "crates",
+    "goodfetch-conformance",
+    "full"
+)]
+fn t2_affected_selection_covers_each_surface(
+    #[case] path: &str,
+    #[case] key: &str,
+    #[case] expected_member: &str,
+    #[case] expected_gate: &str,
+) {
+    let selection = select_paths(&[path]);
+    assert_eq!(value(&selection, "gate"), expected_gate, "{selection}");
+    assert!(
+        value(&selection, key)
+            .split_whitespace()
+            .any(|m| m == expected_member),
+        "expected `{expected_member}` in `{key}`:\n{selection}"
+    );
+}
+
+#[test]
+fn t2_affected_selection_routes_docs_only_to_docs_gate() {
+    let docs = select_paths(&[
+        "docs/adr/0061-three-test-suites-each-run-by-one-just-command-under-a-time-budget.md",
+    ]);
+    assert_eq!(value(&docs, "gate"), "docs", "{docs}");
+}
+
+#[test]
+fn t2_affected_selection_triggers_tlc_only_for_model_paths() {
+    let mut ws = fixture();
+    ws.models.push(super::workspace::Model {
+        name: "scheduler".to_owned(),
+        folder: RepoPath::new("test-support/models/scheduler"),
+        traces: Vec::new(),
+    });
+    let tlc = select(
+        &ws,
+        &[RepoPath::new("test-support/models/scheduler/Scheduler.tla")],
+        &ChangedParts::default(),
+    );
+    assert_eq!(value(&tlc, "gate"), "full");
+    assert!(value(&tlc, "jobs").contains("\"tlc\""), "{tlc}");
+    assert!(
+        value(&tlc, "models")
+            .split_whitespace()
+            .any(|m| m == "scheduler"),
+        "{tlc}"
+    );
+}
+
+#[rstest]
+#[case::engine_triggers_miri_and_loom("crates/goodfetch-engine/src/lib.rs", true, true)]
+#[case::frontier_triggers_loom_only("crates/foxhound/goodfetch-frontier/src/lib.rs", false, true)]
+#[case::miri_manifest_triggers_miri_only("ci/miri.toml", true, false)]
+#[case::loom_manifest_triggers_loom_only("ci/loom.toml", false, true)]
+#[case::unrelated_crate_triggers_neither("crates/goodfetch-conformance/src/lib.rs", false, false)]
+fn t2_affected_selection_path_triggers_miri_and_loom(
+    #[case] path: &str,
+    #[case] expects_miri: bool,
+    #[case] expects_loom: bool,
+) {
+    let mut ws = fixture();
+    ws.miri_crates.insert("goodfetch-engine".to_owned());
+    ws.loom_crates.insert("goodfetch-engine".to_owned());
+    ws.loom_crates.insert("goodfetch-frontier".to_owned());
+
+    let selection = select(&ws, &[RepoPath::new(path)], &ChangedParts::default());
+    assert_eq!(
+        selection.selects(Job::Miri),
+        expects_miri,
+        "miri mismatch for {path}:\n{selection}"
+    );
+    assert_eq!(
+        selection.selects(Job::Loom),
+        expects_loom,
+        "loom mismatch for {path}:\n{selection}"
     );
 }

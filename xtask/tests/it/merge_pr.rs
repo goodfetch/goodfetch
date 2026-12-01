@@ -244,9 +244,9 @@ struct Run {
     calls: Vec<String>,
 }
 
-/// What a quick merge of a change a test reads says of its gate, in the
-/// gate's log and in the merge's message.
-const A_TEST_READS_THE_CHANGE: &str = "`just pre-merge quick` (a test reads the change, and the full gate runs only when the owner asks for it with `--full`; the Pre-merge suite, perf, the stress run, the visual tests, the Linux-only tests and the full gate's other steps did not run)";
+/// What a T2 merge of a change a test reads says of its gate, in the gate's
+/// log and in the merge's message (`D2`, spec `#4187` / `#4212`).
+const A_TEST_READS_THE_CHANGE: &str = "`just pre-merge t2` (a test reads the change; T2 no-new-red ratchet mode, D2; full-gate-only steps such as perf, visual, Linux-only and heavy tests run only when the owner asks for `--full`)";
 
 /// Lands a pull request on `main` as `just merge` does when a test reads its
 /// change and it merged on the quick gate: a merge commit whose message says
@@ -815,8 +815,8 @@ fn a_gate_the_script_does_not_know_merges_nothing() {
 /// nothing about the spec. Only the full gate's stress run needs a LazyFS
 /// build, so the quick and docs gates run without one.
 #[rstest]
-#[case::a_change_a_test_reads("full", "change", &[], "quick")]
-#[case::a_specs_last_pull_request("full", "spec/130", &[], "quick")]
+#[case::a_change_a_test_reads("full", "change", &[], "t2")]
+#[case::a_specs_last_pull_request("full", "spec/130", &[], "t2")]
 #[case::a_specs_documents("docs", "spec/130", &[], "docs")]
 #[case::a_specs_change_no_test_reads("quick", "spec/130", &[], "quick")]
 #[case::the_owners_full_gate("full", "change", &["--full"], "all")]
@@ -905,6 +905,11 @@ fn a_quick_merge_of_a_change_a_test_reads_says_what_it_did_not_run() {
     &[],
     "`just pre-merge quick` (no test, benchmark, model, container or Evaluation reads the change)"
 )]
+#[case::t2_observe_ramp(
+    "full",
+    &["--observe-t2"],
+    "`just pre-merge t2` (a test reads the change; T2 no-new-red ratchet mode with `--observe-t2` observation window, D2; full-gate-only steps such as perf, visual, Linux-only and heavy tests run only when the owner asks for `--full`)"
+)]
 fn a_gate_says_which_gate_ran_and_why(
     #[case] affected: &str,
     #[case] options: &[&str],
@@ -969,7 +974,7 @@ fn no_count_of_quick_merges_sends_a_change_to_the_full_gate(
     );
 
     assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
-    assert_eq!(forms(&run), ["quick"], "{}", run.stdout);
+    assert_eq!(forms(&run), ["t2"], "{}", run.stdout);
     let merged = run
         .calls
         .iter()
@@ -987,10 +992,11 @@ fn forms(run: &Run) -> Vec<&str> {
         .collect()
 }
 
-/// `--past-cap` and `--full` are the gate's two options, the owner's alone,
-/// in either order, and any other is refused before the gate starts.
+/// `--past-cap`, `--full`, and `--observe-t2` are the gate's options, in any
+/// order, and any other is refused before the gate starts.
 #[rstest]
-#[case::past_cap(&["--past-cap"], Some(0), "quick")]
+#[case::past_cap(&["--past-cap"], Some(0), "t2")]
+#[case::observe_t2(&["--observe-t2"], Some(0), "t2")]
 #[case::full(&["--full"], Some(0), "all")]
 #[case::full_after_past_cap(&["--past-cap", "--full"], Some(0), "all")]
 #[case::past_cap_after_full(&["--full", "--past-cap"], Some(0), "all")]
@@ -1027,10 +1033,9 @@ fn past_cap_and_full_are_the_gates_options(
     assert_eq!(gates, expected);
 }
 
-/// A quick gate's hand-over of its base's listings rests on no test reading
-/// the change. A quick merge of a change a test reads may add, rename or
-/// remove tests, so the base's listings are not the merge's: none is kept,
-/// and the next stress run lists its base from a checkout.
+/// A `T2` merge of a change a test reads builds the test binaries and runs
+/// `stress`, so it saves fresh stress listings for the merged head rather than
+/// reusing stale base listings (`D2`, spec `#4187` / `#4212`).
 #[test]
 fn a_quick_merge_of_a_change_a_test_reads_hands_no_listings_to_the_merge() {
     let (workspace, head) = pull_request();
@@ -1046,19 +1051,17 @@ fn a_quick_merge_of_a_change_a_test_reads_hands_no_listings_to_the_merge() {
     );
 
     assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
-    assert!(!listings(&workspace).exists(), "{}", run.stdout);
     assert!(
-        run.stdout
-            .contains("the next stress run lists its base from a checkout"),
-        "{}",
-        run.stdout
-    );
-    assert!(
-        !run.calls
+        run.calls
             .iter()
             .any(|call| call.contains("stress listings")),
-        "{:?}",
+        "T2 gate builds test binaries and saves fresh stress listings: {:?}",
         run.calls
+    );
+    assert!(
+        run.stdout.contains("Saved the stress listings of"),
+        "{}",
+        run.stdout
     );
 }
 

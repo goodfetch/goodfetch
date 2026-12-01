@@ -368,12 +368,14 @@ fn planted_break_for_step(step: &str) -> (&'static str, &'static str, &'static [
         | "proofs"
         | "journeys-tasks"
         | "features-tests" => ("all", "docs/planted-break.md", b"# Planted break\n"),
-        "cross-compile" | "perf" | "counts" | "linux" | "msrv" | "miri" | "loom" | "simulation"
-        | "windows" | "pre-merge" | "stress" => (
+        "cross-compile" | "perf" | "counts" | "linux" | "msrv" | "simulation" | "windows"
+        | "pre-merge" | "stress" => (
             "all",
             "crates/goodfetch-engine/src/lib.rs",
             b"//! Planted break in engine.\n",
         ),
+        "miri" => ("all", "ci/miri.toml", b"# planted miri change\n"),
+        "loom" => ("all", "ci/loom.toml", b"# planted loom change\n"),
         "visual" => ("all", "ci/visual/image.toml", b"# planted visual change\n"),
         "tlc" => (
             "all",
@@ -381,10 +383,15 @@ fn planted_break_for_step(step: &str) -> (&'static str, &'static str, &'static [
             b"# planted tlc tools change\n",
         ),
         "kennel" => ("all", "kennel/src/lib.rs", b"//! Planted kennel break.\n"),
-        "quick" | "codegen-tests" => (
+        "quick" | "counts-fast" | "codegen-tests" => (
             "quick",
             "crates/goodfetch-engine/src/lib.rs",
-            b"//! Planted quick/codegen break.\n",
+            b"//! Planted quick/counts-fast/codegen break.\n",
+        ),
+        "t2-suite" | "smoke-journeys" => (
+            "t2",
+            "crates/goodfetch-engine/src/lib.rs",
+            b"//! Planted t2-suite/smoke-journeys break.\n",
         ),
         other => panic!("missing planted-break case for gate step `{other}`"),
     }
@@ -392,14 +399,14 @@ fn planted_break_for_step(step: &str) -> (&'static str, &'static str, &'static [
 
 type StepGroups<'a> = BTreeMap<(&'a str, &'a str), (Vec<String>, &'a [u8])>;
 
-/// AC5 (exhaustive): every gate step in `xtask gate steps` (across `all` and
-/// `quick`) reruns when a break is planted in what it covers, turns red, and
-/// causes `xtask gate verify` to refuse the merge.
+/// AC5 (exhaustive): every gate step in `xtask gate steps` (across `all`,
+/// `quick`, and `t2`) reruns when a break is planted in what it covers, turns
+/// red, and causes `xtask gate verify` to refuse the merge.
 #[test]
 fn every_gate_step_turns_red_on_a_planted_break() {
     let probe = Workspace::from_fixture("empty");
     let mut all_steps = BTreeSet::new();
-    for form in ["all", "quick"] {
+    for form in ["all", "quick", "t2"] {
         let out = probe.xtask(&["gate", "steps", "--form", form]);
         assert_eq!(out.code, 0, "{}", out.stderr);
         for step in value(&out, "steps").split(' ') {
@@ -407,7 +414,7 @@ fn every_gate_step_turns_red_on_a_planted_break() {
         }
     }
     assert!(
-        all_steps.len() >= 29,
+        all_steps.len() >= 31,
         "expected every gate step, got {all_steps:?}"
     );
 
@@ -462,4 +469,48 @@ fn every_gate_step_turns_red_on_a_planted_break() {
             record_step(&workspace, &records, &second, step, "pass");
         }
     }
+}
+
+/// `smoke-journeys` is covered by `pre-merge` only when EVERY workspace member
+/// holds a green `pre-merge:<m>` unit — `pre-merge:xtask` alone must never
+/// satisfy `xtask gate verify --form t2` (`F7`, spec `#4187`).
+#[test]
+fn verify_t2_rejects_missing_smoke_journeys_when_only_xtask_pre_merge_is_green() {
+    let (workspace, _folder, records) = gated_repository(&[]);
+    let out = plan_raw(&workspace, &records, "CI=", &["--form", "t2"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let (_, head, actions) = parse_plan_actions(&out);
+    for (step, act) in &actions {
+        if (act == "run" || act == "part") && step != "smoke-journeys" && step != "pre-merge" {
+            record_step(&workspace, &records, &head, step, "pass");
+        }
+    }
+    // Also record a green `pre-merge:xtask` unit via an `all` plan/record? Even
+    // simpler: write a signed record that has `pre-merge:xtask` green while
+    // `smoke-journeys` is absent and other members' `pre-merge:<m>` are missing.
+    let tree = workspace.git(&["rev-parse", "--verify", &format!("{head}^{{tree}}")]);
+    let tree = tree.trim();
+    let record_file = records.join(format!("{head}.tsv"));
+    let existing = std::fs::read_to_string(&record_file).unwrap();
+    let mut raw_lines: Vec<String> = existing
+        .lines()
+        .filter_map(|line| line.rsplit_once('\t').map(|(body, _)| body.to_owned()))
+        .collect();
+    raw_lines.push(format!(
+        "pre-merge:xtask\tpass\t{head}\t{tree}\t{NOW}\tmerge"
+    ));
+    let line_refs: Vec<&str> = raw_lines.iter().map(String::as_str).collect();
+    write_signed_record(&workspace, &records, &head, &line_refs);
+
+    let verdict = verify(&workspace, &records, &head, "t2");
+    assert_ne!(
+        verdict.code, 0,
+        "verify --form t2 must refuse missing smoke-journeys when only pre-merge:xtask is green:\nstdout:{}\nstderr:{}",
+        verdict.stdout, verdict.stderr
+    );
+    assert!(
+        verdict.stderr.contains("smoke-journeys has no result"),
+        "expected missing smoke-journeys problem, got:\n{}",
+        verdict.stderr
+    );
 }

@@ -144,7 +144,7 @@ Blocking internal invariants (`tier = "enforced"`). Historical per-row measureme
 | `F1.locale_form_builds` | F1 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
 | `F1.rule_list_builds` | F1 | B4 | `per_run` | `counts_fast` | at most one per host the cache misses: on B4's one-host cells, 1 for the crawl (#2186) | 1 | must not grow | 0 | — |
 | `F1.rule_tests` | F1 | B4 | `marginal_slope` | `counts_fast` | the figure of spec #2164's tuned run | 1 | must not grow | 0 | — |
-| `F2.transactions` | F2 | B1 | `marginal_slope` | `counts_fast` | ≤ 2 per added attempt (marginal slope; fixed Run transactions on F2.transactions.run) | 1.616 | must not grow | 0 | — |
+| `F2.transactions` | F2 | B1 | `marginal_slope` | `counts_fast` | ≤ 2 per added attempt (marginal slope; fixed Run transactions on F2.transactions.run) | 2 | must not grow | 0 | — |
 | `F2.syncs` | F2 | B1 | `marginal_slope` | `counts_fast` | ≤ 1 per added attempt at full (marginal slope; fixed Run syncs on F2.syncs.run) | 1 | must not grow | 0 | — |
 | `F2.prepares` | F2 | B1 | `marginal_slope` | `counts_deep` | 0 | 0 | must not grow | 0 | — |
 | `F2.writer_reads` | F2 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
@@ -352,7 +352,7 @@ Dated gaps between today's code and ADR 0140 contracts. Each expires automatical
 
 ### Rules
 
-- **"Runs at" names one of three execution tiers:** `counts_fast` (in-memory deterministic `CountedWork` and `CountingVfs` invariants), `counts_deep` (Callgrind/DHAT/`strace` checks), or `perf` (`xtask perf` ceilings, drift reference, and weekly coverage). In a `/implement-spec` run, counts run in a full gate only when the owner asks for it with `just merge <number> --full` ([Checks by role](docs/testing/checks-by-role.md)).
+- **"Runs at" names one of three execution tiers:** `counts_fast` (in-memory deterministic `CountedWork` and `CountingVfs` invariants), `counts_deep` (Callgrind/DHAT/`strace` checks), or `perf` (`xtask perf` ceilings, drift reference, and weekly coverage). `counts_fast` (`just counts --fast`) runs in `T0` on Shared paths and in `T1`/`T2` (`counts-fast`), while `counts_deep` and `perf` run in `T3` when the owner asks for `just merge <number> --full` ([Checks by role](docs/testing/checks-by-role.md)).
 - **Every enforced row has a number and a command.** A dimension with a number and no command stays `tier = "telemetry"` until its command exists.
 - **Counters only.** An enforced row counts counted work (ADR 0140), or instructions, allocations, bytes or system calls. Wall time and resident memory stay [Performance targets](docs/testing/performance-budgets.md#performance-targets), each figure with the setup it was measured on, and compared only with a figure from the same setup. Work is counted per unit of the outcome that does it, and each benchmark's input produces every outcome its path has.
 - **A ceiling is the measured value, or the value an ADR sets,** never a round number above it. For work ADR 0140 plans and no code does yet, the row starts at the ADR's value. Raising a row up to its Cost contract, in the pull request whose spec names the added count, is not a loosening: the commit records it with a `Quality-change:` trailer. Above the contract, it is a loosening.

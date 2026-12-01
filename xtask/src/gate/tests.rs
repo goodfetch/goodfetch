@@ -501,7 +501,7 @@ fn a_change_reaching_a_crate_reruns_the_crate_builds() {
     let record = full_green_run();
     let touched = Touched {
         crates: true,
-        jobs: BTreeSet::from([Job::PreMerge, Job::Perf]),
+        jobs: BTreeSet::from([Job::PreMerge, Job::Perf, Job::Miri, Job::Loom]),
         members: BTreeSet::from(["goodfetch-engine".to_owned()]),
         ..Touched::default()
     };
@@ -1405,13 +1405,17 @@ const BESIDE_STEPS: [&str; 8] = [
 #[rstest]
 #[case::all(Form::All)]
 #[case::quick(Form::Quick)]
+#[case::t2(Form::T2)]
 #[case::batch(Form::Batch)]
 #[case::docs(Form::Docs)]
 #[case::preflight(Form::Preflight)]
 fn each_entry_has_the_owner_the_table_of_owning_layers_names(#[case] form: Form) {
     const GATE_HOST: [&str; 3] = ["perf", "counts", "stress"];
-    const TOO_LONG_FOR_A_HOSTED_JOB: [&str; 9] = [
+    const TOO_LONG_FOR_A_HOSTED_JOB: [&str; 12] = [
         "cross-compile",
+        "counts-fast",
+        "t2-suite",
+        "smoke-journeys",
         "windows",
         "tlc",
         "fuzz-check",
@@ -1745,6 +1749,124 @@ fn the_windows_step_runs_last_once_every_other_step_has_ended(#[case] form: Form
 
     assert_eq!(after, ["windows"]);
     assert_eq!(list.last().map(|entry| entry.name), Some("windows"));
+}
+
+#[test]
+fn semver_checks_stays_excluded_at_zero_zero_zero_and_reenters_after_release() {
+    for form in [Form::Quick, Form::T2, Form::Batch, Form::All, Form::Changed] {
+        assert!(
+            !super::steps::runs_in_version(Step::SemverChecks, form, "0.0.0"),
+            "{form:?} must exclude semver-checks at 0.0.0"
+        );
+    }
+    assert!(super::steps::runs_in_version(
+        Step::SemverChecks,
+        Form::All,
+        "0.1.0"
+    ));
+    assert!(super::steps::runs_in_version(
+        Step::SemverChecks,
+        Form::Changed,
+        "0.1.0"
+    ));
+    assert!(!super::steps::runs_in_version(
+        Step::SemverChecks,
+        Form::Quick,
+        "0.1.0"
+    ));
+    assert!(!super::steps::runs_in_version(
+        Step::SemverChecks,
+        Form::T2,
+        "0.1.0"
+    ));
+}
+
+/// Under D2 (spec `#4187`, `#4212`), `Form::T2` runs pre-filter, cross-compile,
+/// lint, `counts-fast`, `journeys-tasks`, path-triggered formal checks (`tlc`,
+/// `miri`, `loom`), the calibrated `t2-suite` (`_suite t2 all`), PR-scoped
+/// lightweight stress, and the 8-Journey E2E Smoke Core (`journeys --smoke`),
+/// while keeping full-gate-only steps (`pre-merge`, `perf`, `counts`, `visual`,
+/// `linux`, `semver-checks`) out of `T2`.
+#[test]
+fn t2_form_runs_calibrated_t2_suite_formal_checks_stress_and_smoke_journeys() {
+    let list = entries(Form::T2);
+    let names: Vec<&str> = list.iter().map(|entry| entry.name).collect();
+    for expected in [
+        "dco",
+        "commit-messages",
+        "floor-guard",
+        "commit-leaks",
+        "audit",
+        "notices",
+        "cross-compile",
+        "lint",
+        "counts-fast",
+        "journeys-tasks",
+        "codegen-tests",
+        "tlc",
+        "miri",
+        "loom",
+        "t2-suite",
+        "stress",
+        "smoke-journeys",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "Form::T2 missing `{expected}`: {names:?}"
+        );
+    }
+    for excluded in [
+        "pre-merge",
+        "perf",
+        "counts",
+        "visual",
+        "linux",
+        "semver-checks",
+        "windows",
+    ] {
+        assert!(
+            !names.contains(&excluded),
+            "Form::T2 must not include `{excluded}`: {names:?}"
+        );
+    }
+    let t2_suite = list.iter().find(|e| e.name == "t2-suite").unwrap();
+    assert_eq!(t2_suite.just, ["_suite", "t2", "all"]);
+    let smoke = list.iter().find(|e| e.name == "smoke-journeys").unwrap();
+    assert_eq!(
+        smoke.just,
+        ["journeys", "--smoke", "--junit", "target/smoke-junit"]
+    );
+    assert!(
+        !entries(Form::All).iter().any(|e| e.name == "t2-suite"),
+        "Form::All runs full pre-merge which covers t2-suite"
+    );
+}
+
+/// Under D8 (spec `#4187`, `#4211`), `T1` (`Form::Quick`) runs `just counts --fast`
+/// with zero Valgrind and zero `--prove`, while full gates run `counted-rows`
+/// (`Step::Counts`) which covers `Step::CountsFast`.
+#[test]
+fn t1_quick_form_runs_counts_fast_without_valgrind_or_prove() {
+    let quick = entries(Form::Quick);
+    let counts_fast = quick
+        .iter()
+        .find(|entry| entry.name == "counts-fast")
+        .expect("T1 quick form must include counts-fast");
+    assert_eq!(counts_fast.just, ["counts", "--fast"]);
+    assert!(
+        !counts_fast
+            .just
+            .iter()
+            .any(|arg| arg.contains("valgrind") || arg.contains("prove") || arg.contains("deep")),
+        "T1 counts-fast must never invoke Valgrind, --deep, or --prove: {:?}",
+        counts_fast.just
+    );
+    assert!(
+        !entries(Form::All)
+            .iter()
+            .any(|entry| entry.name == "counts-fast"),
+        "full gate runs Step::Counts (counted-rows), which covers Step::CountsFast"
+    );
 }
 
 #[test]

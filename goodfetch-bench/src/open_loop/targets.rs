@@ -693,7 +693,11 @@ fn spawn_live_view_daemon(
             endpoint: DaemonEndpoint::Unix("open-loop-live-view-rpc".into()),
             pid: std::process::id(),
             idle_timeout: Duration::from_millis(50),
-            keep_alive: false,
+            // LiveView WebSocket viewers are observers and do not register as
+            // holding RPC clients; keep the benchmark daemon alive until
+            // `run_live_view_trial` aborts `bg_set` so slow rates or host load
+            // never trip `DaemonEnd::Idle` mid-trial.
+            keep_alive: true,
             holds: Holds::new(),
             succession: Arc::new(DaemonPick),
             drain: Drain {
@@ -1366,4 +1370,22 @@ async fn collect_join_set(
 
 fn duration_to_ns(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_view_trial_stays_open_past_daemon_idle_timeout() {
+        // Arrivals span 70 ms (> 50 ms idle_timeout); LiveView viewers do not
+        // hold RPC presence, so the benchmark daemon must stay alive until all
+        // scheduled frames are delivered and acknowledged.
+        let offsets_ns = [0, 35_000_000, 70_000_000];
+        let runtime = build_runtime("open-loop/live-view", 2, 2).expect("build runtime");
+        let samples = runtime
+            .block_on(run_live_view_trial(&offsets_ns))
+            .expect("live-view trial must deliver all frames without idle disconnect");
+        assert_eq!(samples.len(), offsets_ns.len());
+    }
 }

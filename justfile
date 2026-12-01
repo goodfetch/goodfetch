@@ -990,6 +990,7 @@ test suite *packages:
           [[ $first_failure -ne 0 ]] || first_failure=$2
         }
         nextest=0
+        used_insta=false
         if $rust && [[ ${#select_nextest[@]} -gt 0 ]]; then
           # `cargo insta test` hands nextest no filterset, so a selection runs
           # nextest itself: the selected tests' snapshots are still checked,
@@ -997,6 +998,7 @@ test suite *packages:
           NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo nextest run "${packages[@]}" --profile "$nextest_profile" \
             --cargo-profile {{ test_profile }} "${select_nextest[@]}" ${skip_nextest[@]+"${skip_nextest[@]}"} || nextest=$?
         elif $rust; then
+          used_insta=true
           NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo insta test "${packages[@]}" --check --unreferenced "$unreferenced" \
             --test-runner nextest --nextest-profile "$nextest_profile" --profile {{ test_profile }} \
             --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || nextest=$?
@@ -1093,7 +1095,22 @@ test suite *packages:
           fi
         fi
         if [[ $nextest -ne 0 ]]; then
-          if [[ $nextest -ne 100 ]]; then
+          # Direct `cargo nextest run` exits 100 on test failures and another
+          # code on build/runner crashes. `cargo insta test --test-runner nextest`
+          # collapses any non-zero nextest exit (including 100) and its own
+          # post-run snapshot checks into exit 1; only treat exit 1 from
+          # `cargo insta` as a JUnit-reported test failure when this run's
+          # fresh JUnit file recorded at least one `<failure>` or `<error>`
+          # (so compile errors, runner crashes, missing JUnit, or unreferenced-
+          # snapshot rejections after a green test run still fail closed as
+          # `nextest-crash:1`).
+          nextest_junit="target/nextest/${nextest_profile}/junit.xml"
+          junit_recorded_failure=false
+          if $used_insta && [[ $nextest -eq 1 && -f "$nextest_junit" ]] \
+            && grep -qE '<(failure|error)([[:space:]>])' "$nextest_junit"; then
+            junit_recorded_failure=true
+          fi
+          if [[ $nextest -ne 100 ]] && ! $junit_recorded_failure; then
             mkdir -p target
             echo "nextest-crash:$nextest" >> target/non-junit-failure.txt
           fi

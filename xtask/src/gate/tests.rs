@@ -2730,45 +2730,52 @@ fn t3_preflight_fails_closed_on_low_disk_and_held_quiet_share_lock() {
     drop(lock_file);
 
     // Passing dry-run in both modes verifies fail-fast=false and mode phase/resource splits.
-    let quiet = Command::new(&script)
-        .args(["--mode", "quiet-window", "--dry-run", "--records"])
-        .arg(&records)
-        .current_dir(repo_root)
-        .env("GOODFETCH_GATE_MIN_FREE_GB", "1")
-        .env("GOODFETCH_QUIET_SHARE_LOCK", &lock_path)
-        .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
-        .output()
-        .unwrap();
-    let quiet_stdout = String::from_utf8_lossy(&quiet.stdout);
-    let quiet_stderr = String::from_utf8_lossy(&quiet.stderr);
-    assert!(
-        quiet.status.success(),
-        "quiet-window dry-run failed:\n{quiet_stdout}\n{quiet_stderr}"
-    );
+    let run_dry = |mode: &str| {
+        let mut cmd = Command::new(&script);
+        cmd.args(["--mode", mode, "--dry-run", "--records"])
+            .arg(&records)
+            .current_dir(repo_root)
+            .env("GOODFETCH_GATE_MIN_FREE_GB", "1")
+            .env("GOODFETCH_QUIET_SHARE_LOCK", &lock_path);
+        for var in [
+            "GOODFETCH_QUIET_SHARE_LOCK_HELD",
+            "GOODFETCH_GATE_CORES",
+            "GOODFETCH_GATE_CPUS",
+            "GOODFETCH_GATE_MEMORY_HIGH_GB",
+            "GOODFETCH_GATE_IN_CGROUP",
+            "GOODFETCH_T3_CORES",
+            "GOODFETCH_T3_MEMORY_HIGH_GB",
+        ] {
+            cmd.env_remove(var);
+        }
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            out.status.success(),
+            "{mode} dry-run failed:\n{stdout}\n{stderr}"
+        );
+        stdout
+    };
+
+    let quiet_stdout = run_dry("quiet-window");
     assert!(quiet_stdout.contains("fail-fast=false"), "{quiet_stdout}");
     assert!(quiet_stdout.contains("counts-deep"), "{quiet_stdout}");
     assert!(quiet_stdout.contains("perf"), "{quiet_stdout}");
     assert!(quiet_stdout.contains("daemon-soak"), "{quiet_stdout}");
     assert!(quiet_stdout.contains("fuzz-32"), "{quiet_stdout}");
 
-    let disjoint = Command::new(&script)
-        .args(["--mode", "disjoint-cores", "--dry-run", "--records"])
-        .arg(&records)
-        .current_dir(repo_root)
-        .env("GOODFETCH_GATE_MIN_FREE_GB", "1")
-        .env("GOODFETCH_QUIET_SHARE_LOCK", &lock_path)
-        .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
-        .output()
-        .unwrap();
-    let disjoint_stdout = String::from_utf8_lossy(&disjoint.stdout);
-    let disjoint_stderr = String::from_utf8_lossy(&disjoint.stderr);
+    let disjoint_stdout = run_dry("disjoint-cores");
+    // `disjoint-cores` requests 16 cores and 64 GiB, clamped by the visible CPU
+    // affinity (e.g. 12 cores inside a parent gate's `goodfetch-gate.slice` cgroup).
+    let expected_disjoint_cores = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(16);
+    let expected_budget =
+        format!("fail-fast=false, cores={expected_disjoint_cores}, memory_high=64G");
     assert!(
-        disjoint.status.success(),
-        "disjoint-cores dry-run failed:\n{disjoint_stdout}\n{disjoint_stderr}"
-    );
-    assert!(
-        disjoint_stdout.contains("fail-fast=false, cores=16, memory_high=64G"),
-        "{disjoint_stdout}"
+        disjoint_stdout.contains(&expected_budget),
+        "expected `{expected_budget}` in:\n{disjoint_stdout}"
     );
     assert!(
         !disjoint_stdout.contains("counts-deep") && !disjoint_stdout.contains("daemon-soak"),

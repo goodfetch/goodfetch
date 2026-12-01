@@ -41,6 +41,10 @@ pub struct Routes {
     pub article_answers: &'static str,
 }
 
+/// `GET <path>/<pages>`: the right answer of each of the first `<pages>` pages
+/// of each family of the extraction corpus ([`CorpusAnswers`]).
+pub const CORPUS_ANSWERS_ROUTE: &str = "/corpus-answers";
+
 /// The Proving ground's own routes.
 pub const ROUTES: Routes = Routes {
     tasks: "/tasks",
@@ -51,6 +55,62 @@ pub const ROUTES: Routes = Routes {
     client_key: "/client-key",
     article_answers: "/article-answers",
 };
+
+/// What `GET /corpus-answers/<pages>` serves: the right answer of each of
+/// the first `<pages>` pages of each family of the extraction corpus
+/// (`corpus.localhost/corpus/<template>/<n>`), drawn from the seed the pages
+/// are written from, never from an extractor's output.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CorpusAnswers {
+    /// Each page's answer: every family's pages in order, family by family.
+    pub pages: Vec<CorpusAnswer>,
+}
+
+/// One corpus page's right answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CorpusAnswer {
+    /// The page's path on the corpus's host.
+    pub path: String,
+    /// Its family: `editorial`, `product`, `docs`, `forum` or `adversarial`.
+    pub template: String,
+    /// Its headline, which its `<title>` holds before the site's name.
+    pub title: String,
+    /// Its main content's blocks, in reading order.
+    pub blocks: Vec<CorpusBlock>,
+    /// The text of each of its boilerplate's elements, which no main
+    /// content holds.
+    pub boilerplate: Vec<String>,
+}
+
+/// One block of a corpus page's main content.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CorpusBlock {
+    /// What kind of element holds it.
+    pub kind: CorpusBlockKind,
+    /// Its text as a reader reads it.
+    pub text: String,
+}
+
+/// The kind of element a block of main content is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CorpusBlockKind {
+    /// A heading.
+    Heading,
+    /// A paragraph.
+    Paragraph,
+    /// An item of a list.
+    ListItem,
+    /// A block of code, its lines joined by line feeds.
+    Code,
+    /// A cell of a table.
+    TableCell,
+    /// A quotation.
+    Quote,
+}
 
 /// What `GET /article-answers/<size>` serves: the right answer of each page
 /// of the article site of `<size>` pages (`article.localhost/sites/<size>/`),

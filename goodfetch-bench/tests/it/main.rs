@@ -5,11 +5,14 @@
     reason = "integration tests spawn the goodfetch-bench CLI and read emitted JSON artifacts synchronously"
 )]
 
+mod ablation;
 mod browser_cdp;
 mod core;
+mod extraction;
 mod frontier_storage;
 mod http_parse;
 mod memory_politeness_ipc;
+mod open_loop;
 
 use std::path::PathBuf;
 use std::process::{Command, Output};

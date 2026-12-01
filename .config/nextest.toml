@@ -229,10 +229,10 @@ test-group = "timing-sensitive"
 # that every top-level `mod` in every workspace `tests/it/main.rs` belongs to
 # exactly one of `hermetic`, `browser`, `container`, or `heavy`.
 
-# Cost tier: `hermetic` (553 modules across 22 integration binaries).
+# Cost tier: `hermetic` (554 modules across 22 integration binaries).
 [profile.hermetic]
 default-filter = """
-(binary_id(goodfetch-bench::it) & test(/^(browser_cdp|core|frontier_storage|http_parse|memory_politeness_ipc)::/))
+(binary_id(goodfetch-bench::it) & test(/^(core|extraction|frontier_storage|http_parse|memory_politeness_ipc|open_loop)::/))
 | (binary_id(goodfetch-clean-up-rules::it) & test(/^(consent|hiding|matching|memory|page_load|removal|versions)::/))
 | (binary_id(goodfetch-collie::it) & test(/^(accounts|ai_work|attached|audit|certificate_exceptions|certs|checkpoint|client_conformance|command_line|commands|config|daemon|daemon_commands|daemon_kills|daemon_log|daemon_run|docs_samples|doctor|endpoint|engine_choice|events|exit_codes|exposed_cdp_url|extractor_suite|governor|help|http_listener|human_output|install_docs|invalid_calls|key_value_store|layout|mcp|mcp_matrix|mcp_stdio|needs_you|no_console|no_telemetry|notification_suite|operations_guide|other_product|parent_death|plugin|plugin_approval|plugin_host|plugin_kinds|private_endpoint|protocol_counts|recipe|release_suite|run|rust_client|schedules|secret_suite|security_controls|setup|skill_install|threads|tls|upgrade_files|upstream|usage|views|websocket|writer_lock)::/))
 | (binary_id(goodfetch-collie-client::it) & test(/^(attached|call_cancelled|caller_secret_resolution|calls_in_flight|cancellation|cdp_url_errors|closing|connection|cookies_and_storage|daemon|daemon_group|effects|ending_a_run|errors_and_outcomes|events|file_saving|frame_logs|handler_requests|handlerless_starts|identities|limits|logging|navigations|partial_results|plugin_handler_streams|points_in_time|proxy_and_credentials|reconnect|response_recordings|results|run_view_and_copies|scripted_daemon|sdk_handlers_conformance|session_events|sessions|settings|start|start_options|unknown_values|web_socket)::/))
@@ -264,10 +264,11 @@ leak-timeout = { period = "1s", result = "fail" }
 [profile.hermetic.junit]
 path = "junit.xml"
 
-# Cost tier: `browser` (147 modules across 8 integration binaries).
+# Cost tier: `browser` (149 modules across 9 integration binaries).
 [profile.browser]
 default-filter = """
-(binary_id(goodfetch-collie::it) & test(/^(advisories|background_traffic|block_classification|borrowed_browser|browser|browser_pool|canaries|clean_up_rules|cookies_and_storage|domain_bounds_and_approvals|domain_narrowing|egress_relay|extra_loopback|group_erasure|group_limits|hooks|huge_pages|human_input|identified|init|installed_browser_import|journeys|launch|launch_switches|lending|live_view|locator|log|navigation_egress|ops|page|page_ends|page_events|plugin_extractor|plugin_shim|plugin_test|private_ranges|profile_and_imports|proxy|proxy_limits|recovery_ladder|relay_fingerprint|renderer_sandbox|request_kinds|request_secrets|running_browser|saved_identities|sdk|sdk_handlers|secrets|session_emulation|session_permissions|sessions|settings_flags|shedding|signing_key|site_preferences|skill_examples|stealth_methods|storage|turns|virtual_display)::/))
+(binary_id(goodfetch-bench::it) & test(/^(ablation|browser_cdp)::/))
+| (binary_id(goodfetch-collie::it) & test(/^(advisories|background_traffic|block_classification|borrowed_browser|browser|browser_pool|canaries|clean_up_rules|cookies_and_storage|domain_bounds_and_approvals|domain_narrowing|egress_relay|extra_loopback|group_erasure|group_limits|hooks|huge_pages|human_input|identified|init|installed_browser_import|journeys|launch|launch_switches|lending|live_view|locator|log|navigation_egress|ops|page|page_ends|page_events|plugin_extractor|plugin_shim|plugin_test|private_ranges|profile_and_imports|proxy|proxy_limits|recovery_ladder|relay_fingerprint|renderer_sandbox|request_kinds|request_secrets|running_browser|saved_identities|sdk|sdk_handlers|secrets|session_emulation|session_permissions|sessions|settings_flags|shedding|signing_key|site_preferences|skill_examples|stealth_methods|storage|turns|virtual_display)::/))
 | (binary_id(goodfetch-collie-client::it) & test(/^(browser_setup|complete_error_details|product_and_provisioning)::/))
 | (binary_id(goodfetch-conformance::it) & test(/^(browser_host|cdp_conformance_browser|journey_run|page|protocol|smart_app_control)::/))
 | (binary_id(goodfetch-fetch-tier::it) & test(/^(fingerprint|light_browser)::/))
@@ -336,7 +337,7 @@ path = "junit.xml"
 [profile.t2]
 default-filter = """
 kind(lib) | kind(bin) | kind(proc-macro)
-| (binary_id(goodfetch-bench::it) & test(/^(browser_cdp|core|frontier_storage|http_parse|memory_politeness_ipc)::/))
+| (binary_id(goodfetch-bench::it) & test(/^(core|extraction|frontier_storage|http_parse|memory_politeness_ipc|open_loop)::/))
 | (binary_id(goodfetch-clean-up-rules::it) & test(/^(consent|hiding|matching|memory|page_load|removal|versions)::/))
 | (binary_id(goodfetch-collie::it) & test(/^(accounts|ai_work|attached|audit|certificate_exceptions|certs|checkpoint|client_conformance|command_line|commands|config|daemon|daemon_commands|daemon_kills|daemon_log|daemon_run|docs_samples|doctor|endpoint|engine_choice|events|exit_codes|exposed_cdp_url|extractor_suite|governor|help|http_listener|human_output|install_docs|invalid_calls|key_value_store|layout|mcp|mcp_matrix|mcp_stdio|needs_you|no_console|no_telemetry|notification_suite|operations_guide|other_product|parent_death|plugin|plugin_approval|plugin_host|plugin_kinds|private_endpoint|protocol_counts|recipe|release_suite|run|rust_client|schedules|secret_suite|security_controls|setup|skill_install|threads|tls|upgrade_files|upstream|usage|views|websocket|writer_lock)::/))
 | (binary_id(goodfetch-collie-client::it) & test(/^(attached|call_cancelled|caller_secret_resolution|calls_in_flight|cancellation|cdp_url_errors|closing|connection|cookies_and_storage|daemon|daemon_group|effects|ending_a_run|errors_and_outcomes|events|file_saving|frame_logs|handler_requests|handlerless_starts|identities|limits|logging|navigations|partial_results|plugin_handler_streams|points_in_time|proxy_and_credentials|reconnect|response_recordings|results|run_view_and_copies|scripted_daemon|sdk_handlers_conformance|session_events|sessions|settings|start|start_options|unknown_values|web_socket)::/))

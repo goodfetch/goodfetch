@@ -48,6 +48,10 @@ pub struct ValgrindConfig {
     pub build_profile: String,
     /// Whether this brick relies on `adblock` hash seeding and must use median-of-3 Callgrind.
     pub adblock_seeded: bool,
+    /// Whether Valgrind should pass `--trace-children=yes` and sum child process
+    /// outputs (required for multi-process workloads such as Attached engine IPC
+    /// and Collie Chrome runs).
+    pub trace_children: bool,
 }
 
 /// Active Valgrind execution transport resolved for the current host.
@@ -214,6 +218,7 @@ pub fn run_callgrind_and_dhat(
         worker_args_without_out,
         tmp.path(),
         units_completed,
+        config.trace_children,
     )?;
 
     let status = match transport {
@@ -246,15 +251,22 @@ fn run_callgrind_samples(
 
     let mut samples = Vec::with_capacity(usize::try_from(runs).unwrap_or(1));
     for run_index in 0..runs {
-        let out_name = format!("callgrind-{run_index}.out");
-        let host_out_file = scratch_dir.join(&out_name);
+        let prefix = format!("callgrind-{run_index}");
+        let out_name = if config.trace_children {
+            format!("{prefix}-%p.out")
+        } else {
+            format!("{prefix}.out")
+        };
         let tool_out_path = tool_output_path(transport, scratch_dir, &out_name);
-        let cg_args = vec![
+        let mut cg_args = vec![
             "--tool=callgrind".to_owned(),
             "--cache-sim=no".to_owned(),
             "--branch-sim=no".to_owned(),
             format!("--callgrind-out-file={tool_out_path}"),
         ];
+        if config.trace_children {
+            cg_args.push("--trace-children=yes".to_owned());
+        }
         run_valgrind_command(
             brick_id,
             transport,
@@ -263,17 +275,22 @@ fn run_callgrind_samples(
             worker_args_without_out,
             scratch_dir,
         )?;
-        let raw = std::fs::read_to_string(&host_out_file).map_err(|source| MicroError::Io {
-            context: format!("reading Callgrind output `{}`", host_out_file.display()),
-            source,
-        })?;
-        let ir = parse_callgrind_summary_ir(&raw).ok_or_else(|| MicroError::WorkerFailed {
-            brick: brick_id.to_owned(),
-            detail: format!(
-                "failed to parse Callgrind `summary:` Ir from `{}`",
-                host_out_file.display()
-            ),
-        })?;
+        let ir = if config.trace_children {
+            sum_callgrind_outputs(scratch_dir, &prefix, brick_id)?
+        } else {
+            let host_out_file = scratch_dir.join(&out_name);
+            let raw = std::fs::read_to_string(&host_out_file).map_err(|source| MicroError::Io {
+                context: format!("reading Callgrind output `{}`", host_out_file.display()),
+                source,
+            })?;
+            parse_callgrind_summary_ir(&raw).ok_or_else(|| MicroError::WorkerFailed {
+                brick: brick_id.to_owned(),
+                detail: format!(
+                    "failed to parse Callgrind `summary:` Ir from `{}`",
+                    host_out_file.display()
+                ),
+            })?
+        };
         samples.push(ir);
     }
 
@@ -287,6 +304,58 @@ fn run_callgrind_samples(
     })
 }
 
+fn sum_callgrind_outputs(
+    scratch_dir: &Path,
+    prefix: &str,
+    brick_id: &str,
+) -> Result<u64, MicroError> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(scratch_dir).map_err(|source| MicroError::Io {
+        context: format!(
+            "listing Callgrind multi-PID outputs in `{}`",
+            scratch_dir.display()
+        ),
+        source,
+    })? {
+        let path = entry
+            .map_err(|source| MicroError::Io {
+                context: "iterating Callgrind output dir".to_owned(),
+                source,
+            })?
+            .path();
+        if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            n.starts_with(prefix) && Path::new(n).extension().is_some_and(|e| e == "out")
+        }) {
+            files.push(path);
+        }
+    }
+    if files.is_empty() {
+        return Err(MicroError::WorkerFailed {
+            brick: brick_id.to_owned(),
+            detail: format!(
+                "no Callgrind multi-PID outputs matching `{prefix}*.out` in `{}`",
+                scratch_dir.display()
+            ),
+        });
+    }
+    let mut total_ir = 0u64;
+    for path in files {
+        let raw = std::fs::read_to_string(&path).map_err(|source| MicroError::Io {
+            context: format!("reading Callgrind output `{}`", path.display()),
+            source,
+        })?;
+        let ir = parse_callgrind_summary_ir(&raw).ok_or_else(|| MicroError::WorkerFailed {
+            brick: brick_id.to_owned(),
+            detail: format!(
+                "failed to parse Callgrind `summary:` Ir from `{}`",
+                path.display()
+            ),
+        })?;
+        total_ir = total_ir.saturating_add(ir);
+    }
+    Ok(total_ir)
+}
+
 #[expect(
     clippy::cast_precision_loss,
     reason = "allocation bytes per unit are floating-point ratios for reporting"
@@ -298,14 +367,21 @@ fn run_dhat_sample(
     worker_args_without_out: &[String],
     scratch_dir: &Path,
     units_completed: u64,
+    trace_children: bool,
 ) -> Result<DhatMetrics, MicroError> {
-    let dhat_name = "dhat.json";
-    let host_dhat_file = scratch_dir.join(dhat_name);
+    let dhat_name = if trace_children {
+        "dhat-%p.json"
+    } else {
+        "dhat.json"
+    };
     let tool_dhat_path = tool_output_path(transport, scratch_dir, dhat_name);
-    let dhat_args = vec![
+    let mut dhat_args = vec![
         "--tool=dhat".to_owned(),
         format!("--dhat-out-file={tool_dhat_path}"),
     ];
+    if trace_children {
+        dhat_args.push("--trace-children=yes".to_owned());
+    }
     run_valgrind_command(
         brick_id,
         transport,
@@ -314,18 +390,23 @@ fn run_dhat_sample(
         worker_args_without_out,
         scratch_dir,
     )?;
-    let dhat_raw = std::fs::read_to_string(&host_dhat_file).map_err(|source| MicroError::Io {
-        context: format!("reading DHAT output `{}`", host_dhat_file.display()),
-        source,
-    })?;
-    let (allocs, total_bytes, peak_bytes) =
+    let (allocs, total_bytes, peak_bytes) = if trace_children {
+        sum_dhat_outputs(scratch_dir, brick_id)?
+    } else {
+        let host_dhat_file = scratch_dir.join(dhat_name);
+        let dhat_raw =
+            std::fs::read_to_string(&host_dhat_file).map_err(|source| MicroError::Io {
+                context: format!("reading DHAT output `{}`", host_dhat_file.display()),
+                source,
+            })?;
         parse_dhat_summary(&dhat_raw).ok_or_else(|| MicroError::WorkerFailed {
             brick: brick_id.to_owned(),
             detail: format!(
                 "failed to parse DHAT JSON summary from `{}`",
                 host_dhat_file.display()
             ),
-        })?;
+        })?
+    };
     let divisor = units_completed.max(1) as f64;
     Ok(DhatMetrics {
         allocs,
@@ -333,6 +414,59 @@ fn run_dhat_sample(
         peak_bytes,
         bytes_per_unit: total_bytes as f64 / divisor,
     })
+}
+
+fn sum_dhat_outputs(scratch_dir: &Path, brick_id: &str) -> Result<(u64, u64, u64), MicroError> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(scratch_dir).map_err(|source| MicroError::Io {
+        context: format!(
+            "listing DHAT multi-PID outputs in `{}`",
+            scratch_dir.display()
+        ),
+        source,
+    })? {
+        let path = entry
+            .map_err(|source| MicroError::Io {
+                context: "iterating DHAT output dir".to_owned(),
+                source,
+            })?
+            .path();
+        if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            n.starts_with("dhat-") && Path::new(n).extension().is_some_and(|e| e == "json")
+        }) {
+            files.push(path);
+        }
+    }
+    if files.is_empty() {
+        return Err(MicroError::WorkerFailed {
+            brick: brick_id.to_owned(),
+            detail: format!(
+                "no DHAT multi-PID outputs matching `dhat-*.json` in `{}`",
+                scratch_dir.display()
+            ),
+        });
+    }
+    let mut total_allocs = 0u64;
+    let mut total_bytes = 0u64;
+    let mut total_peak = 0u64;
+    for path in files {
+        let raw = std::fs::read_to_string(&path).map_err(|source| MicroError::Io {
+            context: format!("reading DHAT output `{}`", path.display()),
+            source,
+        })?;
+        let (allocs, bytes, peak) =
+            parse_dhat_summary(&raw).ok_or_else(|| MicroError::WorkerFailed {
+                brick: brick_id.to_owned(),
+                detail: format!(
+                    "failed to parse DHAT JSON summary from `{}`",
+                    path.display()
+                ),
+            })?;
+        total_allocs = total_allocs.saturating_add(allocs);
+        total_bytes = total_bytes.saturating_add(bytes);
+        total_peak = total_peak.saturating_add(peak);
+    }
+    Ok((total_allocs, total_bytes, total_peak))
 }
 
 /// Checks whether `path` begins with the 4-byte Linux ELF magic header (`\x7fELF`).
@@ -572,6 +706,7 @@ mod tests {
             container_image: None,
             build_profile: "bench".to_owned(),
             adblock_seeded: false,
+            trace_children: false,
         };
         let err = resolve_transport(&config).expect_err("must fail closed");
         match err {

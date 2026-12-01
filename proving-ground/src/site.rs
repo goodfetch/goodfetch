@@ -561,6 +561,16 @@ impl Site {
                     None => Reply::not_found(),
                 }
             }
+            (&Method::GET, path)
+                if let Some(pages) = path
+                    .strip_prefix(crate::interface::CORPUS_ANSWERS_ROUTE)
+                    .and_then(|rest| rest.strip_prefix('/')) =>
+            {
+                match crate::crawl::corpus_answers(self.seed, pages) {
+                    Some(answers) => Reply::json(StatusCode::OK, &answers),
+                    None => Reply::not_found(),
+                }
+            }
             (&Method::GET, "/network-fixtures") => match self.observations.network_fixtures() {
                 Some(fixtures) => Reply::json(StatusCode::OK, &fixtures),
                 None => Reply::not_found(),

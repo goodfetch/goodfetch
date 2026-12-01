@@ -457,6 +457,7 @@ fn run_counted_brick(
         container_image: request.valgrind_container_image.clone(),
         build_profile: build_profile.to_owned(),
         adblock_seeded: spec.adblock_seeded,
+        trace_children: false,
     };
     let valgrind_outcome = run_callgrind_and_dhat(
         &brick_id,

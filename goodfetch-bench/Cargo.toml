@@ -27,12 +27,15 @@ flate2.workspace = true
 futures-util = { workspace = true, features = ["alloc", "std", "sink"] }
 goodfetch-cdp.workspace = true
 goodfetch-clean-up-rules.workspace = true
+goodfetch-collie.workspace = true
 goodfetch-counted-work.workspace = true
 goodfetch-encoding.workspace = true
 goodfetch-engine.workspace = true
 goodfetch-extractor.workspace = true
 goodfetch-fetch-tier.workspace = true
+goodfetch-foxhound.workspace = true
 goodfetch-frontier.workspace = true
+goodfetch-mcp.workspace = true
 goodfetch-page.workspace = true
 goodfetch-protocol.workspace = true
 goodfetch-runtime.workspace = true

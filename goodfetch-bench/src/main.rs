@@ -10,14 +10,23 @@
     reason = "goodfetch-bench CLI is the binary entry point reading environment variables and writing worker files synchronously (STYLE.md)"
 )]
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use goodfetch_bench::ablation::foxhound::run_foxhound_attached_engine;
+use goodfetch_bench::ablation::{
+    AblationProduct, AblationRequest, run_ablation, run_ablation_worker,
+};
 use goodfetch_bench::bricks::{BrickRunOptions, all_bricks, resolve_target};
+use goodfetch_bench::extraction::{
+    DEFAULT_CORPUS_SEED, DEFAULT_PAGES_PER_TEMPLATE, ExtractionRequest, run_extraction,
+};
+use goodfetch_bench::open_loop::{ArrivalSchedule, OpenLoopRequest, OpenLoopTarget, run_open_loop};
 use goodfetch_bench::runner::{MicroRunRequest, run_micro};
 use goodfetch_bench::schema::{MeasurementMode, TrialMode};
-use goodfetch_bench::types::PageCacheMode;
+use goodfetch_bench::types::{ExecutionClass, PageCacheMode};
 use goodfetch_bench::valgrind::ValgrindPolicy;
 use goodfetch_engine::heap::Counting;
 use goodfetch_protocol::settings::BROWSERS_PATH_VARIABLE;
@@ -42,9 +51,22 @@ struct Cli {
 enum Command {
     /// Run one Layer 1 atomic microbenchmark family or `<family>/<case>`.
     Micro(MicroArgs),
+    /// Score HTML extraction quality (F1, ROUGE-LSum) and cost Pareto frontier (Layer 2).
+    Extraction(ExtractionArgs),
+    /// Run coordinated-omission-free open-loop latency benchmarks with merged `HdrHistograms` (Layer 2).
+    #[command(name = "open-loop")]
+    OpenLoop(OpenLoopArgs),
+    /// Run Layer 2 feature-by-feature ablation over Foxhound or Collie minimal cores.
+    Ablation(AblationArgs),
     /// Internal isolated worker process spawned by `HostBackend` / Valgrind / `samply`.
     #[command(name = "__worker", hide = true)]
     Worker(WorkerArgs),
+    /// Internal isolated Layer 2 ablation worker subprocess.
+    #[command(name = "__ablation-worker", hide = true)]
+    AblationWorker(AblationWorkerArgs),
+    /// Internal Attached engine JSON-RPC process for `+attached_ipc` ablation.
+    #[command(name = "__ablation-attached-engine", hide = true)]
+    AblationAttachedEngine(AblationAttachedEngineArgs),
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -142,6 +164,179 @@ struct MicroArgs {
 }
 
 #[derive(Args)]
+struct ExtractionArgs {
+    /// Deterministic Proving ground seed (ignored when `--local-corpus` is set).
+    #[arg(long, default_value_t = DEFAULT_CORPUS_SEED)]
+    seed: u64,
+    /// Number of pages per template fetched from `corpus.localhost` (`1..=1000`).
+    #[arg(long, default_value_t = DEFAULT_PAGES_PER_TEMPLATE)]
+    pages: u64,
+    /// Optional path to an out-of-Git local open-license corpus directory.
+    #[arg(long)]
+    local_corpus: Option<PathBuf>,
+    /// Optional explicit path to `goodfetch-proving-ground` binary.
+    #[arg(long)]
+    proving_ground_bin: Option<PathBuf>,
+    /// Optional address of an already running `goodfetch-proving-ground` server.
+    #[arg(long)]
+    proving_ground_addr: Option<SocketAddr>,
+    /// Include the naive `<main>` text selector baseline in the report.
+    #[arg(long)]
+    include_naive_baseline: bool,
+    /// Opt into `dev-isolated` execution class (`publishable = false`).
+    #[arg(long)]
+    allow_dev_slot: bool,
+    /// Allow `dev-isolated` runs to emit an `invalidated_host` artifact on quiet-host breach.
+    #[arg(long)]
+    allow_invalidated_artifact: bool,
+    /// Explicit comma-separated quiet-share cores for `dev-isolated` runs.
+    #[arg(long, value_delimiter = ',')]
+    quiet_cores: Vec<u32>,
+    /// Override exclusive host lock file path.
+    #[arg(long, hide = true)]
+    lock_path: Option<PathBuf>,
+    /// Write the structured JSON report to this path.
+    #[arg(long)]
+    json: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CliScheduleKind {
+    ConstantRate,
+    Poisson,
+}
+
+#[derive(Args)]
+struct OpenLoopArgs {
+    /// Target service (`daemon-rpc`, `goodfetch-mcp`, `live-view`, `collie-pool`, `politeness-jitter`); omit to run all 5.
+    #[arg(long, value_enum)]
+    target: Option<OpenLoopTarget>,
+    /// Arrival schedule distribution (`constant-rate` or `poisson`).
+    #[arg(long, value_enum, default_value_t = CliScheduleKind::ConstantRate)]
+    schedule: CliScheduleKind,
+    /// Target arrival rate in requests per second.
+    #[arg(long, default_value_t = 100.0)]
+    rate: f64,
+    /// Number of scheduled arrivals per trial.
+    #[arg(long, default_value_t = 120)]
+    requests: u64,
+    /// Number of independent trials merged via `HdrHistogram::merge`.
+    #[arg(long, default_value_t = 2)]
+    trials: u32,
+    /// Connection/session concurrency for pooled targets.
+    #[arg(long, default_value_t = 4)]
+    concurrency: usize,
+    /// Deterministic RNG seed for Poisson arrivals.
+    #[arg(long, default_value_t = 4169)]
+    seed: u64,
+    /// Opt into `dev-isolated` execution class (`publishable = false`).
+    #[arg(long)]
+    allow_dev_slot: bool,
+    /// Allow `dev-isolated` runs to emit an `invalidated_host` artifact on quiet-host breach.
+    #[arg(long)]
+    allow_invalidated_artifact: bool,
+    /// Explicit comma-separated quiet-share cores for `dev-isolated` runs.
+    #[arg(long, value_delimiter = ',')]
+    quiet_cores: Vec<u32>,
+    /// Override exclusive host lock file path.
+    #[arg(long, hide = true)]
+    lock_path: Option<PathBuf>,
+    /// Write the structured JSON open-loop report to this path.
+    #[arg(long)]
+    json: Option<PathBuf>,
+}
+
+#[derive(Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap CLI flag struct exposes independent boolean CLI switches"
+)]
+struct AblationArgs {
+    /// Product to ablate (`foxhound` or `collie`).
+    #[arg(long, value_enum)]
+    product: AblationProduct,
+    /// Optional single-feature toggle to target (runs `core` + that toggle).
+    #[arg(long)]
+    feature: Option<String>,
+    /// Measurement mode (`wall`, `counted`, or `both`).
+    #[arg(long, value_enum, default_value_t = MeasurementMode::Wall)]
+    mode: MeasurementMode,
+    /// Verify resolved settings and single-feature diffs without executing workloads.
+    #[arg(long)]
+    dry_run: bool,
+    /// Opt into `dev-isolated` execution class (`publishable = false`).
+    #[arg(long)]
+    allow_dev_slot: bool,
+    /// Allow `dev-isolated` wall runs to emit an `invalidated_host` artifact on quiet-host breach.
+    #[arg(long)]
+    allow_invalidated_artifact: bool,
+    /// OS page-cache conditioning mode (`cold`, `warm`, or `unchanged`).
+    #[arg(long, value_enum, default_value_t = CliPageCache::Unchanged)]
+    page_cache: CliPageCache,
+    /// Fail closed with `unsupported_on_os("valgrind")` if Valgrind is unavailable.
+    #[arg(long)]
+    require_valgrind: bool,
+    /// Skip Valgrind Callgrind/DHAT on counted runs.
+    #[arg(long)]
+    skip_valgrind: bool,
+    /// Base page count `N1` for Foxhound crawls (`N2 = 2 * N1` for 2-point marginal `ΔIr`).
+    #[arg(long, default_value_t = 10)]
+    pages: u64,
+    /// Deterministic Proving ground seed.
+    #[arg(long, default_value_t = 4170)]
+    seed: u64,
+    /// Explicit comma-separated quiet-share cores for `dev-isolated` wall runs.
+    #[arg(long, value_delimiter = ',')]
+    quiet_cores: Vec<u32>,
+    /// Override exclusive host lock file path.
+    #[arg(long, hide = true)]
+    lock_path: Option<PathBuf>,
+    /// Optional explicit path to `goodfetch-proving-ground` binary.
+    #[arg(long)]
+    proving_ground_bin: Option<PathBuf>,
+    /// Optional address of an already running `goodfetch-proving-ground` server.
+    #[arg(long)]
+    proving_ground_addr: Option<SocketAddr>,
+    /// Override `valgrind` executable path.
+    #[arg(long, hide = true)]
+    valgrind_bin: Option<PathBuf>,
+    /// Linux container image for transparent off-Linux Valgrind routing.
+    #[arg(long)]
+    valgrind_container_image: Option<String>,
+    /// Write the structured JSON ablation report to this path.
+    #[arg(long)]
+    json: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct AblationWorkerArgs {
+    #[arg(long, value_enum)]
+    product: AblationProduct,
+    #[arg(long)]
+    row: String,
+    #[arg(long)]
+    page: Option<String>,
+    #[arg(long)]
+    proving_ground_addr: SocketAddr,
+    #[arg(long, default_value_t = 10)]
+    pages: u64,
+    #[arg(long)]
+    browsers_root: Option<PathBuf>,
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct AblationAttachedEngineArgs {
+    #[arg(long, value_enum)]
+    product: AblationProduct,
+    #[arg(long)]
+    home: PathBuf,
+    #[arg(long)]
+    telemetry_out: Option<PathBuf>,
+}
+
+#[derive(Args)]
 struct WorkerArgs {
     /// Full `<family>/<case>` brick identifier.
     #[arg(long)]
@@ -161,7 +356,278 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Command::Micro(args) => run_micro_cli(args),
+        Command::Extraction(args) => run_extraction_cli(args),
+        Command::OpenLoop(args) => run_open_loop_cli(args),
+        Command::Ablation(args) => run_ablation_cli(args),
         Command::Worker(args) => run_worker_cli(&args),
+        Command::AblationWorker(args) => run_ablation_worker_cli(&args),
+        Command::AblationAttachedEngine(args) => run_ablation_attached_engine_cli(&args),
+    }
+}
+
+fn run_ablation_cli(args: AblationArgs) -> ExitCode {
+    let valgrind_policy = match (args.require_valgrind, args.skip_valgrind) {
+        (true, true) => {
+            eprintln!("error: `--require-valgrind` cannot be combined with `--skip-valgrind`");
+            return ExitCode::from(2);
+        }
+        (true, false) => ValgrindPolicy::Require,
+        (false, true) => ValgrindPolicy::Skip,
+        (false, false) => ValgrindPolicy::Auto,
+    };
+    let browsers_path = std::env::var_os(BROWSERS_PATH_VARIABLE)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let goodfetch_home = std::env::var_os("GOODFETCH_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let default_goodfetch_home = resolve_default_goodfetch_home();
+    let reproduction_command = std::env::args().collect::<Vec<_>>().join(" ");
+    let request = AblationRequest {
+        product: args.product,
+        feature: args.feature,
+        mode: args.mode,
+        dry_run: args.dry_run,
+        allow_dev_slot: args.allow_dev_slot,
+        allow_invalidated_artifact: args.allow_invalidated_artifact,
+        page_cache: args.page_cache.into(),
+        valgrind_policy,
+        pages: args.pages,
+        seed: args.seed,
+        quiet_cores: args.quiet_cores,
+        lock_path: args.lock_path,
+        proving_ground_bin: args.proving_ground_bin,
+        proving_ground_addr: args.proving_ground_addr,
+        valgrind_bin: args.valgrind_bin,
+        valgrind_container_image: args.valgrind_container_image,
+        browsers_path,
+        goodfetch_home,
+        default_goodfetch_home,
+        json_out: args.json,
+        reproduction_command,
+    };
+
+    match run_ablation(&request) {
+        Ok(report) => {
+            if request.json_out.is_none() {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(json) => println!("{json}"),
+                    Err(err) => {
+                        eprintln!("error: failed to serialize ablation report: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                print!("{}", report.format_markdown_table());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn resolve_default_goodfetch_home() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA")
+            .or_else(|| std::env::var_os("LOCALAPPDATA"))
+            .filter(|v| !v.is_empty())
+            .map(|root| PathBuf::from(root).join("goodfetch"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|home| {
+                PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("goodfetch")
+            })
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(xdg).join("goodfetch"));
+        }
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|home| {
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("goodfetch")
+            })
+    }
+}
+
+fn run_ablation_worker_cli(args: &AblationWorkerArgs) -> ExitCode {
+    let current_exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(err) => {
+            eprintln!("error: resolving current exe: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let output = match run_ablation_worker(
+        args.product,
+        &args.row,
+        args.page.as_deref(),
+        args.proving_ground_addr,
+        args.pages,
+        args.browsers_root.as_deref(),
+        &current_exe,
+    ) {
+        Ok(out) => out,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(out_path) = args.out.as_deref() {
+        match serde_json::to_string(&output) {
+            Ok(json) => {
+                if let Err(err) = std::fs::write(out_path, json) {
+                    eprintln!(
+                        "error: writing ablation worker output `{}`: {err}",
+                        out_path.display()
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+            Err(err) => {
+                eprintln!("error: serializing ablation worker output: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_ablation_attached_engine_cli(args: &AblationAttachedEngineArgs) -> ExitCode {
+    let res = match args.product {
+        AblationProduct::Foxhound => {
+            run_foxhound_attached_engine(&args.home, args.telemetry_out.as_deref())
+        }
+        AblationProduct::Collie => Err(goodfetch_bench::schema::MicroError::InvalidArgument(
+            "Collie Attached engine subprocess is not used for ablation".to_owned(),
+        )),
+    };
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_open_loop_cli(args: OpenLoopArgs) -> ExitCode {
+    let schedule = match args.schedule {
+        CliScheduleKind::ConstantRate => ArrivalSchedule::ConstantRate {
+            rate_per_sec: args.rate,
+        },
+        CliScheduleKind::Poisson => ArrivalSchedule::Poisson {
+            rate_per_sec: args.rate,
+            seed: args.seed,
+        },
+    };
+    let execution_class = if args.allow_dev_slot {
+        ExecutionClass::DevIsolated
+    } else {
+        ExecutionClass::StrictExclusive
+    };
+    let build_profile = if cfg!(debug_assertions) {
+        "dev".to_owned()
+    } else {
+        "release".to_owned()
+    };
+    let reproduction_command = std::env::args().collect::<Vec<_>>().join(" ");
+    let request = OpenLoopRequest {
+        target: args.target,
+        schedule,
+        requests_per_trial: args.requests,
+        trials: args.trials,
+        concurrency: args.concurrency,
+        execution_class,
+        allow_invalidated_artifact: args.allow_invalidated_artifact,
+        quiet_cores: args.quiet_cores,
+        lock_path: args.lock_path,
+        build_profile,
+        reproduction_command,
+        json_out: args.json,
+    };
+    match run_open_loop(&request) {
+        Ok(report) => {
+            if request.json_out.is_none() {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(json) => println!("{json}"),
+                    Err(err) => {
+                        eprintln!("error: failed to serialize open-loop report: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                print!("{}", report.format_markdown_table());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_extraction_cli(args: ExtractionArgs) -> ExitCode {
+    let execution_class = if args.allow_dev_slot {
+        ExecutionClass::DevIsolated
+    } else {
+        ExecutionClass::StrictExclusive
+    };
+    let build_profile = if cfg!(debug_assertions) {
+        "dev".to_owned()
+    } else {
+        "release".to_owned()
+    };
+    let reproduction_command = std::env::args().collect::<Vec<_>>().join(" ");
+    let request = ExtractionRequest {
+        seed: args.seed,
+        pages_per_template: args.pages,
+        local_corpus: args.local_corpus,
+        proving_ground_bin: args.proving_ground_bin,
+        proving_ground_addr: args.proving_ground_addr,
+        include_naive_baseline: args.include_naive_baseline,
+        execution_class,
+        allow_invalidated_artifact: args.allow_invalidated_artifact,
+        quiet_cores: args.quiet_cores,
+        lock_path: args.lock_path,
+        build_profile,
+        reproduction_command,
+        json_out: args.json,
+    };
+    match run_extraction(&request) {
+        Ok(report) => {
+            if request.json_out.is_none() {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(json) => println!("{json}"),
+                    Err(err) => {
+                        eprintln!("error: failed to serialize extraction report: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                print!("{}", report.format_markdown_table());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
 

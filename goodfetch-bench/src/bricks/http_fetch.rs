@@ -156,19 +156,25 @@ fn specimen_bytes(case: &str) -> Bytes {
 }
 
 #[derive(Clone, Copy)]
-enum HttpServerProto {
+enum LoopbackHttpVersion {
     Http1,
     Http2,
 }
 
-async fn spawn_http_server(
-    proto: HttpServerProto,
+impl LoopbackHttpVersion {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Http1 => "HTTP/1.1",
+            Self::Http2 => "HTTP/2",
+        }
+    }
+}
+
+async fn spawn_loopback_http_server(
     body: Bytes,
+    version: LoopbackHttpVersion,
 ) -> Result<(SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<()>), MicroError> {
-    let label = match proto {
-        HttpServerProto::Http1 => "HTTP/1.1",
-        HttpServerProto::Http2 => "HTTP/2",
-    };
+    let label = version.label();
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|source| MicroError::Io {
@@ -199,18 +205,18 @@ async fn spawn_http_server(
                                         .status(StatusCode::OK)
                                         .header("content-type", "text/html; charset=utf-8")
                                         .body(Full::new(body))
-                                        .expect("invariant: valid HTTP response"),
+                                        .expect("invariant: valid loopback HTTP response"),
                                 )
                             }
                         });
-                        match proto {
-                            HttpServerProto::Http1 => {
+                        match version {
+                            LoopbackHttpVersion::Http1 => {
                                 let _ = server_http1::Builder::new()
                                     .keep_alive(true)
                                     .serve_connection(io, svc)
                                     .await;
                             }
-                            HttpServerProto::Http2 => {
+                            LoopbackHttpVersion::Http2 => {
                                 let _ = server_http2::Builder::new(TokioExecutor::new())
                                     .serve_connection(io, svc)
                                     .await;
@@ -228,13 +234,13 @@ async fn spawn_http_server(
 async fn spawn_http1_server(
     body: Bytes,
 ) -> Result<(SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<()>), MicroError> {
-    spawn_http_server(HttpServerProto::Http1, body).await
+    spawn_loopback_http_server(body, LoopbackHttpVersion::Http1).await
 }
 
 async fn spawn_http2_server(
     body: Bytes,
 ) -> Result<(SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<()>), MicroError> {
-    spawn_http_server(HttpServerProto::Http2, body).await
+    spawn_loopback_http_server(body, LoopbackHttpVersion::Http2).await
 }
 
 fn build_loopback_tls_configs() -> Result<(TlsAcceptor, TlsConnector), MicroError> {

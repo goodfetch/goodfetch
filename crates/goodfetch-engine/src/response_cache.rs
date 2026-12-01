@@ -405,9 +405,9 @@ impl FlushGuard {
 impl Drop for FlushGuard {
     fn drop(&mut self) {
         if let Some(uses) = self.uses.take()
-            && !std::thread::panicking()
+            && let Some(mut uses) = uses.lock_if_live()
         {
-            uses.lock().flushing = false;
+            uses.flushing = false;
         }
     }
 }

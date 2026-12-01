@@ -27,10 +27,9 @@ use goodfetch_protocol::run::RUN_FINISH;
 use serde_json::{Value, json};
 
 use super::navigation::{answered, url_on};
-pub(super) use super::received;
 use super::{
     CACHE_HOST, CLEAN_UP_HOST, CLEAN_UP_TRACKER as TRACKER, Checks, Site, finish_run, new_page,
-    start_run,
+    received, start_run,
 };
 use crate::protocol::connection::{Connection, Gone, code_of};
 use crate::protocol::target::BROWSER_DEADLINE;

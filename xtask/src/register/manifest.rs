@@ -7,7 +7,7 @@
 //!
 //! Size: one concern, the typed Quality register manifest: its schema types,
 //! validation, Markdown table rendering, and floor-guard limit comparison all
-//! operate directly on `QualityRegisterManifest` and its private fields.
+//! operate directly on `QualityRegister` and its private fields.
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
@@ -397,13 +397,13 @@ impl Today {
     }
 
     /// Whether `kind` is a recorded per-kind Today figure.
-    pub(crate) fn has_kind(&self, kind: &str) -> bool {
+    fn has_kind(&self, kind: &str) -> bool {
         self.by_kind.contains_key(kind)
     }
 
     /// The counter names `xtask counts` matches against a row with `row_id`:
     /// either `[row_id]` or `[<row_id>.<kind>, ...]` for per-kind rows.
-    pub(crate) fn counted_names(&self, row_id: &str) -> Vec<String> {
+    fn counted_names(&self, row_id: &str) -> Vec<String> {
         if self.by_kind.is_empty() {
             vec![row_id.to_owned()]
         } else {
@@ -416,7 +416,7 @@ impl Today {
 
     /// The recorded Today figure for `(family, cell)` (or for `<id>.<kind>`
     /// via `kind`), if one exists.
-    pub(crate) fn figure_for(&self, family: &str, cell: &str, kind: Option<&str>) -> Option<f64> {
+    fn figure_for(&self, family: &str, cell: &str, kind: Option<&str>) -> Option<f64> {
         if let Some(kind) = kind {
             return self.by_kind.get(kind).copied();
         }
@@ -429,7 +429,7 @@ impl Today {
     }
 
     /// Whether any recorded Today figure worsened from `was` to `self` under `direction`.
-    pub(crate) fn worsened_from(&self, was: &Self, direction: Direction) -> bool {
+    fn worsened_from(&self, was: &Self, direction: Direction) -> bool {
         if was == self {
             return false;
         }
@@ -578,7 +578,7 @@ impl Row {
     }
 
     /// Whether any benchmark family on this row satisfies `predicate`.
-    pub(crate) fn matches_family(&self, predicate: impl Fn(&str) -> bool) -> bool {
+    fn matches_family(&self, predicate: impl Fn(&str) -> bool) -> bool {
         self.family
             .as_slice()
             .iter()
@@ -725,8 +725,8 @@ impl Row {
         Ok(())
     }
 
-    fn regressions_against<'a>(&'a self, head_rows: &[Self]) -> Vec<(&'a str, &'static str)> {
-        let Some(now) = head_rows.iter().find(|row| row.id == self.id) else {
+    fn regressions_against<'a>(&'a self, now: Option<&Self>) -> Vec<(&'a str, &'static str)> {
+        let Some(now) = now else {
             let reason = match self.tier {
                 Tier::Enforced => "an enforced row was removed or demoted",
                 Tier::Telemetry => "a measured row was removed",
@@ -983,9 +983,11 @@ impl QualityRegister {
 
     /// Row regressions in `self` relative to `base`.
     pub(crate) fn row_regressions_from<'a>(&self, base: &'a Self) -> Vec<(&'a str, &'static str)> {
+        let head_by_id: BTreeMap<&str, &Row> =
+            self.rows.iter().map(|row| (row.id.as_str(), row)).collect();
         base.rows
             .iter()
-            .flat_map(|was| was.regressions_against(&self.rows))
+            .flat_map(|was| was.regressions_against(head_by_id.get(was.id.as_str()).copied()))
             .collect()
     }
 

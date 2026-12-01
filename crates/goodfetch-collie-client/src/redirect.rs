@@ -106,7 +106,7 @@ impl RedirectSlot {
     }
 }
 
-/// Reads the current engine log level without coupling `rpc` to `sync`.
+/// Reads the current engine log level without coupling `redirect` to `sync`.
 pub(crate) type ReadLogLevel = Arc<dyn Fn() -> LogLevel + Send + Sync>;
 
 /// Parameters needed to construct a [`Redirector`].
@@ -207,7 +207,7 @@ impl fmt::Debug for Redirector {
 }
 
 impl Redirector {
-    pub(crate) fn new(config: RedirectConfig) -> Self {
+    fn new(config: RedirectConfig) -> Self {
         Self {
             network: config.network,
             hello: config.hello,
@@ -235,7 +235,7 @@ impl Redirector {
     /// greets with `hello` within the handshake budget, and validates the
     /// `HelloResult` shape. The returned [`CloseOnDrop`] closes the temporary
     /// connection on every exit or cancellation path.
-    pub(crate) async fn open_channel(
+    async fn open_channel(
         &self,
         advertise_url: &str,
         timeout: Option<Deadline>,
@@ -323,7 +323,7 @@ impl Redirector {
     }
 
     /// Follows a `run_moved` redirect to `advertise_url` once for `(method, params)`.
-    pub(crate) async fn follow_once(
+    async fn follow_once(
         &self,
         advertise_url: &str,
         method: Arc<str>,
@@ -388,7 +388,7 @@ impl Redirector {
     /// Spawns a single-hop streaming redirect onto the Connection's runtime and
     /// returns a `Send + Sync` oneshot receiver for [`crate::EventStream`].
     /// Dropping the receiver cancels the in-flight redirect cleanly.
-    pub(crate) fn spawn_stream_redirect(
+    fn spawn_stream_redirect(
         self: &Arc<Self>,
         advertise_url: String,
         method: Arc<str>,

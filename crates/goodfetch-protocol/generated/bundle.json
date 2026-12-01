@@ -5229,26 +5229,17 @@
     },
     "CrawlRequestHandled": {
       "additionalProperties": false,
-      "description": "What a handler answers once its attempt returned: the outputs it staged,\nwhich commit once, under the attempt's lease (ADR 0003), or its skip.",
+      "description": "What a handler answers once its attempt returned: its skip, or its\ndeclared expected Record total (ADR 0020); Records reach the engine\nthrough `crawl_request.push` (ADR 0103) and commit once with the\nattempt under its lease (ADR 0003).",
       "properties": {
         "expected_records": {
           "arrived_in": "0.1",
-          "description": "The total number of Records this page declared, when the handler read\none (ADR 0020): when the Records the attempt staged (pushed plus\n`records`) do not match it on a learned tier, the Label's tier choice\non the domain is invalidated so the next request samples again.",
+          "description": "The total number of Records this page declared, when the handler read\none (ADR 0020): when the Records the attempt pushed do not match it on\na learned tier, the Label's tier choice on the domain is invalidated so\nthe next request samples again.",
           "format": "uint64",
           "minimum": 0,
           "type": [
             "integer",
             "null"
           ]
-        },
-        "records": {
-          "arrived_in": "0.1",
-          "default": [],
-          "description": "The Records it pushed, in order.",
-          "items": {
-            "$ref": "#/$defs/PushedRecord"
-          },
-          "type": "array"
         },
         "skipped": {
           "anyOf": [
@@ -9588,6 +9579,14 @@
           "arrived_in": "0.1",
           "description": "The layer that locked it, if any: an Operator policy's lock, a\nRecipe that declares it without exposing it, or the default for an\nhonesty guarantee."
         },
+        "note": {
+          "arrived_in": "0.1",
+          "description": "Derived context for the effective value, when two settings combine into\na concrete figure (for example, `crawl.analysis.budget_scope: all_bodies`\nreporting `at most N requests download at once`; spec #2194).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "origin": {
           "anyOf": [
             {
@@ -13463,7 +13462,7 @@
         },
         "position": {
           "arrived_in": "0.1",
-          "description": "Its position, from 0, among the Records pushed together, or among\nthose of the handler's answer.",
+          "description": "Its position, from 0, among the Records pushed together.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -13577,6 +13576,10 @@
             "$ref": "#/$defs/JourneyId"
           },
           "type": "array"
+        },
+        "smoke": {
+          "description": "Whether this Journey belongs to the E2E Smoke Core run in T2 (`just\njourneys --smoke`, spec `#4187`).",
+          "type": "boolean"
         },
         "status": {
           "$ref": "#/$defs/Status",
@@ -19368,6 +19371,19 @@
           "$ref": "#/$defs/RequestMeta",
           "arrived_in": "0.1"
         },
+        "attempt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PageAttempt"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "catalog_only": true,
+          "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
+        },
         "run_id": {
           "$ref": "#/$defs/RunId",
           "arrived_in": "0.1",
@@ -19392,6 +19408,19 @@
         "_meta": {
           "$ref": "#/$defs/RequestMeta",
           "arrived_in": "0.1"
+        },
+        "attempt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PageAttempt"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "catalog_only": true,
+          "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
         },
         "session_id": {
           "$ref": "#/$defs/SessionId",
@@ -20473,6 +20502,29 @@
           "type": "string"
         }
       ]
+    },
+    "PageAttempt": {
+      "additionalProperties": false,
+      "description": "The crawl attempt a page is opened for: a handler's\n`page.session().new_page()` or `run.new_page` naming its attempt\n(ADR 0087; ADR 0093). Only a crawl's Run has attempts.",
+      "properties": {
+        "crawl_request_id": {
+          "arrived_in": "0.1",
+          "description": "The ID of the crawl request whose attempt opens the page.",
+          "type": "string"
+        },
+        "lease_epoch": {
+          "arrived_in": "0.1",
+          "description": "The attempt's lease epoch, as `crawl_request.handle` gave it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "crawl_request_id",
+        "lease_epoch"
+      ],
+      "type": "object"
     },
     "PageBodyParams": {
       "additionalProperties": false,
@@ -26167,7 +26219,7 @@
         },
         "number": {
           "arrived_in": "0.1",
-          "description": "The Record's number in its Dataset when an SDK reading it from\n`run.records` could not parse it, which `records` then holds at\nposition 0; absent when a push or a handler's answer is refused.",
+          "description": "The Record's number in its Dataset when an SDK reading it from\n`run.records` could not parse it, which `records` then holds at\nposition 0; absent when a push is refused.",
           "format": "uint64",
           "minimum": 0,
           "type": [
@@ -39735,6 +39787,43 @@
               "crawl": {
                 "additionalProperties": false,
                 "properties": {
+                  "analysis": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "max_pending_bytes": {
+                        "anyOf": [
+                          {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "The most bytes of fetched pages this Run lets wait for analysis. Past it, the Run starts no new request until analysis catches up. Under `waiting`, requests already started still finish, so the bytes held can pass it by their bodies, each at most `network.max_body_size`, and one request always goes through when nothing waits. It counts the bytes of bodies only: not what analysis builds from them, nor bytes still in the network stack or inside a browser; the Resource governor measures the engine's memory. Unset bounds waiting pages only by the handler slots."
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "browser": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "spare_page_idle": {
+                        "anyOf": [
+                          {
+                            "description": "A duration in milliseconds.",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "How long a Spare page waits with no request before closing: 30 s by default (ADR 0143). Unset (`null`), it stays open until its Session retires, its browser is recycled, or the Resource governor closes it."
+                      }
+                    },
+                    "type": "object"
+                  },
                   "continuous": {
                     "additionalProperties": false,
                     "properties": {
@@ -40257,7 +40346,7 @@
                 "additionalProperties": false,
                 "properties": {
                   "max_body_size": {
-                    "description": "The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.",
+                    "description": "The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply, and a crawl's rendered document under `crawl.analysis.budget_scope: all_bodies`. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.",
                     "minimum": 0,
                     "type": "integer"
                   },
@@ -41818,6 +41907,13 @@
                   "read_only": {
                     "description": "Whether a Run's Chromium launches only read the Browser cache: `false` by default. When on, a build with its pinned digest is launched with no use recorded, a build of the wrong digest is refused with `browser_not_installed` and left in place, and a missing build is never downloaded: `artifact_unavailable_offline` under `egress.offline`, `browser_not_installed` otherwise. The engine then writes no file of its own in the cache, its write check's included; the browser still writes in its build's files as it does at every launch. Each Product's testing kit turns it on, so a test leaves the caller's cache as it found it.",
                     "type": "boolean"
+                  },
+                  "verify": {
+                    "description": "When a launch digests a held build's files in the Browser cache: `changed` by default, which walks the build's files and digests again only when a file's size, modification time, change time or identity differs from the last verified digest, a file was added or removed, or the digest record is missing or unreadable; `every_launch` digests every file at every launch. Set in user configuration or an Operator policy only.",
+                    "enum": [
+                      "changed",
+                      "every_launch"
+                    ]
                   }
                 },
                 "type": "object"
@@ -42440,6 +42536,61 @@
               "crawl": {
                 "additionalProperties": false,
                 "properties": {
+                  "analysis": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "budget_scope": {
+                        "description": "What `crawl.analysis.max_pending_bytes` counts. `waiting` counts complete pages until their analysis and handler finish. `all_bodies` also counts every body from the moment the Run commits to fetching it, at `network.max_body_size` until its real size is known: the bodies kept then never pass the budget, at most budget ÷ `network.max_body_size` requests download at once, a hedge's second copy is sent only when the budget has room for it, and a rendered page's document obeys `network.max_body_size` too. A body a browser hands over is judged once the engine has it and is not counted before, whereas the engine's own HTTP client reads piece by piece and stops at the limit. `all_bodies` with a per-body limit larger than the budget, or with no budget, is refused when the crawl starts.",
+                        "enum": [
+                          "waiting",
+                          "all_bodies"
+                        ]
+                      },
+                      "max_pending_bytes": {
+                        "anyOf": [
+                          {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "The most bytes of fetched pages this Run lets wait for analysis. Past it, the Run starts no new request until analysis catches up. Under `waiting`, requests already started still finish, so the bytes held can pass it by their bodies, each at most `network.max_body_size`, and one request always goes through when nothing waits. It counts the bytes of bodies only: not what analysis builds from them, nor bytes still in the network stack or inside a browser; the Resource governor measures the engine's memory. Unset bounds waiting pages only by the handler slots."
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "browser": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "page_reuse": {
+                        "description": "Whether a crawl releases a healthy browser page back to its Session as a Spare page so the Session's next request navigates it instead of opening a new page target: on by default (ADR 0143). Off opens and closes one page target per request.",
+                        "type": "boolean"
+                      },
+                      "spare_page": {
+                        "description": "What a Spare page holds while it waits for its Session's next request (ADR 0143). `live`, the default, keeps the last document loaded and closes the page if that document starts a main-frame navigation on its own; `blank` navigates it to `about:blank` at release.",
+                        "enum": [
+                          "live",
+                          "blank"
+                        ]
+                      },
+                      "spare_page_idle": {
+                        "anyOf": [
+                          {
+                            "description": "A duration in milliseconds.",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "How long a Spare page waits with no request before closing: 30 s by default (ADR 0143). Unset (`null`), it stays open until its Session retires, its browser is recycled, or the Resource governor closes it."
+                      }
+                    },
+                    "type": "object"
+                  },
                   "content_types": {
                     "description": "The media types a Label's handler takes, each `type/subtype`, `type/*` or `*/*`, set for the Run or for one of its Labels, whose own list wins for its requests: `text/html` and `application/xhtml+xml` by default. A response that would reach the handler (a 2xx, or a status `crawl.handle_statuses` lists) of another type ends its request `skipped` with the reason `content_type` before its body is read, never retried. The type is the response's `Content-Type` essence, or, when it names none, the type the pinned Chromium's MIME sniffer gives its first 1,024 bytes; a response with neither a type nor a body is an empty HTML document. An accepted type that is not HTML or XHTML reaches the handler with its body in its response and a page holding no document, whose document calls fail with `response_not_document`. A handler's own navigations are not checked. A value that is no list of media ranges is refused with `setting_invalid` when the crawl starts.",
                     "items": {
@@ -43452,7 +43603,7 @@
                     "type": "object"
                   },
                   "records": {
-                    "description": "Whether the crawl keeps Records (ADR 0103): each Record a handler answers or pushes, or a code-free crawl reads from a page, checked against its Dataset's schema and committed with its attempt. On by default. Off, for a crawl that only fetches and follows, no Record is validated, encoded or committed, and a code-free crawl reads no format or field for one; a Record named for a Dataset the crawl does not declare is still refused with `dataset_unknown`. Each succeeded request's outcome says `records_off`, `run.records` reads none, and the Run report's warning `records_off` says why; it is recorded in the Audit log and listed in the run's result.",
+                    "description": "Whether the crawl keeps Records (ADR 0103): each Record a handler pushes, or a code-free crawl reads from a page, checked against its Dataset's schema and committed with its attempt. On by default. Off, for a crawl that only fetches and follows, no Record is validated, encoded or committed, and a code-free crawl reads no format or field for one; a Record named for a Dataset the crawl does not declare is still refused with `dataset_unknown`. Each succeeded request's outcome says `records_off`, `run.records` reads none, and the Run report's warning `records_off` says why; it is recorded in the Audit log and listed in the run's result.",
                     "type": "boolean"
                   },
                   "search": {
@@ -44565,7 +44716,7 @@
                 "additionalProperties": false,
                 "properties": {
                   "max_body_size": {
-                    "description": "The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.",
+                    "description": "The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply, and a crawl's rendered document under `crawl.analysis.budget_scope: all_bodies`. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.",
                     "minimum": 0,
                     "type": "integer"
                   },
@@ -49089,6 +49240,13 @@
                   "read_only": {
                     "description": "Whether a Run's Chromium launches only read the Browser cache: `false` by default. When on, a build with its pinned digest is launched with no use recorded, a build of the wrong digest is refused with `browser_not_installed` and left in place, and a missing build is never downloaded: `artifact_unavailable_offline` under `egress.offline`, `browser_not_installed` otherwise. The engine then writes no file of its own in the cache, its write check's included; the browser still writes in its build's files as it does at every launch. Each Product's testing kit turns it on, so a test leaves the caller's cache as it found it.",
                     "type": "boolean"
+                  },
+                  "verify": {
+                    "description": "When a launch digests a held build's files in the Browser cache: `changed` by default, which walks the build's files and digests again only when a file's size, modification time, change time or identity differs from the last verified digest, a file was added or removed, or the digest record is missing or unreadable; `every_launch` digests every file at every launch. Set in user configuration or an Operator policy only.",
+                    "enum": [
+                      "changed",
+                      "every_launch"
+                    ]
                   }
                 },
                 "type": "object"
@@ -49711,6 +49869,61 @@
               "crawl": {
                 "additionalProperties": false,
                 "properties": {
+                  "analysis": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "budget_scope": {
+                        "description": "What `crawl.analysis.max_pending_bytes` counts. `waiting` counts complete pages until their analysis and handler finish. `all_bodies` also counts every body from the moment the Run commits to fetching it, at `network.max_body_size` until its real size is known: the bodies kept then never pass the budget, at most budget ÷ `network.max_body_size` requests download at once, a hedge's second copy is sent only when the budget has room for it, and a rendered page's document obeys `network.max_body_size` too. A body a browser hands over is judged once the engine has it and is not counted before, whereas the engine's own HTTP client reads piece by piece and stops at the limit. `all_bodies` with a per-body limit larger than the budget, or with no budget, is refused when the crawl starts.",
+                        "enum": [
+                          "waiting",
+                          "all_bodies"
+                        ]
+                      },
+                      "max_pending_bytes": {
+                        "anyOf": [
+                          {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "The most bytes of fetched pages this Run lets wait for analysis. Past it, the Run starts no new request until analysis catches up. Under `waiting`, requests already started still finish, so the bytes held can pass it by their bodies, each at most `network.max_body_size`, and one request always goes through when nothing waits. It counts the bytes of bodies only: not what analysis builds from them, nor bytes still in the network stack or inside a browser; the Resource governor measures the engine's memory. Unset bounds waiting pages only by the handler slots."
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "browser": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "page_reuse": {
+                        "description": "Whether a crawl releases a healthy browser page back to its Session as a Spare page so the Session's next request navigates it instead of opening a new page target: on by default (ADR 0143). Off opens and closes one page target per request.",
+                        "type": "boolean"
+                      },
+                      "spare_page": {
+                        "description": "What a Spare page holds while it waits for its Session's next request (ADR 0143). `live`, the default, keeps the last document loaded and closes the page if that document starts a main-frame navigation on its own; `blank` navigates it to `about:blank` at release.",
+                        "enum": [
+                          "live",
+                          "blank"
+                        ]
+                      },
+                      "spare_page_idle": {
+                        "anyOf": [
+                          {
+                            "description": "A duration in milliseconds.",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "How long a Spare page waits with no request before closing: 30 s by default (ADR 0143). Unset (`null`), it stays open until its Session retires, its browser is recycled, or the Resource governor closes it."
+                      }
+                    },
+                    "type": "object"
+                  },
                   "content_types": {
                     "description": "The media types a Label's handler takes, each `type/subtype`, `type/*` or `*/*`, set for the Run or for one of its Labels, whose own list wins for its requests: `text/html` and `application/xhtml+xml` by default. A response that would reach the handler (a 2xx, or a status `crawl.handle_statuses` lists) of another type ends its request `skipped` with the reason `content_type` before its body is read, never retried. The type is the response's `Content-Type` essence, or, when it names none, the type the pinned Chromium's MIME sniffer gives its first 1,024 bytes; a response with neither a type nor a body is an empty HTML document. An accepted type that is not HTML or XHTML reaches the handler with its body in its response and a page holding no document, whose document calls fail with `response_not_document`. A handler's own navigations are not checked. A value that is no list of media ranges is refused with `setting_invalid` when the crawl starts.",
                     "items": {
@@ -50723,7 +50936,7 @@
                     "type": "object"
                   },
                   "records": {
-                    "description": "Whether the crawl keeps Records (ADR 0103): each Record a handler answers or pushes, or a code-free crawl reads from a page, checked against its Dataset's schema and committed with its attempt. On by default. Off, for a crawl that only fetches and follows, no Record is validated, encoded or committed, and a code-free crawl reads no format or field for one; a Record named for a Dataset the crawl does not declare is still refused with `dataset_unknown`. Each succeeded request's outcome says `records_off`, `run.records` reads none, and the Run report's warning `records_off` says why; it is recorded in the Audit log and listed in the run's result.",
+                    "description": "Whether the crawl keeps Records (ADR 0103): each Record a handler pushes, or a code-free crawl reads from a page, checked against its Dataset's schema and committed with its attempt. On by default. Off, for a crawl that only fetches and follows, no Record is validated, encoded or committed, and a code-free crawl reads no format or field for one; a Record named for a Dataset the crawl does not declare is still refused with `dataset_unknown`. Each succeeded request's outcome says `records_off`, `run.records` reads none, and the Run report's warning `records_off` says why; it is recorded in the Audit log and listed in the run's result.",
                     "type": "boolean"
                   },
                   "search": {
@@ -51836,7 +52049,7 @@
                 "additionalProperties": false,
                 "properties": {
                   "max_body_size": {
-                    "description": "The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.",
+                    "description": "The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply, and a crawl's rendered document under `crawl.analysis.budget_scope: all_bodies`. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.",
                     "minimum": 0,
                     "type": "integer"
                   },
@@ -56956,6 +57169,13 @@
                   "read_only": {
                     "description": "Whether a Run's Chromium launches only read the Browser cache: `false` by default. When on, a build with its pinned digest is launched with no use recorded, a build of the wrong digest is refused with `browser_not_installed` and left in place, and a missing build is never downloaded: `artifact_unavailable_offline` under `egress.offline`, `browser_not_installed` otherwise. The engine then writes no file of its own in the cache, its write check's included; the browser still writes in its build's files as it does at every launch. Each Product's testing kit turns it on, so a test leaves the caller's cache as it found it.",
                     "type": "boolean"
+                  },
+                  "verify": {
+                    "description": "When a launch digests a held build's files in the Browser cache: `changed` by default, which walks the build's files and digests again only when a file's size, modification time, change time or identity differs from the last verified digest, a file was added or removed, or the digest record is missing or unreadable; `every_launch` digests every file at every launch. Set in user configuration or an Operator policy only.",
+                    "enum": [
+                      "changed",
+                      "every_launch"
+                    ]
                   }
                 },
                 "type": "object"
@@ -57578,6 +57798,61 @@
               "crawl": {
                 "additionalProperties": false,
                 "properties": {
+                  "analysis": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "budget_scope": {
+                        "description": "What `crawl.analysis.max_pending_bytes` counts. `waiting` counts complete pages until their analysis and handler finish. `all_bodies` also counts every body from the moment the Run commits to fetching it, at `network.max_body_size` until its real size is known: the bodies kept then never pass the budget, at most budget ÷ `network.max_body_size` requests download at once, a hedge's second copy is sent only when the budget has room for it, and a rendered page's document obeys `network.max_body_size` too. A body a browser hands over is judged once the engine has it and is not counted before, whereas the engine's own HTTP client reads piece by piece and stops at the limit. `all_bodies` with a per-body limit larger than the budget, or with no budget, is refused when the crawl starts.",
+                        "enum": [
+                          "waiting",
+                          "all_bodies"
+                        ]
+                      },
+                      "max_pending_bytes": {
+                        "anyOf": [
+                          {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "The most bytes of fetched pages this Run lets wait for analysis. Past it, the Run starts no new request until analysis catches up. Under `waiting`, requests already started still finish, so the bytes held can pass it by their bodies, each at most `network.max_body_size`, and one request always goes through when nothing waits. It counts the bytes of bodies only: not what analysis builds from them, nor bytes still in the network stack or inside a browser; the Resource governor measures the engine's memory. Unset bounds waiting pages only by the handler slots."
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "browser": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "page_reuse": {
+                        "description": "Whether a crawl releases a healthy browser page back to its Session as a Spare page so the Session's next request navigates it instead of opening a new page target: on by default (ADR 0143). Off opens and closes one page target per request.",
+                        "type": "boolean"
+                      },
+                      "spare_page": {
+                        "description": "What a Spare page holds while it waits for its Session's next request (ADR 0143). `live`, the default, keeps the last document loaded and closes the page if that document starts a main-frame navigation on its own; `blank` navigates it to `about:blank` at release.",
+                        "enum": [
+                          "live",
+                          "blank"
+                        ]
+                      },
+                      "spare_page_idle": {
+                        "anyOf": [
+                          {
+                            "description": "A duration in milliseconds.",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "How long a Spare page waits with no request before closing: 30 s by default (ADR 0143). Unset (`null`), it stays open until its Session retires, its browser is recycled, or the Resource governor closes it."
+                      }
+                    },
+                    "type": "object"
+                  },
                   "content_types": {
                     "description": "The media types a Label's handler takes, each `type/subtype`, `type/*` or `*/*`, set for the Run or for one of its Labels, whose own list wins for its requests: `text/html` and `application/xhtml+xml` by default. A response that would reach the handler (a 2xx, or a status `crawl.handle_statuses` lists) of another type ends its request `skipped` with the reason `content_type` before its body is read, never retried. The type is the response's `Content-Type` essence, or, when it names none, the type the pinned Chromium's MIME sniffer gives its first 1,024 bytes; a response with neither a type nor a body is an empty HTML document. An accepted type that is not HTML or XHTML reaches the handler with its body in its response and a page holding no document, whose document calls fail with `response_not_document`. A handler's own navigations are not checked. A value that is no list of media ranges is refused with `setting_invalid` when the crawl starts.",
                     "items": {
@@ -58590,7 +58865,7 @@
                     "type": "object"
                   },
                   "records": {
-                    "description": "Whether the crawl keeps Records (ADR 0103): each Record a handler answers or pushes, or a code-free crawl reads from a page, checked against its Dataset's schema and committed with its attempt. On by default. Off, for a crawl that only fetches and follows, no Record is validated, encoded or committed, and a code-free crawl reads no format or field for one; a Record named for a Dataset the crawl does not declare is still refused with `dataset_unknown`. Each succeeded request's outcome says `records_off`, `run.records` reads none, and the Run report's warning `records_off` says why; it is recorded in the Audit log and listed in the run's result.",
+                    "description": "Whether the crawl keeps Records (ADR 0103): each Record a handler pushes, or a code-free crawl reads from a page, checked against its Dataset's schema and committed with its attempt. On by default. Off, for a crawl that only fetches and follows, no Record is validated, encoded or committed, and a code-free crawl reads no format or field for one; a Record named for a Dataset the crawl does not declare is still refused with `dataset_unknown`. Each succeeded request's outcome says `records_off`, `run.records` reads none, and the Run report's warning `records_off` says why; it is recorded in the Audit log and listed in the run's result.",
                     "type": "boolean"
                   },
                   "search": {
@@ -59703,7 +59978,7 @@
                 "additionalProperties": false,
                 "properties": {
                   "max_body_size": {
-                    "description": "The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.",
+                    "description": "The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply, and a crawl's rendered document under `crawl.analysis.budget_scope: all_bodies`. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.",
                     "minimum": 0,
                     "type": "integer"
                   },

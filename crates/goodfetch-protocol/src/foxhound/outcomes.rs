@@ -10,7 +10,7 @@
 //! re-admits them in the same Run and its Datasets, each keeping its ID,
 //! Label, Payload and depth with a fresh `crawl.retry.max`, and answers how
 //! many; on an ended Run it returns the Run to `running` first (ADR 0102).
-//! Foxhound's own.
+//! Also defines `response_unavailable` (ADR 0118). Foxhound's own.
 
 use crate::point_in_time::PointInTime;
 use std::time::SystemTime;
@@ -20,7 +20,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use crate::catalog::{
-    Entries, Operation, OperationClass, OperationKind, ProtocolVersion, Reach, Stability, schema_of,
+    Entries, ErrorCodeDefinition, ErrorGroup, Operation, OperationClass, OperationKind,
+    ProtocolVersion, Reach, Stability, schema_of,
 };
 use crate::foxhound::block::BlockCause;
 use crate::foxhound::frontier::NotAddedReason;
@@ -32,6 +33,40 @@ const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
 
 /// The most outcomes one page of `run.outcomes` carries.
 pub const OUTCOMES_PAGE: usize = 256;
+
+/// A site failing for now, or a crawl request held unsent: past the bound
+/// on its `Retry-After`, or with a start the Politeness file could not
+/// record (ADRs 0093, 0118 and 0086).
+pub const RESPONSE_UNAVAILABLE: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "response_unavailable",
+    description: "The site is failing for now: its 5xx or 408 response stayed after the retries ran out, or its `Retry-After` asked for a time further away than `politeness.retry_after.max`, so nothing is sent to its domain before then and nothing waits for it. A request whose start could not be recorded for its domain's Politeness is held unsent with it too, since its delay could not be kept. The details name the response's `status` (`null` for a request held unsent), the time the site asked for as `retry_after` when it asked, and a `fix`. `run.retry_failed` re-admits the request once the site is back.",
+    group: ErrorGroup::Page,
+    retryable: true,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// What `response_unavailable` details (ADR 0118).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ResponseUnavailableDetails {
+    /// The URL of the request; absent for a request Politeness held unsent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub url: Option<String>,
+    /// The response's HTTP status; `null` for a request held unsent.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub status: Option<u16>,
+    /// The time the site's `Retry-After` asks for, in RFC 3339, read in
+    /// either of its forms; `null` when it asks for none.
+    #[serde(default, with = "crate::point_in_time::nullable")]
+    #[schemars(with = "Option<String>", extend("format" = "date-time", "arrived_in" = "0.1"))]
+    pub retry_after: Option<SystemTime>,
+    /// What to do about it, such as re-admitting the request once the site
+    /// is back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub fix: Option<String>,
+}
 
 /// How a crawl request ended (ADR 0079).
 #[derive(
@@ -526,7 +561,7 @@ pub const ENTRIES: Entries = Entries {
     operations: &[RUN_OUTCOMES, RUN_FAILED_REQUESTS, RUN_RETRY_FAILED],
     events: &[],
     handler_requests: &[],
-    error_codes: &[],
+    error_codes: &[RESPONSE_UNAVAILABLE],
     plugin_kinds: &[],
     metrics: &[],
     settings: &[],

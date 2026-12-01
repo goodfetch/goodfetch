@@ -56,6 +56,19 @@ pub(crate) struct Environment {
     /// release size report `docs-site render` reads for `{/* release-sizes */}`
     /// (ADR 0097).
     pub(crate) release_size_report: Option<PathBuf>,
+    /// `GOODFETCH_RESULTS_DIR`, when set and non-empty: persistent local JUnit
+    /// history store directory (ADR 0064; spec #4186, #4203).
+    pub(crate) results_dir: Option<PathBuf>,
+    /// `GOODFETCH_GATE_RECORDS`, when set and non-empty: shared gate records
+    /// directory (`ci/gate-records.sh`).
+    pub(crate) gate_records: Option<PathBuf>,
+    /// `GOODFETCH_T3_STATE`, when set and non-empty: explicit `t3-state.json`
+    /// path (`ci/t3-debt.sh`).
+    pub(crate) t3_state: Option<PathBuf>,
+    /// `GOODFETCH_ORDER_SEED`, when set and non-empty: test order seed.
+    pub(crate) order_seed: Option<String>,
+    /// `GOODFETCH_TEST_SEED`, when set and non-empty: `Entropy` seed.
+    pub(crate) test_seed: Option<String>,
     /// Whether `CI` is set: CI runs every part, so a missing tool fails
     /// there rather than listing its part as skipped (ADR 0061).
     pub(crate) ci: bool,
@@ -87,6 +100,27 @@ impl Environment {
             release_size_report: variable("GOODFETCH_RELEASE_SIZE_REPORT")
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from),
+            results_dir: variable("GOODFETCH_RESULTS_DIR")
+                .and_then(|value| value.into_string().ok())
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+            gate_records: variable("GOODFETCH_GATE_RECORDS")
+                .and_then(|value| value.into_string().ok())
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+            t3_state: variable("GOODFETCH_T3_STATE")
+                .and_then(|value| value.into_string().ok())
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+            order_seed: variable("GOODFETCH_ORDER_SEED")
+                .and_then(|value| value.into_string().ok())
+                .filter(|value| !value.trim().is_empty()),
+            test_seed: variable("GOODFETCH_TEST_SEED")
+                .and_then(|value| value.into_string().ok())
+                .filter(|value| !value.trim().is_empty()),
             ci: variable("CI").is_some_and(|value| !value.is_empty()),
             programs: variable("PATH")
                 .map(|path| std::env::split_paths(&path).collect())

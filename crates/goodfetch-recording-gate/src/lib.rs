@@ -330,11 +330,21 @@ impl ResponseObserver for RecordingGate {
 }
 
 impl HandlerPages for RecordingGate {
-    fn value(&self, _run: &RunId, _session: &SessionId) -> PageValue {
+    fn value(
+        &self,
+        _run: &RunId,
+        _session: &SessionId,
+        _opening: goodfetch_page::page_value::PageOpening<'_>,
+    ) -> PageValue {
         PageValue::new(self.clone(), self.clone())
     }
 
-    fn observer(&self, _run: &RunId, _session: &SessionId) -> Option<Observer> {
+    fn observer(
+        &self,
+        _run: &RunId,
+        _session: &SessionId,
+        _opening: goodfetch_page::page_value::PageOpening<'_>,
+    ) -> Option<Observer> {
         lock(&self.shared.rules)
             .kept
             .is_some()

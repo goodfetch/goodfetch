@@ -28,7 +28,7 @@ use goodfetch_protocol::settings::{SETTING_INVALID, TIMEOUT_WAIT};
 use serde_json::{Value, json};
 
 use super::exchange::Exchange;
-use super::{Checks, Site, clean_up, finish_run, new_page, start_run};
+use super::{Checks, Site, clean_up};
 use crate::protocol::connection::{Connection, Gone};
 
 /// `timeout.wait` where a case expects its waits to pass: 10 s.
@@ -148,18 +148,18 @@ impl Exchange<'_> {
         wait: u64,
         checks: &mut Checks,
     ) -> Result<Option<Value>, Gone> {
-        start_run(
-            self.connection,
-            site,
-            run_id,
-            &json!({ "timeout": { "wait": wait } }),
-            checks,
-        )?;
-        Ok(new_page(self.connection, run_id, checks)?.map(|page| json!(page.page_id)))
+        Ok(self
+            .open_page(
+                site,
+                run_id,
+                &json!({ "timeout": { "wait": wait } }),
+                checks,
+            )?
+            .map(|page| json!(page.page_id)))
     }
 
     fn finish(&mut self, run_id: &str) -> Result<(), Gone> {
-        finish_run(self.connection, run_id)
+        self.finish_run(run_id)
     }
 }
 

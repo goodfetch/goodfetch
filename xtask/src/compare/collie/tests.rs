@@ -451,29 +451,24 @@ fn a_page_both_tools_split_on_evenly_names_every_trial() {
     );
 }
 
-const REGISTER: &str = "\
-## Quality register
+const REGISTER: &str = r#"
+version = 1
 
-### Enforced
+[[row]]
+id = "collie.playwright_command_ratio"
+path = "meta"
+family = "perf"
+unit = "actions"
+metric = "Collie's CDP commands per action over Playwright's"
+tier = "telemetry"
+runs_at = "perf"
+scaling = "marginal_slope"
+contract = { max = 1 }
+today = TODAY
+tolerance = 0
+"#;
 
-| Dimension | Rule | Checked by |
-|---|---|---|
-| Lint | clean | `just lint` |
-
-### Measured, not yet enforced
-
-| Row | Metric, per unit | Contract | Today | Benchmark | Ratchet | Checked by | Run by |
-|---|---|---|---|---|---|---|---|
-| `collie.playwright_command_ratio` | Collie's CDP commands per action over Playwright's | ≤ 1 | TODAY | the Collie scenario | must not grow | `just compare` | owner's report |
-
-### Exceptions
-
-| ID | Rule | Expires |
-|---|---|---|
-| E1 | a rule | 2027-01-01 |
-";
-
-fn measured_section(today: &str) -> Section {
+fn measured_section(today_toml: &str) -> Section {
     let mut trials = every(2, 0, 0);
     for trial in &mut trials {
         // Per action: Collie 1.5 commands, Playwright 1.25, on every cell.
@@ -507,12 +502,20 @@ fn measured_section(today: &str) -> Section {
         1,
         Some(OracleOutcome::Failed),
     );
-    section(&measured(trials), &REGISTER.replace("TODAY", today))
+    let register = if today_toml.is_empty() {
+        String::new()
+    } else {
+        REGISTER.replace("TODAY", today_toml)
+    };
+    section(&measured(trials), &register)
 }
 
 #[test]
 fn the_section_gives_each_cells_figures_per_action_and_the_pages_each_tool_got_right() {
-    let report = serde_json::to_value(measured_section("1.100 (issue 2300)")).unwrap();
+    let report = serde_json::to_value(measured_section(
+        r#"{ value = 1.1, note = "(issue 2300)" }"#,
+    ))
+    .unwrap();
     assert_eq!(report["status"], "measured");
     let click = &report["cells"][0];
     assert_eq!(click["exercise"], "click");
@@ -547,7 +550,10 @@ fn the_section_gives_each_cells_figures_per_action_and_the_pages_each_tool_got_r
 
 #[test]
 fn the_section_gives_the_command_ratio_of_the_click_and_form_cells_against_the_rows_today() {
-    let over = serde_json::to_value(measured_section("1.100 (issue 2300)")).unwrap();
+    let over = serde_json::to_value(measured_section(
+        r#"{ value = 1.1, note = "(issue 2300)" }"#,
+    ))
+    .unwrap();
     let ratios = &over["ratios"];
     assert_eq!(ratios.as_array().unwrap().len(), 2);
     assert_eq!(ratios[0]["exercise"], "click");
@@ -556,11 +562,13 @@ fn the_section_gives_the_command_ratio_of_the_click_and_form_cells_against_the_r
     assert_eq!(ratios[1]["exercise"], "form");
     assert_eq!(over["today"], json!({"status": "figure", "today": 1.1}));
     assert_eq!(ratios[0]["over_today"], true);
-    let text = markdown(&measured_section("1.100 (issue 2300)"));
+    let text = markdown(&measured_section(
+        r#"{ value = 1.1, note = "(issue 2300)" }"#,
+    ));
     assert!(text.contains("over the row's Today, 1.100"), "{text}");
-    let under = serde_json::to_value(measured_section("1.500")).unwrap();
+    let under = serde_json::to_value(measured_section("{ value = 1.5 }")).unwrap();
     assert_eq!(under["ratios"][0]["over_today"], false);
-    let none = measured_section("not run yet: first read by issue 2300");
+    let none = measured_section(r#"{ note = "not run yet: first read by issue 2300" }"#);
     let json = serde_json::to_value(&none).unwrap();
     assert_eq!(json["today"]["status"], "no_figure");
     assert!(json["ratios"][0]["over_today"].is_null());
@@ -569,6 +577,10 @@ fn the_section_gives_the_command_ratio_of_the_click_and_form_cells_against_the_r
         text.contains("has no Today figure yet (not run yet: first read by issue 2300)"),
         "{text}"
     );
+    // Once competitive rows leave the internal Quality register, missing row returns NoRow cleanly.
+    let absent = serde_json::to_value(measured_section("")).unwrap();
+    assert_eq!(absent["today"]["status"], "no_row");
+    assert!(absent["ratios"][0]["over_today"].is_null());
 }
 
 #[test]

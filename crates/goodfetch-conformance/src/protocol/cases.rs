@@ -68,6 +68,7 @@ use goodfetch_protocol::connection::{
 use goodfetch_protocol::engine::{ENGINE_INFO, EngineInfo};
 use goodfetch_protocol::events::EVENTS_SUBSCRIBE;
 use goodfetch_protocol::formats::USER_CONFIGURATION;
+use goodfetch_protocol::journey::TaskId;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::{Navigated, PAGE_GOTO, PageOpened, RUN_NEW_PAGE};
 use goodfetch_protocol::result_document::{Blocking, CaseCheck, OracleAnswer};
@@ -75,13 +76,16 @@ use goodfetch_protocol::run::{RUN_FINISH, RUN_START};
 use goodfetch_protocol::settings::{
     FILTER_LISTS_ADS, FILTER_LISTS_ANNOYANCES, FILTER_LISTS_EXTRA, FILTER_LISTS_TRACKERS,
 };
+use serde::Serialize;
 use serde_json::{Value, json};
 
+use super::PROXY_PASSWORD_VARIABLE;
 use super::connection::{Connection, Gone, code_of};
 use super::fabricated;
 use super::target::{DEADLINE, EngineTarget};
 use crate::proving_ground::{
-    ProvingGround, ProvingGroundError, ProxyCredentials, ReceivedRequests, TaskAccount, TaskList,
+    HarnessAnswer, HarnessCall, PlantedCanary, ProvingGround, ProvingGroundError, ProxyCredentials,
+    ReceivedRequests, SiteBootstrap, Submission, TaskAccount, TaskList,
 };
 
 /// A method no Product carries, which every target must refuse.
@@ -149,6 +153,8 @@ pub(crate) enum Case {
     Stealth(stealth::Case),
     /// A Clean-up case.
     CleanUp(clean_up::Case),
+    /// A retry with blocking off (ticket #716).
+    BlockingOff(blocking_off::Case),
     /// A Consent prompt case.
     Consent(consent::Case),
     /// A route case.
@@ -199,11 +205,11 @@ pub(crate) enum Case {
 /// Proving ground itself, whose time step a case may set, whose oracle a
 /// case may ask and whose own observations a case may read.
 pub(crate) struct Site {
-    page_url: Option<String>,
+    /// The first task's start URL for each Proving ground page family.
+    family_starts: BTreeMap<String, String>,
     start_urls: BTreeMap<String, String>,
     /// Each task's account, by its ID, for the tasks that log in.
     accounts: BTreeMap<String, TaskAccount>,
-    access_origin: Option<String>,
     port: String,
     resolve: Value,
     /// Each forward proxy's address, by name, when the Proving ground
@@ -233,31 +239,17 @@ impl Site {
         task_list: &TaskList,
         proving_ground: &ProvingGround,
     ) -> Result<Self, ProvingGroundError> {
-        let fixtures = proving_ground.network_fixtures()?;
-        let address = proving_ground.address();
-        let ip = address
-            .rsplit_once(':')
-            .map_or(address, |(ip, _)| ip)
-            .trim_start_matches('[')
-            .trim_end_matches(']');
-        let page_url = task_list
-            .tasks
-            .iter()
-            .find(|task| task.family == "catalog")
-            .map(|task| task.start_url.clone());
-        let access_origin = task_list
-            .tasks
-            .iter()
-            .find(|task| task.family == "access")
-            .and_then(|task| {
-                let rest = task.start_url.strip_prefix("http://")?;
-                let authority = rest.split('/').next()?;
-                Some(format!("http://{authority}"))
-            });
-        let port = address
-            .rsplit_once(':')
-            .map_or("80", |(_, port)| port)
-            .to_owned();
+        let HarnessAnswer::Bootstrap(SiteBootstrap { ip, port, fixtures }) =
+            proving_ground.harness(HarnessCall::Bootstrap)?
+        else {
+            unreachable!("invariant: Bootstrap answers with Bootstrap")
+        };
+        let mut family_starts = BTreeMap::new();
+        for task in &task_list.tasks {
+            family_starts
+                .entry(task.family.clone())
+                .or_insert_with(|| task.start_url.clone());
+        }
         let mut resolve = serde_json::Map::new();
         for task in &task_list.tasks {
             if let Some(host) = host_of(&task.start_url) {
@@ -272,7 +264,7 @@ impl Site {
         // among them, and this keeps it on that one.
         resolve.insert(launch::IDENTITY_HOST.to_owned(), json!([ip]));
         Ok(Self {
-            page_url,
+            family_starts,
             start_urls: task_list
                 .tasks
                 .iter()
@@ -283,7 +275,6 @@ impl Site {
                 .iter()
                 .filter_map(|task| Some((task.id.as_str().to_owned(), task.account.clone()?)))
                 .collect(),
-            access_origin,
             port,
             resolve: Value::Object(resolve),
             proxies: fixtures
@@ -312,30 +303,183 @@ impl Site {
         self.blocking
     }
 
+    /// Gives `target`'s environment the password of the Proving ground's
+    /// proxies when it serves any, so a Session's `env:` Secret provider
+    /// resolves it as a program's environment would.
+    pub(crate) fn apply_proxy_env(&self, target: &mut EngineTarget) {
+        if let Some(credentials) = &self.proxy_credentials {
+            target.environment.insert(
+                PROXY_PASSWORD_VARIABLE.to_owned(),
+                credentials.password.clone(),
+            );
+        }
+    }
+
+    /// The address of the Proving ground's forward proxy `name` together with
+    /// the credentials its proxies take, when both are served.
+    fn authenticated_proxy(&self, name: &str) -> Option<(&str, &ProxyCredentials)> {
+        Some((
+            self.proxies.get(name)?.as_str(),
+            self.proxy_credentials.as_ref()?,
+        ))
+    }
+
+    /// The start URL of the Proving ground's `catalog` family, if served.
+    fn catalog_url(&self) -> Option<&str> {
+        self.family_starts.get("catalog").map(String::as_str)
+    }
+
+    /// A URL at `path` on the Proving ground's `access` family origin, if served.
+    fn access_url(&self, path: &str) -> Option<String> {
+        let start = self.family_starts.get("access")?;
+        let rest = start.strip_prefix("http://")?;
+        let authority = rest.split('/').next()?;
+        Some(format!("http://{authority}{path}"))
+    }
+
     /// The requests the Proving ground's page hosts received; none when it
     /// cannot list them, which fails the case naming why.
     pub(crate) fn received_requests(&self) -> ReceivedRequests {
-        self.proving_ground
-            .received_requests()
-            .unwrap_or_else(|why| {
-                self.unread(format!(
-                    "the Proving ground lists the requests its page hosts received ({why})"
-                ));
-                ReceivedRequests::default()
-            })
+        self.try_received_requests().unwrap_or_else(|why| {
+            self.unread(format!(
+                "the Proving ground lists the requests its page hosts received ({why})"
+            ));
+            ReceivedRequests::default()
+        })
+    }
+
+    /// The requests the Proving ground's page hosts received, returning any
+    /// Proving ground failure to callers that poll or report it themselves.
+    fn try_received_requests(&self) -> Result<ReceivedRequests, ProvingGroundError> {
+        match self.proving_ground.harness(HarnessCall::ReceivedRequests)? {
+            HarnessAnswer::ReceivedRequests(requests) => Ok(requests),
+            _ => unreachable!("invariant: ReceivedRequests answers with ReceivedRequests"),
+        }
     }
 
     /// The Proving ground's own observations; none when it cannot serve
     /// them, which fails the case naming why.
     pub(crate) fn observations(&self) -> Option<Value> {
-        self.proving_ground
-            .observations()
+        self.try_observations()
             .map_err(|why| {
                 self.unread(format!(
                     "the Proving ground's observations can be read ({why})"
                 ));
             })
             .ok()
+    }
+
+    /// The Proving ground's own observations, returning any failure directly.
+    fn try_observations(&self) -> Result<Value, ProvingGroundError> {
+        match self
+            .proving_ground
+            .harness(HarnessCall::Observations { fresh: false })?
+        {
+            HarnessAnswer::Observations(value) => Ok(value),
+            _ => unreachable!("invariant: Observations answers with Observations"),
+        }
+    }
+
+    /// Observations read over a fresh HTTP client to the Proving ground, so
+    /// its accepted-connections list carries a current timestamp.
+    fn fresh_observations(&self) -> Option<Value> {
+        self.proving_ground
+            .harness(HarnessCall::Observations { fresh: true })
+            .map(|answer| match answer {
+                HarnessAnswer::Observations(value) => value,
+                _ => unreachable!("invariant: Observations answers with Observations"),
+            })
+            .map_err(|why| {
+                self.unread(format!(
+                    "the Proving ground's observations can be read ({why})"
+                ));
+            })
+            .ok()
+    }
+
+    /// Fetches `url` directly from the Proving ground.
+    fn page_body(&self, url: &str) -> Result<String, ProvingGroundError> {
+        self.proving_ground.page(url)
+    }
+
+    /// The Proving ground's seed certificate authority PEM.
+    fn certificate_authority(&self) -> Result<String, ProvingGroundError> {
+        match self
+            .proving_ground
+            .harness(HarnessCall::CertificateAuthority)?
+        {
+            HarnessAnswer::CertificateAuthority(pem) => Ok(pem),
+            _ => unreachable!("invariant: CertificateAuthority answers with CertificateAuthority"),
+        }
+    }
+
+    /// Plants a Secret canary of `kind` on the Proving ground.
+    fn plant_canary(&self, kind: &str) -> Result<PlantedCanary, ProvingGroundError> {
+        match self
+            .proving_ground
+            .harness(HarnessCall::PlantCanary(kind))?
+        {
+            HarnessAnswer::Canary(canary) => Ok(canary),
+            _ => unreachable!("invariant: PlantCanary answers with Canary"),
+        }
+    }
+
+    /// Submits `records` with `status` for `task` to the Proving ground's oracle.
+    fn judge<R: Serialize>(
+        &self,
+        task: &str,
+        status: &str,
+        records: &[R],
+    ) -> Result<OracleAnswer, ProvingGroundError> {
+        let task = TaskId::try_from(task.to_owned())
+            .expect("invariant: a case names a valid Proving ground task ID");
+        self.proving_ground.judge(&Submission {
+            task: &task,
+            status,
+            records,
+        })
+    }
+
+    /// Runs `action` while the Proving ground's time step is `step`, then
+    /// restores it to 0, recording both checks.
+    fn with_time_step<T>(
+        &self,
+        step: u64,
+        label: Option<&str>,
+        checks: &mut Checks,
+        action: impl FnOnce() -> T,
+    ) -> T {
+        let slowed = self
+            .proving_ground
+            .harness(HarnessCall::TimeStep(step))
+            .is_ok();
+        let hold_check = match label {
+            Some(method) => {
+                format!("the Proving ground holds its pacing pages' answers for `{method}`")
+            }
+            None => "the Proving ground holds its pacing pages' answers".to_owned(),
+        };
+        checks.check(hold_check, slowed);
+        let outcome = action();
+        let restored = self
+            .proving_ground
+            .harness(HarnessCall::TimeStep(0))
+            .is_ok();
+        let restore_check = match label {
+            Some(method) => {
+                format!("the Proving ground's time step is set back after `{method}`")
+            }
+            None => "the Proving ground's time step is set back".to_owned(),
+        };
+        checks.check(restore_check, restored);
+        outcome
+    }
+
+    /// Turns the `limited` proxy's hold on or off.
+    fn set_limited_proxy_hold(&self, held: bool) -> Result<(), ProvingGroundError> {
+        self.proving_ground
+            .harness(HarnessCall::LimitedProxyHold(held))
+            .map(drop)
     }
 
     /// Notes, once, that the case could not read `what` of the Proving
@@ -361,17 +505,17 @@ impl Site {
     }
 
     /// `settings` with the site's `network.resolve` mapping, and, unless
-    /// `for_model` or `settings` list ranges, its hosts listed in
-    /// `egress.private_ranges`: the egress relay judges a mapping's answers
-    /// as any other (spec #563's reading of #325), so a case reaches the
-    /// Proving ground's loopback address by listing its hosts, the
-    /// resolved-address check left on, and `localhost` and literal
-    /// loopback addresses stay refused. A Client acting for a model never
-    /// sets the key; its cases list the hosts in user configuration
+    /// `connection` acts for a model or `settings` list ranges, its hosts
+    /// listed in `egress.private_ranges`: the egress relay judges a mapping's
+    /// answers as any other (spec #563's reading of #325), so a case reaches
+    /// the Proving ground's loopback address by listing its hosts, the
+    /// resolved-address check left on, and `localhost` and literal loopback
+    /// addresses stay refused. A Client acting for a model never sets the key;
+    /// its cases list the hosts in user configuration
     /// ([`Site::configured_hosts`]). With blocking off, each Filter list is
     /// off too, whatever `settings` say: every Run that loads a Proving
     /// ground page takes the mapping, so none loads one with blocking on.
-    pub(crate) fn mapped(&self, settings: &Value, for_model: bool) -> Value {
+    pub(crate) fn mapped(&self, settings: &Value, connection: &Connection) -> Value {
         let mut settings = settings.clone();
         if !settings.is_object() {
             settings = json!({});
@@ -391,15 +535,7 @@ impl Site {
                 settings[table][key] = off;
             }
         }
-        if for_model {
-            return settings;
-        }
-        if !settings["egress"].is_object() {
-            settings["egress"] = json!({});
-        }
-        if settings["egress"].get("private_ranges").is_none() {
-            settings["egress"]["private_ranges"] = json!(self.hosts());
-        }
+        connection.allow_private_ranges(&mut settings, &self.hosts());
         settings
     }
 
@@ -425,12 +561,6 @@ impl Site {
             "[settings.egress]\nprivate_ranges = [{}]\n",
             hosts.join(", ")
         ))
-    }
-
-    /// The credentials the Proving ground's proxies that ask for them
-    /// take, if it serves any.
-    pub(crate) fn proxy_credentials(&self) -> Option<&ProxyCredentials> {
-        self.proxy_credentials.as_ref()
     }
 
     /// The address of the Proving ground's forward proxy `name`, such as
@@ -477,12 +607,16 @@ pub(crate) fn user_configuration(settings: &str) -> String {
 /// host, whose zstd frame asks for a window past 8 MB (ADR 0067), the
 /// consistency probe's two hosts (ADR 0074); and the delivery cases' plain
 /// host, which an engine would otherwise look up.
-const NAMED_HOSTS: [&str; 16] = [
+const NAMED_HOSTS: [&str; 20] = [
     delivery::PLAIN_HOST,
     "fetch-edge.test",
     fetch_edge::HTTP2_HOST,
     fetch_tiers::cached::HOST,
+    fetch_tiers::recording::SITEMAP_HOST,
     "scope.test",
+    "shop.scope.test",
+    "scope-sister.test",
+    "not-scope.test",
     "elsewhere.test",
     clean_up::HOST,
     clean_up::FRAME_HOST,
@@ -634,6 +768,7 @@ impl Case {
             .or_else(|| routes::Case::from_id(id).map(Self::Route))
             .or_else(|| sessions::Case::from_id(id).map(Self::Session))
             .or_else(|| clean_up::Case::from_id(id).map(Self::CleanUp))
+            .or_else(|| blocking_off::Case::from_id(id).map(Self::BlockingOff))
             .or_else(|| events::Case::from_id(id).map(Self::Events))
             .or_else(|| consent::Case::from_id(id).map(Self::Consent))
             .or_else(|| reset::Case::from_id(id).map(Self::Reset))
@@ -762,6 +897,7 @@ impl Case {
             Self::Route(case) => case.run(connection, site, checks),
             Self::Session(case) => case.run(connection, target, site, checks),
             Self::CleanUp(case) => case.run(connection, target, site, checks),
+            Self::BlockingOff(case) => case.run(connection, target, site, checks),
             Self::Events(case) => case.run(connection, site, checks),
             Self::Reset(case) => case.run(connection, target, site, checks),
             Self::RunStart(case) => case.run(connection, target, site, checks),
@@ -775,12 +911,7 @@ impl Case {
             ),
             Self::ServiceWorker(case) => case.run(connection, target, site, checks),
             Self::Prerender(case) => case.run(connection, target, site, checks),
-            Self::FetchTier(case) => case.run(
-                connection,
-                target.environment.get("GOODFETCH_HOME").map(String::as_str),
-                site,
-                checks,
-            ),
+            Self::FetchTier(case) => case.run(connection, target, site, checks),
             Self::HttpListener(case) => case.run(connection, target, checks),
         }
     }
@@ -950,7 +1081,7 @@ fn fabricated_hello(
         );
         Ok(())
     })();
-    connection.keep(other.take_exchanged());
+    connection.absorb(&mut other);
     other.close();
     refused
 }
@@ -964,7 +1095,7 @@ pub(crate) fn start_run(
     settings: &Value,
     checks: &mut Checks,
 ) -> Result<(), Gone> {
-    let settings = site.mapped(settings, connection.acts_for_model());
+    let settings = site.mapped(settings, connection);
     let id = connection.request(
         RUN_START.name,
         &json!({ "run_id": run_id, "settings": settings }),
@@ -1023,11 +1154,9 @@ fn default_session(
 /// `page.goto` to a Proving ground page answers its document's response.
 fn goto(connection: &mut Connection, site: &Site, checks: &mut Checks) -> Result<(), Gone> {
     let run_id = "conformance-goto";
-    checks.check(
-        "the Proving ground serves a catalog page",
-        site.page_url.is_some(),
-    );
-    let Some(url) = site.page_url.clone() else {
+    let url = site.catalog_url().map(ToOwned::to_owned);
+    checks.check("the Proving ground serves a catalog page", url.is_some());
+    let Some(url) = url else {
         return Ok(());
     };
     start_run(connection, site, run_id, &json!({}), checks)?;

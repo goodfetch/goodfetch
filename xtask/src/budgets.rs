@@ -1,18 +1,13 @@
-//! `xtask budgets`: ADR 0061's budget check (TESTING.md, Time budgets). It
-//! reads each job's last 20 runs in its own tier from the results store
-//! (ADR 0064), takes their median (p50) and compares it with the Time
-//! budgets table; a breached suite or job opens or updates its one
-//! `needs-triage` issue, with the 20 durations. It never fails a run: a
-//! breach and a tier with no budget row are reported, and the exit code
-//! stays 0.
-//!
-//! The tiers, while the repository is private: the pull-request tier's
-//! runs, on the hosted tier's standard runners (ADR 0135's amendment of
-//! 2026-11-22), for the Quick and Pre-merge suites; manual-dispatch Release runs, on hosted
-//! runners only, for the Release suite (ADR 0108). Only successful jobs are
-//! measured, since a failed one ends early; a suite's whole-run budget is
-//! measured on first attempts, since a re-run's carried jobs keep their
-//! first start.
+//! `xtask budgets`: ADR 0061's budget check (TESTING.md, Time budgets) and
+//! `T-A0` local gate timing summary (ADR 0135). For the results store
+//! (ADR 0064), it reads each job's and suite's last 20 attempts in its own
+//! tier, reports both all-attempts and passed-only latency distributions so
+//! failed runs are never silently dropped (eliminating survivor bias), and
+//! opens or updates one `needs-triage` issue per breached suite or job. With
+//! `--timings`, it summarizes structured JSONL telemetry emitted by
+//! `ci/merge-pr.sh` across all-attempts and passed-only runs separately. It
+//! never fails a run for a breach: breaches and missing budget rows are
+//! reported and the exit code stays 0.
 
 #![expect(
     clippy::disallowed_methods,
@@ -20,6 +15,7 @@
 )]
 
 mod table;
+mod timings;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -36,12 +32,16 @@ use crate::results::JobRun;
 use crate::{github, output, results};
 
 use table::{Measure, Table};
+use timings::Distribution;
 
 #[derive(clap::Args)]
 pub(crate) struct Arguments {
     /// A checkout of the results store.
+    #[arg(long, required_unless_present = "timings")]
+    store: Option<PathBuf>,
+    /// Structured JSONL gate timing telemetry emitted by `ci/merge-pr.sh`.
     #[arg(long)]
-    store: PathBuf,
+    timings: Option<PathBuf>,
     /// The repository whose issues the check keeps, and GitHub's API.
     #[command(flatten)]
     github: github::Arguments,
@@ -151,54 +151,65 @@ struct Duration {
     seconds: u64,
     /// The runner's labels, so a run on the owner's machine says so.
     runner: String,
+    /// `success`, `failure`, `timed_out`, `cancelled`, etc.
+    outcome: String,
+    succeeded: bool,
 }
 
-/// A job or suite, its budget and its last runs, newest first.
+/// A job or suite, its budget and its last runs, newest first, keeping
+/// all-attempts and passed-only series separate so failed runs are never
+/// dropped silently.
 struct Measured {
     /// What the issue's marker names.
     key: String,
     title: String,
     budget: u64,
-    durations: Vec<Duration>,
+    all_attempts: Vec<Duration>,
+    passed_only: Vec<Duration>,
 }
 
 impl Measured {
-    /// Twice the median, so an even count's median needs no rounding.
-    fn twice_median(&self) -> u64 {
-        let mut seconds: Vec<u64> = self.durations.iter().map(|run| run.seconds).collect();
-        seconds.sort_unstable();
-        let middle = seconds.len() / 2;
-        match (seconds.len() % 2, seconds.get(middle)) {
-            (1, Some(&value)) => value * 2,
-            (_, Some(&value)) => value + seconds.get(middle - 1).copied().unwrap_or(value),
-            (_, None) => 0,
-        }
+    fn distribution(durations: &[Duration]) -> Distribution {
+        let samples: Vec<(u64, bool)> = durations
+            .iter()
+            .map(|run| (run.seconds, run.succeeded))
+            .collect();
+        Distribution::from_samples(&samples)
     }
 }
 
 pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<ExitCode> {
-    let testing = environment.root.join(TESTING);
-    let table = Table::read(
-        &std::fs::read_to_string(&testing)
-            .with_context(|| format!("reading {}", testing.display()))?,
-    );
-    let attempts = results::read_all(&environment.path(&arguments.store))?;
-    let api = arguments.github.api(environment.token());
-    let mut issues = Issues::new(&api, &arguments.github.repository);
-    for tier in &TIERS {
-        let runs: Vec<(&results::RunAttempt, &[JobRun])> = attempts
-            .iter()
-            .filter(|attempt| {
-                attempt.run.workflow == tier.workflow && attempt.run.event == tier.event
-            })
-            .map(|attempt| (&attempt.run, attempt.jobs.as_slice()))
-            .collect();
-        for measured in measure(tier, &table, &runs) {
-            judge(&measured, &mut issues)?;
+    if let Some(store) = &arguments.store {
+        let testing = environment.root.join(TESTING);
+        let table = Table::read(
+            &std::fs::read_to_string(&testing)
+                .with_context(|| format!("reading {}", testing.display()))?,
+        );
+        let attempts = results::read_all(&environment.path(store))?;
+        let api = arguments.github.api(environment.token());
+        let mut issues = Issues::new(&api, &arguments.github.repository);
+        for tier in &TIERS {
+            let runs: Vec<(&results::RunAttempt, &[JobRun])> = attempts
+                .iter()
+                .filter(|attempt| {
+                    attempt.run.workflow == tier.workflow && attempt.run.event == tier.event
+                })
+                .map(|attempt| (&attempt.run, attempt.jobs.as_slice()))
+                .collect();
+            for measured in measure(tier, &table, &runs) {
+                judge(&measured, &mut issues)?;
+            }
+        }
+        for action in issues.actions() {
+            output::line(action);
         }
     }
-    for action in issues.actions() {
-        output::line(action);
+    if let Some(timings_path) = &arguments.timings {
+        let records = timings::read_records(&environment.path(timings_path))?;
+        let summary = timings::summarize(&records);
+        for line in timings::format_summary(&summary, duration) {
+            output::line(&line);
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -247,11 +258,17 @@ fn succeeded(job: &JobRun) -> bool {
     job.conclusion.as_deref() == Some("success")
 }
 
+/// Any job that actually ran to a terminal conclusion (not skipped or pending).
+fn attempted(job: &JobRun) -> bool {
+    !matches!(job.conclusion.as_deref(), None | Some("skipped"))
+}
+
 fn jobs(tier: &Tier, budget: u64, runs: &[(&results::RunAttempt, &[JobRun])]) -> Vec<Measured> {
     let mut seen = BTreeSet::new();
-    let mut by_job: BTreeMap<&str, Vec<Duration>> = BTreeMap::new();
+    let mut all_by_job: BTreeMap<&str, Vec<Duration>> = BTreeMap::new();
+    let mut passed_by_job: BTreeMap<&str, Vec<Duration>> = BTreeMap::new();
     for (run, jobs) in runs {
-        for job in counted(tier, jobs).filter(|job| tier.jobs.holds(&job.job) && succeeded(job)) {
+        for job in counted(tier, jobs).filter(|job| tier.jobs.holds(&job.job) && attempted(job)) {
             let Some(started_at) = job.started_at else {
                 continue;
             };
@@ -259,28 +276,51 @@ fn jobs(tier: &Tier, budget: u64, runs: &[(&results::RunAttempt, &[JobRun])]) ->
             if !seen.insert((run.run, job.job.as_str(), started_at)) {
                 continue;
             }
-            by_job.entry(&job.job).or_default().push(Duration {
+            let outcome = job
+                .conclusion
+                .clone()
+                .unwrap_or_else(|| "unknown".to_owned());
+            let passed = succeeded(job);
+            let runner = job.labels.join(", ");
+            if passed {
+                passed_by_job.entry(&job.job).or_default().push(Duration {
+                    run: run.run,
+                    attempt: run.attempt,
+                    started_at,
+                    seconds: job.duration_seconds,
+                    runner: runner.clone(),
+                    outcome: outcome.clone(),
+                    succeeded: true,
+                });
+            }
+            all_by_job.entry(&job.job).or_default().push(Duration {
                 run: run.run,
                 attempt: run.attempt,
                 started_at,
                 seconds: job.duration_seconds,
-                runner: job.labels.join(", "),
+                runner,
+                outcome,
+                succeeded: passed,
             });
         }
     }
     let workflow = file_name(tier.workflow);
-    by_job
+    all_by_job
         .into_iter()
-        .map(|(job, durations)| Measured {
-            key: format!("time-budget job {workflow} {job}"),
-            title: format!(
-                "Time budget: `{job}` ({} suite, {}) over {}",
-                tier.suite,
-                tier.place,
-                duration(budget)
-            ),
-            budget,
-            durations: latest(durations),
+        .map(|(job, all_attempts)| {
+            let passed_only = passed_by_job.remove(job).unwrap_or_default();
+            Measured {
+                key: format!("time-budget job {workflow} {job}"),
+                title: format!(
+                    "Time budget: `{job}` ({} suite, {}) over {}",
+                    tier.suite,
+                    tier.place,
+                    duration(budget)
+                ),
+                budget,
+                all_attempts: latest(all_attempts),
+                passed_only: latest(passed_only),
+            }
         })
         .collect()
 }
@@ -291,48 +331,83 @@ fn whole_runs(
     budget: u64,
     runs: &[(&results::RunAttempt, &[JobRun])],
 ) -> Option<Measured> {
-    let durations: Vec<Duration> = runs
-        .iter()
-        .filter(|(run, _)| run.attempt == 1)
-        .filter_map(|(run, jobs)| {
-            let jobs: Vec<&JobRun> = counted(tier, jobs).collect();
-            let first = jobs.iter().filter_map(|job| job.started_at).min()?;
-            let end = match whole {
-                Whole::AllGreen(name) => {
-                    jobs.iter()
-                        .find(|job| job.job == name && succeeded(job))?
-                        .completed_at?
+    let mut all_attempts = Vec::new();
+    let mut passed_only = Vec::new();
+    for (run, jobs) in runs.iter().filter(|(run, _)| run.attempt == 1) {
+        let all_counted: Vec<&JobRun> = counted(tier, jobs).collect();
+        let jobs: Vec<&JobRun> = all_counted
+            .iter()
+            .copied()
+            .filter(|job| attempted(job))
+            .collect();
+        let Some(first) = jobs.iter().filter_map(|job| job.started_at).min() else {
+            continue;
+        };
+        let passed_end = match whole {
+            Whole::AllGreen(name) => jobs
+                .iter()
+                .find(|job| job.job == name && succeeded(job))
+                .and_then(|job| job.completed_at),
+            Whole::Group => {
+                if !all_counted.is_empty() && all_counted.iter().all(|job| succeeded(job)) {
+                    all_counted.iter().filter_map(|job| job.completed_at).max()
+                } else {
+                    None
                 }
-                Whole::Group => {
-                    if !jobs.iter().all(|job| succeeded(job)) {
-                        return None;
-                    }
-                    jobs.iter().filter_map(|job| job.completed_at).max()?
-                }
-            };
-            // Counting such a run as 0 s would pull the median under its
-            // budget, so it is left out, and said so.
-            let Ok(seconds) = u64::try_from(first.duration_until(end).as_secs()) else {
-                check::note(&[Finding::new(
-                    "negative-span",
-                    format!("{}, run {}", tier.suite, run.run),
-                    "its last job ends before its first starts; left out of the median",
-                )]);
-                return None;
-            };
-            let mut runners: Vec<String> = jobs.iter().map(|job| job.labels.join(", ")).collect();
-            runners.sort();
-            runners.dedup();
-            Some(Duration {
+            }
+        };
+        let attempt_end =
+            passed_end.or_else(|| jobs.iter().filter_map(|job| job.completed_at).max());
+        let Some(end) = attempt_end else {
+            continue;
+        };
+        // Counting such a run as 0 s would pull the median under its
+        // budget, so it is left out, and said so.
+        let Ok(seconds) = u64::try_from(first.duration_until(end).as_secs()) else {
+            check::note(&[Finding::new(
+                "negative-span",
+                format!("{}, run {}", tier.suite, run.run),
+                "its last job ends before its first starts; left out of the median",
+            )]);
+            continue;
+        };
+        let mut runners: Vec<String> = jobs.iter().map(|job| job.labels.join(", ")).collect();
+        runners.sort();
+        runners.dedup();
+        let runner = runners.join("; ");
+        let succeeded_run = passed_end.is_some();
+        let outcome = if succeeded_run {
+            "success".to_owned()
+        } else {
+            jobs.iter()
+                .find_map(|job| {
+                    let conclusion = job.conclusion.as_deref()?;
+                    (conclusion != "success").then(|| conclusion.to_owned())
+                })
+                .unwrap_or_else(|| "failure".to_owned())
+        };
+        if succeeded_run {
+            passed_only.push(Duration {
                 run: run.run,
                 attempt: run.attempt,
                 started_at: first,
                 seconds,
-                runner: runners.join("; "),
-            })
-        })
-        .collect();
-    if durations.is_empty() {
+                runner: runner.clone(),
+                outcome: outcome.clone(),
+                succeeded: true,
+            });
+        }
+        all_attempts.push(Duration {
+            run: run.run,
+            attempt: run.attempt,
+            started_at: first,
+            seconds,
+            runner,
+            outcome,
+            succeeded: succeeded_run,
+        });
+    }
+    if all_attempts.is_empty() && passed_only.is_empty() {
         return None;
     }
     let title = match whole {
@@ -352,7 +427,8 @@ fn whole_runs(
         key: format!("time-budget suite {}", tier.suite),
         title,
         budget,
-        durations: latest(durations),
+        all_attempts: latest(all_attempts),
+        passed_only: latest(passed_only),
     })
 }
 
@@ -363,39 +439,62 @@ fn latest(mut durations: Vec<Duration>) -> Vec<Duration> {
     durations
 }
 
-/// Reports `measured` against its budget, and keeps its issue when the
-/// median is past it.
+/// Reports `measured` against its budget across both all-attempts and
+/// passed-only distributions, and keeps its issue when either median is past
+/// the budget.
 fn judge(measured: &Measured, issues: &mut Issues<'_>) -> Result<()> {
-    let Some(newest) = measured.durations.first() else {
+    let Some(newest) = measured
+        .all_attempts
+        .first()
+        .or_else(|| measured.passed_only.first())
+    else {
         return Ok(());
     };
-    let twice_median = measured.twice_median();
-    let median = duration(twice_median.div_ceil(2));
+    let all = Measured::distribution(&measured.all_attempts);
+    let passed = Measured::distribution(&measured.passed_only);
     let budget = duration(measured.budget);
-    let count = measured.durations.len();
-    if twice_median <= measured.budget * 2 {
-        output::line(&format!(
-            "within {}: p50 {median} of {count} runs, budget {budget}",
-            measured.key
-        ));
+    let limit = measured.budget.saturating_mul(2);
+    let breached = (all.count > 0 && all.twice_p50_seconds > limit)
+        || (passed.count > 0 && passed.twice_p50_seconds > limit);
+
+    let summary_line = format!(
+        "{}: all-attempts p50 {} (p95 {}) of {} runs ({} failed); passed-only p50 {} (p95 {}) of {} runs, budget {budget}",
+        measured.key,
+        duration(all.p50_seconds()),
+        duration(all.p95_seconds),
+        all.count,
+        all.failed,
+        duration(passed.p50_seconds()),
+        duration(passed.p95_seconds),
+        passed.count,
+    );
+    if !breached {
+        output::line(&format!("within {summary_line}"));
         return Ok(());
     }
-    output::line(&format!(
-        "over {}: p50 {median} of {count} runs, budget {budget}",
-        measured.key
-    ));
+    output::line(&format!("over {summary_line}"));
     let mut body = format!(
-        "The median (p50) of the last {count} runs is {median}, over the budget of {budget} \
-         in {TESTING}'s Time budgets. Fix it within two weeks: shard the job, speed up its \
-         tests, or move a test to a later suite with the reason in its pull request (ADR 0061).\n\n\
-         | Run | Attempt | Started | Duration | Runner |\n|---|---|---|---|---|\n"
+        "Budget of {budget} in {TESTING}'s Time budgets was exceeded:\n\
+         - **All attempts:** p50 {} (p95 {}) across {} runs ({} failed)\n\
+         - **Passed only:** p50 {} (p95 {}) across {} runs\n\n\
+         Fix it within two weeks: shard the job, speed up its tests, or move a test to a later \
+         suite with the reason in its pull request (ADR 0061).\n\n\
+         | Run | Attempt | Outcome | Started | Duration | Runner |\n|---|---|---|---|---|---|\n",
+        duration(all.p50_seconds()),
+        duration(all.p95_seconds),
+        all.count,
+        all.failed,
+        duration(passed.p50_seconds()),
+        duration(passed.p95_seconds),
+        passed.count,
     );
-    for run in &measured.durations {
+    for run in &measured.all_attempts {
         let _ = writeln!(
             body,
-            "| {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} |",
             run.run,
             run.attempt,
+            run.outcome,
             run.started_at,
             duration(run.seconds),
             run.runner

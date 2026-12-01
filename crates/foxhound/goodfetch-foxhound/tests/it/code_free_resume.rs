@@ -3,9 +3,12 @@
 //! site from memory, on the paused current-thread runtime with blocking
 //! work inline: the start's `extraction` replaces the one the Run began
 //! with, as its Datasets do, so the pages the resume fetches are read and
-//! checked by the extraction their schema was generated from. Each start
-//! under the Run's ID answers as the start table says (ADR 0102), across
-//! the engine's restarts in one home.
+//! checked by the extraction their schema was generated from; each start
+//! under the Run's ID answers as the start table says across the engine's
+//! restarts in one home; settings changed on resume apply from the resume
+//! on and are recorded in `trace/settings.jsonl` with their layer and run
+//! epoch; and a detached resume on a Foxhound Daemon outlives the SDK
+//! Connection that resumed it.
 #![expect(
     clippy::disallowed_methods,
     reason = "the engines run on the test Clock and Entropy (ADR 0059)"
@@ -15,21 +18,25 @@
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use goodfetch_engine::clock::Clock;
+use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds, Succession};
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
+use goodfetch_engine::ops::Ops;
 use goodfetch_engine::run_state::RunStateOptions;
 use goodfetch_engine::tasks::BlockingPolicy;
-use goodfetch_engine::transport::{self, Network};
+use goodfetch_engine::transport::{self, InMemoryDialer, Network};
 use goodfetch_engine::{Channel, Dependencies, Engine, Identity};
 use goodfetch_memory_site::{MemorySite, Page, Url};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::connection::{HELLO, Surface};
-use goodfetch_protocol::home::{RUN_FILE, RUNS, per_major};
+use goodfetch_protocol::daemon::DaemonEndpoint;
+use goodfetch_protocol::home::{RUN_FILE, RUN_TRACE_SETTINGS, RUNS, per_major};
 use goodfetch_test_client::Hello;
 use goodfetch_test_support::TestEnv;
 use rstest::rstest;
@@ -56,11 +63,48 @@ fn page(url: &Url) -> Page {
     }
 }
 
+/// Sends `hello` followed by `calls` on `connection`, waiting for each reply
+/// in order, closes the write half, drains remaining messages, and returns
+/// the replies to `calls`.
+async fn send_calls(
+    connection: transport::Connection,
+    hello: (&str, Value),
+    calls: &[(&str, Value)],
+) -> Vec<Value> {
+    let (reader, mut writer) = connection.split();
+    let mut lines = BufReader::new(reader).lines();
+    let mut replies = Vec::new();
+    for (index, (method, params)) in std::iter::once(&hello).chain(calls).enumerate() {
+        let mut line = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "id": index, "method": method, "params": params,
+        }))
+        .unwrap();
+        line.push(b'\n');
+        writer.write_all(&line).await.unwrap();
+        loop {
+            let line = lines.next_line().await.unwrap().unwrap();
+            let message: Value = serde_json::from_str(&line).unwrap();
+            if message["id"] == json!(index) {
+                replies.push(message);
+                break;
+            }
+        }
+    }
+    writer.shutdown().await.unwrap();
+    while let Ok(Some(_)) = lines.next_line().await {}
+    replies.split_off(1)
+}
+
 /// Runs a Foxhound engine whose fetch tiers serve [`page`]'s site on the home
 /// `home`, its paused clock starting at `start`, sends `hello` and then
 /// each of `calls`, each `(method, params)`, once the previous one was
 /// answered, and answers each call's reply.
-fn session(home: &Path, start: SystemTime, seed: u64, calls: &[(&str, Value)]) -> Vec<Value> {
+pub(super) fn session(
+    home: &Path,
+    start: SystemTime,
+    seed: u64,
+    calls: &[(&str, Value)],
+) -> Vec<Value> {
     let tiers = MemorySite::new(page).tiers();
     let identity = Identity {
         product: Product::Foxhound,
@@ -80,9 +124,7 @@ fn session(home: &Path, start: SystemTime, seed: u64, calls: &[(&str, Value)]) -
             }));
         let (network, dialer) = transport::in_memory();
         let client = async {
-            let (reader, mut writer) = dialer.connect().await.unwrap().split();
-            let mut lines = BufReader::new(reader).lines();
-            let mut replies = Vec::new();
+            let connection = dialer.connect().await.unwrap();
             let hello = (
                 HELLO,
                 Hello::needing(Product::Foxhound)
@@ -93,25 +135,7 @@ fn session(home: &Path, start: SystemTime, seed: u64, calls: &[(&str, Value)]) -
                     })
                     .params(),
             );
-            for (index, (method, params)) in std::iter::once(&hello).chain(calls).enumerate() {
-                let mut line = serde_json::to_vec(&json!({
-                    "jsonrpc": "2.0", "id": index, "method": method, "params": params,
-                }))
-                .unwrap();
-                line.push(b'\n');
-                writer.write_all(&line).await.unwrap();
-                loop {
-                    let line = lines.next_line().await.unwrap().unwrap();
-                    let message: Value = serde_json::from_str(&line).unwrap();
-                    if message["id"] == json!(index) {
-                        replies.push(message);
-                        break;
-                    }
-                }
-            }
-            writer.shutdown().await.unwrap();
-            while let Ok(Some(_)) = lines.next_line().await {}
-            replies.split_off(1)
+            send_calls(connection, hello, calls).await
         };
         let dependencies = Dependencies {
             environment: std::collections::BTreeMap::new(),
@@ -177,16 +201,25 @@ fn finish() -> (&'static str, Value) {
     ("run.finish", json!({ "run_id": RUN_ID }))
 }
 
+/// The Run's folder under `home`.
+pub(super) fn run_folder(home: &Path, run_id: &str) -> PathBuf {
+    let version = ProductVersion::parse(PRODUCT_VERSION).unwrap();
+    per_major(home, &version).join(RUNS).join(run_id)
+}
+
 /// The run file of the Run.
 fn run_file(home: &Path) -> Connection {
-    let version = ProductVersion::parse(PRODUCT_VERSION).unwrap();
-    Connection::open(
-        per_major(home, &version)
-            .join(RUNS)
-            .join(RUN_ID)
-            .join(RUN_FILE),
-    )
-    .unwrap()
+    Connection::open(run_folder(home, RUN_ID).join(RUN_FILE)).unwrap()
+}
+
+/// The JSON lines recorded in `run_id`'s `trace/settings.jsonl`.
+fn settings_trace(home: &Path, run_id: &str) -> Vec<Value> {
+    let path = run_folder(home, run_id).join(RUN_TRACE_SETTINGS);
+    std::fs::read_to_string(&path)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a settings trace line is JSON"))
+        .collect()
 }
 
 /// The data of each Record of `pages`, in number order.
@@ -313,7 +346,7 @@ fn a_code_free_crawl_started_again_with_another_extraction_resumes_under_it(
 }
 
 /// What a start answered: its `started_as`, or its error's code.
-fn answered(reply: &Value) -> &str {
+pub(super) fn answered(reply: &Value) -> &str {
     reply["result"]["started_as"]
         .as_str()
         .or_else(|| reply["error"]["data"]["code"].as_str())
@@ -398,5 +431,318 @@ fn each_start_under_a_run_id_answers_as_the_start_table_says_across_restarts() {
             "ended",
             "run_state_unavailable",
         )
+    );
+}
+
+/// The `(value, layer)` recorded for `key` in a `RunReport` reply's `settings`.
+fn reported_setting<'a>(reply: &'a Value, key: &str) -> (&'a Value, &'a str) {
+    let entry = reply["result"]["settings"]
+        .as_array()
+        .unwrap_or_else(|| panic!("RunReport has no settings array: {reply}"))
+        .iter()
+        .find(|entry| entry["key"].as_str() == Some(key))
+        .unwrap_or_else(|| panic!("RunReport settings missing `{key}`: {reply}"));
+    (
+        &entry["value"],
+        entry["layer"]
+            .as_str()
+            .unwrap_or_else(|| panic!("ExplainedSetting `{key}` missing layer: {entry}")),
+    )
+}
+
+/// The three settings `a_changed_setting_on_resume_applies_and_is_recorded_in_the_run_trace_with_its_layer`
+/// varies across epochs, as `(value, layer)` from a `RunReport` reply.
+fn epoch_settings(reply: &Value) -> [(&Value, &str); 3] {
+    [
+        reported_setting(reply, "admission.max_requests_per_minute"),
+        reported_setting(reply, "crawl.keep_alive"),
+        reported_setting(reply, "timeout.wait"),
+    ]
+}
+
+/// A setting changed on a resume (`crawl.start` resuming an interrupted Run
+/// or `run.resume`), whether set to a new value or omitted so it falls back
+/// to a lower layer, applies from the resume on and is recorded in the Run
+/// trace (`trace/settings.jsonl`) with its key, layer and run epoch and
+/// never its value; an unchanged resume adds no line (ADR 0102).
+///
+/// Covers: story:3-175, operation:crawl.start, operation:run.resume
+#[test]
+fn a_changed_setting_on_resume_applies_and_is_recorded_in_the_run_trace_with_its_layer() {
+    let env = TestEnv::new();
+    let extraction = json!({ "formats": { "links": true } });
+    let (method, mut began) = start(&extraction);
+    began["settings"]["timeout"] = json!({ "wait": 4_000 });
+
+    // Session 1: starts with `timeout.wait: 4000` and `max_requests_per_minute: 6`,
+    // stopping on `timeout.run` with `/c` still pending.
+    let stopped = session(
+        env.home(),
+        env.start_time(),
+        env.seed(),
+        &[(method, began), finish()],
+    );
+
+    // Session 2: resumes via `crawl.start`, raising `max_requests_per_minute` to 60,
+    // turning on `crawl.keep_alive`, and omitting `timeout.wait` (fallback to default).
+    // Then pauses, resumes unchanged via `run.resume` (no new trace line), pauses again,
+    // and resumes via `run.resume` setting `timeout.wait: 6000` (epoch 4).
+    let mut resumed_settings = settings();
+    resumed_settings["admission"] = json!({ "max_requests_per_minute": 60 });
+    resumed_settings["crawl"] = json!({ "keep_alive": true });
+    let (_, mut resumed_start) = start(&extraction);
+    resumed_start["settings"] = resumed_settings.clone();
+
+    let mut epoch4_settings = resumed_settings.clone();
+    epoch4_settings["timeout"] = json!({ "wait": 6_000 });
+
+    let resumed = session(
+        env.home(),
+        env.start_time() + Duration::from_secs(3_600),
+        env.seed(),
+        &[
+            (method, resumed_start),
+            ("run.pause", json!({ "run_id": RUN_ID })),
+            (
+                "run.resume",
+                json!({ "run_id": RUN_ID, "settings": resumed_settings }),
+            ),
+            ("run.pause", json!({ "run_id": RUN_ID })),
+            (
+                "run.resume",
+                json!({ "run_id": RUN_ID, "settings": epoch4_settings }),
+            ),
+            finish(),
+        ],
+    );
+
+    let mut trace = settings_trace(env.home(), RUN_ID);
+    assert!(
+        trace.iter().all(|line| line
+            .as_object()
+            .is_some_and(|obj| !obj.contains_key("value"))),
+        "settings trace must never record raw values: {trace:?}"
+    );
+    trace.sort_by(|left, right| {
+        (left["epoch"].as_u64(), left["key"].as_str())
+            .cmp(&(right["epoch"].as_u64(), right["key"].as_str()))
+    });
+    let expected_items: Vec<_> = ["a", "b", "c"]
+        .map(|name| {
+            (
+                format!("http://site.test/{name}"),
+                "succeeded".to_owned(),
+                None,
+            )
+        })
+        .into();
+    let epoch1 = [
+        (&json!(6), "run"),
+        (&json!(false), "default"),
+        (&json!(4_000), "run"),
+    ];
+    let epoch2 = [
+        (&json!(60), "run"),
+        (&json!(true), "run"),
+        (&json!(30_000), "default"),
+    ];
+    let epoch4 = [
+        (&json!(60), "run"),
+        (&json!(true), "run"),
+        (&json!(6_000), "run"),
+    ];
+    assert_eq!(
+        (
+            &stopped[1]["result"]["lifecycle"],
+            epoch_settings(&stopped[1]),
+            (answered(&resumed[0]), epoch_settings(&resumed[1])),
+            (answered(&resumed[2]), epoch_settings(&resumed[3])),
+            (
+                answered(&resumed[4]),
+                &resumed[5]["result"]["lifecycle"],
+                epoch_settings(&resumed[5]),
+            ),
+            work_items(env.home()),
+            trace,
+        ),
+        (
+            &json!("stopped"),
+            epoch1,
+            ("resumed", epoch2),
+            ("resumed", epoch2),
+            ("resumed", &json!("finished"), epoch4),
+            expected_items,
+            vec![
+                json!({ "key": "admission.max_requests_per_minute", "layer": "run", "epoch": 2 }),
+                json!({ "key": "crawl.keep_alive", "layer": "run", "epoch": 2 }),
+                json!({ "key": "timeout.wait", "layer": "default", "epoch": 2 }),
+                json!({ "key": "timeout.wait", "layer": "run", "epoch": 4 }),
+            ],
+        )
+    );
+}
+
+/// Succession standing in for the Daemon's pick in in-memory Daemon tests.
+struct AlwaysPick;
+
+impl Succession for AlwaysPick {
+    fn is_pick(&self) -> bool {
+        true
+    }
+
+    fn begin_handover(&self) -> Box<dyn Send> {
+        Box::new(())
+    }
+}
+
+/// Sends `hello` (with `surface` and `token`) then each `(method, params)`
+/// on one Connection to `dialer`, closes the Connection, and answers the
+/// replies to `calls`.
+async fn daemon_session(
+    dialer: &InMemoryDialer,
+    surface: Surface,
+    token: &str,
+    calls: &[(&str, Value)],
+) -> Vec<Value> {
+    let connection = dialer.connect().await.unwrap();
+    let hello = (
+        HELLO,
+        Hello::needing(Product::Foxhound)
+            .surface(surface)
+            .with(|params| {
+                params.product_version = ProductVersion::parse(PRODUCT_VERSION).unwrap();
+                params.token = Some(token.to_owned());
+            })
+            .params(),
+    );
+    send_calls(connection, hello, calls).await
+}
+
+fn test_daemon_options(token: &str) -> DaemonOptions {
+    DaemonOptions {
+        token: token.to_owned(),
+        endpoint: DaemonEndpoint::Unix("daemon.sock".into()),
+        pid: 4242,
+        idle_timeout: Duration::from_secs(600),
+        keep_alive: false,
+        holds: Holds::new(),
+        succession: Arc::new(AlwaysPick),
+        drain: Drain {
+            asked: None,
+            grace: Duration::from_secs(110),
+        },
+        install: None,
+        ops: Ops::default(),
+        websocket: None,
+        live_view: None,
+        accounts: None,
+        http_listener: None,
+    }
+}
+
+/// A code-free `crawl.start` with `detached: true` that resumes an
+/// interrupted Run on a Foxhound Daemon outlives the SDK Connection that
+/// resumed it, until another Client finishes it (ADRs 0078 and 0102).
+///
+/// Covers: story:3-174, operation:crawl.start, operation:run.pause, operation:run.finish
+#[test]
+fn a_detached_code_free_crawl_resumed_on_the_daemon_outlives_its_connection() {
+    const TOKEN: &str = "detached-resume-token";
+    let env = TestEnv::new();
+    let tiers = MemorySite::new(page).tiers();
+    let identity = Identity {
+        product: Product::Foxhound,
+        product_version: ProductVersion::parse(PRODUCT_VERSION).unwrap(),
+        channel: Channel::CratesIo,
+    };
+    let composition = goodfetch_foxhound::composition_with(tiers);
+    let engine = Engine::new(identity, &composition).unwrap();
+
+    let mut detached_settings = settings();
+    detached_settings["crawl"] = json!({ "keep_alive": true });
+    let start_params = json!({
+        "run_id": "detached-resumed",
+        "seeds": [{ "url": "http://site.test/a", "label": "page" }],
+        "datasets": [],
+        "extraction": { "formats": { "links": true } },
+        "settings": detached_settings,
+        "detached": true,
+    });
+
+    let (resumed_as, live_after_close, finished_lifecycle) = goodfetch_test_support::runtime()
+        .block_on(async {
+            let clock = Clock::paused(env.start_time());
+            let wall = clock;
+            let _subscriber =
+                tracing::subscriber::set_default(goodfetch_test_support::subscriber(move || {
+                    wall.wall()
+                }));
+            let (network, dialer) = transport::in_memory();
+            let (listener, _) = Network::InMemory(network)
+                .listen(Path::new("daemon.sock"))
+                .unwrap();
+            let dependencies = Dependencies {
+                environment: std::collections::BTreeMap::new(),
+                keychain: goodfetch_engine::secrets::Keychain::absent(),
+                home: Home::new(env.home().to_owned()),
+                clock,
+                entropy: Entropy::seeded(env.seed()),
+                blocking: BlockingPolicy::Inline,
+                run_state_location: RunStateLocation::PerMajor,
+                run_state: RunStateOptions::default(),
+                politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+            };
+
+            let client = async {
+                let first = daemon_session(
+                    &dialer,
+                    Surface::Rust,
+                    TOKEN,
+                    &[
+                        ("crawl.start", start_params.clone()),
+                        ("run.pause", json!({ "run_id": "detached-resumed" })),
+                    ],
+                )
+                .await;
+                assert_eq!(answered(&first[0]), "new");
+                assert_eq!(first[1]["result"]["lifecycle"], json!("stopped"));
+
+                let second = daemon_session(
+                    &dialer,
+                    Surface::Rust,
+                    TOKEN,
+                    &[("crawl.start", start_params)],
+                )
+                .await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+
+                let third = daemon_session(
+                    &dialer,
+                    Surface::Cli,
+                    TOKEN,
+                    &[
+                        ("daemon.status", json!({})),
+                        ("run.finish", json!({ "run_id": "detached-resumed" })),
+                        ("daemon.stop", json!({})),
+                    ],
+                )
+                .await;
+                (
+                    answered(&second[0]).to_owned(),
+                    third[0]["result"]["live_runs"].clone(),
+                    third[1]["result"]["lifecycle"].clone(),
+                )
+            };
+
+            let (_, result) = tokio::join!(
+                engine.run_daemon(listener, dependencies, test_daemon_options(TOKEN)),
+                client
+            );
+            result
+        });
+
+    assert_eq!(
+        (resumed_as.as_str(), live_after_close, finished_lifecycle),
+        ("resumed", json!(1), json!("finished"))
     );
 }

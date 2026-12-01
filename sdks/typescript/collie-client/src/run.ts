@@ -25,7 +25,9 @@ import {
   collieOperations,
   type CollieOperationTypes,
   type KeyValueStoreAttempt,
+  type PageAttempt,
   type PageId,
+  type PageResponse,
   type RecordingSaved,
   type RunProgress,
   type RunStarted,
@@ -34,6 +36,7 @@ import {
 } from "./generated/index.ts";
 import { FOLLOWED_VALUE, followed } from "./followed.ts";
 import { Page, Session } from "./generated/handles.ts";
+import { Response } from "./response.ts";
 import { runtimeMessage, spelledOperation, type OperationNames } from "./goodfetch-error.ts";
 import { collieWire } from "./generated/wire.ts";
 import type { HandleHost, Listener, Opens, Subscription } from "./handle.ts";
@@ -504,7 +507,44 @@ function signalled<Types extends Record<keyof Types, OperationTypes>>(
   };
 }
 
-let pageIn: (run: Run, pageId: PageId, sessionId: SessionId, signal: AbortSignal) => Page;
+/** `calls`, with `attempt` attached to page-opening calls when absent. */
+function withPageAttempt<Types extends Record<keyof Types, OperationTypes>>(
+  calls: Caller<Types>,
+  attempt: PageAttempt,
+): Caller<Types> {
+  return {
+    call<Name extends keyof Types & string>(
+      operation: Name,
+      params: Types[Name]["params"],
+      options: CallOptions,
+    ): Promise<Types[Name]["result"]> {
+      if (
+        operation === "session.new_page" &&
+        typeof params === "object" &&
+        params !== null &&
+        !("attempt" in params)
+      ) {
+        return calls.call(operation, { ...params, attempt }, options);
+      }
+      return calls.call(operation, params, options);
+    },
+  };
+}
+
+let pageIn: (
+  run: Run,
+  pageId: PageId,
+  sessionId: SessionId,
+  signal: AbortSignal,
+  attempt?: PageAttempt,
+) => Page;
+let responseIn: (
+  run: Run,
+  pageId: PageId,
+  sessionId: SessionId,
+  signal: AbortSignal,
+  response: PageResponse,
+) => Response;
 let openIn: (run: Run, operation: string) => void;
 let attemptStoreIn: (run: Run, attempt: KeyValueStoreAttempt, signal: AbortSignal) => KeyValueStore;
 
@@ -527,10 +567,32 @@ export function attemptStoreOf(
  * attempt (ADR 0093), in its Session `sessionId`: a Collie `Page`, whose
  * calls fail with `closed` once the Run is, and each of which stops when
  * `signal`, the attempt's, aborts. Its `session()` is that Session, answered
- * without a call (ADR 0092), whose calls stop with `signal` too.
+ * without a call (ADR 0092), whose calls stop with `signal` too and attach
+ * `attempt` when opening pages.
  */
-export function pageOf(run: Run, pageId: PageId, sessionId: SessionId, signal: AbortSignal): Page {
-  return pageIn(run, pageId, sessionId, signal);
+export function pageOf(
+  run: Run,
+  pageId: PageId,
+  sessionId: SessionId,
+  signal: AbortSignal,
+  attempt?: PageAttempt,
+): Page {
+  return pageIn(run, pageId, sessionId, signal, attempt);
+}
+
+/**
+ * Wraps `response`, a `PageResponse` belonging to `pageId` of `run` in
+ * `sessionId`, as a Collie `Response` whose body reads through that page's
+ * host (ADR 0110).
+ */
+export function responseOf(
+  run: Run,
+  pageId: PageId,
+  sessionId: SessionId,
+  signal: AbortSignal,
+  response: PageResponse,
+): Response {
+  return responseIn(run, pageId, sessionId, signal, response);
 }
 
 /**
@@ -548,11 +610,23 @@ export class Run extends RunMembers implements AsyncDisposable {
     openIn = (run, operation) => {
       ensureOpen(run.#scope, operation);
     };
-    pageIn = (run, pageId, sessionId, signal) => {
+    const pageHostIn = (
+      run: Run,
+      pageId: PageId,
+      sessionId: SessionId,
+      signal: AbortSignal,
+      attempt?: PageAttempt,
+    ): {
+      readonly sessionHost: HandleHost<SessionId, CollieOperationTypes>;
+      readonly pageHost: HandleHost<PageId, CollieOperationTypes>;
+    } => {
+      const signalledCalls = signalled(run.#host.calls, signal);
+      const calls =
+        attempt === undefined ? signalledCalls : withPageAttempt(signalledCalls, attempt);
       const sessionHost = hostIn(
         {
           connection: run.#host.connection,
-          calls: signalled(run.#host.calls, signal),
+          calls,
           raw: (operation, params, options) =>
             run.#host.raw(operation, params, { signal: alsoStoppedBy(options.signal, signal) }),
           stream: (method, params, options) =>
@@ -567,7 +641,15 @@ export class Run extends RunMembers implements AsyncDisposable {
         valueIn(undefined),
         sessionId,
       );
-      return new Page(sessionHost.child(pageId), new Session(sessionHost));
+      return { sessionHost, pageHost: sessionHost.child(pageId) };
+    };
+    pageIn = (run, pageId, sessionId, signal, attempt) => {
+      const { sessionHost, pageHost } = pageHostIn(run, pageId, sessionId, signal, attempt);
+      return new Page(pageHost, new Session(sessionHost));
+    };
+    responseIn = (run, pageId, sessionId, signal, response) => {
+      const { pageHost } = pageHostIn(run, pageId, sessionId, signal);
+      return new Response(pageHost, response);
     };
     attemptStoreIn = (run, attempt, signal) =>
       new KeyValueStore(

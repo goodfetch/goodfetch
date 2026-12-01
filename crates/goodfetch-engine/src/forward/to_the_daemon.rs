@@ -74,7 +74,14 @@ impl ToTheDaemon for ThroughTheReach {
                 ..owner.hello_from(surface, token, Product::Collie)
             };
             match owner
-                .call(&endpoint, &hello, operation.name, &params, None)
+                .call(
+                    &endpoint,
+                    &hello,
+                    operation.name,
+                    &params,
+                    None,
+                    Some(tasks.token()),
+                )
                 .await
             {
                 Ok(Ok(result)) => Ok(result),
@@ -107,6 +114,8 @@ fn unanswered(operation: &'static Operation, reason: &NoAnswer) -> CallError {
         NoAnswer::Unconnected(_)
         | NoAnswer::HelloRefused(_)
         | NoAnswer::HelloUnanswered
+        | NoAnswer::HelloUnread(_)
+        | NoAnswer::HelloClosed
         | NoAnswer::NotSent { .. } => CallError::new(
             &DAEMON_UNREACHABLE,
             format!(
@@ -120,6 +129,7 @@ fn unanswered(operation: &'static Operation, reason: &NoAnswer) -> CallError {
         NoAnswer::CallUnanswered(_)
         | NoAnswer::Unread(_)
         | NoAnswer::Closed
+        | NoAnswer::Cancelled
         | NoAnswer::Failed(_)
         | NoAnswer::NoReport(_) => CallError::new(
             &CONNECTION_LOST,

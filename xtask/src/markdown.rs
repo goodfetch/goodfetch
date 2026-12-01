@@ -53,9 +53,8 @@ pub(crate) struct Table<'a> {
     pub(crate) rows: Vec<Row<'a>>,
 }
 
-/// One row of a table: its line, and its cells.
+/// One row of a table: its cells.
 pub(crate) struct Row<'a> {
-    pub(crate) line: &'a str,
     pub(crate) cells: Vec<&'a str>,
 }
 
@@ -79,7 +78,6 @@ pub(crate) fn first_table<'a>(lines: &[&'a str]) -> Option<Table<'a>> {
         .skip(1)
         .filter_map(|line| {
             Some(Row {
-                line,
                 cells: cells(line)?,
             })
         })

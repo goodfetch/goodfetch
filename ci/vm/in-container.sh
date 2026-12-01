@@ -61,9 +61,11 @@ for report in target/nextest/*/junit.xml; do
   profile=$(basename "$(dirname "$report")")
   cp "$report" "target/junit/nextest-$profile.xml"
 done
-# The container runs as root, and the host's steps after it write in
-# target/junit/ too (ci/junit-context.sh's context.json): it goes back to the
-# workspace's owner, with what the pinned Playwright image wrote there.
+# The container runs as root, and the host's steps after it write in target/
+# (ci/egress/egress.sh's target/egress) and target/junit/ (ci/junit-context.sh's
+# context.json): both go back to the workspace's owner, with what the pinned
+# Playwright image wrote there.
+chown --reference=/work target
 chown -R --reference=/work target/junit
 
 if [[ "${GOODFETCH_CACHE_MODE:-}" == writable && $status -eq 0 ]]; then

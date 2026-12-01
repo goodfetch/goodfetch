@@ -43,10 +43,10 @@ fn one_hundred_twenty_eight() -> Value {
     json!(DEFAULT_MAX_JSON_DEPTH)
 }
 
-/// `network.max_body_size` (SC-05).
+/// `network.max_body_size` (SC-05; spec #2194).
 pub const NETWORK_MAX_BODY_SIZE: Setting = Setting {
     name: "network.max_body_size",
-    description: "The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.",
+    description: "The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply, and a crawl's rendered document under `crawl.analysis.budget_scope: all_bodies`. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.",
     kind: ValueKind::Count,
     default: sixty_four_mebibytes,
     clearable: false,
@@ -88,10 +88,10 @@ pub const NETWORK_MAX_JSON_DEPTH: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
-/// `response_limit_exceeded` (SC-05).
+/// `response_limit_exceeded` (SC-05; spec #2194).
 pub const RESPONSE_LIMIT_EXCEEDED: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "response_limit_exceeded",
-    description: "A body or JSON the engine read from outside passed one of its limits, so the engine stopped reading it: more decoded bytes than `network.max_body_size`, more decoded bytes per received byte than `network.max_decompression_ratio` once past 1 MiB, or JSON nested deeper than `network.max_json_depth`. The details name the URL, the setting and its value; raise the setting for a site you trust.",
+    description: "A body, rendered document (under `crawl.analysis.budget_scope: all_bodies`) or JSON the engine read from outside passed one of its limits, so the engine stopped reading it: more decoded bytes than `network.max_body_size`, more decoded bytes per received byte than `network.max_decompression_ratio` once past 1 MiB, or JSON nested deeper than `network.max_json_depth`. The details name the URL, the setting and its value; raise the setting for a site you trust.",
     group: ErrorGroup::Page,
     retryable: false,
     exit_code: None,

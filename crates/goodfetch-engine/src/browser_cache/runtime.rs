@@ -14,7 +14,6 @@
 use std::fs::File;
 use std::io::{self, BufReader};
 use std::path::PathBuf;
-use std::time::SystemTime;
 
 use goodfetch_protocol::browser_cache::{
     ArtifactDownloadFailedDetails, ArtifactId, ArtifactUnavailableOfflineDetails, DownloadFailure,
@@ -23,10 +22,10 @@ use goodfetch_protocol::browser_cache::{
 use goodfetch_protocol::egress::EGRESS_OFFLINE;
 use goodfetch_protocol::settings::{SettingLimit, SettingsLayer};
 
-use super::artifact::content_digest;
 use super::extract;
-use super::store::{self, Locking, Read};
-use super::{BrowserCache, CacheError, HeldArtifact, Prepared};
+use super::record::{self, FileStat};
+use super::store::{self, Read};
+use super::{BrowserCache, CacheError, HeldArtifact, Prepared, VerifyOutcome};
 use crate::pinned_download::{self, Digest, Failure, Fetching};
 use crate::plugin_bundle;
 use crate::plugin_oci::Compression;
@@ -152,7 +151,6 @@ impl BrowserCache {
         now: jiff::Timestamp,
     ) -> Result<Option<HeldArtifact>, CacheError> {
         let folder = store::entry_folder(&self.root, id);
-        let failed = CacheError::cache(&folder);
         let entry = match store::read_entry(&folder, id) {
             Read::Entry(entry) => entry,
             Read::Absent | Read::Unreadable => return Ok(None),
@@ -160,43 +158,20 @@ impl BrowserCache {
         let Ok(expected) = entry.digest.parse::<Digest>() else {
             return Ok(None);
         };
-        let lock = match store::lock_shared(&folder).map_err(failed)? {
-            Locking::Taken(lock) => Some(lock),
-            Locking::Held => return Ok(None),
-            Locking::Missing => None,
-        };
-        let files = store::files(&folder);
-        let actual = if files.is_dir() {
-            Some(content_digest(&files).map_err(CacheError::cache(&files))?)
-        } else {
-            None
-        };
-        if actual == Some(expected) {
-            if self.writes() {
-                let mut updated = entry;
-                updated.used_at = SystemTime::from(now);
-                if let Err(error) = store::write_entry(&folder, &updated) {
+        match self.verify_and_hold(&folder, Some(entry), expected, now)? {
+            VerifyOutcome::Held(held) => Ok(Some(held)),
+            VerifyOutcome::Busy => Ok(None),
+            VerifyOutcome::Mismatch(_) => {
+                if self.writes() {
                     tracing::warn!(
                         folder = %folder.display(),
-                        %error,
-                        "the use of a Plugin runtime in the cache could not be recorded",
+                        "a Plugin runtime in the cache does not match its recorded digest: removing it",
                     );
+                    store::delete(&self.root, &folder, None).map_err(CacheError::cache(&folder))?;
                 }
+                Ok(None)
             }
-            return Ok(Some(HeldArtifact {
-                folder,
-                _lock: lock,
-            }));
         }
-        drop(lock);
-        if self.writes() {
-            tracing::warn!(
-                folder = %folder.display(),
-                "a Plugin runtime in the cache does not match its recorded digest: removing it",
-            );
-            store::delete(&self.root, &folder, None).map_err(CacheError::cache(&folder))?;
-        }
-        Ok(None)
     }
 
     async fn download_runtime(
@@ -246,8 +221,8 @@ impl BrowserCache {
             return Err(self.runtime_failed(failure, &runtime.id, pinned_by, &host, archive));
         }
         let files = store::files(partial.path());
-        let tree = unpack_runtime(&self.blocking, archive, files, file_name).await?;
-        self.commit_partial(partial, &runtime.id, tree.to_string(), now)
+        let (tree, stats) = unpack_runtime(&self.blocking, archive, files, file_name).await?;
+        self.commit_partial(partial, &runtime.id, tree.to_string(), stats, now)
             .await
     }
 
@@ -374,7 +349,7 @@ async fn unpack_runtime(
     archive: PathBuf,
     files: PathBuf,
     file_name: String,
-) -> Result<Digest, CacheError> {
+) -> Result<(Digest, Option<Vec<FileStat>>), CacheError> {
     let written = files.clone();
     blocking
         .run(move || {
@@ -403,7 +378,7 @@ async fn unpack_runtime(
             } else {
                 extract::place(&archive, &files, &file_name)?;
             }
-            content_digest(&files)
+            record::digest_with_stats(&files)
         })
         .await
         .map_err(CacheError::cache(&written))

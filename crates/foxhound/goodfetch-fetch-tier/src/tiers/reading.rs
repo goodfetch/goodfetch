@@ -24,11 +24,12 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use goodfetch_encoding::Kind;
+use goodfetch_engine::response_limits::Limits;
 use goodfetch_page::BrowserRun;
 use goodfetch_page::page_value::{DocumentReader, ReadDocument, Reading};
 use url::Url;
 
-use super::{Served, lock};
+use super::{BorrowedAttemptKey, Served, lock};
 use crate::chain::{self, Stop};
 use crate::charset::{self, Read, Source};
 use crate::content_types::{Accepts, declared, is_document, typed};
@@ -83,10 +84,48 @@ impl std::fmt::Debug for BrowserReader {
 }
 
 impl BrowserReader {
-    /// Changes what the page `document` is on learned, as `change` says.
+    /// Changes what the page `document` is on learned, as `change` says, while
+    /// its owning attempt is still live.
     fn learn(&self, document: &ReadDocument<'_>, change: impl FnOnce(&mut BrowserRead)) {
+        let lookup = BorrowedAttemptKey::from_hand_over(&self.hand_over);
         let mut pages = lock(&self.served.pages);
+        let Some(owned) = pages.by_attempt.get_mut(lookup.as_lookup()) else {
+            return;
+        };
+        owned.browser.insert(document.page_id.clone());
         change(pages.browser.entry(document.page_id.clone()).or_default());
+    }
+
+    /// Records the crawl request's own browser document read and binds its
+    /// pending-bytes guard to the page's owning attempt. Bodies exceeding
+    /// `network.max_body_size` are discarded by `stage_read_paused` as
+    /// `StagedBody::PastLimit` and are never charged past `max_body_size`
+    /// (spec #2194; #3250).
+    fn record_own_document(&self, document: &ReadDocument<'_>, body: &[u8], found: Option<Read>) {
+        if self.hand_over.is_navigation_cancelled() {
+            return;
+        }
+        let limits = Limits::of_run(self.hand_over.run().identity.settings());
+        let decoded = u64::try_from(body.len()).unwrap_or(u64::MAX);
+        let declared = header_content_length(document.headers);
+        let charged = if limits
+            .judge_decoded(document.url, decoded, declared)
+            .is_ok()
+        {
+            decoded
+        } else {
+            0
+        };
+        let guard = self.hand_over.attempt_bytes.body_fetched(charged);
+        let lookup = BorrowedAttemptKey::from_hand_over(&self.hand_over);
+        let mut pages = lock(&self.served.pages);
+        if let Some(owned) = pages.by_attempt.get_mut(lookup.as_lookup()) {
+            owned.browser.insert(document.page_id.clone());
+            let read = pages.browser.entry(document.page_id.clone()).or_default();
+            read.not_document = None;
+            read.own = found;
+            pages.pending_bytes.insert(document.page_id.clone(), guard);
+        }
     }
 
     /// Turns a followable refresh directive on the crawl request's own document
@@ -110,6 +149,33 @@ impl BrowserReader {
                 Some(Reading::Abort(message))
             }
         }
+    }
+    fn record_not_document(
+        &self,
+        document: &ReadDocument<'_>,
+        essence: String,
+        body: &[u8],
+    ) -> Reading {
+        let limits = Limits::of_run(self.hand_over.run().identity.settings());
+        let decoded = u64::try_from(body.len()).unwrap_or(u64::MAX);
+        let declared = header_content_length(document.headers);
+        if let Err(exceeded) = limits.judge_decoded(document.url, decoded, declared) {
+            if document.own {
+                self.hand_over
+                    .browser_stop
+                    .record(Stop::failed(exceeded.error()));
+                return Reading::Abort(exceeded.error().message().to_owned());
+            }
+            return Reading::Stop;
+        }
+        let not_document = NotDocument {
+            content_type: essence,
+            request_id: document.request_id.to_owned(),
+            body: Bytes::copy_from_slice(body),
+            run: Arc::clone(self.hand_over.run()),
+        };
+        self.learn(document, |read| read.not_document = Some(not_document));
+        Reading::Stop
     }
 }
 
@@ -168,14 +234,7 @@ impl DocumentReader for BrowserReader {
             return Reading::Body;
         };
         if !is_document(&essence) {
-            let not_document = NotDocument {
-                content_type: essence,
-                request_id: document.request_id.to_owned(),
-                body: Bytes::copy_from_slice(body),
-                run: Arc::clone(self.hand_over.run()),
-            };
-            self.learn(document, |read| read.not_document = Some(not_document));
-            return Reading::Stop;
+            return self.record_not_document(document, essence, body);
         }
         let forced = self.hand_over.encoding.filter(|_| document.own);
         let found = charset::read(body, Kind::of(&essence), charset.as_deref(), forced);
@@ -193,12 +252,13 @@ impl DocumentReader for BrowserReader {
                 return action;
             }
         }
-        self.learn(document, |read| {
-            read.not_document = None;
-            if document.own {
-                read.own = found;
-            }
-        });
+        if document.own {
+            self.record_own_document(document, body, found);
+        } else {
+            self.learn(document, |read| {
+                read.not_document = None;
+            });
+        }
         match found {
             Some(Read {
                 encoding,
@@ -207,4 +267,11 @@ impl DocumentReader for BrowserReader {
             _ => Reading::AsItCame,
         }
     }
+}
+
+fn header_content_length(headers: &[(String, String)]) -> Option<u64> {
+    headers
+        .iter()
+        .find(|(name, _)| name == "content-length")
+        .and_then(|(_, value)| value.trim().parse::<u64>().ok())
 }

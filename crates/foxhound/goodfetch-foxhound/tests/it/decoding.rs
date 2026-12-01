@@ -110,7 +110,7 @@ fn reading(
         let id = url.rsplit('/').next().unwrap_or_default().to_owned();
         let tier = handle["tier"].as_str().unwrap_or_default().to_owned();
         read.insert((tier, id), formats["result"]["markdown"].clone());
-        json!({ "result": { "records": [] } })
+        json!({ "result": {} })
     }
 }
 
@@ -356,7 +356,7 @@ fn the_browser_reads_every_page_as_the_http_tier_does_and_keeps_the_sites_header
                         "content_type": handle["response"]["headers"]["content-type"],
                     }),
                 );
-                json!({ "result": { "records": [] } })
+                json!({ "result": {} })
             },
         );
         assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
@@ -631,7 +631,7 @@ fn a_listed_301_with_no_type_and_no_body_reaches_its_handler() {
                 &json!({ "page_id": handle["page_id"], "formats": { "markdown": true } }),
             );
             handled.push((handle["tier"].clone(), formats.get("error").cloned()));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let ended = ended(&mut engine, "untyped-301");
@@ -679,7 +679,7 @@ fn content_codings_fail_as_chrome_fails_them_and_are_retried_on_the_crawl() {
             );
             let url = handle["crawl_request"]["url"].as_str().unwrap().to_owned();
             read.insert(url, formats["result"]["markdown"].clone());
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let answer = engine.call(

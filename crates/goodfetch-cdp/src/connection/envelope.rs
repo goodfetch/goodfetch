@@ -70,33 +70,108 @@ enum Member {
 
 impl<'de> Deserialize<'de> for Member {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Name;
-        impl Visitor<'_> for Name {
-            type Value = Member;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a member's name")
-            }
-
-            fn visit_str<E: de::Error>(self, name: &str) -> Result<Member, E> {
-                Ok(match name {
-                    "id" => Member::Id,
-                    "method" => Member::Method,
-                    "sessionId" => Member::Session,
-                    "params" => Member::Params,
-                    "result" => Member::Result,
-                    "error" => Member::Error,
-                    _ => Member::Other,
-                })
-            }
-        }
-        deserializer.deserialize_identifier(Name)
+        member_name(deserializer, |name| match name {
+            "id" => Self::Id,
+            "method" => Self::Method,
+            "sessionId" => Self::Session,
+            "params" => Self::Params,
+            "result" => Self::Result,
+            "error" => Self::Error,
+            _ => Self::Other,
+        })
     }
+}
+
+/// Reads a JSON object key (escaped or not) without allocating a `String`.
+fn member_name<'de, T, D: Deserializer<'de>>(
+    deserializer: D,
+    read: fn(&str) -> T,
+) -> Result<T, D::Error> {
+    struct Name<T>(fn(&str) -> T);
+    impl<T> Visitor<'_> for Name<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a member's name")
+        }
+
+        fn visit_str<E: de::Error>(self, name: &str) -> Result<T, E> {
+            Ok((self.0)(name))
+        }
+    }
+    deserializer.deserialize_identifier(Name(read))
 }
 
 /// A member's string, when it is one.
 pub(super) fn text(member: &RawValue) -> Option<String> {
     serde_json::from_str(member.get()).ok()
+}
+
+/// The `code` and `message` members of a CDP error object, each the last of
+/// its name, read directly without allocating a `serde_json::Value`.
+pub(super) fn error_parts(error: &RawValue) -> (i64, String) {
+    #[derive(Default)]
+    struct ErrorBody<'a> {
+        code: Option<&'a RawValue>,
+        message: Option<&'a RawValue>,
+    }
+
+    enum ErrorMember {
+        Code,
+        Message,
+        Other,
+    }
+
+    impl<'de> Deserialize<'de> for ErrorMember {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            member_name(deserializer, |name| match name {
+                "code" => Self::Code,
+                "message" => Self::Message,
+                _ => Self::Other,
+            })
+        }
+    }
+
+    struct ErrorBodyVisitor;
+
+    impl<'de> Visitor<'de> for ErrorBodyVisitor {
+        type Value = ErrorBody<'de>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<ErrorBody<'de>, A::Error> {
+            let mut body = ErrorBody::default();
+            while let Some(member) = members.next_key::<ErrorMember>()? {
+                match member {
+                    ErrorMember::Code => body.code = Some(members.next_value()?),
+                    ErrorMember::Message => body.message = Some(members.next_value()?),
+                    ErrorMember::Other => {
+                        members.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            Ok(body)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for ErrorBody<'de> {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_map(ErrorBodyVisitor)
+        }
+    }
+
+    let body = serde_json::from_str::<ErrorBody<'_>>(error.get()).unwrap_or_default();
+    let code = body
+        .code
+        .and_then(|code| serde_json::from_str::<i64>(code.get()).ok())
+        .unwrap_or_default();
+    let message = body
+        .message
+        .and_then(|message| serde_json::from_str::<String>(message.get()).ok())
+        .unwrap_or_default();
+    (code, message)
 }
 
 /// Where `part`, a slice of `message`, is in it.

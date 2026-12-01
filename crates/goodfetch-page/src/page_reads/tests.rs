@@ -41,15 +41,20 @@ async fn drive<T>(
 struct FakeBrowser {
     next_context: i64,
     next_walker: u64,
+    next_guard: u64,
     created: Vec<(String, String)>,
     created_worlds: Vec<(String, String, String)>,
     called: Vec<(String, i64)>,
     walker_installs: Vec<(String, i64)>,
     walker_handles: BTreeMap<String, i64>,
+    guard_installs: Vec<(String, i64)>,
+    guard_handles: BTreeMap<String, i64>,
     handle_calls: Vec<(String, String, String)>,
     dropped_contexts: BTreeSet<i64>,
     dropped_objects: BTreeSet<String>,
     runtime_enabled: bool,
+    next_call_result: Option<Value>,
+    rendered_html: Option<(String, String)>,
 }
 
 impl FakeBrowser {
@@ -64,6 +69,10 @@ impl FakeBrowser {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single scripted CDP command dispatcher for world-cache and guard-handle tests"
+    )]
     fn handle(&mut self, command: &Value) -> Value {
         let method = command["method"].as_str().unwrap_or_default();
         let session = command["sessionId"].as_str().unwrap_or_default().to_owned();
@@ -86,6 +95,24 @@ impl FakeBrowser {
                 self.created_worlds.push((session, frame, world_name));
                 replay::answer(command, json!({ "executionContextId": self.next_context }))
             }
+            "Runtime.evaluate" => {
+                let context = command["params"]["contextId"].as_i64().expect("contextId");
+                self.guard_installs.push((session.clone(), context));
+                if self.dropped_contexts.contains(&context) {
+                    return Self::error_reply(
+                        command,
+                        &session,
+                        "Cannot find context with specified id",
+                    );
+                }
+                self.next_guard += 1;
+                let object_id = format!("guard-{}", self.next_guard);
+                self.guard_handles.insert(object_id.clone(), context);
+                replay::answer(
+                    command,
+                    json!({ "result": { "type": "object", "objectId": object_id } }),
+                )
+            }
             "Runtime.callFunctionOn" => {
                 if let Some(object_id) = command["params"]["objectId"].as_str() {
                     let function = command["params"]["functionDeclaration"]
@@ -101,13 +128,20 @@ impl FakeBrowser {
                             "Could not find object with given id",
                         );
                     }
-                    let context = self.walker_handles.get(object_id).copied();
+                    let context = self
+                        .walker_handles
+                        .get(object_id)
+                        .or_else(|| self.guard_handles.get(object_id))
+                        .copied();
                     if context.is_some_and(|ctx| self.dropped_contexts.contains(&ctx)) {
                         return Self::error_reply(
                             command,
                             &session,
                             "Cannot find context with specified id",
                         );
+                    }
+                    if let Some(reply) = self.next_call_result.take() {
+                        return replay::answer(command, reply);
                     }
                     return replay::answer(
                         command,
@@ -142,12 +176,42 @@ impl FakeBrowser {
                 self.called.push((session.clone(), context));
                 if self.dropped_contexts.contains(&context) {
                     Self::error_reply(command, &session, "Cannot find context with specified id")
+                } else if let Some(reply) = self.next_call_result.take() {
+                    replay::answer(command, reply)
                 } else {
                     replay::answer(
                         command,
                         json!({ "result": { "type": "number", "value": context } }),
                     )
                 }
+            }
+            "DOM.getDocument" => {
+                let url = self
+                    .rendered_html
+                    .as_ref()
+                    .map_or("https://example.test/", |(url, _)| url.as_str());
+                replay::answer(
+                    command,
+                    json!({
+                        "root": {
+                            "nodeId": 1,
+                            "backendNodeId": 1,
+                            "nodeType": 9,
+                            "nodeName": "#document",
+                            "localName": "",
+                            "nodeValue": "",
+                            "documentURL": url,
+                            "baseURL": url,
+                        }
+                    }),
+                )
+            }
+            "DOM.getOuterHTML" => {
+                let html = self
+                    .rendered_html
+                    .as_ref()
+                    .map_or("<html></html>", |(_, html)| html.as_str());
+                replay::answer(command, json!({ "outerHTML": html }))
             }
             _ => replay::answer(command, json!({})),
         }
@@ -229,7 +293,7 @@ fn reads_reuse_world_in_document_and_recreate_after_cross_document_navigation() 
         let first = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 1;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 1;}", Value::Null),
             &mut browser,
         )
         .await
@@ -237,7 +301,7 @@ fn reads_reuse_world_in_document_and_recreate_after_cross_document_navigation() 
         let second = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 2;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 2;}", Value::Null),
             &mut browser,
         )
         .await
@@ -274,7 +338,7 @@ fn reads_reuse_world_in_document_and_recreate_after_cross_document_navigation() 
         let third = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 3;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 3;}", Value::Null),
             &mut browser,
         )
         .await
@@ -282,7 +346,7 @@ fn reads_reuse_world_in_document_and_recreate_after_cross_document_navigation() 
         let fourth = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 4;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 4;}", Value::Null),
             &mut browser,
         )
         .await
@@ -327,7 +391,7 @@ fn same_document_navigation_keeps_the_frames_world() {
         let first = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 1;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 1;}", Value::Null),
             &mut browser,
         )
         .await
@@ -347,7 +411,7 @@ fn same_document_navigation_keeps_the_frames_world() {
         let second = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 2;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 2;}", Value::Null),
             &mut browser,
         )
         .await
@@ -382,7 +446,7 @@ fn dropped_context_recreates_the_world_and_still_answers() {
         let first = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 1;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 1;}", Value::Null),
             &mut browser,
         )
         .await
@@ -395,7 +459,7 @@ fn dropped_context_recreates_the_world_and_still_answers() {
         let second = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 2;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 2;}", Value::Null),
             &mut browser,
         )
         .await
@@ -405,7 +469,7 @@ fn dropped_context_recreates_the_world_and_still_answers() {
         let third = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 3;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 3;}", Value::Null),
             &mut browser,
         )
         .await
@@ -455,7 +519,7 @@ impl Harness {
         drive(
             &mut self.played,
             &mut self.connection,
-            reads.in_frame(frame, "function(){return 1;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(frame, "function(){return 1;}", Value::Null),
             &mut self.browser,
         )
         .await
@@ -566,16 +630,25 @@ fn out_of_process_frames_each_hold_their_own_world_and_drop_independently() {
         let detach = detached_from_target(replay::SESSION, "oopif-second");
         harness.deliver(detach, &mut page_events).await;
         assert_eq!(
-            driver.worlds().guard("oopif-second", "frame-second").0,
-            None
+            driver
+                .worlds()
+                .get_or_create_guard("oopif-second", "frame-second", || async { Err(()) })
+                .await,
+            Err(())
         );
         assert_eq!(
-            driver.worlds().guard(replay::SESSION, replay::FRAME).0,
-            Some(1)
+            driver
+                .worlds()
+                .get_or_create_guard(replay::SESSION, replay::FRAME, || async { Err(()) })
+                .await,
+            Ok((1, false))
         );
         assert_eq!(
-            driver.worlds().guard("oopif-first", "frame-first").0,
-            Some(4)
+            driver
+                .worlds()
+                .get_or_create_guard("oopif-first", "frame-first", || async { Err(()) })
+                .await,
+            Ok((4, false))
         );
 
         drop((
@@ -607,7 +680,11 @@ fn in_process_subframe_detach_drops_only_that_subframes_world() {
             drive(
                 &mut played,
                 &mut connection,
-                reads.in_frame(replay::FRAME, "function(){return 1;}", Value::Null),
+                reads.in_frame_typed::<_, Value>(
+                    replay::FRAME,
+                    "function(){return 1;}",
+                    Value::Null
+                ),
                 &mut browser,
             )
             .await
@@ -618,7 +695,11 @@ fn in_process_subframe_detach_drops_only_that_subframes_world() {
             drive(
                 &mut played,
                 &mut connection,
-                reads.in_frame("subframe-1", "function(){return 1;}", Value::Null),
+                reads.in_frame_typed::<_, Value>(
+                    "subframe-1",
+                    "function(){return 1;}",
+                    Value::Null
+                ),
                 &mut browser,
             )
             .await
@@ -635,17 +716,30 @@ fn in_process_subframe_detach_drops_only_that_subframes_world() {
                 .is_some()
         );
 
-        assert_eq!(driver.worlds().guard(replay::SESSION, "subframe-1").0, None);
         assert_eq!(
-            driver.worlds().guard(replay::SESSION, replay::FRAME).0,
-            Some(1)
+            driver
+                .worlds()
+                .get_or_create_guard(replay::SESSION, "subframe-1", || async { Err(()) })
+                .await,
+            Err(())
+        );
+        assert_eq!(
+            driver
+                .worlds()
+                .get_or_create_guard(replay::SESSION, replay::FRAME, || async { Err(()) })
+                .await,
+            Ok((1, false))
         );
         // Main frame read still reuses context 1 with no new world creation.
         assert_eq!(
             drive(
                 &mut played,
                 &mut connection,
-                reads.in_frame(replay::FRAME, "function(){return 2;}", Value::Null),
+                reads.in_frame_typed::<_, Value>(
+                    replay::FRAME,
+                    "function(){return 2;}",
+                    Value::Null
+                ),
                 &mut browser,
             )
             .await
@@ -678,7 +772,11 @@ fn context_gone_reuses_concurrently_refreshed_world_without_recreating() {
             drive(
                 &mut played,
                 &mut connection,
-                reads.in_frame(replay::FRAME, "function(){return 1;}", Value::Null),
+                reads.in_frame_typed::<_, Value>(
+                    replay::FRAME,
+                    "function(){return 1;}",
+                    Value::Null
+                ),
                 &mut browser,
             )
             .await
@@ -689,7 +787,11 @@ fn context_gone_reuses_concurrently_refreshed_world_without_recreating() {
         let worlds = driver.worlds().clone();
 
         let outcome = {
-            let read = reads.in_frame(replay::FRAME, "function(){return 2;}", Value::Null);
+            let read = reads.in_frame_typed::<_, Value>(
+                replay::FRAME,
+                "function(){return 2;}",
+                Value::Null,
+            );
             tokio::pin!(read);
             let mut refreshed = false;
             loop {
@@ -702,8 +804,12 @@ fn context_gone_reuses_concurrently_refreshed_world_without_recreating() {
                             // Concurrent reader navigated and cached context 42 before
                             // this read's `ContextGone` reply is processed.
                             worlds.frame_navigated(replay::SESSION, replay::FRAME);
-                            let (_, generation) = worlds.guard(replay::SESSION, replay::FRAME);
-                            worlds.keep_guard(replay::SESSION, replay::FRAME, 42, generation);
+                            let seeded = worlds
+                                .get_or_create_guard(replay::SESSION, replay::FRAME, || async {
+                                    Ok::<_, ()>(42)
+                                })
+                                .await;
+                            assert_eq!(seeded, Ok((42, false)));
                             refreshed = true;
                         }
                         let reply = browser.handle(&command);
@@ -726,8 +832,11 @@ fn context_gone_reuses_concurrently_refreshed_world_without_recreating() {
         assert_eq!(cdp.work().read(Row::PageReadDocumentWorlds), 1);
         assert_eq!(cdp.work().read(Row::PageReadWorldCreations), 0);
         assert_eq!(
-            driver.worlds().guard(replay::SESSION, replay::FRAME).0,
-            Some(42)
+            driver
+                .worlds()
+                .get_or_create_guard(replay::SESSION, replay::FRAME, || async { Err(()) })
+                .await,
+            Ok((42, false))
         );
 
         drop((reads, cdp, driver, played));
@@ -750,7 +859,11 @@ fn context_gone_on_retry_forgets_newly_created_world() {
             drive(
                 &mut played,
                 &mut connection,
-                reads.in_frame(replay::FRAME, "function(){return 1;}", Value::Null),
+                reads.in_frame_typed::<_, Value>(
+                    replay::FRAME,
+                    "function(){return 1;}",
+                    Value::Null
+                ),
                 &mut browser,
             )
             .await
@@ -765,15 +878,18 @@ fn context_gone_on_retry_forgets_newly_created_world() {
         let err = drive(
             &mut played,
             &mut connection,
-            reads.in_frame(replay::FRAME, "function(){return 2;}", Value::Null),
+            reads.in_frame_typed::<_, Value>(replay::FRAME, "function(){return 2;}", Value::Null),
             &mut browser,
         )
         .await
         .expect_err("retry ContextGone should propagate");
         assert!(err.context_gone());
         assert_eq!(
-            driver.worlds().guard(replay::SESSION, replay::FRAME).0,
-            None,
+            driver
+                .worlds()
+                .get_or_create_guard(replay::SESSION, replay::FRAME, || async { Err(()) })
+                .await,
+            Err(()),
             "dead retry context must not remain cached in PageWorlds"
         );
 
@@ -965,6 +1081,430 @@ fn isolated_evaluate_recovers_from_stale_walker_handle_and_reuses_reinstalled() 
         );
 
         drop((reads, cdp, driver, played));
+        connection.await;
+    });
+}
+
+/// Guard bundle evaluation runs once per document via `Runtime.evaluate`
+/// (`returnByValue: false`), subsequent checks invoke it by `objectId` with
+/// zero `C3.script_sends`, and after a cross-document `Page.frameNavigated`
+/// it is evaluated exactly once more without enabling `Runtime` (ADR 0140's
+/// C3, #1893).
+#[test]
+fn guard_bundle_evaluates_once_per_document_and_once_more_after_navigation() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let cdp = CdpPage::of(&driver);
+        let reads = Reads::of(cdp.clone());
+        let mut browser = FakeBrowser::default();
+
+        let installer = "(() => ({ check(a) { return a; } }))()";
+        let stub = "function(arg){return this.check(arg)}";
+
+        let first: Option<Value> = drive(
+            &mut played,
+            &mut connection,
+            reads.call_guard(
+                installer,
+                stub,
+                &json!({ "action": "attached" }),
+                "locator.wait_for",
+            ),
+            &mut browser,
+        )
+        .await
+        .expect("first guard call");
+        let second: Option<Value> = drive(
+            &mut played,
+            &mut connection,
+            reads.call_guard(
+                installer,
+                stub,
+                &json!({ "action": "attached" }),
+                "locator.wait_for",
+            ),
+            &mut browser,
+        )
+        .await
+        .expect("second guard call reuses bundle");
+
+        assert_eq!(first, Some(json!({ "value": 1 })));
+        assert_eq!(second, Some(json!({ "value": 1 })));
+        assert_eq!(browser.guard_installs.len(), 1);
+        assert_eq!(cdp.work().read(Row::ActionScriptSends), 0);
+        assert!(!browser.runtime_enabled);
+
+        // Cross-document navigation drops the guard world and its handle.
+        let nav = frame_navigated(replay::SESSION, replay::FRAME, "http://192.0.2.1/next");
+        played.send(&[nav]).await;
+        drive(
+            &mut played,
+            &mut connection,
+            driver.after_events(async {}),
+            &mut browser,
+        )
+        .await;
+
+        let third: Option<Value> = drive(
+            &mut played,
+            &mut connection,
+            reads.call_guard(
+                installer,
+                stub,
+                &json!({ "action": "attached" }),
+                "locator.wait_for",
+            ),
+            &mut browser,
+        )
+        .await
+        .expect("first guard call in next document");
+        let fourth: Option<Value> = drive(
+            &mut played,
+            &mut connection,
+            reads.call_guard(
+                installer,
+                stub,
+                &json!({ "action": "attached" }),
+                "locator.wait_for",
+            ),
+            &mut browser,
+        )
+        .await
+        .expect("second guard call in next document");
+
+        assert_eq!(third, Some(json!({ "value": 2 })));
+        assert_eq!(fourth, Some(json!({ "value": 2 })));
+        assert_eq!(browser.guard_installs.len(), 2);
+        assert_eq!(cdp.work().read(Row::ActionScriptSends), 0);
+        assert_eq!(
+            browser
+                .handle_calls
+                .iter()
+                .map(|(_, handle, _)| handle.as_str())
+                .collect::<Vec<_>>(),
+            vec!["guard-1", "guard-1", "guard-2", "guard-2"]
+        );
+
+        drop((reads, cdp, driver, played));
+        connection.await;
+    });
+}
+
+/// Typed page reads (`in_frame_typed`, `in_page_typed`, `in_page_if_readable`)
+/// decode `result.value` straight from the CDP frame's bytes into the caller's
+/// type with one encode and one decode per CDP command, turning type
+/// mismatches into `is_unreadable()` on `in_frame_typed` and `Ok(None)` on
+/// `in_page_if_readable` (ADR 0140's C1, #2071).
+#[test]
+fn typed_page_reads_decode_once_and_classify_unreadable_shapes() {
+    use goodfetch_engine::sync::{AtomicU64, Ordering};
+
+    static DECODES: AtomicU64 = AtomicU64::new(0);
+    struct CountedNumber(i64);
+    impl<'de> serde::Deserialize<'de> for CountedNumber {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            DECODES.fetch_add(1, Ordering::Relaxed);
+            i64::deserialize(deserializer).map(Self)
+        }
+    }
+
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let cdp = CdpPage::of(&driver);
+        let reads = Reads::of(cdp.clone());
+        let mut browser = FakeBrowser::default();
+
+        // First read creates the guard world and decodes the i64 directly once.
+        DECODES.store(0, Ordering::Relaxed);
+        let number: Option<CountedNumber> = drive(
+            &mut played,
+            &mut connection,
+            reads.in_frame_typed(replay::FRAME, "function(){return 1;}", ()),
+            &mut browser,
+        )
+        .await
+        .expect("typed i64 read succeeds");
+        assert_eq!(number.map(|n| n.0), Some(1));
+        assert_eq!(DECODES.load(Ordering::Relaxed), 1);
+
+        // Mismatched shape returns `is_unreadable()` on `in_frame_typed`.
+        let err = drive(
+            &mut played,
+            &mut connection,
+            reads.in_frame_typed::<_, String>(replay::FRAME, "function(){return 1;}", ()),
+            &mut browser,
+        )
+        .await
+        .expect_err("number does not decode as String");
+        assert!(err.is_unreadable());
+
+        // `in_page_if_readable` maps a mismatched shape to `Ok(None)`.
+        let optional: Option<String> = drive(
+            &mut played,
+            &mut connection,
+            reads.in_page_if_readable("function(){return 1;}", (), "page.read"),
+            &mut browser,
+        )
+        .await
+        .expect("best-effort typed read turns unreadable shape into None");
+        assert_eq!(optional, None);
+
+        // `in_page_typed` propagates a mismatched shape as an internal error.
+        let strict = drive(
+            &mut played,
+            &mut connection,
+            reads.in_page_typed::<_, String>("function(){return 1;}", (), "page.read"),
+            &mut browser,
+        )
+        .await
+        .expect_err("strict typed read fails on mismatched shape");
+        assert_eq!(strict.code(), "internal_error");
+
+        // 1 world creation + 4 callFunctionOn commands = 5 commands, each
+        // encoded once, sent once, and decoded once.
+        assert_eq!(browser.created.len(), 1);
+        assert_eq!(browser.called.len(), 4);
+        assert_eq!(cdp.work().read(Row::PageReadCommands), 5);
+        assert_eq!(cdp.work().read(Row::CdpEncodes), 5);
+        assert_eq!(cdp.work().read(Row::CdpSends), 5);
+        assert_eq!(cdp.work().read(Row::CdpDecodes), 5);
+
+        drop((reads, cdp, driver, played));
+        connection.await;
+    });
+}
+
+/// Builds a `Runtime.callFunctionOn` reply that populates both `result.value`
+/// and `exceptionDetails`, as Chromium does for thrown primitives and rejected
+/// promises.
+fn exception_reply(id: i64, text: &str, value_type: &str, value: &Value) -> Value {
+    json!({
+        "result": { "type": value_type, "value": value },
+        "exceptionDetails": {
+            "exceptionId": id,
+            "text": text,
+            "lineNumber": 0,
+            "columnNumber": 0,
+        }
+    })
+}
+
+/// Thrown primitives (`throw "boom"`) and rejected promises
+/// (`Promise.reject({ code: 42 })`) arrive with BOTH `result.value` and
+/// `exceptionDetails`. Typed calls inspect `exceptionDetails` before decoding
+/// `result.value` into `R`, so `in_frame_typed` answers `Ok(None)` and
+/// `Turn::call_if_readable` / `Turn::call_guard` / `PageDriver::call_in_typed`
+/// surface the `Thrown` error text instead of `Failure::Unreadable`.
+#[test]
+fn typed_reads_preserve_thrown_exceptions_for_primitives_and_rejected_promises() {
+    use super::Turn;
+    use crate::errors::Unanswered;
+    use crate::gesture_order::GestureOrder;
+
+    let assert_failed_with = |err: Unanswered, expected: &str| match err {
+        Unanswered::Failed(call_err) => assert!(
+            call_err.message().contains(expected),
+            "expected `{expected}` in `{}`",
+            call_err.message()
+        ),
+        Unanswered::WorldGone => panic!("expected Failed(`{expected}`), got WorldGone"),
+    };
+    let thrown_string = || exception_reply(1, "Uncaught boom", "string", &json!("boom"));
+    let rejected_promise = || {
+        exception_reply(
+            2,
+            "Uncaught (in promise) timeout",
+            "object",
+            &json!({ "code": 42 }),
+        )
+    };
+
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let cdp = CdpPage::of(&driver);
+        let reads = Reads::of(cdp.clone());
+        let mut browser = FakeBrowser::default();
+
+        for reply in [thrown_string(), rejected_promise()] {
+            browser.next_call_result = Some(reply);
+            let answer: Option<i64> = drive(
+                &mut played,
+                &mut connection,
+                reads.in_frame_typed(replay::FRAME, "function(){throw 'boom';}", ()),
+                &mut browser,
+            )
+            .await
+            .expect("thrown exception answers None, not Unreadable");
+            assert_eq!(answer, None);
+        }
+
+        let (mut order, _asks) = GestureOrder::new();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        order.ask(tx);
+        let granted = rx.await.expect("gesture turn granted");
+        let mut turn = Turn::granted(
+            cdp.clone(),
+            driver.worlds().clone(),
+            "locator.click",
+            granted,
+        );
+
+        for (reply, expected) in [
+            (thrown_string(), "Uncaught boom"),
+            (rejected_promise(), "Uncaught (in promise) timeout"),
+        ] {
+            browser.next_call_result = Some(reply);
+            let err = drive(
+                &mut played,
+                &mut connection,
+                turn.call_if_readable::<_, i64>("function(){throw 'boom';}", &()),
+                &mut browser,
+            )
+            .await
+            .expect_err("call_if_readable must not swallow thrown exception");
+            assert_failed_with(err, expected);
+        }
+
+        browser.next_call_result = Some(thrown_string());
+        let err = drive(
+            &mut played,
+            &mut connection,
+            turn.call_guard::<_, i64>(
+                "(() => ({ check() { throw 'boom'; } }))()",
+                "function(arg){return this.check(arg)}",
+                &(),
+                false,
+            ),
+            &mut browser,
+        )
+        .await
+        .expect_err("call_guard preserves thrown primitive text");
+        assert_failed_with(err, "Uncaught boom");
+
+        browser.next_call_result = Some(rejected_promise());
+        let err = drive(
+            &mut played,
+            &mut connection,
+            driver.call_in_typed::<_, i64>(
+                driver.session(),
+                1,
+                "function(){return Promise.reject();}",
+                &(),
+            ),
+            &mut browser,
+        )
+        .await
+        .expect_err("call_in_typed preserves rejected promise text");
+        assert_failed_with(err, "Uncaught (in promise) timeout");
+
+        drop((turn, reads, cdp, driver, played));
+        connection.await;
+    });
+}
+
+/// Proof for #3250 AC #1: reading a rendered browser page through
+/// `page_reads::document` (the shared entry point for `page.formats` and Hook
+/// `page.body`) refuses a rendered DOM larger than `network.max_body_size`
+/// with `response_limit_exceeded` naming `network.max_body_size` under
+/// `crawl.analysis.budget_scope: all_bodies`, while the same rendered DOM
+/// succeeds under `waiting`.
+#[test]
+fn rendered_document_obeys_max_body_size_under_all_bodies_and_succeeds_under_waiting() {
+    use goodfetch_engine::home::Home;
+    use goodfetch_engine::settings::{Opening, Settings, SettingsFiles};
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::response_limits::{NETWORK_MAX_BODY_SIZE, RESPONSE_LIMIT_EXCEEDED};
+    use goodfetch_test_support::TestEnv;
+
+    let env = TestEnv::new();
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let files = SettingsFiles::of(
+            &Home::new(env.home().to_owned()),
+            &ProductVersion::parse("0.1.0").unwrap(),
+        );
+        let settings_store = Settings::new(files, Product::Foxhound, owner);
+        let (all_bodies, _) = settings_store
+            .open(Opening {
+                run: Some(Product::Foxhound),
+                settings: serde_json::from_value(json!({
+                    "crawl": {
+                        "analysis": {
+                            "budget_scope": "all_bodies",
+                            "max_pending_bytes": 4_096,
+                        }
+                    },
+                    "network": { "max_body_size": 1_024 },
+                }))
+                .unwrap(),
+                ..Opening::default()
+            })
+            .await
+            .unwrap();
+        let (waiting, _) = settings_store
+            .open(Opening {
+                run: Some(Product::Foxhound),
+                settings: serde_json::from_value(json!({
+                    "crawl": {
+                        "analysis": {
+                            "budget_scope": "waiting",
+                            "max_pending_bytes": 4_096,
+                        }
+                    },
+                    "network": { "max_body_size": 1_024 },
+                }))
+                .unwrap(),
+                ..Opening::default()
+            })
+            .await
+            .unwrap();
+
+        let rendered_html = format!("<html><body>{}</body></html>", "x".repeat(2_048));
+        assert!(rendered_html.len() > 1_024);
+
+        let (driver, mut played, mut connection) = played_page();
+        let cdp = CdpPage::of(&driver);
+        let mut browser = FakeBrowser {
+            rendered_html: Some((
+                "https://shop.test/rendered".to_owned(),
+                rendered_html.clone(),
+            )),
+            ..FakeBrowser::default()
+        };
+
+        let Err(refused) = drive(
+            &mut played,
+            &mut connection,
+            super::document(&cdp, Some(&all_bodies)),
+            &mut browser,
+        )
+        .await
+        else {
+            panic!("all_bodies must refuse rendered DOM exceeding network.max_body_size")
+        };
+        assert_eq!(refused.code(), RESPONSE_LIMIT_EXCEEDED.name);
+        assert!(
+            refused.message().contains(NETWORK_MAX_BODY_SIZE.name),
+            "refusal must name network.max_body_size: {refused}"
+        );
+
+        let allowed = drive(
+            &mut played,
+            &mut connection,
+            super::document(&cdp, Some(&waiting)),
+            &mut browser,
+        )
+        .await
+        .expect("waiting scope must allow the same rendered DOM");
+        assert_eq!(allowed.html.as_str(), rendered_html);
+
+        drop((cdp, driver, played, settings_store));
         connection.await;
     });
 }

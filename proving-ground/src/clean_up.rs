@@ -423,6 +423,92 @@ fn reporting(page: &str, report: &str) -> String {
     page.replace("REPORT_SCRIPT", &REPORT.replace("REPORT", report))
 }
 
+/// `/guard-closed-shadow`: imperative (`attachShadow({ mode: "closed" })`) and
+/// declarative (`<template shadowrootmode="closed">`) closed shadow roots with
+/// interactive targets for Collie guard integration tests (`#4227` / `#726`).
+const GUARD_CLOSED_SHADOW: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Guard closed shadow roots</title>
+</head>
+<body>
+<main>
+<h1>Guard closed shadow roots</h1>
+<div id="closed-host"></div>
+<div id="decl-host"><template shadowrootmode="closed"><button id="decl-closed-btn" onclick="window.__declClicks = (window.__declClicks || 0) + 1">Declarative closed</button></template></div>
+<script>
+window.__closedClicks = 0;
+window.__declClicks = 0;
+window.__closedValue = "";
+const root = document.getElementById("closed-host").attachShadow({ mode: "closed" });
+root.innerHTML = '<button id="closed-btn">Closed button</button><input id="closed-input" type="text">';
+root.getElementById("closed-btn").addEventListener("click", (e) => {
+  if (e.isTrusted) window.__closedClicks += 1;
+});
+root.getElementById("closed-input").addEventListener("input", (e) => {
+  window.__closedValue = e.target.value;
+});
+</script>
+</main>
+</body>
+</html>
+"#;
+
+/// `/guard-oopif`: hosts a cross-origin out-of-process iframe on
+/// `clean-up-frame.test` and records `postMessage` events emitted when the
+/// guard interacts with elements inside the OOPIF (`#4227` / `#726`).
+const GUARD_OOPIF: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Guard cross-origin OOPIF</title>
+</head>
+<body>
+<main>
+<h1>Guard cross-origin OOPIF</h1>
+<iframe id="oopif" title="Cross-origin OOPIF" width="420" height="220" style="border:1px solid #888"></iframe>
+<script>
+window.__oopifEvents = [];
+window.addEventListener("message", (event) => {
+  window.__oopifEvents.push(event.data);
+});
+document.getElementById("oopif").src = `http://clean-up-frame.test:${location.port}/guard-oopif-frame`;
+</script>
+</main>
+</body>
+</html>
+"#;
+
+/// `/guard-oopif-frame` on `clean-up-frame.test`: cross-origin iframe holding
+/// a direct button, an input, and a nested closed shadow root button.
+const GUARD_OOPIF_FRAME: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>OOPIF inner frame</title>
+</head>
+<body>
+<button id="oopif-btn">OOPIF button</button>
+<input id="oopif-input" type="text">
+<div id="oopif-closed-host"></div>
+<script>
+document.getElementById("oopif-btn").addEventListener("click", (e) => {
+  if (e.isTrusted) window.parent.postMessage({ kind: "oopif_click" }, "*");
+});
+document.getElementById("oopif-input").addEventListener("input", (e) => {
+  window.parent.postMessage({ kind: "oopif_fill", value: e.target.value }, "*");
+});
+const sr = document.getElementById("oopif-closed-host").attachShadow({ mode: "closed" });
+sr.innerHTML = '<button id="oopif-closed-btn">OOPIF closed button</button>';
+sr.getElementById("oopif-closed-btn").addEventListener("click", (e) => {
+  if (e.isTrusted) window.parent.postMessage({ kind: "oopif_closed_click" }, "*");
+});
+</script>
+</body>
+</html>
+"#;
+
 /// Answers a request to the pages' host; `None` for any other host.
 #[expect(
     clippy::case_sensitive_file_extension_comparisons,
@@ -442,11 +528,17 @@ pub(crate) fn respond(name: &str, request: &Request<'_>) -> Option<Reply> {
             _ => Reply::not_found(),
         });
     }
-    if name == FRAME_HOST && path == "/framed" {
-        return Some(Reply::html(FRAMED.to_owned()));
+    if name == FRAME_HOST {
+        match path {
+            "/framed" => return Some(Reply::html(FRAMED.to_owned())),
+            "/guard-oopif-frame" => return Some(Reply::html(GUARD_OOPIF_FRAME.to_owned())),
+            _ => {}
+        }
     }
     Some(match path {
         "/cross-site" => Reply::html(CROSS_SITE.to_owned()),
+        "/guard-closed-shadow" => Reply::html(GUARD_CLOSED_SHADOW.to_owned()),
+        "/guard-oopif" => Reply::html(GUARD_OOPIF.to_owned()),
         "/ads" => Reply::html(ADS.to_owned()),
         "/extra" => Reply::html(EXTRA_PAGE.to_owned()),
         "/extra-list.txt" => asset("text/plain; charset=utf-8", EXTRA_LIST),

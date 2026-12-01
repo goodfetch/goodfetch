@@ -142,11 +142,10 @@ fn answered_after(
                     let Some(((_, index), id)) = due.pop_first() else {
                         continue;
                     };
-                    let (url, _, answered) = &mut came[index];
+                    let (_, _, answered) = &mut came[index];
                     *answered = Some(Instant::now());
-                    let records = json!([{ "dataset": "pages", "data": { "page": url } }]);
                     client
-                        .send(&json!({ "jsonrpc": "2.0", "id": id, "result": { "records": records } }))
+                        .send(&json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
                         .await;
                     continue;
                 };
@@ -1263,10 +1262,10 @@ fn code_free_declaration_accepts_syndication_seed() {
 
 /// A crawl replaying a Response recording takes no Politeness permit, delay
 /// or backoff and never opens or modifies the shared Politeness file (ADR
-/// 0105, #239); missing crawl requests fail with `response_not_recorded`
+/// 0105, #239, #1024); missing crawl requests fail with `response_not_recorded`
 /// without retry and appear in the Run report's `recording.misses`.
 ///
-/// Covers: story:6-52, story:6-53
+/// Covers: story:6-249, story:6-52, story:6-53
 #[test]
 fn a_replaying_crawl_takes_no_politeness_permit_delay_or_backoff() {
     let env = TestEnv::new();
@@ -1369,5 +1368,181 @@ fn a_replaying_crawl_takes_no_politeness_permit_delay_or_backoff() {
             .as_array()
             .is_some_and(|misses| misses.contains(&json!("GET https://heavy.test/missing"))),
         "missing crawl request must be listed in report.recording.misses: {finished}"
+    );
+}
+
+/// Builds a minimal WARC 1.1 response record (with matching Content-Length).
+fn warc_response(id: u32, url: &str, status_line: &str, headers: &str, body: &str) -> String {
+    let http = format!("HTTP/1.1 {status_line}\r\n{headers}\r\n{body}");
+    format!(
+        "WARC/1.1\r\n\
+         WARC-Type: response\r\n\
+         WARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-{id:012}>\r\n\
+         WARC-Date: 2026-01-05T09:00:{id:02}Z\r\n\
+         WARC-Target-URI: {url}\r\n\
+         Content-Type: application/http; msgtype=response\r\n\
+         Content-Length: {}\r\n\r\n\
+         {http}\r\n\r\n",
+        http.len()
+    )
+}
+
+/// Writes the WARC 1.1 fixture for
+/// [`a_replaying_crawl_reads_robots_txt_sitemaps_and_redirects_at_zero_delay`].
+fn write_replay_robots_warc(path: &std::path::Path) {
+    let sitemap_xml = concat!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">",
+        "<url><loc>https://site.test/redirect</loc></url>",
+        "<url><loc>https://site.test/private/secret</loc></url>",
+        "</urlset>"
+    );
+    let warc_text = format!(
+        "WARC/1.1\r\n\
+         WARC-Type: warcinfo\r\n\
+         WARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-000000000001>\r\n\
+         WARC-Date: 2026-01-05T09:00:00Z\r\n\
+         Content-Type: application/warc-fields\r\n\
+         Content-Length: 23\r\n\r\n\
+         software: goodfetch/0.1\r\n\r\n{}{}{}{}{}",
+        warc_response(
+            2,
+            "https://site.test/robots.txt",
+            "200 OK",
+            "Content-Type: text/plain\r\n",
+            "User-agent: *\nCrawl-delay: 5\nDisallow: /private/\n",
+        ),
+        warc_response(
+            3,
+            "https://site.test/sitemap.xml",
+            "200 OK",
+            "Content-Type: application/xml\r\n",
+            sitemap_xml,
+        ),
+        warc_response(
+            4,
+            "https://site.test/redirect",
+            "302 Found",
+            "Location: https://site.test/target\r\nRetry-After: 10\r\n",
+            "",
+        ),
+        warc_response(
+            5,
+            "https://site.test/target",
+            "200 OK",
+            "Content-Type: text/html\r\n",
+            "<p>target</p>",
+        ),
+        warc_response(
+            6,
+            "https://norobots.test/ok",
+            "200 OK",
+            "Content-Type: text/html\r\n",
+            "<p>no robots</p>",
+        ),
+    );
+    std::fs::write(path, warc_text).unwrap();
+}
+
+/// Under a Response recording, a crawl reads robots.txt (obeying `Disallow`
+/// and ignoring `Crawl-delay` waits), sitemaps, redirects (ignoring
+/// `Retry-After` waits) and discovered links from the file at zero Politeness
+/// delay and without touching the shared Politeness file; a missing robots.txt
+/// reads as no rules and is listed in `recording.misses` (ADRs 0086 and 0105,
+/// #1024).
+///
+/// Covers: story:6-249, story:6-52, story:6-53
+#[test]
+fn a_replaying_crawl_reads_robots_txt_sitemaps_and_redirects_at_zero_delay() {
+    let env = TestEnv::new();
+    let warc = env.folder().join("crawl-full.warc");
+    write_replay_robots_warc(&warc);
+    let warc_path = warc.to_string_lossy().into_owned();
+    let seeds = json!([
+        {
+            "sitemap": "https://site.test/sitemap.xml",
+            "rules": [{ "pattern": "**", "label": "page" }],
+        },
+        seed("https://norobots.test/ok"),
+    ]);
+    let settings = json!({
+        "fetch": { "tier": "http" },
+        "politeness": {
+            "sharing": "shared",
+            "domain": { "delay": 5_000, "concurrency": 1 },
+            "backoff": { "initial": 10_000, "max": 60_000 },
+        },
+        "site_preferences": { "respect_robots_txt": true },
+    });
+    let (sent, finished, outcomes) = crawl(
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "replay-robots-sitemap",
+                        "seeds": seeds,
+                        "settings": settings,
+                        "labels": { "page": {} },
+                        "recording": { "mode": "replay", "path": warc_path },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert!(
+                started["result"].is_object(),
+                "crawl.start failed: {started}"
+            );
+            let mut handler =
+                |params: &Value| Reply::Records(vec![json!({ "page": page_of(params) })]);
+            let finished = client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "replay-robots-sitemap" }),
+                    &mut handler,
+                )
+                .await;
+            let outcomes = client
+                .call(
+                    "run.outcomes",
+                    json!({ "run_id": "replay-robots-sitemap" }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            (sent(client), finished, outcomes)
+        },
+    );
+
+    assert_eq!(
+        (
+            sent.iter().map(|(_, at)| *at).collect::<Vec<_>>(),
+            env.home().join("politeness.sqlite").exists(),
+        ),
+        (vec![Duration::ZERO; sent.len()], false),
+        "all replayed requests must run at t=0 without touching politeness.sqlite: {sent:?}"
+    );
+    let urls: Vec<&str> = sent.iter().map(|(url, _)| url.as_str()).collect();
+    assert!(
+        urls.contains(&"https://site.test/redirect")
+            && urls.contains(&"https://norobots.test/ok")
+            && !urls.contains(&"https://site.test/private/secret"),
+        "expected redirect and norobots pages handled, private skipped: {urls:?}"
+    );
+    let items = outcomes["result"]["outcomes"].as_array().unwrap();
+    assert!(
+        items.iter().any(|item| {
+            item["request"]["url"] == json!("https://site.test/private/secret")
+                && item["kind"] == json!("skipped")
+                && item["reason"] == json!("robots_txt")
+        }),
+        "disallowed path must end skipped with robots_txt: {outcomes}"
+    );
+    let misses = finished["result"]["recording"]["misses"]
+        .as_array()
+        .unwrap();
+    assert!(
+        misses.contains(&json!("GET https://norobots.test/robots.txt")),
+        "missing robots.txt must be listed as a miss while reading as no rules: {finished}"
     );
 }

@@ -347,7 +347,7 @@ fn run_messages(
     if cell.carriage == Carriage::HttpRpc {
         assert_eq!(
             sent.outgoing,
-            TRAFFIC.small + TRAFFIC.large + 2,
+            TRAFFIC.small + TRAFFIC.large + 2 * TRAFFIC.plugin + 2,
             "every POST /v1/rpc request answered"
         );
         assert!(sent.events >= 2, "GET /v1/events streamed the Run's events");
@@ -371,8 +371,10 @@ fn run_messages(
     sent
 }
 
-/// Runs `cell`'s scenarios.
-fn run(cell: &'static Cell, planted: Option<&str>) -> Counted {
+/// Runs `cell`'s scenarios. When `fast` is true, skips all Valgrind/Callgrind
+/// statement-preparation sub-runs so in-memory `CountedWork` and `CountingVfs`
+/// rows run natively across every OS.
+fn run(cell: &'static Cell, planted: Option<&str>, fast: bool) -> Counted {
     let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
     let metrics = Metrics::none();
     let work = metrics.counted_work().clone();
@@ -384,7 +386,7 @@ fn run(cell: &'static Cell, planted: Option<&str>) -> Counted {
         Some(Planted::Governor(name)) => (None, None, None, Some(name)),
         None => (None, None, None, None),
     };
-    let audit_prepares = audit_prepares(cell.name, audit_planted);
+    let audit_prepares = (!fast).then(|| audit_prepares(cell.name, audit_planted));
     let audit_planted = audit_planted.filter(|name| ![LOG_PREPARES, PREPARES].contains(name));
     let sent = run_messages(
         cell,
@@ -408,7 +410,7 @@ fn run(cell: &'static Cell, planted: Option<&str>) -> Counted {
     // an uncached statement added to one prepares in the window and fails
     // here. A cell with no Limit has no ledger to prepare one on, so only
     // the cells a Limit holds check.
-    let slice_prepares = if cell.limited {
+    let slice_prepares = if cell.limited && !fast {
         if charge_plant.is_none() {
             assert_eq!(
                 callgrind(cell.name, "covered", None),
@@ -418,9 +420,11 @@ fn run(cell: &'static Cell, planted: Option<&str>) -> Counted {
                 cell.name
             );
         }
-        callgrind(cell.name, "slice", charge_plant)
+        Some(callgrind(cell.name, "slice", charge_plant))
+    } else if !fast {
+        Some(0)
     } else {
-        0
+        None
     };
     let vfs = CountingVfs::register();
     let audit_home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
@@ -459,12 +463,16 @@ fn run(cell: &'static Cell, planted: Option<&str>) -> Counted {
             charged.transactions.max(charged.syncs),
         ),
         (Row::ChargeOpens.name(), charged.opens),
-        ("E3.prepares", slice_prepares),
         (SYNCS, work.read(Row::AuditSyncs) + vfs.syncs()),
     ]);
-    let [log_prepares, prepares] = audit_prepares.join().expect("invariant: Callgrind read it");
-    by_row.insert(LOG_PREPARES, log_prepares);
-    by_row.insert(PREPARES, prepares);
+    if let Some(slice_prepares) = slice_prepares {
+        by_row.insert("E3.prepares", slice_prepares);
+    }
+    if let Some(handle) = audit_prepares {
+        let [log_prepares, prepares] = handle.join().expect("invariant: Callgrind read it");
+        by_row.insert(LOG_PREPARES, log_prepares);
+        by_row.insert(PREPARES, prepares);
+    }
     Counted {
         cell,
         units,
@@ -627,21 +635,23 @@ fn audit_under_callgrind(cell: &str, planted: Option<&str>) {
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
-    let planted = match arguments.as_slice() {
-        [] => None,
-        ["--plant", row] => Some(*row),
+    let (planted, fast) = match arguments.as_slice() {
+        [] => (None, false),
+        ["--fast"] => (None, true),
+        ["--plant", row] => (Some(*row), false),
+        ["--fast", "--plant", row] | ["--plant", row, "--fast"] => (Some(*row), true),
         ["--window", cell, outcome] => return window(cell, outcome, None),
         ["--window", cell, outcome, row] => return window(cell, outcome, Some(row)),
         ["--callgrind", cell] => return audit_under_callgrind(cell, None),
         ["--callgrind", cell, "--plant", row] => return audit_under_callgrind(cell, Some(row)),
-        other => panic!("usage: counts [--plant <row>], not {other:?}"),
+        other => panic!("usage: counts [--fast] [--plant <row>], not {other:?}"),
     };
     // Side by side, each on its own paused runtime: no cell waits on another,
     // so a family's rows stay within their minute.
     let counted: Vec<Counted> = std::thread::scope(|scope| {
         let cells: Vec<_> = CELLS
             .iter()
-            .map(|cell| scope.spawn(move || run(cell, planted)))
+            .map(|cell| scope.spawn(move || run(cell, planted, fast)))
             .collect();
         cells
             .into_iter()

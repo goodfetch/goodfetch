@@ -101,7 +101,11 @@ fn sources(env: &TestEnv, clock: Clock, origin: &str) -> Sources {
         .collect();
     Sources {
         fetching: Fetching::new(clock),
-        kept: Kept::in_home(&home, TaskOwner::root(BlockingPolicy::Inline)),
+        kept: Kept::in_home(
+            &home,
+            TaskOwner::root(BlockingPolicy::Inline),
+            goodfetch_engine::browser_cache::VerifyMode::Changed,
+        ),
         state: env.folder().join("clean-up-rules.json"),
         channel: String::new(),
         lists,
@@ -407,7 +411,11 @@ async fn switching_clean_up_rules_drops_host_cache_and_uses_new_generic_set() {
 
     let prep_sources = Sources {
         fetching: Fetching::new(test_clock),
-        kept: Kept::in_home(&home, TaskOwner::root(BlockingPolicy::Inline)),
+        kept: Kept::in_home(
+            &home,
+            TaskOwner::root(BlockingPolicy::Inline),
+            goodfetch_engine::browser_cache::VerifyMode::Changed,
+        ),
         state: state_path.clone(),
         channel: String::new(),
         lists: upstream_lists.clone(),

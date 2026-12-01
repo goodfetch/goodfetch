@@ -2039,7 +2039,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "A Record is no JSON object, has a top-level field whose name starts with `#` (reserved for the engine), fails its Dataset's JSON Schema, or lacks a field of its Dataset's key, so it was not staged. The details name the Dataset and each such Record by its position, from 0, among the Records pushed together, or the first such Record by its position among those of the handler's answer, with each of its issues by its path, a JSON Pointer into the Record. An SDK reading `run.records` raises it too when its native parser rejects a Record the engine committed, naming that Record by its `number` and ending the read. Caught in the handler, the attempt keeps its other outputs; escaping it, the request ends `failed` and is not retried, since the same Record fails the same way.",
+      "description": "A Record is no JSON object, has a top-level field whose name starts with `#` (reserved for the engine), fails its Dataset's JSON Schema, or lacks a field of its Dataset's key, so it was not staged. The details name the Dataset and each such Record by its position, from 0, among the Records pushed together, with each of its issues by its path, a JSON Pointer into the Record. An SDK reading `run.records` raises it too when its native parser rejects a Record the engine committed, naming that Record by its `number` and ending the read. Caught in the handler, the attempt keeps its other outputs; escaping it, the request ends `failed` and is not retried, since the same Record fails the same way.",
       "details": {
         "$ref": "#/$defs/RecordInvalidDetails"
       },
@@ -2098,7 +2098,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "A body or JSON the engine read from outside passed one of its limits, so the engine stopped reading it: more decoded bytes than `network.max_body_size`, more decoded bytes per received byte than `network.max_decompression_ratio` once past 1 MiB, or JSON nested deeper than `network.max_json_depth`. The details name the URL, the setting and its value; raise the setting for a site you trust.",
+      "description": "A body, rendered document (under `crawl.analysis.budget_scope: all_bodies`) or JSON the engine read from outside passed one of its limits, so the engine stopped reading it: more decoded bytes than `network.max_body_size`, more decoded bytes per received byte than `network.max_decompression_ratio` once past 1 MiB, or JSON nested deeper than `network.max_json_depth`. The details name the URL, the setting and its value; raise the setting for a site you trust.",
       "details": {
         "$ref": "#/$defs/ResponseLimitExceededDetails"
       },
@@ -3507,7 +3507,7 @@
     {
       "arrived_in": "0.1",
       "deprecated": null,
-      "description": "Asks the program's handler to process one attempt of a work item under its lease. Its answer carries the Records the attempt staged, committed once while the lease holds, or the handler's skip, which ends the request `skipped`; a failure, or no answer before the lease ends, commits nothing, and the work item is retried under the Run's policy, while a failure with the Error code `blocked` ends it `blocked` with the Block cause its details name. A failure with the Error code `call_cancelled` by the program with nothing closed (details `{\"by\": \"program\"}`) gives the request back, the program's own stop (ADR 0093): it returns to pending with no attempt counted and is delivered again. When the lease ends first, the engine sends `$/cancel` for the request; an answer that still comes is a late commit, refused with `lease_lost`.",
+      "description": "Asks the program's handler to process one attempt of a work item under its lease. Records pushed through `crawl_request.push` during the attempt commit once when the handler returns while the lease holds, unless its answer carries a skip, which ends the request `skipped` and discards them; a failure, or no answer before the lease ends, commits nothing, and the work item is retried under the Run's policy, while a failure with the Error code `blocked` ends it `blocked` with the Block cause its details name. A failure with the Error code `call_cancelled` by the program with nothing closed (details `{\"by\": \"program\"}`) gives the request back, the program's own stop (ADR 0093): it returns to pending with no attempt counted and is delivered again. When the lease ends first, the engine sends `$/cancel` for the request; an answer that still comes is a late commit, refused with `lease_lost`.",
       "name": "crawl_request.handle",
       "params": {
         "$ref": "#/$defs/CrawlRequestHandleParams"
@@ -3772,6 +3772,7 @@
             "block_classifications",
             "builds",
             "cache_body_writes",
+            "cache_digests",
             "cache_file_opens",
             "cache_lookups",
             "calls",
@@ -3804,6 +3805,9 @@
             "fill_commands",
             "formatting_off",
             "handler_analysis_handoffs",
+            "hop_commands",
+            "hop_pages_opened",
+            "hop_pauses",
             "host_cache_bytes",
             "host_cache_entries",
             "human_input_commands",
@@ -3820,10 +3824,12 @@
             "opens",
             "origin_transactions",
             "owner_round_trips",
+            "page_events_no_listener",
             "page_learning",
             "page_tasks",
             "page_waits",
             "parses",
+            "pauses_at_defaults",
             "pending_orphans",
             "plugin_answer_parses",
             "plugin_serializations",
@@ -3836,6 +3842,8 @@
             "read_commands",
             "readability_runs",
             "reads",
+            "relay_auth_pages",
+            "release_commands",
             "robots_parses",
             "robots_reads",
             "round_trips",
@@ -3844,6 +3852,7 @@
             "run_file_opens",
             "run_spawns",
             "run_transactions",
+            "runner_registrations",
             "script_compilations",
             "script_sends",
             "scroll_collect_commands",
@@ -3873,6 +3882,36 @@
       "product": "collie",
       "stability": "experimental",
       "unit": "{work}"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The time crawl Runs spent with admission held back by `crawl.analysis.max_pending_bytes`.",
+      "instrument": "counter",
+      "labels": [],
+      "name": "goodfetch.crawl.analysis_held_seconds",
+      "product": "foxhound",
+      "stability": "experimental",
+      "unit": "s"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The bytes of fetched pages waiting for analysis and their handlers across the live crawl Runs, summed over them.",
+      "instrument": "up_down_counter",
+      "labels": [],
+      "name": "goodfetch.crawl.analysis_pending_bytes",
+      "product": "foxhound",
+      "stability": "experimental",
+      "unit": "By"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The most bytes of fetched pages waiting for analysis and their handlers a crawl Run held at once.",
+      "instrument": "gauge",
+      "labels": [],
+      "name": "goodfetch.crawl.analysis_pending_bytes_peak",
+      "product": "foxhound",
+      "stability": "experimental",
+      "unit": "By"
     },
     {
       "arrived_in": "0.1",
@@ -9150,6 +9189,30 @@
       "arrived_in": "0.1",
       "authority": "machine",
       "clearable": false,
+      "default": "changed",
+      "deprecated": null,
+      "description": "When a launch digests a held build's files in the Browser cache: `changed` by default, which walks the build's files and digests again only when a file's size, modification time, change time or identity differs from the last verified digest, a file was added or removed, or the digest record is missing or unreadable; `every_launch` digests every file at every launch. Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "browser_cache.verify",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "enum": [
+          "changed",
+          "every_launch"
+        ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": false,
       "default": 2592000000,
       "deprecated": null,
       "description": "How long the Response cache keeps an entry, whatever its freshness: 30 days, after which it is deleted in every mode. Set in user configuration or an Operator policy only.",
@@ -10208,6 +10271,130 @@
         "minLength": 1,
         "pattern": "^([^/\\\\\\u0000-\\u001f\\u007f-\\u009f.][^/\\\\\\u0000-\\u001f\\u007f-\\u009f]*|\\.[^/\\\\\\u0000-\\u001f\\u007f-\\u009f.][^/\\\\\\u0000-\\u001f\\u007f-\\u009f]*|\\.\\.[^/\\\\\\u0000-\\u001f\\u007f-\\u009f]+)$",
         "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": "waiting",
+      "deprecated": null,
+      "description": "What `crawl.analysis.max_pending_bytes` counts. `waiting` counts complete pages until their analysis and handler finish. `all_bodies` also counts every body from the moment the Run commits to fetching it, at `network.max_body_size` until its real size is known: the bodies kept then never pass the budget, at most budget ÷ `network.max_body_size` requests download at once, a hedge's second copy is sent only when the budget has room for it, and a rendered page's document obeys `network.max_body_size` too. A body a browser hands over is judged once the engine has it and is not counted before, whereas the engine's own HTTP client reads piece by piece and stops at the limit. `all_bodies` with a per-body limit larger than the budget, or with no budget, is refused when the crawl starts.",
+      "fixed_for_run": false,
+      "name": "crawl.analysis.budget_scope",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "enum": [
+          "waiting",
+          "all_bodies"
+        ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": true,
+      "default": 16777216,
+      "deprecated": null,
+      "description": "The most bytes of fetched pages this Run lets wait for analysis. Past it, the Run starts no new request until analysis catches up. Under `waiting`, requests already started still finish, so the bytes held can pass it by their bodies, each at most `network.max_body_size`, and one request always goes through when nothing waits. It counts the bytes of bodies only: not what analysis builds from them, nor bytes still in the network stack or inside a browser; the Resource governor measures the engine's memory. Unset bounds waiting pages only by the handler slots.",
+      "fixed_for_run": false,
+      "name": "crawl.analysis.max_pending_bytes",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": true,
+      "deprecated": null,
+      "description": "Whether a crawl releases a healthy browser page back to its Session as a Spare page so the Session's next request navigates it instead of opening a new page target: on by default (ADR 0143). Off opens and closes one page target per request.",
+      "fixed_for_run": false,
+      "name": "crawl.browser.page_reuse",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "boolean"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": "live",
+      "deprecated": null,
+      "description": "What a Spare page holds while it waits for its Session's next request (ADR 0143). `live`, the default, keeps the last document loaded and closes the page if that document starts a main-frame navigation on its own; `blank` navigates it to `about:blank` at release.",
+      "fixed_for_run": false,
+      "name": "crawl.browser.spare_page",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "enum": [
+          "live",
+          "blank"
+        ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": true,
+      "default": 30000,
+      "deprecated": null,
+      "description": "How long a Spare page waits with no request before closing: 30 s by default (ADR 0143). Unset (`null`), it stays open until its Session retires, its browser is recycled, or the Resource governor closes it.",
+      "fixed_for_run": false,
+      "name": "crawl.browser.spare_page_idle",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "description": "A duration in milliseconds.",
+        "minimum": 0,
+        "type": "integer"
       },
       "weakening": null,
       "weakens": false
@@ -12124,7 +12311,7 @@
       "clearable": false,
       "default": true,
       "deprecated": null,
-      "description": "Whether the crawl keeps Records (ADR 0103): each Record a handler answers or pushes, or a code-free crawl reads from a page, checked against its Dataset's schema and committed with its attempt. On by default. Off, for a crawl that only fetches and follows, no Record is validated, encoded or committed, and a code-free crawl reads no format or field for one; a Record named for a Dataset the crawl does not declare is still refused with `dataset_unknown`. Each succeeded request's outcome says `records_off`, `run.records` reads none, and the Run report's warning `records_off` says why; it is recorded in the Audit log and listed in the run's result.",
+      "description": "Whether the crawl keeps Records (ADR 0103): each Record a handler pushes, or a code-free crawl reads from a page, checked against its Dataset's schema and committed with its attempt. On by default. Off, for a crawl that only fetches and follows, no Record is validated, encoded or committed, and a code-free crawl reads no format or field for one; a Record named for a Dataset the crawl does not declare is still refused with `dataset_unknown`. Each succeeded request's outcome says `records_off`, `run.records` reads none, and the Run report's warning `records_off` says why; it is recorded in the Audit log and listed in the run's result.",
       "fixed_for_run": false,
       "name": "dataset.records",
       "product": "foxhound",
@@ -14780,7 +14967,7 @@
       "clearable": false,
       "default": 67108864,
       "deprecated": null,
-      "description": "The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.",
+      "description": "The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply, and a crawl's rendered document under `crawl.analysis.budget_scope: all_bodies`. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.",
       "fixed_for_run": false,
       "name": "network.max_body_size",
       "product": "collie",

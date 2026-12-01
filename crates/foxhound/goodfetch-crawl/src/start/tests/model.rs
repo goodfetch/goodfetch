@@ -180,11 +180,36 @@ fn dataset_of(record: &Value) -> &'static str {
     }
 }
 
-/// The handler's answer of `records`, each into its Dataset.
-fn pushed(records: impl Iterator<Item = Value>) -> Vec<Value> {
-    records
-        .map(|data| json!({ "dataset": dataset_of(&data), "data": data }))
-        .collect()
+/// Pushes `records` into their respective Datasets via `crawl_request.push` for
+/// `request`, waiting for each push's reply.
+fn push_records(subject: &mut Subject, request: &Value, records: impl Iterator<Item = Value>) {
+    let params = &request["params"];
+    for (seq, data) in records.enumerate() {
+        let dataset = dataset_of(&data);
+        let id = format!(
+            "push-{}-{}-{seq}",
+            params["crawl_request"]["id"].as_str().unwrap(),
+            params["lease_epoch"].as_u64().unwrap(),
+        );
+        subject.client.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "crawl_request.push",
+            "params": {
+                "run_id": params["run_id"],
+                "crawl_request_id": params["crawl_request"]["id"],
+                "lease_epoch": params["lease_epoch"],
+                "dataset": dataset,
+                "records": [data],
+            },
+        }));
+        let reply = next_from_engine(subject);
+        assert_eq!(reply["id"], id, "{reply}");
+        assert!(
+            reply.get("result").is_some(),
+            "crawl_request.push failed: {reply}"
+        );
+    }
 }
 
 impl ReferenceStateMachine for Model {
@@ -294,9 +319,9 @@ struct Subject {
     /// Whether the last transition interacted with the engine (skipping
     /// redundant invariant queries after no-op transitions).
     changed: bool,
-    /// The requests left unanswered, with the Records each answers once
-    /// the engine cancels it.
-    silent: Vec<(Value, Vec<Value>)>,
+    /// The requests left unanswered, and whether each sends a late empty
+    /// answer once the engine cancels it.
+    silent: Vec<(Value, bool)>,
     /// Reusable read-only connection beside the writer, dropped before a
     /// simulated crash so recovery opens the crashed file cleanly.
     reader: RefCell<Option<Connection>>,
@@ -325,7 +350,7 @@ impl Subject {
                 return message;
             }
             if message["method"] == "crawl_request.handle" {
-                self.silent.push((message["id"].clone(), Vec::new()));
+                self.silent.push((message["id"].clone(), false));
             }
         }
     }
@@ -601,47 +626,7 @@ impl StateMachineTest for Subject {
                 }
                 subject.changed = true;
                 subject.delivered = model.delivered;
-                let request = next_request(&mut subject);
-                let index: usize = request["params"]["crawl_request"]["id"]
-                    .as_str()
-                    .and_then(|id| id.parse().ok())
-                    .map(|position: usize| position - 1)
-                    .expect("a work item's ID is its position");
-                let attempt =
-                    u32::try_from(request["params"]["attempt"].as_u64().unwrap()).unwrap();
-                assert!(
-                    model.items[..index]
-                        .iter()
-                        .all(|item| item.done || item.panics)
-                        && model.items[index].attempts == attempt,
-                    "the engine asked for work item {} attempt {attempt}, which the policy does not give: {model:?}",
-                    index + 1
-                );
-                let id = request["id"].clone();
-                match behaviour {
-                    Behaviour::Records(count) => {
-                        let records = pushed((0..count).map(|number| record(index, attempt, number)));
-                        subject.client.send(&json!({ "jsonrpc": "2.0", "id": id, "result": { "records": records } }));
-                    }
-                    Behaviour::FailsRetryably => subject.client.send(&json!({
-                        "jsonrpc": "2.0", "id": id,
-                        "error": { "code": -32003, "message": "retry", "data": { "code": "retry_requested", "retryable": true } },
-                    })),
-                    Behaviour::FailsItself => subject.client.send(&json!({
-                        "jsonrpc": "2.0", "id": id,
-                        "error": { "code": -32001, "message": "a bug", "data": { "code": "handler_failed", "retryable": true } },
-                    })),
-                    Behaviour::Silent => subject.silent.push((id, Vec::new())),
-                    Behaviour::Late(count) => {
-                        let records = pushed((0..count).map(|number| record(index, attempt, number)));
-                        subject.silent.push((id, records));
-                    }
-                    Behaviour::Unwritten(count) => {
-                        subject.refuse_records(index, attempt);
-                        let records = pushed((0..count).map(|number| record(index, attempt, number)));
-                        subject.client.send(&json!({ "jsonrpc": "2.0", "id": id, "result": { "records": records } }));
-                    }
-                }
+                deliver_transition(&mut subject, model, behaviour);
             }
         }
         subject
@@ -702,6 +687,66 @@ impl StateMachineTest for Subject {
     }
 }
 
+/// Drives one `Transition::Deliver` step against `subject`.
+fn deliver_transition(subject: &mut Subject, model: &Model, behaviour: Behaviour) {
+    let request = next_request(subject);
+    let index: usize = request["params"]["crawl_request"]["id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .map(|position: usize| position - 1)
+        .expect("a work item's ID is its position");
+    let attempt = u32::try_from(request["params"]["attempt"].as_u64().unwrap()).unwrap();
+    assert!(
+        model.items[..index]
+            .iter()
+            .all(|item| item.done || item.panics)
+            && model.items[index].attempts == attempt,
+        "the engine asked for work item {} attempt {attempt}, which the policy does not give: {model:?}",
+        index + 1
+    );
+    let id = request["id"].clone();
+    match behaviour {
+        Behaviour::Records(count) => {
+            push_records(
+                subject,
+                &request,
+                (0..count).map(|number| record(index, attempt, number)),
+            );
+            subject
+                .client
+                .send(&json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
+        }
+        Behaviour::FailsRetryably => subject.client.send(&json!({
+            "jsonrpc": "2.0", "id": id,
+            "error": { "code": -32003, "message": "retry", "data": { "code": "retry_requested", "retryable": true } },
+        })),
+        Behaviour::FailsItself => subject.client.send(&json!({
+            "jsonrpc": "2.0", "id": id,
+            "error": { "code": -32001, "message": "a bug", "data": { "code": "handler_failed", "retryable": true } },
+        })),
+        Behaviour::Silent => subject.silent.push((id, false)),
+        Behaviour::Late(count) => {
+            push_records(
+                subject,
+                &request,
+                (0..count).map(|number| record(index, attempt, number)),
+            );
+            subject.silent.push((id, count > 0));
+        }
+        Behaviour::Unwritten(count) => {
+            subject.refuse_records(index, attempt);
+            push_records(
+                subject,
+                &request,
+                (0..count).map(|number| record(index, attempt, number)),
+            );
+            subject
+                .client
+                .send(&json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
+        }
+    }
+}
+
 /// The next message, a `crawl_request.handle` request.
 fn next_request(subject: &mut Subject) -> Value {
     let message = next_from_engine(subject);
@@ -725,11 +770,11 @@ fn next_from_engine(subject: &mut Subject) -> Value {
             .unwrap_or_else(|| {
                 panic!("the engine cancelled a request it had an answer to: {message}")
             });
-        let (id, records) = subject.silent.remove(position);
-        if !records.is_empty() {
+        let (id, late_answer) = subject.silent.remove(position);
+        if late_answer {
             subject
                 .client
-                .send(&json!({ "jsonrpc": "2.0", "id": id, "result": { "records": records } }));
+                .send(&json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
         }
     }
 }

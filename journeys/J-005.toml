@@ -10,7 +10,8 @@ delivered twice."""
 area = 3
 product = "foxhound"
 status = "active"
-covers = ["row:RT-10", "row:RT-11", "row:durability-resume", "story:3-23", "story:11-1088"]
+smoke = true
+covers = ["row:RT-10", "row:RT-11", "row:durability-resume", "story:3-23", "story:6-306", "story:11-1088"]
 
 [proving_ground]
 seed = 5
@@ -51,4 +52,16 @@ task = "catalog/1"
 
 [[expect]]
 text = "Resuming with an undeclared Label fails with `label_unknown`, changed seeds or a changed Plan file fail with `run_conflict`, and a changed fixed key (`crawl.keep_url_fragment` or scope) fails with `setting_not_applicable`"
+surfaces = ["sdk-rust", "sdk-typescript", "sdk-python"]
+
+[[expect]]
+text = "Starting the finished Crawl a third time under its Run ID reports `nothingDone: already_ended`"
+surfaces = ["sdk-rust", "sdk-typescript", "sdk-python"]
+
+[[expect]]
+text = "`retryFailed()` re-admits only failed requests of a catalog crawl in the same Run and Dataset, answers how many, and commits no Record twice"
+surfaces = ["sdk-rust", "sdk-typescript", "sdk-python"]
+
+[[expect]]
+text = "`stop()` on an active catalog crawl returns a stopped Run report within `timeout.close`"
 surfaces = ["sdk-rust", "sdk-typescript", "sdk-python"]

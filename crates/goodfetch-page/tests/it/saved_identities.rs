@@ -1,12 +1,13 @@
 //! Saved identities (`session.save_identity`, `session.source: saved_identity`,
-//! and `identity.*`, ADRs 0015, 0035, 0056 and 0092; ticket #736) against the
-//! in-process engine's scripted browser and paused `Clock`:
-//! - `session.save_identity` encrypts cookies, `localStorage`, and identity
-//!   metadata into `<home>/<major>/saved-identities.sqlite` (Unix mode 0600),
-//!   leaving zero plaintext leaks on disk (verified by the canary oracle);
+//! and `identity.*`, ADRs 0015, 0035, 0056 and 0092; ticket #736) against
+//! pinned real Chrome for Testing on the local Proving ground:
+//! - `session.save_identity` encrypts real Chromium cookies, `localStorage`,
+//!   and identity metadata into `<home>/<major>/saved-identities.sqlite`
+//!   (Unix mode 0600), leaving zero plaintext leaks on disk (canary oracle);
 //! - reusing via `session.source: { kind: "saved_identity", name }` restores
-//!   cookies and `localStorage`, records `saved_identity_reused` in the Audit
-//!   log, and enforces Access mode, proxy consistency, and machine binding;
+//!   cookies and `localStorage` into real Chromium, records
+//!   `saved_identity_reused` in the Audit log, and enforces Access mode and
+//!   proxy consistency;
 //! - unused identities expire after `saved_identity.max_unused_age` (30 days
 //!   default), returning `saved_identity_not_found` and auditing
 //!   `saved_identity_deleted` (`reason: "expired"`);
@@ -14,16 +15,12 @@
 //!   (encrypted `age` bundle), and person-only `identity.export_storage_state`
 //!   (`person_required` on SDK surfaces).
 #![expect(
-    clippy::disallowed_types,
-    reason = "integration test observer records CDP commands across tasks, never production lock order (ADR 0060)"
-)]
-#![expect(
     clippy::disallowed_methods,
-    reason = "the engine runs on the paused Clock, the Clock's test version (ADR 0059; TESTING.md, Time)"
+    reason = "real Chrome for Testing runs in real time against the local Proving ground (ADR 0060)"
 )]
 #![expect(
     clippy::unwrap_used,
-    reason = "test code, where STYLE.md allows unwrap; Clippy's test exemption does not reach integration-test helpers"
+    reason = "test code, where STYLE.md allows unwrap"
 )]
 #![expect(
     clippy::too_many_lines,
@@ -34,188 +31,24 @@
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use goodfetch_engine::Dependencies;
 use goodfetch_engine::clock::Clock;
-use goodfetch_engine::metrics::Metrics;
-use goodfetch_engine::transport::{self, ConnectionReader, ConnectionWriter};
-use goodfetch_page::{Launcher, ScriptedBrowsers};
+use goodfetch_engine::transport::{self, Network};
 use goodfetch_protocol::home::AUDIT_LOG;
-use goodfetch_test_support::{Canaries, Output, SecretKind, TestEnv, runtime};
+use goodfetch_recording_gate::RecordingGate;
+use goodfetch_test_support::{Canaries, Output, ProvingGround, SecretKind, TestEnv, browser_cache};
 use rusqlite::Connection;
-use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use serde_json::{Map, Value, json};
 
-use crate::session_counts::session::{Page, Wire, answered, dependencies, engine};
+use crate::handler_page::{
+    RealRpcClient, dependencies, proving_ground_settings, real_collie_engine,
+};
 
-const TOKEN: &str = "b2-saved-identity-token";
 const FAKE_EXPORT_PASSPHRASE: &str = "gf-fake-export-passphrase-0001";
 
-#[derive(Default, Clone)]
-struct Observed {
-    set_cookies: Arc<Mutex<Vec<Value>>>,
-    storage_writes: Arc<Mutex<Vec<String>>>,
-}
-
-async fn scripted_browser(mut launched: ScriptedBrowsers, observed: Observed, seed_cookies: Value) {
-    while let Some(pipe) = launched.next().await {
-        let mut wire = Wire::pipe(pipe);
-        let mut page = Page::blank();
-        loop {
-            let Some(text) = wire.next().await else {
-                break;
-            };
-            let command: Value = serde_json::from_str(&text).expect("a command is JSON");
-            let method = command["method"].as_str().expect("it names its method");
-            match method {
-                "Storage.setCookies" => {
-                    if let Some(cookies) = command["params"]["cookies"].as_array() {
-                        observed
-                            .set_cookies
-                            .lock()
-                            .unwrap()
-                            .extend(cookies.iter().cloned());
-                    }
-                }
-                "Runtime.callFunctionOn" | "Runtime.evaluate" => {
-                    let code = command["params"]["functionDeclaration"]
-                        .as_str()
-                        .or_else(|| command["params"]["expression"].as_str());
-                    if let Some(decl) = code
-                        && decl.contains("localStorage.setItem")
-                    {
-                        observed
-                            .storage_writes
-                            .lock()
-                            .unwrap()
-                            .push("localStorage".to_owned());
-                    }
-                }
-                _ => {}
-            }
-            let mut answer = if method == "Storage.getCookies" {
-                json!({ "result": { "cookies": seed_cookies } })
-            } else {
-                match answered(method, &command["params"], &mut page) {
-                    Ok((result, _)) => json!({ "result": result }),
-                    Err(error) => json!({ "error": error }),
-                }
-            };
-            answer["id"] = command["id"].clone();
-            if let Some(session) = command.get("sessionId") {
-                answer["sessionId"] = session.clone();
-            }
-            if !wire.send(answer.to_string()).await || method == "Browser.close" {
-                break;
-            }
-            if method == "Page.navigate"
-                && let Some(url) = command["params"]["url"].as_str()
-                && let Some(origin) = url.strip_suffix('/')
-                && let Some(session) = command.get("sessionId")
-            {
-                let navigated = json!({
-                    "method": "Page.frameNavigated",
-                    "sessionId": session,
-                    "params": {
-                        "frame": {
-                            "id": "carry-frame",
-                            "loaderId": "carry-loader",
-                            "url": url,
-                            "domainAndRegistry": "",
-                            "securityOrigin": origin,
-                            "mimeType": "text/html",
-                            "secureContextType": "Secure",
-                            "crossOriginIsolatedContextType": "NotIsolated",
-                            "gatedAPIFeatures": [],
-                        },
-                        "type": "Navigation",
-                    }
-                });
-                let _ = wire.send(navigated.to_string()).await;
-            }
-        }
-    }
-}
-
-struct RpcClient {
-    lines: tokio::io::Lines<BufReader<ConnectionReader>>,
-    writer: ConnectionWriter,
-    next_id: u64,
-    ahead: BTreeMap<u64, Value>,
-}
-
-impl RpcClient {
-    async fn connect(dialer: &transport::InMemoryDialer, surface: &str) -> Self {
-        let (reader, writer) = dialer
-            .connect()
-            .await
-            .expect("invariant: the engine listens")
-            .split();
-        let mut client = Self {
-            lines: BufReader::new(reader).lines(),
-            writer,
-            next_id: 0,
-            ahead: BTreeMap::new(),
-        };
-        client
-            .call(
-                "hello",
-                &json!({
-                    "protocol_version": "0.1",
-                    "surface": surface,
-                    "needs": "collie",
-                    "product_version": "0.0.0",
-                    "token": TOKEN,
-                }),
-            )
-            .await;
-        client
-    }
-
-    async fn ask(&mut self, method: &str, params: &Value) -> Value {
-        self.next_id += 1;
-        let id = self.next_id;
-        let line = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        self.writer
-            .write_all(format!("{line}\n").as_bytes())
-            .await
-            .unwrap();
-        self.writer.flush().await.unwrap();
-        loop {
-            if let Some(reply) = self.ahead.remove(&id) {
-                return reply;
-            }
-            let line = self.lines.next_line().await.unwrap().expect("engine open");
-            let message: Value = serde_json::from_str(&line).unwrap();
-            if let Some(got) = message.get("id").and_then(Value::as_u64) {
-                if got == id {
-                    return message;
-                }
-                self.ahead.insert(got, message);
-            }
-        }
-    }
-
-    async fn call(&mut self, method: &str, params: &Value) -> Value {
-        let reply = self.ask(method, params).await;
-        assert!(reply.get("result").is_some(), "`{method}` failed: {reply}");
-        reply["result"].clone()
-    }
-
-    async fn close(mut self) {
-        let _ = self.writer.shutdown().await;
-    }
-}
-
-fn audit_kinds(home: &std::path::Path) -> Vec<String> {
+fn audit_kinds(home: &Path) -> Vec<String> {
     let conn = Connection::open(home.join(AUDIT_LOG)).unwrap();
     let mut stmt = conn.prepare("SELECT entry FROM entries").unwrap();
     stmt.query_map([], |row| row.get::<_, String>(0))
@@ -231,33 +64,32 @@ fn audit_kinds(home: &std::path::Path) -> Vec<String> {
 #[test]
 fn save_reuse_mismatches_and_expiry_work_with_encrypted_store() {
     let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 736).expect("the Proving ground starts");
+    let cache = browser_cache(&env).expect("Chrome for Testing is installed");
     let mut canaries = Canaries::new(env.seed());
     let login_canary = canaries.plant(SecretKind::TypedPassword).value().to_owned();
-    let home = tempfile::tempdir().unwrap();
-    let (launcher, browsers) = Launcher::scripted(None);
-    let engine = engine(Metrics::none(), launcher);
-    let observed = Observed::default();
+    let nav_url = proving_ground.url("2.navigation.test", "/");
+    let base_settings = proving_ground_settings(&proving_ground, Map::new());
 
-    let seed_cookies = json!([{
-        "name": "acct_sid",
-        "value": login_canary,
-        "domain": "portal.test",
-        "path": "/",
-        "expires": 1_900_000_000.0,
-        "httpOnly": true,
-        "secure": true,
-        "sameSite": "Lax",
-    }]);
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: the runtime starts");
 
-    runtime().block_on(async {
-        let clock = Clock::paused(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+    // Phase 1: Real Chrome save, reuse, and mismatch checks on wall clock.
+    let engine = real_collie_engine(RecordingGate::new());
+    rt.block_on(async {
         let (network, dialer) = transport::in_memory();
         let driver = async {
-            let mut client = RpcClient::connect(&dialer, "rust").await;
+            let mut client = RealRpcClient::connect(&dialer, "rust").await;
 
-            // Run 1: open Session, seed cookies via cookie_header, save_identity("portal").
+            // Run 1: open Session, seed cookie via cookie_header, set localStorage on
+            // real Chromium page, and call session.save_identity("portal").
             client
-                .call("run.start", &json!({ "run_id": "save-run-1", "settings": {} }))
+                .call(
+                    "run.start",
+                    &json!({ "run_id": "save-run-1", "settings": base_settings }),
+                )
                 .await;
             let s1 = client
                 .call(
@@ -267,12 +99,29 @@ fn save_reuse_mismatches_and_expiry_work_with_encrypted_store() {
                         "source": {
                             "kind": "cookie_header",
                             "header": format!("acct_sid={login_canary}"),
-                            "domain": "portal.test",
+                            "domain": "2.navigation.test",
                         }
                     }),
                 )
                 .await;
             let session_id = s1["session_id"].as_str().unwrap().to_owned();
+            let p1 = client
+                .call("session.new_page", &json!({ "session_id": session_id }))
+                .await;
+            let p1_id = p1["page_id"].as_str().unwrap().to_owned();
+            client
+                .call("page.goto", &json!({ "page_id": p1_id, "url": nav_url }))
+                .await;
+            client
+                .call(
+                    "page.evaluate",
+                    &json!({
+                        "page_id": p1_id,
+                        "function": "() => { localStorage.setItem('acct_ls', 'restored-ok'); }"
+                    }),
+                )
+                .await;
+
             let saved = client
                 .call(
                     "session.save_identity",
@@ -280,11 +129,15 @@ fn save_reuse_mismatches_and_expiry_work_with_encrypted_store() {
                 )
                 .await;
             assert_eq!(saved["name"], "portal");
-            client.call("run.finish", &json!({ "run_id": "save-run-1" })).await;
+            client
+                .call("run.finish", &json!({ "run_id": "save-run-1" }))
+                .await;
 
             // Store file exists with 0600 permissions on Unix.
-            let store_path = goodfetch_engine::home::Home::new(home.path().to_path_buf())
-                .saved_identities(&goodfetch_protocol::connection::ProductVersion::parse("0.0.0").unwrap());
+            let store_path = goodfetch_engine::home::Home::new(env.home().to_path_buf())
+                .saved_identities(
+                    &goodfetch_protocol::connection::ProductVersion::parse("0.0.0").unwrap(),
+                );
             assert!(store_path.exists(), "expected {}", store_path.display());
             #[cfg(unix)]
             {
@@ -294,8 +147,11 @@ fn save_reuse_mismatches_and_expiry_work_with_encrypted_store() {
             }
 
             // Canary oracle: zero plaintext cookies anywhere under Goodfetch home.
-            let leaks = canaries.leaks(&[Output::Path(home.path())]).unwrap();
-            assert!(leaks.is_empty(), "Saved identity leaked plaintext on disk: {leaks:?}");
+            let leaks = canaries.leaks(&[Output::Path(env.home())]).unwrap();
+            assert!(
+                leaks.is_empty(),
+                "Saved identity leaked plaintext on disk: {leaks:?}"
+            );
 
             // identity.list shows metadata only.
             let listed = client.call("identity.list", &json!({})).await;
@@ -309,33 +165,58 @@ fn save_reuse_mismatches_and_expiry_work_with_encrypted_store() {
                     .as_array()
                     .unwrap()
                     .iter()
-                    .any(|d| d == "portal.test")
+                    .any(|d| d.as_str().is_some_and(|s| s.ends_with("navigation.test"))),
+                "expected navigation.test domain in {listed}"
             );
             assert!(!listed.to_string().contains(&login_canary));
 
-            // Run 2: reuse Saved identity under matching Access mode -> succeeds & injects cookies.
-            observed.set_cookies.lock().unwrap().clear();
+            // Run 2: reuse Saved identity under matching Access mode -> restores cookie & localStorage in real Chrome.
+            let mut reuse_settings = base_settings.clone();
+            reuse_settings.insert(
+                "session".to_owned(),
+                json!({ "source": { "kind": "saved_identity", "name": "portal" } }),
+            );
             client
                 .call(
                     "run.start",
-                    &json!({
-                        "run_id": "reuse-run-2",
-                        "settings": { "session": { "source": { "kind": "saved_identity", "name": "portal" } } }
-                    }),
+                    &json!({ "run_id": "reuse-run-2", "settings": reuse_settings }),
                 )
                 .await;
             let s2 = client
                 .call("run.new_session", &json!({ "run_id": "reuse-run-2" }))
                 .await;
-            assert!(s2["session_id"].is_string());
-            let injected = observed.set_cookies.lock().unwrap().clone();
+            let s2_id = s2["session_id"].as_str().unwrap().to_owned();
+            let cookies = client
+                .call("session.cookies", &json!({ "session_id": s2_id }))
+                .await;
             assert!(
-                injected
+                cookies["cookies"]
+                    .as_array()
+                    .unwrap()
                     .iter()
                     .any(|c| c["name"] == "acct_sid" && c["value"] == login_canary),
-                "expected acct_sid cookie to be restored: {injected:?}"
+                "expected acct_sid cookie restored in real Chromium: {cookies}"
             );
-            client.call("run.finish", &json!({ "run_id": "reuse-run-2" })).await;
+            let p2 = client
+                .call("session.new_page", &json!({ "session_id": s2_id }))
+                .await;
+            let p2_id = p2["page_id"].as_str().unwrap().to_owned();
+            client
+                .call("page.goto", &json!({ "page_id": p2_id, "url": nav_url }))
+                .await;
+            let ls = client
+                .call(
+                    "page.evaluate",
+                    &json!({
+                        "page_id": p2_id,
+                        "function": "() => localStorage.getItem('acct_ls')"
+                    }),
+                )
+                .await;
+            assert_eq!(ls["value"], json!("restored-ok"), "{ls}");
+            client
+                .call("run.finish", &json!({ "run_id": "reuse-run-2" }))
+                .await;
 
             // Run 3: Access mode mismatch (`stealth` vs saved `standard`) -> saved_identity_mismatch.
             client
@@ -353,9 +234,17 @@ fn save_reuse_mismatches_and_expiry_work_with_encrypted_store() {
             let mode_err = client
                 .ask("run.new_session", &json!({ "run_id": "mismatch-mode-run" }))
                 .await;
-            assert_eq!(mode_err["error"]["data"]["code"], "saved_identity_mismatch", "{mode_err}");
-            assert_eq!(mode_err["error"]["data"]["field"], "access_mode", "{mode_err}");
-            client.call("run.finish", &json!({ "run_id": "mismatch-mode-run" })).await;
+            assert_eq!(
+                mode_err["error"]["data"]["code"], "saved_identity_mismatch",
+                "{mode_err}"
+            );
+            assert_eq!(
+                mode_err["error"]["data"]["field"], "access_mode",
+                "{mode_err}"
+            );
+            client
+                .call("run.finish", &json!({ "run_id": "mismatch-mode-run" }))
+                .await;
 
             // Run 4: proxy mismatch (direct saved vs configured proxy) -> saved_identity_mismatch.
             client
@@ -371,14 +260,37 @@ fn save_reuse_mismatches_and_expiry_work_with_encrypted_store() {
                 )
                 .await;
             let proxy_err = client
-                .ask("run.new_session", &json!({ "run_id": "mismatch-proxy-run" }))
+                .ask(
+                    "run.new_session",
+                    &json!({ "run_id": "mismatch-proxy-run" }),
+                )
                 .await;
-            assert_eq!(proxy_err["error"]["data"]["code"], "saved_identity_mismatch", "{proxy_err}");
+            assert_eq!(
+                proxy_err["error"]["data"]["code"], "saved_identity_mismatch",
+                "{proxy_err}"
+            );
             assert_eq!(proxy_err["error"]["data"]["field"], "proxy", "{proxy_err}");
-            client.call("run.finish", &json!({ "run_id": "mismatch-proxy-run" })).await;
+            client
+                .call("run.finish", &json!({ "run_id": "mismatch-proxy-run" }))
+                .await;
 
-            // Advance paused Clock past 30 days -> identity expires, reuse fails with saved_identity_not_found.
-            tokio::time::advance(Duration::from_hours(31 * 24)).await;
+            client.close().await;
+        };
+        let deps = dependencies(env.home(), &cache, Clock::system());
+        let (ended, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), deps),
+            driver
+        );
+        ended.unwrap();
+    });
+
+    // Phase 2: 31 days later on the same home -> identity expires before any browser launches.
+    let engine_future = real_collie_engine(RecordingGate::new());
+    rt.block_on(async {
+        let future_clock = Clock::paused(SystemTime::now() + Duration::from_hours(31 * 24));
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = RealRpcClient::connect(&dialer, "rust").await;
             let after_expiry = client.call("identity.list", &json!({})).await;
             assert_eq!(after_expiry["identities"].as_array().unwrap().len(), 0);
 
@@ -394,31 +306,35 @@ fn save_reuse_mismatches_and_expiry_work_with_encrypted_store() {
             let not_found = client
                 .ask("run.new_session", &json!({ "run_id": "expired-run" }))
                 .await;
-            assert_eq!(not_found["error"]["data"]["code"], "saved_identity_not_found", "{not_found}");
-            client.call("run.finish", &json!({ "run_id": "expired-run" })).await;
+            assert_eq!(
+                not_found["error"]["data"]["code"], "saved_identity_not_found",
+                "{not_found}"
+            );
+            client
+                .call("run.finish", &json!({ "run_id": "expired-run" }))
+                .await;
 
-            let kinds = audit_kinds(home.path());
-            assert!(kinds.iter().any(|k| k == "saved_identity_saved"), "{kinds:?}");
-            assert!(kinds.iter().any(|k| k == "saved_identity_reused"), "{kinds:?}");
-            assert!(kinds.iter().any(|k| k == "saved_identity_deleted"), "{kinds:?}");
+            let kinds = audit_kinds(env.home());
+            assert!(
+                kinds.iter().any(|k| k == "saved_identity_saved"),
+                "{kinds:?}"
+            );
+            assert!(
+                kinds.iter().any(|k| k == "saved_identity_reused"),
+                "{kinds:?}"
+            );
+            assert!(
+                kinds.iter().any(|k| k == "saved_identity_deleted"),
+                "{kinds:?}"
+            );
 
             client.close().await;
         };
-        let deps = Dependencies {
-            clock,
-            ..dependencies(home.path())
-        };
-        let ended = tokio::select! {
-            (ended, ()) = async {
-                tokio::join!(
-                    engine.run_attached(transport::Network::InMemory(network), deps),
-                    driver,
-                )
-            } => ended,
-            () = scripted_browser(browsers, observed.clone(), seed_cookies) => {
-                unreachable!("scripted_browser runs while launcher is alive")
-            }
-        };
+        let deps = dependencies(env.home(), &cache, future_clock);
+        let (ended, ()) = tokio::join!(
+            engine_future.run_attached(Network::InMemory(network), deps),
+            driver
+        );
         ended.unwrap();
     });
 }
@@ -427,18 +343,21 @@ fn save_reuse_mismatches_and_expiry_work_with_encrypted_store() {
 #[test]
 fn identity_import_export_and_person_only_storage_state() {
     let env = TestEnv::new();
+    let cache = browser_cache(&env).expect("Chrome for Testing is installed");
     let mut canaries = Canaries::new(env.seed());
     let cookie_canary = canaries.plant(SecretKind::TypedPassword).value().to_owned();
-    let home = tempfile::tempdir().unwrap();
     let export_dir = tempfile::tempdir().unwrap();
-    let (launcher, _browsers) = Launcher::scripted(None);
-    let engine = engine(Metrics::none(), launcher);
+    let engine = real_collie_engine(RecordingGate::new());
 
-    runtime().block_on(async {
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: the runtime starts");
+    rt.block_on(async {
         let (network, dialer) = transport::in_memory();
         let driver = async {
             // SDK surface: import + export encrypted bundle succeed; export_storage_state is refused!
-            let mut sdk = RpcClient::connect(&dialer, "sdk_typescript").await;
+            let mut sdk = RealRpcClient::connect(&dialer, "sdk_typescript").await;
             let imported = sdk
                 .call(
                     "identity.import",
@@ -494,25 +413,21 @@ fn identity_import_export_and_person_only_storage_state() {
             );
             sdk.close().await;
         };
-        let mut deps = Dependencies {
-            clock: Clock::paused(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
-            ..dependencies(home.path())
-        };
+        let mut deps = dependencies(env.home(), &cache, Clock::system());
         deps.environment
             .insert("EXPORT_PASS".into(), FAKE_EXPORT_PASSPHRASE.into());
         let (ended, ()) = tokio::join!(
-            engine.run_attached(transport::Network::InMemory(network), deps),
-            driver,
+            engine.run_attached(Network::InMemory(network), deps),
+            driver
         );
         ended.unwrap();
 
         // Second engine on the same home over CLI surface (PersonOnly) may call
         // identity.export_storage_state and reads what the first engine persisted.
-        let (launcher2, _browsers2) = Launcher::scripted(None);
-        let engine2 = crate::session_counts::session::engine(Metrics::none(), launcher2);
+        let engine2 = real_collie_engine(RecordingGate::new());
         let (network2, dialer2) = transport::in_memory();
         let driver2 = async {
-            let mut cli = RpcClient::connect(&dialer2, "cli").await;
+            let mut cli = RealRpcClient::connect(&dialer2, "cli").await;
             let clear = cli
                 .call(
                     "identity.export_storage_state",
@@ -529,7 +444,7 @@ fn identity_import_export_and_person_only_storage_state() {
                 .await;
             assert_eq!(deleted["deleted"], true);
 
-            let kinds = audit_kinds(home.path());
+            let kinds = audit_kinds(env.home());
             assert!(
                 kinds.iter().any(|k| k == "saved_identity_exported"),
                 "{kinds:?}"
@@ -541,13 +456,10 @@ fn identity_import_export_and_person_only_storage_state() {
 
             cli.close().await;
         };
-        let deps2 = Dependencies {
-            clock: Clock::paused(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
-            ..dependencies(home.path())
-        };
+        let deps2 = dependencies(env.home(), &cache, Clock::system());
         let (ended2, ()) = tokio::join!(
-            engine2.run_attached(transport::Network::InMemory(network2), deps2),
-            driver2,
+            engine2.run_attached(Network::InMemory(network2), deps2),
+            driver2
         );
         ended2.unwrap();
     });

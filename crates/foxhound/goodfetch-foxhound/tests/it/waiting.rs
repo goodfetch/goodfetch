@@ -85,9 +85,9 @@ fn first_group(seeds: &[String], more: &Value, reason: &str, handling: Handling)
         if message["method"] == "crawl_request.handle" {
             match handling {
                 Handling::Holds => held.push(message),
-                Handling::Answers => engine.send(
-                    &json!({ "jsonrpc": "2.0", "id": message["id"], "result": { "records": [] } }),
-                ),
+                Handling::Answers => {
+                    engine.send(&json!({ "jsonrpc": "2.0", "id": message["id"], "result": {} }));
+                }
             }
             continue;
         }
@@ -110,7 +110,7 @@ fn first_group(seeds: &[String], more: &Value, reason: &str, handling: Handling)
         params["after"] = progress["position"].clone();
     };
     for request in held {
-        engine.send(&json!({ "jsonrpc": "2.0", "id": request["id"], "result": { "records": [] } }));
+        engine.send(&json!({ "jsonrpc": "2.0", "id": request["id"], "result": {} }));
     }
     assert!(engine.finished());
     group
@@ -310,6 +310,7 @@ mod replacement_session_wait {
             &'a self,
             _run_id: &'a RunId,
             pooled: &'a PooledSession,
+            _attempt: Option<&'a goodfetch_protocol::page::PageAttempt>,
             _context: &'a CallContext,
         ) -> Opening<'a, Result<(), CallError>> {
             let id = pooled.id.clone();
@@ -572,8 +573,7 @@ mod replacement_session_wait {
             if msg["method"] == "crawl_request.handle" {
                 send_line(
                     writer,
-                    &json!({ "jsonrpc": "2.0", "id": msg["id"], "result": { "records": [] } })
-                        .to_string(),
+                    &json!({ "jsonrpc": "2.0", "id": msg["id"], "result": {} }).to_string(),
                 )
                 .await;
             } else if msg["id"] == "finish" {

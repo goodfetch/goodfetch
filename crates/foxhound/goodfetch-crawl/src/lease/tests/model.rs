@@ -33,9 +33,11 @@ use goodfetch_engine::admission::Keys;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::lease::LeaseCheck as _;
 use goodfetch_engine::mask::Masks;
-use goodfetch_engine::run_state::{Durability, RunState, RunStateOptions, Syncing};
+use goodfetch_engine::run_state::{
+    Durability, RunState, RunStateError, RunStateOptions, RunStateTables, Syncing,
+};
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
-use goodfetch_protocol::foxhound::crawl::{PushedRecord, RequestSeed, Seed};
+use goodfetch_protocol::foxhound::crawl::{RequestSeed, Seed};
 use goodfetch_protocol::foxhound::dataset::{DatasetDeclaration, RecordData};
 use goodfetch_protocol::foxhound::frontier::HttpMethod;
 use goodfetch_test_support::{CapturedLog, CrashKind, CrashVfs, TestEnv, after_crash, model_trace};
@@ -620,6 +622,401 @@ fn the_leases_trace_each_transition_the_run_fencing_model_names() {
     assert_eq!(String::from_utf8(captured.written()).unwrap(), ONE_RUN);
 }
 
+const MULTI_HOST_HANDOFF: &str = include_str!("trace/multi-host-handoff.ndjson");
+const THREE_HOST_FENCING: &str = include_str!("trace/three-host-fencing.ndjson");
+
+fn run_state_tables() -> Vec<RunStateTables> {
+    vec![
+        work_items::TABLES,
+        crate::labels::TABLES,
+        goodfetch_dataset::TABLES,
+        goodfetch_frontier::VISITED_TABLES,
+        goodfetch_frontier::SCOPE_TABLES,
+        goodfetch_frontier::BOUNDS_TABLES,
+        goodfetch_frontier::RULES_TABLES,
+        goodfetch_frontier::payload::TABLES,
+        crate::invariants::fixture::PAGE_DECLARED,
+        goodfetch_frontier::sitemap::TABLES,
+        goodfetch_frontier::syndication::TABLES,
+        goodfetch_frontier::trap_links::TABLES,
+    ]
+}
+
+struct HostWriter {
+    owner: TaskOwner,
+    state: RunState,
+    leases: Leases,
+    staging: Staging,
+}
+
+impl HostWriter {
+    fn open(
+        runtime: &Runtime,
+        path: &std::path::Path,
+        run_id: &str,
+        epoch: u64,
+        clock: Clock,
+        datasets: &goodfetch_dataset::Datasets,
+    ) -> Self {
+        tracing::info!(
+            target: TARGET,
+            transition = "take_epoch",
+            run_id,
+            run_epoch = epoch,
+            "took the Run's writer role"
+        );
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let staging = Staging::default();
+        let state = runtime
+            .block_on(RunState::open(
+                path.to_owned(),
+                &RunStateOptions {
+                    durability: Durability::FULL,
+                    ..RunStateOptions::default()
+                },
+                run_state_tables(),
+                epoch,
+                &owner,
+            ))
+            .unwrap();
+        let leases = {
+            let _clock = runtime.enter();
+            Leases::new(clock, run_id, epoch)
+                .checking_against(datasets.clone())
+                .staging_in(staging.clone())
+                .keyed_by(Keys::new(|_| "shop.test".to_owned()))
+        };
+        Self {
+            owner,
+            state,
+            leases,
+            staging,
+        }
+    }
+
+    fn lease_next(&self, runtime: &Runtime) -> (work_items::Leased, WorkItemLease) {
+        let leased = runtime
+            .block_on(self.state.write(|connection| {
+                let first: Vec<String> = connection
+                    .prepare(
+                        "SELECT id FROM work_items WHERE status = 'pending' ORDER BY position LIMIT 1",
+                    )?
+                    .query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                work_items::lease(connection, &first)
+            }))
+            .unwrap();
+        let [leased] = <[work_items::Leased; 1]>::try_from(leased).expect("one pending item");
+        let _clock = runtime.enter();
+        let lease = self.leases.grant(
+            crate::lease::request_ref(&leased.crawl_request),
+            leased.lease_epoch,
+            DEFAULT_LEASE,
+        );
+        (leased, lease)
+    }
+
+    fn commit_item(
+        &self,
+        runtime: &Runtime,
+        leased: &work_items::Leased,
+        lease: &WorkItemLease,
+        discover_url: Option<&str>,
+    ) -> Result<bool, RunStateError> {
+        if let Some(url) = discover_url {
+            let link = url.to_owned();
+            let _ = self.staging.defer(
+                &leased.crawl_request.id,
+                leased.lease_epoch,
+                move |connection, positions| {
+                    let invariants =
+                        fixture::within(connection, goodfetch_frontier::Scope::default())?;
+                    work_items::admit_seeds(
+                        connection,
+                        positions,
+                        &invariants,
+                        &goodfetch_engine::egress::Policy::new(&["*"], &[] as &[&str]).unwrap(),
+                        &fixture::checked(&invariants, [page_seed(&link)]),
+                    )?;
+                    Ok(Vec::new())
+                },
+            );
+        }
+        let masks = Masks::new();
+        let committing = {
+            let _clock = runtime.enter();
+            lease.committing(&self.state, &masks, ended_at())
+        };
+        let commit = match committing {
+            Ok(commit) => commit,
+            Err(CommitError::LeaseLost) => return Ok(false),
+            Err(CommitError::RunState(error)) => return Err(error),
+        };
+        let outcome = Outcome {
+            scored: goodfetch_session_pool::Changes::default(),
+            chosen: None,
+            revisit: None,
+            touch_visited: false,
+            claim_judgement: None,
+            discovered_feeds: None,
+            warc_files: Vec::new(),
+            ending: Ending::Commit(commit),
+        };
+        let written = runtime.block_on(self.state.write(move |conn| outcome.write(conn)));
+        match written {
+            Ok(written) => match written.ended {
+                Ended::Committed(committed) => {
+                    let _clock = runtime.enter();
+                    lease.committed(Ok(Some(committed))).unwrap();
+                    Ok(true)
+                }
+                Ended::LeaseLost => {
+                    let _clock = runtime.enter();
+                    let _ = lease.committed(Ok(None));
+                    Ok(false)
+                }
+                other => panic!("unexpected commit ending: {other:?}"),
+            },
+            Err(error) => {
+                let _clock = runtime.enter();
+                let _ = lease.committed(Err(error.clone()));
+                Err(error)
+            }
+        }
+    }
+
+    fn close(self, runtime: &Runtime) {
+        drop(self.state);
+        runtime.block_on(self.owner.stop());
+    }
+}
+
+fn handoff_run_epoch(path: &std::path::Path, next_epoch: u64) {
+    let connection = Connection::open(path).unwrap();
+    connection
+        .execute(
+            "UPDATE run SET epoch = ?1",
+            [i64::try_from(next_epoch).unwrap()],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE work_items SET status = 'pending' WHERE status = 'leased'",
+            [],
+        )
+        .unwrap();
+}
+
+fn seed_multi_host_run(
+    runtime: &Runtime,
+    host: &HostWriter,
+    datasets: &goodfetch_dataset::Datasets,
+    run_id: &str,
+) {
+    let ds = datasets.clone();
+    let run_id = run_id.to_owned();
+    runtime
+        .block_on(host.state.write(move |connection| {
+            connection.execute(
+                "INSERT INTO run (run_id, kind, needs, caller, epoch, inputs, lifecycle, started_at)
+                 VALUES (?1, 'foxhound', 'foxhound', 'os_user', 1, '{}', 'running', 't')",
+                [run_id],
+            )?;
+            ds.record(connection)?;
+            let invariants = fixture::within(connection, goodfetch_frontier::Scope::default())?;
+            work_items::admit_seeds(
+                connection,
+                &mut work_items::Positions::of(connection)?,
+                &invariants,
+                &goodfetch_engine::egress::Policy::new(&["*"], &[] as &[&str]).unwrap(),
+                &fixture::checked(
+                    &invariants,
+                    [
+                        page_seed("https://shop.test/1"),
+                        page_seed("https://shop.test/2"),
+                    ],
+                ),
+            )
+            .map(drop)
+        }))
+        .unwrap();
+}
+
+/// Two overlapping Daemons hand off a shared run file (`run_epoch` 1 -> 2):
+/// Host B takes over while Host A still holds an in-flight lease on work item
+/// `"2"`, Host A's stale commit is fenced by `RunStateError::Fenced`
+/// (`reason = "run_epoch"`), and Host B commits `"2"` and `"3"`.
+/// `just tlc-validate run-fencing` validates `trace/multi-host-handoff.ndjson`.
+///
+/// Covers: story:3-40, story:3-41
+#[test]
+fn two_overlapping_daemons_trace_handoff_and_zombie_fencing() {
+    let captured = CapturedLog::default();
+    let writer = captured.clone();
+    let subscriber =
+        tracing_subscriber::registry().with(model_trace(&[TARGET], move || writer.clone()));
+    let _traced = tracing::subscriber::set_default(subscriber);
+
+    let env = TestEnv::new();
+    let runtime = goodfetch_test_support::runtime();
+    let path = env.folder().join("run.sqlite");
+    let datasets = goodfetch_dataset::Datasets::declare(&[DatasetDeclaration {
+        name: "pages".to_owned(),
+        schema: None,
+        key: Vec::new(),
+    }])
+    .unwrap();
+    let clock = runtime.block_on(async { Clock::paused(env.start_time()) });
+
+    let host_a = HostWriter::open(&runtime, &path, "multi-host", 1, clock, &datasets);
+    seed_multi_host_run(&runtime, &host_a, &datasets, "multi-host");
+
+    // Host A leases, renews, and commits item "1" (discovering item "3"), then leases "2".
+    let (item1, lease1) = host_a.lease_next(&runtime);
+    {
+        let _clock = runtime.enter();
+        lease1.renew(Duration::from_secs(75));
+    }
+    assert_eq!(
+        host_a.commit_item(&runtime, &item1, &lease1, Some("https://shop.test/3")),
+        Ok(true)
+    );
+    let (item2_a, lease2_a) = host_a.lease_next(&runtime);
+
+    // Host B takes over run_epoch = 2 while Host A stays live as a zombie.
+    handoff_run_epoch(&path, 2);
+    let host_b = HostWriter::open(&runtime, &path, "multi-host", 2, clock, &datasets);
+    let (item2_b, lease2_b) = host_b.lease_next(&runtime);
+
+    // Zombie Host A tries to commit "2" under stale run_epoch = 1 -> Fenced!
+    assert_eq!(
+        host_a.commit_item(&runtime, &item2_a, &lease2_a, None),
+        Err(RunStateError::Fenced { held: 1, found: 2 })
+    );
+
+    // Host B commits "2", then leases and commits discovered item "3".
+    assert_eq!(
+        host_b.commit_item(&runtime, &item2_b, &lease2_b, None),
+        Ok(true)
+    );
+    let (item3_b, lease3_b) = host_b.lease_next(&runtime);
+    assert_eq!(
+        host_b.commit_item(&runtime, &item3_b, &lease3_b, None),
+        Ok(true)
+    );
+
+    host_a.close(&runtime);
+    host_b.close(&runtime);
+
+    assert_eq!(
+        String::from_utf8(captured.written()).unwrap(),
+        MULTI_HOST_HANDOFF
+    );
+}
+
+/// Three overlapping Daemons chain two handoffs (`run_epoch` 1 -> 2 -> 3) with
+/// concurrent zombie fencing at both epoch boundaries plus a lease expiry and
+/// recovery on the third Daemon.
+/// `just tlc-validate run-fencing` validates `trace/three-host-fencing.ndjson`.
+///
+/// Covers: story:3-40, story:3-41
+#[test]
+fn three_overlapping_daemons_trace_chained_fencing_and_lease_expiry() {
+    let captured = CapturedLog::default();
+    let writer = captured.clone();
+    let subscriber =
+        tracing_subscriber::registry().with(model_trace(&[TARGET], move || writer.clone()));
+    let _traced = tracing::subscriber::set_default(subscriber);
+
+    let env = TestEnv::new();
+    let runtime = goodfetch_test_support::runtime();
+    let path = env.folder().join("run.sqlite");
+    let datasets = goodfetch_dataset::Datasets::declare(&[DatasetDeclaration {
+        name: "pages".to_owned(),
+        schema: None,
+        key: Vec::new(),
+    }])
+    .unwrap();
+    let clock = runtime.block_on(async { Clock::paused(env.start_time()) });
+
+    let host_a = HostWriter::open(&runtime, &path, "three-host", 1, clock, &datasets);
+    seed_multi_host_run(&runtime, &host_a, &datasets, "three-host");
+
+    // Host A commits "1" (discovering "3"), then leases "2".
+    let (item1_a, lease1_a) = host_a.lease_next(&runtime);
+    assert_eq!(
+        host_a.commit_item(&runtime, &item1_a, &lease1_a, Some("https://shop.test/3")),
+        Ok(true)
+    );
+    let (item2_a, lease2_a) = host_a.lease_next(&runtime);
+
+    // Host B takes over epoch 2, leases & renews "2", leases "3".
+    handoff_run_epoch(&path, 2);
+    let host_b = HostWriter::open(&runtime, &path, "three-host", 2, clock, &datasets);
+    let (item2_b, lease2_b) = host_b.lease_next(&runtime);
+    {
+        let _clock = runtime.enter();
+        lease2_b.renew(Duration::from_secs(75));
+    }
+    let (item3_b, lease3_b) = host_b.lease_next(&runtime);
+
+    // Zombie Host A fenced on "2"; Host B commits "2".
+    assert_eq!(
+        host_a.commit_item(&runtime, &item2_a, &lease2_a, None),
+        Err(RunStateError::Fenced { held: 1, found: 2 })
+    );
+    assert_eq!(
+        host_b.commit_item(&runtime, &item2_b, &lease2_b, None),
+        Ok(true)
+    );
+
+    // Host C takes over epoch 3 while Host B still holds "3".
+    handoff_run_epoch(&path, 3);
+    let host_c = HostWriter::open(&runtime, &path, "three-host", 3, clock, &datasets);
+
+    // Zombie Host B fenced on "3".
+    assert_eq!(
+        host_b.commit_item(&runtime, &item3_b, &lease3_b, None),
+        Err(RunStateError::Fenced { held: 2, found: 3 })
+    );
+
+    // Host C leases "3", lets it expire, sees lease_lost refusal, re-leases, and commits.
+    let (item3_c1, lease3_c1) = host_c.lease_next(&runtime);
+    runtime.block_on(tokio::time::advance(Duration::from_secs(71)));
+    assert_eq!(
+        host_c.commit_item(&runtime, &item3_c1, &lease3_c1, None),
+        Ok(false)
+    );
+    let id3 = item3_c1.crawl_request.id.clone();
+    let ep3 = item3_c1.lease_epoch;
+    runtime
+        .block_on(host_c.state.write(move |connection| {
+            work_items::end(
+                connection,
+                &id3,
+                ep3,
+                Unsuccessful::Retried(Failure::new("handler_lost", "no answer")),
+                ended_at(),
+                &mut Changed::default(),
+            )
+        }))
+        .unwrap();
+    let (item3_c2, lease3_c2) = host_c.lease_next(&runtime);
+    assert_eq!(
+        host_c.commit_item(&runtime, &item3_c2, &lease3_c2, None),
+        Ok(true)
+    );
+
+    host_a.close(&runtime);
+    host_b.close(&runtime);
+    host_c.close(&runtime);
+
+    assert_eq!(
+        String::from_utf8(captured.written()).unwrap(),
+        THREE_HOST_FENCING
+    );
+}
+
 /// When the model's attempts end: their outcomes are not its subject.
 fn ended_at() -> SystemTime {
     point_in_time::from_rfc3339("2026-01-05T09:00:00Z").unwrap()
@@ -652,12 +1049,27 @@ fn commit(
     (index, count): (Pick, u8),
 ) -> bool {
     let attempt = &model.attempts[index.index(model.attempts.len())];
-    let records = (0..count)
-        .map(|number| PushedRecord {
-            dataset: "pages".to_owned(),
-            data: RecordData::of(&record(attempt, number)).unwrap(),
-        })
-        .collect();
+    if count > 0 {
+        let datasets = goodfetch_dataset::Datasets::declare(&[DatasetDeclaration {
+            name: "pages".to_owned(),
+            schema: None,
+            key: Vec::new(),
+        }])
+        .unwrap();
+        let records: Vec<RecordData> = (0..count)
+            .map(|number| RecordData::of(&record(attempt, number)).unwrap())
+            .collect();
+        let checked = datasets
+            .check_pushed(
+                "pages",
+                records,
+                &goodfetch_counted_work::CountedWork::default(),
+            )
+            .unwrap();
+        let _ = subject
+            .staging
+            .push(&leased.crawl_request.id, leased.lease_epoch, checked);
+    }
     let link = format!(
         "https://shop.test/link/{}-{}",
         attempt.item + 1,
@@ -683,7 +1095,7 @@ fn commit(
     let (state, masks) = (subject.state().clone(), Masks::new());
     let committing = {
         let _clock = subject.runtime.enter();
-        lease.committing(&state, &masks, records, ended_at())
+        lease.committing(&state, &masks, ended_at())
     };
     match committing {
         Err(CommitError::LeaseLost) => false,
@@ -697,10 +1109,7 @@ fn commit(
                 claim_judgement: None,
                 discovered_feeds: None,
                 warc_files: Vec::new(),
-                ending: Ending::Commit {
-                    commit,
-                    refused: Box::new(|refused| panic!("a Record was refused: {refused:?}")),
-                },
+                ending: Ending::Commit(commit),
             };
             let written = subject
                 .runtime
@@ -708,7 +1117,7 @@ fn commit(
             match written.map(|written| written.ended) {
                 Ok(Ended::Committed(committed)) => {
                     let _clock = subject.runtime.enter();
-                    lease.committed(Ok(Some(Ok(committed)))).unwrap();
+                    lease.committed(Ok(Some(committed))).unwrap();
                     true
                 }
                 Ok(Ended::LeaseLost) => false,

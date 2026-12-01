@@ -949,5 +949,11 @@ const BREAKOUT: [&str; 44] = [
     "var",
 ];
 
+mod differential;
+
+pub use differential::fuzz_stream_differential;
+#[cfg(test)]
+pub(crate) use differential::{DIFF_SELECTORS, on_the_tree};
+
 #[cfg(test)]
 mod tests;

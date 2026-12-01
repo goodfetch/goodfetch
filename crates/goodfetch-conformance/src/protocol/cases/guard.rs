@@ -14,7 +14,6 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use goodfetch_protocol::connection::DEADLINE_EXCEEDED;
-use goodfetch_protocol::journey::TaskId;
 use goodfetch_protocol::page::functions::PAGE_EVALUATE;
 use goodfetch_protocol::page::read::PAGE_READ;
 use goodfetch_protocol::page::{
@@ -27,7 +26,6 @@ use serde_json::{Value, json};
 
 use super::{Checks, Site, finish_run, new_page, poll, start_run};
 use crate::protocol::connection::{Connection, Gone};
-use crate::proving_ground::Submission;
 
 /// How long a case lets an action wait when it expects it to fail: 1 s.
 const SHORT_WAIT: u64 = 1_000;
@@ -203,17 +201,11 @@ fn act(connection: &mut Connection, page: &Value, step: Step) -> Result<Value, G
 /// after its event; none when the oracle cannot judge it, which fails the
 /// case naming why.
 fn outcome(site: &Site, task: &str, status: &str) -> Option<OracleOutcome> {
-    let id = TaskId::try_from(task.to_owned()).expect("invariant: a case names its task by ID");
     poll::try_until(
         EFFECT_WAIT,
         Duration::from_millis(100),
         || {
-            site.proving_ground
-                .judge::<Value>(&Submission {
-                    task: &id,
-                    status,
-                    records: &[],
-                })
+            site.judge::<Value>(task, status, &[])
                 .map(|answer| answer.outcome)
         },
         |outcome| *outcome == OracleOutcome::Verified,

@@ -72,14 +72,18 @@ fn with_armed_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             move |params: WaitForExchangeParams, context: CallContext| {
                 let pages = responding.clone();
                 let for_model = context.surface().acts_for_model();
+                let owner = pages.sessions.page_owners().get(&params.page_id);
                 let armed = pages.events(&params.page_id).and_then(|events| {
                     let pattern = params.url.as_ref().map(pattern_of).transpose()?;
                     let deadline = events.wait_deadline(params.timeout)?;
                     Ok(events.wait_for_response(pattern, deadline, for_model))
                 });
                 in_call((PAGE_WAIT_FOR_RESPONSE.name, context.form()), async move {
-                    let response =
-                        Box::pin(pages.waited(&params.page_id, armed?, &context)).await?;
+                    let armed = armed?;
+                    if let Some(owner) = owner {
+                        owner.interception().ensure_fetch().await?;
+                    }
+                    let response = Box::pin(pages.waited(&params.page_id, armed, &context)).await?;
                     pages
                         .judge_waited(&params.page_id, PAGE_WAIT_FOR_RESPONSE.name, &context)
                         .await?;

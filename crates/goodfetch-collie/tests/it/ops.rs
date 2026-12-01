@@ -546,9 +546,9 @@ fn free_port() -> u16 {
 /// An Attached engine that runs its Runs itself serves the ops listener
 /// `ops.attached_address` names while it runs: `/metrics` answers the ops
 /// token alone, with the engine's Counted work among it: the CDP commands
-/// it sent for a page it loaded, and the requests it paused, counted on the
-/// same connection's Counted work (a load pauses none once the relay
-/// enforces egress, the Quality register's X18).
+/// it sent for a page it loaded, and the requests its default Filter lists
+/// paused, counted on the same connection's Counted work (a clean relayed
+/// Session with Filter lists off pauses none; #1895).
 ///
 /// Covers: setting:ops.attached_address, story:3-101
 #[test]

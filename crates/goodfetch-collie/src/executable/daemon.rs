@@ -697,9 +697,17 @@ impl Machine<'_> {
     /// drops its listener first, then stops its Runs, and only then lets
     /// its runtime file and serving lock go (608-4).
     pub(super) fn stopped(&self, endpoint: &DaemonEndpoint) -> Result<(), Failure> {
+        let mut logged = false;
         for _ in 0..STOPPING.as_millis() / LOOK_AGAIN.as_millis() {
             match self.running()? {
                 Some(found) if found.target.plain_endpoint() == Some(endpoint) => {
+                    if !logged {
+                        tracing::debug!(
+                            %endpoint,
+                            "waiting for the stopping Daemon to release its serving lock"
+                        );
+                        logged = true;
+                    }
                     std::thread::sleep(LOOK_AGAIN);
                 }
                 _ => return Ok(()),

@@ -94,8 +94,10 @@ case "$part" in
     # which `cargo nextest` would reset to Cargo itself; `test-tools` picks
     # it for the target.
     nextest=(cargo nextest)
+    cell_cargo=(cargo)
     if [[ "$target" == *-linux-musl ]]; then
       nextest=(env CARGO="$root/ci/musl/cargo" cargo-nextest nextest)
+      cell_cargo=("$root/ci/musl/cargo")
     fi
     "${nextest[@]}" archive --workspace --locked --target "$target" \
       --profile ci --cargo-profile ci-test --archive-file "$archive"
@@ -107,17 +109,21 @@ case "$part" in
     cargo run --quiet --locked --bin xtask -- test-tools build --cargo-profile ci-test \
       --target "$target" --out "$GOODFETCH_TEST_TOOLS"
     if [[ "$target" == *-linux-* ]]; then
-      cargo build --locked --profile ci-test --target "$target" -p goodfetch-mcp-fixture-server
+      "${cell_cargo[@]}" build --locked --profile ci-test --target "$target" -p goodfetch-mcp-fixture-server
     fi
     cargo run --quiet --locked --bin xtask -- quarantine exclude >"$exclusions"
     cargo run --quiet --locked --bin xtask -- test-tools build --cargo-profile ci \
       --target "$target" --out "$rss_tools"
     ;;
   tools)
+    cell_cargo=(cargo)
+    if [[ "$target" == *-linux-musl ]]; then
+      cell_cargo=("$root/ci/musl/cargo")
+    fi
     cargo run --quiet --locked --bin xtask -- test-tools build --cargo-profile ci-test \
       --target "$target" --out "$GOODFETCH_TEST_TOOLS"
     if [[ "$target" == *-linux-* ]]; then
-      cargo build --locked --profile ci-test --target "$target" -p goodfetch-mcp-fixture-server
+      "${cell_cargo[@]}" build --locked --profile ci-test --target "$target" -p goodfetch-mcp-fixture-server
     fi
     cargo run --quiet --locked --bin xtask -- quarantine exclude >"$exclusions"
     ;;

@@ -1,0 +1,17 @@
+{"run_epoch":1,"run_id":"three-host","transition":"take_epoch"}
+{"expires_at":70000,"lease_epoch":1,"now":0,"run_epoch":1,"run_id":"three-host","transition":"grant","work_item":"1"}
+{"expires_at":70000,"lease_epoch":1,"now":0,"run_epoch":1,"run_id":"three-host","transition":"commit","work_item":"1"}
+{"expires_at":70000,"lease_epoch":1,"now":0,"run_epoch":1,"run_id":"three-host","transition":"grant","work_item":"2"}
+{"run_epoch":2,"run_id":"three-host","transition":"take_epoch"}
+{"expires_at":70000,"lease_epoch":2,"now":0,"run_epoch":2,"run_id":"three-host","transition":"grant","work_item":"2"}
+{"expires_at":75000,"lease_epoch":2,"now":0,"run_epoch":2,"run_id":"three-host","transition":"renew","work_item":"2"}
+{"expires_at":70000,"lease_epoch":1,"now":0,"run_epoch":2,"run_id":"three-host","transition":"grant","work_item":"3"}
+{"expires_at":70000,"lease_epoch":1,"now":0,"reason":"run_epoch","run_epoch":1,"run_id":"three-host","transition":"refuse_commit","work_item":"2"}
+{"expires_at":75000,"lease_epoch":2,"now":0,"run_epoch":2,"run_id":"three-host","transition":"commit","work_item":"2"}
+{"run_epoch":3,"run_id":"three-host","transition":"take_epoch"}
+{"expires_at":70000,"lease_epoch":1,"now":0,"reason":"run_epoch","run_epoch":2,"run_id":"three-host","transition":"refuse_commit","work_item":"3"}
+{"expires_at":70000,"lease_epoch":2,"now":0,"run_epoch":3,"run_id":"three-host","transition":"grant","work_item":"3"}
+{"expires_at":70000,"lease_epoch":2,"now":71000,"run_epoch":3,"run_id":"three-host","transition":"expire","work_item":"3"}
+{"expires_at":70000,"lease_epoch":2,"now":71000,"reason":"lease_lost","run_epoch":3,"run_id":"three-host","transition":"refuse_commit","work_item":"3"}
+{"expires_at":141000,"lease_epoch":3,"now":71000,"run_epoch":3,"run_id":"three-host","transition":"grant","work_item":"3"}
+{"expires_at":141000,"lease_epoch":3,"now":71000,"run_epoch":3,"run_id":"three-host","transition":"commit","work_item":"3"}

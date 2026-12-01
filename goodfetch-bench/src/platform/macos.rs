@@ -145,6 +145,8 @@ mod native {
                 .unwrap_or_else(|| "Apple Silicon".to_owned());
             let physical_memory_bytes = sysctl_copy::<u64>(c"hw.memsize");
 
+            // Platform-specific `HostController` trait shape mirrors `platform/windows.rs` (ADR 0025).
+            // jscpd:ignore-start
             Ok(HostIdentity::from_parts(
                 HostSystemMetadata {
                     hardware,
@@ -175,6 +177,7 @@ mod native {
             }
             Ok(())
         }
+        // jscpd:ignore-end
 
         fn run_workload(&self, spec: &CommandSpec) -> Result<WorkloadRun, HostError> {
             self.prepare_page_cache(&spec.program, spec.page_cache)?;
@@ -605,6 +608,8 @@ mod native {
         out
     }
 
+    // `goodfetch-bench` is a standalone metrology harness independent of `goodfetch-engine` (ADRs 0025 and 0087).
+    // jscpd:ignore-start
     fn direct_children(pid: c_int) -> Vec<u32> {
         let mut pids = vec![0 as libc::pid_t; 256];
         loop {
@@ -626,6 +631,7 @@ mod native {
             pids.resize(pids.len() * 2, 0);
         }
     }
+    // jscpd:ignore-end
 
     fn sysctl_copy<T: Copy + Default>(name: &CStr) -> Option<T> {
         let mut value = T::default();

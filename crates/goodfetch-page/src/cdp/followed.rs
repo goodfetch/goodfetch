@@ -67,6 +67,8 @@ pub(crate) enum FollowedEvent {
         loader: String,
         name: String,
     },
+    /// The page started a download (`Page.downloadWillBegin`, ADR 0143).
+    DownloadWillBegin,
 }
 
 impl FollowedEvent {
@@ -97,6 +99,8 @@ impl FollowedEvent {
     fn of_document(event: &RawEvent) -> Option<Self> {
         if let Some(navigated) = event.read::<page::FrameNavigatedEvent>() {
             Some(Self::FrameNavigated(FrameNavigated::of(navigated)))
+        } else if event.read::<page::DownloadWillBeginEvent>().is_some() {
+            Some(Self::DownloadWillBegin)
         } else if let Some(within) = event.read::<page::NavigatedWithinDocumentEvent>() {
             Some(Self::NavigatedWithinDocument {
                 frame: within.frame_id,
@@ -423,6 +427,30 @@ impl CdpPage {
     ) -> Result<(), NotTaken> {
         self.page
             .command_on(session, &runtime::EnableParams {})
+            .await
+            .map(drop)
+            .map_err(NotTaken)
+    }
+
+    /// Disables `Runtime` on the page at release so a reused page reads as
+    /// one where `Runtime` was never enabled (ADR 0143; #2182).
+    ///
+    /// # Errors
+    ///
+    /// When the page cannot take `Runtime.disable`.
+    pub(crate) async fn stop_console(&self) -> Result<(), NotTaken> {
+        self.taken(&runtime::DisableParams {}).await.map(drop)
+    }
+
+    /// Disables `Runtime` on the out-of-process frame on `session` at release
+    /// (ADR 0143; #2182).
+    ///
+    /// # Errors
+    ///
+    /// When the frame cannot take `Runtime.disable`.
+    pub(crate) async fn stop_frame_console(&self, session: &TargetSession) -> Result<(), NotTaken> {
+        self.page
+            .command_on(session, &runtime::DisableParams {})
             .await
             .map(drop)
             .map_err(NotTaken)

@@ -1429,3 +1429,20 @@ fn response_body_of_a_page_no_engine_holds_fails_with_closed() {
         (Some(3), json!("closed"), json!("response.body"))
     );
 }
+
+/// Starts a `page.evaluate` call that logs `"in flight"` and never settles,
+/// returning its request ID once the `page.console` event confirms it is
+/// running.
+pub(crate) fn call_in_flight(exchange: &mut Exchange, page: &str) -> i64 {
+    const IN_FLIGHT: &str = "in flight";
+    const NEVER_SETTLES: &str = "() => { console.log('in flight'); return new Promise(() => {}); }";
+
+    let id = exchange.request(
+        "page.evaluate",
+        &json!({ "page_id": page, "function": NEVER_SETTLES }),
+    );
+    exchange.until("page.console", |data| {
+        data["page_id"] == json!(page) && data["text"] == json!(IN_FLIGHT)
+    });
+    id
+}

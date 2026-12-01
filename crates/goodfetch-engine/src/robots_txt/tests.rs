@@ -603,6 +603,89 @@ proptest! {
 
         prop_assert_eq!(allows(group(&file, "*").rules(), &format!("{longer}{tail}")), longer_allows);
     }
+
+    /// `MR-4`: RFC 9309 `robots.txt` monotonicity — adding any `Disallow`
+    /// rule to a group never expands the set of allowed paths, and `/robots.txt`
+    /// remains always allowed (#4229).
+    #[test]
+    fn mr4_adding_disallow_rule_never_expands_allowed_paths(
+        existing in prop::collection::vec((any::<bool>(), pattern()), 0..8),
+        extra in pattern(),
+        targets in prop::collection::vec(path(), 1..8),
+    ) {
+        let mut base_doc = String::from("User-agent: *\n");
+        for (is_allow, pat) in &existing {
+            let kind = if *is_allow { "Allow" } else { "Disallow" };
+            let _ = writeln!(base_doc, "{kind}: {pat}");
+        }
+        let extended_doc = format!("{base_doc}Disallow: {extra}\n");
+
+        let base_file = parse(base_doc.as_bytes());
+        let extended_file = parse(extended_doc.as_bytes());
+        let base_rules = group(&base_file, "*").rules();
+        let extended_rules = group(&extended_file, "*").rules();
+
+        for target in &targets {
+            let allowed_before = allows(base_rules, target);
+            let allowed_after = allows(extended_rules, target);
+            prop_assert!(
+                !allowed_after || allowed_before,
+                "adding `Disallow: {}` unexpectedly allowed `{}` (doc:\n{})",
+                extra,
+                target,
+                extended_doc
+            );
+        }
+        prop_assert!(allows(extended_rules, "/robots.txt"));
+    }
+
+    /// `MR-4`: RFC 9309 `robots.txt` monotonicity — adding any `Allow` rule to
+    /// a group never shrinks the set of allowed paths (#4229).
+    #[test]
+    fn mr4_adding_allow_rule_never_shrinks_allowed_paths(
+        existing in prop::collection::vec((any::<bool>(), pattern()), 0..8),
+        extra in pattern(),
+        targets in prop::collection::vec(path(), 1..8),
+    ) {
+        let mut base_doc = String::from("User-agent: *\n");
+        for (is_allow, pat) in &existing {
+            let kind = if *is_allow { "Allow" } else { "Disallow" };
+            let _ = writeln!(base_doc, "{kind}: {pat}");
+        }
+        let extended_doc = format!("{base_doc}Allow: {extra}\n");
+
+        let base_file = parse(base_doc.as_bytes());
+        let extended_file = parse(extended_doc.as_bytes());
+        let base_rules = group(&base_file, "*").rules();
+        let extended_rules = group(&extended_file, "*").rules();
+
+        for target in &targets {
+            let allowed_before = allows(base_rules, target);
+            let allowed_after = allows(extended_rules, target);
+            prop_assert!(
+                !allowed_before || allowed_after,
+                "adding `Allow: {}` unexpectedly disallowed `{}` (doc:\n{})",
+                extra,
+                target,
+                extended_doc
+            );
+        }
+    }
+}
+
+/// Non-vacuity proof for `MR-4`: adding a `Disallow` flips an allowed path to
+/// disallowed, and adding a more specific `Allow` flips a disallowed path back
+/// to allowed (#4229).
+#[test]
+fn mr4_robots_txt_monotonicity_is_non_vacuous() {
+    let empty = parse(b"User-agent: *\n");
+    let restricted = parse(b"User-agent: *\nDisallow: /private/\n");
+    let relaxed = parse(b"User-agent: *\nDisallow: /private/\nAllow: /private/public\n");
+
+    assert!(allows(group(&empty, "*").rules(), "/private/public"));
+    assert!(!allows(group(&restricted, "*").rules(), "/private/public"));
+    assert!(allows(group(&relaxed, "*").rules(), "/private/public"));
+    assert!(!allows(group(&relaxed, "*").rules(), "/private/secret"));
 }
 
 mod robots_txt_parser {

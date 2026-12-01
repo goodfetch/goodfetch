@@ -14,6 +14,8 @@
 
 mod browser_host;
 mod case_log;
+mod cdp_conformance;
+mod cdp_conformance_browser;
 mod client_case;
 mod gate;
 mod harness_failures;

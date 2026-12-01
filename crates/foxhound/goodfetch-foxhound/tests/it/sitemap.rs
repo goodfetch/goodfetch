@@ -93,7 +93,7 @@ fn crawl_sitemap(proving_ground: &ProvingGround, seed: &Value, more: &Value) -> 
                 request["label"].as_str().unwrap().to_owned(),
                 request["url"].as_str().unwrap().to_owned(),
             ));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let seeds = engine.call(
@@ -767,7 +767,7 @@ fn a_sitemap_seed_added_to_a_running_crawl_is_committed_at_once_and_read() {
                 );
                 answers.push(reply.get("result").unwrap_or(&reply).clone());
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -827,7 +827,7 @@ fn a_sitemap_seed_staged_by_a_failed_attempt_is_discarded_and_its_retry_commits_
                 request["url"].as_str().unwrap().to_owned(),
             ));
             if request["url"] != url(ADDING) {
-                return json!({ "result": { "records": [] } });
+                return json!({ "result": {} });
             }
             let reply = inside.call(
                 "run.add_seed",
@@ -844,7 +844,7 @@ fn a_sitemap_seed_staged_by_a_failed_attempt_is_discarded_and_its_retry_commits_
             if handle["attempt"] == 1 {
                 json!({ "error": { "code": -32003, "message": "try again", "data": { "code": "retry_requested", "retryable": true } } })
             } else {
-                json!({ "result": { "records": [] } })
+                json!({ "result": {} })
             }
         },
     );

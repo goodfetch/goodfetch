@@ -12,7 +12,7 @@
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::columns::{Cell, Kind};
+use super::columns::{Cell, Columns, Kind};
 
 /// The most records one block holds.
 const BLOCK: u64 = 1024;
@@ -28,23 +28,22 @@ pub(super) struct Avro {
 }
 
 impl Avro {
-    pub(super) fn new(dataset: &str, names: &[String], kinds: &[Kind]) -> Self {
+    pub(super) fn new(dataset: &str, columns: &Columns) -> Self {
         let mut taken = Vec::new();
-        let fields: Vec<Value> = names
-            .iter()
-            .zip(kinds)
-            .map(|(name, kind)| {
-                let avro = unique(&avro_name(name), &mut taken);
-                let mut field = Map::new();
-                field.insert("name".to_owned(), Value::from(avro.clone()));
-                field.insert("type".to_owned(), json!(["null", type_of(*kind)]));
-                field.insert("default".to_owned(), Value::Null);
-                if avro != *name {
-                    field.insert("doc".to_owned(), Value::from(name.clone()));
-                }
-                Value::Object(field)
-            })
-            .collect();
+        let mut fields = Vec::with_capacity(columns.schema().len());
+        let mut kinds = Vec::with_capacity(columns.schema().len());
+        for (name, kind) in columns.schema() {
+            let avro = unique(&avro_name(name), &mut taken);
+            let mut field = Map::new();
+            field.insert("name".to_owned(), Value::from(avro.clone()));
+            field.insert("type".to_owned(), json!(["null", type_of(kind)]));
+            field.insert("default".to_owned(), Value::Null);
+            if avro != name {
+                field.insert("doc".to_owned(), Value::from(name.to_owned()));
+            }
+            fields.push(Value::Object(field));
+            kinds.push(kind);
+        }
         let schema = json!({
             "type": "record",
             "name": avro_name(dataset),
@@ -63,7 +62,7 @@ impl Avro {
         long(0, &mut header);
         header.extend_from_slice(&sync);
         Self {
-            kinds: kinds.to_vec(),
+            kinds,
             sync,
             header,
             block: Vec::new(),

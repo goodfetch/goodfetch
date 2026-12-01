@@ -1,5 +1,6 @@
 //! Page lending (`page.lend()`, ADRs 0017, 0059, 0060, 0067, 0089 and 0140;
-//! ticket #749) against the in-process engine's scripted browser:
+//! ticket #749) against the in-process engine backed by [`CertifiedFakeCdp`]
+//! over loopback WebSocket:
 //! - WebSocket endpoint binds loopback port 0, checks `Host`, `Origin`, and
 //!   per-attach Bearer token;
 //! - scopes `Target.getBrowserContexts`, `Target.getTargets`, and
@@ -22,10 +23,6 @@
     reason = "ADR 0060: integration test connects a WebSocket client over TcpStream to the loopback lending listener"
 )]
 #![expect(
-    clippy::disallowed_methods,
-    reason = "the engine runs on the paused Clock, the Clock's test version (ADR 0059; TESTING.md, Time)"
-)]
-#![expect(
     clippy::doc_markdown,
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
@@ -39,20 +36,18 @@
 )]
 
 use std::path::Path;
-use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use goodfetch_engine::Dependencies;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::metrics::Metrics;
-use goodfetch_engine::sync::AsyncMutex as Mutex;
 use goodfetch_engine::transport::{
     self, ConnectionReader, ConnectionWriter, InMemoryDialer, Network,
 };
-use goodfetch_page::{Launcher, ScriptedBrowsers};
+use goodfetch_page::Launcher;
 use goodfetch_protocol::home::AUDIT_LOG;
-use goodfetch_test_support::runtime;
+use goodfetch_test_support::CertifiedFakeCdp;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -61,111 +56,17 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 
-use crate::session_counts::session::{Page, RUN, Wire, answered, dependencies, engine};
+use crate::session_counts::session::{RUN, dependencies, engine};
 
-type SeenCommands = Arc<Mutex<Vec<(String, Option<String>, Value)>>>;
+fn live_runtime() -> tokio::runtime::Runtime {
+    goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: runtime starts")
+}
 
-async fn scripted_browser(
-    mut browsers: ScriptedBrowsers,
-    product: &'static str,
-    seen: SeenCommands,
-) {
-    let Some(pipe) = browsers.next().await else {
-        return;
-    };
-    let mut wire = Wire::pipe(pipe);
-    let mut page = Page::blank();
-    let mut targets: Vec<Value> = Vec::new();
-    let mut next_created = 1u32;
-
-    while let Some(text) = wire.next().await {
-        let command: Value = serde_json::from_str(&text).expect("a command is JSON");
-        let method = command["method"].as_str().expect("it names its method");
-        let session = command
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let params = command.get("params").cloned().unwrap_or_else(|| json!({}));
-        seen.lock()
-            .await
-            .push((method.to_owned(), session.clone(), params.clone()));
-
-        let mut answer = if method == "Browser.getVersion" {
-            json!({
-                "result": {
-                    "protocolVersion": "1.3",
-                    "product": product,
-                    "revision": "0",
-                    "userAgent": product,
-                    "jsVersion": "0",
-                }
-            })
-        } else if method == "Target.createTarget" {
-            let ctx = params
-                .get("browserContextId")
-                .and_then(Value::as_str)
-                .unwrap_or("ctx-1")
-                .to_owned();
-            let tid = format!("target-{next_created}");
-            next_created += 1;
-            targets.push(json!({
-                "targetId": tid,
-                "type": "page",
-                "title": "Blank",
-                "url": params.get("url").and_then(Value::as_str).unwrap_or("about:blank"),
-                "attached": false,
-                "canAccessOpener": false,
-                "browserContextId": ctx,
-            }));
-            json!({ "result": { "targetId": tid } })
-        } else if method == "Target.getTargets" {
-            json!({ "result": { "targetInfos": targets } })
-        } else if method == "Target.getTargetInfo" {
-            let tid = params
-                .get("targetId")
-                .and_then(Value::as_str)
-                .unwrap_or("target-1");
-            let info = targets
-                .iter()
-                .find(|t| t["targetId"].as_str() == Some(tid))
-                .cloned()
-                .unwrap_or_else(
-                    || json!({ "targetId": tid, "type": "page", "url": "about:blank" }),
-                );
-            json!({ "result": { "targetInfo": info } })
-        } else if method == "Target.attachToTarget" {
-            let tid = params
-                .get("targetId")
-                .and_then(Value::as_str)
-                .unwrap_or("target-1");
-            let sid = format!("sid-{tid}-{next_created}");
-            next_created += 1;
-            json!({ "result": { "sessionId": sid } })
-        } else if method == "Target.detachFromTarget" || method == "Target.closeTarget" {
-            if method == "Target.closeTarget"
-                && let Some(tid) = params.get("targetId").and_then(Value::as_str)
-            {
-                targets.retain(|t| t["targetId"].as_str() != Some(tid));
-            }
-            json!({ "result": { "success": true } })
-        } else if method == "Storage.getCookies" {
-            json!({ "result": { "cookies": [{ "name": "sid", "value": "ok", "domain": "example.test" }] } })
-        } else if method == "Runtime.enable" || method == "Runtime.disable" {
-            json!({ "result": {} })
-        } else {
-            match answered(method, &command["params"], &mut page) {
-                Ok((result, _)) => json!({ "result": result }),
-                Err(error) => json!({ "error": error }),
-            }
-        };
-        answer["id"] = command["id"].clone();
-        if let Some(session) = command.get("sessionId") {
-            answer["sessionId"] = session.clone();
-        }
-        if !wire.send(answer.to_string()).await || method == "Browser.close" {
-            return;
-        }
-    }
+fn headful_run_settings() -> Value {
+    json!({ "browser": { "headless": false } })
 }
 
 struct RpcClient {
@@ -310,11 +211,13 @@ fn read_audit_kinds(home: &Path) -> Vec<String> {
     }
     let conn = Connection::open(path).unwrap();
     let mut stmt = conn
-        .prepare("SELECT kind FROM audit_entries ORDER BY seq")
+        .prepare_cached("SELECT entry FROM entries ORDER BY sequence")
         .unwrap();
     stmt.query_map([], |row| row.get::<_, String>(0))
         .unwrap()
-        .map(Result::unwrap)
+        .filter_map(Result::ok)
+        .filter_map(|text| serde_json::from_str::<Value>(&text).ok())
+        .filter_map(|entry| entry["kind"].as_str().map(str::to_owned))
         .collect()
 }
 
@@ -325,16 +228,21 @@ fn read_audit_kinds(home: &Path) -> Vec<String> {
 #[test]
 fn page_lend_scopes_targets_validates_handshake_and_restores_state() {
     let home = tempfile::tempdir().unwrap();
-    let (launcher, browsers) = Launcher::scripted(None);
-    let eng = engine(Metrics::none(), launcher);
-    let seen: SeenCommands = Arc::new(Mutex::new(Vec::new()));
-    let browser_seen = Arc::clone(&seen);
+    let fake = CertifiedFakeCdp::new()
+        .start_ws()
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
 
-    runtime().block_on(async {
+    live_runtime().block_on(async {
         let (network, dialer) = transport::in_memory();
         let driver = async {
             let mut rpc = RpcClient::connect(&dialer).await;
-            let started = rpc.call("run.start", json!({ "run_id": RUN })).await;
+            let started = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
             assert!(
                 started.get("result").is_some(),
                 "run.start failed: {started}"
@@ -563,9 +471,21 @@ fn page_lend_scopes_targets_validates_handshake_and_restores_state() {
             assert!(close_resp.get("result").is_some());
             drop(ws);
 
-            // Yield so cleanup finishes Runtime.disable + Target.closeTarget + Session Open.
-            for _ in 0..20 {
-                tokio::task::yield_now().await;
+            // Wait briefly for cleanup to finish Runtime.disable + Target.closeTarget + Session Open.
+            for _ in 0..200 {
+                let log = fake.received();
+                let disabled = log.iter().any(|cmd| {
+                    cmd.method == "Runtime.disable"
+                        && cmd.session_id.as_deref() == Some(client_sid.as_str())
+                });
+                let closed = log.iter().any(|cmd| {
+                    cmd.method == "Target.closeTarget"
+                        && cmd.params["targetId"] == json!(created_tid)
+                });
+                if disabled && closed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
 
             // Reconnect with the revoked token must fail.
@@ -577,33 +497,33 @@ fn page_lend_scopes_targets_validates_handshake_and_restores_state() {
             // Verify browser saw Runtime.enable, Runtime.disable, Target.closeTarget(created_tid),
             // and NEVER saw Browser.close, Browser.setDownloadBehavior, or Extensions.loadUnpacked.
             {
-                let log = seen.lock().await;
+                let log = fake.received();
                 assert!(
-                    log.iter().any(|(m, s, _)| m == "Runtime.enable"
-                        && s.as_deref() == Some(client_sid.as_str())),
+                    log.iter().any(|cmd| cmd.method == "Runtime.enable"
+                        && cmd.session_id.as_deref() == Some(client_sid.as_str())),
                     "Runtime.enable must reach the browser while attached"
                 );
                 assert!(
-                    log.iter().any(|(m, s, _)| m == "Runtime.disable"
-                        && s.as_deref() == Some(client_sid.as_str())),
+                    log.iter().any(|cmd| cmd.method == "Runtime.disable"
+                        && cmd.session_id.as_deref() == Some(client_sid.as_str())),
                     "Runtime.disable must run when the attach ends (#913)"
                 );
                 assert!(
-                    log.iter().any(|(m, _, p)| m == "Target.closeTarget"
-                        && p["targetId"] == json!(created_tid)),
+                    log.iter().any(|cmd| cmd.method == "Target.closeTarget"
+                        && cmd.params["targetId"] == json!(created_tid)),
                     "library-created target must be closed when attach ends"
                 );
                 assert!(
                     !log.iter()
-                        .any(|(m, _, p)| m == "Target.closeTarget"
-                            && p["targetId"] == json!(lent_tid)),
+                        .any(|cmd| cmd.method == "Target.closeTarget"
+                            && cmd.params["targetId"] == json!(lent_tid)),
                     "lent page itself must NOT be closed when attach ends"
                 );
                 assert!(
-                    !log.iter().any(|(m, _, _)| {
-                        m == "Browser.close"
-                            || m == "Browser.setDownloadBehavior"
-                            || m == "Extensions.loadUnpacked"
+                    !log.iter().any(|cmd| {
+                        cmd.method == "Browser.close"
+                            || cmd.method == "Browser.setDownloadBehavior"
+                            || cmd.method == "Extensions.loadUnpacked"
                     }),
                     "refused/noop/Browser.close commands must never reach the browser"
                 );
@@ -624,15 +544,18 @@ fn page_lend_scopes_targets_validates_handshake_and_restores_state() {
                 .await;
             assert!(closed_ep2.get("result").is_some());
 
-            // Audit log recorded `lent_page_attached` and refused handshakes (`endpoint_refused`).
+            // Audit log recorded `lent_page_attached` and refused handshakes
+            // (`endpoint_authentication_failed`).
             let audit_kinds = read_audit_kinds(home.path());
             assert!(
                 audit_kinds.iter().any(|k| k == "lent_page_attached"),
                 "Audit log must record lent_page_attached: {audit_kinds:?}"
             );
             assert!(
-                audit_kinds.iter().any(|k| k == "endpoint_refused"),
-                "Audit log must record endpoint_refused for bad lending handshakes (D34): {audit_kinds:?}"
+                audit_kinds
+                    .iter()
+                    .any(|k| k == "endpoint_authentication_failed"),
+                "Audit log must record endpoint_authentication_failed for bad lending handshakes (D34): {audit_kinds:?}"
             );
 
             // Close Effect and finish Run cleanly.
@@ -646,16 +569,13 @@ fn page_lend_scopes_targets_validates_handshake_and_restores_state() {
             rpc.close().await;
         };
         let deps = Dependencies {
-            clock: Clock::paused(SystemTime::UNIX_EPOCH),
+            clock: Clock::system(),
             ..dependencies(home.path())
         };
-        let (ended, (), ()) = tokio::join!(
-            eng.run_attached(Network::InMemory(network), deps),
-            driver,
-            scripted_browser(browsers, "HeadlessChrome/131.0.6778.85", browser_seen),
-        );
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
         assert!(ended.is_ok(), "engine ended with error: {ended:?}");
     });
+    fake.shutdown();
 }
 
 /// Covers: story:5-104
@@ -663,16 +583,22 @@ fn page_lend_scopes_targets_validates_handshake_and_restores_state() {
 fn page_lend_on_firefox_raises_capability_unavailable() {
     for product in ["Firefox/130.0", "WebKit/619.1"] {
         let home = tempfile::tempdir().unwrap();
-        let (launcher, browsers) = Launcher::scripted(None);
-        let eng = engine(Metrics::none(), launcher);
-        let seen: SeenCommands = Arc::new(Mutex::new(Vec::new()));
-        let browser_seen = Arc::clone(&seen);
+        let fake = CertifiedFakeCdp::new()
+            .with_product(product)
+            .start_ws()
+            .expect("CertifiedFakeCdp WebSocket starts");
+        let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
 
-        runtime().block_on(async {
+        live_runtime().block_on(async {
             let (network, dialer) = transport::in_memory();
             let driver = async {
                 let mut rpc = RpcClient::connect(&dialer).await;
-                let started = rpc.call("run.start", json!({ "run_id": RUN })).await;
+                let started = rpc
+                    .call(
+                        "run.start",
+                        json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                    )
+                    .await;
                 assert!(started.get("result").is_some());
                 let p1 = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
                 let page1_id = p1["result"]["page_id"].as_str().unwrap().to_owned();
@@ -688,16 +614,14 @@ fn page_lend_on_firefox_raises_capability_unavailable() {
                 rpc.close().await;
             };
             let deps = Dependencies {
-                clock: Clock::paused(SystemTime::UNIX_EPOCH),
+                clock: Clock::system(),
                 ..dependencies(home.path())
             };
-            let (ended, (), ()) = tokio::join!(
-                eng.run_attached(Network::InMemory(network), deps),
-                driver,
-                scripted_browser(browsers, product, browser_seen),
-            );
+            let (ended, ()) =
+                tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
             assert!(ended.is_ok(), "engine ended with error: {ended:?}");
         });
+        fake.shutdown();
     }
 }
 
@@ -705,15 +629,21 @@ fn page_lend_on_firefox_raises_capability_unavailable() {
 #[test]
 fn lend_effect_window_marks_pre_and_mid_lend_effects_uncertain() {
     let home = tempfile::tempdir().unwrap();
-    let (launcher, browsers) = Launcher::scripted(None);
-    let eng = engine(Metrics::none(), launcher);
-    let seen: SeenCommands = Arc::new(Mutex::new(Vec::new()));
+    let fake = CertifiedFakeCdp::new()
+        .start_ws()
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
 
-    runtime().block_on(async {
+    live_runtime().block_on(async {
         let (network, dialer) = transport::in_memory();
         let driver = async {
             let mut rpc = RpcClient::connect(&dialer).await;
-            let started = rpc.call("run.start", json!({ "run_id": RUN })).await;
+            let started = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
             assert!(started.get("result").is_some(), "run.start: {started}");
             let p1 = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
             let page1_id = p1["result"]["page_id"].as_str().unwrap().to_owned();
@@ -747,22 +677,20 @@ fn lend_effect_window_marks_pre_and_mid_lend_effects_uncertain() {
             rpc.close().await;
         };
         let deps = Dependencies {
-            clock: Clock::paused(SystemTime::UNIX_EPOCH),
+            clock: Clock::system(),
             ..dependencies(home.path())
         };
-        let (ended, (), ()) = tokio::join!(
-            eng.run_attached(Network::InMemory(network), deps),
-            driver,
-            scripted_browser(browsers, "HeadlessChrome/131.0.6778.85", seen),
-        );
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
         assert!(ended.is_ok(), "engine ended with error: {ended:?}");
     });
+    fake.shutdown();
 
     // Resume the Run and re-declare both keys -> both must raise effect_uncertain.
-    let (launcher2, browsers2) = Launcher::scripted(None);
-    let eng2 = engine(Metrics::none(), launcher2);
-    let seen2: SeenCommands = Arc::new(Mutex::new(Vec::new()));
-    runtime().block_on(async {
+    let fake2 = CertifiedFakeCdp::new()
+        .start_ws()
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let eng2 = engine(Metrics::none(), Launcher::cdp_endpoint(fake2.url(), None));
+    live_runtime().block_on(async {
         let (network, dialer) = transport::in_memory();
         let driver = async {
             let mut rpc = RpcClient::connect(&dialer).await;
@@ -783,14 +711,11 @@ fn lend_effect_window_marks_pre_and_mid_lend_effects_uncertain() {
             rpc.close().await;
         };
         let deps = Dependencies {
-            clock: Clock::paused(SystemTime::UNIX_EPOCH),
+            clock: Clock::system(),
             ..dependencies(home.path())
         };
-        let (ended, (), ()) = tokio::join!(
-            eng2.run_attached(Network::InMemory(network), deps),
-            driver,
-            scripted_browser(browsers2, "HeadlessChrome/131.0.6778.85", seen2),
-        );
+        let (ended, ()) = tokio::join!(eng2.run_attached(Network::InMemory(network), deps), driver);
         assert!(ended.is_ok(), "engine2 ended with error: {ended:?}");
     });
+    fake2.shutdown();
 }

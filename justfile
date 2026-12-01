@@ -899,6 +899,26 @@ test suite *packages:
     done
     skips=$(ci/nextest-skips.sh "$exclusions")
     while IFS= read -r argument; do [[ -z "$argument" ]] || skip_nextest+=("$argument"); done <<< "$skips"
+    # Bound pytest-xdist workers to the host/gate budget (`ci/gate-host.sh`
+    # exports `NEXTEST_TEST_THREADS`; `GOODFETCH_PYTEST_WORKERS` overrides or
+    # disables xdist with `0`). Capped at 8 so parallel engine/browser
+    # subprocesses stay within the gate's memory and CPU slice.
+    pytest_workers=()
+    if [[ -n "${GOODFETCH_PYTEST_WORKERS:-}" ]]; then
+      pytest_workers=(-n "$GOODFETCH_PYTEST_WORKERS" --dist=loadgroup)
+    else
+      pw="${NEXTEST_TEST_THREADS:-}"
+      if [[ "$pw" =~ ^[0-9]+$ ]]; then
+        pw=$((10#$pw))
+      else
+        pw=0
+      fi
+      if (( pw < 1 )); then
+        if [[ -n "${CI:-}" ]]; then pw=8; else pw=4; fi
+      fi
+      (( pw > 8 )) && pw=8
+      pytest_workers=(-n "$pw" --dist=loadgroup)
+    fi
     # A selection may hold no test of a suite yet (NEXTEST_NO_TESTS=pass);
     # every test it holds still runs.
     case "{{ suite }}" in
@@ -928,7 +948,7 @@ test suite *packages:
         fi
         # pytest exits 5 when it collects no test, as before any Python test exists.
         if $python; then
-          uv run pytest --timeout=15 "${pytest_order[@]}" --ignore-glob='*/tests/integration/*' --ignore-glob='*/tests/journeys/*' ${pytest[@]+"${pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} || [[ $? -eq 5 ]]
+          uv run pytest "${pytest_workers[@]}" --timeout=15 "${pytest_order[@]}" --ignore-glob='*/tests/integration/*' --ignore-glob='*/tests/journeys/*' ${pytest[@]+"${pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} || [[ $? -eq 5 ]]
         fi
         ;;
       pre-merge|t2|release)
@@ -1092,7 +1112,7 @@ test suite *packages:
             || runner_failed Playwright $?
         fi
         if $python; then
-          uv run pytest "${pytest_order[@]}" ${pytest[@]+"${pytest[@]}"} ${select_pytest[@]+"${select_pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} \
+          uv run pytest "${pytest_workers[@]}" "${pytest_order[@]}" ${pytest[@]+"${pytest[@]}"} ${select_pytest[@]+"${select_pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} \
             || { code=$?; [[ $code -eq 5 ]] || runner_failed pytest "$code"; }
         fi
         if [[ -f "target/docs-samples/manifest.json" ]] && ! printf '%s\n' "${failed_runners[@]-}" | grep -qxE 'doctests|Vitest'; then

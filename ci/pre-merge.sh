@@ -802,7 +802,7 @@ maybe_run_pre_merge() {
     read -ra members <<<"$members_raw"
   fi
   for member in ${members[@]+"${members[@]}"}; do
-    if [[ $member != */* && $member != :* ]]; then
+    if [[ $member != */* && $member != :* && ! -f "$member/package.json" && ! -f "$member/pyproject.toml" && ! -f "$member" ]]; then
       rust_crates+=("$member")
     fi
   done

@@ -2793,3 +2793,69 @@ fn smoke_journeys_ratchet_does_not_inherit_stale_t2_suite_known_failures() {
         run.stderr
     );
 }
+
+#[test]
+fn t2_chunked_suite_excludes_top_level_non_rust_packages_from_rust_chunks() {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write("website/package.json", b"{}\n");
+    workspace.write("bench/package.json", b"{}\n");
+    workspace.write("pypkg/pyproject.toml", b"[project]\n");
+    workspace.write("README.md", b"# readme\n");
+
+    let stand_in = stand_in_just(&workspace);
+    let members = "crate-a crate-b crate-c website bench pypkg README.md sdks/typescript/collie";
+    let part_plan = plan(
+        &workspace,
+        "earlier",
+        "planned",
+        members,
+        "-",
+        &[("t2-suite", "part", members, "members to rerun")],
+    );
+    std::fs::write(stand_in.join("plan"), part_plan).unwrap();
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_T2_CHUNK_SIZE", "2"),
+        ],
+    );
+    assert_eq!(
+        run.code,
+        Some(0),
+        "stdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+
+    let rust_chunk_calls: Vec<&String> = run
+        .calls
+        .iter()
+        .filter(|c| c.starts_with("test t2 ") && !c.contains("--non-rust-only"))
+        .collect();
+    assert_eq!(
+        rust_chunk_calls,
+        vec![
+            &"test t2 crate-a crate-b".to_owned(),
+            &"test t2 crate-c".to_owned(),
+        ],
+        "top-level non-Rust packages (website, bench, pypkg) must not enter Rust chunks: {:?}",
+        run.calls
+    );
+
+    let non_rust_calls: Vec<&String> = run
+        .calls
+        .iter()
+        .filter(|c| c.as_str() == "test t2 --shuffled-all --non-rust-only")
+        .collect();
+    assert_eq!(
+        non_rust_calls.len(),
+        1,
+        "non-Rust suites (including Playwright docs-site) must run exactly once: {:?}",
+        run.calls
+    );
+}

@@ -4,7 +4,7 @@
 // refused token and protocol version errors, S2 fail-closed webhook trigger
 // verification + idempotent re-subscribe + single-fire dedup, and `n8n-scanner`.
 import { execFileSync } from "node:child_process";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac, generateKeyPairSync, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,6 +14,7 @@ import {
   GoodfetchCollieTrigger,
   mapCatalogErrorToN8n,
   readCollieErrorMetadata,
+  verifyStandardWebhookSignature,
 } from "@goodfetch/n8n-nodes-collie";
 import {
   NodeOperationError,
@@ -457,6 +458,113 @@ describe("@goodfetch/n8n-nodes-collie", () => {
         n8n: { strict: true, n8nNodesApiVersion: 1 },
       });
       expect(badIssues.length).toBeGreaterThan(0);
+    },
+  );
+
+  test(
+    "verifyStandardWebhookSignature enforces webhook-id, integer timestamp, secret prefix, canonical base64, and v2a Ed25519 parity",
+    { tags: ["story:11-249"] },
+    async () => {
+      const secretRaw = Buffer.from("0123456789abcdef0123456789abcdef").toString("base64");
+      const secret = `whsec_${secretRaw}`;
+      const body = '{"type":"notification.run_finished"}';
+      const now = 1_767_603_600;
+      const validSig = signStandardWebhookV1(secret, "evt_1", now, body);
+
+      // Valid v1 passes.
+      expect(
+        await verifyStandardWebhookSignature({
+          rawBody: body,
+          headers: {
+            "webhook-id": "evt_1",
+            "webhook-timestamp": String(now),
+            "webhook-signature": validSig,
+          },
+          secret,
+          nowSeconds: now,
+        }),
+      ).toBe(true);
+
+      // Empty or dotted webhook-id is rejected.
+      expect(
+        await verifyStandardWebhookSignature({
+          rawBody: body,
+          headers: {
+            "webhook-id": "evt.1",
+            "webhook-timestamp": String(now),
+            "webhook-signature": signStandardWebhookV1(secret, "evt.1", now, body),
+          },
+          secret,
+          nowSeconds: now,
+        }),
+      ).toBe(false);
+
+      // Non-integer timestamps (scientific notation, whitespace, decimals) are rejected.
+      for (const badTs of ["1.7676036e9", ` ${now}`, `${now}.0`]) {
+        const key = Buffer.from(secretRaw, "base64");
+        const sig = `v1,${createHmac("sha256", key).update(`evt_1.${badTs}.${body}`).digest("base64")}`;
+        expect(
+          await verifyStandardWebhookSignature({
+            rawBody: body,
+            headers: {
+              "webhook-id": "evt_1",
+              "webhook-timestamp": badTs,
+              "webhook-signature": sig,
+            },
+            secret,
+            nowSeconds: now,
+          }),
+        ).toBe(false);
+      }
+
+      // Unprefixed secret is rejected.
+      expect(
+        await verifyStandardWebhookSignature({
+          rawBody: body,
+          headers: {
+            "webhook-id": "evt_1",
+            "webhook-timestamp": String(now),
+            "webhook-signature": validSig,
+          },
+          secret: secretRaw,
+          nowSeconds: now,
+        }),
+      ).toBe(false);
+
+      // v2a Ed25519 signature verifies with matching endpoint and fails closed without endpoint.
+      const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+      const rawPub = publicKey.export({ type: "spki", format: "der" }).subarray(-32);
+      const whpk = `whpk_${rawPub.toString("base64")}`;
+      const endpoint = "ep_collie";
+      const digest = createHash("sha256").update(`${endpoint}.evt_1.${now}.${body}`).digest();
+      const v2aSig = `v2a,${sign(null, digest, privateKey).toString("base64")}`;
+
+      expect(
+        await verifyStandardWebhookSignature({
+          rawBody: body,
+          headers: {
+            "webhook-id": "evt_1",
+            "webhook-timestamp": String(now),
+            "webhook-signature": v2aSig,
+          },
+          secret: whpk,
+          endpoint,
+          nowSeconds: now,
+        }),
+      ).toBe(true);
+
+      expect(
+        await verifyStandardWebhookSignature({
+          rawBody: body,
+          headers: {
+            "webhook-id": "evt_1",
+            "webhook-timestamp": String(now),
+            "webhook-signature": v2aSig,
+          },
+          secret: whpk,
+          nowSeconds: now,
+        }),
+      ).toBe(false);
     },
   );
 });

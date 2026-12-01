@@ -66,7 +66,7 @@ const config: Config = {
         path: docsDir,
         sidebarPath: `${source}/sidebars.json`,
         routeBasePath: "/",
-        ...versionsConfig(readVersions("versions.json")),
+        ...versionsConfig(readVersions(fileURLToPath(new URL("versions.json", import.meta.url)))),
         beforeDefaultRemarkPlugins: [languageCheck.remarkPlugin, twoslashCheck],
         remarkPlugins: [directivesUsed],
       } satisfies DocsOptions,

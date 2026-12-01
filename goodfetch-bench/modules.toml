@@ -13,8 +13,26 @@ ablation = [
     "types",
     "valgrind",
 ]
+adapter = ["backend", "competitor", "platform", "types"]
 backend = ["identity", "types"]
 bricks = ["schema", "telemetry", "workloads"]
+compare = [
+    "adapter",
+    "backend",
+    "competitor",
+    "extraction",
+    "identity",
+    "pgo",
+    "proving_ground",
+    "schema",
+    "session",
+    "stats",
+    "trial_schema",
+    "types",
+    "validate",
+    "views",
+]
+competitor = []
 extraction = [
     "backend",
     "identity",
@@ -26,6 +44,7 @@ extraction = [
     "telemetry",
     "types",
 ]
+first_party = ["ablation", "adapter", "bricks", "competitor", "proving_ground", "schema"]
 gate = ["identity", "types"]
 identity = ["types"]
 lock = ["types"]
@@ -39,9 +58,11 @@ open_loop = [
     "telemetry",
     "types",
 ]
+pgo = ["competitor", "types"]
 platform = ["backend", "identity", "types"]
 profiler = ["schema", "types"]
 proving_ground = ["schema"]
+release_gate = ["stats", "trial_schema", "views"]
 runner = [
     "backend",
     "bricks",
@@ -58,7 +79,19 @@ runner = [
 ]
 schema = ["identity", "types"]
 session = ["backend", "gate", "identity", "lock", "platform", "schema", "types"]
+stats = ["competitor", "trial_schema", "views"]
 telemetry = ["schema", "types"]
+trial_schema = ["competitor", "open_loop", "types"]
 types = []
+validate = [
+    "adapter",
+    "backend",
+    "competitor",
+    "proving_ground",
+    "schema",
+    "session",
+    "types",
+]
 valgrind = ["schema", "types"]
+views = ["competitor", "open_loop", "schema", "trial_schema"]
 workloads = ["schema"]

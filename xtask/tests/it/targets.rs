@@ -14,7 +14,7 @@ use crate::workspace::{Outcome, Workspace};
 
 const MIB: u64 = 1024 * 1024;
 const MEASURED: &str = "target/targets";
-const SPIDER: &str = "target/compare/report.json";
+const SPIDER: &str = "target/bench/compare-report.json";
 const REPORT: &str = "target/targets/report.json";
 
 /// A hyperfine export of one command whose median took `seconds`.
@@ -84,58 +84,28 @@ fn peaks(workspace: &Workspace, peaks: &[(&str, &str, u64)]) {
     workspace.write(&format!("{MEASURED}/peaks.jsonl"), lines.as_bytes());
 }
 
-/// A `just compare` report with each tool's medians, and Spider's peak at
-/// each size of `sizes` at 16 in flight.
+/// A unified `goodfetch-bench` Layer 3 competitive report with Foxhound and
+/// Spider throughput plus Spider's peak memory by site page count.
 fn spider_report(
     workspace: &Workspace,
     foxhound: (f64, u64),
     spider: (f64, u64),
     sizes: &[(u64, u64)],
 ) {
-    let points: Vec<Value> = sizes
-        .iter()
-        .map(|(pages, peak)| {
-            json!({
-                "site_pages": pages,
-                "concurrency": 16,
-                "tools": {
-                    "foxhound": { "status": "not_measured", "reason": "a fixture" },
-                    "spider": {
-                        "status": "measured",
-                        "trials": 10,
-                        "peak_bytes": peak,
-                        "private_bytes": null,
-                        "executable_bytes": null,
-                    },
-                },
-            })
-        })
-        .collect();
+    let mut by_pages = serde_json::Map::new();
+    for (pages, peak) in sizes {
+        by_pages.insert(pages.to_string(), json!(*peak));
+    }
     let report = json!({
-        "label": "local-controlled",
-        "published": false,
-        "machine": {
-            "class": "local-controlled",
-            "os": "macos 27.0.1",
-            "arch": "aarch64",
-            "cpu": "Apple M3 Max",
-            "threads": 14,
-        },
+        "schema_version": "goodfetch-bench.layer3.report.v1",
         "commit": "0123456789abcdef0123456789abcdef01234567",
-        "declared": {
-            "trials": 10,
-            "statistic": "median",
-            "concurrency": 16,
-            "site": "/sites/1000/1",
-            "spider": "2.53.9",
+        "targets_summary": {
+            "foxhound_pages_per_sec": foxhound.0,
+            "spider_pages_per_sec": spider.0,
+            "spider_peak_memory_bytes": spider.1,
+            "spider_peak_bytes_by_pages": by_pages,
+            "foxhound_peak_memory_bytes": foxhound.1,
         },
-        "order_seed": 7,
-        "same_work": { "pages": 1000, "bytes": 462_362, "trials": 20 },
-        "tools": {
-            "foxhound": { "pages_per_second": foxhound.0, "peak_bytes": foxhound.1 },
-            "spider": { "pages_per_second": spider.0, "peak_bytes": spider.1 },
-        },
-        "sizes": { "status": "measured", "points": points },
     });
     workspace.write(SPIDER, report.to_string().as_bytes());
 }

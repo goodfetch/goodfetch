@@ -42,6 +42,12 @@ pub(super) struct State {
     listings: Counts,
 }
 
+impl State {
+    pub(super) fn reset(&self) {
+        self.listings.reset();
+    }
+}
+
 fn product_id(number: u64) -> String {
     format!("F-{number:02}")
 }

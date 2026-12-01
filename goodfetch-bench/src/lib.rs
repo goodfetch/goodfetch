@@ -7,22 +7,32 @@
 //! error semantics.
 
 pub mod ablation;
+pub mod adapter;
 pub mod backend;
 pub mod bricks;
+pub mod compare;
+pub mod competitor;
 pub mod extraction;
+pub mod first_party;
 pub mod gate;
 pub mod identity;
 pub mod lock;
 pub mod open_loop;
+pub mod pgo;
 pub mod platform;
 pub mod profiler;
 pub mod proving_ground;
+pub mod release_gate;
 pub mod runner;
 pub mod schema;
 pub mod session;
+pub mod stats;
 pub mod telemetry;
+pub mod trial_schema;
 pub mod types;
 pub mod valgrind;
+pub mod validate;
+pub mod views;
 pub mod workloads;
 
 pub use ablation::{

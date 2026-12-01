@@ -275,9 +275,9 @@ pub use proving_ground::{
 };
 pub use proving_ground_format::{
     ArticleAnswer, ArticleAnswers, ArticleLink, CORPUS_ANSWERS_ROUTE, ChainAccounts, CorpusAnswer,
-    CorpusAnswers, CorpusBlock, CorpusBlockKind, FixtureAddresses, OWN_TARGETS, Observations,
-    ObservedRequest, OracleSubmission, ProxyCredentials, ROUTES, ReceivedRequests, RequestTiming,
-    Routes, ServeLine, ToolStatus,
+    CorpusAnswers, CorpusBlock, CorpusBlockKind, FixtureAddresses, OBSERVATIONS_RESET_ROUTE,
+    OWN_TARGETS, Observations, ObservedRequest, OracleSubmission, ProxyCredentials, ROUTES,
+    ReceivedRequests, RequestTiming, Routes, ServeLine, ToolStatus,
 };
 pub use proxy_in_front::proxy_in_front;
 pub use pty::{Pty, PtyError, PtyOutput, PtyRun, pty, run_command_in_pty};

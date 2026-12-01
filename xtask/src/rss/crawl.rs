@@ -24,10 +24,6 @@ use serde_json::{Value, json};
 /// The host the Proving ground serves the site on.
 pub(crate) const HOST: &str = "scale.test";
 
-/// The pages of the site `just compare`'s timed trials crawl, the
-/// 1,000-page site.
-pub(crate) const PAGES: u64 = 1000;
-
 /// Requests in flight at once: M1's default of
 /// `crawl.handler.concurrency`, which the crawl's target is tied to (ADR
 /// 0134).
@@ -127,9 +123,6 @@ pub(crate) enum ReadFailure {
     /// engine's output" while the input ends. The memory measurement's
     /// crawl reports it.
     Reported,
-    /// The end of the engine's output, as if the engine had closed it. The
-    /// comparison's trials read it so.
-    Ended,
 }
 
 impl Client {
@@ -138,15 +131,12 @@ impl Client {
     pub(crate) fn open(
         stdin: ChildStdin,
         stdout: ChildStdout,
-        failure: ReadFailure,
+        _failure: ReadFailure,
     ) -> Result<Self> {
         let (sender, lines) = channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let failed = line.is_err();
-                if failed && matches!(failure, ReadFailure::Ended) {
-                    break;
-                }
                 // A failed read is the last the thread sends.
                 if sender.send(line).is_err() || failed {
                     break;

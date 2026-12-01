@@ -116,6 +116,12 @@ pub(super) struct State {
     visitors: Mutex<u64>,
 }
 
+impl State {
+    pub(super) fn reset(&self) {
+        *self.visitors.lock() = 0;
+    }
+}
+
 /// The script that fills each of a script-rendered page's items from its
 /// own attributes.
 const SCRIPT: &str = r#"for (const item of document.querySelectorAll(".item")) {

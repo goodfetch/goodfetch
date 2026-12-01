@@ -45,6 +45,10 @@ pub struct Routes {
 /// of each family of the extraction corpus ([`CorpusAnswers`]).
 pub const CORPUS_ANSWERS_ROUTE: &str = "/corpus-answers";
 
+/// `POST`: resets per-attempt observations and mutable site state on loopback
+/// so attempt `t-1` can never leak into attempt `t`.
+pub const OBSERVATIONS_RESET_ROUTE: &str = "/observations/reset";
+
 /// The Proving ground's own routes.
 pub const ROUTES: Routes = Routes {
     tasks: "/tasks",

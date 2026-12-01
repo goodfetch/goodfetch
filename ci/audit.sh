@@ -44,8 +44,9 @@ fetch() {
 # `ecosystem`, laid out where OSV-Scanner 2.7 reads its offline databases
 # (`<cache folder>/osv-scalibr/<ecosystem>/all.zip`). It exits non-zero on
 # any advisory, and on a database it cannot find. It reads an
-# `osv-scanner.toml` beside the lockfile, where a side of `just compare`
-# (xtask/compare-scrapy) keeps its own advisory exceptions.
+# `osv-scanner.toml` beside the lockfile, where an external competitor
+# adapter (e.g. `goodfetch-bench/competitors/scrapy`) keeps its own
+# advisory exceptions.
 osv() {
   local ecosystem=$1 lockfile=$2
   local cache="$advisories/osv-scanner"
@@ -103,11 +104,29 @@ each() {
   fi
 }
 
+# Declaratively expands external competitor lockfiles from
+# `goodfetch-bench/competitors/*/competitor.toml` into `ecosystem=path` items.
+discover_competitor_targets() {
+  local dir
+  for dir in "$repository"/goodfetch-bench/competitors/*; do
+    [[ -f "$dir/competitor.toml" ]] || continue
+    [[ -f "$dir/Cargo.toml" && -f "$dir/Cargo.lock" ]] && printf 'rust=%s\n' "$dir/Cargo.toml"
+    [[ -f "$dir/pnpm-lock.yaml" ]] && printf 'npm=%s\n' "$dir/pnpm-lock.yaml"
+    [[ -f "$dir/uv.lock" ]] && printf 'python=%s\n' "$dir/uv.lock"
+  done
+}
+
 mode=pinned
 case ${1:-} in
   each)
     shift
     each "$@"
+    exit
+    ;;
+  all-with-competitors)
+    shift
+    mapfile -t comp_targets < <(discover_competitor_targets)
+    each "$@" "${comp_targets[@]}"
     exit
     ;;
   live)
@@ -123,8 +142,8 @@ case "$mode-$ecosystem" in
     manifest=${target:-$repository/Cargo.toml}
     folder=$(cd "$(dirname "$manifest")" && pwd)
     lockfile="$folder/Cargo.lock"
-    # A lockfile outside the workspace, such as Spider's side of `just
-    # compare-spider` (xtask/compare-spider), keeps its own advisory
+    # A lockfile outside the workspace, such as Spider's competitor adapter
+    # (`goodfetch-bench/competitors/spider`), keeps its own advisory
     # exceptions beside it when it has any: a deny.toml of its own and a
     # .cargo/audit.toml, which cargo-audit reads from its working folder, so
     # they never reach the workspace's.

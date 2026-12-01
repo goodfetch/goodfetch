@@ -1,0 +1,57 @@
+name = "crawlee-js"
+display_name = "Crawlee (JS)"
+ecosystem = "node"
+tier = "core"
+version = "3.18.2"
+lockfile = "pnpm-lock.yaml"
+license = "Apache-2.0"
+homepage = "https://crawlee.dev"
+lifecycles = ["cold", "warm"]
+
+[build_cmd]
+default = ["pnpm", "install", "--frozen-lockfile", "--dir", "{dir}"]
+
+[run_cmd]
+default = ["node", "{dir}/adapter.mjs"]
+
+[profiles.base_matched]
+allocator = "v8"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Crawlee JS 3.18.2 CheerioCrawler with in-memory storage (persistStorage=false)."
+
+[profiles.peak_matched]
+allocator = "v8"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Crawlee JS 3.18.2 CheerioCrawler / PlaywrightCrawler peak matched profile."
+
+[scenarios.raw]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.polite]
+supported = true
+guarantees = ["respects-robots-txt", "no-browser-on-http"]
+
+[scenarios.realistic]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.handled]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.extraction]
+supported = true
+guarantees = ["no-browser-on-http", "extracts-main-content"]
+
+[scenarios.rendered]
+supported = false
+not_supported_reason = "Browser-rendered JS crawl is benchmarked in the dedicated Playwright / Puppeteer-Stagehand arms."
+
+[scenarios.browser]
+supported = false
+not_supported_reason = "Single-page browser load is benchmarked in the dedicated Playwright / Puppeteer-Stagehand arms."

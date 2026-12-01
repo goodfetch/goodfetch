@@ -1,0 +1,44 @@
+name = "scaffold-rust"
+display_name = "Rust Scaffold"
+ecosystem = "rust"
+tier = "scaffold"
+version = "1.0.0"
+lockfile = "Cargo.lock"
+license = "MIT OR Apache-2.0"
+lifecycles = ["cold", "warm"]
+
+[build_cmd]
+default = ["cargo", "build", "--release", "--offline", "--manifest-path", "{dir}/Cargo.toml", "--target-dir", "{target_dir}/scaffolds/rust"]
+
+[run_cmd]
+default = ["{target_dir}/scaffolds/rust/release/scaffold-rust{exe_suffix}"]
+
+[profiles.base_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Standalone Rust stdlib HTTP/1.1 scaffold with zero external crates."
+
+[profiles.peak_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Standalone Rust stdlib HTTP/1.1 scaffold with zero external crates."
+
+[scenarios.raw]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.polite]
+supported = true
+guarantees = ["respects-robots-txt", "no-browser-on-http"]
+
+[scenarios.rendered]
+supported = false
+not_supported_reason = "Minimal Rust HTTP scaffold does not include a headless JavaScript engine."
+
+[scenarios.browser]
+supported = false
+not_supported_reason = "Minimal Rust HTTP scaffold does not drive a browser."

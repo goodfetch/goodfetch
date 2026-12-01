@@ -307,6 +307,21 @@ impl ConnectionRecord {
         });
     }
 
+    /// Clears all recorded connections, relays, DNS queries, and UDP datagrams
+    /// for a fresh benchmark or evaluation attempt.
+    pub(crate) fn reset(&self) {
+        let mut state = self.state.lock();
+        state.connections.clear();
+        state.unrecorded_connections = 0;
+        state.relays.clear();
+        state.unrecorded_relays = 0;
+        state.dns_queries.clear();
+        state.unrecorded_dns_queries = 0;
+        state.udp_datagrams.clear();
+        state.unrecorded_udp_datagrams = 0;
+        state.relay_sources.clear();
+    }
+
     /// Serializes the record into `GET /observations`'s document.
     pub(crate) fn with_document<T>(&self, write: impl FnOnce(&Document<'_>) -> T) -> T {
         let state = self.state.lock();

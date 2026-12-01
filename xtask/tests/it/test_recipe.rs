@@ -80,7 +80,7 @@ fn create_fixture_workspace(repository: &Path) -> Workspace {
         "sdks/python/collie/tests/integration/test_five_word_port.py",
         "sdks/python/collie-client/pyproject.toml",
         "sdks/python/foxhound/pyproject.toml",
-        "bench/package.json",
+        "evals/package.json",
         "adapters/foxhound/custom/package.json",
         "crates/foxhound/goodfetch-custom-future/Cargo.toml",
     ] {

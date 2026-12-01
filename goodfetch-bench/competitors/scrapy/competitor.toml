@@ -1,0 +1,60 @@
+name = "scrapy"
+display_name = "Scrapy"
+ecosystem = "python"
+tier = "core"
+version = "2.19.0"
+lockfile = "uv.lock"
+license = "BSD-3-Clause"
+homepage = "https://scrapy.org"
+lifecycles = ["cold", "warm"]
+
+[build_cmd]
+default = ["uv", "sync", "--locked", "--project", "{dir}"]
+
+[run_cmd]
+default = ["uv", "run", "--project", "{dir}", "--no-sync", "python", "{dir}/adapter.py"]
+
+[profiles.base_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Scrapy 2.19.0 CrawlerProcess with matched concurrency and robots policy."
+
+[profiles.peak_default]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Scrapy 2.19.0 CrawlerProcess with native defaults."
+
+[profiles.peak_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Scrapy 2.19.0 CrawlerProcess tuned with matched guarantees."
+
+[scenarios.raw]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.polite]
+supported = true
+guarantees = ["respects-robots-txt", "no-browser-on-http"]
+
+[scenarios.realistic]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.handled]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.rendered]
+supported = true
+guarantees = ["executes-java-script"]
+
+[scenarios.browser]
+supported = false
+not_supported_reason = "Single-page CDP browser automation is benchmarked against Playwright and Puppeteer/Stagehand."

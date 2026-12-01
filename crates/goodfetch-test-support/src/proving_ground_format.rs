@@ -26,8 +26,9 @@ mod interface;
 
 pub use interface::{
     ArticleAnswer, ArticleAnswers, ArticleLink, CORPUS_ANSWERS_ROUTE, ChainAccounts, CorpusAnswer,
-    CorpusAnswers, CorpusBlock, CorpusBlockKind, FixtureAddresses, OWN_TARGETS, ObservedRequest,
-    ProxyCredentials, ROUTES, ReceivedRequests, RequestTiming, Routes, ServeLine, ToolStatus,
+    CorpusAnswers, CorpusBlock, CorpusBlockKind, FixtureAddresses, OBSERVATIONS_RESET_ROUTE,
+    OWN_TARGETS, ObservedRequest, ProxyCredentials, ROUTES, ReceivedRequests, RequestTiming,
+    Routes, ServeLine, ToolStatus,
 };
 pub(crate) use interface::{
     BASE32_ALPHABET, CANARY_MARK, ENDPOINT_TOKEN_CANARY, HEADER_VALUE_CANARY,

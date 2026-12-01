@@ -2842,6 +2842,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
+ "toml 1.1.8+spec-1.1.0",
  "url",
  "windows-sys 0.61.2",
  "zstd",

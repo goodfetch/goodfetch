@@ -54,6 +54,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "io-util", "net", "macros"] }
 tokio-rustls = { workspace = true, features = ["ring"] }
 tokio-tungstenite.workspace = true
+toml.workspace = true
 url.workspace = true
 zstd.workspace = true
 goodfetch-workspace-hack.workspace = true

@@ -211,7 +211,7 @@ pub(crate) fn bridge_local_ws(
     stop: CancellationToken,
 ) -> (
     Connection,
-    super::launch::Driving,
+    super::Driving,
     Pin<Box<dyn Future<Output = ()> + Send>>,
 ) {
     let (engine, bridge_end) = tokio::io::duplex(BUFFER);

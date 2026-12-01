@@ -123,6 +123,18 @@ pub(crate) use goodfetch_cdp::SessionId as TargetSession;
 /// The browser's ID of a frame.
 pub(crate) type FrameId = String;
 
+/// The driver of a browser's connection, which its supervisor runs.
+pub(crate) type Driving = std::pin::Pin<Box<dyn Future<Output = goodfetch_cdp::Ended> + Send>>;
+
+/// What kind of child of a page a target is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChildKind {
+    /// A frame the browser runs out of process.
+    Frame,
+    /// A dedicated worker of the page or of one of its frames.
+    Worker,
+}
+
 /// The browser's ID of a world in a document.
 pub(crate) type ExecutionContextId = i64;
 
@@ -142,9 +154,10 @@ pub(crate) struct KeyPress(Vec<goodfetch_cdp::generated::input::DispatchKeyEvent
 pub(crate) const CREATE_TARGET: &str = goodfetch_cdp::generated::target::CreateTargetParams::METHOD;
 
 pub(crate) use self::carried::ConsentAcceptedItems;
-pub(crate) use self::children::{AttachedChild, ChildEvent, ChildEvents, ChildKind};
+pub(crate) use self::children::{AttachedChild, ChildEvent, ChildEvents};
 pub(crate) use self::consent::{ConsentEvent, ConsentEvents};
 pub(crate) use self::dialogs::{DialogEvent, DialogEvents, OpenedDialog};
+pub(crate) use self::driver::identity::{Emulated, Geolocation, ScreenSize, UserAgentOverride};
 use self::driver::{PageDriver, mouse_event, pointer_click};
 pub(crate) use self::followed::{
     FollowedEvent, FollowedEvents, FrameNavigated, RequestSent, SocketFrame,
@@ -153,7 +166,6 @@ pub(crate) use self::hiding::{HidingEvent, HidingEvents};
 pub(crate) use self::hop::{HopEvent, HopEvents};
 pub(crate) use self::init_scripts::InitScriptId;
 pub(crate) use self::input::Press;
-pub(crate) use self::masking::{Emulated, Geolocation, ScreenSize, UserAgentOverride};
 pub(crate) use self::navigation::Going;
 pub(crate) use self::paused::{
     AuthAnswer, AuthChallenge, InterceptionEvent, InterceptionEvents, LoadingFailed, NetworkId,

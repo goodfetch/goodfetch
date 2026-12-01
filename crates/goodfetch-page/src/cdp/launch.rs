@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 
+use super::Driving;
 use crate::browser_run::BrowserRun;
 use goodfetch_cdp::{CommandLog, Connection};
 use goodfetch_counted_work::CountedWork;
@@ -920,9 +921,6 @@ async fn stop_display(display: Option<Display>, clock: &Clock) {
     #[cfg(not(target_os = "linux"))]
     let _ = (display, clock);
 }
-
-/// The driver of a browser's connection, which its supervisor runs.
-pub(super) type Driving = std::pin::Pin<Box<dyn Future<Output = goodfetch_cdp::Ended> + Send>>;
 
 /// The browser's process, started through the engine's `children` module
 /// in a process group of its own, which dies with the value (ADR 0024).

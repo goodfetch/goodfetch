@@ -39,7 +39,7 @@ mod emulation;
 mod ending;
 mod gestures;
 mod hidden_pages;
-mod identity;
+pub(super) mod identity;
 
 pub(crate) mod navigation;
 mod page_reader;

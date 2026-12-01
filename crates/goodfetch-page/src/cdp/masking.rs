@@ -14,76 +14,11 @@
 //! Chromium refuses to override a second time, and it has no screen and no
 //! geolocation.
 
-use goodfetch_cdp::generated::{emulation, network, page};
+use goodfetch_cdp::generated::{emulation, page};
 use goodfetch_engine::CallError;
-use goodfetch_identity_profile::{BrandVersion, ClientHints};
 
 use super::CdpPage;
-
-/// The values a page shows in place of its machine's; each one left out
-/// stays the machine's.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Emulated {
-    /// The user agent its requests send and `navigator` reads.
-    pub(crate) user_agent: Option<UserAgentOverride>,
-    /// The screen size `screen` reads; the page's viewport and pixel ratio
-    /// stay its window's.
-    pub(crate) screen: Option<ScreenSize>,
-    /// An IANA time zone, such as `Europe/Paris`.
-    pub(crate) time_zone: Option<String>,
-    /// A BCP 47 locale, such as `fr-FR`.
-    pub(crate) locale: Option<String>,
-    /// The full `navigator.languages` list, such as `["fr-FR", "fr"]`.
-    pub(crate) languages: Vec<String>,
-    /// Where the page's geolocation says it is.
-    pub(crate) geolocation: Option<Geolocation>,
-    /// The core count `navigator.hardwareConcurrency` reads.
-    pub(crate) core_count: Option<u32>,
-}
-
-impl Emulated {
-    /// What an out-of-process frame of a page showing these values shows:
-    /// all of them but the screen, which only the top-level target takes.
-    pub(crate) fn in_frame(&self) -> Self {
-        Self {
-            screen: None,
-            ..self.clone()
-        }
-    }
-}
-
-/// A user agent a page shows, with what goes with it.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct UserAgentOverride {
-    /// The `User-Agent` header and `navigator.userAgent`.
-    pub(crate) user_agent: String,
-    /// The `Accept-Language` header, such as `fr-FR,fr;q=0.9`.
-    pub(crate) accept_language: Option<String>,
-    /// `navigator.platform`, such as `Win32`.
-    pub(crate) platform: String,
-    /// The client hints, which a browser without them leaves out.
-    pub(crate) client_hints: Option<ClientHints>,
-}
-
-/// The size of the screen a page reports, in CSS pixels, and the part of
-/// it a window may take. `basic` shows the whole screen as available:
-/// `Emulation.setDeviceMetricsOverride` takes no available size.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ScreenSize {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) avail_width: u32,
-    pub(crate) avail_height: u32,
-}
-
-/// A position a page's geolocation answers with.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Geolocation {
-    pub(crate) latitude: f64,
-    pub(crate) longitude: f64,
-    /// In metres.
-    pub(crate) accuracy: f64,
-}
+use super::driver::identity::{Emulated, Geolocation, ScreenSize, languages, metadata};
 
 impl CdpPage {
     /// Has the page show `values` in place of its machine's, from now on,
@@ -149,31 +84,7 @@ impl CdpPage {
     ///
     /// Dropping the future may leave some of the values set.
     pub(crate) async fn emulate_worker_opening(&self, values: &Emulated) -> Result<(), CallError> {
-        if let Some(agent) = &values.user_agent {
-            self.page
-                .opening_command(&network::SetUserAgentOverrideParams {
-                    user_agent: agent.user_agent.clone(),
-                    accept_language: agent.accept_language.as_deref().map(languages),
-                    platform: Some(agent.platform.clone()),
-                    user_agent_metadata: agent.client_hints.as_ref().map(metadata),
-                })
-                .await?;
-        }
-        if let Some(zone) = &values.time_zone {
-            self.page
-                .opening_command(&emulation::SetTimezoneOverrideParams {
-                    timezone_id: zone.clone(),
-                })
-                .await?;
-        }
-        if let Some(cores) = values.core_count {
-            self.page
-                .opening_command(&emulation::SetHardwareConcurrencyOverrideParams {
-                    hardware_concurrency: i64::from(cores),
-                })
-                .await?;
-        }
-        Ok(())
+        self.page.emulate_worker_opening(values).await
     }
 
     /// Has each service and shared worker of the page's browser context
@@ -201,44 +112,6 @@ impl CdpPage {
             })
             .await
             .map(drop)
-    }
-}
-
-/// The languages of the `Accept-Language` header `header`, in its order and
-/// without their weights, as a user agent override takes them: the browser
-/// weighs each one itself.
-fn languages(header: &str) -> String {
-    header
-        .split(',')
-        .filter_map(|part| part.split(';').next().map(str::trim))
-        .filter(|language| !language.is_empty())
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-/// The client hints `navigator.userAgentData` and the `Sec-CH-UA` headers
-/// show, as `Emulation.setUserAgentOverride` takes them.
-pub(super) fn metadata(hints: &ClientHints) -> emulation::UserAgentMetadata {
-    let brands = |list: &[BrandVersion]| {
-        list.iter()
-            .map(|brand| emulation::UserAgentBrandVersion {
-                brand: brand.brand.clone(),
-                version: brand.version.clone(),
-            })
-            .collect()
-    };
-    emulation::UserAgentMetadata {
-        brands: Some(brands(&hints.brands)),
-        full_version_list: Some(brands(&hints.full_version_list)),
-        full_version: Some(hints.ua_full_version.clone()),
-        platform: hints.platform.clone(),
-        platform_version: hints.platform_version.clone(),
-        architecture: hints.architecture.clone(),
-        model: hints.model.clone(),
-        mobile: hints.mobile,
-        bitness: Some(hints.bitness.clone()),
-        wow64: Some(false),
-        form_factors: None,
     }
 }
 

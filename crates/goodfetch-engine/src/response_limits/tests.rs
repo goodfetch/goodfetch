@@ -382,3 +382,56 @@ fn a_refusal_is_response_limit_exceeded_with_the_url_the_setting_and_its_value()
         json!({ "url": URL, "setting": "network.max_body_size", "limit": 10 })
     );
 }
+
+#[test]
+fn rendered_document_limit_applies_only_under_all_bodies() {
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::settings::SettingsLayer;
+
+    use crate::settings::{Layers, Values, resolve};
+
+    let waiting_layers = Layers {
+        run: Values::read(
+            SettingsLayer::Run,
+            json!({ "network": { "max_body_size": 1_024 } })
+                .as_object()
+                .unwrap(),
+            Product::Foxhound,
+        )
+        .unwrap(),
+        ..Layers::default()
+    };
+    let waiting = resolve(&waiting_layers, Product::Foxhound, Product::Foxhound).unwrap();
+    assert!(
+        Limits::judge_rendered_document(Some(&waiting), URL, 4_096).is_ok(),
+        "under `waiting`, a rendered document is not refused by network.max_body_size"
+    );
+
+    let all_bodies_layers = Layers {
+        run: Values::read(
+            SettingsLayer::Run,
+            json!({
+                "crawl": { "analysis": { "budget_scope": "all_bodies", "max_pending_bytes": 4_096 } },
+                "network": { "max_body_size": 1_024 },
+            })
+            .as_object()
+            .unwrap(),
+            Product::Foxhound,
+        )
+        .unwrap(),
+        ..Layers::default()
+    };
+    let all_bodies = resolve(&all_bodies_layers, Product::Foxhound, Product::Foxhound).unwrap();
+    assert!(
+        Limits::judge_rendered_document(Some(&all_bodies), URL, 1_024).is_ok(),
+        "within network.max_body_size must pass under all_bodies"
+    );
+    let exceeded = Limits::judge_rendered_document(Some(&all_bodies), URL, 1_025)
+        .expect_err("past network.max_body_size must fail under all_bodies");
+    let error = exceeded.error();
+    assert_eq!(error.code(), "response_limit_exceeded");
+    assert_eq!(
+        serde_json::to_value(error.details()).unwrap(),
+        json!({ "url": URL, "setting": "network.max_body_size", "limit": 1_024 })
+    );
+}

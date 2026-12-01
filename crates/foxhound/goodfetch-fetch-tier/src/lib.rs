@@ -39,6 +39,7 @@ mod hedging;
 mod http_profile;
 mod kept_responses;
 mod light_browser;
+mod pending_bytes;
 mod proxied;
 mod redirects;
 mod redundant;
@@ -78,7 +79,7 @@ pub use driver::{
 };
 pub use gate::{
     BrowserChain, BrowserStop, ChainHop, ConditionalRevisit, FetchAdmission, HandOver, HopAnswer,
-    HopChecks, ReservedSend, RobotsTxtFetch, RunHandOver, room_taken,
+    HopChecks, NavigationCancel, ReservedSend, RobotsTxtFetch, RunHandOver, room_taken,
 };
 pub use goodfetch_extractor::BuiltIn;
 pub use goodfetch_page::BrowserRun;
@@ -97,6 +98,9 @@ pub use light_browser::{
     LIGHTPANDA, Prepared as LightBrowserBuild, pins as light_browser_pins,
     prepare as prepare_light_browser, unsent as light_browser_unsent,
 };
+pub use pending_bytes::{
+    AttemptBytes, BudgetScope, HedgeBytesGuard, PendingBytes, PendingBytesGuard,
+};
 pub use redundant::Requester;
 pub use refresh::fuzz_refresh;
 pub use served_calls::serves as tier_serves;
@@ -107,9 +111,10 @@ pub use site_preferences::{
 pub use sniffing::sniff;
 pub use tiers::calls::markup::compile_selectors as compile_served_call_selectors;
 pub use tiers::{
-    BuiltError, Chosen, FetchTiers, FieldsFound, HandedOver, HttpTier, Judged, Lesson, LinksUnread,
-    PAGE_CHECK_CALL, PageFacts, Race, RaceEnd, ServedLinks, Signed, SourceHeaders,
-    SyndicationFetched, WebSubSubscribeError, record_race, record_tier, tier_provenance,
+    AttemptPages, BuiltError, Chosen, FetchTiers, FieldsFound, HandOverScope, HttpTier, Judged,
+    Lesson, LinksUnread, PAGE_CHECK_CALL, PageFacts, Race, RaceEnd, ServedLinks, Signed,
+    SourceHeaders, SyndicationFetched, TableCounts, WebSubSubscribeError, record_race, record_tier,
+    tier_provenance,
 };
 pub use transports::{
     AddressCheck, LocalSource, Reqwest, TransportConfig, TransportUnavailable, Wreq,

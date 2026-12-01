@@ -10,14 +10,26 @@ TypeScript's `crawl.test.ts` is its twin.
 
 from __future__ import annotations
 
+import contextlib
+import json
+import math
 import threading
 import time
+from datetime import timedelta
 from typing import TYPE_CHECKING, cast
 
 import anyio
 import pytest
-from goodfetch_collie_client.generated.errors import ClosedError
-from goodfetch_collie_client.generated.models import PageField
+from anyio.abc import ByteStream
+from goodfetch_collie_client.generated.errors import (
+    ClosedError,
+    DeadlineExceededError,
+    SettingInvalidError,
+)
+from goodfetch_collie_client.generated.models import (
+    PageField,
+    UrlMatcher,
+)
 from goodfetch_collie_client.portal import THREAD_NAME
 from goodfetch_foxhound import (
     AsyncCrawl,
@@ -32,8 +44,9 @@ from goodfetch_foxhound.testing import async_connect_over, connect_over
 from goodfetch_test_support import Finished, PlayedMessage, play_script
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
+    from goodfetch_collie_client.generated.handles import AsyncSession, Session
     from goodfetch_collie_client.generated.models import PageRead
     from goodfetch_collie_client.json_values import JSONObject
     from goodfetch_collie_client.schema import JSONSchema
@@ -177,9 +190,9 @@ async def test_crawls_two_page_types_into_a_dataset() -> None:
 
     assert (report.lifecycle, report.verdict) == ("finished", "verified")
     assert [record.value for record in records] == EXPECTED_RECORDS
-    # Both requests name the serving Session `session-1`, which the Run keeps.
+    # Each attempt binds its own Session handle for `session-1` to its attempt pair.
     assert len(sessions) == 2
-    assert sessions[0] is sessions[1]
+    assert sessions[0] is not sessions[1]
     assert played.done() == Finished()
 
 
@@ -224,9 +237,9 @@ def test_runs_a_sync_crawls_handlers_on_the_connections_thread_pool() -> None:
     # Neither the program's thread nor the loop's, which reads every answer.
     assert threads
     assert threads.isdisjoint({threading.current_thread().name, THREAD_NAME})
-    # Both requests name the serving Session `session-1`, which the Run keeps.
+    # Each attempt binds its own Session handle for `session-1` to its attempt pair.
     assert len(sessions) == 2
-    assert sessions[0] is sessions[1]
+    assert sessions[0] is not sessions[1]
     assert played.done() == Finished()
 
 
@@ -494,3 +507,619 @@ def test_names_a_handlers_own_exception_with_its_type_message_and_frames() -> No
         "exception_message": "no price on the page",
         "names_the_handler": True,
     }
+
+
+class _AttemptFakeEngine(ByteStream):
+    """In-memory fake engine serving scripted `crawl_request.handle` attempts."""
+
+    def __init__(
+        self,
+        run_id: str,
+        requests: Sequence[tuple[str, int]],
+        *,
+        dispatch_on_start: bool = True,
+    ) -> None:
+        self._run_id = run_id
+        self._requests = list(requests)
+        self._dispatch_on_start = dispatch_on_start
+        self._to_client_send, self._to_client_recv = anyio.create_memory_object_stream[
+            bytes
+        ](64)
+        self._buf = bytearray()
+        self.new_page_params: list[dict[str, object]] = []
+        self.run_new_page_params: list[dict[str, object]] = []
+        self.handled = anyio.Event()
+        self.done = threading.Event()
+        self._answers = 0
+
+    async def _send_json(self, message: dict[str, object]) -> None:
+        await self._to_client_send.send((json.dumps(message) + "\n").encode("utf-8"))
+
+    async def send_attempt(self, req_id: str, epoch: int) -> None:
+        """Sends one `crawl_request.handle` request in `session-1`."""
+        await self._send_json(
+            {
+                "jsonrpc": "2.0",
+                "id": f"handle-{req_id}",
+                "method": "crawl_request.handle",
+                "params": {
+                    "run_id": self._run_id,
+                    "crawl_request": {
+                        "id": req_id,
+                        "url": f"https://shop.test/{req_id}",
+                        "label": "page",
+                        "method": "GET",
+                    },
+                    "attempt": 1,
+                    "lease_epoch": epoch,
+                    "page_id": f"page-{req_id}",
+                    "session": {"id": "session-1"},
+                    "tier": "browser",
+                },
+            }
+        )
+
+    async def receive(self, max_bytes: int = 65536) -> bytes:
+        del max_bytes
+        return await self._to_client_recv.receive()
+
+    async def send(self, item: bytes) -> None:
+        self._buf.extend(item)
+        while b"\n" in self._buf:
+            line, _, rest = self._buf.partition(b"\n")
+            self._buf = bytearray(rest)
+            message = cast("dict[str, object]", json.loads(line.decode("utf-8")))
+            method = message.get("method")
+            msg_id = message.get("id")
+            if method == "hello":
+                await self._send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "result": {
+                            "protocol_version": "0.1",
+                            "engine_version": "0.1.0",
+                            "product": "foxhound",
+                            "resolved_settings": [],
+                        },
+                    }
+                )
+            elif method == "crawl.start":
+                await self._send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "result": {
+                            "run_id": self._run_id,
+                            "lifecycle": "running",
+                            "needs": "foxhound",
+                            "started_as": "new",
+                            "seeds": [],
+                        },
+                    }
+                )
+                if self._dispatch_on_start:
+                    for req_id, epoch in self._requests:
+                        await self.send_attempt(req_id, epoch)
+            elif method == "run.new_page":
+                params = cast("dict[str, object]", message["params"])
+                self.run_new_page_params.append(params)
+                await self._send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "result": {
+                            "page_id": f"program-{len(self.run_new_page_params)}",
+                            "session_id": "session-1",
+                        },
+                    }
+                )
+                if not self._dispatch_on_start:
+                    for req_id, epoch in self._requests:
+                        await self.send_attempt(req_id, epoch)
+            elif method == "session.new_page":
+                params = cast("dict[str, object]", message["params"])
+                self.new_page_params.append(params)
+                await self._send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "result": {
+                            "page_id": f"opened-{len(self.new_page_params)}",
+                            "session_id": params["session_id"],
+                        },
+                    }
+                )
+            elif method == "run.abort":
+                await self._send_json({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+            elif method is None and isinstance(msg_id, str):
+                self._answers += 1
+                if self._answers >= len(self._requests):
+                    self.handled.set()
+                    self.done.set()
+
+    async def send_eof(self) -> None:
+        await self._to_client_send.aclose()
+
+    async def aclose(self) -> None:
+        await self._to_client_send.aclose()
+        await self._to_client_recv.aclose()
+
+
+def _attempt_pair(params: dict[str, object]) -> tuple[object, object]:
+    attempt = cast("dict[str, object]", params["attempt"])
+    return (attempt["crawl_request_id"], attempt["lease_epoch"])
+
+
+@pytest.mark.anyio
+async def test_async_handler_session_new_page_attaches_attempt_pair() -> None:
+    """Async handlers attach their bound attempt pair on `session.new_page`."""
+    engine = _AttemptFakeEngine("run-attempt", (("req-a", 1), ("req-b", 2)))
+    crawl = AsyncCrawl()
+    page = crawl.label("page")
+    retained: dict[str, AsyncSession] = {}
+    same_attempt_identity: list[bool] = []
+    first_stored = anyio.Event()
+
+    @crawl.handle(page)
+    async def open_extra(context: AsyncCrawlContext[None]) -> None:
+        opened = await context.page.session.new_page()
+        same_attempt_identity.append(opened.session is context.page.session)
+        if context.request.id == "req-a":
+            retained["req-a"] = context.page.session
+            first_stored.set()
+        else:
+            await first_stored.wait()
+            # Calling attempt A's Session inside attempt B must still send A's attempt.
+            await retained["req-a"].new_page()
+
+    foxhound = await async_connect_over(engine)
+    run = await foxhound.start_crawl(
+        crawl, seeds=[seed("https://shop.test/req-a", page)], run_id="run-attempt"
+    )
+    with anyio.fail_after(WAIT_SECONDS):
+        await engine.handled.wait()
+    # Calling a retained Session after handler return still sends its bound attempt.
+    await retained["req-a"].new_page()
+    await run.close()
+    await foxhound.close()
+
+    assert same_attempt_identity == [True, True]
+    assert [_attempt_pair(p) for p in engine.new_page_params].count(("req-a", 1)) == 3
+    assert [_attempt_pair(p) for p in engine.new_page_params].count(("req-b", 2)) == 1
+
+
+def test_sync_handler_session_new_page_attaches_attempt_pair() -> None:
+    """Sync handlers bind their attempt pair on `session.new_page`."""
+    engine = _AttemptFakeEngine(
+        "run-sync-attempt", (("req-1", 3), ("req-2", 4)), dispatch_on_start=False
+    )
+    crawl = Crawl()
+    page = crawl.label("page")
+    retained: dict[str, Session] = {}
+    same_attempt_identity: list[bool] = []
+    first_stored = threading.Event()
+
+    @crawl.handle(page)
+    def open_extra(context: CrawlContext[None]) -> None:
+        opened = context.page.session.new_page()
+        same_attempt_identity.append(opened.session is context.page.session)
+        if context.request.id == "req-1":
+            retained["req-1"] = context.page.session
+            first_stored.set()
+        else:
+            assert first_stored.wait(timeout=WAIT_SECONDS)
+            # Attempt 1's Session inside attempt 2 must still send attempt 1's pair.
+            retained["req-1"].new_page()
+
+    with connect_over(engine) as foxhound:
+        run = foxhound.start_crawl(
+            crawl,
+            seeds=[seed("https://shop.test/req-1", page)],
+            run_id="run-sync-attempt",
+        )
+        # Program `run.new_page()` caches `session-1` before any sync handler runs;
+        # it must omit `attempt` and must NOT strip `attempt` from subsequent handlers.
+        run.new_page()
+        assert engine.done.wait(timeout=WAIT_SECONDS)
+        # Retained Session called from another thread after return still sends attempt.
+        called = threading.Event()
+
+        def call_retained() -> None:
+            retained["req-1"].new_page()
+            called.set()
+
+        thread = threading.Thread(target=call_retained)
+        thread.start()
+        thread.join(timeout=WAIT_SECONDS)
+        assert not thread.is_alive()
+        assert called.is_set()
+        run.close()
+
+    assert len(engine.run_new_page_params) == 1
+    assert "attempt" not in engine.run_new_page_params[0]
+    assert same_attempt_identity == [True, True]
+    assert [_attempt_pair(p) for p in engine.new_page_params].count(("req-1", 3)) == 3
+    assert [_attempt_pair(p) for p in engine.new_page_params].count(("req-2", 4)) == 1
+
+
+class _KeptResponseEngine(ByteStream):
+    """Minimal in-memory engine answering `crawl_request.kept_response(s)`."""
+
+    def __init__(
+        self,
+        *,
+        max_calls_in_flight: int | None = None,
+        hold_first_kept: bool = False,
+    ) -> None:
+        self.kept_calls: list[tuple[str, dict[str, object]]] = []
+        self._max_calls_in_flight = max_calls_in_flight
+        self._hold_first_kept = hold_first_kept
+        self._held_id: object = None
+        self._pending_finish_id: object = None
+        self._handle_answered = False
+        self._buf = ""
+        self._send_stream, self._recv_stream = anyio.create_memory_object_stream[bytes](
+            math.inf
+        )
+
+    def _emit(self, payload: dict[str, object]) -> None:
+        raw = (json.dumps(payload) + "\n").encode()
+        self._send_stream.send_nowait(raw)
+
+    def _sample_response(self, request_id: str, url: str) -> dict[str, object]:
+        return {
+            "request_id": request_id,
+            "url": url,
+            "status": 200,
+            "status_text": "OK",
+            "headers": {"content-type": "application/json"},
+            "from_service_worker": False,
+        }
+
+    def _maybe_finish(self) -> None:
+        if self._handle_answered and self._pending_finish_id is not None:
+            finish_id = self._pending_finish_id
+            self._pending_finish_id = None
+            self._emit(
+                {
+                    "jsonrpc": "2.0",
+                    "id": finish_id,
+                    "result": {
+                        "run_id": "kept-run",
+                        "lifecycle": "finished",
+                        "started_at": "2026-11-30T00:00:00Z",
+                        "ended_at": "2026-11-30T00:00:01Z",
+                        "needs": "foxhound",
+                        "completeness": "complete",
+                    },
+                }
+            )
+
+    def _handle_line(self, line: str) -> None:
+        if not line.strip():
+            return
+        msg = cast("dict[str, object]", json.loads(line))
+        method = msg.get("method")
+        msg_id = msg.get("id")
+        params = cast("dict[str, object]", msg.get("params") or {})
+        if method is None and msg_id == "h-1":
+            self._handle_answered = True
+            self._maybe_finish()
+            return
+        if method == "hello":
+            result: dict[str, object] = {
+                "protocol_version": "0.1",
+                "product": "foxhound",
+                "product_version": "0.1.0",
+                "engine_instance": "test-engine",
+            }
+            if self._max_calls_in_flight is not None:
+                result["max_calls_in_flight"] = self._max_calls_in_flight
+            self._emit({"jsonrpc": "2.0", "id": msg_id, "result": result})
+            return
+        if method == "crawl.start":
+            self._emit(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "run_id": "kept-run",
+                        "lifecycle": "running",
+                        "started_as": "new",
+                        "needs": "foxhound",
+                        "seeds": [
+                            {
+                                "kind": "added",
+                                "crawl_request_id": "cr-1",
+                                "url": "https://shop.test/",
+                            }
+                        ],
+                    },
+                }
+            )
+            self._emit(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "h-1",
+                    "method": "crawl_request.handle",
+                    "params": {
+                        "run_id": "kept-run",
+                        "crawl_request": {
+                            "id": "cr-1",
+                            "url": "https://shop.test/",
+                            "label": "page",
+                            "method": "GET",
+                        },
+                        "attempt": 1,
+                        "lease_epoch": 1,
+                        "page_id": "page-1",
+                        "session": {
+                            "id": "session-1",
+                            "proxy_tier": "none",
+                            "revalidate": False,
+                        },
+                        "tier": "discovered_api",
+                    },
+                }
+            )
+            return
+        if method == "$/cancel":
+            if self._held_id is not None:
+                pending = self._held_id
+                self._held_id = None
+                self._emit(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": pending,
+                        "error": {
+                            "code": -32000,
+                            "message": "cancelled",
+                            "data": {
+                                "code": "call_cancelled",
+                                "group": "engine",
+                                "retryable": False,
+                            },
+                        },
+                    }
+                )
+            return
+        if method == "crawl_request.kept_response":
+            self.kept_calls.append(("crawl_request.kept_response", params))
+            if self._hold_first_kept and self._held_id is None:
+                self._held_id = msg_id
+                return
+            self._emit(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": self._sample_response(
+                        "req-1", "https://shop.test/api/items"
+                    ),
+                }
+            )
+            return
+        if method == "crawl_request.kept_responses":
+            self.kept_calls.append(("crawl_request.kept_responses", params))
+            self._emit(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "responses": [
+                            self._sample_response("req-1", "https://shop.test/api/a"),
+                            self._sample_response("req-2", "https://shop.test/api/b"),
+                        ]
+                    },
+                }
+            )
+            return
+        if method == "run.finish":
+            self._pending_finish_id = msg_id
+            self._maybe_finish()
+            return
+        if method in {"shutdown", "close"}:
+            self._emit({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+
+    async def receive(self, max_bytes: int = 65536) -> bytes:
+        del max_bytes
+        try:
+            return await self._recv_stream.receive()
+        except anyio.ClosedResourceError:
+            raise anyio.EndOfStream from None
+
+    async def send(self, item: bytes) -> None:
+        await anyio.lowlevel.checkpoint()
+        self._buf += item.decode()
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            self._handle_line(line)
+
+    async def send_eof(self) -> None:
+        self._send_stream.close()
+
+    async def aclose(self) -> None:
+        self._send_stream.close()
+        self._recv_stream.close()
+
+
+def _glob(pattern: str) -> UrlMatcher:
+    return UrlMatcher.model_validate({"kind": "glob", "pattern": pattern})
+
+
+@pytest.mark.anyio
+async def test_async_crawl_context_kept_response_and_kept_responses() -> None:
+    """Async kept_response encodes timeouts and kept_responses lists items."""
+    engine = _KeptResponseEngine()
+    crawl = AsyncCrawl()
+    page = crawl.label("page")
+    observed: dict[str, object] = {}
+
+    @crawl.handle(page)
+    async def handle(ctx: AsyncCrawlContext[None]) -> None:
+        default_resp = await ctx.kept_response(_glob("**/api/default"))
+        observed["default_url"] = default_resp.url
+        await ctx.kept_response(
+            _glob("**/api/subms"),
+            timeout=timedelta(microseconds=1_500),
+        )
+        await ctx.kept_response(_glob("**/api/null"), timeout=None)
+        with pytest.raises(SettingInvalidError) as zero_err:
+            await ctx.kept_response(_glob("**/api/zero"), timeout=timedelta(0))
+        observed["zero_limit"] = zero_err.value.limit
+        listed = await ctx.kept_responses()
+        filtered = await ctx.kept_responses(_glob("**/api/*"))
+        observed["listed_urls"] = [r.url for r in listed]
+        observed["filtered_urls"] = [r.url for r in filtered]
+
+    foxhound = await async_connect_over(engine)
+    run = await foxhound.start_crawl(crawl, seeds=[seed("https://shop.test/", page)])
+    await run.finish()
+    await foxhound.close()
+
+    assert observed["default_url"] == "https://shop.test/api/items"
+    assert observed["listed_urls"] == [
+        "https://shop.test/api/a",
+        "https://shop.test/api/b",
+    ]
+    assert observed["filtered_urls"] == [
+        "https://shop.test/api/a",
+        "https://shop.test/api/b",
+    ]
+    assert observed["zero_limit"] is not None
+    assert getattr(observed["zero_limit"], "key", None) == "timeout.wait"
+
+    assert len(engine.kept_calls) == 5
+    assert engine.kept_calls[0][0] == "crawl_request.kept_response"
+    assert "timeout" not in engine.kept_calls[0][1]
+    assert engine.kept_calls[1][1]["timeout"] == 2
+    assert engine.kept_calls[2][1]["timeout"] is None
+    assert engine.kept_calls[3][0] == "crawl_request.kept_responses"
+    assert "url" not in engine.kept_calls[3][1]
+    assert engine.kept_calls[4][0] == "crawl_request.kept_responses"
+    assert engine.kept_calls[4][1]["url"] == {"kind": "glob", "pattern": "**/api/*"}
+
+
+@pytest.mark.anyio
+async def test_async_kept_response_bounds_calls_in_flight() -> None:
+    """Async kept_response passes `timeout.wait` to bound queued calls."""
+    engine = _KeptResponseEngine(max_calls_in_flight=1, hold_first_kept=True)
+    crawl = AsyncCrawl()
+    page = crawl.label("page")
+    queued_error: list[DeadlineExceededError] = []
+
+    @crawl.handle(page)
+    async def handle(ctx: AsyncCrawlContext[None]) -> None:
+        async def hold_slot() -> None:
+            with contextlib.suppress(BaseException):
+                await ctx.kept_response(_glob("**/api/first"), timeout=None)
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(hold_slot)
+            await anyio.sleep(0.015)
+            with pytest.raises(DeadlineExceededError) as err:
+                await ctx.kept_response(
+                    _glob("**/api/queued"),
+                    timeout=timedelta(milliseconds=25),
+                )
+            queued_error.append(err.value)
+            tg.cancel_scope.cancel()
+
+    foxhound = await async_connect_over(engine)
+    run = await foxhound.start_crawl(crawl, seeds=[seed("https://shop.test/", page)])
+    await run.finish()
+    await foxhound.close()
+
+    assert len(queued_error) == 1
+    assert queued_error[0].code == "deadline_exceeded"
+    assert queued_error[0].limit is not None
+    assert queued_error[0].limit.key == "timeout.wait"
+    assert queued_error[0].details.get("waited_for") == "calls_in_flight"
+
+
+def test_sync_crawl_context_kept_response_and_kept_responses() -> None:
+    """Sync CrawlContext kept_response(s) encode timeouts and bound queue wait."""
+    engine = _KeptResponseEngine()
+    crawl = Crawl()
+    page = crawl.label("page")
+    observed: dict[str, object] = {}
+
+    @crawl.handle(page)
+    def handle(ctx: CrawlContext[None]) -> None:
+        default_resp = ctx.kept_response(_glob("**/api/sync-default"))
+        observed["default_url"] = default_resp.url
+        ctx.kept_response(
+            _glob("**/api/sync-subms"),
+            timeout=timedelta(microseconds=1_500),
+        )
+        ctx.kept_response(_glob("**/api/sync-null"), timeout=None)
+        with pytest.raises(SettingInvalidError) as zero_err:
+            ctx.kept_response(_glob("**/api/sync-zero"), timeout=timedelta(0))
+        observed["zero_limit"] = zero_err.value.limit
+        listed = ctx.kept_responses()
+        filtered = ctx.kept_responses(_glob("**/api/*"))
+        observed["listed_urls"] = [r.url for r in listed]
+        observed["filtered_urls"] = [r.url for r in filtered]
+
+    foxhound = connect_over(engine)
+    run = foxhound.start_crawl(crawl, seeds=[seed("https://shop.test/", page)])
+    run.finish()
+    foxhound.close()
+
+    assert observed["default_url"] == "https://shop.test/api/items"
+    assert observed["listed_urls"] == [
+        "https://shop.test/api/a",
+        "https://shop.test/api/b",
+    ]
+    assert observed["filtered_urls"] == [
+        "https://shop.test/api/a",
+        "https://shop.test/api/b",
+    ]
+    assert observed["zero_limit"] is not None
+    assert getattr(observed["zero_limit"], "key", None) == "timeout.wait"
+
+    assert len(engine.kept_calls) == 5
+    assert "timeout" not in engine.kept_calls[0][1]
+    assert engine.kept_calls[1][1]["timeout"] == 2
+    assert engine.kept_calls[2][1]["timeout"] is None
+    assert "url" not in engine.kept_calls[3][1]
+    assert engine.kept_calls[4][1]["url"] == {"kind": "glob", "pattern": "**/api/*"}
+
+    # Verify sync `kept_response` also bounds queue wait under `timeout.wait`.
+    capped_engine = _KeptResponseEngine(max_calls_in_flight=1, hold_first_kept=True)
+    capped_crawl = Crawl()
+    capped_page = capped_crawl.label("page")
+    sync_queued_error: list[DeadlineExceededError] = []
+
+    @capped_crawl.handle(capped_page)
+    def handle_capped(ctx: CrawlContext[None]) -> None:
+        started = threading.Event()
+
+        def hold_slot() -> None:
+            started.set()
+            with contextlib.suppress(BaseException):
+                ctx.kept_response(_glob("**/api/first"), timeout=None)
+
+        worker = threading.Thread(target=hold_slot, daemon=True)
+        worker.start()
+        started.wait(timeout=2.0)
+        time.sleep(0.02)
+        with pytest.raises(DeadlineExceededError) as err:
+            ctx.kept_response(
+                _glob("**/api/queued"),
+                timeout=timedelta(milliseconds=25),
+            )
+        sync_queued_error.append(err.value)
+
+    capped_foxhound = connect_over(capped_engine)
+    capped_run = capped_foxhound.start_crawl(
+        capped_crawl, seeds=[seed("https://shop.test/", capped_page)]
+    )
+    capped_run.finish()
+    capped_foxhound.close()
+
+    assert len(sync_queued_error) == 1
+    assert sync_queued_error[0].code == "deadline_exceeded"
+    assert sync_queued_error[0].limit is not None
+    assert sync_queued_error[0].limit.key == "timeout.wait"
+    assert sync_queued_error[0].details.get("waited_for") == "calls_in_flight"

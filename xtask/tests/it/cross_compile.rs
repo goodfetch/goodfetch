@@ -1,9 +1,10 @@
-//! The early `CrossCompile` guard step in the `T1` gate form (ADR 0135;
-//! spec #4185, issue 4195): proves `xtask gate steps` schedules
-//! `cross-compile` in the `quick`, `batch`, `all`, and `changed` forms (and
-//! omits it in `docs`), and proves `ci/cross-compile.sh` fails red when a
-//! `tests/it/` integration binary, a benchmark target, or a Windows/musl
-//! target-gated module fails to compile.
+//! The early `CrossCompile` guard step in the `T1` and full gate forms
+//! (ADR 0135; spec #4185, issue 4195; restored to `quick` and `batch` on
+//! 2026-11-30 23:45Z): proves `xtask gate steps` schedules `cross-compile` in
+//! the `quick`, `batch`, `all`, and `changed` forms (and omits it in `docs`),
+//! and proves `ci/cross-compile.sh` fails red when a `tests/it/` integration
+//! binary, a benchmark target, or a Windows/musl target-gated module fails to
+//! compile.
 #![cfg(unix)]
 
 use std::path::Path;

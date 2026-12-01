@@ -869,6 +869,11 @@ prefix = "crawl.domain_order"
 [[area]]
 number = 3
 kind = "setting"
+prefix = "crawl.analysis."
+
+[[area]]
+number = 3
+kind = "setting"
 prefix = "crawl.keep_alive"
 
 [[area]]
@@ -1382,6 +1387,13 @@ prefix = "paid_fetch."
 number = 5
 kind = "setting"
 prefix = "browser."
+
+# Area 5, Browser automation: Spare browser pages held by a Session between
+# crawl requests (ADR 0143; #2182).
+[[area]]
+number = 5
+kind = "setting"
+prefix = "crawl.browser."
 
 [[area]]
 number = 5

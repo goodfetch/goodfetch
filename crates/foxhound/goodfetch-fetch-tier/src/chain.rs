@@ -58,6 +58,7 @@ use serde_json::json;
 use url::Url;
 
 use crate::driver::{FetchFailure, Fetched, Hop};
+use crate::pending_bytes::PendingBytesGuard;
 pub(crate) use crate::redirects::{self, Next, next as next_redirect};
 use crate::refresh::{self, Refresh};
 
@@ -216,6 +217,34 @@ pub trait HopGate: Send + Sync {
     /// [`Stop::Skipped`] with `duplicate` when another request's chain or
     /// admission reached `hop`'s key first (ADR 0120).
     fn reached<'a>(&'a self, hop: &'a Hop) -> Gating<'a, Result<(), Stop>>;
+
+    /// Called once a non-redirect hop's body finished downloading, before any
+    /// markup read or CPU-pool analysis runs, to charge bytes under `waiting`
+    /// while leaving an `all_bodies` reservation intact across redirect and
+    /// refresh hops until [`Self::body_fetched`] settles the final document
+    /// (spec #2194).
+    fn body_waiting(&self, _bytes: u64) -> Option<PendingBytesGuard> {
+        None
+    }
+
+    /// Called once the chain ends on its final document, settling any
+    /// `all_bodies` reservation to the document's decoded byte length (or
+    /// charging it under `waiting` when [`Self::body_waiting`] was not used)
+    /// (spec #2194).
+    fn body_fetched(&self, _bytes: u64) -> Option<PendingBytesGuard> {
+        None
+    }
+
+    /// Gives the attempt's HTTP admission back once a hop's fetch finished,
+    /// before its document's markup read waits for the CPU pool (ADR 0138;
+    /// #3246).
+    fn release_fetch_admission(&self) {}
+
+    /// Takes a fresh HTTP admission before sending a follow-up redirect or
+    /// refresh-stub hop (#3246).
+    fn acquire_fetch_admission<'a>(&'a self, _hop: &'a Hop) -> Gating<'a, ()> {
+        Box::pin(std::future::ready(()))
+    }
 }
 
 /// Follows the chain from `first` under `following`, each hop fetched with
@@ -281,11 +310,13 @@ impl Redirected {
 }
 
 /// The document a chain ended on, with what its [`Reading`] read of it,
-/// if it read it, and each redirect hop it followed to reach it, in order.
+/// if it read it, each redirect hop it followed to reach it, in order, and
+/// the pending-bytes guard holding the body until its served page closes.
 pub(crate) struct Followed<T> {
     pub(crate) fetched: Fetched,
     pub(crate) read: Option<T>,
     pub(crate) redirects: Vec<Redirected>,
+    pub(crate) body_guard: Option<PendingBytesGuard>,
 }
 
 /// What a hop's document is read into when the chain reads its markup for
@@ -371,6 +402,16 @@ impl Reading for MarkupRefresh {
 /// whose key `gate` found admitted for another request among them, as a
 /// redirect to it still counts as evidence (ADR 0120).
 ///
+fn is_http_redirect(hop: &Hop, fetched: &Fetched, following: &Following) -> bool {
+    !(following.handled.contains(&fetched.status)
+        || (following.conditional_revisit && fetched.status == 304))
+        && fetched.unaccepted.is_none()
+        && matches!(
+            redirects::next(hop, fetched.status, fetched.headers.get("location")),
+            Next::Follow(_)
+        )
+}
+
 /// # Cancel safety
 ///
 /// Those of [`follow`].
@@ -394,7 +435,13 @@ where
         let mut hop = first;
         let mut permit: Option<Permit> = None;
         loop {
-            gate.sending(&hop, redirects.is_empty()).await?;
+            if !redirects.is_empty() {
+                gate.acquire_fetch_admission(&hop).await;
+            }
+            if let Err(stop) = gate.sending(&hop, redirects.is_empty()).await {
+                gate.release_fetch_admission();
+                return Err(stop);
+            }
             let sent = clock.now();
             let mut fetched = fetch(hop.clone()).await.map_err(|failure| {
                 let failure: FetchFailure = failure.into();
@@ -417,18 +464,37 @@ where
                 })
             })?;
             gate.answered(&hop, clock.now().duration_since(sent)).await;
-            // The hop's answer arrived: its permit is released (ADR 0118).
+            // The hop's answer arrived: its permit and HTTP admission are
+            // released before any markup read waits for the CPU pool (ADRs
+            // 0118 and 0138; #3246).
             drop(permit.take());
+            gate.release_fetch_admission();
+            let actual_len = u64::try_from(fetched.body.len()).unwrap_or(u64::MAX);
+            // Under `waiting`, charge the body before `next_hop` may dispatch
+            // CPU-pool markup analysis, skipping pure HTTP redirects that
+            // never parse a body. Under `all_bodies`, `body_waiting` returns
+            // `None` so the attempt's reserved slot stays held across HTTP
+            // redirect and refresh hops until `Step::End` settles it.
+            let waiting_guard = if is_http_redirect(&hop, &fetched, following) {
+                None
+            } else {
+                gate.body_waiting(actual_len)
+            };
             let next = match next_hop(&hop, &mut fetched, following, (owner, reading)).await? {
-                Step::Next(next) => next,
+                Step::Next(next) => {
+                    drop(waiting_guard);
+                    next
+                }
                 Step::End(read) => {
                     if !redirects.is_empty() {
                         gate.reached(&hop).await?;
                     }
+                    let body_guard = waiting_guard.or_else(|| gate.body_fetched(actual_len));
                     return Ok(Followed {
                         fetched,
                         read,
                         redirects: std::mem::take(redirects),
+                        body_guard,
                     });
                 }
             };

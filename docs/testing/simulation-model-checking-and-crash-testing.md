@@ -41,7 +41,7 @@ Decided in [ADR 0060](../adr/0060-distributed-and-crash-behaviour-is-simulated-o
 ### Model-based tests and crashes in one process
 
 - **Test `run_state`, `lease`, `checkpoint`, delivery and `ledger` with proptest-state-machine** against reference models, on real SQLite in the test's folder with `Clock::paused`, with crash, power-cut, timeout, late-commit and resume transitions.
-- **Crash SQLite through the crash VFS** (`sqlite-plugin`): it holds writes until a sync; a process crash keeps unsynced writes, a power cut drops, tears or reorders them from the seed; the crashed instance's later I/O is refused. It also injects I/O errors and a full disk. Databases open with the VFS name as a value; production passes none.
+- **Crash SQLite and directory metadata through the crash VFS** (`sqlite-plugin`): it holds file writes and truncations until a file sync, and tracks per-parent-directory unsynced `create`, `rename`, and `unlink` mutations until the parent directory is synced (by `CrashVfs::sync_dir` or by SQLite's first `xSync` of a newly created file, matching `os_unix.c`'s `UNIXFILE_DIRSYNC`). A process crash keeps unsynced writes and directory entries; a power cut drops, tears or reorders unsynced file writes and drops or reverts unsynced directory mutations from the seed; the crashed instance's later I/O is refused. It also injects I/O errors and a full disk. Databases open with the VFS name as a value; production passes none.
 - **Check after every crash:** acknowledged commits are present in default durability, `PRAGMA integrity_check` passes in both modes, and nothing is visible twice.
 - **A full disk at a commit** (the crash VFS's injected full disk on `run_state`, the Usage ledger and the Politeness file): the commit is rolled back and never acknowledged, the Run stops with `resource: "storage"` from its last acknowledged commit, `PRAGMA integrity_check` passes, and the resume redoes the attempts in flight with nothing visible twice. When the commit recording the stop also fails, the Run is left with no live writer and resumes as after a crash ([ADR 0122](../adr/0122-a-run-stops-resumably-before-its-disk-fills-and-a-daemons-logs-rotate-at-a-bounded-size.md)).
 - **Test Sinks through the plugin protocol's in-memory adapter** with a test Sink of each Guarantee class, and judge the result by class.
@@ -60,6 +60,19 @@ Decided in [ADR 0060](../adr/0060-distributed-and-crash-behaviour-is-simulated-o
 - **Assert `fullfsync` on macOS**, which no tool can observe reaching the drive.
 - **Cut off engines and partition Group members with Toxiproxy**, reached through each engine's `resolve` mapping. Give each engine's listeners a loopback address of their own (`resolve` maps names, not ports). Keep Valkey's durations short.
 - **Run ADR 0055's Kubernetes path on `kind`.**
+
+#### `CrashVfs` vs `LazyFS` coverage matrix
+
+`CrashVfs` and `LazyFS` prove complementary crash-consistency surfaces; neither replaces the other:
+
+| Dimension / Surface | `CrashVfs` (`goodfetch-test-support`) | `LazyFS` (`just lazyfs-test`) |
+|---|---|---|
+| Platforms & suites | All OSes (Linux, macOS, Windows); Quick, Pre-merge, Release, Nightly | Linux x64 only (FUSE3); Release suite (`ci/release/cell.sh lazyfs`) and local `just lazyfs-test` |
+| Determinism & replay | Fully deterministic from `GOODFETCH_TEST_SEED`; seeded drop, tear, reorder, and directory-entry rollback | Real-binary OS process + FUSE page cache (`kill` + `clear_cache()` + remount), plus in-process `AuditLog` clear-cache check |
+| SQLite stores (`run_state`, `audit`, `ledger`, `politeness`, `run_index`, `checkpoint`, `lease`, `schedule`, `frontier`, `sink`) | Proves torn/dropped/reordered writes, empty-log opening windows (`audit::tests`, D4), full-disk (`SQLITE_FULL`), and I/O errors (`SQLITE_IOERR`) | Proves real compiled `collie` binary + real OS SQLite WAL durability for Run-state (`full` and `fast` durability) and Audit log (`goodfetch-collie/tests/it/lazyfs.rs`) |
+| Durable renamed files (Audit head, Checkpoint, user configuration) | Direct file/directory helpers (`write_file`, `sync_file`, `rename_file`, `unlink_file`, `sync_dir`) prove missing `fsync(parent_dir)` fails on `PowerCut` | Proves real-binary `kill()` + `clear_cache()` durability for Audit log + head, Run-state, Checkpoint (`run.checkpoint` + `run.resume`), and user configuration (`goodfetch-collie/tests/it/lazyfs.rs`), alongside the in-process `AuditLog` clear-cache check (`goodfetch-engine/tests/it/lazyfs.rs`) |
+| Parent-directory `fsync` (`create`, `rename`, `unlink`, ALICE OSDI '14) | **Covered:** per-parent-directory unsynced journals drop/revert on `PowerCut` unless `sync_dir` (or SQLite `UNIXFILE_DIRSYNC`) ran | **Not modeled by LazyFS 0.3.1** (passes renames straight through to backing folder without directory-sync fault injection); covered by `CrashVfs` + `goodfetch_engine::durable` error-propagation tests |
+| Durability error propagation (Rebello et al. ATC '20) | `IoFault::Error` / `IoFault::Full` at any indexed SQLite VFS op; `goodfetch_engine::durable::tests` proves `sync_folder`, `replace`, and `create_folder` surface real OS directory-sync errors | Real kernel error propagation through FUSE |
 
 ### Where the pieces live
 

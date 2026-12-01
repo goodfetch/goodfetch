@@ -46,7 +46,8 @@ pub(crate) enum Step {
     /// every workspace test binary (`tests/it/` included) without running
     /// tests, checks benchmark targets, and runs `cargo check` for Windows and
     /// Linux musl targets so cross-platform and integration-test compile
-    /// errors can never merge silently on the quick gate.
+    /// errors can never merge silently on the quick gate (restored to
+    /// `Form::Quick`/`Form::Batch` on 2026-11-30 23:45Z as M1 Phase 1 completed).
     CrossCompile,
     Lint,
     FeatureCombinations,
@@ -641,8 +642,9 @@ const fn in_the_t2_form(step: Step) -> bool {
         )
 }
 
-/// The quick form's steps: the checks that judge the whole change, lint,
-/// the Quick suite, the Journey task lists and xtask's codegen tests.
+/// The quick form's steps: the checks that judge the whole change, early
+/// cross-compile, lint, the Quick suite, fast counts, the Journey task lists,
+/// and xtask's codegen tests.
 const fn in_the_quick_form(step: Step) -> bool {
     step.judges_the_whole_change()
         || matches!(

@@ -23,7 +23,7 @@ use std::time::Duration;
 use goodfetch_conformance::{
     PluginSuite, PluginSuiteError, PluginTarget, ProvingGround, run_plugin_suite,
 };
-use goodfetch_engine::browser_cache::{BrowserCache, CacheError, HeldArtifact};
+use goodfetch_engine::browser_cache::{BrowserCache, CacheError, HeldArtifact, VerifyMode};
 use goodfetch_engine::pinned_download::Fetching;
 use goodfetch_engine::plugin_store::{PluginStore, StoreError};
 use goodfetch_engine::settings::Resolved;
@@ -268,7 +268,9 @@ fn prepare_for_cli(
     let pins = proving_ground_pins(&identity.product_version);
     let owner = TaskOwner::root(BlockingPolicy::Threads);
     let blocking = owner.blocking_threads();
-    let cache = BrowserCache::new(&machine.cache_location(), blocking.clone());
+    let cache = BrowserCache::new(&machine.cache_location(), blocking.clone()).with_verify(
+        VerifyMode::of(settings.get(&goodfetch_protocol::browser_cache::VERIFY)),
+    );
     let now = machine.clock.timestamp();
     let runtime = goodfetch_runtime::current_thread()
         .enable_all()
@@ -800,7 +802,10 @@ mod tests {
 
         // 2. Stalled child that never prints a startup line times out and is killed.
         let stalled = dir.path().join("stall-pg");
-        write_exec(&stalled, "#!/bin/sh\necho 'still booting' >&2\nsleep 30\n");
+        write_exec(
+            &stalled,
+            "#!/bin/sh\necho 'still booting' >&2\nexec sleep 30\n",
+        );
         let err = RunningProvingGround::start_with_timeout(&stalled, 1, Duration::from_millis(150))
             .err()
             .expect("stalled child must time out");

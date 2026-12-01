@@ -164,6 +164,7 @@ impl Run {
             ::goodfetch_protocol::page::NewPageParams {
                 run_id: self.host.id().clone(),
                 settings: <::serde_json::Map<String, ::serde_json::Value>>::default(),
+                attempt: None,
             },
         );
         call.map(move |opened| {
@@ -489,6 +490,7 @@ impl Session {
             ::goodfetch_protocol::page::session::NewSessionPageParams {
                 session_id: self.host.id().clone(),
                 settings: <::serde_json::Map<String, ::serde_json::Value>>::default(),
+                attempt: None,
             },
         );
         call.map(move |opened| Page {

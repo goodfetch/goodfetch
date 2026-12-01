@@ -101,10 +101,10 @@ use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_engine::runs::outcome::record_outcome;
 use goodfetch_engine::settings::Resolved;
 use goodfetch_fetch_tier::{
-    BrowserSampleFacts, Capture, Chosen, FetchFailure, FetchTiers, HandOver, HeldPlace, HopChecks,
-    HttpTier, Judged, PAGE_CHECK_CALL, PageFacts, PooledSession, Redirected, RemovedFields,
-    ReplayPlan, Request, Requester, RobotsTxtCopies, RunHandOver, SitePreferences, Stop,
-    TierChoice, Unfollowed, infer_plan, light_browser_unsent, tier_provenance, tier_serves,
+    AttemptPages, BrowserSampleFacts, Capture, Chosen, FetchFailure, FetchTiers, HandOver,
+    HeldPlace, HopChecks, HttpTier, Judged, PAGE_CHECK_CALL, PageFacts, PooledSession, Redirected,
+    RemovedFields, ReplayPlan, Request, Requester, RobotsTxtCopies, RunHandOver, SitePreferences,
+    Stop, TierChoice, Unfollowed, infer_plan, light_browser_unsent, tier_provenance, tier_serves,
 };
 use goodfetch_frontier::DomainKeys;
 use goodfetch_protocol::browser_cache::PinnedBy;
@@ -113,8 +113,9 @@ use goodfetch_protocol::effect::EffectAttempt;
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::continuous::{RevisitChangeCheck, RevisitOnUnchanged};
 use goodfetch_protocol::foxhound::crawl::{
-    ATTEMPT_ENDED, CRAWL_REQUEST_HANDLE, CrawlRequestHandleParams, CrawlRequestHandled,
-    HANDLER_FAILED, LEASE_LOST, RESPONSE_NOT_OK, WORK_ITEM_LEASED,
+    ATTEMPT_ENDED, CRAWL_ANALYSIS_BUDGET_SCOPE, CRAWL_ANALYSIS_MAX_PENDING_BYTES,
+    CRAWL_REQUEST_HANDLE, CrawlRequestHandleParams, CrawlRequestHandled, HANDLER_FAILED,
+    LEASE_LOST, RESPONSE_NOT_OK, WORK_ITEM_LEASED,
 };
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::hook::CrawlHookStage;
@@ -129,6 +130,7 @@ use goodfetch_protocol::foxhound::settings::{
 };
 use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::page::{NAVIGATION_FAILED, PageId, PageResponse};
+use goodfetch_protocol::response_limits::NETWORK_MAX_BODY_SIZE;
 use goodfetch_protocol::settings::SESSION_PAGE_CHECK;
 use goodfetch_protocol::settings::page_check::PageCheck;
 use goodfetch_session_pool::escalation::{self, Action, Met};
@@ -564,6 +566,15 @@ pub(super) async fn run_hand_over(
         hops,
         addresses: http.map(HttpTier::address_check),
         following: goodfetch_fetch_tier::Following::of(settings),
+        pending_bytes: goodfetch_fetch_tier::PendingBytes::for_run_with(
+            run.browser.identity.metrics(),
+            goodfetch_fetch_tier::BudgetScope::parse(
+                settings.get::<&str>(&CRAWL_ANALYSIS_BUDGET_SCOPE),
+            )
+            .expect("invariant: crawl.analysis.budget_scope is resolved from the catalog enum"),
+            settings.get(&CRAWL_ANALYSIS_MAX_PENDING_BYTES),
+            settings.get(&NETWORK_MAX_BODY_SIZE),
+        ),
     })
 }
 
@@ -794,6 +805,7 @@ pub(super) async fn attempt(
     );
     let before_request = Mutex::new(None);
     let (moved, refused, escalated) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
+    let attempt_pages = tiering.tiers.attempt_pages(Arc::clone(&hand_over));
     let on = On {
         permit: tiering.permit.as_ref(),
         revisit: &tiering.revisit,
@@ -814,6 +826,7 @@ pub(super) async fn attempt(
         sends_from: tiering.sends_from,
         lease: &lease,
         hand_over: &hand_over,
+        attempt_pages: &attempt_pages,
         code_free: code_free.as_deref(),
         hooks: &hooks,
         in_flight: &in_flight,
@@ -823,6 +836,7 @@ pub(super) async fn attempt(
     // Boxed: the attempt's future is large, and the watch holds it only
     // while it runs.
     let ran = watch.ended(Box::pin(on.run_plan(&tiering))).await;
+    drop(attempt_pages);
     let (answer, sampled, forced, (raced, transport_answered), ran) = match ran {
         Ok((answer, sampled, forced, raced)) => (answer, sampled, forced, raced, true),
         // What the attempt met before it panicked says nothing of its site:
@@ -1047,6 +1061,8 @@ struct On<'a> {
     /// What the attempt hands over with its Run's pages, built once as it
     /// was leased: each of its runs on a tier takes it whole.
     hand_over: &'a Arc<HandOver>,
+    /// The attempt's page ownership guard in [`FetchTiers`].
+    attempt_pages: &'a AttemptPages,
     /// What a code-free crawl handles its requests with, in place of the
     /// program's handler; none when the program handles them.
     code_free: Option<&'a CodeFree>,
@@ -1286,6 +1302,9 @@ impl On<'_> {
     /// request then take its Permit, in a crawl that takes it after them
     /// ([`On::permitted`]).
     async fn ended_in(&self, stages: &[CrawlHookStage]) -> Option<Answer> {
+        let release_admission = stages.contains(&CrawlHookStage::BeforeRequest)
+            && (self.permit.is_some() || self.hooks.before_request());
+        let released = release_admission && self.hand_over.fetch_admission.give_back();
         for stage in stages {
             if *stage == CrawlHookStage::BeforeRequest {
                 match hook_call::before_request(self.hook_target()).await {
@@ -1303,7 +1322,12 @@ impl On<'_> {
             }
         }
         if stages.contains(&CrawlHookStage::BeforeRequest) {
-            return self.permitted().await;
+            if let Some(ended) = self.permitted().await {
+                return Some(ended);
+            }
+            if released {
+                return self.reacquire_fetch_admission().await;
+            }
         }
         None
     }
@@ -1324,7 +1348,10 @@ impl On<'_> {
             let hand_over = if self.leased.secret_headers.is_empty() {
                 Arc::clone(hand_over)
             } else {
-                Arc::new(hand_over.with_secret_headers(self.leased.secret_headers.clone()))
+                let updated =
+                    Arc::new(hand_over.with_secret_headers(self.leased.secret_headers.clone()));
+                self.attempt_pages.update_hand_over(Arc::clone(&updated));
+                updated
             };
             return (
                 std::borrow::Cow::Borrowed(&self.leased.crawl_request),
@@ -1336,7 +1363,9 @@ impl On<'_> {
         let hand_over = if changes.secret_headers.is_empty() {
             Arc::clone(hand_over)
         } else {
-            Arc::new(hand_over.with_secret_headers(changes.secret_headers.clone()))
+            let updated = Arc::new(hand_over.with_secret_headers(changes.secret_headers.clone()));
+            self.attempt_pages.update_hand_over(Arc::clone(&updated));
+            updated
         };
         (std::borrow::Cow::Owned(request), hand_over)
     }
@@ -1437,7 +1466,21 @@ impl On<'_> {
     /// client is its browser, drawn for it from its Label's pool, which
     /// carries nothing of the first (#2416). A failed answer, retried, when
     /// the crawl ended before that Session was drawn.
+    /// Re-reserves a body slot under `all_bodies` before an escalated browser
+    /// fetch runs (after the HTTP page already dropped its settled bytes),
+    /// without holding a browser-page place while waiting.
+    pub(super) async fn reserve_for_escalation(&self) -> Option<Answer> {
+        tokio::select! {
+            biased;
+            _ = self.lease.ended() => Some(Answer::LeaseEnded),
+            () = self.hand_over.attempt_bytes.reserve_slot() => None,
+        }
+    }
+
     async fn escalate(&self, tiering: &Tiering, choice: &TierChoice, call: &'static str) -> Answer {
+        if let Some(ended) = self.reserve_for_escalation().await {
+            return ended;
+        }
         let how = Chosen::Escalated(call);
         let escalating = match &tiering.escalating {
             Some(escalating) if self.sends_from == SendsFrom::Transport => escalating,
@@ -1584,7 +1627,6 @@ impl On<'_> {
         if let Err(answer) = self.check_browser_start().await {
             return (answer, None, false);
         }
-        let handed_over = tiering.tiers.hand_over(Arc::clone(self.hand_over));
         let opened = self
             .open_browser_page(
                 &tiering.tiers,
@@ -1593,7 +1635,6 @@ impl On<'_> {
                 true,
             )
             .await;
-        drop(handed_over);
         let (outcome, no_wall_test) = match opened {
             Ok((page_id, _)) => {
                 tiering.tiers.close_browser(&page_id).await;
@@ -2137,9 +2178,7 @@ impl On<'_> {
         } = facts;
         let url = response.as_ref().map(|response| response.url.clone());
         let params = self.params(choice.tier.clone(), page_id.clone(), response);
-        let handed_over = tiers.hand_over(Arc::clone(hand_over));
         let answer = self.page_ready(&params).await;
-        drop(handed_over);
         let closed = served.close();
         let removed_fields = closed
             .as_ref()
@@ -2178,17 +2217,18 @@ impl On<'_> {
         {
             return outcome;
         }
-        let handed_over = tiers.hand_over(Arc::clone(&hand_over));
         let (page_id, navigated) = match self
             .open_light_page(tiers, http, &request, choice, &hand_over)
             .await
         {
             Ok(opened) => opened,
             Err(Unserved { answer, redirects }) => {
+                hand_over.fetch_admission.give_back();
                 self.note_redirects(&redirects, how);
                 return Err(answer);
             }
         };
+        hand_over.fetch_admission.give_back();
         let served = ServedLight::new(tiers, page_id);
         if let Some(answer) = self
             .check_browser_reached(tiers, &hand_over, served.page_id(), &navigated, how)
@@ -2241,7 +2281,6 @@ impl On<'_> {
             navigated.response,
         );
         let answer = self.page_ready(&params).await;
-        drop(handed_over);
         let escalated = tiers.light_escalated(served.page_id());
         let ended_at = tiers.browser_ended_at(served.page_id());
         let sample_facts = tiers.browser_sample_facts(served.page_id()).await;
@@ -2818,6 +2857,10 @@ impl On<'_> {
     /// [`On::browser`], answering also the encoding the browser read the
     /// request's own document in, its `document.characterSet`; its page's
     /// JSON calls are captured into `capture`, when given.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "runs one browser attempt through open, tier provenance, revisit/handle, and Spare release"
+    )]
     async fn browser_run(
         &self,
         tiers: &FetchTiers,
@@ -2853,21 +2896,26 @@ impl On<'_> {
             return ended(answer);
         }
         let (request, base_hand_over) = self.effective_request(self.hand_over).await;
-        let hand_over = match capture {
-            Some(capture) => Arc::new(base_hand_over.capturing(capture.clone())),
-            None => base_hand_over,
+        let (hand_over, _capture_scope) = match capture {
+            Some(capture) => {
+                let updated = Arc::new(base_hand_over.capturing(capture.clone()));
+                let scope = self.attempt_pages.scoped_hand_over(Arc::clone(&updated));
+                (updated, Some(scope))
+            }
+            None => (base_hand_over, None),
         };
-        let handed_over = tiers.hand_over(Arc::clone(&hand_over));
         let (page_id, navigated) = match self
             .open_browser_page(tiers, &hand_over, &request, filter_lists_off)
             .await
         {
             Ok(opened) => opened,
             Err(Unserved { answer, redirects }) => {
+                hand_over.fetch_admission.give_back();
                 self.note_redirects(&redirects, how);
                 return ended(answer);
             }
         };
+        hand_over.fetch_admission.give_back();
         if let Some(answer) = self
             .check_browser_reached(tiers, &hand_over, &page_id, &navigated, how)
             .await
@@ -2918,10 +2966,12 @@ impl On<'_> {
         if matches!(answer, Answer::Handled(_)) {
             self.note_redirects(&hand_over.browser_chain.redirects(), how);
         }
-        drop(handed_over);
         let ended_at = tiers.browser_ended_at(&page_id);
         let sample_facts = tiers.browser_sample_facts(&page_id).await;
-        tiers.close_browser(&page_id).await;
+        let healthy = matches!(answer, Answer::Handled(_));
+        tiers
+            .release_browser(&run.browser.identity, &page_id, healthy)
+            .await;
         BrowserRun {
             answer,
             encoding: encoding.map(|encoding| encoding.encoding),
@@ -2992,11 +3042,13 @@ impl On<'_> {
         {
             return ended;
         }
-        if self
+        match self
             .browser_revisit_unchanged(tiers, page_id, response.as_ref(), how)
             .await
         {
-            return Answer::Unchanged;
+            Ok(true) => return Answer::Unchanged,
+            Ok(false) => {}
+            Err(ended) => return ended,
         }
         self.in_flight.lock().await.went_on(
             self.run,
@@ -3063,9 +3115,9 @@ impl On<'_> {
         page_id: &PageId,
         response: Option<&PageResponse>,
         how: Chosen,
-    ) -> bool {
+    ) -> Result<bool, Answer> {
         if !self.revisit.continuous || matches!(how, Chosen::Sample(_)) {
-            return false;
+            return Ok(false);
         }
         let page_url = response.map_or(self.leased.crawl_request.url.as_str(), |r| r.url.as_str());
         let signature = tiers
@@ -3076,6 +3128,7 @@ impl On<'_> {
                 self.hand_over.extractor,
             )
             .await
+            .map_err(|error| failed(&error))?
             .map(hex_signature);
         let unchanged = self.leased.is_revisit_attempt()
             && signature.is_some()
@@ -3091,7 +3144,7 @@ impl On<'_> {
             unchanged,
             ..RevisitMeta::default()
         });
-        unchanged && self.revisit.on_unchanged == RevisitOnUnchanged::Skip
+        Ok(unchanged && self.revisit.on_unchanged == RevisitOnUnchanged::Skip)
     }
 }
 

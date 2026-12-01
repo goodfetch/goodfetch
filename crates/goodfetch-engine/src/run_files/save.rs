@@ -228,7 +228,7 @@ impl Saving {
         self.partial
             .persist(&self.path)
             .map_err(|error| classify(&error.error, "rename it over the path"))?;
-        sync_folder(&self.folder);
+        sync_folder(&self.folder).map_err(|error| classify(&error, "sync the folder"))?;
         Ok(())
     }
 }

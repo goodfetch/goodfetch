@@ -940,6 +940,105 @@ pub const CRAWL_DOMAIN_ORDER: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// `crawl.analysis.max_pending_bytes`'s default: 16 MiB (spec #2194).
+pub const DEFAULT_ANALYSIS_MAX_PENDING_BYTES: u64 = 16 * 1024 * 1024;
+
+/// `crawl.analysis.max_pending_bytes` (spec #2194).
+pub const CRAWL_ANALYSIS_MAX_PENDING_BYTES: Setting = Setting {
+    name: "crawl.analysis.max_pending_bytes",
+    description: "The most bytes of fetched pages this Run lets wait for analysis. Past it, the Run starts no new request until analysis catches up. Under `waiting`, requests already started still finish, so the bytes held can pass it by their bodies, each at most `network.max_body_size`, and one request always goes through when nothing waits. It counts the bytes of bodies only: not what analysis builds from them, nor bytes still in the network stack or inside a browser; the Resource governor measures the engine's memory. Unset bounds waiting pages only by the handler slots.",
+    kind: ValueKind::Count,
+    default: sixteen_mebibytes,
+    clearable: true,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `crawl.analysis.budget_scope` value for counting complete pages waiting for analysis.
+pub const BUDGET_SCOPE_WAITING: &str = "waiting";
+
+/// `crawl.analysis.budget_scope` value for reserving every body upfront at `network.max_body_size`.
+pub const BUDGET_SCOPE_ALL_BODIES: &str = "all_bodies";
+
+/// What `crawl.analysis.max_pending_bytes` counts (spec #2194).
+pub const ANALYSIS_BUDGET_SCOPES: &[&str] = &[BUDGET_SCOPE_WAITING, BUDGET_SCOPE_ALL_BODIES];
+
+/// `crawl.analysis.budget_scope` (spec #2194).
+pub const CRAWL_ANALYSIS_BUDGET_SCOPE: Setting = Setting {
+    name: "crawl.analysis.budget_scope",
+    description: "What `crawl.analysis.max_pending_bytes` counts. `waiting` counts complete pages until their analysis and handler finish. `all_bodies` also counts every body from the moment the Run commits to fetching it, at `network.max_body_size` until its real size is known: the bodies kept then never pass the budget, at most budget ÷ `network.max_body_size` requests download at once, a hedge's second copy is sent only when the budget has room for it, and a rendered page's document obeys `network.max_body_size` too. A body a browser hands over is judged once the engine has it and is not counted before, whereas the engine's own HTTP client reads piece by piece and stops at the limit. `all_bodies` with a per-body limit larger than the budget, or with no budget, is refused when the crawl starts.",
+    kind: ValueKind::Choice(ANALYSIS_BUDGET_SCOPES),
+    default: waiting_scope,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// What a Spare page holds while it waits for its Session's next request
+/// (ADR 0143).
+pub const SPARE_PAGES: &[&str] = &["live", "blank"];
+
+/// `crawl.browser.page_reuse` (ADR 0143).
+pub const CRAWL_BROWSER_PAGE_REUSE: Setting = Setting {
+    name: "crawl.browser.page_reuse",
+    description: "Whether a crawl releases a healthy browser page back to its Session as a Spare page so the Session's next request navigates it instead of opening a new page target: on by default (ADR 0143). Off opens and closes one page target per request.",
+    kind: ValueKind::Boolean,
+    default: yes,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `crawl.browser.spare_page` (ADR 0143).
+pub const CRAWL_BROWSER_SPARE_PAGE: Setting = Setting {
+    name: "crawl.browser.spare_page",
+    description: "What a Spare page holds while it waits for its Session's next request (ADR 0143). `live`, the default, keeps the last document loaded and closes the page if that document starts a main-frame navigation on its own; `blank` navigates it to `about:blank` at release.",
+    kind: ValueKind::Choice(SPARE_PAGES),
+    default: live_spare_page,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `crawl.browser.spare_page_idle` (ADR 0143).
+pub const CRAWL_BROWSER_SPARE_PAGE_IDLE: Setting = Setting {
+    name: "crawl.browser.spare_page_idle",
+    description: "How long a Spare page waits with no request before closing: 30 s by default (ADR 0143). Unset (`null`), it stays open until its Session retires, its browser is recycled, or the Resource governor closes it.",
+    kind: ValueKind::Duration,
+    default: thirty_seconds,
+    clearable: true,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+fn live_spare_page() -> Value {
+    Value::from("live")
+}
+
+fn thirty_seconds() -> Value {
+    Value::from(30_000_u64)
+}
+
 fn fewest_in_flight() -> Value {
     Value::from("fewest_in_flight")
 }
@@ -958,6 +1057,14 @@ fn two() -> Value {
 
 fn sixteen() -> Value {
     Value::from(16_u64)
+}
+
+fn sixteen_mebibytes() -> Value {
+    Value::from(DEFAULT_ANALYSIS_MAX_PENDING_BYTES)
+}
+
+fn waiting_scope() -> Value {
+    Value::String("waiting".to_owned())
 }
 
 fn no() -> Value {
@@ -1001,6 +1108,42 @@ pub const WORK_ITEM_RETRIED: Metric = Metric {
     unit: "{work_item}",
     labels: &[],
     stability: Stability::Stable,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `goodfetch.crawl.analysis_pending_bytes`: the bytes of fetched pages
+/// waiting for analysis and their handlers (spec #2194; ADR 0050).
+pub const ANALYSIS_PENDING_BYTES: Metric = Metric {
+    name: "goodfetch.crawl.analysis_pending_bytes",
+    description: "The bytes of fetched pages waiting for analysis and their handlers across the live crawl Runs, summed over them.",
+    instrument: Instrument::UpDownCounter,
+    unit: "By",
+    labels: &[],
+    stability: Stability::Experimental,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `goodfetch.crawl.analysis_held_seconds`: the time crawl admission spent
+/// held back by `crawl.analysis.max_pending_bytes` (spec #2194; ADR 0050).
+pub const ANALYSIS_HELD_SECONDS: Metric = Metric {
+    name: "goodfetch.crawl.analysis_held_seconds",
+    description: "The time crawl Runs spent with admission held back by `crawl.analysis.max_pending_bytes`.",
+    instrument: Instrument::Counter,
+    unit: "s",
+    labels: &[],
+    stability: Stability::Experimental,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `goodfetch.crawl.analysis_pending_bytes_peak`: the most bytes of fetched
+/// pages waiting for analysis a crawl Run held at once (spec #2194; ADR 0050).
+pub const ANALYSIS_PENDING_BYTES_PEAK: Metric = Metric {
+    name: "goodfetch.crawl.analysis_pending_bytes_peak",
+    description: "The most bytes of fetched pages waiting for analysis and their handlers a crawl Run held at once.",
+    instrument: Instrument::Gauge,
+    unit: "By",
+    labels: &[],
+    stability: Stability::Experimental,
     arrived_in: ARRIVED_IN,
 };
 
@@ -1067,7 +1210,14 @@ pub const ENTRIES: Entries = Entries {
         PARTITIONS_EXCEED_GROUP_MEMBERS,
     ],
     plugin_kinds: &[],
-    metrics: &[WORK_ITEM_QUEUED, WORK_ITEM_LEASED, WORK_ITEM_RETRIED],
+    metrics: &[
+        WORK_ITEM_QUEUED,
+        WORK_ITEM_LEASED,
+        WORK_ITEM_RETRIED,
+        ANALYSIS_PENDING_BYTES,
+        ANALYSIS_HELD_SECONDS,
+        ANALYSIS_PENDING_BYTES_PEAK,
+    ],
     settings: &[
         TIMEOUT_HANDLER,
         CRAWL_HANDLE_STATUSES,
@@ -1079,7 +1229,12 @@ pub const ENTRIES: Entries = Entries {
         CRAWL_HANDLER_CONCURRENCY,
         CRAWL_DOMAIN_KEYS,
         CRAWL_DOMAIN_ORDER,
+        CRAWL_ANALYSIS_MAX_PENDING_BYTES,
+        CRAWL_ANALYSIS_BUDGET_SCOPE,
         CRAWL_KEEP_ALIVE,
+        CRAWL_BROWSER_PAGE_REUSE,
+        CRAWL_BROWSER_SPARE_PAGE,
+        CRAWL_BROWSER_SPARE_PAGE_IDLE,
     ],
     hook_stages: &[],
     shared_type_values: &[],

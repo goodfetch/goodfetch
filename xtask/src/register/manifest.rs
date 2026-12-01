@@ -242,6 +242,15 @@ pub(crate) enum Direction {
     MustNotFall,
 }
 
+impl Direction {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::MustNotGrow => "must not grow",
+            Self::MustNotFall => "must not fall",
+        }
+    }
+}
+
 /// One or more benchmark family names (`"B1"` or `["B1", "B4"]`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -594,7 +603,7 @@ impl QualityRegister {
             write_row_table(&mut out, &enforced_rows);
         }
 
-        out.push_str("\n### Telemetry and measured rows\n\n");
+        out.push_str("\n### Measured, not yet enforced\n\n");
         out.push_str("Ratcheted and trend rows (`tier = \"telemetry\"`) tracked pre-`0.1.0`.\n\n");
         write_row_table(&mut out, &telemetry_rows);
 
@@ -634,9 +643,9 @@ impl QualityRegister {
 
 fn write_row_table(out: &mut String, rows: &[&Row]) {
     out.push_str(
-        "| Row | Path | Family | Scaling | Runs at | Contract | Today | Tolerance | Exception |\n",
+        "| Row | Path | Family | Scaling | Runs at | Contract | Today | Direction | Tolerance | Exception |\n",
     );
-    out.push_str("|---|---|---|---|---|---|---|---|---|\n");
+    out.push_str("|---|---|---|---|---|---|---|---|---|---|\n");
     for row in rows {
         let tolerance = if row.tolerance > 0.0 {
             format!("{} %", format_number(row.tolerance * 100.0))
@@ -646,7 +655,7 @@ fn write_row_table(out: &mut String, rows: &[&Row]) {
         let exception = row.exception.as_deref().unwrap_or("—");
         let _ = writeln!(
             out,
-            "| `{}` | {} | {} | `{}` | `{}` | {} | {} | {} | {} |",
+            "| `{}` | {} | {} | `{}` | `{}` | {} | {} | {} | {} | {} |",
             escape_cell(&row.id),
             escape_cell(&row.path),
             escape_cell(&row.family.display()),
@@ -654,6 +663,7 @@ fn write_row_table(out: &mut String, rows: &[&Row]) {
             row.runs_at.label(),
             escape_cell(&row.contract.display()),
             escape_cell(&row.today.display()),
+            row.direction.label(),
             tolerance,
             escape_cell(exception),
         );

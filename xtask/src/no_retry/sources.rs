@@ -18,10 +18,11 @@ const RERUN_PLUGINS: [&str; 3] = ["pytest-rerunfailures", "flaky", "pytest-retry
 /// Vitest's option, then Playwright's.
 const RETRY_OPTIONS: [&str; 2] = ["retry", "retries"];
 
-/// Foxhound's crawl setting, as the formatter writes it: it retries a
-/// crawl's request, not the test. Its whole object, so a runner's own key
-/// beside it (Vitest's `count`) is still found.
-const CRAWL_SETTING: &str = "retry: { handlerFailed: true }";
+/// Foxhound's crawl settings, as the formatter writes them: they retry a
+/// crawl's request, not the test. Each matches the whole object, so a runner's
+/// own key beside it (Vitest's `count`) is still found.
+const CRAWL_HANDLER_FAILED_SETTING: &str = "retry: { handlerFailed: true }";
+const CRAWL_MAX_SETTING_PREFIX: &str = "retry: { max: ";
 
 #[derive(Deserialize)]
 struct Lockfile {
@@ -62,7 +63,7 @@ pub(super) fn check_lockfile(root: &Path) -> Result<Vec<Finding>> {
 pub(super) fn check_javascript(file: &File, findings: &mut Vec<Finding>) {
     for line in file.text.lines() {
         let code = line.split("//").next().unwrap_or(line);
-        let code = code.replace(CRAWL_SETTING, "");
+        let code = strip_crawl_retry_settings(code);
         for option in RETRY_OPTIONS {
             if let Some(value) = property_value(&code, option)
                 && value != "0"
@@ -74,6 +75,48 @@ pub(super) fn check_javascript(file: &File, findings: &mut Vec<Finding>) {
                 ));
             }
         }
+    }
+}
+
+/// Removes Foxhound's single-key crawl retry settings (`retry: { handlerFailed: true }`
+/// and `retry: { max: <ident-or-int> }`), leaving any multi-key object intact so
+/// Vitest's `retry` options (such as `count`) are still reported.
+fn strip_crawl_retry_settings(code: &str) -> String {
+    let without_handler_failed = code.replace(CRAWL_HANDLER_FAILED_SETTING, "");
+    strip_crawl_max_setting(&without_handler_failed)
+}
+
+fn strip_crawl_max_setting(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    let mut rest = code;
+    while let Some(start) = rest.find(CRAWL_MAX_SETTING_PREFIX) {
+        let after_prefix = &rest[start + CRAWL_MAX_SETTING_PREFIX.len()..];
+        if let Some(close) = after_prefix.find('}')
+            && is_ident_or_int(after_prefix[..close].trim())
+        {
+            out.push_str(&rest[..start]);
+            rest = &after_prefix[close + 1..];
+            continue;
+        }
+        let advance = start + CRAWL_MAX_SETTING_PREFIX.len();
+        out.push_str(&rest[..advance]);
+        rest = &rest[advance..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_ident_or_int(value: &str) -> bool {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if first.is_ascii_digit() {
+        chars.all(|c| c.is_ascii_digit())
+    } else if first.is_ascii_alphabetic() || matches!(first, '_' | '$') {
+        chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$'))
+    } else {
+        false
     }
 }
 

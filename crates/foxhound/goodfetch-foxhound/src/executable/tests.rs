@@ -82,6 +82,24 @@ fn crawl_start(arguments: &[&str]) -> (Map<String, Value>, Flags) {
         "extraction": { "formats": { "markdown": true } },
     }))
 )]
+#[case::crawl_start_with_recording_path(
+    &["crawl", "start", "https://example.test/", "--run-id", "r1", "--recording", "fixtures/site.warc"],
+    ("crawl.start", json!({
+        "run_id": "r1",
+        "seeds": [{ "url": "https://example.test/", "label": "page" }],
+        "extraction": { "formats": { "markdown": true } },
+        "recording": { "mode": "replay", "path": "fixtures/site.warc" },
+    }))
+)]
+#[case::crawl_start_with_recording_json(
+    &["crawl", "start", "https://example.test/", "--run-id", "r1", "--recording", r#"{"mode":"record","path":"fixtures/site.warc"}"#],
+    ("crawl.start", json!({
+        "run_id": "r1",
+        "seeds": [{ "url": "https://example.test/", "label": "page" }],
+        "extraction": { "formats": { "markdown": true } },
+        "recording": { "mode": "record", "path": "fixtures/site.warc" },
+    }))
+)]
 fn foxhounds_executable_carries_the_crawl_commands_and_collies_does_not(
     #[case] arguments: &[&str],
     #[case] expected: (&str, Value),
@@ -677,4 +695,65 @@ fn foxhounds_help_shows_each_command_collies_carries_unchanged() {
             tree
         });
     insta::assert_snapshot!("help_tree_foxhound", tree);
+}
+
+/// `--recording` refuses empty text and malformed JSON objects at the CLI
+/// boundary rather than silently coercing them into replay WARC paths
+/// (ADR 0105, #1024).
+#[rstest]
+#[case::empty("")]
+#[case::whitespace("   ")]
+#[case::malformed_json(r#"{"mode":"record","path":"out.warc""#)]
+fn crawl_start_recording_rejects_empty_and_malformed_json(#[case] raw: &str) {
+    let refused = asked(
+        Product::Foxhound,
+        &[
+            "crawl",
+            "start",
+            "https://example.test/",
+            "--recording",
+            raw,
+        ],
+    )
+    .err()
+    .unwrap();
+
+    assert_eq!(refused.kind(), ErrorKind::ValueValidation);
+}
+
+/// `resolve_recording_path` resolves relative `recording.path` values against
+/// the caller's working directory for Daemon compatibility, while leaving an
+/// empty path untouched for engine validation to reject and an absolute path
+/// unchanged (ADR 0105, #1024).
+#[test]
+fn resolve_recording_path_resolves_relative_and_leaves_empty_and_absolute_untouched() {
+    let cwd = std::env::current_dir().unwrap();
+
+    let mut relative = serde_json::Map::from_iter([(
+        "recording".to_owned(),
+        json!({ "mode": "replay", "path": "fixtures/site.warc" }),
+    )]);
+    super::crawl_start::resolve_recording_path(&mut relative);
+    assert_eq!(
+        relative["recording"]["path"],
+        json!(cwd.join("fixtures/site.warc").to_string_lossy().as_ref())
+    );
+
+    let mut empty = serde_json::Map::from_iter([(
+        "recording".to_owned(),
+        json!({ "mode": "replay", "path": "" }),
+    )]);
+    super::crawl_start::resolve_recording_path(&mut empty);
+    assert_eq!(empty["recording"]["path"], json!(""));
+
+    let absolute_path = cwd.join("absolute.warc");
+    let mut absolute = serde_json::Map::from_iter([(
+        "recording".to_owned(),
+        json!({ "mode": "replay", "path": absolute_path.to_string_lossy() }),
+    )]);
+    super::crawl_start::resolve_recording_path(&mut absolute);
+    assert_eq!(
+        absolute["recording"]["path"],
+        json!(absolute_path.to_string_lossy().as_ref())
+    );
 }

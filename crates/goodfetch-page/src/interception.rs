@@ -534,6 +534,15 @@ impl SessionInterception {
     pub(crate) fn close(&self) {
         self.routes.close();
     }
+
+    /// Enables CDP `Fetch` on every currently open clean page of this Session
+    /// after a Session-level route is armed (#1895).
+    pub(crate) async fn ensure_fetch_all(&self) -> Result<(), CallError> {
+        for page in self.pending.pages() {
+            page.ensure_fetch().await?;
+        }
+        Ok(())
+    }
 }
 
 /// Where a handler's failure waits for the call it blocked, or else the
@@ -641,6 +650,142 @@ pub(super) struct PageState {
     /// site data on `domain`: Response cache reads are bypassed and any stored
     /// entry is tagged `EntryScope::wall_refetch(&domain)` (ADR 0052:123).
     wall_refetch_domain: Mutex<Option<String>>,
+    /// Whether CDP `Fetch` is wanted on this page (set at start for any page
+    /// with rules, or lazily when a route, hook block, discovery capture,
+    /// response listener/waiter, or non-plain own fetch is armed on a clean
+    /// relayed page; #1895).
+    fetch_wanted: AtomicBool,
+    /// Initialized once CDP `Fetch.enable` has succeeded on this page (#1895).
+    fetch_active: tokio::sync::OnceCell<()>,
+    /// The page's driver kept while CDP `Fetch.enable` is deferred on a clean
+    /// relayed page (#1895). Cloned (never consumed) on `ensure_fetch()` so
+    /// CDP failures and cancellation remain retryable; cleared once `Fetch` is
+    /// enabled or on page close.
+    deferred_driver: Mutex<Option<PageDriver>>,
+    /// Out-of-process child frames attached while `Fetch` was deferred on a
+    /// clean relayed page, paired with `fetch_enabled` under one lock so
+    /// `children_of` and `ensure_fetch` hand off atomically without dropping
+    /// any concurrent child frame (#1895).
+    deferred_frames: Mutex<DeferredFrames>,
+}
+
+/// Synchronizes lazy `Fetch.enable` between `PageState::ensure_fetch` and
+/// concurrent out-of-process child frame attachments in `children_of` (#1895).
+struct DeferredFrames {
+    fetch_enabled: bool,
+    frames: Vec<PageDriver>,
+}
+
+/// Whether a page needs CDP `Fetch.enable` upfront or can skip it on a clean
+/// relayed Session (#1895).
+fn page_needs_fetch(
+    session: &SessionInterception,
+    driver: &PageDriver,
+    blocking: &steps::Blocking,
+    page_scriptlets: bool,
+    hooks: &PageHooks,
+) -> bool {
+    let relay_enforces = driver.relay().is_some_and(|relay| !relay.has_exceptions());
+    !relay_enforces
+        || blocking.lists.is_some()
+        || !blocking.choices.block_resources.is_empty()
+        || page_scriptlets
+        || !session.routes.is_empty()
+        || session.signing.is_some()
+        || session.send_gpc_header
+        || session.caching.is_some()
+        || session.source_domains.is_some()
+        || driver.value().gate().is_some()
+        || driver.reader().is_some()
+        || driver.proxy().is_some()
+        || driver.egress_handle().http_credentials.is_some()
+        || hooks.on_document.is_some()
+        || hooks.charset_refetch.is_some()
+        || hooks.bodies.has_response_observers()
+}
+
+fn scriptlets_state(
+    resolved: Option<&goodfetch_engine::settings::Resolved>,
+    session: &SessionInterception,
+    extra_layer: Option<SettingsLayer>,
+    page_scriptlets: bool,
+) -> Option<ScriptletsState> {
+    let exposed = resolved.is_some_and(goodfetch_engine::settings::Resolved::on_an_exposed_daemon);
+    let accounts_enabled = goodfetch_engine::accounts::enabled(resolved, exposed);
+    let extra_for_model = resolved
+        .and_then(|r| r.effective(&goodfetch_protocol::settings::FILTER_LISTS_EXTRA))
+        .is_some_and(|effective| effective.for_model);
+    page_scriptlets.then(|| ScriptletsState {
+        session_id: session.id.clone(),
+        extra_layer,
+        extra_for_model,
+        accounts_enabled,
+        installed: Mutex::new(None),
+        pending_record: Mutex::new(None),
+    })
+}
+
+/// Builds the [`PageState`] owned by a service or shared worker target.
+fn worker_page_state(
+    shared: &Shared,
+    session: &SessionInterception,
+    run: &RunPowers,
+    policy: &Policy,
+    blocking: &steps::Blocking,
+) -> Arc<PageState> {
+    let owner = run.identity().owner().state_owner();
+    Arc::new(PageState {
+        routes: Arc::new(RouteTable::owned(owner.clone())),
+        session: Arc::clone(&session.routes),
+        own_settings: session.own_settings.clone(),
+        pending: Arc::clone(&session.pending),
+        navigation: PendingNavigation::default(),
+        navigating: None,
+        failure: Arc::clone(&session.failure),
+        session_failure: Arc::clone(&session.failure),
+        files: Mutex::owned(None, owner.clone()),
+        own: Mutex::owned(None, owner.clone()),
+        lists_on: blocking.lists.is_some(),
+        filter_lists_off: AtomicBool::new(false),
+        lists_version: None,
+        scriptlets: None,
+        retrying: AtomicBool::new(false),
+        lists_blocked: AtomicU64::new(0),
+        lists_blocked_wall: AtomicU64::new(0),
+        removed_fields: AtomicU16::new(0),
+        learned: shared.learned(run.identity().id()),
+        cosmetic: None,
+        engine_requests: EngineRequests {
+            policy: policy.clone(),
+            blocking: blocking.clone(),
+            signing: session.signing.clone(),
+            send_gpc_header: session.send_gpc_header,
+            caching: session.caching.clone(),
+            trace: Some(run.lists.trace.clone()),
+        },
+        hook_blocked: Mutex::new(Vec::new()),
+        has_hook_blocks: AtomicBool::new(false),
+        on_document: None,
+        charset_refetch: None,
+        bodies: PageBodies::default(),
+        discovery: Mutex::owned(None, owner.clone()),
+        caching: session.caching.clone(),
+        pending_cache: Mutex::owned(None, owner.clone()),
+        wall_refetch_domain: Mutex::owned(None, owner.clone()),
+        set_cookie_headers: Mutex::owned(std::collections::BTreeMap::new(), owner.clone()),
+        blocks: shared.blocks(),
+        navigation_cache_hit: AtomicBool::new(false),
+        fetch_wanted: AtomicBool::new(true),
+        fetch_active: tokio::sync::OnceCell::from(()),
+        deferred_driver: Mutex::owned(None, owner.clone()),
+        deferred_frames: Mutex::owned(
+            DeferredFrames {
+                fetch_enabled: true,
+                frames: Vec::new(),
+            },
+            owner,
+        ),
+    })
 }
 
 /// A main-frame navigation response waiting for post-load checks (Block
@@ -946,6 +1091,13 @@ impl PageState {
             return false;
         };
         url.set_fragment(None);
+        let needs_fetch = own.method != "GET"
+            || own.body.is_some()
+            || own.headers.is_some_and(|headers| !headers.is_empty())
+            || secret_headers.is_some();
+        if needs_fetch {
+            self.want_fetch();
+        }
         let last_origin = url.origin();
         *lock(&self.own) = Some(OwnSent {
             url,
@@ -1146,6 +1298,50 @@ impl PageState {
     /// The registrable domain of an active Wall refetch on this page, if any.
     pub(super) fn wall_refetch_domain(&self) -> Option<String> {
         lock(&self.wall_refetch_domain).clone()
+    }
+
+    /// Marks that CDP `Fetch` is wanted on this page.
+    pub(super) fn want_fetch(&self) {
+        self.fetch_wanted.store(true, Ordering::Release);
+    }
+
+    /// Whether CDP `Fetch.enable` is active on this page.
+    pub(super) fn is_fetch_active(&self) -> bool {
+        self.fetch_active.initialized()
+    }
+
+    /// Lazily enables CDP `Fetch` on this page (and any already-attached
+    /// out-of-process child frames) if it started as a clean relayed page
+    /// without `Fetch` (#1895). `pipeline::dispatch` is already running on the
+    /// page and its child frames. Cancel-safe and retryable on CDP failure.
+    pub(super) async fn ensure_fetch(self: &Arc<Self>) -> Result<(), CallError> {
+        self.want_fetch();
+        if self.fetch_active.initialized() {
+            return Ok(());
+        }
+        self.fetch_active
+            .get_or_try_init(|| async {
+                let Some(driver) = lock(&self.deferred_driver).clone() else {
+                    return Ok(());
+                };
+                let cdp = CdpPage::of(&driver);
+                cdp.pause_requests_opening().await?;
+                let frames = {
+                    let mut deferred = lock(&self.deferred_frames);
+                    deferred.fetch_enabled = true;
+                    std::mem::take(&mut deferred.frames)
+                };
+                lock(&self.deferred_driver).take();
+                for frame in frames {
+                    let frame_cdp = CdpPage::of(&frame);
+                    if let Err(failure) = frame_cdp.pause_requests().await {
+                        tracing::debug!(%failure, "a deferred child frame went before Fetch was enabled");
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map(|&()| ())
     }
 }
 
@@ -1495,21 +1691,9 @@ impl Interception {
         if page_scriptlets {
             Self::warn_of_page_scriptlets(session, run).await;
         }
-        let exposed =
-            resolved.is_some_and(goodfetch_engine::settings::Resolved::on_an_exposed_daemon);
-        let accounts_enabled = goodfetch_engine::accounts::enabled(resolved, exposed);
-        let extra_for_model = resolved
-            .and_then(|r| r.effective(&goodfetch_protocol::settings::FILTER_LISTS_EXTRA))
-            .is_some_and(|effective| effective.for_model);
-        let scriptlets = page_scriptlets.then(|| ScriptletsState {
-            session_id: session.id.clone(),
-            extra_layer,
-            extra_for_model,
-            accounts_enabled,
-            installed: Mutex::new(None),
-            pending_record: Mutex::new(None),
-        });
+        let scriptlets = scriptlets_state(resolved, session, extra_layer, page_scriptlets);
         let refusals = hooks.refusals.clone();
+        let needs_fetch = page_needs_fetch(session, driver, &blocking, page_scriptlets, &hooks);
         let (state, lookups) = self.page_state(
             session,
             NavigatingPage {
@@ -1520,13 +1704,23 @@ impl Interception {
             (&policy, &blocking, version, scriptlets),
             clean_up.cosmetic.clone(),
             hooks,
+            needs_fetch,
         );
-        let (page, cdp) = (
-            PageInterception::joined(page_id, &state),
-            CdpPage::of(driver),
-        );
+        let cdp = CdpPage::of(driver);
+        // Subscribe before enabling Fetch or priming relay auth so no
+        // non-Fetch event (NavigationScheduled, LoadingFailed,
+        // NavigationStarted, WebSocketCreated, 3xx redirect) or paused event
+        // is missed on clean relayed pages (#1895).
         let events = cdp.paused_events(true);
-        cdp.pause_requests_opening().await?;
+        if needs_fetch {
+            cdp.pause_requests_opening().await?;
+            let _ = state.fetch_active.set(());
+        } else {
+            // A clean relayed page pauses nothing: prime the Session's browser
+            // context with the relay's credentials once so requests go straight
+            // through the relay with zero CDP Fetch messages (#1895, #2337).
+            driver.prime_relay_auth().await?;
+        }
         self.configure_workers(
             resolved,
             own,
@@ -1537,15 +1731,11 @@ impl Interception {
             blocking.clone(),
         )
         .await?;
-        // The page's own requests and its frames' are counted while a route
-        // handler holds them; a worker's are not the page's.
         let routed = Arc::new(watch::Sender::new(0));
         let answers = self.shared.answers.counting(Arc::clone(&routed));
-        // The page's and its frames' requests are answered on the page's
-        // owner, its workers' on their browser's.
         let run = &run.of_page(page_tasks);
         let children = Self::children_of(
-            &page.page_id,
+            page_id,
             (&state, answers.clone()),
             driver,
             run,
@@ -1555,8 +1745,8 @@ impl Interception {
         let context = Arc::new(
             PageContext::new(
                 driver.clone(),
-                Sender::Page(page.page_id.clone()),
-                state,
+                Sender::Page(page_id.clone()),
+                Arc::clone(&state),
                 answers,
                 policy,
                 blocking,
@@ -1571,6 +1761,15 @@ impl Interception {
             ),
         );
         run.identity().spawn(pipeline::dispatch(events, context));
+        // Join `session.pending` only once `deferred_driver` and
+        // `pipeline::dispatch` are live, then recheck `session.routes` in case
+        // a concurrent `session.route` arrived while priming auth.
+        let page = PageInterception::joined(page_id, &state);
+        if !needs_fetch
+            && (!session.routes.is_empty() || state.fetch_wanted.load(Ordering::Acquire))
+        {
+            state.ensure_fetch().await?;
+        }
         Ok(HeldPage {
             page,
             clean_up,
@@ -1620,6 +1819,10 @@ impl Interception {
     /// `policy` and `blocking`, its cosmetic rules `cosmetic` and each
     /// document its main frame receives handed to `on_document`; and the
     /// Session's lookups of an interception-only Session.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructs PageState from start()'s already-resolved interception state"
+    )]
     fn page_state(
         &self,
         session: &SessionInterception,
@@ -1633,6 +1836,7 @@ impl Interception {
         ),
         cosmetic: Option<Cosmetic>,
         hooks: PageHooks,
+        needs_fetch: bool,
     ) -> (Arc<PageState>, Option<Arc<Lookups>>) {
         let PageHooks {
             refusals: _,
@@ -1641,6 +1845,7 @@ impl Interception {
             charset_refetch,
         } = hooks;
         let owner = run.identity().owner().state_owner();
+        let deferred_driver = (!needs_fetch).then(|| navigating.driver.clone());
         let state = Arc::new(PageState {
             routes: Arc::new(RouteTable::owned(owner.clone())),
             session: Arc::clone(&session.routes),
@@ -1679,9 +1884,19 @@ impl Interception {
             caching: session.caching.clone(),
             pending_cache: Mutex::owned(None, owner.clone()),
             wall_refetch_domain: Mutex::owned(None, owner.clone()),
-            set_cookie_headers: Mutex::owned(std::collections::BTreeMap::new(), owner),
+            set_cookie_headers: Mutex::owned(std::collections::BTreeMap::new(), owner.clone()),
             blocks: self.shared.blocks(),
             navigation_cache_hit: AtomicBool::new(false),
+            fetch_wanted: AtomicBool::new(needs_fetch),
+            fetch_active: tokio::sync::OnceCell::new(),
+            deferred_driver: Mutex::owned(deferred_driver, owner.clone()),
+            deferred_frames: Mutex::owned(
+                DeferredFrames {
+                    fetch_enabled: needs_fetch,
+                    frames: Vec::new(),
+                },
+                owner,
+            ),
         });
         (state, session.lookups.clone())
     }
@@ -1725,14 +1940,23 @@ impl Interception {
                 };
                 let cdp = CdpPage::of(&frame);
                 let events = cdp.paused_events(false);
-                if let Err(failure) = cdp.pause_requests().await {
-                    tracing::warn!(%failure, "an out-of-process frame's requests could not be paused, so it does not run");
-                    return false;
-                }
                 // Its WebSockets, which no interception sees, are judged as
                 // they open.
                 if let Err(failure) = cdp.follow_web_sockets().await {
                     tracing::debug!(%failure, "an out-of-process frame went before its WebSockets were followed");
+                }
+                let needs_pause = {
+                    let mut deferred = lock(&state.deferred_frames);
+                    if deferred.fetch_enabled {
+                        true
+                    } else {
+                        deferred.frames.push(frame.clone());
+                        false
+                    }
+                };
+                if needs_pause && let Err(failure) = cdp.pause_requests().await {
+                    tracing::warn!(%failure, "an out-of-process frame's requests could not be paused, so it does not run");
+                    return false;
                 }
                 let context = Arc::new(
                     PageContext::new(
@@ -1805,51 +2029,7 @@ impl Interception {
                         tracing::warn!(%error, ?worker, "a worker's requests could not be paused, so it does not run");
                         return false;
                     }
-                    let owner = run.identity().owner().state_owner();
-                    let state = Arc::new(PageState {
-                        routes: Arc::new(RouteTable::owned(owner.clone())),
-                        session: Arc::clone(&session.routes),
-                        own_settings: session.own_settings.clone(),
-                        pending: Arc::clone(&session.pending),
-                        navigation: PendingNavigation::default(),
-                        navigating: None,
-                        // A worker belongs to no page: its handlers' failures
-                        // wait on its Session.
-                        failure: Arc::clone(&session.failure),
-                        session_failure: Arc::clone(&session.failure),
-                        files: Mutex::owned(None, owner.clone()),
-                        own: Mutex::owned(None, owner.clone()),
-                        lists_on: blocking.lists.is_some(),
-                        filter_lists_off: AtomicBool::new(false),
-                        lists_version: None,
-                        scriptlets: None,
-                        retrying: AtomicBool::new(false),
-                        lists_blocked: AtomicU64::new(0),
-                        lists_blocked_wall: AtomicU64::new(0),
-                        removed_fields: AtomicU16::new(0),
-                        learned: shared.learned(run.identity().id()),
-                        cosmetic: None,
-                        engine_requests: EngineRequests {
-                            policy: policy.clone(),
-                            blocking: blocking.clone(),
-                            signing: session.signing.clone(),
-                            send_gpc_header: session.send_gpc_header,
-                            caching: session.caching.clone(),
-                            trace: Some(run.lists.trace.clone()),
-                        },
-                        hook_blocked: Mutex::new(Vec::new()),
-                        has_hook_blocks: AtomicBool::new(false),
-                        on_document: None,
-                        charset_refetch: None,
-                        bodies: PageBodies::default(),
-                        discovery: Mutex::owned(None, owner.clone()),
-                        caching: session.caching.clone(),
-                        pending_cache: Mutex::owned(None, owner.clone()),
-                        wall_refetch_domain: Mutex::owned(None, owner.clone()),
-                        set_cookie_headers: Mutex::owned(std::collections::BTreeMap::new(), owner),
-                        blocks: shared.blocks(),
-                        navigation_cache_hit: AtomicBool::new(false),
-                    });
+                    let state = worker_page_state(&shared, &session, &run, &policy, &blocking);
                     let context = Arc::new(
                         PageContext::new(
                             driver,
@@ -1990,10 +2170,16 @@ impl Interception {
             UrlMatcher::Regex { pattern } => UrlPattern::regex(pattern)?,
         };
         let table = match scope {
-            Scope::Page(page) => page.held().map(|state| Arc::clone(&state.routes)),
-            Scope::Session(session) => {
-                (!session.routes.is_closed()).then(|| Arc::clone(&session.routes))
-            }
+            Scope::Page(page) => page.held().map(|state| {
+                state.want_fetch();
+                Arc::clone(&state.routes)
+            }),
+            Scope::Session(session) => (!session.routes.is_closed()).then(|| {
+                for page in session.pending.pages() {
+                    page.want_fetch();
+                }
+                Arc::clone(&session.routes)
+            }),
         }
         .ok_or_else(|| closed(scope))?;
         Ok(table.arm(Route::new(pattern, client.clone(), call.clone())))
@@ -2058,6 +2244,27 @@ impl PageInterception {
     /// Its page's side of the interception, until it closed.
     fn held(&self) -> Option<&Arc<PageState>> {
         (!self.state.routes.is_closed()).then_some(&self.state)
+    }
+
+    /// Enables CDP `Fetch` on this page if it was deferred for a clean relayed
+    /// Session (#1895).
+    pub(crate) async fn ensure_fetch(&self) -> Result<(), CallError> {
+        let Some(state) = self.held() else {
+            return Ok(());
+        };
+        state.ensure_fetch().await
+    }
+
+    /// Fast-path check before any page operation: enables CDP `Fetch` only if
+    /// a route or rule was armed after a clean relayed page opened (#1895).
+    pub(crate) async fn ensure_fetch_if_wanted(&self) -> Result<(), CallError> {
+        let Some(state) = self.held() else {
+            return Ok(());
+        };
+        if !state.fetch_wanted.load(Ordering::Acquire) || state.fetch_active.initialized() {
+            return Ok(());
+        }
+        state.ensure_fetch().await
     }
 
     /// What step 4's Filter lists do for its page's document at `url`;
@@ -2292,6 +2499,7 @@ impl PageInterception {
         let state = self.held().ok_or_else(|| closed(Scope::Page(self)))?;
         lock(&state.hook_blocked).push(pattern);
         state.has_hook_blocks.store(true, Ordering::Release);
+        state.want_fetch();
         Ok(())
     }
 
@@ -2323,6 +2531,7 @@ impl PageInterception {
     pub(crate) fn arm_discovery(&self, capture: Arc<DiscoveryCapture>) -> DiscoveryArmed {
         let state = self.held().cloned();
         if let Some(state) = &state {
+            state.want_fetch();
             *lock(&state.discovery) = Some(DiscoverySlot {
                 capture,
                 is_popup: false,
@@ -2345,6 +2554,7 @@ impl PageInterception {
     /// and aborted unsent.
     pub(crate) fn set_popup_discovery(&self, capture: Arc<DiscoveryCapture>) {
         if let Some(state) = self.held() {
+            state.want_fetch();
             *lock(&state.discovery) = Some(DiscoverySlot {
                 capture,
                 is_popup: true,
@@ -2360,6 +2570,8 @@ impl PageInterception {
         if self.held().is_some() {
             self.state.routes.close();
             self.state.navigation.ended();
+            lock(&self.state.deferred_driver).take();
+            lock(&self.state.deferred_frames).frames.clear();
         }
     }
 
@@ -2373,6 +2585,16 @@ impl PageInterception {
             state.routes.replace_request();
             lock(&state.failure).take();
             state.navigation.ended();
+            state.filter_lists_off.store(false, Ordering::Release);
+            state.lists_blocked.store(0, Ordering::Release);
+            state.lists_blocked_wall.store(0, Ordering::Release);
+            state.removed_fields.store(0, Ordering::Release);
+            lock(&state.hook_blocked).clear();
+            state.has_hook_blocks.store(false, Ordering::Release);
+            lock(&state.pending_cache).take();
+            state.navigation_cache_hit.store(false, Ordering::Release);
+            lock(&state.set_cookie_headers).clear();
+            lock(&state.discovery).take();
         }
     }
 }

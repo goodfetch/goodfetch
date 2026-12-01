@@ -12,7 +12,7 @@
 //! `ledger::charging`.
 
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use goodfetch_counted_work::Row;
 use goodfetch_engine::ledger::{ChargeError, Refusal as LedgerRefusal};
@@ -21,7 +21,7 @@ use goodfetch_engine::run::{limit_not_understood, limit_reached, state_unavailab
 use goodfetch_protocol::page::SessionId;
 use goodfetch_protocol::usage::REQUESTS;
 
-use super::{EngineWork, Sessions};
+use super::{EngineWork, Session};
 use crate::browser_fetch::{self, Body};
 use crate::browser_run::BrowserRun;
 use crate::cdp::driver::PageDriver;
@@ -32,27 +32,29 @@ use crate::interception::{CharsetRefetch, CharsetVerification, EngineRequests};
 const REDIRECTS: u32 = 5;
 
 /// Sends the single verification GET for a page whose document reader supplies
-/// a charset on a chunked or content-coded response.
+/// a charset on a chunked or content-coded response. Holds a weak reference to
+/// its Session to prevent an `Arc` cycle.
 #[derive(Clone)]
 pub(super) struct Refetcher {
-    sessions: Sessions,
+    open: Weak<Session>,
     session: SessionId,
     driver: PageDriver,
     run: Arc<BrowserRun>,
 }
 
 impl Refetcher {
-    /// Builds a refetcher for the page of `session` driven by `driver` in
-    /// `run`, reading the live [`PageValue`](crate::page_value::PageValue) on
-    /// each verification so reused pages always check their current lease.
+    /// Builds a refetcher for the page of `session` (`open`) driven by
+    /// `driver` in `run`, reading the live
+    /// [`PageValue`](crate::page_value::PageValue) on each verification so
+    /// reused pages always check their current lease.
     pub(super) fn of(
-        sessions: &Sessions,
+        open: Weak<Session>,
         session: &SessionId,
         driver: &PageDriver,
         run: &Arc<BrowserRun>,
     ) -> Self {
         Self {
-            sessions: sessions.clone(),
+            open,
             session: session.clone(),
             driver: driver.clone(),
             run: Arc::clone(run),
@@ -82,9 +84,12 @@ impl Refetcher {
             }
         };
         let value = self.driver.value().without_gate();
-        let mut engine_page = match self
-            .sessions
-            .engine_page(&self.session, &value, EngineWork::ArrivingDocument)
+        let Some(open) = self.open.upgrade() else {
+            let _ = self.run.charging.settle(reservation, 0).await;
+            return CharsetVerification::Failed(Session::closed_error(&self.session));
+        };
+        let mut engine_page = match open
+            .open_engine_page(&value, EngineWork::ArrivingDocument)
             .await
         {
             Ok(page) => page,
@@ -93,6 +98,7 @@ impl Refetcher {
                 return CharsetVerification::Failed(error);
             }
         };
+        drop(open);
         let limits = Limits::of_run(self.run.identity.settings());
         let request = browser_fetch::Request {
             url,

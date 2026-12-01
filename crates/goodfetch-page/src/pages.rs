@@ -2379,15 +2379,8 @@ impl Pages {
         let fetched = fetched.map_err(|error| page.life.withheld(error))?;
         // A page a program opened records what the response's robots.txt
         // says, beside the call, never before it (ADR 0086).
-        if let Some(reader) = sessions::robots_txt::Reader::of(
-            &self.sessions,
-            page.owner.request_part().page_id.subscribe(),
-            &page.session,
-            &page.driver.value(),
-            (&page.run, page.owner.tasks()),
-        ) {
-            reader.read(steps, &fetched.response.url);
-        }
+        self.sessions
+            .read_robots_txt_for_response(&page, steps, &fetched.response.url);
         let kept =
             match fetched.body {
                 browser_fetch::Body::Whole(bytes) => {

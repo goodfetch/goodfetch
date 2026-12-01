@@ -1,38 +1,32 @@
-//! Request header validation, seed validation, and Frontier-backed admission
-//! into `work_items` (ADRs 0003, 0093, 0103 and 0138): checking request
-//! headers and seeds, admitting seeds, sitemaps, syndication feeds and
-//! links, tracking reserved [`Positions`], and applying [`Decided`]
-//! admissions at attempt commit.
+//! Frontier-backed admission of work items into `work_items` (ADRs 0003,
+//! 0093, 0103 and 0138): admitting seeds, sitemaps, syndication feeds and
+//! links through the Frontier, inserting admitted rows, tracking reserved
+//! [`Positions`], and applying [`Decided`] admissions at attempt commit.
 //!
-//! Size: one concern, validating and admitting work items through the
-//! Frontier into `work_items` (including staged [`Positions`] and
-//! [`Decided`] replay), whose helpers share `Coming` and `Positions`.
+//! Size: one concern, Frontier-backed work-item admission and its staged
+//! [`Positions`]/[`Decided`] state machine, whose helpers share `Coming`,
+//! `Positions` and `add`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock};
 
 use goodfetch_counted_work::CountedWork;
-use goodfetch_engine::CallError;
 use goodfetch_engine::admission::{Keys, Waiting};
 use goodfetch_engine::egress::Policy;
-use goodfetch_engine::hostile_input;
-use goodfetch_frontier::payload::Payload;
+use goodfetch_frontier::payload::{self, Payload};
 use goodfetch_frontier::trap_links::{self, Mark};
 use goodfetch_frontier::{
     Candidate, Declared, Entering, Keyed, LANE_FIRST_VISIT, LANE_SOURCE, Url, sitemap, syndication,
 };
 use goodfetch_protocol::foxhound::crawl::{Seed, SitemapSeed, SyndicationSeed};
 use goodfetch_protocol::foxhound::frontier::{Enqueued, HttpBody, HttpMethod, NotAddedReason};
-use goodfetch_protocol::foxhound::hook::is_allowed_crawl_secret_header;
 use goodfetch_protocol::foxhound::outcomes::NotAddedAtCommit;
-use goodfetch_protocol::hook::{
-    HEADER_FORBIDDEN, HeaderForbiddenDetails, is_forbidden_request_header,
-};
 use goodfetch_protocol::page::request::SecretHeader;
 use rusqlite::Connection;
 use serde_json::Value;
 
-use super::{AttemptKey, Changed, ENDED, Leased, SUCCEEDED, add, leasable_added, still_leased};
+use super::validation::CheckedSeed;
+use super::{AttemptKey, Changed, ENDED, Leased, SUCCEEDED, leasable_added, still_leased};
 use crate::invariants::Invariants;
 use crate::partition::{ForwardedItem, PartitionRouter};
 
@@ -61,132 +55,6 @@ pub(crate) struct Adding<'a> {
     /// Optional initial revisit interval hint in milliseconds (e.g. from a
     /// sitemap `<changefreq>`).
     pub(crate) initial_interval_ms: Option<u64>,
-}
-
-/// Whether `byte` is an RFC 9110 / RFC 7230 HTTP header name token byte (`tchar`).
-pub(crate) fn is_http_token_byte(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'!' | b'#'
-            | b'$'
-            | b'%'
-            | b'&'
-            | b'\''
-            | b'*'
-            | b'+'
-            | b'-'
-            | b'.'
-            | b'^'
-            | b'_'
-            | b'`'
-            | b'|'
-            | b'~'
-            | b'0'..=b'9'
-            | b'A'..=b'Z'
-            | b'a'..=b'z'
-    )
-}
-
-/// Checks `headers` on a seed or enqueue: refuses invalid HTTP header names,
-/// ADR 0033's forbidden headers (`Host`, `Cookie`, `Authorization`, `Proxy-*`,
-/// method overrides) with `header_forbidden`, and CR/LF/NUL characters with
-/// `header_value_invalid`.
-///
-/// # Errors
-///
-/// `header_value_invalid`, `invalid_params`, or `header_forbidden`.
-pub(crate) fn check_request_headers(headers: &BTreeMap<String, String>) -> Result<(), CallError> {
-    for (name, value) in headers {
-        hostile_input::check_header_value(name, name).map_err(|invalid| invalid.error())?;
-        if name.is_empty() || !name.bytes().all(is_http_token_byte) {
-            return Err(CallError::protocol(
-                goodfetch_protocol::jsonrpc::ProtocolFailure::InvalidParams,
-                format!("The header name `{name}` is not a valid HTTP header token."),
-            ));
-        }
-        if is_forbidden_request_header(name) {
-            return Err(CallError::new(
-                &HEADER_FORBIDDEN,
-                format!(
-                    "The header `{name}` is forbidden on a crawl request: remove it and use the engine's session, proxy or method APIs instead."
-                ),
-                &HeaderForbiddenDetails { name: name.clone() },
-            ));
-        }
-        hostile_input::check_header_value(name, value).map_err(|invalid| invalid.error())?;
-    }
-    Ok(())
-}
-
-/// Checks `secret_headers` on a seed or enqueue (ADRs 0033, 0092 and 0104):
-/// refuses invalid HTTP header names, case-insensitive duplicates or overlap
-/// with `plain_headers` (`invalid_params`), CR/LF/NUL characters
-/// (`header_value_invalid`), and forbidden headers other than `Authorization`
-/// carrying a Secret placeholder optionally after an auth scheme
-/// (`header_forbidden`).
-///
-/// # Errors
-///
-/// `header_value_invalid`, `invalid_params`, or `header_forbidden`.
-pub(crate) fn check_request_secret_headers(
-    plain_headers: &BTreeMap<String, String>,
-    secret_headers: &BTreeMap<String, SecretHeader>,
-) -> Result<(), CallError> {
-    let mut seen: Vec<&str> = Vec::with_capacity(secret_headers.len());
-    for (name, header) in secret_headers {
-        hostile_input::check_header_value(name, name).map_err(|invalid| invalid.error())?;
-        if name.is_empty() || !name.bytes().all(is_http_token_byte) {
-            return Err(CallError::protocol(
-                goodfetch_protocol::jsonrpc::ProtocolFailure::InvalidParams,
-                format!("The header name `{name}` is not a valid HTTP header token."),
-            ));
-        }
-        if seen
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(name))
-        {
-            return Err(CallError::protocol(
-                goodfetch_protocol::jsonrpc::ProtocolFailure::InvalidParams,
-                format!("The header `{name}` is named twice in `secret_headers`."),
-            ));
-        }
-        if plain_headers
-            .keys()
-            .any(|plain| plain.eq_ignore_ascii_case(name))
-        {
-            return Err(CallError::protocol(
-                goodfetch_protocol::jsonrpc::ProtocolFailure::InvalidParams,
-                format!(
-                    "The header `{name}` cannot appear in both `headers` and `secret_headers`."
-                ),
-            ));
-        }
-        if !is_allowed_crawl_secret_header(name, header) {
-            return Err(CallError::new(
-                &HEADER_FORBIDDEN,
-                format!(
-                    "The header `{name}` is forbidden on a crawl request: only `Authorization` with a Secret placeholder value (optionally after an auth scheme such as `Bearer `) is allowed."
-                ),
-                &HeaderForbiddenDetails { name: name.clone() },
-            ));
-        }
-        match header {
-            SecretHeader::Value {
-                prefix: Some(prefix),
-                ..
-            } => {
-                hostile_input::check_header_value(name, prefix)
-                    .map_err(|invalid| invalid.error())?;
-            }
-            SecretHeader::Basic { username, .. } => {
-                hostile_input::check_header_value(name, username)
-                    .map_err(|invalid| invalid.error())?;
-            }
-            SecretHeader::Value { prefix: None, .. } => {}
-        }
-        seen.push(name);
-    }
-    Ok(())
 }
 
 /// A `GET`, the method of a sitemap's fetch and of its entries.
@@ -262,102 +130,6 @@ fn from_sitemap<'a>(adding: sitemap::Adding<'a>, hints: &SitemapHintPolicy) -> A
         forefront: false,
         depth: 0,
         initial_interval_ms,
-    }
-}
-
-/// A seed checked as [`check_seed`] does, its Payload serialized once,
-/// for its check and for the run file (#1896).
-#[derive(Clone, Debug)]
-pub(crate) struct CheckedSeed {
-    /// The seed, its Payload taken out into `payload`.
-    seed: Seed,
-    payload: Option<Arc<Payload>>,
-}
-
-impl CheckedSeed {
-    /// A sitemap seed the engine adds beside the Client's, which carries
-    /// no Payload and whose rules the engine wrote.
-    pub(crate) const fn sitemap(seed: SitemapSeed) -> Self {
-        Self {
-            seed: Seed::Sitemap(seed),
-            payload: None,
-        }
-    }
-
-    /// The seed, its Payload taken out.
-    pub(crate) const fn seed(&self) -> &Seed {
-        &self.seed
-    }
-}
-
-/// Checks each of `seeds` as [`check_seed`] does, failing at the first
-/// that does not hold.
-pub(crate) fn check_seeds(
-    invariants: &Invariants,
-    seeds: impl IntoIterator<Item = Seed>,
-    work: &CountedWork,
-) -> Result<Vec<CheckedSeed>, CallError> {
-    seeds
-        .into_iter()
-        .map(|seed| check_seed(invariants, seed, work))
-        .collect()
-}
-
-/// Checks `seed` before it is admitted: a request's Label, one the crawl
-/// declares, and its Payload, serialized once, against its Label's schema
-/// and the cap the Run's `invariants` hold, and a sitemap seed's rules,
-/// each pattern one the engine matches (`pattern_unsupported`), kept
-/// compiled for its sitemaps' reads, and each Label one the crawl declares
-/// that takes no Payload, since an entry carries none.
-///
-/// # Errors
-///
-/// `label_unknown`, `payload_invalid` or `pattern_unsupported`.
-pub(crate) fn check_seed(
-    invariants: &Invariants,
-    mut seed: Seed,
-    work: &CountedWork,
-) -> Result<CheckedSeed, CallError> {
-    let payloads = invariants.payloads();
-    match &mut seed {
-        Seed::Request(request) => {
-            check_request_headers(&request.headers)?;
-            check_request_secret_headers(&request.headers, &request.secret_headers)?;
-            let payload = request
-                .payload
-                .take()
-                .map(|payload| Arc::new(Payload::of(payload, work)));
-            payloads.check(&request.label, payload.as_deref(), work)?;
-            Ok(CheckedSeed { seed, payload })
-        }
-        Seed::Sitemap(sitemap) => {
-            invariants
-                .frontier()
-                .know_sitemap_rules(&sitemap.rules)
-                .map_err(CallError::from)?;
-            sitemap
-                .rules
-                .iter()
-                .try_for_each(|rule| payloads.check(&rule.label, None, work))?;
-            Ok(CheckedSeed {
-                seed,
-                payload: None,
-            })
-        }
-        Seed::Syndication(syndication) => {
-            invariants
-                .frontier()
-                .know_sitemap_rules(&syndication.rules)
-                .map_err(CallError::from)?;
-            syndication
-                .rules
-                .iter()
-                .try_for_each(|rule| payloads.check(&rule.label, None, work))?;
-            Ok(CheckedSeed {
-                seed,
-                payload: None,
-            })
-        }
     }
 }
 
@@ -525,7 +297,8 @@ pub(crate) fn admit_seeds(
     seeds
         .iter()
         .map(|checked| {
-            let seed = match &checked.seed {
+            let (checked_seed, checked_payload) = checked.parts();
+            let seed = match checked_seed {
                 Seed::Request(seed) => seed,
                 Seed::Sitemap(seed) => {
                     let answer = admit_sitemap_seed(
@@ -582,7 +355,7 @@ pub(crate) fn admit_seeds(
                 secret_headers: (!seed.secret_headers.is_empty()).then_some(&seed.secret_headers),
                 body: seed.body.as_ref(),
                 label: &seed.label,
-                payload: checked.payload.as_ref(),
+                payload: checked_payload,
                 priority: seed.priority,
                 forefront: seed.forefront,
                 depth: 0,
@@ -621,7 +394,7 @@ pub(super) fn admit_sitemap_seed(
     );
     positions.admitting = admitting;
     if matches!(answer, Ok(Enqueued::Added { .. })) {
-        positions.sitemap_seed = true;
+        positions.mark_sitemap_seed();
     }
     answer
 }
@@ -854,7 +627,7 @@ impl Coming<'_> {
             (self.given, self.keyed),
             self.entering,
             &mut admitting,
-            |url| super::add(connection, positions, url, self.adding),
+            |url| add(connection, positions, url, self.adding),
         );
         positions.admitting = admitting;
         let enqueued = answer?;
@@ -1077,15 +850,21 @@ impl Positions {
         }
     }
 
+    fn mark_sitemap_seed(&mut self) {
+        self.sitemap_seed = true;
+    }
+
     fn mark_syndication_seed(&mut self) {
         self.syndication_seed = true;
     }
 
-    pub(super) fn apply_adds(&mut self, changed: &mut Changed) -> Vec<Waiting> {
-        changed.added += std::mem::take(&mut self.added);
-        changed.sitemap_seed |= std::mem::take(&mut self.sitemap_seed);
-        changed.syndication_seed |= std::mem::take(&mut self.syndication_seed);
-        self.keyed()
+    fn take_adds(&mut self) -> (u64, bool, bool, Vec<Waiting>) {
+        (
+            std::mem::take(&mut self.added),
+            std::mem::take(&mut self.sitemap_seed),
+            std::mem::take(&mut self.syndication_seed),
+            self.keyed(),
+        )
     }
 
     /// The positions after everything the run file `connection` holds,
@@ -1207,19 +986,13 @@ impl Positions {
     }
 
     /// The domain key for `url`, when these positions key each added item.
-    pub(super) fn key_for(&self, url: &str) -> Option<String> {
+    fn key_for(&self, url: &str) -> Option<String> {
         self.keyed.as_ref().map(|(keys, _)| keys.key(url))
     }
 
     /// Notes one work item added at `position` with `id` and optional domain
     /// `key`, queueing it as [`Waiting`] when these positions key added items.
-    pub(super) fn record_added(
-        &mut self,
-        id: &str,
-        key: Option<String>,
-        adding: Adding<'_>,
-        position: i64,
-    ) {
+    fn record_added(&mut self, id: &str, key: Option<String>, adding: Adding<'_>, position: i64) {
         self.added += 1;
         if let (Some(key), Some((_, keyed))) = (key, self.keyed.as_mut()) {
             keyed.push(Waiting {
@@ -1238,7 +1011,7 @@ impl Positions {
     }
 
     /// The position of the work item added at `url`.
-    pub(super) fn take(&mut self, url: &str) -> u64 {
+    fn take(&mut self, url: &str) -> u64 {
         if let Some(kept) = self.kept.get(url) {
             self.used.insert(url.to_owned());
             return *kept;
@@ -1281,5 +1054,63 @@ impl Positions {
             )
             .and_then(|mut cached| cached.execute([super::integer(self.next.saturating_sub(1))]))?;
         Ok(())
+    }
+}
+
+/// Adds a request to `url`, the URL it is fetched at, as a pending work
+/// item at its position from `positions`, its Payload kept apart in the
+/// Frontier's own table, and answers its ID, its position.
+pub(crate) fn add(
+    connection: &Connection,
+    positions: &mut Positions,
+    url: &Url,
+    adding: Adding<'_>,
+) -> rusqlite::Result<String> {
+    let position = super::integer(positions.take(url.as_str()));
+    let key = positions.key_for(url.as_str());
+    let headers = adding
+        .headers
+        .filter(|headers| !headers.is_empty())
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    let secret_headers = adding
+        .secret_headers
+        .filter(|headers| !headers.is_empty())
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    let initial_interval_ms = adding
+        .initial_interval_ms
+        .map(|ms| i64::try_from(ms).unwrap_or(i64::MAX));
+    let id: String = connection.prepare_cached("INSERT INTO work_items
+             (id, position, url, method, headers, secret_headers, body, label, depth, status, attempts, retried_from, lease_epoch, priority, forefront, domain_key, initial_interval_ms)
+         VALUES (CAST(?1 AS TEXT), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', 0, 0, 0, ?9, CASE WHEN ?10 THEN ?1 END, ?11, ?12)
+         RETURNING id").and_then(|mut cached| cached.query_row((
+            position,
+            url.as_str(),
+            adding.method.as_str(),
+            headers.as_deref(),
+            secret_headers.as_deref(),
+            adding.body.map(HttpBody::bytes),
+            adding.label,
+            adding.depth,
+            adding.priority,
+            adding.forefront,
+            key.as_deref(),
+            initial_interval_ms,
+        ), |row| row.get(0)))?;
+    payload::store(connection, &id, adding.payload.map(|payload| &**payload))?;
+    positions.record_added(&id, key, adding, position);
+    Ok(id)
+}
+
+impl Changed {
+    /// Counts the work items `positions` added, and answers them keyed,
+    /// in order, as [`Positions::keyed`] does.
+    pub(crate) fn adds(&mut self, positions: &mut Positions) -> Vec<Waiting> {
+        let (added, sitemap_seed, syndication_seed, keyed) = positions.take_adds();
+        self.record_adds(added, sitemap_seed, syndication_seed);
+        keyed
     }
 }

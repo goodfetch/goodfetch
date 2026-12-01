@@ -15,7 +15,8 @@ use goodfetch_protocol::foxhound::outcomes::CrawlRequestOutcome;
 use rusqlite::{Connection, OptionalExtension as _};
 use serde_json::Value;
 
-use super::{Adding, Changed, Leased, Positions, add, counted_as, leasable_added};
+use super::admission::{Adding, Positions, add};
+use super::{Changed, Leased, counted_as, leasable_added};
 use crate::invariants::Invariants;
 
 /// Checks whether the `partition_domain_state` table exists in `connection`

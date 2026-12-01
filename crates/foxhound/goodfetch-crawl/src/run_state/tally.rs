@@ -126,7 +126,7 @@ impl Tally {
     /// The ended requests of `kind`, by what each counts under, in the
     /// order of those names, with how many there are of each: those that
     /// count at least one.
-    pub(crate) fn ended(&self, kind: &OutcomeKind) -> impl Iterator<Item = (&str, u64)> {
+    pub(super) fn ended(&self, kind: &OutcomeKind) -> impl Iterator<Item = (&str, u64)> {
         self.ended
             .get(kind)
             .into_iter()

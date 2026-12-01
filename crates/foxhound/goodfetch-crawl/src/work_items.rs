@@ -17,11 +17,11 @@
 //! it is sent with.
 //!
 //! Size: one concern, the run state's work item tables and the statements
-//! that lease, commit, end, count and recover work items (admission and
-//! validation live in `admission`, and Partition domain handoff in
-//! `handoff`); a fetched document's Provenance marks (encoding,
-//! certificate exception, robots.txt) are fields its commit writes, not a
-//! concern of their own.
+//! that lease, commit, end, count and recover work items (header/seed
+//! validation lives in `validation`, Frontier-backed admission in
+//! `admission`, and Partition domain handoff in `handoff`); a fetched
+//! document's Provenance marks (encoding, certificate exception,
+//! robots.txt) are fields its commit writes, not a concern of their own.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -34,7 +34,7 @@ use goodfetch_engine::mask::Masks;
 use goodfetch_engine::run_state::{BatchRows, BatchWriter, RunStateTables, run_row};
 use goodfetch_frontier::payload;
 use goodfetch_frontier::trap_links;
-use goodfetch_frontier::{LANE_FIRST_VISIT, LANE_SOURCE, Url, sitemap, syndication};
+use goodfetch_frontier::{LANE_FIRST_VISIT, LANE_SOURCE, sitemap, syndication};
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::crawl::CrawlRequest;
 use goodfetch_protocol::foxhound::frontier::{HttpBody, HttpMethod};
@@ -53,16 +53,21 @@ use serde_json::{Map, Value};
 
 mod admission;
 mod handoff;
+mod validation;
 
+#[cfg(test)]
+pub(crate) use admission::add;
 #[cfg(test)]
 use admission::admit_sitemap_seed;
 pub(crate) use admission::{
-    Adding, CheckedSeed, Decided, Positions, SitemapHintPolicy, TrapJudgement, admit,
-    admit_discovered_feeds, admit_keyed, admit_seeds, check_request_headers,
-    check_request_secret_headers, check_seed, check_seeds, is_http_token_byte, read_sitemap,
-    read_syndication, read_syndication_unchanged,
+    Adding, Decided, Positions, SitemapHintPolicy, TrapJudgement, admit, admit_discovered_feeds,
+    admit_keyed, admit_seeds, read_sitemap, read_syndication, read_syndication_unchanged,
 };
 pub(crate) use handoff::{distinct_domains, export_and_remove_domains, install_domain_handoff};
+pub(crate) use validation::{
+    CheckedSeed, check_request_headers, check_request_secret_headers, check_seed, check_seeds,
+    is_http_token_byte,
+};
 
 /// The tables of a crawl's work items, Records and outcomes.
 pub(crate) const TABLES: RunStateTables = RunStateTables {
@@ -409,54 +414,6 @@ pub(crate) enum Unsuccessful {
 
 pub(super) fn integer(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
-}
-
-/// Adds a request to `url`, the URL it is fetched at, as a pending work
-/// item at its position from `positions`, its Payload kept apart in the
-/// Frontier's own table, and answers its ID, its position.
-pub(crate) fn add(
-    connection: &Connection,
-    positions: &mut Positions,
-    url: &Url,
-    adding: Adding<'_>,
-) -> rusqlite::Result<String> {
-    let position = integer(positions.take(url.as_str()));
-    let key = positions.key_for(url.as_str());
-    let headers = adding
-        .headers
-        .filter(|headers| !headers.is_empty())
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-    let secret_headers = adding
-        .secret_headers
-        .filter(|headers| !headers.is_empty())
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-    let initial_interval_ms = adding
-        .initial_interval_ms
-        .map(|ms| i64::try_from(ms).unwrap_or(i64::MAX));
-    let id: String = connection.prepare_cached("INSERT INTO work_items
-             (id, position, url, method, headers, secret_headers, body, label, depth, status, attempts, retried_from, lease_epoch, priority, forefront, domain_key, initial_interval_ms)
-         VALUES (CAST(?1 AS TEXT), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', 0, 0, 0, ?9, CASE WHEN ?10 THEN ?1 END, ?11, ?12)
-         RETURNING id").and_then(|mut cached| cached.query_row((
-            position,
-            url.as_str(),
-            adding.method.as_str(),
-            headers.as_deref(),
-            secret_headers.as_deref(),
-            adding.body.map(HttpBody::bytes),
-            adding.label,
-            adding.depth,
-            adding.priority,
-            adding.forefront,
-            key.as_deref(),
-            initial_interval_ms,
-        ), |row| row.get(0)))?;
-    payload::store(connection, &id, adding.payload.map(|payload| &**payload))?;
-    positions.record_added(&id, key, adding, position);
-    Ok(id)
 }
 
 /// The IDs of the work items of `label` not ended, pending or leased, in
@@ -1377,10 +1334,12 @@ pub(crate) struct Changed {
 }
 
 impl Changed {
-    /// Counts the work items `positions` added, and answers them keyed,
-    /// in order, as [`Positions::keyed`] does.
-    pub(crate) fn adds(&mut self, positions: &mut Positions) -> Vec<Waiting> {
-        positions.apply_adds(self)
+    /// Records `added` newly admitted work items and whether a sitemap or
+    /// syndication seed was among them.
+    pub(super) fn record_adds(&mut self, added: u64, sitemap_seed: bool, syndication_seed: bool) {
+        self.added += added;
+        self.sitemap_seed |= sitemap_seed;
+        self.syndication_seed |= syndication_seed;
     }
 
     /// Counts what another job, or another part of the same one, `other`,

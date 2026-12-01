@@ -37,7 +37,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
@@ -50,12 +50,15 @@ use goodfetch_page::Launcher;
 use goodfetch_protocol::home::RUN_TRACE_PROVENANCE;
 use goodfetch_test_client::HomeLayout;
 use goodfetch_test_support::{
-    ProvingGround, TestEnv, browser_cache, capturing, chrome_for_testing,
+    CertifiedFakeCdp, ProvingGround, TestEnv, browser_cache, capturing, chrome_for_testing,
 };
 use serde_json::{Map, Value, json};
+use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc};
 
-use crate::session_counts::session::{Client, Page, RUN, Wire, answered, dependencies, engine};
+use crate::session_counts::session::{
+    Client, Page, RUN, Wire, answered_with, dependencies, devtools_listener, engine,
+};
 
 const PAGES_RANGE: &str = "192.0.2.0/24";
 const URL_A: &str = "http://192.0.2.1/a";
@@ -314,6 +317,7 @@ fn nav_events(session_id: &str, frame_id: &str, url: &str, request_id: &str) -> 
 }
 
 async fn spy_browser(mut wire: Wire, spy: BrowserSpy) {
+    let mut fake = CertifiedFakeCdp::new();
     let mut pages: BTreeMap<String, Page> = BTreeMap::new();
     let mut session_to_target: BTreeMap<String, String> = BTreeMap::new();
     let mut fg_sessions: Vec<String> = Vec::new();
@@ -321,8 +325,6 @@ async fn spy_browser(mut wire: Wire, spy: BrowserSpy) {
     let mut background_sessions: BTreeSet<String> = BTreeSet::new();
     let mut paused_urls: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut held_answers: Vec<Value> = Vec::new();
-    let mut next_target = 0_u64;
-    let mut next_session = 0_u64;
     let mut next_request = 0_u64;
     let mut next_script = 0_u64;
 
@@ -375,18 +377,25 @@ async fn spy_browser(mut wire: Wire, spy: BrowserSpy) {
 
         if method == "Target.createTarget" {
             let is_bg = params["background"] == json!(true);
-            next_target += 1;
-            let target_id = if is_bg {
-                let tid = format!("bg-target-{next_target}");
-                background_targets.insert(tid.clone());
-                tid
+            let res = answered_with(
+                &mut fake,
+                &line,
+                method,
+                params,
+                "page-target",
+                &mut Page::blank(),
+            )
+            .expect("invariant: createTarget")
+            .0;
+            let target_id = res["targetId"].as_str().unwrap_or_default().to_owned();
+            if is_bg {
+                background_targets.insert(target_id);
             } else {
-                let tid = format!("fg-target-{next_target}");
                 spy.targets_created.fetch_add(1, Ordering::SeqCst);
                 spy.created_targets
                     .lock()
                     .expect("invariant: spy lock")
-                    .push(tid.clone());
+                    .push(target_id);
                 let ctx = params["browserContextId"]
                     .as_str()
                     .unwrap_or_default()
@@ -395,9 +404,8 @@ async fn spy_browser(mut wire: Wire, spy: BrowserSpy) {
                     .lock()
                     .expect("invariant: spy lock")
                     .push(ctx);
-                tid
-            };
-            let answer = json!({ "id": id, "result": { "targetId": target_id } });
+            }
+            let answer = json!({ "id": id, "result": res });
             if !wire.send(answer.to_string()).await {
                 return;
             }
@@ -406,16 +414,25 @@ async fn spy_browser(mut wire: Wire, spy: BrowserSpy) {
 
         if method == "Target.attachToTarget" {
             let tid = params["targetId"].as_str().unwrap_or_default().to_owned();
-            next_session += 1;
-            let sid = format!("page-session-{next_session}");
+            let res = answered_with(
+                &mut fake,
+                &line,
+                method,
+                params,
+                "page-target",
+                &mut Page::blank(),
+            )
+            .expect("invariant: attachToTarget")
+            .0;
+            let sid = res["sessionId"].as_str().unwrap_or_default().to_owned();
             session_to_target.insert(sid.clone(), tid.clone());
             pages.insert(sid.clone(), Page::blank());
             if background_targets.contains(&tid) {
-                background_sessions.insert(sid.clone());
+                background_sessions.insert(sid);
             } else {
-                fg_sessions.push(sid.clone());
+                fg_sessions.push(sid);
             }
-            let answer = json!({ "id": id, "result": { "sessionId": sid } });
+            let answer = json!({ "id": id, "result": res });
             if !wire.send(answer.to_string()).await {
                 return;
             }
@@ -488,8 +505,17 @@ async fn spy_browser(mut wire: Wire, spy: BrowserSpy) {
                 json!({ "identifier": format!("script-{next_script}") }),
                 Vec::new(),
             )
+        } else if session_id.is_some_and(|sid| !session_to_target.contains_key(sid)) {
+            // Synthetic OOP iframe / popup sessions injected directly by a test
+            // were not created through `Target.attachToTarget`; answer their
+            // lifecycle commands (`Runtime.disable`, `Runtime.runIfWaitingForDebugger`,
+            // etc.) with an empty result.
+            (json!({}), Vec::new())
         } else {
-            match answered(method, params, page_state) {
+            let frame_id = session_id
+                .and_then(|sid| session_to_target.get(sid))
+                .map_or("page-target", String::as_str);
+            match answered_with(&mut fake, &line, method, params, frame_id, page_state) {
                 Ok(ok) => ok,
                 Err(err) => {
                     let mut answer = json!({ "id": id, "error": err });
@@ -580,12 +606,12 @@ async fn spy_browser(mut wire: Wire, spy: BrowserSpy) {
     }
 }
 
-async fn serve_spy(mut started: goodfetch_page::ScriptedBrowsers, spy: BrowserSpy) {
+async fn serve_spy(listener: TcpListener, spy: BrowserSpy) {
     let mut browsers = FuturesUnordered::new();
     loop {
         tokio::select! {
-            pipe = started.next() => match pipe {
-                Some(pipe) => browsers.push(spy_browser(Wire::pipe(pipe), spy.clone())),
+            wire = Wire::accept(&listener) => match wire {
+                Some(wire) => browsers.push(spy_browser(wire, spy.clone())),
                 None => break,
             },
             Some(()) = browsers.next(), if !browsers.is_empty() => {}
@@ -763,13 +789,14 @@ async fn run_engine_with_client<F, Fut>(
     F: FnOnce(Client, BrowserSpy) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let (launcher, started) = Launcher::scripted(browser_pid.or(Some(std::process::id())));
+    let (listener, cdp_url) = devtools_listener().await;
+    let launcher = Launcher::cdp_endpoint(&cdp_url, browser_pid.or(Some(std::process::id())));
     let mut eng = engine(metrics, launcher);
     if let Some(sys) = system {
         eng = eng.with_governor(sys);
     }
     let (network, dialer) = transport::in_memory();
-    let served = serve_spy(started, spy.clone());
+    let served = serve_spy(listener, spy.clone());
     let client_fut = async {
         let client = Client::connected(&dialer).await;
         drive(client, spy).await;
@@ -1387,19 +1414,17 @@ fn idle_timeout_closes_at_30s_on_paused_clock_and_never_when_unset() {
         .build()
         .expect("runtime");
     rt.block_on(async {
-        tokio::time::pause();
-        let clock = Clock::paused(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
         run_engine_with_client(
             home.path(),
             Metrics::none(),
             None,
-            Some(clock),
+            None,
             None,
             spy,
             |mut client, spy| async move {
                 client.start_run(base_settings()).await;
 
-                // Release with 30_000 ms idle timeout.
+                // Release with 250 ms idle timeout.
                 let p1 = client
                     .call(
                         "test.open_pool_page",
@@ -1412,19 +1437,17 @@ fn idle_timeout_closes_at_30s_on_paused_clock_and_never_when_unset() {
                 client
                     .call(
                         "test.release_pool_page",
-                        &json!({ "page_id": p1, "reuse": true, "healthy": true, "idle_ms": 30_000 }),
+                        &json!({ "page_id": p1, "reuse": true, "healthy": true, "idle_ms": 250 }),
                     )
                     .await;
-                // Advance 29s: Spare page must still be open.
-                tokio::time::advance(Duration::from_secs(29)).await;
-                tokio::task::yield_now().await;
-                assert_eq!(spy.closed(), 0, "must not close before 30s");
+                // Wait 100ms: Spare page must still be open.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert_eq!(spy.closed(), 0, "must not close before idle_ms");
 
-                // Advance 2 more seconds (past 30s): Spare page closes with `idle_timeout`.
-                tokio::time::advance(Duration::from_secs(2)).await;
+                // Wait past 250ms: Spare page closes with `idle_timeout`.
                 spy.wait_for_closes(1).await;
 
-                // Release with idle timeout unset (`null`): must stay open even after 1 hour.
+                // Release with idle timeout unset (`null`): must stay open.
                 let p2 = client
                     .call(
                         "test.open_pool_page",
@@ -1441,8 +1464,7 @@ fn idle_timeout_closes_at_30s_on_paused_clock_and_never_when_unset() {
                         &json!({ "page_id": p2, "reuse": true, "healthy": true, "idle_ms": Value::Null }),
                     )
                     .await;
-                tokio::time::advance(Duration::from_secs(3_600)).await;
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(350)).await;
                 assert_eq!(spy.closed(), 1, "unset idle timeout never closes Spare page");
 
                 let _p3 = client

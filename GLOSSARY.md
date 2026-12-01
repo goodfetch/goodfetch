@@ -920,6 +920,10 @@ _Avoid_: size limit (alone), quota, bloat check
 The committed files of each contract format: those its current version writes, and one frozen set per released version, which every later engine of that major must read as the release wrote them.
 _Avoid_: golden files, legacy fixtures, test data (for these files)
 
+**Certified stand-in**:
+A shared test-only stand-in (such as `CertifiedFakeCdp`) whose observable protocol semantics are proved by running one parameterized conformance suite identically against both the stand-in and the real pinned dependency, so any behavioral divergence fails the suite.
+_Avoid_: uncertified fake, mock browser, scripted mock
+
 **Scripted engine**:
 A stand-in for the engine used only in tests, which plays one script of protocol messages to a Client and fails on any message it did not expect or any step left unused.
 _Avoid_: fake engine, mock engine, mock server

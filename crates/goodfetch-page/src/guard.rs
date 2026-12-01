@@ -90,6 +90,15 @@ static GUARD_BUNDLE: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+/// Standalone check function used strictly on fallback isolated-frame probes
+/// (closed shadow roots / child frames / OOPIFs).
+static CHECK_SCRIPT: LazyLock<String> = LazyLock::new(|| {
+    let resolve = locator::RESOLVE_JS;
+    format!(
+        "async function(arg) {{ {resolve}\n{CHECK}\nreturn await check(arg, resolveLocator); }}"
+    )
+});
+
 /// Short invocation stubs called on the kept guard bundle handle (`objectId`).
 const CALL_CHECK: &str = "function(arg){return this.check(arg)}";
 const CALL_DISARM: &str = "function(){return this.disarm()}";
@@ -524,6 +533,7 @@ async fn attempt(
         if remaining.is_zero() {
             return Err(deadline_error(&request, last, budget.spent()));
         }
+        turn.set_target_frame(None);
         let target = request.handle.map_or_else(
             || Target::Locator(request.locator.selector, request.locator.steps),
             Target::Handle,
@@ -553,7 +563,7 @@ async fn attempt(
         let Some(check_result) = check_result else {
             return Err(deadline_error(&request, last, budget.spent()));
         };
-        let seen = match check_result {
+        let mut seen = match check_result {
             Ok(Some(seen)) => {
                 answered_any = true;
                 seen
@@ -562,6 +572,30 @@ async fn attempt(
             Err(Unanswered::WorldGone) => continue,
             Err(Unanswered::Failed(error)) => return Err(error),
         };
+        if request.handle.is_none()
+            && matches!(
+                seen,
+                Seen::Waiting {
+                    step: Step::Attached,
+                    ..
+                }
+            )
+        {
+            let Some(isolated) = budget
+                .run_before_deadline(Box::pin(probe_isolated_action(
+                    page,
+                    &mut turn,
+                    &request,
+                    human_scroll,
+                )))
+                .await
+            else {
+                return Err(deadline_error(&request, last, budget.spent()));
+            };
+            if let Some(isolated) = isolated {
+                seen = isolated;
+            }
+        }
         match seen {
             Seen::Scroll {
                 dx,
@@ -1138,15 +1172,8 @@ pub(crate) async fn wait(
         .counting(Row::ActionCheckCommands);
     let slice = window_left.map_or(SLICE, |left| left.min(SLICE));
     loop {
-        if window_left.is_some_and(|left| left.is_zero())
-            && let Some(window) = wait.window
-        {
-            let asked = Asked {
-                locator: wait.locator,
-                form: wait.form,
-                limit: window.limit,
-            };
-            return Err(at_deadline(asked, last, window.duration));
+        if window_left.is_some_and(|left| left.is_zero()) {
+            return Err(wait_deadline_error(&wait, last));
         }
         let argument = check::wait_argument(
             wait.locator.selector,
@@ -1161,33 +1188,33 @@ pub(crate) async fn wait(
         let checked = tokio::select! {
             biased;
             res = checking.call_guard::<_, Seen>(&GUARD_BUNDLE, CALL_CHECK, &argument, wait.operation) => res?,
-            () = &mut expired => {
-                let window = wait.window.expect("invariant: expired fires only with a window");
-                let asked = Asked {
-                    locator: wait.locator,
-                    form: wait.form,
-                    limit: window.limit,
-                };
-                return Err(at_deadline(asked, last, window.duration));
-            }
+            () = &mut expired => return Err(wait_deadline_error(&wait, last)),
         };
-        let Some(seen) = checked else {
+        let Some(mut seen) = checked else {
             // The document went, or is not yet: checked again in the next.
             tokio::select! {
                 biased;
                 () = clock.sleep(slice.min(RECHECK)) => {}
-                () = &mut expired => {
-                    let window = wait.window.expect("invariant: expired fires only with a window");
-                    let asked = Asked {
-                        locator: wait.locator,
-                        form: wait.form,
-                        limit: window.limit,
-                    };
-                    return Err(at_deadline(asked, last, window.duration));
-                }
+                () = &mut expired => return Err(wait_deadline_error(&wait, last)),
             }
             continue;
         };
+        if (matches!(
+            seen,
+            Seen::Waiting {
+                step: Step::Attached | Step::Count,
+                ..
+            }
+        ) || (matches!(seen, Seen::Ready { .. })
+            && matches!(step, Step::Hidden | Step::Detached | Step::Count)))
+            && let Some(isolated) = tokio::select! {
+                biased;
+                res = Box::pin(probe_isolated_wait(page, &wait, step, bounds, &seen)) => res,
+                () = &mut expired => return Err(wait_deadline_error(&wait, last)),
+            }
+        {
+            seen = isolated;
+        }
         match seen {
             Seen::Ready { count } => {
                 return match (wait.awaited, count) {
@@ -1211,6 +1238,337 @@ pub(crate) async fn wait(
             waiting @ Seen::Waiting { .. } => last = waiting,
         }
     }
+}
+
+fn wait_deadline_error(wait: &Wait<'_>, last: Seen) -> CallError {
+    let window = wait
+        .window
+        .as_ref()
+        .expect("invariant: wait deadline fires only with a window");
+    let asked = Asked {
+        locator: wait.locator,
+        form: wait.form,
+        limit: window.limit.clone(),
+    };
+    at_deadline(asked, last, window.duration)
+}
+
+/// Fallback probe when the main frame's light DOM and open shadow roots found
+/// no match for an action: resolves closed author shadow roots in the main
+/// frame, then probes same-origin iframes and cross-origin OOPIFs (including
+/// their closed shadow roots). Never runs when the main frame already matched,
+/// keeping Shared path `C3` counts unchanged on normal pages (`#4227`/`#726`).
+async fn probe_isolated_action(
+    page: &PageDriver,
+    turn: &mut Turn,
+    request: &Request<'_>,
+    human_scroll: bool,
+) -> Option<Seen> {
+    let cdp = CdpPage::of(page);
+    let target = Target::Locator(request.locator.selector, request.locator.steps);
+    let probe_arg = check::argument(target, request.action.kind(), Duration::ZERO, human_scroll);
+
+    // 1. Closed author shadow roots in the main frame.
+    if let Ok(main_ctx) = turn.main_guard_world().await
+        && cdp.sync_closed_shadow_roots(cdp.session(), main_ctx).await
+        && let Ok(Some(seen)) = turn.call_typed::<_, Seen>(&CHECK_SCRIPT, &probe_arg).await
+        && !matches!(
+            seen,
+            Seen::Waiting {
+                step: Step::Attached,
+                ..
+            }
+        )
+    {
+        return Some(seen);
+    }
+
+    // 2. Child frames (same-origin iframes and cross-origin OOPIFs) and any
+    //    closed author shadow roots inside them.
+    for child in cdp.child_frames().await {
+        let Ok(ctx) = cdp.guard_world_on((&child.session, &child.frame_id)).await else {
+            continue;
+        };
+        let mut child_seen = match page
+            .call_in_typed::<_, Seen>(&child.session, ctx, &CHECK_SCRIPT, &probe_arg)
+            .await
+        {
+            Ok(seen) => seen,
+            Err(Unanswered::WorldGone) => {
+                cdp.forget_guard_world_on((&child.session, &child.frame_id), ctx);
+                continue;
+            }
+            Err(Unanswered::Failed(_)) => continue,
+        };
+        if matches!(
+            child_seen,
+            Some(Seen::Waiting {
+                step: Step::Attached,
+                ..
+            })
+        ) && cdp.sync_closed_shadow_roots(&child.session, ctx).await
+        {
+            child_seen = match page
+                .call_in_typed::<_, Seen>(&child.session, ctx, &CHECK_SCRIPT, &probe_arg)
+                .await
+            {
+                Ok(seen) => seen,
+                Err(Unanswered::WorldGone) => {
+                    cdp.forget_guard_world_on((&child.session, &child.frame_id), ctx);
+                    continue;
+                }
+                Err(Unanswered::Failed(_)) => continue,
+            };
+        }
+        let Some(mut seen) = child_seen else {
+            continue;
+        };
+        if matches!(
+            seen,
+            Seen::Waiting {
+                step: Step::Attached,
+                ..
+            }
+        ) {
+            continue;
+        }
+        if let Seen::Armed {
+            ref mut x,
+            ref mut y,
+            ..
+        } = seen
+        {
+            let Some((ox, oy)) = cdp.child_frame_offset(&child.owner_chain).await else {
+                let _ = page
+                    .call_in_typed::<_, Landed>(&child.session, ctx, DISARM, &())
+                    .await;
+                continue;
+            };
+            *x += ox;
+            *y += oy;
+        }
+        turn.set_target_frame(Some((child.session, child.frame_id, ctx)));
+        return Some(seen);
+    }
+    None
+}
+
+/// Calls `CHECK_SCRIPT` on `(session, frame_id, ctx)` for an isolated wait
+/// probe, forgetting `ctx` in [`PageWorlds`] if `Unanswered::WorldGone`.
+async fn call_isolated_wait<A: serde::Serialize + Sync>(
+    page: &PageDriver,
+    cdp: &CdpPage,
+    session: &crate::cdp::TargetSession,
+    frame_id: &str,
+    ctx: i64,
+    probe_arg: &A,
+) -> Option<Seen> {
+    match page
+        .call_in_typed::<_, Seen>(session, ctx, &CHECK_SCRIPT, probe_arg)
+        .await
+    {
+        Ok(seen) => seen,
+        Err(Unanswered::WorldGone) => {
+            cdp.forget_guard_world_on((session, frame_id), ctx);
+            None
+        }
+        Err(Unanswered::Failed(_)) => None,
+    }
+}
+
+/// Fallback probe for `locator.wait_for` / `locator.count` across closed
+/// author shadow roots and child/OOPIF frames (`#4227`/`#726`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles hidden/detached, count summation, and attached/visible isolated probes"
+)]
+async fn probe_isolated_wait(
+    page: &PageDriver,
+    wait: &Wait<'_>,
+    step: Step,
+    bounds: (Option<u64>, Option<u64>),
+    initial_seen: &Seen,
+) -> Option<Seen> {
+    let cdp = CdpPage::of(page);
+
+    if step == Step::Count {
+        let count_arg = check::wait_argument(
+            wait.locator.selector,
+            wait.locator.steps,
+            Step::Count.as_str(),
+            (None, None),
+            Duration::ZERO,
+        );
+        let main_synced =
+            if let Ok(main_ctx) = cdp.guard_world_on((cdp.session(), cdp.main_frame())).await {
+                cdp.sync_closed_shadow_roots(cdp.session(), main_ctx).await
+            } else {
+                false
+            };
+        let children = cdp.child_frames().await;
+        if !main_synced && children.is_empty() {
+            return None;
+        }
+        let mut total: u64 = if main_synced {
+            let main_ctx = cdp
+                .guard_world_on((cdp.session(), cdp.main_frame()))
+                .await
+                .ok()?;
+            match call_isolated_wait(
+                page,
+                &cdp,
+                cdp.session(),
+                cdp.main_frame(),
+                main_ctx,
+                &count_arg,
+            )
+            .await
+            {
+                Some(Seen::Ready { count: Some(count) }) => count,
+                _ => 0,
+            }
+        } else if let Seen::Ready { count: Some(count) } = *initial_seen {
+            count
+        } else if let Ok(main_ctx) = cdp.guard_world_on((cdp.session(), cdp.main_frame())).await {
+            match call_isolated_wait(
+                page,
+                &cdp,
+                cdp.session(),
+                cdp.main_frame(),
+                main_ctx,
+                &count_arg,
+            )
+            .await
+            {
+                Some(Seen::Ready { count: Some(count) }) => count,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        for child in &children {
+            let Ok(ctx) = cdp.guard_world_on((&child.session, &child.frame_id)).await else {
+                continue;
+            };
+            let _ = cdp.sync_closed_shadow_roots(&child.session, ctx).await;
+            if let Some(Seen::Ready { count: Some(count) }) =
+                call_isolated_wait(page, &cdp, &child.session, &child.frame_id, ctx, &count_arg)
+                    .await
+            {
+                total = total.saturating_add(count);
+            }
+        }
+        let in_bounds =
+            bounds.0.is_none_or(|min| total >= min) && bounds.1.is_none_or(|max| total <= max);
+        return Some(if in_bounds {
+            Seen::Ready { count: Some(total) }
+        } else {
+            Seen::Waiting {
+                step: Step::Count,
+                observed: format!("{total} elements match"),
+                matches: Vec::new(),
+            }
+        });
+    }
+
+    let probe_arg = check::wait_argument(
+        wait.locator.selector,
+        wait.locator.steps,
+        step.as_str(),
+        bounds,
+        Duration::ZERO,
+    );
+
+    if matches!(step, Step::Hidden | Step::Detached) {
+        if let Ok(main_ctx) = cdp.guard_world_on((cdp.session(), cdp.main_frame())).await
+            && cdp.sync_closed_shadow_roots(cdp.session(), main_ctx).await
+            && let Some(waiting @ Seen::Waiting { .. }) = call_isolated_wait(
+                page,
+                &cdp,
+                cdp.session(),
+                cdp.main_frame(),
+                main_ctx,
+                &probe_arg,
+            )
+            .await
+        {
+            return Some(waiting);
+        }
+        for child in cdp.child_frames().await {
+            let Ok(ctx) = cdp.guard_world_on((&child.session, &child.frame_id)).await else {
+                continue;
+            };
+            if let Some(waiting @ Seen::Waiting { .. }) =
+                call_isolated_wait(page, &cdp, &child.session, &child.frame_id, ctx, &probe_arg)
+                    .await
+            {
+                return Some(waiting);
+            }
+            if cdp.sync_closed_shadow_roots(&child.session, ctx).await
+                && let Some(waiting @ Seen::Waiting { .. }) =
+                    call_isolated_wait(page, &cdp, &child.session, &child.frame_id, ctx, &probe_arg)
+                        .await
+            {
+                return Some(waiting);
+            }
+        }
+        return None;
+    }
+
+    let mut best_waiting: Option<Seen> = None;
+    let mut record = |seen: Seen| -> Option<Seen> {
+        if matches!(seen, Seen::Ready { .. }) {
+            return Some(seen);
+        }
+        if matches!(seen, Seen::Waiting { step, .. } if step != Step::Attached)
+            && best_waiting.is_none()
+        {
+            best_waiting = Some(seen);
+        }
+        None
+    };
+
+    if let Ok(main_ctx) = cdp.guard_world_on((cdp.session(), cdp.main_frame())).await
+        && cdp.sync_closed_shadow_roots(cdp.session(), main_ctx).await
+        && let Some(seen) = call_isolated_wait(
+            page,
+            &cdp,
+            cdp.session(),
+            cdp.main_frame(),
+            main_ctx,
+            &probe_arg,
+        )
+        .await
+        && let Some(ready) = record(seen)
+    {
+        return Some(ready);
+    }
+
+    for child in cdp.child_frames().await {
+        let Ok(ctx) = cdp.guard_world_on((&child.session, &child.frame_id)).await else {
+            continue;
+        };
+        let mut child_seen =
+            call_isolated_wait(page, &cdp, &child.session, &child.frame_id, ctx, &probe_arg).await;
+        if matches!(
+            child_seen,
+            Some(Seen::Waiting {
+                step: Step::Attached,
+                ..
+            })
+        ) && cdp.sync_closed_shadow_roots(&child.session, ctx).await
+        {
+            child_seen =
+                call_isolated_wait(page, &cdp, &child.session, &child.frame_id, ctx, &probe_arg)
+                    .await;
+        }
+        if let Some(seen) = child_seen
+            && let Some(ready) = record(seen)
+        {
+            return Some(ready);
+        }
+    }
+    best_waiting
 }
 
 /// How long a locator wait leaves a document that is not there yet before

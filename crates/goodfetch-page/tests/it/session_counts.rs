@@ -1,4 +1,4 @@
-//! B2 (ADR 0140): a Session against the scripted browser counts each CDP
+//! B2 (ADR 0140): a Session against [`CertifiedFakeCdp`] counts each CDP
 //! command's work, each intercepted request's and each guarded action's, and
 //! a plant of one extra unit shows in the count. Its figures against the
 //! register's limits are `xtask counts`', and `--prove` runs the plant

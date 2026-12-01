@@ -113,6 +113,7 @@ mod sweep_target;
 mod targets;
 mod telemetry;
 mod test_facts;
+mod test_seams;
 mod test_slice;
 mod test_tiers;
 mod test_tools;
@@ -543,6 +544,10 @@ enum Command {
     /// Fails on a setting that could turn telemetry on and on an analytics
     /// client in `Cargo.lock`, `uv.lock` or `pnpm-lock.yaml` (ADR 0043).
     Telemetry,
+    /// Fails on any unlisted `*_for_test` production seam or any retired
+    /// `ScriptedBrowsers` / `Launcher::scripted` reference across the
+    /// workspace (`docs/testing/dependencies-in-tests.md`, spec #4190).
+    TestSeams,
     /// Multi-axis test slicing across cargo nextest, Vitest, pytest, and
     /// Playwright by product, surface, cost tier, module/area, milestone, or
     /// single test (#4208).
@@ -923,6 +928,7 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::TriageFromJunit(arguments) => bisect::run_from_junit(&arguments, environment),
         Command::Targets { command } => targets::run(command, environment),
         Command::Telemetry => Ok(check::report(&telemetry::check(root)?)),
+        Command::TestSeams => Ok(check::report(&test_seams::check(root)?)),
         Command::TestSlice(arguments) => test_slice::run(&arguments, environment),
         Command::TestTiers => Ok(check::report(&test_tiers::check(root, cargo)?)),
         Command::TestTools { command } => test_tools::run(command, environment),

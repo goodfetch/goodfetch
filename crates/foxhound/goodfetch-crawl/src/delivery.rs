@@ -165,7 +165,7 @@ use crate::partition::DomainHandoffSnapshot;
 use crate::policy::{CrawlPolicy, resumed_domain_policy};
 use crate::progress::{self, InFlight, Room, SharedInFlight};
 use crate::run_state::{
-    AnalysisBudget, Asking, Chosen, Drawing, Drawn, DrawnSession, Local, Message, Opening,
+    AnalysisAdmission, Asking, Chosen, Drawing, Drawn, DrawnSession, Local, Message, Opening,
     PartitionCommand, PermitAsk, QueuedEnd, Ran, RunState, StateError, Stored, Unkeyed, Within,
 };
 use crate::serving::{Crawls, Opened, Server};
@@ -1188,12 +1188,7 @@ async fn deliver(
     let Some((mut admission, mut state)) = opened(run, settings, choices, arrivals).await else {
         return;
     };
-    state.set_analysis_budget(AnalysisBudget::of(
-        handing.pending_bytes.scope(),
-        handing.pending_bytes.max_pending_bytes(),
-        handing.pending_bytes.max_body_size(),
-        handing.pending_bytes.clone(),
-    ));
+    state.configure_analysis_budget(handing.pending_bytes.clone());
     let held_seconds = run
         .browser
         .identity
@@ -1289,34 +1284,15 @@ async fn deliver(
         }
         let free = halt.is_none() && has_room(servers, read.policy);
         let in_flight_total = active_in_flight(servers);
-        let needed_bodies = if state.undrawn() > 0 {
-            state.next_undrawn_bodies()
-        } else if fetching.races && state.analysis_budget().fits_when_empty(2) {
-            2
-        } else {
-            1
-        };
-        let budget_held = if halt.is_none() && free && !starved {
-            if state
-                .analysis_budget()
-                .allows_plan(in_flight_total, needed_bodies)
-            {
-                state.analysis_budget().disarm_wake();
-                false
-            } else {
-                state.analysis_budget().arm_wake();
-                if state
-                    .analysis_budget()
-                    .allows_plan(in_flight_total, needed_bodies)
-                {
-                    state.analysis_budget().disarm_wake();
-                    continue;
-                }
-                true
-            }
-        } else {
-            state.analysis_budget().disarm_wake();
-            false
+        let needed_bodies = state.needed_analysis_bodies(fetching.races);
+        let budget_held = match state.check_analysis_admission(
+            in_flight_total,
+            needed_bodies,
+            halt.is_none() && free && !starved,
+        ) {
+            AnalysisAdmission::Allowed => false,
+            AnalysisAdmission::Held => true,
+            AnalysisAdmission::RetryCheck => continue,
         };
         let now = run.browser.identity.clock().now();
         flush_analysis_held(now, &mut held_since, &held_seconds);
@@ -1399,7 +1375,7 @@ async fn deliver(
                     Box::pin(settled(run, read, state, servers, websub.as_deref(), ended)).await;
                 settling.push(settlement);
             }
-            () = state.analysis_budget().notified(), if budget_held => {}
+            () = state.wait_for_analysis_budget(), if budget_held => {}
             () = sleep_until(run.browser.identity.clock(), wake), if wake.is_some() => {}
             () = run.browser.governor.share().turn(WorkKind::Http), if free && starved => {}
             // With no attempt running, nothing else settles a Session of
@@ -2361,14 +2337,8 @@ async fn lease_to_servers(
             run.browser.governor.share().pass(WorkKind::Http);
             return Ok(());
         }
-        let bodies_per_lease = if undrawn > 0 {
-            pooled.state.next_undrawn_bodies()
-        } else if pooled.fetching.races && pooled.state.analysis_budget().fits_when_empty(2) {
-            2
-        } else {
-            1
-        };
-        let room = pooled.state.analysis_budget().max_leases(
+        let bodies_per_lease = pooled.state.needed_analysis_bodies(pooled.fetching.races);
+        let room = pooled.state.max_analysis_leases(
             in_flight_total,
             policy.handler_concurrency - server.in_flight,
             bodies_per_lease,
@@ -2384,18 +2354,9 @@ async fn lease_to_servers(
         // Reserve analysis budget BEFORE claiming from Politeness/Frontier so
         // a concurrent hedge winning the last slot never parks a freshly
         // leased item in `undrawn` or misreports a budget wait as `session`.
-        let reserved_bytes = if undrawn > 0 {
-            pooled.state.reserve_undrawn(permits.len())
-        } else {
-            std::iter::from_fn(|| {
-                pooled
-                    .state
-                    .analysis_budget()
-                    .try_reserve(bodies_per_lease, false)
-            })
-            .take(permits.len())
-            .collect()
-        };
+        let reserved_bytes = pooled
+            .state
+            .reserve_analysis_leases(permits.len(), bodies_per_lease);
         if reserved_bytes.is_empty() {
             drop(permits);
             run.browser.governor.share().pass(WorkKind::Http);

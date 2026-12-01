@@ -33,11 +33,14 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::dns::LookupError;
 use goodfetch_engine::happy_eyeballs::{Delays, Families, Race, RaceError};
 use goodfetch_engine::local_addresses::Device;
+use goodfetch_engine::tls::{ClientCertificates, SharedTrust};
 use goodfetch_protocol::dns::IpFamily;
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::mpsc;
 
-use super::{LocalSource, ResolveFailure, Resolver, TransportConfig, family_of};
+use super::{
+    AddressCheck, BridgeUpstream, LocalSource, ResolveFailure, Resolver, TransportConfig, family_of,
+};
 
 /// What a connection that could not open fails with.
 type BoxError = Box<dyn Error + Send + Sync>;
@@ -84,14 +87,21 @@ impl Connect {
         }
     }
 
-    /// The Session's local address source, if configured (`egress.local_addresses`).
-    pub(crate) fn local(&self) -> Option<&LocalSource> {
-        self.local.as_ref()
-    }
-
-    /// The interface device bound on each outgoing socket, if any.
-    pub(crate) fn device(&self) -> &Device {
-        &self.device
+    /// Builds the light-browser bridge's upstream connection policy using this
+    /// connector's Session local address and bound interface device (issue 1657).
+    pub(super) fn bridge_upstream(
+        &self,
+        addresses: AddressCheck,
+        trust: SharedTrust,
+        client_certificates: Option<ClientCertificates>,
+    ) -> BridgeUpstream {
+        BridgeUpstream {
+            addresses,
+            local: self.local.clone(),
+            device: self.device.clone(),
+            trust,
+            client_certificates,
+        }
     }
 
     /// The families its connections may reach: the one the Session holds a

@@ -110,7 +110,11 @@ pub trait EndMerged {
 /// When the run file cannot be read.
 pub fn completeness_reasons(connection: &Connection) -> rusqlite::Result<Vec<CompletenessReason>> {
     rules::completeness_reasons(connection, |identity| {
-        Ok(identity::visitor(connection, identity)?.is_some())
+        let identities = identity::Identities::staged(identity, None, false);
+        Ok(!matches!(
+            identity::seen(connection, &identities, None, None)?,
+            identity::Seen::New
+        ))
     })
 }
 
@@ -190,9 +194,10 @@ pub(crate) fn apply(
     merged_kept: Option<usize>,
 ) -> rusqlite::Result<()> {
     for change in changes {
+        let pages = identity::rekey_learned(connection, &change)?;
         match change {
             Change::Learned(merging) => {
-                for page in identity::merge_learned(connection, &merging)? {
+                for page in pages {
                     for ended in pending.end_merged(connection, &page.requests)? {
                         rules::merged(connection, merging.rule, &ended.url, None, merged_kept)?;
                         rules::ended(connection, &page.rules, &ended.crawl_request)?;
@@ -200,7 +205,6 @@ pub(crate) fn apply(
                 }
             }
             Change::Contradicted(merging) => {
-                identity::unmerge(connection, &merging)?;
                 let ended = rules::ended_by(connection, merging.rule)?;
                 if !ended.is_empty() {
                     for crawl_request in pending.give_back(connection, &ended)? {

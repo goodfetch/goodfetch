@@ -980,7 +980,9 @@ impl ContinuousMaintenance {
             let _ = run
                 .browser
                 .state
-                .write(goodfetch_frontier::ensure_forget_indexes)
+                .write(|connection| {
+                    goodfetch_frontier::VisitedStore::new(connection).ensure_forget_indexes()
+                })
                 .await;
         }
     }
@@ -1018,8 +1020,9 @@ async fn forget_stale_identities(run: &CrawlRun, state: &mut RunState, forget_af
         .browser
         .state
         .write(move |connection| {
-            goodfetch_frontier::stamp_unseen_visited(connection, now_ms)?;
-            goodfetch_frontier::forget_stale(connection, cutoff_ms)
+            let store = goodfetch_frontier::VisitedStore::new(connection);
+            store.stamp_unseen(now_ms)?;
+            store.forget_stale(cutoff_ms)
         })
         .await
     else {
@@ -1604,7 +1607,9 @@ async fn answered(
         let _ = run
             .browser
             .state
-            .write(move |connection| goodfetch_frontier::stamp_unseen_visited(connection, now_ms))
+            .write(move |connection| {
+                goodfetch_frontier::VisitedStore::new(connection).stamp_unseen(now_ms)
+            })
             .await;
     }
     for waiting in added {

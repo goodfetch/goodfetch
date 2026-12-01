@@ -136,13 +136,10 @@ async fn expired_version(sources: &Sources, now: jiff::Timestamp) -> Version {
         .collect();
     files.push((MANIFEST_FILE.to_owned(), manifest_file(&manifest)));
     let (version, _) = sources
-        .kept
         .keep(RulesSource::Upstream, files, now)
         .await
         .unwrap();
-    sources
-        .write_state(json!({ "upstream": { "version": version.digest, "lists": sources.lists } }))
-        .await;
+    sources.record_upstream(&version.digest).await;
     version
 }
 

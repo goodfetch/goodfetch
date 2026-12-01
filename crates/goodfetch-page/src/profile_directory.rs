@@ -278,6 +278,54 @@ fn browser_name(browser: BrowserName) -> &'static str {
     }
 }
 
+/// Default user data directory subpaths relative to `HOME` on macOS.
+const MACOS_DEFAULT_DATA_DIRS: &[(BrowserName, &str)] = &[
+    (
+        BrowserName::Chrome,
+        "Library/Application Support/Google/Chrome",
+    ),
+    (
+        BrowserName::Chromium,
+        "Library/Application Support/Chromium",
+    ),
+    (
+        BrowserName::Edge,
+        "Library/Application Support/Microsoft Edge",
+    ),
+    (
+        BrowserName::Brave,
+        "Library/Application Support/BraveSoftware/Brave-Browser",
+    ),
+];
+
+/// Default user data directory subpaths relative to `LOCALAPPDATA` on Windows.
+const WINDOWS_DEFAULT_DATA_DIRS: &[(BrowserName, &str)] = &[
+    (BrowserName::Chrome, "Google/Chrome/User Data"),
+    (BrowserName::Chromium, "Chromium/User Data"),
+    (BrowserName::Edge, "Microsoft/Edge/User Data"),
+    (BrowserName::Brave, "BraveSoftware/Brave-Browser/User Data"),
+];
+
+/// Default user data directory subpaths relative to `XDG_CONFIG_HOME` / `~/.config` on Linux.
+const LINUX_DEFAULT_DATA_DIRS: &[(BrowserName, &str)] = &[
+    (BrowserName::Chrome, "google-chrome"),
+    (BrowserName::Chromium, "chromium"),
+    (BrowserName::Edge, "microsoft-edge"),
+    (BrowserName::Brave, "BraveSoftware/Brave-Browser"),
+];
+
+/// Additional Chrome release-channel directories under the Linux config root.
+const LINUX_EXTRA_CHROME_DIRS: &[&str] = &["google-chrome-beta", "google-chrome-unstable"];
+
+fn lookup_default_subpath(
+    table: &[(BrowserName, &'static str)],
+    browser: BrowserName,
+) -> Option<&'static str> {
+    table
+        .iter()
+        .find_map(|&(candidate, subpath)| (candidate == browser).then_some(subpath))
+}
+
 /// Returns the OS default user data directory for `browser`, when known.
 #[expect(
     clippy::disallowed_methods,
@@ -286,23 +334,11 @@ fn browser_name(browser: BrowserName) -> &'static str {
 pub(crate) fn default_user_data_dir(browser: BrowserName) -> Option<PathBuf> {
     if cfg!(target_os = "macos") {
         let home = PathBuf::from(std::env::var("HOME").ok()?);
-        let rel = match browser {
-            BrowserName::Chrome => "Library/Application Support/Google/Chrome",
-            BrowserName::Chromium => "Library/Application Support/Chromium",
-            BrowserName::Edge => "Library/Application Support/Microsoft Edge",
-            BrowserName::Brave => "Library/Application Support/BraveSoftware/Brave-Browser",
-            BrowserName::Firefox | BrowserName::Safari => return None,
-        };
+        let rel = lookup_default_subpath(MACOS_DEFAULT_DATA_DIRS, browser)?;
         Some(home.join(rel))
     } else if cfg!(windows) {
         let local = PathBuf::from(std::env::var("LOCALAPPDATA").ok()?);
-        let rel = match browser {
-            BrowserName::Chrome => "Google/Chrome/User Data",
-            BrowserName::Chromium => "Chromium/User Data",
-            BrowserName::Edge => "Microsoft/Edge/User Data",
-            BrowserName::Brave => "BraveSoftware/Brave-Browser/User Data",
-            BrowserName::Firefox | BrowserName::Safari => return None,
-        };
+        let rel = lookup_default_subpath(WINDOWS_DEFAULT_DATA_DIRS, browser)?;
         Some(local.join(rel))
     } else {
         let config_root = std::env::var("XDG_CONFIG_HOME")
@@ -314,13 +350,7 @@ pub(crate) fn default_user_data_dir(browser: BrowserName) -> Option<PathBuf> {
                     .ok()
                     .map(|h| PathBuf::from(h).join(".config"))
             })?;
-        let rel = match browser {
-            BrowserName::Chrome => "google-chrome",
-            BrowserName::Chromium => "chromium",
-            BrowserName::Edge => "microsoft-edge",
-            BrowserName::Brave => "BraveSoftware/Brave-Browser",
-            BrowserName::Firefox | BrowserName::Safari => return None,
-        };
+        let rel = lookup_default_subpath(LINUX_DEFAULT_DATA_DIRS, browser)?;
         Some(config_root.join(rel))
     }
 }
@@ -334,40 +364,37 @@ pub(crate) fn default_user_data_dir(browser: BrowserName) -> Option<PathBuf> {
 fn is_default_browser_data_dir(path: &Path) -> bool {
     let normalized = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut defaults: Vec<PathBuf> = Vec::new();
-    let linux_subpaths = [
-        "google-chrome",
-        "google-chrome-beta",
-        "google-chrome-unstable",
-        "chromium",
-        "microsoft-edge",
-        "BraveSoftware/Brave-Browser",
-    ];
+    let linux_subpaths = || {
+        LINUX_DEFAULT_DATA_DIRS
+            .iter()
+            .map(|&(_, subpath)| subpath)
+            .chain(LINUX_EXTRA_CHROME_DIRS.iter().copied())
+    };
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
         && !xdg.is_empty()
     {
         let xdg = PathBuf::from(xdg);
-        for sub in linux_subpaths {
-            defaults.push(xdg.join(sub));
-        }
+        defaults.extend(linux_subpaths().map(|sub| xdg.join(sub)));
     }
     if let Ok(home) = std::env::var("HOME") {
         let home = PathBuf::from(home);
         // Linux defaults
-        for sub in linux_subpaths {
-            defaults.push(home.join(".config").join(sub));
-        }
+        let config = home.join(".config");
+        defaults.extend(linux_subpaths().map(|sub| config.join(sub)));
         // macOS defaults
-        defaults.push(home.join("Library/Application Support/Google/Chrome"));
-        defaults.push(home.join("Library/Application Support/Chromium"));
-        defaults.push(home.join("Library/Application Support/Microsoft Edge"));
-        defaults.push(home.join("Library/Application Support/BraveSoftware/Brave-Browser"));
+        defaults.extend(
+            MACOS_DEFAULT_DATA_DIRS
+                .iter()
+                .map(|&(_, sub)| home.join(sub)),
+        );
     }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let local = PathBuf::from(local);
-        defaults.push(local.join("Google/Chrome/User Data"));
-        defaults.push(local.join("Chromium/User Data"));
-        defaults.push(local.join("Microsoft/Edge/User Data"));
-        defaults.push(local.join("BraveSoftware/Brave-Browser/User Data"));
+        defaults.extend(
+            WINDOWS_DEFAULT_DATA_DIRS
+                .iter()
+                .map(|&(_, sub)| local.join(sub)),
+        );
     }
     defaults.into_iter().any(|candidate| {
         let cand = std::fs::canonicalize(&candidate).unwrap_or(candidate);

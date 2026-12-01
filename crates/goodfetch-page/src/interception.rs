@@ -312,6 +312,103 @@ impl Shared {
         Arc::clone(&self.blocks)
     }
 
+    /// The versions of the Clean-up rules the engine's Runs hold to.
+    fn versions(&self) -> Arc<Versions> {
+        self.clean_up.versions()
+    }
+
+    /// Resolves step 4's blocking rules for `choices` under `lists`.
+    async fn blocking(
+        &self,
+        choices: Choices,
+        lists: &ListsRun,
+    ) -> (steps::Blocking, Option<String>, Option<SettingsLayer>) {
+        self.clean_up.blocking(choices, lists).await
+    }
+
+    /// Builds cosmetic rules sharing this interception's per-Run host cache.
+    fn cosmetic(
+        &self,
+        blocking: &steps::Blocking,
+        version: Option<String>,
+        run: &RunPowers,
+    ) -> Option<Cosmetic> {
+        Cosmetic::of(blocking, version, run, &self.hosts)
+    }
+
+    /// Returns a page-scoped answers handle counting held requests into `routed`.
+    fn counting_answers(&self, routed: Arc<watch::Sender<usize>>) -> Answers {
+        self.answers.counting(routed)
+    }
+
+    /// Delivers `answer` to the route handler waiting on `route_id`.
+    fn deliver_answer(
+        &self,
+        route_id: &RouteId,
+        answer: Answer,
+    ) -> Result<impl Future<Output = Result<Reply, CallError>> + use<>, CallError> {
+        self.answers.deliver(route_id, answer)
+    }
+
+    /// Builds a [`PageContext`] for a service or shared worker target.
+    fn worker_context(
+        &self,
+        (driver, sender): (PageDriver, Sender),
+        state: Arc<PageState>,
+        pending: Arc<Pending>,
+        (policy, blocking, lookups): (Policy, steps::Blocking, Option<Arc<Lookups>>),
+        run: RunPowers,
+    ) -> Arc<PageContext> {
+        Arc::new(
+            PageContext::new(
+                driver,
+                sender,
+                state,
+                self.answers.clone(),
+                policy,
+                blocking,
+                Refusals::default(),
+                run,
+            )
+            .with_lookups(lookups)
+            .with_pending(pending),
+        )
+    }
+
+    /// Resolves and caches the cosmetic rules for a fetch-tier served document.
+    async fn served_cosmetic(&self, run: &RunPowers) -> Option<Cosmetic> {
+        let identity = run.identity();
+        // A fetch tier already sent the served document's request, so the
+        // lists' cosmetic rules are all it would take from them: under
+        // `off` it takes nothing, and the lists are not loaded for it.
+        if ConsentHandling::of(identity) == ConsentHandling::Off {
+            return None;
+        }
+        let cell = {
+            let mut served = lock(&self.served);
+            served.retain(|_, held| !held.live.is_cancelled());
+            Arc::clone(
+                &served
+                    .entry(identity.id().clone())
+                    .or_insert_with(|| ServedCosmetic {
+                        live: identity.owner().child_token(),
+                        cosmetic: Arc::default(),
+                    })
+                    .cosmetic,
+            )
+        };
+        cell.get_or_init(|| async {
+            let choices = clean_up::choices(
+                identity.settings().map(RunSettings::resolved),
+                &Values::default(),
+            );
+            let (blocking, version, _) = self.clean_up.blocking(choices, &run.lists).await;
+            Cosmetic::of(&blocking, version, run, &self.hosts)
+        })
+        .await
+        .clone()
+    }
+
     /// The domains `run` learned blocking off for, which its pages share.
     fn learned(&self, run: &RunId) -> Arc<Learned> {
         let mut learned = lock(&self.learned);
@@ -569,8 +666,6 @@ pub(super) struct PageState {
     /// Steps 3 to 8 as its Session chose them, for the engine's own
     /// requests from the Session.
     engine_requests: EngineRequests,
-    /// Its Session's pending navigations.
-    pending: Arc<Pending>,
     /// Its main frame's navigation, while one is pending.
     navigation: PendingNavigation,
     /// What a service worker's request carrying one of its navigations is
@@ -738,7 +833,6 @@ fn worker_page_state(
         routes: Arc::new(RouteTable::owned(owner.clone())),
         session: Arc::clone(&session.routes),
         own_settings: session.own_settings.clone(),
-        pending: Arc::clone(&session.pending),
         navigation: PendingNavigation::default(),
         navigating: None,
         failure: Arc::clone(&session.failure),
@@ -1637,7 +1731,7 @@ impl Interception {
     /// The versions of the Clean-up rules the engine's Runs hold to, which
     /// choose each new Run's (ADR 0047).
     pub(crate) fn versions(&self) -> Arc<Versions> {
-        self.shared.clean_up.versions()
+        self.shared.versions()
     }
 
     /// Puts the page whose request's Page ID `page_id` holds, of the
@@ -1679,10 +1773,9 @@ impl Interception {
         let page_scriptlets = clean_up::page_scriptlets(resolved, own);
         let blocked = (!choices.block_resources.is_empty())
             .then(|| clean_up::effective(resolved, own, &BROWSER_BLOCK_RESOURCES).to_string());
-        let (blocking, version, extra_layer) =
-            self.shared.clean_up.blocking(choices, &run.lists).await;
+        let (blocking, version, extra_layer) = self.shared.blocking(choices, &run.lists).await;
         let clean_up = PageCleanUp {
-            cosmetic: Cosmetic::of(&blocking, version.clone(), run, &self.shared.hosts),
+            cosmetic: self.shared.cosmetic(&blocking, version.clone(), run),
             live_hiding: clean_up::live_hiding(resolved, own),
         };
         if let Some(blocked) = blocked {
@@ -1732,7 +1825,7 @@ impl Interception {
         )
         .await?;
         let routed = Arc::new(watch::Sender::new(0));
-        let answers = self.shared.answers.counting(Arc::clone(&routed));
+        let answers = self.shared.counting_answers(Arc::clone(&routed));
         let run = &run.of_page(page_tasks);
         let children = Self::children_of(
             page_id,
@@ -1760,11 +1853,11 @@ impl Interception {
                 session.approvals.clone(),
             ),
         );
-        run.identity().spawn(pipeline::dispatch(events, context));
+        run.identity().spawn(context.dispatch(events));
         // Join `session.pending` only once `deferred_driver` and
-        // `pipeline::dispatch` are live, then recheck `session.routes` in case
+        // `PageContext::dispatch` are live, then recheck `session.routes` in case
         // a concurrent `session.route` arrived while priming auth.
-        let page = PageInterception::joined(page_id, &state);
+        let page = PageInterception::joined(page_id, &session.pending, &state);
         if !needs_fetch
             && (!session.routes.is_empty() || state.fetch_wanted.load(Ordering::Acquire))
         {
@@ -1850,7 +1943,6 @@ impl Interception {
             routes: Arc::new(RouteTable::owned(owner.clone())),
             session: Arc::clone(&session.routes),
             own_settings: session.own_settings.clone(),
-            pending: Arc::clone(&session.pending),
             navigation: PendingNavigation::default(),
             navigating: Some(navigating),
             failure: LeftFailure::default(),
@@ -1972,7 +2064,7 @@ impl Interception {
                     .with_lookups(lookups)
                     .with_document(&url),
                 );
-                run.identity().spawn(pipeline::dispatch(events, context));
+                run.identity().spawn(context.dispatch(events));
                 true
             })
         })
@@ -2030,29 +2122,24 @@ impl Interception {
                         return false;
                     }
                     let state = worker_page_state(&shared, &session, &run, &policy, &blocking);
-                    let context = Arc::new(
-                        PageContext::new(
-                            driver,
-                            match worker {
-                                Worker::Service => Sender::ServiceWorker {
-                                    session: session.id.clone(),
-                                    log,
-                                },
-                                Worker::Shared => Sender::SharedWorker,
-                            },
-                            state,
-                            shared.answers.clone(),
-                            policy,
-                            blocking,
-                            Refusals::default(),
-                            run.clone(),
-                        )
-                        .with_lookups(lookups),
+                    let sender = match worker {
+                        Worker::Service => Sender::ServiceWorker {
+                            session: session.id.clone(),
+                            log,
+                        },
+                        Worker::Shared => Sender::SharedWorker,
+                    };
+                    let context = shared.worker_context(
+                        (driver, sender),
+                        state,
+                        Arc::clone(&session.pending),
+                        (policy, blocking, lookups),
+                        run.clone(),
                     );
                     run.identity().spawn(async move {
                         tokio::select! {
                             () = gone.cancelled() => {}
-                            () = pipeline::dispatch(events, context) => {}
+                            () = context.dispatch(events) => {}
                         }
                     });
                     true
@@ -2069,36 +2156,7 @@ impl Interception {
     /// They are made on the Run's first served document and held until the
     /// Run ends, so its Filter lists are compiled once for it.
     pub(crate) async fn served_cosmetic(&self, run: &RunPowers) -> Option<Cosmetic> {
-        let identity = run.identity();
-        // A fetch tier already sent the served document's request, so the
-        // lists' cosmetic rules are all it would take from them: under
-        // `off` it takes nothing, and the lists are not loaded for it.
-        if ConsentHandling::of(identity) == ConsentHandling::Off {
-            return None;
-        }
-        let cell = {
-            let mut served = lock(&self.shared.served);
-            served.retain(|_, held| !held.live.is_cancelled());
-            Arc::clone(
-                &served
-                    .entry(identity.id().clone())
-                    .or_insert_with(|| ServedCosmetic {
-                        live: identity.owner().child_token(),
-                        cosmetic: Arc::default(),
-                    })
-                    .cosmetic,
-            )
-        };
-        cell.get_or_init(|| async {
-            let choices = clean_up::choices(
-                identity.settings().map(RunSettings::resolved),
-                &Values::default(),
-            );
-            let (blocking, version, _) = self.shared.clean_up.blocking(choices, &run.lists).await;
-            Cosmetic::of(&blocking, version, run, &self.shared.hosts)
-        })
-        .await
-        .clone()
+        self.shared.served_cosmetic(run).await
     }
 
     /// Warns `run`, once for the Session whose side is `session`, that its
@@ -2197,7 +2255,7 @@ impl Interception {
         route_id: &RouteId,
         answer: Answer,
     ) -> Result<impl Future<Output = Result<Reply, CallError>> + use<>, CallError> {
-        self.shared.answers.deliver(route_id, answer)
+        self.shared.deliver_answer(route_id, answer)
     }
 
     /// Steps 3 to 8 for the engine's own requests from the Session whose
@@ -2217,7 +2275,7 @@ impl Interception {
     ) -> Result<EngineRequests, CallError> {
         let policy = policy_of(run.identity())?;
         let choices = clean_up::choices(run.identity().settings().map(RunSettings::resolved), own);
-        let (blocking, _, _) = self.shared.clean_up.blocking(choices, &run.lists).await;
+        let (blocking, _, _) = self.shared.blocking(choices, &run.lists).await;
         Ok(EngineRequests {
             policy,
             blocking,
@@ -2233,8 +2291,12 @@ impl PageInterception {
     /// The side, `state`, of the page whose request's Page ID `page_id`
     /// holds, listed among its Session's pages, whose navigations its
     /// service workers' requests may carry.
-    fn joined(page_id: &watch::Receiver<PageId>, state: &Arc<PageState>) -> Self {
-        state.pending.join(state);
+    fn joined(
+        page_id: &watch::Receiver<PageId>,
+        pending: &Pending,
+        state: &Arc<PageState>,
+    ) -> Self {
+        pending.join(state);
         Self {
             state: Arc::clone(state),
             page_id: page_id.clone(),

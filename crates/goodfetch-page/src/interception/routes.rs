@@ -10,9 +10,12 @@ use std::sync::Arc;
 use crate::sync::Mutex;
 
 use goodfetch_engine::CallError;
-use goodfetch_engine::client::Client;
+use goodfetch_engine::client::{Client, ClientRequestError, Sent};
 use goodfetch_protocol::jsonrpc::RequestId;
-use goodfetch_protocol::page::route::RouteEnded;
+use goodfetch_protocol::page::PageId;
+use goodfetch_protocol::page::route::{
+    ROUTE_HANDLE, RouteEnded, RouteHandleParams, RouteHandled, RouteId, RouteRequest,
+};
 use tokio::sync::{oneshot, watch};
 
 use super::lock;
@@ -22,9 +25,9 @@ use crate::url_pattern::UrlPattern;
 pub(super) struct Route {
     pattern: UrlPattern,
     /// The Client whose handler answers its requests.
-    pub(super) client: Client,
+    client: Client,
     /// The id of the call whose subscription it is.
-    pub(super) call: RequestId,
+    call: RequestId,
     /// Where its handler's failure goes, once: its subscription's end.
     failed: Mutex<Failed>,
     ended: Mutex<Option<oneshot::Receiver<CallError>>>,
@@ -56,6 +59,32 @@ impl Route {
     /// Whether it answers a request to `url`.
     pub(super) fn matches(&self, url: &str) -> bool {
         self.pattern.matches(url)
+    }
+
+    /// Sends a paused request to this route's handler on its Client.
+    pub(super) async fn send_handle(
+        &self,
+        route_id: RouteId,
+        page_id: Option<PageId>,
+        request: RouteRequest,
+    ) -> Result<Sent<RouteHandled>, ClientRequestError> {
+        let params = RouteHandleParams {
+            id: self.call.clone(),
+            route_id,
+            page_id,
+            request,
+        };
+        self.client
+            .send::<RouteHandled>(&ROUTE_HANDLE, &params)
+            .await
+    }
+
+    /// Takes the oneshot receiver notified when this route's handler fails;
+    /// called once when the route is armed into a [`RouteTable`].
+    fn take_ended(&self) -> oneshot::Receiver<CallError> {
+        lock(&self.ended)
+            .take()
+            .expect("invariant: a route is armed once")
     }
 
     /// Ends its subscription with `error`, its handler's failure, unless
@@ -117,9 +146,7 @@ impl RouteTable {
     pub(super) fn arm(self: &Arc<Self>, route: Route) -> Armed {
         let route = Arc::new(route);
         lock(&self.routes).push(Arc::clone(&route));
-        let ended = lock(&route.ended)
-            .take()
-            .expect("invariant: a route is armed once");
+        let ended = route.take_ended();
         Armed {
             table: Arc::clone(self),
             route,

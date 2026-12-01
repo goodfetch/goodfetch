@@ -759,6 +759,21 @@ pub(crate) enum Behind {
     Borrowed(Arc<BorrowedBrowser>),
 }
 
+/// Waits until `owner` records a panic, `owner` closes cleanly, or `stopping`
+/// is cancelled.
+async fn wait_for_owner_panic(
+    owner: &TaskOwner,
+    stopping: CancellationToken,
+) -> Option<Option<String>> {
+    let closed = owner.child_token();
+    tokio::select! {
+        biased;
+        () = stopping.cancelled() => None,
+        () = owner.panicked() => Some(owner.panicked_crash_report().map(str::to_owned)),
+        () = closed.cancelled() => None,
+    }
+}
+
 impl Behind {
     /// Whether any task of the browser's owner has panicked (ADR 0148).
     pub(crate) fn has_panicked(&self) -> bool {
@@ -972,13 +987,7 @@ impl BorrowedBrowser {
     }
 
     async fn wait_for_panic(&self, stopping: CancellationToken) -> Option<Option<String>> {
-        let closed = self.owner.child_token();
-        tokio::select! {
-            biased;
-            () = stopping.cancelled() => None,
-            () = self.owner.panicked() => Some(self.owner.panicked_crash_report().map(str::to_owned)),
-            () = closed.cancelled() => None,
-        }
+        wait_for_owner_panic(&self.owner, stopping).await
     }
 
     /// Ends the engine's connection to the browser, which stays open, and
@@ -1191,13 +1200,7 @@ impl LocalBrowser {
     }
 
     async fn wait_for_panic(&self, stopping: CancellationToken) -> Option<Option<String>> {
-        let closed = self.owner.child_token();
-        tokio::select! {
-            biased;
-            () = stopping.cancelled() => None,
-            () = self.owner.panicked() => Some(self.owner.panicked_crash_report().map(str::to_owned)),
-            () = closed.cancelled() => None,
-        }
+        wait_for_owner_panic(&self.owner, stopping).await
     }
 
     /// Its process's ID, once launched.

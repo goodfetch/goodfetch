@@ -548,12 +548,12 @@ impl Stored {
                 Some(_) => Ok(goodfetch_frontier::Hop::DomainPolicy),
                 None => Ok(goodfetch_frontier::Hop::Follow),
             },
-            HopAsk::Reached => goodfetch_frontier::admit_reached(
-                connection,
-                self.invariants.frontier().unwritten(),
-                &hop.crawl_request,
-                (&hop.url, &hop.method, hop.body.as_deref()),
-            ),
+            HopAsk::Reached => goodfetch_frontier::VisitedStore::new(connection)
+                .with_unwritten(self.invariants.frontier().unwritten())
+                .admit_reached(
+                    &hop.crawl_request,
+                    (&hop.url, &hop.method, hop.body.as_deref()),
+                ),
         }
     }
 
@@ -602,9 +602,8 @@ impl Stored {
                             let unwritten = invariants.frontier().unwritten().expect(
                                 "invariant: a hop is read only beside the unwritten visits",
                             );
-                            goodfetch_frontier::hold_reached(
+                            goodfetch_frontier::VisitedStore::new(connection).hold_reached(
                                 unwritten,
-                                connection,
                                 &hop.crawl_request,
                                 (&hop.url, &hop.method, hop.body.as_deref()),
                             )
@@ -622,11 +621,9 @@ impl Stored {
                     // wait for its batch, and dropping the future does not
                     // withdraw the visit.
                     drop(place.write_with(unsynced, move |connection| {
-                        goodfetch_frontier::visit_pending(
-                            connection,
-                            invariants.frontier().unwritten(),
-                            pending,
-                        )
+                        goodfetch_frontier::VisitedStore::new(connection)
+                            .with_unwritten(invariants.frontier().unwritten())
+                            .visit_pending(pending)
                     }));
                     Ok(goodfetch_frontier::Hop::Follow)
                 }

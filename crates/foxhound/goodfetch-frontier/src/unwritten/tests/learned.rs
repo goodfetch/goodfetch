@@ -15,9 +15,9 @@ use std::sync::atomic::AtomicU64;
 use goodfetch_engine::run_state::WriteWatch as _;
 
 use super::{RAN, RunFile, commit, record, run_file, seeds, staged, within};
-use crate::identity::{merge_learned, unmerge};
+use crate::identity::rekey_learned;
 use crate::invariants::Invariants;
-use crate::rules::Merging;
+use crate::rules::{Change, Merging};
 use crate::staged::Staged;
 
 /// Commits, on `file`'s writer, the rule that `parameter` has no effect on
@@ -37,7 +37,7 @@ fn learned(file: &RunFile, parameter: &str) -> Merging {
         rule,
         hosts: vec!["shop.test".to_owned()],
     };
-    merge_learned(&file.writer, &merging).unwrap();
+    rekey_learned(&file.writer, &Change::Learned(merging.clone())).unwrap();
     merging
 }
 
@@ -50,7 +50,7 @@ fn stopped(file: &RunFile, merging: &Merging) {
             [merging.rule],
         )
         .unwrap();
-    unmerge(&file.writer, merging).unwrap();
+    rekey_learned(&file.writer, &Change::Contradicted(merging.clone())).unwrap();
 }
 
 /// Admits each of `paths` on the shop on the writer, as [`seeds`] does,

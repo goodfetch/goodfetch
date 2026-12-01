@@ -27,7 +27,7 @@ use url::{Position, Url};
 
 use crate::behind::{Behind, Lesson, Watches};
 use crate::bounds::{Bounds, SoFar, count_refused, keep_counts};
-use crate::identity::{self, Fixed, Hop, Identities, Key, keep_learned};
+use crate::identity::{self, Fixed, Hop, Identities, VisitedStore, keep_learned};
 use crate::learn::EndMerged;
 use crate::rules;
 use crate::scope::{Asked, Narrowing, Scope};
@@ -169,7 +169,7 @@ impl Invariants {
         policy: &Policy,
         url: &Url,
     ) -> rusqlite::Result<Option<goodfetch_protocol::foxhound::outcomes::SkipReason>> {
-        identity::rewrite(connection, &self.scope, policy, url)
+        VisitedStore::new(connection).rewrite(&self.scope, policy, url)
     }
 
     /// The core statements this Run's invariants prepare once on each writer
@@ -235,7 +235,7 @@ impl Invariants {
 
     /// Brings the learned rules and identities in `holding` up to date when
     /// the Run learns and `admitting` writes, then computes the candidate's
-    /// identities under `fixed` and `key`.
+    /// identities under `fixed`.
     ///
     /// # Errors
     ///
@@ -243,7 +243,7 @@ impl Invariants {
     pub(crate) fn key_identities<'a>(
         &self,
         connection: &Connection,
-        (fixed, key): (&'a Fixed, &Key),
+        fixed: &'a Fixed,
         admitting: &Admitting,
         mut holding: Option<&mut Holding<'_>>,
     ) -> rusqlite::Result<Identities<'a>> {
@@ -254,7 +254,7 @@ impl Invariants {
             let hosts = rules::keep_held(connection, holding)?;
             keep_learned(connection, holding, &hosts)?;
         }
-        fixed.identities(connection, key, self.bounds.learning, holding.as_deref())
+        fixed.identities(connection, self.bounds.learning, holding.as_deref())
     }
 
     /// Checks whether a learned rule refuses `key_url`, recording the merge

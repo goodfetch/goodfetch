@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::{Connection, OptionalExtension as _};
 use url::Url;
 
-use super::{DECLARED, learn_identity, url_key, visitor};
+use super::key::{DECLARED, url_key};
+use super::{learn_identity, visitor};
 use crate::rules;
 use crate::unwritten::Holding;
 
@@ -23,6 +24,28 @@ pub(crate) struct OnePage {
     pub(crate) rules: BTreeSet<i64>,
 }
 
+/// Re-keys the visited set for a learned rule change: when a rule is learned,
+/// gives each affected visited identity its learned identity and answers every
+/// set of crawl requests the rule just showed to be one page; when a rule is
+/// contradicted, rebuilds the learned identities of its hosts under the rules
+/// that still hold and answers an empty vector.
+///
+/// # Errors
+///
+/// When the run file cannot be read or written.
+pub(crate) fn rekey_learned(
+    connection: &Connection,
+    change: &rules::Change,
+) -> rusqlite::Result<Vec<OnePage>> {
+    match change {
+        rules::Change::Learned(merging) => merge_learned(connection, merging),
+        rules::Change::Contradicted(merging) => {
+            unmerge(connection, merging)?;
+            Ok(Vec::new())
+        }
+    }
+}
+
 /// Gives each visited identity of `merging`'s hosts that its rule changes
 /// its learned identity, so a URL that differs from it only by what the
 /// learned rules merge is a `duplicate` from then on, whichever of the two
@@ -31,11 +54,7 @@ pub(crate) struct OnePage {
 /// It holds the identities the host's rules change, which those sets are
 /// made of and whose order is the order the crawl ends them in; the host's
 /// visited set it reads a slice at a time.
-///
-/// # Errors
-///
-/// When the run file cannot be read or written.
-pub(crate) fn merge_learned(
+fn merge_learned(
     connection: &Connection,
     merging: &rules::Merging,
 ) -> rusqlite::Result<Vec<OnePage>> {
@@ -71,11 +90,7 @@ pub(crate) fn merge_learned(
 /// Gives every visited identity of `merging`'s hosts its learned identity
 /// again under the rules that still hold, once `merging`'s rule stopped,
 /// so nothing it merged merges a URL from then on.
-///
-/// # Errors
-///
-/// When the run file cannot be read or written.
-pub(crate) fn unmerge(connection: &Connection, merging: &rules::Merging) -> rusqlite::Result<()> {
+fn unmerge(connection: &Connection, merging: &rules::Merging) -> rusqlite::Result<()> {
     for (low, high) in host_ranges(connection, Keyed::Learned, &merging.hosts)? {
         connection
             .prepare_cached(

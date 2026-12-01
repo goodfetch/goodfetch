@@ -55,7 +55,7 @@ use rusqlite::Connection;
 use url::Url;
 
 use crate::bounds::count_admitted;
-use crate::identity::{Declared, Fixed, Key, Seen, seen, visit_all};
+use crate::identity::{Declared, Fixed, Seen, seen, visit_all};
 use crate::invariants::Invariants;
 use crate::rules;
 use crate::scope::{Asked, Narrowing};
@@ -242,19 +242,16 @@ pub struct Link<'a> {
 pub struct Keyed(Result<Measured, Unkeyed>);
 
 impl Keyed {
-    /// Its URL's key and its fixed identity, when it was keyed.
-    pub(crate) fn identity(&self) -> Option<(&Key, &Fixed)> {
-        self.0
-            .as_ref()
-            .ok()
-            .map(|measured| (&measured.key, &measured.fixed))
+    /// Its fixed identity (and keyed URL), when it was keyed.
+    pub(crate) fn identity(&self) -> Option<&Fixed> {
+        self.0.as_ref().ok().map(|measured| &measured.fixed)
     }
 
     /// The identity its fixed rules make, when it was keyed: the one its
     /// admission looks up in the visited set first.
     #[must_use]
     pub fn plain(&self) -> Option<&str> {
-        self.identity().map(|(_, fixed)| fixed.plain())
+        self.identity().map(Fixed::plain)
     }
 
     /// The resolved URL string, when it was keyed.
@@ -287,7 +284,6 @@ struct Measured {
     /// What it asks the Scope's seeds; nothing for a seed, which the Scope
     /// does not measure and which widens it.
     asked: Option<Asked>,
-    key: Key,
     fixed: Fixed,
     /// Where, among the Run's path budgets, the one that counts it is.
     budget: Option<usize>,
@@ -342,13 +338,11 @@ fn key(
     if let Judgment::Refused(_) = judge(&request, policy) {
         return Keyed(Err(Unkeyed::Policed { url, asked }));
     }
-    let key = Key::of(&url, declared.keeps_fragment);
-    let fixed = Fixed::of(&key, declared);
+    let fixed = Fixed::of(&url, declared);
     let (budget, shape) = invariants.measure_bounds(&url);
     Keyed(Ok(Measured {
         url,
         asked,
-        key,
         fixed,
         budget,
         shape,
@@ -466,7 +460,6 @@ fn admit_measured(
     let Measured {
         url,
         asked,
-        key,
         fixed,
         budget,
         shape,
@@ -481,8 +474,7 @@ fn admit_measured(
     // Held from the keying through the visit, so no reader's chain takes
     // the identity between them (#2168).
     let mut holding = invariants.unwritten().map(UnwrittenVisits::lock);
-    let identities =
-        invariants.key_identities(connection, (fixed, key), admitting, holding.as_mut())?;
+    let identities = invariants.key_identities(connection, fixed, admitting, holding.as_mut())?;
     match seen(
         connection,
         &identities,
@@ -509,7 +501,7 @@ fn admit_measured(
         }
     }
     if let Some(reason) =
-        invariants.rule_refuses(connection, key.url(), url.as_str(), holding.as_ref())?
+        invariants.rule_refuses(connection, fixed.url(), url.as_str(), holding.as_ref())?
     {
         admitting.leaves();
         return Ok(not_added(admitting, answered, reason, None));
@@ -541,7 +533,7 @@ fn admit_measured(
         identities.learned(),
         budget.map(|budget| budget.pattern.as_str()),
     );
-    invariants.admission_evidence(connection, (key.url(), entering.from), admitting.writes())?;
+    invariants.admission_evidence(connection, (fixed.url(), entering.from), admitting.writes())?;
     if asked.is_none() {
         invariants.widen(connection, url, admitting, holding.as_mut())?;
     }

@@ -68,6 +68,8 @@ mod attribution;
 mod budget;
 mod circuit_breaker;
 mod compare;
+mod dag;
+mod dag_exec;
 mod duplicates;
 mod earlier;
 mod evidence;
@@ -121,6 +123,9 @@ pub(crate) enum Command {
         #[arg(long, value_enum)]
         form: steps::Form,
     },
+    /// Executes a gate form through the resource-token step DAG scheduler
+    /// (`S3`, spec `#4312` / `#4331`).
+    Run(dag_exec::RunArguments),
 
     /// Prints which steps this run reruns, over which members, and which it
     /// reuses from an earlier run on an ancestor head, and writes the plan
@@ -353,6 +358,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
                 .unwrap_or_else(|_| steps::PRE_RELEASE_ZERO.to_owned());
             output::line(steps::render_for_version(form, &version).trim_end());
         }
+        Command::Run(arguments) => return dag_exec::run(&arguments, root),
         Command::Plan(arguments) => plan_run(environment, &arguments)?,
         Command::Record(arguments) => record::run(arguments, environment)?,
         Command::Verify {

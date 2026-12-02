@@ -236,6 +236,7 @@ if [ "$1" = _gate-steps ]; then
   if [ -f "{listing}" ]; then cat "{listing}"; exit 0; fi
   exec "{xtask}" gate steps --form "$2"
 fi
+if [ "$1" = _gate-run ]; then shift; exec "{xtask}" gate run "$@"; fi
 if [ "$1" = _gate-circuit-breaker ]; then shift; exec "{xtask}" gate circuit-breaker "$@"; fi
 if [ "$1" = _gate-evaluate-ratchet ]; then shift; exec "{xtask}" gate evaluate-ratchet "$@"; fi
 if [ "$1" = _gate-plan ]; then
@@ -391,6 +392,7 @@ fn pre_merge_with_env(
         .into_iter()
         .filter(|call| {
             !call.starts_with("_gate-steps ")
+                && !call.starts_with("_gate-run ")
                 && !call.starts_with("_gate-circuit-breaker ")
                 && !call.starts_with("_gate-evaluate-ratchet ")
                 && !call.starts_with("_gate-ingest-results ")

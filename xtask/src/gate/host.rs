@@ -145,13 +145,6 @@ pub(super) const RUNNER_GRANT_PREFIX: &str = "GOODFETCH_GATE_RUNTIME_GRANT_";
 /// Removes every launcher-internal `GOODFETCH_GATE_RUNTIME_LAUNCHER_*` variable
 /// currently present in this process's environment from `command` before step
 /// execution.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by S3 DAG executor (#4331) and S2 launcher-stripping tests"
-    )
-)]
 pub(super) fn strip_launcher_internal_vars(command: &mut Process) {
     for (key, _) in std::env::vars_os() {
         if key

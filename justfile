@@ -2536,6 +2536,18 @@ _visual-elsewhere:
 _gate-steps form:
     cargo run --quiet --bin xtask -- gate steps --form {{ form }}
 
+# Executes a gate form through the resource-token step DAG scheduler
+# (`xtask gate run`, S3, spec #4312 / #4331). Uses a prebuilt `xtask` binary
+# when available so `SIGTERM` reaches the scheduler directly via `exec`.
+_gate-run *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    xtask_bin="${GOODFETCH_XTASK_BIN:-target/debug/xtask}"
+    if [[ -x "$xtask_bin" ]]; then
+      exec "$xtask_bin" gate run {{ args }}
+    fi
+    exec cargo run --quiet --bin xtask -- gate run {{ args }}
+
 # The incremental gate's plan for HEAD (ADR 0135), from the results earlier
 # gate runs of every layer recorded in the folder every worktree shares
 # (ci/gate-records.sh); GOODFETCH_GATE_FULL=1 reuses nothing.

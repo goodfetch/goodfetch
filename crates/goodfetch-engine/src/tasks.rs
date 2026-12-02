@@ -122,7 +122,7 @@ pub enum OwnerKind {
 
 impl OwnerKind {
     /// Its name in a log.
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Engine => "engine",
             Self::Connection => "connection",
@@ -232,7 +232,7 @@ impl TaskOwner {
     /// The part whose task panicked first among its own and its children's
     /// that tell it ([`TaskStarter::part`]): the name the engine's log gives
     /// when that panic stops it; none while none has panicked.
-    pub fn panicked_part(&self) -> Option<&'static str> {
+    pub(crate) fn panicked_part(&self) -> Option<&'static str> {
         self.panics.0.first.get().copied()
     }
 
@@ -250,7 +250,7 @@ impl TaskOwner {
     }
 
     /// How many of the tasks it started still run, its actors aside.
-    pub fn running(&self) -> usize {
+    pub(crate) fn running(&self) -> usize {
         self.tracker.len()
     }
 
@@ -380,7 +380,8 @@ impl TaskStarter {
     }
 
     /// Its blocking policy.
-    pub fn policy(&self) -> BlockingPolicy {
+    #[cfg(test)]
+    fn policy(&self) -> BlockingPolicy {
         self.policy
     }
 
@@ -554,7 +555,7 @@ impl TaskStarter {
     /// # Errors
     ///
     /// When the OS refuses the dedicated thread.
-    pub fn actor_until<M, H>(
+    pub(crate) fn actor_until<M, H>(
         &self,
         name: &str,
         mut mailbox: mpsc::Receiver<M>,
@@ -649,7 +650,7 @@ impl BlockingThreads {
 /// The name the lookup pool's threads carry, which `/proc/<pid>/task/*/comm`
 /// shows apart from Tokio's workers and blocking threads and from the CPU
 /// pool's (#2870).
-pub(crate) const LOOKUP_THREAD: &str = "gf-lookup";
+const LOOKUP_THREAD: &str = "gf-lookup";
 
 /// The lookup pool: the system resolver's lookups run on its threads, at
 /// most one a core, never on Tokio's blocking pool, so none waits behind

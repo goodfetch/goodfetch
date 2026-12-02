@@ -1502,8 +1502,14 @@ fn spawned_answer_stops_when_page_owner_is_cancelled() {
             run: page_identity,
         };
 
-        answering.take(true, std::future::pending());
-        assert_eq!(page_tasks.running(), 1);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        answering.take(true, async move {
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        started_rx
+            .await
+            .expect("spawned interception answer must start running");
 
         let stopped = tokio::select! {
             biased;

@@ -410,8 +410,11 @@ struct StampFixture {
     dir: TempDir,
     stand_in: std::path::PathBuf,
     xdg_data: std::path::PathBuf,
+    xdg_cache: std::path::PathBuf,
+    home_dir: std::path::PathBuf,
     xwin_cache: std::path::PathBuf,
     docker_digest: std::path::PathBuf,
+    docker_run_args: std::path::PathBuf,
     zig_ver_file: std::path::PathBuf,
 }
 
@@ -444,11 +447,14 @@ impl StampFixture {
 
         let docker_digest = root.join("docker-digest");
         std::fs::write(&docker_digest, "sha256:digest-v1\n").unwrap();
+        let docker_run_args = root.join("docker-run-args");
         write_exec(
             &stand_in.join("docker"),
             &format!(
-                "#!/bin/sh\ncase \"$1\" in\n  info) exit 0 ;;\n  image)\n    shift\n    if [ \"$1\" = \"inspect\" ]; then\n      for arg in \"$@\"; do\n        case \"$arg\" in\n          *'{{{{.Id}}}}'*) cat \"{}\"; exit 0 ;;\n        esac\n      done\n      exit 0\n    fi ;;\n  run) exit 0 ;;\nesac\nexit 0\n",
-                docker_digest.display()
+                "#!/bin/sh\ncase \"$1\" in\n  info) exit 0 ;;\n  image)\n    shift\n    if [ \"$1\" = \"inspect\" ]; then\n      for arg in \"$@\"; do\n        case \"$arg\" in\n          *'{{{{.Id}}}}'*) cat \"{}\"; exit 0 ;;\n        esac\n      done\n      exit 0\n    fi ;;\n  run)\n    shift\n    : >\"{}\"\n    for arg in \"$@\"; do\n      printf '%s\\n' \"$arg\" >>\"{}\"\n    done\n    exit 0 ;;\nesac\nexit 0\n",
+                docker_digest.display(),
+                docker_run_args.display(),
+                docker_run_args.display(),
             ),
         );
 
@@ -463,6 +469,10 @@ impl StampFixture {
                 .to_owned()
         };
         let xdg_data = root.join("xdg-data");
+        let xdg_cache = root.join("xdg-cache");
+        let home_dir = root.join("home");
+        std::fs::create_dir_all(&xdg_cache).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
         let musl_tc = xdg_data.join(format!(
             "goodfetch/musl-toolchain/zig-{}-cargo-zigbuild-{}",
             extract_var("ZIG_VERSION"),
@@ -491,29 +501,59 @@ impl StampFixture {
             dir,
             stand_in,
             xdg_data,
+            xdg_cache,
+            home_dir,
             xwin_cache,
             docker_digest,
+            docker_run_args,
             zig_ver_file,
         }
     }
 
-    fn run(&self) -> std::process::Output {
+    fn run_with_env(&self, extra_env: &[(&str, Option<&str>)]) -> std::process::Output {
+        let _ = std::fs::remove_file(&self.docker_run_args);
         let path_env = std::env::join_paths(
             std::iter::once(self.stand_in.clone())
                 .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
         )
         .unwrap();
-        Command::new("bash")
-            .arg(repo_root().join("ci/cross-compile.sh"))
+        let mut cmd = Command::new("bash");
+        cmd.arg(repo_root().join("ci/cross-compile.sh"))
             .current_dir(self.dir.path())
             .env("PATH", &path_env)
+            .env("HOME", &self.home_dir)
             .env("XDG_DATA_HOME", &self.xdg_data)
+            .env("XDG_CACHE_HOME", &self.xdg_cache)
             .env("GOODFETCH_XWIN_CACHE", &self.xwin_cache)
             .env("CARGO_TARGET_DIR", self.dir.path().join("target"))
             .env_remove("GOODFETCH_CROSS_COMPILE_DIRECT")
             .env_remove("GOODFETCH_GATE_TIMING_FILE")
-            .output()
-            .expect("run ci/cross-compile.sh")
+            .env_remove("GOODFETCH_WINDOWS_SCCACHE")
+            .env_remove("GOODFETCH_WINDOWS_SCCACHE_DIR")
+            .env_remove("GOODFETCH_WINDOWS_SCCACHE_SIZE");
+        for (k, v) in extra_env {
+            match v {
+                Some(val) => {
+                    cmd.env(k, val);
+                }
+                None => {
+                    cmd.env_remove(k);
+                }
+            }
+        }
+        cmd.output().expect("run ci/cross-compile.sh")
+    }
+
+    fn run(&self) -> std::process::Output {
+        self.run_with_env(&[])
+    }
+
+    fn docker_args(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.docker_run_args)
+            .expect("docker run args recorded")
+            .lines()
+            .map(str::to_owned)
+            .collect()
     }
 }
 
@@ -1112,4 +1152,244 @@ wait "$child"
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+}
+
+fn assert_pinned_sccache_containerfile() -> String {
+    let containerfile =
+        std::fs::read_to_string(repo_root().join("ci/windows/Containerfile")).unwrap();
+    let sccache_ver = containerfile
+        .lines()
+        .find_map(|l| l.strip_prefix("ARG SCCACHE_VERSION="))
+        .expect("ci/windows/Containerfile must pin ARG SCCACHE_VERSION=");
+    assert_ne!(sccache_ver, "");
+    let sccache_sha = containerfile
+        .lines()
+        .find_map(|l| l.strip_prefix("ARG SCCACHE_SHA256="))
+        .expect("ci/windows/Containerfile must pin ARG SCCACHE_SHA256=");
+    assert_eq!(
+        sccache_sha.len(),
+        64,
+        "SCCACHE_SHA256 must be a 64-char hex digest, got `{sccache_sha}`"
+    );
+    assert!(
+        sccache_sha.chars().all(|c| c.is_ascii_hexdigit()),
+        "SCCACHE_SHA256 must be hex, got `{sccache_sha}`"
+    );
+    assert!(
+        containerfile.contains("sha256sum -c -"),
+        "ci/windows/Containerfile must verify SCCACHE_SHA256 with sha256sum -c -"
+    );
+    sccache_ver.to_owned()
+}
+
+#[test]
+fn cross_compile_windows_mounts_dedicated_sccache_and_respects_opt_out() {
+    let sccache_ver = assert_pinned_sccache_containerfile();
+    let fixture = StampFixture::new();
+    let root = fixture.dir.path();
+
+    // 1. Default run mounts dedicated XDG sccache-windows dir, sets env, never uses host sccache or --network=host.
+    let out = fixture.run();
+    assert!(
+        out.status.success(),
+        "default windows run failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let args = fixture.docker_args();
+    let default_cache_real =
+        std::fs::canonicalize(fixture.xdg_cache.join("goodfetch/sccache-windows")).unwrap();
+    let expected_mount = format!("{}:/var/tmp/sccache", default_cache_real.display());
+    assert!(
+        args.iter().any(|a| a == &expected_mount),
+        "expected dedicated sccache mount `{expected_mount}` in {args:?}"
+    );
+    let host_sccache_dir = fixture.home_dir.join(".cache/sccache");
+    assert!(
+        !args
+            .iter()
+            .any(|a| a.contains(&host_sccache_dir.display().to_string()) || a == "--network=host"),
+        "must never mount host ~/.cache/sccache or pass --network=host: {args:?}"
+    );
+    let workspace_real = std::fs::canonicalize(root).unwrap();
+    for expected_env in [
+        "RUSTC_WRAPPER=sccache".to_owned(),
+        "SCCACHE_DIR=/var/tmp/sccache".to_owned(),
+        "SCCACHE_CACHE_SIZE=15G".to_owned(),
+        format!("SCCACHE_BASEDIRS={}", workspace_real.display()),
+        "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH,OUT_DIR,MIME_TYPES_GENERATED_PATH".to_owned(),
+    ] {
+        assert!(
+            args.iter().any(|a| a == &expected_env),
+            "missing `{expected_env}` in docker args: {args:?}"
+        );
+    }
+    let container_cmd = args.last().expect("container command");
+    assert!(
+        container_cmd.contains("trap") && container_cmd.contains("sccache --stop-server"),
+        "container command must stop sccache in an EXIT trap: `{container_cmd}`"
+    );
+
+    let win_stamp =
+        std::fs::read_to_string(root.join("target/windows-check/.goodfetch-input-stamp")).unwrap();
+    assert!(
+        win_stamp.contains(&format!("sccache_pin={sccache_ver}")),
+        "windows input stamp must record sccache_pin={sccache_ver}:\n{win_stamp}"
+    );
+
+    // 2. Explicit dir and size overrides are respected.
+    let custom_dir = root.join("custom-win-sccache");
+    let custom_dir_str = custom_dir.to_string_lossy().into_owned();
+    let out = fixture.run_with_env(&[
+        ("GOODFETCH_WINDOWS_SCCACHE_DIR", Some(&custom_dir_str)),
+        ("GOODFETCH_WINDOWS_SCCACHE_SIZE", Some("8G")),
+    ]);
+    assert!(out.status.success());
+    let custom_args = fixture.docker_args();
+    let custom_real = std::fs::canonicalize(&custom_dir).unwrap();
+    let custom_mount = format!("{}:/var/tmp/sccache", custom_real.display());
+    assert!(
+        custom_args.iter().any(|a| a == &custom_mount),
+        "expected custom sccache mount `{custom_mount}` in {custom_args:?}"
+    );
+    assert!(
+        custom_args.iter().any(|a| a == "SCCACHE_CACHE_SIZE=8G"),
+        "expected custom cache size 8G in {custom_args:?}"
+    );
+
+    // 3. GOODFETCH_WINDOWS_SCCACHE=off omits the mount and RUSTC_WRAPPER cleanly.
+    let out = fixture.run_with_env(&[("GOODFETCH_WINDOWS_SCCACHE", Some("off"))]);
+    assert!(out.status.success());
+    let off_args = fixture.docker_args();
+    assert!(
+        !off_args.iter().any(|a| a.contains("/var/tmp/sccache")),
+        "GOODFETCH_WINDOWS_SCCACHE=off must omit /var/tmp/sccache mount: {off_args:?}"
+    );
+    assert!(
+        !off_args.iter().any(|a| a.starts_with("RUSTC_WRAPPER=")),
+        "GOODFETCH_WINDOWS_SCCACHE=off must omit RUSTC_WRAPPER: {off_args:?}"
+    );
+}
+
+fn setup_windows_sh_fixture() -> (TempDir, std::ffi::OsString, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for rel in [
+        "ci/windows.sh",
+        "ci/container.sh",
+        "ci/windows/Containerfile",
+        "ci/windows/sccache-env.sh",
+        "ci/windows/skips.toml",
+    ] {
+        let dst = root.join(rel);
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::fs::copy(repo_root().join(rel), &dst).unwrap_or_else(|e| panic!("copy {rel}: {e}"));
+    }
+    let write_exec = |path: &Path, body: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_exec(&root.join("ci/toxiproxy-fetch.sh"), "#!/bin/sh\nexit 0\n");
+    write_exec(&root.join("ci/claude-code-fetch.sh"), "#!/bin/sh\nexit 0\n");
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let stand_in = root.join("stand-in");
+    let docker_args_file = root.join("docker-args");
+    write_exec(
+        &stand_in.join("docker"),
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in\n  info) exit 0 ;;\n  image) exit 0 ;;\n  run)\n    shift\n    : >\"{}\"\n    for arg in \"$@\"; do\n      printf '%s\\n' \"$arg\" >>\"{}\"\n    done\n    exit 0 ;;\nesac\nexit 0\n",
+            docker_args_file.display(),
+            docker_args_file.display(),
+        ),
+    );
+    write_exec(&stand_in.join("uv"), "#!/bin/sh\nexit 0\n");
+    let path_env = std::env::join_paths(
+        std::iter::once(stand_in).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    (dir, path_env, docker_args_file)
+}
+
+#[test]
+fn windows_sh_mounts_dedicated_sccache_and_respects_opt_out() {
+    let (dir, path_env, docker_args_file) = setup_windows_sh_fixture();
+    let root = dir.path();
+    let xdg_cache = root.join("xdg-cache");
+    let home_dir = root.join("home");
+    std::fs::create_dir_all(&xdg_cache).unwrap();
+    std::fs::create_dir_all(&home_dir).unwrap();
+
+    let run_windows = |sccache_opt: Option<&str>| -> Vec<String> {
+        let _ = std::fs::remove_file(&docker_args_file);
+        let mut cmd = Command::new("bash");
+        cmd.arg(root.join("ci/windows.sh"))
+            .current_dir(root)
+            .env("PATH", &path_env)
+            .env("HOME", &home_dir)
+            .env("XDG_CACHE_HOME", &xdg_cache)
+            .env("GOODFETCH_XWIN_CACHE", root.join("xwin-cache"))
+            .env("CARGO_TARGET_DIR", root.join("target"))
+            .env_remove("GOODFETCH_WINDOWS_SCCACHE")
+            .env_remove("GOODFETCH_WINDOWS_SCCACHE_DIR")
+            .env_remove("GOODFETCH_WINDOWS_SCCACHE_SIZE");
+        if let Some(v) = sccache_opt {
+            cmd.env("GOODFETCH_WINDOWS_SCCACHE", v);
+        }
+        let out = cmd.output().expect("run ci/windows.sh");
+        assert!(
+            out.status.success(),
+            "ci/windows.sh failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::read_to_string(&docker_args_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let on_args = run_windows(None);
+    let default_cache_real =
+        std::fs::canonicalize(xdg_cache.join("goodfetch/sccache-windows")).unwrap();
+    let expected_mount = format!("{}:/var/tmp/sccache", default_cache_real.display());
+    assert!(
+        on_args.iter().any(|a| a == &expected_mount),
+        "ci/windows.sh missing dedicated sccache mount `{expected_mount}`: {on_args:?}"
+    );
+    assert!(
+        on_args.iter().any(|a| a == "RUSTC_WRAPPER=sccache"),
+        "ci/windows.sh missing RUSTC_WRAPPER=sccache: {on_args:?}"
+    );
+    assert!(
+        !on_args.iter().any(|a| a == "--network=host"),
+        "ci/windows.sh must never pass --network=host: {on_args:?}"
+    );
+
+    let off_args = run_windows(Some("off"));
+    assert!(
+        !off_args.iter().any(|a| a.contains("/var/tmp/sccache")),
+        "ci/windows.sh GOODFETCH_WINDOWS_SCCACHE=off must omit mount: {off_args:?}"
+    );
+    assert!(
+        !off_args.iter().any(|a| a.starts_with("RUSTC_WRAPPER=")),
+        "ci/windows.sh GOODFETCH_WINDOWS_SCCACHE=off must omit RUSTC_WRAPPER: {off_args:?}"
+    );
+
+    let windows_sh = std::fs::read_to_string(repo_root().join("ci/windows.sh")).unwrap();
+    assert!(
+        windows_sh.contains("trap 'sccache --stop-server >/dev/null 2>&1 || true' EXIT"),
+        "ci/windows.sh in-container mode must stop sccache in an EXIT trap"
+    );
 }

@@ -155,8 +155,9 @@ if [[ $use_win_container -eq 1 ]]; then
           done
     fi
   )
-  win_stamp=$(printf 'mode=container\ntarget=%s\nimage=%s\ndigest=%s\n%s' \
-    "$win_target" "$win_image" "$win_image_digest" "$win_sdk_stamp")
+  win_sccache_pin=$(sed -n 's/^ARG SCCACHE_VERSION=//p' "$here/windows/Containerfile" | head -n1)
+  win_stamp=$(printf 'mode=container\ntarget=%s\nimage=%s\ndigest=%s\nsccache_pin=%s\n%s' \
+    "$win_target" "$win_image" "$win_image_digest" "$win_sccache_pin" "$win_sdk_stamp")
   target_stamp_ensure "$win_build" "$win_stamp"
   mkdir -p "$win_build" "$win_cache_real"
   win_mounts=(
@@ -179,6 +180,11 @@ if [[ $use_win_container -eq 1 ]]; then
     --env CARGO_TARGET_DIR=/var/tmp/target
     --env CARGO_INCREMENTAL=0
   )
+  # shellcheck source=ci/windows/sccache-env.sh
+  source "$here/windows/sccache-env.sh"
+  while IFS= read -r -d '' sccache_arg; do
+    win_env_base+=("$sccache_arg")
+  done < <(windows_sccache_container_args "$workspace")
 fi
 
 run_host_lane() {
@@ -206,7 +212,7 @@ run_windows_lane() {
     run_subcheck windows compile "$engine" run --rm --init --platform linux/amd64 \
       "${win_mounts[@]}" --workdir "$workspace" "${win_env[@]}" "$win_image" \
       bash -euo pipefail -c \
-      "source \"$here/windows/xwin-env.sh\"; eval \"\$(cargo xwin env --target $win_target)\"; cargo check ${locked[*]} --target $win_target --workspace --all-targets"
+      "trap 'sccache --stop-server >/dev/null 2>&1 || true' EXIT; source \"$here/windows/xwin-env.sh\"; eval \"\$(cargo xwin env --target $win_target)\"; cargo check ${locked[*]} --target $win_target --workspace --all-targets"
   else
     run_subcheck windows compile cargo check ${locked[@]+"${locked[@]}"} \
       --target "$win_target" --workspace --all-targets

@@ -152,7 +152,18 @@ pub(crate) fn pytest_collection(root: &Path) -> Result<Command> {
 /// The tests in `output`, what `runner` printed listing the workspace at `root`.
 pub(crate) fn parse(runner: Runner, root: &Path, output: &[u8]) -> Result<Vec<Listed>> {
     match runner {
-        Runner::Nextest => nextest(output),
+        Runner::Nextest => nextest(output, false),
+        Runner::Vitest => vitest(root, output),
+        Runner::Playwright => playwright(root, output),
+        Runner::Pytest => pytest(output),
+    }
+}
+
+/// Like [`parse`], but for nextest keeps only test cases that are not ignored
+/// and whose `filter-match.status` (when present) is `"matches"`.
+pub(crate) fn parse_executable(runner: Runner, root: &Path, output: &[u8]) -> Result<Vec<Listed>> {
+    match runner {
+        Runner::Nextest => nextest(output, true),
         Runner::Vitest => vitest(root, output),
         Runner::Playwright => playwright(root, output),
         Runner::Pytest => pytest(output),
@@ -172,10 +183,24 @@ struct NextestSuite {
     package_name: String,
     kind: String,
     binary_name: String,
-    testcases: BTreeMap<String, serde_json::Value>,
+    testcases: BTreeMap<String, NextestCase>,
 }
 
-fn nextest(output: &[u8]) -> Result<Vec<Listed>> {
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+struct NextestCase {
+    #[serde(default)]
+    ignored: bool,
+    #[serde(default)]
+    filter_match: Option<NextestFilterMatch>,
+}
+
+#[derive(Deserialize)]
+struct NextestFilterMatch {
+    status: String,
+}
+
+fn nextest(output: &[u8], executable_only: bool) -> Result<Vec<Listed>> {
     let listing: NextestListing =
         serde_json::from_slice(output).context("reading cargo nextest list's output")?;
     Ok(listing
@@ -188,14 +213,24 @@ fn nextest(output: &[u8]) -> Result<Vec<Listed>> {
                 binary_name,
                 testcases,
             } = suite;
-            testcases.into_keys().map(move |name| Listed {
-                test: TestId(format!("{binary} {name}")),
-                location: Location::Target {
-                    package: package_name.clone(),
-                    kind: kind.clone(),
-                    name: binary_name.clone(),
-                },
-            })
+            testcases
+                .into_iter()
+                .filter(move |(_, case)| {
+                    !executable_only
+                        || (!case.ignored
+                            && case
+                                .filter_match
+                                .as_ref()
+                                .is_none_or(|m| m.status == "matches"))
+                })
+                .map(move |(name, _)| Listed {
+                    test: TestId(format!("{binary} {name}")),
+                    location: Location::Target {
+                        package: package_name.clone(),
+                        kind: kind.clone(),
+                        name: binary_name.clone(),
+                    },
+                })
         })
         .collect())
 }

@@ -538,7 +538,7 @@ record() {
     pre-merge | t2-suite)
       local junit_file=target/nextest/ci/junit.xml ev_dir=""
       [[ $1 != t2-suite ]] || junit_file=target/nextest/t2/junit.xml
-      if [[ ${suite_audit_failed:-0} -eq 0 && ${suite_compile_failed:-0} -eq 0 ]]; then
+      if [[ ${suite_audit_failed:-0} -eq 0 && ${suite_compile_failed:-0} -eq 0 && ${suite_inventory_failed:-0} -eq 0 ]]; then
         if [[ $record_status == waived ]]; then
           for ev_dir in ${step_evidence_dirs[@]+"${step_evidence_dirs[@]}"}; do
             if [[ -f $ev_dir/manifest.json ]]; then
@@ -610,16 +610,19 @@ record() {
     just _gate-record "$layer" "$planned" "$1" "$record_status" ${host_args[@]+"${host_args[@]}"} ${evidence[@]+"${evidence[@]}"}
   fi
 }
-# Shadow-mode test inventory check (`E6`, #4325): compares expected runner
-# listings against observed JUnit evidence per `(runner, member)` during
-# planned runs, strictly diagnostic (never alters gate verdicts).
-shadow_inventory_check() {
-  local step_name=$1 ev_dir="" members_list="" step_action="" shadow_args=()
+# Active fail-closed test inventory guard (`E6`, #4308): compares expected
+# runner listings against observed JUnit evidence per `(runner, member)` during
+# planned runs. Fails closed on any unexpected zero-test unit, listing-to-JUnit
+# mismatch, unreadable manifest, or missing/unparseable listing.
+suite_inventory_failed=0
+inventory_check() {
+  local step_name=$1 ev_dir="" members_list="" step_action="" inv_args=()
+  suite_inventory_failed=0
   [[ -n $planning && $planned != none ]] || return 0
   [[ ${#step_evidence_dirs[@]} -gt 0 ]] || return 0
-  shadow_args=(--step "$step_name" --summary-file "target/gate-evidence/${step_name}-shadow-inventory.json")
-  if [[ -n ${GOODFETCH_SHADOW_LISTING_DIR:-} ]]; then
-    shadow_args+=(--listings-dir "$GOODFETCH_SHADOW_LISTING_DIR")
+  inv_args=(--step "$step_name" --summary-file "target/gate-evidence/${step_name}-inventory.json")
+  if [[ -n ${GOODFETCH_INVENTORY_LISTING_DIR:-} ]]; then
+    inv_args+=(--listings-dir "$GOODFETCH_INVENTORY_LISTING_DIR")
   fi
   step_action=$(action "$step_name" 2>/dev/null || true)
   if [[ $step_action == part ]]; then
@@ -628,12 +631,18 @@ shadow_inventory_check() {
     members_list=$(output_value members "$plan" 2>/dev/null || true)
   fi
   if [[ -n $members_list && $members_list != - ]]; then
-    shadow_args+=(--members "$members_list")
+    inv_args+=(--members "$members_list")
   fi
   for ev_dir in "${step_evidence_dirs[@]}"; do
-    [[ ! -f $ev_dir/manifest.json ]] || shadow_args+=(--evidence-dir "$ev_dir")
+    [[ ! -f $ev_dir/manifest.json ]] || inv_args+=(--evidence-dir "$ev_dir")
   done
-  just _gate-shadow-inventory "${shadow_args[@]}" || true
+  if ! just _gate-inventory "${inv_args[@]}"; then
+    suite_inventory_failed=1
+    mkdir -p target
+    echo "inventory-fault:$step_name" >>target/non-junit-failure.txt
+    return 1
+  fi
+  return 0
 }
 # Evaluates the `t2-integration` bounded circuit breaker (#4202): returns 0
 # to continue or 1 when tripped (setting `breaker_tripped` and `halted_reason`).
@@ -690,7 +699,7 @@ check_t2_circuit_breaker() {
 # never mask a failure in another.
 ratchet_outcome="fail"
 evaluate_t2_ratchet() {
-  local step=$1 status=$2 explicit_junit=${3:-} file has_junit=0 rc=0 ratchet_args=()
+  local step=$1 status=$2 explicit_junit=${3:-} inv_fault=${4:-0} file has_junit=0 rc=0 ratchet_args=()
   ratchet_outcome="fail"
   [[ $form == t2 ]] || return "$status"
   ratchet_args=(--exit-status "$status")
@@ -699,6 +708,9 @@ evaluate_t2_ratchet() {
   fi
   if [[ -s target/non-junit-failure.txt ]]; then
     ratchet_args+=(--non-test-failure)
+  fi
+  if [[ $inv_fault -eq 1 ]]; then
+    ratchet_args+=(--inventory-fault)
   fi
   if [[ -n $explicit_junit ]]; then
     if [[ -d $explicit_junit && -f $explicit_junit/manifest.json ]]; then
@@ -727,7 +739,7 @@ evaluate_t2_ratchet() {
       fi
     done
   fi
-  if [[ $status -eq 0 && $has_junit -eq 0 && ! -s target/non-junit-failure.txt ]]; then
+  if [[ $status -eq 0 && $has_junit -eq 0 && $inv_fault -eq 0 && ! -s target/non-junit-failure.txt ]]; then
     ratchet_outcome="pass"
     return 0
   fi
@@ -796,7 +808,7 @@ capture_t2_smoke_evidence() {
   t2_smoke_evidence=""
   rm -rf target/t2-smoke-evidence
   [[ $form == t2 ]] || return 0
-  [[ $raw_status -eq 0 && $effective_status -eq 0 && -z $halted ]] || return 0
+  [[ $raw_status -eq 0 && $effective_status -eq 0 && -z $halted && ${suite_inventory_failed:-0} -eq 0 ]] || return 0
   [[ ! -s target/non-junit-failure.txt ]] || return 0
   head=$(git rev-parse --verify --quiet HEAD 2>/dev/null || echo "")
   [[ -n $head ]] || return 0
@@ -870,15 +882,22 @@ gated() {
       [[ $status -ne 0 ]] || status=1
     fi
   fi
-  local dirty_tree=0
+  local dirty_tree=0 inv_failed=0
+  suite_inventory_failed=0
   if ! check_worktree_clean "$step"; then
     dirty_tree=1
     [[ $status -ne 0 ]] || status=1
   fi
+  if [[ -n $ev_dir && $manifest_missing -eq 0 && $dirty_tree -eq 0 ]]; then
+    if ! inventory_check "$step"; then
+      inv_failed=1
+      [[ $status -ne 0 ]] || status=1
+    fi
+  fi
   local raw_status=$status record_status=pass
   [[ $status -eq 0 ]] || record_status=fail
   if [[ $form == t2 && ${current_stage:-} == t2-integration && $step == smoke-journeys && $manifest_missing -eq 0 && $dirty_tree -eq 0 ]]; then
-    evaluate_t2_ratchet "$step" "$status" "$ev_dir" || true
+    evaluate_t2_ratchet "$step" "$status" "$ev_dir" "$inv_failed" || true
     record_status=$ratchet_outcome
   fi
   if [[ $record_status != pass && ${current_stage:-} == t2-integration && $fail_fast != 0 ]]; then
@@ -887,7 +906,6 @@ gated() {
     fi
   fi
   record "$step" "$record_status"
-  [[ -z $ev_dir ]] || shadow_inventory_check "$step"
   [[ $record_status == pass ]] || keep_results "$step"
   [[ $record_status != fail ]] || went_red "$step" "$raw_status"
 }
@@ -972,15 +990,22 @@ pre_merge_suite() {
     manifest_missing=1
     [[ $status -ne 0 ]] || status=1
   fi
-  local dirty_tree=0
+  local dirty_tree=0 inv_failed=0
+  suite_inventory_failed=0
   if ! check_worktree_clean "$step_name"; then
     dirty_tree=1
     [[ $status -ne 0 ]] || status=1
   fi
+  if [[ $manifest_missing -eq 0 && $dirty_tree -eq 0 ]]; then
+    if ! inventory_check "$step_name"; then
+      inv_failed=1
+      [[ $status -ne 0 ]] || status=1
+    fi
+  fi
   local record_status=pass
   [[ $status -eq 0 ]] || record_status=fail
   if [[ $step_name == t2-suite && $manifest_missing -eq 0 && $dirty_tree -eq 0 ]]; then
-    evaluate_t2_ratchet "$step_name" "$status" "$suite_evidence_dir" || true
+    evaluate_t2_ratchet "$step_name" "$status" "$suite_evidence_dir" "$inv_failed" || true
     record_status=$ratchet_outcome
   fi
   if [[ $record_status != pass && $fail_fast != 0 ]]; then
@@ -995,7 +1020,6 @@ pre_merge_suite() {
     capture_t2_smoke_evidence "$raw_status" "$smoke_effective" "$halted"
   fi
   record "$step_name" "$record_status" "$halted"
-  shadow_inventory_check "$step_name"
   [[ $record_status == pass ]] || keep_results "$step_name"
   [[ $record_status != fail ]] || went_red "$step_name" "$raw_status"
 }
@@ -1018,6 +1042,7 @@ pre_merge_suite_chunked() {
   suite_nextest_status=0
   suite_audit_failed=0
   suite_compile_failed=0
+  suite_inventory_failed=0
   step_evidence_dirs=()
   rm -rf target/t2-junit target/t2-smoke-evidence target/t2-references target/t2-quarantine.json target/non-junit-failure.txt target/docs-samples-counts
   mkdir -p target/t2-junit target/t2-references target/docs-samples-counts
@@ -1261,8 +1286,16 @@ pre_merge_suite_chunked() {
       overall=$audit_status
     fi
   fi
+  if [[ -z $halted && $suite_compile_failed -eq 0 ]]; then
+    if ! inventory_check "$step_name"; then
+      [[ $overall -ne 0 ]] || overall=1
+      if [[ $step_name == t2-suite ]]; then
+        evaluate_t2_ratchet "$step_name" "$overall" "" 1 || true
+      fi
+    fi
+  fi
   local step_record_status=pass
-  if [[ $overall -ne 0 || -n $halted ]]; then
+  if [[ $overall -ne 0 || -n $halted || ${suite_inventory_failed:-0} -eq 1 ]]; then
     step_record_status=fail
   elif [[ $any_waived -eq 1 ]]; then
     step_record_status=waived
@@ -1273,7 +1306,6 @@ pre_merge_suite_chunked() {
     capture_t2_smoke_evidence "$non_rust_raw_status" "$smoke_effective" "$halted"
   fi
   record "$step_name" "$step_record_status" "$halted"
-  shadow_inventory_check "$step_name"
   [[ $step_record_status == pass ]] || keep_results "$step_name"
   [[ $step_record_status != fail ]] || went_red "$step_name" "${overall:-1}"
 }

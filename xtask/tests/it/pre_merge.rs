@@ -281,10 +281,10 @@ fi
 if [ "$1" = _gate-circuit-breaker ]; then shift; exec "{xtask}" gate circuit-breaker "$@"; fi
 if [ "$1" = _gate-evaluate-ratchet ]; then shift; exec "{xtask}" gate evaluate-ratchet "$@"; fi
 if [ "$1" = _gate-validate-evidence ]; then shift; exec "{xtask}" gate validate-evidence --dir "$1"; fi
-if [ "$1" = _gate-shadow-inventory ]; then
+if [ "$1" = _gate-inventory ]; then
   shift
-  if [ -n "${{GOODFETCH_SHADOW_LISTING_DIR:-}}" ]; then
-    exec "{xtask}" gate shadow-inventory "$@"
+  if [ -n "${{GOODFETCH_INVENTORY_LISTING_DIR:-}}" ]; then
+    exec "{xtask}" gate inventory "$@"
   fi
   exit 0
 fi
@@ -449,7 +449,7 @@ fn pre_merge_with_env(
                 && !call.starts_with("_gate-circuit-breaker ")
                 && !call.starts_with("_gate-evaluate-ratchet ")
                 && !call.starts_with("_gate-validate-evidence ")
-                && !call.starts_with("_gate-shadow-inventory ")
+                && !call.starts_with("_gate-inventory ")
                 && !call.starts_with("_gate-ingest-results ")
         })
         .partition(is_gate);
@@ -3687,7 +3687,7 @@ fi
     );
 }
 
-fn write_shadow_fixture_listings() -> tempfile::TempDir {
+fn write_inventory_fixture_listings() -> tempfile::TempDir {
     let listings_dir = tempfile::tempdir().unwrap();
     std::fs::write(
         listings_dir.path().join("nextest.json"),
@@ -3712,21 +3712,22 @@ fn write_shadow_fixture_listings() -> tempfile::TempDir {
     listings_dir
 }
 
-fn run_shadow_fixture_gate(listings_str: &str, hook: &str) -> (Workspace, Run) {
+fn run_inventory_fixture_gate(
+    listings_str: &str,
+    members: &str,
+    observe_t2: bool,
+    hook: &str,
+) -> (Workspace, Run) {
     let ws = Workspace::from_fixture("empty");
+    ws.write("ci/known-failures.toml", b"");
     let standin = stand_in_just(&ws);
     let part_plan = plan(
         &ws,
         "earlier",
         "planned",
-        "crate-alpha crate-silent crate-empty",
+        members,
         "-",
-        &[(
-            "t2-suite",
-            "part",
-            "crate-alpha crate-silent crate-empty",
-            "members to rerun",
-        )],
+        &[("t2-suite", "part", members, "members to rerun")],
     );
     std::fs::write(standin.join("plan"), &part_plan).unwrap();
     let just = standin.join("just");
@@ -3736,102 +3737,156 @@ fn run_shadow_fixture_gate(listings_str: &str, hook: &str) -> (Workspace, Run) {
         orig.replacen("#!/bin/sh\n", &format!("#!/bin/sh\n{hook}\n"), 1),
     )
     .unwrap();
-    let run = pre_merge_with_env(
-        &ws,
-        &standin,
-        &["t2"],
-        &[
-            ("GOODFETCH_GATE_CGROUP", "off"),
-            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
-            ("GOODFETCH_GATE_T2_CHUNK_SIZE", "0"),
-            ("GOODFETCH_SHADOW_LISTING_DIR", listings_str),
-        ],
-    );
+    let mut env = vec![
+        ("GOODFETCH_GATE_CGROUP", "off"),
+        ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ("GOODFETCH_GATE_T2_CHUNK_SIZE", "0"),
+        ("GOODFETCH_INVENTORY_LISTING_DIR", listings_str),
+    ];
+    if observe_t2 {
+        env.push(("GOODFETCH_OBSERVE_T2", "1"));
+    }
+    let run = pre_merge_with_env(&ws, &standin, &["t2"], &env);
     (ws, run)
 }
 
-/// Shadow-mode test inventory (`E6`, #4325): flags a planned `(runner, member)`
-/// unit whose listing has tests but whose JUnit output records 0 executed cases,
-/// ignores planned units that legitimately have 0 listed tests, and leaves both
-/// passing and failing gate verdicts completely unchanged.
+/// Active test inventory guard (`E6`, #4308): a planned unit whose runner exits
+/// `0` while producing zero observed JUnit test cases fails closed with an
+/// explicit inventory diagnostic in BOTH strict `T2` and `--observe-t2` (never
+/// waivable, never recorded `pass` or `waived`).
 #[test]
-fn shadow_inventory_flags_zero_test_unit_without_altering_passing_or_failing_verdicts() {
-    let listings_dir = write_shadow_fixture_listings();
+fn active_inventory_guard_fails_closed_on_zero_test_unit_in_strict_and_observe_t2() {
+    let listings_dir = write_inventory_fixture_listings();
     let listings_str = listings_dir.path().to_str().unwrap();
-
-    // 1. Passing gate run where `crate-silent` silently executes 0 tests.
-    let (pass_ws, pass_run) = run_shadow_fixture_gate(
-        listings_str,
-        r#"
+    let members = "crate-alpha crate-silent crate-empty";
+    let zero_test_hook = r#"
 if [ "$1" = test ] && [ "$2" = t2 ]; then
   mkdir -p target/nextest/t2
   cat >target/nextest/t2/junit.xml <<'XML'
 <testsuites tests="2"><testsuite name="crate-alpha::it"><testcase classname="crate-alpha::it" name="ok_one"/><testcase classname="crate-alpha::it" name="ok_two"/></testsuite></testsuites>
 XML
 fi
-"#,
-    );
-    assert_eq!(
-        pass_run.code,
-        Some(0),
-        "shadow inventory must NOT alter passing verdict:\nstdout:{}\nstderr:{}",
-        pass_run.stdout,
-        pass_run.stderr
-    );
-    assert!(
-        pass_run
-            .gate
-            .contains(&"_gate-record merge planned t2-suite pass".to_owned()),
-        "passing t2-suite must still record pass: {:?}",
-        pass_run.gate
-    );
-    assert!(
-        pass_run.stderr.contains(
-            "note[shadow-inventory] step=t2-suite runner=nextest member=crate-silent expected=1 observed=0 status=zero-tests-executed"
-        ),
-        "expected zero-test diagnostic for crate-silent:\n{}",
-        pass_run.stderr
-    );
-    assert!(
-        !pass_run.stderr.contains("member=crate-empty"),
-        "legitimate zero-test unit crate-empty must NOT be flagged:\n{}",
-        pass_run.stderr
-    );
-    let summary_path = pass_ws
-        .path()
-        .join("target/gate-evidence/t2-suite-shadow-inventory.json");
-    let summary_json: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&summary_path).unwrap()).unwrap();
-    assert_eq!(summary_json["zero_tests_count"], 1, "{summary_json}");
-    assert_eq!(summary_json["ok_count"], 2, "{summary_json}");
+"#;
+    for observe_t2 in [false, true] {
+        let (ws, run) =
+            run_inventory_fixture_gate(listings_str, members, observe_t2, zero_test_hook);
+        assert_ne!(
+            run.code,
+            Some(0),
+            "unexpected zero-test unit must fail closed (observe_t2={observe_t2}):\nstdout:{}\nstderr:{}",
+            run.stdout,
+            run.stderr
+        );
+        assert!(
+            run.gate
+                .contains(&"_gate-record merge planned t2-suite fail".to_owned()),
+            "inventory fault must record fail (observe_t2={observe_t2}): {:?}",
+            run.gate
+        );
+        assert!(
+            !run.gate
+                .iter()
+                .any(|c| c.contains("t2-suite pass") || c.contains("t2-suite waived")),
+            "inventory fault must never record pass or waived (observe_t2={observe_t2}): {:?}",
+            run.gate
+        );
+        assert!(
+            run.stderr.contains(
+                "error[inventory] step=t2-suite runner=nextest member=crate-silent expected=1 observed=0 status=zero-tests-executed missing=[crate-silent::it never_ran]"
+            ),
+            "expected explicit zero-test inventory diagnostic (observe_t2={observe_t2}):\n{}",
+            run.stderr
+        );
+        assert!(
+            run.stderr.contains("error[inventory-fault]"),
+            "expected ratchet inventory-fault classification (observe_t2={observe_t2}):\n{}",
+            run.stderr
+        );
+        assert!(
+            !run.stderr.contains("member=crate-empty"),
+            "legitimate zero-test unit crate-empty must NOT be flagged:\n{}",
+            run.stderr
+        );
+        let summary_path = ws
+            .path()
+            .join("target/gate-evidence/t2-suite-inventory.json");
+        let summary_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&summary_path).unwrap()).unwrap();
+        assert_eq!(summary_json["zero_tests_count"], 1, "{summary_json}");
+        assert_eq!(summary_json["ok_count"], 2, "{summary_json}");
+    }
+}
 
-    // 2. Failing gate run with the same zero-test discrepancy stays red.
-    let (_fail_ws, fail_run) = run_shadow_fixture_gate(
-        listings_str,
-        r#"
+/// Active test inventory guard (`E6`, #4308): a planted listing-to-JUnit
+/// mismatch (dropped listed test) fails closed naming runner, member, and
+/// missing ID even under `--observe-t2`, while a complete run with a legitimate
+/// zero-expected planned unit passes cleanly.
+#[test]
+fn active_inventory_guard_fails_on_dropped_test_and_allows_legitimate_zero_expected() {
+    let listings_dir = write_inventory_fixture_listings();
+    let listings_str = listings_dir.path().to_str().unwrap();
+    let members = "crate-alpha crate-silent crate-empty";
+
+    let dropped_test_hook = r#"
 if [ "$1" = test ] && [ "$2" = t2 ]; then
   mkdir -p target/nextest/t2
   cat >target/nextest/t2/junit.xml <<'XML'
-<testsuites tests="2" failures="1"><testsuite name="crate-alpha::it"><testcase classname="crate-alpha::it" name="ok_one"/><testcase classname="crate-alpha::it" name="ok_two"><failure message="boom"/></testcase></testsuite></testsuites>
+<testsuites tests="2"><testsuite name="crate-alpha::it"><testcase classname="crate-alpha::it" name="ok_one"/></testsuite><testsuite name="crate-silent::it"><testcase classname="crate-silent::it" name="never_ran"/></testsuite></testsuites>
 XML
-  exit 100
 fi
-"#,
-    );
+"#;
+    let (_mismatch_ws, mismatch_run) =
+        run_inventory_fixture_gate(listings_str, members, true, dropped_test_hook);
     assert_ne!(
-        fail_run.code,
+        mismatch_run.code,
         Some(0),
-        "shadow inventory must NOT alter failing verdict:\nstdout:{}\nstderr:{}",
-        fail_run.stdout,
-        fail_run.stderr
+        "dropped listed test must fail closed even under --observe-t2:\nstdout:{}\nstderr:{}",
+        mismatch_run.stdout,
+        mismatch_run.stderr
     );
     assert!(
-        fail_run.stderr.contains(
-            "note[shadow-inventory] step=t2-suite runner=nextest member=crate-silent expected=1 observed=0 status=zero-tests-executed"
+        mismatch_run.stderr.contains(
+            "error[inventory] step=t2-suite runner=nextest member=crate-alpha expected=2 observed=1 status=missing-tests missing=[crate-alpha::it ok_two]"
         ),
-        "expected zero-test diagnostic on failing run too:\n{}",
-        fail_run.stderr
+        "expected missing-tests diagnostic naming runner, member, and ID:\n{}",
+        mismatch_run.stderr
     );
+
+    let complete_hook = r#"
+if [ "$1" = test ] && [ "$2" = t2 ]; then
+  mkdir -p target/nextest/t2
+  cat >target/nextest/t2/junit.xml <<'XML'
+<testsuites tests="3"><testsuite name="crate-alpha::it"><testcase classname="crate-alpha::it" name="ok_one"/><testcase classname="crate-alpha::it" name="ok_two"/></testsuite><testsuite name="crate-silent::it"><testcase classname="crate-silent::it" name="never_ran"/></testsuite></testsuites>
+XML
+fi
+"#;
+    let (ok_ws, ok_run) = run_inventory_fixture_gate(listings_str, members, false, complete_hook);
+    assert_eq!(
+        ok_run.code,
+        Some(0),
+        "complete run with legitimate zero-expected member must pass:\nstdout:{}\nstderr:{}",
+        ok_run.stdout,
+        ok_run.stderr
+    );
+    assert!(
+        ok_run
+            .gate
+            .contains(&"_gate-record merge planned t2-suite pass".to_owned()),
+        "expected clean pass recorded: {:?}",
+        ok_run.gate
+    );
+    let ok_summary: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            ok_ws
+                .path()
+                .join("target/gate-evidence/t2-suite-inventory.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ok_summary["ok_count"], 3, "{ok_summary}");
+    assert_eq!(ok_summary["zero_tests_count"], 0, "{ok_summary}");
+    assert_eq!(ok_summary["missing_tests_count"], 0, "{ok_summary}");
 }
 
 /// Fixture `T2` gate workspace with one smoke Journey (`J-001`) across

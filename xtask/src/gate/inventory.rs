@@ -1,32 +1,40 @@
-//! Shadow-mode test inventory comparator (`E6`, #4325): compares expected test
-//! counts from each runner's test listing (`runners::listing`) against observed
-//! executed test cases in immutable per-invocation evidence manifests (`E1`) per
-//! `(runner, member)` unit across nextest, Vitest, Playwright, and pytest.
+//! Active fail-closed test inventory guard (`E6`, #4308): compares expected test
+//! identifiers from each runner's test listing (`runners::listing`) against
+//! observed executed test cases in immutable per-invocation evidence manifests
+//! (`E1`) per `(runner, member)` unit across nextest, Vitest, Playwright, and
+//! pytest.
 //!
-//! During Wave 1 this check runs strictly in shadow mode: it emits structured
-//! `note[shadow-inventory]` diagnostic lines and an optional JSON summary, and
-//! NEVER fails a gate step or changes a gate verdict.
+//! Fails closed whenever a planned unit executes zero tests unexpectedly, when
+//! observed JUnit test counts or identities disagree with the expected listing,
+//! or when an evidence manifest or required runner listing is unreadable.
+//! Legitimate zero-expected scopes pass cleanly without false positives.
+//!
+//! Size: one concern, expected-vs-observed test inventory comparison, runner
+//! scoping, and live-listing fallback for all four test runners.
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs and process bans target async crates (STYLE.md)"
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use serde::Serialize;
 
 use super::plan::UNOWNED;
 use crate::affected::{Kind, WorkspaceMembers, strip_runner_prefix};
 use crate::environment::Environment;
 use crate::junit::{self, Ending, manifest::EvidenceManifest};
-use crate::output;
 use crate::runners::{
     Runner,
     listing::{self, Listed, Location},
 };
+use crate::{output, quarantine};
+
+const MAX_DISPLAYED_IDS: usize = 20;
 
 /// A single `(runner, member)` test inventory unit (`E5`/`E6`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -44,16 +52,22 @@ impl UnitKey {
     }
 }
 
-/// Shadow inventory classification for one planned `(runner, member)` unit.
+/// Active inventory classification for one planned `(runner, member)` unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum DiscrepancyKind {
-    /// Expected == 0 (legitimate zero-test unit) or observed >= expected.
+    /// Expected == 0 with 0 observed, or every expected test ID was accounted
+    /// for with at least one executed test and no unmatched observed IDs.
     Ok,
-    /// Runner listing reported >0 tests, but JUnit recorded 0 executed cases.
+    /// Runner listing predicted >0 tests, but JUnit recorded 0 executed cases.
     ZeroTestsExecuted,
-    /// Runner listing reported >0 tests, and JUnit executed fewer than listed.
+    /// Runner listing predicted >0 tests, some executed, and one or more listed
+    /// test IDs were missing from JUnit output.
     MissingTests,
+    /// JUnit recorded one or more test IDs absent from the runner listing.
+    UnmatchedTests,
+    /// Both missing listed IDs and unmatched observed IDs occurred.
+    IdentityMismatch,
 }
 
 impl DiscrepancyKind {
@@ -62,11 +76,22 @@ impl DiscrepancyKind {
             Self::Ok => "ok",
             Self::ZeroTestsExecuted => "zero-tests-executed",
             Self::MissingTests => "missing-tests",
+            Self::UnmatchedTests => "unmatched-tests",
+            Self::IdentityMismatch => "identity-mismatch",
         }
     }
 }
 
-/// Expected vs observed counts for one `(runner, member)` unit.
+/// Observed JUnit test identifiers for one `(runner, member)` unit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ObservedUnit {
+    /// Test IDs that actually executed (`Passed` or `Failed`).
+    pub(crate) executed: BTreeSet<String>,
+    /// Test IDs collected by the runner and explicitly marked `<skipped/>`.
+    pub(crate) skipped: BTreeSet<String>,
+}
+
+/// Expected vs observed inventory summary for one `(runner, member)` unit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct InventoryEntry {
     pub(crate) runner: &'static str,
@@ -74,55 +99,83 @@ pub(crate) struct InventoryEntry {
     pub(crate) expected: usize,
     pub(crate) observed: usize,
     pub(crate) status: DiscrepancyKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) missing_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) unmatched_ids: Vec<String>,
 }
 
-/// Aggregated shadow inventory report for a gate step.
+/// Aggregated active inventory report for a gate step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct ShadowInventoryReport {
+pub(crate) struct InventoryReport {
     pub(crate) step: String,
     pub(crate) units: Vec<InventoryEntry>,
     pub(crate) ok_count: usize,
     pub(crate) zero_tests_count: usize,
     pub(crate) missing_tests_count: usize,
+    pub(crate) unmatched_tests_count: usize,
+    pub(crate) identity_mismatch_count: usize,
 }
 
-impl ShadowInventoryReport {
-    /// Discrepant units only (`ZeroTestsExecuted` or `MissingTests`).
+impl InventoryReport {
+    /// Discrepant units only (`status != DiscrepancyKind::Ok`).
     pub(crate) fn discrepancies(&self) -> impl Iterator<Item = &InventoryEntry> {
         self.units
             .iter()
             .filter(|entry| entry.status != DiscrepancyKind::Ok)
     }
 
-    /// Formats structured `note[shadow-inventory]` diagnostic lines.
+    /// Whether any planned unit failed inventory verification.
+    pub(crate) fn has_violations(&self) -> bool {
+        self.discrepancies().next().is_some()
+    }
+
+    /// Formats structured `error[inventory]` and `note[inventory]` diagnostics.
     pub(crate) fn render_diagnostics(&self) -> Vec<String> {
         let mut lines = Vec::new();
         for entry in self.discrepancies() {
-            lines.push(format!(
-                "note[shadow-inventory] step={} runner={} member={} expected={} observed={} status={}",
+            let mut line = format!(
+                "error[inventory] step={} runner={} member={} expected={} observed={} status={}",
                 self.step,
                 entry.runner,
                 entry.member,
                 entry.expected,
                 entry.observed,
                 entry.status.label(),
-            ));
+            );
+            if !entry.missing_ids.is_empty() {
+                let _ = write!(line, " missing=[{}]", format_ids(&entry.missing_ids));
+            }
+            if !entry.unmatched_ids.is_empty() {
+                let _ = write!(line, " unmatched=[{}]", format_ids(&entry.unmatched_ids));
+            }
+            lines.push(line);
         }
         if !self.units.is_empty() {
             lines.push(format!(
-                "note[shadow-inventory] step={} summary compared={} ok={} zero_tests={} missing={}",
+                "note[inventory] step={} summary compared={} ok={} zero_tests={} missing={} unmatched={} identity_mismatch={}",
                 self.step,
                 self.units.len(),
                 self.ok_count,
                 self.zero_tests_count,
                 self.missing_tests_count,
+                self.unmatched_tests_count,
+                self.identity_mismatch_count,
             ));
         }
         lines
     }
 }
 
-/// CLI arguments for `xtask gate shadow-inventory`.
+fn format_ids(ids: &[String]) -> String {
+    if ids.len() <= MAX_DISPLAYED_IDS {
+        return ids.join(", ");
+    }
+    let shown = ids[..MAX_DISPLAYED_IDS].join(", ");
+    format!("{shown}, ... (+{} more)", ids.len() - MAX_DISPLAYED_IDS)
+}
+
+/// CLI arguments for `xtask gate inventory`.
 #[derive(clap::Args)]
 pub(crate) struct Arguments {
     /// Gate step name being audited (e.g. `t2-suite`, `pre-merge`, `smoke-journeys`).
@@ -150,42 +203,38 @@ pub(crate) struct Arguments {
     /// Optional explicit saved pytest `--collect-only -q` listing file.
     #[arg(long)]
     pytest_listing: Option<PathBuf>,
-    /// Optional path to write the structured JSON shadow summary.
+    /// Optional path to write the structured JSON inventory summary.
     #[arg(long)]
     summary_file: Option<PathBuf>,
 }
 
-/// Runs the shadow inventory check. Strictly shadow-only: never returns a
-/// non-zero exit code or propagates listing/manifest errors as gate failures.
+/// Runs the active fail-closed inventory check: returns `ExitCode::SUCCESS`
+/// only when every manifest and required listing is readable and every planned
+/// unit matches expected-vs-observed test inventory with zero discrepancies.
 pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> ExitCode {
-    if let Err(error) = run_inner(arguments, environment) {
-        output::error(&format!(
-            "note[shadow-inventory] step={} status=skipped reason={error:#}",
-            arguments.step
-        ));
-    }
-    ExitCode::SUCCESS
-}
-
-fn run_inner(arguments: &Arguments, environment: &Environment) -> Result<()> {
-    let root = environment.root.as_path();
-    let workspace_members = WorkspaceMembers::read(&environment.cargo, root).ok();
-
-    let mut manifests = Vec::new();
-    for dir in &arguments.evidence_dirs {
-        let resolved = environment.path(dir);
-        match crate::junit::manifest::read_manifest(&resolved) {
-            Ok(manifest) => manifests.push((resolved, manifest)),
-            Err(error) => {
-                output::error(&format!(
-                    "note[shadow-inventory] step={} status=manifest-unreadable dir={} reason={error:#}",
-                    arguments.step,
-                    resolved.display()
-                ));
-            }
+    match run_inner(arguments, environment) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(error) => {
+            output::error(&format!(
+                "error[inventory] step={} status=error reason={error:#}",
+                arguments.step
+            ));
+            ExitCode::FAILURE
         }
     }
+}
 
+type ExpectedMap = BTreeMap<UnitKey, BTreeSet<String>>;
+type OwnerMap = BTreeMap<(Runner, String), String>;
+
+fn run_inner(arguments: &Arguments, environment: &Environment) -> Result<bool> {
+    let root = environment.root.as_path();
+    let workspace_members = WorkspaceMembers::read(&environment.cargo, root).ok();
+    let Some(manifests) = load_manifests(&arguments.step, &arguments.evidence_dirs, environment)
+    else {
+        return Ok(false);
+    };
     let raw_members: Vec<String> = arguments
         .members
         .iter()
@@ -193,147 +242,342 @@ fn run_inner(arguments: &Arguments, environment: &Environment) -> Result<()> {
         .filter(|s| !s.is_empty() && *s != "-")
         .map(str::to_owned)
         .collect();
-
-    let requested_runners = determine_runners(&raw_members, workspace_members.as_ref(), &manifests);
-
-    let mut expected: BTreeMap<UnitKey, usize> = BTreeMap::new();
-    let mut listed_owners: BTreeMap<(Runner, String), String> = BTreeMap::new();
-
-    for runner in requested_runners {
-        let Some(bytes) = load_listing_bytes(runner, arguments, environment) else {
-            continue;
-        };
-        match listing::parse(runner, root, &bytes) {
-            Ok(listed) => {
-                accumulate_expected(
-                    runner,
-                    &listed,
-                    workspace_members.as_ref(),
-                    &mut expected,
-                    &mut listed_owners,
-                );
-            }
-            Err(error) => {
-                output::error(&format!(
-                    "note[shadow-inventory] step={} runner={} status=listing-parse-error reason={error:#}",
-                    arguments.step,
-                    runner.name()
-                ));
-            }
-        }
+    let requested_runners = determine_runners(
+        &arguments.step,
+        &raw_members,
+        workspace_members.as_ref(),
+        &manifests,
+        has_explicit_listings(arguments),
+    );
+    if requested_runners.is_empty() {
+        output::error(&format!(
+            "error[inventory] step={} status=zero-runners reason=no test runner evidence recorded for step",
+            arguments.step
+        ));
+        return Ok(false);
     }
-
+    let (expected, listed_owners, listing_faults) = load_expected_inventory(
+        arguments,
+        environment,
+        &requested_runners,
+        workspace_members.as_ref(),
+        &manifests,
+    )?;
     let observed =
-        count_observed_from_manifests(workspace_members.as_ref(), &manifests, &listed_owners)?;
-
-    let planned = if raw_members.is_empty() {
-        None
-    } else {
-        Some(planned_units_for_members(
+        collect_observed_from_manifests(workspace_members.as_ref(), &manifests, &listed_owners)?;
+    let planned = (!raw_members.is_empty()).then(|| {
+        planned_units_for_members(
+            &arguments.step,
             &raw_members,
             workspace_members.as_ref(),
+            &requested_runners,
+            &manifests,
             &expected,
-        ))
-    };
-
+            &observed,
+        )
+    });
     let report = compare_inventory(&arguments.step, planned.as_ref(), &expected, &observed);
     for line in report.render_diagnostics() {
         output::error(&line);
     }
+    write_summary_file(arguments.summary_file.as_deref(), environment, &report)?;
+    Ok(!listing_faults && !report.has_violations())
+}
 
-    if let Some(summary_path) = &arguments.summary_file {
-        let resolved = environment.path(summary_path);
-        if let Some(parent) = resolved.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
-        }
-        let json = serde_json::to_string_pretty(&report)
-            .context("serializing shadow inventory summary")?;
-        std::fs::write(&resolved, format!("{json}\n"))
-            .with_context(|| format!("writing {}", resolved.display()))?;
+fn load_manifests(
+    step: &str,
+    evidence_dirs: &[PathBuf],
+    environment: &Environment,
+) -> Option<Vec<(PathBuf, EvidenceManifest)>> {
+    if evidence_dirs.is_empty() {
+        output::error(&format!(
+            "error[inventory] step={step} status=no-evidence reason=no --evidence-dir supplied"
+        ));
+        return None;
     }
+    let mut manifests = Vec::new();
+    let mut had_fault = false;
+    for dir in evidence_dirs {
+        let resolved = environment.path(dir);
+        match crate::junit::manifest::read_manifest(&resolved) {
+            Ok(manifest) => manifests.push((resolved, manifest)),
+            Err(error) => {
+                output::error(&format!(
+                    "error[inventory] step={step} status=manifest-unreadable dir={} reason={error:#}",
+                    resolved.display()
+                ));
+                had_fault = true;
+            }
+        }
+    }
+    (!had_fault).then_some(manifests)
+}
 
-    Ok(())
+fn load_expected_inventory(
+    arguments: &Arguments,
+    environment: &Environment,
+    requested_runners: &BTreeSet<Runner>,
+    workspace_members: Option<&WorkspaceMembers>,
+    manifests: &[(PathBuf, EvidenceManifest)],
+) -> Result<(ExpectedMap, OwnerMap, bool)> {
+    let root = environment.root.as_path();
+    let quarantined = read_quarantined_ids(root)?;
+    let nextest_service_skips = read_nextest_service_skips(root);
+    let selection = read_smoke_selection(manifests);
+    let mut expected: ExpectedMap = BTreeMap::new();
+    let mut listed_owners: OwnerMap = BTreeMap::new();
+    let mut listing_faults = false;
+    for runner in requested_runners {
+        let bytes = match load_listing_bytes(*runner, arguments, environment, &selection) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                output::error(&format!(
+                    "error[inventory] step={} runner={} status=listing-unavailable reason=no listing file found for requested runner",
+                    arguments.step,
+                    runner.name()
+                ));
+                listing_faults = true;
+                continue;
+            }
+            Err(error) => {
+                output::error(&format!(
+                    "error[inventory] step={} runner={} status=listing-unavailable reason={error:#}",
+                    arguments.step,
+                    runner.name()
+                ));
+                listing_faults = true;
+                continue;
+            }
+        };
+        match parse_expected_listing(*runner, root, &bytes) {
+            Ok(listed) => accumulate_expected_filtered(
+                *runner,
+                &listed,
+                workspace_members,
+                &quarantined,
+                &nextest_service_skips,
+                &mut expected,
+                &mut listed_owners,
+            ),
+            Err(error) => {
+                output::error(&format!(
+                    "error[inventory] step={} runner={} status=listing-parse-error reason={error:#}",
+                    arguments.step,
+                    runner.name()
+                ));
+                listing_faults = true;
+            }
+        }
+    }
+    Ok((expected, listed_owners, listing_faults))
+}
+
+fn write_summary_file(
+    summary_path: Option<&Path>,
+    environment: &Environment,
+    report: &InventoryReport,
+) -> Result<()> {
+    let Some(summary_path) = summary_path else {
+        return Ok(());
+    };
+    let resolved = environment.path(summary_path);
+    if let Some(parent) = resolved.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(report).context("serializing inventory summary")?;
+    std::fs::write(&resolved, format!("{json}\n"))
+        .with_context(|| format!("writing {}", resolved.display()))
+}
+
+fn has_explicit_listings(arguments: &Arguments) -> bool {
+    arguments.listings_dir.is_some()
+        || arguments.nextest_listing.is_some()
+        || arguments.vitest_listing.is_some()
+        || arguments.playwright_listing.is_some()
+        || arguments.pytest_listing.is_some()
 }
 
 /// Pure inventory comparison per `(runner, member)` unit.
 ///
 /// - When `planned` is `Some`, evaluates every unit in `planned`.
 /// - When `planned` is `None`, evaluates the union of keys in `expected` and `observed`.
-/// - A unit with `expected == 0` is always classified [`DiscrepancyKind::Ok`],
-///   never a false-positive missing-test discrepancy.
+/// - A unit with `expected == 0` and `observed == 0` is classified [`DiscrepancyKind::Ok`],
+///   never a false-positive discrepancy.
+/// - Any unexpected zero-test execution, missing listed test ID, or unmatched
+///   observed JUnit test ID is classified as a discrepancy naming the exact IDs.
 pub(crate) fn compare_inventory(
     step: &str,
     planned: Option<&BTreeSet<UnitKey>>,
-    expected: &BTreeMap<UnitKey, usize>,
-    observed: &BTreeMap<UnitKey, usize>,
-) -> ShadowInventoryReport {
+    expected: &BTreeMap<UnitKey, BTreeSet<String>>,
+    observed: &BTreeMap<UnitKey, ObservedUnit>,
+) -> InventoryReport {
     let keys: BTreeSet<UnitKey> = match planned {
         Some(set) => set.clone(),
         None => expected.keys().chain(observed.keys()).cloned().collect(),
     };
 
+    let empty_expected = BTreeSet::new();
+    let empty_observed = ObservedUnit::default();
     let mut units = Vec::with_capacity(keys.len());
     let mut ok_count = 0;
     let mut zero_tests_count = 0;
     let mut missing_tests_count = 0;
+    let mut unmatched_tests_count = 0;
+    let mut identity_mismatch_count = 0;
 
     for key in keys {
-        let exp = expected.get(&key).copied().unwrap_or(0);
-        let obs = observed.get(&key).copied().unwrap_or(0);
-        let status = if exp == 0 || obs >= exp {
-            ok_count += 1;
-            DiscrepancyKind::Ok
-        } else if obs == 0 {
+        let exp_set = expected.get(&key).unwrap_or(&empty_expected);
+        let obs_unit = observed.get(&key).unwrap_or(&empty_observed);
+        let exp_count = exp_set.len();
+        let obs_count = obs_unit.executed.len();
+
+        let (status, missing_ids, unmatched_ids) = if exp_count == 0 {
+            if obs_count == 0 {
+                ok_count += 1;
+                (DiscrepancyKind::Ok, Vec::new(), Vec::new())
+            } else {
+                unmatched_tests_count += 1;
+                (
+                    DiscrepancyKind::UnmatchedTests,
+                    Vec::new(),
+                    obs_unit.executed.iter().cloned().collect(),
+                )
+            }
+        } else if obs_count == 0 {
             zero_tests_count += 1;
-            DiscrepancyKind::ZeroTestsExecuted
+            (
+                DiscrepancyKind::ZeroTestsExecuted,
+                exp_set.iter().cloned().collect(),
+                Vec::new(),
+            )
         } else {
-            missing_tests_count += 1;
-            DiscrepancyKind::MissingTests
+            let missing: Vec<String> = exp_set
+                .iter()
+                .filter(|id| !obs_unit.executed.contains(*id) && !obs_unit.skipped.contains(*id))
+                .cloned()
+                .collect();
+            let unmatched: Vec<String> = obs_unit
+                .executed
+                .iter()
+                .filter(|id| !exp_set.contains(*id))
+                .cloned()
+                .collect();
+            match (missing.is_empty(), unmatched.is_empty()) {
+                (true, true) => {
+                    ok_count += 1;
+                    (DiscrepancyKind::Ok, Vec::new(), Vec::new())
+                }
+                (false, true) => {
+                    missing_tests_count += 1;
+                    (DiscrepancyKind::MissingTests, missing, Vec::new())
+                }
+                (true, false) => {
+                    unmatched_tests_count += 1;
+                    (DiscrepancyKind::UnmatchedTests, Vec::new(), unmatched)
+                }
+                (false, false) => {
+                    identity_mismatch_count += 1;
+                    (DiscrepancyKind::IdentityMismatch, missing, unmatched)
+                }
+            }
         };
+
         units.push(InventoryEntry {
             runner: key.runner,
             member: key.member,
-            expected: exp,
-            observed: obs,
+            expected: exp_count,
+            observed: obs_count,
             status,
+            missing_ids,
+            unmatched_ids,
         });
     }
 
-    ShadowInventoryReport {
+    InventoryReport {
         step: step.to_owned(),
         units,
         ok_count,
         zero_tests_count,
         missing_tests_count,
+        unmatched_tests_count,
+        identity_mismatch_count,
     }
 }
 
-/// Maps parsed runner listings into expected test counts per `(runner, member)`
+/// Parses a runner's listing output into expected executable [`Listed`] tests.
+///
+/// For nextest JSON, respects `ignored` and `filter-match.status == "matches"`
+/// when present (so profile default-filters such as `[profile.t2]` or
+/// `[profile.quick]` and `#[ignore]` tests are not expected to execute), while
+/// accepting minimal fixture JSON without `filter-match`.
+pub(crate) fn parse_expected_listing(
+    runner: Runner,
+    root: &Path,
+    bytes: &[u8],
+) -> Result<Vec<Listed>> {
+    listing::parse_executable(runner, root, bytes)
+}
+
+/// Maps parsed runner listings into expected test ID sets per `(runner, member)`
 /// and records `(runner, test_id) -> member` for JUnit fallback attribution.
+#[cfg(test)]
 pub(crate) fn accumulate_expected(
     runner: Runner,
     listed: &[Listed],
     members: Option<&WorkspaceMembers>,
-    expected: &mut BTreeMap<UnitKey, usize>,
+    expected: &mut BTreeMap<UnitKey, BTreeSet<String>>,
+    listed_owners: &mut BTreeMap<(Runner, String), String>,
+) {
+    accumulate_expected_filtered(
+        runner,
+        listed,
+        members,
+        &BTreeSet::new(),
+        &[],
+        expected,
+        listed_owners,
+    );
+}
+
+fn accumulate_expected_filtered(
+    runner: Runner,
+    listed: &[Listed],
+    members: Option<&WorkspaceMembers>,
+    quarantined: &BTreeSet<(Runner, String)>,
+    nextest_service_skips: &[String],
+    expected: &mut BTreeMap<UnitKey, BTreeSet<String>>,
     listed_owners: &mut BTreeMap<(Runner, String), String>,
 ) {
     for item in listed {
+        let id = item.test.as_str();
+        if quarantined.contains(&(runner, id.to_owned())) {
+            continue;
+        }
+        if runner == Runner::Nextest && !nextest_service_skips.is_empty() {
+            let name = item.test.nextest_name();
+            if nextest_service_skips
+                .iter()
+                .any(|pattern| name.contains(pattern))
+            {
+                continue;
+            }
+        }
         let member = member_for_location(runner, &item.location, members);
         let key = UnitKey::new(runner, member.clone());
-        *expected.entry(key).or_insert(0) += 1;
-        listed_owners.insert((runner, item.test.as_str().to_owned()), member);
+        expected.entry(key).or_default().insert(id.to_owned());
+        listed_owners.insert((runner, id.to_owned()), member);
     }
 }
 
-/// Counts observed executed (passed or failed, excluding skipped) test cases
-/// across immutable per-invocation evidence manifests per `(runner, member)`.
-pub(crate) fn count_observed_from_manifests(
+/// Collects observed executed and skipped test IDs across immutable
+/// per-invocation evidence manifests per `(runner, member)`.
+pub(crate) fn collect_observed_from_manifests(
     members: Option<&WorkspaceMembers>,
     manifests: &[(PathBuf, EvidenceManifest)],
     listed_owners: &BTreeMap<(Runner, String), String>,
-) -> Result<BTreeMap<UnitKey, usize>> {
-    let mut observed: BTreeMap<UnitKey, usize> = BTreeMap::new();
+) -> Result<BTreeMap<UnitKey, ObservedUnit>> {
+    let mut observed: BTreeMap<UnitKey, ObservedUnit> = BTreeMap::new();
     for (dir, manifest) in manifests {
         for runner_ev in &manifest.runners {
             let Some(runner) = Runner::from_name(&runner_ev.runner) else {
@@ -346,17 +590,67 @@ pub(crate) fn count_observed_from_manifests(
                 let cases = junit::test_cases(runner.name(), &text)
                     .with_context(|| format!("parsing JUnit {}", xml_path.display()))?;
                 for case in &cases {
-                    if case.ending == Ending::Skipped {
-                        continue;
-                    }
                     let member = member_for_junit_case(runner, case, members, listed_owners);
                     let key = UnitKey::new(runner, member);
-                    *observed.entry(key).or_insert(0) += 1;
+                    let unit = observed.entry(key).or_default();
+                    match case.ending {
+                        Ending::Passed | Ending::Failed => {
+                            unit.executed.insert(case.test.clone());
+                        }
+                        Ending::Skipped => {
+                            unit.skipped.insert(case.test.clone());
+                        }
+                    }
                 }
             }
         }
     }
     Ok(observed)
+}
+
+fn read_quarantined_ids(root: &Path) -> Result<BTreeSet<(Runner, String)>> {
+    let path = root.join(quarantine::LIST);
+    if !path.is_file() {
+        return Ok(BTreeSet::new());
+    }
+    let entries = quarantine::read(root)?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| (entry.runner, entry.test.as_str().to_owned()))
+        .collect())
+}
+
+fn read_nextest_service_skips(root: &Path) -> Vec<String> {
+    let path = root.join("target/skipped.txt");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn read_smoke_selection(
+    manifests: &[(PathBuf, EvidenceManifest)],
+) -> BTreeMap<Runner, Vec<String>> {
+    let mut selection: BTreeMap<Runner, Vec<String>> = BTreeMap::new();
+    for (dir, _) in manifests {
+        let path = dir.join("selection.tsv");
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        for line in text.lines() {
+            let Some((runner_name, arg)) = line.split_once('\t') else {
+                continue;
+            };
+            if let Some(runner) = Runner::from_name(runner_name) {
+                selection.entry(runner).or_default().push(arg.to_owned());
+            }
+        }
+    }
+    selection
 }
 
 fn member_for_location(
@@ -379,8 +673,6 @@ fn member_for_file(runner: Runner, raw_path: &str, members: Option<&WorkspaceMem
     {
         return strip_runner_prefix(&owner).to_owned();
     }
-    // Fallback when workspace metadata is unavailable (e.g. standalone unit tests):
-    // infer package folder from standard repo prefixes or parent directory.
     infer_member_from_path(runner, clean)
 }
 
@@ -450,93 +742,131 @@ fn member_for_junit_case(
 }
 
 fn planned_units_for_members(
+    step: &str,
     raw_members: &[String],
     members: Option<&WorkspaceMembers>,
-    expected: &BTreeMap<UnitKey, usize>,
+    active_runners: &BTreeSet<Runner>,
+    manifests: &[(PathBuf, EvidenceManifest)],
+    expected: &ExpectedMap,
+    observed: &BTreeMap<UnitKey, ObservedUnit>,
 ) -> BTreeSet<UnitKey> {
+    let allow_playwright = step != "quick" && active_runners.contains(&Runner::Playwright);
     let kinds: BTreeMap<String, Kind> = members.map(|ws| ws.all().collect()).unwrap_or_default();
     let mut units = BTreeSet::new();
     for raw in raw_members {
-        if raw == UNOWNED {
-            for runner in [Runner::Vitest, Runner::Playwright, Runner::Pytest] {
-                let key = UnitKey::new(runner, UNOWNED);
-                if expected.contains_key(&key) {
-                    units.insert(key);
-                }
-            }
-            continue;
-        }
-        if let Some(krate) = raw.strip_prefix("nextest:") {
-            units.insert(UnitKey::new(Runner::Nextest, krate));
-            continue;
-        }
-        if let Some(folder) = raw.strip_prefix("ts:") {
-            units.insert(UnitKey::new(Runner::Vitest, folder));
-            let pw = UnitKey::new(Runner::Playwright, folder);
-            if expected.contains_key(&pw) {
-                units.insert(pw);
-            }
-            continue;
-        }
-        if let Some(folder) = raw.strip_prefix("vitest:") {
-            units.insert(UnitKey::new(Runner::Vitest, folder));
-            continue;
-        }
-        if let Some(folder) = raw.strip_prefix("playwright:") {
-            units.insert(UnitKey::new(Runner::Playwright, folder));
-            continue;
-        }
-        if let Some(folder) = raw.strip_prefix("pytest:") {
-            units.insert(UnitKey::new(Runner::Pytest, folder));
-            continue;
-        }
-        match kinds.get(raw) {
-            Some(Kind::Crate) => {
-                units.insert(UnitKey::new(Runner::Nextest, raw.clone()));
-            }
-            Some(Kind::TypeScript) => {
-                units.insert(UnitKey::new(Runner::Vitest, raw.clone()));
-                let pw = UnitKey::new(Runner::Playwright, raw.clone());
-                if expected.contains_key(&pw) {
-                    units.insert(pw);
-                }
-            }
-            Some(Kind::Python) => {
-                units.insert(UnitKey::new(Runner::Pytest, raw.clone()));
-            }
-            None => {
-                // Unknown member in minimal fixture: match any runner present in expected,
-                // or default to nextest for crate-like names without `/`.
-                let mut matched = false;
-                for runner in Runner::ALL {
-                    let key = UnitKey::new(runner, raw.clone());
-                    if expected.contains_key(&key) {
-                        units.insert(key);
-                        matched = true;
-                    }
-                }
-                if !matched {
-                    let fallback = if raw.contains('/') {
-                        if raw.contains("python") {
-                            Runner::Pytest
-                        } else {
-                            Runner::Vitest
-                        }
-                    } else {
-                        Runner::Nextest
-                    };
-                    units.insert(UnitKey::new(fallback, raw.clone()));
-                }
+        add_planned_member(
+            raw,
+            &kinds,
+            active_runners,
+            allow_playwright,
+            expected,
+            &mut units,
+        );
+    }
+    if matches!(step, "t2-suite" | "pre-merge") {
+        let non_rust: BTreeSet<&'static str> = manifests
+            .iter()
+            .flat_map(|(_, m)| &m.runners)
+            .filter_map(|r| Runner::from_name(&r.runner))
+            .filter(|r| *r != Runner::Nextest)
+            .map(Runner::name)
+            .collect();
+        for key in expected.keys().chain(observed.keys()) {
+            if non_rust.contains(key.runner) {
+                units.insert(key.clone());
             }
         }
     }
     units
 }
 
+fn add_planned_member(
+    raw: &str,
+    kinds: &BTreeMap<String, Kind>,
+    active_runners: &BTreeSet<Runner>,
+    allow_playwright: bool,
+    expected: &ExpectedMap,
+    units: &mut BTreeSet<UnitKey>,
+) {
+    let mut insert_if_active = |runner: Runner, member: &str| {
+        if active_runners.contains(&runner) && (runner != Runner::Playwright || allow_playwright) {
+            units.insert(UnitKey::new(runner, member));
+        }
+    };
+    if raw == UNOWNED {
+        for runner in [Runner::Vitest, Runner::Playwright, Runner::Pytest] {
+            let key = UnitKey::new(runner, UNOWNED);
+            if active_runners.contains(&runner) && expected.contains_key(&key) {
+                units.insert(key);
+            }
+        }
+        return;
+    }
+    if let Some(krate) = raw.strip_prefix("nextest:") {
+        insert_if_active(Runner::Nextest, krate);
+    } else if let Some(folder) = raw.strip_prefix("ts:") {
+        insert_if_active(Runner::Vitest, folder);
+        let pw = UnitKey::new(Runner::Playwright, folder);
+        if allow_playwright && expected.contains_key(&pw) {
+            units.insert(pw);
+        }
+    } else if let Some(folder) = raw.strip_prefix("vitest:") {
+        insert_if_active(Runner::Vitest, folder);
+    } else if let Some(folder) = raw.strip_prefix("playwright:") {
+        insert_if_active(Runner::Playwright, folder);
+    } else if let Some(folder) = raw.strip_prefix("pytest:") {
+        insert_if_active(Runner::Pytest, folder);
+    } else {
+        match kinds.get(raw) {
+            Some(Kind::Crate) => insert_if_active(Runner::Nextest, raw),
+            Some(Kind::TypeScript) => {
+                insert_if_active(Runner::Vitest, raw);
+                let pw = UnitKey::new(Runner::Playwright, raw);
+                if allow_playwright && expected.contains_key(&pw) {
+                    units.insert(pw);
+                }
+            }
+            Some(Kind::Python) => insert_if_active(Runner::Pytest, raw),
+            None => {
+                let mut matched = false;
+                for runner in Runner::ALL {
+                    let key = UnitKey::new(runner, raw);
+                    if active_runners.contains(&runner) && expected.contains_key(&key) {
+                        insert_if_active(runner, raw);
+                        matched = true;
+                    }
+                }
+                if !matched {
+                    insert_if_active(infer_fallback_runner(raw), raw);
+                }
+            }
+        }
+    }
+}
+
+fn infer_fallback_runner(raw: &str) -> Runner {
+    if raw.ends_with(".spec.ts") {
+        Runner::Playwright
+    } else if raw.contains('/') {
+        let is_py = Path::new(raw)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("py"));
+        if raw.contains("python") || is_py {
+            Runner::Pytest
+        } else {
+            Runner::Vitest
+        }
+    } else {
+        Runner::Nextest
+    }
+}
+
 fn determine_runners(
+    step: &str,
     raw_members: &[String],
     members: Option<&WorkspaceMembers>,
     manifests: &[(PathBuf, EvidenceManifest)],
+    explicit_listings: bool,
 ) -> BTreeSet<Runner> {
     let mut runners = BTreeSet::new();
     for (_, manifest) in manifests {
@@ -546,22 +876,35 @@ fn determine_runners(
             }
         }
     }
+    // `smoke-journeys` runs only selected smoke runners (and may skip Vitest
+    // or pytest when `t2-suite` already proved them under `N2`), so scope to
+    // the runners recorded in its evidence manifests unless explicit fixture
+    // listings were provided.
+    if step == "smoke-journeys" && !explicit_listings {
+        return runners;
+    }
     let kinds: BTreeMap<String, Kind> = members.map(|ws| ws.all().collect()).unwrap_or_default();
     for raw in raw_members {
         if raw.starts_with("nextest:") {
             runners.insert(Runner::Nextest);
         } else if raw.starts_with("ts:") {
             runners.insert(Runner::Vitest);
-            runners.insert(Runner::Playwright);
+            if step != "quick" {
+                runners.insert(Runner::Playwright);
+            }
         } else if raw.starts_with("vitest:") {
             runners.insert(Runner::Vitest);
         } else if raw.starts_with("playwright:") {
-            runners.insert(Runner::Playwright);
+            if step != "quick" {
+                runners.insert(Runner::Playwright);
+            }
         } else if raw.starts_with("pytest:") {
             runners.insert(Runner::Pytest);
         } else if raw == UNOWNED {
             runners.insert(Runner::Vitest);
-            runners.insert(Runner::Playwright);
+            if step != "quick" {
+                runners.insert(Runner::Playwright);
+            }
             runners.insert(Runner::Pytest);
         } else {
             match kinds.get(raw) {
@@ -570,19 +913,31 @@ fn determine_runners(
                 }
                 Some(Kind::TypeScript) => {
                     runners.insert(Runner::Vitest);
-                    runners.insert(Runner::Playwright);
+                    if step != "quick" {
+                        runners.insert(Runner::Playwright);
+                    }
                 }
                 Some(Kind::Python) => {
                     runners.insert(Runner::Pytest);
                 }
                 None => {
-                    runners.extend(Runner::ALL);
+                    let inferred = infer_fallback_runner(raw);
+                    if inferred != Runner::Playwright || step != "quick" {
+                        runners.insert(inferred);
+                    }
                 }
             }
         }
     }
-    if runners.is_empty() {
-        runners.extend(Runner::ALL);
+    if runners.is_empty() && !explicit_listings {
+        for runner in Runner::ALL {
+            if runner != Runner::Playwright || step != "quick" {
+                runners.insert(runner);
+            }
+        }
+    }
+    if step == "quick" {
+        runners.remove(&Runner::Playwright);
     }
     runners
 }
@@ -591,7 +946,8 @@ fn load_listing_bytes(
     runner: Runner,
     arguments: &Arguments,
     environment: &Environment,
-) -> Option<Vec<u8>> {
+    selection: &BTreeMap<Runner, Vec<String>>,
+) -> Result<Option<Vec<u8>>> {
     let explicit = match runner {
         Runner::Nextest => arguments.nextest_listing.as_ref(),
         Runner::Vitest => arguments.vitest_listing.as_ref(),
@@ -600,18 +956,9 @@ fn load_listing_bytes(
     };
     if let Some(path) = explicit {
         let resolved = environment.path(path);
-        return match std::fs::read(&resolved) {
-            Ok(bytes) => Some(bytes),
-            Err(error) => {
-                output::error(&format!(
-                    "note[shadow-inventory] step={} runner={} status=listing-unavailable path={} reason={error}",
-                    arguments.step,
-                    runner.name(),
-                    resolved.display()
-                ));
-                None
-            }
-        };
+        let bytes = std::fs::read(&resolved)
+            .with_context(|| format!("reading explicit listing {}", resolved.display()))?;
+        return Ok(Some(bytes));
     }
     if let Some(dir) = &arguments.listings_dir {
         let file_name = match runner {
@@ -622,31 +969,88 @@ fn load_listing_bytes(
         };
         let path = environment.path(dir).join(file_name);
         if path.is_file() {
-            return std::fs::read(&path).ok();
+            let bytes = std::fs::read(&path)
+                .with_context(|| format!("reading listing {}", path.display()))?;
+            return Ok(Some(bytes));
         }
-        return None;
+        return Ok(None);
     }
-    // Live listing fallback for real workspace runs: run only when tool is present.
+    live_listing_bytes(runner, &arguments.step, environment, selection).map(Some)
+}
+
+fn live_listing_bytes(
+    runner: Runner,
+    step: &str,
+    environment: &Environment,
+    selection: &BTreeMap<Runner, Vec<String>>,
+) -> Result<Vec<u8>> {
     let root = environment.root.as_path();
     let ci = std::env::var_os("CI").is_some_and(|v| !v.is_empty());
-    let (cargo_profile, nextest_profile) = nextest_profiles_for_step(&arguments.step, ci);
-    match listing::output_with_nextest_profile(
-        runner,
-        root,
-        &environment.cargo,
-        cargo_profile,
-        nextest_profile,
-        None,
-        None,
-    ) {
-        Ok(bytes) => Some(bytes),
-        Err(error) => {
-            output::error(&format!(
-                "note[shadow-inventory] step={} runner={} status=listing-unavailable reason={error:#}",
-                arguments.step,
-                runner.name()
-            ));
-            None
+    let extra = selection.get(&runner).map_or(&[][..], Vec::as_slice);
+    match runner {
+        Runner::Nextest => {
+            let (cargo_profile, nextest_profile) = nextest_profiles_for_step(step, ci);
+            if extra.is_empty() {
+                return listing::output_with_nextest_profile(
+                    Runner::Nextest,
+                    root,
+                    &environment.cargo,
+                    cargo_profile,
+                    nextest_profile,
+                    None,
+                    None,
+                );
+            }
+            let mut command = crate::child_cargo::command(&environment.cargo);
+            command.args(["nextest", "list", "--workspace", "--message-format", "json"]);
+            if let Some(profile) = nextest_profile {
+                command.args(["--profile", profile]);
+            }
+            if let Some(profile) = cargo_profile {
+                command.args(["--cargo-profile", profile]);
+            }
+            command.args(extra);
+            Ok(listing::run(command.current_dir(root), "cargo nextest list", &[0])?.stdout)
+        }
+        Runner::Vitest => {
+            let program = root.join("node_modules/.bin/vitest");
+            if !program.is_file() {
+                bail!("{} is missing; run `pnpm install`", program.display());
+            }
+            let mut command = Command::new(program);
+            command.args(["list", "--json", "--staticParse=false"]);
+            if step == "quick" {
+                command.args(["--project", "unit"]);
+            }
+            command.args(extra);
+            Ok(listing::run(command.current_dir(root), "vitest list", &[0])?.stdout)
+        }
+        Runner::Playwright => {
+            let program = root.join("node_modules/.bin/playwright");
+            if !program.is_file() {
+                bail!("{} is missing; run `pnpm install`", program.display());
+            }
+            let mut command = Command::new(program);
+            command.args(["test", "--list", "--reporter=json", "--pass-with-no-tests"]);
+            let suite = match step {
+                "release" => "release",
+                "quick" => "quick",
+                _ => "pre-merge",
+            };
+            command.env("GOODFETCH_TEST_SUITE", suite);
+            command.args(extra);
+            Ok(listing::run(command.current_dir(root), "playwright test --list", &[0])?.stdout)
+        }
+        Runner::Pytest => {
+            let mut command = listing::pytest_collection(root)?;
+            if step == "quick" {
+                command.args([
+                    "--ignore-glob=*/tests/integration/*",
+                    "--ignore-glob=*/tests/journeys/*",
+                ]);
+            }
+            command.args(extra);
+            Ok(listing::run(&mut command, listing::PYTEST_COLLECTION, &[0, 5])?.stdout)
         }
     }
 }
@@ -670,9 +1074,7 @@ fn nextest_profiles_for_step(step: &str, ci: bool) -> (Option<&'static str>, Opt
 mod tests {
     use super::*;
 
-    fn fixture_expected_four_runners(
-        root: &std::path::Path,
-    ) -> (BTreeMap<UnitKey, usize>, BTreeMap<(Runner, String), String>) {
+    fn fixture_expected_four_runners(root: &Path) -> (ExpectedMap, OwnerMap) {
         let ts_file = root.join("sdks/typescript/foxhound/tests/crawl.test.ts");
         let pw_file = root.join("website/tests/docs.spec.ts");
         std::fs::create_dir_all(ts_file.parent().unwrap()).unwrap();
@@ -715,7 +1117,7 @@ mod tests {
             (Runner::Playwright, playwright_json.as_bytes()),
             (Runner::Pytest, pytest_txt.as_slice()),
         ] {
-            let listed = listing::parse(runner, root, bytes).unwrap();
+            let listed = parse_expected_listing(runner, root, bytes).unwrap();
             accumulate_expected(runner, &listed, None, &mut expected, &mut owners);
         }
         (expected, owners)
@@ -755,15 +1157,18 @@ mod tests {
         )
         .unwrap();
         let manifest = crate::junit::manifest::read_manifest(&ev).unwrap();
-        let observed = count_observed_from_manifests(None, &[(ev, manifest)], &owners).unwrap();
+        let observed = collect_observed_from_manifests(None, &[(ev, manifest)], &owners).unwrap();
 
         let mut planned: BTreeSet<UnitKey> = expected.keys().cloned().collect();
         planned.insert(UnitKey::new(Runner::Nextest, "goodfetch-types-empty"));
 
         let report = compare_inventory("t2-suite", Some(&planned), &expected, &observed);
+        assert!(report.has_violations());
         assert_eq!(report.ok_count, 3, "{report:?}");
         assert_eq!(report.zero_tests_count, 2, "{report:?}");
         assert_eq!(report.missing_tests_count, 1, "{report:?}");
+        assert_eq!(report.unmatched_tests_count, 0, "{report:?}");
+        assert_eq!(report.identity_mismatch_count, 0, "{report:?}");
 
         let by_key: BTreeMap<(&str, &str), &InventoryEntry> = report
             .units
@@ -783,8 +1188,16 @@ mod tests {
             DiscrepancyKind::ZeroTestsExecuted
         );
         assert_eq!(
+            by_key[&("nextest", "goodfetch-frontier")].missing_ids,
+            vec!["goodfetch-frontier::it c".to_owned()]
+        );
+        assert_eq!(
             by_key[&("vitest", "sdks/typescript/foxhound")].status,
             DiscrepancyKind::MissingTests
+        );
+        assert_eq!(
+            by_key[&("vitest", "sdks/typescript/foxhound")].missing_ids,
+            vec!["crawl > retries".to_owned()]
         );
         assert_eq!(
             by_key[&("playwright", "website")].status,
@@ -794,6 +1207,107 @@ mod tests {
             by_key[&("pytest", "sdks/python/foxhound")].status,
             DiscrepancyKind::ZeroTestsExecuted
         );
+        assert_eq!(
+            by_key[&("pytest", "sdks/python/foxhound")].missing_ids,
+            vec!["sdks/python/foxhound/tests/test_crawl.py::test_ok".to_owned()]
+        );
+
+        let diagnostics = report.render_diagnostics().join("\n");
+        assert!(
+            diagnostics.contains(
+                "error[inventory] step=t2-suite runner=vitest member=sdks/typescript/foxhound expected=2 observed=1 status=missing-tests missing=[crawl > retries]"
+            ),
+            "{diagnostics}"
+        );
+    }
+
+    #[test]
+    fn swapped_test_identity_with_same_count_fails_as_identity_mismatch() {
+        let key = UnitKey::new(Runner::Nextest, "goodfetch-engine");
+        let expected = BTreeMap::from([(
+            key.clone(),
+            BTreeSet::from([
+                "goodfetch-engine::it alpha".to_owned(),
+                "goodfetch-engine::it beta".to_owned(),
+            ]),
+        )]);
+        let observed = BTreeMap::from([(
+            key.clone(),
+            ObservedUnit {
+                executed: BTreeSet::from([
+                    "goodfetch-engine::it alpha".to_owned(),
+                    "goodfetch-engine::it unexpected_gamma".to_owned(),
+                ]),
+                skipped: BTreeSet::new(),
+            },
+        )]);
+        let planned = BTreeSet::from([key]);
+
+        let report = compare_inventory("t2-suite", Some(&planned), &expected, &observed);
+        assert!(report.has_violations());
+        assert_eq!(report.identity_mismatch_count, 1, "{report:?}");
+        assert_eq!(report.units[0].status, DiscrepancyKind::IdentityMismatch);
+        assert_eq!(
+            report.units[0].missing_ids,
+            vec!["goodfetch-engine::it beta".to_owned()]
+        );
+        assert_eq!(
+            report.units[0].unmatched_ids,
+            vec!["goodfetch-engine::it unexpected_gamma".to_owned()]
+        );
+        let diag = report.render_diagnostics().join("\n");
+        assert!(
+            diag.contains(
+                "error[inventory] step=t2-suite runner=nextest member=goodfetch-engine expected=2 observed=2 status=identity-mismatch missing=[goodfetch-engine::it beta] unmatched=[goodfetch-engine::it unexpected_gamma]"
+            ),
+            "{diag}"
+        );
+    }
+
+    #[test]
+    fn unexpected_observed_test_on_zero_expected_unit_fails_as_unmatched() {
+        let key = UnitKey::new(Runner::Pytest, "sdks/python/foxhound");
+        let expected = BTreeMap::new();
+        let observed = BTreeMap::from([(
+            key.clone(),
+            ObservedUnit {
+                executed: BTreeSet::from([
+                    "sdks/python/foxhound/tests/test_extra.py::test_ghost".to_owned()
+                ]),
+                skipped: BTreeSet::new(),
+            },
+        )]);
+        let planned = BTreeSet::from([key]);
+
+        let report = compare_inventory("t2-suite", Some(&planned), &expected, &observed);
+        assert!(report.has_violations());
+        assert_eq!(report.unmatched_tests_count, 1, "{report:?}");
+        assert_eq!(report.units[0].status, DiscrepancyKind::UnmatchedTests);
+        assert_eq!(
+            report.units[0].unmatched_ids,
+            vec!["sdks/python/foxhound/tests/test_extra.py::test_ghost".to_owned()]
+        );
+    }
+
+    #[test]
+    fn nextest_expected_parser_excludes_default_filtered_and_ignored_tests() {
+        let json = br#"{
+          "rust-suites": {
+            "goodfetch-test-support::it": {
+              "package-name": "goodfetch-test-support",
+              "kind": "test",
+              "binary-name": "it",
+              "testcases": {
+                "cli::runs": { "ignored": false, "filter-match": { "status": "matches" } },
+                "toxiproxy::cut": { "ignored": false, "filter-match": { "status": "mismatch", "reason": "default-filter" } },
+                "child::helper": { "ignored": true, "filter-match": { "status": "matches" } }
+              }
+            }
+          }
+        }"#;
+        let listed = parse_expected_listing(Runner::Nextest, Path::new("."), json).unwrap();
+        let ids: Vec<&str> = listed.iter().map(|l| l.test.as_str()).collect();
+        assert_eq!(ids, vec!["goodfetch-test-support::it cli::runs"]);
     }
 
     #[test]
@@ -805,6 +1319,7 @@ mod tests {
             &BTreeMap::new(),
             &BTreeMap::new(),
         );
+        assert!(!report.has_violations());
         assert_eq!(report.ok_count, 1);
         assert_eq!(report.zero_tests_count, 0);
         assert_eq!(report.missing_tests_count, 0);
@@ -842,7 +1357,7 @@ mod tests {
             "playwright:website".to_owned(),
             "pytest:adapters/collie/langchain".to_owned(),
         ];
-        let runners = determine_runners(&raw, None, &[]);
+        let runners = determine_runners("t2-suite", &raw, None, &[], false);
         assert_eq!(
             runners,
             BTreeSet::from([
@@ -855,9 +1370,17 @@ mod tests {
 
         let expected = BTreeMap::from([(
             UnitKey::new(Runner::Playwright, "adapters/collie/langchain"),
-            1,
+            BTreeSet::from(["adapters/collie/langchain/tests/a.spec.ts › ok".to_owned()]),
         )]);
-        let units = planned_units_for_members(&raw, None, &expected);
+        let units = planned_units_for_members(
+            "t2-suite",
+            &raw,
+            None,
+            &runners,
+            &[],
+            &expected,
+            &BTreeMap::new(),
+        );
         assert_eq!(
             units,
             BTreeSet::from([
@@ -872,18 +1395,41 @@ mod tests {
     }
 
     #[test]
+    fn quick_step_never_expects_playwright_tests() {
+        let raw = vec![
+            "ts:sdks/typescript/collie".to_owned(),
+            "playwright:website".to_owned(),
+        ];
+        let runners = determine_runners("quick", &raw, None, &[], false);
+        assert!(!runners.contains(&Runner::Playwright), "{runners:?}");
+        assert!(runners.contains(&Runner::Vitest), "{runners:?}");
+    }
+
+    #[test]
     fn smoke_journeys_skips_non_smoke_members_with_zero_listed_tests() {
-        // Under `--profile smoke`, only smoke-tagged crates list tests; non-smoke
-        // workspace members have 0 listed tests and must classify as Ok.
         let planned = BTreeSet::from([
             UnitKey::new(Runner::Nextest, "goodfetch-smoke-crate"),
             UnitKey::new(Runner::Nextest, "goodfetch-non-smoke-crate"),
         ]);
-        let expected =
-            BTreeMap::from([(UnitKey::new(Runner::Nextest, "goodfetch-smoke-crate"), 2)]);
-        let observed =
-            BTreeMap::from([(UnitKey::new(Runner::Nextest, "goodfetch-smoke-crate"), 2)]);
+        let expected = BTreeMap::from([(
+            UnitKey::new(Runner::Nextest, "goodfetch-smoke-crate"),
+            BTreeSet::from([
+                "goodfetch-smoke-crate::it journeys::j001::cli".to_owned(),
+                "goodfetch-smoke-crate::it journeys::j002::cli".to_owned(),
+            ]),
+        )]);
+        let observed = BTreeMap::from([(
+            UnitKey::new(Runner::Nextest, "goodfetch-smoke-crate"),
+            ObservedUnit {
+                executed: BTreeSet::from([
+                    "goodfetch-smoke-crate::it journeys::j001::cli".to_owned(),
+                    "goodfetch-smoke-crate::it journeys::j002::cli".to_owned(),
+                ]),
+                skipped: BTreeSet::new(),
+            },
+        )]);
         let report = compare_inventory("smoke-journeys", Some(&planned), &expected, &observed);
+        assert!(!report.has_violations(), "{report:?}");
         assert_eq!(report.ok_count, 2, "{report:?}");
         assert_eq!(report.zero_tests_count, 0, "{report:?}");
         assert_eq!(report.missing_tests_count, 0, "{report:?}");

@@ -559,8 +559,9 @@ pub(crate) fn classify_ratchet_outcome(
 }
 
 /// CLI entry point for `xtask gate evaluate-ratchet` (`#4212`, `E5` #4324,
-/// `E7` #4306): judges per-runner execution records (from immutable evidence
-/// manifests) and any explicit JUnit paths against `ci/known-failures.toml`.
+/// `E7` #4306, `E6` #4308): judges per-runner execution records (from immutable
+/// evidence manifests) and any explicit JUnit paths against
+/// `ci/known-failures.toml`.
 pub(super) fn evaluate_ratchet(
     root: &Path,
     runner_runs: &[RunnerRun],
@@ -568,6 +569,7 @@ pub(super) fn evaluate_ratchet(
     observe_t2: bool,
     exit_status: i32,
     non_test_failure: bool,
+    inventory_fault: bool,
 ) -> Result<ExitCode> {
     let known = known_failures::read(root)?;
     let (verdict, runner_unaccounted) = evaluate_runner_runs(runner_runs, junit_paths, &known)?;
@@ -607,6 +609,11 @@ pub(super) fn evaluate_ratchet(
             failure.reason
         ));
     }
+    if inventory_fault {
+        output::error(
+            "error[inventory-fault] expected-vs-observed test inventory guard failed; blocks T2 merge (never waivable under --observe-t2)",
+        );
+    }
     let any_runner_nonzero = runner_runs.iter().any(|r| r.exit_status != 0);
     let unaccounted_step_exit = non_test_failure
         || (exit_status != 0
@@ -621,7 +628,8 @@ pub(super) fn evaluate_ratchet(
             known_failures::MANIFEST
         ));
     }
-    let has_blocking_fault = unaccounted_step_exit || !runner_unaccounted.is_empty();
+    let has_blocking_fault =
+        inventory_fault || unaccounted_step_exit || !runner_unaccounted.is_empty();
     let outcome = classify_ratchet_outcome(&verdict, observe_t2, has_blocking_fault);
     output::line(&format!("outcome={}", outcome.as_str()));
     Ok(outcome.exit_code())
@@ -852,5 +860,36 @@ reason = "Captured in D9 baseline."
             ExitCode::from(RATCHET_WAIVED_EXIT_CODE)
         );
         assert_eq!(RatchetOutcome::Fail.exit_code(), ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn evaluate_ratchet_fails_closed_on_inventory_fault_even_with_exit_zero_and_observe_t2() {
+        let dir = tempfile::tempdir().unwrap();
+        let ci_dir = dir.path().join("ci");
+        std::fs::create_dir_all(&ci_dir).unwrap();
+        std::fs::write(ci_dir.join("known-failures.toml"), "").unwrap();
+        let xml = dir.path().join("nextest.xml");
+        std::fs::write(
+            &xml,
+            r#"<testsuites tests="1"><testsuite name="crate-a::it"><testcase classname="crate-a::it" name="ok"/></testsuite></testsuites>"#,
+        )
+        .unwrap();
+        let runs = vec![RunnerRun {
+            runner: "nextest".to_owned(),
+            exit_status: 0,
+            junit_files: vec![xml],
+        }];
+
+        // Strict T2: inventory_fault = true -> Fail (exit 1) even though exit_status == 0 and all observed tests passed.
+        let strict = evaluate_ratchet(dir.path(), &runs, &[], false, 0, false, true).unwrap();
+        assert_eq!(strict, ExitCode::FAILURE);
+
+        // --observe-t2: inventory_fault = true -> STILL Fail (exit 1), NEVER Waived (exit 10) or Pass (exit 0).
+        let observe = evaluate_ratchet(dir.path(), &runs, &[], true, 0, false, true).unwrap();
+        assert_eq!(observe, ExitCode::FAILURE);
+
+        // Clean run with inventory_fault = false -> Pass (exit 0).
+        let clean = evaluate_ratchet(dir.path(), &runs, &[], false, 0, false, false).unwrap();
+        assert_eq!(clean, ExitCode::SUCCESS);
     }
 }

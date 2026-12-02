@@ -195,10 +195,11 @@ fn shuffled_all_runs_the_shuffling_runners_unfiltered_in_the_heads_order() {
         run.calls,
         run.output
     );
+    let vitest_seed = seed.parse::<u64>().unwrap() % (1_u64 << 53);
     assert_eq!(
         ran("pnpm exec vitest run"),
         [&format!(
-            "pnpm exec vitest run --sequence.shuffle.tests --sequence.shuffle.files --sequence.seed={seed}"
+            "pnpm exec vitest run --sequence.shuffle.tests --sequence.shuffle.files --sequence.seed={vitest_seed}"
         )]
     );
     assert_eq!(

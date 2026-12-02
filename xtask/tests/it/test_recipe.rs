@@ -932,3 +932,61 @@ fn insta_nextest_wrapper_prepends_nextest_subcommand_and_records_raw_exit_codes(
         );
     }
 }
+
+/// Active inventory (`E6`, #4308): planned gate runs (`GOODFETCH_EVIDENCE_DIR`
+/// set) disable silent empty-pass loopholes across Vitest, Playwright, and
+/// pytest (exit 5 fails closed and writes `pytest-no-tests:5` instead of
+/// rewriting exit 5 to 0).
+#[test]
+fn planned_gate_runs_disable_silent_empty_pass_loopholes_across_non_rust_runners() {
+    let ev_dir = tempfile::tempdir().unwrap();
+    let ev_str = ev_dir.path().to_str().unwrap();
+    let run = test_recipe_with(
+        "t2",
+        &["--shuffled-all", "--non-rust-only"],
+        &[
+            ("GOODFETCH_EVIDENCE_DIR", ev_str),
+            ("GOODFETCH_EVIDENCE_STEP", "t2-suite"),
+            ("GOODFETCH_TEST_KEEP_GOING", "1"),
+            ("GOODFETCH_TEST_STANDIN_UV_EXIT", "5"),
+        ],
+    );
+
+    assert_eq!(
+        run.code,
+        Some(5),
+        "pytest exit 5 must fail closed in planned gate runs:\n{}",
+        run.output
+    );
+    assert!(
+        run.pnpm_calls
+            .iter()
+            .any(|call| call.contains("vitest run") && call.contains("--passWithNoTests=false")),
+        "planned Vitest run must pass --passWithNoTests=false: {:?}",
+        run.pnpm_calls
+    );
+    assert!(
+        run.pnpm_calls
+            .iter()
+            .any(|call| call.contains("playwright test") && !call.contains("--pass-with-no-tests")),
+        "planned Playwright run must omit --pass-with-no-tests: {:?}",
+        run.pnpm_calls
+    );
+    assert!(
+        run.non_junit_failure
+            .as_deref()
+            .is_some_and(|text| text.contains("pytest-no-tests:5")),
+        "pytest exit 5 must record a non-JUnit/inventory failure: {:?}",
+        run.non_junit_failure
+    );
+    let manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(ev_dir.path().join("manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        manifest["non_test_failures"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v == "pytest-no-tests:5")),
+        "manifest must record pytest-no-tests:5: {manifest}"
+    );
+}

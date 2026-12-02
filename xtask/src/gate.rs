@@ -250,9 +250,14 @@ pub(crate) enum Command {
         exit_status: i32,
         /// Whether a non-JUnit sub-step (such as doctests or a compile/crash
         /// exit) failed alongside JUnit-producing runners; always fails closed
-        /// unless `--observe-t2` is set.
+        /// even under `--observe-t2`.
         #[arg(long)]
         non_test_failure: bool,
+        /// Whether the active expected-vs-observed test inventory guard (`E6`)
+        /// failed; always classifies as a non-JUnit/inventory failure and fails
+        /// closed in both strict `T2` and `--observe-t2`.
+        #[arg(long)]
+        inventory_fault: bool,
     },
     /// Validates that a test-producing invocation's immutable evidence folder
     /// contains a valid structured `manifest.json` (`E1`, #4320).
@@ -261,10 +266,10 @@ pub(crate) enum Command {
         #[arg(long)]
         dir: std::path::PathBuf,
     },
-    /// Compares expected runner test listings against observed JUnit inventory
-    /// per `(runner, member)` in shadow mode (`E6`, #4325): strictly diagnostic,
-    /// never fails a gate step or changes a verdict.
-    ShadowInventory(inventory::Arguments),
+    /// Enforces expected runner test listings against observed JUnit inventory
+    /// per `(runner, member)` (`E6`, #4308): fails closed on unexpected
+    /// zero-test units, missing/unmatched test IDs, or unreadable manifests/listings.
+    Inventory(inventory::Arguments),
     /// Event-driven `T3` full-workspace safety net debt tracking and host
     /// preflight checks (`D1`, spec `#4188` / `#4213`).
     T3 {
@@ -438,6 +443,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             observe_t2,
             exit_status,
             non_test_failure,
+            inventory_fault,
         } => {
             return run_evaluate_ratchet(
                 environment,
@@ -446,12 +452,13 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
                 observe_t2,
                 exit_status,
                 non_test_failure,
+                inventory_fault,
             );
         }
         Command::ValidateEvidence { dir } => {
             crate::junit::manifest::validate_dir(&environment.path(&dir))?;
         }
-        Command::ShadowInventory(arguments) => {
+        Command::Inventory(arguments) => {
             return Ok(inventory::run(&arguments, environment));
         }
         Command::T3 { command } => return t3::run(command, environment),
@@ -500,6 +507,7 @@ fn run_evaluate_ratchet(
     observe_t2: bool,
     exit_status: i32,
     non_test_failure: bool,
+    inventory_fault: bool,
 ) -> Result<ExitCode> {
     let paths: Vec<std::path::PathBuf> = junit.iter().map(|path| environment.path(path)).collect();
     let mut runner_runs = Vec::new();
@@ -530,6 +538,7 @@ fn run_evaluate_ratchet(
         observe_t2,
         exit_status,
         has_non_test_failure,
+        inventory_fault,
     )
 }
 

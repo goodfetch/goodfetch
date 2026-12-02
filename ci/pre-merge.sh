@@ -27,9 +27,9 @@ timed() {
   fi
   echo "Gate step $step: started at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   if declare -F gate_exec_without_launcher_vars >/dev/null 2>&1; then
-    gate_exec_without_launcher_vars "$@" || status=$?
+    gate_exec_without_launcher_vars "$@" 8>&- || status=$?
   else
-    "$@" || status=$?
+    "$@" 8>&- || status=$?
   fi
   timed_ended=$(date -u +%s)
   elapsed=$((timed_ended - timed_started))
@@ -212,9 +212,9 @@ build_dag_args() {
 # unverified ambient `GOODFETCH_XTASK_BIN`, Spec #4301 / #4311).
 start_gate_dag() {
   if [[ -n $gate_xtask_bin && -x $gate_xtask_bin ]]; then
-    "$gate_xtask_bin" gate run "${dag_args[@]}" &
+    "$gate_xtask_bin" gate run "${dag_args[@]}" 8>&- &
   else
-    just _gate-run "${dag_args[@]}" &
+    just _gate-run "${dag_args[@]}" 8>&- &
   fi
   dag_pid=$!
 }
@@ -261,7 +261,7 @@ if [[ -n $planning ]]; then
   plan_started=$(date -u +%s)
   plan_extra_args=()
   [[ -z $skip_stress ]] || plan_extra_args+=(--skip-stress)
-  gate_exec_without_runtime_vars just _gate-plan "$form" "$layer" ${plan_extra_args[@]+"${plan_extra_args[@]}"} >"$run_tmp/plan"
+  gate_exec_without_runtime_vars just _gate-plan "$form" "$layer" ${plan_extra_args[@]+"${plan_extra_args[@]}"} 8>&- >"$run_tmp/plan"
   plan_ended=$(date -u +%s)
   if [[ -n ${GOODFETCH_GATE_TIMING_FILE:-} ]]; then
     printf 'lead_in\tgate-plan\t%s\t0\t%s\t%s\n' "$((plan_ended - plan_started))" "$plan_started" "$plan_ended" >>"$GOODFETCH_GATE_TIMING_FILE" || true
@@ -274,9 +274,9 @@ fi
 # (Spec #4301 / #4304).
 if [[ $form != docs && -z ${GOODFETCH_GATE_ONLY:-} && -d docs ]]; then
   if [[ -n $gate_xtask_bin ]]; then
-    "$gate_xtask_bin" docs-samples extract
+    "$gate_xtask_bin" docs-samples extract 8>&-
   elif command -v cargo >/dev/null 2>&1 && [[ -f xtask/Cargo.toml ]]; then
-    cargo run --quiet --bin xtask -- docs-samples extract
+    cargo run --quiet --bin xtask -- docs-samples extract 8>&-
   fi
 fi
 

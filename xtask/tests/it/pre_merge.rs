@@ -402,6 +402,15 @@ if [ -f "{killing}" ] && [ "$*" = "$(cat "{killing}")" ]; then
   kill -KILL "$PPID"
   exit 0
 fi
+if [ -f "{orphan_step}" ] && [ "$*" = "$(cat "{orphan_step}")" ]; then
+  if [ -e /dev/fd/8 ] || perl -e 'open(my $fh, ">>&=", 8) or exit 1; exit 0' 2>/dev/null; then
+    echo "open" >"{fd8_state}"
+  else
+    echo "closed" >"{fd8_state}"
+  fi
+  sleep 30 </dev/null >/dev/null 2>&1 &
+  echo $! >"{orphan_pid}"
+fi
 "#,
         calls = folder.join("calls").display(),
         variables = folder.join("variables").display(),
@@ -418,6 +427,9 @@ fi
         leaving = folder.join("leaving").display(),
         holding = folder.join("holding").display(),
         held = folder.join("held").display(),
+        orphan_step = folder.join("orphan-step").display(),
+        orphan_pid = folder.join("orphan-pid").display(),
+        fd8_state = folder.join("fd8-state").display(),
         hold = folder.join("hold").display(),
         killing = folder.join("killing").display(),
         lingering = folder.join("lingering").display(),
@@ -6246,5 +6258,70 @@ fn pre_merge_skip_stress_plans_skipped_records_not_run_and_skips_stress_executio
             .any(|c| c == "_gate-record merge planned stress not-run"),
         "gate run --skip-stress must record stress as not-run: {:?}",
         run2.gate
+    );
+}
+
+/// `#4370` (AS3): `ci/pre-merge.sh` closes FD 8 on spawned child processes so
+/// a detached descendant that outlives the gate never holds the shared
+/// `quiet share` lock (`unknown holder` lockout).
+#[test]
+fn pre_merge_closes_quiet_share_lock_fd_8_for_spawned_children() {
+    struct KillPid(Option<String>);
+    impl Drop for KillPid {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.as_deref() {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", pid])
+                    .status();
+            }
+        }
+    }
+
+    let ws = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&ws);
+    let lock_path = ws.path().join("quiet-share.lock");
+    let lock_arg = lock_path.display().to_string();
+    std::fs::write(stand_in.join("plan"), no_earlier_run(&ws, "planned")).unwrap();
+    std::fs::write(stand_in.join("orphan-step"), "lint").unwrap();
+
+    let run = pre_merge_with_env(
+        &ws,
+        &stand_in,
+        &["quick"],
+        &[("GOODFETCH_QUIET_SHARE_LOCK", &lock_arg)],
+    );
+    let orphan_pid: Option<String> = std::fs::read_to_string(stand_in.join("orphan-pid"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let _cleanup = KillPid(orphan_pid.clone());
+
+    assert_eq!(
+        run.code,
+        Some(0),
+        "stdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        orphan_pid.is_some(),
+        "stand-in lint step must have spawned the detached sleeper"
+    );
+    let fd8_state = std::fs::read_to_string(stand_in.join("fd8-state"))
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    assert_eq!(
+        fd8_state, "closed",
+        "gate child process inherited FD 8 from ci/pre-merge.sh"
+    );
+    let probe = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&lock_path)
+        .unwrap();
+    assert!(
+        probe.try_lock().is_ok(),
+        "quiet-share lock remained held after ci/pre-merge.sh exited (orphaned child leaked FD 8)"
     );
 }

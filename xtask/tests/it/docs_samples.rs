@@ -923,6 +923,11 @@ fn extract_second_run_preserves_all_mtimes_when_inputs_unchanged() {
 
     let second = workspace.xtask(&["docs-samples", "extract"]);
     assert_eq!(second.code, 0, "{}", second.stderr);
+    assert!(
+        second.stdout.contains("(0 written, ") && second.stdout.contains(" unchanged, 0 pruned)"),
+        "second extract with unchanged inputs should report 0 written and unchanged files, got: {}",
+        second.stdout
+    );
 
     let after = collect_mtimes(&out_dir);
     assert_eq!(

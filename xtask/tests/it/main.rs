@@ -178,6 +178,8 @@ mod test_seams;
 mod test_tiers;
 mod test_tools;
 mod tlc;
+#[cfg(unix)]
+mod tool_versions;
 mod watchlist;
 mod wording;
 mod workflow_policy;

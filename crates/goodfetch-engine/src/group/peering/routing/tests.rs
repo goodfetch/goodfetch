@@ -20,7 +20,7 @@ use goodfetch_protocol::group::{
     GROUP_HEADROOM_REPORT, LeadEpoch, MemberCapabilities, MemberHeadroom, PEER_PROTOCOL_VERSION,
     PeerHeadroomReportParams, PeerHeadroomReportResult, PlacementRequest, RUN_MOVED,
 };
-use goodfetch_protocol::jsonrpc::{RequestId, TraceContext};
+use goodfetch_protocol::jsonrpc::RequestId;
 use goodfetch_protocol::live_view::{LiveViewEngineMessage, LiveViewScreen, LiveViewTier};
 use goodfetch_protocol::page::{PageId, SessionId};
 use goodfetch_protocol::run::{
@@ -110,12 +110,8 @@ impl LocalDispatcher for RecordingDispatcher {
             });
         // Verify W3C Trace context parses cleanly on the owning Group member.
         if let Some(ref tp) = traceparent {
-            let received = trace::receive(&TraceContext {
-                traceparent: Some(tp.clone()),
-                tracestate: None,
-            });
             assert!(
-                received.parent.is_some(),
+                trace::accepts_traceparent(tp),
                 "forwarded traceparent must parse as a valid remote parent span"
             );
         }

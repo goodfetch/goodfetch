@@ -60,17 +60,17 @@ const TRACEPARENT_LENGTH: usize = 55;
 
 /// What a receiver keeps of a request's Trace context.
 #[derive(Debug)]
-pub(crate) struct Received {
+struct Received {
     /// The caller's span, remote, with its `tracestate` when that was
     /// kept; none when the request starts a new trace.
-    pub(crate) parent: Option<SpanContext>,
+    parent: Option<SpanContext>,
     /// What it dropped, each worth one `debug` event.
-    pub(crate) dropped: Vec<Dropped>,
+    dropped: Vec<Dropped>,
 }
 
 /// A value of a Trace context its receiver dropped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Dropped {
+enum Dropped {
     /// A `traceparent` longer than 256 characters.
     TraceparentTooLong,
     /// A `traceparent` W3C Trace Context's rules do not read.
@@ -85,7 +85,7 @@ pub(crate) enum Dropped {
 
 impl Dropped {
     /// What the `debug` event says of it.
-    pub(crate) fn reason(self) -> &'static str {
+    fn reason(self) -> &'static str {
         match self {
             Self::TraceparentTooLong => "traceparent_too_long",
             Self::TraceparentUnreadable => "traceparent_unreadable",
@@ -96,11 +96,22 @@ impl Dropped {
     }
 }
 
+/// Whether `traceparent` parses as a valid W3C remote parent span.
+#[cfg(test)]
+pub(crate) fn accepts_traceparent(traceparent: &str) -> bool {
+    receive(&TraceContext {
+        traceparent: Some(traceparent.to_owned()),
+        tracestate: None,
+    })
+    .parent
+    .is_some()
+}
+
 /// What a receiver keeps of `context`: a `traceparent` it cannot read, or
 /// longer than 256 characters, starts a new trace and drops `tracestate`;
 /// a `tracestate` longer than 512 characters, unreadable, or without a
 /// valid `traceparent` is dropped, a valid `traceparent` kept.
-pub(crate) fn receive(context: &TraceContext) -> Received {
+fn receive(context: &TraceContext) -> Received {
     let mut dropped = Vec::new();
     let parent = context.traceparent.as_deref().and_then(|traceparent| {
         if traceparent.len() > MAX_TRACEPARENT {

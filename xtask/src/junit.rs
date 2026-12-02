@@ -308,10 +308,22 @@ fn test_case(runner: &str, suite: &str, element: &BytesStart<'_>) -> Result<Test
     })
 }
 
+/// Strips the `@<group>` suffix `pytest-xdist` (`--dist=loadgroup`) appends to
+/// JUnit `<testcase name="...">` outside `[...]` parametrization brackets so
+/// JUnit test IDs match `pytest --collect-only` node IDs.
+fn strip_pytest_xdist_group(name: &str) -> &str {
+    let search_start = name.rfind(']').map_or(0, |idx| idx + 1);
+    match name[search_start..].rfind('@') {
+        Some(rel) => &name[..search_start + rel],
+        None => name,
+    }
+}
+
 /// pytest's node ID from its JUnit class name: `tests.test_page` gives
 /// `tests/test_page.py::<name>`, and a last part in `CamelCase` is a class,
 /// so `tests.test_page.TestTitle` gives `tests/test_page.py::TestTitle::<name>`.
 fn pytest_node_id(class: &str, name: &str) -> String {
+    let clean_name = strip_pytest_xdist_group(name);
     let mut parts: Vec<&str> = class.split('.').collect();
     let mut classes = Vec::new();
     while parts.len() > 1
@@ -327,7 +339,7 @@ fn pytest_node_id(class: &str, name: &str) -> String {
         id.push_str("::");
         id.push_str(class);
     }
-    format!("{id}::{name}")
+    format!("{id}::{clean_name}")
 }
 
 fn attribute(element: &BytesStart<'_>, name: &str) -> Result<Option<String>> {
@@ -361,6 +373,21 @@ mod tests {
         "tests.test_page.TestTitle.TestEmpty",
         "test_shown",
         "tests/test_page.py::TestTitle::TestEmpty::test_shown"
+    )]
+    #[case::xdist_group_suffix(
+        "tests.test_docs",
+        "test_static@docs-samples-foxhound",
+        "tests/test_docs.py::test_static"
+    )]
+    #[case::xdist_group_after_params(
+        "tests.test_docs",
+        "test_sample[docs/a.md:7]@docs-samples-collie",
+        "tests/test_docs.py::test_sample[docs/a.md:7]"
+    )]
+    #[case::at_inside_params_preserved(
+        "tests.test_urls",
+        "test_refuses[wss://user:pass@127.0.0.1:7878]",
+        "tests/test_urls.py::test_refuses[wss://user:pass@127.0.0.1:7878]"
     )]
     fn pytest_class_name_gives_its_node_id(
         #[case] class: &str,

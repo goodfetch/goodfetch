@@ -3468,6 +3468,26 @@ esac
     (grants_log, overlap_flag, pw_overlap_flag)
 }
 
+/// Installs a deterministic 32-core / 122 GiB host fixture so budget tests
+/// never clamp against an enclosing merge-gate cgroup.
+fn install_fake_32_core_host(workspace: &Workspace, stand_in: &Path) -> (PathBuf, PathBuf) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fake_nproc = stand_in.join("nproc");
+        std::fs::write(&fake_nproc, "#!/bin/sh\necho 32\n").unwrap();
+        std::fs::set_permissions(&fake_nproc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let cg_root = workspace.path().join("cg");
+    let cg_leaf = cg_root.join("gate.scope");
+    std::fs::create_dir_all(&cg_leaf).unwrap();
+    std::fs::write(cg_leaf.join("cpuset.cpus.effective"), "0-31\n").unwrap();
+    std::fs::write(cg_leaf.join("memory.high"), format!("{}\n", 122u64 << 30)).unwrap();
+    let proc_cg = workspace.path().join("proc-cgroup");
+    std::fs::write(&proc_cg, "0::/gate.scope\n").unwrap();
+    (cg_root, proc_cg)
+}
+
 fn run_split_non_rust_overlap_probe(
     cores: usize,
     expect_overlap: bool,
@@ -3490,6 +3510,7 @@ fn run_split_non_rust_overlap_probe(
     );
     std::fs::write(stand_in.join("plan"), part_plan).unwrap();
     let (grants_log, overlap_flag, pw_overlap_flag) = install_overlap_probe_hook(&stand_in);
+    let (cg_root, proc_cg) = install_fake_32_core_host(&workspace, &stand_in);
 
     let cores_str = cores.to_string();
     let run = pre_merge_with_env(
@@ -3497,6 +3518,9 @@ fn run_split_non_rust_overlap_probe(
         &stand_in,
         &["t2"],
         &[
+            ("GOODFETCH_GATE_HOST_SHELL_ONLY", "1"),
+            ("GATE_CGROUP_ROOT", cg_root.to_str().unwrap()),
+            ("GATE_PROC_CGROUP", proc_cg.to_str().unwrap()),
             ("GOODFETCH_GATE_CGROUP", "off"),
             ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
             ("GOODFETCH_GATE_T2_CHUNK_SIZE", "2"),

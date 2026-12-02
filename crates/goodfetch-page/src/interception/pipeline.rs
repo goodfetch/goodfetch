@@ -662,8 +662,9 @@ impl PageContext {
         } else {
             AuthScope::Server
         };
+        let id = required.id();
         let challenged = authentication::answer(&self.driver, &required, || {
-            lock(&self.authenticated).seen(required.id(), scope)
+            lock(&self.authenticated).seen(id, scope)
         })
         .await;
         let cancel_navigation = navigation
@@ -677,11 +678,11 @@ impl PageContext {
         }
         let credentials_given = challenged.credentials_given;
         if credentials_given && navigation && self.driver.value().gate().is_some() {
-            self.record_sent_at(required.id(), None);
+            self.record_sent_at(id, None);
         }
         let answered = self
             .cdp
-            .continue_with_auth(required.id(), challenged.response)
+            .continue_with_auth(&required, challenged.response)
             .await;
         if cancel_navigation {
             // Under `chrome-headless-shell`, `CancelAuth` alone leaves a

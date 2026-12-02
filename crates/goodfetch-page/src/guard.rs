@@ -612,7 +612,6 @@ async fn attempt(
                     request.sent.mark(request.operation).await?;
                     budget
                         .track(human::scroll(
-                            page,
                             &turn,
                             input,
                             (dx, dy),
@@ -753,14 +752,13 @@ async fn perform_focused(
 ) -> Result<FocusedOutcome, CallError> {
     match &request.action {
         Action::Fill(value) => {
-            perform_fill(page, turn, request, value, (set_value, password), timing).await
+            perform_fill(turn, request, value, (set_value, password), timing).await
         }
         Action::FillSecret(bound) => {
             bound.admit(page, frame_url)?;
             match bound.resolve(frame_url).await? {
                 ResolvedSecret::Value(value) => {
                     perform_fill(
-                        page,
                         turn,
                         request,
                         value.expose_secret(),
@@ -779,9 +777,7 @@ async fn perform_focused(
             request.sent.mark(request.operation).await?;
             let mut watch = page.watch_gesture();
             Box::pin(watch.during(async {
-                CdpPage::of(page)
-                    .press_keys(events, turn.gesture_call())
-                    .await?;
+                turn.press_keys(events).await?;
                 settled(turn).await
             }))
             .await?;
@@ -794,7 +790,6 @@ async fn perform_focused(
 /// Completes a focused fill; returns `Retry` when setting a picked control's
 /// value needs another check.
 async fn perform_fill(
-    page: &PageDriver,
     turn: &mut Turn,
     request: &Request<'_>,
     value: &str,
@@ -810,9 +805,9 @@ async fn perform_fill(
     }
     match &request.human_input {
         Some(input) if !value.is_empty() => {
-            human::fill(page, turn, input, value, timing).await?;
+            human::fill(turn, input, value, timing).await?;
         }
-        _ => fill(page, turn, value).await?,
+        _ => fill(turn, value).await?,
     }
     Ok(FocusedOutcome::Done(Acted {
         password_filled: password,
@@ -842,10 +837,10 @@ async fn perform_pointer(
             request.sent.mark(request.operation).await?;
             let mut watch = page.watch_gesture();
             let landed = if let Some(input) = &request.human_input {
-                let clicked = human::click(page, turn, input, (target, viewport), timing);
+                let clicked = human::click(turn, input, (target, viewport), timing);
                 Box::pin(watch.during(clicked)).await?
             } else {
-                let clicked = click(page, turn, (target.x, target.y));
+                let clicked = click(turn, (target.x, target.y));
                 Box::pin(watch.during(clicked)).await?
             };
             Ok(match landed {
@@ -857,7 +852,6 @@ async fn perform_pointer(
             request.sent.mark(request.operation).await?;
             let mut watch = page.watch_gesture();
             let action = human::press_and_hold(
-                page,
                 turn,
                 request.human_input.as_ref(),
                 (target, viewport, *hold),
@@ -998,14 +992,8 @@ async fn settled(turn: &mut Turn) -> Result<(), CallError> {
 }
 
 /// Clicks at the point `(x, y)`, then reads where the click landed.
-async fn click(
-    page: &PageDriver,
-    turn: &mut Turn,
-    (x, y): (f64, f64),
-) -> Result<Landed, CallError> {
-    CdpPage::of(page)
-        .pointer_click(x, y, turn.gesture_call())
-        .await?;
+async fn click(turn: &mut Turn, (x, y): (f64, f64)) -> Result<Landed, CallError> {
+    turn.pointer_click(x, y).await?;
     landed(turn).await
 }
 
@@ -1025,16 +1013,14 @@ async fn landed(turn: &mut Turn) -> Result<Landed, CallError> {
 
 /// Replaces the selected text of the focused field with `value`, as typed
 /// text arrives; an empty value deletes it.
-async fn fill(page: &PageDriver, turn: &mut Turn, value: &str) -> Result<(), CallError> {
+async fn fill(turn: &mut Turn, value: &str) -> Result<(), CallError> {
     if !value.is_empty() {
         return turn.insert_text(value).await;
     }
     let delete = keys::events("Delete").map_err(|unknown| {
         CallError::protocol(ProtocolFailure::InternalError, unknown.to_string())
     })?;
-    CdpPage::of(page)
-        .press_keys(&delete, turn.gesture_call())
-        .await
+    turn.press_keys(&delete).await
 }
 
 /// What the guard's fill of a picked value answered.

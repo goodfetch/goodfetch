@@ -233,6 +233,15 @@ impl AuthChallenge {
     pub(crate) fn frame(&self) -> &str {
         &self.event.frame_id
     }
+
+    /// The `Fetch.continueWithAuth` parameters answering this challenge with
+    /// `answer`.
+    fn continue_params(&self, answer: AuthAnswer) -> fetch::ContinueWithAuthParams {
+        fetch::ContinueWithAuthParams {
+            request_id: self.id.as_str().to_owned(),
+            auth_challenge_response: answer.into_response(),
+        }
+    }
 }
 
 /// How a challenge is answered, as `WebDriver BiDi`'s `continueWithAuth`
@@ -558,21 +567,17 @@ impl CdpPage {
         .await
     }
 
-    /// Answers the challenge of the paused request `id` with `answer`.
+    /// Answers `challenge` with `answer`.
     ///
     /// # Errors
     ///
     /// [`NotTaken`] when the request or the page went first.
     pub(crate) async fn continue_with_auth(
         &self,
-        id: &PausedId,
+        challenge: &AuthChallenge,
         answer: AuthAnswer,
     ) -> Result<(), NotTaken> {
-        self.taken(&fetch::ContinueWithAuthParams {
-            request_id: id.as_str().to_owned(),
-            auth_challenge_response: answer.into_response(),
-        })
-        .await
+        self.taken(&challenge.continue_params(answer)).await
     }
 
     /// Stops any pending document load on the page's target (`Page.stopLoading`).

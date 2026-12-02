@@ -9,8 +9,7 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 
 use super::{Landed, landed};
-use crate::cdp::driver::PageDriver;
-use crate::cdp::{CdpPage, keys};
+use crate::cdp::keys;
 use crate::errors::Unanswered;
 use crate::human_input::{KeyKind, PageHumanInput, Point, Viewport};
 use crate::page_reads::Turn;
@@ -38,7 +37,6 @@ async fn pace(clock: &Clock, end: tokio::time::Instant, delay: Duration) {
 /// Moves the pointer along a human-like curve onto `target`, presses and
 /// releases as one atomic burst, then reads where the click landed.
 pub(super) async fn click(
-    page: &PageDriver,
     turn: &mut Turn,
     input: &PageHumanInput,
     (target, viewport): (Point, Viewport),
@@ -48,20 +46,16 @@ pub(super) async fn click(
         .saturating_duration_since(clock.now())
         .min(HUMAN_MOTION_CAP);
     let moves = input.path_to(target, viewport, budget).await;
-    let cdp = CdpPage::of(page);
     for step in moves {
         pace(clock, end, step.after).await;
-        cdp.pointer_move_to(step.to.x, step.to.y, turn.gesture_call())
-            .await?;
+        turn.pointer_move_to(step.to.x, step.to.y).await?;
     }
-    cdp.pointer_press_release(target.x, target.y, turn.gesture_call())
-        .await?;
+    turn.pointer_press_release(target.x, target.y).await?;
     landed(turn).await
 }
 
 /// Scrolls the viewport by `delta` using human-like wheel notches.
 pub(super) async fn scroll(
-    page: &PageDriver,
     turn: &Turn,
     input: &PageHumanInput,
     delta: (f64, f64),
@@ -72,12 +66,10 @@ pub(super) async fn scroll(
         .saturating_duration_since(clock.now())
         .min(HUMAN_MOTION_CAP);
     let notches = input.wheel(delta, budget).await;
-    let cdp = CdpPage::of(page);
     let anchor = (viewport.width / 2.0, viewport.height / 2.0);
     for notch in notches {
         pace(clock, end, notch.after).await;
-        cdp.pointer_wheel(anchor, notch.delta, turn.gesture_call())
-            .await?;
+        turn.pointer_wheel(anchor, notch.delta).await?;
     }
     Ok(())
 }
@@ -85,13 +77,11 @@ pub(super) async fn scroll(
 /// Presses and holds `target` for `hold`, using human-like approach and
 /// micro-tremors when `input` is present, then reads where it landed.
 pub(super) async fn press_and_hold(
-    page: &PageDriver,
     turn: &mut Turn,
     input: Option<&PageHumanInput>,
     (target, viewport, hold): (Point, Viewport, Duration),
     (clock, end): (&Clock, tokio::time::Instant),
 ) -> Result<Landed, CallError> {
-    let cdp = CdpPage::of(page);
     let remaining = end
         .saturating_duration_since(clock.now())
         .min(HUMAN_HOLD_CAP);
@@ -101,34 +91,23 @@ pub(super) async fn press_and_hold(
             .await;
         for step in plan.approach {
             pace(clock, end, step.after).await;
-            cdp.pointer_move_to(step.to.x, step.to.y, turn.gesture_call())
-                .await?;
+            turn.pointer_move_to(step.to.x, step.to.y).await?;
         }
-        cdp.pointer_down(target.x, target.y, turn.gesture_call())
-            .await?;
+        turn.pointer_down(target.x, target.y).await?;
         for tremor in plan.hold_moves {
             pace(clock, end, tremor.after).await;
-            if let Err(error) = cdp
-                .pointer_drag_to(tremor.to.x, tremor.to.y, turn.gesture_call())
-                .await
-            {
-                let _ = cdp
-                    .pointer_up(target.x, target.y, turn.gesture_call())
-                    .await;
+            if let Err(error) = turn.pointer_drag_to(tremor.to.x, tremor.to.y).await {
+                let _ = turn.pointer_up(target.x, target.y).await;
                 return Err(error);
             }
         }
         pace(clock, end, plan.release_after).await;
-        cdp.pointer_up(target.x, target.y, turn.gesture_call())
-            .await?;
+        turn.pointer_up(target.x, target.y).await?;
     } else {
-        cdp.pointer_move_to(target.x, target.y, turn.gesture_call())
-            .await?;
-        cdp.pointer_down(target.x, target.y, turn.gesture_call())
-            .await?;
+        turn.pointer_move_to(target.x, target.y).await?;
+        turn.pointer_down(target.x, target.y).await?;
         pace(clock, end, hold.min(remaining)).await;
-        cdp.pointer_up(target.x, target.y, turn.gesture_call())
-            .await?;
+        turn.pointer_up(target.x, target.y).await?;
     }
     landed(turn).await
 }
@@ -137,7 +116,6 @@ pub(super) async fn press_and_hold(
 /// and corrected neighbouring-key slips, then re-checks that the field holds
 /// `value` verbatim.
 pub(super) async fn fill(
-    page: &PageDriver,
     turn: &mut Turn,
     input: &PageHumanInput,
     value: &str,
@@ -145,7 +123,6 @@ pub(super) async fn fill(
 ) -> Result<(), CallError> {
     let budget = end.saturating_duration_since(clock.now());
     let strokes = input.typing(value, budget).await;
-    let cdp = CdpPage::of(page);
     for stroke in strokes {
         pace(clock, end, stroke.after).await;
         match stroke.kind {
@@ -153,14 +130,14 @@ pub(super) async fn fill(
                 let key = keys::events("Backspace").map_err(|unknown| {
                     CallError::protocol(ProtocolFailure::InternalError, unknown.to_string())
                 })?;
-                cdp.press_keys(&key, turn.gesture_call()).await?;
+                turn.press_keys(&key).await?;
             }
             KeyKind::Character(ch) if ch.is_ascii() && !ch.is_ascii_control() => {
                 let text = ch.to_string();
                 let key = keys::events(&text).map_err(|unknown| {
                     CallError::protocol(ProtocolFailure::InternalError, unknown.to_string())
                 })?;
-                cdp.press_keys(&key, turn.gesture_call()).await?;
+                turn.press_keys(&key).await?;
             }
             // Control characters (`\t`, `\n`, etc.) and non-ASCII text go
             // through `insert_text`, matching direct `fill` so `\t` never

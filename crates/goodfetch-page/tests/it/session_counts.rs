@@ -23,8 +23,8 @@ use rstest::rstest;
 use serde_json::{Map, Value, json};
 
 use session::{
-    Armed, Browsers, Counted, READ_ROWS, RUN, Viewer, counted, counting, identified, page_check,
-    proxied, two_proxied_runs_on_one_engine,
+    Armed, Browsers, Counted, GATE_REFUSED_PAGE, READ_ROWS, RUN, Viewer, counted, counting,
+    identified, page_check, proxied, two_proxied_runs_on_one_engine,
 };
 
 fn run(planted: Option<Row>) -> Counted {
@@ -680,6 +680,7 @@ fn an_identified_session_signs_each_request_with_one_answer_and_nothing_compiled
 #[case::answers(Row::InterceptedAnswers)]
 #[case::compilations(Row::InterceptedCompilations)]
 #[case::entries(Row::InterceptedEntries)]
+#[case::observed_body_reads(Row::ObservedBodyReads)]
 fn a_planted_unit_adds_one_to_an_intercepted_requests_row_a_command(#[case] row: Row) {
     let unplanted = run(None).work.read(row);
 
@@ -1837,5 +1838,140 @@ fn a_planted_unit_on_the_proxied_cell_adds_one_a_command(#[case] row: Row) {
         unplanted.work.read(row) + planted.commands,
         "{}",
         row.name()
+    );
+}
+
+/// On the gated-observer pool cell (`Armed::GatedObserver`), the page's
+/// `RecordingGate` refuses one navigation at step 6, records it in the Run
+/// trace through `run_trace`'s one writer, runs in-memory lease checks before
+/// commands reach CDP, reads each observed document's body once on
+/// `C5.observed_body_reads`, and holds C1/C4/C5/E5 to their register figures;
+/// a pool Session with no observer reads zero bodies (ADR 0140, #2381).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads the Run trace request log once its engine ended"
+)]
+#[test]
+fn a_gated_observer_session_refuses_one_navigation_records_it_and_reads_observed_bodies_within_limits()
+ {
+    let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let Counted {
+        navigations,
+        refused,
+        blocks_found,
+        gate_refused,
+        lease_checks,
+        observed_responses,
+        browser_body_reads,
+        work,
+        ..
+    } = counted(
+        (Browsers::Pool, Armed::GatedObserver, Viewer::Off),
+        home.path(),
+        Metrics::none(),
+        Map::new(),
+        None,
+    );
+
+    assert_eq!(
+        (gate_refused, observed_responses, browser_body_reads),
+        (1, 4, 4)
+    );
+    assert!(lease_checks > 0, "expected in-memory lease checks");
+    assert_eq!((navigations, blocks_found), (6, 1));
+    assert_eq!(
+        [
+            Row::CdpFileOpens,
+            Row::CdpLogSendsOff,
+            Row::NavigationDetectionReads,
+            Row::InterceptedSpawns,
+            Row::InterceptedFileOpens,
+            Row::InterceptedCompilations,
+            Row::InterceptedEntries,
+            Row::ObservedBodyReads,
+            Row::RunTraceFileOpens,
+            Row::RunTraceSpawns,
+            Row::RunTraceFormattingOff,
+        ]
+        .map(|row| work.read(row)),
+        [
+            0,
+            0,
+            2 * navigations,
+            0,
+            0,
+            0,
+            refused,
+            observed_responses,
+            0,
+            0,
+            0,
+        ]
+    );
+    let trace = std::fs::read_to_string(
+        HomeLayout::of(home.path()).run_trace(RUN, goodfetch_protocol::home::RUN_TRACE_REQUESTS),
+    )
+    .expect("Run trace request log was written");
+    let refused_entries: Vec<Value> = trace
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| {
+            entry["event"] == json!("page.request_failed")
+                && entry["data"]["url"] == json!(GATE_REFUSED_PAGE)
+        })
+        .collect();
+    assert_eq!(refused_entries.len(), 1, "{refused_entries:?}");
+    assert_eq!(
+        refused_entries[0]["data"]["failure"]["error"]["code"],
+        json!("site_preferences_refused")
+    );
+    assert_eq!(
+        refused_entries[0]["data"]["failure"]["error"]["reason"],
+        json!("robots_txt")
+    );
+
+    // Without an observer, zero response bodies are read.
+    let plain = run_in(Browsers::Pool, Map::new(), None);
+    assert_eq!(
+        (
+            plain.gate_refused,
+            plain.lease_checks,
+            plain.observed_responses,
+            plain.browser_body_reads,
+            plain.work.read(Row::ObservedBodyReads),
+        ),
+        (0, 0, 0, 0, 0)
+    );
+}
+
+/// On the gated-observer cell (`Armed::GatedObserver`), planting one extra unit
+/// of `C5.observed_body_reads` per command adds one per command over the
+/// unplanted baseline (#2381).
+#[test]
+fn a_planted_unit_on_observed_body_reads_adds_one_a_command() {
+    let unplanted_home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let unplanted = counted(
+        (Browsers::Pool, Armed::GatedObserver, Viewer::Off),
+        unplanted_home.path(),
+        Metrics::none(),
+        Map::new(),
+        None,
+    );
+
+    let planted_home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let metrics = Metrics::none();
+    let plant = Some(counting(metrics.counted_work(), Row::ObservedBodyReads));
+    let planted = counted(
+        (Browsers::Pool, Armed::GatedObserver, Viewer::Off),
+        planted_home.path(),
+        metrics,
+        Map::new(),
+        plant,
+    );
+
+    assert_eq!(planted.observed_responses, unplanted.observed_responses);
+    assert_eq!(
+        planted.work.read(Row::ObservedBodyReads),
+        unplanted.work.read(Row::ObservedBodyReads) + planted.commands
     );
 }

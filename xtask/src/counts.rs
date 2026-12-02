@@ -259,7 +259,7 @@ const LARGE: &str = "large_params";
 
 /// Every row with a counter. Adding one here, with its counter and its
 /// plant in the family's benchmark, is what gives a row its command.
-static ROWS: [Row; 173] = [
+static ROWS: [Row; 174] = [
     Row {
         name: "F1.parses",
         family: "B1",
@@ -1268,6 +1268,13 @@ static ROWS: [Row; 173] = [
         family: "B2",
         unit: "refusals",
         happens: true,
+        valgrind: None,
+    },
+    Row {
+        name: "C5.observed_body_reads",
+        family: "B2",
+        unit: "observed_responses",
+        happens: false,
         valgrind: None,
     },
     Row {
@@ -2508,6 +2515,7 @@ fn one_of(unit: &str) -> &str {
         "entries" => "entry",
         "batched_pages" | "full_pages" | CALLGRIND_PAGES => "page",
         "no_listener_pages" => "page with no listener",
+        "observed_responses" => "observed response",
         ADDED_PAGES => "page added",
         ATTEMPTS_ENDED => "attempt",
         BATCHED_LEASES | SPILLED_LEASES => "lease",

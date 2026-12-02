@@ -98,9 +98,10 @@ use goodfetch_engine::{
 };
 use goodfetch_page::blocks::{Block, BlockClassifier};
 use goodfetch_page::page_value::{
-    BrowserPages, EngineFetch, FetchedBody, HandlerPages, HeldPlace, Observer, OwnFetch, PageValue,
-    PooledSession, ReleaseOptions, SparePageMode,
+    BrowserPages, EngineFetch, FetchedBody, HandlerPages, HeldPlace, Kept, Observer, OwnFetch,
+    PageValue, PooledSession, ReleaseOptions, SparePageMode,
 };
+use goodfetch_page::url_pattern::UrlPattern;
 use goodfetch_page::{Launcher, Party};
 use goodfetch_protocol::block::BlockCause;
 use goodfetch_protocol::browser_cache::{ArtifactId, ArtifactKind};
@@ -111,8 +112,9 @@ use goodfetch_protocol::catalog::{
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::daemon::DaemonEndpoint;
 use goodfetch_protocol::live_view::CHANNEL_PATH;
-use goodfetch_protocol::page::{BLOCKED, PageId, PageResponse, SessionId};
+use goodfetch_protocol::page::{BLOCKED, PageId, PageResponse, SessionId, SitePreference};
 use goodfetch_protocol::run::RunId;
+use goodfetch_recording_gate::RecordingGate;
 use goodfetch_test_support::CertifiedFakeCdp;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -222,6 +224,11 @@ const CONSENT_PAGE: &str = "http://192.0.2.1/consent";
 /// A challenge page whose document holds [`CHALLENGE_MARKER`] so
 /// [`ReadsMarkers`] finds `BlockCause::Challenge` (#849, #3241).
 const CHALLENGE_PAGE: &str = "http://192.0.2.1/challenge";
+
+/// A navigation URL refused by B2's [`RecordingGate`] at step 6 of the
+/// interception pipeline and recorded in the Run trace through its one writer
+/// (ADR 0140, #2381).
+pub(crate) const GATE_REFUSED_PAGE: &str = "http://192.0.2.1/gate-refused";
 
 /// Lowercase Block marker returned on [`CHALLENGE_PAGE`] and classified by
 /// [`ReadsMarkers`].
@@ -508,6 +515,14 @@ pub(crate) struct Counted {
     pub(crate) proxy_auth_answered: u64,
     /// `E6.opens` counted on navigations after the Session's first page opened (#2376).
     pub(crate) proxy_permit_opens: u64,
+    /// `Network.getResponseBody` commands answered by the scripted browser (#2381).
+    pub(crate) browser_body_reads: u64,
+    /// Responses delivered to the page's registered response observer (#2381).
+    pub(crate) observed_responses: u64,
+    /// Navigations refused by the page's navigation gate and aborted by the browser (#2381).
+    pub(crate) gate_refused: u64,
+    /// In-memory lease checks performed before commands reached `goodfetch-cdp` (#2381).
+    pub(crate) lease_checks: u64,
     /// The Live view frames the viewer got, each once: none with no viewer.
     pub(crate) frames: u64,
     /// Its Counted work.
@@ -683,6 +698,10 @@ struct Units {
     proxy_auth_challenges: AtomicU64,
     /// Proxy 407 challenges answered with `Fetch.continueWithAuth` credentials (#2376).
     proxy_auth_answered: AtomicU64,
+    /// `Network.getResponseBody` commands answered by the scripted browser (#2381).
+    body_reads: AtomicU64,
+    /// Navigations refused by the page's navigation gate (`Fetch.failRequest` with `Aborted`, #2381).
+    gate_refused: AtomicU64,
 }
 
 impl Units {
@@ -691,7 +710,7 @@ impl Units {
             .map(|unit| unit.load(Ordering::Relaxed))
     }
 
-    fn worker_reading(&self) -> [u64; 6] {
+    fn worker_reading(&self) -> [u64; 8] {
         [
             &self.worker_attached,
             &self.worker_closed,
@@ -699,6 +718,8 @@ impl Units {
             &self.worker_fetch_messages,
             &self.proxy_auth_challenges,
             &self.proxy_auth_answered,
+            &self.body_reads,
+            &self.gate_refused,
         ]
         .map(|unit| unit.load(Ordering::Relaxed))
     }
@@ -741,6 +762,9 @@ struct Requests {
     service_worker_attached: bool,
     /// Whether the service worker target was closed before running.
     service_worker_closed: bool,
+    /// Whether the page-initiated gated navigation to [`GATE_REFUSED_PAGE`] has
+    /// been emitted once (#2381).
+    gate_refused_sent: bool,
     next: u64,
 }
 
@@ -752,6 +776,7 @@ impl Requests {
             armed,
             service_worker_attached: false,
             service_worker_closed: false,
+            gate_refused_sent: false,
             next: 0,
         }
     }
@@ -956,6 +981,68 @@ impl Requests {
                 frame_id: frame_id.to_owned(),
                 kind,
                 hidden,
+                phase: RequestPhase::Request,
+            },
+        );
+        events
+    }
+
+    /// Pauses a page-initiated main-frame document navigation (no navigation
+    /// call waiting), emitting `Network.requestWillBeSent` first so a gate
+    /// refusal is recorded in the Run trace through `page.request_failed`
+    /// (ADR 0140, #2381).
+    fn pause_gated_navigation(&mut self, url: &str, frame_id: &str, units: &Units) -> Vec<Value> {
+        self.next += 1;
+        let (id, network_id) = (
+            format!("interception-{}", self.next),
+            format!("network-{}", self.next),
+        );
+        let request = json!({
+            "url": url,
+            "method": "GET",
+            "headers": {},
+            "initialPriority": "VeryHigh",
+            "referrerPolicy": "strict-origin-when-cross-origin",
+        });
+        let events = vec![
+            json!({
+                "method": "Network.requestWillBeSent",
+                "sessionId": SESSION,
+                "params": {
+                    "requestId": network_id,
+                    "loaderId": url,
+                    "documentURL": url,
+                    "request": request,
+                    "timestamp": 0.0,
+                    "wallTime": 0.0,
+                    "initiator": { "type": "script" },
+                    "redirectHasExtraInfo": false,
+                    "type": "Document",
+                    "frameId": frame_id,
+                },
+            }),
+            json!({
+                "method": "Fetch.requestPaused",
+                "sessionId": SESSION,
+                "params": {
+                    "requestId": id,
+                    "request": request,
+                    "frameId": frame_id,
+                    "resourceType": "Document",
+                    "networkId": network_id,
+                },
+            }),
+        ];
+        units.requests.fetch_add(1, Ordering::Relaxed);
+        units.paused.fetch_add(1, Ordering::Relaxed);
+        self.paused.insert(
+            id,
+            Request {
+                url: url.to_owned(),
+                network_id,
+                frame_id: frame_id.to_owned(),
+                kind: "Document",
+                hidden: false,
                 phase: RequestPhase::Request,
             },
         );
@@ -1229,6 +1316,17 @@ impl Requests {
             "Fetch.failRequest" if request.phase != RequestPhase::Failed => {
                 request.phase = RequestPhase::Failed;
                 units.refused.fetch_add(1, Ordering::Relaxed);
+                let error_text = if request.url == GATE_REFUSED_PAGE {
+                    assert_eq!(
+                        params["errorReason"].as_str(),
+                        Some("Aborted"),
+                        "navigation gate refusal expected Aborted: {params}"
+                    );
+                    units.gate_refused.fetch_add(1, Ordering::Relaxed);
+                    "net::ERR_ABORTED"
+                } else {
+                    "net::ERR_BLOCKED_BY_CLIENT"
+                };
                 vec![json!({
                     "method": "Network.loadingFailed",
                     "sessionId": SESSION,
@@ -1236,7 +1334,7 @@ impl Requests {
                         "requestId": request.network_id,
                         "timestamp": 0.0,
                         "type": request.kind,
-                        "errorText": "net::ERR_BLOCKED_BY_CLIENT",
+                        "errorText": error_text,
                     },
                 })]
             }
@@ -1277,6 +1375,14 @@ impl Requests {
             .into_iter()
             .map(|(url, kind)| self.pause_worker(url, kind, units))
             .collect();
+        }
+        if method == "Runtime.callFunctionOn"
+            && self.armed == Armed::GatedObserver
+            && !self.gate_refused_sent
+            && params.to_string().contains(GATE_REFUSED_PAGE)
+        {
+            self.gate_refused_sent = true;
+            return self.pause_gated_navigation(GATE_REFUSED_PAGE, frame_id, units);
         }
         if method == "Page.navigate" {
             let url = params["url"].as_str().unwrap_or_default();
@@ -1451,6 +1557,10 @@ fn benchmark_answered(
             (json!({ "outerHTML": outer_html }), Vec::new())
         }
         "Network.getCookies" => (json!({ "cookies": [] }), Vec::new()),
+        "Network.getResponseBody" => (
+            json!({ "body": SERIALIZED, "base64Encoded": false }),
+            Vec::new(),
+        ),
         "Fetch.getResponseBody" => (
             json!({ "body": "/* cached */", "base64Encoded": false }),
             Vec::new(),
@@ -2260,6 +2370,9 @@ async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>, armed: Arm
                 requests.service_worker_closed = true;
                 counts.units.worker_closed.fetch_add(1, Ordering::Relaxed);
             }
+            if method == "Network.getResponseBody" {
+                counts.units.body_reads.fetch_add(1, Ordering::Relaxed);
+            }
         }
         if let Some(plant) = &plant {
             plant();
@@ -2658,6 +2771,11 @@ pub(crate) enum Armed {
     /// and attaches an RFC 9209 `Proxy-Status` header to each document response
     /// (ADRs 0053, 0088, 0140, and 0142, #2376).
     Proxied,
+    /// Equips each pool page with a [`RecordingGate`] that refuses
+    /// [`GATE_REFUSED_PAGE`] at step 6, checks its in-memory lease, and
+    /// observes document responses via a registered response observer
+    /// (ADR 0140, #2381).
+    GatedObserver,
 }
 
 /// What the program hands the viewer once its Session's page opened: the
@@ -2904,6 +3022,19 @@ async fn program(
                 (during_reads, by_fields, &mut attempts),
             )
             .await;
+            if armed == Armed::GatedObserver && url == PAGES[0] {
+                client
+                    .call(
+                        "page.evaluate",
+                        &json!({
+                            "page_id": opened["page_id"],
+                            "function": format!("() => {{ location.href = {GATE_REFUSED_PAGE:?}; }}"),
+                            "world": "isolated",
+                        }),
+                    )
+                    .await;
+                quiet(&heard.units, work).await;
+            }
             client
                 .call(
                     RELEASE_POOL_PAGE.name,
@@ -3342,39 +3473,55 @@ fn pooled(name: &str) -> PooledSession {
     }
 }
 
-/// The pages a program opens, with an empty value and no observer, as
-/// Collie's, and the handle through which the engine opens pool pages,
+/// The pages a program opens — with an empty value and no observer by default
+/// (as Collie's), or backed by a [`RecordingGate`] on B2's `gated_observer`
+/// cell (#2381) — and the handle through which the engine opens pool pages
 /// once composed.
 #[derive(Clone, Default)]
-struct PoolPages(Arc<OnceLock<Arc<dyn BrowserPages>>>);
+struct PoolPages {
+    pages: Arc<OnceLock<Arc<dyn BrowserPages>>>,
+    gate: Option<RecordingGate>,
+}
 
 impl PoolPages {
+    fn with_gate(gate: RecordingGate) -> Self {
+        Self {
+            pages: Arc::new(OnceLock::new()),
+            gate: Some(gate),
+        }
+    }
+
     fn pages(&self) -> Arc<dyn BrowserPages> {
-        Arc::clone(self.0.get().expect("invariant: the engine is composed"))
+        Arc::clone(self.pages.get().expect("invariant: the engine is composed"))
     }
 }
 
 impl HandlerPages for PoolPages {
     fn value(
         &self,
-        _run: &RunId,
-        _session: &SessionId,
-        _opening: goodfetch_page::page_value::PageOpening<'_>,
+        run: &RunId,
+        session: &SessionId,
+        opening: goodfetch_page::page_value::PageOpening<'_>,
     ) -> PageValue {
-        PageValue::empty()
+        match &self.gate {
+            Some(gate) => gate.value(run, session, opening),
+            None => PageValue::empty(),
+        }
     }
 
     fn observer(
         &self,
-        _run: &RunId,
-        _session: &SessionId,
-        _opening: goodfetch_page::page_value::PageOpening<'_>,
+        run: &RunId,
+        session: &SessionId,
+        opening: goodfetch_page::page_value::PageOpening<'_>,
     ) -> Option<Observer> {
-        None
+        self.gate
+            .as_ref()
+            .and_then(|gate| gate.observer(run, session, opening))
     }
 
     fn opened(&self, pages: Arc<dyn BrowserPages>) {
-        let _ = self.0.set(pages);
+        let _ = self.pages.set(pages);
     }
 }
 
@@ -3563,17 +3710,29 @@ pub(crate) fn engine(metrics: Metrics, launcher: Launcher) -> Engine {
 
 /// Like [`engine`], pinning `pins` in the Browser cache so a scripted pool
 /// launch exercises [`BrowserCache::prepare`] against a held build (#2180).
+#[cfg(test)]
 pub(crate) fn engine_with_pins(
     metrics: Metrics,
     launcher: Launcher,
     pins: Vec<PinnedArtifact>,
+) -> Engine {
+    engine_with_pins_and_gate(metrics, launcher, pins, None)
+}
+
+/// Like [`engine_with_pins`], optionally equipping pool pages with `gate`
+/// (navigation gate, lease check, and response observer; #2381).
+fn engine_with_pins_and_gate(
+    metrics: Metrics,
+    launcher: Launcher,
+    pins: Vec<PinnedArtifact>,
+    gate: Option<RecordingGate>,
 ) -> Engine {
     let identity = Identity {
         product: Product::Collie,
         product_version: ProductVersion::parse("0.0.0").expect("invariant: a literal version"),
         channel: Channel::CratesIo,
     };
-    let pages = PoolPages::default();
+    let pages = gate.map_or_else(PoolPages::default, PoolPages::with_gate);
     let composition = Composition::default()
         .with(goodfetch_engine::contribution())
         .with(goodfetch_page::contribution_with(
@@ -3678,11 +3837,23 @@ pub(crate) fn counted(
         .enable_all()
         .build()
         .expect("invariant: the runtime starts");
+    let gate = (armed == Armed::GatedObserver).then(|| {
+        let gate = RecordingGate::new();
+        gate.refuse(GATE_REFUSED_PAGE, SitePreference::RobotsTxt);
+        gate.observe(Kept {
+            urls: PAGES[..4]
+                .iter()
+                .map(|url| UrlPattern::glob(url).expect("invariant: literal URL glob"))
+                .collect(),
+            byte_cap: 1024,
+        });
+        gate
+    });
     let programmed = runtime.block_on(async {
         let (listener, cdp_url) = devtools_listener().await;
         // The pool reads its loopback CDP endpoint's memory from this process's.
         let launcher = Launcher::cdp_endpoint(&cdp_url, Some(std::process::id()));
-        let engine = engine_with_pins(metrics, launcher, pins);
+        let engine = engine_with_pins_and_gate(metrics, launcher, pins, gate.clone());
         let (daemon_listener, dialer) = in_memory_daemon(SOCKET);
         let (live_view_listener, live_view_dialer) = in_memory_daemon("b2-daemon-address");
         let served: std::pin::Pin<Box<dyn Future<Output = ()>>> = match browsers {
@@ -3735,7 +3906,66 @@ pub(crate) fn counted(
         };
         programmed
     });
-    build_counted(&heard, work, programmed, (during_reads, by_fields))
+    let (observed_responses, lease_checks) = gate.as_ref().map_or((0, 0), verify_gate_records);
+    build_counted(
+        &heard,
+        work,
+        programmed,
+        (observed_responses, lease_checks),
+        (during_reads, by_fields),
+    )
+}
+
+/// Verifies the [`RecordingGate`]'s recorded admissions, permit releases,
+/// lease checks, and observed response bodies on B2's `gated_observer` cell
+/// (#2381), returning `(observed_responses, lease_checks)`.
+fn verify_gate_records(gate: &RecordingGate) -> (u64, u64) {
+    let admitted = gate.admitted();
+    assert!(
+        admitted
+            .iter()
+            .any(|navigation| navigation.url == GATE_REFUSED_PAGE),
+        "navigation gate was never asked to admit {GATE_REFUSED_PAGE}: {admitted:?}"
+    );
+    for url in PAGES {
+        assert!(
+            admitted.iter().any(|navigation| navigation.url == url),
+            "navigation gate was never asked to admit {url}: {admitted:?}"
+        );
+    }
+    let released = gate.released();
+    assert!(
+        !released.iter().any(|url| url == GATE_REFUSED_PAGE),
+        "refused navigation {GATE_REFUSED_PAGE} must not obtain or release a permit: {released:?}"
+    );
+    let lease_checks = gate.lease_checks();
+    assert!(
+        lease_checks > 0,
+        "gated page never ran its in-memory lease check"
+    );
+    let observed = gate.observed();
+    assert_eq!(
+        observed.len(),
+        4,
+        "expected 4 observed document responses across PAGES[..4], got: {observed:?}"
+    );
+    for response in &observed {
+        assert_eq!(
+            response.body.as_deref(),
+            Some(SERIALIZED.as_bytes()),
+            "observed response {} missed expected body",
+            response.url
+        );
+        assert_eq!(
+            response.body_length,
+            SERIALIZED.len(),
+            "observed response {} reported wrong body length",
+            response.url
+        );
+    }
+    let observed_responses =
+        u64::try_from(observed.len()).expect("invariant: a few observed responses");
+    (observed_responses, lease_checks)
 }
 
 struct Programmed {
@@ -3754,6 +3984,7 @@ fn build_counted(
     heard: &Heard,
     work: CountedWork,
     programmed: Programmed,
+    (observed_responses, lease_checks): (u64, u64),
     (during_reads, by_fields): (BTreeMap<&'static str, u64>, ByFields),
 ) -> Counted {
     let Programmed {
@@ -3812,6 +4043,10 @@ fn build_counted(
         proxy_auth_challenges: heard.units.proxy_auth_challenges.load(Ordering::Relaxed),
         proxy_auth_answered: heard.units.proxy_auth_answered.load(Ordering::Relaxed),
         proxy_permit_opens,
+        browser_body_reads: heard.units.body_reads.load(Ordering::Relaxed),
+        observed_responses,
+        gate_refused: heard.units.gate_refused.load(Ordering::Relaxed),
+        lease_checks,
         frames,
         work,
         encodings,

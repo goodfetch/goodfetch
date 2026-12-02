@@ -113,6 +113,11 @@ const PROXIED: &str = "proxied";
 /// learned ceiling (#2376).
 const PROXIED_UNLIMITED: &str = "proxied_unlimited";
 
+/// A pool Session whose pages carry a `RecordingGate` (refusing one navigation
+/// at step 6, checking its in-memory lease, and observing document response
+/// bodies; ADR 0140, #2381).
+const GATED_OBSERVER: &str = "gated_observer";
+
 fn cells() -> Vec<Cell> {
     let mut cells = vec![
         // The cell with a viewer: a person watches its Session through a
@@ -221,6 +226,7 @@ fn cells() -> Vec<Cell> {
     ];
     cells.extend(pool_cells());
     cells.extend(proxied_cells());
+    cells.push(gated_observer_cell());
     cells
 }
 
@@ -388,6 +394,31 @@ fn proxied_cells() -> [Cell; 2] {
     ]
 }
 
+/// Pool Session whose pages carry a `RecordingGate` (navigation gate refusing
+/// one navigation at step 6, in-memory lease check, and response observer
+/// reading each observed document body; ADR 0140, #2381).
+fn gated_observer_cell() -> Cell {
+    Cell {
+        name: GATED_OBSERVER,
+        browsers: session::Browsers::Pool,
+        viewer: session::Viewer::Off,
+        settings: json!({}),
+        removes: &[],
+        counts_none_of: &[
+            Row::CdpFileOpens,
+            Row::CdpLogSendsOff,
+            Row::InterceptedSpawns,
+            Row::InterceptedFileOpens,
+            Row::InterceptedCompilations,
+            Row::RunTraceFileOpens,
+            Row::RunTraceSpawns,
+            Row::RunTraceFormattingOff,
+            Row::CacheDigests,
+            Row::PageReleaseCommands,
+        ],
+    }
+}
+
 /// The plant of `bypass`: one raw unit of its work per command beside the
 /// counted function, in a Run trace of its own under `home`, created first
 /// through what counts.
@@ -448,6 +479,7 @@ fn run(cell: Cell, planted: Option<&str>, bypassed: Option<&str>) -> Counted {
         ROUTED => session::Armed::RouteAndListener,
         SERVICE_WORKER | SERVICE_WORKERS_BLOCK => session::Armed::ServiceWorker,
         PROXIED | PROXIED_UNLIMITED => session::Armed::Proxied,
+        GATED_OBSERVER => session::Armed::GatedObserver,
         _ => session::Armed::Nothing,
     };
     Counted {
@@ -499,6 +531,10 @@ fn units(name: &str, session: &session::Counted) -> Map<String, Value> {
         ),
         ("pauses".to_owned(), json!(session.paused)),
         ("refusals".to_owned(), json!(session.refused)),
+        (
+            "observed_responses".to_owned(),
+            json!(session.observed_responses),
+        ),
         ("checks".to_owned(), json!(session.checks)),
         ("navigations".to_owned(), json!(session.navigations)),
         ("frames".to_owned(), json!(session.frames)),
@@ -638,6 +674,65 @@ fn proxied_checked(cell: &Counted, planted: Option<&str>) {
     }
 }
 
+/// Fails unless `cell`'s navigation gate refusal, in-memory lease checks, and
+/// response observer body reads match ADR 0140's contract (#2381): on
+/// `gated_observer`, one navigation is refused at step 6, lease checks run in
+/// memory, and each observed response reads its body once; on every cell
+/// without an observer, zero bodies are read.
+fn gated_observer_checked(cell: &Counted, planted: Option<&str>) {
+    let session = &cell.session;
+    if cell.name == GATED_OBSERVER {
+        assert_eq!(
+            session.gate_refused, 1,
+            "the cell {} refused {} gated navigations (expected 1)",
+            cell.name, session.gate_refused
+        );
+        assert!(
+            session.lease_checks > 0,
+            "the cell {} ran zero in-memory lease checks",
+            cell.name
+        );
+        assert!(
+            session.observed_responses > 0
+                && session.browser_body_reads == session.observed_responses,
+            "the cell {} read {} browser bodies over {} observed responses",
+            cell.name,
+            session.browser_body_reads,
+            session.observed_responses
+        );
+        if planted != Some(Row::ObservedBodyReads.name()) {
+            assert_eq!(
+                session.work.read(Row::ObservedBodyReads),
+                session.observed_responses,
+                "the cell {} counted {} C5.observed_body_reads over {} observed responses",
+                cell.name,
+                session.work.read(Row::ObservedBodyReads),
+                session.observed_responses
+            );
+        }
+        return;
+    }
+    assert_eq!(
+        (
+            session.gate_refused,
+            session.lease_checks,
+            session.observed_responses,
+            session.browser_body_reads,
+        ),
+        (0, 0, 0, 0),
+        "the cell {} without a gate or observer ran gated/observer work",
+        cell.name
+    );
+    if planted != Some(Row::ObservedBodyReads.name()) {
+        assert_eq!(
+            session.work.read(Row::ObservedBodyReads),
+            0,
+            "the cell {} without an observer counted C5.observed_body_reads",
+            cell.name
+        );
+    }
+}
+
 /// Fails unless `cell`'s browser paused requests, answered stand-ins when
 /// Filter lists are on (and none when all lists are off), fulfilled its routed
 /// requests through `route.handle` / `route.fulfill` only in the
@@ -647,6 +742,7 @@ fn proxied_checked(cell: &Counted, planted: Option<&str>) {
 fn requests_sent(cell: &Counted, default_refused: u64, planted: Option<&str>) {
     service_worker_checked(cell);
     proxied_checked(cell, planted);
+    gated_observer_checked(cell, planted);
     let session = &cell.session;
     if cell.name == CLEAN_POOL || cell.name == SERVICE_WORKERS_BLOCK {
         assert!(

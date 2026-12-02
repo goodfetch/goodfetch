@@ -1752,6 +1752,7 @@ fn keyed_record_hmac_binds_to_head_and_host_tag_and_coexists_with_legacy() {
                 at: 100,
                 by: Layer::Merge,
                 earned_on: None,
+                content_key: None,
             },
         )]),
         earned: BTreeMap::new(),
@@ -4303,6 +4304,7 @@ fn elastic_12c_shared_and_28c_idle_budgets_share_host_fingerprint_and_reuse_sign
             at: NOW - 60,
             by: Layer::Merge,
             earned_on: None,
+            content_key: None,
         },
     );
     let shared_record = GateRun {
@@ -4330,6 +4332,7 @@ fn elastic_12c_shared_and_28c_idle_budgets_share_host_fingerprint_and_reuse_sign
         layer: Layer::Merge,
         pin: PIN,
         release_differs: &release_differs,
+        change_selects_docs: false,
     };
     let planned = plan(
         &head_idle,
@@ -4472,6 +4475,10 @@ fn init_two_commit_demo_repo(root: &Path) -> ((String, String), (String, String)
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end test covering keyed-slot lookup and verdict verification"
+)]
 fn earlier_nearest_and_verdict_prefer_keyed_slot_over_coexisting_legacy_record() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("repo");
@@ -4492,6 +4499,7 @@ fn earlier_nearest_and_verdict_prefer_keyed_slot_over_coexisting_legacy_record()
         at: NOW,
         by: Layer::Merge,
         earned_on: None,
+        content_key: None,
     };
     let pass_on_h1 = mk_outcome(Status::Pass, &h1, &h1_tree);
     let fail_on_h1 = mk_outcome(Status::Fail, &h1, &h1_tree);
@@ -4541,6 +4549,7 @@ fn earlier_nearest_and_verdict_prefer_keyed_slot_over_coexisting_legacy_record()
         layer: Layer::Merge,
         pin: PIN,
         release_differs: &empty_release,
+        change_selects_docs: false,
     };
     let prev = super::earlier::previous(&root, &records, &h2, &gated, &key, false, None).unwrap();
     assert_eq!(prev.record_key.as_ref(), Some(&keyed_h1));
@@ -4572,8 +4581,19 @@ fn earlier_nearest_and_verdict_prefer_keyed_slot_over_coexisting_legacy_record()
     env.root = root;
     let host_tag = runs::host_tag(host);
     let (h2_ref, tag_ref) = (h2.as_str(), Some(host_tag.as_str()));
-    let code =
-        super::verdict::verify(&env, &records, &key, h2_ref, Form::Quick, tag_ref, false).unwrap();
+    let docs_build = env.root.join("target/docs-site/build");
+    let code = super::verdict::verify(
+        &env,
+        &records,
+        &key,
+        h2_ref,
+        Form::Quick,
+        NOW,
+        &docs_build,
+        tag_ref,
+        false,
+    )
+    .unwrap();
     assert_eq!(
         code,
         std::process::ExitCode::SUCCESS,
@@ -4728,6 +4748,7 @@ fn build_demo_t2_units(
                 at: NOW,
                 by: Layer::Merge,
                 earned_on: None,
+                content_key: None,
             },
         );
     }
@@ -4738,6 +4759,10 @@ fn build_demo_t2_units(
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end test covering strict vs observe-t2 waived verdict rules"
+)]
 fn verify_strict_rejects_waived_while_observe_t2_accepts_only_waivable_head_units() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("repo");
@@ -4759,6 +4784,7 @@ fn verify_strict_rejects_waived_while_observe_t2_accepts_only_waivable_head_unit
         at: NOW,
         by: Layer::Merge,
         earned_on: None,
+        content_key: None,
     };
     let write_rec = |rk: &runs::RecordKey, head: &str, units| {
         let run = GateRun {
@@ -4774,8 +4800,20 @@ fn verify_strict_rejects_waived_while_observe_t2_accepts_only_waivable_head_unit
         )
         .unwrap();
     };
+    let docs_build = env.root.join("target/docs-site/build");
     let check = |allow: bool| {
-        super::verdict::verify(&env, &records, &key, &h2, Form::T2, Some(&host_tag), allow).unwrap()
+        super::verdict::verify(
+            &env,
+            &records,
+            &key,
+            &h2,
+            Form::T2,
+            NOW,
+            &docs_build,
+            Some(&host_tag),
+            allow,
+        )
+        .unwrap()
     };
 
     // 1) Waived `t2-suite:demo` and `smoke-journeys` on `h2`:
@@ -4864,6 +4902,7 @@ fn duplicates_and_perf_base_treat_waived_as_non_green() {
                 at: NOW - 120,
                 by: Layer::Merge,
                 earned_on: None,
+                content_key: None,
             },
         )]),
         earned: BTreeMap::new(),
@@ -4881,6 +4920,7 @@ fn duplicates_and_perf_base_treat_waived_as_non_green() {
                 at: NOW - 60,
                 by: Layer::Merge,
                 earned_on: None,
+                content_key: None,
             },
         )]),
         earned: BTreeMap::new(),
@@ -4915,6 +4955,7 @@ fn duplicates_and_perf_base_treat_waived_as_non_green() {
                     at: NOW,
                     by: Layer::Merge,
                     earned_on: None,
+                    content_key: None,
                 },
             )]),
             earned: BTreeMap::new(),

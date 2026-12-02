@@ -168,6 +168,7 @@ pub(crate) enum StepAction {
     Reuse,
     Covered,
     Left,
+    NotReached,
     RedElsewhere,
     OnlyFiltered,
     Skipped,
@@ -863,6 +864,15 @@ fn resolve_plan_for_node(
                     .to_owned(),
             ),
         )),
+        "not-reached" => Ok((
+            StepAction::NotReached,
+            Vec::new(),
+            Some(
+                plan.require(&why_key)
+                    .map_err(FatalGateError::from)?
+                    .to_owned(),
+            ),
+        )),
         "red" => Ok((
             StepAction::RedElsewhere,
             Vec::new(),
@@ -877,7 +887,7 @@ fn resolve_plan_for_node(
         other => Err(FatalGateError {
             exit_code: 1,
             message: format!(
-                "the plan's action for {} is {other}, not run, part, reuse, covered, left or red",
+                "the plan's action for {} is {other}, not run, part, reuse, covered, left, not-reached or red",
                 node.name
             ),
         }),
@@ -1226,6 +1236,17 @@ impl<'a> SchedulerState<'a> {
                     idx,
                     action,
                     StepVerdict::Left,
+                    FailureClass::None,
+                    false,
+                    why,
+                );
+                true
+            }
+            StepAction::NotReached => {
+                self.record_non_executed(
+                    idx,
+                    action,
+                    StepVerdict::Skipped,
                     FailureClass::None,
                     false,
                     why,

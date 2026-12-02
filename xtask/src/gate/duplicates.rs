@@ -426,20 +426,21 @@ mod tests {
         let key = super::runs::Key::new(vec![0x42; 32]);
         let head = "a".repeat(40);
         let run = run(&head, "host", AT, Layer::Merge, &[("lint", true)], &[]);
+        let id = super::runs::RecordKey::legacy(&head);
         std::fs::write(
-            super::runs::file(records, &head),
+            super::runs::file_for(records, &id),
             super::runs::render(&run, &key),
         )
         .unwrap();
         // A signed docs-axe.tsv ledger in the same records directory must not
-        // be misread as a commit head record by `runs::heads` or `duplicates::check`.
+        // be misread as a commit head record by `runs::keys` or `duplicates::check`.
         std::fs::write(
             records.join("docs-axe.tsv"),
             "site\tdeadbeef\t1000\thost\tsig\n",
         )
         .unwrap();
 
-        assert_eq!(super::runs::heads(records).unwrap(), vec![head]);
+        assert_eq!(super::runs::keys(records).unwrap(), vec![id]);
         assert_eq!(
             super::check(records, None, &key).unwrap(),
             super::ExitCode::SUCCESS

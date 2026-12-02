@@ -239,11 +239,6 @@ if [[ -n $planning ]]; then
     else
       echo "The T2 gate (no-new-red ratchet mode; ADR 0135, D2): runs affected hermetic integration suites, non-Rust surfaces, path-triggered formal checks, lightweight stress and the 8-Journey E2E Smoke Core."
     fi
-    t2_merge_base=$(git merge-base origin/main HEAD 2>/dev/null || true)
-    if [[ -n $t2_merge_base ]]; then
-      t2_selection=$(cargo run --quiet --bin xtask -- affected --base "$t2_merge_base" --head HEAD 2>/dev/null || true)
-      vitest_t2_filter=$(output_value vitest-t2-tags-filter "$t2_selection" 2>/dev/null || true)
-    fi
   fi
   plan_started=$(date -u +%s)
   gate_exec_without_runtime_vars just _gate-plan "$form" "$layer" >"$run_tmp/plan"

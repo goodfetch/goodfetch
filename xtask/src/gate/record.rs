@@ -378,6 +378,21 @@ fn dirty_worktree_detail(porcelain: &str) -> String {
     format!(" with uncommitted changes ({paths})")
 }
 
+fn verify_clean_planned_head(root: &Path, plan_file: &Path, head: &str, step: Step) -> Result<()> {
+    let checked_out = git::commit(root, "HEAD")?;
+    let dirty_output = git::line(root, &["status", "--porcelain", "--untracked-files=all"])?;
+    if checked_out != head || !dirty_output.is_empty() {
+        std::fs::remove_file(plan_file)
+            .with_context(|| format!("removing {}", plan_file.display()))?;
+        bail!(
+            "the gate planned {head} on a clean tree, but HEAD is {checked_out}{}: {} is not recorded, and nothing more of this run is",
+            dirty_worktree_detail(&dirty_output),
+            step.name()
+        );
+    }
+    Ok(())
+}
+
 /// Appends a step's result to the record of the run on the planned head,
 /// for the units its plan ran. HEAD must still be that head and the tree
 /// clean, else the result holds for another tree: the plan is dropped, so
@@ -404,17 +419,7 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
         ));
         return Ok(());
     };
-    let checked_out = git::commit(root, "HEAD")?;
-    let dirty_output = git::line(root, &["status", "--porcelain", "--untracked-files=all"])?;
-    if &checked_out != head || !dirty_output.is_empty() {
-        std::fs::remove_file(&plan_file)
-            .with_context(|| format!("removing {}", plan_file.display()))?;
-        bail!(
-            "the gate planned {head} on a clean tree, but HEAD is {checked_out}{}: {} is not recorded, and nothing more of this run is",
-            dirty_worktree_detail(&dirty_output),
-            step.name()
-        );
-    }
+    verify_clean_planned_head(root, &plan_file, head, *step)?;
     let value = |key: &str| {
         plan_value(&plan, key).with_context(|| format!("reading {}", plan_file.display()))
     };

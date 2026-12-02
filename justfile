@@ -91,8 +91,8 @@ docs-site-build:
     #!/usr/bin/env bash
     set -euo pipefail
     pnpm --filter @goodfetch/website run build
-    cargo run --quiet --bin xtask -- docs-samples extract
-    cargo run --quiet --bin xtask -- docs-samples check --language-check target/docs-site/language-check.json
+    {{ _xtask }} docs-samples extract
+    {{ _xtask }} docs-samples check --language-check target/docs-site/language-check.json
 
 # Runs the offline internal link and `#fragment` check (`lychee`) over the
 # prebuilt docs site (`N5`, #4344; ADR 0135), decoupled from unrelated browser
@@ -117,11 +117,11 @@ docs-site-axe:
     seed=${GOODFETCH_DOCS_AXE_SEED:-}
     if [[ -z $seed ]]; then
       source ci/output-value.sh
-      key_out=$(cargo run --quiet --bin xtask -- gate docs-axe key)
+      key_out=$({{ _xtask }} gate docs-axe key)
       seed=$(output_value seed "$key_out")
     fi
     skip_playwright=()
-    exclusions=$(cargo run --quiet --bin xtask -- quarantine exclude)
+    exclusions=$({{ _xtask }} quarantine exclude)
     while IFS= read -r argument; do
       [[ -z "$argument" ]] || skip_playwright+=("$argument")
     done < <(jq -r '.playwright[]' <<<"$exclusions")
@@ -147,7 +147,7 @@ docs-samples-changed base="" head="":
     diff_args=(--write-filter "$filter_file")
     [[ -z "{{ base }}" ]] || diff_args+=(--base "{{ base }}")
     [[ -z "{{ head }}" ]] || diff_args+=(--head "{{ head }}")
-    summary=$(cargo run --quiet --bin xtask -- docs-samples changed "${diff_args[@]}")
+    summary=$({{ _xtask }} docs-samples changed "${diff_args[@]}")
     count=$(output_value count "$summary")
     if [[ "$count" == "0" ]]; then
       echo "docs-samples-changed: zero newly added or modified runnable samples; skipping sample runners."
@@ -165,7 +165,7 @@ docs-samples-changed base="" head="":
     rustdoc_collie=$(output_value rustdoc_collie "$summary")
     rustdoc_foxhound=$(output_value rustdoc_foxhound "$summary")
     echo "docs-samples-changed: executing $count changed runnable sample(s) via [$runners]"
-    cargo run --quiet --bin xtask -- docs-samples extract
+    {{ _xtask }} docs-samples extract
     tools=(--tool proving_ground --tool test_env)
     if (( vitest_collie + pytest_collie + trycmd_collie + rmcp_collie > 0 )) || [[ -n "$rustdoc_collie" ]]; then
       tools+=(--tool collie)
@@ -174,7 +174,7 @@ docs-samples-changed base="" head="":
       tools+=(--tool foxhound)
     fi
     export GOODFETCH_TEST_SUITE=pre-merge
-    {{ just_executable() }} _test-tools "${tools[@]}"
+    {{ just_executable() }} {{ _just_xtask }} _test-tools "${tools[@]}"
     export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
     export GOODFETCH_DOCS_SAMPLES_FILTER="$filter_file"
     export GOODFETCH_DOCS_SAMPLES_DIR="$PWD/target/docs-samples"

@@ -210,6 +210,8 @@ struct ProcessStepExecutor {
     evidence_seq: Arc<AtomicUsize>,
     dirty_worktree_halted: Arc<Mutex<Option<String>>>,
     t2_smoke_evidence: Arc<Mutex<Option<String>>>,
+    docs_site_build_reused: bool,
+    vitest_t2_tags_filter: Option<String>,
 }
 
 struct ComputeLeaseGuard {
@@ -260,6 +262,9 @@ impl ProcessStepExecutor {
                 | "features-tests"
                 | "kennel"
                 | "simulation"
+                | "docs-site-links"
+                | "docs-site-axe"
+                | "docs-samples-changed"
         )
     }
 
@@ -573,6 +578,15 @@ impl ProcessStepExecutor {
                     let _ = std::fs::remove_file(xml);
                 }
                 let _ = std::fs::remove_file(target.join("non-junit-failure.txt"));
+            }
+            "docs-site-links" => {
+                let _ = std::fs::remove_file(target.join("junit/playwright-docs-links.xml"));
+            }
+            "docs-site-axe" => {
+                let _ = std::fs::remove_file(target.join("junit/playwright-docs-axe.xml"));
+            }
+            "docs-samples-changed" => {
+                let _ = std::fs::remove_file(target.join("docs-samples/changed-filter.json"));
             }
             _ => {}
         }
@@ -900,9 +914,21 @@ impl ProcessStepExecutor {
                 "GOODFETCH_DOCS_SAMPLES_EXPECTED_PRODUCTS",
                 expected_docs_products(suite_args).to_owned(),
             ),
+            ("GOODFETCH_DOCS_AXE_SEPARATE", "1".to_owned()),
+            ("GOODFETCH_DOCS_LINKS_SEPARATE", "1".to_owned()),
         ];
+        if self
+            .root
+            .join("target/docs-site/build/sitemap.xml")
+            .is_file()
+        {
+            env.push(("GOODFETCH_DOCS_SITE_PREBUILT", "1".to_owned()));
+        }
         if step_name == "t2-suite" {
             env.push(("GOODFETCH_TEST_KEEP_GOING", "1".to_owned()));
+            if let Some(filter) = &self.vitest_t2_tags_filter {
+                env.push(("GOODFETCH_VITEST_T2_TAGS_FILTER", filter.clone()));
+            }
         }
         env
     }
@@ -1832,7 +1858,7 @@ impl ProcessStepExecutor {
         let sub_exec: Arc<dyn StepExecutor> = Arc::new(NonRustSubExecutor {
             parent: self.clone(),
             step_name: step_name.to_owned(),
-            extra_env: build_non_rust_extra_env(extra_env, paths),
+            extra_env: build_non_rust_extra_env(&self.root, extra_env, paths),
             step_evidence_dirs: Arc::clone(paths.step_evidence_dirs),
         });
         let _compute_lease = ComputeLeaseGuard::new(Arc::clone(&self.shared_pool), parent_demand);
@@ -2028,6 +2054,7 @@ fn build_rust_chunk_env(
 }
 
 fn build_non_rust_extra_env(
+    root: &Path,
     extra_env: &[(&str, &str)],
     paths: &ChunkedPaths<'_>,
 ) -> Vec<(String, String)> {
@@ -2060,6 +2087,11 @@ fn build_non_rust_extra_env(
         "GOODFETCH_DOCS_SAMPLES_RUN_ID".to_owned(),
         paths.docs_run_id.to_owned(),
     ));
+    sub_extra.push(("GOODFETCH_DOCS_AXE_SEPARATE".to_owned(), "1".to_owned()));
+    sub_extra.push(("GOODFETCH_DOCS_LINKS_SEPARATE".to_owned(), "1".to_owned()));
+    if root.join("target/docs-site/build/sitemap.xml").is_file() {
+        sub_extra.push(("GOODFETCH_DOCS_SITE_PREBUILT".to_owned(), "1".to_owned()));
+    }
     sub_extra
 }
 
@@ -2260,6 +2292,12 @@ impl StepExecutor for NonRustSubExecutor {
 
         let mut env_owned = self.extra_env.clone();
         env_owned.extend(request.node.env_overrides.iter().cloned());
+        if self.step_name == "t2-suite"
+            && unit == "vitest"
+            && let Some(filter) = &self.parent.vitest_t2_tags_filter
+        {
+            env_owned.push(("GOODFETCH_VITEST_T2_TAGS_FILTER".to_owned(), filter.clone()));
+        }
         let ev_dir = (unit != "docs-samples-check").then(|| {
             let dir = self
                 .parent
@@ -2412,19 +2450,334 @@ impl ProcessStepExecutor {
             interrupted: false,
         })
     }
-}
 
-impl StepExecutor for ProcessStepExecutor {
-    fn execute(
+    fn capture_gate_variables(&self) -> String {
+        let script = self.root.join("ci/gate-variables.sh");
+        if script.is_file() {
+            let mut cmd = Command::new("bash");
+            cmd.arg(&script).current_dir(&self.root);
+            host::strip_launcher_internal_vars(&mut cmd);
+            if let Ok(out) = cmd.output()
+                && out.status.success()
+            {
+                return String::from_utf8_lossy(&out.stdout).into_owned();
+            }
+        }
+        let mut pairs: Vec<String> = std::env::vars()
+            .filter(|(k, _)| {
+                !k.starts_with("GOODFETCH_GATE_RUNTIME_")
+                    && (k == "CI"
+                        || k.starts_with("GOODFETCH_")
+                        || k.starts_with("NEXTEST_")
+                        || k.starts_with("CARGO_")
+                        || k.starts_with("RUST")
+                        || k.starts_with("UV_")
+                        || k.starts_with("NODE_"))
+            })
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        pairs.sort();
+        pairs.join("\n")
+    }
+
+    fn lookup_planned_docs_site_axe(
+        &self,
+        missing_rel: &str,
+        missing_abs: &Path,
+    ) -> Result<DocsAxePlan, FatalGateError> {
+        let variables = self.capture_gate_variables();
+        let now = jiff::Timestamp::now().as_second().to_string();
+        let mut lookup_args = vec![
+            "_gate-docs-axe".to_owned(),
+            "lookup".to_owned(),
+            "--records".to_owned(),
+            self.records.clone(),
+            "--head".to_owned(),
+            self.planned_head.clone(),
+            "--form".to_owned(),
+            self.form_str().to_owned(),
+            "--layer".to_owned(),
+            self.layer.clone(),
+            "--now".to_owned(),
+            now,
+            "--environment".to_owned(),
+            variables,
+            "--write-missing-pages".to_owned(),
+            missing_rel.to_owned(),
+        ];
+        if std::env::var_os("GOODFETCH_GATE_FULL").is_some_and(|v| !v.is_empty()) {
+            lookup_args.push("--full".to_owned());
+        }
+        if self.observe_t2 {
+            lookup_args.push("--observe-t2".to_owned());
+        }
+        if std::env::var_os("GOODFETCH_T3_MODE").is_some_and(|v| !v.is_empty()) {
+            lookup_args.push("--t3-mode".to_owned());
+        }
+        let out = self
+            .build_just_command(&lookup_args, &[])
+            .output()
+            .map_err(|err| FatalGateError {
+                exit_code: 1,
+                message: format!("failed running `_gate-docs-axe lookup`: {err}"),
+            })?;
+        if !out.status.success() {
+            if !out.stderr.is_empty() {
+                output::error(&String::from_utf8_lossy(&out.stderr));
+            }
+            let code = out.status.code().unwrap_or(1);
+            return Ok(DocsAxePlan::Early(docs_axe_failed_result(code, 0, true)));
+        }
+        let kv = KeyValues::parse(&String::from_utf8_lossy(&out.stdout));
+        let key = kv.require("content_key")?.to_owned();
+        let seed = kv.require("seed")?.to_owned();
+        let hit = kv.require("hit")?;
+        let reason = kv.require("reason")?;
+        let total_pages: usize = kv.require("total_pages")?.parse().unwrap_or(0);
+        let reused_pages: usize = kv.require("reused_pages")?.parse().unwrap_or(0);
+        let missing_pages: usize = kv.require("missing_pages")?.parse().unwrap_or(0);
+        if hit == "true" {
+            return self.reused_docs_site_axe_plan(&kv, key, reason, total_pages, reused_pages);
+        }
+        let use_incremental =
+            missing_pages > 0 && missing_pages < total_pages && missing_abs.is_file();
+        if use_incremental {
+            self.emit_line(
+                None,
+                &format!(
+                    "Gate step docs-site-axe: auditing {missing_pages}/{total_pages} changed/added/expired next page(s) ({reused_pages} reused from signed ledger)"
+                ),
+            );
+        }
+        Ok(DocsAxePlan::Audit {
+            key,
+            seed,
+            use_incremental,
+        })
+    }
+
+    fn reused_docs_site_axe_plan(
+        &self,
+        kv: &KeyValues,
+        key: String,
+        reason: &str,
+        total_pages: usize,
+        reused_pages: usize,
+    ) -> Result<DocsAxePlan, FatalGateError> {
+        let origin = kv.require("origin")?.to_owned();
+        let tree = kv.require("tree")?.to_owned();
+        let at = kv.require("at")?.to_owned();
+        let by = kv.require("by")?.to_owned();
+        let key_short = &key[..key.len().min(12)];
+        let origin_short = &origin[..origin.len().min(10)];
+        self.emit_line(
+            None,
+            &format!(
+                "Gate step docs-site-axe: reused signed accessibility passes ({reused_pages}/{total_pages} pages, {key_short}) from {origin_short} ({reason})"
+            ),
+        );
+        Ok(DocsAxePlan::Early(RawExecutionResult {
+            raw_exit_status: 0,
+            effective_status: 0,
+            record_status: RecordStatus::Pass,
+            elapsed_secs: 0,
+            failure_class: FailureClass::None,
+            log_path: None,
+            junit_path: None,
+            halt_kind: HaltKind::None,
+            breaker_reason: None,
+            record_evidence: vec![
+                "--content-key".to_owned(),
+                key,
+                "--reused-origin".to_owned(),
+                origin,
+                "--reused-tree".to_owned(),
+                tree,
+                "--reused-at".to_owned(),
+                at,
+                "--reused-by".to_owned(),
+                by,
+            ],
+            ran_test_step: true,
+            interrupted: false,
+        }))
+    }
+
+    fn resolve_docs_site_axe_plan(
+        &self,
+        missing_rel: &str,
+        missing_abs: &Path,
+    ) -> Result<DocsAxePlan, FatalGateError> {
+        if self.run_mode.is_planned() && self.planned_head != "none" {
+            return self.lookup_planned_docs_site_axe(missing_rel, missing_abs);
+        }
+        let out = self
+            .build_just_command(&["_gate-docs-axe".to_owned(), "key".to_owned()], &[])
+            .output()
+            .map_err(|err| FatalGateError {
+                exit_code: 1,
+                message: format!("failed running `_gate-docs-axe key`: {err}"),
+            })?;
+        if !out.status.success() {
+            if !out.stderr.is_empty() {
+                output::error(&String::from_utf8_lossy(&out.stderr));
+            }
+            let code = out.status.code().unwrap_or(1);
+            return Ok(DocsAxePlan::Early(docs_axe_failed_result(code, 0, true)));
+        }
+        let kv = KeyValues::parse(&String::from_utf8_lossy(&out.stdout));
+        Ok(DocsAxePlan::Audit {
+            key: kv.require("content_key")?.to_owned(),
+            seed: kv.require("seed")?.to_owned(),
+            use_incremental: false,
+        })
+    }
+
+    fn execute_docs_site_axe(
+        &self,
+        request: &StepExecutionRequest,
+    ) -> Result<RawExecutionResult, FatalGateError> {
+        let sitemap = self.root.join("target/docs-site/build/sitemap.xml");
+        if !sitemap.is_file() && self.docs_site_build_reused {
+            let (build_status, build_elapsed) = self.run_timed(
+                "docs-site-axe",
+                None,
+                &["docs-site-build".to_owned()],
+                &[],
+                None,
+            )?;
+            if self.interrupted() {
+                return Ok(interrupted_result(build_status, build_elapsed, None, false));
+            }
+            if build_status != 0 {
+                return Ok(docs_axe_failed_result(build_status, build_elapsed, false));
+            }
+        }
+        if !sitemap.is_file() {
+            return self.execute_standard_step(request);
+        }
+        self.clear_evidence("docs-site-axe");
+        let missing_rel = "target/docs-site/axe-missing-pages.json";
+        let missing_abs = self.root.join(missing_rel);
+        let _ = std::fs::remove_file(&missing_abs);
+
+        let (key, seed, use_incremental) =
+            match self.resolve_docs_site_axe_plan(missing_rel, &missing_abs)? {
+                DocsAxePlan::Early(result) => return Ok(result),
+                DocsAxePlan::Audit {
+                    key,
+                    seed,
+                    use_incremental,
+                } => (key, seed, use_incremental),
+            };
+
+        let mut extra_env = vec![
+            ("GOODFETCH_DOCS_SITE_PREBUILT", "1"),
+            ("GOODFETCH_DOCS_AXE_SEED", seed.as_str()),
+        ];
+        if use_incremental {
+            extra_env.push(("GOODFETCH_DOCS_AXE_PAGES_FILE", missing_rel));
+        }
+        let log_path = self.root.join("target/t2-logs/docs-site-axe.log");
+        let log_opt = self.fail_fast.then_some(log_path.as_path());
+        let (raw_status, elapsed) = self.run_timed(
+            "docs-site-axe",
+            None,
+            &["docs-site-axe".to_owned()],
+            &extra_env,
+            log_opt,
+        )?;
+        if self.interrupted() {
+            return Ok(interrupted_result(raw_status, elapsed, log_opt, true));
+        }
+        let dirty_tree = !self.check_worktree_clean("docs-site-axe");
+        Ok(self.finalize_docs_site_axe(
+            key,
+            use_incremental,
+            missing_rel,
+            log_opt,
+            raw_status,
+            elapsed,
+            dirty_tree,
+        ))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal finalizer for docs-site-axe outcome and observe-t2 guard"
+    )]
+    fn finalize_docs_site_axe(
+        &self,
+        key: String,
+        use_incremental: bool,
+        missing_rel: &str,
+        log_opt: Option<&Path>,
+        raw_status: i32,
+        elapsed: u64,
+        dirty_tree: bool,
+    ) -> RawExecutionResult {
+        let mut status = if dirty_tree && raw_status == 0 {
+            1
+        } else {
+            raw_status
+        };
+        if self.form == Form::T2 && status != 0 && self.observe_t2 && !dirty_tree {
+            output::error(&format!(
+                "note[observe-t2] gate step docs-site-axe exited {status} during --observe-t2 ramp (non-blocking)"
+            ));
+            status = 0;
+        }
+        let (record_status, record_evidence) = if dirty_tree || status != 0 {
+            (RecordStatus::Fail, Vec::new())
+        } else if self.form == Form::T2 && self.observe_t2 {
+            // Never record a reusable green docs-site-axe pass during --observe-t2.
+            // Record `fail` so plan.rs never reuses it; `gate verify --observe-t2`
+            // allows it only when `--observe-t2` is explicitly active on verify.
+            (RecordStatus::Fail, Vec::new())
+        } else {
+            let mut ev = vec![
+                "--content-key".to_owned(),
+                key,
+                "--junit".to_owned(),
+                "target/junit/playwright-docs-axe.xml".to_owned(),
+            ];
+            if use_incremental {
+                ev.push("--pages-file".to_owned());
+                ev.push(missing_rel.to_owned());
+            }
+            (RecordStatus::Pass, ev)
+        };
+        let (halt_kind, breaker_reason) = if dirty_tree {
+            (
+                HaltKind::DirtyWorktree,
+                self.is_dirty_halted()
+                    .or_else(|| Some("worktree dirtied by docs-site-axe".to_owned())),
+            )
+        } else {
+            (HaltKind::None, None)
+        };
+        RawExecutionResult {
+            raw_exit_status: raw_status,
+            effective_status: status,
+            record_status,
+            elapsed_secs: elapsed,
+            failure_class: classify_failure(status, record_status, halt_kind.is_halted()),
+            log_path: log_opt.map(Path::to_path_buf),
+            junit_path: None,
+            halt_kind,
+            breaker_reason,
+            record_evidence,
+            ran_test_step: true,
+            interrupted: false,
+        }
+    }
+
+    fn execute_standard_step(
         &self,
         request: &StepExecutionRequest,
     ) -> Result<RawExecutionResult, FatalGateError> {
         let node = &request.node;
         let step = node.name.as_str();
-        if matches!(step, "pre-merge" | "t2-suite") && node.kind == Kind::Step {
-            return self.execute_suite(request);
-        }
-
         let prefix = matches!(node.kind, Kind::Beside | Kind::After).then_some(step);
         let ran_test = Self::is_test_step(step);
         if node.kind == Kind::Step {
@@ -2471,6 +2824,49 @@ impl StepExecutor for ProcessStepExecutor {
             ran_test,
         )
     }
+}
+
+enum DocsAxePlan {
+    Early(RawExecutionResult),
+    Audit {
+        key: String,
+        seed: String,
+        use_incremental: bool,
+    },
+}
+
+fn docs_axe_failed_result(status: i32, elapsed: u64, ran_test_step: bool) -> RawExecutionResult {
+    RawExecutionResult {
+        raw_exit_status: status,
+        effective_status: status,
+        record_status: RecordStatus::Fail,
+        elapsed_secs: elapsed,
+        failure_class: FailureClass::StepFailed,
+        log_path: None,
+        junit_path: None,
+        halt_kind: HaltKind::None,
+        breaker_reason: None,
+        record_evidence: Vec::new(),
+        ran_test_step,
+        interrupted: false,
+    }
+}
+
+impl StepExecutor for ProcessStepExecutor {
+    fn execute(
+        &self,
+        request: &StepExecutionRequest,
+    ) -> Result<RawExecutionResult, FatalGateError> {
+        let node = &request.node;
+        let step = node.name.as_str();
+        if matches!(step, "pre-merge" | "t2-suite") && node.kind == Kind::Step {
+            return self.execute_suite(request);
+        }
+        if step == "docs-site-axe" && node.kind == Kind::Step {
+            return self.execute_docs_site_axe(request);
+        }
+        self.execute_standard_step(request)
+    }
 
     fn record(&self, node: &DagNode, result: &RawExecutionResult) -> Result<(), FatalGateError> {
         if !self.run_mode.is_planned() || self.planned_head == "none" {
@@ -2487,7 +2883,7 @@ impl StepExecutor for ProcessStepExecutor {
             args.push("--host-tag".to_owned());
             args.push(tag.clone());
         }
-        if result.record_status != RecordStatus::Pass {
+        if result.record_status != RecordStatus::Pass || node.name == "docs-site-axe" {
             args.extend(result.record_evidence.iter().cloned());
         }
         let status = self
@@ -2551,7 +2947,10 @@ impl StepExecutor for ProcessStepExecutor {
         let reason = outcome.reason.as_deref().unwrap_or("");
         match outcome.action {
             StepAction::Reuse => output::line(&format!("Gate step {step}: reused ({reason})")),
-            StepAction::Covered | StepAction::Left | StepAction::OnlyFiltered => {
+            StepAction::Covered
+            | StepAction::Left
+            | StepAction::NotReached
+            | StepAction::OnlyFiltered => {
                 output::line(&format!("Gate step {step}: not run ({reason})"));
             }
             StepAction::RedElsewhere => output::line(&format!("Gate step {step}: red ({reason})")),
@@ -2973,6 +3372,28 @@ fn is_clean_git_worktree(root: &Path) -> bool {
         .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim().is_empty())
 }
 
+fn resolve_vitest_t2_tags_filter(root: &Path) -> Option<String> {
+    let output = Command::new("git")
+        .args(["merge-base", "origin/main", "HEAD"])
+        .current_dir(root)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let merge_base = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if merge_base.is_empty() {
+        return None;
+    }
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let range = crate::affected::Range::Commits {
+        base: merge_base,
+        head: "HEAD".to_owned(),
+    };
+    let selection = crate::affected::select(&cargo, root, &range).ok()?;
+    selection.vitest_t2_tags_filter().filter(|f| !f.is_empty())
+}
+
 /// CLI entry point for `xtask gate run`: executes a planned or unplanned gate
 /// form through the resource-token step DAG scheduler.
 pub(crate) fn run(arguments: &RunArguments, root: &Path) -> Result<ExitCode> {
@@ -3005,6 +3426,13 @@ pub(crate) fn run(arguments: &RunArguments, root: &Path) -> Result<ExitCode> {
     };
 
     let planning = plan.is_some();
+    let docs_site_build_reused = plan
+        .as_ref()
+        .and_then(|p| p.optional("docs-site-build.action"))
+        == Some("reuse");
+    let vitest_t2_tags_filter = (arguments.form == Form::T2)
+        .then(|| resolve_vitest_t2_tags_filter(root))
+        .flatten();
     let run_mode = if planning {
         let worktree_guard = plan_header.planned_head != "none" && is_clean_git_worktree(root);
         RunMode::Planned { worktree_guard }
@@ -3042,6 +3470,8 @@ pub(crate) fn run(arguments: &RunArguments, root: &Path) -> Result<ExitCode> {
         evidence_seq: Arc::new(AtomicUsize::new(0)),
         dirty_worktree_halted: Arc::new(Mutex::new(None)),
         t2_smoke_evidence: Arc::new(Mutex::new(None)),
+        docs_site_build_reused,
+        vitest_t2_tags_filter,
     });
 
     let dyn_exec: Arc<dyn StepExecutor> = Arc::clone(&executor) as Arc<dyn StepExecutor>;

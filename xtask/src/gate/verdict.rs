@@ -89,58 +89,22 @@ pub(super) fn verify(
                     && matches!(step.reach(), Reach::Job(Job::Docs))
                     && !docs_selected)
         }) {
-            let allow_waived = allow_observe_t2_waived && form == Form::T2 && step.is_t2_waivable();
-            let units: Vec<Option<&str>> = if step.per_member() {
-                members.iter().map(String::as_str).map(Some).collect()
-            } else {
-                vec![None]
-            };
-            for member in units {
-                let label = member.map_or_else(String::new, |member| format!(" for {member}"));
-                let name = step.name();
-                let key_name = unit(step, member);
-                if let Some(outcome) = record.units.get(&key_name) {
-                    if step == Step::DocsSiteAxe {
-                        check_docs_axe_outcome(
-                            &mut problems,
-                            &mut origins,
-                            &mut earlier,
-                            (root, records, key, docs_build_dir),
-                            (
-                                &head,
-                                &tree,
-                                &record.host,
-                                form,
-                                now,
-                                allow_observe_t2_waived,
-                            ),
-                            (name, &label, &key_name),
-                            outcome,
-                        );
-                    } else {
-                        check_outcome(
-                            &mut problems,
-                            &mut origins,
-                            &mut earlier,
-                            (&head, &tree),
-                            (name, &label, &key_name),
-                            outcome,
-                            allow_waived,
-                        );
-                    }
-                } else if let Some(covering) = step.covered_by() {
-                    verify_covered_unit(
-                        &mut problems,
-                        &mut origins,
-                        &mut earlier,
-                        (&head, &tree),
-                        (&record.units, &members),
-                        (step, covering, member, &label),
-                    );
-                } else {
-                    problems.push(format!("{name} has no result{label}"));
-                }
-            }
+            verify_step_units(
+                &mut problems,
+                &mut origins,
+                &mut earlier,
+                (root, records, key, docs_build_dir),
+                (
+                    &head,
+                    &tree,
+                    &record.host,
+                    form,
+                    now,
+                    allow_observe_t2_waived,
+                ),
+                (&record.units, &members),
+                step,
+            );
         }
     }
     if !problems.is_empty() {
@@ -153,6 +117,63 @@ pub(super) fn verify(
         output::line(&format!("origin\t{origin}"));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn verify_step_units(
+    problems: &mut Vec<String>,
+    origins: &mut BTreeSet<String>,
+    earlier: &mut Earlier<'_>,
+    paths: (&Path, &Path, &Key, &Path),
+    context: (&str, &str, &str, Form, u64, bool),
+    (record_units, members): (&BTreeMap<String, Outcome>, &BTreeSet<String>),
+    step: Step,
+) {
+    let (head, tree, _host, form, _now, allow_observe_t2_waived) = context;
+    let allow_waived = allow_observe_t2_waived && form == Form::T2 && step.is_t2_waivable();
+    let units: Vec<Option<&str>> = if step.per_member() {
+        members.iter().map(String::as_str).map(Some).collect()
+    } else {
+        vec![None]
+    };
+    for member in units {
+        let label = member.map_or_else(String::new, |member| format!(" for {member}"));
+        let name = step.name();
+        let key_name = unit(step, member);
+        if let Some(outcome) = record_units.get(&key_name) {
+            if step == Step::DocsSiteAxe {
+                check_docs_axe_outcome(
+                    problems,
+                    origins,
+                    earlier,
+                    paths,
+                    context,
+                    (name, &label, &key_name),
+                    outcome,
+                );
+            } else {
+                check_outcome(
+                    problems,
+                    origins,
+                    earlier,
+                    (head, tree),
+                    (name, &label, &key_name),
+                    outcome,
+                    allow_waived,
+                );
+            }
+        } else if let Some(covering) = step.covered_by() {
+            verify_covered_unit(
+                problems,
+                origins,
+                earlier,
+                (head, tree),
+                (record_units, members),
+                (step, covering, member, &label),
+            );
+        } else {
+            problems.push(format!("{name} has no result{label}"));
+        }
+    }
 }
 
 /// Verifies a missing unit via `step.covered_by()`, requiring every workspace
@@ -236,14 +257,14 @@ fn check_docs_axe_outcome(
             return;
         }
         if outcome.status == Status::Waived {
-            if outcome.origin != head {
+            if outcome.origin == head {
                 problems.push(format!(
-                    "{name}{label} reuses a waived result from {}; waived results are never reusable",
+                    "{name} is waived on {}{label} (only pass is accepted)",
                     short(&outcome.origin)
                 ));
             } else {
                 problems.push(format!(
-                    "{name} is waived on {}{label} (only pass is accepted)",
+                    "{name}{label} reuses a waived result from {}; waived results are never reusable",
                     short(&outcome.origin)
                 ));
             }

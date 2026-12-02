@@ -466,6 +466,14 @@ pub fn run_open_loop_with_backend(
     request: &OpenLoopRequest,
     backend: &dyn HostBackend,
 ) -> Result<OpenLoopReport, MicroError> {
+    run_open_loop_with_backend_locked(request, backend, false)
+}
+
+pub(crate) fn run_open_loop_with_backend_locked(
+    request: &OpenLoopRequest,
+    backend: &dyn HostBackend,
+    lock_already_held: bool,
+) -> Result<OpenLoopReport, MicroError> {
     if request.requests_per_trial == 0 {
         return Err(MicroError::InvalidArgument(
             "--requests must be >= 1".to_owned(),
@@ -484,7 +492,9 @@ pub fn run_open_loop_with_backend(
             execution_class: request.execution_class,
             allow_invalidated_artifact: request.allow_invalidated_artifact,
             requires_timed_gate: true,
+            lock_already_held,
             page_cache: PageCacheMode::Warm,
+            network_shaper: crate::types::NetworkShaperMode::None,
             quiet_cores: &request.quiet_cores,
             lock_path: request.lock_path.as_deref(),
             build_profile: &request.build_profile,

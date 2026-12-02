@@ -15,7 +15,28 @@ ablation = [
 ]
 adapter = ["backend", "competitor", "platform", "types"]
 backend = ["identity", "types"]
+baseline = [
+    "ablation",
+    "backend",
+    "bricks",
+    "calibration",
+    "compare",
+    "competitor",
+    "extraction",
+    "identity",
+    "open_loop",
+    "release_gate",
+    "runner",
+    "schema",
+    "session",
+    "trial_schema",
+    "types",
+    "valgrind",
+    "views",
+]
 bricks = ["schema", "telemetry", "workloads"]
+calibrate = ["backend", "calibration", "identity", "schema", "session", "types"]
+calibration = []
 compare = [
     "adapter",
     "backend",
@@ -61,8 +82,8 @@ open_loop = [
 pgo = ["competitor", "types"]
 platform = ["backend", "identity", "types"]
 profiler = ["schema", "types"]
-proving_ground = ["schema"]
-release_gate = ["stats", "trial_schema", "views"]
+proving_ground = ["schema", "types"]
+release_gate = ["calibration", "stats", "trial_schema", "views"]
 runner = [
     "backend",
     "bricks",
@@ -79,7 +100,7 @@ runner = [
 ]
 schema = ["identity", "types"]
 session = ["backend", "gate", "identity", "lock", "platform", "schema", "types"]
-stats = ["competitor", "trial_schema", "views"]
+stats = ["calibration", "competitor", "trial_schema", "views"]
 telemetry = ["schema", "types"]
 trial_schema = ["competitor", "open_loop", "types"]
 types = []

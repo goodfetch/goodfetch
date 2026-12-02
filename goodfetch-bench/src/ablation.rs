@@ -547,6 +547,14 @@ pub fn run_ablation_with_backend(
     request: &AblationRequest,
     backend: &dyn HostBackend,
 ) -> Result<AblationReport, MicroError> {
+    run_ablation_with_backend_locked(request, backend, false)
+}
+
+pub(crate) fn run_ablation_with_backend_locked(
+    request: &AblationRequest,
+    backend: &dyn HostBackend,
+    lock_already_held: bool,
+) -> Result<AblationReport, MicroError> {
     let execution_class = if request.allow_dev_slot {
         ExecutionClass::DevIsolated
     } else {
@@ -554,8 +562,12 @@ pub fn run_ablation_with_backend(
     };
 
     match request.product {
-        AblationProduct::Foxhound => run_foxhound_ablation(request, backend, execution_class),
-        AblationProduct::Collie => run_collie_ablation(request, backend, execution_class),
+        AblationProduct::Foxhound => {
+            run_foxhound_ablation(request, backend, execution_class, lock_already_held)
+        }
+        AblationProduct::Collie => {
+            run_collie_ablation(request, backend, execution_class, lock_already_held)
+        }
     }
 }
 
@@ -605,6 +617,7 @@ fn run_collie_ablation(
     request: &AblationRequest,
     backend: &dyn HostBackend,
     execution_class: ExecutionClass,
+    lock_already_held: bool,
 ) -> Result<AblationReport, MicroError> {
     let selected = select_collie_rows(request.feature.as_deref())?;
     let cost_model = CostModel::default();
@@ -648,7 +661,9 @@ fn run_collie_ablation(
             execution_class,
             allow_invalidated_artifact: request.allow_invalidated_artifact,
             requires_timed_gate: needs_wall,
+            lock_already_held,
             page_cache: request.page_cache,
+            network_shaper: crate::types::NetworkShaperMode::None,
             quiet_cores: &request.quiet_cores,
             lock_path: request.lock_path.as_deref(),
             build_profile: ablation_build_profile(request.mode),
@@ -950,6 +965,7 @@ fn run_foxhound_ablation(
     request: &AblationRequest,
     backend: &dyn HostBackend,
     execution_class: ExecutionClass,
+    lock_already_held: bool,
 ) -> Result<AblationReport, MicroError> {
     let selected = select_foxhound_rows(request.feature.as_deref())?;
     let cost_model = CostModel::default();
@@ -979,7 +995,9 @@ fn run_foxhound_ablation(
             execution_class,
             allow_invalidated_artifact: request.allow_invalidated_artifact,
             requires_timed_gate: needs_wall,
+            lock_already_held,
             page_cache: request.page_cache,
+            network_shaper: crate::types::NetworkShaperMode::None,
             quiet_cores: &request.quiet_cores,
             lock_path: request.lock_path.as_deref(),
             build_profile: ablation_build_profile(request.mode),

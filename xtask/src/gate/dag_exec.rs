@@ -3552,8 +3552,17 @@ pub(crate) fn run(arguments: &RunArguments, root: &Path) -> Result<ExitCode> {
         plan_header,
     };
     let shared_pool = config.new_pool();
+    let abs_root = if root.is_absolute() {
+        root.to_path_buf()
+    } else if root == Path::new(".") {
+        std::env::current_dir().unwrap_or_else(|_| root.to_path_buf())
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(root))
+            .unwrap_or_else(|_| root.to_path_buf())
+    };
     let executor = Arc::new(ProcessStepExecutor {
-        root: root.to_path_buf(),
+        root: abs_root,
         form: arguments.form,
         run_mode,
         layer: arguments.layer.clone(),

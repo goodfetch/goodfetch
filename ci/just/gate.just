@@ -220,8 +220,15 @@ _gate-verify form head *args:
     {{ _xtask }} gate verify "${verify_args[@]}" {{ args }}
 
 # Content-keyed docs-site Playwright accessibility sweep helper (`N3`, #4340).
+[positional-arguments]
 _gate-docs-axe *args:
-    {{ _xtask }} gate docs-axe {{ args }}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    xtask_bin="{{ xtask_bin }}"
+    if [[ -n "$xtask_bin" ]]; then
+      exec "$xtask_bin" gate docs-axe "$@"
+    fi
+    exec cargo run --quiet --bin xtask -- gate docs-axe "$@"
 
 # Exits 0, naming the run, when `just quick` in the form `form` (`changed` or
 # `all`) already passed on `head`'s tree against `base`, on this host and in

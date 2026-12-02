@@ -108,7 +108,8 @@ docs-samples:
     if [[ -f "target/docs-site/language-check.json" ]]; then
       check_args+=(--language-check target/docs-site/language-check.json)
     fi
-    for count_file in target/docs-samples/counts/*.json; do
+    counts_dir="${GOODFETCH_DOCS_SAMPLES_COUNTS_DIR:-target/docs-samples-counts}"
+    for count_file in "$counts_dir"/*.json; do
       if [[ -f "$count_file" ]]; then
         check_args+=(--runner-counts "$count_file")
       fi
@@ -1075,12 +1076,19 @@ test suite *packages:
             doc_status=${PIPESTATUS[0]}
             set -e
             if [[ $doc_status -eq 0 && -f "target/docs-samples/manifest.json" ]]; then
-              mkdir -p target/docs-samples/counts
+              counts_dir="${GOODFETCH_DOCS_SAMPLES_COUNTS_DIR:-target/docs-samples-counts}"
+              mkdir -p "$counts_dir"
               for prod in collie foxhound; do
                 if grep -qF "Doc-tests goodfetch_${prod}" "$doc_test_log"; then
                   cnt=$(grep -cE "^test .* - docs_samples::sample_[0-9]+_rust_${prod}_.* \.\.\. ok" "$doc_test_log" || true)
-                  printf '{\n  "runner": "rustdoc",\n  "product": "%s",\n  "count": %s\n}\n' "$prod" "$cnt" \
-                    > "target/docs-samples/counts/rustdoc-${prod}.json"
+                  if [[ -n "${GOODFETCH_DOCS_SAMPLES_RUN_ID:-}" ]]; then
+                    printf '{\n  "runner": "rustdoc",\n  "product": "%s",\n  "count": %s,\n  "run_id": "%s"\n}\n' \
+                      "$prod" "$cnt" "$GOODFETCH_DOCS_SAMPLES_RUN_ID" \
+                      > "${counts_dir}/rustdoc-${prod}.json"
+                  else
+                    printf '{\n  "runner": "rustdoc",\n  "product": "%s",\n  "count": %s\n}\n' "$prod" "$cnt" \
+                      > "${counts_dir}/rustdoc-${prod}.json"
+                  fi
                 fi
               done
             fi
@@ -1133,16 +1141,20 @@ test suite *packages:
           uv run pytest "${pytest_workers[@]}" "${pytest_order[@]}" ${pytest[@]+"${pytest[@]}"} ${select_pytest[@]+"${select_pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} \
             || { code=$?; [[ $code -eq 5 ]] || runner_failed pytest "$code"; }
         fi
-        if [[ -f "target/docs-samples/manifest.json" ]] && ! printf '%s\n' "${failed_runners[@]-}" | grep -qxE 'doctests|Vitest'; then
+        if [[ -z "${GOODFETCH_DOCS_SAMPLES_DEFER_CHECK:-}" && -f "target/docs-samples/manifest.json" ]] && ! printf '%s\n' "${failed_runners[@]-}" | grep -qxE 'doctests|Vitest'; then
           docs_check_args=()
           if [[ -f "target/docs-site/language-check.json" ]]; then
             docs_check_args+=(--language-check target/docs-site/language-check.json)
           fi
-          for count_file in target/docs-samples/counts/*.json; do
+          counts_dir="${GOODFETCH_DOCS_SAMPLES_COUNTS_DIR:-target/docs-samples-counts}"
+          for count_file in "$counts_dir"/*.json; do
             if [[ -f "$count_file" ]]; then
               docs_check_args+=(--runner-counts "$count_file")
             fi
           done
+          if [[ -n "${GOODFETCH_DOCS_SAMPLES_RUN_ID:-}" ]]; then
+            docs_check_args+=(--require-runner-counts --expected-run-id "$GOODFETCH_DOCS_SAMPLES_RUN_ID")
+          fi
           if [[ ${#docs_check_args[@]} -gt 0 ]]; then
             cargo run --quiet --bin xtask -- docs-samples check "${docs_check_args[@]}" \
               || { code=$?; mkdir -p target; echo "docs-samples-check:$code" >> target/non-junit-failure.txt; runner_failed docs-samples-check "$code"; }

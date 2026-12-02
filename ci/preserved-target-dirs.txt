@@ -28,3 +28,8 @@ tla-tools
 x86_64-unknown-linux-musl
 windows-check
 aarch64-apple-darwin
+
+# Extracted docs code samples (selectively updated in place to preserve mtimes;
+# per-run runner counts live separately in `target/docs-samples-counts`, which
+# is intentionally excluded so every gate starts with a clean counts directory)
+docs-samples

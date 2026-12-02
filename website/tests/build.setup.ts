@@ -13,10 +13,6 @@ setup("build the docs site", () => {
     cwd: root,
     stdio: "inherit",
   });
-  execFileSync("cargo", ["run", "--quiet", "--bin", "xtask", "--", "docs-samples", "extract"], {
-    cwd: root,
-    stdio: "inherit",
-  });
   execFileSync(
     "cargo",
     [

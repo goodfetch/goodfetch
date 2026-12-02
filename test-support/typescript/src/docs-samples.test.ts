@@ -122,11 +122,13 @@ describe("docs-samples TypeScript runner", () => {
       runner: "vitest",
       product: "collie",
       count: selected.length,
+      run_id: "gate-test-run",
     });
     expect(JSON.parse(readFileSync(countPath, "utf8"))).toEqual({
       runner: "vitest",
       product: "collie",
       count: 1,
+      run_id: "gate-test-run",
     });
 
     // Mutate expected output so the sample fails when output changes.

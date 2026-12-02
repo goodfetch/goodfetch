@@ -714,8 +714,10 @@ pre_merge_suite_chunked() {
   pre_merge_chunked=1
   suite_nextest_status=0
   suite_audit_failed=0
-  rm -rf target/t2-junit target/non-junit-failure.txt
-  mkdir -p target/t2-junit
+  rm -rf target/t2-junit target/non-junit-failure.txt target/docs-samples-counts
+  mkdir -p target/t2-junit target/docs-samples-counts
+  local docs_run_id docs_counts_dir="$PWD/target/docs-samples-counts"
+  docs_run_id="gate-$(date -u +%Y%m%dT%H%M%SZ)-$$-${step_name}"
   for ((idx = 0; idx < ${#rust_crates[@]}; idx += chunk_size)); do
     [[ -z $halted ]] || continue
     local chunk=("${rust_crates[@]:idx:chunk_size}")
@@ -724,9 +726,9 @@ pre_merge_suite_chunked() {
     chunk_log="target/t2-logs/${step_name}-chunk-${chunk_num}.log"
     rm -f "$junit_file" target/non-junit-failure.txt
     if [[ $step_name == t2-suite ]]; then
-      timed "$step_name" run_logged "$chunk_log" env GOODFETCH_TEST_KEEP_GOING=1 just test "$suite_name" "${chunk[@]}" || chunk_status=$?
+      timed "$step_name" run_logged "$chunk_log" env GOODFETCH_TEST_KEEP_GOING=1 GOODFETCH_DOCS_SAMPLES_DEFER_CHECK=1 GOODFETCH_DOCS_SAMPLES_COUNTS_DIR="$docs_counts_dir" GOODFETCH_DOCS_SAMPLES_RUN_ID="$docs_run_id" just test "$suite_name" "${chunk[@]}" || chunk_status=$?
     else
-      timed "$step_name" run_logged "$chunk_log" just test "$suite_name" "${chunk[@]}" || chunk_status=$?
+      timed "$step_name" run_logged "$chunk_log" env GOODFETCH_DOCS_SAMPLES_DEFER_CHECK=1 GOODFETCH_DOCS_SAMPLES_COUNTS_DIR="$docs_counts_dir" GOODFETCH_DOCS_SAMPLES_RUN_ID="$docs_run_id" just test "$suite_name" "${chunk[@]}" || chunk_status=$?
     fi
     if [[ -f $junit_file ]]; then
       cp "$junit_file" "target/t2-junit/chunk-${chunk_num}.xml"
@@ -752,18 +754,31 @@ pre_merge_suite_chunked() {
     local non_rust_log="target/t2-logs/${step_name}-non-rust.log"
     rm -rf target/junit/*.xml target/non-junit-failure.txt
     if [[ $step_name == t2-suite ]]; then
-      timed "$step_name" run_logged "$non_rust_log" env GOODFETCH_TEST_KEEP_GOING=1 just test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
+      timed "$step_name" run_logged "$non_rust_log" env GOODFETCH_TEST_KEEP_GOING=1 GOODFETCH_DOCS_SAMPLES_DEFER_CHECK=1 GOODFETCH_DOCS_SAMPLES_COUNTS_DIR="$docs_counts_dir" GOODFETCH_DOCS_SAMPLES_RUN_ID="$docs_run_id" just test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
       if evaluate_t2_ratchet "$step_name" "$non_rust_status" "target/junit"; then
         non_rust_status=0
       fi
     else
-      timed "$step_name" run_logged "$non_rust_log" just test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
+      timed "$step_name" run_logged "$non_rust_log" env GOODFETCH_DOCS_SAMPLES_DEFER_CHECK=1 GOODFETCH_DOCS_SAMPLES_COUNTS_DIR="$docs_counts_dir" GOODFETCH_DOCS_SAMPLES_RUN_ID="$docs_run_id" just test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
     fi
     if [[ $non_rust_status -ne 0 ]]; then
       [[ $overall -ne 0 ]] || overall=$non_rust_status
       if ! check_t2_circuit_breaker "$step_name" "$non_rust_status" "$non_rust_log"; then
         halted="--halted"
       fi
+    fi
+  fi
+  if [[ -z $halted && $overall -eq 0 && -f "target/docs-samples/manifest.json" ]]; then
+    local docs_check_args=(--runner-counts-dir "$docs_counts_dir" --require-runner-counts --expected-run-id "$docs_run_id")
+    if [[ -f "target/docs-site/language-check.json" ]]; then
+      docs_check_args+=(--language-check target/docs-site/language-check.json)
+    fi
+    local docs_check_status=0
+    timed "$step_name" cargo run --quiet --bin xtask -- docs-samples check "${docs_check_args[@]}" || docs_check_status=$?
+    if [[ $docs_check_status -ne 0 ]]; then
+      mkdir -p target
+      echo "docs-samples-check:$docs_check_status" >> target/non-junit-failure.txt
+      overall=$docs_check_status
     fi
   fi
   if [[ $step_name == pre-merge && -z $halted && ( $overall -eq 0 || $overall -eq 100 ) ]]; then

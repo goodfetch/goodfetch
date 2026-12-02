@@ -139,13 +139,14 @@ fn preserved_target_dirs_registry_includes_cross_targets_and_excludes_miri_and_l
         "x86_64-unknown-linux-musl",
         "windows-check",
         "aarch64-apple-darwin",
+        "docs-samples",
     ] {
         assert!(
             entries.contains(&expected),
             "registry missing {expected}: {entries:?}"
         );
     }
-    for excluded in ["miri", "loom", "junit", "tlc"] {
+    for excluded in ["miri", "loom", "junit", "tlc", "docs-samples-counts"] {
         assert!(
             !entries.contains(&excluded),
             "registry must exclude {excluded}: {entries:?}"
@@ -206,6 +207,7 @@ fn gate_worktree_checkout_preserves_cross_targets_and_deletes_ephemeral_outputs(
         "target/x86_64-unknown-linux-musl/sentinel",
         "target/windows-check/sentinel",
         "target/aarch64-apple-darwin/sentinel",
+        "target/docs-samples/manifest.json",
     ];
     let ephemeral = [
         "target/junit/report.xml",
@@ -213,6 +215,7 @@ fn gate_worktree_checkout_preserves_cross_targets_and_deletes_ephemeral_outputs(
         "target/loom/sentinel",
         "target/tlc/state.txt",
         "target/skipped.txt",
+        "target/docs-samples-counts/trycmd-collie.json",
     ];
     for rel in preserved.iter().chain(&ephemeral) {
         let path = wt.join(rel);

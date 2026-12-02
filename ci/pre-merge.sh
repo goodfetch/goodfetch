@@ -92,22 +92,22 @@ set -euo pipefail
 # ended, in UTC, and returns its exit status. When telemetry is active, also
 # samples observational Linux cgroup v2 counters at step entry and exit (`M2`).
 timed() {
-  local step=$1 status=0 started ended elapsed cg_dir="" cg_before="" cg_after="" cg_json="null"
+  local step=$1 status=0 timed_started timed_ended elapsed cg_dir="" cg_before="" cg_after="" cg_json="null"
   shift
-  started=$(date -u +%s)
+  timed_started=$(date -u +%s)
   if [[ -n ${GOODFETCH_GATE_TIMING_FILE:-} ]]; then
     cg_dir=$(gate_resolve_cgroup_dir)
     cg_before=$(gate_sample_cgroup_snapshot "$cg_dir")
   fi
   echo "Gate step $step: started at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   "$@" || status=$?
-  ended=$(date -u +%s)
-  elapsed=$((ended - started))
+  timed_ended=$(date -u +%s)
+  elapsed=$((timed_ended - timed_started))
   echo "Gate step $step: ended at $(date -u +%Y-%m-%dT%H:%M:%SZ) after $elapsed s, exit status $status"
   if [[ -n ${GOODFETCH_GATE_TIMING_FILE:-} ]]; then
     cg_after=$(gate_sample_cgroup_snapshot "$cg_dir")
     cg_json=$(gate_format_step_cgroup "$cg_before" "$cg_after")
-    printf 'step\t%s\t%s\t%s\t%s\t%s\t%s\n' "$step" "$elapsed" "$status" "$started" "$ended" "$cg_json" >>"$GOODFETCH_GATE_TIMING_FILE" || true
+    printf 'step\t%s\t%s\t%s\t%s\t%s\t%s\n' "$step" "$elapsed" "$status" "$timed_started" "$timed_ended" "$cg_json" >>"$GOODFETCH_GATE_TIMING_FILE" || true
   fi
   return "$status"
 }
@@ -255,7 +255,35 @@ listing=$(just _gate-steps "$form")
 order=$(output_value steps "$listing")
 read -ra steps <<<"$order"
 
-rm -rf target/skipped.txt target/red-steps target/t2-junit target/t2-logs target/smoke-junit target/non-junit-failure.txt target/junit target/nextest/*/junit.xml
+rm -rf target/skipped.txt target/red-steps target/t2-junit target/t2-logs target/smoke-junit target/non-junit-failure.txt target/junit target/nextest/*/junit.xml target/gate-evidence
+# Immutable per-invocation evidence tracking (`E1`, #4320): every test-producing
+# step and chunk invocation gets a fresh `target/gate-evidence/<seq>-<label>/`
+# folder and must leave a valid `manifest.json` before completing.
+evidence_seq=0
+current_evidence_dir=""
+step_evidence_dirs=()
+allocate_evidence_dir() {
+  local step=$1 chunk=${2:-} slug
+  evidence_seq=$((evidence_seq + 1))
+  slug=$step
+  [[ -z $chunk ]] || slug="${step}-${chunk}"
+  current_evidence_dir=$(printf 'target/gate-evidence/%03d-%s' "$evidence_seq" "$slug")
+  mkdir -p "$current_evidence_dir"
+}
+step_requires_evidence() {
+  case $1 in
+    quick | pre-merge | t2-suite | smoke-journeys) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+require_evidence_manifest() {
+  local step=$1 dir=$2
+  if ! just _gate-validate-evidence "$dir"; then
+    echo "error: test-producing step $step finished without a valid evidence manifest at $dir/manifest.json" >&2
+    return 1
+  fi
+  return 0
+}
 # The docs form runs its steps one after the other on the host, recording
 # nothing, with stage-level fail-fast between pre-filter and quick-and-lint.
 if [[ $form == docs ]]; then
@@ -450,11 +478,14 @@ record() {
     # the exercise audit passed), or after a circuit-breaker halt that left
     # completed green crates' JUnit files (never when `features-audit` failed).
     pre-merge | t2-suite)
-      local junit_file=target/nextest/ci/junit.xml
+      local junit_file=target/nextest/ci/junit.xml ev_dir=""
       [[ $1 != t2-suite ]] || junit_file=target/nextest/t2/junit.xml
       if [[ ${suite_audit_failed:-0} -eq 0 ]]; then
         if [[ ${pre_merge_chunked:-0} -eq 1 ]]; then
           if [[ $halted == --halted || ${suite_nextest_status:-0} -eq 100 ]]; then
+            for ev_dir in ${step_evidence_dirs[@]+"${step_evidence_dirs[@]}"}; do
+              [[ ! -f $ev_dir/manifest.json ]] || evidence+=(--evidence-dir "$ev_dir")
+            done
             for file in target/t2-junit/*.xml; do
               [[ ! -f $file ]] || evidence+=(--junit "$file")
             done
@@ -462,10 +493,17 @@ record() {
               evidence+=(--halted)
             fi
           fi
-        elif [[ $halted == --halted && ${suite_nextest_status:-0} -ne 0 && -f $junit_file ]]; then
-          evidence=(--junit "$junit_file" --halted)
+        elif [[ $halted == --halted && ${suite_nextest_status:-0} -ne 0 ]]; then
+          for ev_dir in ${step_evidence_dirs[@]+"${step_evidence_dirs[@]}"}; do
+            [[ ! -f $ev_dir/manifest.json ]] || evidence+=(--evidence-dir "$ev_dir")
+          done
+          [[ ! -f $junit_file ]] || evidence+=(--junit "$junit_file")
+          [[ ${#evidence[@]} -eq 0 ]] || evidence+=(--halted)
         elif [[ ${suite_nextest_status:-0} -eq 100 && $2 -eq 100 ]]; then
-          evidence=(--junit "$junit_file")
+          for ev_dir in ${step_evidence_dirs[@]+"${step_evidence_dirs[@]}"}; do
+            [[ ! -f $ev_dir/manifest.json ]] || evidence+=(--evidence-dir "$ev_dir")
+          done
+          [[ ! -f $junit_file ]] || evidence+=(--junit "$junit_file")
         fi
       fi
       ;;
@@ -483,7 +521,7 @@ record() {
 # to continue or 1 when tripped (setting `breaker_tripped` and `halted_reason`).
 breaker_tripped=""
 check_t2_circuit_breaker() {
-  local step=$1 status=$2 log_file=${3:-} min_free_gb on free_gb file breaker_args=() has_chunks=0
+  local step=$1 status=$2 log_file=${3:-} min_free_gb on free_gb file ev_dir breaker_args=() has_chunks=0 has_ev=0
   [[ $fail_fast != 0 ]] || return 0
   min_free_gb=${GOODFETCH_GATE_MIN_FREE_GB:-$GATE_DEFAULT_MIN_FREE_GB}
   on=$(gate_existing_path target)
@@ -492,21 +530,29 @@ check_t2_circuit_breaker() {
   if [[ -n $log_file && -f $log_file ]]; then
     breaker_args+=(--log "$log_file")
   fi
+  for ev_dir in ${step_evidence_dirs[@]+"${step_evidence_dirs[@]}"}; do
+    if [[ -f $ev_dir/manifest.json ]]; then
+      breaker_args+=(--evidence-dir "$ev_dir")
+      has_ev=1
+    fi
+  done
   for file in target/t2-junit/*.xml; do
     if [[ -f $file ]]; then
       breaker_args+=(--junit "$file")
       has_chunks=1
     fi
   done
-  if [[ $has_chunks -eq 0 && -f target/nextest/ci/junit.xml ]]; then
+  if [[ $has_chunks -eq 0 && $has_ev -eq 0 && -f target/nextest/ci/junit.xml ]]; then
     breaker_args+=(--junit target/nextest/ci/junit.xml)
   fi
-  if [[ $has_chunks -eq 0 && -f target/nextest/t2/junit.xml ]]; then
+  if [[ $has_chunks -eq 0 && $has_ev -eq 0 && -f target/nextest/t2/junit.xml ]]; then
     breaker_args+=(--junit target/nextest/t2/junit.xml)
   fi
-  for file in target/junit/*.xml; do
-    [[ ! -f $file ]] || breaker_args+=(--junit "$file")
-  done
+  if [[ $has_ev -eq 0 ]]; then
+    for file in target/junit/*.xml; do
+      [[ ! -f $file ]] || breaker_args+=(--junit "$file")
+    done
+  fi
   if ! just _gate-circuit-breaker "${breaker_args[@]}"; then
     breaker_tripped="circuit breaker tripped after $step"
     halted_reason="circuit breaker tripped in stage t2-integration after $step"
@@ -518,8 +564,8 @@ check_t2_circuit_breaker() {
 # mode (`D2`, spec #4187 / #4212): returns 0 when every failure is accounted
 # for (or `--observe-t2` is active), and emits `note[ratchet-cleanup]`
 # reminders whenever a listed failure now passes. Strictly isolates JUnit
-# inputs per step (or explicit chunk path `$3`) so stale JUnit from an earlier
-# step or chunk can never mask a failure in another.
+# inputs per step (or explicit chunk/evidence path `$3`) so stale JUnit from an
+# earlier step or chunk can never mask a failure in another.
 evaluate_t2_ratchet() {
   local step=$1 status=$2 explicit_junit=${3:-} file has_junit=0 ratchet_args=()
   [[ $form == t2 ]] || return "$status"
@@ -531,7 +577,16 @@ evaluate_t2_ratchet() {
     ratchet_args+=(--non-test-failure)
   fi
   if [[ -n $explicit_junit ]]; then
-    if [[ -f $explicit_junit || -d $explicit_junit ]]; then
+    if [[ -d $explicit_junit && -f $explicit_junit/manifest.json ]]; then
+      ratchet_args+=(--evidence-dir "$explicit_junit")
+      has_junit=1
+      # Include legacy step JUnit fallback when a fixture manifest lists no XMLs.
+      if [[ $step == smoke-journeys ]]; then
+        for file in target/smoke-junit/*.xml; do
+          [[ ! -f $file ]] || ratchet_args+=(--junit "$file")
+        done
+      fi
+    elif [[ -f $explicit_junit || -d $explicit_junit ]]; then
       ratchet_args+=(--junit "$explicit_junit")
       has_junit=1
     fi
@@ -603,7 +658,7 @@ started=""
 # folder or a copy that cannot be made only warns: it changes no verdict.
 keep_results() {
   local kept=target/red-steps/$1 results
-  for results in target/nextest target/junit target/smoke-junit; do
+  for results in target/nextest target/junit target/smoke-junit target/gate-evidence; do
     [[ -e $results ]] || continue
     if ! { mkdir -p "$kept" && cp -R "$results" "$kept/"; }; then
       echo "warning: $results, as the red step $1 left it, was not kept in $kept" >&2
@@ -614,28 +669,41 @@ keep_results() {
 # its result files and notes the step. A result that cannot be recorded ends
 # the gate.
 gated() {
-  local step=$1 status=0 log_file=""
+  local step=$1 status=0 log_file="" ev_dir="" manifest_missing=0 cmd_env=()
   shift
   mark_test_step "$step"
   clear_evidence "$step"
+  step_evidence_dirs=()
+  if step_requires_evidence "$step"; then
+    allocate_evidence_dir "$step"
+    ev_dir=$current_evidence_dir
+    step_evidence_dirs=("$ev_dir")
+    cmd_env=(env "GOODFETCH_EVIDENCE_DIR=$ev_dir" "GOODFETCH_EVIDENCE_STEP=$step")
+  fi
   started=$(date +%s)
   if [[ ${current_stage:-} == t2-integration && $fail_fast != 0 ]]; then
     log_file="target/t2-logs/${step}.log"
     if [[ $form == t2 && $step == smoke-journeys ]]; then
-      timed "$step" run_logged "$log_file" env GOODFETCH_TEST_KEEP_GOING=1 "$@" || status=$?
+      timed "$step" run_logged "$log_file" ${cmd_env[@]+"${cmd_env[@]}"} env GOODFETCH_TEST_KEEP_GOING=1 "$@" || status=$?
     else
-      timed "$step" run_logged "$log_file" "$@" || status=$?
+      timed "$step" run_logged "$log_file" ${cmd_env[@]+"${cmd_env[@]}"} "$@" || status=$?
     fi
   else
     if [[ $form == t2 && $step == smoke-journeys ]]; then
-      timed "$step" env GOODFETCH_TEST_KEEP_GOING=1 "$@" || status=$?
+      timed "$step" ${cmd_env[@]+"${cmd_env[@]}"} env GOODFETCH_TEST_KEEP_GOING=1 "$@" || status=$?
     else
-      timed "$step" "$@" || status=$?
+      timed "$step" ${cmd_env[@]+"${cmd_env[@]}"} "$@" || status=$?
     fi
   fi
-  if [[ $form == t2 && ${current_stage:-} == t2-integration ]]; then
+  if [[ -n $ev_dir ]]; then
+    if ! require_evidence_manifest "$step" "$ev_dir"; then
+      manifest_missing=1
+      [[ $status -ne 0 ]] || status=1
+    fi
+  fi
+  if [[ $form == t2 && ${current_stage:-} == t2-integration && $manifest_missing -eq 0 ]]; then
     if [[ $step == smoke-journeys ]]; then
-      if evaluate_t2_ratchet "$step" "$status"; then
+      if evaluate_t2_ratchet "$step" "$status" "$ev_dir"; then
         status=0
       fi
     elif [[ $status -ne 0 && ${GOODFETCH_OBSERVE_T2:-0} == 1 ]]; then
@@ -658,6 +726,7 @@ gated() {
 # test-gate audit's option 4b).
 suite=()
 suite_step=pre-merge
+suite_evidence_dir=""
 suite_nextest_status=0
 suite_audit_failed=0
 pre_merge_chunked=0
@@ -667,9 +736,9 @@ suite_and_audit() {
   suite_nextest_status=0
   suite_audit_failed=0
   if [[ $suite_step == t2-suite ]]; then
-    GOODFETCH_TEST_KEEP_GOING=1 just "${suite[@]}" || status=$?
+    GOODFETCH_EVIDENCE_DIR="$suite_evidence_dir" GOODFETCH_EVIDENCE_STEP="$suite_step" GOODFETCH_TEST_KEEP_GOING=1 just "${suite[@]}" || status=$?
   else
-    just "${suite[@]}" || status=$?
+    GOODFETCH_EVIDENCE_DIR="$suite_evidence_dir" GOODFETCH_EVIDENCE_STEP="$suite_step" just "${suite[@]}" || status=$?
   fi
   suite_nextest_status=$status
   [[ $suite_step == pre-merge ]] || return "$status"
@@ -682,12 +751,15 @@ suite_and_audit() {
   return "$status"
 }
 pre_merge_suite() {
-  local step_name=$1 status=0 halted="" log_file=""
+  local step_name=$1 status=0 halted="" log_file="" manifest_missing=0
   shift
   suite_step=$step_name
   log_file="target/t2-logs/${step_name}.log"
   mark_test_step "$step_name"
   clear_evidence "$step_name"
+  allocate_evidence_dir "$step_name"
+  suite_evidence_dir=$current_evidence_dir
+  step_evidence_dirs=("$suite_evidence_dir")
   pre_merge_chunked=0
   suite=("$@")
   if [[ $fail_fast != 0 ]]; then
@@ -695,8 +767,12 @@ pre_merge_suite() {
   else
     timed "$step_name" suite_and_audit || status=$?
   fi
-  if [[ $step_name == t2-suite ]]; then
-    if evaluate_t2_ratchet "$step_name" "$status"; then
+  if ! require_evidence_manifest "$step_name" "$suite_evidence_dir"; then
+    manifest_missing=1
+    [[ $status -ne 0 ]] || status=1
+  fi
+  if [[ $step_name == t2-suite && $manifest_missing -eq 0 ]]; then
+    if evaluate_t2_ratchet "$step_name" "$status" "$suite_evidence_dir"; then
       status=0
     fi
   fi
@@ -722,11 +798,12 @@ pre_merge_suite_chunked() {
     suite_name=t2
     junit_file=target/nextest/t2/junit.xml
   fi
-  local rust_crates=("$@") idx=0 chunk_num=0 overall=0 chunk_status halted="" non_rust_status=0 chunk_log=""
+  local rust_crates=("$@") idx=0 chunk_num=0 overall=0 chunk_status halted="" non_rust_status=0 chunk_log="" chunk_ev_dir="" chunk_manifest_missing=0 non_rust_ev_dir="" non_rust_manifest_missing=0
   mark_test_step "$step_name"
   pre_merge_chunked=1
   suite_nextest_status=0
   suite_audit_failed=0
+  step_evidence_dirs=()
   rm -rf target/t2-junit target/non-junit-failure.txt
   mkdir -p target/t2-junit
   for ((idx = 0; idx < ${#rust_crates[@]}; idx += chunk_size)); do
@@ -734,18 +811,30 @@ pre_merge_suite_chunked() {
     local chunk=("${rust_crates[@]:idx:chunk_size}")
     chunk_num=$((chunk_num + 1))
     chunk_status=0
+    chunk_manifest_missing=0
     chunk_log="target/t2-logs/${step_name}-chunk-${chunk_num}.log"
+    allocate_evidence_dir "$step_name" "chunk-${chunk_num}"
+    chunk_ev_dir=$current_evidence_dir
+    step_evidence_dirs+=("$chunk_ev_dir")
     rm -f "$junit_file" target/non-junit-failure.txt
     if [[ $step_name == t2-suite ]]; then
-      timed "$step_name" run_logged "$chunk_log" env GOODFETCH_TEST_KEEP_GOING=1 just test "$suite_name" "${chunk[@]}" || chunk_status=$?
+      timed "$step_name" run_logged "$chunk_log" env GOODFETCH_EVIDENCE_DIR="$chunk_ev_dir" GOODFETCH_EVIDENCE_STEP="$step_name" GOODFETCH_EVIDENCE_CHUNK="chunk-${chunk_num}" GOODFETCH_TEST_KEEP_GOING=1 just test "$suite_name" "${chunk[@]}" || chunk_status=$?
     else
-      timed "$step_name" run_logged "$chunk_log" just test "$suite_name" "${chunk[@]}" || chunk_status=$?
+      timed "$step_name" run_logged "$chunk_log" env GOODFETCH_EVIDENCE_DIR="$chunk_ev_dir" GOODFETCH_EVIDENCE_STEP="$step_name" GOODFETCH_EVIDENCE_CHUNK="chunk-${chunk_num}" just test "$suite_name" "${chunk[@]}" || chunk_status=$?
     fi
     if [[ -f $junit_file ]]; then
       cp "$junit_file" "target/t2-junit/chunk-${chunk_num}.xml"
     fi
-    if [[ $step_name == t2-suite ]]; then
-      if evaluate_t2_ratchet "$step_name" "$chunk_status" "target/t2-junit/chunk-${chunk_num}.xml"; then
+    if ! require_evidence_manifest "$step_name" "$chunk_ev_dir"; then
+      chunk_manifest_missing=1
+      [[ $chunk_status -ne 0 ]] || chunk_status=1
+    fi
+    if [[ $step_name == t2-suite && $chunk_manifest_missing -eq 0 ]]; then
+      if [[ -f $chunk_ev_dir/nextest.xml ]]; then
+        if evaluate_t2_ratchet "$step_name" "$chunk_status" "$chunk_ev_dir"; then
+          chunk_status=0
+        fi
+      elif evaluate_t2_ratchet "$step_name" "$chunk_status" "target/t2-junit/chunk-${chunk_num}.xml"; then
         chunk_status=0
       fi
     fi
@@ -763,14 +852,28 @@ pre_merge_suite_chunked() {
   done
   if [[ -z $halted ]]; then
     local non_rust_log="target/t2-logs/${step_name}-non-rust.log"
+    allocate_evidence_dir "$step_name" "non-rust"
+    non_rust_ev_dir=$current_evidence_dir
+    step_evidence_dirs+=("$non_rust_ev_dir")
+    non_rust_manifest_missing=0
     rm -rf target/junit/*.xml target/non-junit-failure.txt
     if [[ $step_name == t2-suite ]]; then
-      timed "$step_name" run_logged "$non_rust_log" env GOODFETCH_TEST_KEEP_GOING=1 just test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
-      if evaluate_t2_ratchet "$step_name" "$non_rust_status" "target/junit"; then
-        non_rust_status=0
+      timed "$step_name" run_logged "$non_rust_log" env GOODFETCH_EVIDENCE_DIR="$non_rust_ev_dir" GOODFETCH_EVIDENCE_STEP="$step_name" GOODFETCH_EVIDENCE_CHUNK="non-rust" GOODFETCH_TEST_KEEP_GOING=1 just test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
+      if ! require_evidence_manifest "$step_name" "$non_rust_ev_dir"; then
+        non_rust_manifest_missing=1
+        [[ $non_rust_status -ne 0 ]] || non_rust_status=1
+      fi
+      if [[ $non_rust_manifest_missing -eq 0 ]]; then
+        if evaluate_t2_ratchet "$step_name" "$non_rust_status" "$non_rust_ev_dir"; then
+          non_rust_status=0
+        fi
       fi
     else
-      timed "$step_name" run_logged "$non_rust_log" just test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
+      timed "$step_name" run_logged "$non_rust_log" env GOODFETCH_EVIDENCE_DIR="$non_rust_ev_dir" GOODFETCH_EVIDENCE_STEP="$step_name" GOODFETCH_EVIDENCE_CHUNK="non-rust" just test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
+      if ! require_evidence_manifest "$step_name" "$non_rust_ev_dir"; then
+        non_rust_manifest_missing=1
+        [[ $non_rust_status -ne 0 ]] || non_rust_status=1
+      fi
     fi
     if [[ $non_rust_status -ne 0 ]]; then
       [[ $overall -ne 0 ]] || overall=$non_rust_status

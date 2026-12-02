@@ -46,6 +46,9 @@ pub(crate) struct Arguments {
     /// (`attribution`). Without it every member of a failed step is red.
     #[arg(long)]
     junit: Vec<PathBuf>,
+    /// Immutable per-invocation evidence directories containing `manifest.json` (`E1`).
+    #[arg(long = "evidence-dir")]
+    evidence_dirs: Vec<PathBuf>,
     /// The stress run's selection, its `<count>\t<runner>\t<test ID>`
     /// lines: a crate passed in full when each of its selected nextest
     /// tests passed its count of times in the `--junit` files.
@@ -79,6 +82,7 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
         step,
         status,
         junit,
+        evidence_dirs,
         selection,
         red_commands,
         started,
@@ -88,10 +92,23 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
     let Some(step) = Step::from_name(&step) else {
         bail!("no gate step is named {step}");
     };
+    let mut resolved_junit: Vec<PathBuf> =
+        junit.iter().map(|path| environment.path(path)).collect();
+    for dir in &evidence_dirs {
+        let resolved_dir = environment.path(dir);
+        if let Ok(manifest) = crate::junit::manifest::read_manifest(&resolved_dir) {
+            resolved_junit.extend(crate::junit::manifest::resolved_junit_paths(
+                &resolved_dir,
+                &manifest,
+            )?);
+        }
+    }
+    resolved_junit.sort();
+    resolved_junit.dedup();
     // The step's crates are read only for a result they can change.
     let evidence = if status == Status::Fail
         && step.per_member()
-        && (!junit.is_empty() || selection.is_some())
+        && (!resolved_junit.is_empty() || selection.is_some())
     {
         let members = WorkspaceMembers::read(&environment.cargo, root)?;
         let crates = members
@@ -107,7 +124,7 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
             BTreeSet::new()
         };
         Some(Evidence {
-            junit: junit.iter().map(|path| environment.path(path)).collect(),
+            junit: resolved_junit,
             stress: selection
                 .zip(red_commands)
                 .map(|(selection, red_commands)| StressEvidence {

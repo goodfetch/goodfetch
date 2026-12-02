@@ -21,7 +21,8 @@ use rstest::rstest;
 use crate::workspace::{Workspace, write_executable};
 
 /// The recipe's helper scripts, copied from the repository.
-const SCRIPTS: [&str; 5] = [
+const SCRIPTS: [&str; 6] = [
+    "ci/evidence-manifest.sh",
     "ci/order-seed.sh",
     "ci/order-arguments.sh",
     "ci/nextest-skips.sh",
@@ -483,5 +484,46 @@ fn direct_nextest_exit_one_still_records_nextest_crash() {
         Some("nextest-crash:1"),
         "direct `cargo nextest run` exiting 1 must still be treated as a crash:\n{}",
         run.output
+    );
+}
+
+#[test]
+fn test_recipe_writes_immutable_evidence_manifest_when_evidence_dir_is_set() {
+    let ev_dir = tempfile::tempdir().unwrap();
+    let ev_path = ev_dir.path().join("001-t2-suite-chunk-1");
+    let junit = r#"<testsuites><testsuite name="sample::it"><testcase name="ok"/></testsuite></testsuites>"#;
+    let run = test_recipe_with(
+        "t2",
+        &["sample"],
+        &[
+            ("GOODFETCH_EVIDENCE_DIR", ev_path.to_str().unwrap()),
+            ("GOODFETCH_EVIDENCE_STEP", "t2-suite"),
+            ("GOODFETCH_EVIDENCE_CHUNK", "chunk-1"),
+            ("GOODFETCH_TEST_STANDIN_EXIT", "0"),
+            (
+                "GOODFETCH_TEST_STANDIN_JUNIT_PATH",
+                "target/nextest/t2/junit.xml",
+            ),
+            ("GOODFETCH_TEST_STANDIN_JUNIT_BODY", junit),
+            ("GOODFETCH_TEST_STANDIN_DOCTEST_PASS", "1"),
+        ],
+    );
+    assert_eq!(run.code, Some(0), "{}", run.output);
+    let manifest_raw = std::fs::read_to_string(ev_path.join("manifest.json"))
+        .expect("just test must write manifest.json into GOODFETCH_EVIDENCE_DIR");
+    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
+    assert_eq!(manifest["schema_version"], 1);
+    assert_eq!(manifest["step"], "t2-suite");
+    assert_eq!(manifest["chunk"], "chunk-1");
+    assert_eq!(manifest["exit_status"], 0);
+    assert!(ev_path.join("nextest.xml").is_file());
+    assert!(
+        manifest["runners"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["runner"] == "nextest"
+                && r["junit_paths"] == serde_json::json!(["nextest.xml"])),
+        "{manifest}"
     );
 }

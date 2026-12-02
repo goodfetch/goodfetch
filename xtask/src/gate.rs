@@ -227,6 +227,9 @@ pub(crate) enum Command {
         /// JUnit XML files or directories containing `.xml` files.
         #[arg(long = "junit")]
         junit: Vec<std::path::PathBuf>,
+        /// Immutable per-invocation evidence directory containing `manifest.json` (`E1`).
+        #[arg(long = "evidence-dir")]
+        evidence_dirs: Vec<std::path::PathBuf>,
         /// Observation-window ramp toggle (3-5 merges): report new failures
         /// without blocking the merge.
         #[arg(long)]
@@ -241,6 +244,13 @@ pub(crate) enum Command {
         /// unless `--observe-t2` is set.
         #[arg(long)]
         non_test_failure: bool,
+    },
+    /// Validates that a test-producing invocation's immutable evidence folder
+    /// contains a valid structured `manifest.json` (`E1`, #4320).
+    ValidateEvidence {
+        /// Path to the invocation's immutable evidence directory.
+        #[arg(long)]
+        dir: std::path::PathBuf,
     },
     /// Event-driven `T3` full-workspace safety net debt tracking and host
     /// preflight checks (`D1`, spec `#4188` / `#4213`).
@@ -412,23 +422,58 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         }
         Command::EvaluateRatchet {
             junit,
+            evidence_dirs,
             observe_t2,
             exit_status,
             non_test_failure,
         } => {
-            let paths: Vec<std::path::PathBuf> =
-                junit.iter().map(|path| environment.path(path)).collect();
-            return verdict::evaluate_ratchet(
-                root,
-                &paths,
+            return run_evaluate_ratchet(
+                environment,
+                &junit,
+                &evidence_dirs,
                 observe_t2,
                 exit_status,
                 non_test_failure,
             );
         }
+        Command::ValidateEvidence { dir } => {
+            let resolved_dir = environment.path(&dir);
+            crate::junit::manifest::validate_dir(&resolved_dir)?;
+        }
         Command::T3 { command } => return t3::run(command, environment),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn run_evaluate_ratchet(
+    environment: &Environment,
+    junit: &[std::path::PathBuf],
+    evidence_dirs: &[std::path::PathBuf],
+    observe_t2: bool,
+    exit_status: i32,
+    non_test_failure: bool,
+) -> Result<ExitCode> {
+    let mut paths: Vec<std::path::PathBuf> =
+        junit.iter().map(|path| environment.path(path)).collect();
+    let mut has_non_test_failure = non_test_failure;
+    for dir in evidence_dirs {
+        let resolved_dir = environment.path(dir);
+        let manifest = crate::junit::manifest::read_manifest(&resolved_dir)?;
+        if !manifest.non_test_failures.is_empty() {
+            has_non_test_failure = true;
+        }
+        paths.extend(crate::junit::manifest::resolved_junit_paths(
+            &resolved_dir,
+            &manifest,
+        )?);
+    }
+    verdict::evaluate_ratchet(
+        environment.root.as_path(),
+        &paths,
+        observe_t2,
+        exit_status,
+        has_non_test_failure,
+    )
 }
 
 /// Collects `.xml` files from explicit file or directory paths (recursively),

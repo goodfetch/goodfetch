@@ -389,6 +389,19 @@ fn next_local_run_id(now: &Timestamp) -> u64 {
 
 fn collect_local_junit_files(root: &Path, explicit: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut seen = BTreeSet::new();
+    if explicit.is_empty() {
+        let manifests = crate::junit::manifest::collect_evidence_manifests(root)?;
+        if !manifests.is_empty() {
+            for (dir, manifest) in manifests {
+                for junit in crate::junit::manifest::resolved_junit_paths(&dir, &manifest)? {
+                    if is_xml(&junit) {
+                        seen.insert(junit);
+                    }
+                }
+            }
+            return Ok(seen.into_iter().collect());
+        }
+    }
     let candidates: Vec<PathBuf> = if explicit.is_empty() {
         let t2_junit_dir = root.join("target/t2-junit");
         let has_chunk_xmls = t2_junit_dir.is_dir()
@@ -542,6 +555,45 @@ mod tests {
                 "target/junit/vitest.xml",
                 "target/nextest/t2/junit.xml",
                 "target/smoke-junit/nextest.xml",
+            ]
+        );
+    }
+
+    #[test]
+    fn collect_local_junit_prefers_immutable_evidence_manifests_across_all_runners() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let non_rust = root.join("target/gate-evidence/001-t2-suite-non-rust");
+        let smoke = root.join("target/gate-evidence/002-smoke-journeys");
+        std::fs::create_dir_all(&non_rust).unwrap();
+        std::fs::create_dir_all(&smoke).unwrap();
+        for name in ["vitest.xml", "playwright.xml", "pytest.xml"] {
+            std::fs::write(non_rust.join(name), "<testsuites/>").unwrap();
+        }
+        std::fs::write(
+            non_rust.join("manifest.json"),
+            r#"{"schema_version":1,"invocation_id":"001-t2-suite-non-rust","step":"t2-suite","chunk":"non-rust","exit_status":0,"runners":[{"runner":"vitest","exit_status":0,"junit_paths":["vitest.xml"]},{"runner":"playwright","exit_status":0,"junit_paths":["playwright.xml"]},{"runner":"pytest","exit_status":0,"junit_paths":["pytest.xml"]}],"non_test_failures":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(smoke.join("nextest.xml"), "<testsuites/>").unwrap();
+        std::fs::write(
+            smoke.join("manifest.json"),
+            r#"{"schema_version":1,"invocation_id":"002-smoke-journeys","step":"smoke-journeys","exit_status":0,"runners":[{"runner":"nextest","exit_status":0,"junit_paths":["nextest.xml"]}],"non_test_failures":[]}"#,
+        )
+        .unwrap();
+
+        let files = collect_local_junit_files(root, &[]).unwrap();
+        let rels: Vec<String> = files
+            .iter()
+            .map(|p| p.strip_prefix(root).unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            rels,
+            vec![
+                "target/gate-evidence/001-t2-suite-non-rust/playwright.xml",
+                "target/gate-evidence/001-t2-suite-non-rust/pytest.xml",
+                "target/gate-evidence/001-t2-suite-non-rust/vitest.xml",
+                "target/gate-evidence/002-smoke-journeys/nextest.xml",
             ]
         );
     }

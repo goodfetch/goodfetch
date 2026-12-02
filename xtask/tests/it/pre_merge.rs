@@ -225,6 +225,48 @@ fn stand_in_just(workspace: &Workspace) -> PathBuf {
     std::fs::create_dir_all(&folder).unwrap();
     let script = format!(
         r#"#!/bin/sh
+call_args="$*"
+write_standin_manifest() {{
+  case "$1" in
+    _gate-*) return 0 ;;
+  esac
+  [ -n "${{GOODFETCH_EVIDENCE_DIR:-}}" ] || return 0
+  if [ -f "{omit_manifest}" ] && grep -qxF -- "$call_args" "{omit_manifest}"; then
+    return 0
+  fi
+  rc=${{2:-0}}
+  mkdir -p "$GOODFETCH_EVIDENCE_DIR"
+  inv=$(basename "$GOODFETCH_EVIDENCE_DIR")
+  step="${{GOODFETCH_EVIDENCE_STEP:-step}}"
+  runners=""
+  add_xml() {{
+    if [ -f "$2" ]; then
+      cp "$2" "$GOODFETCH_EVIDENCE_DIR/$1.xml"
+      [ -z "$runners" ] || runners="$runners,"
+      runners="$runners{{\"runner\":\"$1\",\"exit_status\":$rc,\"junit_paths\":[\"$1.xml\"]}}"
+    fi
+  }}
+  add_xml nextest target/nextest/t2/junit.xml
+  add_xml nextest target/nextest/ci/junit.xml
+  add_xml nextest target/nextest/quick/junit.xml
+  add_xml vitest target/junit/vitest.xml
+  add_xml playwright target/junit/playwright.xml
+  add_xml pytest target/junit/pytest.xml
+  if [ "$step" = smoke-journeys ]; then
+    for sxml in target/smoke-junit/*.xml; do
+      [ -f "$sxml" ] || continue
+      base=$(basename "$sxml")
+      rname=${{base%.xml}}
+      cp "$sxml" "$GOODFETCH_EVIDENCE_DIR/$base"
+      [ -z "$runners" ] || runners="$runners,"
+      runners="$runners{{\"runner\":\"$rname\",\"exit_status\":$rc,\"junit_paths\":[\"$base\"]}}"
+    done
+  fi
+  printf '{{"schema_version":1,"invocation_id":"%s","step":"%s","exit_status":%s,"runners":[%s],"non_test_failures":[]}}\n' \
+    "$inv" "$step" "$rc" "$runners" >"$GOODFETCH_EVIDENCE_DIR/manifest.json"
+}}
+first_arg="$1"
+trap 'ec=$?; write_standin_manifest "$first_arg" "$ec"' EXIT
 echo "$*" >>"{calls}"
 echo "$*|${{DBUS_SESSION_BUS_ADDRESS:-}}|${{GOODFETCH_OS_SERVICES:-}}|${{GOODFETCH_TEST_DNS_NAMESPACE:-}}" >>"{variables}"
 echo "$*|${{NEXTEST_TEST_THREADS-unset}}|${{CARGO_BUILD_JOBS-unset}}" >>"{caps}"
@@ -238,6 +280,10 @@ if [ "$1" = _gate-steps ]; then
 fi
 if [ "$1" = _gate-circuit-breaker ]; then shift; exec "{xtask}" gate circuit-breaker "$@"; fi
 if [ "$1" = _gate-evaluate-ratchet ]; then shift; exec "{xtask}" gate evaluate-ratchet "$@"; fi
+if [ "$1" = _gate-validate-evidence ]; then shift; exec "{xtask}" gate validate-evidence --dir "$1"; fi
+if [ "$1" = _gate-ingest-results ] && [ -f "{real_ingest}" ]; then
+  exec "{xtask}" results ingest --local --store "$(cat "{real_ingest}")" --form "$2" --status "$3"
+fi
 if [ "$1" = _gate-plan ]; then
   if [ -f "{plan}" ]; then cat "{plan}"; else cat "{default_plan}"; fi
 fi
@@ -290,6 +336,8 @@ fi
         plan = folder.join("plan").display(),
         default_plan = folder.join("default-plan").display(),
         xtask = env!("CARGO_BIN_EXE_xtask"),
+        omit_manifest = folder.join("omit-manifest").display(),
+        real_ingest = folder.join("real-ingest").display(),
         failing = folder.join("failing").display(),
         statuses = folder.join("statuses").display(),
         leaving = folder.join("leaving").display(),
@@ -393,6 +441,7 @@ fn pre_merge_with_env(
             !call.starts_with("_gate-steps ")
                 && !call.starts_with("_gate-circuit-breaker ")
                 && !call.starts_with("_gate-evaluate-ratchet ")
+                && !call.starts_with("_gate-validate-evidence ")
                 && !call.starts_with("_gate-ingest-results ")
         })
         .partition(is_gate);
@@ -1652,7 +1701,7 @@ fn a_failed_stress_run_is_recorded_with_when_it_began() {
     "",
     Some(100),
     true,
-    "pre-merge fail --junit target/nextest/ci/junit.xml"
+    "pre-merge fail --evidence-dir target/gate-evidence/001-pre-merge"
 )]
 #[case::the_audit_fails("features-audit=1\n", Some(1), true, "pre-merge fail")]
 #[case::another_failure("_suite pre-merge all=3\n", Some(3), false, "pre-merge fail")]
@@ -2992,4 +3041,133 @@ fn step_boundary_cgroup_v2_sampling_emits_structured_counters_and_degrades_to_nu
         "expected 7th null column: {absent_dco}"
     );
     assert_eq!(absent_cols[6], "null");
+}
+
+#[test]
+fn missing_evidence_manifest_fails_test_producing_step_red() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+    std::fs::write(stand_in.join("plan"), no_earlier_run(&workspace, "planned")).unwrap();
+    std::fs::write(
+        stand_in.join("omit-manifest"),
+        "journeys --smoke --junit target/smoke-junit\n",
+    )
+    .unwrap();
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
+    );
+
+    assert_ne!(
+        run.code,
+        Some(0),
+        "test-producing step without manifest.json must fail red:\nstdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr
+            .contains("finished without a valid evidence manifest"),
+        "expected missing-manifest error:\n{}",
+        run.stderr
+    );
+    assert!(
+        run.gate
+            .contains(&"_gate-record merge planned smoke-journeys fail".to_owned()),
+        "expected smoke-journeys recorded fail: {:?}",
+        run.gate
+    );
+}
+
+#[test]
+fn immutable_evidence_folders_preserve_non_rust_junit_across_smoke_journeys_for_local_ingest() {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.git(&["init", "--quiet"]);
+    workspace.write("README.md", b"# fixture\n");
+    workspace.git(&["add", "--all"]);
+    workspace.git(&["commit", "--quiet", "--no-verify", "-m", "fixture"]);
+
+    let stand_in = stand_in_just(&workspace);
+    let store_dir = workspace.path().join("local-results-store");
+    std::fs::write(
+        stand_in.join("real-ingest"),
+        format!("{}\n", store_dir.display()),
+    )
+    .unwrap();
+    let part_plan = plan(
+        &workspace,
+        "earlier",
+        "planned",
+        "crate-a crate-b",
+        "-",
+        &[("t2-suite", "part", "crate-a crate-b", "members to rerun")],
+    );
+    std::fs::write(stand_in.join("plan"), part_plan).unwrap();
+
+    // Hook stand-in just so chunk-1 writes nextest XML, non-rust writes Vitest +
+    // Playwright + pytest XMLs, and smoke-journeys wipes `target/junit/*.xml`
+    // (reproducing the historical bug!) while writing its own smoke nextest XML.
+    let just_path = stand_in.join("just");
+    let orig = std::fs::read_to_string(&just_path).unwrap();
+    let hook = r#"
+if [ "$1" = test ] && [ "$2" = t2 ] && [ "$3" = crate-a ]; then
+  mkdir -p target/nextest/t2
+  printf '<testsuites><testsuite name="crate-a::it"><testcase name="rust_ok" time="0.1"/></testsuite></testsuites>\n' >target/nextest/t2/junit.xml
+elif [ "$1" = test ] && [ "$2" = t2 ] && [ "$4" = --non-rust-only ]; then
+  mkdir -p target/junit
+  printf '<testsuites><testsuite name="sdks/ts"><testcase classname="a.test.ts" name="vitest_ok" time="0.1"/></testsuite></testsuites>\n' >target/junit/vitest.xml
+  printf '<testsuites><testsuite name="docs/e2e"><testcase classname="docs.spec.ts" name="pw_ok" time="0.2"/></testsuite></testsuites>\n' >target/junit/playwright.xml
+  printf '<testsuites><testsuite name="pytest"><testcase classname="tests.test_py" name="pytest_ok" time="0.1"/></testsuite></testsuites>\n' >target/junit/pytest.xml
+elif [ "$1" = journeys ]; then
+  rm -f target/junit/*.xml
+  mkdir -p target/smoke-junit
+  printf '<testsuites><testsuite name="journeys::smoke"><testcase name="smoke_ok" time="0.1"/></testsuite></testsuites>\n' >target/smoke-junit/nextest.xml
+fi
+"#;
+    let patched = orig.replacen("#!/bin/sh\n", &format!("#!/bin/sh\n{hook}\n"), 1);
+    std::fs::write(&just_path, patched).unwrap();
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_T2_CHUNK_SIZE", "1"),
+        ],
+    );
+    assert_eq!(
+        run.code,
+        Some(0),
+        "stdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+
+    // Every invocation has its own distinct immutable evidence folder + manifest.
+    let ev_dirs: Vec<PathBuf> = std::fs::read_dir(workspace.path().join("target/gate-evidence"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|p| p.join("manifest.json").is_file())
+        .collect();
+    assert!(
+        ev_dirs.len() >= 4,
+        "expected distinct evidence dirs for chunks + non-rust + smoke: {ev_dirs:?}"
+    );
+
+    let index_text = std::fs::read_to_string(store_dir.join("index.jsonl"))
+        .expect("local results index.jsonl must exist");
+    for expected in ["rust_ok", "vitest_ok", "pw_ok", "pytest_ok", "smoke_ok"] {
+        assert!(
+            index_text.contains(expected),
+            "expected `{expected}` persisted in local results index:\n{index_text}"
+        );
+    }
 }

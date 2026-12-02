@@ -834,7 +834,7 @@ keep_failed_gate() {
   kept="$failures/$(date -u +%Y%m%dT%H%M%SZ)-pr$number-${head:0:12}"
   mkdir -p "$kept"
   cp "$run.log" "$kept/gate.log"
-  for entry in nextest junit skipped.txt stress-selection.tsv red-steps steps; do
+  for entry in nextest junit skipped.txt stress-selection.tsv red-steps steps gate-evidence; do
     [[ ! -e $worktree/target/$entry ]] || cp -R "$worktree/target/$entry" "$kept/"
   done
   find "$failures" -mindepth 1 -maxdepth 1 -type d -mtime +30 -exec rm -rf {} +

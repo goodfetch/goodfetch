@@ -200,6 +200,8 @@ fn stand_in_just_script(folder: &Path, calls: &Path, head: &str) -> String {
            [ -z \"$alone\" ] || rmdir \"{running}\"\n\
            if [ -f \"{failing}\" ]; then\n\
              mkdir -p target/red-steps/quick/nextest/quick && echo '<testsuites/>' >target/red-steps/quick/nextest/quick/junit.xml\n\
+             mkdir -p target/gate-evidence/001-quick && echo '<testsuites/>' >target/gate-evidence/001-quick/nextest.xml\n\
+             printf '{{\"schema_version\":1,\"invocation_id\":\"001-quick\",\"step\":\"quick\",\"exit_status\":3,\"runners\":[{{\"runner\":\"nextest\",\"exit_status\":3,\"junit_paths\":[\"nextest.xml\"]}}],\"non_test_failures\":[]}}\\n' >target/gate-evidence/001-quick/manifest.json\n\
              mkdir -p target/steps/quick && echo 'a lint failed' >target/steps/quick/lint.log\n\
              echo 'a test failed'; exit 3\n\
            fi\n\
@@ -564,6 +566,17 @@ fn a_failing_gate_keeps_its_log_and_test_results_and_is_swept_too() {
     assert_eq!(
         std::fs::read_to_string(kept[0].join("steps/quick/lint.log")).unwrap(),
         "a lint failed\n"
+    );
+    // Immutable per-invocation evidence folders and manifests (`E1`, #4320).
+    assert!(
+        kept[0]
+            .join("gate-evidence/001-quick/manifest.json")
+            .is_file()
+    );
+    assert!(
+        kept[0]
+            .join("gate-evidence/001-quick/nextest.xml")
+            .is_file()
     );
     assert!(
         run.stdout

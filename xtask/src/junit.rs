@@ -11,6 +11,8 @@
 //! summary shows. A file that is not well-formed XML, or holds no test
 //! suite, is an error, never an empty file.
 
+pub(crate) mod manifest;
+
 use anyhow::{Context as _, Result, bail};
 use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::{BytesRef, BytesStart, Event};

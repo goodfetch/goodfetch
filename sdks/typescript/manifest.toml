@@ -4439,6 +4439,56 @@ words = ["ensure", "run", "view", "open"]
 form = "read"
 
 [[member]]
+package = "@goodfetch/collie-client/runtime"
+receiver = "(module)"
+member = "checkStandardWebhookSignature"
+entry = "none"
+reason = "Verifies a Standard Webhooks signature (`v1` HMAC-SHA256 or `v2a` Ed25519) without parsing the body, returning a discriminated failure reason for Integration layers."
+only = "Internal runtime helper for Product and Integration packages."
+words = ["check", "standard", "webhook", "signature"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-client/runtime"
+receiver = "(module)"
+member = "verifyStandardWebhookSignature"
+entry = "none"
+reason = "Verifies a Standard Webhooks signature (`v1` HMAC-SHA256 or `v2a` Ed25519) without parsing the body, returning whether it matched."
+only = "Internal runtime helper for Product and Integration packages."
+words = ["verify", "standard", "webhook", "signature"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-client/runtime"
+receiver = "(module)"
+member = "StandardWebhookCheckResult"
+entry = "none"
+reason = "Discriminated result returned by `checkStandardWebhookSignature`."
+only = "Internal runtime type for Product and Integration packages."
+words = ["standard", "webhook", "check", "result"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-client/runtime"
+receiver = "(module)"
+member = "StandardWebhookFailureReason"
+entry = "none"
+reason = "Failure reason union returned by `checkStandardWebhookSignature`."
+only = "Internal runtime type for Product and Integration packages."
+words = ["standard", "webhook", "failure", "reason"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-client/runtime"
+receiver = "(module)"
+member = "VerifyStandardWebhookSignatureOptions"
+entry = "none"
+reason = "Options taken by `verifyStandardWebhookSignature` and `checkStandardWebhookSignature`."
+only = "Internal runtime type for Product and Integration packages."
+words = ["verify", "standard", "webhook", "signature", "options"]
+form = "type"
+
+[[member]]
 package = "@goodfetch/foxhound"
 receiver = "Foxhound"
 member = "openCrawlRun"

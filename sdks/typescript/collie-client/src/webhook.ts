@@ -56,6 +56,112 @@ export interface VerifyWebhookOptions {
   readonly at?: Date | undefined;
 }
 
+/** Options for {@link verifyStandardWebhookSignature} and {@link checkStandardWebhookSignature}. */
+export interface VerifyStandardWebhookSignatureOptions {
+  readonly rawBody: WebhookBody;
+  readonly headers: WebhookHeaders;
+  readonly secret: string | readonly string[];
+  readonly endpoint?: string | undefined;
+  readonly nowSeconds?: number | undefined;
+  readonly toleranceSeconds?: number | undefined;
+}
+
+/** Failure reasons returned by {@link checkStandardWebhookSignature}. */
+export type StandardWebhookFailureReason =
+  | "missing_secret"
+  | "invalid_endpoint"
+  | "missing_header"
+  | "invalid_timestamp"
+  | "timestamp_out_of_range"
+  | "invalid_secret"
+  | "signature_mismatch";
+
+/** Discriminated result of {@link checkStandardWebhookSignature}. */
+export type StandardWebhookCheckResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: StandardWebhookFailureReason };
+
+/**
+ * Verifies a Standard Webhooks signature (`v1` HMAC-SHA256 for `whsec_` and
+ * `v2a` Ed25519 for `whpk_`) without parsing the body, returning a
+ * discriminated result naming why verification failed.
+ *
+ * Enforces non-empty, dot-free `webhook-id`, strict unsigned integer
+ * `webhook-timestamp` within tolerance, strict `whsec_`/`whpk_` prefixes,
+ * canonical Base64 for keys and signatures, and `v2a` Ed25519 endpoint binding.
+ */
+export async function checkStandardWebhookSignature(
+  options: VerifyStandardWebhookSignatureOptions,
+): Promise<StandardWebhookCheckResult> {
+  const rawSecrets = typeof options.secret === "string" ? [options.secret] : options.secret;
+  const secrets = rawSecrets.filter((s) => typeof s === "string" && s.trim().length > 0);
+  if (secrets.length === 0) {
+    return { ok: false, reason: "missing_secret" };
+  }
+  const endpoint = options.endpoint;
+  if (endpoint !== undefined && (endpoint.length === 0 || endpoint.includes("."))) {
+    return { ok: false, reason: "invalid_endpoint" };
+  }
+
+  const webhookId = headerOf(options.headers, ID);
+  const webhookTimestamp = headerOf(options.headers, TIMESTAMP);
+  const webhookSignature = headerOf(options.headers, SIGNATURE);
+  if (
+    webhookId === undefined ||
+    webhookId.length === 0 ||
+    webhookId.includes(".") ||
+    webhookTimestamp === undefined ||
+    webhookSignature === undefined
+  ) {
+    return { ok: false, reason: "missing_header" };
+  }
+
+  if (!SECONDS.test(webhookTimestamp)) {
+    return { ok: false, reason: "invalid_timestamp" };
+  }
+  const parsedTimestamp = Number(webhookTimestamp);
+  if (!Number.isSafeInteger(parsedTimestamp)) {
+    return { ok: false, reason: "invalid_timestamp" };
+  }
+  const nowSeconds = options.nowSeconds ?? Math.floor(Date.now() / 1000);
+  const toleranceSeconds = options.toleranceSeconds ?? TOLERANCE_MS / 1000;
+  if (Math.abs(nowSeconds - parsedTimestamp) > toleranceSeconds) {
+    return { ok: false, reason: "timestamp_out_of_range" };
+  }
+
+  const keys: Key[] = [];
+  for (const current of secrets) {
+    const imported = await tryKeyOf(current);
+    if (imported !== undefined) {
+      keys.push(imported);
+    }
+  }
+  if (keys.length === 0) {
+    return { ok: false, reason: "invalid_secret" };
+  }
+
+  const matched = await verifySignatureEntries(
+    keys,
+    endpoint,
+    `${webhookId}.${webhookTimestamp}.`,
+    bytesOf(options.rawBody),
+    webhookSignature,
+  );
+  return matched ? { ok: true } : { ok: false, reason: "signature_mismatch" };
+}
+
+/**
+ * Verifies a Standard Webhooks signature (`v1` HMAC-SHA256 for `whsec_` and
+ * `v2a` Ed25519 for `whpk_`), returning `true` only when headers, timestamp,
+ * secret, and signature are all valid.
+ */
+export async function verifyStandardWebhookSignature(
+  options: VerifyStandardWebhookSignatureOptions,
+): Promise<boolean> {
+  const result = await checkStandardWebhookSignature(options);
+  return result.ok;
+}
+
 /**
  * Verifies that a call is a `webhook` channel's delivery signed with one of
  * `secret`'s secrets less than 5 minutes ago, and reads its body: `body` as
@@ -165,39 +271,54 @@ async function trustedOf(
       "Pass the endpoint ID the channel's `whsk_` key signs for.",
     );
   }
-  const encoder = new TextEncoder();
   return {
     async signed(signed, body, signatures) {
-      const message = concat(encoder.encode(signed), body);
-      const v2a =
-        endpoint === undefined
-          ? undefined
-          : await sha256(concat(encoder.encode(`${endpoint}.`), message));
-      for (const entry of signatures.split(" ")) {
-        const comma = entry.indexOf(",");
-        const signature = comma === -1 ? undefined : base64(entry.slice(comma + 1));
-        if (signature === undefined) {
-          continue;
-        }
-        const version = entry.slice(0, comma);
-        for (const key of keys) {
-          if (key.version !== version) {
-            continue;
-          }
-          const verified =
-            key.version === "v1"
-              ? await crypto.subtle.verify("HMAC", key.key, signature, message)
-              : v2a !== undefined &&
-                signature.length === 64 &&
-                (await crypto.subtle.verify("Ed25519", key.key, signature, v2a));
-          if (verified) {
-            return true;
-          }
-        }
-      }
-      return false;
+      return verifySignatureEntries(keys, endpoint, signed, body, signatures);
     },
   };
+}
+
+/** Checks whether any whitespace-separated signature entry matches a trusted key. */
+async function verifySignatureEntries(
+  keys: readonly Key[],
+  endpoint: string | undefined,
+  signed: string,
+  body: Uint8Array,
+  signatures: string,
+): Promise<boolean> {
+  const encoder = new TextEncoder();
+  const message = concat(encoder.encode(signed), body);
+  const v2a =
+    endpoint === undefined
+      ? undefined
+      : await sha256(concat(encoder.encode(`${endpoint}.`), message));
+  for (const entry of signatures.trim().split(/\s+/)) {
+    const comma = entry.indexOf(",");
+    const signature = comma === -1 ? undefined : base64(entry.slice(comma + 1));
+    if (signature === undefined) {
+      continue;
+    }
+    const version = entry.slice(0, comma);
+    for (const key of keys) {
+      if (key.version !== version) {
+        continue;
+      }
+      try {
+        const verified =
+          key.version === "v1"
+            ? await crypto.subtle.verify("HMAC", key.key, signature, message)
+            : v2a !== undefined &&
+              signature.length === 64 &&
+              (await crypto.subtle.verify("Ed25519", key.key, signature, v2a));
+        if (verified) {
+          return true;
+        }
+      } catch {
+        continue;
+      }
+    }
+  }
+  return false;
 }
 
 /** The refusal of a secret that is neither a `whsec_` secret nor a `whpk_` public key. */
@@ -208,33 +329,46 @@ function unreadable(): ProgramError {
   );
 }
 
-/** Reads a secret by its prefix. */
-async function keyOf(secret: string): Promise<Key> {
+/** Reads a secret by its prefix, returning `undefined` when malformed. */
+async function tryKeyOf(secret: string): Promise<Key | undefined> {
   if (secret.startsWith("whsec_")) {
     // An empty secret is refused, as WebCrypto refuses an empty HMAC key.
     const bytes = base64(secret.slice("whsec_".length));
     if (bytes === undefined || bytes.length === 0) {
-      throw unreadable();
+      return undefined;
     }
-    const key = await crypto.subtle.importKey(
-      "raw",
-      bytes,
-      { name: "HMAC", hash: "SHA-256" },
-      false,
-      ["verify"],
-    );
-    return { version: "v1", key };
+    try {
+      const key = await crypto.subtle.importKey(
+        "raw",
+        bytes,
+        { name: "HMAC", hash: "SHA-256" },
+        false,
+        ["verify"],
+      );
+      return { version: "v1", key };
+    } catch {
+      return undefined;
+    }
   }
   const bytes = secret.startsWith("whpk_") ? base64(secret.slice("whpk_".length)) : undefined;
   if (bytes === undefined || bytes.length !== 32) {
-    throw unreadable();
+    return undefined;
   }
   try {
     const key = await crypto.subtle.importKey("raw", bytes, { name: "Ed25519" }, false, ["verify"]);
     return { version: "v2a", key };
   } catch {
+    return undefined;
+  }
+}
+
+/** Reads a secret by its prefix, throwing `invalid_params` when malformed. */
+async function keyOf(secret: string): Promise<Key> {
+  const key = await tryKeyOf(secret);
+  if (key === undefined) {
     throw unreadable();
   }
+  return key;
 }
 
 /** Reads the body as a Notification payload of the major this SDK reads. */

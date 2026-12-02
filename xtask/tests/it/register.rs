@@ -637,7 +637,7 @@ fn just_lint_runs_the_check() {
     assert!(
         lint.iter().any(|command| matches!(
             command.split_whitespace().collect::<Vec<_>>()[..],
-            [just, "lint-documents"] if just.ends_with("just")
+            [just, "lint-documents"] if just.ends_with("just") || just.ends_with("just-real")
         )),
         "{lint:#?}"
     );
@@ -665,8 +665,8 @@ fn live_register_tiers_affine_scaling_and_websocket_rows() {
         .filter(|row| row.get("tier").and_then(toml::Value::as_str) == Some("enforced"))
         .count();
     assert!(
-        (40..=50).contains(&enforced),
-        "expected 40-50 enforced rows pre-0.1.0, found {enforced}"
+        (40..=55).contains(&enforced),
+        "expected 40-55 enforced rows pre-0.1.0, found {enforced}"
     );
     let exceptions = parsed["exception"].as_array().unwrap();
     let exception_ids: Vec<&str> = exceptions

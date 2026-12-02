@@ -888,6 +888,13 @@ exports[`@goodfetch/foxhound-langchain converted tools > snapshots converted Lan
       "readOnly": true,
     },
     {
+      "description": "Lists the kept responses of the crawl request's own page kept so far, optionally filtered by \`url\`, in arrival order and without waiting (ADRs 0110 and 0121). Each response's body is read with \`response.body\`, raising \`body_unavailable\` naming \`fetch.kept_responses.max_size\` when it passed the cap. On a Label that sets no \`fetch.kept_responses.urls\`, fails at once with \`responses_not_kept\`. On \`http\` or \`browser_fetch\`, escalates under \`fetch.tier: auto\` and fails with \`browser_required\` under a forced tier. Fails with \`attempt_ended\` once the attempt ends.",
+      "hasObjectSchema": true,
+      "name": "crawl_request_kept_responses",
+      "operationClass": "read",
+      "readOnly": true,
+    },
+    {
       "description": "Starts a crawl from its seeds, and answers once its Run is started. The engine then leases each work item to the program's handler as a \`crawl_request.handle\` request, and the crawl's Run finishes once every work item is done, or, with \`crawl.keep_alive\`, once \`run.finish\` lets it and every work item is done. A Run ID works as \`run.start\`'s.",
       "hasObjectSchema": true,
       "name": "crawl_start",

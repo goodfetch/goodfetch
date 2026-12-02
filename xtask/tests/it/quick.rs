@@ -631,14 +631,18 @@ echo "cargo $*" >>"{calls}"
 
 /// The hook's static steps for a push of `head` to `spec/<n>`: the floor
 /// guard and the scan for secrets over what the push adds to `origin/main`,
-/// then the module, received-requests and mask-writers checks.
-fn spec_static_steps(head: &str) -> [String; 5] {
+/// then the fast `xtask` static checks.
+fn spec_static_steps(head: &str) -> [String; 9] {
     [
         format!("floor-guard origin/main {head} base=unset"),
         format!("commit-leaks  {head} base=unset"),
         "cargo run --quiet --bin xtask -- modules".to_owned(),
         "cargo run --quiet --bin xtask -- received-requests".to_owned(),
         "cargo run --quiet --bin xtask -- mask-writers".to_owned(),
+        "cargo run --quiet --bin xtask -- interrupted-locks".to_owned(),
+        "cargo run --quiet --bin xtask -- wording".to_owned(),
+        "cargo run --quiet --bin xtask -- register check".to_owned(),
+        "cargo run --quiet --bin xtask -- no-retry".to_owned(),
     ]
 }
 
@@ -1693,7 +1697,23 @@ fn default_filters_of_the_repository(profiles: &[&str]) -> String {
         let filter = settings["profile"][*profile]["default-filter"]
             .as_str()
             .unwrap_or_else(|| panic!("the {profile} profile has no default-filter"));
-        kept["profile"][*profile]["default-filter"] = toml_edit::value(filter);
+        // Repository-specific integration-binary exclusions (`binary_id(<crate>::it)`)
+        // cannot match in a synthetic fixture workspace; generalize them to `kind(test)`
+        // so nextest parses the profile's default-filter cleanly while preserving
+        // integration-test-only scoping.
+        let mut portable = filter.to_owned();
+        while let Some(start) = portable.find("binary_id(") {
+            let Some(end) = portable[start..].find(')') else {
+                break;
+            };
+            let expr = &portable[start..=start + end];
+            assert!(
+                expr.ends_with("::it)"),
+                "unexpected non-integration binary_id in default-filter: {expr}"
+            );
+            portable.replace_range(start..=start + end, "kind(test)");
+        }
+        kept["profile"][*profile]["default-filter"] = toml_edit::value(portable);
     }
     kept.to_string()
 }

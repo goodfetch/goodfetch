@@ -111,11 +111,9 @@ pub(super) fn compare(
     let full = crate::git::commit(root, full)?;
     let full_key = runs::resolve_key(records, &full, host_tag)?;
     let record = runs::read_keyed(records, &full_key, key)?;
-    if let Some((unit, outcome)) = record
-        .units
-        .iter()
-        .find(|(_, outcome)| outcome.origin != full || outcome.earned_on.is_some())
-    {
+    if let Some((unit, outcome)) = record.units.iter().find(|(_, outcome)| {
+        !outcome.status.is_not_run() && (outcome.origin != full || outcome.earned_on.is_some())
+    }) {
         output::error(&format!(
             "Gate: the run on {full} is not a full run: it reused {unit} from {}",
             outcome.earned_on.as_ref().unwrap_or(&outcome.origin)
@@ -218,6 +216,7 @@ fn compare_run_units(
         let kind = match record.units.get(unit) {
             _ if earned => "earned",
             None => "unchecked",
+            Some(full) if full.status.is_not_run() => "unchecked",
             Some(full) if full.status.is_pass() => continue,
             Some(_) if Step::from_name(step).is_some_and(Step::per_member) => "suspect",
             Some(_) => "miss",

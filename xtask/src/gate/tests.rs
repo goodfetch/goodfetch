@@ -23,8 +23,9 @@ use super::host::{
     worktree,
 };
 use super::plan::{
-    Action, Earlier, EarnedPasses, GateRun, Head, Layer, LintReads, MAX_AGE, Outcome, Pin, Planned,
-    Status, Touched, UNOWNED, gate_input, hosted_fingerprint, narrowed, plan, unit,
+    Action, Earlier, EarnedPasses, GateRun, Head, Layer, LintReads, LocalAncestor, MAX_AGE,
+    Outcome, Pin, Planned, Status, Touched, UNOWNED, gate_input, hosted_fingerprint, narrowed,
+    plan, unit,
 };
 use super::steps::{self, Form, Kind, Owner, Step, entries};
 use super::{plan_value, render, runs};
@@ -81,6 +82,7 @@ fn full_green_run() -> GateRun {
         host: HOST.to_owned(),
         units,
         earned: BTreeMap::new(),
+        closed: true,
     }
 }
 
@@ -123,7 +125,8 @@ fn planned_shuffling(
         release_differs: &BTreeMap::new(),
         change_selects_docs: true,
     };
-    plan(&head, &earlier(record, &[]), touched)
+    let prev = local_chain(record);
+    plan(&head, &earlier(&prev, &[]), touched)
 }
 
 /// The CI image and repository every case's head pins.
@@ -134,10 +137,18 @@ const PIN: Pin<'static> = Pin {
 const IMAGE: &str = "image";
 const REPOSITORY: &str = "goodfetch/goodfetch";
 
-/// The earlier runs of a case: the local `record`, and the `hosted` runs.
-fn earlier<'a>(record: Option<&'a GateRun>, hosted: &'a [GateRun]) -> Earlier<'a> {
+fn local_chain(record: Option<&GateRun>) -> Vec<LocalAncestor> {
+    record
+        .cloned()
+        .map(LocalAncestor::Record)
+        .into_iter()
+        .collect()
+}
+
+/// The earlier runs of a case: the local `previous` chain, and the `hosted` runs.
+fn earlier<'a>(previous: &'a [LocalAncestor], hosted: &'a [GateRun]) -> Earlier<'a> {
     Earlier {
-        previous: record,
+        previous,
         no_previous: "no earlier run",
         hosted,
     }
@@ -163,9 +174,10 @@ fn planned_on_earliers_tree(record: &GateRun, lint_holds: Result<(), &str>) -> V
         release_differs: &BTreeMap::new(),
         change_selects_docs: true,
     };
+    let prev = local_chain(Some(record));
     plan(
         &head,
-        &earlier(Some(record), &[]),
+        &earlier(&prev, &[]),
         &touched_since_earlier(Touched::default()),
     )
 }
@@ -732,7 +744,13 @@ fn a_path_outside_the_gate_inputs_is_none(#[case] path: &str) {
 
 /// Shared pre-merge bootstrap recipes whose inputs reach every gate step
 /// regardless of form (`All`, `T2`, `Quick`, `Preflight`).
-const BOOTSTRAP_RECIPES: [&str; 4] = ["pre-merge", "_gate-plan", "_gate-record", "_os-services"];
+const BOOTSTRAP_RECIPES: [&str; 5] = [
+    "pre-merge",
+    "_gate-plan",
+    "_gate-record",
+    "_gate-close",
+    "_os-services",
+];
 
 /// Every gate form Guard v2 validates against the narrowing map.
 const GUARD_FORMS: [Form; 4] = [Form::All, Form::T2, Form::Quick, Form::Preflight];
@@ -1756,6 +1774,7 @@ fn keyed_record_hmac_binds_to_head_and_host_tag_and_coexists_with_legacy() {
             },
         )]),
         earned: BTreeMap::new(),
+        closed: true,
     };
     let rendered_a = runs::render_keyed(&key_a, &run_a, &key);
     assert_eq!(
@@ -2670,6 +2689,7 @@ fn hosted_run(image: &str, repository: &str, tree: &str) -> GateRun {
         host: hosted_fingerprint(image, repository, "ubuntu24/20261116.1", "variables"),
         units,
         earned: BTreeMap::new(),
+        closed: true,
     }
 }
 
@@ -2697,7 +2717,7 @@ fn planned_from_hosted(
         release_differs: &BTreeMap::new(),
         change_selects_docs: true,
     };
-    plan(&head, &earlier(None, hosted), touched)
+    plan(&head, &earlier(&[], hosted), touched)
 }
 
 /// `just merge` on a batch whose hosted run passed on the head's tree runs
@@ -3048,7 +3068,7 @@ fn planned_for_a_batch((form, layer): (Form, Layer), hosted: &[GateRun]) -> Vec<
     };
     plan(
         &head,
-        &earlier(None, hosted),
+        &earlier(&[], hosted),
         &touched_since_earlier(Touched::default()),
     )
 }
@@ -3613,7 +3633,7 @@ fn docs_verification_fast_path_and_job_invalidation(#[case] form: Form) {
         release_differs: &BTreeMap::new(),
         change_selects_docs: false,
     };
-    let fast_plan = plan(&head_non_site, &earlier(None, &[]), &BTreeMap::new());
+    let fast_plan = plan(&head_non_site, &earlier(&[], &[]), &BTreeMap::new());
     for step in [
         Step::DocsSiteBuild,
         Step::DocsSiteLinks,
@@ -3644,9 +3664,10 @@ fn docs_verification_fast_path_and_job_invalidation(#[case] form: Form) {
         change_selects_docs: true,
         ..head_non_site
     };
+    let prev = local_chain(Some(&record));
     let docs_plan = plan(
         &head_docs,
-        &earlier(Some(&record), &[]),
+        &earlier(&prev, &[]),
         &touched_since_earlier(touched),
     );
     for step in [
@@ -4313,6 +4334,7 @@ fn elastic_12c_shared_and_28c_idle_budgets_share_host_fingerprint_and_reuse_sign
         host: fp_shared,
         units,
         earned: BTreeMap::new(),
+        closed: true,
     };
     let signed = runs::render(&shared_record, &key);
     let verified_record = runs::parse(EARLIER, &signed, &key).expect("parse signed record");
@@ -4334,9 +4356,10 @@ fn elastic_12c_shared_and_28c_idle_budgets_share_host_fingerprint_and_reuse_sign
         release_differs: &release_differs,
         change_selects_docs: false,
     };
+    let prev = local_chain(Some(&verified_record));
     let planned = plan(
         &head_idle,
-        &earlier(Some(&verified_record), &[]),
+        &earlier(&prev, &[]),
         &touched_since_earlier(Touched::default()),
     );
     assert!(
@@ -4513,6 +4536,7 @@ fn earlier_nearest_and_verdict_prefer_keyed_slot_over_coexisting_legacy_record()
             host: host.to_owned(),
             units,
             earned: BTreeMap::new(),
+            closed: true,
         };
         std::fs::write(
             runs::file_for(&records, rk),
@@ -4531,8 +4555,8 @@ fn earlier_nearest_and_verdict_prefer_keyed_slot_over_coexisting_legacy_record()
         BTreeMap::from([(unit(Step::Lint, None), pass_on_h1.clone())]),
     );
 
-    // 1) `earlier::previous` (via `earlier::nearest`) must select keyed `<H1>--<tag>.tsv`
-    //    with green `lint` rather than legacy `<H1>.tsv` with red `lint`.
+    // 1) `earlier::previous` must select keyed `<H1>--<tag>.tsv` with green
+    //    `lint` ahead of legacy `<H1>.tsv` with red `lint`.
     let demo_members = BTreeSet::from(["demo".to_owned()]);
     let empty_shuffled = BTreeSet::new();
     let empty_release = BTreeMap::new();
@@ -4552,12 +4576,12 @@ fn earlier_nearest_and_verdict_prefer_keyed_slot_over_coexisting_legacy_record()
         change_selects_docs: false,
     };
     let prev = super::earlier::previous(&root, &records, &h2, &gated, &key, false, None).unwrap();
-    assert_eq!(prev.record_key.as_ref(), Some(&keyed_h1));
+    assert_eq!(prev.nearest_key.as_ref(), Some(&keyed_h1));
     assert!(
-        prev.record.unwrap().units[&unit(Step::Lint, None)]
+        prev.nearest_record().unwrap().units[&unit(Step::Lint, None)]
             .status
             .is_pass(),
-        "earlier::nearest must return the green keyed slot over the red legacy slot"
+        "earlier::previous must return the green keyed slot ahead of the red legacy slot"
     );
 
     // 2) `verdict::verify` on `H2` (whose `lint` reuses `H1`) must resolve `H1`'s keyed
@@ -4699,16 +4723,44 @@ fn signed_ledger_round_trips_pass_fail_waived_and_rejects_unknown_status() {
                     ..green("head-abc")
                 },
             ),
+            (
+                unit(Step::Perf, None),
+                Outcome {
+                    status: Status::NotRun,
+                    ..green("head-abc")
+                },
+            ),
         ]),
         earned: BTreeMap::new(),
+        closed: true,
     };
     let rendered = runs::render_keyed(&id, &record, &key);
     assert!(
         rendered.contains("t2-suite:goodfetch-engine\twaived\t"),
         "rendered ledger must emit literal `waived` token:\n{rendered}"
     );
+    assert!(
+        rendered.contains("perf\tnot-run\t"),
+        "rendered ledger must emit literal `not-run` token:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("closed\tcomplete\t"),
+        "rendered ledger must emit signed `closed\\tcomplete` marker:\n{rendered}"
+    );
     let parsed = runs::parse_keyed(&id, &rendered, &key).unwrap();
     assert_eq!(parsed, record);
+
+    // Unclosed record omits `closed\tcomplete` and parses with `closed == false`.
+    let unclosed = GateRun {
+        closed: false,
+        ..record.clone()
+    };
+    let unclosed_rendered = runs::render_keyed(&id, &unclosed, &key);
+    assert!(!unclosed_rendered.contains("closed\t"));
+    assert_eq!(
+        runs::parse_keyed(&id, &unclosed_rendered, &key).unwrap(),
+        unclosed
+    );
 
     // Unknown status token must fail closed even when validly signed.
     let bogus_line = runs::signed_line(
@@ -4719,9 +4771,17 @@ fn signed_ledger_round_trips_pass_fail_waived_and_rejects_unknown_status() {
     let corrupted = format!("{rendered}{bogus_line}");
     let err = runs::parse_keyed(&id, &corrupted, &key).unwrap_err();
     assert!(
-        format!("{err:#}").contains("pass, fail, or waived, not maybe"),
+        format!("{err:#}").contains("pass, fail, waived, or not-run, not maybe"),
         "unexpected error: {err:#}"
     );
+
+    // Malformed closed marker must fail closed even when validly signed.
+    let bad_closed = runs::signed_line(&id.signing_context(), "closed\tpartial", &key);
+    assert!(runs::parse_keyed(&id, &format!("{unclosed_rendered}{bad_closed}"), &key).is_err());
+
+    // Unsigned closed marker must fail closed.
+    let unsigned_closed = format!("{unclosed_rendered}closed\tcomplete\n");
+    assert!(runs::parse_keyed(&id, &unsigned_closed, &key).is_err());
 }
 
 fn build_demo_t2_units(
@@ -4793,6 +4853,7 @@ fn verify_strict_rejects_waived_while_observe_t2_accepts_only_waivable_head_unit
             host: host.to_owned(),
             units,
             earned: BTreeMap::new(),
+            closed: true,
         };
         std::fs::write(
             runs::file_for(&records, rk),
@@ -4906,6 +4967,7 @@ fn duplicates_and_perf_base_treat_waived_as_non_green() {
             },
         )]),
         earned: BTreeMap::new(),
+        closed: true,
     };
     let rerun = GateRun {
         head: "head-2".to_owned(),
@@ -4924,6 +4986,7 @@ fn duplicates_and_perf_base_treat_waived_as_non_green() {
             },
         )]),
         earned: BTreeMap::new(),
+        closed: true,
     };
     let findings = super::duplicates::duplicates(&[first, rerun]);
     assert!(
@@ -4959,6 +5022,7 @@ fn duplicates_and_perf_base_treat_waived_as_non_green() {
                 },
             )]),
             earned: BTreeMap::new(),
+            closed: true,
         };
         std::fs::write(
             runs::file_for(&records, rk),
@@ -5017,11 +5081,8 @@ fn t2_scopes_non_rust_tree_ordering_to_affected_members_while_t3_batch_release_k
             release_differs: &BTreeMap::new(),
             change_selects_docs: false,
         };
-        plan(
-            &head,
-            &earlier(Some(&record), &[]),
-            &touched_since_earlier(touched),
-        )
+        let prev = local_chain(Some(&record));
+        plan(&head, &earlier(&prev, &[]), &touched_since_earlier(touched))
     };
 
     // 1. Leaf Rust crate PR in `Form::T2`: only the touched Rust crate reruns;
@@ -5095,4 +5156,320 @@ fn t2_scopes_non_rust_tree_ordering_to_affected_members_while_t3_batch_release_k
         "Layer::Release must still invalidate every member on tree change, got {:?}",
         action(&release_plan, Step::PreMerge)
     );
+}
+
+/// `R3` (`#4346`, owner decision `P19`): per-unit ancestor lookup walks past a
+/// nearer closed same-host record carrying explicit `not-run` for unit `U` to
+/// reuse an older ancestor's valid `pass` (still checked by `still_holds` since
+/// that older origin), and stops immediately (fail closed) on any nearer
+/// `fail`, `waived`, unreadable, unclosed, or missing-row record.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers positive not-run walkback plus all five P19 fail-closed stopping barriers"
+)]
+fn per_unit_ancestor_lookup_walks_past_closed_not_run_and_stops_on_all_five_barriers() {
+    let older = "older-head-00000000000000000000000000000";
+    let nearer = "nearer-head-1111111111111111111111111111";
+    let all_members = members();
+    let empty_shuffled = BTreeSet::new();
+    let empty_release = BTreeMap::new();
+    let lint_holds = || Ok(());
+    let head = Head {
+        base: BASE,
+        members: &all_members,
+        shuffled: &empty_shuffled,
+        tree: HEAD_TREE,
+        host: HOST,
+        now: NOW,
+        lint: LintReads::new(&lint_holds),
+        form: Form::All,
+        layer: Layer::Merge,
+        pin: PIN,
+        release_differs: &empty_release,
+        change_selects_docs: false,
+    };
+
+    let mut older_run = full_green_run();
+    older_run.head = older.to_owned();
+    for outcome in older_run.units.values_mut() {
+        outcome.origin = older.to_owned();
+    }
+
+    let mk_nearer = |units: BTreeMap<String, Outcome>, closed: bool| GateRun {
+        head: nearer.to_owned(),
+        base: BASE.to_owned(),
+        host: HOST.to_owned(),
+        units,
+        earned: BTreeMap::new(),
+        closed,
+    };
+    let not_run = Outcome {
+        status: Status::NotRun,
+        origin: nearer.to_owned(),
+        tree: "nearer-tree".to_owned(),
+        at: NOW - 30,
+        by: Layer::Merge,
+        earned_on: None,
+        content_key: None,
+    };
+    let touched = BTreeMap::from([
+        (older.to_owned(), Touched::default()),
+        (nearer.to_owned(), Touched::default()),
+    ]);
+
+    // 1. Positive walk: closed nearer record carries `not-run` for `perf`,
+    //    `tlc`, and `miri`, and `pass` for `visual` (on `nearer`).
+    //    `perf`/`tlc`/`miri` walk past `nearer` and reuse `older`; `visual`
+    //    reuses `nearer`; a step reached since `older` still reruns.
+    let mut nearer_units = BTreeMap::new();
+    for step in [Step::Perf, Step::Tlc, Step::Miri] {
+        nearer_units.insert(unit(step, None), not_run.clone());
+    }
+    nearer_units.insert(unit(Step::Visual, None), green(nearer));
+    let chain = [
+        LocalAncestor::Record(mk_nearer(nearer_units, true)),
+        LocalAncestor::Record(older_run.clone()),
+    ];
+    let mut touched_miri = touched.clone();
+    touched_miri.get_mut(older).unwrap().jobs.insert(Job::Miri);
+    let p = plan(&head, &earlier(&chain, &[]), &touched_miri);
+    assert_eq!(
+        action(&p, Step::Perf),
+        &Action::Reuse {
+            origins: BTreeSet::from([older.to_owned()])
+        }
+    );
+    assert_eq!(
+        action(&p, Step::Tlc),
+        &Action::Reuse {
+            origins: BTreeSet::from([older.to_owned()])
+        }
+    );
+    assert_eq!(
+        action(&p, Step::Visual),
+        &Action::Reuse {
+            origins: BTreeSet::from([nearer.to_owned()])
+        }
+    );
+    assert!(
+        matches!(action(&p, Step::Miri), Action::Run { .. }),
+        "miri reached since older origin must rerun: {:?}",
+        action(&p, Step::Miri)
+    );
+
+    // 2. Barrier A: `fail` for `perf` stops immediately (never walks to `older`).
+    let fail_nearer = mk_nearer(
+        BTreeMap::from([(
+            unit(Step::Perf, None),
+            Outcome {
+                status: Status::Fail,
+                ..green(nearer)
+            },
+        )]),
+        true,
+    );
+    let p_fail = plan(
+        &head,
+        &earlier(
+            &[
+                LocalAncestor::Record(fail_nearer),
+                LocalAncestor::Record(older_run.clone()),
+            ],
+            &[],
+        ),
+        &touched,
+    );
+    assert!(matches!(action(&p_fail, Step::Perf), Action::Run { .. }));
+
+    // 3. Barrier B: `waived` for `perf` stops immediately (never walks to `older`).
+    let waived_nearer = mk_nearer(
+        BTreeMap::from([(
+            unit(Step::Perf, None),
+            Outcome {
+                status: Status::Waived,
+                ..green(nearer)
+            },
+        )]),
+        true,
+    );
+    let p_waived = plan(
+        &head,
+        &earlier(
+            &[
+                LocalAncestor::Record(waived_nearer),
+                LocalAncestor::Record(older_run.clone()),
+            ],
+            &[],
+        ),
+        &touched,
+    );
+    assert!(matches!(action(&p_waived, Step::Perf), Action::Run { .. }));
+
+    // 4. Barrier C: unreadable nearer record stops immediately for every unit.
+    let p_unreadable = plan(
+        &head,
+        &earlier(
+            &[
+                LocalAncestor::Unreadable {
+                    head: nearer.to_owned(),
+                    why: "invalid signature".to_owned(),
+                },
+                LocalAncestor::Record(older_run.clone()),
+            ],
+            &[],
+        ),
+        &touched,
+    );
+    assert!(matches!(
+        action(&p_unreadable, Step::Perf),
+        Action::Run { why } if why.contains("unreadable")
+    ));
+
+    // 5. Barrier D: unclosed nearer record (even with `not-run` or `pass`) stops
+    //    immediately for every unit.
+    let unclosed_nearer = mk_nearer(
+        BTreeMap::from([
+            (unit(Step::Perf, None), not_run.clone()),
+            (unit(Step::Visual, None), green(nearer)),
+        ]),
+        false,
+    );
+    let p_unclosed = plan(
+        &head,
+        &earlier(
+            &[
+                LocalAncestor::Record(unclosed_nearer),
+                LocalAncestor::Record(older_run.clone()),
+            ],
+            &[],
+        ),
+        &touched,
+    );
+    assert!(matches!(
+        action(&p_unclosed, Step::Perf),
+        Action::Run { why } if why.contains("unclosed")
+    ));
+    assert!(matches!(
+        action(&p_unclosed, Step::Visual),
+        Action::Run { why } if why.contains("unclosed")
+    ));
+
+    // 6. Barrier E: closed nearer record omitting `perf` (absent row, no `not-run`)
+    //    stops immediately for `perf` while still walking past `tlc = not-run`.
+    let absent_nearer = mk_nearer(BTreeMap::from([(unit(Step::Tlc, None), not_run)]), true);
+    let p_absent = plan(
+        &head,
+        &earlier(
+            &[
+                LocalAncestor::Record(absent_nearer),
+                LocalAncestor::Record(older_run),
+            ],
+            &[],
+        ),
+        &touched,
+    );
+    assert!(matches!(
+        action(&p_absent, Step::Perf),
+        Action::Run { why } if why.contains("no result")
+    ));
+    assert_eq!(
+        action(&p_absent, Step::Tlc),
+        &Action::Reuse {
+            origins: BTreeSet::from([older.to_owned()])
+        }
+    );
+}
+
+/// `R3` (`#4346`, `P19`): `duplicates`, `perf_base`, and `gate_key::perf_passed_signed`
+/// treat `not-run` as never green and never an executed/duplicate run, and handle
+/// `closed\tcomplete` cleanly.
+#[test]
+fn duplicates_and_perf_base_handle_not_run_and_closed_markers() {
+    let first = GateRun {
+        head: "head-1".to_owned(),
+        base: BASE.to_owned(),
+        host: HOST.to_owned(),
+        units: BTreeMap::from([(
+            unit(Step::Perf, None),
+            Outcome {
+                status: Status::Pass,
+                origin: "head-1".to_owned(),
+                tree: HEAD_TREE.to_owned(),
+                at: NOW - 120,
+                by: Layer::Merge,
+                earned_on: None,
+                content_key: None,
+            },
+        )]),
+        earned: BTreeMap::new(),
+        closed: true,
+    };
+    let omitted = GateRun {
+        head: "head-2".to_owned(),
+        base: BASE.to_owned(),
+        host: HOST.to_owned(),
+        units: BTreeMap::from([(
+            unit(Step::Perf, None),
+            Outcome {
+                status: Status::NotRun,
+                origin: "head-2".to_owned(),
+                tree: HEAD_TREE.to_owned(),
+                at: NOW - 60,
+                by: Layer::Merge,
+                earned_on: None,
+                content_key: None,
+            },
+        )]),
+        earned: BTreeMap::new(),
+        closed: true,
+    };
+    assert!(
+        super::duplicates::duplicates(&[first, omitted]).is_empty(),
+        "a `not-run` row on the same tree must never be reported as a duplicate run"
+    );
+
+    // `perf_base` and `gate_key::perf_passed_signed` skip `not-run` on `h2`
+    // and walk back to passing closed `h1`.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let records = dir.path().join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let ((h1, h1_tree), (h2, h2_tree)) = init_two_commit_demo_repo(&root);
+    let key = runs::Key::load_or_create(&records.join("gate.key")).unwrap();
+    let rk_h1 = runs::RecordKey::for_host(&h1, HOST);
+    let rk_h2 = runs::RecordKey::for_host(&h2, HOST);
+    let write_perf = |rk: &runs::RecordKey, head: &str, tree: &str, status| {
+        let run = GateRun {
+            head: head.to_owned(),
+            base: h1.clone(),
+            host: HOST.to_owned(),
+            units: BTreeMap::from([(
+                unit(Step::Perf, None),
+                Outcome {
+                    status,
+                    origin: head.to_owned(),
+                    tree: tree.to_owned(),
+                    at: NOW,
+                    by: Layer::Merge,
+                    earned_on: None,
+                    content_key: None,
+                },
+            )]),
+            earned: BTreeMap::new(),
+            closed: true,
+        };
+        std::fs::write(
+            runs::file_for(&records, rk),
+            runs::render_keyed(rk, &run, &key),
+        )
+        .unwrap();
+    };
+    write_perf(&rk_h1, &h1, &h1_tree, Status::Pass);
+    write_perf(&rk_h2, &h2, &h2_tree, Status::NotRun);
+
+    let pb = super::earlier::perf_base(&root, &records, "other-head", &h2, &key).unwrap();
+    assert_eq!(pb.last_green_perf(), Some(h1.as_str()));
+    assert!(crate::gate_key::perf_passed_signed(&records, &h1, &key));
+    assert!(!crate::gate_key::perf_passed_signed(&records, &h2, &key));
 }

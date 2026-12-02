@@ -448,6 +448,8 @@ struct Run {
     /// The incremental gate's calls: `_gate-plan`, `_gate-record <layer> <head> <step> <status>`;
     /// the step list's, `_gate-steps <form>`, are in neither.
     gate: Vec<String>,
+    /// Signed run-closed marker calls (`_gate-close <head> ...`, `R3` / `P19`).
+    close: Vec<String>,
     /// Local JUnit history ingest calls (`_gate-ingest-results <form> <status>`).
     ingest: Vec<String>,
     /// Each call as `<arguments>|<session bus>|<GOODFETCH_OS_SERVICES>|<GOODFETCH_TEST_DNS_NAMESPACE>`.
@@ -505,6 +507,11 @@ fn pre_merge_with_env(
     };
     let is_gate = |call: &String| call.starts_with("_gate-");
     let raw_calls = read("calls");
+    let close: Vec<String> = raw_calls
+        .iter()
+        .filter(|call| call.starts_with("_gate-close "))
+        .cloned()
+        .collect();
     let ingest: Vec<String> = raw_calls
         .iter()
         .filter(|call| call.starts_with("_gate-ingest-results "))
@@ -515,6 +522,7 @@ fn pre_merge_with_env(
         .filter(|call| {
             !call.starts_with("_gate-steps ")
                 && !call.starts_with("_gate-run ")
+                && !call.starts_with("_gate-close ")
                 && !call.starts_with("_gate-circuit-breaker ")
                 && !call.starts_with("_gate-evaluate-ratchet ")
                 && !call.starts_with("_gate-validate-evidence ")
@@ -526,6 +534,7 @@ fn pre_merge_with_env(
         code: status.code(),
         calls,
         gate,
+        close,
         ingest,
         variables: read("variables")
             .into_iter()
@@ -1332,6 +1341,7 @@ fn the_windows_step_starts_once_every_other_step_has_ended_and_been_recorded() {
         [
             "windows",
             "_gate-record merge planned windows pass",
+            "_gate-close planned",
             "_gate-ingest-results all pass",
             "_skips-report"
         ],
@@ -3810,6 +3820,10 @@ if [ "$1" = _gate-record ]; then
   by="$2"; head="$3"; step="$4"; status="$5"; shift 5
   exec "{xtask}" gate record --records "{records}" --key "{key}" --by "$by" --head "$head" --now "${{TEST_GATE_NOW:-1700000000}}" --step "$step" --status "$status" "$@"
 fi
+if [ "$1" = _gate-close ]; then
+  head="$2"; shift 2
+  exec "{xtask}" gate close --records "{records}" --key "{key}" --head "$head" "$@"
+fi
 if [ "$1" = docs-site-build ]; then
   mkdir -p target/docs-site/build
   printf '<?xml version="1.0" encoding="UTF-8"?><urlset><url><loc>https://goodfetch.dev/docs/</loc></url></urlset>\n' >target/docs-site/build/sitemap.xml
@@ -6073,4 +6087,40 @@ if [ "$1" = _gate-circuit-breaker ]; then exit 1; fi"#,
             run.gate
         );
     }
+}
+
+/// `R3` (`#4346`, owner decision `P19`): `xtask gate run` invokes `_gate-close`
+/// when a planned run concludes normally (both overall pass and overall fail).
+#[test]
+fn dag_closes_record_on_normal_pass_and_fail() {
+    let ws_pass = Workspace::from_fixture("empty");
+    let stand_in_pass = stand_in_just(&ws_pass);
+    std::fs::write(
+        stand_in_pass.join("plan"),
+        no_earlier_run(&ws_pass, "planned"),
+    )
+    .unwrap();
+    let pass_run = pre_merge(&ws_pass, &stand_in_pass, &["quick"]);
+    assert_eq!(pass_run.code, Some(0), "{}", pass_run.stderr);
+    assert_eq!(
+        pass_run.close,
+        vec!["_gate-close planned".to_owned()],
+        "passing planned run must emit _gate-close"
+    );
+
+    let ws_fail = Workspace::from_fixture("empty");
+    let stand_in_fail = stand_in_just(&ws_fail);
+    std::fs::write(
+        stand_in_fail.join("plan"),
+        no_earlier_run(&ws_fail, "planned"),
+    )
+    .unwrap();
+    std::fs::write(stand_in_fail.join("failing"), "lint").unwrap();
+    let fail_run = pre_merge(&ws_fail, &stand_in_fail, &["quick"]);
+    assert_ne!(fail_run.code, Some(0));
+    assert_eq!(
+        fail_run.close,
+        vec!["_gate-close planned".to_owned()],
+        "failing planned run concluding normally must emit _gate-close"
+    );
 }

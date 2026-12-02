@@ -132,6 +132,9 @@ pub(crate) enum Command {
     /// Appends a step's result to the record of the run on HEAD, for the
     /// units the plan ran; nothing without a plan for HEAD (`record`).
     Record(record::Arguments),
+    /// Appends the signed run-closed marker to the record of the run on HEAD
+    /// when a gate run concludes cleanly (`R3`, owner decision `P19`, ADR 0135).
+    Close(record::CloseArguments),
     /// Checks a gate run's verdict before `just merge` merges it: every unit
     /// of every required step of `form` holds a signed green result, either
     /// run on `head`'s own tree or reused from an earlier signed run on an
@@ -562,6 +565,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         Command::Run(arguments) => return dag_exec::run(&arguments, root),
         Command::Plan(arguments) => plan_run(environment, &arguments)?,
         Command::Record(arguments) => record::run(arguments, environment)?,
+        Command::Close(arguments) => record::close(&arguments, environment)?,
         Command::Verify {
             records,
             key,
@@ -1075,7 +1079,6 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
         options.full,
         options.assume_green.as_deref(),
     )?;
-    let previous = earlier.record.as_ref();
     let target = plan_target_dir(environment, options)?;
     let reader = Reader {
         root,
@@ -1088,21 +1091,31 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
     // since its head is none; the other heads may not even be fetched.
     let of_tree = (options.layer == Layer::Release).then_some(tree.as_str());
     let (touched, beyond) =
-        reader.touched_by_origin(previous.into_iter().chain(&hosted), of_tree)?;
+        reader.touched_by_origin(earlier.reachable_runs().chain(&hosted), of_tree)?;
     let planned = plan::plan(
         &gated,
         &plan::Earlier {
-            previous,
+            previous: &earlier.chain,
             no_previous: &earlier.why_none,
             hosted: &hosted,
         },
         &touched,
     );
     let perf_base = earlier::perf_base(root, records, &head, &base, &key)?;
-    emit_and_write_plan(
-        records,
+    let product_version =
+        crate::product_version::read(root).unwrap_or_else(|_| steps::PRE_RELEASE_ZERO.to_owned());
+    let run_meta = PlanRecordMeta {
         head,
         base,
+        tree,
+        now: options.now,
+        layer: options.layer,
+        form: options.form,
+        product_version,
+    };
+    emit_and_write_plan(
+        records,
+        &run_meta,
         &host_details,
         &earlier,
         &hosted,
@@ -1116,14 +1129,24 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
     )
 }
 
+/// Metadata identifying the planned run for emitting `not-run` ledger rows.
+struct PlanRecordMeta {
+    head: String,
+    base: String,
+    tree: String,
+    now: u64,
+    layer: Layer,
+    form: steps::Form,
+    product_version: String,
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper factoring out plan output rendering and persistence"
 )]
 fn emit_and_write_plan(
     records: &Path,
-    head: String,
-    base: String,
+    meta: &PlanRecordMeta,
     host_details: &host::HostFingerprint,
     earlier: &Previous,
     hosted: &[GateRun],
@@ -1135,12 +1158,12 @@ fn emit_and_write_plan(
     dry_run: bool,
     key: &runs::Key,
 ) -> Result<()> {
-    let previous_head = earlier.record.as_ref().map(|record| record.head.as_str());
-    let record_key = runs::RecordKey::for_host(&head, &host_details.fingerprint);
+    let previous_head = earlier.nearest_record().map(|record| record.head.as_str());
+    let record_key = runs::RecordKey::for_host(&meta.head, &host_details.fingerprint);
     let mut machine = render(
         previous_head,
         perf_base.last_green_perf(),
-        &head,
+        &meta.head,
         members,
         unowned,
         planned,
@@ -1162,7 +1185,7 @@ fn emit_and_write_plan(
     if dry_run {
         return Ok(());
     }
-    let carried_run = carried(head, base, host_details.fingerprint.clone(), planned);
+    let carried_run = carried(meta, members, host_details.fingerprint.clone(), planned);
     write(
         records,
         &record_key,
@@ -1267,21 +1290,68 @@ fn plan_host(
     })
 }
 
-/// The run the plan writes: the units it carries from earlier runs and the
-/// evidence they earned.
-fn carried(head: String, base: String, host: String, planned: &[Planned]) -> GateRun {
+/// The initial run the plan writes: the units it carries from earlier runs,
+/// explicit `not-run` rows for units intentionally omitted by this form or
+/// plan (`R3`, owner decision `P19`), and the evidence they earned. The run
+/// starts unclosed (`closed: false`) until `xtask gate close` appends the
+/// signed run-closed marker at normal conclusion.
+fn carried(
+    meta: &PlanRecordMeta,
+    members: &BTreeSet<String>,
+    host: String,
+    planned: &[Planned],
+) -> GateRun {
+    let mut units: BTreeMap<String, Outcome> = planned
+        .iter()
+        .flat_map(|planned| planned.carried.clone())
+        .collect();
+    let not_run = Outcome {
+        status: Status::NotRun,
+        origin: meta.head.clone(),
+        tree: meta.tree.clone(),
+        at: meta.now,
+        by: meta.layer,
+        earned_on: None,
+        content_key: None,
+    };
+    for Planned { step, action, .. } in planned {
+        let runs_in_form = steps::runs_in_version(*step, meta.form, &meta.product_version);
+        let omitted_by_action = matches!(
+            action,
+            Action::Covered { .. } | Action::Left { .. } | Action::NotReached { .. }
+        );
+        if step.per_member() {
+            for member in members {
+                let key = unit(*step, Some(member));
+                if units.contains_key(&key) {
+                    continue;
+                }
+                let omitted_member = (!runs_in_form && !matches!(action, Action::Red { .. }))
+                    || omitted_by_action
+                    || matches!(action, Action::Part { members: to_run, .. } if !to_run.contains(member));
+                if omitted_member {
+                    units.insert(key, not_run.clone());
+                }
+            }
+        } else {
+            let key = unit(*step, None);
+            if !units.contains_key(&key)
+                && ((!runs_in_form && !matches!(action, Action::Red { .. })) || omitted_by_action)
+            {
+                units.insert(key, not_run.clone());
+            }
+        }
+    }
     GateRun {
-        head,
-        base,
+        head: meta.head.clone(),
+        base: meta.base.clone(),
         host,
-        units: planned
-            .iter()
-            .flat_map(|planned| planned.carried.clone())
-            .collect(),
+        units,
         earned: planned
             .iter()
             .flat_map(|planned| planned.earned.clone())
             .collect(),
+        closed: false,
     }
 }
 
@@ -1336,11 +1406,11 @@ fn plan_log(
             layer_names(&other.layers)
         );
     }
-    if let Some(prev) = previous.record.as_ref()
+    if let Some(prev) = previous.nearest_record()
         && prev.host != current_host.fingerprint
     {
         let diff = describe_host_diff(records, &prev.host, &current_host.inputs);
-        let prev_path = previous.record_key.as_ref().map_or_else(
+        let prev_path = previous.nearest_key.as_ref().map_or_else(
             || runs::file_for(records, &runs::RecordKey::for_host(&prev.head, &prev.host)),
             |rk| runs::file_for(records, rk),
         );
@@ -1350,8 +1420,29 @@ fn plan_log(
             prev_path.display(),
         );
     }
-    let record = previous.record.as_ref().map(|record| {
-        let path = previous.record_key.as_ref().map_or_else(
+    if previous.chain.len() > 1 {
+        let chain_summary: Vec<String> = previous
+            .chain
+            .iter()
+            .map(|entry| match entry {
+                plan::LocalAncestor::Record(run) => format!(
+                    "{} ({})",
+                    short(&run.head),
+                    if run.closed { "closed" } else { "unclosed" }
+                ),
+                plan::LocalAncestor::Unreadable { head, .. } => {
+                    format!("{} (unreadable)", short(head))
+                }
+            })
+            .collect();
+        let _ = writeln!(
+            log,
+            "Gate (ADR 0135, P19): per-unit ancestor chain (nearest to oldest): {}.",
+            chain_summary.join(" -> ")
+        );
+    }
+    let record = previous.nearest_record().map(|record| {
+        let path = previous.nearest_key.as_ref().map_or_else(
             || {
                 runs::file_for(
                     records,
@@ -1656,6 +1747,7 @@ fn assumed_green(root: &Path, assumed: &str, head: &Head<'_>) -> Result<GateRun>
         host: head.host.to_owned(),
         units,
         earned: BTreeMap::new(),
+        closed: true,
     })
 }
 
@@ -1792,11 +1884,7 @@ fn describe(previous: Option<(&str, &Path)>, planned: &[Planned]) -> String {
                 carried.len(),
                 origins(carried)
             ),
-            Action::Reuse { .. } => format!(
-                "reused, green on {} (carried by the run on {})",
-                origins(carried),
-                previous.map_or("-", |(previous, _)| short(previous))
-            ),
+            Action::Reuse { .. } => format!("reused, green on {}", origins(carried)),
             Action::Covered { by } => format!("not run: {}", plan::covered_why(*by)),
             Action::Left { owner, by } => format!("not run: {}", plan::left_why(*owner, *by)),
             Action::Red { why } => {

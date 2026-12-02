@@ -234,6 +234,18 @@ fn record(workspace: &Workspace, records: &Path, head: &str, step: &str, status:
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
 }
 
+fn close_run(workspace: &Workspace, records: &Path, head: &str) {
+    let outcome = workspace.xtask(&[
+        "gate",
+        "close",
+        "--records",
+        &records.to_string_lossy(),
+        "--head",
+        head,
+    ]);
+    assert_eq!(outcome.code, 0, "close {head}: {}", outcome.stderr);
+}
+
 fn action<'a>(plan: &'a Plan, step: &str) -> (&'a str, &'a str) {
     let (action, members) = &plan.steps[step];
     (action, members)
@@ -379,6 +391,7 @@ fn first_run(workspace: &Workspace, records: &Path) -> String {
     ] {
         record(workspace, records, &first.head, step, status);
     }
+    close_run(workspace, records, &first.head);
     first.head
 }
 
@@ -829,6 +842,7 @@ fn gated_with_a_green_lint(expires: &str) -> (Workspace, tempfile::TempDir, Path
     for step in TREE_ONLY {
         record(&workspace, &records, &first.head, step, "pass");
     }
+    close_run(&workspace, &records, &first.head);
     (workspace, folder, records, first)
 }
 
@@ -1196,6 +1210,7 @@ fn no_unit_runs_twice_on_one_tree_across_the_local_layers() {
         ]);
         assert_eq!(outcome.code, 0, "{}", outcome.stderr);
     }
+    close_run(&workspace, &records, &preflight.head);
     let full = plan_at(&workspace, &records, "1800000180");
     assert_eq!(full.previous, merged);
     assert_eq!(action(&full, "counts").0, "reuse");
@@ -1585,6 +1600,7 @@ fn preflight_run(workspace: &Workspace, records: &Path, ran: &mut Ran) -> Plan {
         ]);
         assert_eq!(outcome.code, 0, "{}", outcome.stderr);
     }
+    close_run(workspace, records, &preflight.head);
     preflight
 }
 
@@ -2032,6 +2048,7 @@ fn lint_reruns_on_the_same_tree_once_an_exception_of_the_register_has_expired() 
     let (workspace, _folder, records, _first) = gated_with_a_green_lint("2027-01-15");
 
     let at_the_days_last_second = plan_at(&workspace, &records, "1800057599");
+    close_run(&workspace, &records, &at_the_days_last_second.head);
     let at_midnight = plan_at(&workspace, &records, "1800057600");
 
     assert_eq!(action(&at_the_days_last_second, "lint").0, "reuse");
@@ -2084,8 +2101,10 @@ fn lint_reruns_on_the_same_tree_once_a_quarantined_tests_issue_is_closed() {
     )]);
     let first = plan_reading_issues(&workspace, &records, &open);
     record(&workspace, &records, &first.head, "lint", "pass");
+    close_run(&workspace, &records, &first.head);
 
     let while_open = plan_reading_issues(&workspace, &records, &open);
+    close_run(&workspace, &records, &while_open.head);
     let after_the_close = plan_reading_issues(&workspace, &records, &closed);
 
     assert_eq!(action(&while_open, "lint").0, "reuse");
@@ -2117,6 +2136,7 @@ fn a_run_that_reruns_lint_reads_no_quarantined_tests_issue() {
     )]);
     let first = plan_reading_issues(&workspace, &records, &github);
     record(&workspace, &records, &first.head, "lint", "pass");
+    close_run(&workspace, &records, &first.head);
     workspace.write("docs/index.md", b"# Changed\n");
     commit_all(&workspace, "Change the docs");
 
@@ -2274,6 +2294,7 @@ fn a_run_after_a_toolchain_lost_a_component_reuses_nothing() {
     };
     let first = plan_now();
     record(&workspace, &records, &first.head, "perf", "pass");
+    close_run(&workspace, &records, &first.head);
     assert_eq!(action(&plan_now(), "perf").0, "reuse");
 
     std::fs::write(&components, "rust-src\n").unwrap();
@@ -2363,6 +2384,7 @@ fn a_result_recorded_in_one_worktree_is_reused_in_another_on_the_same_tree() {
         "pass",
     ]);
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    close_run(&workspace, &records, &first.head);
 
     let output = workspace
         .command(env!("CARGO_BIN_EXE_xtask"))
@@ -2416,10 +2438,12 @@ fn a_nearer_record_of_another_host_is_passed_over_for_this_hosts() {
     let (workspace, _folder, records) = gated_repository(&[]);
     let first = plan(&workspace, &records);
     record(&workspace, &records, &first.head, "perf", "pass");
+    close_run(&workspace, &records, &first.head);
     workspace.write("docs/elsewhere.md", b"# Elsewhere\n");
     commit_all(&workspace, "A change gated on another host");
     let elsewhere = plan_in(&workspace, &records, "CI=1");
     record(&workspace, &records, &elsewhere.head, "perf", "pass");
+    close_run(&workspace, &records, &elsewhere.head);
     workspace.write("docs/here.md", b"# Here\n");
     commit_all(&workspace, "A change gated here");
 
@@ -2478,6 +2502,7 @@ fn a_run_after_the_ignore_file_of_the_user_changed_reuses_nothing() {
     };
     let first = plan_now();
     record(&workspace, &records, &first.head, "perf", "pass");
+    close_run(&workspace, &records, &first.head);
     assert_eq!(action(&plan_now(), "perf").0, "reuse");
 
     std::fs::write(&ignore, "*.orig\n/target\n").unwrap();
@@ -2668,6 +2693,7 @@ fn red_pre_merge_suite_then_a_docs_change(workspace: &Workspace, records: &Path,
         "pre-merge",
         &["--junit", &file.to_string_lossy()],
     );
+    close_run(workspace, records, &first.head);
     workspace.write("docs/index.md", b"# Changed\n");
     commit_all(workspace, "Change the docs");
 }
@@ -2794,6 +2820,7 @@ fn a_red_stress_run_records_green_each_crate_whose_selected_tests_all_passed_the
             &folder.to_string_lossy(),
         ],
     );
+    close_run(&workspace, &records, &first.head);
     workspace.write("docs/index.md", b"# Changed\n");
     commit_all(&workspace, "Change the docs");
 
@@ -2880,6 +2907,7 @@ fn red_stress_run_saying(
             &folder.to_string_lossy(),
         ],
     );
+    close_run(workspace, records, &plan.head);
 }
 
 /// The iterations of a run on SELECTION that went red on xtask's test on the
@@ -3765,6 +3793,7 @@ fn record_plan(workspace: &Workspace, records: &Path, plan: &Plan, red: &[&str])
         let status = if red.contains(&step) { "fail" } else { "pass" };
         record(workspace, records, &plan.head, step, status);
     }
+    close_run(workspace, records, &plan.head);
 }
 
 /// A full green gate run on HEAD, then a change that reaches the Python
@@ -3908,6 +3937,7 @@ fn halted_circuit_breaker_persists_completed_green_crates_and_reuses_them() {
         "pre-merge",
         &["--junit", junit_path.to_str().unwrap(), "--halted"],
     );
+    close_run(&workspace, &records, &first.head);
 
     // Next plan on the same tree must reuse `goodfetch-frontier` (completed
     // green before halt) and rerun `goodfetch-engine` (failed) and
@@ -4024,6 +4054,7 @@ fn planning_under_second_host_fingerprint_preserves_prior_red_record_on_same_hea
     let head = plan_a1.head.clone();
     record(&workspace, &records, &head, "lint", "fail");
     record(&workspace, &records, &head, "perf", "pass");
+    close_run(&workspace, &records, &head);
     let file_a = ledger_file(&records, &head, "tsv");
     let contents_a_before = std::fs::read_to_string(&file_a).unwrap();
     assert!(
@@ -4095,6 +4126,7 @@ reads = ["sdks/typescript/foxhound"]
 
     let first = plan_with(&workspace, &records, "CI=", &["--form", "t2"]);
     record(&workspace, &records, &first.head, "t2-suite", "pass");
+    close_run(&workspace, &records, &first.head);
 
     workspace.write(
         "sdks/typescript/foxhound/src/generated/types.ts",
@@ -4135,6 +4167,7 @@ reads = ["sdks/typescript/foxhound"]
         "t2-suite",
         "pass",
     );
+    close_run(&without_workspace, &without_records, &base.head);
     without_workspace.write(
         "sdks/typescript/foxhound/src/generated/types.ts",
         b"export type Changed = true;\n",

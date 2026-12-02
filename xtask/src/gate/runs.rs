@@ -41,6 +41,9 @@ use crate::output;
 const PASS: &str = "pass";
 const FAIL: &str = "fail";
 const WAIVED: &str = "waived";
+const NOT_RUN: &str = "not-run";
+const CLOSED_KEY: &str = "closed";
+const CLOSED_VALUE: &str = "complete";
 
 /// Identity of one local gate ledger slot (`E3`, #4322): keyed by `(head,
 /// host_tag)` (`<head>--<host_tag>.{tsv,plan,earned}`) for newly written
@@ -143,18 +146,26 @@ fn parse_payload_line(
     line: &str,
     base: &mut Option<String>,
     host: &mut Option<String>,
+    closed: &mut bool,
     units: &mut BTreeMap<String, Outcome>,
 ) -> Result<()> {
     let fields: Vec<&str> = line.split('\t').collect();
     match fields.as_slice() {
         ["base", commit] => *base = Some((*commit).to_owned()),
         ["host", fingerprint] => *host = Some((*fingerprint).to_owned()),
+        [CLOSED_KEY, CLOSED_VALUE] => *closed = true,
+        [CLOSED_KEY, other] => {
+            bail!("the closed marker must be `{CLOSED_KEY}\\t{CLOSED_VALUE}`, not {other:?}")
+        }
         [unit, status, origin, tree, at, by, extra @ ..] if extra.len() <= 1 => {
             let status = match *status {
                 PASS => Status::Pass,
                 FAIL => Status::Fail,
                 WAIVED => Status::Waived,
-                other => bail!("the status of {unit} is pass, fail, or waived, not {other}"),
+                NOT_RUN => Status::NotRun,
+                other => {
+                    bail!("the status of {unit} is pass, fail, waived, or not-run, not {other}")
+                }
             };
             let by = Layer::from_name(by)
                 .with_context(|| format!("{unit} names no layer the gate knows: {by:?}"))?;
@@ -193,6 +204,7 @@ pub(crate) fn parse_keyed(id: &RecordKey, text: &str, key: &Key) -> Result<GateR
     let context = id.signing_context();
     let mut base = None;
     let mut host = None;
+    let mut closed = false;
     let mut units = BTreeMap::new();
     for (number, signed) in text
         .lines()
@@ -207,7 +219,7 @@ pub(crate) fn parse_keyed(id: &RecordKey, text: &str, key: &Key) -> Result<GateR
                 id.stem()
             ),
         };
-        parse_payload_line(line, &mut base, &mut host, &mut units)?;
+        parse_payload_line(line, &mut base, &mut host, &mut closed, &mut units)?;
     }
     let base = base.context("a record names its base on a `base` line")?;
     let host = host.context("a record names its host on a `host` line")?;
@@ -225,6 +237,7 @@ pub(crate) fn parse_keyed(id: &RecordKey, text: &str, key: &Key) -> Result<GateR
         host,
         units,
         earned: BTreeMap::new(),
+        closed,
     })
 }
 
@@ -239,6 +252,7 @@ pub(crate) fn parse(head: &str, text: &str, key: &Key) -> Result<GateRun> {
 pub(crate) fn parse_unsigned(head: &str, text: &str) -> Result<GateRun> {
     let mut base = None;
     let mut host = None;
+    let mut closed = false;
     let mut units = BTreeMap::new();
     for line in text.lines().filter(|line| !line.is_empty()) {
         let stripped = match line.rsplit_once('\t') {
@@ -252,7 +266,7 @@ pub(crate) fn parse_unsigned(head: &str, text: &str) -> Result<GateRun> {
             }
             _ => line,
         };
-        parse_payload_line(stripped, &mut base, &mut host, &mut units)?;
+        parse_payload_line(stripped, &mut base, &mut host, &mut closed, &mut units)?;
     }
     Ok(GateRun {
         head: head.to_owned(),
@@ -260,6 +274,7 @@ pub(crate) fn parse_unsigned(head: &str, text: &str) -> Result<GateRun> {
         host: host.context("a record names its host on a `host` line")?,
         units,
         earned: BTreeMap::new(),
+        closed,
     })
 }
 
@@ -274,7 +289,19 @@ pub(crate) fn render_keyed(id: &RecordKey, record: &GateRun, key: &Key) -> Strin
     for (unit, outcome) in &record.units {
         text.push_str(&line_keyed(id, unit, outcome, key));
     }
+    if record.closed {
+        text.push_str(&closed_line_keyed(id, key));
+    }
     text
+}
+
+/// The HMAC-SHA256-authenticated run-closed marker line for `id` (`R3`, `P19`).
+pub(crate) fn closed_line_keyed(id: &RecordKey, key: &Key) -> String {
+    signed_line(
+        &id.signing_context(),
+        &format!("{CLOSED_KEY}\t{CLOSED_VALUE}"),
+        key,
+    )
 }
 
 #[cfg(test)]

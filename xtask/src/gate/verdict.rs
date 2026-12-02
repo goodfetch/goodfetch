@@ -139,39 +139,63 @@ fn verify_step_units(
         let label = member.map_or_else(String::new, |member| format!(" for {member}"));
         let name = step.name();
         let key_name = unit(step, member);
-        if let Some(outcome) = record_units.get(&key_name) {
-            if step == Step::DocsSiteAxe {
-                check_docs_axe_outcome(
-                    problems,
-                    origins,
-                    earlier,
-                    paths,
-                    context,
-                    (name, &label, &key_name),
-                    outcome,
-                );
-            } else {
-                check_outcome(
-                    problems,
-                    origins,
-                    earlier,
-                    (head, tree, now),
-                    (name, &label, &key_name),
-                    outcome,
-                    allow_waived,
-                );
+        match record_units.get(&key_name) {
+            Some(outcome) if !outcome.status.is_not_run() => {
+                if step == Step::DocsSiteAxe {
+                    check_docs_axe_outcome(
+                        problems,
+                        origins,
+                        earlier,
+                        paths,
+                        context,
+                        (name, &label, &key_name),
+                        outcome,
+                    );
+                } else {
+                    check_outcome(
+                        problems,
+                        origins,
+                        earlier,
+                        (head, tree, now),
+                        (name, &label, &key_name),
+                        outcome,
+                        allow_waived,
+                    );
+                }
             }
-        } else if let Some(covering) = step.covered_by() {
-            verify_covered_unit(
-                problems,
-                origins,
-                earlier,
-                (head, tree, now),
-                (record_units, members),
-                (step, covering, member, &label),
-            );
-        } else {
-            problems.push(format!("{name} has no result{label}"));
+            Some(not_run) => {
+                if let Some(covering) = step.covered_by() {
+                    verify_covered_unit(
+                        problems,
+                        origins,
+                        earlier,
+                        (head, tree, now),
+                        (record_units, members),
+                        (step, covering, member, &label),
+                        Some(short(&not_run.origin)),
+                    );
+                } else {
+                    problems.push(format!(
+                        "{name} was not run on {}{label} (only pass is accepted)",
+                        short(&not_run.origin)
+                    ));
+                }
+            }
+            None => {
+                if let Some(covering) = step.covered_by() {
+                    verify_covered_unit(
+                        problems,
+                        origins,
+                        earlier,
+                        (head, tree, now),
+                        (record_units, members),
+                        (step, covering, member, &label),
+                        None,
+                    );
+                } else {
+                    problems.push(format!("{name} has no result{label}"));
+                }
+            }
         }
     }
 }
@@ -187,18 +211,26 @@ fn verify_covered_unit(
     (head, tree, now): (&str, &str, u64),
     (units, members): (&BTreeMap<String, Outcome>, &BTreeSet<String>),
     (step, covering, member, label): (Step, Step, Option<&str>, &str),
+    self_not_run_origin: Option<&str>,
 ) {
     let name = step.name();
+    let missing_msg = |suffix: &str| match self_not_run_origin {
+        Some(origin) => format!("{name} was not run on {origin}{suffix} (only pass is accepted)"),
+        None => format!("{name} has no result{suffix}"),
+    };
     if !step.per_member() && covering.per_member() && step != Step::CodegenTests {
         if members.is_empty() {
-            problems.push(format!("{name} has no result{label}"));
+            problems.push(missing_msg(label));
             return;
         }
         for cov_member in members {
             let cov_key = unit(covering, Some(cov_member));
             let cov_label = format!(" (covered by {} for {cov_member})", covering.name());
             match units.get(&cov_key) {
-                None => problems.push(format!("{name} has no result{cov_label}")),
+                None => problems.push(missing_msg(&cov_label)),
+                Some(outcome) if outcome.status.is_not_run() => {
+                    problems.push(missing_msg(&cov_label));
+                }
                 Some(outcome) => check_outcome(
                     problems,
                     origins,
@@ -219,7 +251,8 @@ fn verify_covered_unit(
     };
     let cov_key = unit(covering, covering_member);
     match units.get(&cov_key) {
-        None => problems.push(format!("{name} has no result{label}")),
+        None => problems.push(missing_msg(label)),
+        Some(outcome) if outcome.status.is_not_run() => problems.push(missing_msg(label)),
         Some(outcome) => check_outcome(
             problems,
             origins,
@@ -247,6 +280,13 @@ fn check_docs_axe_outcome(
     outcome: &Outcome,
 ) {
     if !outcome.status.is_pass() {
+        if outcome.status.is_not_run() {
+            problems.push(format!(
+                "{name} was not run on {}{label} (only pass is accepted)",
+                short(&outcome.origin)
+            ));
+            return;
+        }
         if form == Form::T2 && observe_t2 && outcome.origin == head {
             if outcome.tree != tree {
                 problems.push(format!(
@@ -412,6 +452,12 @@ fn check_outcome(
         Status::Fail => {
             problems.push(format!(
                 "{name} is red on {}{label}",
+                short(&outcome.origin)
+            ));
+        }
+        Status::NotRun => {
+            problems.push(format!(
+                "{name} was not run on {}{label} (only pass is accepted)",
                 short(&outcome.origin)
             ));
         }

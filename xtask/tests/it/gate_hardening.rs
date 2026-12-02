@@ -113,6 +113,18 @@ fn parse_plan_actions(out: &Outcome) -> (String, String, BTreeMap<String, String
     (previous, head, actions)
 }
 
+fn close_run(workspace: &Workspace, records: &Path, head: &str) {
+    let out = workspace.xtask(&[
+        "gate",
+        "close",
+        "--records",
+        &records.to_string_lossy(),
+        "--head",
+        head,
+    ]);
+    assert_eq!(out.code, 0, "close {head}: {}", out.stderr);
+}
+
 fn record_all_planned(
     workspace: &Workspace,
     records: &Path,
@@ -130,6 +142,7 @@ fn record_all_planned(
             record_step(workspace, records, head, step, status);
         }
     }
+    close_run(workspace, records, head);
 }
 
 fn verify(workspace: &Workspace, records: &Path, head: &str, form: &str) -> Outcome {
@@ -2339,4 +2352,191 @@ fn t2_verify_accepts_carried_non_rust_units_and_rejects_forged_red_stale_or_wron
     assert!(stale.stderr.contains("stale"), "{}", stale.stderr);
 
     assert_t2_verify_rejects_tampered_red_and_wrong_tree(&workspace, &records, &first, &second);
+}
+
+/// `R3` (`#4346`, owner decision `P19`) end-to-end verification:
+/// 1. An intervening closed partial gate (`Form::Quick --full`) writes signed
+///    `not-run` rows for omitted steps (`perf`, `tlc`, ...) and a signed
+///    `closed\tcomplete` marker; a descendant `Form::All` run walks past it to
+///    reuse `perf`/`tlc` from `h0` while reusing `lint` from `h1` (multi-ancestor
+///    plan), and `xtask gate verify --form all` verifies both origins.
+/// 2. `xtask gate verify` rejects any required unit that has only `not-run`.
+/// 3. Removing the closed marker (unclosed) or tampering with `h1` stops the
+///    ancestor walk immediately and forces `perf` to rerun instead of walking
+///    back to `h0`.
+/// 4. `xtask gate compare` and `xtask gate duplicates` handle `not-run` and
+///    `closed` markers cleanly without false positives.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end R3/P19 lifecycle test across plan, record, close, verify, compare, and duplicates"
+)]
+fn r3_p19_per_unit_ancestor_walk_not_run_closed_marker_and_verify_end_to_end() {
+    let (workspace, _folder, records) = gated_repository(&[]);
+
+    // 1. `h0`: full gate passes and closes cleanly.
+    let plan0 = plan_raw(&workspace, &records, "CI=", &["--form", "all"]);
+    assert_eq!(plan0.code, 0, "{}", plan0.stderr);
+    let (_, h0, actions0) = parse_plan_actions(&plan0);
+    record_all_planned(&workspace, &records, &h0, &actions0, &[]);
+
+    // 2. `h1`: doc edit runs a forced-full `quick` gate (simulating a partial
+    //    gate that omits `perf`, `tlc`, etc. without carrying them), writing
+    //    explicit signed `not-run` rows and closing cleanly.
+    workspace.write("README.md", b"# Intervening quick run\n");
+    commit_all(&workspace, "Intervening quick commit");
+    let plan1 = plan_raw(&workspace, &records, "CI=", &["--form", "quick", "--full"]);
+    assert_eq!(plan1.code, 0, "{}", plan1.stderr);
+    let (_, h1, actions1) = parse_plan_actions(&plan1);
+    let quick_steps: BTreeSet<&str> = [
+        "dco",
+        "commit-messages",
+        "floor-guard",
+        "commit-leaks",
+        "audit",
+        "notices",
+        "cross-compile",
+        "lint",
+        "quick",
+        "counts-fast",
+        "journeys-tasks",
+        "codegen-tests",
+    ]
+    .into_iter()
+    .collect();
+    let h1_quick: BTreeMap<String, String> = actions1
+        .into_iter()
+        .filter(|(step, _)| quick_steps.contains(step.as_str()))
+        .collect();
+    record_all_planned(&workspace, &records, &h1, &h1_quick, &[]);
+
+    // Confirm `h1`'s ledger carries signed `not-run` for `perf` and `closed\tcomplete`.
+    let h1_tag = std::fs::read_to_string(records.join(format!("{h1}.active")))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let h1_ledger_path = records.join(format!("{h1}--{h1_tag}.tsv"));
+    let h1_ledger = std::fs::read_to_string(&h1_ledger_path).unwrap();
+    assert!(
+        h1_ledger.contains("perf\tnot-run\t"),
+        "partial quick run must record explicit `not-run` for omitted perf:\n{h1_ledger}"
+    );
+    assert!(
+        h1_ledger.contains("closed\tcomplete\t"),
+        "closed quick run must record signed `closed\\tcomplete` marker:\n{h1_ledger}"
+    );
+
+    // `verify --form all` on `h1` must reject required steps holding only `not-run`.
+    let verify_h1_all = verify(&workspace, &records, &h1, "all");
+    assert_ne!(verify_h1_all.code, 0);
+    assert!(
+        verify_h1_all.stderr.contains("perf was not run"),
+        "verify must reject required `not-run` unit:\n{}",
+        verify_h1_all.stderr
+    );
+
+    // 3. `h2`: full gate after `h1` walks past `h1`'s closed `not-run` rows to
+    //    reuse `perf` and `tlc` from `h0`, while `verify` validates multi-ancestor
+    //    origins (`h0` and `h1`).
+    workspace.write("README.md", b"# Full gate after partial quick\n");
+    commit_all(&workspace, "Full gate after partial quick");
+    let plan2 = plan_raw(&workspace, &records, "CI=", &["--form", "all"]);
+    assert_eq!(plan2.code, 0, "{}", plan2.stderr);
+    let (_, h2, actions2) = parse_plan_actions(&plan2);
+    assert_eq!(
+        actions2.get("perf").map(String::as_str),
+        Some("reuse"),
+        "perf must walk past closed not-run h1 to reuse h0:\n{}",
+        plan2.stderr
+    );
+    assert_eq!(
+        actions2.get("tlc").map(String::as_str),
+        Some("reuse"),
+        "tlc must walk past closed not-run h1 to reuse h0:\n{}",
+        plan2.stderr
+    );
+    assert!(
+        value(&plan2, "perf.why").contains(&h0[..10]),
+        "perf.why must name older origin h0: {}",
+        value(&plan2, "perf.why")
+    );
+    record_all_planned(&workspace, &records, &h2, &actions2, &[]);
+    let ok2 = verify(&workspace, &records, &h2, "all");
+    assert_eq!(ok2.code, 0, "multi-ancestor verify failed:\n{}", ok2.stderr);
+    assert!(
+        ok2.stdout.contains(&format!("origin\t{h0}")),
+        "verify must report older origin h0:\n{}",
+        ok2.stdout
+    );
+
+    // `duplicates` must pass cleanly without flagging `not-run` rows.
+    let dups = workspace.xtask(&[
+        "gate",
+        "duplicates",
+        "--records",
+        &records.to_string_lossy(),
+    ]);
+    assert_eq!(
+        dups.code, 0,
+        "duplicates must ignore not-run rows:\n{}\n{}",
+        dups.stdout, dups.stderr
+    );
+
+    // 4. Fail-closed check: strip `closed\tcomplete` from `h1` (unclosed) and
+    //    plan a fresh child `h3` of `h1` -> `perf` MUST NOT walk back to `h0`.
+    let mut unclosed_h1 = String::new();
+    for line in h1_ledger
+        .lines()
+        .filter(|line| !line.starts_with("closed\t"))
+    {
+        unclosed_h1.push_str(line);
+        unclosed_h1.push('\n');
+    }
+    std::fs::write(&h1_ledger_path, &unclosed_h1).unwrap();
+    workspace.git(&["checkout", "--quiet", &h1]);
+    workspace.write("README.md", b"# Child of unclosed h1\n");
+    commit_all(&workspace, "Child of unclosed h1");
+    let plan3 = plan_raw(&workspace, &records, "CI=", &["--form", "all", "--dry-run"]);
+    assert_eq!(plan3.code, 0, "{}", plan3.stderr);
+    let (_, _, actions3) = parse_plan_actions(&plan3);
+    assert_eq!(
+        actions3.get("perf").map(String::as_str),
+        Some("run"),
+        "unclosed h1 must stop ancestor walk and force perf rerun:\n{}",
+        plan3.stderr
+    );
+
+    // 5. Fail-closed check: tamper `h1` (invalid signature) -> must stop walk
+    //    and force `perf` rerun instead of walking past to `h0`.
+    let tampered_h1 = format!("{h1_ledger}perf\tnot-run\t{h1}\tdeadbeef\t{NOW}\tmerge\tbadmac\n");
+    std::fs::write(&h1_ledger_path, &tampered_h1).unwrap();
+    let plan4 = plan_raw(&workspace, &records, "CI=", &["--form", "all", "--dry-run"]);
+    assert_eq!(plan4.code, 0, "{}", plan4.stderr);
+    let (_, _, actions4) = parse_plan_actions(&plan4);
+    assert_eq!(
+        actions4.get("perf").map(String::as_str),
+        Some("run"),
+        "tampered h1 must stop ancestor walk and force perf rerun:\n{}",
+        plan4.stderr
+    );
+
+    // 6. Restore `h1` and verify `xtask gate compare` treats `not-run` in full
+    //    run cleanly as `unchecked` (never false-positive `miss`/`suspect`).
+    std::fs::write(&h1_ledger_path, &h1_ledger).unwrap();
+    workspace.git(&["checkout", "--quiet", &h0]);
+    let cmp = workspace.xtask(&[
+        "gate",
+        "compare",
+        "--records",
+        &records.to_string_lossy(),
+        "--full",
+        &h0,
+    ]);
+    assert_eq!(cmp.code, 0, "compare failed:\n{}", cmp.stderr);
+    assert_eq!(
+        cmp.stdout.trim(),
+        "[]",
+        "unexpected compare findings: {}",
+        cmp.stdout
+    );
 }

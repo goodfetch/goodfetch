@@ -341,12 +341,15 @@ impl Layer {
     }
 }
 
-/// The recorded verdict of one gate unit (`E7`, ADR 0135 `P1`/`P2`).
+/// The recorded verdict of one gate unit (`E7`, ADR 0135 `P1`/`P2`; `R3`, `P19`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum Status {
     Pass,
     Fail,
     Waived,
+    /// Unit intentionally omitted by a gate form, covered by another step,
+    /// left to another layer, or not reached (`R3`, owner decision `P19`).
+    NotRun,
 }
 
 impl Status {
@@ -354,11 +357,16 @@ impl Status {
         matches!(self, Self::Pass)
     }
 
+    pub(crate) const fn is_not_run(self) -> bool {
+        matches!(self, Self::NotRun)
+    }
+
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Pass => "pass",
             Self::Fail => "fail",
             Self::Waived => "waived",
+            Self::NotRun => "not-run",
         }
     }
 }
@@ -404,7 +412,8 @@ pub(crate) struct EarnedPasses {
 }
 
 /// What one gate run recorded: its head, the base its steps compared with,
-/// and each unit's result, run there or carried from an earlier run.
+/// each unit's result (run there, carried from an earlier run, or explicitly
+/// marked `not-run`), and whether the run concluded cleanly (`closed`, `R3` / `P19`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GateRun {
     pub(crate) head: String,
@@ -414,6 +423,9 @@ pub(crate) struct GateRun {
     pub(crate) units: BTreeMap<String, Outcome>,
     /// The clean passes of the members its stress run left short, by member.
     pub(crate) earned: BTreeMap<String, EarnedPasses>,
+    /// Whether the signed run-closed marker (`closed\tcomplete`) was recorded
+    /// at the normal conclusion of this gate run (`R3`, owner decision `P19`).
+    pub(crate) closed: bool,
 }
 
 /// A unit's key: the step's name, then `:<member>` for a step that runs
@@ -612,13 +624,25 @@ pub(crate) struct Planned {
     pub(crate) earned: BTreeMap<String, EarnedPasses>,
 }
 
-/// The earlier runs a plan reads: the nearest local run on an ancestor
-/// (`previous`, `None` with the reason `no_previous` when there is none or a
-/// full run is asked for), then the accepted hosted runs on the head or its
-/// ancestors, nearest first (`hosted`), whose units count for the hosted-owned
-/// steps alone, under the head's [`Pin`].
+/// One entry in the ordered local ancestor chain (`R3`, owner decision `P19`),
+/// inspected from nearest commit to oldest independently for each unit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LocalAncestor {
+    /// A signature-valid local ancestor record.
+    Record(GateRun),
+    /// An unreadable (corrupt, malformed, or invalidly signed) local record
+    /// that stops the per-unit walk immediately (fail closed).
+    Unreadable { head: String, why: String },
+}
+
+/// The earlier runs a plan reads: an ordered chain of same-host local ancestor
+/// records (`previous`, empty with `no_previous` when there is none or a full
+/// run is asked for, or containing an [`LocalAncestor::Unreadable`] fail-closed
+/// barrier), then the accepted hosted runs on the head or its ancestors,
+/// nearest first (`hosted`), whose units count for the hosted-owned steps
+/// alone, under the head's [`Pin`].
 pub(crate) struct Earlier<'a> {
-    pub(crate) previous: Option<&'a GateRun>,
+    pub(crate) previous: &'a [LocalAncestor],
     pub(crate) no_previous: &'a str,
     pub(crate) hosted: &'a [GateRun],
 }
@@ -719,9 +743,10 @@ fn plan_covered(
         in_hand.contains(XTASK)
     } else if matches!(step.reach(), Reach::Job(job) if !steps::runs_in(Step::PreMerge, head.form) && {
         let base_ok = !step.reads_the_base()
-            || earlier
-                .previous
-                .is_some_and(|previous| previous.base == head.base);
+            || (!pre_merge.carried.is_empty()
+                && pre_merge.carried.iter().all(|(unit_key, outcome)| {
+                    carried_base_matches(earlier, unit_key, outcome, head.base)
+                }));
         let job_untouched = !pre_merge.carried.is_empty()
             && pre_merge.carried.values().all(|outcome| {
                 touched
@@ -791,7 +816,6 @@ fn plan_step(
             Err(Unreused::Rerun(why)) => carrying_nothing(step, Action::Run { why }),
         };
     }
-    let previous = earlier.previous;
     let mut rerun = BTreeSet::new();
     let mut reasons = Vec::new();
     let mut red = Vec::new();
@@ -812,9 +836,7 @@ fn plan_step(
                 if !reasons.contains(&why) {
                     reasons.push(why);
                 }
-                if let Some(passes) =
-                    previous.and_then(|previous| kept_passes(step, member, head, previous, touched))
-                {
+                if let Some(passes) = kept_passes_chain(step, member, head, earlier, touched) {
                     earned.insert(member.clone(), passes);
                 }
             }
@@ -869,9 +891,46 @@ fn carrying_nothing(step: Step, action: Action) -> Planned {
     }
 }
 
-/// The earlier result one unit takes: the local run's, then, for a
-/// hosted-owned step, the hosted runs' in their order, a red one ending the
-/// search.
+/// Checks whether the ancestor record (local closed or hosted) that supplied a
+/// carried unit outcome had `base == head_base`.
+fn carried_base_matches(
+    earlier: &Earlier<'_>,
+    unit_key: &str,
+    outcome: &Outcome,
+    head_base: &str,
+) -> bool {
+    for ancestor in earlier.previous {
+        match ancestor {
+            LocalAncestor::Unreadable { .. } => break,
+            LocalAncestor::Record(run) => {
+                if !run.closed {
+                    break;
+                }
+                if run.units.get(unit_key) == Some(outcome) {
+                    return run.base == head_base;
+                }
+                if run
+                    .units
+                    .get(unit_key)
+                    .is_none_or(|o| !o.status.is_not_run())
+                {
+                    break;
+                }
+            }
+        }
+    }
+    earlier
+        .hosted
+        .iter()
+        .find(|run| run.units.get(unit_key) == Some(outcome))
+        .is_some_and(|run| run.base == head_base)
+}
+
+/// The earlier result one unit takes: the ordered same-host local ancestor
+/// chain (walking past closed records carrying explicit `not-run`, failing
+/// closed on any `fail`, `waived`, unreadable, unclosed, or absent-row record;
+/// `R3` / `P19`), then, for a hosted-owned step, the hosted runs' in their
+/// order, a red one ending the search.
 fn judge_unit(
     step: Step,
     member: Option<&str>,
@@ -883,12 +942,9 @@ fn judge_unit(
     if let Some(why) = member.and_then(|member| head.release_differs.get(member)) {
         return Err(Unreused::Rerun(why.clone()));
     }
-    let mut reasons = vec![match earlier.previous {
-        None => earlier.no_previous.to_owned(),
-        Some(previous) => match judge(step, member, head, (previous, Rule::SameHost), touched) {
-            Ok(outcome) => return Ok(outcome),
-            Err(Unreused::Rerun(why) | Unreused::Red(why)) => why,
-        },
+    let mut reasons = vec![match judge_local(step, member, head, earlier, touched) {
+        Ok(outcome) => return Ok(outcome),
+        Err(Unreused::Rerun(why) | Unreused::Red(why)) => why,
     }];
     if owner == Owner::Hosted {
         for run in earlier.hosted {
@@ -901,6 +957,72 @@ fn judge_unit(
     }
     reasons.dedup();
     Err(Unreused::Rerun(reasons.join("; ")))
+}
+
+/// Walks the ordered local ancestor chain from nearest to oldest for a single
+/// unit (`R3`, owner decision `P19`):
+/// - Stops immediately (fail closed) on any unreadable or unclosed record;
+/// - Walks past a nearer record ONLY when it is signature-valid, explicitly
+///   closed, matches `head.host`, and carries an explicit `not-run` row for
+///   this unit;
+/// - Stops immediately on `pass` (judged by `still_holds`), `fail`, `waived`,
+///   or an absent row.
+fn judge_local(
+    step: Step,
+    member: Option<&str>,
+    head: &Head<'_>,
+    earlier: &Earlier<'_>,
+    touched: &BTreeMap<String, Touched>,
+) -> Result<Outcome, Unreused> {
+    if earlier.previous.is_empty() {
+        return Err(Unreused::Rerun(earlier.no_previous.to_owned()));
+    }
+    if matches!(step.reach(), Reach::Always) {
+        return Err(Unreused::Rerun("every run reruns it".to_owned()));
+    }
+    if step == Step::DocsSiteAxe && (head.form == Form::All || head.layer == Layer::Release) {
+        return Err(Unreused::Rerun(
+            "T3 full gates and Release-suite runs always bypass cached accessibility verdicts"
+                .to_owned(),
+        ));
+    }
+    let unit_key = unit(step, member);
+    for ancestor in earlier.previous {
+        let run = match ancestor {
+            LocalAncestor::Unreadable { head: rec_head, .. } => {
+                return Err(Unreused::Rerun(format!(
+                    "the record of {} is unreadable",
+                    short(rec_head)
+                )));
+            }
+            LocalAncestor::Record(run) => run,
+        };
+        if run.host != head.host {
+            return Err(Unreused::Rerun(format!(
+                "the host or its tools changed since the run on {}",
+                short(&run.head)
+            )));
+        }
+        if !run.closed {
+            return Err(Unreused::Rerun(format!(
+                "the record of {} is unclosed",
+                short(&run.head)
+            )));
+        }
+        match run.units.get(&unit_key) {
+            Some(outcome) if outcome.status.is_not_run() => {}
+            Some(_) => return judge(step, member, head, (run, Rule::SameHost), touched),
+            None => {
+                return Err(Unreused::Rerun(format!(
+                    "no result in the run on {}",
+                    short(&run.head)
+                )));
+            }
+        }
+    }
+    Err(Unreused::Rerun(
+        "not run in any closed ancestor record on this host".to_owned(),
+    ))
 }
 
 /// What an earlier run's host must match for its results to count.
@@ -955,6 +1077,7 @@ fn judge(
     match outcome.status {
         Status::Pass => {}
         Status::Waived => return rerun(format!("waived on {origin}")),
+        Status::NotRun => return rerun(format!("not run on {origin}")),
         Status::Fail => {
             // A hosted unit red on this very tree is the gate's verdict: running
             // it again here could only hide a flaky test (ADR 0064).
@@ -1006,6 +1129,41 @@ fn judge(
         head.lint.hold().map_err(Unreused::Rerun)?;
     }
     Ok(outcome.clone())
+}
+
+/// Walks the local ancestor chain for earned passes of `member`, walking past
+/// closed records carrying explicit `not-run` for `step:member` and failing
+/// closed on any unreadable, unclosed, or non-`not-run` record (`R3` / `P19`).
+fn kept_passes_chain(
+    step: Step,
+    member: &str,
+    head: &Head<'_>,
+    earlier: &Earlier<'_>,
+    touched: &BTreeMap<String, Touched>,
+) -> Option<EarnedPasses> {
+    if !step.counts_passes() || head.shuffled.contains(member) {
+        return None;
+    }
+    let unit_key = unit(step, Some(member));
+    for ancestor in earlier.previous {
+        let LocalAncestor::Record(run) = ancestor else {
+            return None;
+        };
+        if run.host != head.host || !run.closed {
+            return None;
+        }
+        if let Some(passes) = kept_passes(step, member, head, run, touched) {
+            return Some(passes);
+        }
+        if run
+            .units
+            .get(&unit_key)
+            .is_none_or(|outcome| !outcome.status.is_not_run())
+        {
+            return None;
+        }
+    }
+    None
 }
 
 /// The clean passes of `member` this run may count, when `step` counts passes.

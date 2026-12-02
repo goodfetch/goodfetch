@@ -74,7 +74,10 @@ pub(super) fn duplicates(records: &[GateRun]) -> Vec<Finding> {
     let mut ran: BTreeMap<(&str, &str), Vec<Ran<'_>>> = BTreeMap::new();
     for record in records {
         for (unit, outcome) in &record.units {
-            if outcome.origin != record.head || !judged_by_the_tree(unit) {
+            if outcome.status.is_not_run()
+                || outcome.origin != record.head
+                || !judged_by_the_tree(unit)
+            {
                 continue;
             }
             let runs = ran
@@ -189,6 +192,7 @@ mod tests {
             host: host.to_owned(),
             units,
             earned: BTreeMap::new(),
+            closed: true,
         }
     }
 

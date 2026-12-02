@@ -3019,6 +3019,11 @@ _gate-record by head step status *evidence:
     {{ _xtask }} gate record --records "$(ci/gate-records.sh)" --by {{ by }} --head {{ head }} \
       --now "$(date +%s)" --step {{ step }} --status {{ status }} {{ evidence }}
 
+# Appends the signed run-closed marker to the gate record for `head` once the
+# gate run concludes cleanly (`R3`, owner decision `P19`, ADR 0135).
+_gate-close head *args:
+    {{ _xtask }} gate close --records "$(ci/gate-records.sh)" --head {{ head }} {{ args }}
+
 # Evaluates the `t2-integration` bounded circuit breaker (`#4202`): exits 0
 # to continue or 1 when tripped (> 15 new failing tests excluding
 # `ci/known-failures.toml`, >= 3 failing packages, or an infrastructure fault).

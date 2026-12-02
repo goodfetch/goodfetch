@@ -351,6 +351,7 @@ pub(crate) fn as_gate_runs(runs: Vec<QuickRun>) -> Vec<GateRun> {
             host: run.host,
             units: BTreeMap::from([(run.unit, run.outcome)]),
             earned: BTreeMap::new(),
+            closed: true,
         })
         .collect()
 }

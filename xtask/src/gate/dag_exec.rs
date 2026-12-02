@@ -333,6 +333,31 @@ impl ProcessStepExecutor {
         ok
     }
 
+    fn close_run(&self) -> bool {
+        if !self.run_mode.is_planned()
+            || self.planned_head == "none"
+            || self.is_dirty_halted().is_some()
+        {
+            return true;
+        }
+        let mut args = vec!["_gate-close".to_owned(), self.planned_head.clone()];
+        if let Some(tag) = &self.host_tag {
+            args.push("--host-tag".to_owned());
+            args.push(tag.clone());
+        }
+        let ok = self
+            .build_just_command(&args, &[])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            output::error(&format!(
+                "error: failed recording signed run-closed marker for {}",
+                self.planned_head
+            ));
+        }
+        ok
+    }
+
     fn is_dirty_halted(&self) -> Option<String> {
         self.dirty_worktree_halted
             .lock()
@@ -3595,6 +3620,7 @@ fn conclude_run(
         }
     };
 
+    let close_ok = executor.close_run();
     let any_failed = summary.outcomes.iter().any(|o| {
         matches!(
             o.verdict,
@@ -3602,6 +3628,10 @@ fn conclude_run(
         )
     });
     if summary.red.is_empty() && !any_failed {
+        if !close_ok {
+            ingest("fail");
+            return ExitCode::FAILURE;
+        }
         ingest("pass");
         return ExitCode::SUCCESS;
     }

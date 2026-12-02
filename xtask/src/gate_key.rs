@@ -153,12 +153,14 @@ pub(crate) fn signed_line(head: &str, line: &str, key: &Key) -> String {
     format!("{line}\t{}\n", key.sign(head, line))
 }
 
-/// Checks whether `records/<commit>.tsv` exists, has EVERY non-empty line
-/// validly HMAC-SHA256 signed by `key` for `commit` (ADR 0135), and records a
-/// passing `perf` unit as its latest `perf` line. Any unsigned, tampered, or
-/// truncated line makes the entire record unreadable (`false`).
-pub(crate) fn perf_passed_signed(records: &Path, commit: &str, key: &Key) -> bool {
-    let Ok(text) = std::fs::read_to_string(records.join(format!("{commit}.tsv"))) else {
+/// Checks whether a single `.tsv` gate record file signed under `context` has
+/// EVERY non-empty line validly HMAC-SHA256 signed by `key` (ADR 0135) and
+/// records a passing `perf` unit as its latest `perf` line (`not-run`,
+/// `waived`, and `fail` are never green; `closed\tcomplete` is accepted). Any
+/// unsigned, tampered, unknown-status, or truncated line makes the entire
+/// record unreadable (`false`).
+fn perf_passed_in_file(path: &Path, context: &str, key: &Key) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
         return false;
     };
     let mut has_base = false;
@@ -168,19 +170,60 @@ pub(crate) fn perf_passed_signed(records: &Path, commit: &str, key: &Key) -> boo
         let Some((line, mac)) = raw.rsplit_once('\t') else {
             return false;
         };
-        if !key.signed(commit, line, mac) {
+        if !key.signed(context, line, mac) {
             return false;
         }
         let fields: Vec<&str> = line.split('\t').collect();
         match fields.as_slice() {
             ["base", _] => has_base = true,
             ["host", _] => has_host = true,
-            ["perf", status, _, _, _, _, ..] if fields.len() <= 7 => latest_perf = Some(*status),
-            [_, "pass" | "fail", _, _, _, _, ..] if fields.len() <= 7 => {}
+            ["closed", "complete"] => {}
+            [
+                "perf",
+                status @ ("pass" | "fail" | "waived" | "not-run"),
+                _,
+                _,
+                _,
+                _,
+                ..,
+            ] if fields.len() <= 7 => {
+                latest_perf = Some(*status);
+            }
+            [_, "pass" | "fail" | "waived" | "not-run", _, _, _, _, ..] if fields.len() <= 7 => {}
             _ => return false,
         }
     }
     has_base && has_host && latest_perf == Some("pass")
+}
+
+/// Checks whether any keyed `<commit>--<host_tag>.tsv` or legacy `<commit>.tsv`
+/// record in `records` is validly HMAC-SHA256 signed by `key` and records a
+/// passing `perf` unit as its latest `perf` line (ADR 0135; `R3` / `P19`).
+pub(crate) fn perf_passed_signed(records: &Path, commit: &str, key: &Key) -> bool {
+    if perf_passed_in_file(&records.join(format!("{commit}.tsv")), commit, key) {
+        return true;
+    }
+    let prefix = format!("{commit}--");
+    let Ok(entries) = std::fs::read_dir(records) else {
+        return false;
+    };
+    let mut stems: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.is_file() && path.extension().is_some_and(|ext| ext == "tsv") {
+                let stem = path.file_stem()?.to_str()?;
+                if stem.starts_with(&prefix) {
+                    return Some(stem.to_owned());
+                }
+            }
+            None
+        })
+        .collect();
+    stems.sort();
+    stems
+        .into_iter()
+        .any(|stem| perf_passed_in_file(&records.join(format!("{stem}.tsv")), &stem, key))
 }
 
 /// Walks back from `base_commit` through `records` verifying HMAC-SHA256

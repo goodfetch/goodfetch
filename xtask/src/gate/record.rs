@@ -19,6 +19,58 @@ use crate::affected::{self, WorkspaceMembers};
 use crate::environment::Environment;
 use crate::{git, output};
 
+/// Arguments for `xtask gate close`: appends the signed run-closed marker to
+/// the planned head's gate record once the run concludes cleanly (`R3`, `P19`).
+#[derive(clap::Args)]
+pub(crate) struct CloseArguments {
+    #[arg(long)]
+    records: PathBuf,
+    /// The host's gate key, which signs the closed marker line; defaults to
+    /// the host's key outside every worktree.
+    #[arg(long)]
+    key: Option<PathBuf>,
+    /// The head the plan was made for: HEAD must still be it.
+    #[arg(long)]
+    head: String,
+    /// Explicit 16-char lowercase hex host tag selecting the `(head, host_tag)`
+    /// ledger slot instead of relying on `<head>.active` (`E3`).
+    #[arg(long)]
+    host_tag: Option<String>,
+}
+
+/// Appends the HMAC-SHA256-authenticated run-closed marker (`closed\tcomplete`)
+/// to the planned head's ledger file after verifying HEAD is clean and the
+/// existing ledger lines are validly signed (`R3`, owner decision `P19`).
+pub(crate) fn close(arguments: &CloseArguments, environment: &Environment) -> Result<()> {
+    let root = environment.root.as_path();
+    let records = environment.path(&arguments.records);
+    let key = super::resolve_key(environment, arguments.key.as_deref(), true)?;
+    let id = runs::resolve_key(&records, &arguments.head, arguments.host_tag.as_deref())?;
+    let plan_file = runs::plan_file_for(&records, &id);
+    if !plan_file.is_file() {
+        output::error(&format!(
+            "Gate: no plan for {}, so run is not closed",
+            arguments.head
+        ));
+        return Ok(());
+    }
+    let checked_out = git::commit(root, "HEAD")?;
+    let dirty_output = git::line(root, &["status", "--porcelain", "--untracked-files=all"])?;
+    if checked_out != arguments.head || !dirty_output.is_empty() {
+        std::fs::remove_file(&plan_file)
+            .with_context(|| format!("removing {}", plan_file.display()))?;
+        bail!(
+            "the gate planned {} on a clean tree, but HEAD is {checked_out}{}: the run is not closed",
+            arguments.head,
+            dirty_worktree_detail(&dirty_output),
+        );
+    }
+    // Fail closed if the record file is missing or any line was tampered with.
+    let _existing = runs::read_keyed(&records, &id, &key)?;
+    let line = runs::closed_line_keyed(&id, &key);
+    output::append(&runs::file_for(&records, &id), &line)
+}
+
 #[derive(clap::Args)]
 pub(crate) struct Arguments {
     #[arg(long)]
@@ -295,11 +347,12 @@ fn collect_evidence_junit(
     ))
 }
 
-/// Resolves one member's recorded status under `Pass`, `Fail`, or `Waived`
-/// per-member attribution (`E7`).
+/// Resolves one member's recorded status under `Pass`, `Fail`, `Waived`, or
+/// `NotRun` per-member attribution (`E7`, `R3`).
 fn member_status(member: &str, judged: &Judged, recorded: &Recorded) -> Status {
     match recorded.status {
         Status::Pass => Status::Pass,
+        Status::NotRun => Status::NotRun,
         Status::Fail => {
             if judged.passed.contains(member) {
                 Status::Pass

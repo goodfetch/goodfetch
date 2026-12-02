@@ -2165,7 +2165,7 @@ fn docs_site_axe_record_fails_closed_on_observe_waived_and_bare_pass() {
     );
 }
 
-fn install_empty_js_listing_stubs(workspace: &Workspace) {
+pub(crate) fn install_empty_js_listing_stubs(workspace: &Workspace) {
     workspace.write(".gitignore", b"node_modules/\n");
     commit_all(workspace, "Ignore node_modules for runner listing stubs");
     workspace.write("node_modules/.bin/vitest", b"#!/bin/sh\nprintf '[]\\n'\n");

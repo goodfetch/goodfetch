@@ -1081,13 +1081,25 @@ fn check_narrowing_map_for_form(root: &Path, justfile: &Justfile, form: Form) ->
         } else {
             start_owned.iter().map(String::as_str).collect()
         };
-        let is_always = ALWAYS.contains(&step.name()) || step == Step::LintDocuments;
+        let is_legacy_always_step = ALWAYS.contains(&step.name()) || step == Step::LintDocuments;
         for path in ci_paths_run(root, justfile, &starts) {
             let repo_path = RepoPath::new(path.as_str());
-            if gate_narrowed::is_zero_step(repo_path.as_str())
-                || (!is_always
-                    && narrowed(&repo_path).is_some_and(|entry| !entry.steps.contains(&step)))
-            {
+            let violates_narrowing = if gate_narrowed::is_zero_step(repo_path.as_str()) {
+                true
+            } else if let Some(entry) = narrowed(&repo_path) {
+                let tracks_tree_steps = entry
+                    .steps
+                    .iter()
+                    .any(|mapped| matches!(mapped.reach(), Reach::Tree));
+                if tracks_tree_steps {
+                    !matches!(step.reach(), Reach::Always) && !entry.steps.contains(&step)
+                } else {
+                    !is_legacy_always_step && !entry.steps.contains(&step)
+                }
+            } else {
+                false
+            };
+            if violates_narrowing {
                 wrong.insert(format!("{} reads {path}", step.name()));
             }
         }
@@ -1543,6 +1555,331 @@ fn domain_justfile_narrowing_invalidates_only_mapped_steps() {
             "expected {} to be reused on ci/just/formal.just edit, got {:?}",
             unrelated.name(),
             action(&formal_plan, unrelated)
+        );
+    }
+}
+
+/// `R6` (#4348): `ci/egress/endpoints.toml` narrows to `Lint` + `Linux` +
+/// `xtask` tests, reusing unrelated crates, non-Rust packages (in `T2`),
+/// formal checks, and performance steps.
+#[test]
+fn r6_egress_endpoints_narrows_to_lint_linux_and_xtask() {
+    let record = full_green_run();
+    let all_members = members();
+    let shuffled: BTreeSet<String> = ["test-support/typescript", "sdks/python/collie-client"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let lint_holds = || Ok(());
+
+    let egress_paths = [RepoPath::new("ci/egress/endpoints.toml")];
+    let egress_entry = narrowed(&egress_paths[0]).expect("ci/egress/endpoints.toml is narrowed");
+    assert_eq!(egress_entry.steps, &[Step::Lint, Step::Linux]);
+    assert_eq!(gate_input(&egress_paths), None);
+    let egress_touched = Touched {
+        gate_input: None,
+        steps: egress_entry.steps.iter().copied().collect(),
+        members: BTreeSet::from(["xtask".to_owned()]),
+        ..Touched::default()
+    };
+
+    let egress_all = planned(
+        Some(&record),
+        &touched_since_earlier(egress_touched.clone()),
+    );
+    assert!(matches!(
+        action(&egress_all, Step::Lint),
+        Action::Run { .. }
+    ));
+    assert!(matches!(
+        action(&egress_all, Step::Linux),
+        Action::Run { .. }
+    ));
+    let Action::Part {
+        members: pre_merge_members,
+        ..
+    } = action(&egress_all, Step::PreMerge)
+    else {
+        panic!("expected PreMerge Part for endpoints.toml");
+    };
+    assert_eq!(pre_merge_members, &BTreeSet::from(["xtask".to_owned()]));
+    for reused in [
+        Step::Perf,
+        Step::Counts,
+        Step::Visual,
+        Step::Tlc,
+        Step::Miri,
+        Step::Loom,
+        Step::Simulation,
+        Step::CrossCompile,
+        Step::Msrv,
+        Step::Windows,
+        Step::Kennel,
+    ] {
+        assert!(matches!(action(&egress_all, reused), Action::Reuse { .. }));
+    }
+
+    let head_t2 = Head {
+        base: BASE,
+        members: &all_members,
+        shuffled: &shuffled,
+        tree: HEAD_TREE,
+        host: HOST,
+        now: NOW,
+        lint: LintReads::new(&lint_holds),
+        form: Form::T2,
+        layer: Layer::Merge,
+        pin: PIN,
+        release_differs: &BTreeMap::new(),
+        change_selects_docs: true,
+    };
+    let prev = local_chain(Some(&record));
+    let egress_t2 = plan(
+        &head_t2,
+        &earlier(&prev, &[]),
+        &touched_since_earlier(egress_touched),
+    );
+    assert!(matches!(action(&egress_t2, Step::Lint), Action::Run { .. }));
+    let Action::Part {
+        members: t2_members,
+        ..
+    } = action(&egress_t2, Step::T2Suite)
+    else {
+        panic!("expected T2Suite Part for endpoints.toml");
+    };
+    assert_eq!(t2_members, &BTreeSet::from(["xtask".to_owned()]));
+    for reused in [
+        Step::CrossCompile,
+        Step::CountsFast,
+        Step::SmokeJourneys,
+        Step::Tlc,
+        Step::Miri,
+        Step::Loom,
+        Step::Simulation,
+    ] {
+        assert!(matches!(action(&egress_t2, reused), Action::Reuse { .. }));
+    }
+}
+
+/// `R6` (#4348): `ci/deslop-please.allow` narrows to `DeslopPlease` (plus
+/// always-run commit/floor checks), reusing unrelated crates, non-Rust
+/// packages (in `T2`), formal checks, and performance steps.
+#[test]
+fn r6_deslop_allow_narrows_to_deslop_please_and_reuses_suites() {
+    let record = full_green_run();
+    let all_members = members();
+    let shuffled: BTreeSet<String> = ["test-support/typescript", "sdks/python/collie-client"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let lint_holds = || Ok(());
+
+    let deslop_paths = [RepoPath::new("ci/deslop-please.allow")];
+    let deslop_entry = narrowed(&deslop_paths[0]).expect("ci/deslop-please.allow is narrowed");
+    assert_eq!(deslop_entry.steps, &[Step::DeslopPlease]);
+    assert_eq!(gate_input(&deslop_paths), None);
+    let deslop_touched = Touched {
+        gate_input: None,
+        steps: deslop_entry.steps.iter().copied().collect(),
+        ..Touched::default()
+    };
+
+    let deslop_all = planned(
+        Some(&record),
+        &touched_since_earlier(deslop_touched.clone()),
+    );
+    for must_run in [
+        Step::DeslopPlease,
+        Step::Dco,
+        Step::CommitMessages,
+        Step::FloorGuard,
+        Step::CommitLeaks,
+    ] {
+        assert!(matches!(action(&deslop_all, must_run), Action::Run { .. }));
+    }
+    for reused in [
+        Step::PreMerge,
+        Step::Stress,
+        Step::Perf,
+        Step::Counts,
+        Step::Linux,
+        Step::Visual,
+        Step::Tlc,
+        Step::Miri,
+        Step::Loom,
+        Step::Simulation,
+        Step::CrossCompile,
+        Step::Msrv,
+        Step::Windows,
+        Step::Kennel,
+    ] {
+        assert!(matches!(action(&deslop_all, reused), Action::Reuse { .. }));
+    }
+
+    let mut t2_record = full_green_run();
+    for member in &all_members {
+        t2_record.units.insert(
+            unit(Step::PreMerge, Some(member)),
+            Outcome {
+                status: Status::NotRun,
+                ..green(EARLIER)
+            },
+        );
+    }
+    let head_t2 = Head {
+        base: BASE,
+        members: &all_members,
+        shuffled: &shuffled,
+        tree: HEAD_TREE,
+        host: HOST,
+        now: NOW,
+        lint: LintReads::new(&lint_holds),
+        form: Form::T2,
+        layer: Layer::Merge,
+        pin: PIN,
+        release_differs: &BTreeMap::new(),
+        change_selects_docs: true,
+    };
+    let t2_prev = local_chain(Some(&t2_record));
+    let deslop_t2 = plan(
+        &head_t2,
+        &earlier(&t2_prev, &[]),
+        &touched_since_earlier(deslop_touched),
+    );
+    for reused in [
+        Step::T2Suite,
+        Step::CrossCompile,
+        Step::CountsFast,
+        Step::SmokeJourneys,
+        Step::Tlc,
+        Step::Miri,
+        Step::Loom,
+        Step::Simulation,
+    ] {
+        assert!(matches!(action(&deslop_t2, reused), Action::Reuse { .. }));
+    }
+}
+
+/// Planted unmapped-reader cases for `R6` (`#4348`) across `All`, `T2`, `Quick`,
+/// `Preflight`, `Docs`, and `Reach::Tree` steps (`lint`, `deslop-please`,
+/// `lint-documents`).
+const R6_PLANTED_CASES: [(Form, &str, &str, &str, &str); 11] = [
+    (
+        Form::All,
+        "perf",
+        "perf:\n    ci/perf.sh",
+        "perf:\n    cat ci/egress/endpoints.toml >/dev/null",
+        "ci/egress/endpoints.toml",
+    ),
+    (
+        Form::T2,
+        "smoke-journeys",
+        "journeys *args:\n    echo journeys {{ args }}",
+        "journeys *args:\n    cat ci/egress/endpoints.toml >/dev/null",
+        "ci/egress/endpoints.toml",
+    ),
+    (
+        Form::Quick,
+        "counts-fast",
+        "counts *args:\n    echo counts {{ args }}",
+        "counts *args:\n    cat ci/egress/endpoints.toml >/dev/null",
+        "ci/egress/endpoints.toml",
+    ),
+    (
+        Form::Preflight,
+        "counts",
+        "counted-rows:\n    ci/perf.sh",
+        "counted-rows:\n    cat ci/egress/endpoints.toml >/dev/null",
+        "ci/egress/endpoints.toml",
+    ),
+    (
+        Form::All,
+        "deslop-please",
+        "deslop-please:\n    cat ci/deslop-please.allow >/dev/null",
+        "deslop-please:\n    cat ci/egress/endpoints.toml >/dev/null",
+        "ci/egress/endpoints.toml",
+    ),
+    (
+        Form::All,
+        "perf",
+        "perf:\n    ci/perf.sh",
+        "perf:\n    cat ci/deslop-please.allow >/dev/null",
+        "ci/deslop-please.allow",
+    ),
+    (
+        Form::T2,
+        "smoke-journeys",
+        "journeys *args:\n    echo journeys {{ args }}",
+        "journeys *args:\n    cat ci/deslop-please.allow >/dev/null",
+        "ci/deslop-please.allow",
+    ),
+    (
+        Form::Quick,
+        "counts-fast",
+        "counts *args:\n    echo counts {{ args }}",
+        "counts *args:\n    cat ci/deslop-please.allow >/dev/null",
+        "ci/deslop-please.allow",
+    ),
+    (
+        Form::Preflight,
+        "counts",
+        "counted-rows:\n    ci/perf.sh",
+        "counted-rows:\n    cat ci/deslop-please.allow >/dev/null",
+        "ci/deslop-please.allow",
+    ),
+    (
+        Form::T2,
+        "lint",
+        "lint:\n    cat ci/egress/endpoints.toml >/dev/null",
+        "lint:\n    cat ci/deslop-please.allow >/dev/null",
+        "ci/deslop-please.allow",
+    ),
+    (
+        Form::Docs,
+        "lint-documents",
+        "lint-documents:\n    echo lint-docs",
+        "lint-documents:\n    cat ci/deslop-please.allow >/dev/null",
+        "ci/deslop-please.allow",
+    ),
+];
+
+/// Planted break 6 (`R6`, #4348): introducing an unmapped step reader of
+/// `ci/egress/endpoints.toml` or `ci/deslop-please.allow` fails Guard v2 across
+/// `All`, `T2`, `Quick`, and `Preflight`, including for `Reach::Tree` steps
+/// (`lint`, `deslop-please`, `lint-documents`) while legitimate mapped readers
+/// pass cleanly.
+#[test]
+fn guard_v2_rejects_unmapped_readers_of_egress_endpoints_and_deslop_allow() {
+    let clean = guard_v2_fixture();
+    let justfile_path = clean.path().join("justfile");
+    let base_just = std::fs::read_to_string(&justfile_path).expect("read fixture justfile");
+    let with_mapped = format!(
+        "{base_just}\nlint:\n    cat ci/egress/endpoints.toml >/dev/null\n\nlint-documents:\n    echo lint-docs\n\ndeslop-please:\n    cat ci/deslop-please.allow >/dev/null\n"
+    )
+    .replacen(
+        "linux:\n    echo linux",
+        "linux:\n    cat ci/egress/endpoints.toml >/dev/null",
+        1,
+    );
+    std::fs::write(&justfile_path, &with_mapped).expect("write mapped justfile");
+    let mapped_justfile = Justfile::load(clean.path()).expect("load mapped justfile");
+    assert_eq!(
+        check_narrowing_map(clean.path(), &mapped_justfile),
+        Vec::<String>::new(),
+        "legitimate mapped readers of endpoints.toml and deslop-please.allow must pass Guard v2"
+    );
+
+    for (form, step_name, from, to, path) in R6_PLANTED_CASES {
+        let dir = guard_v2_fixture();
+        let mutated = with_mapped.replacen(from, to, 1);
+        assert_ne!(mutated, with_mapped, "replacement failed for {step_name}");
+        std::fs::write(dir.path().join("justfile"), mutated).expect("write mutated justfile");
+        let loaded = Justfile::load(dir.path()).expect("load mutated justfile");
+        let findings = check_narrowing_map_for_form(dir.path(), &loaded, form);
+        let expected = format!("{step_name} reads {path}");
+        assert!(
+            findings.contains(&expected),
+            "expected Guard v2 failure `{expected}` in {form:?}, got {findings:?}"
         );
     }
 }

@@ -594,6 +594,8 @@ const SHUFFLED: [&str; 4] = [
 #[rstest::rstest]
 #[case::xtask_test_file("xtask/tests/it/stress.rs", &["linux"], true)]
 #[case::xtask_fixture("xtask/tests/it/fixtures/empty/README.md", &["linux"], true)]
+#[case::ci_egress_endpoints("ci/egress/endpoints.toml", &["linux"], true)]
+#[case::ci_deslop_please_allow("ci/deslop-please.allow", &[], false)]
 #[case::ci_no_gate_step_runs("ci/coverage.sh", &[], false)]
 #[case::ci_backstop("ci/gate-backstop.sh", &[], false)]
 #[case::ci_backstop_switch("ci/gate-backstop.state", &[], false)]
@@ -4428,4 +4430,97 @@ fn record_filters_non_nextest_xmls_and_blocks_non_test_failures() {
         last_engine.contains("\tfail\t"),
         "non_test_failures must block green attribution: {last_engine}"
     );
+}
+
+fn record_green_t2_and_close(workspace: &Workspace, records: &Path, planned: &Plan) {
+    const T2_STEPS: [&str; 15] = [
+        "dco",
+        "commit-messages",
+        "floor-guard",
+        "commit-leaks",
+        "audit",
+        "notices",
+        "cross-compile",
+        "lint",
+        "counts-fast",
+        "tlc",
+        "miri",
+        "loom",
+        "simulation",
+        "t2-suite",
+        "smoke-journeys",
+    ];
+    for step in T2_STEPS {
+        if matches!(action(planned, step).0, "run" | "part") {
+            record(workspace, records, &planned.head, step, "pass");
+        }
+    }
+    close_run(workspace, records, &planned.head);
+}
+
+/// `R6` (#4348): under `Form::T2`, editing `ci/egress/endpoints.toml` reruns
+/// `lint` and `t2-suite:xtask` only (reusing unrelated Rust crates, non-Rust
+/// packages, formal checks, and perf/counts-fast), editing
+/// `ci/deslop-please.allow` reuses `t2-suite` in full (all crates and non-Rust
+/// packages) and unrelated steps, and adding a literal-reader test in another
+/// crate immediately widens `t2-suite` to that crate.
+#[test]
+fn r6_narrowed_policy_files_in_t2_and_literal_reader_widening() {
+    const REUSED_T2: [&str; 7] = [
+        "cross-compile",
+        "counts-fast",
+        "smoke-journeys",
+        "tlc",
+        "miri",
+        "loom",
+        "simulation",
+    ];
+    let (workspace, _folder, records) = gated_repository(&[]);
+    crate::gate_hardening::install_empty_js_listing_stubs(&workspace);
+    add_xtask(&workspace, &records);
+    workspace.write("ci/egress/endpoints.toml", b"# endpoints v1\n");
+    workspace.write("ci/deslop-please.allow", b"# allow v1\n");
+    commit_all(&workspace, "Add policy files");
+
+    let first = plan_with(&workspace, &records, "CI=", &["--form", "t2"]);
+    record_green_t2_and_close(&workspace, &records, &first);
+
+    workspace.write("ci/egress/endpoints.toml", b"# endpoints v2\n");
+    commit_all(&workspace, "Update egress endpoints catalog");
+    let after_egress = plan_with(&workspace, &records, "CI=", &["--form", "t2"]);
+    assert_eq!(action(&after_egress, "lint").0, "run");
+    assert_eq!(action(&after_egress, "t2-suite").0, "part");
+    assert_eq!(
+        members(&after_egress, "t2-suite"),
+        BTreeSet::from(["xtask".to_owned()])
+    );
+    for reused in REUSED_T2 {
+        assert_eq!(action(&after_egress, reused).0, "reuse", "{reused}");
+    }
+    record_green_t2_and_close(&workspace, &records, &after_egress);
+
+    workspace.write("ci/deslop-please.allow", b"# allow v2\n");
+    commit_all(&workspace, "Shrink deslop-please allowlist");
+    let after_allow = plan_with(&workspace, &records, "CI=", &["--form", "t2"]);
+    for always in ["dco", "commit-messages", "floor-guard", "commit-leaks"] {
+        assert_eq!(action(&after_allow, always).0, "run", "{always}");
+    }
+    assert_eq!(action(&after_allow, "t2-suite").0, "reuse");
+    for reused in REUSED_T2 {
+        assert_eq!(action(&after_allow, reused).0, "reuse", "{reused}");
+    }
+
+    workspace.write(
+        "crates/goodfetch-engine/tests/reads_allow.rs",
+        b"const ALLOW: &str = \"ci/deslop-please.allow\";\n",
+    );
+    commit_all(&workspace, "Add test reading deslop-please.allow");
+    let with_reader = plan_with(&workspace, &records, "CI=", &["--form", "t2"]);
+    record_green_t2_and_close(&workspace, &records, &with_reader);
+
+    workspace.write("ci/deslop-please.allow", b"# allow v3\n");
+    commit_all(&workspace, "Shrink deslop-please allowlist again");
+    let after_widened = plan_with(&workspace, &records, "CI=", &["--form", "t2"]);
+    assert_eq!(action(&after_widened, "t2-suite").0, "part");
+    assert!(members(&after_widened, "t2-suite").contains("goodfetch-engine"));
 }

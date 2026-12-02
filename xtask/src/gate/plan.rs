@@ -129,7 +129,7 @@ const ZERO_STEP_ENTRY: Narrowed = Narrowed {
 /// and non-gate helper scripts) live canonically in
 /// [`gate_narrowed::ZERO_STEP_NARROWED`] so `xtask affected` and the planner
 /// share one Guard-v2-verified source of truth.
-const NARROWED: [Narrowed; 39] = [
+const NARROWED: [Narrowed; 41] = [
     // xtask's own tests, with their fixtures. `just linux` runs some of them
     // on a host that is not Linux (ci/linux.sh).
     Narrowed {
@@ -137,6 +137,21 @@ const NARROWED: [Narrowed; 39] = [
         steps: &[Step::Linux],
         member: Some(XTASK),
     },
+    // Reader-audited policy/allowlist data files (`R6`, spec #4342 / #4348):
+    // - `ci/egress/endpoints.toml`: read locally by `xtask egress check`
+    //   inside `just lint` (`Step::Lint`) and by `xtask/tests/it/plugin_index_workflows.rs`
+    //   (`xtask` tests, including Linux-only `xtask` tests under `Step::Linux`).
+    //   Hosted workflow egress scripts (`ci/egress/egress.sh`, `ci/egress/windows.ps1`)
+    //   run only in hosted CI workflows.
+    Narrowed {
+        path: "ci/egress/endpoints.toml",
+        steps: &[Step::Lint, Step::Linux],
+        member: Some(XTASK),
+    },
+    // - `ci/deslop-please.allow`: read locally only by `ci/deslop-please.sh`
+    //   (`Step::DeslopPlease`, `Reach::Tree`) and guarded by the always-run
+    //   `Step::FloorGuard` (`TESTING.md`, Floor), with no test reader.
+    read_by("ci/deslop-please.allow", &[Step::DeslopPlease]),
     // Literally imported domain recipe files (`R4`, owner decision `P18`,
     // #4347): `ci/just/dev.just` and `ci/just/release.just` live in
     // `gate_narrowed::ZERO_STEP_NARROWED` (zero gate steps).

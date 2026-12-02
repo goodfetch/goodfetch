@@ -447,22 +447,36 @@ journeys *arguments:
       mkdir -p "$junit"
       junit=$(cd "$junit" && pwd)
     fi
+    if [[ -n "${GOODFETCH_EVIDENCE_DIR:-}" ]]; then
+      mkdir -p "$GOODFETCH_EVIDENCE_DIR"
+      GOODFETCH_EVIDENCE_DIR=$(cd "$GOODFETCH_EVIDENCE_DIR" && pwd)
+      export GOODFETCH_EVIDENCE_DIR
+    fi
     if [[ -n "$tag" ]]; then
       git worktree add --quiet --detach "$tree" "$tag^{commit}"
       cd "$tree"
       pnpm install --frozen-lockfile
       uv sync --frozen --all-extras
-    elif [[ -n "$junit" ]]; then
+    elif [[ -n "$junit" && -z "${GOODFETCH_EVIDENCE_DIR:-}" ]]; then
       rm -f "${reports[@]/#/target/}"
     fi
     status=0
-    "$just" {{ _just_xtask }} test pre-merge || status=$?
-    if [[ -n "$junit" ]]; then
-      for report in "${reports[@]}"; do
-        runner=$(basename "$report" .xml)
-        [[ "$runner" != junit ]] || runner=nextest
-        if [[ -f "target/$report" ]]; then mv "target/$report" "$junit/$runner.xml"; fi
-      done
+    if [[ -n "${GOODFETCH_EVIDENCE_DIR:-}" ]]; then
+      GOODFETCH_EVIDENCE_STEP="${GOODFETCH_EVIDENCE_STEP:-smoke-journeys}" "$just" {{ _just_xtask }} test pre-merge || status=$?
+      if [[ -n "$junit" ]]; then
+        for xml in "$GOODFETCH_EVIDENCE_DIR"/*.xml; do
+          [[ ! -f "$xml" ]] || cp "$xml" "$junit/$(basename "$xml")"
+        done
+      fi
+    else
+      "$just" {{ _just_xtask }} test pre-merge || status=$?
+      if [[ -n "$junit" ]]; then
+        for report in "${reports[@]}"; do
+          runner=$(basename "$report" .xml)
+          [[ "$runner" != junit ]] || runner=nextest
+          if [[ -f "target/$report" ]]; then mv "target/$report" "$junit/$runner.xml"; fi
+        done
+      fi
     fi
     exit "$status"
 
@@ -751,13 +765,39 @@ test suite *packages:
     # is the full run's; the crates given narrow nextest alone.
     # `--non-rust-only` (spec #4186, #4202): runs only Vitest, Playwright and
     # pytest once after chunked Rust crate batches finish.
+    # Explicit `(runner, member)` prefixes (`nextest:`, `ts:`, `vitest:`,
+    # `playwright:`, `pytest:`, `E5` #4324) preserve runner identity for
+    # dual-manifest folders (such as `adapters/{collie,foxhound}/langchain`);
+    # bare dual-manifest folders run both TypeScript and Python instead of
+    # dropping Python behind `package.json`.
     shuffled_all=false
     non_rust_only=false
+    playwright_folders=()
+    vitest_only_folders=()
     for package in {{ packages }}; do
       if [[ "$package" == --shuffled-all ]]; then shuffled_all=true
       elif [[ "$package" == --non-rust-only ]]; then non_rust_only=true
-      elif [[ -f "$package/package.json" ]]; then vitest+=("$package/")
-      elif [[ -f "$package/pyproject.toml" ]]; then pytest+=("$package")
+      elif [[ "$package" == nextest:* ]]; then packages+=(-p "${package#nextest:}")
+      elif [[ "$package" == ts:* ]]; then
+        folder="${package#ts:}"
+        vitest+=("$folder/")
+        playwright_folders+=("$folder/")
+      elif [[ "$package" == vitest:* ]]; then
+        folder="${package#vitest:}"
+        vitest_only_folders+=("$folder/")
+      elif [[ "$package" == playwright:* ]]; then
+        target="${package#playwright:}"
+        if [[ -d "$target" ]]; then playwright_folders+=("$target/"); else playwright_files+=("$target"); fi
+      elif [[ "$package" == pytest:* ]]; then
+        pytest+=("${package#pytest:}")
+      elif [[ -d "$package" && ( -f "$package/package.json" || -f "$package/pyproject.toml" ) ]]; then
+        if [[ -f "$package/package.json" ]]; then
+          vitest+=("$package/")
+          playwright_folders+=("$package/")
+        fi
+        if [[ -f "$package/pyproject.toml" ]]; then
+          pytest+=("$package")
+        fi
       # A test file that no package owns, as the incremental gate passes
       # them (ADR 0135), runs in its own runner only.
       elif [[ -f "$package" && "$package" == *.spec.ts ]]; then playwright_files+=("$package")
@@ -768,24 +808,24 @@ test suite *packages:
     rust=true typescript=true python=true vitest_given=true playwright_given=true
     if [[ -n "{{ packages }}" ]]; then
       [[ ${#packages[@]} -gt 0 ]] || rust=false
-      [[ ${#vitest[@]} -gt 0 || ${#vitest_files[@]} -gt 0 ]] || vitest_given=false
-      [[ ${#vitest[@]} -gt 0 || ${#playwright_files[@]} -gt 0 ]] || playwright_given=false
+      [[ ${#vitest[@]} -gt 0 || ${#vitest_only_folders[@]} -gt 0 || ${#vitest_files[@]} -gt 0 ]] || vitest_given=false
+      [[ ${#playwright_folders[@]} -gt 0 || ${#playwright_files[@]} -gt 0 ]] || playwright_given=false
       $vitest_given || $playwright_given || typescript=false
       [[ ${#pytest[@]} -gt 0 ]] || python=false
     else
       packages=(--workspace)
     fi
     if $shuffled_all; then
-      vitest=() pytest=() vitest_files=() playwright_files=()
+      vitest=() pytest=() vitest_files=() playwright_files=() playwright_folders=() vitest_only_folders=()
       typescript=true python=true vitest_given=true playwright_given=true
     fi
     if $non_rust_only; then
       rust=false
     fi
-    # Vitest takes the package folders and its own files; Playwright the
-    # folders and its own files.
-    vitest_folders=(${vitest[@]+"${vitest[@]}"})
-    vitest+=(${vitest_files[@]+"${vitest_files[@]}"})
+    # Vitest takes the package folders and its own files; Playwright its
+    # folders and files.
+    vitest_folders=(${playwright_folders[@]+"${playwright_folders[@]}"})
+    vitest+=(${vitest_only_folders[@]+"${vitest_only_folders[@]}"} ${vitest_files[@]+"${vitest_files[@]}"})
     # Every runner's tests read the canonical suite (`quick`, `pre-merge`, or
     # `release`) from GOODFETCH_TEST_SUITE — operational tier `t2` maps to the
     # `pre-merge` canonical suite (ADR 0061 and TESTING.md) while selecting
@@ -897,12 +937,13 @@ test suite *packages:
     # in its own process.
     GOODFETCH_ORDER_SEED=$(ci/order-seed.sh)
     export GOODFETCH_ORDER_SEED
-    echo "Test order seed: $GOODFETCH_ORDER_SEED (set GOODFETCH_ORDER_SEED to repeat an order)"
     # The arguments that order each runner's tests by that seed, one source
     # for every recipe (ci/order-arguments.sh, which xtask's stress tests run).
     mapfile -t vitest_order < <(ci/order-arguments.sh vitest)
     mapfile -t playwright_order < <(ci/order-arguments.sh playwright)
     mapfile -t pytest_order < <(ci/order-arguments.sh pytest)
+    vitest_seed="${vitest_order[2]#--sequence.seed=}"
+    echo "Test order seed: $GOODFETCH_ORDER_SEED (Vitest seed: $vitest_seed; set GOODFETCH_ORDER_SEED to repeat an order)"
     # Each runner skips the tests on the test quarantine list through its own
     # filter (ADR 0064): `xtask quarantine exclude` prints each runner's
     # arguments as JSON. nextest's, which also skip the tests of an OS service
@@ -947,6 +988,41 @@ test suite *packages:
       (( pw > 8 )) && pw=8
       pytest_workers=(-n "$pw" --dist=loadgroup)
     fi
+    # Immutable per-invocation evidence directory (`E1`, #4320): when set by
+    # `ci/pre-merge.sh`, copy each executed runner's fresh JUnit XML into
+    # `$GOODFETCH_EVIDENCE_DIR` and write `manifest.json` before exiting so no
+    # later step can overwrite or wipe earlier JUnit artifacts.
+    evidence_dir="${GOODFETCH_EVIDENCE_DIR:-}"
+    evidence_runners=()
+    evidence_non_test=()
+    evidence_capture_runner() {
+      local rname=$1 rrc=$2 src_xml=${3:-} dest_name=""
+      if [[ -n "$evidence_dir" ]]; then
+        mkdir -p "$evidence_dir"
+        if [[ -n "$src_xml" && -f "$src_xml" ]]; then
+          dest_name="${rname}.xml"
+          cp "$src_xml" "$evidence_dir/$dest_name"
+        fi
+        evidence_runners+=("${rname}:${rrc}:${dest_name}")
+      fi
+    }
+    evidence_write_manifest() {
+      local overall_rc=$1
+      [[ -n "$evidence_dir" ]] || return 0
+      local inv_id step_name chunk_name item
+      inv_id=$(basename "$evidence_dir")
+      step_name="${GOODFETCH_EVIDENCE_STEP:-{{ suite }}}"
+      chunk_name="${GOODFETCH_EVIDENCE_CHUNK:-}"
+      local margs=(--dir "$evidence_dir" --invocation-id "$inv_id" --step "$step_name" --exit-status "$overall_rc")
+      [[ -z "$chunk_name" ]] || margs+=(--chunk "$chunk_name")
+      for item in ${evidence_runners[@]+"${evidence_runners[@]}"}; do
+        margs+=(--runner "$item")
+      done
+      for item in ${evidence_non_test[@]+"${evidence_non_test[@]}"}; do
+        margs+=(--non-test-failure "$item")
+      done
+      ci/evidence-manifest.sh "${margs[@]}"
+    }
     # A selection may hold no test of a suite yet (NEXTEST_NO_TESTS=pass);
     # every test it holds still runs.
     case "{{ suite }}" in
@@ -962,22 +1038,45 @@ test suite *packages:
         # crates. ci/quick-nextest.sh then runs the selected members' tests
         # alone, through a nextest filterset.
         if $rust; then
+          [[ -z "$evidence_dir" ]] || rm -f target/nextest/quick/junit.xml
           names=()
           [[ ${packages[0]} == --workspace ]] || for ((i = 1; i < ${#packages[@]}; i += 2)); do names+=("${packages[i]}"); done
           targets=$(ci/quick-targets.sh --workspace)
           mapfile -t quick_targets <<< "$targets"
+          rc=0
           GOODFETCH_QUICK_PACKAGES="${names[*]-}" INSTA_CARGO_NEXTEST_BIN="$PWD/ci/quick-nextest.sh" \
             NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo insta test --workspace "${quick_targets[@]}" --check \
             --test-runner nextest --nextest-profile quick --profile {{ test_profile }} \
-            --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"}
+            --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || rc=$?
+          evidence_capture_runner nextest "$rc" target/nextest/quick/junit.xml
+          if [[ $rc -ne 0 ]]; then
+            evidence_write_manifest "$rc"
+            exit "$rc"
+          fi
         fi
         if $vitest_runs; then
-          pnpm exec vitest run --project unit --slowTestThreshold=1000 "${vitest_order[@]}" ${vitest[@]+"${vitest[@]}"} ${skip_vitest[@]+"${skip_vitest[@]}"}
+          [[ -z "$evidence_dir" ]] || rm -f target/junit/vitest.xml
+          rc=0
+          pnpm exec vitest run --project unit --slowTestThreshold=1000 "${vitest_order[@]}" ${vitest[@]+"${vitest[@]}"} ${skip_vitest[@]+"${skip_vitest[@]}"} || rc=$?
+          evidence_capture_runner vitest "$rc" target/junit/vitest.xml
+          if [[ $rc -ne 0 ]]; then
+            evidence_write_manifest "$rc"
+            exit "$rc"
+          fi
         fi
         # pytest exits 5 when it collects no test, as before any Python test exists.
         if $python; then
-          uv run pytest "${pytest_workers[@]}" --timeout=15 "${pytest_order[@]}" --ignore-glob='*/tests/integration/*' --ignore-glob='*/tests/journeys/*' ${pytest[@]+"${pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} || [[ $? -eq 5 ]]
+          [[ -z "$evidence_dir" ]] || rm -f target/junit/pytest.xml
+          rc=0
+          uv run pytest "${pytest_workers[@]}" --timeout=15 "${pytest_order[@]}" --ignore-glob='*/tests/integration/*' --ignore-glob='*/tests/journeys/*' ${pytest[@]+"${pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} || rc=$?
+          [[ $rc -ne 5 ]] || rc=0
+          evidence_capture_runner pytest "$rc" target/junit/pytest.xml
+          if [[ $rc -ne 0 ]]; then
+            evidence_write_manifest "$rc"
+            exit "$rc"
+          fi
         fi
+        evidence_write_manifest 0
         ;;
       pre-merge|t2|release)
         # Each test nextest runs leaves its exercise record here, which
@@ -1012,20 +1111,28 @@ test suite *packages:
         # run ends the suite with its own status.
         failed_runners=() first_failure=0
         runner_failed() {
-          [[ -n "${GOODFETCH_TEST_KEEP_GOING:-}" ]] || exit "$2"
+          if [[ -z "${GOODFETCH_TEST_KEEP_GOING:-}" ]]; then
+            evidence_write_manifest "$2"
+            exit "$2"
+          fi
           echo "$1 failed with status $2; the other runners still run (GOODFETCH_TEST_KEEP_GOING)" >&2
           failed_runners+=("$1")
           [[ $first_failure -ne 0 ]] || first_failure=$2
         }
         nextest=0
+        insta_status=0
+        nextest_raw=""
         used_insta=false
         if $rust && [[ ${#select_nextest[@]} -gt 0 ]]; then
+          [[ -z "$evidence_dir" ]] || rm -f "target/nextest/${nextest_profile}/junit.xml"
           # `cargo insta test` hands nextest no filterset, so a selection runs
           # nextest itself: the selected tests' snapshots are still checked,
           # never written, and unreferenced ones are judged when all run.
           NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo nextest run "${packages[@]}" --profile "$nextest_profile" \
             --cargo-profile {{ test_profile }} "${select_nextest[@]}" ${skip_nextest[@]+"${skip_nextest[@]}"} || nextest=$?
+          evidence_capture_runner nextest "$nextest" "target/nextest/${nextest_profile}/junit.xml"
         elif $rust; then
+          [[ -z "$evidence_dir" ]] || rm -f "target/nextest/${nextest_profile}/junit.xml"
           used_insta=true
           use_unified_workspace=false
           unified_names=()
@@ -1035,32 +1142,51 @@ test suite *packages:
               for ((i = 1; i < ${#packages[@]}; i += 2)); do unified_names+=("${packages[i]}"); done
             fi
           fi
+          nextest_exit_file=$(mktemp "${TMPDIR:-/tmp}/goodfetch-nextest-exit.XXXXXX")
+          rm -f "$nextest_exit_file"
           if $use_unified_workspace; then
             if [[ "$unreferenced" != ignore ]]; then
               unified_ref_dir=$(mktemp -d "${TMPDIR:-/tmp}/goodfetch-insta-refs.XXXXXX")
               GOODFETCH_QUICK_PACKAGES="${unified_names[*]-}" INSTA_CARGO_NEXTEST_BIN="$PWD/ci/quick-nextest.sh" \
+                GOODFETCH_NEXTEST_EXIT_FILE="$nextest_exit_file" \
                 INSTA_SNAPSHOT_REFERENCES_FILE="$unified_ref_dir/refs.txt" \
                 NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo insta test --workspace --check --unreferenced ignore \
                 --test-runner nextest --nextest-profile "$nextest_profile" --profile {{ test_profile }} \
-                --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || nextest=$?
-              if [[ $nextest -eq 0 ]]; then
-                unref_status=0
-                {{ just_executable() }} {{ _just_xtask }} _test-unreferenced-snapshots "${GOODFETCH_TEST_QUARANTINE_FILE:-}" "$unified_ref_dir" "${unified_names[@]}" || unref_status=$?
-                if [[ $unref_status -ne 0 ]]; then
-                  nextest=$unref_status
-                fi
-              fi
-              rm -rf "$unified_ref_dir"
+                --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || insta_status=$?
             else
               GOODFETCH_QUICK_PACKAGES="${unified_names[*]-}" INSTA_CARGO_NEXTEST_BIN="$PWD/ci/quick-nextest.sh" \
+                GOODFETCH_NEXTEST_EXIT_FILE="$nextest_exit_file" \
                 NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo insta test --workspace --check --unreferenced ignore \
                 --test-runner nextest --nextest-profile "$nextest_profile" --profile {{ test_profile }} \
-                --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || nextest=$?
+                --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || insta_status=$?
             fi
           else
-            NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo insta test "${packages[@]}" --check --unreferenced "$unreferenced" \
+            INSTA_CARGO_NEXTEST_BIN="$PWD/ci/insta-nextest-wrapper.sh" \
+              GOODFETCH_NEXTEST_EXIT_FILE="$nextest_exit_file" \
+              NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo insta test "${packages[@]}" --check --unreferenced "$unreferenced" \
               --test-runner nextest --nextest-profile "$nextest_profile" --profile {{ test_profile }} \
-              --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || nextest=$?
+              --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || insta_status=$?
+          fi
+          if [[ -s "$nextest_exit_file" ]]; then
+            nextest_raw=$(tr -d '[:space:]' <"$nextest_exit_file")
+          fi
+          rm -f "$nextest_exit_file"
+          if [[ -n "$nextest_raw" ]]; then
+            nextest=$nextest_raw
+          else
+            nextest=$insta_status
+          fi
+          evidence_capture_runner nextest "$nextest" "target/nextest/${nextest_profile}/junit.xml"
+          if $use_unified_workspace && [[ "$unreferenced" != ignore ]]; then
+            if [[ $nextest -eq 0 && $insta_status -eq 0 ]]; then
+              unref_status=0
+              {{ just_executable() }} {{ _just_xtask }} _test-unreferenced-snapshots "${GOODFETCH_TEST_QUARANTINE_FILE:-}" "$unified_ref_dir" "${unified_names[@]}" || unref_status=$?
+              if [[ $unref_status -ne 0 ]]; then
+                insta_status=$unref_status
+                [[ -n "$nextest_raw" ]] || nextest_raw=0
+              fi
+            fi
+            rm -rf "$unified_ref_dir"
           fi
           if [[ "${GOODFETCH_TEST_SKIP_DOCTESTS:-0}" != 1 ]]; then
             doc_args=()
@@ -1069,50 +1195,85 @@ test suite *packages:
             fi
             doc_status=0
             {{ just_executable() }} {{ _just_xtask }} _test-doctests ${doc_args[@]+"${doc_args[@]}"} || doc_status=$?
+            evidence_capture_runner doctests "$doc_status" ""
             if [[ $doc_status -ne 0 ]]; then
               mkdir -p target
               echo "doctests:$doc_status" >> target/non-junit-failure.txt
+              evidence_non_test+=("doctests:$doc_status")
               runner_failed doctests "$doc_status"
             fi
           fi
         fi
-        if [[ $nextest -ne 0 ]]; then
-          # Direct `cargo nextest run` exits 100 on test failures and another
-          # code on build/runner crashes. `cargo insta test --test-runner nextest`
-          # collapses any non-zero nextest exit (including 100) and its own
-          # post-run snapshot checks into exit 1; only treat exit 1 from
-          # `cargo insta` as a JUnit-reported test failure when this run's
-          # fresh JUnit file recorded at least one `<failure>` or `<error>`
-          # (so compile errors, runner crashes, missing JUnit, or unreferenced-
-          # snapshot rejections after a green test run still fail closed as
-          # `nextest-crash:1`).
+        if [[ $nextest -ne 0 || $insta_status -ne 0 ]]; then
+          # Separate `cargo-insta` snapshot failures (pending `*.snap.new`
+          # mismatches and `--unreferenced reject` rejections) from
+          # `cargo-nextest`'s true exit status (`100` for test failures vs
+          # non-100 for compile/runner crashes, `E5` #4324).
           nextest_junit="target/nextest/${nextest_profile}/junit.xml"
+          pending_snaps=$(find . -maxdepth 8 -path './target' -prune -o -path './node_modules' -prune -o -path './.git' -prune -o -name '*.snap.new' -print 2>/dev/null | head -n 1 || true)
+          junit_insta_mismatch=false
+          if [[ -f "$nextest_junit" ]] \
+            && grep -qE "snapshot assertion (from glob )?for '.*' failed in line [0-9]+" "$nextest_junit"; then
+            junit_insta_mismatch=true
+          fi
+          if $used_insta && { [[ -n "$pending_snaps" ]] || $junit_insta_mismatch; }; then
+            mkdir -p target
+            echo "insta-snapshot:${insta_status:-1}" >> target/non-junit-failure.txt
+            evidence_non_test+=("insta-snapshot:${insta_status:-1}")
+            evidence_capture_runner insta "${insta_status:-1}" ""
+          elif $used_insta && [[ -n "$nextest_raw" && $nextest_raw -eq 0 && $insta_status -ne 0 ]]; then
+            mkdir -p target
+            echo "insta-unreferenced:$insta_status" >> target/non-junit-failure.txt
+            evidence_non_test+=("insta-unreferenced:$insta_status")
+            evidence_capture_runner insta "$insta_status" ""
+          fi
           junit_recorded_failure=false
-          if $used_insta && [[ $nextest -eq 1 && -f "$nextest_junit" ]] \
+          if $used_insta && [[ -z "$nextest_raw" && $nextest -eq 1 && -f "$nextest_junit" ]] \
             && grep -qE '<(failure|error)([[:space:]>])' "$nextest_junit"; then
             junit_recorded_failure=true
           fi
-          if [[ $nextest -ne 100 ]] && ! $junit_recorded_failure; then
+          if [[ $nextest -ne 0 && $nextest -ne 100 ]] && ! $junit_recorded_failure; then
             mkdir -p target
             echo "nextest-crash:$nextest" >> target/non-junit-failure.txt
+            evidence_non_test+=("nextest-crash:$nextest")
           fi
           if [[ -z "${GOODFETCH_TEST_KEEP_GOING:-}" ]]; then
+            if [[ $nextest -eq 0 && $insta_status -ne 0 ]]; then
+              echo "cargo-insta snapshot check failed with status $insta_status; Vitest, Playwright and pytest do not run after it" >&2
+              evidence_write_manifest "$insta_status"
+              exit "$insta_status"
+            fi
             echo "nextest failed with status $nextest; Vitest, Playwright and pytest do not run after it" >&2
+            evidence_write_manifest 100
             exit 100
           fi
-          runner_failed nextest "$nextest"
+          if [[ $nextest -ne 0 ]]; then
+            runner_failed nextest "$nextest"
+          else
+            runner_failed insta "$insta_status"
+          fi
         fi
         if $vitest_runs; then
-          pnpm exec vitest run "${vitest_order[@]}" ${vitest[@]+"${vitest[@]}"} ${select_vitest[@]+"${select_vitest[@]}"} ${skip_vitest[@]+"${skip_vitest[@]}"} \
-            || runner_failed Vitest $?
+          [[ -z "$evidence_dir" ]] || rm -f target/junit/vitest.xml
+          rc=0
+          pnpm exec vitest run "${vitest_order[@]}" ${vitest[@]+"${vitest[@]}"} ${select_vitest[@]+"${select_vitest[@]}"} ${skip_vitest[@]+"${skip_vitest[@]}"} || rc=$?
+          evidence_capture_runner vitest "$rc" target/junit/vitest.xml
+          [[ $rc -eq 0 ]] || runner_failed Vitest "$rc"
         fi
         if $playwright_runs; then
-          pnpm exec playwright test --pass-with-no-tests "${playwright_order[@]}" ${vitest_folders[@]+"${vitest_folders[@]}"} ${playwright_files[@]+"${playwright_files[@]}"} ${select_playwright[@]+"${select_playwright[@]}"} ${skip_playwright[@]+"${skip_playwright[@]}"} \
-            || runner_failed Playwright $?
+          [[ -z "$evidence_dir" ]] || rm -f target/junit/playwright.xml
+          rc=0
+          pnpm exec playwright test --pass-with-no-tests "${playwright_order[@]}" ${vitest_folders[@]+"${vitest_folders[@]}"} ${playwright_files[@]+"${playwright_files[@]}"} ${select_playwright[@]+"${select_playwright[@]}"} ${skip_playwright[@]+"${skip_playwright[@]}"} || rc=$?
+          evidence_capture_runner playwright "$rc" target/junit/playwright.xml
+          [[ $rc -eq 0 ]] || runner_failed Playwright "$rc"
         fi
         if $python; then
-          uv run pytest "${pytest_workers[@]}" "${pytest_order[@]}" ${pytest[@]+"${pytest[@]}"} ${select_pytest[@]+"${select_pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} \
-            || { code=$?; [[ $code -eq 5 ]] || runner_failed pytest "$code"; }
+          [[ -z "$evidence_dir" ]] || rm -f target/junit/pytest.xml
+          rc=0
+          uv run pytest "${pytest_workers[@]}" "${pytest_order[@]}" ${pytest[@]+"${pytest[@]}"} ${select_pytest[@]+"${select_pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} || rc=$?
+          [[ $rc -ne 5 ]] || rc=0
+          evidence_capture_runner pytest "$rc" target/junit/pytest.xml
+          [[ $rc -eq 0 ]] || runner_failed pytest "$rc"
         fi
         if [[ -z "${GOODFETCH_DOCS_SAMPLES_DEFER_CHECK:-}" && -f "target/docs-samples/manifest.json" ]] && ! printf '%s\n' "${failed_runners[@]-}" | grep -qxE 'doctests|Vitest'; then
           docs_check_args=()
@@ -1140,9 +1301,10 @@ test suite *packages:
           fi
           if [[ ${#docs_check_args[@]} -gt 0 ]]; then
             {{ _xtask }} docs-samples check "${docs_check_args[@]}" \
-              || { code=$?; mkdir -p target; echo "docs-samples-check:$code" >> target/non-junit-failure.txt; runner_failed docs-samples-check "$code"; }
+              || { code=$?; mkdir -p target; echo "docs-samples-check:$code" >> target/non-junit-failure.txt; evidence_non_test+=("docs-samples-check:$code"); runner_failed docs-samples-check "$code"; }
           fi
         fi
+        evidence_write_manifest "$first_failure"
         if [[ ${#failed_runners[@]} -gt 0 ]]; then
           printf -v named '%s, ' "${failed_runners[@]}"
           echo "Failed runners: ${named%, }" >&2
@@ -1303,12 +1465,13 @@ _repeat count *selection:
     export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
     GOODFETCH_ORDER_SEED=$(ci/order-seed.sh)
     export GOODFETCH_ORDER_SEED
-    echo "Test order seed: $GOODFETCH_ORDER_SEED (set GOODFETCH_ORDER_SEED to repeat an order)"
     # The arguments that order each runner's tests by that seed, one source
     # for every recipe (ci/order-arguments.sh, which xtask's stress tests run).
     mapfile -t vitest_order < <(ci/order-arguments.sh vitest)
     mapfile -t playwright_order < <(ci/order-arguments.sh playwright)
     mapfile -t pytest_order < <(ci/order-arguments.sh pytest)
+    vitest_seed="${vitest_order[2]#--sequence.seed=}"
+    echo "Test order seed: $GOODFETCH_ORDER_SEED (Vitest seed: $vitest_seed; set GOODFETCH_ORDER_SEED to repeat an order)"
     # Each runner's commands, as JSON: `{"<runner>": [[<argument>, …], …]}`,
     # one list of arguments a command, a batch of its tests.
     batched=$({{ _xtask }} repeat --count "{{ count }}" "$@")
@@ -1468,7 +1631,19 @@ test-affected suite *change:
     crates=$(output_value crates "$selection")
     vitest=$(output_value vitest-packages "$selection")
     pytest=$(output_value pytest-packages "$selection")
-    read -ra packages <<< "$crates $vitest $pytest"
+    read -ra crate_list <<< "$crates"
+    read -ra vitest_list <<< "$vitest"
+    read -ra pytest_list <<< "$pytest"
+    packages=()
+    for crate in ${crate_list[@]+"${crate_list[@]}"}; do
+      packages+=("nextest:$crate")
+    done
+    for pkg in ${vitest_list[@]+"${vitest_list[@]}"}; do
+      packages+=("ts:$pkg")
+    done
+    for pkg in ${pytest_list[@]+"${pytest_list[@]}"}; do
+      packages+=("pytest:$pkg")
+    done
     if [[ ${#packages[@]} -eq 0 ]]; then
       echo "The change needs no {{ suite }} tests."
       # So `just features-audit` reads no earlier run's records.
@@ -2715,6 +2890,15 @@ _gate-circuit-breaker *args:
 # `note[ratchet-cleanup]` reminders whenever a listed failure now passes.
 _gate-evaluate-ratchet *args:
     {{ _xtask }} gate evaluate-ratchet {{ args }}
+
+# Validates an invocation's immutable evidence directory manifest (`E1`, #4320).
+_gate-validate-evidence dir:
+    {{ _xtask }} gate validate-evidence --dir {{ dir }}
+
+# Compares expected runner listings against observed JUnit evidence per
+# `(runner, member)` in shadow mode (`E6`, #4325): strictly diagnostic.
+_gate-shadow-inventory *args:
+    {{ _xtask }} gate shadow-inventory {{ args }}
 
 # Automatically ingests passing and failing JUnit XML outputs from a local T1
 # or T2 gate run into the persistent local history store (`GOODFETCH_RESULTS_DIR`,

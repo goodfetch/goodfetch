@@ -71,6 +71,7 @@ mod duplicates;
 mod earlier;
 mod evidence;
 mod host;
+mod inventory;
 mod lint;
 mod plan;
 mod quick_runs;
@@ -145,6 +146,10 @@ pub(crate) enum Command {
         /// The gate form whose required steps must all hold (`all`, `quick`, `batch`).
         #[arg(long, value_enum, default_value = "all")]
         form: steps::Form,
+        /// Explicit 16-char lowercase hex host tag selecting the `(head, host_tag)`
+        /// ledger slot instead of relying on `<head>.active` (`E3`).
+        #[arg(long)]
+        host_tag: Option<String>,
     },
     /// Prints, as a JSON array, each result an incremental run on the full
     /// run's tree reused and the full run on `full` did not find green, with
@@ -170,6 +175,10 @@ pub(crate) enum Command {
         /// it holds has been checked. With none, every run `full` holds counts.
         #[arg(long)]
         since: Option<String>,
+        /// Explicit 16-char lowercase hex host tag selecting the `(full, host_tag)`
+        /// ledger slot instead of relying on `<full>.active` (`E3`).
+        #[arg(long)]
+        host_tag: Option<String>,
     },
     /// Fails, naming both layers, on each unit a run ran, not reused, on a
     /// tree where an earlier run had recorded it green (`duplicates`).
@@ -227,6 +236,9 @@ pub(crate) enum Command {
         /// JUnit XML files or directories containing `.xml` files.
         #[arg(long = "junit")]
         junit: Vec<std::path::PathBuf>,
+        /// Immutable per-invocation evidence directory containing `manifest.json` (`E1`).
+        #[arg(long = "evidence-dir")]
+        evidence_dirs: Vec<std::path::PathBuf>,
         /// Observation-window ramp toggle (3-5 merges): report new failures
         /// without blocking the merge.
         #[arg(long)]
@@ -242,6 +254,17 @@ pub(crate) enum Command {
         #[arg(long)]
         non_test_failure: bool,
     },
+    /// Validates that a test-producing invocation's immutable evidence folder
+    /// contains a valid structured `manifest.json` (`E1`, #4320).
+    ValidateEvidence {
+        /// Path to the invocation's immutable evidence directory.
+        #[arg(long)]
+        dir: std::path::PathBuf,
+    },
+    /// Compares expected runner test listings against observed JUnit inventory
+    /// per `(runner, member)` in shadow mode (`E6`, #4325): strictly diagnostic,
+    /// never fails a gate step or changes a verdict.
+    ShadowInventory(inventory::Arguments),
     /// Event-driven `T3` full-workspace safety net debt tracking and host
     /// preflight checks (`D1`, spec `#4188` / `#4213`).
     T3 {
@@ -350,9 +373,18 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             key,
             head,
             form,
+            host_tag,
         } => {
             let key = resolve_key(environment, key.as_deref(), false)?;
-            return verdict::verify(environment, &environment.path(&records), &key, &head, form);
+            let records = environment.path(&records);
+            return verdict::verify(
+                environment,
+                &records,
+                &key,
+                &head,
+                form,
+                host_tag.as_deref(),
+            );
         }
         Command::Compare {
             records,
@@ -360,11 +392,13 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             key,
             full,
             since,
+            host_tag,
         } => {
             let records = environment.path(&records);
             let runs = runs.map_or_else(|| records.clone(), |runs| environment.path(&runs));
             let key = resolve_key(environment, key.as_deref(), false)?;
-            return compare::compare(root, &records, &runs, &key, &full, since.as_deref());
+            let (s, h) = (since.as_deref(), host_tag.as_deref());
+            return compare::compare(root, &records, &runs, &key, &full, s, h);
         }
         Command::Duplicates {
             records,
@@ -384,51 +418,117 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             cpus,
             memory_high_gib,
         } => {
-            if !lock_held {
-                let lock_path = if let Some(path) = quiet_share_lock {
-                    environment.path(&path)
-                } else {
-                    let common = git::line(
-                        root,
-                        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-                    )
-                    .map_or_else(|_| root.join("target"), std::path::PathBuf::from);
-                    common.join(host::DEFAULT_QUIET_SHARE_LOCK_FILE)
-                };
-                host::check_quiet_share_lock(&lock_path)?;
-            }
-            let budget = host::compute_budget(
-                host::detect_host_capacity(),
-                host::BudgetOverrides {
-                    cores,
-                    cpus_spec: cpus,
-                    memory_high_gib,
-                },
-            );
-            output::line(&host::render_budget(&budget));
+            run_host_check(
+                environment,
+                quiet_share_lock.as_deref(),
+                lock_held,
+                cores,
+                cpus,
+                memory_high_gib,
+            )?;
         }
         Command::CircuitBreaker(arguments) => {
             return circuit_breaker::run(&arguments, environment);
         }
         Command::EvaluateRatchet {
             junit,
+            evidence_dirs,
             observe_t2,
             exit_status,
             non_test_failure,
         } => {
-            let paths: Vec<std::path::PathBuf> =
-                junit.iter().map(|path| environment.path(path)).collect();
-            return verdict::evaluate_ratchet(
-                root,
-                &paths,
+            return run_evaluate_ratchet(
+                environment,
+                &junit,
+                &evidence_dirs,
                 observe_t2,
                 exit_status,
                 non_test_failure,
             );
         }
+        Command::ValidateEvidence { dir } => {
+            crate::junit::manifest::validate_dir(&environment.path(&dir))?;
+        }
+        Command::ShadowInventory(arguments) => {
+            return Ok(inventory::run(&arguments, environment));
+        }
         Command::T3 { command } => return t3::run(command, environment),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn run_host_check(
+    environment: &Environment,
+    quiet_share_lock: Option<&Path>,
+    lock_held: bool,
+    cores: Option<usize>,
+    cpus: Option<String>,
+    memory_high_gib: Option<u64>,
+) -> Result<()> {
+    let root = environment.root.as_path();
+    if !lock_held {
+        let lock_path = if let Some(path) = quiet_share_lock {
+            environment.path(path)
+        } else {
+            let common = git::line(
+                root,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )
+            .map_or_else(|_| root.join("target"), std::path::PathBuf::from);
+            common.join(host::DEFAULT_QUIET_SHARE_LOCK_FILE)
+        };
+        host::check_quiet_share_lock(&lock_path)?;
+    }
+    let budget = host::compute_budget(
+        host::detect_host_capacity(),
+        host::BudgetOverrides {
+            cores,
+            cpus_spec: cpus,
+            memory_high_gib,
+        },
+    );
+    output::line(&host::render_budget(&budget));
+    Ok(())
+}
+
+fn run_evaluate_ratchet(
+    environment: &Environment,
+    junit: &[std::path::PathBuf],
+    evidence_dirs: &[std::path::PathBuf],
+    observe_t2: bool,
+    exit_status: i32,
+    non_test_failure: bool,
+) -> Result<ExitCode> {
+    let paths: Vec<std::path::PathBuf> = junit.iter().map(|path| environment.path(path)).collect();
+    let mut runner_runs = Vec::new();
+    let mut has_non_test_failure = non_test_failure;
+    for dir in evidence_dirs {
+        let resolved_dir = environment.path(dir);
+        let manifest = crate::junit::manifest::read_manifest(&resolved_dir)?;
+        if !manifest.non_test_failures.is_empty() {
+            has_non_test_failure = true;
+        }
+        for runner in &manifest.runners {
+            let junit_files = runner
+                .junit_paths
+                .iter()
+                .map(|rel| resolved_dir.join(rel))
+                .collect();
+            runner_runs.push(verdict::RunnerRun {
+                runner: runner.runner.clone(),
+                exit_status: runner.exit_status,
+                junit_files,
+            });
+        }
+    }
+    verdict::evaluate_ratchet(
+        environment.root.as_path(),
+        &runner_runs,
+        &paths,
+        observe_t2,
+        exit_status,
+        has_non_test_failure,
+    )
 }
 
 /// Collects `.xml` files from explicit file or directory paths (recursively),
@@ -472,16 +572,18 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
     let records = environment.path(&options.records);
     let records = records.as_path();
     let head = git::commit(root, "HEAD")?;
-    let plan_file = runs::plan_file(records, &head);
+    let tree = git::line(root, &["rev-parse", "--verify", "HEAD^{tree}"])?;
+    let image = host::ci_image(root, &tree).unwrap_or_default();
+    let host_details = plan_host(environment, options, &image)?;
+    let host = host_details.fingerprint.clone();
+    let record_key = runs::RecordKey::for_host(&head, &host);
+    let plan_file = runs::plan_file_for(records, &record_key);
     let dirty = !git::line(root, &["status", "--porcelain"])?.is_empty();
     if dirty && !options.dry_run {
         return plan_dirty(&plan_file, options.form);
     }
 
     let base = plan_base(root, options.layer, &head)?;
-    let tree = git::line(root, &["rev-parse", "--verify", "HEAD^{tree}"])?;
-    let image = host::ci_image(root, &tree).unwrap_or_default();
-    let host = plan_host(environment, options, &image)?;
     let members_read = WorkspaceMembers::read(&environment.cargo, root)?;
     let unowned = evidence::unowned_tests(root, &members_read)?;
     let (members, shuffled) = head_members(&members_read, &unowned);
@@ -538,28 +640,78 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
         },
         &touched,
     );
-    let previous_head = previous.map(|record| record.head.as_str());
     let perf_base = earlier::perf_base(root, records, &head, &base, &key)?;
-    let machine = render(
-        previous_head,
-        perf_base.last_green_perf(),
-        &head,
+    emit_and_write_plan(
+        records,
+        head,
+        base,
+        &host_details,
+        &earlier,
+        &hosted,
         &members,
         &unowned,
         &planned,
+        &perf_base,
+        &beyond,
+        options.dry_run,
+        &key,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper factoring out plan output rendering and persistence"
+)]
+fn emit_and_write_plan(
+    records: &Path,
+    head: String,
+    base: String,
+    host_details: &host::HostFingerprint,
+    earlier: &Previous,
+    hosted: &[GateRun],
+    members: &BTreeSet<String>,
+    unowned: &[String],
+    planned: &[Planned],
+    perf_base: &PerfBase,
+    beyond: &[String],
+    dry_run: bool,
+    key: &runs::Key,
+) -> Result<()> {
+    let previous_head = earlier.record.as_ref().map(|record| record.head.as_str());
+    let record_key = runs::RecordKey::for_host(&head, &host_details.fingerprint);
+    let mut machine = render(
+        previous_head,
+        perf_base.last_green_perf(),
+        &head,
+        members,
+        unowned,
+        planned,
     );
+    if let Some(tag) = &record_key.host_tag {
+        let _ = writeln!(machine, "host.tag={tag}");
+    }
+    let _ = writeln!(machine, "earned.file={}.earned", record_key.stem());
     output::error(&plan_log(
-        records, &earlier, &hosted, &planned, &perf_base, &beyond,
+        records,
+        host_details,
+        earlier,
+        hosted,
+        planned,
+        perf_base,
+        beyond,
     ));
     output::line(machine.trim_end());
-    if options.dry_run {
+    if dry_run {
         return Ok(());
     }
+    let carried_run = carried(head, base, host_details.fingerprint.clone(), planned);
     write(
         records,
-        &carried(head, base, host, &planned),
+        &record_key,
+        &carried_run,
+        &host_details.inputs,
         &machine,
-        &key,
+        key,
     )
 }
 
@@ -608,20 +760,31 @@ fn plan_base(root: &Path, layer: Layer, head: &str) -> Result<String> {
     Ok(git::commit(root, &base)?)
 }
 
-/// The fingerprint the plan's records carry: the hosted one on the hosted
-/// layer, else the gate host's.
-fn plan_host(environment: &Environment, options: &PlanArguments, image: &str) -> Result<String> {
+/// The fingerprint the plan's records carry and its per-input digest table:
+/// the hosted one on the hosted layer, else the gate host's (`M3`, #4319).
+fn plan_host(
+    environment: &Environment,
+    options: &PlanArguments,
+    image: &str,
+) -> Result<host::HostFingerprint> {
     let worktree = host::worktree(&environment.root)?;
     let variables = host::step_variables(&options.environment, &worktree);
     Ok(if options.layer == Layer::Hosted {
-        plan::hosted_fingerprint(
+        let fingerprint = plan::hosted_fingerprint(
             image,
             &options.head_repository,
             &options.runner_image,
             &host::variables_digest(&variables),
+        );
+        host::hosted_fingerprint_details(
+            fingerprint,
+            image,
+            &options.head_repository,
+            &options.runner_image,
+            &variables,
         )
     } else {
-        host::host_fingerprint(&environment.root, &environment.cargo, &variables)
+        host::host_fingerprint_details(&environment.root, &environment.cargo, &variables)
     })
 }
 
@@ -643,11 +806,33 @@ fn carried(head: String, base: String, host: String, planned: &[Planned]) -> Gat
     }
 }
 
+/// Formats the differing input key explanation between a prior host
+/// fingerprint and the current host's digest table, degrading gracefully when
+/// the prior record lacks a stored digest table (`M3`, #4319).
+fn describe_host_diff(
+    records: &Path,
+    other_host: &str,
+    current_inputs: &[host::FingerprintInput],
+) -> String {
+    match runs::read_host_inputs(records, other_host) {
+        Some(other_inputs) => {
+            let differing = host::diff_inputs(&other_inputs, current_inputs);
+            if differing.is_empty() {
+                " Differing host inputs: (none; digest table order/format changed).".to_owned()
+            } else {
+                format!(" Differing host inputs: {}.", differing.join(", "))
+            }
+        }
+        None => String::new(),
+    }
+}
+
 /// The plan's log: each record passed over for another host fingerprint,
 /// the plan in words, the stress run's base, and the members the evidence
 /// reaches beyond `xtask affected`'s selection.
 fn plan_log(
     records: &Path,
+    current_host: &host::HostFingerprint,
     previous: &Previous,
     hosted: &[GateRun],
     planned: &[Planned],
@@ -663,18 +848,41 @@ fn plan_log(
             run.host
         );
     }
-    for (other, layers) in &previous.other_hosts {
+    for other in &previous.other_hosts {
+        let diff = describe_host_diff(records, &other.host, &current_host.inputs);
         let _ = writeln!(
             log,
-            "Gate (ADR 0135): the record {} (by {}) is of another host fingerprint, so its results cannot be reused: it is passed over.",
-            runs::file(records, other).display(),
-            layer_names(layers)
+            "Gate (ADR 0135): the record {} (by {}) is of another host fingerprint, so its results cannot be reused: it is passed over.{diff}",
+            runs::file_for(records, &other.key).display(),
+            layer_names(&other.layers)
         );
     }
-    let record = previous
-        .record
-        .as_ref()
-        .map(|record| (record.head.as_str(), runs::file(records, &record.head)));
+    if let Some(prev) = previous.record.as_ref()
+        && prev.host != current_host.fingerprint
+    {
+        let diff = describe_host_diff(records, &prev.host, &current_host.inputs);
+        let prev_path = previous.record_key.as_ref().map_or_else(
+            || runs::file_for(records, &runs::RecordKey::for_host(&prev.head, &prev.host)),
+            |rk| runs::file_for(records, rk),
+        );
+        let _ = writeln!(
+            log,
+            "Gate (ADR 0135): the nearest record {} has another host fingerprint.{diff}",
+            prev_path.display(),
+        );
+    }
+    let record = previous.record.as_ref().map(|record| {
+        let path = previous.record_key.as_ref().map_or_else(
+            || {
+                runs::file_for(
+                    records,
+                    &runs::RecordKey::for_host(&record.head, &record.host),
+                )
+            },
+            |rk| runs::file_for(records, rk),
+        );
+        (record.head.as_str(), path)
+    });
     log.push_str(&describe(
         record.as_ref().map(|(head, file)| (*head, file.as_path())),
         planned,
@@ -729,15 +937,26 @@ fn plan_dirty(plan_file: &Path, form: steps::Form) -> Result<()> {
     Ok(())
 }
 
-/// Writes the run's signed record, its carried results and earned passes, and its plan.
-fn write(records: &Path, carried: &GateRun, plan: &str, key: &runs::Key) -> Result<()> {
+/// Writes the run's signed record keyed by `(head, host_tag)` (`E3`, #4322),
+/// its carried results and earned passes, its host fingerprint digest table
+/// (`M3`), its plan, and the active slot pointer for `head`.
+fn write(
+    records: &Path,
+    record_key: &runs::RecordKey,
+    carried: &GateRun,
+    host_inputs: &[host::FingerprintInput],
+    plan: &str,
+    key: &runs::Key,
+) -> Result<()> {
     std::fs::create_dir_all(records).with_context(|| format!("creating {}", records.display()))?;
-    let record_file = runs::file(records, &carried.head);
-    std::fs::write(&record_file, runs::render(carried, key))
+    let record_file = runs::file_for(records, record_key);
+    std::fs::write(&record_file, runs::render_keyed(record_key, carried, key))
         .with_context(|| format!("writing {}", record_file.display()))?;
-    runs::write_earned(records, &carried.head, &carried.earned)?;
-    let plan_file = runs::plan_file(records, &carried.head);
-    std::fs::write(&plan_file, plan).with_context(|| format!("writing {}", plan_file.display()))
+    runs::write_host_inputs(records, &carried.host, host_inputs)?;
+    runs::write_earned_for(records, record_key, &carried.earned)?;
+    let plan_file = runs::plan_file_for(records, record_key);
+    std::fs::write(&plan_file, plan).with_context(|| format!("writing {}", plan_file.display()))?;
+    runs::write_active(records, record_key)
 }
 
 /// Every member of the head's workspaces, with [`UNOWNED`] when some test

@@ -126,6 +126,53 @@ pub fn musl_only() -> u32 { 2 }
     );
 }
 
+#[test]
+fn cross_compile_emits_named_phase_timings_with_start_and_end_epochs() {
+    let workspace = minimal_workspace(
+        "pub fn answer() -> u32 { 42 }\n",
+        "#[test]\nfn it_compiles() { assert_eq!(sample::answer(), 42); }\n",
+        "fn main() { let _ = sample::answer(); }\n",
+    );
+    let timing_file = workspace.path().join("timing.tsv");
+    let script = repo_root().join("ci/cross-compile.sh");
+    let output = Command::new("bash")
+        .arg(script)
+        .current_dir(workspace.path())
+        .env("GOODFETCH_CROSS_COMPILE_DIRECT", "1")
+        .env("CARGO_TARGET_DIR", workspace.path().join("target"))
+        .env("GOODFETCH_GATE_TIMING_FILE", &timing_file)
+        .output()
+        .expect("run ci/cross-compile.sh");
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let raw = std::fs::read_to_string(&timing_file).expect("timing file written");
+    let mut seen_names = Vec::new();
+    for line in raw.lines().filter(|l| l.starts_with("phase\t")) {
+        let cols: Vec<&str> = line.split('\t').collect();
+        assert_eq!(cols.len(), 7, "expected 7 TSV columns in `{line}`");
+        let t0: u64 = cols[4].parse().expect("start epoch");
+        let t1: u64 = cols[5].parse().expect("end epoch");
+        assert!(t1 >= t0, "end epoch < start epoch in `{line}`");
+        seen_names.push(cols[6].to_owned());
+    }
+    for expected in [
+        "host-check",
+        "host-tests",
+        "benches",
+        "linux-musl",
+        "windows",
+    ] {
+        assert!(
+            seen_names.iter().any(|n| n == expected),
+            "missing subcheck `{expected}` in {seen_names:?}"
+        );
+    }
+}
+
 #[rstest]
 #[case::integration_test_error(
     "pub fn answer() -> u32 { 42 }\n",

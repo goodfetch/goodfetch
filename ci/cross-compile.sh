@@ -27,14 +27,18 @@ status=0
 failed=()
 
 run_subcheck() {
-  local name=$1 phase=$2 t0 rc=0 elapsed
+  local name=$1 phase=$2 t0 t1 rc=0 elapsed
   shift 2
   t0=$(date -u +%s)
   echo "== cross-compile[$name]: $*"
   "$@" || rc=$?
-  elapsed=$(($(date -u +%s) - t0))
+  t1=$(date -u +%s)
+  elapsed=$((t1 - t0))
   if [[ -n ${GOODFETCH_GATE_TIMING_FILE:-} ]]; then
-    printf 'phase\t%s\t%s\t%s\n' "$phase" "$elapsed" "$rc" >>"$GOODFETCH_GATE_TIMING_FILE" || true
+    printf 'phase\t%s\t%s\t%s\t%s\t%s\t%s\n' "$phase" "$elapsed" "$rc" "$t0" "$t1" "$name" >>"$GOODFETCH_GATE_TIMING_FILE" || true
+    if [[ ($name == linux-musl && ${use_musl_zig:-0} -eq 1) || ($name == windows && ${use_win_container:-0} -eq 1) ]]; then
+      printf 'cargo_build\tcheck:%s\t%s\t%s\t%s\t%s\n' "$name" "$elapsed" "$rc" "$t0" "$t1" >>"$GOODFETCH_GATE_TIMING_FILE" || true
+    fi
   fi
   if [[ $rc -ne 0 ]]; then
     failed+=("$name")

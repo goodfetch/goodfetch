@@ -490,8 +490,15 @@ fn verify_t2_rejects_missing_smoke_journeys_when_only_xtask_pre_merge_is_green()
     // `smoke-journeys` is absent and other members' `pre-merge:<m>` are missing.
     let tree = workspace.git(&["rev-parse", "--verify", &format!("{head}^{{tree}}")]);
     let tree = tree.trim();
-    let record_file = records.join(format!("{head}.tsv"));
+    let active_file = records.join(format!("{head}.active"));
+    let record_file = if let Ok(tag) = std::fs::read_to_string(&active_file) {
+        records.join(format!("{head}--{}.tsv", tag.trim()))
+    } else {
+        records.join(format!("{head}.tsv"))
+    };
     let existing = std::fs::read_to_string(&record_file).unwrap();
+    let _ = std::fs::remove_file(&active_file);
+    let _ = std::fs::remove_file(&record_file);
     let mut raw_lines: Vec<String> = existing
         .lines()
         .filter_map(|line| line.rsplit_once('\t').map(|(body, _)| body.to_owned()))

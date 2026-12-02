@@ -46,6 +46,9 @@ pub(crate) struct Arguments {
     /// (`attribution`). Without it every member of a failed step is red.
     #[arg(long)]
     junit: Vec<PathBuf>,
+    /// Immutable per-invocation evidence directories containing `manifest.json` (`E1`).
+    #[arg(long = "evidence-dir")]
+    evidence_dirs: Vec<PathBuf>,
     /// The stress run's selection, its `<count>\t<runner>\t<test ID>`
     /// lines: a crate passed in full when each of its selected nextest
     /// tests passed its count of times in the `--junit` files.
@@ -66,6 +69,10 @@ pub(crate) struct Arguments {
     /// recorded green; unrun crates remain red.
     #[arg(long)]
     halted: bool,
+    /// Explicit 16-char lowercase hex host tag selecting the `(head, host_tag)`
+    /// ledger slot instead of relying on `<head>.active` (`E3`).
+    #[arg(long)]
+    host_tag: Option<String>,
 }
 
 pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()> {
@@ -79,19 +86,45 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
         step,
         status,
         junit,
+        evidence_dirs,
         selection,
         red_commands,
         started,
         halted,
+        host_tag,
     } = arguments;
     let key = super::resolve_key(environment, key.as_deref(), true)?;
     let Some(step) = Step::from_name(&step) else {
         bail!("no gate step is named {step}");
     };
+    let mut resolved_junit: Vec<PathBuf> =
+        junit.iter().map(|path| environment.path(path)).collect();
+    let mut unhalted_non_test_failure = false;
+    for dir in &evidence_dirs {
+        let resolved_dir = environment.path(dir);
+        let manifest = crate::junit::manifest::read_manifest(&resolved_dir)?;
+        if !manifest.non_test_failures.is_empty() {
+            if halted {
+                // Skip crashed/non-test-failed invocations so they cannot attribute green.
+                continue;
+            }
+            unhalted_non_test_failure = true;
+            continue;
+        }
+        resolved_junit.extend(crate::junit::manifest::resolved_nextest_junit_paths(
+            &resolved_dir,
+            &manifest,
+        )?);
+    }
+    if unhalted_non_test_failure {
+        resolved_junit.clear();
+    }
+    resolved_junit.sort();
+    resolved_junit.dedup();
     // The step's crates are read only for a result they can change.
     let evidence = if status == Status::Fail
         && step.per_member()
-        && (!junit.is_empty() || selection.is_some())
+        && (!resolved_junit.is_empty() || selection.is_some())
     {
         let members = WorkspaceMembers::read(&environment.cargo, root)?;
         let crates = members
@@ -107,7 +140,7 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
             BTreeSet::new()
         };
         Some(Evidence {
-            junit: junit.iter().map(|path| environment.path(path)).collect(),
+            junit: resolved_junit,
             stress: selection
                 .zip(red_commands)
                 .map(|(selection, red_commands)| StressEvidence {
@@ -128,6 +161,7 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
         &key,
         &Recorded {
             head,
+            host_tag,
             by,
             now,
             step,
@@ -140,6 +174,7 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
 /// A step's result, for the head its plan was made for.
 struct Recorded {
     head: String,
+    host_tag: Option<String>,
     by: Layer,
     now: u64,
     step: Step,
@@ -162,6 +197,19 @@ fn snapshot_holders(root: &Path, members: &WorkspaceMembers) -> Result<BTreeSet<
         .collect())
 }
 
+fn dirty_worktree_detail(porcelain: &str) -> String {
+    if porcelain.is_empty() {
+        return String::new();
+    }
+    let paths = porcelain
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(" with uncommitted changes ({paths})")
+}
+
 /// Appends a step's result to the record of the run on the planned head,
 /// for the units its plan ran. HEAD must still be that head and the tree
 /// clean, else the result holds for another tree: the plan is dropped, so
@@ -169,13 +217,15 @@ fn snapshot_holders(root: &Path, members: &WorkspaceMembers) -> Result<BTreeSet<
 fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Result<()> {
     let Recorded {
         head,
+        host_tag,
         by,
         now,
         step,
         status,
         evidence,
     } = recorded;
-    let plan_file = runs::plan_file(records, head);
+    let id = runs::resolve_key(records, head, host_tag.as_deref())?;
+    let plan_file = runs::plan_file_for(records, &id);
     let Ok(plan) = std::fs::read_to_string(&plan_file) else {
         output::error(&format!(
             "Gate: no plan for {head}, so {} is not recorded",
@@ -184,17 +234,13 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
         return Ok(());
     };
     let checked_out = git::commit(root, "HEAD")?;
-    let dirty = !git::line(root, &["status", "--porcelain"])?.is_empty();
-    if &checked_out != head || dirty {
+    let dirty_output = git::line(root, &["status", "--porcelain", "--untracked-files=all"])?;
+    if &checked_out != head || !dirty_output.is_empty() {
         std::fs::remove_file(&plan_file)
             .with_context(|| format!("removing {}", plan_file.display()))?;
         bail!(
             "the gate planned {head} on a clean tree, but HEAD is {checked_out}{}: {} is not recorded, and nothing more of this run is",
-            if dirty {
-                " with uncommitted changes"
-            } else {
-                ""
-            },
+            dirty_worktree_detail(&dirty_output),
             step.name()
         );
     }
@@ -217,7 +263,7 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
     };
     let earned = if step.counts_passes() {
         let kept = plan_list(value(&format!("{}.earned", step.name()))?);
-        runs::earned_the_plan_kept(records, head, &kept)
+        runs::earned_the_plan_kept_for(records, &id, &kept)
             .with_context(|| format!("{} is not recorded", step.name()))?
     } else {
         BTreeMap::new()
@@ -242,8 +288,8 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
             .iter()
             .map(|member| {
                 let green = *status == Status::Pass || judged.passed.contains(member);
-                runs::line(
-                    head,
+                runs::line_keyed(
+                    &id,
                     &unit(*step, Some(member)),
                     &outcome(Some(member.as_str()), green),
                     key,
@@ -251,18 +297,18 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
             })
             .collect()
     } else {
-        runs::line(
-            head,
+        runs::line_keyed(
+            &id,
             &unit(*step, None),
             &outcome(None, *status == Status::Pass),
             key,
         )
     };
-    output::append(&runs::file(records, head), &text)?;
+    output::append(&runs::file_for(records, &id), &text)?;
     if step.counts_passes() {
         let started = evidence.as_ref().and_then(|evidence| evidence.started);
         let kept = runs::add_earned(&earned, judged.clean, head, started.unwrap_or(*now));
-        runs::write_earned(records, head, &kept)?;
+        runs::write_earned_for(records, &id, &kept)?;
     }
     Ok(())
 }

@@ -504,3 +504,150 @@ fn a_change_to_testing_md_takes_the_gate_of_the_parts_it_changes(
         (gate.to_owned(), gate.to_owned())
     );
 }
+
+/// A crate declaring `[package.metadata.goodfetch] reads` for a TypeScript or
+/// Python workspace package is selected when only that package changes, and
+/// dropped if the read edge is removed (#4299).
+#[rstest]
+#[case::typescript_sdk("sdks/typescript/foxhound/src/generated/types.ts")]
+#[case::python_sdk("sdks/python/foxhound/src/goodfetch_foxhound/generated/models.py")]
+fn change_to_a_non_rust_package_selects_the_crates_whose_tests_read_it(#[case] changed_path: &str) {
+    let workspace = repository();
+    workspace.write(
+        "crates/foxhound/goodfetch-frontier/Cargo.toml",
+        br#"[package]
+name = "goodfetch-frontier"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+goodfetch-engine = { path = "../../goodfetch-engine" }
+
+[package.metadata.goodfetch]
+reads = ["sdks/python/foxhound", "sdks/typescript/foxhound"]
+"#,
+    );
+    commit_all(&workspace, "Declare non-Rust package reads");
+    workspace.git(&["tag", "with-reads"]);
+
+    workspace.write(changed_path, b"// Changed SDK file.\n");
+    commit_all(&workspace, "Change the SDK package");
+
+    let with_edge = workspace.xtask(&["affected", "--base", "with-reads", "--head", "change"]);
+    assert_eq!(with_edge.code, 0, "{}", with_edge.stderr);
+    assert_eq!(value(&with_edge, "crates"), "goodfetch-frontier");
+    assert_eq!(value(&with_edge, "bench-targets"), "");
+
+    // Removing the read edge drops the crate from selection.
+    let without_workspace = repository();
+    without_workspace.write(changed_path, b"// Changed SDK file.\n");
+    commit_all(&without_workspace, "Change the SDK package without reads");
+
+    let without_edge = without_workspace.xtask(&["affected", "--base", "main", "--head", "change"]);
+    assert_eq!(without_edge.code, 0, "{}", without_edge.stderr);
+    assert_eq!(value(&without_edge, "crates"), "");
+}
+
+/// `[package.metadata.goodfetch] reads` fails closed when it names a folder
+/// that is not a pnpm or uv workspace package (#4299).
+#[test]
+fn unknown_reads_package_folder_fails_closed() {
+    let workspace = repository();
+    workspace.write(
+        "crates/foxhound/goodfetch-frontier/Cargo.toml",
+        br#"[package]
+name = "goodfetch-frontier"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+goodfetch-engine = { path = "../../goodfetch-engine" }
+
+[package.metadata.goodfetch]
+reads = ["sdks/typescript/does-not-exist"]
+"#,
+    );
+    commit_all(&workspace, "Declare unknown package read");
+
+    let outcome = workspace.xtask(&["affected", "--base", "main", "--head", "change"]);
+    assert_ne!(outcome.code, 0, "{}", outcome.stdout);
+    assert!(
+        outcome.stderr.contains("sdks/typescript/does-not-exist"),
+        "{}",
+        outcome.stderr
+    );
+}
+
+/// `[package.metadata.goodfetch] reads` is not supported in the Kennel
+/// workspace and fails `xtask affected` closed (#4299).
+#[test]
+fn kennel_reads_metadata_fails_closed() {
+    let workspace = repository();
+    with_a_kennel(&workspace);
+    workspace.write(
+        "kennel/crates/goodfetch-kennel/Cargo.toml",
+        br#"[package]
+name = "goodfetch-kennel"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+goodfetch-engine = { path = "../../../crates/goodfetch-engine" }
+
+[package.metadata.goodfetch]
+runs = ["goodfetch-proving-ground"]
+reads = ["sdks/typescript/foxhound"]
+"#,
+    );
+    commit_all(&workspace, "Declare reads in Kennel manifest");
+
+    let outcome = workspace.xtask(&["affected", "--base", "with-kennel", "--head", "change"]);
+    assert_ne!(outcome.code, 0, "{}", outcome.stdout);
+    assert!(
+        outcome
+            .stderr
+            .contains("is not supported in the Kennel workspace"),
+        "{}",
+        outcome.stderr
+    );
+}
+
+/// `xtask/Cargo.toml` declares `[package.metadata.goodfetch] reads` for every
+/// non-Rust package read by `package_readmes.rs` and `release_publish.rs`
+/// (#4299).
+#[test]
+fn xtask_manifest_reads_covers_non_rust_packages_read_by_its_tests() {
+    let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let text = std::fs::read_to_string(&manifest_path)
+        .unwrap_or_else(|error| panic!("reading {}: {error}", manifest_path.display()));
+    let manifest: toml::Value = toml::from_str(&text)
+        .unwrap_or_else(|error| panic!("parsing {}: {error}", manifest_path.display()));
+    let reads: std::collections::BTreeSet<&str> =
+        manifest["package"]["metadata"]["goodfetch"]["reads"]
+            .as_array()
+            .expect("xtask/Cargo.toml must declare [package.metadata.goodfetch] reads")
+            .iter()
+            .map(|entry| entry.as_str().expect("reads entries must be strings"))
+            .collect();
+
+    for expected in [
+        "adapters/collie/ai-sdk",
+        "adapters/collie/langchain",
+        "adapters/collie/mastra",
+        "integrations/collie/activepieces",
+        "integrations/collie/n8n",
+        "sdks/python/collie",
+        "sdks/python/collie-client",
+        "sdks/typescript/collie",
+        "sdks/typescript/collie-client",
+        "test-support/typescript",
+    ] {
+        assert!(
+            reads.contains(expected),
+            "xtask/Cargo.toml [package.metadata.goodfetch] reads is missing `{expected}`: {reads:?}"
+        );
+    }
+}

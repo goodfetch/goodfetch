@@ -297,6 +297,44 @@ fn text_the_justfile_lacks_fails_after_an_elision() {
 }
 
 #[test]
+fn justfile_aliases_and_imported_recipes_resolve_through_shared_inspector() {
+    let workspace = clean();
+    workspace.write(
+        "ci/just/extra.just",
+        b"imported-lint:\n    cargo clippy --workspace\n",
+    );
+    workspace.write(
+        "justfile",
+        format!("import 'ci/just/extra.just'\nalias check-lint := lint\n{JUSTFILE}").as_bytes(),
+    );
+    workspace.edit(MANIFEST, "\"just lint\"", "\"just check-lint\"");
+
+    let pass = check(&workspace, TODAY);
+    assert_eq!(pass.findings(), vec![], "{}", pass.stderr);
+    assert_eq!(pass.code, 0);
+
+    // Imported recipes also resolve cleanly.
+    workspace.edit(MANIFEST, "\"just check-lint\"", "\"just imported-lint\"");
+    let imported_pass = check(&workspace, TODAY);
+    assert_eq!(imported_pass.findings(), vec![], "{}", imported_pass.stderr);
+    assert_eq!(imported_pass.code, 0);
+
+    // Renaming the alias breaks the check cleanly.
+    workspace.edit(MANIFEST, "\"just imported-lint\"", "\"just check-lint\"");
+    workspace.edit(
+        "justfile",
+        "alias check-lint := lint",
+        "alias renamed := lint",
+    );
+    let fail = check(&workspace, TODAY);
+    assert_eq!(
+        fail.findings(),
+        vec![finding("command-missing", "Rust lints")]
+    );
+    assert_eq!(fail.code, 1);
+}
+
+#[test]
 fn an_exception_is_announced_21_days_before_it_expires_and_fails_nothing() {
     let outcome = check(&clean(), "2027-01-09");
 

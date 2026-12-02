@@ -123,6 +123,46 @@ const STEP_RUNNER_VARIABLES: [&str; 3] = [
     "GOODFETCH_STEPS_LIST",
 ];
 
+/// Reserved fingerprint-invariant environment-variable prefix dedicated to gate
+/// launcher orchestration and runner resource grants (`S2`, spec `#4312` / `#4329`).
+///
+/// Every variable under this prefix is excluded from `ci/gate-variables.sh` and
+/// [`step_variables`] so changing worker grants or elastic budgets across runs
+/// never invalidates incremental gate-record reuse. Exact-match semantics stay
+/// unchanged for every variable outside this prefix.
+pub(super) const RESERVED_RUNTIME_PREFIX: &str = "GOODFETCH_GATE_RUNTIME_";
+
+/// Sub-prefix for launcher-internal orchestration variables stripped from child
+/// environments before step execution so older gated commits hash to the exact
+/// same host fingerprint as a matching head.
+pub(super) const LAUNCHER_INTERNAL_PREFIX: &str = "GOODFETCH_GATE_RUNTIME_LAUNCHER_";
+
+/// Sub-prefix for explicit budget-derived runner resource grants permitted by
+/// the pre-merge narrowing-variable refusal guard.
+#[cfg(test)]
+pub(super) const RUNNER_GRANT_PREFIX: &str = "GOODFETCH_GATE_RUNTIME_GRANT_";
+
+/// Removes every launcher-internal `GOODFETCH_GATE_RUNTIME_LAUNCHER_*` variable
+/// currently present in this process's environment from `command` before step
+/// execution.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by S3 DAG executor (#4331) and S2 launcher-stripping tests"
+    )
+)]
+pub(super) fn strip_launcher_internal_vars(command: &mut Process) {
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_str()
+            .is_some_and(|name| name.starts_with(LAUNCHER_INTERNAL_PREFIX))
+        {
+            command.env_remove(key);
+        }
+    }
+}
+
 /// The parallelism variables dynamically sized by `ci/gate-host.sh` from the
 /// gate's allocated core and RAM budget (`ci/pre-merge.sh`, spec #4186,
 /// #4201): excluded from `host_fingerprint` so dynamic thread/job sizing does
@@ -130,18 +170,20 @@ const STEP_RUNNER_VARIABLES: [&str; 3] = [
 pub(super) const CONCURRENCY_VARIABLES: [&str; 2] = ["NEXTEST_TEST_THREADS", "CARGO_BUILD_JOBS"];
 
 /// The `NAME=value` lines of `variables` a step can read: the run's without
-/// the launcher's own, the keep-going steps' and the dynamically sized
-/// concurrency variables, so a gate started under another disk floor or core
-/// budget still reuses the results of one started without it, and a run inside
-/// a step fingerprints the host as one outside it does (#2090's F5, #4201). A
-/// value that is a path inside `worktree`, the absolute path [`worktree`]
-/// gives, is read relative to it ([`relative_to_worktree`]).
+/// the launcher's own, the keep-going steps', the dynamically sized
+/// concurrency variables, and the reserved runtime prefix, so a gate started
+/// under another disk floor or core budget still reuses the results of one
+/// started without it, and a run inside a step fingerprints the host as one
+/// outside it does (#2090's F5, #4201, #4329). A value that is a path inside
+/// `worktree`, the absolute path [`worktree`] gives, is read relative to it
+/// ([`relative_to_worktree`]).
 pub(super) fn step_variables(variables: &str, worktree: &Path) -> String {
     variables
         .lines()
         .filter(|line| {
             let name = line.split_once('=').map_or(*line, |(name, _)| name);
-            !LAUNCHER_VARIABLES.contains(&name)
+            !name.starts_with(RESERVED_RUNTIME_PREFIX)
+                && !LAUNCHER_VARIABLES.contains(&name)
                 && !STEP_RUNNER_VARIABLES.contains(&name)
                 && !CONCURRENCY_VARIABLES.contains(&name)
         })

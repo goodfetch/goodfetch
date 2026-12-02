@@ -149,6 +149,137 @@ pub(super) enum IsolationMode {
     },
 }
 
+/// Explicit per-runner concurrency and memory grants derived deterministically
+/// from a computed gate [`ResourceBudget`] (`S2`, spec `#4312` / `#4329`).
+///
+/// Delivered under the fingerprint-invariant `GOODFETCH_GATE_RUNTIME_GRANT_*`
+/// prefix so varying worker counts across host/elastic budgets never busts
+/// incremental gate-record reuse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RunnerGrants {
+    pub(super) playwright_workers: usize,
+    pub(super) docs_page_concurrency: usize,
+    pub(super) docs_axe_concurrency: usize,
+    pub(super) vitest_workers: usize,
+    pub(super) pytest_workers: usize,
+    pub(super) tlc_workers: usize,
+    pub(super) tlc_heap_mb: u64,
+    pub(super) miri_jobs: usize,
+    pub(super) miri_threads: usize,
+    pub(super) loom_jobs: usize,
+    pub(super) loom_threads: usize,
+}
+
+impl RunnerGrants {
+    /// Returns the `GOODFETCH_GATE_RUNTIME_GRANT_*` environment variable pairs
+    /// exported for child runners inside a gate.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "consumed by S3 DAG executor (#4331) and S2 grant parity tests"
+        )
+    )]
+    pub(super) fn env_vars(&self) -> [(&'static str, String); 11] {
+        [
+            (
+                "GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS",
+                self.playwright_workers.to_string(),
+            ),
+            (
+                "GOODFETCH_GATE_RUNTIME_GRANT_DOCS_PAGE_CONCURRENCY",
+                self.docs_page_concurrency.to_string(),
+            ),
+            (
+                "GOODFETCH_GATE_RUNTIME_GRANT_DOCS_AXE_CONCURRENCY",
+                self.docs_axe_concurrency.to_string(),
+            ),
+            (
+                "GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS",
+                self.vitest_workers.to_string(),
+            ),
+            (
+                "GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS",
+                self.pytest_workers.to_string(),
+            ),
+            (
+                "GOODFETCH_GATE_RUNTIME_GRANT_TLC_WORKERS",
+                self.tlc_workers.to_string(),
+            ),
+            (
+                "GOODFETCH_GATE_RUNTIME_GRANT_TLC_HEAP_MB",
+                self.tlc_heap_mb.to_string(),
+            ),
+            (
+                "GOODFETCH_GATE_RUNTIME_GRANT_MIRI_JOBS",
+                self.miri_jobs.to_string(),
+            ),
+            (
+                "GOODFETCH_GATE_RUNTIME_GRANT_MIRI_THREADS",
+                self.miri_threads.to_string(),
+            ),
+            (
+                "GOODFETCH_GATE_RUNTIME_GRANT_LOOM_JOBS",
+                self.loom_jobs.to_string(),
+            ),
+            (
+                "GOODFETCH_GATE_RUNTIME_GRANT_LOOM_THREADS",
+                self.loom_threads.to_string(),
+            ),
+        ]
+    }
+}
+
+/// Derives bounded per-runner worker and memory grants from the gate's
+/// allocated CPU cores and `memory_high_gib` (`S2`, spec `#4312` / `#4329`).
+pub(super) fn derive_runner_grants(allocated_cpus: usize, memory_high_gib: u64) -> RunnerGrants {
+    let cores = allocated_cpus.max(1);
+    let mem_gib = memory_high_gib.max(1);
+
+    // Playwright: `clamp(budget_cores / 2, 2, 16)`.
+    let playwright_workers = (cores / 2).clamp(2, 16);
+
+    // Docs-site page concurrency and axe concurrency scale from Playwright's
+    // worker grant and per-worker memory headroom so wide hosts accelerate
+    // while low-RAM containers never OOM.
+    let pw_u64 = u64::try_from(playwright_workers).unwrap_or(u64::MAX);
+    let page_from_grant = ((playwright_workers * 2) / 3).clamp(2, 6);
+    let page_mem_cap = usize::try_from((mem_gib / pw_u64).clamp(1, 6)).unwrap_or(6);
+    let docs_page_concurrency = page_from_grant.min(page_mem_cap).max(1);
+
+    let axe_from_pages = (docs_page_concurrency / 2).clamp(1, 3);
+    let axe_mem_cap =
+        usize::try_from((mem_gib / (pw_u64.saturating_mul(2))).clamp(1, 3)).unwrap_or(3);
+    let docs_axe_concurrency = axe_from_pages.min(axe_mem_cap).max(1);
+
+    // Vitest & pytest: `clamp(round(budget_cores * 0.65), 2, 12)` using exact
+    // integer half-up rounding for shell parity.
+    let vitest_workers = ((cores.saturating_mul(65) + 50) / 100).clamp(2, 12);
+    let pytest_workers = vitest_workers;
+
+    // TLC: bounded worker threads and JVM heap (25% of MemoryHigh, 512 MiB..16 GiB).
+    let tlc_workers = (cores / 2).clamp(1, 12);
+    let tlc_heap_mb = mem_gib.saturating_mul(256).clamp(512, 16_384);
+
+    // Miri & Loom: bounded build jobs and libtest threads within CPU & RAM caps.
+    let ram_cap = usize::try_from((mem_gib / 2).max(1)).unwrap_or(usize::MAX);
+    let formal_cap = (cores / 2).clamp(1, 8).min(ram_cap).max(1);
+
+    RunnerGrants {
+        playwright_workers,
+        docs_page_concurrency,
+        docs_axe_concurrency,
+        vitest_workers,
+        pytest_workers,
+        tlc_workers,
+        tlc_heap_mb,
+        miri_jobs: formal_cap,
+        miri_threads: formal_cap,
+        loom_jobs: formal_cap,
+        loom_threads: formal_cap,
+    }
+}
+
 /// Computed CPU, memory, and thread/job budget for a gate run (`#4201`, `#4328`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ResourceBudget {
@@ -159,6 +290,7 @@ pub(super) struct ResourceBudget {
     pub(super) memory_high_gib: u64,
     pub(super) nextest_test_threads: usize,
     pub(super) cargo_build_jobs: usize,
+    pub(super) grants: RunnerGrants,
     pub(super) isolation: IsolationMode,
 }
 
@@ -425,6 +557,7 @@ pub(super) fn compute_budget_for_profile(
     let ram_cap = usize::try_from((memory_high_gib / 2).max(1)).unwrap_or(usize::MAX);
     let cargo_build_jobs = allocated_cpus.min(ram_cap).max(1);
     let nextest_test_threads = allocated_cpus.min(ram_cap).max(1);
+    let grants = derive_runner_grants(allocated_cpus, memory_high_gib);
 
     let isolation = match host.os {
         HostOs::Linux if host.systemd_user_cgroup_v2 => IsolationMode::LinuxCgroupV2 {
@@ -450,6 +583,7 @@ pub(super) fn compute_budget_for_profile(
         memory_high_gib,
         nextest_test_threads,
         cargo_build_jobs,
+        grants,
         isolation,
     }
 }
@@ -545,8 +679,9 @@ pub(super) fn render_budget(budget: &ResourceBudget) -> String {
         IsolationMode::LinuxCgroupV2 { .. } => "linux-cgroup-v2",
         IsolationMode::ExplicitCapsFallback { .. } => "explicit-caps-fallback",
     };
+    let g = &budget.grants;
     format!(
-        "effective_cpus={}\neffective_memory_gib={}\nallocated_cpus={}\nallowed_cpus={}\nmemory_high_gib={}\nnextest_test_threads={}\ncargo_build_jobs={}\nmin_free_gb={}\nisolation={isolation}",
+        "effective_cpus={}\neffective_memory_gib={}\nallocated_cpus={}\nallowed_cpus={}\nmemory_high_gib={}\nnextest_test_threads={}\ncargo_build_jobs={}\nplaywright_workers={}\ndocs_page_concurrency={}\ndocs_axe_concurrency={}\nvitest_workers={}\npytest_workers={}\ntlc_workers={}\ntlc_heap_mb={}\nmiri_jobs={}\nmiri_threads={}\nloom_jobs={}\nloom_threads={}\nmin_free_gb={}\nisolation={isolation}",
         budget.effective_cpus,
         budget.effective_memory_gib,
         budget.allocated_cpus,
@@ -554,6 +689,17 @@ pub(super) fn render_budget(budget: &ResourceBudget) -> String {
         budget.memory_high_gib,
         budget.nextest_test_threads,
         budget.cargo_build_jobs,
+        g.playwright_workers,
+        g.docs_page_concurrency,
+        g.docs_axe_concurrency,
+        g.vitest_workers,
+        g.pytest_workers,
+        g.tlc_workers,
+        g.tlc_heap_mb,
+        g.miri_jobs,
+        g.miri_threads,
+        g.loom_jobs,
+        g.loom_threads,
         DEFAULT_MIN_FREE_GB,
     )
 }
@@ -757,5 +903,86 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[test]
+    fn runner_grants_scale_across_representative_budgets_and_respect_ram_bounds() {
+        // 4 cores / 16 GiB (GHA runner / small laptop)
+        let g4 = derive_runner_grants(4, 16);
+        assert_eq!(g4.playwright_workers, 2);
+        assert_eq!(g4.docs_page_concurrency, 2);
+        assert_eq!(g4.docs_axe_concurrency, 1);
+        assert_eq!(g4.vitest_workers, 3);
+        assert_eq!(g4.pytest_workers, 3);
+        assert_eq!(g4.tlc_workers, 2);
+        assert_eq!(g4.tlc_heap_mb, 4096);
+        assert_eq!(g4.miri_jobs, 2);
+        assert_eq!(g4.miri_threads, 2);
+        assert_eq!(g4.loom_jobs, 2);
+        assert_eq!(g4.loom_threads, 2);
+
+        // 12 cores / 45 GiB (CCX53 shared gate sweet spot)
+        let g12 = derive_runner_grants(12, 45);
+        assert_eq!(g12.playwright_workers, 6);
+        assert_eq!(g12.docs_page_concurrency, 4);
+        assert_eq!(g12.docs_axe_concurrency, 2);
+        assert_eq!(g12.vitest_workers, 8);
+        assert_eq!(g12.pytest_workers, 8);
+        assert_eq!(g12.tlc_workers, 6);
+        assert_eq!(g12.tlc_heap_mb, 11_520);
+        assert_eq!(g12.miri_jobs, 6);
+        assert_eq!(g12.miri_threads, 6);
+        assert_eq!(g12.loom_jobs, 6);
+        assert_eq!(g12.loom_threads, 6);
+
+        // 20 cores / 76 GiB (overlap threshold)
+        let g20 = derive_runner_grants(20, 76);
+        assert_eq!(g20.playwright_workers, 10);
+        assert_eq!(g20.docs_page_concurrency, 6);
+        assert_eq!(g20.docs_axe_concurrency, 3);
+        assert_eq!(g20.vitest_workers, 12);
+        assert_eq!(g20.pytest_workers, 12);
+        assert_eq!(g20.tlc_workers, 10);
+        assert_eq!(g20.tlc_heap_mb, 16_384);
+        assert_eq!(g20.miri_jobs, 8);
+        assert_eq!(g20.miri_threads, 8);
+        assert_eq!(g20.loom_jobs, 8);
+        assert_eq!(g20.loom_threads, 8);
+
+        // 28 cores / 106 GiB (idle CCX53 elastic budget)
+        let g28 = derive_runner_grants(28, 106);
+        assert_eq!(g28.playwright_workers, 14);
+        assert_eq!(g28.docs_page_concurrency, 6);
+        assert_eq!(g28.docs_axe_concurrency, 3);
+        assert_eq!(g28.vitest_workers, 12);
+        assert_eq!(g28.pytest_workers, 12);
+        assert_eq!(g28.tlc_workers, 12);
+        assert_eq!(g28.tlc_heap_mb, 16_384);
+        assert_eq!(g28.miri_jobs, 8);
+        assert_eq!(g28.miri_threads, 8);
+        assert_eq!(g28.loom_jobs, 8);
+        assert_eq!(g28.loom_threads, 8);
+
+        // Tight RAM (12 cores / 12 GiB) clamps docs page/axe concurrency safely.
+        let tight = derive_runner_grants(12, 12);
+        assert_eq!(tight.playwright_workers, 6);
+        assert_eq!(tight.docs_page_concurrency, 2);
+        assert_eq!(tight.docs_axe_concurrency, 1);
+        assert_eq!(tight.tlc_heap_mb, 3072);
+
+        // Very tight RAM (12 cores / 4 GiB) clamps Miri/Loom to RAM cap (2).
+        let tiny_ram = derive_runner_grants(12, 4);
+        assert_eq!(tiny_ram.miri_jobs, 2);
+        assert_eq!(tiny_ram.miri_threads, 2);
+        assert_eq!(tiny_ram.loom_jobs, 2);
+        assert_eq!(tiny_ram.loom_threads, 2);
+        assert_eq!(tiny_ram.tlc_heap_mb, 1024);
+
+        // Extreme high core count (64 cores) clamps Playwright at 16, Vitest/pytest at 12.
+        let huge = derive_runner_grants(64, 256);
+        assert_eq!(huge.playwright_workers, 16);
+        assert_eq!(huge.vitest_workers, 12);
+        assert_eq!(huge.pytest_workers, 12);
+        assert_eq!(huge.tlc_workers, 12);
     }
 }

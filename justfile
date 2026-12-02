@@ -900,13 +900,16 @@ test suite *packages:
     done
     skips=$(ci/nextest-skips.sh "$exclusions")
     while IFS= read -r argument; do [[ -z "$argument" ]] || skip_nextest+=("$argument"); done <<< "$skips"
-    # Bound pytest-xdist workers to the host/gate budget (`ci/gate-host.sh`
-    # exports `NEXTEST_TEST_THREADS`; `GOODFETCH_PYTEST_WORKERS` overrides or
-    # disables xdist with `0`). Capped at 8 so parallel engine/browser
-    # subprocesses stay within the gate's memory and CPU slice.
+    # Bound pytest-xdist workers to explicit operator override
+    # (`GOODFETCH_PYTEST_WORKERS`, including `0` for single-process mode), then
+    # the gate budget grant (`GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS`,
+    # derived as `clamp(round(cores * 0.65), 2, 12)`), and finally a bounded
+    # local default (`CI ? 8 : 4`, or `NEXTEST_TEST_THREADS` capped at 8).
     pytest_workers=()
     if [[ -n "${GOODFETCH_PYTEST_WORKERS:-}" ]]; then
       pytest_workers=(-n "$GOODFETCH_PYTEST_WORKERS" --dist=loadgroup)
+    elif [[ -n "${GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS:-}" && "${GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS}" =~ ^[0-9]+$ ]]; then
+      pytest_workers=(-n "$((10#${GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS}))" --dist=loadgroup)
     else
       pw="${NEXTEST_TEST_THREADS:-}"
       if [[ "$pw" =~ ^[0-9]+$ ]]; then
@@ -2132,7 +2135,8 @@ semver-checks:
     ci/tool.sh cargo-semver-checks cargo run --quiet --bin xtask -- semver-checks
 
 # Miri over the pure-Rust `unsafe` modules that opt in through ci/miri.toml
-# (STYLE.md, `unsafe`).
+# (STYLE.md, `unsafe`). Honors gate budget grants under
+# `GOODFETCH_GATE_RUNTIME_GRANT_MIRI_{JOBS,THREADS}` with bounded local defaults.
 miri:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -2143,24 +2147,33 @@ miri:
       exit 0
     fi
     toolchain=$(read_list 'print(miri["toolchain"])')
+    miri_jobs="${GOODFETCH_GATE_RUNTIME_GRANT_MIRI_JOBS:-4}"
+    [[ "$miri_jobs" =~ ^[1-9][0-9]*$ ]] || miri_jobs=4
+    miri_threads="${GOODFETCH_GATE_RUNTIME_GRANT_MIRI_THREADS:-4}"
+    [[ "$miri_threads" =~ ^[1-9][0-9]*$ ]] || miri_threads=4
     # Each module runs once; a `for` loop with no `break` retries nothing
     # (xtask no-retry).
     set -f
     IFS=$'\n'
     for module in $modules; do
-      cargo "+$toolchain" miri test --package "${module%%$'\t'*}" --lib -- "${module#*$'\t'}"
+      cargo "+$toolchain" miri test --jobs "$miri_jobs" --package "${module%%$'\t'*}" --lib -- "${module#*$'\t'}" --test-threads="$miri_threads"
     done
 
 # loom over the modules that opt in through ci/loom.toml (ADR 0060): each
 # crate's unit tests built with `--cfg goodfetch_loom`, under which its
 # `sync` module maps its locks to loom's, in a build folder of their own,
-# `target/loom/`, which no other step reads.
+# `target/loom/`, which no other step reads. Honors gate budget grants under
+# `GOODFETCH_GATE_RUNTIME_GRANT_LOOM_{JOBS,THREADS}` with bounded local defaults.
 loom:
     #!/usr/bin/env bash
     set -euo pipefail
     read_list() { uv run --frozen --quiet python -c "import tomllib; loom = tomllib.load(open('ci/loom.toml', 'rb')); $1"; }
     modules=$(read_list 'print("\n".join(m["crate"] + "\t" + m["filter"] for m in loom["module"]))')
     preemptions=$(read_list 'print(loom["preemptions"])')
+    loom_jobs="${GOODFETCH_GATE_RUNTIME_GRANT_LOOM_JOBS:-4}"
+    [[ "$loom_jobs" =~ ^[1-9][0-9]*$ ]] || loom_jobs=4
+    loom_threads="${GOODFETCH_GATE_RUNTIME_GRANT_LOOM_THREADS:-4}"
+    [[ "$loom_threads" =~ ^[1-9][0-9]*$ ]] || loom_threads=4
     # Each module runs once; a `for` loop with no `break` retries nothing
     # (xtask no-retry).
     set -f
@@ -2168,7 +2181,7 @@ loom:
     for module in $modules; do
       RUSTFLAGS="${RUSTFLAGS:-} --cfg goodfetch_loom" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/loom" \
         LOOM_MAX_PREEMPTIONS="$preemptions" \
-        cargo test --locked --package "${module%%$'\t'*}" --lib -- "${module#*$'\t'}"
+        cargo test --locked --jobs "$loom_jobs" --package "${module%%$'\t'*}" --lib -- "${module#*$'\t'}" --test-threads="$loom_threads"
     done
 
 # The gate's Simulation step (ADR 0060, issue 359): every scenario of every

@@ -170,11 +170,120 @@ gate_detect_host_capacity() {
   fi
 }
 
+# Exports explicit budget-derived runner grants under the reserved
+# fingerprint-invariant `GOODFETCH_GATE_RUNTIME_GRANT_*` prefix (`S2`, #4329).
+gate_export_runner_grants() {
+  export NEXTEST_TEST_THREADS="$gate_nextest_threads"
+  export CARGO_BUILD_JOBS="$gate_cargo_jobs"
+  export GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS="$gate_playwright_workers"
+  export GOODFETCH_GATE_RUNTIME_GRANT_DOCS_PAGE_CONCURRENCY="$gate_docs_page_concurrency"
+  export GOODFETCH_GATE_RUNTIME_GRANT_DOCS_AXE_CONCURRENCY="$gate_docs_axe_concurrency"
+  export GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS="$gate_vitest_workers"
+  export GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS="$gate_pytest_workers"
+  export GOODFETCH_GATE_RUNTIME_GRANT_TLC_WORKERS="$gate_tlc_workers"
+  export GOODFETCH_GATE_RUNTIME_GRANT_TLC_HEAP_MB="$gate_tlc_heap_mb"
+  export GOODFETCH_GATE_RUNTIME_GRANT_MIRI_JOBS="$gate_miri_jobs"
+  export GOODFETCH_GATE_RUNTIME_GRANT_MIRI_THREADS="$gate_miri_threads"
+  export GOODFETCH_GATE_RUNTIME_GRANT_LOOM_JOBS="$gate_loom_jobs"
+  export GOODFETCH_GATE_RUNTIME_GRANT_LOOM_THREADS="$gate_loom_threads"
+}
+
+# Derives runner grants in pure bash 3.2 integer math with exact parity to
+# `xtask::gate::budget::derive_runner_grants`.
+gate_derive_runner_grants() {
+  local cores=$1 mem_gib=$2
+  ((cores >= 1)) || cores=1
+  ((mem_gib >= 1)) || mem_gib=1
+
+  local pw=$((cores / 2))
+  ((pw >= 2)) || pw=2
+  ((pw <= 16)) || pw=16
+  gate_playwright_workers=$pw
+
+  local page_from_grant=$(((pw * 2) / 3))
+  ((page_from_grant >= 2)) || page_from_grant=2
+  ((page_from_grant <= 6)) || page_from_grant=6
+  local page_mem_cap=$((mem_gib / pw))
+  ((page_mem_cap >= 1)) || page_mem_cap=1
+  ((page_mem_cap <= 6)) || page_mem_cap=6
+  gate_docs_page_concurrency=$page_from_grant
+  ((page_mem_cap < gate_docs_page_concurrency)) && gate_docs_page_concurrency=$page_mem_cap
+  ((gate_docs_page_concurrency >= 1)) || gate_docs_page_concurrency=1
+
+  local axe_from_pages=$((gate_docs_page_concurrency / 2))
+  ((axe_from_pages >= 1)) || axe_from_pages=1
+  ((axe_from_pages <= 3)) || axe_from_pages=3
+  local axe_mem_cap=$((mem_gib / (pw * 2)))
+  ((axe_mem_cap >= 1)) || axe_mem_cap=1
+  ((axe_mem_cap <= 3)) || axe_mem_cap=3
+  gate_docs_axe_concurrency=$axe_from_pages
+  ((axe_mem_cap < gate_docs_axe_concurrency)) && gate_docs_axe_concurrency=$axe_mem_cap
+  ((gate_docs_axe_concurrency >= 1)) || gate_docs_axe_concurrency=1
+
+  local vp=$(((cores * 65 + 50) / 100))
+  ((vp >= 2)) || vp=2
+  ((vp <= 12)) || vp=12
+  gate_vitest_workers=$vp
+  gate_pytest_workers=$vp
+
+  local tlc_w=$((cores / 2))
+  ((tlc_w >= 1)) || tlc_w=1
+  ((tlc_w <= 12)) || tlc_w=12
+  gate_tlc_workers=$tlc_w
+
+  local tlc_h=$((mem_gib * 256))
+  ((tlc_h >= 512)) || tlc_h=512
+  ((tlc_h <= 16384)) || tlc_h=16384
+  gate_tlc_heap_mb=$tlc_h
+
+  local ram_cap=$((mem_gib / 2))
+  ((ram_cap >= 1)) || ram_cap=1
+  local formal=$((cores / 2))
+  ((formal >= 1)) || formal=1
+  ((formal <= 8)) || formal=8
+  ((ram_cap < formal)) && formal=$ram_cap
+  ((formal >= 1)) || formal=1
+  gate_miri_jobs=$formal
+  gate_miri_threads=$formal
+  gate_loom_jobs=$formal
+  gate_loom_threads=$formal
+}
+
+# Prints disallowed narrowing environment variables currently exported,
+# permitting the reserved `GOODFETCH_GATE_RUNTIME_GRANT_*` prefix and display/
+# thread `NEXTEST_*` knobs while refusing all narrowing variables (`#4329`).
+gate_find_narrowing_variables() {
+  compgen -e |
+    grep -E '^(GOODFETCH_TEST_SELECTION|GOODFETCH_TEST_ENGINE|GOODFETCH_ORDER_SEED|PYTEST_ADDOPTS|PYTEST_PLUGINS|PYTEST_DISABLE_PLUGIN_AUTOLOAD|INSTA_.*|VITEST_.*|NEXTEST_.*|PWTEST_.*|PW_TEST_.*)$' |
+    grep -Ev '^(GOODFETCH_GATE_RUNTIME_GRANT_[A-Z0-9_]+|NEXTEST_(DOUBLE_SPAWN|TEST_THREADS|STATUS_LEVEL|FINAL_STATUS_LEVEL|FAILURE_OUTPUT|SUCCESS_OUTPUT|HIDE_PROGRESS_BAR|SHOW_PROGRESS|MAX_PROGRESS_BAR_WIDTH|NO_INPUT_HANDLER|COLOR))$' || true
+}
+
+# Executes `"$@"` with every launcher-internal `GOODFETCH_GATE_RUNTIME_LAUNCHER_*`
+# variable stripped from the child environment so older commits' planners hash
+# to the exact same host fingerprint as a matching head (`#4329`). Shell
+# functions run in-process (their own child invocations call this helper).
+gate_exec_without_launcher_vars() {
+  if declare -F "$1" >/dev/null 2>&1; then
+    "$@"
+    return
+  fi
+  local unset_args=() name
+  while IFS= read -r name; do
+    [[ -z $name ]] || unset_args+=(-u "$name")
+  done < <(compgen -e | grep -E '^GOODFETCH_GATE_RUNTIME_LAUNCHER_[A-Z0-9_]+$' || true)
+  if [[ ${#unset_args[@]} -gt 0 ]]; then
+    env "${unset_args[@]}" "$@"
+  else
+    "$@"
+  fi
+}
+
 # Computes dynamic CPU, RAM, and thread/job budgets from the host capacity,
 # profile (`standard`, `t3-quiet-window`, `t3-disjoint-cores`), and explicit
 # overrides (`GOODFETCH_GATE_CORES`, `GOODFETCH_GATE_CPUS`,
-# `GOODFETCH_GATE_MEMORY_HIGH_GB`), exporting `NEXTEST_TEST_THREADS` and
-# `CARGO_BUILD_JOBS` while preserving `.config/nextest.toml` concurrency groups.
+# `GOODFETCH_GATE_MEMORY_HIGH_GB`), exporting `NEXTEST_TEST_THREADS`,
+# `CARGO_BUILD_JOBS`, and `GOODFETCH_GATE_RUNTIME_GRANT_*` while preserving
+# `.config/nextest.toml` concurrency groups.
 # Calls a prebuilt `xtask gate host-check` when available and falls back to the
 # equivalent shell math before `xtask` is built.
 gate_compute_budget() {
@@ -213,6 +322,9 @@ gate_compute_budget() {
     if hc_out=$("$xtask_bin" "${hc_args[@]}" 2>/dev/null); then
       local key val
       gate_cores="" gate_cpus="" gate_memory_high_gb="" gate_nextest_threads="" gate_cargo_jobs=""
+      gate_playwright_workers="" gate_docs_page_concurrency="" gate_docs_axe_concurrency=""
+      gate_vitest_workers="" gate_pytest_workers="" gate_tlc_workers="" gate_tlc_heap_mb=""
+      gate_miri_jobs="" gate_miri_threads="" gate_loom_jobs="" gate_loom_threads=""
       while IFS='=' read -r key val; do
         case "$key" in
           effective_cpus) gate_total_cpus=$val ;;
@@ -222,11 +334,24 @@ gate_compute_budget() {
           memory_high_gib) gate_memory_high_gb=$val ;;
           nextest_test_threads) gate_nextest_threads=$val ;;
           cargo_build_jobs) gate_cargo_jobs=$val ;;
+          playwright_workers) gate_playwright_workers=$val ;;
+          docs_page_concurrency) gate_docs_page_concurrency=$val ;;
+          docs_axe_concurrency) gate_docs_axe_concurrency=$val ;;
+          vitest_workers) gate_vitest_workers=$val ;;
+          pytest_workers) gate_pytest_workers=$val ;;
+          tlc_workers) gate_tlc_workers=$val ;;
+          tlc_heap_mb) gate_tlc_heap_mb=$val ;;
+          miri_jobs) gate_miri_jobs=$val ;;
+          miri_threads) gate_miri_threads=$val ;;
+          loom_jobs) gate_loom_jobs=$val ;;
+          loom_threads) gate_loom_threads=$val ;;
         esac
       done <<<"$hc_out"
-      if [[ -n $gate_cores && -n $gate_cpus && -n $gate_memory_high_gb && -n $gate_nextest_threads && -n $gate_cargo_jobs ]]; then
-        export NEXTEST_TEST_THREADS="$gate_nextest_threads"
-        export CARGO_BUILD_JOBS="$gate_cargo_jobs"
+      if [[ -n $gate_cores && -n $gate_cpus && -n $gate_memory_high_gb && -n $gate_nextest_threads && -n $gate_cargo_jobs &&
+        -n $gate_playwright_workers && -n $gate_docs_page_concurrency && -n $gate_docs_axe_concurrency &&
+        -n $gate_vitest_workers && -n $gate_pytest_workers && -n $gate_tlc_workers && -n $gate_tlc_heap_mb &&
+        -n $gate_miri_jobs && -n $gate_miri_threads && -n $gate_loom_jobs && -n $gate_loom_threads ]]; then
+        gate_export_runner_grants
         return 0
       fi
     fi
@@ -280,8 +405,8 @@ gate_compute_budget() {
     gate_nextest_threads=$ram_cap
   fi
 
-  export NEXTEST_TEST_THREADS="$gate_nextest_threads"
-  export CARGO_BUILD_JOBS="$gate_cargo_jobs"
+  gate_derive_runner_grants "$gate_cores" "$gate_memory_high_gb"
+  gate_export_runner_grants
 }
 
 # Resolves the nearest existing ancestor directory for disk-space checks.

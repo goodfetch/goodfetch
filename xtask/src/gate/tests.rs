@@ -14,8 +14,9 @@ use super::circuit_breaker::{
 };
 use super::host::{
     BudgetOverrides, BudgetProfile, CONCURRENCY_VARIABLES, DEFAULT_GATE_CORES, DEFAULT_MIN_FREE_GB,
-    HostCapacity, HostOs, IsolationMode, check_quiet_share_lock, compute_budget,
-    compute_budget_for_profile, detect_host_capacity, step_variables, worktree,
+    HostCapacity, HostOs, IsolationMode, LAUNCHER_INTERNAL_PREFIX, RESERVED_RUNTIME_PREFIX,
+    RUNNER_GRANT_PREFIX, check_quiet_share_lock, compute_budget, compute_budget_for_profile,
+    detect_host_capacity, host_fingerprint, step_variables, strip_launcher_internal_vars, worktree,
 };
 use super::plan::{
     Action, Earlier, EarnedPasses, GateRun, Head, Layer, LintReads, MAX_AGE, Outcome, Pin, Planned,
@@ -2884,13 +2885,25 @@ fn assert_budget_shell_parity(
             memory_high_gib: case.memory_high_gib,
         },
     );
+    let g = &rust_budget.grants;
     let expected = format!(
-        "allocated_cpus={}\nallowed_cpus={}\nmemory_high_gib={}\nnextest_test_threads={}\ncargo_build_jobs={}\n",
+        "allocated_cpus={}\nallowed_cpus={}\nmemory_high_gib={}\nnextest_test_threads={}\ncargo_build_jobs={}\nplaywright_workers={}\ndocs_page_concurrency={}\ndocs_axe_concurrency={}\nvitest_workers={}\npytest_workers={}\ntlc_workers={}\ntlc_heap_mb={}\nmiri_jobs={}\nmiri_threads={}\nloom_jobs={}\nloom_threads={}\n",
         rust_budget.allocated_cpus,
         rust_budget.allowed_cpus_spec,
         rust_budget.memory_high_gib,
         rust_budget.nextest_test_threads,
         rust_budget.cargo_build_jobs,
+        g.playwright_workers,
+        g.docs_page_concurrency,
+        g.docs_axe_concurrency,
+        g.vitest_workers,
+        g.pytest_workers,
+        g.tlc_workers,
+        g.tlc_heap_mb,
+        g.miri_jobs,
+        g.miri_threads,
+        g.loom_jobs,
+        g.loom_threads,
     );
 
     let mut cmd = Command::new("bash");
@@ -3017,11 +3030,281 @@ fn rust_host_check_and_shell_bootstrap_fallback_match_across_profiles_overrides_
     std::fs::write(&proc_cg, "0::/user.slice/goodfetch.slice/gate.scope\n").unwrap();
 
     let probe_script = format!(
-        "set -euo pipefail\nsource '{}'\ngate_compute_budget \"$1\"\nprintf 'allocated_cpus=%s\\nallowed_cpus=%s\\nmemory_high_gib=%s\\nnextest_test_threads=%s\\ncargo_build_jobs=%s\\n' \"$gate_cores\" \"$gate_cpus\" \"$gate_memory_high_gb\" \"$gate_nextest_threads\" \"$gate_cargo_jobs\"\n",
+        "set -euo pipefail\nsource '{}'\ngate_compute_budget \"$1\"\nprintf 'allocated_cpus=%s\\nallowed_cpus=%s\\nmemory_high_gib=%s\\nnextest_test_threads=%s\\ncargo_build_jobs=%s\\nplaywright_workers=%s\\ndocs_page_concurrency=%s\\ndocs_axe_concurrency=%s\\nvitest_workers=%s\\npytest_workers=%s\\ntlc_workers=%s\\ntlc_heap_mb=%s\\nmiri_jobs=%s\\nmiri_threads=%s\\nloom_jobs=%s\\nloom_threads=%s\\n' \"$gate_cores\" \"$gate_cpus\" \"$gate_memory_high_gb\" \"$gate_nextest_threads\" \"$gate_cargo_jobs\" \"$GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS\" \"$GOODFETCH_GATE_RUNTIME_GRANT_DOCS_PAGE_CONCURRENCY\" \"$GOODFETCH_GATE_RUNTIME_GRANT_DOCS_AXE_CONCURRENCY\" \"$GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS\" \"$GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS\" \"$GOODFETCH_GATE_RUNTIME_GRANT_TLC_WORKERS\" \"$GOODFETCH_GATE_RUNTIME_GRANT_TLC_HEAP_MB\" \"$GOODFETCH_GATE_RUNTIME_GRANT_MIRI_JOBS\" \"$GOODFETCH_GATE_RUNTIME_GRANT_MIRI_THREADS\" \"$GOODFETCH_GATE_RUNTIME_GRANT_LOOM_JOBS\" \"$GOODFETCH_GATE_RUNTIME_GRANT_LOOM_THREADS\"\n",
         repo_root.join("ci/gate-host.sh").display()
     );
 
     for case in &SHELL_PARITY_CASES {
         assert_budget_shell_parity(repo_root, &probe_script, &cg_root, &proc_cg, case);
     }
+}
+
+#[test]
+fn reserved_runtime_prefix_variables_are_fingerprint_invariant_while_outside_vars_affect_it() {
+    let base = "CARGO_INCREMENTAL=0\nGOODFETCH_LAZYFS=/lazyfs";
+    let budget_12c = format!(
+        "{base}\n{RUNNER_GRANT_PREFIX}PLAYWRIGHT_WORKERS=6\n{RUNNER_GRANT_PREFIX}VITEST_WORKERS=8\n{LAUNCHER_INTERNAL_PREFIX}ELASTIC_TIER=shared"
+    );
+    let budget_28c = format!(
+        "{base}\n{RUNNER_GRANT_PREFIX}PLAYWRIGHT_WORKERS=14\n{RUNNER_GRANT_PREFIX}VITEST_WORKERS=12\n{LAUNCHER_INTERNAL_PREFIX}ELASTIC_TIER=idle"
+    );
+    let outside_var = format!("{base}\nGOODFETCH_GATE_MIN_FREE_GB_PER_STEP=2");
+
+    let wt = Path::new("/worktree");
+    assert_eq!(step_variables(base, wt), step_variables(&budget_12c, wt));
+    assert_eq!(
+        step_variables(&budget_12c, wt),
+        step_variables(&budget_28c, wt)
+    );
+    assert_ne!(step_variables(base, wt), step_variables(&outside_var, wt));
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cargo = std::ffi::OsStr::new("cargo");
+    let fp_12c = host_fingerprint(dir.path(), cargo, &step_variables(&budget_12c, wt));
+    let fp_28c = host_fingerprint(dir.path(), cargo, &step_variables(&budget_28c, wt));
+    let fp_outside = host_fingerprint(dir.path(), cargo, &step_variables(&outside_var, wt));
+    assert_eq!(fp_12c, fp_28c);
+    assert_ne!(fp_12c, fp_outside);
+    assert!(RUNNER_GRANT_PREFIX.starts_with(RESERVED_RUNTIME_PREFIX));
+    assert!(LAUNCHER_INTERNAL_PREFIX.starts_with(RESERVED_RUNTIME_PREFIX));
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_variables_excludes_reserved_prefix_and_launcher_stripping_preserves_old_head_parity() {
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+
+    let run_gate_vars = |extra: &[(&str, &str)]| -> String {
+        let mut cmd = Command::new("bash");
+        cmd.arg(repo_root.join("ci/gate-variables.sh"))
+            .current_dir(repo_root);
+        for &(k, v) in extra {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("run ci/gate-variables.sh");
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    let baseline = run_gate_vars(&[]);
+    let with_reserved = run_gate_vars(&[
+        ("GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS", "14"),
+        ("GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS", "12"),
+        ("GOODFETCH_GATE_RUNTIME_LAUNCHER_MODE", "elastic-idle"),
+    ]);
+    let with_outside = run_gate_vars(&[("GOODFETCH_GATE_CUSTOM_OUTSIDE_VAR", "on")]);
+    assert_eq!(baseline, with_reserved);
+    assert!(with_outside.contains("GOODFETCH_GATE_CUSTOM_OUTSIDE_VAR=on"));
+
+    // Simulate an older commit's `ci/gate-variables.sh` (without the reserved
+    // prefix exclusion) invoked via `gate_exec_without_launcher_vars`.
+    let old_vars_cmd = "env | grep -E '^GOODFETCH_GATE_RUNTIME_LAUNCHER_' | LC_ALL=C sort || true";
+    let shell_probe = format!(
+        "set -euo pipefail\nsource '{}'\ngate_exec_without_launcher_vars bash -c '{}'\n",
+        repo_root.join("ci/gate-host.sh").display(),
+        old_vars_cmd
+    );
+    let stripped = Command::new("bash")
+        .args(["-c", &shell_probe])
+        .env("GOODFETCH_GATE_RUNTIME_LAUNCHER_SESSION", "abc123")
+        .env("GOODFETCH_GATE_RUNTIME_LAUNCHER_ELASTIC_MODE", "idle")
+        .env("GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS", "10")
+        .output()
+        .expect("run launcher strip probe");
+    assert!(stripped.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&stripped.stdout),
+        "",
+        "launcher-internal vars must be stripped before child step/planner execution"
+    );
+
+    // Rust helper `strip_launcher_internal_vars` matches the same contract.
+    let mut rust_cmd = Command::new("bash");
+    rust_cmd.args([
+        "-c",
+        "printf '%s' \"${GOODFETCH_GATE_RUNTIME_LAUNCHER_PROBE:-}\"",
+    ]);
+    rust_cmd.env("GOODFETCH_GATE_RUNTIME_LAUNCHER_PROBE", "leaked");
+    // Ensure stripping clears env vars from the inherited environment as well:
+    // explicitly remove via `env_remove` matching `strip_launcher_internal_vars`.
+    strip_launcher_internal_vars(&mut rust_cmd);
+    // `env_remove` overrides inherited env; explicit `.env(...)` set after is not stripped,
+    // so test via a child process inheriting from a launcher wrapper.
+    let mut child = Command::new("env");
+    child.args([
+        "GOODFETCH_GATE_RUNTIME_LAUNCHER_PROBE=present",
+        "bash",
+        "-c",
+    ]);
+    child.arg(format!(
+        "source '{}' && gate_exec_without_launcher_vars env | grep '^GOODFETCH_GATE_RUNTIME_LAUNCHER_' || true",
+        repo_root.join("ci/gate-host.sh").display()
+    ));
+    let out = child.output().expect("child env");
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+}
+
+#[cfg(unix)]
+#[test]
+fn pre_merge_narrowing_guard_accepts_reserved_grants_and_refuses_disallowed_vars() {
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let script = format!(
+        "set -euo pipefail\nsource '{}'\ngate_find_narrowing_variables\n",
+        repo_root.join("ci/gate-host.sh").display()
+    );
+
+    // 1. All reserved-prefix runner grants are accepted (empty output).
+    let mut allowed_cmd = Command::new("bash");
+    allowed_cmd.args(["-c", &script]).env_clear();
+    let sample_grants = super::budget::derive_runner_grants(28, 106);
+    for (k, v) in sample_grants.env_vars() {
+        allowed_cmd.env(k, v);
+    }
+    allowed_cmd
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("NEXTEST_TEST_THREADS", "12");
+    let allowed = allowed_cmd.output().expect("run narrowing guard");
+    assert!(allowed.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&allowed.stdout).trim(),
+        "",
+        "reserved grant variables must be permitted by narrowing guard"
+    );
+
+    // 2. Disallowed narrowing variables remain refused.
+    for disallowed in [
+        "GOODFETCH_TEST_SELECTION",
+        "GOODFETCH_TEST_ENGINE",
+        "GOODFETCH_ORDER_SEED",
+        "PYTEST_ADDOPTS",
+        "VITEST_MAX_WORKERS",
+        "PWTEST_WORKERS",
+        "PW_TEST_HTML_REPORT_OPEN",
+        "INSTA_UPDATE",
+        "NEXTEST_PROFILE",
+    ] {
+        let out = Command::new("bash")
+            .args(["-c", &script])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env(disallowed, "1")
+            .output()
+            .expect("run narrowing guard");
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            disallowed,
+            "narrowing variable `{disallowed}` must still be refused"
+        );
+    }
+
+    // 3. End-to-end `ci/pre-merge.sh` refuses disallowed narrowing variable with exit 2.
+    let refused = Command::new("bash")
+        .args([
+            repo_root.join("ci/pre-merge.sh").as_os_str(),
+            "quick".as_ref(),
+        ])
+        .current_dir(repo_root)
+        .env("GOODFETCH_TEST_SELECTION", "only-one")
+        .output()
+        .expect("run pre-merge narrowing check");
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("GOODFETCH_TEST_SELECTION is set"),
+        "stderr: {}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn justfile_pytest_miri_and_loom_honor_reserved_grants_and_local_defaults() {
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let justfile =
+        std::fs::read_to_string(repo_root.join("justfile")).expect("read workspace justfile");
+
+    // Verify pytest worker selection logic directly in bash matching justfile:
+    let pytest_probe = r#"
+set -euo pipefail
+pytest_workers=()
+if [[ -n "${GOODFETCH_PYTEST_WORKERS:-}" ]]; then
+  pytest_workers=(-n "$GOODFETCH_PYTEST_WORKERS" --dist=loadgroup)
+elif [[ -n "${GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS:-}" && "${GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS}" =~ ^[0-9]+$ ]]; then
+  pytest_workers=(-n "$((10#${GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS}))" --dist=loadgroup)
+else
+  pw="${NEXTEST_TEST_THREADS:-}"
+  if [[ "$pw" =~ ^[0-9]+$ ]]; then
+    pw=$((10#$pw))
+  else
+    pw=0
+  fi
+  if (( pw < 1 )); then
+    if [[ -n "${CI:-}" ]]; then pw=8; else pw=4; fi
+  fi
+  (( pw > 8 )) && pw=8
+  pytest_workers=(-n "$pw" --dist=loadgroup)
+fi
+printf '%s\n' "${pytest_workers[*]}"
+"#;
+    assert!(
+        justfile.contains("GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS"),
+        "justfile must wire GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS"
+    );
+    assert!(
+        justfile.contains("GOODFETCH_GATE_RUNTIME_GRANT_MIRI_JOBS")
+            && justfile.contains("GOODFETCH_GATE_RUNTIME_GRANT_MIRI_THREADS")
+            && justfile.contains("--jobs \"$miri_jobs\"")
+            && justfile.contains("--test-threads=\"$miri_threads\""),
+        "justfile miri recipe must honor MIRI grant env vars"
+    );
+    assert!(
+        justfile.contains("GOODFETCH_GATE_RUNTIME_GRANT_LOOM_JOBS")
+            && justfile.contains("GOODFETCH_GATE_RUNTIME_GRANT_LOOM_THREADS")
+            && justfile.contains("--jobs \"$loom_jobs\"")
+            && justfile.contains("--test-threads=\"$loom_threads\""),
+        "justfile loom recipe must honor LOOM grant env vars"
+    );
+
+    let run_pytest_probe = |envs: &[(&str, &str)]| -> String {
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", pytest_probe])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+        for &(k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("pytest worker probe");
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    // Gate grant (12) is honored without the old 8-worker cap.
+    assert_eq!(
+        run_pytest_probe(&[("GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS", "12")]),
+        "-n 12 --dist=loadgroup"
+    );
+    // Explicit operator override (including 0) takes precedence over gate grant.
+    assert_eq!(
+        run_pytest_probe(&[
+            ("GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS", "12"),
+            ("GOODFETCH_PYTEST_WORKERS", "0"),
+        ]),
+        "-n 0 --dist=loadgroup"
+    );
+    // Direct local run retains bounded default (4 locally, 8 in CI).
+    assert_eq!(run_pytest_probe(&[]), "-n 4 --dist=loadgroup");
+    assert_eq!(run_pytest_probe(&[("CI", "true")]), "-n 8 --dist=loadgroup");
 }

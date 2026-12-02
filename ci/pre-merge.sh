@@ -89,13 +89,18 @@
 set -euo pipefail
 
 # Runs a step's command between the lines that say when it started and
-# ended, in UTC, and returns its exit status.
+# ended, in UTC, and returns its exit status. Strips launcher-internal
+# `GOODFETCH_GATE_RUNTIME_LAUNCHER_*` variables from child commands (#4329).
 timed() {
   local step=$1 status=0 started elapsed
   shift
   started=$(date -u +%s)
   echo "Gate step $step: started at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  "$@" || status=$?
+  if declare -F gate_exec_without_launcher_vars >/dev/null 2>&1; then
+    gate_exec_without_launcher_vars "$@" || status=$?
+  else
+    "$@" || status=$?
+  fi
   elapsed=$(($(date -u +%s) - started))
   echo "Gate step $step: ended at $(date -u +%Y-%m-%dT%H:%M:%SZ) after $elapsed s, exit status $status"
   if [[ -n ${GOODFETCH_GATE_TIMING_FILE:-} ]]; then
@@ -224,9 +229,7 @@ fi
 # taking locks or running any step.
 records=""
 if [[ -n $planning ]]; then
-  narrowing=$(compgen -e |
-    grep -E '^(GOODFETCH_TEST_SELECTION|GOODFETCH_TEST_ENGINE|GOODFETCH_ORDER_SEED|PYTEST_ADDOPTS|PYTEST_PLUGINS|PYTEST_DISABLE_PLUGIN_AUTOLOAD|INSTA_.*|VITEST_.*|NEXTEST_.*|PWTEST_.*|PW_TEST_.*)$' |
-    grep -Ev '^NEXTEST_(DOUBLE_SPAWN|TEST_THREADS|STATUS_LEVEL|FINAL_STATUS_LEVEL|FAILURE_OUTPUT|SUCCESS_OUTPUT|HIDE_PROGRESS_BAR|SHOW_PROGRESS|MAX_PROGRESS_BAR_WIDTH|NO_INPUT_HANDLER|COLOR)$' || true)
+  narrowing=$(gate_find_narrowing_variables)
   for variable in $narrowing; do
     echo "error: $variable is set, which narrows or changes what \`just pre-merge $form\` runs; unset it for a gate run" >&2
   done
@@ -296,7 +299,7 @@ beside_step() {
   shift
   mkdir -p target/t2-logs
   : >"$log_file"
-  just "$@" 2>"$log_file" || status=$?
+  gate_exec_without_launcher_vars just "$@" 2>"$log_file" || status=$?
   [[ ! -s $log_file ]] || cat "$log_file" >&2
   echo "$status" >"$ended/$name"
   return "$status"
@@ -384,7 +387,7 @@ if [[ -n $planning ]]; then
       echo "The T2 gate (no-new-red ratchet mode; ADR 0135, D2): runs affected hermetic integration suites, non-Rust surfaces, path-triggered formal checks, lightweight stress and the 8-Journey E2E Smoke Core."
     fi
   fi
-  plan=$(just _gate-plan "$form" "$layer")
+  plan=$(gate_exec_without_launcher_vars just _gate-plan "$form" "$layer")
   previous=$(output_value previous "$plan")
   planned=$(output_value head "$plan")
   perf_base=$(output_value perf.base "$plan")
@@ -565,7 +568,7 @@ run_logged() {
   shift
   mkdir -p target/t2-logs
   : >"$log_file"
-  "$@" 2>"$log_file" || status=$?
+  gate_exec_without_launcher_vars "$@" 2>"$log_file" || status=$?
   [[ ! -s $log_file ]] || cat "$log_file" >&2
   return "$status"
 }
@@ -654,14 +657,14 @@ suite_and_audit() {
   suite_nextest_status=0
   suite_audit_failed=0
   if [[ $suite_step == t2-suite ]]; then
-    GOODFETCH_TEST_KEEP_GOING=1 just "${suite[@]}" || status=$?
+    gate_exec_without_launcher_vars env GOODFETCH_TEST_KEEP_GOING=1 just "${suite[@]}" || status=$?
   else
-    just "${suite[@]}" || status=$?
+    gate_exec_without_launcher_vars just "${suite[@]}" || status=$?
   fi
   suite_nextest_status=$status
   [[ $suite_step == pre-merge ]] || return "$status"
   [[ $status -eq 0 || $status -eq 100 ]] || return "$status"
-  just features-audit || audit_status=$?
+  gate_exec_without_launcher_vars just features-audit || audit_status=$?
   if [[ $audit_status -ne 0 ]]; then
     suite_audit_failed=1
     return "$audit_status"

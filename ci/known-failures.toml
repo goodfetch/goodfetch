@@ -13,13 +13,6 @@
 # - Must be empty (zero entries) before 0.1.0 and every subsequent release.
 
 [[failure]]
-runner = "counts"
-id = "B1-counts"
-issue = "#4262"
-recorded_at = "2026-11-30"
-reason = "Pre-existing B1-counts Callgrind assertion panics in crates/foxhound/goodfetch-foxhound/examples/counts.rs captured in D9 diagnostic baseline."
-
-[[failure]]
 runner = "features-audit"
 id = "pre-merge-unreached-declarations"
 issue = "#4263"
@@ -1026,13 +1019,6 @@ id = "xtask::it release_publish::plan_publishes_the_release_once_every_other_ste
 issue = "#4259"
 recorded_at = "2026-11-30"
 reason = "Pre-existing pre-merge nextest failure captured in D9 diagnostic baseline."
-
-[[failure]]
-runner = "perf"
-id = "size-limit"
-issue = "#4262"
-recorded_at = "2026-11-30"
-reason = "Pre-existing just perf size-limit symlink loop (ELOOP, os error 40) captured in D9 diagnostic baseline."
 
 [[failure]]
 runner = "semver-checks"

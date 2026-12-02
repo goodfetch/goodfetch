@@ -26,6 +26,7 @@ mod budgets;
 mod ceiling;
 mod check;
 mod child_cargo;
+mod child_cargo_guard;
 mod chromium;
 mod clients;
 mod codegen;
@@ -247,6 +248,9 @@ enum Command {
         #[arg(long)]
         records: Option<std::path::PathBuf>,
     },
+    /// Fails on raw `Command::new` Cargo spawns in test suites or `xtask/src/`
+    /// outside the sanctioned `child_cargo` launcher modules (spec #4301 / #4305).
+    ChildCargo,
     /// Fails on a dependency against the workspace's enforced directions.
     DependencyDirection,
     /// Fast 5x isolated replay of a single failing test under locked zero-retry
@@ -832,6 +836,7 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::BrowserReleases(arguments) => browser_releases::run(&arguments, environment),
         Command::Budgets(arguments) => budgets::run(&arguments, environment),
         Command::Chromium { command } => chromium::run(&command, environment),
+        Command::ChildCargo => Ok(check::report(&child_cargo_guard::check(root)?)),
         Command::Clients { command } => clients::run(&command, environment),
         Command::Codegen(arguments) if arguments.folders => {
             for folder in codegen::owned_folders() {

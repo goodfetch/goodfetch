@@ -562,7 +562,7 @@ fn prepare_bisect_worktree(
     match runner {
         Runner::Nextest => {
             let manifest = work_dir.join("target/test-tools.json");
-            let mut cmd = Command::new(&environment.cargo);
+            let mut cmd = crate::child_cargo::command(&environment.cargo);
             cmd.current_dir(work_dir)
                 .args([
                     "run",

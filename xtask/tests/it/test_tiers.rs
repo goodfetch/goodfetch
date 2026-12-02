@@ -132,7 +132,7 @@ fn nextest_cost_and_suite_profiles_resolve_expected_tests(
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("xtask sits directly under the workspace root");
-    let output = Command::new("cargo")
+    let output = goodfetch_test_support::child_cargo::command("cargo")
         .current_dir(repo_root)
         .env("GOODFETCH_TEST_TOOLS", "")
         .env("NEXTEST_NO_PAGER", "1")

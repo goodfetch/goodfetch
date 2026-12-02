@@ -24,6 +24,7 @@ mod artifacts;
 mod batch_check;
 mod browser_releases;
 mod budgets;
+mod child_cargo_guard;
 mod chromium_expectations;
 mod chromium_gate;
 mod chromium_launch_args;

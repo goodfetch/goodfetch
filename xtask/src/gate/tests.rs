@@ -13,8 +13,9 @@ use super::circuit_breaker::{
     TripReason,
 };
 use super::host::{
-    BudgetOverrides, CONCURRENCY_VARIABLES, DEFAULT_GATE_CORES, DEFAULT_MIN_FREE_GB, HostCapacity,
-    HostOs, IsolationMode, check_quiet_share_lock, compute_budget, step_variables, worktree,
+    BudgetOverrides, BudgetProfile, CONCURRENCY_VARIABLES, DEFAULT_GATE_CORES, DEFAULT_MIN_FREE_GB,
+    HostCapacity, HostOs, IsolationMode, check_quiet_share_lock, compute_budget,
+    compute_budget_for_profile, detect_host_capacity, step_variables, worktree,
 };
 use super::plan::{
     Action, Earlier, EarnedPasses, GateRun, Head, Layer, LintReads, MAX_AGE, Outcome, Pin, Planned,
@@ -317,12 +318,7 @@ fn dynamic_budget_reserves_12_cores_on_linux_ccx53_and_falls_back_on_macos_and_w
     assert_eq!(DEFAULT_MIN_FREE_GB, 65);
 
     let linux_ccx53 = compute_budget(
-        HostCapacity {
-            os: HostOs::Linux,
-            total_cpus: 32,
-            total_memory_gib: 122,
-            systemd_user_cgroup_v2: true,
-        },
+        &HostCapacity::simple(HostOs::Linux, 32, 122, true),
         BudgetOverrides::default(),
     );
     assert_eq!(linux_ccx53.allocated_cpus, 12);
@@ -339,12 +335,7 @@ fn dynamic_budget_reserves_12_cores_on_linux_ccx53_and_falls_back_on_macos_and_w
     );
 
     let ram_bounded = compute_budget(
-        HostCapacity {
-            os: HostOs::Linux,
-            total_cpus: 16,
-            total_memory_gib: 16,
-            systemd_user_cgroup_v2: true,
-        },
+        &HostCapacity::simple(HostOs::Linux, 16, 16, true),
         BudgetOverrides::default(),
     );
     assert_eq!(ram_bounded.allocated_cpus, 12);
@@ -354,12 +345,7 @@ fn dynamic_budget_reserves_12_cores_on_linux_ccx53_and_falls_back_on_macos_and_w
 
     for os in [HostOs::MacOs, HostOs::Windows] {
         let fallback = compute_budget(
-            HostCapacity {
-                os,
-                total_cpus: 16,
-                total_memory_gib: 32,
-                systemd_user_cgroup_v2: false,
-            },
+            &HostCapacity::simple(os, 16, 32, false),
             BudgetOverrides::default(),
         );
         assert_eq!(fallback.allocated_cpus, 12);
@@ -2739,6 +2725,20 @@ fn t3_preflight_fails_closed_on_low_disk_and_held_quiet_share_lock() {
         "expected quiet-share refusal with holder metadata: {held_stderr}"
     );
     drop(lock_file);
+}
+
+#[cfg(unix)]
+#[test]
+fn t3_preflight_uses_portable_budget_for_both_modes() {
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let script = repo_root.join("ci/t3-run.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let lock_path = dir.path().join("goodfetch-bench-host.lock");
 
     // Passing dry-run in both modes verifies fail-fast=false and mode phase/resource splits.
     let run_dry = |mode: &str| {
@@ -2769,21 +2769,36 @@ fn t3_preflight_fails_closed_on_low_disk_and_held_quiet_share_lock() {
         stdout
     };
 
+    let capacity = detect_host_capacity();
     let quiet_stdout = run_dry("quiet-window");
-    assert!(quiet_stdout.contains("fail-fast=false"), "{quiet_stdout}");
+    let expected_quiet = compute_budget_for_profile(
+        &capacity,
+        BudgetProfile::T3QuietWindow,
+        BudgetOverrides::default(),
+    );
+    let expected_quiet_budget = format!(
+        "fail-fast=false, cores={}, memory_high={}G",
+        expected_quiet.allocated_cpus, expected_quiet.memory_high_gib
+    );
+    assert!(
+        quiet_stdout.contains(&expected_quiet_budget),
+        "expected `{expected_quiet_budget}` in:\n{quiet_stdout}"
+    );
     assert!(quiet_stdout.contains("counts-deep"), "{quiet_stdout}");
     assert!(quiet_stdout.contains("perf"), "{quiet_stdout}");
     assert!(quiet_stdout.contains("daemon-soak"), "{quiet_stdout}");
     assert!(quiet_stdout.contains("fuzz-32"), "{quiet_stdout}");
 
     let disjoint_stdout = run_dry("disjoint-cores");
-    // `disjoint-cores` requests 16 cores and 64 GiB, clamped by the visible CPU
-    // affinity (e.g. 12 cores inside a parent gate's `goodfetch-gate.slice` cgroup).
-    let expected_disjoint_cores = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZero::get)
-        .min(16);
-    let expected_budget =
-        format!("fail-fast=false, cores={expected_disjoint_cores}, memory_high=64G");
+    let expected_disjoint = compute_budget_for_profile(
+        &capacity,
+        BudgetProfile::T3DisjointCores,
+        BudgetOverrides::default(),
+    );
+    let expected_budget = format!(
+        "fail-fast=false, cores={}, memory_high={}G",
+        expected_disjoint.allocated_cpus, expected_disjoint.memory_high_gib
+    );
     assert!(
         disjoint_stdout.contains(&expected_budget),
         "expected `{expected_budget}` in:\n{disjoint_stdout}"
@@ -2794,4 +2809,219 @@ fn t3_preflight_fails_closed_on_low_disk_and_held_quiet_share_lock() {
     );
     assert!(disjoint_stdout.contains("nextest-t3"), "{disjoint_stdout}");
     assert!(disjoint_stdout.contains("fuzz-32"), "{disjoint_stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn t3_preflight_honors_explicit_overrides() {
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let dir = tempfile::tempdir().unwrap();
+    let capacity = detect_host_capacity();
+    let mut cmd = Command::new(repo_root.join("ci/t3-run.sh"));
+    cmd.args(["--mode", "disjoint-cores", "--dry-run", "--records"])
+        .arg(dir.path().join("records"))
+        .current_dir(repo_root)
+        .env("GOODFETCH_GATE_MIN_FREE_GB", "1")
+        .env("GOODFETCH_QUIET_SHARE_LOCK", dir.path().join("host.lock"))
+        .env("GOODFETCH_T3_CORES", "4")
+        .env("GOODFETCH_T3_MEMORY_HIGH_GB", "16")
+        .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
+        .env_remove("GOODFETCH_GATE_CORES")
+        .env_remove("GOODFETCH_GATE_CPUS")
+        .env_remove("GOODFETCH_GATE_MEMORY_HIGH_GB")
+        .env_remove("GOODFETCH_GATE_IN_CGROUP");
+    let out = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "overridden dry-run failed:\n{stdout}\n{stderr}"
+    );
+    let expected_cores = capacity.total_cpus.min(4);
+    assert!(
+        stdout.contains(&format!(
+            "fail-fast=false, cores={expected_cores}, memory_high=16G"
+        )),
+        "expected T3 overrides in:\n{stdout}"
+    );
+}
+
+#[cfg(unix)]
+struct ShellParityCase {
+    name: &'static str,
+    profile: BudgetProfile,
+    cores: Option<usize>,
+    cpus: Option<&'static str>,
+    memory_high_gib: Option<u64>,
+    synthetic_cgroup: bool,
+}
+
+#[cfg(unix)]
+fn assert_budget_shell_parity(
+    repo_root: &Path,
+    probe_script: &str,
+    cg_root: &Path,
+    proc_cg: &Path,
+    case: &ShellParityCase,
+) {
+    use std::process::Command;
+
+    let capacity = if case.synthetic_cgroup {
+        super::budget::detect_host_capacity_with_paths(Some(cg_root), Some(proc_cg))
+    } else {
+        detect_host_capacity()
+    };
+    let rust_budget = compute_budget_for_profile(
+        &capacity,
+        case.profile,
+        BudgetOverrides {
+            cores: case.cores,
+            cpus_spec: case.cpus.map(str::to_owned),
+            memory_high_gib: case.memory_high_gib,
+        },
+    );
+    let expected = format!(
+        "allocated_cpus={}\nallowed_cpus={}\nmemory_high_gib={}\nnextest_test_threads={}\ncargo_build_jobs={}\n",
+        rust_budget.allocated_cpus,
+        rust_budget.allowed_cpus_spec,
+        rust_budget.memory_high_gib,
+        rust_budget.nextest_test_threads,
+        rust_budget.cargo_build_jobs,
+    );
+
+    let mut cmd = Command::new("bash");
+    cmd.args(["-c", probe_script, "_", case.profile.as_str()])
+        .current_dir(repo_root)
+        .env("GOODFETCH_GATE_HOST_SHELL_ONLY", "1")
+        .env_remove("GOODFETCH_GATE_CORES")
+        .env_remove("GOODFETCH_GATE_CPUS")
+        .env_remove("GOODFETCH_GATE_MEMORY_HIGH_GB")
+        .env_remove("GATE_CGROUP_ROOT")
+        .env_remove("GATE_PROC_CGROUP");
+    if let Some(c) = case.cores {
+        cmd.env("GOODFETCH_GATE_CORES", c.to_string());
+    }
+    if let Some(spec) = case.cpus {
+        cmd.env("GOODFETCH_GATE_CPUS", spec);
+    }
+    if let Some(mem) = case.memory_high_gib {
+        cmd.env("GOODFETCH_GATE_MEMORY_HIGH_GB", mem.to_string());
+    }
+    if case.synthetic_cgroup {
+        cmd.env("GATE_CGROUP_ROOT", cg_root);
+        cmd.env("GATE_PROC_CGROUP", proc_cg);
+    }
+    let out = cmd.output().expect("run shell fallback");
+    assert!(
+        out.status.success(),
+        "case `{}` failed: {}",
+        case.name,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        expected,
+        "case `{}` diverged between Rust budget and shell fallback",
+        case.name
+    );
+}
+
+#[cfg(unix)]
+const SHELL_PARITY_CASES: [ShellParityCase; 8] = [
+    ShellParityCase {
+        name: "live-standard",
+        profile: BudgetProfile::Standard,
+        cores: None,
+        cpus: None,
+        memory_high_gib: None,
+        synthetic_cgroup: false,
+    },
+    ShellParityCase {
+        name: "live-overrides",
+        profile: BudgetProfile::Standard,
+        cores: Some(6),
+        cpus: None,
+        memory_high_gib: Some(10),
+        synthetic_cgroup: false,
+    },
+    ShellParityCase {
+        name: "live-explicit-cpus",
+        profile: BudgetProfile::Standard,
+        cores: Some(4),
+        cpus: Some("0,2,4-5"),
+        memory_high_gib: None,
+        synthetic_cgroup: false,
+    },
+    ShellParityCase {
+        name: "live-t3-quiet",
+        profile: BudgetProfile::T3QuietWindow,
+        cores: None,
+        cpus: None,
+        memory_high_gib: None,
+        synthetic_cgroup: false,
+    },
+    ShellParityCase {
+        name: "live-t3-disjoint",
+        profile: BudgetProfile::T3DisjointCores,
+        cores: None,
+        cpus: None,
+        memory_high_gib: None,
+        synthetic_cgroup: false,
+    },
+    ShellParityCase {
+        name: "cg-standard",
+        profile: BudgetProfile::Standard,
+        cores: None,
+        cpus: None,
+        memory_high_gib: None,
+        synthetic_cgroup: true,
+    },
+    ShellParityCase {
+        name: "cg-t3-disjoint",
+        profile: BudgetProfile::T3DisjointCores,
+        cores: None,
+        cpus: None,
+        memory_high_gib: None,
+        synthetic_cgroup: true,
+    },
+    ShellParityCase {
+        name: "cg-t3-quiet",
+        profile: BudgetProfile::T3QuietWindow,
+        cores: None,
+        cpus: None,
+        memory_high_gib: None,
+        synthetic_cgroup: true,
+    },
+];
+
+#[cfg(unix)]
+#[test]
+fn rust_host_check_and_shell_bootstrap_fallback_match_across_profiles_overrides_and_cgroups() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cg_root = dir.path().join("cgroup");
+    let slice = cg_root.join("user.slice/goodfetch.slice");
+    let leaf = slice.join("gate.scope");
+    std::fs::create_dir_all(&leaf).unwrap();
+    std::fs::write(slice.join("memory.high"), format!("{}\n", 18u64 << 30)).unwrap();
+    std::fs::write(slice.join("cpu.max"), "750000 100000\n").unwrap();
+    std::fs::write(leaf.join("cpuset.cpus.effective"), "1-3,6,9-12,18\n").unwrap();
+    std::fs::write(leaf.join("memory.max"), format!("{}\n", 32u64 << 30)).unwrap();
+    let proc_cg = dir.path().join("proc-cgroup");
+    std::fs::write(&proc_cg, "0::/user.slice/goodfetch.slice/gate.scope\n").unwrap();
+
+    let probe_script = format!(
+        "set -euo pipefail\nsource '{}'\ngate_compute_budget \"$1\"\nprintf 'allocated_cpus=%s\\nallowed_cpus=%s\\nmemory_high_gib=%s\\nnextest_test_threads=%s\\ncargo_build_jobs=%s\\n' \"$gate_cores\" \"$gate_cpus\" \"$gate_memory_high_gb\" \"$gate_nextest_threads\" \"$gate_cargo_jobs\"\n",
+        repo_root.join("ci/gate-host.sh").display()
+    );
+
+    for case in &SHELL_PARITY_CASES {
+        assert_budget_shell_parity(repo_root, &probe_script, &cg_root, &proc_cg, case);
+    }
 }

@@ -9,9 +9,79 @@ GATE_DEFAULT_CORES=12
 GATE_DEFAULT_MIN_FREE_GB=65
 GATE_QUIET_SHARE_LOCK_FILE="goodfetch-bench-host.lock"
 
-# Detects host OS, logical CPU count, and physical memory (GiB).
+# Expands a Linux cpuset list (e.g. "0-1,4,8-9") into sorted, unique,
+# space-separated CPU IDs. Fails with non-zero on empty or malformed input.
+gate_expand_cpuset() {
+  awk '
+    function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+    {
+      raw = trim($0)
+      if (raw == "") exit 1
+      n = split(raw, parts, ",")
+      count = 0
+      for (i = 1; i <= n; i++) {
+        tok = trim(parts[i])
+        if (tok == "") exit 1
+        if (tok ~ /^[0-9]+-[0-9]+$/) {
+          split(tok, r, "-")
+          s = r[1] + 0; e = r[2] + 0
+          if (s > e) exit 1
+          for (c = s; c <= e; c++) seen[c] = 1
+        } else if (tok ~ /^[0-9]+$/) {
+          seen[tok + 0] = 1
+        } else {
+          exit 1
+        }
+      }
+      for (c in seen) keys[++count] = c + 0
+      if (count == 0) exit 1
+      for (i = 1; i <= count; i++) {
+        for (j = i + 1; j <= count; j++) {
+          if (keys[j] < keys[i]) {
+            tmp = keys[i]; keys[i] = keys[j]; keys[j] = tmp
+          }
+        }
+      }
+      out = ""
+      for (i = 1; i <= count; i++) out = (i == 1 ? keys[i] : out " " keys[i])
+      print out
+    }
+  ' <<<"$1"
+}
+
+# Formats the first `$2` space-separated sorted CPU IDs from `$1` as a compact
+# Linux cpuset list (e.g. "2-5,10-11").
+gate_slice_cpuset() {
+  local list=$1 take=$2
+  awk -v take="$take" '
+    {
+      n = NF
+      if (take < n) n = take
+      if (n <= 0) { print "0"; exit 0 }
+      start = $1 + 0; prev = $1 + 0; out = ""
+      for (i = 2; i <= n; i++) {
+        cur = $i + 0
+        if (cur == prev + 1) {
+          prev = cur
+        } else {
+          seg = (start == prev ? start : start "-" prev)
+          out = (out == "" ? seg : out "," seg)
+          start = cur; prev = cur
+        }
+      }
+      seg = (start == prev ? start : start "-" prev)
+      out = (out == "" ? seg : out "," seg)
+      print out
+    }
+  ' <<<"$list"
+}
+
+# Detects host OS, effective CPU list/count, and effective memory (GiB),
+# honoring Linux cgroup v2 `cpuset.cpus.effective`, fractional `cpu.max`, and
+# ancestor `memory.max` / `memory.high` ceilings (parity with `xtask::gate::budget`).
 gate_detect_host_capacity() {
   gate_host_os=$(uname -s)
+  gate_effective_cpu_list=""
   case "$gate_host_os" in
     Linux)
       gate_total_cpus=$(nproc 2>/dev/null || echo 4)
@@ -28,19 +98,103 @@ gate_detect_host_capacity() {
   esac
   [[ $gate_total_cpus =~ ^[0-9]+$ ]] && ((gate_total_cpus >= 1)) || gate_total_cpus=4
   [[ $gate_total_mem_gb =~ ^[0-9]+$ ]] && ((gate_total_mem_gb >= 1)) || gate_total_mem_gb=8
+
+  if [[ $gate_host_os == Linux ]]; then
+    local cg_root=${GATE_CGROUP_ROOT:-/sys/fs/cgroup}
+    local proc_cg=${GATE_PROC_CGROUP:-/proc/self/cgroup}
+    if [[ -r $proc_cg && -d $cg_root ]]; then
+      local rel
+      rel=$(awk -F: '$1 == "0" { print $3; exit }' "$proc_cg" 2>/dev/null || true)
+      if [[ -n $rel ]]; then
+        local dir
+        if [[ $rel == "/" ]]; then
+          dir=$cg_root
+        else
+          dir="${cg_root}${rel%/}"
+        fi
+        local cpuset_expanded="" quota_min="" mem_bytes_min=""
+        while :; do
+          if [[ -z $cpuset_expanded && -r "$dir/cpuset.cpus.effective" ]]; then
+            local raw_cpuset
+            raw_cpuset=$(cat "$dir/cpuset.cpus.effective" 2>/dev/null || true)
+            if cpuset_expanded=$(gate_expand_cpuset "$raw_cpuset" 2>/dev/null); then
+              :
+            else
+              cpuset_expanded=""
+            fi
+          fi
+          if [[ -r "$dir/cpu.max" ]]; then
+            local q
+            q=$(awk 'NF == 2 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && ($2 + 0) > 0 { c = int(($1 + 0) / ($2 + 0)); if (c < 1) c = 1; print c; exit }' "$dir/cpu.max" 2>/dev/null || true)
+            if [[ -n $q ]] && { [[ -z $quota_min ]] || ((q < quota_min)); }; then
+              quota_min=$q
+            fi
+          fi
+          local mf val
+          for mf in memory.max memory.high; do
+            if [[ -r "$dir/$mf" ]]; then
+              val=$(awk 'NF == 1 && $1 ~ /^[0-9]+$/ { print $1; exit }' "$dir/$mf" 2>/dev/null || true)
+              if [[ -n $val ]]; then
+                if [[ -z $mem_bytes_min ]]; then
+                  mem_bytes_min=$val
+                else
+                  mem_bytes_min=$(awk -v a="$mem_bytes_min" -v b="$val" 'BEGIN { print (b + 0 < a + 0) ? b : a }')
+                fi
+              fi
+            fi
+          done
+          [[ $dir == "$cg_root" || $dir == "/" ]] && break
+          dir=$(dirname "$dir")
+        done
+
+        if [[ -n $cpuset_expanded ]]; then
+          gate_effective_cpu_list=$cpuset_expanded
+          gate_total_cpus=$(awk '{ print NF }' <<<"$cpuset_expanded")
+        fi
+        if [[ -n $quota_min ]] && ((quota_min < gate_total_cpus)); then
+          gate_total_cpus=$quota_min
+        fi
+        if [[ -n $mem_bytes_min ]]; then
+          local mem_cg_gb
+          mem_cg_gb=$(awk -v b="$mem_bytes_min" 'BEGIN { gb = int((b + 0) / 1073741824); if (gb < 1) gb = 1; print gb }')
+          if ((mem_cg_gb < gate_total_mem_gb)); then
+            gate_total_mem_gb=$mem_cg_gb
+          fi
+        fi
+      fi
+    fi
+  fi
+
+  if [[ -z $gate_effective_cpu_list ]]; then
+    gate_effective_cpu_list=$(awk -v n="$gate_total_cpus" 'BEGIN { out = "0"; for (i = 1; i < n; i++) out = out " " i; print out }')
+  fi
 }
 
-# Computes dynamic CPU, RAM, and thread/job budgets from the host capacity and
-# explicit overrides (`GOODFETCH_GATE_CORES`, `GOODFETCH_GATE_CPUS`,
+# Computes dynamic CPU, RAM, and thread/job budgets from the host capacity,
+# profile (`standard`, `t3-quiet-window`, `t3-disjoint-cores`), and explicit
+# overrides (`GOODFETCH_GATE_CORES`, `GOODFETCH_GATE_CPUS`,
 # `GOODFETCH_GATE_MEMORY_HIGH_GB`), exporting `NEXTEST_TEST_THREADS` and
 # `CARGO_BUILD_JOBS` while preserving `.config/nextest.toml` concurrency groups.
 # Calls a prebuilt `xtask gate host-check` when available and falls back to the
 # equivalent shell math before `xtask` is built.
 gate_compute_budget() {
+  local profile=${1:-standard}
+  case "$profile" in
+    standard | t3-quiet-window | t3-disjoint-cores) ;;
+    *)
+      echo "error: gate budget profile must be standard, t3-quiet-window, or t3-disjoint-cores, not '$profile'" >&2
+      exit 2
+      ;;
+  esac
+
   gate_detect_host_capacity
 
   if [[ -n ${GOODFETCH_GATE_CORES:-} ]] && { ! [[ $GOODFETCH_GATE_CORES =~ ^[0-9]+$ ]] || ((GOODFETCH_GATE_CORES < 1)); }; then
     echo "error: GOODFETCH_GATE_CORES must be a positive integer, not '$GOODFETCH_GATE_CORES'" >&2
+    exit 2
+  fi
+  if [[ -n ${GOODFETCH_GATE_CPUS:-} ]] && ! gate_expand_cpuset "$GOODFETCH_GATE_CPUS" >/dev/null 2>&1; then
+    echo "error: GOODFETCH_GATE_CPUS must be a valid cpuset list, not '$GOODFETCH_GATE_CPUS'" >&2
     exit 2
   fi
   if [[ -n ${GOODFETCH_GATE_MEMORY_HIGH_GB:-} ]] && { ! [[ $GOODFETCH_GATE_MEMORY_HIGH_GB =~ ^[0-9]+$ ]] || ((GOODFETCH_GATE_MEMORY_HIGH_GB < 1)); }; then
@@ -50,15 +204,19 @@ gate_compute_budget() {
 
   local xtask_bin=${GOODFETCH_XTASK_BIN:-target/debug/xtask} hc_out="" hc_args=()
   if [[ -x $xtask_bin && -z ${GOODFETCH_GATE_HOST_SHELL_ONLY:-} ]]; then
-    hc_args=(gate host-check --lock-held)
+    hc_args=(gate host-check --lock-held --profile "$profile")
     [[ -z ${GOODFETCH_GATE_CORES:-} ]] || hc_args+=(--cores "$GOODFETCH_GATE_CORES")
     [[ -z ${GOODFETCH_GATE_CPUS:-} ]] || hc_args+=(--cpus "$GOODFETCH_GATE_CPUS")
-    [[ -z ${GOODFETCH_GATE_MEMORY_HIGH_GB:-} ]] || hc_args+=(--memory-high-gb "$GOODFETCH_GATE_MEMORY_HIGH_GB")
+    [[ -z ${GOODFETCH_GATE_MEMORY_HIGH_GB:-} ]] || hc_args+=(--memory-high-gib "$GOODFETCH_GATE_MEMORY_HIGH_GB")
+    [[ -z ${GATE_CGROUP_ROOT:-} ]] || hc_args+=(--cgroup-root "$GATE_CGROUP_ROOT")
+    [[ -z ${GATE_PROC_CGROUP:-} ]] || hc_args+=(--proc-cgroup "$GATE_PROC_CGROUP")
     if hc_out=$("$xtask_bin" "${hc_args[@]}" 2>/dev/null); then
       local key val
       gate_cores="" gate_cpus="" gate_memory_high_gb="" gate_nextest_threads="" gate_cargo_jobs=""
       while IFS='=' read -r key val; do
         case "$key" in
+          effective_cpus) gate_total_cpus=$val ;;
+          effective_memory_gib) gate_total_mem_gb=$val ;;
           allocated_cpus) gate_cores=$val ;;
           allowed_cpus) gate_cpus=$val ;;
           memory_high_gib) gate_memory_high_gb=$val ;;
@@ -74,17 +232,25 @@ gate_compute_budget() {
     fi
   fi
 
-  gate_cores=${GOODFETCH_GATE_CORES:-$GATE_DEFAULT_CORES}
+  local default_cores
+  case "$profile" in
+    standard) default_cores=$GATE_DEFAULT_CORES ;;
+    t3-quiet-window) default_cores=$gate_total_cpus ;;
+    t3-disjoint-cores)
+      default_cores=$((gate_total_cpus / 2))
+      ((default_cores >= 1)) || default_cores=1
+      ;;
+  esac
+
+  gate_cores=${GOODFETCH_GATE_CORES:-$default_cores}
   if ((gate_cores > gate_total_cpus)); then
     gate_cores=$gate_total_cpus
   fi
 
   if [[ -n ${GOODFETCH_GATE_CPUS:-} ]]; then
     gate_cpus=$GOODFETCH_GATE_CPUS
-  elif ((gate_cores == 1)); then
-    gate_cpus="0"
   else
-    gate_cpus="0-$((gate_cores - 1))"
+    gate_cpus=$(gate_slice_cpuset "$gate_effective_cpu_list" "$gate_cores")
   fi
 
   if [[ -n ${GOODFETCH_GATE_MEMORY_HIGH_GB:-} ]]; then

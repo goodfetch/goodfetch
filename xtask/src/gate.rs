@@ -65,6 +65,7 @@
 )]
 
 mod attribution;
+mod budget;
 mod circuit_breaker;
 mod compare;
 mod duplicates;
@@ -205,6 +206,9 @@ pub(crate) enum Command {
         /// already acquired it (`GOODFETCH_QUIET_SHARE_LOCK_HELD=1`).
         #[arg(long)]
         lock_held: bool,
+        /// Gate budget profile (`standard`, `t3-quiet-window`, `t3-disjoint-cores`).
+        #[arg(long, value_enum, default_value = "standard")]
+        profile: budget::BudgetProfile,
         /// Optional core budget override (`GOODFETCH_GATE_CORES`).
         #[arg(long)]
         cores: Option<usize>,
@@ -212,8 +216,14 @@ pub(crate) enum Command {
         #[arg(long)]
         cpus: Option<String>,
         /// Optional memory high cap override in GiB (`GOODFETCH_GATE_MEMORY_HIGH_GB`).
-        #[arg(long)]
+        #[arg(long, alias = "memory-high-gb")]
         memory_high_gib: Option<u64>,
+        /// Internal test seam: override Linux cgroup v2 mount root.
+        #[arg(long, hide = true)]
+        cgroup_root: Option<std::path::PathBuf>,
+        /// Internal test seam: override `/proc/self/cgroup` path.
+        #[arg(long, hide = true)]
+        proc_cgroup: Option<std::path::PathBuf>,
     },
     /// Evaluates the `t2-integration` bounded circuit breaker (`#4202`):
     /// trips on > 15 new failing tests (excluding `ci/known-failures.toml`),
@@ -380,10 +390,19 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         Command::HostCheck {
             quiet_share_lock,
             lock_held,
+            profile,
             cores,
             cpus,
             memory_high_gib,
+            cgroup_root,
+            proc_cgroup,
         } => {
+            let overrides = budget::BudgetOverrides {
+                cores,
+                cpus_spec: cpus,
+                memory_high_gib,
+            };
+            overrides.validate()?;
             if !lock_held {
                 let lock_path = if let Some(path) = quiet_share_lock {
                     environment.path(&path)
@@ -397,15 +416,12 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
                 };
                 host::check_quiet_share_lock(&lock_path)?;
             }
-            let budget = host::compute_budget(
-                host::detect_host_capacity(),
-                host::BudgetOverrides {
-                    cores,
-                    cpus_spec: cpus,
-                    memory_high_gib,
-                },
+            let capacity = budget::detect_host_capacity_with_paths(
+                cgroup_root.as_deref(),
+                proc_cgroup.as_deref(),
             );
-            output::line(&host::render_budget(&budget));
+            let budget = budget::compute_budget_for_profile(&capacity, profile, overrides);
+            output::line(&budget::render_budget(&budget));
         }
         Command::CircuitBreaker(arguments) => {
             return circuit_breaker::run(&arguments, environment);

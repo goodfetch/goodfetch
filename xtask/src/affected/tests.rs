@@ -1613,55 +1613,56 @@ fn dual_manifest_adapter_folders_preserve_per_runner_identity_for_python_ts_and_
             .push(package(Python, py_name, folder, &[]));
     }
 
-    // Planted break: Python-only edit in a dual-manifest folder selects only `pytest:<folder>`.
-    let py_sel = select(
-        &workspace,
-        &[RepoPath::new(
+    for (folder, py_file, ts_file, shared_file) in [
+        (
+            "adapters/collie/langchain",
             "adapters/collie/langchain/src/goodfetch_collie_langchain/tools.py",
-        )],
-        &ChangedParts::default(),
-    );
-    assert_eq!(
-        py_sel.members(),
-        names(&["pytest:adapters/collie/langchain"]),
-        "{py_sel}"
-    );
-    assert_eq!(
-        py_sel.runner_members(),
-        BTreeSet::from([("pytest", "adapters/collie/langchain".to_owned())]),
-        "{py_sel}"
-    );
+            "adapters/collie/langchain/src/index.ts",
+            "adapters/collie/langchain/README.md",
+        ),
+        (
+            "adapters/foxhound/langchain",
+            "adapters/foxhound/langchain/src/goodfetch_foxhound_langchain/tools.py",
+            "adapters/foxhound/langchain/src/index.ts",
+            "adapters/foxhound/langchain/README.md",
+        ),
+    ] {
+        // Planted break: Python-only edit in a dual-manifest folder selects only `pytest:<folder>`.
+        let py_sel = select(
+            &workspace,
+            &[RepoPath::new(py_file)],
+            &ChangedParts::default(),
+        );
+        assert_eq!(
+            py_sel.members(),
+            names(&[&format!("pytest:{folder}")]),
+            "{py_sel}"
+        );
 
-    // TypeScript-only edit in a dual-manifest folder selects only `ts:<folder>`.
-    let ts_sel = select(
-        &workspace,
-        &[RepoPath::new("adapters/foxhound/langchain/src/index.ts")],
-        &ChangedParts::default(),
-    );
-    assert_eq!(
-        ts_sel.members(),
-        names(&["ts:adapters/foxhound/langchain"]),
-        "{ts_sel}"
-    );
-    assert_eq!(
-        ts_sel.runner_members(),
-        BTreeSet::from([("vitest", "adapters/foxhound/langchain".to_owned())]),
-        "{ts_sel}"
-    );
+        // TypeScript-only edit in a dual-manifest folder selects only `ts:<folder>`.
+        let ts_sel = select(
+            &workspace,
+            &[RepoPath::new(ts_file)],
+            &ChangedParts::default(),
+        );
+        assert_eq!(
+            ts_sel.members(),
+            names(&[&format!("ts:{folder}")]),
+            "{ts_sel}"
+        );
 
-    // Shared file (README.md) in a dual-manifest folder selects both ecosystems.
-    let both_sel = select(
-        &workspace,
-        &[RepoPath::new("adapters/collie/langchain/README.md")],
-        &ChangedParts::default(),
-    );
-    assert_eq!(
-        both_sel.members(),
-        names(&[
-            "ts:adapters/collie/langchain",
-            "pytest:adapters/collie/langchain"
-        ])
-    );
+        // Shared file (README.md) in a dual-manifest folder selects both ecosystems.
+        let both_sel = select(
+            &workspace,
+            &[RepoPath::new(shared_file)],
+            &ChangedParts::default(),
+        );
+        assert_eq!(
+            both_sel.members(),
+            names(&[&format!("ts:{folder}"), &format!("pytest:{folder}")]),
+            "{both_sel}"
+        );
+    }
 
     // WorkspaceMembers emits prefixed identities for dual-manifest folders and resolves folders back.
     let members = WorkspaceMembers { workspace };

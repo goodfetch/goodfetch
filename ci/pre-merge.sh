@@ -501,7 +501,11 @@ record() {
     host_args=(--host-tag "$plan_host_tag")
   fi
   if [[ $2 -eq 0 ]]; then
-    just _gate-record "$layer" "$planned" "$1" pass ${host_args[@]+"${host_args[@]}"}
+    if [[ -n ${dirty_worktree_halted:-} ]]; then
+      just _gate-record "$layer" "$planned" "$1" pass ${host_args[@]+"${host_args[@]}"} || true
+    else
+      just _gate-record "$layer" "$planned" "$1" pass ${host_args[@]+"${host_args[@]}"}
+    fi
     return
   fi
   local evidence=() folder file halted=${3:-} has_ev=0

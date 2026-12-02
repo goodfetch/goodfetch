@@ -92,6 +92,8 @@ fn create_fixture_workspace(repository: &Path) -> Workspace {
         "adapters/foxhound/custom/package.json",
         "adapters/collie/langchain/package.json",
         "adapters/collie/langchain/pyproject.toml",
+        "adapters/foxhound/langchain/package.json",
+        "adapters/foxhound/langchain/pyproject.toml",
         "crates/foxhound/goodfetch-custom-future/Cargo.toml",
     ] {
         let path = workspace.path().join(manifest);
@@ -164,10 +166,6 @@ case "$1" in
     if [ "$1" = "insta" ] && [ -n "${{GOODFETCH_NEXTEST_EXIT_FILE:-}}" ] && [ -n "${{GOODFETCH_TEST_STANDIN_NEXTEST_EXIT:-}}" ]; then
       printf '%s\n' "$GOODFETCH_TEST_STANDIN_NEXTEST_EXIT" >"$GOODFETCH_NEXTEST_EXIT_FILE"
     fi
-    if [ "$1" = "insta" ] && [ -n "${{GOODFETCH_TEST_STANDIN_SNAP_NEW:-}}" ]; then
-      mkdir -p "$(dirname "$GOODFETCH_TEST_STANDIN_SNAP_NEW")"
-      printf 'new snapshot\n' >"$GOODFETCH_TEST_STANDIN_SNAP_NEW"
-    fi
     exit "${{GOODFETCH_TEST_STANDIN_EXIT:-0}}"
     ;;
   test)
@@ -185,14 +183,14 @@ esac
     write_executable(
         &stand_in.join("pnpm"),
         &format!(
-            "#!/bin/sh\necho \"$*\" >>\"{}\"\nexit 0\n",
+            "#!/bin/sh\necho \"$*\" >>\"{}\"\nexit \"${{GOODFETCH_TEST_STANDIN_PNPM_EXIT:-0}}\"\n",
             logs.pnpm_calls.display()
         ),
     );
     write_executable(
         &stand_in.join("uv"),
         &format!(
-            "#!/bin/sh\necho \"$*\" >>\"{}\"\nexit 0\n",
+            "#!/bin/sh\necho \"$*\" >>\"{}\"\nexit \"${{GOODFETCH_TEST_STANDIN_UV_EXIT:-0}}\"\n",
             logs.uv_calls.display()
         ),
     );
@@ -597,54 +595,78 @@ fn test_recipe_logs_canonical_64bit_and_reduced_vitest_order_seeds() {
 
 #[test]
 fn dual_manifest_dispatch_honors_runner_prefixes_and_bare_folder_runs_both() {
-    let py_only = test_recipe_with("quick", &["pytest:adapters/collie/langchain"], &[]);
-    assert_eq!(py_only.code, Some(0), "{}", py_only.output);
-    assert!(
-        py_only.pnpm_calls.is_empty(),
-        "pytest: prefix must not invoke pnpm: {:?}",
-        py_only.pnpm_calls
-    );
-    assert!(
-        py_only
-            .uv_calls
-            .iter()
-            .any(|call| call.contains("adapters/collie/langchain")),
-        "pytest: prefix must invoke uv on the folder: {:?}",
-        py_only.uv_calls
-    );
+    for folder in ["adapters/collie/langchain", "adapters/foxhound/langchain"] {
+        let py_token = format!("pytest:{folder}");
+        let ts_token = format!("ts:{folder}");
+        let ts_arg = format!("{folder}/");
 
-    let ts_only = test_recipe_with("quick", &["ts:adapters/collie/langchain"], &[]);
-    assert_eq!(ts_only.code, Some(0), "{}", ts_only.output);
-    assert!(
-        ts_only.uv_calls.is_empty(),
-        "ts: prefix must not invoke uv: {:?}",
-        ts_only.uv_calls
-    );
-    assert!(
-        ts_only
-            .pnpm_calls
-            .iter()
-            .any(|call| call.contains("adapters/collie/langchain/")),
-        "ts: prefix must invoke pnpm on the folder: {:?}",
-        ts_only.pnpm_calls
-    );
+        let py_only = test_recipe_with("quick", &[&py_token], &[]);
+        assert_eq!(py_only.code, Some(0), "{folder}: {}", py_only.output);
+        assert!(
+            py_only.pnpm_calls.is_empty(),
+            "{folder}: pytest: prefix must not invoke pnpm: {:?}",
+            py_only.pnpm_calls
+        );
+        assert!(
+            py_only.uv_calls.iter().any(|call| call.contains(folder)),
+            "{folder}: pytest: prefix must invoke uv on the folder: {:?}",
+            py_only.uv_calls
+        );
 
-    let bare = test_recipe_with("quick", &["adapters/collie/langchain"], &[]);
-    assert_eq!(bare.code, Some(0), "{}", bare.output);
-    assert!(
-        bare.pnpm_calls
-            .iter()
-            .any(|call| call.contains("adapters/collie/langchain/")),
-        "bare dual-manifest folder must invoke pnpm: {:?}",
-        bare.pnpm_calls
-    );
-    assert!(
-        bare.uv_calls
-            .iter()
-            .any(|call| call.contains("adapters/collie/langchain")),
-        "bare dual-manifest folder must also invoke uv instead of dropping Python: {:?}",
-        bare.uv_calls
-    );
+        // Planted Python-only break must fail non-zero without invoking pnpm.
+        let py_break = test_recipe_with(
+            "quick",
+            &[&py_token],
+            &[("GOODFETCH_TEST_STANDIN_UV_EXIT", "1")],
+        );
+        assert_ne!(
+            py_break.code,
+            Some(0),
+            "{folder}: planted Python break must return non-zero: {}",
+            py_break.output
+        );
+        assert!(py_break.pnpm_calls.is_empty(), "{:?}", py_break.pnpm_calls);
+
+        let ts_only = test_recipe_with("quick", &[&ts_token], &[]);
+        assert_eq!(ts_only.code, Some(0), "{folder}: {}", ts_only.output);
+        assert!(
+            ts_only.uv_calls.is_empty(),
+            "{folder}: ts: prefix must not invoke uv: {:?}",
+            ts_only.uv_calls
+        );
+        assert!(
+            ts_only.pnpm_calls.iter().any(|call| call.contains(&ts_arg)),
+            "{folder}: ts: prefix must invoke pnpm on the folder: {:?}",
+            ts_only.pnpm_calls
+        );
+
+        // Planted TypeScript-only break must fail non-zero without invoking uv.
+        let ts_break = test_recipe_with(
+            "quick",
+            &[&ts_token],
+            &[("GOODFETCH_TEST_STANDIN_PNPM_EXIT", "1")],
+        );
+        assert_ne!(
+            ts_break.code,
+            Some(0),
+            "{folder}: planted TypeScript break must return non-zero: {}",
+            ts_break.output
+        );
+        assert!(ts_break.uv_calls.is_empty(), "{:?}", ts_break.uv_calls);
+
+        let bare = test_recipe_with("quick", &[folder], &[]);
+        assert_eq!(bare.code, Some(0), "{folder}: {}", bare.output);
+        assert!(
+            bare.pnpm_calls.iter().any(|call| call.contains(&ts_arg)),
+            "{folder}: bare dual-manifest folder must invoke pnpm: {:?}",
+            bare.pnpm_calls
+        );
+        assert!(
+            bare.uv_calls.iter().any(|call| call.contains(folder)),
+            "{folder}: bare dual-manifest folder must also invoke uv instead of dropping Python: {:?}",
+            bare.uv_calls
+        );
+    }
 }
 
 #[test]
@@ -698,7 +720,7 @@ fn cargo_insta_separates_unreferenced_snapshot_from_nextest_failure() {
 fn cargo_insta_separates_snapshot_mismatch_from_nextest_failure() {
     let ev_dir = tempfile::tempdir().unwrap();
     let ev_path = ev_dir.path().join("002-t2-snapshot");
-    let failing_junit = r#"<testsuites><testsuite name="sample::it"><testcase name="snap"><failure message="mismatch"/></testcase></testsuite></testsuites>"#;
+    let failing_junit = r#"<testsuites><testsuite name="sample::it"><testcase name="snap"><failure message="snapshot assertion for 'demo' failed in line 42">snapshot assertion for 'demo' failed in line 42</failure></testcase></testsuite></testsuites>"#;
     let run = test_recipe_with(
         "t2",
         &["sample"],
@@ -707,10 +729,6 @@ fn cargo_insta_separates_snapshot_mismatch_from_nextest_failure() {
             ("GOODFETCH_EVIDENCE_STEP", "t2-suite"),
             ("GOODFETCH_TEST_STANDIN_NEXTEST_EXIT", "100"),
             ("GOODFETCH_TEST_STANDIN_EXIT", "1"),
-            (
-                "GOODFETCH_TEST_STANDIN_SNAP_NEW",
-                "crates/goodfetch-engine/src/snapshots/demo.snap.new",
-            ),
             (
                 "GOODFETCH_TEST_STANDIN_JUNIT_PATH",
                 "target/nextest/t2/junit.xml",
@@ -783,4 +801,62 @@ fn cargo_insta_pure_nextest_test_failure_records_exit_100_without_insta_error() 
         !runners.iter().any(|r| r["runner"] == "insta"),
         "{manifest}"
     );
+}
+
+#[test]
+fn insta_nextest_wrapper_prepends_nextest_subcommand_and_records_raw_exit_codes() {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let wrapper = repository.join("ci/insta-nextest-wrapper.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let probe = dir.path().join("probe-cargo");
+    let argv_log = dir.path().join("argv.log");
+    write_executable(
+        &probe,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >\"{}\"\nexit \"${{PROBE_EXIT:-0}}\"\n",
+            argv_log.display()
+        ),
+    );
+
+    for (env_var, expected_code) in [
+        ("CARGO", 0),
+        ("CARGO", 100),
+        ("CARGO", 101),
+        ("GOODFETCH_REAL_CARGO_NEXTEST", 100),
+    ] {
+        let exit_file = dir.path().join(format!("exit-{env_var}-{expected_code}"));
+        let mut command = std::process::Command::new(&wrapper);
+        command
+            .args([
+                "run",
+                "--package",
+                "goodfetch-counted-work",
+                "--profile",
+                "quick",
+            ])
+            .env_remove("CARGO")
+            .env_remove("GOODFETCH_REAL_CARGO_NEXTEST")
+            .env(env_var, &probe)
+            .env("PROBE_EXIT", expected_code.to_string())
+            .env("GOODFETCH_NEXTEST_EXIT_FILE", &exit_file);
+        let output = command.output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(expected_code),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let recorded = std::fs::read_to_string(&exit_file).unwrap();
+        assert_eq!(recorded.trim(), expected_code.to_string());
+        let recorded_argv = std::fs::read_to_string(&argv_log).unwrap();
+        assert_eq!(
+            recorded_argv.trim(),
+            "nextest run --package goodfetch-counted-work --profile quick",
+            "wrapper must pass `nextest` as the first subcommand when invoked via {env_var}"
+        );
+    }
 }

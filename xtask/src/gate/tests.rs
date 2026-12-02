@@ -3458,6 +3458,154 @@ fn record_key_orders_keyed_before_legacy_and_rejects_unvalidated_tags() {
     );
 }
 
+fn init_two_commit_demo_repo(root: &Path) -> ((String, String), (String, String)) {
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    let run_git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+
+    run_git(&["init", "--quiet"]);
+    run_git(&["add", "--all"]);
+    run_git(&["commit", "--quiet", "--no-verify", "-m", "base"]);
+    let h1 = run_git(&["rev-parse", "HEAD"]);
+    let h1_tree = run_git(&["rev-parse", "HEAD^{tree}"]);
+
+    std::fs::write(root.join("README.md"), "docs change\n").unwrap();
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "--quiet", "--no-verify", "-m", "child"]);
+    let h2 = run_git(&["rev-parse", "HEAD"]);
+    let h2_tree = run_git(&["rev-parse", "HEAD^{tree}"]);
+    ((h1, h1_tree), (h2, h2_tree))
+}
+
+#[test]
+fn earlier_nearest_and_verdict_prefer_keyed_slot_over_coexisting_legacy_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let records = dir.path().join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let ((h1, h1_tree), (h2, h2_tree)) = init_two_commit_demo_repo(&root);
+
+    let key = runs::Key::load_or_create(&records.join("gate.key")).unwrap();
+    let host = "host-alpha";
+    let keyed_h1 = runs::RecordKey::for_host(&h1, host);
+    let legacy_h1 = runs::RecordKey::legacy(&h1);
+    let keyed_h2 = runs::RecordKey::for_host(&h2, host);
+
+    let mk_outcome = |green, origin: &str, tree: &str| Outcome {
+        green,
+        origin: origin.to_owned(),
+        tree: tree.to_owned(),
+        at: NOW,
+        by: Layer::Merge,
+        earned_on: None,
+    };
+    let pass_on_h1 = mk_outcome(true, &h1, &h1_tree);
+    let fail_on_h1 = mk_outcome(false, &h1, &h1_tree);
+    let pass_on_h2 = mk_outcome(true, &h2, &h2_tree);
+
+    // Write coexisting legacy `<H1>.tsv` (red `lint`) and keyed `<H1>--<tag>.tsv` (green `lint`).
+    let write_record = |rk: &runs::RecordKey, head: &str, units| {
+        let run = GateRun {
+            head: head.to_owned(),
+            base: h1.clone(),
+            host: host.to_owned(),
+            units,
+            earned: BTreeMap::new(),
+        };
+        std::fs::write(
+            runs::file_for(&records, rk),
+            runs::render_keyed(rk, &run, &key),
+        )
+        .unwrap();
+    };
+    write_record(
+        &legacy_h1,
+        &h1,
+        BTreeMap::from([(unit(Step::Lint, None), fail_on_h1)]),
+    );
+    write_record(
+        &keyed_h1,
+        &h1,
+        BTreeMap::from([(unit(Step::Lint, None), pass_on_h1.clone())]),
+    );
+
+    // 1) `earlier::previous` (via `earlier::nearest`) must select keyed `<H1>--<tag>.tsv`
+    //    with green `lint` rather than legacy `<H1>.tsv` with red `lint`.
+    let demo_members = BTreeSet::from(["demo".to_owned()]);
+    let empty_shuffled = BTreeSet::new();
+    let empty_release = BTreeMap::new();
+    let lint_holds = || Ok(());
+    let gated = Head {
+        base: &h1,
+        members: &demo_members,
+        shuffled: &empty_shuffled,
+        tree: &h2_tree,
+        host,
+        now: NOW,
+        lint: LintReads::new(&lint_holds),
+        form: Form::Quick,
+        layer: Layer::Merge,
+        pin: PIN,
+        release_differs: &empty_release,
+    };
+    let prev = super::earlier::previous(&root, &records, &h2, &gated, &key, false, None).unwrap();
+    assert_eq!(prev.record_key.as_ref(), Some(&keyed_h1));
+    assert!(
+        prev.record.unwrap().units[&unit(Step::Lint, None)].green,
+        "earlier::nearest must return the green keyed slot over the red legacy slot"
+    );
+
+    // 2) `verdict::verify` on `H2` (whose `lint` reuses `H1`) must resolve `H1`'s keyed
+    //    slot and pass instead of failing against the coexisting red legacy `<H1>.tsv`.
+    let mut h2_units = BTreeMap::new();
+    for step in Step::ALL {
+        if !steps::runs_in_version(step, Form::Quick, steps::PRE_RELEASE_ZERO) {
+            continue;
+        }
+        if step.per_member() {
+            h2_units.insert(unit(step, Some("demo")), pass_on_h2.clone());
+        } else if step == Step::Lint {
+            h2_units.insert(unit(step, None), pass_on_h1.clone());
+        } else {
+            h2_units.insert(unit(step, None), pass_on_h2.clone());
+        }
+    }
+    write_record(&keyed_h2, &h2, h2_units);
+
+    let mut env = crate::environment::Environment::of(&[]);
+    env.root = root;
+    let host_tag = runs::host_tag(host);
+    let code =
+        super::verdict::verify(&env, &records, &key, &h2, Form::Quick, Some(&host_tag)).unwrap();
+    assert_eq!(
+        code,
+        std::process::ExitCode::SUCCESS,
+        "verdict must pass by reading keyed <H1>--<tag>.tsv rather than red legacy <H1>.tsv"
+    );
+}
+
 #[test]
 fn multiline_env_continuation_with_equals_is_not_parsed_as_env_key() {
     let dir = tempfile::tempdir().unwrap();

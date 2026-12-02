@@ -889,29 +889,6 @@ impl Selection {
             .collect()
     }
 
-    /// Explicit `(runner, member)` identity pairs for every selected member
-    /// (`E5`, #4324; also consumed by `E6` shadow inventory).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "consumed by E6 shadow inventory in next commit")
-    )]
-    pub(crate) fn runner_members(&self) -> BTreeSet<(&'static str, String)> {
-        self.crates
-            .iter()
-            .map(|krate| ("nextest", krate.clone()))
-            .chain(
-                self.vitest_packages
-                    .iter()
-                    .map(|folder| ("vitest", folder.as_str().to_owned())),
-            )
-            .chain(
-                self.pytest_packages
-                    .iter()
-                    .map(|folder| ("pytest", folder.as_str().to_owned())),
-            )
-            .collect()
-    }
-
     /// Whether the selection reaches any crate.
     pub(crate) fn reaches_a_crate(&self) -> bool {
         !self.crates.is_empty()

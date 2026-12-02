@@ -4168,12 +4168,8 @@ fn keyed_record_beats_legacy_and_dirty_plan_preserves_other_host_plan() {
     ]);
     assert_eq!(rec_out.code, 0, "{}", rec_out.stderr);
 
-    // Plant an older legacy `<head>.tsv` (empty/unrun) alongside keyed `<head>--<tag_a>.tsv`
-    // for the same host by copying base/host lines and signing under legacy `<head>` via a
-    // direct legacy record? Even simpler: verify `earlier::nearest` on a child commit reuses
-    // `lint` from keyed `<head>--<tag_a>.tsv` rather than picking a legacy `<head>.tsv` with
-    // `lint=fail` (we can create legacy `<head>.tsv` by renaming a clean failing record on
-    // another commit or checking `gate verify --host-tag`).
+    // Verify that `gate verify --host-tag` resolves Host A's keyed slot directly
+    // (seeing Host A's green `lint`) even while Host B's slot is `.active`.
     let verify_a = workspace.xtask(&[
         "gate",
         "verify",

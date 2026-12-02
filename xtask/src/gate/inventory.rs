@@ -19,7 +19,7 @@ use anyhow::{Context as _, Result};
 use serde::Serialize;
 
 use super::plan::UNOWNED;
-use crate::affected::{self, Kind, WorkspaceMembers};
+use crate::affected::{Kind, WorkspaceMembers, strip_runner_prefix};
 use crate::environment::Environment;
 use crate::junit::{self, Ending, manifest::EvidenceManifest};
 use crate::output;
@@ -28,8 +28,7 @@ use crate::runners::{
     listing::{self, Listed, Location},
 };
 
-/// A single `(runner, member)` test inventory unit, matching
-/// `Selection::runner_members()` identity (`E5`).
+/// A single `(runner, member)` test inventory unit (`E5`/`E6`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub(crate) struct UnitKey {
     pub(crate) runner: &'static str,
@@ -360,13 +359,6 @@ pub(crate) fn count_observed_from_manifests(
     Ok(observed)
 }
 
-fn strip_runner_prefix(member: &str) -> &str {
-    member
-        .strip_prefix("ts:")
-        .or_else(|| member.strip_prefix("pytest:"))
-        .unwrap_or(member)
-}
-
 fn member_for_location(
     runner: Runner,
     location: &Location,
@@ -474,12 +466,24 @@ fn planned_units_for_members(
             }
             continue;
         }
+        if let Some(krate) = raw.strip_prefix("nextest:") {
+            units.insert(UnitKey::new(Runner::Nextest, krate));
+            continue;
+        }
         if let Some(folder) = raw.strip_prefix("ts:") {
             units.insert(UnitKey::new(Runner::Vitest, folder));
             let pw = UnitKey::new(Runner::Playwright, folder);
             if expected.contains_key(&pw) {
                 units.insert(pw);
             }
+            continue;
+        }
+        if let Some(folder) = raw.strip_prefix("vitest:") {
+            units.insert(UnitKey::new(Runner::Vitest, folder));
+            continue;
+        }
+        if let Some(folder) = raw.strip_prefix("playwright:") {
+            units.insert(UnitKey::new(Runner::Playwright, folder));
             continue;
         }
         if let Some(folder) = raw.strip_prefix("pytest:") {
@@ -544,8 +548,14 @@ fn determine_runners(
     }
     let kinds: BTreeMap<String, Kind> = members.map(|ws| ws.all().collect()).unwrap_or_default();
     for raw in raw_members {
-        if raw.starts_with("ts:") {
+        if raw.starts_with("nextest:") {
+            runners.insert(Runner::Nextest);
+        } else if raw.starts_with("ts:") {
             runners.insert(Runner::Vitest);
+            runners.insert(Runner::Playwright);
+        } else if raw.starts_with("vitest:") {
+            runners.insert(Runner::Vitest);
+        } else if raw.starts_with("playwright:") {
             runners.insert(Runner::Playwright);
         } else if raw.starts_with("pytest:") {
             runners.insert(Runner::Pytest);
@@ -618,14 +628,17 @@ fn load_listing_bytes(
     }
     // Live listing fallback for real workspace runs: run only when tool is present.
     let root = environment.root.as_path();
-    let cargo_profile = match arguments.step.as_str() {
-        "t2-suite" => Some("t2"),
-        "pre-merge" => Some("ci"),
-        "quick-suite" => Some("quick"),
-        _ => None,
-    };
-    let _ = affected::Kind::Crate;
-    match listing::output(runner, root, &environment.cargo, cargo_profile, None, None) {
+    let ci = std::env::var_os("CI").is_some_and(|v| !v.is_empty());
+    let (cargo_profile, nextest_profile) = nextest_profiles_for_step(&arguments.step, ci);
+    match listing::output_with_nextest_profile(
+        runner,
+        root,
+        &environment.cargo,
+        cargo_profile,
+        nextest_profile,
+        None,
+        None,
+    ) {
         Ok(bytes) => Some(bytes),
         Err(error) => {
             output::error(&format!(
@@ -636,6 +649,21 @@ fn load_listing_bytes(
             None
         }
     }
+}
+
+/// Maps a gate step name and CI flag to `(cargo_profile, nextest_profile)`,
+/// matching `justfile`'s `test_profile` (`ci-test` in CI, `test` locally) and
+/// `.config/nextest.toml`'s suite profiles.
+fn nextest_profiles_for_step(step: &str, ci: bool) -> (Option<&'static str>, Option<&'static str>) {
+    let cargo_profile = if ci { Some("ci-test") } else { Some("test") };
+    let nextest_profile = match step {
+        "t2-suite" => Some("t2"),
+        "pre-merge" => Some("ci"),
+        "quick" => Some("quick"),
+        "smoke-journeys" => Some("smoke"),
+        _ => None,
+    };
+    (cargo_profile, nextest_profile)
 }
 
 #[cfg(test)]
@@ -781,5 +809,83 @@ mod tests {
         assert_eq!(report.zero_tests_count, 0);
         assert_eq!(report.missing_tests_count, 0);
         assert_eq!(report.discrepancies().count(), 0);
+    }
+
+    #[test]
+    fn nextest_profiles_separate_cargo_profile_from_nextest_profile() {
+        for (step, expected_nextest) in [
+            ("t2-suite", Some("t2")),
+            ("pre-merge", Some("ci")),
+            ("quick", Some("quick")),
+            ("smoke-journeys", Some("smoke")),
+            ("other-step", None),
+        ] {
+            assert_eq!(
+                nextest_profiles_for_step(step, false),
+                (Some("test"), expected_nextest),
+                "local profile mapping for {step}"
+            );
+            assert_eq!(
+                nextest_profiles_for_step(step, true),
+                (Some("ci-test"), expected_nextest),
+                "CI profile mapping for {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn runner_prefixes_route_all_five_explicit_tokens_cleanly() {
+        let raw = vec![
+            "nextest:goodfetch-engine".to_owned(),
+            "ts:adapters/collie/langchain".to_owned(),
+            "vitest:sdks/typescript/foxhound".to_owned(),
+            "playwright:website".to_owned(),
+            "pytest:adapters/collie/langchain".to_owned(),
+        ];
+        let runners = determine_runners(&raw, None, &[]);
+        assert_eq!(
+            runners,
+            BTreeSet::from([
+                Runner::Nextest,
+                Runner::Vitest,
+                Runner::Playwright,
+                Runner::Pytest,
+            ])
+        );
+
+        let expected = BTreeMap::from([(
+            UnitKey::new(Runner::Playwright, "adapters/collie/langchain"),
+            1,
+        )]);
+        let units = planned_units_for_members(&raw, None, &expected);
+        assert_eq!(
+            units,
+            BTreeSet::from([
+                UnitKey::new(Runner::Nextest, "goodfetch-engine"),
+                UnitKey::new(Runner::Vitest, "adapters/collie/langchain"),
+                UnitKey::new(Runner::Playwright, "adapters/collie/langchain"),
+                UnitKey::new(Runner::Vitest, "sdks/typescript/foxhound"),
+                UnitKey::new(Runner::Playwright, "website"),
+                UnitKey::new(Runner::Pytest, "adapters/collie/langchain"),
+            ])
+        );
+    }
+
+    #[test]
+    fn smoke_journeys_skips_non_smoke_members_with_zero_listed_tests() {
+        // Under `--profile smoke`, only smoke-tagged crates list tests; non-smoke
+        // workspace members have 0 listed tests and must classify as Ok.
+        let planned = BTreeSet::from([
+            UnitKey::new(Runner::Nextest, "goodfetch-smoke-crate"),
+            UnitKey::new(Runner::Nextest, "goodfetch-non-smoke-crate"),
+        ]);
+        let expected =
+            BTreeMap::from([(UnitKey::new(Runner::Nextest, "goodfetch-smoke-crate"), 2)]);
+        let observed =
+            BTreeMap::from([(UnitKey::new(Runner::Nextest, "goodfetch-smoke-crate"), 2)]);
+        let report = compare_inventory("smoke-journeys", Some(&planned), &expected, &observed);
+        assert_eq!(report.ok_count, 2, "{report:?}");
+        assert_eq!(report.zero_tests_count, 0, "{report:?}");
+        assert_eq!(report.missing_tests_count, 0, "{report:?}");
     }
 }

@@ -1225,7 +1225,12 @@ test suite *packages:
           # non-100 for compile/runner crashes, `E5` #4324).
           nextest_junit="target/nextest/${nextest_profile}/junit.xml"
           pending_snaps=$(find . -maxdepth 8 -path './target' -prune -o -path './node_modules' -prune -o -path './.git' -prune -o -name '*.snap.new' -print 2>/dev/null | head -n 1 || true)
-          if $used_insta && [[ -n "$pending_snaps" ]]; then
+          junit_insta_mismatch=false
+          if [[ -f "$nextest_junit" ]] \
+            && grep -qE "snapshot assertion (from glob )?for '.*' failed in line [0-9]+" "$nextest_junit"; then
+            junit_insta_mismatch=true
+          fi
+          if $used_insta && { [[ -n "$pending_snaps" ]] || $junit_insta_mismatch; }; then
             mkdir -p target
             echo "insta-snapshot:${insta_status:-1}" >> target/non-junit-failure.txt
             evidence_non_test+=("insta-snapshot:${insta_status:-1}")
@@ -1246,8 +1251,6 @@ test suite *packages:
             echo "nextest-crash:$nextest" >> target/non-junit-failure.txt
             evidence_non_test+=("nextest-crash:$nextest")
           fi
-          rust_exit=$nextest
-          [[ $rust_exit -ne 0 ]] || rust_exit=$insta_status
           if [[ -z "${GOODFETCH_TEST_KEEP_GOING:-}" ]]; then
             if [[ $nextest -eq 0 && $insta_status -ne 0 ]]; then
               echo "cargo-insta snapshot check failed with status $insta_status; Vitest, Playwright and pytest do not run after it" >&2
@@ -1628,7 +1631,19 @@ test-affected suite *change:
     crates=$(output_value crates "$selection")
     vitest=$(output_value vitest-packages "$selection")
     pytest=$(output_value pytest-packages "$selection")
-    read -ra packages <<< "$crates $vitest $pytest"
+    read -ra crate_list <<< "$crates"
+    read -ra vitest_list <<< "$vitest"
+    read -ra pytest_list <<< "$pytest"
+    packages=()
+    for crate in ${crate_list[@]+"${crate_list[@]}"}; do
+      packages+=("nextest:$crate")
+    done
+    for pkg in ${vitest_list[@]+"${vitest_list[@]}"}; do
+      packages+=("ts:$pkg")
+    done
+    for pkg in ${pytest_list[@]+"${pytest_list[@]}"}; do
+      packages+=("pytest:$pkg")
+    done
     if [[ ${#packages[@]} -eq 0 ]]; then
       echo "The change needs no {{ suite }} tests."
       # So `just features-audit` reads no earlier run's records.

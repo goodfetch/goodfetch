@@ -8,9 +8,12 @@
 # conflates snapshot rejections with nextest exit 100.
 set -euo pipefail
 
-real_bin=${GOODFETCH_REAL_CARGO_NEXTEST:-cargo-nextest}
 rc=0
-"$real_bin" "$@" || rc=$?
+if [[ -n ${GOODFETCH_REAL_CARGO_NEXTEST:-} ]]; then
+  "$GOODFETCH_REAL_CARGO_NEXTEST" nextest "$@" || rc=$?
+else
+  "${CARGO:-cargo}" nextest "$@" || rc=$?
+fi
 if [[ -n ${GOODFETCH_NEXTEST_EXIT_FILE:-} ]]; then
   printf '%s\n' "$rc" >"$GOODFETCH_NEXTEST_EXIT_FILE" || true
 fi

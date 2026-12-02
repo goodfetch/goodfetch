@@ -485,8 +485,14 @@ fn pre_merge_with_env(
     // holding them cannot keep the run from ending.
     let stdout = stand_in.join("stdout");
     let stderr = stand_in.join("stderr");
-    let status = workspace
-        .command(script)
+    let mut command = workspace.command(script);
+    command.env_remove("GOODFETCH_GATE_IN_CGROUP");
+    for (key, _) in std::env::vars() {
+        if key.starts_with("GOODFETCH_GATE_RUNTIME_") {
+            command.env_remove(key);
+        }
+    }
+    let status = command
         .args(args)
         .env("PATH", path)
         .env("RUNNER_TEMP", workspace.path().join("runner-temp"))

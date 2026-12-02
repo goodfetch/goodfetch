@@ -183,7 +183,11 @@ describe("docs-samples TypeScript runner", () => {
     const afterJunit = existsSync(junitPath) ? readFileSync(junitPath, "utf8") : undefined;
     const afterCaseLog = existsSync(caseLogPath) ? readFileSync(caseLogPath, "utf8") : undefined;
     expect(afterJunit).toBe(beforeJunit);
-    expect(afterCaseLog).toBe(beforeCaseLog);
+    // Sibling Vitest workers may concurrently append entries to the shared
+    // outer case log during a parallel suite run, so verify the inner snippet
+    // neither truncated/overwrote the outer log nor wrote its own test into it.
+    expect((afterCaseLog ?? "").startsWith(beforeCaseLog ?? "")).toBe(true);
+    expect(afterCaseLog ?? "").not.toContain("runs a real vitest assertion");
 
     // Mutated assertion must actually fail (never vacuously exit 0).
     writeFileSync(

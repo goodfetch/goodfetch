@@ -201,6 +201,9 @@ pub(crate) struct Read {
     /// Whether only its integration tests read the change: it reaches the
     /// crate's tests, and none of its dependants (#2238).
     pub(crate) tests_alone: bool,
+    /// True when the crate had missing Cargo dep-info rather than a concrete
+    /// file-read hit, so compile/lint scoping must fail closed to `--workspace`.
+    pub(crate) missing_dep_info: bool,
 }
 
 impl RustInputs {
@@ -234,9 +237,10 @@ impl RustInputs {
         changed: &BTreeSet<String>,
     ) -> BTreeMap<String, Read> {
         let mut reached = BTreeMap::new();
-        let with_dependants = |why: String| Read {
+        let with_dependants = |why: String, missing_dep_info: bool| Read {
             why,
             tests_alone: false,
+            missing_dep_info,
         };
         for (krate, _) in members.all().filter(|(_, kind)| *kind == Kind::Crate) {
             let built = self.by_crate.get(&krate);
@@ -244,10 +248,13 @@ impl RustInputs {
             if built.is_none() && tested.is_none() {
                 reached.insert(
                     krate,
-                    with_dependants(format!(
-                        "no dep-info of its build under {}, so nothing shows what it read",
-                        self.target.display()
-                    )),
+                    with_dependants(
+                        format!(
+                            "no dep-info of its build under {}, so nothing shows what it read",
+                            self.target.display()
+                        ),
+                        true,
+                    ),
                 );
                 continue;
             }
@@ -260,19 +267,26 @@ impl RustInputs {
             if let Some(missing) = missing {
                 reached.insert(
                     krate,
-                    with_dependants(format!(
-                        "no dep-info of its test target `{missing}` under {}, so nothing shows what it read",
-                        self.target.display()
-                    )),
+                    with_dependants(
+                        format!(
+                            "no dep-info of its test target `{missing}` under {}, so nothing shows what it read",
+                            self.target.display()
+                        ),
+                        true,
+                    ),
                 );
             } else if let Some(path) = first_changed(built, changed) {
-                reached.insert(krate, with_dependants(format!("its build read {path}")));
+                reached.insert(
+                    krate,
+                    with_dependants(format!("its build read {path}"), false),
+                );
             } else if let Some(path) = first_changed(tested, changed) {
                 reached.insert(
                     krate,
                     Read {
                         why: format!("its integration tests read {path}"),
                         tests_alone: true,
+                        missing_dep_info: false,
                     },
                 );
             }

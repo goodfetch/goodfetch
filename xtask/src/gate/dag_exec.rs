@@ -32,6 +32,7 @@ use super::dag::{
     build_non_rust_dag, parse_listing, schedule_dag_with_pool,
 };
 use super::host;
+use super::plan::StepScopeKind;
 use super::steps::{Form, Kind, Stage};
 use super::verdict::{RATCHET_WAIVED_EXIT_CODE, RatchetOutcome};
 use crate::budgets::timings::{format_step_cgroup, resolve_cgroup_dir, sample_cgroup_snapshot};
@@ -3202,7 +3203,7 @@ fn expected_docs_products(args: &[String]) -> &'static str {
     }
 }
 
-fn standard_step_args(request: &StepExecutionRequest, records: &str) -> Vec<String> {
+pub(super) fn standard_step_args(request: &StepExecutionRequest, records: &str) -> Vec<String> {
     let mut args = match (request.node.name.as_str(), request.action) {
         ("stress", StepAction::Part) => {
             let earned_rel = request
@@ -3233,6 +3234,65 @@ fn standard_step_args(request: &StepExecutionRequest, records: &str) -> Vec<Stri
             let mut a = request.node.just.clone();
             if let Some(base) = &request.perf_base {
                 a.push(base.clone());
+            }
+            a
+        }
+        ("cross-compile", StepAction::Run) => {
+            let mut a = request.node.just.clone();
+            if let Some(scope) = &request.scope
+                && let StepScopeKind::CrossCompile {
+                    packages,
+                    features,
+                    skip_benches_examples,
+                } = &scope.kind
+                && !packages.is_empty()
+            {
+                a.push("--packages".to_owned());
+                a.extend(packages.iter().cloned());
+                if !features.is_empty() {
+                    a.push("--features".to_owned());
+                    a.push(features.join(","));
+                }
+                if *skip_benches_examples {
+                    a.push("--skip-benches-examples".to_owned());
+                }
+            }
+            a
+        }
+        ("lint", StepAction::Run) => {
+            let mut a = request.node.just.clone();
+            if let Some(scope) = &request.scope
+                && let StepScopeKind::Lint {
+                    clippy_crates,
+                    clippy_features,
+                    skip_clippy_excluded,
+                    skip_codegen,
+                    skip_compat,
+                } = &scope.kind
+            {
+                match clippy_crates {
+                    Some(crates) if crates.is_empty() => {
+                        a.push("--skip-clippy".to_owned());
+                    }
+                    Some(crates) => {
+                        a.push("--scope-crates".to_owned());
+                        a.push(crates.iter().cloned().collect::<Vec<_>>().join(","));
+                        if !clippy_features.is_empty() {
+                            a.push("--clippy-features".to_owned());
+                            a.push(clippy_features.join(","));
+                        }
+                    }
+                    None => {}
+                }
+                if *skip_clippy_excluded {
+                    a.push("--skip-clippy-excluded".to_owned());
+                }
+                if *skip_codegen {
+                    a.push("--skip-codegen".to_owned());
+                }
+                if *skip_compat {
+                    a.push("--skip-compat".to_owned());
+                }
             }
             a
         }

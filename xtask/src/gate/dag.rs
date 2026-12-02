@@ -21,6 +21,7 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 
 use super::budget::derive_runner_grants;
+use super::plan::{StepScope, StepScopeKind, is_valid_commit_sha};
 use super::steps::{Kind, Stage, Step};
 
 /// Minimum allocated core budget required before Vitest and/or pytest are
@@ -817,6 +818,7 @@ pub(crate) struct StepExecutionRequest {
     pub(crate) planned_head: String,
     pub(crate) perf_base: Option<String>,
     pub(crate) earned_file: Option<String>,
+    pub(crate) scope: Option<StepScope>,
 }
 
 /// Why a step halted remaining gate execution (`E2` dirty worktree vs `t2` circuit breaker).
@@ -1032,6 +1034,85 @@ fn resolve_part_members(
         }
     }
     Ok((StepAction::Part, members, None))
+}
+
+fn parse_plan_words(raw: &str) -> Vec<String> {
+    raw.split_whitespace()
+        .filter(|word| *word != "-")
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(super) fn parse_step_scope(step_name: &str, plan: &KeyValues) -> Option<StepScope> {
+    let ancestor = plan.optional(&format!("{step_name}.scope.ancestor"))?;
+    if !is_valid_commit_sha(ancestor) {
+        return None;
+    }
+    let ancestor_at: u64 = plan
+        .optional(&format!("{step_name}.scope.ancestor_at"))?
+        .parse()
+        .ok()?;
+    let kind = match step_name {
+        "cross-compile" => {
+            let packages: BTreeSet<String> =
+                parse_plan_words(plan.optional("cross-compile.scope.packages")?)
+                    .into_iter()
+                    .collect();
+            if packages.is_empty() {
+                return None;
+            }
+            let features = plan
+                .optional("cross-compile.scope.features")
+                .map(parse_plan_words)
+                .unwrap_or_default();
+            let skip_benches_examples =
+                plan.optional("cross-compile.scope.skip_benches_examples") == Some("true");
+            StepScopeKind::CrossCompile {
+                packages,
+                features,
+                skip_benches_examples,
+            }
+        }
+        "lint" => {
+            let clippy_mode = plan.optional("lint.scope.clippy_mode")?;
+            let clippy_crates = match clippy_mode {
+                "workspace" => None,
+                "skip" => Some(BTreeSet::new()),
+                "crates" => {
+                    let crates: BTreeSet<String> =
+                        parse_plan_words(plan.optional("lint.scope.clippy_crates")?)
+                            .into_iter()
+                            .collect();
+                    if crates.is_empty() {
+                        return None;
+                    }
+                    Some(crates)
+                }
+                _ => return None,
+            };
+            let clippy_features = plan
+                .optional("lint.scope.clippy_features")
+                .map(parse_plan_words)
+                .unwrap_or_default();
+            let skip_clippy_excluded =
+                plan.optional("lint.scope.skip_clippy_excluded") == Some("true");
+            let skip_codegen = plan.optional("lint.scope.skip_codegen") == Some("true");
+            let skip_compat = plan.optional("lint.scope.skip_compat") == Some("true");
+            StepScopeKind::Lint {
+                clippy_crates,
+                clippy_features,
+                skip_clippy_excluded,
+                skip_codegen,
+                skip_compat,
+            }
+        }
+        _ => return None,
+    };
+    Some(StepScope {
+        ancestor: ancestor.to_owned(),
+        ancestor_at,
+        kind,
+    })
 }
 
 struct SchedulerState<'a> {
@@ -1424,6 +1505,14 @@ impl<'a> SchedulerState<'a> {
             StepAction::Run => plan.optional("members").map(str::to_owned),
             _ => None,
         });
+        let scope = if action == StepAction::Run {
+            self.config
+                .plan
+                .as_ref()
+                .and_then(|plan| parse_step_scope(&self.nodes[idx].name, plan))
+        } else {
+            None
+        };
         let request = StepExecutionRequest {
             node: self.nodes[idx].clone(),
             action,
@@ -1434,6 +1523,7 @@ impl<'a> SchedulerState<'a> {
             planned_head: self.config.plan_header.planned_head.clone(),
             perf_base: self.config.plan_header.perf_base.clone(),
             earned_file: self.config.plan_header.earned_file.clone(),
+            scope,
         };
         let exec = Arc::clone(self.executor);
         let tx = self.tx.clone();

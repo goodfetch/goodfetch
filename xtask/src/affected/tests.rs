@@ -23,7 +23,10 @@ fn library(name: &str, folder: &str, dependencies: &[&str]) -> Crate {
         dependencies: names(dependencies),
         built_from: names(dependencies),
         benches: BTreeSet::new(),
+        examples: BTreeSet::new(),
         executable: false,
+        proc_macro: false,
+        build_scripts: BTreeSet::new(),
         runs: BTreeSet::new(),
         reads: BTreeSet::new(),
     }

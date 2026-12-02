@@ -17,7 +17,73 @@
 # Set GOODFETCH_CROSS_COMPILE_DIRECT=1 to invoke `cargo check --target ...`
 # directly on the host without `ci/musl/cargo` or the `goodfetch-windows`
 # container (used for pure-Rust fixture workspaces and hosts without containers).
+#
+# Optional fail-closed scoping flags (supplied only by planned `T1`/`T2` gate
+# runs backed by a signed ancestor green record; standalone `just cross-compile`
+# omits all flags and checks the full `--workspace`):
+#   --packages <c1> [c2 ...]   scope Cargo invocations to `-p <c1> -p <c2> ...`
+#   --features <csv>           pass unified Cargo `--features <csv>`
+#   --skip-benches-examples    skip `host-benches-examples` when no scoped crate
+#                              declares a bench or example target
 set -euo pipefail
+
+packages=()
+features_csv=""
+skip_benches_examples=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --packages)
+      shift
+      if [[ $# -eq 0 || $1 == --* ]]; then
+        echo "error: --packages requires at least one crate name" >&2
+        exit 2
+      fi
+      while [[ $# -gt 0 && $1 != --* ]]; do
+        if [[ ! $1 =~ ^[A-Za-z0-9_.-]+$ ]]; then
+          echo "error: invalid package name '$1'" >&2
+          exit 2
+        fi
+        packages+=("$1")
+        shift
+      done
+      ;;
+    --features)
+      if [[ $# -lt 2 || -z $2 || $2 == --* ]]; then
+        echo "error: --features requires a non-empty comma-separated list" >&2
+        exit 2
+      fi
+      if [[ ! $2 =~ ^[A-Za-z0-9_./,-]+$ ]]; then
+        echo "error: invalid --features value '$2'" >&2
+        exit 2
+      fi
+      features_csv=$2
+      shift 2
+      ;;
+    --skip-benches-examples)
+      skip_benches_examples=1
+      shift
+      ;;
+    *)
+      echo "error: unknown argument '$1'" >&2
+      exit 2
+      ;;
+  esac
+done
+
+pkg_args=()
+if [[ ${#packages[@]} -gt 0 ]]; then
+  for pkg in "${packages[@]}"; do
+    pkg_args+=(-p "$pkg")
+  done
+else
+  pkg_args=(--workspace)
+  skip_benches_examples=0
+fi
+
+feature_args=()
+if [[ -n $features_csv ]]; then
+  feature_args=(--features "$features_csv")
+fi
 
 here=$(cd "$(dirname "$0")" && pwd)
 workspace=$PWD
@@ -188,20 +254,23 @@ if [[ $use_win_container -eq 1 ]]; then
 fi
 
 run_host_lane() {
-  # Build and link all workspace libraries, binaries, unit tests, and
-  # `tests/it/` binaries in one pass (link_seconds), then check benchmarks and
-  # examples reusing those `.rlib`s (compile_seconds).
-  run_subcheck host-tests link cargo test ${locked[@]+"${locked[@]}"} ${test_profile_args[@]+"${test_profile_args[@]}"} --no-run --workspace
-  run_subcheck host-benches-examples compile cargo check ${locked[@]+"${locked[@]}"} --workspace --benches --examples
+  # Build and link selected (or all workspace) libraries, binaries, unit tests,
+  # and `tests/it/` binaries in one pass (link_seconds), then check benchmarks
+  # and examples reusing those `.rlib`s (compile_seconds) unless skipped for a
+  # scoped crate set declaring neither.
+  run_subcheck host-tests link cargo test ${locked[@]+"${locked[@]}"} ${test_profile_args[@]+"${test_profile_args[@]}"} --no-run "${pkg_args[@]}" ${feature_args[@]+"${feature_args[@]}"}
+  if [[ $skip_benches_examples -eq 0 ]]; then
+    run_subcheck host-benches-examples compile cargo check ${locked[@]+"${locked[@]}"} "${pkg_args[@]}" ${feature_args[@]+"${feature_args[@]}"} --benches --examples
+  fi
 }
 
 run_musl_lane() {
   if [[ $use_musl_zig -eq 1 ]]; then
     CARGO_TARGET_DIR="$musl_build" run_subcheck linux-musl compile "$here/musl/cargo" check ${locked[@]+"${locked[@]}"} \
-      --target "$musl_target" --workspace --all-targets
+      --target "$musl_target" "${pkg_args[@]}" ${feature_args[@]+"${feature_args[@]}"} --all-targets
   else
     CARGO_TARGET_DIR="$musl_build" run_subcheck linux-musl compile cargo check ${locked[@]+"${locked[@]}"} \
-      --target "$musl_target" --workspace --all-targets
+      --target "$musl_target" "${pkg_args[@]}" ${feature_args[@]+"${feature_args[@]}"} --all-targets
   fi
 }
 
@@ -209,13 +278,17 @@ run_windows_lane() {
   if [[ $use_win_container -eq 1 ]]; then
     local win_env=("${win_env_base[@]}")
     [[ -z "${CARGO_BUILD_JOBS:-}" ]] || win_env+=(--env "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS")
+    local win_scope_args="${pkg_args[*]}"
+    if [[ ${#feature_args[@]} -gt 0 ]]; then
+      win_scope_args="$win_scope_args ${feature_args[*]}"
+    fi
     run_subcheck windows compile "$engine" run --rm --init --platform linux/amd64 \
       "${win_mounts[@]}" --workdir "$workspace" "${win_env[@]}" "$win_image" \
       bash -euo pipefail -c \
-      "trap 'sccache --stop-server >/dev/null 2>&1 || true' EXIT; source \"$here/windows/xwin-env.sh\"; eval \"\$(cargo xwin env --target $win_target)\"; cargo check ${locked[*]} --target $win_target --workspace --all-targets"
+      "trap 'sccache --stop-server >/dev/null 2>&1 || true' EXIT; source \"$here/windows/xwin-env.sh\"; eval \"\$(cargo xwin env --target $win_target)\"; cargo check ${locked[*]} --target $win_target $win_scope_args --all-targets"
   else
     run_subcheck windows compile cargo check ${locked[@]+"${locked[@]}"} \
-      --target "$win_target" --workspace --all-targets
+      --target "$win_target" "${pkg_args[@]}" ${feature_args[@]+"${feature_args[@]}"} --all-targets
   fi
 }
 
@@ -300,4 +373,12 @@ if [[ $status -ne 0 ]]; then
   echo "error: cross-compile failed in: ${failed[*]}" >&2
   exit "$status"
 fi
-echo "cross-compile: host-tests, host-benches-examples, linux-musl ($musl_target), and windows ($win_target) passed."
+if [[ ${#packages[@]} -gt 0 ]]; then
+  if [[ $skip_benches_examples -eq 1 ]]; then
+    echo "cross-compile: host-tests, linux-musl ($musl_target), and windows ($win_target) passed (scoped: ${packages[*]})."
+  else
+    echo "cross-compile: host-tests, host-benches-examples, linux-musl ($musl_target), and windows ($win_target) passed (scoped: ${packages[*]})."
+  fi
+else
+  echo "cross-compile: host-tests, host-benches-examples, linux-musl ($musl_target), and windows ($win_target) passed."
+fi

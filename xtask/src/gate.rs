@@ -97,13 +97,16 @@ use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, bail};
 
-use crate::affected::{self, Job, Range, RepoPath, WorkspaceMembers};
+use crate::affected::{
+    self, CompileScope, Job, Range, RepoPath, ScopeEvidence, UnitGraphParity, WorkspaceMembers,
+};
 use crate::environment::Environment;
 use crate::{git, github, metadata, output};
 use earlier::{PerfBase, Previous};
 use evidence::RustInputs;
 use plan::{
-    Action, GateRun, Head, Layer, LintReads, Outcome, Pin, Planned, Touched, UNOWNED, short, unit,
+    Action, GateRun, Head, Layer, LintReads, Outcome, Pin, Planned, StepScope, StepScopeKind,
+    Touched, UNOWNED, short, unit,
 };
 use steps::Step;
 
@@ -1091,14 +1094,16 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
     let of_tree = (options.layer == Layer::Release).then_some(tree.as_str());
     let touched_result =
         reader.touched_by_origin(earlier.reachable_runs().chain(&hosted), of_tree)?;
-    let planned = plan::plan(
-        &gated,
-        &plan::Earlier {
-            previous: &earlier.chain,
-            no_previous: &earlier.why_none,
-            hosted: &hosted,
-        },
-        &touched_result.touched,
+    let plan_earlier = plan::Earlier {
+        previous: &earlier.chain,
+        no_previous: &earlier.why_none,
+        hosted: &hosted,
+    };
+    let mut planned = plan::plan(&gated, &plan_earlier, &touched_result.touched);
+    attach_compile_scopes(
+        &mut planned,
+        (&head, &gated, &plan_earlier, &touched_result),
+        (&members_read, &environment.cargo, root),
     );
     let perf_base = earlier::perf_base(root, records, &head, &base, &key)?;
     let run_meta = PlanRecordMeta::new(root, head, base, tree, options);
@@ -1408,6 +1413,7 @@ fn carried(
         by: meta.layer,
         earned_on: None,
         content_key: None,
+        scoped_from: None,
     };
     for Planned { step, action, .. } in planned {
         let runs_in_form = steps::runs_in_version(*step, meta.form, &meta.product_version);
@@ -1596,6 +1602,7 @@ fn plan_dirty(plan_file: &Path, form: steps::Form) -> Result<()> {
                 },
                 carried: BTreeMap::new(),
                 earned: BTreeMap::new(),
+                scope: None,
             })
         })
         .collect();
@@ -1658,11 +1665,20 @@ struct Reader<'a> {
 }
 
 /// Output of [`Reader::touched_by_origin`], carrying any lazily-loaded Rust
-/// dep-info forward for shadow key computation.
+/// dep-info forward for shadow key computation and per-origin changed paths +
+/// scope evidence for fail-closed `cross-compile`/`lint` scoping (`SC1`).
 struct TouchedByOrigin {
     touched: BTreeMap<String, Touched>,
     beyond: Vec<String>,
     rust_inputs: Option<RustInputs>,
+    compile_inputs: BTreeMap<String, (Vec<RepoPath>, ScopeEvidence)>,
+}
+
+struct TouchedSince {
+    touched: Touched,
+    missed: BTreeMap<String, String>,
+    paths: Vec<RepoPath>,
+    scope_evidence: ScopeEvidence,
 }
 
 impl Reader<'_> {
@@ -1694,51 +1710,33 @@ impl Reader<'_> {
         let mut rust = None;
         let mut touched = BTreeMap::new();
         let mut beyond = Vec::new();
+        let mut compile_inputs = BTreeMap::new();
         for origin in origins {
-            let (since, missed) = self.touched_since(origin, &mut rust)?;
-            beyond.extend(missed.into_iter().map(|(member, evidence)| {
+            let res = self.touched_since(origin, &mut rust)?;
+            beyond.extend(res.missed.into_iter().map(|(member, evidence)| {
                 format!("  {member}, since {}: {evidence}", short(origin))
             }));
-            touched.insert(origin.clone(), since);
+            touched.insert(origin.clone(), res.touched);
+            compile_inputs.insert(origin.clone(), (res.paths, res.scope_evidence));
         }
         Ok(TouchedByOrigin {
             touched,
             beyond,
             rust_inputs: rust,
+            compile_inputs,
         })
     }
 
-    /// What the change from `origin` to the head reaches: `xtask
-    /// affected`'s selection, widened to the members the evidence of what
-    /// each read reaches, with those the selection alone misses; a change
-    /// git cannot read reruns whatever ran on `origin`. `rust` keeps the
-    /// dep-info, read once.
-    fn touched_since(
+    /// Collects Rust dep-info, literal-reader, and shared-test evidence for
+    /// `paths`, returning `(found, tests_alone, scope_evidence)`.
+    fn collect_rust_and_reader_evidence(
         &self,
-        origin: &str,
+        paths: &[RepoPath],
         rust: &mut Option<RustInputs>,
-    ) -> Result<(Touched, BTreeMap<String, String>)> {
-        let range = Range::Commits {
-            base: origin.to_owned(),
-            head: self.head.to_owned(),
-        };
-        let paths = match affected::changed_paths(self.root, &range) {
-            Ok(paths) => paths,
-            Err(error) => {
-                return Ok((
-                    Touched {
-                        gate_input: Some(format!("the history git cannot read ({error:#})")),
-                        ..Touched::default()
-                    },
-                    BTreeMap::new(),
-                ));
-            }
-        };
-        let selection = self.members.select(&plan::selected(&paths));
-        if paths.is_empty() || plan::gate_input(&paths).is_some() {
-            return Ok((Touched::new(&paths, &selection), BTreeMap::new()));
-        }
+    ) -> Result<(BTreeMap<String, String>, BTreeSet<String>, ScopeEvidence)> {
         let mut found = BTreeMap::new();
+        let mut scope_readers = BTreeMap::new();
+        let mut missing_dep_info: Option<String> = None;
         if rust.is_none() {
             *rust = Some(evidence::rust_inputs(
                 self.root,
@@ -1747,13 +1745,18 @@ impl Reader<'_> {
                 self.members,
             )?);
         }
-        // The crates only their integration tests' dep-info shows reading a
-        // changed file.
         let mut tests_alone = BTreeSet::new();
         if let Some(rust) = rust {
             let changed: BTreeSet<String> =
                 paths.iter().map(|path| path.as_str().to_owned()).collect();
             for (member, read) in rust.reached(self.members, &changed) {
+                if read.missing_dep_info {
+                    if missing_dep_info.is_none() {
+                        missing_dep_info = Some(format!("{member}: {}", read.why));
+                    }
+                } else {
+                    scope_readers.insert(member.clone(), read.why.clone());
+                }
                 if read.tests_alone {
                     tests_alone.insert(member.clone());
                 }
@@ -1763,26 +1766,74 @@ impl Reader<'_> {
         let readers = affected::literal_readers(
             self.root,
             self.members,
-            &paths,
+            paths,
             &affected::ChangedParts::default(),
         )?;
-        let shared = affected::tests_read_elsewhere(self.root, self.members, &paths)?;
+        let shared = affected::tests_read_elsewhere(self.root, self.members, paths)?;
         for (member, why) in readers.into_iter().chain(shared) {
-            // The wider reach's reason is the one the log gives.
+            scope_readers
+                .entry(member.clone())
+                .or_insert_with(|| why.clone());
             if tests_alone.remove(&member) {
                 found.insert(member, why);
             } else {
                 found.entry(member).or_insert(why);
             }
         }
-        // A member whose build or files read a changed file reaches its
-        // dependants as a change to its own files would; one whose
-        // integration tests alone read it reaches its tests alone, as a
-        // change to its `tests/` folder does. The runners' listings name
-        // every test they reach, in whichever member, so their members are
-        // added as they are. xtask has no dependant and no benchmark, and
-        // the crate builds read no file of its tests, so what reaches it
-        // reaches its tests alone.
+        Ok((
+            found,
+            tests_alone,
+            ScopeEvidence {
+                readers: scope_readers,
+                unbounded_reason: missing_dep_info,
+            },
+        ))
+    }
+
+    /// What the change from `origin` to the head reaches: `xtask
+    /// affected`'s selection, widened to the members the evidence of what
+    /// each read reaches, with those the selection alone misses; a change
+    /// git cannot read reruns whatever ran on `origin`. `rust` keeps the
+    /// dep-info, read once.
+    fn touched_since(&self, origin: &str, rust: &mut Option<RustInputs>) -> Result<TouchedSince> {
+        let range = Range::Commits {
+            base: origin.to_owned(),
+            head: self.head.to_owned(),
+        };
+        let paths = match affected::changed_paths(self.root, &range) {
+            Ok(paths) => paths,
+            Err(error) => {
+                let reason = format!("the history git cannot read ({error:#})");
+                return Ok(TouchedSince {
+                    touched: Touched {
+                        gate_input: Some(reason.clone()),
+                        ..Touched::default()
+                    },
+                    missed: BTreeMap::new(),
+                    paths: Vec::new(),
+                    scope_evidence: ScopeEvidence {
+                        readers: BTreeMap::new(),
+                        unbounded_reason: Some(reason),
+                    },
+                });
+            }
+        };
+        let selection = self.members.select(&plan::selected(&paths));
+        if paths.is_empty() || plan::gate_input(&paths).is_some() {
+            let unbounded_reason = plan::gate_input(&paths)
+                .map(|path| format!("gate input changed: {}", path.as_str()));
+            return Ok(TouchedSince {
+                touched: Touched::new(&paths, &selection),
+                missed: BTreeMap::new(),
+                paths,
+                scope_evidence: ScopeEvidence {
+                    readers: BTreeMap::new(),
+                    unbounded_reason,
+                },
+            });
+        }
+        let (mut found, tests_alone, scope_evidence) =
+            self.collect_rust_and_reader_evidence(&paths, rust)?;
         let mut widened = plan::selected(&paths);
         widened.extend(
             found
@@ -1798,8 +1849,6 @@ impl Reader<'_> {
                 }),
         );
         let listed = evidence::listed_since(self.root, self.cargo, origin, self.members);
-        // A listed member's visual tests run in the visual job alone, which
-        // the host's listings do not cover.
         let visual = listed
             .keys()
             .any(|member| self.members.owns_a_visual_test(member));
@@ -1816,12 +1865,171 @@ impl Reader<'_> {
         if visual {
             touched.jobs.insert(Job::Visual);
         }
-        // `just linux` runs some of xtask's tests on a host that is not Linux.
         if found.contains_key(plan::XTASK) {
             touched.steps.insert(Step::Linux);
         }
         touched.evidence = found;
-        Ok((touched, missed))
+        Ok(TouchedSince {
+            touched,
+            missed,
+            paths,
+            scope_evidence,
+        })
+    }
+}
+
+fn resolve_cross_compile_scope(
+    (cargo, root, ws_crates): (&OsStr, &Path, &BTreeSet<String>),
+    crates: BTreeSet<String>,
+    include_benches_examples: bool,
+) -> Option<StepScopeKind> {
+    if crates.is_empty() || (crates.len() >= ws_crates.len() && include_benches_examples) {
+        return None;
+    }
+    let test_parity =
+        affected::verify_unit_graph_parity(cargo, root, &["test", "--no-run"], &crates, ws_crates);
+    let check_parity = affected::verify_unit_graph_parity(
+        cargo,
+        root,
+        &["check", "--all-targets"],
+        &crates,
+        ws_crates,
+    );
+    match (test_parity, check_parity) {
+        (
+            Ok(UnitGraphParity::Matched {
+                extra_features: f_test,
+            }),
+            Ok(UnitGraphParity::Matched {
+                extra_features: f_check,
+            }),
+        ) if f_test == f_check => Some(StepScopeKind::CrossCompile {
+            packages: crates,
+            features: f_test,
+            skip_benches_examples: !include_benches_examples,
+        }),
+        (Ok(p1), Ok(p2)) => {
+            let summary = p1
+                .divergence_summary()
+                .or_else(|| p2.divergence_summary())
+                .unwrap_or_else(|| "test/check unit-graph unified features disagreed".to_owned());
+            output::error(&format!(
+                "Gate (SC1): cross-compile fails closed to --workspace: {summary}"
+            ));
+            None
+        }
+        (Err(err), _) | (_, Err(err)) => {
+            output::error(&format!(
+                "Gate (SC1): cross-compile fails closed to --workspace: {err:#}"
+            ));
+            None
+        }
+    }
+}
+
+fn resolve_lint_scope(
+    (cargo, root, ws_crates): (&OsStr, &Path, &BTreeSet<String>),
+    crates: BTreeSet<String>,
+    (run_clippy_excluded, run_codegen, run_compat): (bool, bool, bool),
+) -> Option<StepScopeKind> {
+    let (clippy_crates, clippy_features) = if crates.is_empty() {
+        (Some(BTreeSet::new()), Vec::new())
+    } else if crates.len() >= ws_crates.len() {
+        (None, Vec::new())
+    } else {
+        match affected::verify_unit_graph_parity(
+            cargo,
+            root,
+            &["clippy", "--all-targets", "--all-features"],
+            &crates,
+            ws_crates,
+        ) {
+            Ok(UnitGraphParity::Matched { extra_features }) => (Some(crates), extra_features),
+            Ok(parity @ UnitGraphParity::Diverged { .. }) => {
+                if let Some(summary) = parity.divergence_summary() {
+                    output::error(&format!(
+                        "Gate (SC1): lint clippy fails closed to --workspace: {summary}"
+                    ));
+                }
+                (None, Vec::new())
+            }
+            Err(err) => {
+                output::error(&format!(
+                    "Gate (SC1): lint clippy fails closed to --workspace: {err:#}"
+                ));
+                (None, Vec::new())
+            }
+        }
+    };
+    let skip_clippy_excluded = !run_clippy_excluded;
+    let skip_codegen = !run_codegen;
+    let skip_compat = !run_compat;
+    (clippy_crates.is_some() || skip_clippy_excluded || skip_codegen || skip_compat).then_some(
+        StepScopeKind::Lint {
+            clippy_crates,
+            clippy_features,
+            skip_clippy_excluded,
+            skip_codegen,
+            skip_compat,
+        },
+    )
+}
+
+/// Attaches fail-closed [`StepScope`] metadata to `Step::CrossCompile` and
+/// `Step::Lint` when planning `Form::Quick` or `Form::T2` backed by a signed,
+/// unexpired, closed, same-host ancestor green record and verified via
+/// `cargo -Z unstable-options --unit-graph` parity (`SC1`, spec `#4360` / `#4364`).
+fn attach_compile_scopes(
+    planned: &mut [Planned],
+    (head_commit, gated, earlier, touched): (&str, &Head<'_>, &plan::Earlier<'_>, &TouchedByOrigin),
+    (members, cargo, root): (&WorkspaceMembers, &OsStr, &Path),
+) {
+    let mut workspace_crates: Option<BTreeSet<String>> = None;
+    for entry in planned.iter_mut() {
+        if !matches!(entry.step, Step::CrossCompile | Step::Lint)
+            || !matches!(entry.action, Action::Run { .. })
+        {
+            continue;
+        }
+        let Some((ancestor, ancestor_at)) =
+            plan::scoped_ancestor(entry.step, head_commit, gated, earlier, &touched.touched)
+        else {
+            continue;
+        };
+        let Some((paths, evidence)) = touched.compile_inputs.get(&ancestor) else {
+            continue;
+        };
+        let CompileScope::Crates {
+            crates,
+            include_benches_examples,
+            run_clippy_excluded,
+            run_codegen,
+            run_compat,
+        } = members.compile_scope(paths, evidence)
+        else {
+            continue;
+        };
+        let ws_crates = workspace_crates.get_or_insert_with(|| members.crate_names());
+        let kind = match entry.step {
+            Step::CrossCompile => resolve_cross_compile_scope(
+                (cargo, root, ws_crates),
+                crates,
+                include_benches_examples,
+            ),
+            Step::Lint => resolve_lint_scope(
+                (cargo, root, ws_crates),
+                crates,
+                (run_clippy_excluded, run_codegen, run_compat),
+            ),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            entry.scope = Some(StepScope {
+                ancestor,
+                ancestor_at,
+                kind,
+            });
+        }
     }
 }
 
@@ -1839,6 +2047,7 @@ fn assumed_green(root: &Path, assumed: &str, head: &Head<'_>) -> Result<GateRun>
         by: Layer::Merge,
         earned_on: None,
         content_key: None,
+        scoped_from: None,
     };
     let mut units = BTreeMap::new();
     for step in Step::ALL {
@@ -1915,6 +2124,7 @@ fn render(
         action,
         carried,
         earned,
+        scope,
     } in planned
     {
         let (name, units, why) = match action {
@@ -1941,8 +2151,83 @@ fn render(
         line(&format!("{step}.action"), name);
         line(&format!("{step}.members"), &units);
         line(&format!("{step}.why"), &why);
+        if let Some(scope) = scope {
+            render_step_scope(step, scope, &mut line);
+        }
     }
     text
+}
+
+fn render_step_scope(step: &str, scope: &StepScope, line: &mut impl FnMut(&str, &str)) {
+    let join_set = |items: &BTreeSet<String>| {
+        if items.is_empty() {
+            "-".to_owned()
+        } else {
+            items.iter().cloned().collect::<Vec<_>>().join(" ")
+        }
+    };
+    let join_vec = |items: &[String]| {
+        if items.is_empty() {
+            "-".to_owned()
+        } else {
+            items.join(" ")
+        }
+    };
+    let bool_str = |flag: bool| if flag { "true" } else { "false" };
+    line(&format!("{step}.scope.ancestor"), &scope.ancestor);
+    line(
+        &format!("{step}.scope.ancestor_at"),
+        &scope.ancestor_at.to_string(),
+    );
+    match &scope.kind {
+        StepScopeKind::CrossCompile {
+            packages,
+            features,
+            skip_benches_examples,
+        } => {
+            line(&format!("{step}.scope.packages"), &join_set(packages));
+            line(&format!("{step}.scope.features"), &join_vec(features));
+            line(
+                &format!("{step}.scope.skip_benches_examples"),
+                bool_str(*skip_benches_examples),
+            );
+        }
+        StepScopeKind::Lint {
+            clippy_crates,
+            clippy_features,
+            skip_clippy_excluded,
+            skip_codegen,
+            skip_compat,
+        } => {
+            match clippy_crates {
+                None => {
+                    line(&format!("{step}.scope.clippy_mode"), "workspace");
+                    line(&format!("{step}.scope.clippy_crates"), "-");
+                }
+                Some(crates) if crates.is_empty() => {
+                    line(&format!("{step}.scope.clippy_mode"), "skip");
+                    line(&format!("{step}.scope.clippy_crates"), "-");
+                }
+                Some(crates) => {
+                    line(&format!("{step}.scope.clippy_mode"), "crates");
+                    line(&format!("{step}.scope.clippy_crates"), &join_set(crates));
+                }
+            }
+            line(
+                &format!("{step}.scope.clippy_features"),
+                &join_vec(clippy_features),
+            );
+            line(
+                &format!("{step}.scope.skip_clippy_excluded"),
+                bool_str(*skip_clippy_excluded),
+            );
+            line(
+                &format!("{step}.scope.skip_codegen"),
+                bool_str(*skip_codegen),
+            );
+            line(&format!("{step}.scope.skip_compat"), bool_str(*skip_compat));
+        }
+    }
 }
 
 /// The value of the plan's one `<key>=` line, as `ci/output-value.sh`
@@ -1982,24 +2267,30 @@ fn describe(previous: Option<(&str, &Path)>, planned: &[Planned]) -> String {
         action,
         carried,
         earned,
+        scope,
     } in planned
     {
-        let line = match action {
-            Action::Run { why } => format!("rerun in full ({why})"),
-            Action::Part { members, why } => format!(
+        let line = match (action, scope) {
+            (Action::Run { why }, Some(scope)) => format!(
+                "rerun scoped since {} ({}; {why})",
+                short(&scope.ancestor),
+                describe_scope(&scope.kind)
+            ),
+            (Action::Run { why }, None) => format!("rerun in full ({why})"),
+            (Action::Part { members, why }, _) => format!(
                 "rerun for {} of its members: {} ({why}); the other {} reused, green on {}",
                 members.len(),
                 members.iter().cloned().collect::<Vec<_>>().join(" "),
                 carried.len(),
                 origins(carried)
             ),
-            Action::Reuse { .. } => format!("reused, green on {}", origins(carried)),
-            Action::Covered { by } => format!("not run: {}", plan::covered_why(*by)),
-            Action::Left { owner, by } => format!("not run: {}", plan::left_why(*owner, *by)),
-            Action::Red { why } => {
+            (Action::Reuse { .. }, _) => format!("reused, green on {}", origins(carried)),
+            (Action::Covered { by }, _) => format!("not run: {}", plan::covered_why(*by)),
+            (Action::Left { owner, by }, _) => format!("not run: {}", plan::left_why(*owner, *by)),
+            (Action::Red { why }, _) => {
                 format!("red, not run again here: {why}, so the gate is red (ADR 0064)")
             }
-            Action::NotReached { why } => format!("not run: {why}"),
+            (Action::NotReached { why }, _) => format!("not run: {why}"),
         };
         let _ = writeln!(text, "  {}: {line}", step.name());
         for (member, passes) in earned {
@@ -2013,6 +2304,50 @@ fn describe(previous: Option<(&str, &Path)>, planned: &[Planned]) -> String {
         }
     }
     text
+}
+
+fn describe_scope(kind: &StepScopeKind) -> String {
+    match kind {
+        StepScopeKind::CrossCompile {
+            packages,
+            skip_benches_examples,
+            ..
+        } => {
+            let pkgs = packages.iter().cloned().collect::<Vec<_>>().join(" ");
+            if *skip_benches_examples {
+                format!("packages: {pkgs}; skip benches/examples")
+            } else {
+                format!("packages: {pkgs}")
+            }
+        }
+        StepScopeKind::Lint {
+            clippy_crates,
+            skip_clippy_excluded,
+            skip_codegen,
+            skip_compat,
+            ..
+        } => {
+            let mut parts = Vec::new();
+            match clippy_crates {
+                None => parts.push("clippy: --workspace".to_owned()),
+                Some(crates) if crates.is_empty() => parts.push("skip clippy".to_owned()),
+                Some(crates) => parts.push(format!(
+                    "clippy: {}",
+                    crates.iter().cloned().collect::<Vec<_>>().join(" ")
+                )),
+            }
+            if *skip_clippy_excluded {
+                parts.push("skip clippy-excluded".to_owned());
+            }
+            if *skip_codegen {
+                parts.push("skip codegen".to_owned());
+            }
+            if *skip_compat {
+                parts.push("skip compat".to_owned());
+            }
+            parts.join("; ")
+        }
+    }
 }
 
 /// The heads carried results ran on, each with the layer that ran them.

@@ -443,6 +443,65 @@ fn verify_clean_planned_head(root: &Path, plan_file: &Path, head: &str, step: St
     Ok(())
 }
 
+fn read_plan_scope(
+    plan: &str,
+    plan_file: &Path,
+    step: Step,
+    action: &str,
+    status: Status,
+) -> Result<Option<(String, u64)>> {
+    if status != Status::Pass || !matches!(step, Step::CrossCompile | Step::Lint) || action != "run"
+    {
+        return Ok(None);
+    }
+    let Ok(ancestor) = plan_value(plan, &format!("{}.scope.ancestor", step.name())) else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        super::plan::is_valid_commit_sha(ancestor),
+        "invalid scoped ancestor {ancestor:?} in plan for {}",
+        step.name()
+    );
+    let ancestor_at: u64 = plan_value(plan, &format!("{}.scope.ancestor_at", step.name()))
+        .with_context(|| format!("reading {}", plan_file.display()))?
+        .parse()
+        .with_context(|| format!("parsing {}.scope.ancestor_at", step.name()))?;
+    Ok(Some((ancestor.to_owned(), ancestor_at)))
+}
+
+fn build_unit_outcome(
+    (head, tree, now, by): (&str, &str, u64, Layer),
+    earned: &BTreeMap<String, super::plan::EarnedPasses>,
+    scoped: Option<&(String, u64)>,
+    member: Option<&str>,
+    unit_status: Status,
+) -> Outcome {
+    // A green result that counted earlier passes is as old as they are.
+    let counted = member
+        .and_then(|member| earned.get(member))
+        .filter(|_| unit_status.is_pass());
+    // A scoped pass inherits its backing ancestor's timestamp (clamped to
+    // `now`) so chained scoped runs can never launder past `MAX_AGE`.
+    let scoped_pass = scoped.filter(|_| member.is_none() && unit_status.is_pass());
+    let at = if let Some(passes) = counted {
+        passes.at
+    } else if let Some((_, ancestor_at)) = scoped_pass {
+        (*ancestor_at).min(now)
+    } else {
+        now
+    };
+    Outcome {
+        status: unit_status,
+        origin: head.to_owned(),
+        tree: tree.to_owned(),
+        at,
+        by,
+        earned_on: counted.map(|passes| passes.origin.clone()),
+        content_key: None,
+        scoped_from: scoped_pass.map(|(ancestor, _)| ancestor.clone()),
+    }
+}
+
 /// Appends a step's result to the record of the run on the planned head,
 /// for the units its plan ran. HEAD must still be that head and the tree
 /// clean, else the result holds for another tree: the plan is dropped, so
@@ -474,6 +533,7 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
         plan_value(&plan, key).with_context(|| format!("reading {}", plan_file.display()))
     };
     let action = value(&format!("{}.action", step.name()))?;
+    let scoped = read_plan_scope(&plan, &plan_file, *step, action, *status)?;
     let members = if step.per_member() {
         match action {
             "run" => plan_list(value("members")?),
@@ -498,19 +558,13 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
     };
     let tree = git::line(root, &["rev-parse", "--verify", "HEAD^{tree}"])?;
     let outcome = |member: Option<&str>, unit_status: Status| {
-        // A green result that counted earlier passes is as old as they are.
-        let counted = member
-            .and_then(|member| earned.get(member))
-            .filter(|_| unit_status.is_pass());
-        Outcome {
-            status: unit_status,
-            origin: head.clone(),
-            tree: tree.clone(),
-            at: counted.map_or(*now, |passes| passes.at),
-            by: *by,
-            earned_on: counted.map(|passes| passes.origin.clone()),
-            content_key: None,
-        }
+        build_unit_outcome(
+            (head, &tree, *now, *by),
+            &earned,
+            scoped.as_ref(),
+            member,
+            unit_status,
+        )
     };
     let mut recorded_units: Vec<(String, Status)> = Vec::new();
     let text: String = if *step == Step::DocsSiteAxe && *status == Status::Pass {
@@ -635,6 +689,7 @@ fn record_docs_site_axe(
         by,
         earned_on: None,
         content_key: Some(sweep.content_key),
+        scoped_from: None,
     };
     Ok(runs::line_keyed(
         id,
@@ -707,6 +762,7 @@ fn record_reused_docs_site_axe(
         by: reused.by,
         earned_on: None,
         content_key: Some(content_key.to_owned()),
+        scoped_from: None,
     };
     Ok(runs::line_keyed(
         id,

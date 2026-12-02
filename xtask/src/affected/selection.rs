@@ -166,7 +166,7 @@ fn is_sink(krate: &Crate) -> bool {
 
 /// What owns a changed path: the member of any workspace whose folder holds
 /// it most closely.
-enum Owner<'a> {
+pub(super) enum Owner<'a> {
     Crate(&'a Crate),
     Package(&'a Package),
 }
@@ -221,7 +221,7 @@ pub(crate) fn strip_runner_prefix(member: &str) -> &str {
 /// In dual-manifest folders hosting both TypeScript and Python packages,
 /// language-specific edits return only the matching ecosystem while shared
 /// files return both.
-fn owners<'a>(workspace: &'a Workspace, path: &RepoPath) -> Vec<Owner<'a>> {
+pub(super) fn owners<'a>(workspace: &'a Workspace, path: &RepoPath) -> Vec<Owner<'a>> {
     let crates = workspace
         .crates
         .iter()
@@ -310,7 +310,7 @@ pub(crate) fn owner_name(workspace: &Workspace, path: &RepoPath) -> Option<Strin
 }
 
 /// `roots` and every member that depends on one of them, directly or not.
-fn with_dependants<'a, T>(
+pub(super) fn with_dependants<'a, T>(
     members: &[&'a T],
     roots: &BTreeSet<String>,
     name: impl Fn(&T) -> &str,

@@ -1393,3 +1393,126 @@ fn windows_sh_mounts_dedicated_sccache_and_respects_opt_out() {
         "ci/windows.sh in-container mode must stop sccache in an EXIT trap"
     );
 }
+
+fn two_crate_workspace(alpha_lib: &str, beta_lib: &str) -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |rel: &str, content: &str| {
+        let path = dir.path().join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    };
+    write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["alpha", "beta"]
+resolver = "3"
+"#,
+    );
+    write(
+        "alpha/Cargo.toml",
+        r#"[package]
+name = "alpha"
+version = "0.0.0"
+edition = "2024"
+"#,
+    );
+    write(
+        "beta/Cargo.toml",
+        r#"[package]
+name = "beta"
+version = "0.0.0"
+edition = "2024"
+"#,
+    );
+    write("alpha/src/lib.rs", alpha_lib);
+    write("beta/src/lib.rs", beta_lib);
+    dir
+}
+
+fn run_cross_compile_with_args(workspace: &Path, args: &[&str]) -> std::process::Output {
+    let script = repo_root().join("ci/cross-compile.sh");
+    Command::new("bash")
+        .arg(script)
+        .args(args)
+        .current_dir(workspace)
+        .env("GOODFETCH_CROSS_COMPILE_DIRECT", "1")
+        .env("CARGO_TARGET_DIR", workspace.join("target"))
+        .env_remove("CI")
+        .env_remove("GOODFETCH_GATE_TIMING_FILE")
+        .output()
+        .expect("run ci/cross-compile.sh")
+}
+
+#[test]
+fn cross_compile_scoped_packages_checks_selected_and_catches_planted_breaks() {
+    let clean_alpha = r#"
+pub fn alpha() -> u32 { 1 }
+#[cfg(windows)]
+pub fn alpha_win() -> u32 { 2 }
+#[cfg(target_env = "musl")]
+pub fn alpha_musl() -> u32 { 3 }
+"#;
+    let broken_beta = "pub fn beta() -> u32 { this_does_not_compile }\n";
+
+    // 1. Scoped to `alpha` with `--skip-benches-examples` succeeds even when
+    // untouched sibling `beta` does not compile, and omits `host-benches-examples`.
+    let ws = two_crate_workspace(clean_alpha, broken_beta);
+    let out = run_cross_compile_with_args(
+        ws.path(),
+        &["--packages", "alpha", "--skip-benches-examples"],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "scoped cross-compile for clean alpha failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("== cross-compile[host-benches-examples]:"),
+        "expected host-benches-examples to be skipped:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("-p alpha") && stdout.contains("(scoped: alpha)"),
+        "expected `-p alpha` and scoped summary:\n{stdout}"
+    );
+
+    // 2. Planted Windows-only compile break inside scoped `alpha` fails red.
+    let broken_alpha_win = r"
+pub fn alpha() -> u32 { 1 }
+#[cfg(windows)]
+pub fn alpha_win() -> u32 { windows_planted_break }
+";
+    std::fs::write(ws.path().join("alpha/src/lib.rs"), broken_alpha_win).unwrap();
+    let out = run_cross_compile_with_args(
+        ws.path(),
+        &["--packages", "alpha", "--skip-benches-examples"],
+    );
+    assert!(
+        !out.status.success(),
+        "scoped cross-compile must fail on planted Windows break in alpha:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("windows"),
+        "expected windows lane failure in stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 3. Invalid CLI flags fail closed with exit code 2.
+    for bad in [
+        &["--packages"][..],
+        &["--packages", "../escape"][..],
+        &["--features"][..],
+        &["--features", "bad;cmd"][..],
+        &["--unknown-flag"][..],
+    ] {
+        let out = run_cross_compile_with_args(ws.path(), bad);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {bad:?}, got {:?}:\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

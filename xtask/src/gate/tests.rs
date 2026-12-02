@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::process::ExitCode;
 
 use rstest::rstest;
 
@@ -24,13 +25,14 @@ use super::host::{
 };
 use super::plan::{
     Action, Earlier, EarnedPasses, GateRun, Head, Layer, LintReads, LocalAncestor, MAX_AGE,
-    Outcome, Pin, Planned, Status, Touched, UNOWNED, gate_input, hosted_fingerprint,
-    is_gate_input_path, narrowed, plan, unit,
+    Outcome, Pin, Planned, Status, StepScope, StepScopeKind, Touched, UNOWNED, gate_input,
+    hosted_fingerprint, is_gate_input_path, narrowed, plan, scoped_ancestor, unit,
 };
 use super::steps::{self, Form, Kind, Owner, Reach, Step, entries};
 use super::{plan_value, render, runs};
 use crate::affected::{Job, RepoPath};
 use crate::gate_narrowed;
+use crate::git;
 use crate::justfile::Justfile;
 
 const BASE: &str = "base";
@@ -62,6 +64,7 @@ fn green(origin: &str) -> Outcome {
         by: Layer::Merge,
         earned_on: None,
         content_key: None,
+        scoped_from: None,
     }
 }
 
@@ -2268,6 +2271,7 @@ fn a_record_reads_back_as_written_and_its_last_line_for_a_unit_wins() {
             by: Layer::Preflight,
             earned_on: None,
             content_key: None,
+            scoped_from: None,
         })
     );
     assert_eq!(
@@ -2321,6 +2325,7 @@ fn keyed_record_hmac_binds_to_head_and_host_tag_and_coexists_with_legacy() {
                 by: Layer::Merge,
                 earned_on: None,
                 content_key: None,
+                scoped_from: None,
             },
         )]),
         earned: BTreeMap::new(),
@@ -3192,6 +3197,7 @@ fn a_reason_over_several_lines_stays_on_its_key_line() {
         },
         carried: BTreeMap::new(),
         earned: BTreeMap::new(),
+        scope: None,
     }];
 
     let text = render(None, None, "head", &BTreeSet::new(), &[], &plan);
@@ -4876,6 +4882,7 @@ fn elastic_12c_shared_and_28c_idle_budgets_share_host_fingerprint_and_reuse_sign
             by: Layer::Merge,
             earned_on: None,
             content_key: None,
+            scoped_from: None,
         },
     );
     let shared_record = GateRun {
@@ -5073,6 +5080,7 @@ fn earlier_nearest_and_verdict_prefer_keyed_slot_over_coexisting_legacy_record()
         by: Layer::Merge,
         earned_on: None,
         content_key: None,
+        scoped_from: None,
     };
     let pass_on_h1 = mk_outcome(Status::Pass, &h1, &h1_tree);
     let fail_on_h1 = mk_outcome(Status::Fail, &h1, &h1_tree);
@@ -5359,6 +5367,7 @@ fn build_demo_t2_units(
                 by: Layer::Merge,
                 earned_on: None,
                 content_key: None,
+                scoped_from: None,
             },
         );
     }
@@ -5395,6 +5404,7 @@ fn verify_strict_rejects_waived_while_observe_t2_accepts_only_waivable_head_unit
         by: Layer::Merge,
         earned_on: None,
         content_key: None,
+        scoped_from: None,
     };
     let write_rec = |rk: &runs::RecordKey, head: &str, units| {
         let run = GateRun {
@@ -5514,6 +5524,7 @@ fn duplicates_and_perf_base_treat_waived_as_non_green() {
                 by: Layer::Merge,
                 earned_on: None,
                 content_key: None,
+                scoped_from: None,
             },
         )]),
         earned: BTreeMap::new(),
@@ -5533,6 +5544,7 @@ fn duplicates_and_perf_base_treat_waived_as_non_green() {
                 by: Layer::Merge,
                 earned_on: None,
                 content_key: None,
+                scoped_from: None,
             },
         )]),
         earned: BTreeMap::new(),
@@ -5569,6 +5581,7 @@ fn duplicates_and_perf_base_treat_waived_as_non_green() {
                     by: Layer::Merge,
                     earned_on: None,
                     content_key: None,
+                    scoped_from: None,
                 },
             )]),
             earned: BTreeMap::new(),
@@ -5762,6 +5775,7 @@ fn per_unit_ancestor_lookup_walks_past_closed_not_run_and_stops_on_all_five_barr
         by: Layer::Merge,
         earned_on: None,
         content_key: None,
+        scoped_from: None,
     };
     let touched = BTreeMap::from([
         (older.to_owned(), Touched::default()),
@@ -5950,6 +5964,7 @@ fn duplicates_and_perf_base_handle_not_run_and_closed_markers() {
                 by: Layer::Merge,
                 earned_on: None,
                 content_key: None,
+                scoped_from: None,
             },
         )]),
         earned: BTreeMap::new(),
@@ -5969,6 +5984,7 @@ fn duplicates_and_perf_base_handle_not_run_and_closed_markers() {
                 by: Layer::Merge,
                 earned_on: None,
                 content_key: None,
+                scoped_from: None,
             },
         )]),
         earned: BTreeMap::new(),
@@ -6004,6 +6020,7 @@ fn duplicates_and_perf_base_handle_not_run_and_closed_markers() {
                     by: Layer::Merge,
                     earned_on: None,
                     content_key: None,
+                    scoped_from: None,
                 },
             )]),
             earned: BTreeMap::new(),
@@ -6022,4 +6039,656 @@ fn duplicates_and_perf_base_handle_not_run_and_closed_markers() {
     assert_eq!(pb.last_green_perf(), Some(h1.as_str()));
     assert!(crate::gate_key::perf_passed_signed(&records, &h1, &key));
     assert!(!crate::gate_key::perf_passed_signed(&records, &h2, &key));
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "comprehensive table of scoped_ancestor activation and fail-closed gates"
+)]
+fn scoped_ancestor_activates_only_in_quick_and_t2_and_fails_closed() {
+    let anc = "a".repeat(40);
+    let mid = "b".repeat(40);
+    let head_sha = "c".repeat(40);
+    let members = BTreeSet::from(["goodfetch-crawl".to_owned()]);
+    let shuffled = BTreeSet::new();
+    let release_differs = BTreeMap::new();
+    let lint_ok = || Ok::<(), String>(());
+
+    let mk_head = |form: Form, layer: Layer| Head {
+        base: BASE,
+        members: &members,
+        shuffled: &shuffled,
+        tree: "tree-c",
+        host: HOST,
+        now: NOW,
+        lint: LintReads::new(&lint_ok),
+        form,
+        layer,
+        pin: Pin {
+            image: "img",
+            repository: "goodfetch/goodfetch",
+        },
+        release_differs: &release_differs,
+        change_selects_docs: false,
+    };
+
+    let green_anc = GateRun {
+        head: anc.clone(),
+        base: BASE.to_owned(),
+        host: HOST.to_owned(),
+        units: BTreeMap::from([
+            (unit(Step::CrossCompile, None), green(&anc)),
+            (unit(Step::Lint, None), green(&anc)),
+        ]),
+        earned: BTreeMap::new(),
+        closed: true,
+    };
+    let mid_not_run = GateRun {
+        head: mid.clone(),
+        base: BASE.to_owned(),
+        host: HOST.to_owned(),
+        units: BTreeMap::from([
+            (
+                unit(Step::CrossCompile, None),
+                Outcome {
+                    status: Status::NotRun,
+                    ..green(&mid)
+                },
+            ),
+            (
+                unit(Step::Lint, None),
+                Outcome {
+                    status: Status::NotRun,
+                    ..green(&mid)
+                },
+            ),
+        ]),
+        earned: BTreeMap::new(),
+        closed: true,
+    };
+    let clean_touched = BTreeMap::from([(anc.clone(), Touched::default())]);
+
+    // 1. Activates in Quick and T2 (and walks past nearer closed `not-run`).
+    let chain = [
+        LocalAncestor::Record(mid_not_run),
+        LocalAncestor::Record(green_anc.clone()),
+    ];
+    let earlier = Earlier {
+        previous: &chain,
+        no_previous: "",
+        hosted: &[],
+    };
+    for form in [Form::Quick, Form::T2] {
+        let h = mk_head(form, Layer::Merge);
+        for step in [Step::CrossCompile, Step::Lint] {
+            assert_eq!(
+                scoped_ancestor(step, &head_sha, &h, &earlier, &clean_touched),
+                Some((anc.clone(), green(&anc).at)),
+                "expected scoped ancestor for {step:?} in {form:?}"
+            );
+        }
+    }
+
+    // 2. Never activates in T3 (`All`), `Changed`, `Batch`, `Docs`, `Preflight`,
+    //    `Layer::Release`, `Layer::Hosted`, or on unsupported steps.
+    for (form, layer) in [
+        (Form::All, Layer::Merge),
+        (Form::Changed, Layer::Merge),
+        (Form::Batch, Layer::Merge),
+        (Form::Docs, Layer::Merge),
+        (Form::Preflight, Layer::Preflight),
+        (Form::T2, Layer::Release),
+        (Form::T2, Layer::Hosted),
+    ] {
+        let h = mk_head(form, layer);
+        assert_eq!(
+            scoped_ancestor(Step::CrossCompile, &head_sha, &h, &earlier, &clean_touched),
+            None,
+            "scoped_ancestor must be None in ({form:?}, {layer:?})"
+        );
+        assert_eq!(
+            scoped_ancestor(Step::Lint, &head_sha, &h, &earlier, &clean_touched),
+            None
+        );
+    }
+    assert_eq!(
+        scoped_ancestor(
+            Step::Quick,
+            &head_sha,
+            &mk_head(Form::Quick, Layer::Merge),
+            &earlier,
+            &clean_touched
+        ),
+        None
+    );
+
+    // 3. Fails closed on empty `previous` (GOODFETCH_GATE_FULL), unreadable,
+    //    unclosed, host mismatch, expired, fail, waived, self-origin, gate_input,
+    //    and step-touched.
+    let h_t2 = mk_head(Form::T2, Layer::Merge);
+    let empty_earlier = Earlier {
+        previous: &[],
+        no_previous: "full",
+        hosted: &[],
+    };
+    assert_eq!(
+        scoped_ancestor(
+            Step::CrossCompile,
+            &head_sha,
+            &h_t2,
+            &empty_earlier,
+            &clean_touched
+        ),
+        None
+    );
+
+    let unreadable_chain = [
+        LocalAncestor::Unreadable {
+            head: mid.clone(),
+            why: "bad mac".to_owned(),
+        },
+        LocalAncestor::Record(green_anc.clone()),
+    ];
+    assert_eq!(
+        scoped_ancestor(
+            Step::Lint,
+            &head_sha,
+            &h_t2,
+            &Earlier {
+                previous: &unreadable_chain,
+                no_previous: "",
+                hosted: &[],
+            },
+            &clean_touched
+        ),
+        None
+    );
+
+    let mut unclosed = green_anc.clone();
+    unclosed.closed = false;
+    let mut wrong_host = green_anc.clone();
+    wrong_host.host = "other-host".to_owned();
+    let mut expired = green_anc.clone();
+    expired.units.get_mut("lint").unwrap().at = NOW - MAX_AGE - 1;
+    let mut failed = green_anc.clone();
+    failed.units.get_mut("lint").unwrap().status = Status::Fail;
+    let mut waived = green_anc.clone();
+    waived.units.get_mut("lint").unwrap().status = Status::Waived;
+
+    for bad_run in [unclosed, wrong_host, expired, failed, waived] {
+        let bad_chain = [LocalAncestor::Record(bad_run)];
+        assert_eq!(
+            scoped_ancestor(
+                Step::Lint,
+                &head_sha,
+                &h_t2,
+                &Earlier {
+                    previous: &bad_chain,
+                    no_previous: "",
+                    hosted: &[],
+                },
+                &clean_touched
+            ),
+            None
+        );
+    }
+
+    // Self-origin (`anc == head`) rejected.
+    assert_eq!(
+        scoped_ancestor(Step::Lint, &anc, &h_t2, &earlier, &clean_touched),
+        None
+    );
+
+    // `gate_input` or step-touched rejects scoping.
+    let gate_input_touched = BTreeMap::from([(
+        anc.clone(),
+        Touched {
+            gate_input: Some("Cargo.toml".to_owned()),
+            ..Touched::default()
+        },
+    )]);
+    assert_eq!(
+        scoped_ancestor(Step::Lint, &head_sha, &h_t2, &earlier, &gate_input_touched),
+        None
+    );
+    let step_touched = BTreeMap::from([(
+        anc.clone(),
+        Touched {
+            steps: BTreeSet::from([Step::CrossCompile]),
+            ..Touched::default()
+        },
+    )]);
+    assert_eq!(
+        scoped_ancestor(
+            Step::CrossCompile,
+            &head_sha,
+            &h_t2,
+            &earlier,
+            &step_touched
+        ),
+        None
+    );
+
+    // 4. `plan::plan` refuses to reuse a `scoped_from` outcome in `Form::All`
+    //    (T3), `Form::Batch`, and `Layer::Release`.
+    let mut scoped_run = green_anc;
+    scoped_run
+        .units
+        .get_mut("cross-compile")
+        .unwrap()
+        .scoped_from = Some("0".repeat(40));
+    scoped_run.units.get_mut("lint").unwrap().scoped_from = Some("0".repeat(40));
+    let scoped_chain = [LocalAncestor::Record(scoped_run)];
+    let scoped_earlier = Earlier {
+        previous: &scoped_chain,
+        no_previous: "",
+        hosted: &[],
+    };
+    let mut t3_head = mk_head(Form::All, Layer::Merge);
+    t3_head.tree = "tree";
+    let t3_plan = plan(&t3_head, &scoped_earlier, &clean_touched);
+    for step in [Step::CrossCompile, Step::Lint] {
+        assert!(
+            matches!(planned_step(&t3_plan, step).action, Action::Run { .. }),
+            "T3 full gate must never reuse a scoped pass for {step:?}"
+        );
+    }
+}
+
+#[test]
+fn runs_round_trips_signed_scoped_from_and_rejects_tamper() {
+    let key = runs::Key::new(vec![0x55; 32]);
+    let head = "1".repeat(40);
+    let ancestor = "2".repeat(40);
+    let id = runs::RecordKey::for_host(&head, HOST);
+    let record = GateRun {
+        head: head.clone(),
+        base: BASE.to_owned(),
+        host: HOST.to_owned(),
+        units: BTreeMap::from([
+            (
+                unit(Step::CrossCompile, None),
+                Outcome {
+                    scoped_from: Some(ancestor.clone()),
+                    ..green(&head)
+                },
+            ),
+            (
+                unit(Step::Lint, None),
+                Outcome {
+                    scoped_from: Some(ancestor.clone()),
+                    ..green(&head)
+                },
+            ),
+        ]),
+        earned: BTreeMap::new(),
+        closed: true,
+    };
+
+    let rendered = runs::render_keyed(&id, &record, &key);
+    assert!(
+        rendered.contains(&format!("\t{}{ancestor}\t", runs::SCOPED_PREFIX)),
+        "rendered record must include signed scoped:<ancestor> field:\n{rendered}"
+    );
+    let parsed = runs::parse_keyed(&id, &rendered, &key).unwrap();
+    assert_eq!(parsed, record);
+
+    let tampered = rendered.replacen(&ancestor, &"3".repeat(40), 1);
+    assert!(
+        runs::parse_keyed(&id, &tampered, &key).is_err(),
+        "tampering with scoped:<ancestor> must invalidate HMAC"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "round-trip test across plan rendering, DAG scope parsing, and step argument generation"
+)]
+fn scoped_plan_render_dag_parse_and_standard_step_args_round_trip() {
+    let anc = "a".repeat(40);
+    let planned = [
+        Planned {
+            step: Step::CrossCompile,
+            action: Action::Run {
+                why: "change reaches crates".to_owned(),
+            },
+            carried: BTreeMap::new(),
+            earned: BTreeMap::new(),
+            scope: Some(StepScope {
+                ancestor: anc.clone(),
+                ancestor_at: NOW - 60,
+                kind: StepScopeKind::CrossCompile {
+                    packages: BTreeSet::from([
+                        "goodfetch-crawl".to_owned(),
+                        "goodfetch-foxhound".to_owned(),
+                    ]),
+                    features: vec!["goodfetch-collie/test-util".to_owned()],
+                    skip_benches_examples: true,
+                },
+            }),
+        },
+        Planned {
+            step: Step::Lint,
+            action: Action::Run {
+                why: "tree changed".to_owned(),
+            },
+            carried: BTreeMap::new(),
+            earned: BTreeMap::new(),
+            scope: Some(StepScope {
+                ancestor: anc.clone(),
+                ancestor_at: NOW - 60,
+                kind: StepScopeKind::Lint {
+                    clippy_crates: Some(BTreeSet::from(["goodfetch-crawl".to_owned()])),
+                    clippy_features: vec!["goodfetch-collie/opentelemetry".to_owned()],
+                    skip_clippy_excluded: true,
+                    skip_codegen: true,
+                    skip_compat: false,
+                },
+            }),
+        },
+    ];
+
+    let text = render(
+        Some(&anc),
+        None,
+        &"b".repeat(40),
+        &BTreeSet::new(),
+        &[],
+        &planned,
+    );
+    let kv = super::dag::KeyValues::parse(&text);
+    let cc_scope = super::dag::parse_step_scope("cross-compile", &kv).expect("cross-compile scope");
+    let lint_scope = super::dag::parse_step_scope("lint", &kv).expect("lint scope");
+    assert_eq!(Some(&cc_scope), planned[0].scope.as_ref());
+    assert_eq!(Some(&lint_scope), planned[1].scope.as_ref());
+
+    let mk_req = |name: &str, scope: Option<StepScope>| super::dag::StepExecutionRequest {
+        node: super::dag::DagNode {
+            name: name.to_owned(),
+            kind: steps::Kind::Step,
+            stage: steps::Stage::QuickAndLint,
+            just: vec![name.to_owned()],
+            depends_on: Vec::new(),
+            skip_if_failed: Vec::new(),
+            pre_skipped_reason: None,
+            env_overrides: Vec::new(),
+            junit_path: None,
+            demand: super::dag::ResourceDemand {
+                cpu_tokens: 1,
+                memory_gib_tokens: 1,
+                exclusive: None,
+            },
+        },
+        action: super::dag::StepAction::Run,
+        members: Vec::new(),
+        all_plan_members: Vec::new(),
+        plan_members_raw: None,
+        previous: anc.clone(),
+        planned_head: "b".repeat(40),
+        perf_base: None,
+        earned_file: None,
+        scope,
+    };
+
+    let cc_args =
+        super::dag_exec::standard_step_args(&mk_req("cross-compile", Some(cc_scope)), "rec");
+    assert_eq!(
+        cc_args,
+        vec![
+            "cross-compile",
+            "--packages",
+            "goodfetch-crawl",
+            "goodfetch-foxhound",
+            "--features",
+            "goodfetch-collie/test-util",
+            "--skip-benches-examples",
+        ]
+    );
+
+    let lint_args = super::dag_exec::standard_step_args(&mk_req("lint", Some(lint_scope)), "rec");
+    assert_eq!(
+        lint_args,
+        vec![
+            "lint",
+            "--scope-crates",
+            "goodfetch-crawl",
+            "--clippy-features",
+            "goodfetch-collie/opentelemetry",
+            "--skip-clippy-excluded",
+            "--skip-codegen",
+        ]
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end verify test covering every fail-closed scoped ancestor provenance check"
+)]
+fn verify_validates_scoped_ancestor_provenance_and_rejects_all_fail_closed_cases() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let records = dir.path().join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let ((h1, h1_tree), (h2, h2_tree)) = init_two_commit_demo_repo(&root);
+
+    // Create an unrelated side branch commit `u` (not an ancestor of `h2`).
+    let git_ok = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git_ok(&["checkout", "-q", "-b", "unrelated", &h1]);
+    std::fs::write(root.join("unrelated.txt"), "side\n").unwrap();
+    git_ok(&["add", "unrelated.txt"]);
+    git_ok(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-q",
+        "-m",
+        "unrelated commit",
+    ]);
+    let unrelated = git::commit(&root, "HEAD").unwrap();
+    let unrelated_tree = git::line(&root, &["rev-parse", "--verify", "HEAD^{tree}"]).unwrap();
+    git_ok(&["checkout", "-q", &h2]);
+
+    let key = runs::Key::load_or_create(&records.join("gate.key")).unwrap();
+    let host = "host-scoped";
+    let rk_h1 = runs::RecordKey::for_host(&h1, host);
+    let rk_h2 = runs::RecordKey::for_host(&h2, host);
+    let rk_u = runs::RecordKey::for_host(&unrelated, host);
+    let host_tag = rk_h2.host_tag.clone().unwrap();
+    let mut env = crate::environment::Environment::of(&[]);
+    env.root = root;
+    let docs_build = env.root.join("target/docs-site/build");
+
+    let mk =
+        |status: Status, origin: &str, tree: &str, at: u64, scoped_from: Option<String>| Outcome {
+            status,
+            origin: origin.to_owned(),
+            tree: tree.to_owned(),
+            at,
+            by: Layer::Merge,
+            earned_on: None,
+            content_key: None,
+            scoped_from,
+        };
+    let write_rec = |rk: &runs::RecordKey, head: &str, rec_host: &str, closed: bool, units| {
+        let run = GateRun {
+            head: head.to_owned(),
+            base: h1.clone(),
+            host: rec_host.to_owned(),
+            units,
+            earned: BTreeMap::new(),
+            closed,
+        };
+        std::fs::write(
+            runs::file_for(&records, rk),
+            runs::render_keyed(rk, &run, &key),
+        )
+        .unwrap();
+    };
+    let write_h2_scoped = |backing: &str, at: u64| {
+        let units = build_demo_t2_units(
+            &h2,
+            &h2_tree,
+            &[
+                (
+                    unit(Step::Quick, Some("demo")),
+                    mk(Status::Pass, &h2, &h2_tree, NOW, None),
+                ),
+                (
+                    unit(Step::CrossCompile, None),
+                    mk(Status::Pass, &h2, &h2_tree, at, Some(backing.to_owned())),
+                ),
+                (
+                    unit(Step::Lint, None),
+                    mk(Status::Pass, &h2, &h2_tree, at, Some(backing.to_owned())),
+                ),
+            ],
+        );
+        write_rec(&rk_h2, &h2, host, true, units);
+    };
+    let verify_form = |form: Form| {
+        super::verdict::verify(
+            &env,
+            &records,
+            &key,
+            &h2,
+            form,
+            NOW,
+            &docs_build,
+            Some(&host_tag),
+            false,
+        )
+        .unwrap()
+    };
+
+    // 1. Valid closed, signed, unexpired, same-host ancestor `h1` passes in `Quick` and `T2`.
+    write_rec(
+        &rk_h1,
+        &h1,
+        host,
+        true,
+        build_demo_t2_units(&h1, &h1_tree, &[]),
+    );
+    write_h2_scoped(&h1, NOW - 100);
+    assert_eq!(verify_form(Form::T2), ExitCode::SUCCESS);
+    assert_eq!(verify_form(Form::Quick), ExitCode::SUCCESS);
+
+    // 2. Rejected in `Form::All` (T3), `Form::Batch`, and `Form::Changed`.
+    for disallowed in [Form::All, Form::Batch, Form::Changed] {
+        assert_eq!(
+            verify_form(disallowed),
+            ExitCode::FAILURE,
+            "verify must reject scoped passes in {disallowed:?}"
+        );
+    }
+
+    // 3. Rejected when backing ancestor is unclosed.
+    write_rec(
+        &rk_h1,
+        &h1,
+        host,
+        false,
+        build_demo_t2_units(&h1, &h1_tree, &[]),
+    );
+    assert_eq!(verify_form(Form::T2), ExitCode::FAILURE);
+
+    // 4. Rejected when backing ancestor recorded Fail or Waived for `lint`.
+    for bad_status in [Status::Fail, Status::Waived, Status::NotRun] {
+        write_rec(
+            &rk_h1,
+            &h1,
+            host,
+            true,
+            build_demo_t2_units(
+                &h1,
+                &h1_tree,
+                &[(
+                    unit(Step::Lint, None),
+                    mk(bad_status, &h1, &h1_tree, NOW - 100, None),
+                )],
+            ),
+        );
+        assert_eq!(
+            verify_form(Form::T2),
+            ExitCode::FAILURE,
+            "verify must reject scoped pass backed by {bad_status:?} ancestor"
+        );
+    }
+
+    // 5. Rejected when backing ancestor is expired past MAX_AGE.
+    let expired_at = NOW - MAX_AGE - 1;
+    write_rec(
+        &rk_h1,
+        &h1,
+        host,
+        true,
+        build_demo_t2_units(
+            &h1,
+            &h1_tree,
+            &[(
+                unit(Step::Lint, None),
+                mk(Status::Pass, &h1, &h1_tree, expired_at, None),
+            )],
+        ),
+    );
+    assert_eq!(verify_form(Form::T2), ExitCode::FAILURE);
+
+    // 6. Rejected when backing ancestor record has another host fingerprint (via legacy slot).
+    let _ = std::fs::remove_file(runs::file_for(&records, &rk_h1));
+    let legacy_h1 = runs::RecordKey::legacy(&h1);
+    write_rec(
+        &legacy_h1,
+        &h1,
+        "different-host",
+        true,
+        build_demo_t2_units(&h1, &h1_tree, &[]),
+    );
+    assert_eq!(verify_form(Form::T2), ExitCode::FAILURE);
+    let _ = std::fs::remove_file(runs::file_for(&records, &legacy_h1));
+
+    // 7. Rejected when backing ancestor record is missing.
+    assert_eq!(verify_form(Form::T2), ExitCode::FAILURE);
+
+    // 8. Rejected when backing ancestor record is tampered / unsigned.
+    write_rec(
+        &rk_h1,
+        &h1,
+        host,
+        true,
+        build_demo_t2_units(&h1, &h1_tree, &[]),
+    );
+    let h1_path = runs::file_for(&records, &rk_h1);
+    let tampered = format!(
+        "{}lint\tpass\t{h1}\t{h1_tree}\t{NOW}\tmerge\t{}\n",
+        std::fs::read_to_string(&h1_path).unwrap(),
+        "0".repeat(64)
+    );
+    std::fs::write(&h1_path, tampered).unwrap();
+    assert_eq!(verify_form(Form::T2), ExitCode::FAILURE);
+
+    // 9. Rejected when backing commit is not a Git ancestor (`unrelated`).
+    write_rec(
+        &rk_u,
+        &unrelated,
+        host,
+        true,
+        build_demo_t2_units(&unrelated, &unrelated_tree, &[]),
+    );
+    write_h2_scoped(&unrelated, NOW - 100);
+    assert_eq!(verify_form(Form::T2), ExitCode::FAILURE);
+
+    // 10. Rejected when backing commit equals head (self-loop).
+    write_h2_scoped(&h2, NOW - 100);
+    assert_eq!(verify_form(Form::T2), ExitCode::FAILURE);
 }

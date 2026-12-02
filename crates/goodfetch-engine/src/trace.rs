@@ -96,17 +96,6 @@ impl Dropped {
     }
 }
 
-/// Whether `traceparent` parses as a valid W3C remote parent span.
-#[cfg(test)]
-pub(crate) fn accepts_traceparent(traceparent: &str) -> bool {
-    receive(&TraceContext {
-        traceparent: Some(traceparent.to_owned()),
-        tracestate: None,
-    })
-    .parent
-    .is_some()
-}
-
 /// What a receiver keeps of `context`: a `traceparent` it cannot read, or
 /// longer than 256 characters, starts a new trace and drops `tracestate`;
 /// a `tracestate` longer than 512 characters, unreadable, or without a

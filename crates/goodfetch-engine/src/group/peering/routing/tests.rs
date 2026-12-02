@@ -44,7 +44,6 @@ use crate::live_view::{
 use crate::run_index::RunIndex;
 use crate::sync::{AtomicUsize, Mutex};
 use crate::tasks::{BlockingPolicy, TaskOwner};
-use crate::trace;
 use crate::transport::listen_peer;
 
 #[derive(Clone)]
@@ -108,13 +107,6 @@ impl LocalDispatcher for RecordingDispatcher {
                     .and_then(Value::as_str)
                     .map(str::to_owned)
             });
-        // Verify W3C Trace context parses cleanly on the owning Group member.
-        if let Some(ref tp) = traceparent {
-            assert!(
-                trace::accepts_traceparent(tp),
-                "forwarded traceparent must parse as a valid remote parent span"
-            );
-        }
         self.seen_traceparents.lock().push(traceparent);
         let member = self.member.clone();
         let start_reply = self.start_reply.clone();

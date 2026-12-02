@@ -103,13 +103,7 @@ impl CacheRequest {
     /// The comma-joined values of all headers named `name`, trimmed, or `None`
     /// when absent.
     pub(crate) fn header_joined(&self, name: &str) -> Option<String> {
-        let values: Vec<&str> = self
-            .headers
-            .iter()
-            .filter(|(header, _)| header == name)
-            .map(|(_, value)| value.trim())
-            .collect();
-        (!values.is_empty()).then(|| values.join(", "))
+        joined(&self.headers, name)
     }
 
     /// Consumes this request, dropping headers matched by `is_credential` and
@@ -417,6 +411,17 @@ pub(crate) fn first<'a>(headers: &'a [(String, String)], name: &str) -> Option<&
         .iter()
         .find(|(header, _)| header == name)
         .map(|(_, value)| value.as_str())
+}
+
+/// The values of `headers`' `name`, trimmed and joined with `, `, as a
+/// header sent several times reads; `None` when it is not sent.
+pub(crate) fn joined(headers: &[(String, String)], name: &str) -> Option<String> {
+    let values: Vec<&str> = headers
+        .iter()
+        .filter(|(header, _)| header == name)
+        .map(|(_, value)| value.trim())
+        .collect();
+    (!values.is_empty()).then(|| values.join(", "))
 }
 
 fn header_map(headers: &[(String, String)]) -> Option<HeaderMap> {

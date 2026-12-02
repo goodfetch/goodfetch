@@ -379,12 +379,6 @@ impl TaskStarter {
         })
     }
 
-    /// Its blocking policy.
-    #[cfg(test)]
-    fn policy(&self) -> BlockingPolicy {
-        self.policy
-    }
-
     /// Starts `future` as one of its tasks, whose panic is told to its
     /// parent ([`TaskOwner::panicked`]).
     pub fn spawn<F>(&self, future: F)

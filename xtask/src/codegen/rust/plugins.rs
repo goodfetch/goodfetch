@@ -5,7 +5,7 @@
 use std::fmt::Write as _;
 
 use super::index::Index;
-use crate::codegen::layer::PluginKind;
+use crate::codegen::layer::{PluginKind, PluginKindShape};
 use crate::codegen::naming::pascal;
 
 /// Generates `crates/goodfetch-collie-client/src/generated/plugins.rs`.
@@ -21,7 +21,7 @@ pub(crate) fn module(header: &str, index: Option<&Index>, plugin_kinds: &[Plugin
         "/// Generated dispatch metadata for one Plugin kind's SDK handler calls (ADR 0104).\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub struct PluginKindSpec {\n    /// The Plugin kind's wire name (e.g. `extract`, `proxy`).\n    pub kind: &'static str,\n    /// The JSON-RPC wire method the engine sends (e.g. `extract.content`).\n    pub wire_method: &'static str,\n    /// The `<kind>_handler_failed` Error code for non-`GoodfetchError` failures.\n    pub handler_failed_code: &'static str,\n    /// The unreachable Error code for unanswered dropped calls or missing handlers.\n    pub unavailable_code: &'static str,\n    /// The single setting key that chooses this kind, when one does.\n    pub chosen_by: Option<&'static str>,\n}\n\n/// Generated metadata table for every Plugin kind in this Product's catalog.\npub const PLUGIN_KIND_SPECS: &[PluginKindSpec] = &[\n",
     );
     for kind in plugin_kinds {
-        if let Some(method) = kind.single_method() {
+        if let PluginKindShape::Single(method) = kind.shape() {
             let wire_method = format!("{}.{}", kind.name, method.name);
             let chosen_by = match &kind.chosen_by {
                 Some(key) => format!("Some({key:?})"),
@@ -40,7 +40,7 @@ pub(crate) fn module(header: &str, index: Option<&Index>, plugin_kinds: &[Plugin
 
     let mut single_method_kinds = Vec::new();
     for kind in plugin_kinds {
-        let Some(method) = kind.single_method() else {
+        let PluginKindShape::Single(method) = kind.shape() else {
             continue;
         };
         let stem = pascal(&kind.name);

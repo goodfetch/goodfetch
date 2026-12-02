@@ -70,7 +70,7 @@ impl<'a> Identities<'a> {
 
     /// Its learned identity, with the rule that took the last parameter
     /// away, when the learned rules changed it.
-    pub(crate) fn learned(&self) -> Option<(&str, i64)> {
+    pub(super) fn learned(&self) -> Option<(&str, i64)> {
         self.learned
             .as_ref()
             .and_then(|(learned, rules)| Some((learned.as_str(), *rules.last()?)))
@@ -110,11 +110,6 @@ impl Fixed {
     /// The identity its fixed rules make, which the visited set keys.
     pub(crate) fn plain(&self) -> &str {
         &self.plain
-    }
-
-    /// Its URL's key, as a URL.
-    pub(crate) fn url(&self) -> &Url {
-        &self.url
     }
 
     /// The identity with the key of `merged`, its URL's key as the learned

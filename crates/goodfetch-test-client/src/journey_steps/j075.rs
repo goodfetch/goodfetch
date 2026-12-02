@@ -12,8 +12,8 @@ use std::path::Path;
 
 use goodfetch_protocol::result_document::{LoadedDocument, Outcome, read as read_result_document};
 use goodfetch_test_support::{
-    BROWSERS_PATH_VARIABLE, JourneyRun, OciRegistryStandIn, Tool, cli,
-    lay_out_proving_ground_entry, pty, tools,
+    BROWSERS_PATH_VARIABLE, JourneyRun, OciRegistryStandIn, Tool, lay_out_proving_ground_entry,
+    tools,
 };
 use serde_json::{Value, json};
 
@@ -65,12 +65,12 @@ fn write_operator_policy(
     reason = "a Journey variant helper runs its steps and checks in catalog order (TESTING.md, Journeys)"
 )]
 pub fn run_plugin_test_journey<C>(run: &mut JourneyRun<C>) {
-    let layout = HomeLayout::of(run.env().home());
+    let layout = HomeLayout::of(run.home());
     let policy_path = layout.operator_policy();
 
     let host = "registry.test";
     let stand_in = OciRegistryStandIn::start(&[host]);
-    let ca_file = run.env().folder().join("registry-ca.pem");
+    let ca_file = run.folder().join("registry-ca.pem");
     stand_in.write_authority(&ca_file);
 
     let scripted_bin = fs::read(
@@ -118,13 +118,10 @@ pub fn run_plugin_test_journey<C>(run: &mut JourneyRun<C>) {
     );
 
     write_operator_policy(&policy_path, host, &ca_file, &digest, false);
-    fs::write(
-        run.env().folder().join("goodfetch.toml"),
-        "version = \"0.1\"\n",
-    )
-    .expect("invariant: project configuration writes");
+    fs::write(run.folder().join("goodfetch.toml"), "version = \"0.1\"\n")
+        .expect("invariant: project configuration writes");
 
-    let cache_dir = run.env().folder().join("prepared-browsers");
+    let cache_dir = run.folder().join("prepared-browsers");
     let pg_binary = tools()
         .expect("invariant: test tools manifest loads")
         .path(Tool::ProvingGround)
@@ -138,7 +135,8 @@ pub fn run_plugin_test_journey<C>(run: &mut JourneyRun<C>) {
     );
 
     run.step(STEP_INSTALL, |run| {
-        let mut session = pty(run.env(), run.engine())
+        let mut session = run
+            .pty()
             .args(["plugin", "add", "--attached", &reference])
             .spawn()
             .expect("plugin add starts");
@@ -163,7 +161,8 @@ pub fn run_plugin_test_journey<C>(run: &mut JourneyRun<C>) {
 
     let mut test_stdout = String::new();
     run.step(STEP_TEST, |run| {
-        let output = cli(run.env(), run.engine())
+        let output = run
+            .cli()
             .args(["plugin", "test", "partial-store", "--json"])
             .env(BROWSERS_PATH_VARIABLE, &cache_dir)
             .run()
@@ -174,7 +173,8 @@ pub fn run_plugin_test_journey<C>(run: &mut JourneyRun<C>) {
 
     let mut list_json = Value::Null;
     run.step(STEP_LIST, |run| {
-        let output = cli(run.env(), run.engine())
+        let output = run
+            .cli()
             .args(["plugin", "list", "--attached", "--json"])
             .run()
             .expect("plugin list runs");

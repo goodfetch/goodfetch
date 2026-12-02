@@ -94,10 +94,9 @@ impl Proc<'_> {
                         .then_some(path)
                 })
                 .and_then(|path| {
-                    let mount = mounts.iter().find(|mount| {
-                        mount.fstype == "cgroup"
-                            && mount.options.split(',').any(|option| option == controller)
-                    })?;
+                    let mount = mounts
+                        .iter()
+                        .find(|mount| mount.is_cgroup_v1_controller(controller))?;
                     Some(mount.path_of(path))
                 })
                 .unwrap_or_default()
@@ -283,6 +282,10 @@ impl Mount {
             fstype: after.next()?.to_owned(),
             options: after.nth(1).unwrap_or_default().to_owned(),
         })
+    }
+
+    fn is_cgroup_v1_controller(&self, controller: &str) -> bool {
+        self.fstype == "cgroup" && self.options.split(',').any(|option| option == controller)
     }
 
     /// The folders from the cgroup `path`'s own up to this mount's root,

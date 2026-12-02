@@ -234,7 +234,7 @@ pub async fn stage(
     blocking: &BlockingThreads,
     store: &PluginStore,
 ) -> Result<StagedPlugin, InstallError> {
-    if let Some(layer) = fetching.offline {
+    if let Err(layer) = fetching.check_online() {
         return Err(InstallError::Offline(layer));
     }
     let index = document(
@@ -414,7 +414,7 @@ pub async fn fetch_attestations(
     reference: &Reference,
     fetching: &Fetching,
 ) -> Result<Vec<ProvenanceAttestation>, AttestationFetchError> {
-    if let Some(layer) = fetching.offline {
+    if let Err(layer) = fetching.check_online() {
         return Err(AttestationFetchError::Offline(layer));
     }
     let response = match get(

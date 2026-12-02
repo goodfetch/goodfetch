@@ -16,7 +16,7 @@ use std::borrow::Cow;
 
 use goodfetch_engine::egress::{Judgment, Policy, Request, RequestKind, judge};
 use goodfetch_engine::run_state::RunStateTables;
-use goodfetch_protocol::foxhound::frontier::HttpMethod;
+use goodfetch_protocol::foxhound::frontier::{HttpMethod, NotAddedReason};
 use goodfetch_protocol::foxhound::outcomes::SkipReason;
 use rusqlite::{Connection, OptionalExtension as _};
 use url::Url;
@@ -77,6 +77,22 @@ pub enum Hop {
 }
 
 impl Fixed {
+    /// Checks whether a learned rule refuses this request's keyed URL.
+    pub(crate) fn rule_refusal(
+        &self,
+        connection: &Connection,
+        learning: bool,
+        held: Option<&LearnedRules>,
+    ) -> rusqlite::Result<Option<(NotAddedReason, i64)>> {
+        rules::refuses(connection, &self.url, learning, held)
+    }
+
+    /// Returns this request's keyed URL paired with the keyed referring URL
+    /// `from`, ready for admission-evidence learning or deferred batch noting.
+    pub(crate) fn admitted_urls(&self, from: Option<&Url>) -> (Url, Option<Url>) {
+        (self.url.clone(), from.map(keyed))
+    }
+
     /// The learned identity of this request, with the rules that changed it,
     /// when the learned rules of the run file `connection` holds, or
     /// memory's, `held`, change it.
@@ -229,21 +245,23 @@ pub(crate) fn seen(
     })
 }
 
-/// Adds `identities` to the visited set for `crawl_request`.
+/// Adds `identities` to the visited set for `crawl_request`, returning its
+/// learned identity and rule when the learned rules changed it.
 ///
 /// # Errors
 ///
 /// When the run file cannot be written.
-pub(crate) fn visit_all(
+pub(crate) fn visit_all<'a>(
     connection: &Connection,
-    identities: &Identities<'_>,
+    identities: &'a Identities<'_>,
     crawl_request: &str,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<Option<(&'a str, i64)>> {
     visit(connection, &identities.plain, crawl_request)?;
-    if let Some((learned, rules)) = &identities.learned {
-        learn_identity(connection, learned, rules[rules.len() - 1], crawl_request)?;
+    let learned = identities.learned();
+    if let Some((learned, rule)) = learned {
+        learn_identity(connection, learned, rule, crawl_request)?;
     }
-    Ok(())
+    Ok(learned)
 }
 
 fn learn_identity(
@@ -470,7 +488,7 @@ impl<'a> VisitedStore<'a> {
     /// # Errors
     ///
     /// When the run file cannot be read.
-    pub(crate) fn redirect_hop(
+    fn redirect_hop(
         &self,
         scope: &Scope,
         policy: &Policy,
@@ -539,9 +557,9 @@ impl<'a> VisitedStore<'a> {
         if duplicate(&found, crawl_request) {
             return Ok(Hop::Duplicate);
         }
-        visit_all(self.connection, &reached, crawl_request)?;
+        let learned = visit_all(self.connection, &reached, crawl_request)?;
         if let Some(holding) = &mut holding {
-            holding.written(reached.plain(), reached.learned(), crawl_request);
+            holding.written(reached.plain(), learned, crawl_request);
         }
         Ok(Hop::Follow)
     }
@@ -592,9 +610,9 @@ impl<'a> VisitedStore<'a> {
             identities,
         } = pending;
         let mut holding = self.unwritten.map(UnwrittenVisits::lock);
-        visit_all(self.connection, &identities, &crawl_request)?;
+        let learned = visit_all(self.connection, &identities, &crawl_request)?;
         if let Some(holding) = &mut holding {
-            holding.written(identities.plain(), identities.learned(), &crawl_request);
+            holding.written(identities.plain(), learned, &crawl_request);
         }
         pending.done();
         Ok(())

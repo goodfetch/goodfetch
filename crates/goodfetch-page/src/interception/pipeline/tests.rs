@@ -196,7 +196,6 @@ fn page_context(
             caching: caching.clone(),
             trace: None,
         },
-        pending: Arc::clone(&session.pending),
         navigation: PendingNavigation::default(),
         navigating: None,
         files: Mutex::new(None),
@@ -1221,7 +1220,6 @@ fn clean_non_fetch_state(
         session_failure: Arc::clone(&context.state.session_failure),
         cosmetic: None,
         engine_requests: context.state.engine_requests.clone(),
-        pending: Arc::clone(&context.state.pending),
         navigation: PendingNavigation::default(),
         navigating: None,
         files: Mutex::new(None),
@@ -1303,8 +1301,7 @@ fn non_fetch_redirect_events() -> [Value; 2] {
 /// `Network.responseReceivedExtraInfo`.
 #[test]
 fn clean_non_fetch_dispatch_enforces_scheduled_schemes_pending_navigations_and_3xx_redirects() {
-    let runtime = goodfetch_test_support::runtime();
-    runtime.block_on(async {
+    goodfetch_test_support::runtime().block_on(async {
         let env = TestEnv::new();
         let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
         let (driver, mut played, mut connection) = played_page();
@@ -1315,7 +1312,8 @@ fn clean_non_fetch_dispatch_enforces_scheduled_schemes_pending_navigations_and_3
 
         let context = page_context(&live, &driver, &page_events, cell.subscribe(), None);
         let state = clean_non_fetch_state(&context, &driver, Vec::new());
-        state.pending.join(&state);
+        let pending = super::Pending::default();
+        pending.join(&state);
         let clean_context = Arc::new(PageContext::new(
             driver.clone(),
             Sender::Page(cell.subscribe()),
@@ -1328,7 +1326,7 @@ fn clean_non_fetch_dispatch_enforces_scheduled_schemes_pending_navigations_and_3
         ));
         live.run
             .identity
-            .spawn(super::dispatch(events, Arc::clone(&clean_context)));
+            .spawn(Arc::clone(&clean_context).dispatch(events));
 
         let run_case = async {
             assert!(
@@ -1347,7 +1345,7 @@ fn clean_non_fetch_dispatch_enforces_scheduled_schemes_pending_navigations_and_3
             );
             driver.after_events(async {}).await;
             tokio::task::yield_now().await;
-            assert!(state.pending.any(), "navigation_pending must be true");
+            assert!(pending.any(), "navigation_pending must be true");
 
             assert!(
                 played
@@ -1389,7 +1387,7 @@ fn clean_non_fetch_dispatch_enforces_scheduled_schemes_pending_navigations_and_3
             );
             driver.after_events(async {}).await;
             tokio::task::yield_now().await;
-            assert!(!state.pending.any(), "Loaded must clear navigation_pending");
+            assert!(!pending.any(), "Loaded must clear navigation_pending");
         };
 
         tokio::select! {

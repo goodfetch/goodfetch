@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use tungstenite::Message;
 
-use super::{CdpPipeAction, CdpPipeHook, CertifiedFakeCdp, RecordedCdpCommand};
+use super::{CdpPipeHook, CertifiedFakeCdp, RecordedCdpCommand, WsTextOutcome};
 
 /// Running loopback WebSocket server for [`CertifiedFakeCdp`], matching the
 /// transport surface of `chrome_for_testing_debugged`.
@@ -237,45 +237,35 @@ fn serve_ws_client(
     while !stop.load(Ordering::SeqCst) {
         match ws.read() {
             Ok(Message::Text(text)) => {
-                let prev_len = cdp.received().len();
-                let handled = if let Some(action) = cdp.maybe_hook(text.as_str(), hook) {
-                    match action {
-                        CdpPipeAction::Forward => None,
-                        CdpPipeAction::Respond {
-                            messages,
-                            close_transport,
-                        } => Some((messages, close_transport)),
-                        CdpPipeAction::Disconnect => {
-                            record_new(cdp, prev_len, received);
+                let (outcome, new_commands) = cdp.handle_ws_text(text.as_str(), hook);
+                if !new_commands.is_empty()
+                    && let Ok(mut out) = received.lock()
+                {
+                    out.extend(new_commands);
+                }
+                match outcome {
+                    WsTextOutcome::Disconnect => {
+                        let _ = ws.close(None);
+                        return;
+                    }
+                    WsTextOutcome::Withhold => {}
+                    WsTextOutcome::Reply {
+                        messages,
+                        close_transport,
+                    } => {
+                        for message in messages {
+                            if ws.write(Message::Text(message.to_string().into())).is_err() {
+                                return;
+                            }
+                        }
+                        if ws.flush().is_err() {
+                            return;
+                        }
+                        if close_transport {
                             let _ = ws.close(None);
                             return;
                         }
-                        CdpPipeAction::Withhold => {
-                            record_new(cdp, prev_len, received);
-                            continue;
-                        }
                     }
-                } else {
-                    None
-                };
-                let (messages, close_transport) = if let Some(pair) = handled {
-                    pair
-                } else {
-                    let exchange = cdp.handle_raw(text.as_str());
-                    (exchange.messages, exchange.close_transport)
-                };
-                record_new(cdp, prev_len, received);
-                for message in messages {
-                    if ws.write(Message::Text(message.to_string().into())).is_err() {
-                        return;
-                    }
-                }
-                if ws.flush().is_err() {
-                    return;
-                }
-                if close_transport {
-                    let _ = ws.close(None);
-                    return;
                 }
             }
             Ok(Message::Ping(payload)) => {
@@ -294,17 +284,4 @@ fn serve_ws_client(
         }
     }
     let _ = ws.close(None);
-}
-
-fn record_new(
-    cdp: &CertifiedFakeCdp,
-    prev_len: usize,
-    received: &Arc<Mutex<Vec<RecordedCdpCommand>>>,
-) {
-    let all = cdp.received();
-    if all.len() > prev_len
-        && let Ok(mut out) = received.lock()
-    {
-        out.extend_from_slice(&all[prev_len..]);
-    }
 }

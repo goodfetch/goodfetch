@@ -35,9 +35,7 @@ use url::Url;
 use super::http_tier::HttpTier;
 use crate::chain::{Following, Skip, Stop, Unfollowed};
 use crate::choice::{ENCODING_CALL, TierChoice};
-use crate::driver::{
-    FetchBounds, FetchFailure, FetchOptions, Fetched, Hop, OwnDocument, Transport, fetch_with,
-};
+use crate::driver::{FetchFailure, Fetched, Hop, OwnDocument, Transport};
 use crate::gate::HandOver;
 
 /// Provenance's action for the tier a crawl request's attempt ran on.
@@ -343,7 +341,7 @@ impl SecretHop {
     pub(super) async fn fetch(
         &self,
         drop_authorization: bool,
-        bounds: &FetchBounds,
+        tier: &HttpTier,
         hop: &mut Hop,
         clock: &Clock,
         own: OwnDocument<'_>,
@@ -355,17 +353,8 @@ impl SecretHop {
             .apply_to_headers_for_hop(hop.url.as_str(), drop_authorization, &mut pairs)
             .await?;
         hop.headers = crate::headers::Headers::from_pairs(pairs);
-        fetch_with(
-            self.transport.as_ref(),
-            hop,
-            bounds,
-            clock,
-            FetchOptions {
-                own: Some(own),
-                ..FetchOptions::default()
-            },
-        )
-        .await
+        tier.fetch_own_hop(self.transport.as_ref(), hop, clock, own)
+            .await
     }
 }
 

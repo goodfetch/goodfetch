@@ -352,7 +352,7 @@ impl AuditLog {
     /// Its store, to configure: the log then writes through a writer of its
     /// own, whose connection counts and sends as the store now says.
     fn configured(&mut self) -> &mut Store {
-        self.writer = Arc::new(StateActor::of(WRITER, Arc::clone(self.writer.owner())));
+        self.writer = Arc::new(self.writer.fresh());
         Arc::make_mut(&mut self.store)
     }
 

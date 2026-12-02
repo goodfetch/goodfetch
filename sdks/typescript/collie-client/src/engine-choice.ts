@@ -622,7 +622,7 @@ function dataFolder(env: Readonly<Record<string, string>>): string | null {
  * The per-major folder's name of `version` (ADR 0030): its major, or
  * `0.y` during previews.
  */
-function lineOf(version: string): string {
+export function lineOf(version: string): string {
   const [major = "0", minor = "0"] = version.split(/[.+-]/);
   return major === "0" ? `0.${minor}` : major;
 }

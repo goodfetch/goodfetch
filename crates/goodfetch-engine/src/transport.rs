@@ -34,10 +34,8 @@ mod activation;
 mod socket_folder;
 mod wake;
 
-pub use socket_folder::{
-    LONGEST_SOCKET_PATH, socket_folder, socket_folder_in, temporary_folder_for_sockets,
-};
-pub use wake::{WakeListener, is_gone, listen_wakes, wake};
+pub use socket_folder::{LONGEST_SOCKET_PATH, socket_folder, temporary_folder_for_sockets};
+pub(crate) use wake::{is_gone, listen_wakes, wake};
 
 /// The name of the socket a launch agent's `Sockets` defines for the
 /// Daemon, which it asks launchd for.
@@ -77,7 +75,7 @@ impl Connection {
 
     /// The Connection that `stream` carries both ways, such as the TLS
     /// session a listener terminated on one of `addresses`.
-    pub fn over(
+    pub(crate) fn over(
         stream: impl AsyncRead + AsyncWrite + Send + 'static,
         addresses: Option<TcpAddresses>,
     ) -> Self {
@@ -797,7 +795,7 @@ impl OpsListener {
 
 /// The peer listener of a Group member (ADR 0055): TCP at the `host:port`
 /// it formed or joined its Daemon group with, under the peer link's TLS.
-pub struct PeerListener(
+pub(crate) struct PeerListener(
     #[expect(
         clippy::disallowed_types,
         reason = "the transport module is the one place that opens sockets (ADR 0060)"
@@ -806,7 +804,7 @@ pub struct PeerListener(
 );
 
 /// One peer link, opened by another Group member or to one, before its TLS.
-pub struct PeerStream(
+pub(crate) struct PeerStream(
     #[expect(
         clippy::disallowed_types,
         reason = "the transport module is the one place that opens sockets (ADR 0060)"
@@ -825,7 +823,7 @@ pub struct PeerStream(
 /// # Cancel safety
 ///
 /// Dropping the future before it resolves leaves no listener.
-pub async fn listen_peer(address: &str) -> io::Result<PeerListener> {
+pub(crate) async fn listen_peer(address: &str) -> io::Result<PeerListener> {
     #[expect(
         clippy::disallowed_types,
         reason = "the transport module is the one place that opens sockets (ADR 0060)"
@@ -844,7 +842,7 @@ pub async fn listen_peer(address: &str) -> io::Result<PeerListener> {
 /// # Cancel safety
 ///
 /// Dropping the future before it resolves leaves no connection.
-pub async fn connect_peer(address: &str) -> io::Result<PeerStream> {
+pub(crate) async fn connect_peer(address: &str) -> io::Result<PeerStream> {
     #[expect(
         clippy::disallowed_types,
         reason = "the transport module is the one place that opens sockets (ADR 0060)"
@@ -860,7 +858,7 @@ impl PeerListener {
     /// # Errors
     ///
     /// When the OS cannot say.
-    pub fn local_address(&self) -> io::Result<SocketAddr> {
+    pub(crate) fn local_address(&self) -> io::Result<SocketAddr> {
         self.0.local_addr()
     }
 

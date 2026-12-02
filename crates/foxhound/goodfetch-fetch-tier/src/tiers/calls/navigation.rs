@@ -157,7 +157,7 @@ pub(super) async fn navigate(
     if opened.is_guess_only() {
         return Err(tiers.unserved(page_id, operation, false));
     }
-    if opened.is_document() {
+    if let Some(document) = opened.document_if_html() {
         let reached = page_response(
             &fetched.url,
             fetched.status,
@@ -169,7 +169,7 @@ pub(super) async fn navigate(
         // `auto` the request moves to the browser, under a forced tier the
         // call fails with `blocked`.
         if let Some((_, error)) = tiers
-            .classified(&run.identity, reached, Arc::clone(opened.document()))
+            .classified(&run.identity, reached, document)
             .await
             .filter(|(block, _)| block.checks_the_browser())
         {

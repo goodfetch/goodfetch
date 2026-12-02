@@ -168,7 +168,7 @@ pub(crate) fn read_sitemap(
     connection
         .prepare_cached(ENDED)
         .and_then(|mut cached| cached.execute((SUCCEEDED, id)))?;
-    changed.fetches_ended += 1;
+    changed.record_fetch_ended();
     Ok(Some((changed.adds(&mut positions), outcome)))
 }
 
@@ -216,7 +216,7 @@ pub(crate) fn read_syndication(
     connection
         .prepare_cached(ENDED)
         .and_then(|mut cached| cached.execute((SUCCEEDED, id)))?;
-    changed.fetches_ended += 1;
+    changed.record_fetch_ended();
     Ok(Some((changed.adds(&mut positions), outcome)))
 }
 
@@ -234,7 +234,7 @@ pub(crate) fn read_syndication_unchanged(
     connection
         .prepare_cached(ENDED)
         .and_then(|mut cached| cached.execute((SUCCEEDED, id)))?;
-    changed.fetches_ended += 1;
+    changed.record_fetch_ended();
     Ok(true)
 }
 
@@ -968,7 +968,7 @@ impl Positions {
 
     /// Each work item it added keyed, in order, as it waits for its
     /// domain's queue.
-    pub(crate) fn keyed(&mut self) -> Vec<Waiting> {
+    fn keyed(&mut self) -> Vec<Waiting> {
         self.keyed
             .as_mut()
             .map(|(_, keyed)| std::mem::take(keyed))

@@ -125,7 +125,7 @@ def _read_through_sync(
     )
     if isinstance(page, dict):
         through = page.get("through")
-        if isinstance(through, int):
+        if isinstance(through, int) and not isinstance(through, bool):
             return through
     return None
 
@@ -141,7 +141,7 @@ async def _read_through_async(
     )
     if isinstance(page, dict):
         through = page.get("through")
-        if isinstance(through, int):
+        if isinstance(through, int) and not isinstance(through, bool):
             return through
     return None
 

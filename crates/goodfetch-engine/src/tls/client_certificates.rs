@@ -381,7 +381,7 @@ impl ClientCertificates {
 /// What a connection's handshake presents when its server asks for a
 /// client certificate.
 #[derive(Debug)]
-pub(crate) struct Presenting(pub(crate) Arc<CertifiedKey>);
+pub(super) struct Presenting(pub(super) Arc<CertifiedKey>);
 
 impl ResolvesClientCert for Presenting {
     fn resolve(

@@ -58,42 +58,11 @@ function llmsFolder(versionPath: string, section: string | undefined): string {
 const scheme = /^[a-z][a-z\d+.-]*:/i;
 const fence = /^ {0,3}(`{3,}|~{3,})/;
 
-/** Points the links of `text`, outside fenced blocks, that name a page's file at its twin. */
-function retarget(text: string, source: string, twins: ReadonlyMap<string, string>): string {
-  let open: string | undefined;
-  return text
-    .split("\n")
-    .map((line) => {
-      const marker = fence.exec(line)?.[1];
-      if (marker !== undefined && (open === undefined || marker.startsWith(open))) {
-        open = open === undefined ? marker : undefined;
-        return line;
-      }
-      if (open !== undefined) {
-        return line;
-      }
-      return line.replace(/\]\(([^)\s]+)\)/g, (link, target: string) => {
-        if (scheme.test(target) || target.startsWith("/") || target.startsWith("#")) {
-          return link;
-        }
-        const [file = "", fragment] = target.split("#", 2);
-        const twin = twins.get(posix.normalize(posix.join(posix.dirname(source), file)));
-        if (twin === undefined) {
-          return link;
-        }
-        return `](${twin}${fragment === undefined ? "" : `#${fragment}`})`;
-      });
-    })
-    .join("\n");
-}
-
-const mdxImport = /^\s*import\s+[\s\S]*?\s+from\s+["'][^"']+["'];?\s*$/;
-const tabsTag = /^\s*<\/?Tabs(?:\s[^>]*)?>\s*$/;
-const tabItemClose = /^\s*<\/TabItem>\s*$/;
-const tabItemOpen = /^\s*<TabItem\b[^>]*\blabel="([^"]+)"[^>]*>\s*$/;
-
-/** Strips MDX import lines and `<Tabs>`/`<TabItem>` JSX outside fenced blocks. */
-function stripMdx(text: string): string {
+/**
+ * Transforms every line of `text` outside fenced code blocks; returning
+ * `undefined` drops the line.
+ */
+function mapOutsideFences(text: string, mapLine: (line: string) => string | undefined): string {
   let open: string | undefined;
   const out: string[] = [];
   for (const line of text.split("\n")) {
@@ -107,17 +76,45 @@ function stripMdx(text: string): string {
       out.push(line);
       continue;
     }
+    const mapped = mapLine(line);
+    if (mapped !== undefined) {
+      out.push(mapped);
+    }
+  }
+  return out.join("\n");
+}
+
+/** Points the links of `text`, outside fenced blocks, that name a page's file at its twin. */
+function retarget(text: string, source: string, twins: ReadonlyMap<string, string>): string {
+  return mapOutsideFences(text, (line) =>
+    line.replace(/\]\(([^)\s]+)\)/g, (link, target: string) => {
+      if (scheme.test(target) || target.startsWith("/") || target.startsWith("#")) {
+        return link;
+      }
+      const [file = "", fragment] = target.split("#", 2);
+      const twin = twins.get(posix.normalize(posix.join(posix.dirname(source), file)));
+      if (twin === undefined) {
+        return link;
+      }
+      return `](${twin}${fragment === undefined ? "" : `#${fragment}`})`;
+    }),
+  );
+}
+
+const mdxImport = /^\s*import\s+[\s\S]*?\s+from\s+["'][^"']+["'];?\s*$/;
+const tabsTag = /^\s*<\/?Tabs(?:\s[^>]*)?>\s*$/;
+const tabItemClose = /^\s*<\/TabItem>\s*$/;
+const tabItemOpen = /^\s*<TabItem\b[^>]*\blabel="([^"]+)"[^>]*>\s*$/;
+
+/** Strips MDX import lines and `<Tabs>`/`<TabItem>` JSX outside fenced blocks. */
+function stripMdx(text: string): string {
+  return mapOutsideFences(text, (line) => {
     if (mdxImport.test(line) || tabsTag.test(line) || tabItemClose.test(line)) {
-      continue;
+      return undefined;
     }
     const tabMatch = tabItemOpen.exec(line);
-    if (tabMatch !== null) {
-      out.push(`### ${tabMatch[1]}`);
-      continue;
-    }
-    out.push(line);
-  }
-  return out.join("\n").replace(/\n{3,}/g, "\n\n");
+    return tabMatch !== null ? `### ${tabMatch[1]}` : line;
+  }).replace(/\n{3,}/g, "\n\n");
 }
 
 /** A page's twin: its text without front matter or MDX tab JSX, under its title when it has no heading. */

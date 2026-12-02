@@ -159,7 +159,7 @@ async fn get_inner(
     allow_http: bool,
     limit: usize,
 ) -> Result<Fetched, SourceFailure> {
-    if fetching.offline.is_some() {
+    if fetching.check_online().is_err() {
         return Err(SourceFailure::Offline);
     }
     let first = parse(url, allow_http)?;

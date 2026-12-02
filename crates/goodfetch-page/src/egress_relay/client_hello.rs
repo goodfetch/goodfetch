@@ -12,7 +12,7 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt as _, ReadBuf};
 
 /// The most bytes of records the relay reads for one ClientHello: a
 /// browser's, with its post-quantum key share, fits in a few KiB.
@@ -260,23 +260,40 @@ impl<B: AsyncRead + Unpin, F: FnOnce(ClientHello) + Unpin> AsyncRead for Noting<
     }
 }
 
-impl<B: AsyncWrite + Unpin, F: Unpin> AsyncWrite for Noting<B, F> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(context, buffer)
-    }
+/// Forwards `tokio::io::AsyncWrite` to `self.inner` for wrapper streams that
+/// only intercept reads.
+macro_rules! forward_async_write {
+    ($ty:ident < $inner:ident $(, $rest:ident : $bound:path)* >) => {
+        impl<$inner: tokio::io::AsyncWrite + Unpin $(, $rest: $bound)*> tokio::io::AsyncWrite
+            for $ty<$inner $(, $rest)*>
+        {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                context: &mut std::task::Context<'_>,
+                buffer: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::pin::Pin::new(&mut self.inner).poll_write(context, buffer)
+            }
 
-    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(context)
-    }
+            fn poll_flush(
+                mut self: std::pin::Pin<&mut Self>,
+                context: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.inner).poll_flush(context)
+            }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(context)
-    }
+            fn poll_shutdown(
+                mut self: std::pin::Pin<&mut Self>,
+                context: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.inner).poll_shutdown(context)
+            }
+        }
+    };
 }
+pub(super) use forward_async_write;
+
+forward_async_write!(Noting<B, F: Unpin>);
 
 /// Parses a ClientHello's body.
 fn parse_message(body: &[u8]) -> Result<ClientHello, Unread> {

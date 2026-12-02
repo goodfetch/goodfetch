@@ -42,18 +42,17 @@ pub fn temporary_folder_for_sockets(temporary: &Path, below: usize) -> &Path {
 /// # Errors
 ///
 /// When the folder cannot be made.
-pub fn socket_folder_in(
-    temporary: &Path,
-    prefix: &str,
-    socket: &str,
-) -> io::Result<tempfile::TempDir> {
+fn socket_folder_in(temporary: &Path, prefix: &str, socket: &str) -> io::Result<tempfile::TempDir> {
     let below = 1 + prefix.len() + RANDOM_CHARACTERS + 1 + socket.len();
     tempfile::Builder::new()
         .prefix(prefix)
         .tempdir_in(temporary_folder_for_sockets(temporary, below))
 }
 
-/// [`socket_folder_in`] the OS's temporary folder.
+/// A new folder of its own, mode `0700`, named `prefix` and random
+/// characters, for the socket named `socket`, in the OS's temporary folder
+/// (or `/tmp` when the socket's path would pass the OS's limit). Removed
+/// when the answered guard drops.
 ///
 /// # Errors
 ///

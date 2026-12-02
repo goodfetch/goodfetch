@@ -112,7 +112,6 @@ impl<F: StoreFile> KeptStore<F> {
     {
         let (file, reader) = (Arc::clone(&self.file), Arc::clone(&self.reader));
         self.writer
-            .owner()
             .blocking(move || {
                 let mut kept = reader.lock();
                 match missing {

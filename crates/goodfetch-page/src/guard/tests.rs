@@ -112,7 +112,6 @@ async fn run_press_and_hold(fail_drag: bool) -> (Result<Landed, String>, Vec<(St
     let mut failed_once = false;
     let outcome = {
         let action = human::press_and_hold(
-            &driver,
             &mut turn,
             Some(&input),
             (target, viewport, Duration::from_millis(350)),

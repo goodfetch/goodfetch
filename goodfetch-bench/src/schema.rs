@@ -323,20 +323,9 @@ impl TrialArtifact {
             )));
         }
         self.host_identity.validate().map_err(MicroError::Host)?;
-        if self.execution_class != self.host_identity.execution_class {
-            return Err(MicroError::InvalidArtifact(format!(
-                "execution_class `{}` disagrees with host_identity `{}`",
-                self.execution_class.label(),
-                self.host_identity.execution_class.label()
-            )));
-        }
-        if self.publishable != self.host_identity.is_publishable() {
-            return Err(MicroError::InvalidArtifact(format!(
-                "publishable={} disagrees with host_identity.is_publishable()={}",
-                self.publishable,
-                self.host_identity.is_publishable()
-            )));
-        }
+        self.host_identity
+            .verify_artifact_agreement(self.execution_class, self.publishable)
+            .map_err(MicroError::InvalidArtifact)?;
         if self.trials.is_empty() {
             return Err(MicroError::InvalidArtifact(
                 "trial artifact must contain at least one trial record".to_owned(),

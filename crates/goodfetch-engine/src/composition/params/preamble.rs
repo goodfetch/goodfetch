@@ -8,11 +8,8 @@
 
 use goodfetch_protocol::connection::Form;
 use goodfetch_protocol::jsonrpc::{META, ProtocolFailure, RequestMeta, TraceContext};
-use serde::Deserializer as _;
-use serde::de::IgnoredAny;
 use serde_json::value::RawValue;
 
-use super::{Outer, Strict, without_position};
 use crate::call_error::CallError;
 use crate::trace;
 
@@ -43,24 +40,6 @@ pub(super) struct Noted<'a> {
 }
 
 impl<'a> Noted<'a> {
-    /// Notes them in `params` in a pass that skips every other member.
-    /// Params that are no object hold none, and their handler refuses
-    /// them.
-    pub(super) fn scan(params: &'a str) -> Self {
-        let mut noted = Self::default();
-        let mut json = serde_json::Deserializer::from_str(params);
-        let scanned = Strict {
-            inner: &mut json,
-            outer: Outer::Params(&mut noted),
-        }
-        .deserialize_any(IgnoredAny);
-        if scanned.is_ok() {
-            noted
-        } else {
-            Self::default()
-        }
-    }
-
     /// The page they name: their own `page_id` when it is a string, else
     /// their locator's.
     pub(super) fn page(&self) -> Option<&'a RawValue> {
@@ -124,4 +103,15 @@ fn request_meta(meta: &RawValue) -> Result<RequestMeta, CallError> {
         return Err(refused("it is no object".to_owned()));
     }
     serde_json::from_str(meta.get()).map_err(|error| refused(without_position(&error)))
+}
+
+/// What `error` says, without where in the params it is: the params are
+/// read as one value, as the wire's error has always told it.
+pub(crate) fn without_position(error: &serde_json::Error) -> String {
+    let text = error.to_string();
+    let position = format!(" at line {} column {}", error.line(), error.column());
+    match text.strip_suffix(&position) {
+        Some(text) if error.line() > 0 => text.to_owned(),
+        _ => text,
+    }
 }

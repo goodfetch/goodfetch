@@ -348,7 +348,7 @@ fn announce_serving(
 /// The Daemon's settings, and where its TLS is terminated, the certificate
 /// it serves read when they name one, before it listens.
 fn opened(machine: &Machine<'_>) -> Result<(Configured, Termination), Refused> {
-    let configured = configured(machine)?;
+    let configured = configured(machine.settings, machine.environment)?;
     let termination = configured.termination.open()?;
     Ok((configured, termination))
 }
@@ -465,40 +465,33 @@ async fn ops_listener(
 /// the machine's settings, the two deployment variables overriding the
 /// first two unless the Operator policy locks them, and the TLS files; the
 /// address must be a loopback one unless it serves TLS.
-fn configured(machine: &Machine<'_>) -> Result<Configured, Refused> {
-    let settings = machine.settings.clone()?;
-    let (address, source) =
-        match overridden(&settings, machine.environment, ADDRESS_VARIABLE, &ADDRESS)? {
-            Some(address) => (address, Source::variable(ADDRESS_VARIABLE)),
-            None => (
-                settings.get::<&str>(&ADDRESS).to_owned(),
-                Source::setting(&settings, &ADDRESS),
-            ),
-        };
+fn configured(
+    settings: &Result<Resolved, SettingsError>,
+    environment: &BTreeMap<OsString, OsString>,
+) -> Result<Configured, Refused> {
+    let settings = settings.clone()?;
+    let (address, source) = match overridden(&settings, environment, ADDRESS_VARIABLE, &ADDRESS)? {
+        Some(address) => (address, Source::variable(ADDRESS_VARIABLE)),
+        None => (
+            settings.get::<&str>(&ADDRESS).to_owned(),
+            Source::setting(&settings, &ADDRESS),
+        ),
+    };
     let termination = read_termination(&settings)?;
     let address = parse_address(
         &address,
         &source,
         !matches!(termination, Terminating::Plain),
     )?;
-    let drain_grace = match overridden(
-        &settings,
-        machine.environment,
-        DRAIN_GRACE_VARIABLE,
-        &DRAIN_GRACE,
-    )? {
+    let drain_grace = match overridden(&settings, environment, DRAIN_GRACE_VARIABLE, &DRAIN_GRACE)?
+    {
         Some(milliseconds) => milliseconds.parse::<u64>().map(Duration::from_millis).expect(
             "invariant: `identity()`'s environment check refused a drain grace that is no `u64`",
         ),
         None => settings.get(&DRAIN_GRACE),
     };
     let idle_timeout = settings.get(&IDLE_TIMEOUT);
-    let ops = match overridden(
-        &settings,
-        machine.environment,
-        OPS_ADDRESS_VARIABLE,
-        &OPS_ADDRESS,
-    )? {
+    let ops = match overridden(&settings, environment, OPS_ADDRESS_VARIABLE, &OPS_ADDRESS)? {
         Some(address) => Some((address, Source::variable(OPS_ADDRESS_VARIABLE))),
         None => settings
             .get::<Option<&str>>(&OPS_ADDRESS)
@@ -587,12 +580,18 @@ async fn prepare_setup(
 /// # Errors
 ///
 /// When `daemon.address` is invalid, or the token cannot be read.
-pub(super) fn reach(machine: &Machine<'_>) -> Result<Option<Reach>, Failure> {
-    let configured = configured(machine).map_err(|Refused(error)| Failure::Refused {
-        error: local_settings_error(&error, machine.identity).to_error_object(),
-        operation: None,
-    })?;
-    let token = machine.files().read_token().map_err(|error| {
+pub(super) fn reach(
+    settings: &Result<Resolved, SettingsError>,
+    environment: &BTreeMap<OsString, OsString>,
+    files: &DaemonFiles,
+    identity: &Identity,
+) -> Result<Option<Reach>, Failure> {
+    let configured =
+        configured(settings, environment).map_err(|Refused(error)| Failure::Refused {
+            error: local_settings_error(&error, identity).to_error_object(),
+            operation: None,
+        })?;
+    let token = files.read_token().map_err(|error| {
         Failure::Unavailable(format!(
             "the Daemon's persistent token cannot be read: {error}"
         ))

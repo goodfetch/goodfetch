@@ -16,14 +16,16 @@ use std::time::Duration;
 use bytes::Bytes;
 use encoding_rs::Encoding;
 use goodfetch_counted_work::Row;
-use goodfetch_engine::CallError;
 use goodfetch_engine::deadline::Enclosing;
+use goodfetch_engine::home::Home;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::Resolved;
+use goodfetch_engine::{CallContext, CallError};
 use goodfetch_page::BrowserRun;
 use goodfetch_page::blocks::Block;
 use goodfetch_page::page_value::{BrowserPages, ReleaseOptions, ServedDocument, SparePageMode};
 use goodfetch_page::url_pattern::UrlPattern;
+use goodfetch_protocol::browser_cache::PinnedBy;
 use goodfetch_protocol::foxhound::crawl::{
     CRAWL_BROWSER_PAGE_REUSE, CRAWL_BROWSER_SPARE_PAGE, CRAWL_BROWSER_SPARE_PAGE_IDLE,
 };
@@ -35,7 +37,7 @@ use tokio::sync::oneshot;
 use url::Url;
 
 use super::decoding::{Classified, Opened, PageFacts};
-use super::http_tier::HttpTier;
+use super::http_tier::{BuiltError, HttpTier};
 use super::provenance::{blocked, classifies_blocks, mark, page_response};
 use crate::cached;
 use crate::chain::Redirected;
@@ -49,6 +51,7 @@ use crate::kept_responses::KeptResponses;
 use crate::light_browser::{LightBrowser, LightSession};
 use crate::pending_bytes::{AttemptBytes, PendingBytesGuard};
 use crate::sync::{AsyncMutex, Mutex, MutexGuard};
+use crate::transports::{BridgeUpstream, LocalSource};
 use crate::untouched;
 use crate::use_signals::UseSignals;
 
@@ -353,8 +356,25 @@ impl Served {
         }
     }
 
-    pub(super) fn transport_override(&self) -> Option<&Arc<dyn Transport>> {
-        self.transport.as_ref()
+    pub(super) fn has_transport_override(&self) -> bool {
+        self.transport.is_some()
+    }
+
+    pub(super) fn build_http_tier<'a>(
+        &'a self,
+        run: &'a Arc<BrowserRun>,
+        context: &'a CallContext,
+        settings: &'a Resolved,
+        local: Option<LocalSource>,
+    ) -> impl std::future::Future<Output = Result<HttpTier, BuiltError>> + 'a {
+        HttpTier::build(
+            self.browser.get(),
+            self.transport.as_ref(),
+            run,
+            context,
+            settings,
+            local,
+        )
     }
 
     pub(super) fn browser(&self) -> Option<&Arc<dyn BrowserPages>> {
@@ -366,8 +386,46 @@ impl Served {
         let _ = self.browser.set(pages);
     }
 
-    pub(super) fn light(&self) -> &LightBrowser {
-        &self.light
+    pub(super) async fn open_light_session(
+        &self,
+        run: &RunIdentity,
+        pooled: &SessionId,
+        home: &Home,
+        pinned_by: &PinnedBy,
+        upstream: BridgeUpstream,
+    ) -> Result<Arc<LightSession>, CallError> {
+        let prepared = self.light.prepared(run, home, pinned_by).await?;
+        self.light
+            .session(run, pooled, &prepared.executable, upstream)
+            .await
+    }
+
+    pub(super) fn retire_light(&self, run_id: &RunId, pooled: &SessionId) {
+        self.light.retire(run_id, pooled);
+    }
+
+    fn register_own_hand_over(
+        &self,
+        lookup: BorrowedAttemptKey<'_>,
+        hand_over: Arc<HandOver>,
+    ) -> Option<(AttemptKey, u64)> {
+        let mut handed = lock(&self.handed);
+        let key = handed
+            .get_key_value(lookup.as_lookup())
+            .map(|(key, _)| key.clone())?;
+        let slot = handed.get_mut(&key)?;
+        let token = slot.next_own_token;
+        slot.next_own_token += 1;
+        slot.own_hand_overs.push((token, hand_over));
+        Some((key, token))
+    }
+
+    fn unregister_own_hand_over_on_drop(&self, key: &AttemptKey, token: u64) {
+        if let Some(mut handed) = self.handed.lock_on_drop()
+            && let Some(entry) = handed.get_mut(key)
+        {
+            entry.own_hand_overs.retain(|(active, _)| *active != token);
+        }
     }
 
     /// Registers one crawl attempt under `(RunId, crawl_request_id, lease_epoch)`
@@ -1556,17 +1614,7 @@ impl OwnOpening {
         lookup: BorrowedAttemptKey<'_>,
         hand_over: Arc<HandOver>,
     ) -> Self {
-        let mut handed = lock(&served.handed);
-        let key = handed
-            .get_key_value(lookup.as_lookup())
-            .map(|(key, _)| key.clone());
-        let entry = key.and_then(|key| {
-            let slot = handed.get_mut(&key)?;
-            let token = slot.next_own_token;
-            slot.next_own_token += 1;
-            slot.own_hand_overs.push((token, hand_over));
-            Some((key, token))
-        });
+        let entry = served.register_own_hand_over(lookup, hand_over);
         Self {
             served: Arc::clone(served),
             entry,
@@ -1576,11 +1624,8 @@ impl OwnOpening {
 
 impl Drop for OwnOpening {
     fn drop(&mut self) {
-        if let Some((key, token)) = self.entry.take()
-            && let Some(mut handed) = self.served.handed.lock_on_drop()
-            && let Some(entry) = handed.get_mut(&key)
-        {
-            entry.own_hand_overs.retain(|(active, _)| *active != token);
+        if let Some((key, token)) = self.entry.take() {
+            self.served.unregister_own_hand_over_on_drop(&key, token);
         }
     }
 }

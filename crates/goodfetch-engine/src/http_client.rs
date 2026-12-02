@@ -863,17 +863,7 @@ impl EndpointSettings {
     /// be read is logged and trusts nothing.
     pub(crate) async fn trust(&self) -> Trust {
         let listed = self.trusted_cas.clone();
-        self.blocking
-            .run(move || {
-                listed.trust(|file| {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "it runs on the tasks module's blocking policy"
-                    )]
-                    std::fs::read(file)
-                })
-            })
-            .await
+        self.blocking.run(move || listed.read_files()).await
     }
 }
 

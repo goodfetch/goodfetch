@@ -268,14 +268,6 @@ pub(super) struct PluginKind {
 }
 
 impl PluginKind {
-    /// The sole method of a single-method Plugin kind, or `None` for multi-method kinds.
-    pub(super) fn single_method(&self) -> Option<&PluginMethod> {
-        match self.methods.as_slice() {
-            [method] => Some(method),
-            _ => None,
-        }
-    }
-
     /// Whether this Plugin kind exposes a single handler method or a multi-method interface.
     pub(super) fn shape(&self) -> PluginKindShape<'_> {
         match self.methods.as_slice() {
@@ -701,12 +693,6 @@ impl Layer {
         self.definitions
             .get(name)
             .or_else(|| self.collie_definitions.get(name))
-    }
-
-    /// The definition of the type `name` from Collie's client package, if it
-    /// defines one.
-    pub(super) fn collie_definition(&self, name: &str) -> Option<&Value> {
-        self.collie_definitions.get(name)
     }
 
     /// The catalog default of the setting `key`, if this layer defines one.

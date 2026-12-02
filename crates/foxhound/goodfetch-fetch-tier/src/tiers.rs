@@ -81,7 +81,7 @@ use crate::choice::{LabelSettings, RunTier, TierChoice, Unserved, unsendable, un
 use crate::content_types::{Accepts, ContentTypes};
 use crate::discovered_api::Plan;
 use crate::document::{self, matched};
-use crate::driver::{FetchOptions, OwnDocument, Transport, fetch_with};
+use crate::driver::{OwnDocument, Transport};
 use crate::expected_page::{self, Verdict};
 use crate::gate::{Admitted, ChainGate, EndedLease, Gate, HandOver, Lease};
 use crate::redundant::{OfRun, Requester};
@@ -397,15 +397,9 @@ impl FetchTiers {
         settings: &Resolved,
         local: Option<LocalSource>,
     ) -> Result<HttpTier, BuiltError> {
-        HttpTier::build(
-            self.served.browser(),
-            self.served.transport_override(),
-            run,
-            context,
-            settings,
-            local,
-        )
-        .await
+        self.served
+            .build_http_tier(run, context, settings, local)
+            .await
     }
 
     /// The HTTP tier of an attempt of `run` in a Session that may move to
@@ -515,38 +509,26 @@ impl FetchTiers {
             async move {
                 if let Some((secret, drop_authorization)) = secret_hop {
                     return secret
-                        .fetch(drop_authorization, tier.bounds(), &mut hop, clock, own)
+                        .fetch(drop_authorization, tier, &mut hop, clock, own)
                         .await;
                 }
                 if lead {
-                    tier.redundant()
-                        .fetch(
-                            serve_transport.as_ref(),
-                            tier.bounds(),
-                            OfRun {
-                                identity: &run.identity,
-                                trace: &run.trace,
-                                charging: &run.charging,
-                                governor: &run.governor,
-                                pending_bytes: &hand_over.of_run.pending_bytes,
-                            },
-                            (&hop, Some(own)),
-                            requester,
-                        )
-                        .await
-                } else {
-                    let options = FetchOptions {
-                        own: Some(own),
-                        ..Default::default()
-                    };
-                    fetch_with(
+                    tier.fetch_lead_hop(
                         serve_transport.as_ref(),
-                        &hop,
-                        tier.bounds(),
-                        clock,
-                        options,
+                        OfRun {
+                            identity: &run.identity,
+                            trace: &run.trace,
+                            charging: &run.charging,
+                            governor: &run.governor,
+                            pending_bytes: &hand_over.of_run.pending_bytes,
+                        },
+                        (&hop, Some(own)),
+                        requester,
                     )
                     .await
+                } else {
+                    tier.fetch_own_hop(serve_transport.as_ref(), &hop, clock, own)
+                        .await
                 }
             }
         })
@@ -690,7 +672,7 @@ impl FetchTiers {
     /// and out-of-process Lightpanda.
     #[must_use]
     pub fn serves_in_memory(&self) -> bool {
-        self.served.transport_override().is_some()
+        self.served.has_transport_override()
     }
 
     /// Loads `request`'s URL on the `light_browser` tier from the in-memory
@@ -760,18 +742,13 @@ impl FetchTiers {
             };
             return Err(error);
         }
-        let prepared = self
-            .served
-            .light()
-            .prepared(&run.identity, home, pinned_by)
-            .await?;
         let session = self
             .served
-            .light()
-            .session(
+            .open_light_session(
                 &run.identity,
                 &pooled.id,
-                &prepared.executable,
+                home,
+                pinned_by,
                 tier.bridge_upstream(),
             )
             .await?;
@@ -1612,7 +1589,7 @@ impl FetchTiers {
             }
             None => Ok(()),
         };
-        self.served.light().retire(run_id, pooled);
+        self.served.retire_light(run_id, pooled);
         result
     }
 

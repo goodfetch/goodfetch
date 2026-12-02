@@ -1358,7 +1358,7 @@ impl<'a> Load<'a> {
             authentication::answer(self.driver, &challenge, || std::mem::replace(flag, true)).await;
         went(
             self.page
-                .continue_with_auth(challenge.id(), challenged.response)
+                .continue_with_auth(&challenge, challenged.response)
                 .await,
         );
         // The load's hop leaves only now, with the credentials: its gate

@@ -254,71 +254,38 @@ pub fn decode(line: Vec<u8>) -> Result<Incoming, DecodeError> {
             ));
         }
     };
-    let envelope = Envelope::of(&members);
-    let id = envelope.id.and_then(request_id);
-    if envelope.method.is_none()
-        && let Some(id) = id.clone()
-        && let Some(answer) = envelope.answer(&line)
-    {
-        drop(members);
-        let answer = answer.map(|range| Received::new(line, range));
-        return Ok(Incoming::Reply { id, answer });
-    }
-    let Some(method) = envelope.method else {
-        return Err(DecodeError::new(
-            ProtocolFailure::InvalidRequest,
-            id,
-            "a message to the engine has a `method`",
-        ));
-    };
-    let has_id = envelope.id.is_some();
-    let invalid =
-        |detail: String| DecodeError::new(ProtocolFailure::InvalidRequest, id.clone(), detail);
-    let fields = if has_id {
-        REQUEST_FIELDS
-    } else {
-        NOTIFICATION_FIELDS
-    };
-    if let Some(unknown) = members
-        .iter()
-        .map(|(key, _)| key.as_ref())
-        .filter(|key| !fields.contains(key))
-        .min()
-    {
-        let error: serde_json::Error = de::Error::unknown_field(unknown, fields);
-        return Err(invalid(error.to_string()));
-    }
-    let Some(jsonrpc) = envelope.jsonrpc else {
-        let error: serde_json::Error = de::Error::missing_field("jsonrpc");
-        return Err(invalid(error.to_string()));
-    };
-    if text(jsonrpc).as_deref() != Some("2.0") {
-        return Err(invalid("`jsonrpc` is not \"2.0\"".to_owned()));
-    }
-    let method = match text(method) {
-        Some(Cow::Borrowed(method)) => Text::At(range_in(&line, method)),
-        Some(Cow::Owned(method)) => Text::Unescaped(method),
-        None => return Err(invalid("`method` is a string".to_owned())),
-    };
-    let params = envelope
-        .params
-        .filter(|params| params.get() != "null")
-        .map(|params| range_in(&line, params.get()));
+    let parsed = Envelope::of(&members).parse(&members, &line)?;
     drop(members);
-    let call = Call {
-        line,
-        method,
-        params,
-    };
-    match (has_id, id) {
-        (false, _) => Ok(Incoming::Notification(call)),
-        (true, Some(id)) => Ok(Incoming::Request { id, call }),
-        (true, None) => Err(DecodeError::new(
-            ProtocolFailure::InvalidRequest,
-            None,
-            "a request's `id` is a whole number or a string",
-        )),
+    match parsed {
+        Parsed::Reply { id, answer } => Ok(Incoming::Reply {
+            id,
+            answer: answer.map(|range| Received::new(line, range)),
+        }),
+        Parsed::Call { id, method, params } => {
+            let call = Call {
+                line,
+                method,
+                params,
+            };
+            match id {
+                Some(id) => Ok(Incoming::Request { id, call }),
+                None => Ok(Incoming::Notification(call)),
+            }
+        }
     }
+}
+
+/// The parsed envelope fields before ownership of the raw line moves into [`Incoming`].
+enum Parsed {
+    Reply {
+        id: RequestId,
+        answer: Result<Range<usize>, ErrorObject>,
+    },
+    Call {
+        id: Option<RequestId>,
+        method: Text,
+        params: Option<Range<usize>>,
+    },
 }
 
 /// The envelope's members, the last of each name, as JSON reads them.
@@ -348,6 +315,73 @@ impl<'a> Envelope<'a> {
             *slot = Some(*value);
         }
         envelope
+    }
+
+    fn parse(&self, members: &Members<'a>, line: &str) -> Result<Parsed, DecodeError> {
+        let id = self.id.and_then(request_id);
+        if self.method.is_none()
+            && let Some(id) = id.clone()
+            && let Some(answer) = self.answer(line)
+        {
+            return Ok(Parsed::Reply { id, answer });
+        }
+        let Some(method) = self.method else {
+            return Err(DecodeError::new(
+                ProtocolFailure::InvalidRequest,
+                id,
+                "a message to the engine has a `method`",
+            ));
+        };
+        let has_id = self.id.is_some();
+        let invalid =
+            |detail: String| DecodeError::new(ProtocolFailure::InvalidRequest, id.clone(), detail);
+        let fields = if has_id {
+            REQUEST_FIELDS
+        } else {
+            NOTIFICATION_FIELDS
+        };
+        if let Some(unknown) = members
+            .iter()
+            .map(|(key, _)| key.as_ref())
+            .filter(|key| !fields.contains(key))
+            .min()
+        {
+            let error: serde_json::Error = de::Error::unknown_field(unknown, fields);
+            return Err(invalid(error.to_string()));
+        }
+        let Some(jsonrpc) = self.jsonrpc else {
+            let error: serde_json::Error = de::Error::missing_field("jsonrpc");
+            return Err(invalid(error.to_string()));
+        };
+        if text(jsonrpc).as_deref() != Some("2.0") {
+            return Err(invalid("`jsonrpc` is not \"2.0\"".to_owned()));
+        }
+        let method = match text(method) {
+            Some(Cow::Borrowed(method)) => Text::At(range_in(line, method)),
+            Some(Cow::Owned(method)) => Text::Unescaped(method),
+            None => return Err(invalid("`method` is a string".to_owned())),
+        };
+        let params = self
+            .params
+            .filter(|params| params.get() != "null")
+            .map(|params| range_in(line, params.get()));
+        match (has_id, id) {
+            (false, _) => Ok(Parsed::Call {
+                id: None,
+                method,
+                params,
+            }),
+            (true, Some(id)) => Ok(Parsed::Call {
+                id: Some(id),
+                method,
+                params,
+            }),
+            (true, None) => Err(DecodeError::new(
+                ProtocolFailure::InvalidRequest,
+                None,
+                "a request's `id` is a whole number or a string",
+            )),
+        }
     }
 
     /// The answer a reply carries: where its `result` is, or its `error`,

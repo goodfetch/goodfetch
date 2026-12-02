@@ -10,7 +10,7 @@ use std::path::Path;
 
 use crate::HomeLayout;
 use goodfetch_test_support::{
-    BROWSERS_PATH_VARIABLE, JourneyRun, ProvingGroundDescription, Tool, browser_cache, cli, tools,
+    BROWSERS_PATH_VARIABLE, JourneyRun, ProvingGroundDescription, Tool, tools,
 };
 use serde_json::{Value, json};
 
@@ -30,12 +30,11 @@ const DIGEST_V2: &str = "sha256:222222222222222222222222222222222222222222222222
     reason = "a Journey variant helper runs its steps and checks in catalog order (TESTING.md, Journeys)"
 )]
 pub fn run_plugin_resume_journey<C>(run: &mut JourneyRun<C>) {
-    let layout = HomeLayout::of(run.env().home());
+    let layout = HomeLayout::of(run.home());
     let policy_path = layout.operator_policy();
     let proving_ground = run
-        .proving_ground()
+        .proving_ground_description()
         .expect("J-051 has a Proving ground")
-        .description()
         .clone();
     let scripted_bin = std::fs::read(
         tools()
@@ -53,17 +52,19 @@ pub fn run_plugin_resume_journey<C>(run: &mut JourneyRun<C>) {
     run.step(
         "Install and approve a third-party Plugin, start a run that uses it, and pause the run",
         |run| {
-            place_plugin_in_store(run.env().home(), "1.0.0", DIGEST_V1, &scripted_bin);
+            place_plugin_in_store(run.home(), "1.0.0", DIGEST_V1, &scripted_bin);
             write_resume_policy(&policy_path, &proving_ground);
 
-            let cache = browser_cache(run.env()).expect("Chrome for Testing is installed");
+            let cache = run
+                .installed_browser_cache()
+                .expect("Chrome for Testing is installed");
             let cache_str = cache.to_string_lossy().into_owned();
             let product_url = run
-                .proving_ground()
-                .expect("J-051 has a Proving ground")
-                .url("extraction.test", "/markdown/mixed/product");
+                .proving_ground_url("extraction.test", "/markdown/mixed/product")
+                .expect("J-051 has a Proving ground");
 
-            let started_daemon = cli(run.env(), run.engine())
+            let started_daemon = run
+                .cli()
                 .env(BROWSERS_PATH_VARIABLE, &cache_str)
                 .args(["daemon", "start", "--json"])
                 .run()
@@ -112,7 +113,8 @@ pub fn run_plugin_resume_journey<C>(run: &mut JourneyRun<C>) {
                 ],
             );
             assert_eq!(formats["text"], json!("Kettle resume text"), "{formats}");
-            let pause_out = cli(run.env(), run.engine())
+            let pause_out = run
+                .cli()
                 .args(["run", "pause", RUN_ID, "--daemon", "--json"])
                 .run()
                 .expect("invariant: run pause runs");
@@ -131,17 +133,18 @@ pub fn run_plugin_resume_journey<C>(run: &mut JourneyRun<C>) {
     run.step(
         "Replace the third-party Plugin in the store with a version carrying a different image index digest",
         |run| {
-            let plugin_root = run.env().home().join("plugins").join(PLUGIN_NAME);
+            let plugin_root = run.home().join("plugins").join(PLUGIN_NAME);
             std::fs::remove_dir_all(&plugin_root)
                 .expect("invariant: old plugin folder removes");
-            place_plugin_in_store(run.env().home(), "2.0.0", DIGEST_V2, &scripted_bin);
+            place_plugin_in_store(run.home(), "2.0.0", DIGEST_V2, &scripted_bin);
         },
     );
 
     run.step(
         "Try to resume the run with `run start --run-id <id>`",
         |run| {
-            let output = cli(run.env(), run.engine())
+            let output = run
+                .cli()
                 .args(["run", "start", "--run-id", RUN_ID, "--daemon", "--json"])
                 .run()
                 .expect("invariant: refused run start executes");
@@ -177,7 +180,8 @@ pub fn run_plugin_resume_journey<C>(run: &mut JourneyRun<C>) {
                 ],
             );
             let _ = cli_ok_json(run, &["run", "finish", RUN_ID, "--daemon", "--json"]);
-            let audit_out = cli(run.env(), run.engine())
+            let audit_out = run
+                .cli()
                 .args(["audit", "export", "--daemon", "--json"])
                 .run()
                 .expect("invariant: audit export runs");
@@ -189,7 +193,8 @@ pub fn run_plugin_resume_journey<C>(run: &mut JourneyRun<C>) {
                 audit_out.stderr
             );
             audit_entries = parse_audit_entries(&audit_out.stdout);
-            let stop_daemon = cli(run.env(), run.engine())
+            let stop_daemon = run
+                .cli()
                 .args(["daemon", "stop", "--json"])
                 .run()
                 .expect("invariant: daemon stop runs");
@@ -223,7 +228,7 @@ pub fn run_plugin_resume_journey<C>(run: &mut JourneyRun<C>) {
         |run| {
             assert_eq!(resumed_body["run_id"], json!(RUN_ID), "{resumed_body}");
 
-            let run_sqlite = HomeLayout::of(run.env().home()).run_file(RUN_ID);
+            let run_sqlite = HomeLayout::of(run.home()).run_file(RUN_ID);
             let connection = rusqlite::Connection::open(&run_sqlite)
                 .unwrap_or_else(|err| panic!("open {}: {err}", run_sqlite.display()));
             let rows: Vec<(String, String, Option<String>)> = connection
@@ -353,7 +358,8 @@ fn parse_audit_entries(stdout: &str) -> Vec<Value> {
 }
 
 fn cli_ok_json<C>(run: &JourneyRun<C>, args: &[&str]) -> Value {
-    let output = cli(run.env(), run.engine())
+    let output = run
+        .cli()
         .args(args)
         .run()
         .expect("invariant: CLI command runs");

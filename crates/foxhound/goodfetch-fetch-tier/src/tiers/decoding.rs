@@ -474,14 +474,12 @@ impl Opened {
         self.read.is_none() && self.not_document.is_none()
     }
 
-    /// Whether this response holds an HTML/XHTML document.
-    pub(in crate::tiers) fn is_document(&self) -> bool {
-        self.not_document.is_none()
-    }
-
-    /// The opened [`ServedDocument`].
-    pub(in crate::tiers) fn document(&self) -> &Arc<ServedDocument> {
-        &self.document
+    /// Returns the opened [`ServedDocument`] when this response holds an
+    /// HTML/XHTML document, or `None` for non-document responses.
+    pub(in crate::tiers) fn document_if_html(&self) -> Option<Arc<ServedDocument>> {
+        self.not_document
+            .is_none()
+            .then(|| Arc::clone(&self.document))
     }
 
     /// The WHATWG encoding name found for this document, if any.

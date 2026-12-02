@@ -129,11 +129,66 @@ struct Entry {
 }
 
 impl State {
+    fn next_run(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+
     fn automaton(&self, scope: Scope) -> Option<&Automaton> {
         match scope {
             Scope::Returned => self.returned.as_ref(),
             Scope::Kept => self.kept.as_ref(),
             Scope::KeptOutput => self.kept_output.as_ref(),
+        }
+    }
+
+    fn short_typed_automaton(&self, typed: &[&str]) -> Option<Automaton> {
+        Automaton::of(
+            self.entries
+                .iter()
+                .filter(|entry| entry.short && typed.contains(&entry.name.as_str())),
+        )
+    }
+
+    fn join(
+        &mut self,
+        run: u64,
+        name: &str,
+        value: &SecretString,
+        short: bool,
+        redaction: Redaction,
+    ) -> bool {
+        let held = self.entries.iter().any(|entry| {
+            entry.run == run
+                && entry.name == name
+                && entry.short == short
+                && bool::from(
+                    entry
+                        .value
+                        .expose_secret()
+                        .as_bytes()
+                        .ct_eq(value.expose_secret().as_bytes()),
+                )
+        });
+        if held {
+            return false;
+        }
+        self.entries.push(Entry {
+            run,
+            name: name.to_owned(),
+            value: value.clone(),
+            short,
+            redaction,
+        });
+        self.rebuild();
+        true
+    }
+
+    fn leave(&mut self, run: u64) {
+        let before = self.entries.len();
+        self.entries.retain(|entry| entry.run != run);
+        if self.entries.len() != before {
+            self.rebuild();
         }
     }
 
@@ -322,11 +377,7 @@ impl Masks {
     /// A new Run's mask, its values masked in [`Scope::KeptOutput`] unless
     /// `redaction` is off. Its values leave once its last handle drops.
     pub fn for_run(&self, redaction: Redaction) -> Mask {
-        let run = {
-            let mut state = self.write();
-            state.next += 1;
-            state.next
-        };
+        let run = self.write().next_run();
         Mask(Arc::new(RunMask {
             masks: self.clone(),
             run,
@@ -419,15 +470,7 @@ impl Masks {
     /// however short, replaced by their `%name%`.
     pub fn apply_typed<'t>(&self, text: &'t str, typed: &[&str]) -> Cow<'t, str> {
         let returned = self.apply(text, Scope::Returned);
-        let short = {
-            let state = self.read();
-            Automaton::of(
-                state
-                    .entries
-                    .iter()
-                    .filter(|entry| entry.short && typed.contains(&entry.name.as_str())),
-            )
-        };
+        let short = self.read().short_typed_automaton(typed);
         let Some(short) = short else {
             return returned;
         };
@@ -519,42 +562,14 @@ impl Masks {
         redaction: Redaction,
     ) -> bool {
         let short = reach == Reach::OneTimeCode || value.expose_secret().chars().count() < SHORT;
-        let mut state = self.write();
-        let held = state.entries.iter().any(|entry| {
-            entry.run == run
-                && entry.name == name
-                && entry.short == short
-                && bool::from(
-                    entry
-                        .value
-                        .expose_secret()
-                        .as_bytes()
-                        .ct_eq(value.expose_secret().as_bytes()),
-                )
-        });
-        if held {
-            return false;
-        }
-        state.entries.push(Entry {
-            run,
-            name: name.to_owned(),
-            value: value.clone(),
-            short,
-            redaction,
-        });
-        state.rebuild();
-        true
+        self.write().join(run, name, value, short, redaction)
     }
 
     fn leave(&self, run: u64) {
         let Some(mut state) = self.0.state.write_if_live() else {
             return;
         };
-        let before = state.entries.len();
-        state.entries.retain(|entry| entry.run != run);
-        if state.entries.len() != before {
-            state.rebuild();
-        }
+        state.leave(run);
     }
 
     fn read(&self) -> RwLockReadGuard<'_, State> {

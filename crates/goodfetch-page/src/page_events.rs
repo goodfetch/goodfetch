@@ -1338,7 +1338,7 @@ async fn read_body(
     counted: (u64, Option<u64>),
     preloaded: Option<StagedBody>,
 ) -> Result<BodyHandle, Unread> {
-    let bytes = judged_body(shared, request_id, url, counted, preloaded).await?;
+    let bytes = judged_body(shared, request_id, url, counted, preloaded, None).await?;
     match shared.run.files.store_body(bytes).await {
         Ok(handle) => Ok(handle),
         Err(error) => {
@@ -1353,13 +1353,16 @@ async fn read_body(
 /// `state.staged`, or read from `state.staged`) or from the browser once
 /// the Run's limits allow it (ticket #644): `received` decoded bytes the
 /// browser counted, from the `Content-Length` it declared, if any, are
-/// judged before the body is read, and the bytes read after.
+/// judged before the body is read, and the bytes read after. When `count_row`
+/// is given, each body read (from staged wire bytes or CDP) counts once on it
+/// (ADR 0140, #2381).
 async fn judged_body(
     shared: &Shared,
     request_id: &str,
     url: &str,
     (received, declared): (u64, Option<u64>),
     preloaded: Option<StagedBody>,
+    count_row: Option<Row>,
 ) -> Result<Bytes, Unread> {
     let limits = Limits::of_run(shared.run.identity.settings());
     let past = |exceeded: LimitExceeded| Unread::PastLimit(exceeded.error());
@@ -1373,10 +1376,15 @@ async fn judged_body(
             .cloned()
     });
     let bytes = match staged {
-        Some(StagedBody::Whole(bytes)) => bytes,
+        Some(StagedBody::Whole(bytes)) => {
+            if let Some(row) = count_row {
+                lock(&shared.state).work.count(row);
+            }
+            bytes
+        }
         Some(StagedBody::PastLimit(error)) => return Err(Unread::PastLimit(error)),
         Some(StagedBody::Cut) => return Err(Unread::Gone),
-        None => match body_bytes(shared, request_id).await {
+        None => match body_bytes(shared, request_id, count_row).await {
             Ok(Some(bytes)) => Bytes::from(bytes),
             Ok(None) => return Err(Unread::Gone),
             Err(PastAMessage) => return Err(Unread::PastLimit(limits.past_the_size(url).error())),
@@ -1396,12 +1404,22 @@ async fn judged_body(
 /// coding, as the browser holds it, read on the session the request's
 /// events came on; `Ok(None)` when it no longer does, and
 /// `Err(PastAMessage)` when the browser's answer exceeded one CDP message.
-async fn body_bytes(shared: &Shared, request_id: &str) -> Result<Option<Vec<u8>>, PastAMessage> {
+async fn body_bytes(
+    shared: &Shared,
+    request_id: &str,
+    count_row: Option<Row>,
+) -> Result<Option<Vec<u8>>, PastAMessage> {
     let browser = browser_id(request_id);
-    let session = lock(&shared.state)
-        .requests
-        .get(browser)
-        .and_then(|tracked| tracked.session.clone());
+    let session = {
+        let state = lock(&shared.state);
+        if let Some(row) = count_row {
+            state.work.count(row);
+        }
+        state
+            .requests
+            .get(browser)
+            .and_then(|tracked| tracked.session.clone())
+    };
     shared.cdp.response_body(browser, session.as_ref()).await
 }
 
@@ -1492,6 +1510,7 @@ async fn run_observer(
                     &response.url,
                     counted,
                     staged,
+                    Some(Row::ObservedBodyReads),
                 )
                 .await
                 .ok()

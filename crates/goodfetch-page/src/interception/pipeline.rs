@@ -662,9 +662,9 @@ impl PageContext {
         } else {
             AuthScope::Server
         };
-        let id = required.id();
+        let id = required.paused_id();
         let challenged = authentication::answer(&self.driver, &required, || {
-            lock(&self.authenticated).seen(id, scope)
+            lock(&self.authenticated).seen(&id, scope)
         })
         .await;
         let cancel_navigation = navigation
@@ -678,7 +678,7 @@ impl PageContext {
         }
         let credentials_given = challenged.credentials_given;
         if credentials_given && navigation && self.driver.value().gate().is_some() {
-            self.record_sent_at(id, None);
+            self.record_sent_at(&id, None);
         }
         let answered = self
             .cdp

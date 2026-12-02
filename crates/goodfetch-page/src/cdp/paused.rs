@@ -196,22 +196,18 @@ impl RequestHeaders<'_> {
 /// A 407 or 401 the browser reports for a paused request.
 #[derive(Debug)]
 pub(crate) struct AuthChallenge {
-    id: PausedId,
     event: fetch::AuthRequiredEvent,
 }
 
 impl AuthChallenge {
-    /// The challenge `event` reports, its ID taken out of it.
-    pub(crate) fn of(mut event: fetch::AuthRequiredEvent) -> Self {
-        Self {
-            id: PausedId::new(std::mem::take(&mut event.request_id)),
-            event,
-        }
+    /// The challenge `event` reports.
+    pub(crate) fn of(event: fetch::AuthRequiredEvent) -> Self {
+        Self { event }
     }
 
-    /// The ID its answer names.
-    pub(crate) fn id(&self) -> &PausedId {
-        &self.id
+    /// The paused request ID this challenge answers.
+    pub(crate) fn paused_id(&self) -> PausedId {
+        PausedId::new(self.event.request_id.clone())
     }
 
     /// The URL of the request challenged.
@@ -238,7 +234,7 @@ impl AuthChallenge {
     /// `answer`.
     fn continue_params(&self, answer: AuthAnswer) -> fetch::ContinueWithAuthParams {
         fetch::ContinueWithAuthParams {
-            request_id: self.id.as_str().to_owned(),
+            request_id: self.event.request_id.clone(),
             auth_challenge_response: answer.into_response(),
         }
     }

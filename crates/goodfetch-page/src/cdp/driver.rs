@@ -52,12 +52,11 @@ mod targets;
 pub(crate) mod world;
 
 use std::borrow::Cow;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_cdp::generated::{
-    browser, emulation as cdp_emulation, fetch, network, page, runtime, storage, target,
+    browser, emulation as cdp_emulation, fetch, network, page, storage, target,
 };
 use goodfetch_cdp::{
     Command, Connection, Failure, SessionId as TargetSession, Subscription, SubscriptionEnd,
@@ -89,7 +88,8 @@ use self::hidden_pages::HiddenPages;
 pub(crate) use self::navigation::{Arrived, browser_id, hop_id};
 use self::page_reader::PageReader;
 use self::permit_waits::PermitWaits;
-use self::popups::{AttachDisposition, EngineCreatingGuard, LentTargetsGuard};
+pub(crate) use self::popups::{OnPopup, PopupHandler};
+pub(crate) use self::service_workers::{OnWorker, ServiceWorkers};
 pub(crate) use self::targets::{mouse_event, pointer_click};
 use super::borrowed::{self, CdpUrl};
 use super::failures::call_error;
@@ -103,57 +103,7 @@ use crate::errors::Call;
 use crate::page_value::{self, PageValue};
 use crate::page_worlds::PageWorlds;
 use crate::proxy::{ProxyPermit, SessionProxy};
-use identity::{Emulated, Identity};
-
-/// What a browser context's Session does with a page target one of the
-/// context's pages opened, before it runs.
-pub(crate) trait PopupHandler: Send + Sync {
-    /// Whether the page whose target is `opener` is, or was, one of the
-    /// Session's: only such a page's popups are the Session's.
-    fn holds(&self, opener: TargetId) -> Pin<Box<dyn Future<Output = bool> + Send>>;
-
-    /// Takes the popup `driver` drives, which the page whose target is
-    /// `opener` opened, in as a page of the Session: whether it did.
-    fn take_in(
-        &self,
-        driver: PageDriver,
-        opener: TargetId,
-    ) -> Pin<Box<dyn Future<Output = bool> + Send>>;
-
-    /// Takes a library-created tab (`Target.createTarget` on a Lent page)
-    /// into the Session under its `Fetch` interception, domain policy, Filter
-    /// lists, and `NavigationGate` before letting it run, without publishing a
-    /// `page.popup` event (ADR 0089).
-    fn take_in_lent(
-        &self,
-        driver: PageDriver,
-        lent_page: TargetId,
-    ) -> Pin<Box<dyn Future<Output = bool> + Send>>;
-}
-
-/// A browser context's handler of its popups.
-pub(crate) type OnPopup = Arc<dyn PopupHandler>;
-
-/// What one service or shared worker's Session does once the browser
-/// attached the engine to it, before it runs: given the worker's driver and
-/// the token cancelled once the worker's target goes, it answers whether
-/// the interception now holds the worker's requests, whose tasks start on
-/// the identity it is given, its browser's owner's (ADR 0146). A worker it
-/// does not hold never runs: the domain policy fails closed (ADR 0014).
-pub(crate) type OnWorker = Arc<
-    dyn Fn(PageDriver, CancellationToken, RunIdentity) -> Pin<Box<dyn Future<Output = bool> + Send>>
-        + Send
-        + Sync,
->;
-
-/// What becomes of a browser context's service workers.
-#[derive(Clone)]
-pub(crate) enum ServiceWorkers {
-    /// They run, each first handed to its Session's interception.
-    Allow(OnWorker),
-    /// None runs: the fetch of each one's script fails.
-    Block,
-}
+use identity::Identity;
 
 /// No bound of a command's own: its call's deadline bounds it, such as a
 /// navigation's, or none, as Playwright's `evaluate` has none, and then
@@ -333,9 +283,9 @@ pub(crate) async fn counted_as_hop<F: Future>(hop: F) -> F::Output {
 #[derive(Default)]
 struct BrowserState {
     /// Its service workers, which it attaches the engine to (ADR 0121).
-    service_workers: service_workers::ServiceWorkerChoices<ServiceWorkers, OnWorker>,
+    service_workers: service_workers::ServiceWorkerChoices,
     /// What each browser context does with the popups its pages open.
-    popups: popups::Popups<OnPopup>,
+    popups: popups::Popups,
     /// Each browser context's Session emulation settings, for popups.
     emulations: self::emulation::ContextEmulations,
     /// Its hidden pages still open, by their browser context.
@@ -749,225 +699,6 @@ impl Browser {
         )
         .await?;
         self.grant_permissions(context, emulation, call).await
-    }
-
-    /// Attaches the engine to the page target `target_id` itself, a
-    /// session it drives the page through, which is never let go of; a
-    /// failure raises the code of `call`.
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future decrements its in-flight attach entry so no
-    /// target stays recorded in `popups.own.attaching`.
-    async fn attach_own(
-        &self,
-        target_id: &target::TargetID,
-        call: &Call,
-    ) -> Result<TargetSession, CallError> {
-        let guard = self.state.popups.begin_attaching(target_id);
-        let attached = self
-            .send(
-                None,
-                &target::AttachToTargetParams {
-                    target_id: target_id.clone(),
-                    flatten: Some(true),
-                },
-                call,
-            )
-            .await;
-        guard.finish(
-            attached
-                .as_ref()
-                .ok()
-                .map(|attached| attached.session_id.as_str()),
-        );
-        attached.map(|attached| TargetSession(attached.session_id))
-    }
-
-    /// Marks `context` as creating a page target initiated by the engine so
-    /// popup attachment lets `SessionDriver::new_page_in` prepare it.
-    fn creating_own_target(&self, context: &browser::BrowserContextID) -> EngineCreatingGuard {
-        self.state.popups.begin_engine_creating(context)
-    }
-
-    /// Turns on, once per browser, the browser's own interception of workers'
-    /// scripts (`Other` requests at request stage), so a worker's script fetch
-    /// can fail when blocked or send its context's identity instead of the
-    /// headless browser's own.
-    async fn enable_worker_scripts(&self, call: &Call) -> Result<(), CallError> {
-        self.state
-            .service_workers
-            .init_scripts(|| async {
-                self.send_browser_setup(
-                    None,
-                    &fetch::EnableParams {
-                        patterns: Some(vec![fetch::RequestPattern {
-                            url_pattern: Some("*".to_owned()),
-                            // The kind the browser gives a worker's
-                            // script, so no page's document, script
-                            // or call pauses here.
-                            resource_type: Some(network::ResourceType::Other),
-                            request_stage: Some(fetch::RequestStage::Request),
-                        }]),
-                        handle_auth_requests: None,
-                    },
-                    call,
-                )
-                .await
-                .map(drop)
-            })
-            .await
-    }
-
-    fn subscribe_root(&self) -> Subscription {
-        self.connection.subscribe(None)
-    }
-
-    fn recover_root_events(&self) -> Subscription {
-        tracing::warn!(
-            executable = %self.executable,
-            "the reader of a browser's own events fell behind and lost some: it reads them again, and what the browser attached meanwhile may never run"
-        );
-        self.root_fell_behind.cancel();
-        self.connection.subscribe(None)
-    }
-
-    fn has_identity(&self) -> bool {
-        self.identity.is_some()
-    }
-
-    fn worker_identity_command(&self) -> Option<network::SetUserAgentOverrideParams> {
-        self.identity.as_ref().map(Identity::worker_command)
-    }
-
-    fn service_worker_choice(
-        &self,
-        context: Option<&browser::BrowserContextID>,
-    ) -> Option<ServiceWorkers> {
-        self.state.service_workers.of(context)
-    }
-
-    fn shared_worker_handler(
-        &self,
-        context: Option<&browser::BrowserContextID>,
-    ) -> Option<OnWorker> {
-        self.state.service_workers.shared_of(context)
-    }
-
-    fn worker_mask(&self, context: Option<&browser::BrowserContextID>) -> Option<Emulated> {
-        self.state.service_workers.mask_of(context)
-    }
-
-    fn shown_worker_identity(
-        &self,
-        context: Option<&browser::BrowserContextID>,
-    ) -> Option<service_workers::Shown> {
-        self.state
-            .service_workers
-            .shown(self.identity.as_ref(), context)
-    }
-
-    fn track_attached_worker(&self, session: TargetSession, gone: CancellationToken) {
-        self.state.service_workers.attach_worker(session, gone);
-    }
-
-    fn handle_detached_target(&self, session: &TargetSession) {
-        self.state.popups.forget(session);
-        self.state.service_workers.detach_worker(session);
-    }
-
-    /// Handles a newly attached page target: hands a Session's popup (or lent
-    /// tab) to its Session before letting it run, closes it if not taken in,
-    /// leaves engine-attached targets untouched, and lets any other page target
-    /// run and detaches from it (ADR 0056, ADR 0085, ADR 0089).
-    async fn handle_popup_attach(&self, attached: target::AttachedToTargetEvent) {
-        let session = TargetSession(attached.session_id);
-        let waiting = attached.waiting_for_debugger;
-        let info = attached.target_info;
-        let (opener, handler, context, is_lent_created) = match self.state.popups.classify_attach(
-            &info.target_id,
-            &session,
-            waiting,
-            info.opener_id,
-            info.browser_context_id,
-        ) {
-            AttachDisposition::OwnTarget => return,
-            AttachDisposition::LetGo => {
-                self.let_go_target(&session, waiting).await;
-                return;
-            }
-            AttachDisposition::Popup {
-                opener,
-                handler,
-                context,
-            } => (opener, handler, context, false),
-            AttachDisposition::LentTab {
-                opener,
-                handler,
-                context,
-            } => (opener, handler, context, true),
-        };
-        if !is_lent_created && !handler.holds(opener.clone()).await {
-            self.let_go_target(&session, waiting).await;
-            return;
-        }
-        let target = info.target_id.clone();
-        let taken =
-            match PageDriver::popup(self.clone(), session.clone(), context, info.target_id).await {
-                Ok(driver) => {
-                    if is_lent_created {
-                        handler.take_in_lent(driver, opener).await
-                    } else {
-                        handler.take_in(driver, opener).await
-                    }
-                }
-                Err(error) => {
-                    tracing::debug!(%error, "a popup went before it was prepared");
-                    false
-                }
-            };
-        if taken {
-            self.resume_target(&session, waiting).await;
-            return;
-        }
-        tracing::warn!(
-            "a popup of a Session's page was not taken in, so it is closed before it runs"
-        );
-        if let Err(failure) = self
-            .try_send(None, &target::CloseTargetParams { target_id: target })
-            .await
-        {
-            tracing::debug!(%failure, "a popup not taken in went before it was closed");
-        }
-    }
-
-    /// Lets the target attached on `session` run, when it waits for the engine.
-    async fn resume_target(&self, session: &TargetSession, waiting: bool) {
-        if waiting
-            && let Err(failure) = self
-                .try_send(Some(session), &runtime::RunIfWaitingForDebuggerParams {})
-                .await
-        {
-            tracing::debug!(%failure, "a page target went before it was let run");
-        }
-    }
-
-    /// Lets the target attached on `session` run, then detaches the engine
-    /// from it: the engine keeps no session on a page it does not drive there.
-    async fn let_go_target(&self, session: &TargetSession, waiting: bool) {
-        self.resume_target(session, waiting).await;
-        if let Err(failure) = self
-            .try_send(
-                None,
-                &target::DetachFromTargetParams {
-                    session_id: Some(session.0.clone()),
-                    target_id: None,
-                },
-            )
-            .await
-        {
-            tracing::debug!(%failure, "a page target went before it was let go of");
-        }
     }
 }
 
@@ -3130,123 +2861,6 @@ impl PageDriver {
         self.child_worlds
             .as_ref()
             .unwrap_or_else(|| self.page_reader.worlds())
-    }
-
-    /// Registers this Lent page's context so any tab the library creates via
-    /// `Target.createTarget` is taken under the Session's `Fetch` interception
-    /// and `NavigationGate` before it runs (ADR 0089).
-    pub(crate) fn begin_lent_targets(&self) -> LentTargetsGuard {
-        self.browser
-            .state
-            .popups
-            .begin_lent(&self.context, TargetId(self.frame.clone()))
-    }
-
-    /// Hands the popups of the page's browser context to `handler`, once for
-    /// the context: a later handler for the same context changes nothing.
-    pub(crate) fn follow_popups(&self, handler: OnPopup) {
-        self.browser.state.popups.follow(&self.context, handler);
-    }
-
-    /// The driver of a popup of the browser context `context`, which the
-    /// browser attached on `session` and whose target is `popup`, prepared
-    /// as every page is; its Session's proxy is the one
-    /// [`Self::with_egress`] gives it.
-    async fn popup(
-        browser: Browser,
-        session: TargetSession,
-        context: browser::BrowserContextID,
-        popup: target::TargetID,
-    ) -> Result<Self, CallError> {
-        let emulation = if browser.launched {
-            browser.state.emulations.of(&context)
-        } else {
-            SessionEmulation::borrowed()
-        };
-        prepare(&browser, &session, &emulation).await?;
-        Ok(Self::new(
-            browser,
-            session,
-            SessionEgress::default(),
-            context,
-            popup,
-        ))
-    }
-
-    /// The driver of a service worker of the browser context `context`,
-    /// which the browser attached on `session` and whose target is
-    /// `worker`: only its Session's interception sends commands on it, and
-    /// no navigation, gesture or document is its. Its Session's proxy and
-    /// relay are the ones [`Self::with_egress`] gives it.
-    fn service_worker(
-        browser: Browser,
-        session: TargetSession,
-        context: browser::BrowserContextID,
-        worker: target::TargetID,
-    ) -> Self {
-        Self::new(browser, session, SessionEgress::default(), context, worker)
-    }
-
-    /// Its Session's proxy and egress relay, shared.
-    pub(crate) fn egress_handle(&self) -> SessionEgress {
-        self.egress.clone()
-    }
-
-    /// This driver with its Session's `egress`, whose challenges it
-    /// answers: a service worker's requests reach the proxy, or the relay,
-    /// of the context its pages are in.
-    pub(crate) fn with_egress(mut self, egress: SessionEgress) -> Self {
-        Arc::make_mut(&mut self.shared).egress = egress;
-        self
-    }
-
-    /// Chooses, once for the page's browser context, what becomes of the
-    /// service workers of its sites (ADR 0121); a later choice for the same
-    /// context changes nothing. `block`, or a context that shows another
-    /// user agent than the browser's own, turns on the browser's own
-    /// interception of workers' scripts first, so their fetch can fail or
-    /// send the context's.
-    ///
-    /// # Errors
-    ///
-    /// The code of opening a page when the browser refuses that
-    /// interception.
-    pub(crate) async fn service_workers(&self, choice: ServiceWorkers) -> Result<(), CallError> {
-        let browser = &self.browser;
-        if matches!(choice, ServiceWorkers::Block)
-            || browser
-                .state
-                .service_workers
-                .shown(browser.identity.as_ref(), Some(&self.context))
-                .is_some()
-        {
-            browser.enable_worker_scripts(&browser.opening()).await?;
-        }
-        browser
-            .state
-            .service_workers
-            .record_context(&self.context, choice);
-        Ok(())
-    }
-
-    /// Hands, once for the page's browser context, the shared workers of
-    /// its sites to `handler` before they run; a later handler for the same
-    /// context changes nothing.
-    pub(crate) fn shared_workers(&self, handler: OnWorker) {
-        self.browser
-            .state
-            .service_workers
-            .record_shared(&self.context, handler);
-    }
-
-    /// Has, once for the page's browser context, each of its service and
-    /// shared workers show those of `values` a worker reads before it runs;
-    /// later values for the same context change nothing.
-    pub(crate) fn emulate_in_context_workers(&self, values: Emulated) {
-        self.browser
-            .state
-            .service_workers
-            .record_mask(&self.context, values);
     }
 
     /// The driver of the page's child target on `session`: its commands go

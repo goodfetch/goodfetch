@@ -30,7 +30,8 @@
 //! still before it runs.
 
 use std::collections::BTreeMap;
-use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 
 use crate::sync::{Mutex, MutexGuard};
 
@@ -41,8 +42,8 @@ use goodfetch_engine::run_identity::RunIdentity;
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
-use super::identity::{Emulated, Identity, metadata};
-use super::{Browser, PageDriver, ServiceWorkers};
+use super::identity::{Emulated, metadata};
+use super::{Browser, PageDriver};
 
 /// The target type of a service worker.
 const SERVICE_WORKER: &str = "service_worker";
@@ -53,12 +54,34 @@ const SHARED_WORKER: &str = "shared_worker";
 /// The header the browser's fetch of a worker's script carries.
 const SCRIPT_HEADER: &str = "service-worker";
 
+/// What one service or shared worker's Session does once the browser
+/// attached the engine to it, before it runs: given the worker's driver and
+/// the token cancelled once the worker's target goes, it answers whether
+/// the interception now holds the worker's requests, whose tasks start on
+/// the identity it is given, its browser's owner's (ADR 0146). A worker it
+/// does not hold never runs: the domain policy fails closed (ADR 0014).
+pub(crate) type OnWorker = Arc<
+    dyn Fn(PageDriver, CancellationToken, RunIdentity) -> Pin<Box<dyn Future<Output = bool> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// What becomes of a browser context's service workers.
+#[derive(Clone)]
+pub(crate) enum ServiceWorkers {
+    /// They run, each first handed to its Session's interception.
+    Allow(OnWorker),
+    /// None runs: the fetch of each one's script fails.
+    Block,
+}
+
 /// A browser's service workers: each context's choice, and the targets of
 /// the workers it attached to.
-pub(super) struct ServiceWorkerChoices<C, S> {
-    contexts: Mutex<BTreeMap<browser::BrowserContextID, C>>,
+#[derive(Default)]
+pub(super) struct ServiceWorkerChoices {
+    contexts: Mutex<BTreeMap<browser::BrowserContextID, ServiceWorkers>>,
     /// What each context's Session does with its shared workers.
-    shared: Mutex<BTreeMap<browser::BrowserContextID, S>>,
+    shared: Mutex<BTreeMap<browser::BrowserContextID, OnWorker>>,
     /// The values each context's service and shared workers show in place
     /// of the machine's, when its Session's Fingerprint method has any.
     masks: Mutex<BTreeMap<browser::BrowserContextID, Emulated>>,
@@ -69,26 +92,25 @@ pub(super) struct ServiceWorkerChoices<C, S> {
     scripts: OnceCell<()>,
 }
 
-impl<C, S> Default for ServiceWorkerChoices<C, S> {
-    fn default() -> Self {
-        Self {
-            contexts: Mutex::new(BTreeMap::new()),
-            shared: Mutex::new(BTreeMap::new()),
-            masks: Mutex::new(BTreeMap::new()),
-            attached: Mutex::new(BTreeMap::new()),
-            scripts: OnceCell::new(),
-        }
-    }
-}
-
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock()
 }
 
-impl<C, S> ServiceWorkerChoices<C, S> {
+impl ServiceWorkerChoices {
+    /// The choice of the context `context`, if one was made.
+    fn of(&self, context: Option<&browser::BrowserContextID>) -> Option<ServiceWorkers> {
+        lock(&self.contexts).get(context?).cloned()
+    }
+
+    /// What the context `context` does with its shared workers, if a
+    /// Session said.
+    fn shared_of(&self, context: Option<&browser::BrowserContextID>) -> Option<OnWorker> {
+        lock(&self.shared).get(context?).cloned()
+    }
+
     /// The values the workers of the context `context` show, if its
     /// Session's Fingerprint method has any.
-    pub(super) fn mask_of(&self, context: Option<&browser::BrowserContextID>) -> Option<Emulated> {
+    fn mask_of(&self, context: Option<&browser::BrowserContextID>) -> Option<Emulated> {
         lock(&self.masks).get(context?).cloned()
     }
 
@@ -101,76 +123,145 @@ impl<C, S> ServiceWorkerChoices<C, S> {
         drop((forgotten, shared, masks));
     }
 
-    pub(super) fn record_context(&self, context: &browser::BrowserContextID, choice: C) {
+    fn record_context(&self, context: &browser::BrowserContextID, choice: ServiceWorkers) {
         lock(&self.contexts)
             .entry(context.clone())
             .or_insert(choice);
     }
 
-    pub(super) fn record_shared(&self, context: &browser::BrowserContextID, handler: S) {
+    fn record_shared(&self, context: &browser::BrowserContextID, handler: OnWorker) {
         lock(&self.shared).entry(context.clone()).or_insert(handler);
     }
 
-    pub(super) fn record_mask(&self, context: &browser::BrowserContextID, values: Emulated) {
+    fn record_mask(&self, context: &browser::BrowserContextID, values: Emulated) {
         lock(&self.masks).entry(context.clone()).or_insert(values);
     }
 
-    pub(super) fn attach_worker(&self, session: TargetSession, gone: CancellationToken) {
+    fn attach_worker(&self, session: TargetSession, gone: CancellationToken) {
         lock(&self.attached).insert(session, gone);
     }
 
-    pub(super) fn detach_worker(&self, session: &TargetSession) {
+    fn detach_worker(&self, session: &TargetSession) {
         if let Some(gone) = lock(&self.attached).remove(session) {
             gone.cancel();
         }
     }
+}
 
-    /// Runs `init` once per browser to enable worker-script fetch interception.
-    pub(super) async fn init_scripts<F, Fut, E>(&self, init: F) -> Result<(), E>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<(), E>>,
-    {
-        self.scripts.get_or_try_init(init).await.copied()
+impl PageDriver {
+    /// The driver of a service worker of the browser context `context`,
+    /// which the browser attached on `session` and whose target is
+    /// `worker`: only its Session's interception sends commands on it, and
+    /// no navigation, gesture or document is its. Its Session's proxy and
+    /// relay are the ones [`Self::with_egress`] gives it.
+    fn service_worker(
+        browser: Browser,
+        session: TargetSession,
+        context: browser::BrowserContextID,
+        worker: target::TargetID,
+    ) -> Self {
+        Self::new(
+            browser,
+            session,
+            super::SessionEgress::default(),
+            context,
+            worker,
+        )
     }
 
-    /// The user agent and client hints a worker of the context `context` shows:
-    /// its Session's Fingerprint method's, or else its headless browser's
-    /// identity; none with a window and no such method, where the browser's
-    /// own are already right.
-    pub(super) fn shown(
-        &self,
-        identity: Option<&Identity>,
-        context: Option<&browser::BrowserContextID>,
-    ) -> Option<Shown> {
-        let masked = self.mask_of(context).and_then(|mask| mask.user_agent);
-        match masked {
-            Some(agent) => Some(Shown {
-                hints: agent.client_hints.as_ref().map(metadata),
-                user_agent: agent.user_agent,
-                accept_language: agent.accept_language,
-            }),
-            None => identity.map(|identity| Shown {
-                user_agent: identity.user_agent().to_owned(),
-                accept_language: None,
-                hints: Some(identity.hints().clone()),
-            }),
+    /// Its Session's proxy and egress relay, shared.
+    pub(crate) fn egress_handle(&self) -> super::SessionEgress {
+        self.egress.clone()
+    }
+
+    /// This driver with its Session's `egress`, whose challenges it
+    /// answers: a service worker's requests reach the proxy, or the relay,
+    /// of the context its pages are in.
+    pub(crate) fn with_egress(mut self, egress: super::SessionEgress) -> Self {
+        Arc::make_mut(&mut self.shared).egress = egress;
+        self
+    }
+
+    /// Chooses, once for the page's browser context, what becomes of the
+    /// service workers of its sites (ADR 0121); a later choice for the same
+    /// context changes nothing. `block`, or a context that shows another
+    /// user agent than the browser's own, turns on the browser's own
+    /// interception of workers' scripts first, so their fetch can fail or
+    /// send the context's.
+    ///
+    /// # Errors
+    ///
+    /// The code of opening a page when the browser refuses that
+    /// interception.
+    pub(crate) async fn service_workers(&self, choice: ServiceWorkers) -> Result<(), CallError> {
+        let browser = &self.browser;
+        if matches!(choice, ServiceWorkers::Block)
+            || browser
+                .state
+                .service_workers
+                .shown(browser.identity.as_ref(), Some(&self.context))
+                .is_some()
+        {
+            browser.enable_worker_scripts(&browser.opening()).await?;
         }
+        browser
+            .state
+            .service_workers
+            .record_context(&self.context, choice);
+        Ok(())
+    }
+
+    /// Hands, once for the page's browser context, the shared workers of
+    /// its sites to `handler` before they run; a later handler for the same
+    /// context changes nothing.
+    pub(crate) fn shared_workers(&self, handler: OnWorker) {
+        self.browser
+            .state
+            .service_workers
+            .record_shared(&self.context, handler);
+    }
+
+    /// Has, once for the page's browser context, each of its service and
+    /// shared workers show those of `values` a worker reads before it runs;
+    /// later values for the same context change nothing.
+    pub(crate) fn emulate_in_context_workers(&self, values: Emulated) {
+        self.browser
+            .state
+            .service_workers
+            .record_mask(&self.context, values);
     }
 }
 
-impl<C: Clone, S> ServiceWorkerChoices<C, S> {
-    /// The choice of the context `context`, if one was made.
-    pub(super) fn of(&self, context: Option<&browser::BrowserContextID>) -> Option<C> {
-        lock(&self.contexts).get(context?).cloned()
-    }
-}
-
-impl<C, S: Clone> ServiceWorkerChoices<C, S> {
-    /// What the context `context` does with its shared workers, if a
-    /// Session said.
-    pub(super) fn shared_of(&self, context: Option<&browser::BrowserContextID>) -> Option<S> {
-        lock(&self.shared).get(context?).cloned()
+impl Browser {
+    /// Turns on, once per browser, the browser's own interception of workers'
+    /// scripts (`Other` requests at request stage), so a worker's script fetch
+    /// can fail when blocked or send its context's identity instead of the
+    /// headless browser's own.
+    async fn enable_worker_scripts(&self, call: &crate::errors::Call) -> Result<(), CallError> {
+        self.state
+            .service_workers
+            .scripts
+            .get_or_try_init(|| async {
+                self.send_browser_setup(
+                    None,
+                    &fetch::EnableParams {
+                        patterns: Some(vec![fetch::RequestPattern {
+                            url_pattern: Some("*".to_owned()),
+                            // The kind the browser gives a worker's
+                            // script, so no page's document, script
+                            // or call pauses here.
+                            resource_type: Some(network::ResourceType::Other),
+                            request_stage: Some(fetch::RequestStage::Request),
+                        }]),
+                        handle_auth_requests: None,
+                    },
+                    call,
+                )
+                .await
+                .map(drop)
+            })
+            .await?;
+        Ok(())
     }
 }
 
@@ -187,7 +278,7 @@ impl<C, S: Clone> ServiceWorkerChoices<C, S> {
 /// The code of opening a page when the browser refuses to attach or
 /// intercept worker scripts.
 pub(super) async fn start(browser: &Browser, tasks: &RunIdentity) -> Result<(), CallError> {
-    let events = browser.subscribe_root();
+    let events = browser.connection.subscribe(None);
     tasks.spawn(follow(events, browser.clone(), tasks.clone()));
     browser
         .send(
@@ -220,7 +311,7 @@ pub(super) async fn start(browser: &Browser, tasks: &RunIdentity) -> Result<(), 
         )
         .await
         .map(drop)?;
-    if browser.has_identity() {
+    if browser.identity.is_some() {
         browser.enable_worker_scripts(&browser.launching()).await?;
     }
     Ok(())
@@ -243,7 +334,12 @@ async fn follow(mut events: Subscription, browser: Browser, tasks: RunIdentity) 
         if events.ended() != Some(SubscriptionEnd::FellBehind) {
             return;
         }
-        events = browser.recover_root_events();
+        tracing::warn!(
+            executable = %browser.executable,
+            "the reader of a browser's own events fell behind and lost some: it reads them again, and what the browser attached meanwhile may never run"
+        );
+        browser.root_fell_behind.cancel();
+        events = browser.connection.subscribe(None);
     }
 }
 
@@ -255,7 +351,9 @@ fn take_in(event: &RawEvent, browser: &Browser, tasks: &RunIdentity) {
             tasks.spawn(attach(browser.clone(), attached, tasks.clone()));
         } else if attached.target_info.r#type == SHARED_WORKER {
             let choice = browser
-                .shared_worker_handler(attached.target_info.browser_context_id.as_ref())
+                .state
+                .service_workers
+                .shared_of(attached.target_info.browser_context_id.as_ref())
                 .map(ServiceWorkers::Allow);
             tasks.spawn(hold_then_run(
                 browser.clone(),
@@ -264,12 +362,12 @@ fn take_in(event: &RawEvent, browser: &Browser, tasks: &RunIdentity) {
                 choice,
             ));
         } else if attached.target_info.r#type == super::popups::PAGE {
-            let browser = browser.clone();
-            tasks.spawn(async move { browser.handle_popup_attach(attached).await });
+            tasks.spawn(super::popups::attach(browser.clone(), attached));
         }
     } else if let Some(detached) = event.read::<target::DetachedFromTargetEvent>() {
         let detached = TargetSession(detached.session_id);
-        browser.handle_detached_target(&detached);
+        browser.state.popups.forget(&detached);
+        browser.state.service_workers.detach_worker(&detached);
     } else if let Some(paused) = event.read::<fetch::RequestPausedEvent>() {
         tasks.spawn(script_fetch(browser.clone(), paused));
     }
@@ -279,7 +377,10 @@ fn take_in(event: &RawEvent, browser: &Browser, tasks: &RunIdentity) {
 /// Session's interception takes it first, under `block` it is closed; then
 /// it runs.
 async fn attach(browser: Browser, attached: target::AttachedToTargetEvent, tasks: RunIdentity) {
-    let choice = browser.service_worker_choice(attached.target_info.browser_context_id.as_ref());
+    let choice = browser
+        .state
+        .service_workers
+        .of(attached.target_info.browser_context_id.as_ref());
     hold_then_run(browser, attached, tasks, choice).await;
 }
 
@@ -303,7 +404,10 @@ async fn hold_then_run(
     let held = match (choice, info.browser_context_id.clone()) {
         (Some(ServiceWorkers::Allow(handle)), Some(context)) => {
             let gone = tasks.owner().child_token();
-            browser.track_attached_worker(session.clone(), gone.clone());
+            browser
+                .state
+                .service_workers
+                .attach_worker(session.clone(), gone.clone());
             let driver = PageDriver::service_worker(
                 browser.clone(),
                 session.clone(),
@@ -332,13 +436,15 @@ async fn hold_then_run(
         }
         return;
     }
-    if let Some(command) = browser.worker_identity_command()
-        && let Err(failure) = browser.try_send(Some(&session), &command).await
+    if let Some(identity) = &browser.identity
+        && let Err(failure) = browser
+            .try_send(Some(&session), &identity.worker_command())
+            .await
     {
         tracing::debug!(%failure, "a service worker went before it took its browser's identity");
     }
     let context = info.browser_context_id;
-    if let Some(mask) = browser.worker_mask(context.as_ref())
+    if let Some(mask) = browser.state.service_workers.mask_of(context.as_ref())
         && let Some(context) = context
     {
         let driver =
@@ -376,13 +482,15 @@ async fn script_fetch(browser: Browser, paused: fetch::RequestPausedEvent) {
         None => false,
         Some(Err(_)) => true,
         Some(Ok(context)) => matches!(
-            browser.service_worker_choice(context.as_ref()),
+            browser.state.service_workers.of(context.as_ref()),
             Some(ServiceWorkers::Block)
         ),
     };
     let headers = match worker {
         Some(Ok(context)) => browser
-            .shown_worker_identity(context.as_ref())
+            .state
+            .service_workers
+            .shown(browser.identity.as_ref(), context.as_ref())
             .map(|identity| with_identity(&paused.request.headers, &identity)),
         None | Some(Err(_)) => None,
     };
@@ -435,9 +543,35 @@ async fn context_of(
         .map(|found| found.target_info.browser_context_id)
 }
 
+impl ServiceWorkerChoices {
+    /// The user agent and client hints a worker of the context `context` shows:
+    /// its Session's Fingerprint method's, or else its headless browser's
+    /// identity; none with a window and no such method, where the browser's
+    /// own are already right.
+    fn shown(
+        &self,
+        identity: Option<&super::identity::Identity>,
+        context: Option<&browser::BrowserContextID>,
+    ) -> Option<Shown> {
+        let masked = self.mask_of(context).and_then(|mask| mask.user_agent);
+        match masked {
+            Some(agent) => Some(Shown {
+                hints: agent.client_hints.as_ref().map(metadata),
+                user_agent: agent.user_agent,
+                accept_language: agent.accept_language,
+            }),
+            None => identity.map(|identity| Shown {
+                user_agent: identity.user_agent().to_owned(),
+                accept_language: None,
+                hints: Some(identity.hints().clone()),
+            }),
+        }
+    }
+}
+
 /// The identity a worker's script fetch sends in place of the browser's
 /// own.
-pub(super) struct Shown {
+struct Shown {
     /// The `User-Agent` header.
     user_agent: String,
     /// The `Accept-Language` header; none keeps the browser's.
@@ -512,7 +646,7 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        ServiceWorkerChoices, ServiceWorkers, Shown, browser, emulation, fetch, network,
+        ServiceWorkerChoices, ServiceWorkers, Shown, browser, emulation, fetch, lock, network,
         with_identity,
     };
 
@@ -520,13 +654,13 @@ mod tests {
     /// of its Session's Run, and another context's stays.
     #[test]
     fn a_closed_contexts_choice_goes() {
-        let choices = ServiceWorkerChoices::<ServiceWorkers, ()>::default();
+        let choices = ServiceWorkerChoices::default();
         let (closed, open) = (
             browser::BrowserContextID::from("closed"),
             browser::BrowserContextID::from("open"),
         );
         for context in [&closed, &open] {
-            choices.record_context(context, ServiceWorkers::Block);
+            lock(&choices.contexts).insert(context.clone(), ServiceWorkers::Block);
         }
 
         choices.forget(&closed);

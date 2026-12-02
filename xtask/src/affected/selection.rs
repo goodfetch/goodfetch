@@ -350,7 +350,13 @@ struct Changed<'a> {
     /// (`runs`), so it reaches no dependant, no executable and no bench
     /// target.
     tested: BTreeSet<String>,
+    /// All affected packages for runner selection, including those reached
+    /// via `package.runs`.
     packages: Vec<&'a Package>,
+    /// Packages directly changed by the diff (or `change_everything`),
+    /// excluding `package.runs` feedback so `[package.metadata.goodfetch] reads`
+    /// never bounces Rust executable changes back into unrelated crates (#4299).
+    file_changed_packages: Vec<&'a Package>,
 }
 
 /// A path no member owns, such as a lockfile, a tool's settings or a
@@ -373,6 +379,7 @@ fn change_everything<'a>(workspace: &'a Workspace, products: Products, changed: 
         .iter()
         .filter(|package| in_scope(&package.folder))
         .collect();
+    changed.file_changed_packages = changed.packages.clone();
 }
 
 fn is_package_readme(path: &RepoPath) -> bool {
@@ -388,6 +395,7 @@ fn changed<'a>(workspace: &'a Workspace, paths: &[RepoPath], products: Products)
         crates: BTreeSet::new(),
         tested: BTreeSet::new(),
         packages: Vec::new(),
+        file_changed_packages: Vec::new(),
     };
     let mut everything = false;
     for path in paths {
@@ -413,7 +421,10 @@ fn changed<'a>(workspace: &'a Workspace, paths: &[RepoPath], products: Products)
             Some(Owner::Crate(krate)) => {
                 changed.crates.insert(krate.name.clone());
             }
-            Some(Owner::Package(package)) => changed.packages.push(package),
+            Some(Owner::Package(package)) => {
+                changed.packages.push(package);
+                changed.file_changed_packages.push(package);
+            }
             // The models are checked by TLC alone, the Kennel by its job,
             // and `ci/miri.toml` / `ci/loom.toml` by Miri / loom alone.
             None if needs_no_tests(path)
@@ -497,11 +508,12 @@ fn package_folders(
 }
 
 /// The folders of the changed packages of one ecosystem and of the packages
-/// that depend on them.
-fn dependant_folders(
+/// that depend on them via the `dependencies` edge selector.
+fn dependant_folders_by(
     workspace: &Workspace,
     changed: &[&Package],
     ecosystem: Ecosystem,
+    dependencies: impl Fn(&Package) -> &BTreeSet<String>,
 ) -> BTreeSet<RepoPath> {
     let members: Vec<&Package> = workspace
         .packages
@@ -513,15 +525,35 @@ fn dependant_folders(
         .filter(|package| package.ecosystem == ecosystem)
         .map(|package| package.name.clone())
         .collect();
-    with_dependants(
-        &members,
-        &roots,
-        |package| &package.name,
-        |package| &package.dependencies,
-    )
-    .into_iter()
-    .map(|package| package.folder.clone())
-    .collect()
+    with_dependants(&members, &roots, |package| &package.name, dependencies)
+        .into_iter()
+        .map(|package| package.folder.clone())
+        .collect()
+}
+
+/// The folders of the changed packages of one ecosystem and of the packages
+/// that depend on them (including dev-dependencies and scanned imports).
+fn dependant_folders(
+    workspace: &Workspace,
+    changed: &[&Package],
+    ecosystem: Ecosystem,
+) -> BTreeSet<RepoPath> {
+    dependant_folders_by(workspace, changed, ecosystem, |package| {
+        &package.dependencies
+    })
+}
+
+/// The folders of the changed packages of one ecosystem and of the packages
+/// that depend on them at run time (excluding dev-dependencies, dependency
+/// groups, scanned imports, and `loaded_by_every_run` fan-out).
+fn runtime_dependant_folders(
+    workspace: &Workspace,
+    changed: &[&Package],
+    ecosystem: Ecosystem,
+) -> BTreeSet<RepoPath> {
+    dependant_folders_by(workspace, changed, ecosystem, |package| {
+        &package.runtime_dependencies
+    })
 }
 
 fn names<'a>(crates: impl IntoIterator<Item = &'a &'a Crate>) -> BTreeSet<String> {
@@ -532,12 +564,18 @@ fn names<'a>(crates: impl IntoIterator<Item = &'a &'a Crate>) -> BTreeSet<String
 /// whose tests read one of them (`[package.metadata.goodfetch] reads`; #4299).
 fn select_packages(
     workspace: &Workspace,
-    changed: &[&Package],
-    tested: &mut BTreeSet<String>,
+    changed: &mut Changed<'_>,
 ) -> (BTreeSet<RepoPath>, BTreeSet<RepoPath>) {
-    let vitest = package_folders(workspace, changed, Ecosystem::TypeScript);
-    let pytest = package_folders(workspace, changed, Ecosystem::Python);
-    tested.extend(
+    let vitest = package_folders(workspace, &changed.packages, Ecosystem::TypeScript);
+    let pytest = package_folders(workspace, &changed.packages, Ecosystem::Python);
+    let read_ts = runtime_dependant_folders(
+        workspace,
+        &changed.file_changed_packages,
+        Ecosystem::TypeScript,
+    );
+    let read_py =
+        runtime_dependant_folders(workspace, &changed.file_changed_packages, Ecosystem::Python);
+    changed.tested.extend(
         workspace
             .crates
             .iter()
@@ -545,7 +583,7 @@ fn select_packages(
                 krate
                     .reads
                     .iter()
-                    .any(|folder| vitest.contains(folder) || pytest.contains(folder))
+                    .any(|folder| read_ts.contains(folder) || read_py.contains(folder))
             })
             .map(|krate| krate.name.clone()),
     );
@@ -554,15 +592,14 @@ fn select_packages(
 
 pub(crate) fn select(workspace: &Workspace, paths: &[RepoPath], parts: &ChangedParts) -> Selection {
     let products = products(paths);
+    let mut changed = changed(workspace, paths, products);
+    let (vitest_packages, pytest_packages) = select_packages(workspace, &mut changed);
     let Changed {
         mut jobs,
         crates: changed_crates,
-        mut tested,
-        packages: changed_packages,
-    } = changed(workspace, paths, products);
-
-    let (vitest_packages, pytest_packages) =
-        select_packages(workspace, &changed_packages, &mut tested);
+        tested,
+        ..
+    } = changed;
 
     let members: Vec<&Crate> = workspace.crates.iter().collect();
     let built = with_dependants(

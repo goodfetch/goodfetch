@@ -60,7 +60,7 @@ function asGiven(
   );
 }
 
-describe("connect()'s environment map", () => {
+describe("connect()'s environment map", { tags: ["hermetic"] }, () => {
   test(
     "the Attached engine gets exactly the env map, or the process environment, and a bad GOODFETCH_ variable reaches none",
     {

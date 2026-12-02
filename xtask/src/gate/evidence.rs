@@ -204,6 +204,28 @@ pub(crate) struct Read {
 }
 
 impl RustInputs {
+    /// Repository paths read by `krate`'s library, binaries, benchmarks,
+    /// examples, and build scripts (from Cargo dep-info).
+    pub(crate) fn crate_inputs(&self, krate: &str) -> Option<&BTreeSet<String>> {
+        self.by_crate.get(krate)
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_crate_inputs(by_crate: BTreeMap<String, BTreeSet<String>>) -> Self {
+        Self {
+            by_crate,
+            by_tests: BTreeMap::new(),
+            test_targets: BTreeMap::new(),
+            seen: BTreeMap::new(),
+            target: PathBuf::new(),
+        }
+    }
+
+    /// Repository paths read solely by `krate`'s integration `test` targets.
+    pub(crate) fn test_inputs(&self, krate: &str) -> Option<&BTreeSet<String>> {
+        self.by_tests.get(krate)
+    }
+
     /// Each crate a changed path reaches through what its build read, and
     /// each crate with no dep-info, which reruns with its dependants.
     pub(crate) fn reached(
@@ -361,7 +383,7 @@ fn try_listed_since(
     let mut reached = BTreeMap::new();
     for runner in [Runner::Vitest, Runner::Playwright] {
         let output = listing::output(runner, &canonical, cargo, None, None, Some(origin))?;
-        for Listed { test, location } in listing::parse(runner, &canonical, &output)? {
+        for Listed { test, location, .. } in listing::parse(runner, &canonical, &output)? {
             let member = match &location {
                 Location::File(Some(file)) => {
                     members.owner(file).unwrap_or_else(|| UNOWNED.to_owned())

@@ -17,7 +17,7 @@ const config: ViteUserConfig = defineConfig({
     root: import.meta.dirname,
     include: ["smoke.test.ts"],
     retry: 0,
-    tags: clientCaseTags(readClientCases(caseList)),
+    tags: [...clientCaseTags(readClientCases(caseList)), { name: "hermetic" }],
     strictTags: true,
     reporters: ["default", new CaseLogReporter({ out, caseList })],
   },

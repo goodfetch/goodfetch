@@ -161,6 +161,7 @@ test(
   "J-005@sdk-typescript",
   {
     tags: [
+      "hermetic",
       "J-005",
       "sdk-typescript",
       "story:3-23",

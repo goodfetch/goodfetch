@@ -33,7 +33,7 @@ async function untilRead(home: string, method: string, count: number): Promise<v
   );
 }
 
-describe("A call the program cancels on the Scripted engine", () => {
+describe("A call the program cancels on the Scripted engine", { tags: ["hermetic"] }, () => {
   test(
     "sends $/cancel naming it, rejects with the signal's reason, and the first of signal and timeout wins",
     { tags: ["client_case/cancellation-reaches-the-engine", "attached", "story:11-47"] },

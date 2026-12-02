@@ -28,7 +28,7 @@ const CHECK_FAIL_RECOVER =
 
 test(
   "J-060@adapter-ai-sdk",
-  { tags: ["J-060", "adapter-ai-sdk"] },
+  { tags: ["browser", "J-060", "adapter-ai-sdk"] },
   journey(
     async (run) => {
       const provingGround = run.provingGround;

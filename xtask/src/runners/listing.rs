@@ -28,10 +28,17 @@ pub(crate) fn tests(
         .collect())
 }
 
+/// Shared Node script that lists Vitest tests with project and tag metadata
+/// via Vitest's programmatic `collect()` API (ADR 0063; spec `#4339` / N6).
+pub(crate) const VITEST_LISTING_SCRIPT: &str = include_str!("../journeys/vitest-listing.mjs");
+
 /// One listed test and where it is defined.
 pub(crate) struct Listed {
     pub(crate) test: TestId,
     pub(crate) location: Location,
+    /// Declarative tags carried by the test (populated for Vitest; empty for
+    /// runners whose listings carry no tag list).
+    pub(crate) tags: Vec<String>,
 }
 
 /// Where a listed test is defined.
@@ -61,44 +68,142 @@ pub(crate) fn output(
     target_directory: Option<&Path>,
     changed_since: Option<&str>,
 ) -> Result<Vec<u8>> {
-    let output = match runner {
+    output_with_nextest_profile(
+        runner,
+        root,
+        cargo,
+        cargo_profile,
+        None,
+        target_directory,
+        changed_since,
+    )
+}
+
+/// Options controlling how a runner lists workspace tests.
+#[derive(Default)]
+pub(crate) struct ListingOptions<'a> {
+    pub(crate) cargo_profile: Option<&'a str>,
+    pub(crate) nextest_profile: Option<&'a str>,
+    pub(crate) target_directory: Option<&'a Path>,
+    pub(crate) changed_since: Option<&'a str>,
+    pub(crate) test_suite: Option<&'a str>,
+    pub(crate) quick: bool,
+    pub(crate) extra_args: &'a [String],
+    pub(crate) extra_env: &'a [(&'a str, &'a str)],
+}
+
+/// Like [`output`], additionally passing `--profile <nextest_profile>` to
+/// `cargo nextest list` so `.config/nextest.toml` suite filters apply.
+pub(crate) fn output_with_nextest_profile(
+    runner: Runner,
+    root: &Path,
+    cargo: &OsStr,
+    cargo_profile: Option<&str>,
+    nextest_profile: Option<&str>,
+    target_directory: Option<&Path>,
+    changed_since: Option<&str>,
+) -> Result<Vec<u8>> {
+    output_with_options(
+        runner,
+        root,
+        cargo,
+        &ListingOptions {
+            cargo_profile,
+            nextest_profile,
+            target_directory,
+            changed_since,
+            ..ListingOptions::default()
+        },
+    )
+}
+
+/// Lists the workspace's tests for `runner` using [`ListingOptions`].
+pub(crate) fn output_with_options(
+    runner: Runner,
+    root: &Path,
+    cargo: &OsStr,
+    options: &ListingOptions<'_>,
+) -> Result<Vec<u8>> {
+    let (mut command, description, allowed) = build_command(runner, root, cargo, options)?;
+    Ok(run(&mut command, description, allowed)?.stdout)
+}
+
+/// Builds the listing [`Command`] for `runner` along with its human label and
+/// accepted exit codes.
+pub(crate) fn build_command(
+    runner: Runner,
+    root: &Path,
+    cargo: &OsStr,
+    options: &ListingOptions<'_>,
+) -> Result<(Command, &'static str, &'static [i32])> {
+    match runner {
         Runner::Nextest => {
             let mut command = crate::child_cargo::command(cargo);
             command.args(["nextest", "list", "--workspace", "--message-format", "json"]);
-            if let Some(profile) = cargo_profile {
+            if let Some(profile) = options.nextest_profile {
+                command.args(["--profile", profile]);
+            }
+            if let Some(profile) = options.cargo_profile {
                 command.args(["--cargo-profile", profile]);
             }
-            if let Some(folder) = target_directory {
+            if let Some(folder) = options.target_directory {
                 command.env("CARGO_TARGET_DIR", folder);
             }
-            run(command.current_dir(root), "cargo nextest list", &[0])?
+            command.args(options.extra_args);
+            command.current_dir(root);
+            Ok((command, "cargo nextest list", &[0]))
         }
         Runner::Vitest => {
-            let program = installed(root, "node_modules/.bin/vitest", "pnpm install")?;
-            let mut command = Command::new(program);
-            // Collected by loading each file, as a run collects it: read
-            // statically, a `test.for` or `test.each` test is one test under
-            // its unformatted title (`reads %s`), not one per case under the
-            // name it runs as.
-            command.args(["list", "--json", "--staticParse=false"]);
-            if let Some(commit) = changed_since {
+            let _installed = installed(root, "node_modules/.bin/vitest", "pnpm install")?;
+            let mut command = Command::new("node");
+            // Collected programmatically via Vitest's `collect()` API so both
+            // `test.for`/`test.each` expansions and declarative tags/projects
+            // are preserved (ADR 0063; spec #4339 / N6).
+            command.args(["--input-type=module", "--eval", VITEST_LISTING_SCRIPT, "-"]);
+            if options.quick {
+                command.args(["--project", "unit"]);
+            }
+            if let Some(commit) = options.changed_since {
                 command.arg(format!("--changed={commit}"));
             }
-            run(command.current_dir(root), "vitest list", &[0])?
+            if let Some(suite) = options.test_suite {
+                command.env("GOODFETCH_TEST_SUITE", suite);
+            }
+            command.args(options.extra_args);
+            command.current_dir(root);
+            Ok((command, "vitest list", &[0]))
         }
         Runner::Playwright => {
             let program = installed(root, "node_modules/.bin/playwright", "pnpm install")?;
             let mut command = Command::new(program);
             // No test is no failure: a workspace may hold none yet.
             command.args(["test", "--list", "--reporter=json", "--pass-with-no-tests"]);
-            if let Some(commit) = changed_since {
+            if let Some(commit) = options.changed_since {
                 command.arg(format!("--only-changed={commit}"));
             }
-            run(command.current_dir(root), "playwright test --list", &[0])?
+            if let Some(suite) = options.test_suite {
+                command.env("GOODFETCH_TEST_SUITE", suite);
+            }
+            command.args(options.extra_args);
+            command.envs(options.extra_env.iter().copied());
+            command.current_dir(root);
+            Ok((command, "playwright test --list", &[0]))
         }
-        Runner::Pytest => run(&mut pytest_collection(root)?, PYTEST_COLLECTION, &[0, 5])?,
-    };
-    Ok(output.stdout)
+        Runner::Pytest => {
+            let mut command = pytest_collection(root)?;
+            if options.quick {
+                command.args([
+                    "--ignore-glob=*/tests/integration/*",
+                    "--ignore-glob=*/tests/journeys/*",
+                ]);
+            }
+            if let Some(suite) = options.test_suite {
+                command.env("GOODFETCH_TEST_SUITE", suite);
+            }
+            command.args(options.extra_args);
+            Ok((command, PYTEST_COLLECTION, &[0, 5]))
+        }
+    }
 }
 
 /// What [`pytest_collection`] runs, as an error names it. It exits with 5
@@ -127,8 +232,21 @@ pub(crate) fn pytest_collection(root: &Path) -> Result<Command> {
 /// The tests in `output`, what `runner` printed listing the workspace at `root`.
 pub(crate) fn parse(runner: Runner, root: &Path, output: &[u8]) -> Result<Vec<Listed>> {
     match runner {
-        Runner::Nextest => nextest(output),
-        Runner::Vitest => vitest(root, output),
+        Runner::Nextest => nextest(output, false),
+        Runner::Vitest => vitest(root, output, false),
+        Runner::Playwright => playwright(root, output),
+        Runner::Pytest => pytest(output),
+    }
+}
+
+/// Like [`parse`], but keeps only executable test cases: for nextest, tests
+/// that are not ignored and whose `filter-match.status` (when present) is
+/// `"matches"`; for Vitest, tests whose `mode` is not `"skip"` or `"todo"`
+/// (such as cases excluded by `--tags-filter`).
+pub(crate) fn parse_executable(runner: Runner, root: &Path, output: &[u8]) -> Result<Vec<Listed>> {
+    match runner {
+        Runner::Nextest => nextest(output, true),
+        Runner::Vitest => vitest(root, output, true),
         Runner::Playwright => playwright(root, output),
         Runner::Pytest => pytest(output),
     }
@@ -147,10 +265,24 @@ struct NextestSuite {
     package_name: String,
     kind: String,
     binary_name: String,
-    testcases: BTreeMap<String, serde_json::Value>,
+    testcases: BTreeMap<String, NextestCase>,
 }
 
-fn nextest(output: &[u8]) -> Result<Vec<Listed>> {
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+struct NextestCase {
+    #[serde(default)]
+    ignored: bool,
+    #[serde(default)]
+    filter_match: Option<NextestFilterMatch>,
+}
+
+#[derive(Deserialize)]
+struct NextestFilterMatch {
+    status: String,
+}
+
+fn nextest(output: &[u8], executable_only: bool) -> Result<Vec<Listed>> {
     let listing: NextestListing =
         serde_json::from_slice(output).context("reading cargo nextest list's output")?;
     Ok(listing
@@ -163,14 +295,25 @@ fn nextest(output: &[u8]) -> Result<Vec<Listed>> {
                 binary_name,
                 testcases,
             } = suite;
-            testcases.into_keys().map(move |name| Listed {
-                test: TestId(format!("{binary} {name}")),
-                location: Location::Target {
-                    package: package_name.clone(),
-                    kind: kind.clone(),
-                    name: binary_name.clone(),
-                },
-            })
+            testcases
+                .into_iter()
+                .filter(move |(_, case)| {
+                    !executable_only
+                        || (!case.ignored
+                            && case
+                                .filter_match
+                                .as_ref()
+                                .is_none_or(|m| m.status == "matches"))
+                })
+                .map(move |(name, _)| Listed {
+                    test: TestId(format!("{binary} {name}")),
+                    location: Location::Target {
+                        package: package_name.clone(),
+                        kind: kind.clone(),
+                        name: binary_name.clone(),
+                    },
+                    tags: Vec::new(),
+                })
         })
         .collect())
 }
@@ -179,17 +322,29 @@ fn nextest(output: &[u8]) -> Result<Vec<Listed>> {
 struct VitestTest {
     name: String,
     file: PathBuf,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    mode: Option<String>,
 }
 
-fn vitest(root: &Path, output: &[u8]) -> Result<Vec<Listed>> {
+fn vitest(root: &Path, output: &[u8], executable_only: bool) -> Result<Vec<Listed>> {
     let tests: Vec<VitestTest> =
         serde_json::from_slice(output).context("reading vitest list's output")?;
     let root = canonical(root)?;
     Ok(tests
         .into_iter()
+        .filter(|test| {
+            !executable_only
+                || test
+                    .mode
+                    .as_deref()
+                    .is_none_or(|m| !matches!(m, "skip" | "todo"))
+        })
         .map(|test| Listed {
             test: TestId(test.name),
             location: Location::File(relative(&root, &test.file)),
+            tags: test.tags,
         })
         .collect())
 }
@@ -246,6 +401,7 @@ fn collect_playwright(
         tests.push(Listed {
             test: TestId(format!("{title} › {}", spec.title)),
             location: Location::File(file.cloned()),
+            tags: Vec::new(),
         });
     }
     for child in &suite.suites {
@@ -263,6 +419,7 @@ fn pytest(output: &[u8]) -> Result<Vec<Listed>> {
             Listed {
                 test: TestId(id.to_owned()),
                 location: Location::File(id.split_once("::").map(|(file, _)| file.to_owned())),
+                tags: Vec::new(),
             }
         })
         .collect())
@@ -370,5 +527,66 @@ mod tests {
             error.to_string().replace("\r\n", "\n"),
             "the listing failed: unknown tag\n"
         );
+    }
+
+    #[test]
+    fn build_command_sets_test_suite_env_and_quick_filters() {
+        let root = tempfile::tempdir().unwrap();
+        for rel in [
+            "node_modules/.bin/vitest",
+            "node_modules/.bin/playwright",
+            ".venv/bin/pytest",
+        ] {
+            let path = root.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "").unwrap();
+        }
+        let extra = vec!["--extra-arg".to_owned()];
+        let opts = ListingOptions {
+            test_suite: Some("quick"),
+            quick: true,
+            extra_args: &extra,
+            ..ListingOptions::default()
+        };
+
+        for runner in [Runner::Vitest, Runner::Playwright, Runner::Pytest] {
+            let (cmd, _, _) =
+                build_command(runner, root.path(), OsStr::new("cargo"), &opts).unwrap();
+            let env_suite = cmd
+                .get_envs()
+                .find(|(k, _)| *k == OsStr::new("GOODFETCH_TEST_SUITE"))
+                .and_then(|(_, v)| v)
+                .and_then(OsStr::to_str);
+            assert_eq!(
+                env_suite,
+                Some("quick"),
+                "GOODFETCH_TEST_SUITE must be set for {runner:?}"
+            );
+            let args: Vec<&str> = cmd.get_args().filter_map(OsStr::to_str).collect();
+            assert!(
+                args.contains(&"--extra-arg"),
+                "extra_args must be forwarded for {runner:?}: {args:?}"
+            );
+            match runner {
+                Runner::Vitest => {
+                    assert!(
+                        args.windows(2).any(|w| w == ["--project", "unit"]),
+                        "{args:?}"
+                    );
+                }
+                Runner::Pytest => {
+                    assert!(
+                        args.contains(&"--ignore-glob=*/tests/integration/*"),
+                        "{args:?}"
+                    );
+                    assert!(
+                        args.contains(&"--ignore-glob=*/tests/journeys/*"),
+                        "{args:?}"
+                    );
+                }
+                Runner::Playwright => {}
+                Runner::Nextest => unreachable!(),
+            }
+        }
     }
 }

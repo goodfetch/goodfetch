@@ -185,7 +185,7 @@ async function playIdentities(
   );
 }
 
-describe("identities", () => {
+describe("identities", { tags: ["hermetic"] }, () => {
   test(
     "identities-save-manage-and-pause (attached)",
     { tags: ["client_case/identities-save-manage-and-pause", "attached", ...COVERS_TAGS] },

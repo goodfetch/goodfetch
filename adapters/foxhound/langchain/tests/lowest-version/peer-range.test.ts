@@ -51,105 +51,109 @@ class ScriptedLowestChatModel extends FakeStreamingChatModel {
   }
 }
 
-describe("@goodfetch/foxhound-langchain lowest peer (@langchain/core@1.1.8)", () => {
-  it(
-    "drives a bound-tools loop on pinned lowest peer @langchain/core@1.1.8",
-    { tags: ["adapter:langchain", "story:11-1137"] },
-    async () => {
-      expect(readPkgVersion(localRequire.resolve("@langchain/core/package.json"))).toBe("1.1.8");
+describe(
+  "@goodfetch/foxhound-langchain lowest peer (@langchain/core@1.1.8)",
+  { tags: ["hermetic"] },
+  () => {
+    it(
+      "drives a bound-tools loop on pinned lowest peer @langchain/core@1.1.8",
+      { tags: ["adapter:langchain", "story:11-1137"] },
+      async () => {
+        expect(readPkgVersion(localRequire.resolve("@langchain/core/package.json"))).toBe("1.1.8");
 
-      const calls: { operation: string; form: string | undefined }[] = [];
-      const tools = foxhoundTools({
-        call: async (
-          operation: string,
-          _params?: RawParams,
-          options?: { readonly form?: string | undefined },
-        ): Promise<JSONValue> => {
-          calls.push({ operation, form: options?.form });
-          if (operation === "run.report") {
-            throw new GoodfetchError("Unknown run id", {
-              code: "run_not_found",
-              group: "program",
-              retryable: false,
-              operation,
-              fix: "Start a crawl first.",
+        const calls: { operation: string; form: string | undefined }[] = [];
+        const tools = foxhoundTools({
+          call: async (
+            operation: string,
+            _params?: RawParams,
+            options?: { readonly form?: string | undefined },
+          ): Promise<JSONValue> => {
+            calls.push({ operation, form: options?.form });
+            if (operation === "run.report") {
+              throw new GoodfetchError("Unknown run id", {
+                code: "run_not_found",
+                group: "program",
+                retryable: false,
+                operation,
+                fix: "Start a crawl first.",
+              });
+            }
+            return { run_id: "fh-lowest" };
+          },
+        });
+        expect(tools.map((t) => t.name)).toEqual(foxhoundMcpTools("crawl").map((s) => s.name));
+        const byName = new Map(tools.map((t) => [t.name, t]));
+
+        let step = 0;
+        const model = new ScriptedLowestChatModel(() => {
+          step += 1;
+          if (step === 1) {
+            return new AIMessage({
+              content: "",
+              tool_calls: [
+                {
+                  id: "lc1",
+                  name: "crawl_start",
+                  args: { seeds: [{ url: "https://shop.test/", label: "page" }] },
+                  type: "tool_call",
+                },
+              ],
             });
           }
-          return { run_id: "fh-lowest" };
-        },
-      });
-      expect(tools.map((t) => t.name)).toEqual(foxhoundMcpTools("crawl").map((s) => s.name));
-      const byName = new Map(tools.map((t) => [t.name, t]));
-
-      let step = 0;
-      const model = new ScriptedLowestChatModel(() => {
-        step += 1;
-        if (step === 1) {
-          return new AIMessage({
-            content: "",
-            tool_calls: [
-              {
-                id: "lc1",
-                name: "crawl_start",
-                args: { seeds: [{ url: "https://shop.test/", label: "page" }] },
-                type: "tool_call",
-              },
-            ],
-          });
-        }
-        if (step === 2) {
-          return new AIMessage({
-            content: "",
-            tool_calls: [
-              { id: "lc2", name: "run_report", args: { run_id: "missing" }, type: "tool_call" },
-            ],
-          });
-        }
-        return new AIMessage({ content: "lowest-foxhound-langchain-done" });
-      });
-
-      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `foxhoundTools` is typed against highest peer `@langchain/core@1.5.1`, while `model` comes from lowest peer `@langchain/core@1.1.8`.
-      const bound = model.bindTools(tools as unknown as Parameters<typeof model.bindTools>[0]);
-      const history: BaseMessage[] = [new HumanMessage("Start a crawl and handle an error.")];
-      const toolOutputs: unknown[] = [];
-
-      let finalMessage: AIMessage | undefined;
-      for (let turn = 0; turn < 5; turn += 1) {
-        const reply = await bound.invoke(history);
-        history.push(reply);
-        const requested = reply.tool_calls ?? [];
-        if (requested.length === 0) {
-          finalMessage = reply;
-          break;
-        }
-        for (const call of requested) {
-          const target = byName.get(call.name);
-          if (target === undefined) {
-            throw new Error(`unknown tool ${call.name}`);
+          if (step === 2) {
+            return new AIMessage({
+              content: "",
+              tool_calls: [
+                { id: "lc2", name: "run_report", args: { run_id: "missing" }, type: "tool_call" },
+              ],
+            });
           }
-          const raw = await target.invoke(call.args);
-          const content = typeof raw === "string" ? raw : JSON.stringify(raw);
-          toolOutputs.push(JSON.parse(content));
-          history.push(
-            new ToolMessage({
-              content,
-              tool_call_id: call.id ?? call.name,
-              name: call.name,
-            }),
-          );
-        }
-      }
+          return new AIMessage({ content: "lowest-foxhound-langchain-done" });
+        });
 
-      expect(finalMessage?.content).toBe("lowest-foxhound-langchain-done");
-      expect(calls).toEqual([
-        { operation: "crawl.start", form: "tool" },
-        { operation: "run.report", form: "tool" },
-      ]);
-      expect(toolOutputs[0]).toEqual({ ok: true, result: { run_id: "fh-lowest" } });
-      expect(toolOutputs[1]).toMatchObject({
-        ok: false,
-        error: { code: "run_not_found", group: "program", retryable: false },
-      });
-    },
-  );
-});
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `foxhoundTools` is typed against highest peer `@langchain/core@1.5.1`, while `model` comes from lowest peer `@langchain/core@1.1.8`.
+        const bound = model.bindTools(tools as unknown as Parameters<typeof model.bindTools>[0]);
+        const history: BaseMessage[] = [new HumanMessage("Start a crawl and handle an error.")];
+        const toolOutputs: unknown[] = [];
+
+        let finalMessage: AIMessage | undefined;
+        for (let turn = 0; turn < 5; turn += 1) {
+          const reply = await bound.invoke(history);
+          history.push(reply);
+          const requested = reply.tool_calls ?? [];
+          if (requested.length === 0) {
+            finalMessage = reply;
+            break;
+          }
+          for (const call of requested) {
+            const target = byName.get(call.name);
+            if (target === undefined) {
+              throw new Error(`unknown tool ${call.name}`);
+            }
+            const raw = await target.invoke(call.args);
+            const content = typeof raw === "string" ? raw : JSON.stringify(raw);
+            toolOutputs.push(JSON.parse(content));
+            history.push(
+              new ToolMessage({
+                content,
+                tool_call_id: call.id ?? call.name,
+                name: call.name,
+              }),
+            );
+          }
+        }
+
+        expect(finalMessage?.content).toBe("lowest-foxhound-langchain-done");
+        expect(calls).toEqual([
+          { operation: "crawl.start", form: "tool" },
+          { operation: "run.report", form: "tool" },
+        ]);
+        expect(toolOutputs[0]).toEqual({ ok: true, result: { run_id: "fh-lowest" } });
+        expect(toolOutputs[1]).toMatchObject({
+          ok: false,
+          error: { code: "run_not_found", group: "program", retryable: false },
+        });
+      },
+    );
+  },
+);

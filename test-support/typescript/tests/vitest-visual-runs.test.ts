@@ -44,7 +44,7 @@ interface Page {
 // blinking caret and a running animation catch them: `first` puts the caret
 // before the text and the animation at its start, `second` the caret after
 // the text and the animation halfway.
-function testFile({ moment, pixel }: Page): string {
+function visualTestSource({ moment, pixel }: Page): string {
   const second = moment === "second";
   const dot =
     pixel === "changed"
@@ -100,7 +100,7 @@ async function visualRun(
   page: Page,
   update = false,
 ): Promise<number | null> {
-  writeFileSync(join(folder, "page.visual.test.ts"), testFile(page));
+  writeFileSync(join(folder, "page.visual.test.ts"), visualTestSource(page));
   // Outside CI, where Vitest itself would write a missing reference, and
   // unmeasured: under `just coverage` the copied config would measure the
   // nested run too.
@@ -117,7 +117,7 @@ async function visualRun(
   return (await run.exit).code;
 }
 
-describe("Vitest's visual project", () => {
+describe("Vitest's visual project", { tags: ["browser"] }, () => {
   test("screenshots a page with a blinking caret and an animation identically twice", async ({
     processes,
   }) => {

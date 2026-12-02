@@ -92,22 +92,21 @@ common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || pr
 # 1. Fail closed on < 65 GB free disk (GOODFETCH_GATE_MIN_FREE_GB).
 gate_check_free_disk "$target_dir" "The T3 target/"
 
-# 2. Configure mode-specific resource budget and enter cgroup v2 BEFORE
+# 2. Configure mode-specific resource budget through the unified portable
+# budget contract (`xtask gate host-check --profile t3-<mode>`, with shell
+# bootstrap parity before `xtask` is built) and enter cgroup v2 BEFORE
 # acquiring the quiet-share lock, so `exec systemd-run` never replaces the
 # shell after installing the lock's EXIT trap (preventing leaked `.holder`).
-if [[ $mode == disjoint-cores ]]; then
-  export GOODFETCH_GATE_CORES=${GOODFETCH_T3_CORES:-16}
-  export GOODFETCH_GATE_MEMORY_HIGH_GB=${GOODFETCH_T3_MEMORY_HIGH_GB:-64}
-  gate_compute_budget
-  if ! $dry_run; then
-    reexec_args=(--mode "$mode" --records "$records" --target-dir "$target_dir")
-    gate_maybe_enter_cgroup "$0" "${reexec_args[@]}"
-  fi
-else
-  gate_detect_host_capacity
-  export GOODFETCH_GATE_CORES=${GOODFETCH_T3_CORES:-$gate_total_cpus}
-  export GOODFETCH_GATE_MEMORY_HIGH_GB=${GOODFETCH_T3_MEMORY_HIGH_GB:-$gate_total_mem_gb}
-  gate_compute_budget
+if [[ -n ${GOODFETCH_T3_CORES:-} ]]; then
+  export GOODFETCH_GATE_CORES="$GOODFETCH_T3_CORES"
+fi
+if [[ -n ${GOODFETCH_T3_MEMORY_HIGH_GB:-} ]]; then
+  export GOODFETCH_GATE_MEMORY_HIGH_GB="$GOODFETCH_T3_MEMORY_HIGH_GB"
+fi
+gate_compute_budget "t3-$mode"
+if [[ $mode == disjoint-cores ]] && ! $dry_run; then
+  reexec_args=(--mode "$mode" --records "$records" --target-dir "$target_dir")
+  gate_maybe_enter_cgroup "$0" "${reexec_args[@]}"
 fi
 
 # 3. Fail closed if another benchmark or gate holds the shared `quiet share` lock.

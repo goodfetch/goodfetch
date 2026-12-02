@@ -4,19 +4,31 @@
 // that fails, on a broken link or a page without its `.md` twin, fails this
 // setup, and the site's tests do not run.
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { test as setup } from "@playwright/test";
 
 setup("build the docs site", () => {
   setup.setTimeout(300_000);
   const root = `${import.meta.dirname}/../..`;
+  if (!existsSync(join(root, "target/docs-samples/manifest.json"))) {
+    execFileSync("cargo", ["run", "--quiet", "--bin", "xtask", "--", "docs-samples", "extract"], {
+      cwd: root,
+      stdio: "inherit",
+    });
+  }
   execFileSync("pnpm", ["--filter", "@goodfetch/website", "run", "build"], {
     cwd: root,
     stdio: "inherit",
   });
-  execFileSync("cargo", ["run", "--quiet", "--bin", "xtask", "--", "docs-samples", "extract"], {
-    cwd: root,
-    stdio: "inherit",
-  });
+  // Inside a split non-Rust gate DAG (`S4`, spec #4312 / #4333), Vitest and
+  // pytest may run concurrently with Playwright while reading/writing
+  // `target/docs-samples/`, and the dedicated `docs-samples-check` DAG node
+  // runs after all runners finish; skip inline checks here so sibling runners
+  // never race on `target/docs-samples/`.
+  if (process.env["GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK"] === "1") {
+    return;
+  }
   execFileSync(
     "cargo",
     [

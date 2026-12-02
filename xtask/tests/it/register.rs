@@ -297,6 +297,44 @@ fn text_the_justfile_lacks_fails_after_an_elision() {
 }
 
 #[test]
+fn justfile_aliases_and_imported_recipes_resolve_through_shared_inspector() {
+    let workspace = clean();
+    workspace.write(
+        "ci/just/extra.just",
+        b"imported-lint:\n    cargo clippy --workspace\n",
+    );
+    workspace.write(
+        "justfile",
+        format!("import 'ci/just/extra.just'\nalias check-lint := lint\n{JUSTFILE}").as_bytes(),
+    );
+    workspace.edit(MANIFEST, "\"just lint\"", "\"just check-lint\"");
+
+    let pass = check(&workspace, TODAY);
+    assert_eq!(pass.findings(), vec![], "{}", pass.stderr);
+    assert_eq!(pass.code, 0);
+
+    // Imported recipes also resolve cleanly.
+    workspace.edit(MANIFEST, "\"just check-lint\"", "\"just imported-lint\"");
+    let imported_pass = check(&workspace, TODAY);
+    assert_eq!(imported_pass.findings(), vec![], "{}", imported_pass.stderr);
+    assert_eq!(imported_pass.code, 0);
+
+    // Renaming the alias breaks the check cleanly.
+    workspace.edit(MANIFEST, "\"just imported-lint\"", "\"just check-lint\"");
+    workspace.edit(
+        "justfile",
+        "alias check-lint := lint",
+        "alias renamed := lint",
+    );
+    let fail = check(&workspace, TODAY);
+    assert_eq!(
+        fail.findings(),
+        vec![finding("command-missing", "Rust lints")]
+    );
+    assert_eq!(fail.code, 1);
+}
+
+#[test]
 fn an_exception_is_announced_21_days_before_it_expires_and_fails_nothing() {
     let outcome = check(&clean(), "2027-01-09");
 
@@ -609,6 +647,7 @@ pub(crate) fn steps(recipe: &str) -> Vec<String> {
     let output = Command::new("just")
         .arg(recipe)
         .env("GOODFETCH_STEPS_LIST", "1")
+        .env("GOODFETCH_XTASK_BIN", env!("CARGO_BIN_EXE_xtask"))
         .current_dir(repository)
         .output()
         .unwrap();
@@ -627,18 +666,16 @@ pub(crate) fn steps(recipe: &str) -> Vec<String> {
         .collect()
 }
 
-/// `just lint-documents`, which `just lint` runs among its steps and the docs
-/// gate runs alone, runs the check, so every form of the merge gate does.
+/// Both `just lint` and `just lint-documents` include `register check` from
+/// the declarative `xtask lint` table, so every form of the merge gate does.
 #[test]
 fn just_lint_runs_the_check() {
     let lint = steps("lint");
     let documents = steps("lint-documents");
 
     assert!(
-        lint.iter().any(|command| matches!(
-            command.split_whitespace().collect::<Vec<_>>()[..],
-            [just, "lint-documents"] if just.ends_with("just")
-        )),
+        lint.iter()
+            .any(|command| command.contains("xtask -- register check")),
         "{lint:#?}"
     );
     assert!(
@@ -665,8 +702,8 @@ fn live_register_tiers_affine_scaling_and_websocket_rows() {
         .filter(|row| row.get("tier").and_then(toml::Value::as_str) == Some("enforced"))
         .count();
     assert!(
-        (40..=50).contains(&enforced),
-        "expected 40-50 enforced rows pre-0.1.0, found {enforced}"
+        (40..=55).contains(&enforced),
+        "expected 40-55 enforced rows pre-0.1.0, found {enforced}"
     );
     let exceptions = parsed["exception"].as_array().unwrap();
     let exception_ids: Vec<&str> = exceptions

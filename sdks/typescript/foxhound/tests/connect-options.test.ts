@@ -26,7 +26,7 @@ const emptyPage: FetchBackendHandler = (request) =>
 /** A Sink that keeps nothing. */
 const discard: SinkHandler = () => Promise.resolve();
 
-describe("Foxhound.connect()'s options on an Attached engine", () => {
+describe("Foxhound.connect()'s options on an Attached engine", { tags: ["hermetic"] }, () => {
   test.override("product", "foxhound");
 
   test(

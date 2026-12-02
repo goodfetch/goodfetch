@@ -83,110 +83,114 @@ const ACTIVEPIECES_RPC_CODE = [
 
 const UNPULLED_IMAGE = `docker.io/n8nio/n8n@sha256:${"0".repeat(64)}`;
 
-describe.skipIf(process.platform !== "linux")("n8n and Activepieces integration harnesses", () => {
-  test.override({ withDaemon: true, withHttpListener: true });
+describe.skipIf(process.platform !== "linux")(
+  "n8n and Activepieces integration harnesses",
+  { tags: ["container"] },
+  () => {
+    test.override({ withDaemon: true, withHttpListener: true });
 
-  test("runN8nWorkflow refuses an unpulled image with container_image_missing", async () => {
-    await expect(
-      runN8nWorkflow({
-        workflowId: "goodfetch-unpulled",
-        workflow: n8nDaemonStatusWorkflow("goodfetch-unpulled", "http://127.0.0.1:1", "t"),
-        image: UNPULLED_IMAGE,
-      }),
-    ).rejects.toMatchObject({ code: "container_image_missing" });
-  });
-
-  test("startActivepieces refuses an unpulled image with container_image_missing", async () => {
-    await expect(startActivepieces({ image: UNPULLED_IMAGE })).rejects.toMatchObject({
-      code: "container_image_missing",
-    });
-  });
-
-  test("fixture n8n workflow reaches the Daemon HTTP listener with its Bearer token", async ({
-    daemon,
-  }) => {
-    const daemonHttp = daemon.http;
-    const httpToken = daemon.http_token;
-    expect(daemonHttp).toBeDefined();
-    expect(httpToken).toBeDefined();
-    if (daemonHttp === undefined || httpToken === undefined) {
-      return;
-    }
-
-    const result = await runN8nWorkflow({
-      workflowId: "goodfetch-n8n-ok",
-      daemonHttp,
-      workflow: n8nDaemonStatusWorkflow("goodfetch-n8n-ok", daemonHttp, httpToken),
+    test("runN8nWorkflow refuses an unpulled image with container_image_missing", async () => {
+      await expect(
+        runN8nWorkflow({
+          workflowId: "goodfetch-unpulled",
+          workflow: n8nDaemonStatusWorkflow("goodfetch-unpulled", "http://127.0.0.1:1", "t"),
+          image: UNPULLED_IMAGE,
+        }),
+      ).rejects.toMatchObject({ code: "container_image_missing" });
     });
 
-    expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain('"product": "collie"');
-  }, 180_000);
-
-  test("fixture n8n workflow fails with 401 when given a wrong Bearer token", async ({
-    daemon,
-  }) => {
-    const daemonHttp = daemon.http;
-    expect(daemonHttp).toBeDefined();
-    if (daemonHttp === undefined) {
-      return;
-    }
-
-    const result = await runN8nWorkflow({
-      workflowId: "goodfetch-n8n-bad",
-      daemonHttp,
-      workflow: n8nDaemonStatusWorkflow("goodfetch-n8n-bad", daemonHttp, "wrong-token"),
+    test("startActivepieces refuses an unpulled image with container_image_missing", async () => {
+      await expect(startActivepieces({ image: UNPULLED_IMAGE })).rejects.toMatchObject({
+        code: "container_image_missing",
+      });
     });
 
-    expect(result.exitCode).not.toBe(0);
-    expect(`${result.stdout}\n${result.stderr}`).toContain("401");
-  }, 180_000);
+    test("fixture n8n workflow reaches the Daemon HTTP listener with its Bearer token", async ({
+      daemon,
+    }) => {
+      const daemonHttp = daemon.http;
+      const httpToken = daemon.http_token;
+      expect(daemonHttp).toBeDefined();
+      expect(httpToken).toBeDefined();
+      if (daemonHttp === undefined || httpToken === undefined) {
+        return;
+      }
 
-  test("fixture Activepieces workflow reaches the Daemon HTTP listener with its Bearer token", async ({
-    daemon,
-  }) => {
-    const daemonHttp = daemon.http;
-    const httpToken = daemon.http_token;
-    expect(daemonHttp).toBeDefined();
-    expect(httpToken).toBeDefined();
-    if (daemonHttp === undefined || httpToken === undefined) {
-      return;
-    }
-
-    const ap = await startActivepieces({ daemonHttp });
-    try {
-      const result = await ap.runCodeStep({
-        code: ACTIVEPIECES_RPC_CODE,
-        input: { url: daemonHttp, token: httpToken },
+      const result = await runN8nWorkflow({
+        workflowId: "goodfetch-n8n-ok",
+        daemonHttp,
+        workflow: n8nDaemonStatusWorkflow("goodfetch-n8n-ok", daemonHttp, httpToken),
       });
 
-      expect(result.status).toBe("SUCCEEDED");
-      expect(result.output).toMatchObject({ status: 200, product: "collie" });
-    } finally {
-      await ap.stop();
-    }
-  }, 180_000);
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).toContain('"product": "collie"');
+    }, 180_000);
 
-  test("fixture Activepieces workflow receives 401 when the Bearer token is missing", async ({
-    daemon,
-  }) => {
-    const daemonHttp = daemon.http;
-    expect(daemonHttp).toBeDefined();
-    if (daemonHttp === undefined) {
-      return;
-    }
+    test("fixture n8n workflow fails with 401 when given a wrong Bearer token", async ({
+      daemon,
+    }) => {
+      const daemonHttp = daemon.http;
+      expect(daemonHttp).toBeDefined();
+      if (daemonHttp === undefined) {
+        return;
+      }
 
-    const ap = await startActivepieces({ daemonHttp });
-    try {
-      const result = await ap.runCodeStep({
-        code: ACTIVEPIECES_RPC_CODE,
-        input: { url: daemonHttp, token: "" },
+      const result = await runN8nWorkflow({
+        workflowId: "goodfetch-n8n-bad",
+        daemonHttp,
+        workflow: n8nDaemonStatusWorkflow("goodfetch-n8n-bad", daemonHttp, "wrong-token"),
       });
 
-      expect(result.status).toBe("SUCCEEDED");
-      expect(result.output).toMatchObject({ status: 401, product: null });
-    } finally {
-      await ap.stop();
-    }
-  }, 180_000);
-});
+      expect(result.exitCode).not.toBe(0);
+      expect(`${result.stdout}\n${result.stderr}`).toContain("401");
+    }, 180_000);
+
+    test("fixture Activepieces workflow reaches the Daemon HTTP listener with its Bearer token", async ({
+      daemon,
+    }) => {
+      const daemonHttp = daemon.http;
+      const httpToken = daemon.http_token;
+      expect(daemonHttp).toBeDefined();
+      expect(httpToken).toBeDefined();
+      if (daemonHttp === undefined || httpToken === undefined) {
+        return;
+      }
+
+      const ap = await startActivepieces({ daemonHttp });
+      try {
+        const result = await ap.runCodeStep({
+          code: ACTIVEPIECES_RPC_CODE,
+          input: { url: daemonHttp, token: httpToken },
+        });
+
+        expect(result.status).toBe("SUCCEEDED");
+        expect(result.output).toMatchObject({ status: 200, product: "collie" });
+      } finally {
+        await ap.stop();
+      }
+    }, 180_000);
+
+    test("fixture Activepieces workflow receives 401 when the Bearer token is missing", async ({
+      daemon,
+    }) => {
+      const daemonHttp = daemon.http;
+      expect(daemonHttp).toBeDefined();
+      if (daemonHttp === undefined) {
+        return;
+      }
+
+      const ap = await startActivepieces({ daemonHttp });
+      try {
+        const result = await ap.runCodeStep({
+          code: ACTIVEPIECES_RPC_CODE,
+          input: { url: daemonHttp, token: "" },
+        });
+
+        expect(result.status).toBe("SUCCEEDED");
+        expect(result.output).toMatchObject({ status: 401, product: null });
+      } finally {
+        await ap.stop();
+      }
+    }, 180_000);
+  },
+);

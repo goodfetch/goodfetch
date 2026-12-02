@@ -171,8 +171,10 @@ fn load_context(
     }
     let mut tier_filters = BTreeMap::new();
     for tier in &arguments.costs {
-        let expr = test_tiers::tier_filter_expr(root, *tier)?;
-        tier_filters.insert(*tier, expr);
+        if tier.is_rust_tier() {
+            let expr = test_tiers::tier_filter_expr(root, *tier)?;
+            tier_filters.insert(*tier, expr);
+        }
     }
     let pure_numeric_areas =
         !arguments.modules.is_empty() && arguments.modules.iter().all(|m| m.parse::<u8>().is_ok());
@@ -495,14 +497,24 @@ fn plan_nextest(
 
     let mut args = vec!["nextest".to_owned(), "run".to_owned()];
 
-    // Cost tier selection: single tier uses `-P <tier>`; multiple tiers combine
-    // their canonical expressions from `.config/nextest.toml` with `|`.
+    // Cost tier selection: Rust nextest has no `registry` tier. Single Rust
+    // tier uses `-P <tier>`; multiple tiers combine their canonical expressions
+    // from `.config/nextest.toml` with `|`.
+    let rust_costs: Vec<CostTier> = arguments
+        .costs
+        .iter()
+        .copied()
+        .filter(|tier| tier.is_rust_tier())
+        .collect();
+    if !arguments.costs.is_empty() && rust_costs.is_empty() {
+        return Ok(None);
+    }
     let mut filter_parts: Vec<String> = Vec::new();
-    if arguments.costs.len() == 1 {
-        args.extend(["-P".to_owned(), arguments.costs[0].name().to_owned()]);
-    } else if arguments.costs.len() > 1 {
+    if rust_costs.len() == 1 {
+        args.extend(["-P".to_owned(), rust_costs[0].name().to_owned()]);
+    } else if rust_costs.len() > 1 {
         let mut union = Vec::new();
-        for tier in &arguments.costs {
+        for tier in &rust_costs {
             let expr = ctx.tier_filters.get(tier).with_context(|| {
                 format!("missing cost-tier filter expression for `{}`", tier.name())
             })?;
@@ -569,13 +581,12 @@ fn plan_vitest(
     let mut targets: Vec<String> = Vec::new();
     let mut args = vec!["exec".to_owned(), "vitest".to_owned(), "run".to_owned()];
 
-    let hermetic_only = arguments.costs == [CostTier::Hermetic];
     if arguments.conformance {
         let include_mcp =
             arguments.surfaces.is_empty() || arguments.surfaces.contains(&SliceSurface::Mcp);
         let include_ts_sdk =
             arguments.surfaces.is_empty() || arguments.surfaces.contains(&SliceSurface::SdkTs);
-        if include_mcp && !hermetic_only {
+        if include_mcp {
             targets.push("conformance/mcp/tests".to_owned());
         }
         if include_ts_sdk {
@@ -601,7 +612,7 @@ fn plan_vitest(
                 targets.push("sdks/typescript/foxhound".to_owned());
             }
         }
-        if include_mcp && !hermetic_only {
+        if include_mcp {
             targets.push("conformance/mcp/tests".to_owned());
         }
         if include_website && wants_collie {
@@ -613,23 +624,8 @@ fn plan_vitest(
         return None;
     }
 
-    let mut projects: BTreeSet<&'static str> = BTreeSet::new();
-    for cost in &arguments.costs {
-        match cost {
-            CostTier::Hermetic => {
-                projects.insert("unit");
-            }
-            CostTier::Browser => {
-                projects.insert("integration");
-                projects.insert("component");
-            }
-            CostTier::Container | CostTier::Heavy => {
-                projects.insert("integration");
-            }
-        }
-    }
-    for project in projects {
-        args.extend(["--project".to_owned(), project.to_owned()]);
+    if let Some(tags_filter) = CostTier::vitest_tags_filter(&arguments.costs) {
+        args.push(format!("--tags-filter={tags_filter}"));
     }
     args.extend(targets);
 
@@ -675,6 +671,15 @@ fn plan_pytest(
             .modules
             .iter()
             .all(|m| m.starts_with("goodfetch-"))
+    {
+        return None;
+    }
+
+    if !arguments.costs.is_empty()
+        && arguments
+            .costs
+            .iter()
+            .all(|tier| *tier == CostTier::Registry)
     {
         return None;
     }
@@ -882,7 +887,41 @@ mod tests {
         assert_eq!(invs[0].runner, Runner::Vitest);
         assert_eq!(
             invs[0].render(),
-            "pnpm exec vitest run --project unit sdks/typescript/collie sdks/typescript/collie-client"
+            "pnpm exec vitest run --tags-filter=!browser && !container && !registry sdks/typescript/collie sdks/typescript/collie-client"
+        );
+    }
+
+    #[test]
+    fn vitest_cost_tiers_emit_native_tags_filters_and_registry_skips_nextest() {
+        let registry_args = Arguments {
+            products: vec![Product::Collie],
+            costs: vec![CostTier::Registry],
+            ..Arguments::default()
+        };
+        let registry_invs = plan(&registry_args, &sample_context()).unwrap();
+        assert!(
+            registry_invs
+                .iter()
+                .all(|inv| inv.runner != Runner::Nextest),
+            "registry cost tier is Vitest-only and must not emit nextest"
+        );
+        let vitest = registry_invs
+            .iter()
+            .find(|inv| inv.runner == Runner::Vitest)
+            .unwrap();
+        assert!(vitest.args.contains(&"--tags-filter=registry".to_owned()));
+
+        let browser_container = Arguments {
+            surfaces: vec![SliceSurface::SdkTs],
+            products: vec![Product::Collie],
+            costs: vec![CostTier::Browser, CostTier::Container],
+            ..Arguments::default()
+        };
+        let bc_invs = plan(&browser_container, &sample_context()).unwrap();
+        assert_eq!(bc_invs.len(), 1);
+        assert_eq!(
+            bc_invs[0].render(),
+            "pnpm exec vitest run --tags-filter=browser || container sdks/typescript/collie sdks/typescript/collie-client"
         );
     }
 

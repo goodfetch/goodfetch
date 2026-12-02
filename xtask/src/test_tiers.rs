@@ -1,10 +1,13 @@
-//! Cost-tier classification completeness check for `tests/it/` integration
-//! binaries (spec `#4187`, `#4207`).
+//! Cost-tier classification completeness check for Rust `tests/it/` integration
+//! binaries and non-unit Vitest suites (spec `#4187`, `#4207`; spec `#4339` / N6).
 //!
 //! Every top-level `mod <name>;` declared in a workspace crate's
 //! `tests/it/main.rs` must belong to exactly one of the four declarative cost
 //! tier profiles in `.config/nextest.toml` (`hermetic`, `browser`, `container`,
-//! `heavy`), and the three suite profiles (`t2`, `smoke`, `t3`) must be present.
+//! `heavy`), the three suite profiles (`t2`, `smoke`, `t3`) must be present,
+//! and every non-unit Vitest test across the workspace must carry exactly one
+//! canonical cost tag (`hermetic`, `browser`, `container`, `registry`)
+//! registered under `strictTags: true` in `vitest.config.ts`.
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
@@ -13,42 +16,114 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::Path;
+use std::process::Command;
 
 use anyhow::{Context as _, Result, bail};
+use serde::Deserialize;
 use toml::{Table, Value};
 
 use crate::check::Finding;
 use crate::metadata;
+use crate::runners::listing;
 
 /// Path to nextest's repository configuration, relative to the workspace root.
 const NEXTEST_CONFIG: &str = ".config/nextest.toml";
 
-/// Declarative cost/dependency tier for `tests/it/` integration modules.
+/// Path to Vitest's root configuration, relative to the workspace root.
+const VITEST_CONFIG: &str = "vitest.config.ts";
+
+/// Declarative cost/dependency tier for Rust `tests/it/` integration modules
+/// and non-unit Vitest suites.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
 pub(crate) enum CostTier {
     /// Fast in-process or local-loopback integration tests without real
-    /// browsers, containers, or heavy builds/soaks.
+    /// browsers, containers, local registries, or heavy builds/soaks.
     Hermetic,
-    /// Integration tests launching real Chrome for Testing / Chromium.
+    /// Integration or component tests launching real Chrome for Testing /
+    /// Chromium or Vitest Browser Mode.
     Browser,
     /// Integration tests requiring Docker/Podman containers, external database
     /// or vault emulators, or Toxiproxy.
     Container,
-    /// Heavy suites: `compile_fail` (trybuild), `soak`, `at_scale`, `lazyfs`,
-    /// `service_manager`, `source_build`, `tc_netem`, `simulation`, `online`,
-    /// `cargo_consumer`, and `xtask` fixture-building tests.
+    /// Package install / publish tests spinning up a local Verdaccio registry
+    /// and package managers (`*.install.test.ts`).
+    Registry,
+    /// Heavy Rust suites: `compile_fail` (trybuild), `soak`, `at_scale`,
+    /// `lazyfs`, `service_manager`, `source_build`, `tc_netem`, `simulation`,
+    /// `online`, `cargo_consumer`, and `xtask` fixture-building tests.
     Heavy,
 }
 
 impl CostTier {
-    pub(crate) const ALL: [Self; 4] = [Self::Hermetic, Self::Browser, Self::Container, Self::Heavy];
+    /// Rust `.config/nextest.toml` cost-tier profiles.
+    pub(crate) const RUST_TIERS: [Self; 4] =
+        [Self::Hermetic, Self::Browser, Self::Container, Self::Heavy];
+
+    /// Canonical Vitest cost tags declared in `vitest.config.ts`.
+    pub(crate) const VITEST_TIERS: [Self; 4] = [
+        Self::Hermetic,
+        Self::Browser,
+        Self::Container,
+        Self::Registry,
+    ];
+
+    /// Heavy Vitest cost tags excluded when running lightweight/hermetic `T2`.
+    pub(crate) const VITEST_HEAVY_TIERS: [Self; 3] =
+        [Self::Browser, Self::Container, Self::Registry];
 
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Hermetic => "hermetic",
             Self::Browser => "browser",
             Self::Container => "container",
+            Self::Registry => "registry",
             Self::Heavy => "heavy",
+        }
+    }
+
+    pub(crate) const fn is_rust_tier(self) -> bool {
+        !matches!(self, Self::Registry)
+    }
+
+    /// Computes a native Vitest `--tags-filter` expression for the requested
+    /// cost tiers, or `None` when every Vitest tier is selected.
+    ///
+    /// Unit tests carry no cost tag (implicitly hermetic), while every non-unit
+    /// Vitest test carries exactly one of `hermetic`, `browser`, `container`,
+    /// or `registry`. Consequently:
+    /// - when `hermetic` is selected, excluding the omitted heavy tiers
+    ///   (`!browser && !container && !registry`) selects all `unit` tests and
+    ///   all `hermetic` non-unit tests plus any selected heavy tier;
+    /// - when `hermetic` is not selected, an explicit disjunction of the
+    ///   selected heavy tags (`browser || container`) runs only those tiers.
+    pub(crate) fn vitest_tags_filter(tiers: &[Self]) -> Option<String> {
+        if tiers.is_empty() {
+            return None;
+        }
+        let want_hermetic = tiers.contains(&Self::Hermetic);
+        let want_heavy = tiers.contains(&Self::Heavy);
+        let selected_heavy: Vec<&'static str> = Self::VITEST_HEAVY_TIERS
+            .into_iter()
+            .filter(|tier| want_heavy || tiers.contains(tier))
+            .map(Self::name)
+            .collect();
+
+        if want_hermetic {
+            let excluded: Vec<String> = Self::VITEST_HEAVY_TIERS
+                .into_iter()
+                .map(Self::name)
+                .filter(|name| !selected_heavy.contains(name))
+                .map(|name| format!("!{name}"))
+                .collect();
+            if excluded.is_empty() {
+                None
+            } else {
+                Some(excluded.join(" && "))
+            }
+        } else if selected_heavy.is_empty() {
+            None
+        } else {
+            Some(selected_heavy.join(" || "))
         }
     }
 }
@@ -77,16 +152,211 @@ pub(crate) fn tier_filter_expr(root: &Path, tier: CostTier) -> Result<String> {
 }
 
 /// Validates that `.config/nextest.toml` defines all four cost-tier profiles
-/// and three suite profiles, and classifies every module of every workspace
+/// and three suite profiles, classifies every module of every workspace
 /// `tests/it/main.rs` binary into exactly one cost tier with zero overlap and
-/// zero unknown entries.
+/// zero unknown entries, and verifies that every non-unit Vitest test carries
+/// exactly one canonical cost tag (`hermetic`, `browser`, `container`,
+/// `registry`) under `strictTags: true`.
 pub(crate) fn check(root: &Path, cargo: &OsStr) -> Result<Vec<Finding>> {
     let config_path = root.join(NEXTEST_CONFIG);
     let nextest_toml = std::fs::read_to_string(&config_path)
         .with_context(|| format!("reading {}", config_path.display()))?;
     let workspace_modules = discover_workspace_it_modules(root, cargo)?;
     let smoke_ids = discover_smoke_journey_ids(root)?;
-    check_workspace_with_smoke(&nextest_toml, &workspace_modules, smoke_ids.as_ref())
+    let mut findings =
+        check_workspace_with_smoke(&nextest_toml, &workspace_modules, smoke_ids.as_ref())?;
+    findings.extend(check_vitest_workspace(root)?);
+    Ok(findings)
+}
+
+/// One Vitest test entry returned by `vitest-listing.mjs`.
+#[derive(Debug, Deserialize)]
+pub(crate) struct VitestListedTest {
+    pub(crate) name: String,
+    pub(crate) file: String,
+    #[serde(default)]
+    pub(crate) project: Option<String>,
+    #[serde(default)]
+    pub(crate) tags: Vec<String>,
+}
+
+/// Validates Vitest cost-tag declarations and non-unit test completeness in
+/// `root` when the repository has a `vitest.config.ts`.
+fn check_vitest_workspace(root: &Path) -> Result<Vec<Finding>> {
+    let config_path = root.join(VITEST_CONFIG);
+    if !config_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let config_text = std::fs::read_to_string(&config_path)
+        .with_context(|| format!("reading {}", config_path.display()))?;
+    let mut findings = check_vitest_config(&config_text);
+
+    let vitest_bin = root.join("node_modules/.bin/vitest");
+    if !vitest_bin.is_file() {
+        findings.push(Finding::new(
+            "vitest-unavailable",
+            VITEST_CONFIG,
+            "node_modules/.bin/vitest is missing; run `pnpm install` so `xtask test-tiers` can verify Vitest cost tags",
+        ));
+        return Ok(findings);
+    }
+
+    let output = Command::new("node")
+        .args([
+            "--input-type=module",
+            "--eval",
+            listing::VITEST_LISTING_SCRIPT,
+            "-",
+        ])
+        .current_dir(root)
+        .output()
+        .context("running node to collect Vitest test tags")?;
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        let errors: Vec<String> = stderr
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if errors.is_empty() {
+            findings.push(Finding::new(
+                "vitest-collection-failed",
+                VITEST_CONFIG,
+                format!("Vitest collection exited with status {}", output.status),
+            ));
+        } else {
+            findings.extend(check_vitest_tests(&[], None, &errors));
+        }
+        return Ok(findings);
+    }
+
+    let mut tests: Vec<VitestListedTest> =
+        serde_json::from_slice(&output.stdout).context("parsing Vitest test tag listing JSON")?;
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let root_prefix = format!("{}/", canonical_root.to_string_lossy().replace('\\', "/"));
+    let raw_prefix = format!("{}/", root.to_string_lossy().replace('\\', "/"));
+    for test in &mut tests {
+        let normalized = test.file.replace('\\', "/");
+        normalized
+            .strip_prefix(&root_prefix)
+            .or_else(|| normalized.strip_prefix(&raw_prefix))
+            .unwrap_or(&normalized)
+            .clone_into(&mut test.file);
+    }
+    findings.extend(check_vitest_tests(&tests, None, &[]));
+    Ok(findings)
+}
+
+/// Checks that `vitest.config.ts` turns on `strictTags: true` and registers
+/// every canonical Vitest cost tag (`hermetic`, `browser`, `container`,
+/// `registry`).
+pub(crate) fn check_vitest_config(config_text: &str) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    if !config_text.contains("strictTags: true") {
+        findings.push(Finding::new(
+            "vitest-strict-tags-disabled",
+            VITEST_CONFIG,
+            "vitest.config.ts must enable `strictTags: true` so undeclared Vitest cost tags fail closed",
+        ));
+    }
+    for tier in CostTier::VITEST_TIERS {
+        let name = tier.name();
+        let needle_double = format!("\"{name}\"");
+        let needle_single = format!("'{name}'");
+        if !config_text.contains(&needle_double) && !config_text.contains(&needle_single) {
+            findings.push(Finding::new(
+                "missing-vitest-cost-tag-config",
+                format!("{VITEST_CONFIG}#{name}"),
+                format!("vitest.config.ts must register canonical cost tag `{name}`"),
+            ));
+        }
+    }
+    findings
+}
+
+/// Pure validation core checking that every non-unit Vitest test carries
+/// exactly one canonical cost tag (`hermetic`, `browser`, `container`,
+/// `registry`) and fails closed on missing, conflicting, or undeclared tags.
+pub(crate) fn check_vitest_tests(
+    tests: &[VitestListedTest],
+    declared_tags: Option<&BTreeSet<String>>,
+    collection_errors: &[String],
+) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for error in collection_errors {
+        let kind = if error.contains("is not defined in the configuration")
+            || error.contains("strictTags")
+        {
+            "undeclared-vitest-tag"
+        } else {
+            "vitest-collection-failed"
+        };
+        findings.push(Finding::new(kind, VITEST_CONFIG, error.clone()));
+    }
+
+    let canonical: BTreeSet<&str> = CostTier::VITEST_TIERS
+        .into_iter()
+        .map(CostTier::name)
+        .collect();
+
+    for test in tests {
+        let subject = format!("vitest {} > {}", test.file, test.name);
+        if let Some(allowed) = declared_tags {
+            for tag in &test.tags {
+                if !allowed.contains(tag) {
+                    findings.push(Finding::new(
+                        "undeclared-vitest-tag",
+                        &subject,
+                        format!(
+                            "tag `{tag}` is not declared in {VITEST_CONFIG}; register it or use one of hermetic, browser, container, registry"
+                        ),
+                    ));
+                }
+            }
+        }
+        let is_unit = match test.project.as_deref() {
+            Some("unit") => true,
+            Some(_) => false,
+            None => is_unit_vitest_path(&test.file),
+        };
+        if is_unit {
+            continue;
+        }
+        let cost_tags: Vec<&str> = test
+            .tags
+            .iter()
+            .map(String::as_str)
+            .filter(|tag| canonical.contains(tag))
+            .collect();
+        match cost_tags.as_slice() {
+            [] => findings.push(Finding::new(
+                "missing-vitest-cost-tag",
+                subject,
+                "non-unit Vitest test carries no cost tag; add exactly one of `hermetic`, `browser`, `container`, or `registry`",
+            )),
+            [_] => {}
+            multiple => findings.push(Finding::new(
+                "conflicting-vitest-cost-tags",
+                subject,
+                format!(
+                    "non-unit Vitest test carries conflicting cost tags ({}); each test must declare exactly one cost tag",
+                    multiple.join(", ")
+                ),
+            )),
+        }
+    }
+    findings
+}
+
+fn is_unit_vitest_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let in_src = normalized.starts_with("src/") || normalized.contains("/src/");
+    in_src
+        && normalized.ends_with(".test.ts")
+        && !normalized.ends_with(".install.test.ts")
+        && !normalized.ends_with(".visual.test.ts")
 }
 
 /// Discovers active `smoke = true` Journey IDs (canonicalized as `jNNN`) from
@@ -203,7 +473,7 @@ pub(crate) fn check_workspace_with_smoke(
 
     let mut assigned: BTreeMap<(String, String), CostTier> = BTreeMap::new();
     let mut hermetic_raw: BTreeSet<(String, String)> = BTreeSet::new();
-    for tier in CostTier::ALL {
+    for tier in CostTier::RUST_TIERS {
         let Some(filter) = profile_default_filter(profiles, tier.name()) else {
             findings.push(Finding::new(
                 "missing-cost-profile",
@@ -710,6 +980,134 @@ mod inline {
                 .iter()
                 .map(|f| (&f.kind, &f.subject))
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn vitest_cost_tag_check_passes_valid_unit_and_non_unit_tests() {
+        let allowed = BTreeSet::from([
+            "hermetic".to_owned(),
+            "browser".to_owned(),
+            "container".to_owned(),
+            "registry".to_owned(),
+            "attached".to_owned(),
+        ]);
+        let tests = vec![
+            VitestListedTest {
+                name: "unit test without cost tag".to_owned(),
+                file: "sdks/typescript/collie/src/collie.test.ts".to_owned(),
+                project: Some("unit".to_owned()),
+                tags: vec![],
+            },
+            VitestListedTest {
+                name: "hermetic integration".to_owned(),
+                file: "sdks/typescript/collie/tests/attached.test.ts".to_owned(),
+                project: Some("integration".to_owned()),
+                tags: vec!["hermetic".to_owned(), "attached".to_owned()],
+            },
+            VitestListedTest {
+                name: "browser component".to_owned(),
+                file: "test-support/typescript/tests/browser-state.test.tsx".to_owned(),
+                project: Some("component (chromium)".to_owned()),
+                tags: vec!["browser".to_owned()],
+            },
+            VitestListedTest {
+                name: "container test".to_owned(),
+                file: "test-support/typescript/tests/integrations.test.ts".to_owned(),
+                project: Some("integration".to_owned()),
+                tags: vec!["container".to_owned()],
+            },
+            VitestListedTest {
+                name: "registry install test".to_owned(),
+                file: "sdks/typescript/collie/tests/install.install.test.ts".to_owned(),
+                project: Some("install".to_owned()),
+                tags: vec!["registry".to_owned()],
+            },
+        ];
+        let findings = check_vitest_tests(&tests, Some(&allowed), &[]);
+        assert!(
+            findings.is_empty(),
+            "unexpected findings: {:?}",
+            findings
+                .iter()
+                .map(|f| (f.kind, &f.subject, &f.message))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn vitest_cost_tag_check_rejects_missing_conflicting_and_undeclared_tags() {
+        let allowed = BTreeSet::from([
+            "hermetic".to_owned(),
+            "browser".to_owned(),
+            "container".to_owned(),
+            "registry".to_owned(),
+        ]);
+        let tests = vec![
+            VitestListedTest {
+                name: "untagged non-unit".to_owned(),
+                file: "sdks/typescript/collie/tests/missing.test.ts".to_owned(),
+                project: Some("integration".to_owned()),
+                tags: vec![],
+            },
+            VitestListedTest {
+                name: "conflicting tags".to_owned(),
+                file: "integrations/collie/core/tests/n8n-integration.test.ts".to_owned(),
+                project: Some("integration".to_owned()),
+                tags: vec!["hermetic".to_owned(), "container".to_owned()],
+            },
+            VitestListedTest {
+                name: "unknown tag".to_owned(),
+                file: "sdks/typescript/collie/tests/unknown.test.ts".to_owned(),
+                project: Some("integration".to_owned()),
+                tags: vec!["hermetic".to_owned(), "nonexistent-tier".to_owned()],
+            },
+        ];
+        let findings = check_vitest_tests(
+            &tests,
+            Some(&allowed),
+            &["foo.test.ts: The tag \"bogus\" is not defined in the configuration.".to_owned()],
+        );
+        let kinds: Vec<&str> = findings.iter().map(|f| f.kind).collect();
+        assert!(kinds.contains(&"missing-vitest-cost-tag"), "{kinds:?}");
+        assert!(kinds.contains(&"conflicting-vitest-cost-tags"), "{kinds:?}");
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|kind| **kind == "undeclared-vitest-tag")
+                .count(),
+            2,
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn vitest_tags_filter_builds_native_tag_expressions() {
+        assert_eq!(CostTier::vitest_tags_filter(&[]), None);
+        assert_eq!(
+            CostTier::vitest_tags_filter(&[CostTier::Hermetic]).as_deref(),
+            Some("!browser && !container && !registry")
+        );
+        assert_eq!(
+            CostTier::vitest_tags_filter(&[CostTier::Browser]).as_deref(),
+            Some("browser")
+        );
+        assert_eq!(
+            CostTier::vitest_tags_filter(&[CostTier::Container, CostTier::Registry]).as_deref(),
+            Some("container || registry")
+        );
+        assert_eq!(
+            CostTier::vitest_tags_filter(&[CostTier::Hermetic, CostTier::Browser]).as_deref(),
+            Some("!container && !registry")
+        );
+        assert_eq!(
+            CostTier::vitest_tags_filter(&[
+                CostTier::Hermetic,
+                CostTier::Browser,
+                CostTier::Container,
+                CostTier::Registry
+            ]),
+            None
         );
     }
 }

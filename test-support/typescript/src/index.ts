@@ -10,6 +10,13 @@ export {
   type SecretKind,
 } from "./canaries.ts";
 export { ClientCaseRecord } from "./case-log.ts";
+export {
+  requireCostTag,
+  VITEST_COST_TAGS,
+  type RequiredHeavyCostTag,
+  type TaggedTestTask,
+  type VitestCostTag,
+} from "./cost-tags.ts";
 export { TestSupportError, type TestSupportErrorCode } from "./errors.ts";
 export { failure, goodfetchFailure } from "./failure.ts";
 export {

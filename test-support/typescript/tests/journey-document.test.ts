@@ -66,7 +66,7 @@ function written(file: string): unknown {
   return JSON.parse(readFileSync(file, "utf8"));
 }
 
-describe("writeJourneyDocument", () => {
+describe("writeJourneyDocument", { tags: ["hermetic"] }, () => {
   test.for(vectors)(
     "writes the vector $name as a document the reader accepts",
     async ({ facts }, { processes, testEnv }) => {
@@ -167,7 +167,7 @@ async function extractTheProduct(
   };
 }
 
-describe("a Journey-shaped test", () => {
+describe("a Journey-shaped test", { tags: ["hermetic"] }, () => {
   test("writes a proved document when the oracle verifies its Record", async ({
     processes,
     testEnv,

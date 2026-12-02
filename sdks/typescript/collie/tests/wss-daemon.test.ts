@@ -37,7 +37,7 @@ function servingAddressFromLine(line: string): string | undefined {
   return undefined;
 }
 
-describe("wss:// to a TLS Exposed Daemon (ADR 0049)", () => {
+describe("wss:// to a TLS Exposed Daemon (ADR 0049)", { tags: ["hermetic"] }, () => {
   test("engine: { url: wss://…, token } reaches a real TLS Daemon", async ({
     testEnv,
     processes,

@@ -81,7 +81,7 @@ async function extractProduct(
 
 test(
   "J-013@sdk-typescript",
-  { tags: ["J-013", "sdk-typescript"] },
+  { tags: ["browser", "J-013", "sdk-typescript"] },
   journey(
     async (run) => {
       const provingGround = run.provingGround;

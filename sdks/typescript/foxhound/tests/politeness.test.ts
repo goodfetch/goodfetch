@@ -28,7 +28,7 @@ function siteSettings(provingGround: {
   };
 }
 
-describe("Politeness settings in code (Attached engine)", () => {
+describe("Politeness settings in code (Attached engine)", { tags: ["hermetic"] }, () => {
   test.override("product", "foxhound");
   test.override("provingGroundSeed", 1499);
   test.override("withBrowser", false);

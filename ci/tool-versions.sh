@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Checks that every tool pinned in more than one place is pinned at one
-# version (`just lint`): the CI image's (ci/image/Containerfile), the hosted
+# version (`just lint`): the CI image's (ci/image/Containerfile), the Windows
+# Wine container's (ci/windows/Containerfile), the hosted
 # jobs' host-tools action, ci/runtimes.toml, package.json's
 # packageManager, the pnpm catalog's Playwright, the workspace's gungraun,
 # which gungraun's runner must match, the hosted jobs' gitleaks
@@ -13,6 +14,7 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 containerfile="$root/ci/image/Containerfile"
+windows_containerfile="$root/ci/windows/Containerfile"
 action="$root/.github/actions/host-tools/action.yml"
 
 failed=0
@@ -31,10 +33,13 @@ agree() {
 image_tool() { grep -oE "(^|[[:space:]])$1@[0-9][0-9.]*" "$containerfile" | head -n1 | sed 's/.*@//'; }
 action_tool() { grep -E '^ *tool: ' "$action" | grep -oE "(^|[ ,])$1@[0-9][0-9.]*" | head -n1 | sed 's/.*@//'; }
 image_arg() { sed -n "s/^ARG $1=//p" "$containerfile"; }
+windows_arg() { sed -n "s/^ARG $1=//p" "$windows_containerfile"; }
 
 for tool in just cargo-nextest cargo-insta; do
   agree "$tool" "$(image_tool "$tool")" "$(action_tool "$tool")" "the CI image and the host-tools action"
 done
+agree cargo-nextest "$(image_tool cargo-nextest)" "$(windows_arg NEXTEST_VERSION)" \
+  "the CI image and ci/windows/Containerfile"
 agree uv "$(image_arg UV_VERSION)" "$(action_tool uv)" "the CI image and the host-tools action"
 # The image runs the Pre-merge suite's Node line, the pre-merge set's.
 pre_merge_node=$("$root/ci/host/runtimes.sh" ids pre-merge | grep '^node-' | head -n1)

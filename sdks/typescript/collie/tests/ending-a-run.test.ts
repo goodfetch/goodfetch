@@ -148,7 +148,7 @@ function tags(mode: "attached" | "daemon"): string[] {
   ];
 }
 
-describe("Ending a Run on the Scripted engine", () => {
+describe("Ending a Run on the Scripted engine", { tags: ["hermetic"] }, () => {
   test(
     "answers the Run report from finish and stop, raises a failed Run's error, ends only the wait on a timeout, and follows the progress",
     { tags: tags("attached") },

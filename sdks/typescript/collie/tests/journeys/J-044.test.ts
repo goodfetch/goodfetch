@@ -248,7 +248,7 @@ async function runProgram(
 
 test(
   "J-044@sdk-typescript",
-  { tags: ["J-044", "sdk-typescript", "story:14-62", "story:14-63", "row:CL-06"] },
+  { tags: ["hermetic", "J-044", "sdk-typescript", "story:14-62", "story:14-63", "row:CL-06"] },
   journey(async (run) => {
     const provingGround = run.provingGround;
     if (provingGround === undefined) {

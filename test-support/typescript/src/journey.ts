@@ -14,6 +14,7 @@ import type { ValidateFunction } from "ajv/dist/2020.js";
 import { parse } from "smol-toml";
 import { hostPlatform, hostRuntime } from "./case-log.ts";
 import { TestSupportError } from "./errors.ts";
+import { requireCostTag } from "./cost-tags.ts";
 import type { TestContext } from "vitest";
 import type { TestSupportFixtures } from "./fixtures.ts";
 import type {
@@ -282,6 +283,12 @@ export function journey(
   context: Pick<TestContext, "task"> & Pick<TestSupportFixtures, "processes" | "toolManifest">,
 ) => Promise<void> {
   return async ({ processes, toolManifest, task }) => {
+    if (options.browser === true) {
+      requireCostTag("browser", "journey({ browser: true })", task);
+    }
+    if (options.browserDownload !== undefined) {
+      requireCostTag("browser", "journey({ browserDownload })", task);
+    }
     const { id, surface } = declaredVariant(task.name, task.tags ?? []);
     const run = await startJourneyRun({
       file: fileURLToPath(new URL(`${id}.toml`, CATALOG)),

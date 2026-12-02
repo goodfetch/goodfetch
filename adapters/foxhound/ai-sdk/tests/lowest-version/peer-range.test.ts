@@ -53,7 +53,7 @@ function extractLastToolOutput(
   return undefined;
 }
 
-describe("@goodfetch/foxhound-ai-sdk lowest peer (ai@7.0.0)", () => {
+describe("@goodfetch/foxhound-ai-sdk lowest peer (ai@7.0.0)", { tags: ["hermetic"] }, () => {
   it(
     "drives a multi-step generateText tool loop on pinned lowest peer ai@7.0.0",
     { tags: ["adapter:ai-sdk", "story:11-1137"] },

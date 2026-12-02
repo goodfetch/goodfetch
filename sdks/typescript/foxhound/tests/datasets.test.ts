@@ -35,7 +35,7 @@ function refused(error: unknown): { readonly position: number; readonly paths: s
   }));
 }
 
-describe("a handler's push on an Attached engine", () => {
+describe("a handler's push on an Attached engine", { tags: ["browser"] }, () => {
   test.override("product", "foxhound");
   test.override("provingGroundSeed", 1486);
   test.override("withBrowser", true);

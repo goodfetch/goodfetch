@@ -77,7 +77,7 @@ const test = base.extend<SurfaceJourneyFixtures>({
   },
 });
 
-describe("Journey surface helpers (#1549) — Seam C (MCP variant)", () => {
+describe("Journey surface helpers (#1549) — Seam C (MCP variant)", { tags: ["hermetic"] }, () => {
   test("complete mcp-stdio run is proved and accepted by the reader (including on-cli step)", async ({
     startRun,
     processes,
@@ -195,144 +195,150 @@ describe("Journey surface helpers (#1549) — Seam C (MCP variant)", () => {
   });
 });
 
-describe("Journey surface helpers (#1549) — Seam B (seed isolation & every surface runner)", () => {
-  test("unseeded fixture Journey starts no Proving ground and ignores GOODFETCH_TEST_SEED", async ({
-    startRun,
-  }) => {
-    const run = await startRun("J-964.toml", "mcp-stdio", { GOODFETCH_TEST_SEED: "999999" });
-    expect(run.provingGround).toBeUndefined();
+describe(
+  "Journey surface helpers (#1549) — Seam B (seed isolation & every surface runner)",
+  { tags: ["hermetic"] },
+  () => {
+    test("unseeded fixture Journey starts no Proving ground and ignores GOODFETCH_TEST_SEED", async ({
+      startRun,
+    }) => {
+      const run = await startRun("J-964.toml", "mcp-stdio", { GOODFETCH_TEST_SEED: "999999" });
+      expect(run.provingGround).toBeUndefined();
 
-    const mcp = await startMcpStdioJourneyClient(run);
-    try {
-      await run.step("Connect the surface runner to the Product's artifact", async () => {
-        expect(mcp.serverName).toBe("goodfetch-collie");
-      });
-      await run.check("The runner reports the Product's capabilities", async () => {
-        const tools = await mcp.listTools();
-        expect(tools.some((t) => t.name === "run_start")).toBe(true);
-      });
-    } finally {
-      await mcp.close();
-    }
+      const mcp = await startMcpStdioJourneyClient(run);
+      try {
+        await run.step("Connect the surface runner to the Product's artifact", async () => {
+          expect(mcp.serverName).toBe("goodfetch-collie");
+        });
+        await run.check("The runner reports the Product's capabilities", async () => {
+          const tools = await mcp.listTools();
+          expect(tools.some((t) => t.name === "run_start")).toBe(true);
+        });
+      } finally {
+        await mcp.close();
+      }
 
-    const finished = run.finish();
-    expect(finished.outcome).toBe("proved");
-    expect(parseWritten(finished.path).proving_ground).toBeUndefined();
-  });
-
-  test("seeded fixture Journey keeps its own seed even when GOODFETCH_TEST_SEED is set", async ({
-    startRun,
-  }) => {
-    const run = await startRun("J-963.toml", "mcp-http", { GOODFETCH_TEST_SEED: "999999" });
-    expect(run.provingGround?.seed).toBe(963);
-
-    const mcp = await startMcpHttpJourneyClient(run);
-    try {
-      await run.step("Connect the surface runner to the Product's artifact", async () => {
-        expect(mcp.serverName).toBe("goodfetch-collie");
-        const tools = await mcp.listTools();
-        expect(tools.some((t) => t.name === "run_start")).toBe(true);
-      });
-      const record = await run.step("Read the product its task's start page shows", () =>
-        catalogRecord(run.provingGround ?? { address: "" }, "catalog/2"),
-      );
-      await run.expectTask("The oracle verifies the product's Record", { records: [record ?? {}] });
-    } finally {
-      await mcp.close();
-    }
-
-    const finished = run.finish();
-    expect(finished.outcome).toBe("proved");
-    expect(parseWritten(finished.path).proving_ground?.seed).toBe(963);
-  });
-
-  test("skills surface runner discovers and reads skills over MCP", async ({
-    startRun,
-    processes,
-  }) => {
-    const run = await startRun("J-964.toml", "skills");
-    let skillsCount = 0;
-    await run.step("Connect the surface runner to the Product's artifact", async () => {
-      const skills = await readInstalledSkillsOverMcp(run);
-      skillsCount = skills.length;
-      expect(skills.some((s) => s.name === "goodfetch-collie")).toBe(true);
-      expect(skills.every((s) => s.contents.length > 0)).toBe(true);
-    });
-    await run.check("The runner reports the Product's capabilities", () => {
-      expect(skillsCount).toBeGreaterThan(0);
+      const finished = run.finish();
+      expect(finished.outcome).toBe("proved");
+      expect(parseWritten(finished.path).proving_ground).toBeUndefined();
     });
 
-    const finished = run.finish();
-    expect(finished.outcome).toBe("proved");
-    expect(await readDocument(processes, run.testEnv, finished.path, "J-964.toml")).toBe(0);
-  });
+    test("seeded fixture Journey keeps its own seed even when GOODFETCH_TEST_SEED is set", async ({
+      startRun,
+    }) => {
+      const run = await startRun("J-963.toml", "mcp-http", { GOODFETCH_TEST_SEED: "999999" });
+      expect(run.provingGround?.seed).toBe(963);
 
-  test("adapter-ai-sdk surface runner drives a scripted tool loop against the isolated Attached engine env", async ({
-    startRun,
-    processes,
-  }) => {
-    const run = await startRun("J-964.toml", "adapter-ai-sdk");
-    await runAdapterJourney(run, async ({ env, engine, runScriptedToolLoop }) => {
-      let observedVersion = "";
+      const mcp = await startMcpHttpJourneyClient(run);
+      try {
+        await run.step("Connect the surface runner to the Product's artifact", async () => {
+          expect(mcp.serverName).toBe("goodfetch-collie");
+          const tools = await mcp.listTools();
+          expect(tools.some((t) => t.name === "run_start")).toBe(true);
+        });
+        const record = await run.step("Read the product its task's start page shows", () =>
+          catalogRecord(run.provingGround ?? { address: "" }, "catalog/2"),
+        );
+        await run.expectTask("The oracle verifies the product's Record", {
+          records: [record ?? {}],
+        });
+      } finally {
+        await mcp.close();
+      }
+
+      const finished = run.finish();
+      expect(finished.outcome).toBe("proved");
+      expect(parseWritten(finished.path).proving_ground?.seed).toBe(963);
+    });
+
+    test("skills surface runner discovers and reads skills over MCP", async ({
+      startRun,
+      processes,
+    }) => {
+      const run = await startRun("J-964.toml", "skills");
+      let skillsCount = 0;
       await run.step("Connect the surface runner to the Product's artifact", async () => {
-        expect(env["GOODFETCH_HOME"]).toBe(run.testEnv.home);
-        expect(engine).toBe(run.engine);
-        const turns = await runScriptedToolLoop(
-          {
-            engine_version: {
-              execute: async () => {
-                const proc = run.command(["--version"]);
-                proc.child.stdin.end();
-                proc.child.stderr.resume();
-                let out = "";
-                proc.child.stdout.setEncoding("utf8");
-                proc.child.stdout.on("data", (c: string) => {
-                  out += c;
-                });
-                const exit = await proc.exit;
-                expect(exit.code).toBe(0);
-                return out.trim();
+        const skills = await readInstalledSkillsOverMcp(run);
+        skillsCount = skills.length;
+        expect(skills.some((s) => s.name === "goodfetch-collie")).toBe(true);
+        expect(skills.every((s) => s.contents.length > 0)).toBe(true);
+      });
+      await run.check("The runner reports the Product's capabilities", () => {
+        expect(skillsCount).toBeGreaterThan(0);
+      });
+
+      const finished = run.finish();
+      expect(finished.outcome).toBe("proved");
+      expect(await readDocument(processes, run.testEnv, finished.path, "J-964.toml")).toBe(0);
+    });
+
+    test("adapter-ai-sdk surface runner drives a scripted tool loop against the isolated Attached engine env", async ({
+      startRun,
+      processes,
+    }) => {
+      const run = await startRun("J-964.toml", "adapter-ai-sdk");
+      await runAdapterJourney(run, async ({ env, engine, runScriptedToolLoop }) => {
+        let observedVersion = "";
+        await run.step("Connect the surface runner to the Product's artifact", async () => {
+          expect(env["GOODFETCH_HOME"]).toBe(run.testEnv.home);
+          expect(engine).toBe(run.engine);
+          const turns = await runScriptedToolLoop(
+            {
+              engine_version: {
+                execute: async () => {
+                  const proc = run.command(["--version"]);
+                  proc.child.stdin.end();
+                  proc.child.stderr.resume();
+                  let out = "";
+                  proc.child.stdout.setEncoding("utf8");
+                  proc.child.stdout.on("data", (c: string) => {
+                    out += c;
+                  });
+                  const exit = await proc.exit;
+                  expect(exit.code).toBe(0);
+                  return out.trim();
+                },
               },
             },
-          },
-          (history) =>
-            history.length === 0 ? { toolName: "engine_version", input: {} } : undefined,
-        );
-        expect(turns).toHaveLength(1);
-        const firstOutput = turns[0]?.output;
-        observedVersion = typeof firstOutput === "string" ? firstOutput : "";
+            (history) =>
+              history.length === 0 ? { toolName: "engine_version", input: {} } : undefined,
+          );
+          expect(turns).toHaveLength(1);
+          const firstOutput = turns[0]?.output;
+          observedVersion = typeof firstOutput === "string" ? firstOutput : "";
+        });
+        await run.check("The runner reports the Product's capabilities", () => {
+          expect(observedVersion).toMatch(/^goodfetch-collie /);
+        });
       });
-      await run.check("The runner reports the Product's capabilities", () => {
-        expect(observedVersion).toMatch(/^goodfetch-collie /);
-      });
+
+      const finished = run.finish();
+      expect(finished.outcome).toBe("proved");
+      expect(await readDocument(processes, run.testEnv, finished.path, "J-964.toml")).toBe(0);
     });
 
-    const finished = run.finish();
-    expect(finished.outcome).toBe("proved");
-    expect(await readDocument(processes, run.testEnv, finished.path, "J-964.toml")).toBe(0);
-  });
+    test("integration-n8n surface runner drives the real Daemon HTTP listener through runIntegrationJourney", async ({
+      startRun,
+      processes,
+    }) => {
+      const run = await startRun("J-964.toml", "integration-n8n");
+      await runIntegrationJourney(run, async ({ daemon, httpUrl, httpToken, rpc }) => {
+        let reportedProduct = "";
+        await run.step("Connect the surface runner to the Product's artifact", async () => {
+          expect(httpUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+          expect(httpToken).toBe(daemon.http_token);
+          const status = await rpc("daemon.status");
+          const prod = status["product"];
+          reportedProduct = typeof prod === "string" ? prod : "";
+        });
+        await run.check("The runner reports the Product's capabilities", () => {
+          expect(reportedProduct).toBe("collie");
+        });
+      });
 
-  test("integration-n8n surface runner drives the real Daemon HTTP listener through runIntegrationJourney", async ({
-    startRun,
-    processes,
-  }) => {
-    const run = await startRun("J-964.toml", "integration-n8n");
-    await runIntegrationJourney(run, async ({ daemon, httpUrl, httpToken, rpc }) => {
-      let reportedProduct = "";
-      await run.step("Connect the surface runner to the Product's artifact", async () => {
-        expect(httpUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
-        expect(httpToken).toBe(daemon.http_token);
-        const status = await rpc("daemon.status");
-        const prod = status["product"];
-        reportedProduct = typeof prod === "string" ? prod : "";
-      });
-      await run.check("The runner reports the Product's capabilities", () => {
-        expect(reportedProduct).toBe("collie");
-      });
+      const finished = run.finish();
+      expect(finished.outcome).toBe("proved");
+      expect(await readDocument(processes, run.testEnv, finished.path, "J-964.toml")).toBe(0);
     });
-
-    const finished = run.finish();
-    expect(finished.outcome).toBe("proved");
-    expect(await readDocument(processes, run.testEnv, finished.path, "J-964.toml")).toBe(0);
-  });
-});
+  },
+);

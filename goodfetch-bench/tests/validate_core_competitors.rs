@@ -12,8 +12,92 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use goodfetch_bench::competitor::{
-    CompetitorTier, RowClass, discover_competitors, load_competitor_dir,
+    CompetitorTier, RowClass, discover_competitors, load_competitor_dir, resolve_executable_on_path,
 };
+use goodfetch_bench::validate::{ValidateRequest, validate_competitor};
+use rstest::rstest;
+
+/// Cargo package variables that `cargo test` sets for the test binary and that
+/// must be stripped before invoking a child `cargo` so build scripts do not see
+/// env drift (mirrors `xtask/src/child_cargo.rs`).
+const CHILD_CARGO_STRIP_VARS: [&str; 23] = [
+    "CARGO_MANIFEST_DIR",
+    "CARGO_MANIFEST_PATH",
+    "CARGO_MANIFEST_LINKS",
+    "CARGO_PKG_VERSION",
+    "CARGO_PKG_VERSION_MAJOR",
+    "CARGO_PKG_VERSION_MINOR",
+    "CARGO_PKG_VERSION_PATCH",
+    "CARGO_PKG_VERSION_PRE",
+    "CARGO_PKG_AUTHORS",
+    "CARGO_PKG_NAME",
+    "CARGO_PKG_DESCRIPTION",
+    "CARGO_PKG_HOMEPAGE",
+    "CARGO_PKG_REPOSITORY",
+    "CARGO_PKG_LICENSE",
+    "CARGO_PKG_LICENSE_FILE",
+    "CARGO_PKG_RUST_VERSION",
+    "CARGO_PKG_README",
+    "CARGO_CRATE_NAME",
+    "CARGO_BIN_NAME",
+    "CARGO_PRIMARY_PACKAGE",
+    "CARGO_TARGET_TMPDIR",
+    "CARGO_RUSTC_CURRENT_DIR",
+    "OUT_DIR",
+];
+
+fn child_cargo_command() -> Command {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut cmd = Command::new(cargo);
+    for var in CHILD_CARGO_STRIP_VARS {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
+fn has_cached_chromium() -> bool {
+    for env_key in ["CHROME_BIN", "GOODFETCH_CHROME_BIN"] {
+        if let Some(val) = std::env::var_os(env_key)
+            && Path::new(&val).is_file()
+        {
+            return true;
+        }
+    }
+    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
+        return false;
+    };
+    let home = PathBuf::from(home);
+    let roots = [
+        home.join(".cache/goodfetch/chrome-for-testing"),
+        home.join(".cache/puppeteer/chrome-headless-shell"),
+        home.join(".cache/puppeteer/chrome"),
+        home.join(".cache/ms-playwright"),
+    ];
+    let candidate_names: &[&str] = if cfg!(windows) {
+        &["chrome.exe", "chrome-headless-shell.exe"]
+    } else {
+        &["chrome", "chrome-headless-shell", "Chromium"]
+    };
+    let mut stack: Vec<PathBuf> = roots.into_iter().filter(|p| p.is_dir()).collect();
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| candidate_names.contains(&name))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -110,7 +194,7 @@ fn all_eight_core_competitors_discover_and_validate_manifests() {
 #[test]
 fn spider_and_external_competitors_stay_isolated_from_product_dependency_graph() {
     let root = workspace_root();
-    let out = Command::new("cargo")
+    let out = child_cargo_command()
         .args(["metadata", "--format-version", "1", "--locked", "--offline"])
         .current_dir(&root)
         .output()
@@ -150,6 +234,92 @@ fn spider_and_external_competitors_stay_isolated_from_product_dependency_graph()
         assert!(
             !has_copyleft_only,
             "copyleft-only crate `{name}` (`{license}`) must not enter workspace dependency graph"
+        );
+    }
+}
+
+#[rstest]
+#[case::spider("spider", &["cargo"], false)]
+#[case::crawlee_js("crawlee-js", &["node", "pnpm"], false)]
+#[case::crawlee_py("crawlee-py", &["uv"], false)]
+#[case::scrapy("scrapy", &["uv"], true)]
+#[case::playwright("playwright", &["node", "pnpm"], true)]
+#[case::puppeteer_stagehand("puppeteer-stagehand", &["node", "pnpm"], true)]
+fn core_competitor_passes_live_validate_against_proving_ground(
+    #[case] competitor: &str,
+    #[case] required_bins: &[&str],
+    #[case] needs_browser: bool,
+) {
+    if required_bins
+        .iter()
+        .any(|bin| resolve_executable_on_path(bin).is_none())
+    {
+        return;
+    }
+    if needs_browser && !has_cached_chromium() {
+        return;
+    }
+
+    let root = workspace_root();
+    let dir = root.join("goodfetch-bench/competitors").join(competitor);
+    let loaded = load_competitor_dir(&dir, &root)
+        .unwrap_or_else(|err| panic!("competitor `{competitor}` manifest invalid: {err}"));
+    let supported_scenarios = loaded
+        .manifest
+        .scenarios
+        .values()
+        .filter(|cap| cap.supported)
+        .count();
+    let expected_checks = supported_scenarios * loaded.manifest.lifecycles.len();
+
+    let mut req = ValidateRequest::for_target(competitor);
+    req.explicit_dir = Some(dir);
+    req.workspace_root = Some(root);
+    req.smoke_pages = 5;
+    req.build_timeout = std::time::Duration::from_secs(600);
+
+    let report = validate_competitor(&req)
+        .unwrap_or_else(|err| panic!("validate infrastructure error for `{competitor}`: {err}"));
+    assert!(
+        report.manifest_ok,
+        "competitor `{competitor}` manifest check failed: {:?}",
+        report.violations
+    );
+    assert!(
+        report.build_ok,
+        "competitor `{competitor}` build failed: {:?}",
+        report.violations
+    );
+    assert!(
+        report.passed,
+        "competitor `{competitor}` failed validate:\nviolations={:?}\nscenarios={:#?}",
+        report.violations, report.scenarios
+    );
+    assert_eq!(
+        report.scenarios.len(),
+        expected_checks,
+        "expected {expected_checks} (supported scenarios x lifecycles) checks for `{competitor}`"
+    );
+    for sc in &report.scenarios {
+        assert!(
+            sc.same_work_ok,
+            "{competitor}/{}/{:?} same_work failed: {:?}",
+            sc.scenario, sc.lifecycle, sc.violations
+        );
+        assert!(
+            sc.oracle_ok,
+            "{competitor}/{}/{:?} oracle failed: {:?}",
+            sc.scenario, sc.lifecycle, sc.violations
+        );
+        assert!(
+            sc.guarantees_ok,
+            "{competitor}/{}/{:?} guarantees failed: {:?}",
+            sc.scenario, sc.lifecycle, sc.violations
+        );
+        assert_eq!(
+            sc.surviving_children, 0,
+            "{competitor}/{}/{:?} left surviving child processes",
+            sc.scenario, sc.lifecycle
         );
     }
 }

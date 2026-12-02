@@ -1583,6 +1583,13 @@ async fn page_open_bounded(params: Value, context: CallContext) -> Result<Value,
         )
         .await?;
     let session = super::session_id(run.identity.id(), position);
+    // Pre-warm the embedded Clean-up rules and never-block list outside the
+    // `timeout.navigation` window: in fresh debug processes (nextest), cold
+    // deserialization can otherwise exceed 200 ms on the first program page.
+    let _ = sessions
+        .interception
+        .served_cosmetic(&super::interception_run(&browser))
+        .await;
     let _listening = scenario
         .listen_pages
         .then(|| sessions.listen_for_pages(&session));

@@ -38,12 +38,14 @@
 //!
 //! Every request a page sends passes the interception (C5): the browser
 //! pauses each navigation's document as it leaves and again at its
-//! response, then, once it loaded, an image the egress policy refuses, at a
-//! documentation address no range of the Run lists. It counts the requests
-//! it paused, its pauses and the requests it was told to fail, each the unit
-//! of a C5 row. A document answers `304`, a status the Collie page's
-//! robots.txt reading leaves alone: that reading fetches through a page of
-//! its own, which this browser does not play.
+//! response, then, before its `load`, an image the egress policy refuses, a
+//! Filter-list-blocked script, a stand-in script, a plain image (which the
+//! `route_and_listener` cell routes through `page.route` and answers with
+//! `route.fulfill`, #2064) and a cacheable script. It counts the requests
+//! it paused, its pauses, the requests it was told to fail and the requests
+//! fulfilled, each the unit of a C5 row. A document answers `304`, a status
+//! the Collie page's robots.txt reading leaves alone: that reading fetches
+//! through a page of its own, which this browser does not play.
 //!
 //! Each navigation reaches its document with a 200 response (403 on the
 //! challenge page), in its `Network` events (its interception's response pause
@@ -70,7 +72,7 @@
     reason = "a benchmark's browser end listens on its own socket, and counts its commands on an atomic no behaviour reads (ADR 0071)"
 )]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -324,8 +326,14 @@ const STAND_IN: &str = "https://static.chartbeat.com/js/chartbeat.js";
 const STAND_IN_HOST: &str = "static.chartbeat.com";
 
 /// A plain image on the pages' allowed address: allowed by the Filter lists,
-/// blocked only when `browser.block_resources` includes `image`.
+/// blocked only when `browser.block_resources` includes `image`, and routed by
+/// B2's `route_and_listener` cell through `page.route` / `route.fulfill`
+/// (#2064).
 const ALLOWED_IMAGE: &str = "http://192.0.2.1/img/photo.gif";
+
+/// 1x1 transparent GIF in Base64 returned by B2's scripted `route.fulfill`
+/// handler for [`ALLOWED_IMAGE`] (#2064).
+const ROUTED_BODY_BASE64: &str = "R0lGODlhAQABAAAAACw=";
 
 /// A cacheable script each page loads on the pages' allowed address: ignored
 /// by the Response cache when `cache.mode` is `off`, stored on the first page
@@ -432,11 +440,17 @@ pub(crate) struct Counted {
     /// The requests the browser was told to continue (`Fetch.continueRequest`).
     pub(crate) continued: u64,
     /// The requests the browser was told to fulfill (`Fetch.fulfillRequest`),
-    /// stand-ins and Response cache hits alike.
+    /// stand-ins, Response cache hits and routed responses alike.
     pub(crate) fulfilled: u64,
     /// The requests for [`CACHED_SUBRESOURCE`] fulfilled from the Response
     /// cache (`Fetch.fulfillRequest`).
     pub(crate) cache_fulfilled: u64,
+    /// The requests for [`ALLOWED_IMAGE`] fulfilled by B2's `page.route`
+    /// handler (`Fetch.fulfillRequest`, #2064).
+    pub(crate) route_fulfilled: u64,
+    /// The `route.handle` requests B2's scripted Client answered with
+    /// `route.fulfill` (#2064).
+    pub(crate) routed_handled: u64,
     /// The requests the browser was told to continue with a `Signature`
     /// header, each once.
     pub(crate) signed: u64,
@@ -599,6 +613,7 @@ struct Units {
     continued: AtomicU64,
     fulfilled: AtomicU64,
     cache_fulfilled: AtomicU64,
+    route_fulfilled: AtomicU64,
     /// The requests continued with a `Signature` header, which no row is
     /// held per.
     signed: AtomicU64,
@@ -949,6 +964,8 @@ impl Requests {
                 units.fulfilled.fetch_add(1, Ordering::Relaxed);
                 if request.url == CACHED_SUBRESOURCE {
                     units.cache_fulfilled.fetch_add(1, Ordering::Relaxed);
+                } else if request.url == ALLOWED_IMAGE {
+                    units.route_fulfilled.fetch_add(1, Ordering::Relaxed);
                 }
                 Vec::new()
             }
@@ -1956,6 +1973,14 @@ async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>) {
     }
 }
 
+/// Route-fulfillment state kept off-stack inside [`Client`] so integration
+/// tests that share [`Client`] without routes keep small futures.
+#[derive(Default)]
+struct RouteFulfill {
+    pending: VecDeque<Value>,
+    handled: u64,
+}
+
 /// The Client of the program's Connection to the engine.
 pub(crate) struct Client {
     lines: tokio::io::Lines<BufReader<transport::ConnectionReader>>,
@@ -1963,6 +1988,9 @@ pub(crate) struct Client {
     next_id: u64,
     /// The answers that came before the one awaited, by their request's ID.
     ahead: BTreeMap<u64, Value>,
+    /// When `Some`, incoming `route.handle` requests are answered with
+    /// `route.fulfill` (enabled on B2's `route_and_listener` cell, #2064).
+    route_fulfill: Option<Box<RouteFulfill>>,
 }
 
 impl Client {
@@ -1978,7 +2006,146 @@ impl Client {
             writer,
             next_id: 0,
             ahead: BTreeMap::new(),
+            route_fulfill: None,
         }
+    }
+
+    /// Enables automatic `route.fulfill` answering of incoming `route.handle`
+    /// requests on this Client (#2064).
+    fn enable_route_fulfill(&mut self) {
+        self.route_fulfill = Some(Box::default());
+    }
+
+    /// How many `route.handle` requests this Client answered with `route.fulfill`.
+    fn routed_handled(&self) -> u64 {
+        self.route_fulfill.as_ref().map_or(0, |state| state.handled)
+    }
+
+    /// Reads the next JSON-RPC line written by the engine.
+    async fn next_message(&mut self) -> Value {
+        let line = self
+            .lines
+            .next_line()
+            .await
+            .expect("invariant: the engine's lines read")
+            .expect("invariant: the engine answers before it closes");
+        serde_json::from_str(&line).expect("invariant: the engine writes JSON")
+    }
+
+    /// Reads lines until the response to `id` arrives without recursively
+    /// answering queued routes, buffering any other answers in `ahead` and
+    /// queuing `route.handle` requests when `route_fulfill` is enabled.
+    async fn read_response_raw(&mut self, id: u64) -> Value {
+        if let Some(message) = self.ahead.remove(&id) {
+            return message;
+        }
+        loop {
+            let message = self.next_message().await;
+            if message.get("method").is_some() {
+                if message["method"].as_str() == Some("route.handle")
+                    && let Some(state) = &mut self.route_fulfill
+                {
+                    state.pending.push_back(message);
+                }
+                continue;
+            }
+            match message["id"].as_u64() {
+                Some(answered) if answered == id => return message,
+                Some(answered) => {
+                    self.ahead.insert(answered, message);
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Answers every queued `route.handle` request with `route.fulfill` and
+    /// replies `{}` to close the handler call (#2064).
+    async fn fulfill_pending_routes(&mut self) {
+        while let Some(handle) = self
+            .route_fulfill
+            .as_mut()
+            .and_then(|state| state.pending.pop_front())
+        {
+            assert_eq!(
+                handle["params"]["request"]["url"].as_str(),
+                Some(ALLOWED_IMAGE),
+                "unexpected routed request URL: {handle}"
+            );
+            let fulfill_id = self
+                .start(
+                    "route.fulfill",
+                    &json!({
+                        "route_id": handle["params"]["route_id"],
+                        "status": 200,
+                        "content_type": "image/gif",
+                        "body": ROUTED_BODY_BASE64,
+                    }),
+                )
+                .await;
+            let reply = self.read_response_raw(fulfill_id).await;
+            assert!(
+                reply.get("result").is_some(),
+                "`route.fulfill` failed: {reply}"
+            );
+            self.write(&json!({
+                "jsonrpc": "2.0",
+                "id": handle["id"],
+                "result": {},
+            }))
+            .await;
+            if let Some(state) = &mut self.route_fulfill {
+                state.handled += 1;
+            }
+        }
+    }
+
+    /// Answers `id` while fulfilling any incoming `route.handle` requests.
+    async fn answer_with_routes(&mut self, id: u64) -> Value {
+        loop {
+            self.fulfill_pending_routes().await;
+            if let Some(message) = self.ahead.remove(&id) {
+                return message;
+            }
+            let message = self.next_message().await;
+            if message.get("method").is_some() {
+                if message["method"].as_str() == Some("route.handle")
+                    && let Some(state) = &mut self.route_fulfill
+                {
+                    state.pending.push_back(message);
+                }
+                continue;
+            }
+            match message["id"].as_u64() {
+                Some(answered) if answered == id => return message,
+                Some(answered) => {
+                    self.ahead.insert(answered, message);
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Waits until `expected` incoming `route.handle` requests have been
+    /// answered with `route.fulfill`, draining any queued routes first.
+    async fn wait_for_routed(&mut self, expected: u64) {
+        while self.routed_handled() < expected {
+            self.fulfill_pending_routes().await;
+            if self.routed_handled() >= expected {
+                break;
+            }
+            let message = self.next_message().await;
+            if message["method"].as_str() == Some("route.handle") {
+                if let Some(state) = &mut self.route_fulfill {
+                    state.pending.push_back(message);
+                }
+            } else if message.get("method").is_none()
+                && let Some(answered) = message["id"].as_u64()
+            {
+                self.ahead.insert(answered, message);
+            }
+        }
+        self.fulfill_pending_routes().await;
     }
 
     /// Opens the Connection with [`TOKEN`], which the scenario's Daemon
@@ -2015,29 +2182,10 @@ impl Client {
     /// answers to other requests that come first are kept for their own
     /// call, so requests sent at once can be answered in any order.
     pub(crate) async fn answer(&mut self, id: u64) -> Value {
-        if let Some(message) = self.ahead.remove(&id) {
-            return message;
+        if self.route_fulfill.is_some() {
+            return Box::pin(self.answer_with_routes(id)).await;
         }
-        loop {
-            let line = self
-                .lines
-                .next_line()
-                .await
-                .expect("invariant: the engine's lines read")
-                .expect("invariant: the engine answers before it closes");
-            let message: Value =
-                serde_json::from_str(&line).expect("invariant: the engine writes JSON");
-            if message.get("method").is_some() {
-                continue;
-            }
-            match message["id"].as_u64() {
-                Some(answered) if answered == id => return message,
-                Some(answered) => {
-                    self.ahead.insert(answered, message);
-                }
-                None => {}
-            }
-        }
+        self.read_response_raw(id).await
     }
 
     /// Sends `method` without waiting for its answer, which a subscription
@@ -2155,8 +2303,9 @@ impl Client {
 pub(crate) enum Armed {
     /// Nothing.
     Nothing,
-    /// A Route whose URLs no request has, and a `page.on` listener of the
-    /// page's requests: two more parts of the Page that read its events.
+    /// A Route on [`ALLOWED_IMAGE`] answered by the scripted Client with
+    /// `route.fulfill` (#2064), and a `page.on` listener of the page's
+    /// requests: two more parts of the Page that read its events.
     RouteAndListener,
 }
 
@@ -2451,6 +2600,7 @@ async fn program(
             frames: 0,
             encodings,
             blocks_found,
+            routed_handled: 0,
         };
     }
     let session = client
@@ -2466,13 +2616,14 @@ async fn program(
         )
         .await;
     if armed == Armed::RouteAndListener {
+        client.enable_route_fulfill();
         // Each is armed before the Client's next call on the page acts.
         client
             .start(
                 "page.route",
                 &json!({
                     "page_id": opened["page_id"],
-                    "url": { "kind": "glob", "pattern": "http://unrouted.invalid/**" },
+                    "url": { "kind": "glob", "pattern": ALLOWED_IMAGE },
                 }),
             )
             .await;
@@ -2501,6 +2652,11 @@ async fn program(
             )
             .await;
         let reply = client.answer(id).await;
+        if armed == Armed::RouteAndListener {
+            client
+                .wait_for_routed(heard.navigations.load(Ordering::Relaxed))
+                .await;
+        }
         if url == CHALLENGE_PAGE {
             quiet(&heard.units, work).await;
             if reply.get("result").is_none() {
@@ -2534,6 +2690,7 @@ async fn program(
         frames: 0,
         encodings,
         blocks_found,
+        routed_handled: client.routed_handled(),
     }
 }
 
@@ -3227,6 +3384,7 @@ struct Programmed {
     frames: u64,
     encodings: Vec<Option<String>>,
     blocks_found: u64,
+    routed_handled: u64,
 }
 
 fn build_counted(
@@ -3243,6 +3401,7 @@ fn build_counted(
         frames,
         encodings,
         blocks_found,
+        routed_handled,
     } = programmed;
     let reading = &heard.reading;
     let [commands, requests, paused, refused] = heard.units.reading();
@@ -3279,6 +3438,8 @@ fn build_counted(
         continued: heard.units.continued.load(Ordering::Relaxed),
         fulfilled: heard.units.fulfilled.load(Ordering::Relaxed),
         cache_fulfilled: heard.units.cache_fulfilled.load(Ordering::Relaxed),
+        route_fulfilled: heard.units.route_fulfilled.load(Ordering::Relaxed),
+        routed_handled,
         signed: heard.units.signed.load(Ordering::Relaxed),
         frames,
         work,

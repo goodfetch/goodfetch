@@ -186,8 +186,10 @@ fn cells() -> Vec<Cell> {
             removes: &[Row::NavigationProvenanceEntries],
             counts_none_of: &[],
         },
-        // A Route and a `page.on` listener on the page: two more parts of
-        // the Page read its events, through its one reader (#2265).
+        // A Route on `ALLOWED_IMAGE` (answered with `route.fulfill`, #2064)
+        // and a `page.on` listener on the page: two more parts of the Page
+        // read its events, through its one reader (#2265), while measuring C5
+        // counts on a routed request.
         Cell {
             name: ROUTED,
             browsers: session::Browsers::Borrowed,
@@ -445,23 +447,29 @@ fn fields_read(cell: &Counted, planted: Option<&str>) {
 }
 
 /// Fails unless `cell`'s browser paused requests, answered stand-ins when
-/// Filter lists are on (and none when all lists are off), refused more
-/// requests under `browser.block_resources`, and signed each continued
-/// request only in the `identified` cell.
-fn requests_sent(cell: &Counted, default_refused: u64) {
+/// Filter lists are on (and none when all lists are off), fulfilled its routed
+/// requests through `route.handle` / `route.fulfill` only in the
+/// `route_and_listener` cell (#2064), refused more requests under
+/// `browser.block_resources`, and signed each continued request only in the
+/// `identified` cell.
+fn requests_sent(cell: &Counted, default_refused: u64, planted: Option<&str>) {
     let session = &cell.session;
     if cell.name == CLEAN_POOL {
         assert!(
             session.requests > 0
                 && session.paused == 0
                 && session.refused == 0
-                && session.fulfilled == 0,
-            "the cell {} sent {} requests with {} pauses, {} refusals, {} fulfilled",
+                && session.fulfilled == 0
+                && session.route_fulfilled == 0
+                && session.routed_handled == 0,
+            "the cell {} sent {} requests with {} pauses, {} refusals, {} fulfilled ({} routed / {} handled)",
             cell.name,
             session.requests,
             session.paused,
             session.refused,
-            session.fulfilled
+            session.fulfilled,
+            session.route_fulfilled,
+            session.routed_handled
         );
         return;
     }
@@ -485,6 +493,41 @@ fn requests_sent(cell: &Counted, default_refused: u64) {
         "the cell {} fulfilled {} cached subresources with cache.mode off",
         cell.name, session.cache_fulfilled
     );
+    let expected_routed = if cell.name == ROUTED {
+        session.navigations
+    } else {
+        0
+    };
+    assert_eq!(
+        (session.route_fulfilled, session.routed_handled),
+        (expected_routed, expected_routed),
+        "the cell {} fulfilled {} routed requests and handled {} route.handle calls (expected {expected_routed})",
+        cell.name,
+        session.route_fulfilled,
+        session.routed_handled
+    );
+    if cell.name == ROUTED {
+        if planted != Some(Row::InterceptedAnswers.name()) {
+            assert_eq!(
+                session.work.read(Row::InterceptedAnswers),
+                session.paused,
+                "the cell {} counted {} C5.answers over {} pauses",
+                cell.name,
+                session.work.read(Row::InterceptedAnswers),
+                session.paused
+            );
+        }
+        if planted != Some(Row::InterceptedFetchMessages.name()) {
+            assert_eq!(
+                session.work.read(Row::InterceptedFetchMessages),
+                2 * session.paused + 1,
+                "the cell {} counted {} C5.fetch_messages_no_rule over {} pauses",
+                cell.name,
+                session.work.read(Row::InterceptedFetchMessages),
+                session.paused
+            );
+        }
+    }
     if cell.name == BLOCK_RESOURCES {
         assert!(
             session.refused > default_refused,
@@ -688,7 +731,7 @@ fn check_and_print_cell(cell: &Counted, baseline: &session::Counted, planted: Op
         "the cell {} opened no page",
         cell.name
     );
-    requests_sent(cell, baseline.refused);
+    requests_sent(cell, baseline.refused, planted);
     assert!(
         session.navigations > 0,
         "the cell {} navigated nowhere",

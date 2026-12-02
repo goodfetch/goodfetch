@@ -1436,3 +1436,95 @@ fn a_cached_subresource_hit_fulfills_once_with_no_spawns_or_extra_opens() {
         work.read(Row::InterceptedFetchMessages)
     );
 }
+
+/// With a page route armed on B2's allowed image request, the scripted Client
+/// answers each `route.handle` with `route.fulfill`: the browser receives
+/// `Fetch.fulfillRequest` for every routed request, `C5.answers` counts each
+/// routed request's answer (1 per pause), `C5.fetch_messages_no_rule` counts
+/// each routed request's pause and answer (`2 * paused + 1`), `C5.spawns`,
+/// `C5.compilations` and `C5.file_opens` stay zero, and `C5.matches` skips the
+/// routed requests settled before Filter lists (ADR 0140's C5, #2064).
+///
+/// Covers: operation:page.route, operation:route.fulfill
+#[test]
+fn a_page_route_fulfills_its_request_and_counts_on_c5_answers_and_fetch_messages() {
+    let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let metrics = Metrics::none();
+    let Counted {
+        navigations,
+        requests,
+        paused,
+        refused,
+        continued,
+        fulfilled,
+        route_fulfilled,
+        routed_handled,
+        work,
+        ..
+    } = counted(
+        (Browsers::Borrowed, Armed::RouteAndListener, Viewer::Off),
+        home.path(),
+        metrics,
+        Map::new(),
+        None,
+    );
+
+    assert_eq!(navigations, 6);
+    assert_eq!((requests, paused, refused), (36, 42, 11));
+    assert_eq!(
+        (route_fulfilled, routed_handled),
+        (navigations, navigations)
+    );
+    // 5 Filter-list stand-ins + 6 route-fulfilled allowed-image requests.
+    assert_eq!(fulfilled, 5 + route_fulfilled);
+    assert_eq!(continued, 14);
+    assert_eq!(
+        [
+            Row::InterceptedFetchMessages,
+            Row::InterceptedAnswers,
+            Row::InterceptedMatches,
+            Row::InterceptedSpawns,
+            Row::InterceptedEntries,
+            Row::InterceptedFileOpens,
+            Row::InterceptedCompilations,
+        ]
+        .map(|row| work.read(row)),
+        [2 * paused + 1, paused, requests - 6 - 5, 0, refused, 0, 0]
+    );
+}
+
+/// On the routed Borrowed cell (`Armed::RouteAndListener`), planting one extra
+/// unit of `C5.answers` or `C5.fetch_messages_no_rule` per command adds one
+/// per command over the routed baseline (#2064).
+#[rstest]
+#[case::answers(Row::InterceptedAnswers)]
+#[case::fetch_messages(Row::InterceptedFetchMessages)]
+fn a_planted_unit_on_the_routed_cell_adds_one_a_command(#[case] row: Row) {
+    let unplanted_home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let unplanted = counted(
+        (Browsers::Borrowed, Armed::RouteAndListener, Viewer::Off),
+        unplanted_home.path(),
+        Metrics::none(),
+        Map::new(),
+        None,
+    );
+
+    let planted_home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let metrics = Metrics::none();
+    let plant = Some(counting(metrics.counted_work(), row));
+    let planted = counted(
+        (Browsers::Borrowed, Armed::RouteAndListener, Viewer::Off),
+        planted_home.path(),
+        metrics,
+        Map::new(),
+        plant,
+    );
+
+    assert_eq!(planted.route_fulfilled, unplanted.route_fulfilled);
+    assert_eq!(
+        planted.work.read(row),
+        unplanted.work.read(row) + planted.commands,
+        "{}",
+        row.name()
+    );
+}

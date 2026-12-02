@@ -1,6 +1,11 @@
 //! Whether a command an enforced row names exists: a recipe of the justfile, a
 //! command of `xtask`, a file of the repository, or text a recipe runs.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "xtask is a synchronous CLI binary checking whether register commands exist in justfile or xtask/src/lint/table.rs"
+)]
+
 use std::path::Path;
 
 /// `…` in a command elides arguments: each part is looked for on its own.
@@ -13,9 +18,14 @@ pub(crate) fn exists(command: &str, root: &Path, justfile: &str, xtask: &clap::C
         Some("just") => words.next().is_some_and(|name| is_recipe(justfile, name)),
         Some("xtask") => is_command(xtask, words),
         Some(program) if program.contains('/') => root.join(program).is_file(),
-        Some(_) => command
-            .split(ELISION)
-            .all(|part| justfile.contains(part.trim())),
+        Some(_) => {
+            let lint_table =
+                std::fs::read_to_string(root.join("xtask/src/lint/table.rs")).unwrap_or_default();
+            command.split(ELISION).all(|part| {
+                let needle = part.trim();
+                justfile.contains(needle) || lint_table.contains(needle)
+            })
+        }
     }
 }
 

@@ -58,8 +58,9 @@ fi
 # checks through `ci/keep-going.sh`, report `xtask`-dependent checks as
 # skipped, and exit non-zero.
 echo "== xtask: failed to compile; running fallback formatting and non-Cargo lint lane" >&2
-# shellcheck disable=SC1091
-source ci/keep-going.sh
+_lint_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+# shellcheck source=ci/keep-going.sh
+source "$_lint_dir/keep-going.sh"
 steps_begin "$label"
 # Record the failed `xtask` build so `--after xtask` checks report as skipped.
 step xtask "cat '$build_log' >&2; exit 1"

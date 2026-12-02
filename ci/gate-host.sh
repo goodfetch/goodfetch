@@ -7,7 +7,7 @@
 # Load git-tracked portable gate build environment defaults (spec #4334, #4338).
 _gate_host_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 if [[ -f "$_gate_host_dir/gate-build-env.sh" ]]; then
-  # shellcheck disable=SC1091
+  # shellcheck source=ci/gate-build-env.sh
   source "$_gate_host_dir/gate-build-env.sh"
 fi
 unset _gate_host_dir

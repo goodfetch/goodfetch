@@ -72,7 +72,7 @@ const fn read_by(path: &'static str, steps: &'static [Step]) -> Narrowed {
 /// recipe or script names such a file with a root-relative path. A step that
 /// reads one any other way, by a sibling's relative path or from xtask's code,
 /// is out of the guard's sight, so naming a folder here rests on what it holds.
-const NARROWED: [Narrowed; 47] = [
+const NARROWED: [Narrowed; 48] = [
     // xtask's own tests, with their fixtures. `just linux` runs some of them
     // on a host that is not Linux (ci/linux.sh).
     Narrowed {
@@ -131,6 +131,7 @@ const NARROWED: [Narrowed; 47] = [
     read_by("ci/workspace-hack.sh", &[]),
     read_by("ci/repository-files.sh", &[]),
     read_by("ci/keep-going.sh", &[]),
+    read_by("ci/lint.sh", &[]),
     // What no gate step runs.
     read_by("ci/coverage.sh", &[]),
     read_by("ci/mutants.sh", &[]),

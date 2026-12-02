@@ -64,6 +64,7 @@ mod kennel;
 mod known_failures;
 mod lazyfs;
 mod license_allowlist;
+mod lint;
 mod live_checks;
 mod load_proofs;
 mod markdown;
@@ -350,6 +351,9 @@ enum Command {
         #[command(subcommand)]
         command: mcp::Command,
     },
+    /// Declarative parallel lint runner across all lint profiles (`all`,
+    /// `documents`, `drift`, `types`, `fmt`; spec #4334, #4335).
+    Lint(lint::Arguments),
     /// Fails when `uv.lock` holds a mocking library such as pytest-mock (ADR 0062).
     MockingLockfile,
     /// Checks the model manifest, `test-support/fixtures/models.toml`, for
@@ -884,6 +888,7 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::JunitSummary(arguments) => junit_summary::run(&arguments, environment),
         Command::KennelManifest => Ok(check::report(&kennel::check(root)?)),
         Command::Lazyfs { command } => lazyfs::run(&command, environment),
+        Command::Lint(arguments) => lint::run(&arguments, environment),
         Command::MaskWriters => Ok(check::report(&mask_writers::check(root)?)),
         Command::Mcp { command } => mcp::run(&command, environment),
         Command::MockingLockfile => Ok(check::report(&mocking_lockfile::check(root)?)),

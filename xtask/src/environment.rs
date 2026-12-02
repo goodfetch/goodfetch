@@ -69,6 +69,19 @@ pub(crate) struct Environment {
     pub(crate) order_seed: Option<String>,
     /// `GOODFETCH_TEST_SEED`, when set and non-empty: `Entropy` seed.
     pub(crate) test_seed: Option<String>,
+    /// `GOODFETCH_STEPS_DIR`, when set and non-empty: keep-going log directory
+    /// shared with an outer runner (`ci/keep-going.sh`).
+    pub(crate) steps_dir: Option<PathBuf>,
+    /// `GOODFETCH_STEP`, when set and non-empty: outer keep-going step name.
+    pub(crate) steps_parent: Option<String>,
+    /// Whether `GOODFETCH_STEPS_LIST=1` is set (`just quick-steps`).
+    pub(crate) steps_list: bool,
+    /// `GOODFETCH_GATE_TIMING_FILE`, when set and non-empty: TSV timing log.
+    pub(crate) gate_timing_file: Option<PathBuf>,
+    /// `GOODFETCH_XTASK_BIN`, when set and non-empty: prebuilt `xtask` binary.
+    pub(crate) xtask_bin: Option<PathBuf>,
+    /// `GOODFETCH_GATE_CORES`, when set and valid: gate core budget override.
+    pub(crate) gate_cores: Option<usize>,
     /// Whether `CI` is set: CI runs every part, so a missing tool fails
     /// there rather than listing its part as skipped (ADR 0061).
     pub(crate) ci: bool,
@@ -121,6 +134,23 @@ impl Environment {
             test_seed: variable("GOODFETCH_TEST_SEED")
                 .and_then(|value| value.into_string().ok())
                 .filter(|value| !value.trim().is_empty()),
+            steps_dir: variable("GOODFETCH_STEPS_DIR")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+            steps_parent: variable("GOODFETCH_STEP")
+                .and_then(|value| value.into_string().ok())
+                .filter(|value| !value.is_empty()),
+            steps_list: variable("GOODFETCH_STEPS_LIST").is_some_and(|value| value == "1"),
+            gate_timing_file: variable("GOODFETCH_GATE_TIMING_FILE")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+            xtask_bin: variable("GOODFETCH_XTASK_BIN")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+            gate_cores: variable("GOODFETCH_GATE_CORES")
+                .and_then(|value| value.into_string().ok())
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .filter(|cores| *cores > 0),
             ci: variable("CI").is_some_and(|value| !value.is_empty()),
             programs: variable("PATH")
                 .map(|path| std::env::split_paths(&path).collect())

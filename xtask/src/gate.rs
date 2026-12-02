@@ -250,6 +250,20 @@ pub(crate) enum Command {
     },
 }
 
+/// Returns the gate's allocated CPU budget for parallel sub-runners such as
+/// `xtask lint` (`#4335`).
+pub(crate) fn allocated_cpus(cores_override: Option<usize>) -> usize {
+    host::compute_budget(
+        host::detect_host_capacity(),
+        host::BudgetOverrides {
+            cores: cores_override,
+            cpus_spec: None,
+            memory_high_gib: None,
+        },
+    )
+    .allocated_cpus
+}
+
 /// What `xtask gate plan` takes.
 #[derive(clap::Args)]
 pub(crate) struct PlanArguments {

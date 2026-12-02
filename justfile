@@ -59,43 +59,20 @@ fmt:
     pnpm exec oxfmt .
     uv run ruff format .
 
-# Checks formatting only (the pre-commit hook). Each check runs even after
-# one failed, and the run ends with the list of those that failed, each with
-# its log under target/steps/ (ci/keep-going.sh), as in `lint-documents`
-# and `lint`.
+# Checks formatting only (the pre-commit hook). Delegates to the declarative
+# `xtask lint --profile fmt` table via `ci/lint.sh` (spec #4334, #4335).
 fmt-check:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    source ci/keep-going.sh
-    steps_begin fmt-check
-    step cargo-fmt 'cargo fmt --all --check'
-    step kennel-fmt 'cd kennel && cargo fmt --check'
-    step oxfmt 'pnpm exec oxfmt --check .'
-    step ruff-format 'uv run ruff format --check .'
-    steps_end
+    ci/lint.sh fmt
 
 # The checks of `just lint` that read documents: formatting, typos, the
 # Quality register, the Feature and Journey checks, the wording, the docs
 # samples' extraction/names/count check and the repository's policy files.
 # The docs gate runs them alone for a change of documents (`xtask affected`'s
-# `gate=docs`, ADR 0135). Every check runs even after one failed; the `xtask`
-# checks come after xtask's build, and are skipped, named so, when it fails.
+# `gate=docs`, ADR 0135). Delegates to `xtask lint --profile documents` via
+# `ci/lint.sh` (falling back to formatting and non-Cargo checks if `xtask`
+# fails to compile).
 lint-documents:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    source ci/keep-going.sh
-    steps_begin lint-documents
-    step fmt-check '{{ just_executable() }} fmt-check'
-    step typos 'ci/tool.sh typos typos'
-    step xtask 'cargo build --quiet --bin xtask'
-    step --after xtask xtask-register 'cargo run --quiet --bin xtask -- register check'
-    step --after xtask xtask-features 'cargo run --quiet --bin xtask -- features check'
-    step --after xtask xtask-wording 'cargo run --quiet --bin xtask -- wording'
-    step --after xtask xtask-nextest-parity 'cargo run --quiet --bin xtask -- nextest-parity'
-    step --after xtask xtask-journeys 'cargo run --quiet --bin xtask -- journeys check'
-    step --after xtask xtask-docs-samples '{{ just_executable() }} docs-samples'
-    step repository-files 'ci/repository-files.sh'
-    steps_end
+    ci/lint.sh documents
 
 # Extracts every docs and published-package README sample (enforcing ADR 0097's
 # cross-Product names check) and compares the manifest against `language-check`
@@ -119,144 +96,24 @@ docs-samples:
 # each change passed them alone: the lockfiles and the workspace-hack match
 # the manifests, and the files generated from the workspace match it (the
 # module list, the protocol's generated code, the clients, the SDK
-# manifests and what the SDKs export, the compatibility tables). `just batch-check` runs them on a
-# batch's combined tree. Every check runs even after one failed; the `xtask`
-# checks come after xtask's build, and are skipped, named so, when it fails.
+# manifests and what the SDKs export, the compatibility tables). Delegates to
+# `xtask lint --profile drift` via `ci/lint.sh`.
 lint-drift:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    source ci/keep-going.sh
-    steps_begin lint-drift
-    step fuzz-lock 'ci/fuzz-check.sh locked'
-    step pnpm-lock 'pnpm install --lockfile-only --frozen-lockfile'
-    # Offline: a lock that matches the manifests reads no index, and one that
-    # does not is resolved again, which must not ask the index what it holds
-    # today (ADR 0135: lint's verdict follows from the tree).
-    step uv-lock 'uv lock --check --offline'
-    # The workspace-hack is current and every member takes it (ADR 0094).
-    step workspace-hack 'ci/tool.sh cargo-hakari ci/workspace-hack.sh check'
-    step xtask 'cargo build --quiet --bin xtask'
-    step --after xtask xtask-modules 'cargo run --quiet --bin xtask -- modules'
-    step --after xtask xtask-codegen 'cargo run --quiet --bin xtask -- codegen --check'
-    step --after xtask xtask-clients 'cargo run --quiet --bin xtask -- clients check'
-    step --after xtask xtask-mcp 'cargo run --quiet --bin xtask -- mcp check'
-    step --after xtask xtask-sdk-manifests 'cargo run --quiet --bin xtask -- sdk-manifests'
-    step --after xtask xtask-sdk-exports 'cargo run --quiet --bin xtask -- sdk-exports'
-    step --after xtask xtask-compat 'cargo run --quiet --bin xtask -- compat check'
-    step --after xtask xtask-api-check 'cargo run --quiet --bin xtask -- api-check'
-    step --after xtask xtask-sdk-api 'cargo run --quiet --bin xtask -- sdk-api'
-    steps_end
+    ci/lint.sh drift
 
 # The type checks of the TypeScript and Python code, over the workspace: the
-# root's scripts, each pnpm package's `typecheck`, pyright and mypy. `just
-# lint` runs them, and `just batch-check` on a batch's combined tree, where
-# one package's types can break another's though each change passed alone.
-# Every check runs even after one failed.
+# root's scripts, each pnpm package's `typecheck`, pyright and mypy. Delegates
+# to `xtask lint --profile types` via `ci/lint.sh`.
 lint-types:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    source ci/keep-going.sh
-    steps_begin lint-types
-    step tsc 'pnpm exec tsc -p tsconfig.json'
-    step pnpm-typecheck 'pnpm -r --if-present run typecheck'
-    step pyright 'uv run pyright'
-    step mypy 'uv run mypy .'
-    steps_end
+    ci/lint.sh types
 
 # Formatting checks and the checks that read documents, then every linter and
-# the repository's own static checks. Every check runs even after one failed,
-# and the run ends with the list of those that failed, each with its log
-# under target/steps/lint/ (ci/keep-going.sh). A check that needs an earlier
-# one's output comes after it and is skipped, named so, when it failed:
-# Clippy after the lockfile check, the `xtask` checks after xtask's build.
-# The gate reuses a green lint on the same tree and host (ADR 0135's note
-# of 2026-11-13). A check added here or to `lint-documents` that reads more
-# than the tree and the host's tools (the day, the network, GitHub) needs
-# `xtask gate plan` to read the same again (xtask/src/gate/lint.rs), or to
-# stop reusing lint.
+# the repository's own static checks. Delegates to `xtask lint --profile all`
+# via `ci/lint.sh`, running read-only checks concurrently up to the gate CPU
+# budget while serializing Cargo/target-mutating checks and isolating GitHub
+# token access strictly to `xtask-quarantine` (spec #4334, #4335).
 lint:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    source ci/keep-going.sh
-    steps_begin lint
-    # The steps that build nothing run one after another in a background
-    # lane while Cargo builds for the steps after it (ci/keep-going.sh).
-    steps_lane_begin
-    step lint-types '{{ just_executable() }} lint-types'
-    step oxlint 'pnpm exec oxlint'
-    step n8n-lint 'pnpm --dir integrations/collie/n8n run lint'
-    step activepieces-lint 'pnpm --dir integrations/collie/activepieces run lint'
-    step n8n-lint-foxhound 'pnpm --dir integrations/foxhound/n8n run lint'
-    step activepieces-lint-foxhound 'pnpm --dir integrations/foxhound/activepieces run lint'
-    step ruff 'uv run ruff check .'
-    step copies 'ci/copies.sh'
-    step zizmor 'ci/tool.sh zizmor zizmor --config zizmor.yml --persona=regular .github/workflows .github/actions'
-    step actionlint 'ci/tool.sh actionlint actionlint'
-    step gitleaks 'ci/tool.sh gitleaks ci/canary-rule.sh'
-    step shellcheck 'ci/tool.sh shellcheck shellcheck ci/*.sh ci/compiler-cache/sccache ci/deny/*.sh ci/egress/*.sh ci/host/*.sh ci/hosted/*.sh ci/musl/*.sh ci/musl/cargo ci/musl/link-cc ci/musl/stable-metadata/sccache ci/release/*.sh ci/release/deploy-smoke/*.sh ci/results/*.sh ci/runner/*.sh ci/source-build/*.sh ci/test-health/*.sh ci/vm/*.sh ci/visual/*.sh ci/windows/*.sh ci/proofs/run.sh ci/proofs/live.sh install/*.sh kennel/scripts/*.sh proving-ground/deploy/*.sh scripts/seccomp-profile.sh .githooks/pre-commit .githooks/pre-push'
-    step cargo-deny 'ci/tool.sh cargo-deny cargo deny check -A unused-wrapper -A license-not-encountered bans licenses sources'
-    step cargo-deny-products 'ci/tool.sh cargo-deny ci/deny/products.sh'
-    # The Collie client crate, which takes no OpenTelemetry crate: the
-    # SDK's `opentelemetry` feature reads the Trace context (ADR 0132).
-    step cargo-deny-client 'ci/tool.sh cargo-deny cargo deny --manifest-path crates/goodfetch-collie-client/Cargo.toml --config ci/deny/collie-client.toml --all-features --exclude-dev check -A unused-wrapper bans'
-    # External Rust competitor adapters discovered declaratively from
-    # `goodfetch-bench/competitors/*/competitor.toml` (spec #4144).
-    step cargo-deny-competitors 'bash -euo pipefail -c "for d in goodfetch-bench/competitors/*; do [[ -f \"\$d/competitor.toml\" && -f \"\$d/Cargo.toml\" ]] || continue; ci/tool.sh cargo-deny cargo deny --all-features --manifest-path \"\$d/Cargo.toml\" --config deny.toml check -A license-not-encountered licenses; done"'
-    # The Kennel's workspace (ADR 0141), read without a build: its lock's
-    # licenses against the root allowlist, and its bans and sources with its
-    # own deny.toml.
-    step cargo-deny-kennel-licenses 'ci/tool.sh cargo-deny cargo deny --manifest-path kennel/Cargo.toml --config deny.toml check -A license-not-encountered licenses'
-    step cargo-deny-kennel 'ci/tool.sh cargo-deny cargo deny --manifest-path kennel/Cargo.toml --config kennel/deny.toml check bans sources'
-    step cargo-shear 'ci/tool.sh cargo-shear cargo shear'
-    step tool-versions 'ci/tool-versions.sh'
-    steps_lane_end
-    step lint-documents '{{ just_executable() }} lint-documents'
-    step ignored-sources 'ci/ignored-sources.sh'
-    step cargo-lock 'cargo metadata --locked --format-version 1 > /dev/null'
-    step kennel-lock 'cd kennel && cargo metadata --locked --offline --format-version 1 > /dev/null'
-    step lint-drift '{{ just_executable() }} lint-drift'
-    step xtask 'cargo build --quiet --bin xtask'
-    step --after cargo-lock clippy 'cargo clippy --workspace --all-targets --all-features -- -D warnings'
-    # The first-party crates the workspace excludes, the forks under vendor/ aside.
-    step --after cargo-lock --after kennel-lock clippy-excluded 'ci/clippy-excluded.sh'
-    # External competitor lockfiles discovered declaratively from
-    # `goodfetch-bench/competitors/*/competitor.toml` (spec #4144).
-    step competitors-install 'bash -euo pipefail -c "for d in goodfetch-bench/competitors/*; do [[ -f \"\$d/competitor.toml\" ]] || continue; if [[ -f \"\$d/pnpm-lock.yaml\" ]]; then pnpm install --frozen-lockfile --reporter=silent --dir \"\$d\"; fi; if [[ -f \"\$d/uv.lock\" ]]; then uv sync --frozen --quiet --directory \"\$d\"; fi; done"'
-    step --after xtask --after competitors-install xtask-notices 'cargo run --quiet --bin xtask -- notices --competitors-dir goodfetch-bench/competitors'
-    # The Kennel's manifest's lints, `rust-version` and shared dependency
-    # versions against the root's (ADR 0141).
-    step --after xtask xtask-kennel-manifest 'cargo run --quiet --bin xtask -- kennel-manifest'
-    step --after xtask xtask-workflow-policy 'cargo run --quiet --bin xtask -- workflow-policy'
-    step --after xtask xtask-egress 'cargo run --quiet --bin xtask -- egress check'
-    step --after xtask xtask-os-services 'cargo run --quiet --bin xtask -- os-services workflows'
-    step --after xtask xtask-fixture-size 'cargo run --quiet --bin xtask -- fixture-size'
-    step --after xtask xtask-image-pins 'cargo run --quiet --bin xtask -- image-pins'
-    # The SDKs' runtime matrix holds ADR 0069's runtimes in each suite's set.
-    step --after xtask xtask-runtimes 'cargo run --quiet --bin xtask -- runtimes'
-    step --after xtask xtask-output-scans 'cargo run --quiet --bin xtask -- output-scans'
-    step --after xtask xtask-screenshots 'cargo run --quiet --bin xtask -- screenshots check'
-    step --after xtask xtask-dependency-direction 'cargo run --quiet --bin xtask -- dependency-direction'
-    step --after xtask xtask-package-dependencies 'cargo run --quiet --bin xtask -- package-dependencies'
-    step --after xtask xtask-mocking-lockfile 'cargo run --quiet --bin xtask -- mocking-lockfile'
-    step --after xtask xtask-telemetry 'cargo run --quiet --bin xtask -- telemetry'
-    step --after xtask xtask-no-retry 'cargo run --quiet --bin xtask -- no-retry'
-    step --after xtask xtask-test-seams 'cargo run --quiet --bin xtask -- test-seams'
-    step --after xtask xtask-test-tiers 'cargo run --quiet --bin xtask -- test-tiers'
-    step --after xtask xtask-received-requests 'cargo run --quiet --bin xtask -- received-requests'
-    step --after xtask xtask-recordings 'cargo run --quiet --bin xtask -- recordings check'
-    step --after xtask xtask-mask-writers 'cargo run --quiet --bin xtask -- mask-writers'
-    step --after xtask xtask-interrupted-locks 'cargo run --quiet --bin xtask -- interrupted-locks'
-    step --after xtask xtask-expect-invariant 'cargo run --quiet --bin xtask -- expect-invariant'
-    step --after xtask xtask-quarantine 'GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token 2>/dev/null || true)}" cargo run --quiet --bin xtask -- quarantine check --cargo-profile {{ test_profile }}'
-    # The Goodfetch Chromium's patches each have a tested row of the surface
-    # table, and the driver's CDP use is in the build's protocol JSON
-    # (ADR 0074); both pass while `chromium/` is empty.
-    step --after xtask xtask-chromium-surfaces 'cargo run --quiet --bin xtask -- chromium surfaces check --cargo-profile {{ test_profile }}'
-    step --after xtask xtask-chromium-protocol 'cargo run --quiet --bin xtask -- chromium protocol check'
-    step --after xtask xtask-probes 'cargo run --quiet --bin xtask -- probes check'
-    step --after xtask xtask-seccomp 'cargo run --quiet --bin xtask -- seccomp check'
-    step --after xtask xtask-containment 'cargo run --quiet --bin xtask -- containment'
-    steps_end
+    ci/lint.sh all {{ test_profile }}
 
 # Regenerates every file generated from goodfetch-protocol's types: the JSON
 # Schema bundle and catalog, each Product's projection, the names only

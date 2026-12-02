@@ -87,6 +87,8 @@ mod journeys_report;
 mod junit_summary;
 mod kennel_manifest;
 mod lazyfs_build;
+#[cfg(unix)]
+mod lint;
 mod live_check;
 mod live_run;
 mod load_proofs;

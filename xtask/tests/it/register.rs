@@ -609,6 +609,7 @@ pub(crate) fn steps(recipe: &str) -> Vec<String> {
     let output = Command::new("just")
         .arg(recipe)
         .env("GOODFETCH_STEPS_LIST", "1")
+        .env("GOODFETCH_XTASK_BIN", env!("CARGO_BIN_EXE_xtask"))
         .current_dir(repository)
         .output()
         .unwrap();
@@ -627,18 +628,16 @@ pub(crate) fn steps(recipe: &str) -> Vec<String> {
         .collect()
 }
 
-/// `just lint-documents`, which `just lint` runs among its steps and the docs
-/// gate runs alone, runs the check, so every form of the merge gate does.
+/// Both `just lint` and `just lint-documents` include `register check` from
+/// the declarative `xtask lint` table, so every form of the merge gate does.
 #[test]
 fn just_lint_runs_the_check() {
     let lint = steps("lint");
     let documents = steps("lint-documents");
 
     assert!(
-        lint.iter().any(|command| matches!(
-            command.split_whitespace().collect::<Vec<_>>()[..],
-            [just, "lint-documents"] if just.ends_with("just")
-        )),
+        lint.iter()
+            .any(|command| command.contains("xtask -- register check")),
         "{lint:#?}"
     );
     assert!(

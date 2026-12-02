@@ -615,3 +615,97 @@ fn external_target_cache_dir_symlink_mode_preserves_target_symlink_and_cleans_ep
         );
     }
 }
+
+/// End-to-end TC2 fixture test (`#4366`): `xtask gate target-pool on-merge` promotes a
+/// merged PR's active slot to `main-seed` atomically (capturing clean mtimes), and the
+/// next brand-new PR claims `main-seed` in `O(1)` time (`outcome=seed-hit`) with
+/// unchanged crates staying Cargo `Fresh` and zero copy cost.
+#[test]
+fn on_merge_promotes_to_main_seed_and_new_pr_claims_warm_cache_with_fresh_unchanged_crate() {
+    let (workspace, pr_a_v1, _pr_b, pr_a_v2) = init_two_crate_pr_fixture();
+    let pool_dir = workspace
+        .path()
+        .join(".claude/worktrees/merge-gate-targets");
+    let wt = workspace.path().join(".claude/worktrees/merge-gate");
+
+    // 1. PR #1 checks out `pr_a_v1` and compiles both crates.
+    let out_1 = checkout_target_pool_slot(&workspace, &pool_dir, &pr_a_v1, "pr-1");
+    assert!(out_1.contains("outcome=miss"), "{out_1}");
+    let build_1 = run_fixture_cargo(&wt, &["test", "--no-run", "--workspace"]);
+    assert!(
+        build_1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build_1.stderr)
+    );
+    let core_mtime_1 = std::fs::symlink_metadata(wt.join("core_lib/src/lib.rs"))
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    // 2. PR #1 merges -> `on-merge` promotes `pr-1` atomically to `main-seed`.
+    let on_merge = workspace
+        .command(env!("CARGO_BIN_EXE_xtask"))
+        .args([
+            "gate",
+            "target-pool",
+            "on-merge",
+            "--worktree",
+            wt.to_str().unwrap(),
+            "--pool-dir",
+            pool_dir.to_str().unwrap(),
+            "--key",
+            "pr-1",
+            "--max-slots",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        on_merge.status.success(),
+        "on-merge failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&on_merge.stdout),
+        String::from_utf8_lossy(&on_merge.stderr)
+    );
+    let on_merge_stdout = String::from_utf8(on_merge.stdout).unwrap();
+    assert!(
+        on_merge_stdout.contains("action=promoted"),
+        "{on_merge_stdout}"
+    );
+    assert!(pool_dir.join("slots/main-seed").is_dir());
+    assert!(!wt.join("target").exists());
+
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+
+    // 3. Brand-new PR #2 arrives on `pr_a_v2` (only `leaf_app` changed; `core_lib` matches `main`).
+    let out_2 = checkout_target_pool_slot(&workspace, &pool_dir, &pr_a_v2, "pr-2");
+    assert!(out_2.contains("outcome=seed-hit"), "{out_2}");
+    assert!(!pool_dir.join("slots/main-seed").exists());
+    let core_mtime_2 = std::fs::symlink_metadata(wt.join("core_lib/src/lib.rs"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(
+        core_mtime_2, core_mtime_1,
+        "brand-new PR claiming main-seed must restore mtime of unchanged core_lib"
+    );
+
+    let build_2 = run_fixture_cargo(&wt, &["test", "--no-run", "--workspace", "-v"]);
+    assert!(
+        build_2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build_2.stderr)
+    );
+    let stderr_2 = String::from_utf8_lossy(&build_2.stderr);
+    assert!(
+        stderr_2.contains("Fresh core_lib"),
+        "expected unchanged core_lib to stay Fresh after main-seed handoff:\n{stderr_2}"
+    );
+    assert!(
+        !stderr_2.contains("Compiling core_lib"),
+        "core_lib must NOT be recompiled:\n{stderr_2}"
+    );
+    assert!(
+        stderr_2.contains("Compiling leaf_app"),
+        "modified leaf_app must recompile:\n{stderr_2}"
+    );
+}

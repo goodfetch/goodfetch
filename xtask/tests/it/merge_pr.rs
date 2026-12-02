@@ -3284,3 +3284,98 @@ fn merge_pr_passes_allow_observe_t2_waived_to_verify_only_under_observe_t2() {
         observed.calls
     );
 }
+
+/// End-to-end TC2 (`#4366`) lifecycle in `ci/merge-pr.sh`:
+/// 1. First PR merge activates `pr-7` (`outcome=miss`), promotes it to `main-seed` on merge,
+///    and records additive `target_pool` telemetry in `goodfetch-gate-timings.jsonl`.
+/// 2. Second brand-new PR (`pr-8`) claims `main-seed` (`outcome=seed-hit`), promotes `pr-8`
+///    to `main-seed` (replacing prior seed atomically), and `xtask budgets --timings` summarizes
+///    both runs cleanly.
+#[test]
+fn merge_gate_promotes_slot_on_merge_and_records_target_pool_telemetry_for_budgets() {
+    let (workspace, head) = pull_request();
+    workspace.git(&["update-ref", "refs/pull/8/head", &head]);
+    let stand_in = stand_ins(&workspace, &head);
+    let pool_dir = workspace
+        .path()
+        .join(".claude/worktrees/merge-gate-targets");
+    let pool_arg = pool_dir.to_str().unwrap().to_owned();
+    let timings_path = workspace.path().join("gate-timings-pool.jsonl");
+    let timings_arg = timings_path.to_str().unwrap().to_owned();
+    let xtask_bin = env!("CARGO_BIN_EXE_xtask");
+
+    // 1. Merge PR #7 -> miss, promoted to `main-seed` after `gh pr merge`.
+    let run1 = merge(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_XTASK_BIN", xtask_bin),
+            ("GOODFETCH_GATE_TARGET_CACHE_DIR", &pool_arg),
+            ("GOODFETCH_GATE_TARGET_SLOTS", "2"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_TARGET_SLOT_HEADROOM_GB", "0"),
+            ("GOODFETCH_GATE_TIMINGS", &timings_arg),
+        ],
+    );
+    assert_eq!(run1.code, Some(0), "{}{}", run1.stdout, run1.stderr);
+    assert!(
+        pool_dir.join("slots/main-seed").is_dir(),
+        "expected pr-7 slot promoted to main-seed after gh pr merge"
+    );
+
+    // 2. Merge brand-new PR #8 -> claims `main-seed` (`outcome=seed-hit`) and re-promotes to `main-seed`.
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ci/merge-pr.sh");
+    let out2 = workspace
+        .command(script)
+        .arg("8")
+        .env("PATH", format!("{}:/usr/bin:/bin", stand_in.display()))
+        .env(
+            "GOODFETCH_GATE_BACKSTOP_LOG",
+            workspace.path().join("no-backstop"),
+        )
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GOODFETCH_XTASK_BIN", xtask_bin)
+        .env("GOODFETCH_GATE_TARGET_CACHE_DIR", &pool_arg)
+        .env("GOODFETCH_GATE_TARGET_SLOTS", "2")
+        .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
+        .env("GOODFETCH_GATE_TARGET_SLOT_HEADROOM_GB", "0")
+        .env("GOODFETCH_GATE_TIMINGS", &timings_arg)
+        .output()
+        .unwrap();
+    assert!(
+        out2.status.success(),
+        "PR #8 merge failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert!(
+        pool_dir.join("slots/main-seed").is_dir(),
+        "expected pr-8 slot promoted to main-seed after gh pr merge"
+    );
+
+    let raw = std::fs::read_to_string(&timings_path).expect("timings JSONL written");
+    let records: Vec<serde_json::Value> = raw
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("valid v2 JSONL"))
+        .collect();
+    assert_eq!(records.len(), 2, "timings:\n{raw}");
+    assert_eq!(records[0]["target_pool"]["slot_key"], "pr-7");
+    assert_eq!(records[0]["target_pool"]["outcome"], "miss");
+    assert_eq!(records[0]["target_pool"]["slots_active"], 1);
+    assert_eq!(records[1]["target_pool"]["slot_key"], "pr-8");
+    assert_eq!(records[1]["target_pool"]["outcome"], "seed-hit");
+    assert_eq!(records[1]["target_pool"]["slots_active"], 1);
+
+    // Feed emitted JSONL directly into `xtask budgets --timings`.
+    let report = workspace.xtask(&["budgets", "--timings", "gate-timings-pool.jsonl"]);
+    assert_eq!(report.code, 0, "{}", report.stderr);
+    assert!(
+        report.stdout.contains(
+            "gate-timing target-pool: 2 runs, hit-rate 50.0% (hit 0, seed-hit 1, miss 1, evicted 0, degraded-single 0,"
+        ),
+        "expected target-pool summary in budgets --timings:\n{}",
+        report.stdout
+    );
+}

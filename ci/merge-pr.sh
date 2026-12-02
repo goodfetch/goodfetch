@@ -124,6 +124,17 @@ lock_wait_started=""
 head=""
 gate="read-pr"
 verdict_epoch=""
+merged_pr=""
+gate_target_pool_slot_key=""
+gate_target_pool_outcome=""
+gate_target_pool_slots_active=""
+gate_target_pool_free_gb_before=""
+gate_target_pool_mtimes_restored=""
+recorded_target_pool_slot_key=""
+recorded_target_pool_outcome=""
+recorded_target_pool_slots_active=""
+recorded_target_pool_free_gb_before=""
+recorded_target_pool_mtimes_restored=""
 gate_mode="standard"
 if [[ -n $full ]]; then
   gate_mode="full"
@@ -213,6 +224,18 @@ span_end() {
   active_span_started=""
 }
 
+capture_target_pool_telemetry() {
+  if [[ -z $recorded_target_pool_slot_key && -n ${gate_target_pool_slot_key:-} ]]; then
+    recorded_target_pool_slot_key=$gate_target_pool_slot_key
+    recorded_target_pool_outcome=${gate_target_pool_outcome:-}
+    recorded_target_pool_slots_active=${gate_target_pool_slots_active:-}
+    recorded_target_pool_free_gb_before=${gate_target_pool_free_gb_before:-}
+    recorded_target_pool_mtimes_restored=${gate_target_pool_mtimes_restored:-0}
+  elif [[ -n ${gate_target_pool_mtimes_restored:-} && ${gate_target_pool_mtimes_restored:-} =~ ^[0-9]+$ ]]; then
+    recorded_target_pool_mtimes_restored=$((${recorded_target_pool_mtimes_restored:-0} + gate_target_pool_mtimes_restored))
+  fi
+}
+
 record_gate_timing() {
   local exit_status=$1 ended_epoch verdict_at request_to_verdict recorded_at gate_label head_label
   ended_epoch=$(date -u +%s)
@@ -231,7 +254,8 @@ record_gate_timing() {
     use strict;
     use warnings;
     my ($out, $events, $recorded_at, $pr, $head, $gate, $mode, $exit_status,
-        $pre_filter, $lock_wait, $request_to_verdict, $req_start) = @ARGV;
+        $pre_filter, $lock_wait, $request_to_verdict, $req_start,
+        $tp_key, $tp_outcome, $tp_mtimes, $tp_slots, $tp_free_gb) = @ARGV;
     sub jstr {
       my ($s) = @_;
       $s =~ s/\\/\\\\/g;
@@ -314,12 +338,24 @@ record_gate_timing() {
     my $lead_in_json = "[" . join(",", @lead_in) . "]";
     my $tail_json = "[" . join(",", @tail) . "]";
     my $cargo_builds_json = "[" . join(",", @cargo_builds) . "]";
+    my $target_pool_json = "null";
+    if (defined $tp_key && $tp_key ne ""
+        && defined $tp_outcome && $tp_outcome =~ /^(?:hit|seed-hit|miss|evicted|degraded-single)$/
+        && defined $tp_slots && $tp_slots =~ /^\d+$/
+        && defined $tp_free_gb && $tp_free_gb =~ /^\d+$/) {
+      my $tp_mtimes_num = (defined $tp_mtimes && $tp_mtimes =~ /^\d+$/) ? ($tp_mtimes + 0) : 0;
+      $target_pool_json = sprintf(
+        qq{{"slot_key":%s,"outcome":%s,"mtimes_restored":%d,"slots_active":%d,"free_gb_before":%d}},
+        jstr($tp_key), jstr($tp_outcome), $tp_mtimes_num, $tp_slots + 0, $tp_free_gb + 0
+      );
+    }
     my $json = sprintf(
-      qq{{"schema_version":2,"recorded_at":%s,"pr":%d,"head":%s,"gate":%s,"mode":%s,"outcome":%s,"exit_status":%d,"pre_filter_seconds":%d,"lock_wait_seconds":%d,"compile_seconds":%d,"link_seconds":%d,"compat_check_seconds":%d,"request_to_verdict_seconds":%d,"steps":%s,"substeps":%s,"phases":%s,"lead_in":%s,"tail":%s,"cargo_builds":%s}\n},
+      qq{{"schema_version":2,"recorded_at":%s,"pr":%d,"head":%s,"gate":%s,"mode":%s,"outcome":%s,"exit_status":%d,"pre_filter_seconds":%d,"lock_wait_seconds":%d,"compile_seconds":%d,"link_seconds":%d,"compat_check_seconds":%d,"request_to_verdict_seconds":%d,"steps":%s,"substeps":%s,"phases":%s,"lead_in":%s,"tail":%s,"cargo_builds":%s,"target_pool":%s}\n},
       jstr($recorded_at), $pr + 0, jstr($head), jstr($gate), jstr($mode), jstr($outcome),
       $exit_status + 0, $pre_filter + 0, $lock_wait + 0, $compile + 0,
       $link + 0, $compat + 0, $request_to_verdict + 0, $steps_json,
-      $substeps_json, $phases_json, $lead_in_json, $tail_json, $cargo_builds_json
+      $substeps_json, $phases_json, $lead_in_json, $tail_json, $cargo_builds_json,
+      $target_pool_json
     );
     if (open my $fh, "+>>", $out) {
       flock($fh, LOCK_EX);
@@ -360,7 +396,10 @@ record_gate_timing() {
     }
   ' "$timings_file" "$timing_events" "$recorded_at" "$number" "$head_label" \
     "$gate_label" "$gate_mode" "$exit_status" "$pre_filter_seconds" "$lock_wait_seconds" \
-    "$request_to_verdict" "$request_started_epoch" 2>/dev/null || true
+    "$request_to_verdict" "$request_started_epoch" \
+    "${recorded_target_pool_slot_key:-}" "${recorded_target_pool_outcome:-}" \
+    "${recorded_target_pool_mtimes_restored:-}" "${recorded_target_pool_slots_active:-}" \
+    "${recorded_target_pool_free_gb_before:-}" 2>/dev/null || true
   rm -f "$timing_events"
 }
 
@@ -469,11 +508,34 @@ on_exit() {
   fi
   if [[ -n $started ]]; then
     local sweep_t0 sweep_t1 sweep_rc=0 sweep_dur
+    local on_merge_out="" on_merge_k="" on_merge_v="" seed_dir="" slots_remaining=""
     sweep_t0=$phase_cursor
     run_gate_xtask sweep-target --read-since "$started" || {
       sweep_rc=$?
       echo "warning: the gate's target/ was not swept" >&2
     }
+    if [[ -n $merged_pr && -n ${gate_target_slot_key:-} ]]; then
+      if on_merge_out=$(gate_target_pool_run on-merge --worktree "$worktree" --key "$gate_target_slot_key"); then
+        while IFS='=' read -r on_merge_k on_merge_v; do
+          case "$on_merge_k" in
+            seed_dir) seed_dir=$on_merge_v ;;
+            slots_remaining) slots_remaining=$on_merge_v ;;
+          esac
+        done <<<"$on_merge_out"
+        if [[ -n $seed_dir && -x "$seed_dir/debug/xtask" ]]; then
+          gate_xtask_bin="$seed_dir/debug/xtask"
+        fi
+      else
+        echo "warning: target-pool on-merge failed for $gate_target_slot_key" >&2
+      fi
+    fi
+    if [[ -n ${gate_target_slot_key:-} && $slots_remaining != 0 ]]; then
+      gate_target_pool_run sweep --worktree "$worktree" ||
+        echo "warning: target-pool parked-slot sweep failed" >&2
+      if [[ ${recorded_target_pool_outcome:-} == evicted || ${recorded_target_pool_outcome:-} == degraded-single ]]; then
+        gate_target_pool_run prune-closed --worktree "$worktree" >/dev/null 2>&1 || true
+      fi
+    fi
     sweep_t1=$(date -u +%s)
     sweep_dur=$((sweep_t1 - sweep_t0))
     ((sweep_dur >= 0)) || sweep_dur=0
@@ -770,6 +832,7 @@ gate="prepare"
 # to the head it gates (ci/gate-worktree.sh).
 # shellcheck source=ci/gate-worktree.sh
 source "$(dirname "$0")/gate-worktree.sh"
+gate_target_slot_key="pr-$number"
 # shellcheck source=ci/output-value.sh
 source "$(dirname "$0")/output-value.sh"
 # shellcheck source=ci/gate-host.sh
@@ -857,7 +920,8 @@ keep_failed_gate() {
 # A gate's builds, a dependency change's included, take up to this much on
 # the file system of its `target/`, which can be another than the
 # checkout's (a mount of its own); default 65 GB (spec #4186, #4201).
-gate_check_free_disk "$worktree/target" "The gate's target/"
+gate_disk_probe=${GOODFETCH_GATE_TARGET_CACHE_DIR:-$worktree/target}
+gate_check_free_disk "$gate_disk_probe" "The gate's target/"
 
 # A head without its base's tip becomes the merge of the two, pushed to the
 # pull request's branch so the pull request's head is the commit the gate
@@ -878,6 +942,7 @@ merge_the_bases_tip() {
   merge=$(git commit-tree "$with_base" -p "$head" -p "origin/$base" \
     -m "Merge branch '$base' into $branch" -m "$signed")
   gate_worktree_checkout "$merge"
+  capture_target_pool_telemetry
   if [[ -n $settled ]]; then
     if ! folders=$(cd "$worktree" && codegen_folders); then
       echo "error: the merge's \`xtask codegen --folders\` failed, so the gate cannot tell whether pull request #$number's conflict with the tip of $base is only in what codegen writes" >&2
@@ -996,6 +1061,7 @@ fi
 
 span_begin lead_in worktree-checkout
 gate_worktree_checkout "$head"
+capture_target_pool_telemetry
 span_end 0
 
 # Build xtask once from the gated commit after merge settlement and codegen,
@@ -1171,6 +1237,7 @@ gh pr merge "$number" --merge --match-head-commit "$head" \
   --body "$merged_on$ran passed at $head.$past
 
 Signed-off-by: $(git config user.name) <$(git config user.email)>"
+merged_pr=1
 echo "Merged #$number at $head"
 t3_debt_args=()
 [[ -z $gate_xtask_bin ]] || t3_debt_args+=(--xtask "$gate_xtask_bin")

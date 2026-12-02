@@ -498,12 +498,16 @@ fn is_vitest_browser_trigger(path: &RepoPath) -> bool {
         || path.is_in("website")
         || raw.ends_with(".test.tsx")
         || raw.starts_with("test-support/typescript/src/vitest-browser")
+        || path.is_in("test-support/typescript/tests/fixtures/hover-reset")
         || matches!(
             raw,
             "test-support/typescript/src/browser-state.ts"
                 | "test-support/typescript/src/clipped-text.ts"
+                | "test-support/typescript/src/cost-tags.ts"
+                | "test-support/typescript/src/cost-tags.test.ts"
                 | "test-support/typescript/src/docs-samples.ts"
                 | "test-support/typescript/src/fixtures.ts"
+                | "test-support/typescript/src/journey.ts"
                 | "test-support/typescript/src/playwright.ts"
                 | "test-support/typescript/src/screen-reader.ts"
                 | "test-support/typescript/src/test-env.ts"
@@ -553,7 +557,9 @@ fn is_vitest_container_trigger(path: &RepoPath) -> bool {
         || path.is_in("integrations")
         || matches!(
             raw,
-            "test-support/typescript/src/integrations.ts"
+            "test-support/typescript/src/cost-tags.ts"
+                | "test-support/typescript/src/cost-tags.test.ts"
+                | "test-support/typescript/src/integrations.ts"
                 | "test-support/typescript/tests/integrations.test.ts"
         )
 }
@@ -567,7 +573,9 @@ fn is_vitest_registry_trigger(path: &RepoPath) -> bool {
         || path.is_in("ci/release")
         || matches!(
             raw,
-            "test-support/typescript/src/install.ts"
+            "test-support/typescript/src/cost-tags.ts"
+                | "test-support/typescript/src/cost-tags.test.ts"
+                | "test-support/typescript/src/install.ts"
                 | "docs/release-age-exclusions.toml"
                 | "package.json"
                 | "pnpm-lock.yaml"

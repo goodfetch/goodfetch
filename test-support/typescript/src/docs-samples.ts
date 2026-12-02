@@ -320,6 +320,11 @@ export function defineDocsSamplesSuite(options: DocsSamplesSuiteOptions): void {
       ? allSamples
       : allSamples.filter((entry) => entry.file !== null && filterSet.has(entry.file));
   const label = product === "collie" ? "Collie" : "Foxhound";
+  if (filterSet !== null && samples.length === 0) {
+    throw new Error(
+      `GOODFETCH_DOCS_SAMPLES_FILTER matched 0 ${label} TypeScript docs samples (manifest=${manifestPath})`,
+    );
+  }
   const pkgName = product === "collie" ? "@goodfetch/collie" : "@goodfetch/foxhound";
 
   describe(`${label} TypeScript docs samples`, { tags: ["browser"] }, () => {

@@ -183,22 +183,54 @@ fn record_outcome(workspace: &Workspace, records: &Path, head: &str, step: &str)
 }
 
 fn record(workspace: &Workspace, records: &Path, head: &str, step: &str, status: &str) {
-    let outcome = workspace.xtask(&[
-        "gate",
-        "record",
-        "--by",
-        "merge",
-        "--records",
-        &records.to_string_lossy(),
-        "--head",
-        head,
-        "--now",
-        NOW,
-        "--step",
-        step,
-        "--status",
-        status,
-    ]);
+    let mut args = vec![
+        "gate".to_owned(),
+        "record".to_owned(),
+        "--by".to_owned(),
+        "merge".to_owned(),
+        "--records".to_owned(),
+        records.to_string_lossy().into_owned(),
+        "--head".to_owned(),
+        head.to_owned(),
+        "--now".to_owned(),
+        NOW.to_owned(),
+        "--step".to_owned(),
+        step.to_owned(),
+        "--status".to_owned(),
+        status.to_owned(),
+    ];
+    if step == "docs-site-axe" && status == "pass" {
+        let build_dir = records.join("synthetic-docs-site");
+        std::fs::create_dir_all(&build_dir).unwrap();
+        std::fs::write(
+            build_dir.join("sitemap.xml"),
+            r#"<?xml version="1.0" encoding="UTF-8"?><urlset><url><loc>https://goodfetch.dev/docs/</loc></url></urlset>"#,
+        )
+        .unwrap();
+        std::fs::write(build_dir.join("index.html"), "<html><body>ok</body></html>").unwrap();
+        let junit_path = records.join("synthetic-docs-axe.xml");
+        let mut xml = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="website/tests/pages.spec.ts">"#,
+        );
+        for theme in ["light", "dark"] {
+            for shard in 1..=16 {
+                let _ = std::fmt::Write::write_fmt(
+                    &mut xml,
+                    format_args!(
+                        r#"<testcase classname="website/tests/pages.spec.ts" name="in the {theme} theme › every page of next passes axe (shard {shard}/16)" time="0.1"><system-out>goodfetch-docs-axe-pass	{theme}	/</system-out></testcase>"#
+                    ),
+                );
+            }
+        }
+        xml.push_str("</testsuite></testsuites>");
+        std::fs::write(&junit_path, xml).unwrap();
+        args.push("--docs-build-dir".to_owned());
+        args.push(build_dir.to_string_lossy().into_owned());
+        args.push("--junit".to_owned());
+        args.push(junit_path.to_string_lossy().into_owned());
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let outcome = workspace.xtask(&arg_refs);
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
 }
 

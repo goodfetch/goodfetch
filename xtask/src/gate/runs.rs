@@ -363,6 +363,8 @@ pub(crate) fn heads(folder: &Path) -> Result<Vec<String>> {
             .path();
         if path.extension().is_some_and(|extension| extension == "tsv")
             && let Some(stem) = path.file_stem().and_then(|stem| stem.to_str())
+            && stem.len() == 40
+            && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
             heads.push(stem.to_owned());
         }

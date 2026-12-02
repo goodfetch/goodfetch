@@ -778,3 +778,95 @@ fn changed_selects_runnable_sample_in_newly_added_page() {
     assert_eq!(output_val(&outcome.stdout, "pytest_collie"), "1");
     assert_eq!(output_val(&outcome.stdout, "vitest_collie"), "0");
 }
+
+/// `compute_rustdoc_idents` reads from `head_commit` rather than the working
+/// tree, so uncommitted edits on disk cannot skew the reported rustdoc module
+/// identifiers (`K8`).
+#[test]
+fn changed_rustdoc_idents_read_head_commit_not_working_tree() {
+    let (workspace, base) = init_git_docs_repo();
+    workspace.write(
+        "docs/collie/guide.md",
+        b"---\nproducts: [collie]\n---\n\n# Guide\n\n```rust\nlet _ = 1 + 1;\n```\n",
+    );
+    workspace.git(&["add", "-A"]);
+    workspace.git(&["commit", "--quiet", "-m", "Add rust sample"]);
+    let head = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    // Dirty the working tree with an extra rust sample before the committed one.
+    workspace.write(
+        "docs/collie/guide.md",
+        b"---\nproducts: [collie]\n---\n\n# Guide\n\n```rust\nlet _ = 999;\n```\n\n```rust\nlet _ = 1 + 1;\n```\n",
+    );
+
+    let outcome = workspace.xtask(&["docs-samples", "changed", "--base", &base, "--head", &head]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(output_val(&outcome.stdout, "count"), "1");
+    let rustdoc_collie = output_val(&outcome.stdout, "rustdoc_collie");
+    assert_eq!(
+        rustdoc_collie.split_whitespace().count(),
+        1,
+        "expected exactly 1 rustdoc ident from head commit:\n{}",
+        outcome.stdout
+    );
+}
+
+/// Proves `#4344` AC 4 (`K10`): a broken runnable docs sample in a changed docs
+/// page is selected into the `GOODFETCH_DOCS_SAMPLES_FILTER` file, extracted,
+/// and fails execution when run.
+#[test]
+fn broken_changed_runnable_sample_selected_and_fails_execution() {
+    let (workspace, base) = init_git_docs_repo();
+    workspace.write(
+        "docs/collie/guide.md",
+        b"---\nproducts: [collie]\n---\n\n# Guide\n\n```rust\nassert_eq!(1, 2, \"planted broken docs sample\");\n```\n",
+    );
+    workspace.git(&["add", "-A"]);
+    workspace.git(&["commit", "--quiet", "-m", "Plant broken runnable sample"]);
+    let head = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    let filter_path = workspace.path().join("changed-filter.json");
+    let changed = workspace.xtask(&[
+        "docs-samples",
+        "changed",
+        "--base",
+        &base,
+        "--head",
+        &head,
+        "--write-filter",
+        filter_path.to_str().unwrap(),
+    ]);
+    assert_eq!(changed.code, 0, "{}", changed.stderr);
+    assert_eq!(output_val(&changed.stdout, "count"), "1");
+    assert_eq!(output_val(&changed.stdout, "runners"), "rustdoc");
+
+    let extract = workspace.xtask(&["docs-samples", "extract"]);
+    assert_eq!(extract.code, 0, "{}", extract.stderr);
+
+    let files: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(&filter_path).unwrap()).unwrap();
+    assert_eq!(files.len(), 1);
+    let sample_file = workspace.path().join("target/docs-samples").join(&files[0]);
+    assert!(sample_file.is_file(), "missing {}", sample_file.display());
+
+    // Execute the extracted broken runnable sample via `rustdoc --test` and
+    // assert non-zero exit status (failing the gate).
+    let markdown = format!(
+        "```rust\n{}\n```\n",
+        std::fs::read_to_string(&sample_file).unwrap()
+    );
+    let md_path = workspace
+        .path()
+        .join("target/docs-samples/broken-sample.md");
+    std::fs::write(&md_path, markdown).unwrap();
+    let run = std::process::Command::new("rustdoc")
+        .args(["--test", "--edition=2024"])
+        .arg(&md_path)
+        .output()
+        .unwrap();
+    assert!(
+        !run.status.success(),
+        "planted broken runnable docs sample unexpectedly passed:\n{}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+}

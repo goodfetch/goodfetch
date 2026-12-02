@@ -53,22 +53,44 @@ fn plan_raw(workspace: &Workspace, records: &Path, environment: &str, extra: &[&
 }
 
 fn record_step(workspace: &Workspace, records: &Path, head: &str, step: &str, status: &str) {
-    let out = workspace.xtask(&[
-        "gate",
-        "record",
-        "--by",
-        "merge",
-        "--records",
-        &records.to_string_lossy(),
-        "--head",
-        head,
-        "--now",
-        NOW,
-        "--step",
-        step,
-        "--status",
-        status,
-    ]);
+    let mut args = vec![
+        "gate".to_owned(),
+        "record".to_owned(),
+        "--by".to_owned(),
+        "merge".to_owned(),
+        "--records".to_owned(),
+        records.to_string_lossy().into_owned(),
+        "--head".to_owned(),
+        head.to_owned(),
+        "--now".to_owned(),
+        NOW.to_owned(),
+        "--step".to_owned(),
+        step.to_owned(),
+        "--status".to_owned(),
+        status.to_owned(),
+    ];
+    if step == "docs-site-axe" && status == "pass" {
+        let build_dir = records.join("synthetic-docs-site");
+        std::fs::create_dir_all(&build_dir).unwrap();
+        std::fs::write(
+            build_dir.join("sitemap.xml"),
+            r#"<?xml version="1.0" encoding="UTF-8"?><urlset><url><loc>https://goodfetch.dev/docs/</loc></url></urlset>"#,
+        )
+        .unwrap();
+        std::fs::write(build_dir.join("index.html"), "<html><body>ok</body></html>").unwrap();
+        let junit_path = records.join("synthetic-docs-axe.xml");
+        std::fs::write(
+            &junit_path,
+            docs_axe_junit_xml_for_pages(None, None, None, &["/"], &["/"], 16),
+        )
+        .unwrap();
+        args.push("--docs-build-dir".to_owned());
+        args.push(build_dir.to_string_lossy().into_owned());
+        args.push("--junit".to_owned());
+        args.push(junit_path.to_string_lossy().into_owned());
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = workspace.xtask(&arg_refs);
     assert_eq!(out.code, 0, "record {step}={status}: {}", out.stderr);
 }
 
@@ -1536,7 +1558,7 @@ fn assert_planted_docs_link_and_wcag_break(form: &str, touched_file: &str, bytes
 
     for (step, action) in &actions {
         if (action == "run" || action == "part") && step != "docs-site-axe" {
-            let status = if step == "docs-site-links" {
+            let status = if step == "docs-site-links" || step == "docs-samples-changed" {
                 "fail"
             } else {
                 "pass"
@@ -1599,7 +1621,8 @@ fn assert_wcag_and_link_verify_sequence(
     );
     assert!(
         red_verify.stderr.contains("docs-site-links is red on")
-            && red_verify.stderr.contains("docs-site-axe is red on"),
+            && red_verify.stderr.contains("docs-site-axe is red on")
+            && red_verify.stderr.contains("docs-samples-changed is red on"),
         "{}",
         red_verify.stderr
     );
@@ -1623,10 +1646,24 @@ fn assert_wcag_and_link_verify_sequence(
     let still_red_links = verify(workspace, records, head, form);
     assert_ne!(
         still_red_links.code, 0,
-        "{form} must still fail verify while docs-site-links is red"
+        "{form} must still fail verify while docs-site-links and docs-samples-changed are red"
     );
 
     record_step(workspace, records, head, "docs-site-links", "pass");
+    let still_red_samples = verify(workspace, records, head, form);
+    assert_ne!(
+        still_red_samples.code, 0,
+        "{form} must still fail verify while docs-samples-changed is red"
+    );
+    assert!(
+        still_red_samples
+            .stderr
+            .contains("docs-samples-changed is red on"),
+        "{}",
+        still_red_samples.stderr
+    );
+
+    record_step(workspace, records, head, "docs-samples-changed", "pass");
     let green_verify = verify(workspace, records, head, form);
     assert_eq!(green_verify.code, 0, "{}", green_verify.stderr);
     assert!(
@@ -1635,5 +1672,86 @@ fn assert_wcag_and_link_verify_sequence(
             .contains(&format!("origin\t{seed_head}")),
         "{form} verify must report verified reused N4 origin:\n{}",
         green_verify.stdout
+    );
+
+    // K3: offline verify (after removing built sitemap.xml, as in a clean merge
+    // worktree where docs-site-build was reused) must also succeed on incremental
+    // N4 sweeps via the persisted signed SiteEntry.
+    let build_sitemap = workspace.path().join("target/docs-site/build/sitemap.xml");
+    let saved_sitemap = std::fs::read(&build_sitemap).unwrap();
+    std::fs::remove_file(&build_sitemap).unwrap();
+    let offline_verify = verify(workspace, records, head, form);
+    std::fs::write(&build_sitemap, saved_sitemap).unwrap();
+    assert_eq!(
+        offline_verify.code, 0,
+        "{form} offline verify after incremental N4 sweep must pass:\n{}",
+        offline_verify.stderr
+    );
+}
+
+/// K1: `xtask gate record --step docs-site-axe --status pass` MUST fail closed
+/// when `--observe-t2`, `--waived`, or no JUnit/reused proof is given; and a
+/// red `docs-site-axe` recorded under `--observe-t2` is accepted by
+/// `gate verify --observe-t2` on `t2` while rejected by strict `gate verify`.
+#[test]
+fn docs_site_axe_record_fails_closed_on_observe_waived_and_bare_pass() {
+    let (workspace, _folder, records) = gated_repository(&[]);
+    seed_docs_site_fixture(&workspace);
+    workspace.write(".gitignore", b"target/\n");
+    commit_all(&workspace, "Seed docs fixture for K1");
+    let (head, _) = plan_t2_without_docs_axe(&workspace, &records);
+
+    for extra in [&["--observe-t2"][..], &["--waived"][..], &[][..]] {
+        let mut args = vec![
+            "gate",
+            "record",
+            "--records",
+            records.to_str().unwrap(),
+            "--head",
+            &head,
+            "--by",
+            "merge",
+            "--step",
+            "docs-site-axe",
+            "--status",
+            "pass",
+            "--now",
+            NOW,
+        ];
+        args.extend_from_slice(extra);
+        let outcome = workspace.xtask(&args);
+        assert_ne!(
+            outcome.code, 0,
+            "docs-site-axe pass with {extra:?} must fail closed:\nstdout: {}\nstderr: {}",
+            outcome.stdout, outcome.stderr
+        );
+    }
+
+    // Recording `fail` under --observe-t2 is rejected by strict `gate verify`,
+    // and accepted only when `--observe-t2` is explicitly passed on `verify`.
+    record_step(&workspace, &records, &head, "docs-site-axe", "fail");
+    let strict_verify = verify(&workspace, &records, &head, "t2");
+    assert_ne!(
+        strict_verify.code, 0,
+        "strict verify must reject red docs-site-axe:\n{}",
+        strict_verify.stderr
+    );
+    let observe_verify = workspace.xtask(&[
+        "gate",
+        "verify",
+        "--records",
+        records.to_str().unwrap(),
+        "--form",
+        "t2",
+        "--head",
+        &head,
+        "--now",
+        NOW,
+        "--observe-t2",
+    ]);
+    assert_eq!(
+        observe_verify.code, 0,
+        "verify --observe-t2 must accept non-reusable red docs-site-axe on t2:\n{}",
+        observe_verify.stderr
     );
 }

@@ -39,7 +39,7 @@ pub(super) fn verify(
     head: &str,
     form: Form,
     now: u64,
-    docs_build_dir: &Path,
+    (docs_build_dir, observe_t2): (&Path, bool),
 ) -> Result<ExitCode> {
     let root = environment.root.as_path();
     let head = git::commit(root, head)?;
@@ -98,7 +98,7 @@ pub(super) fn verify(
                             &mut origins,
                             &mut earlier,
                             (root, records, key, docs_build_dir),
-                            (&head, &tree, &record.host, form, now),
+                            (&head, &tree, &record.host, form, now, observe_t2),
                             (name, &label, &key_name),
                             outcome,
                         );
@@ -203,11 +203,14 @@ fn check_docs_axe_outcome(
     origins: &mut BTreeSet<String>,
     earlier: &mut Earlier<'_>,
     (root, records, key, docs_build_dir): (&Path, &Path, &Key, &Path),
-    (head, tree, host, form, now): (&str, &str, &str, Form, u64),
+    (head, tree, host, form, now, observe_t2): (&str, &str, &str, Form, u64, bool),
     (name, label, checked_key): (&str, &str, &str),
     outcome: &Outcome,
 ) {
     if !outcome.green {
+        if form == Form::T2 && observe_t2 {
+            return;
+        }
         problems.push(format!(
             "{name} is red on {}{label}",
             short(&outcome.origin)

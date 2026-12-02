@@ -154,6 +154,10 @@ pub(crate) enum Command {
         /// (defaults to `target/docs-site/build`).
         #[arg(long)]
         docs_build_dir: Option<std::path::PathBuf>,
+        /// Allow a non-reusable `docs-site-axe` observation failure during a
+        /// `--observe-t2` T2 ramp (`GOODFETCH_OBSERVE_T2=1`).
+        #[arg(long)]
+        observe_t2: bool,
     },
     /// Prints, as a JSON array, each result an incremental run on the full
     /// run's tree reused and the full run on `full` did not find green, with
@@ -465,6 +469,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             form,
             now,
             docs_build_dir,
+            observe_t2,
         } => {
             return run_verify(
                 environment,
@@ -474,6 +479,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
                 form,
                 now,
                 docs_build_dir.as_deref(),
+                observe_t2,
             );
         }
         Command::Compare {
@@ -565,6 +571,10 @@ fn run_host_check(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI dispatch forwards verify flags to verdict::verify"
+)]
 fn run_verify(
     environment: &Environment,
     records: &Path,
@@ -573,6 +583,7 @@ fn run_verify(
     form: steps::Form,
     now: Option<u64>,
     docs_build_dir: Option<&Path>,
+    observe_t2: bool,
 ) -> Result<ExitCode> {
     let key = resolve_key(environment, key, false)?;
     let now = now.unwrap_or_else(|| {
@@ -591,7 +602,7 @@ fn run_verify(
         head,
         form,
         now,
-        &build_dir,
+        (&build_dir, observe_t2),
     )
 }
 
@@ -747,22 +758,7 @@ fn run_docs_axe_record(
     policy.check_recordable()?;
     let resolved_junit: Vec<std::path::PathBuf> =
         junit.iter().map(|path| environment.path(path)).collect();
-    let content_key = docs_axe::compute_content_key(root, &build_dir)?;
-    let page_keys = docs_axe::compute_page_keys(root, &build_dir)?;
-    let (target_ids, full_sweep) = if let Some(file) = pages_file {
-        let ids = docs_axe::read_pages_file(&environment.path(file))?;
-        for id in &ids {
-            anyhow::ensure!(
-                page_keys.contains_key(id),
-                "targeted docs-site axe page {id} is not present in built `next` sitemap"
-            );
-        }
-        let is_full = ids.len() == page_keys.len();
-        (ids, is_full)
-    } else {
-        (page_keys.keys().cloned().collect::<BTreeSet<_>>(), true)
-    };
-    docs_axe::verify_junit_pages(&resolved_junit, &target_ids, full_sweep)?;
+    let resolved_pages = pages_file.map(|file| environment.path(file));
     let key = resolve_key(environment, key, true)?;
     let head = git::commit(root, head)?;
     let tree = git::line(
@@ -776,33 +772,23 @@ fn run_docs_axe_record(
         let variables = host::step_variables(env_vars, &worktree);
         host::host_fingerprint(root, &environment.cargo, &variables)
     };
-    let page_entries: Vec<docs_axe::PageEntry> = target_ids
-        .iter()
-        .map(|page_id| docs_axe::PageEntry {
-            page_id: page_id.clone(),
-            audit_key: page_keys[page_id].audit_key.clone(),
-            host: host.clone(),
-            origin: head.clone(),
-            tree: tree.clone(),
-            at: now,
-            by,
-        })
-        .collect();
-    docs_axe::append_page_entries(&records, &page_entries, &key)?;
-    if full_sweep {
-        let entry = docs_axe::SiteEntry {
-            content_key: content_key.clone(),
-            host,
-            origin: head,
-            tree,
-            at: now,
-            by,
-        };
-        docs_axe::append_site_entry(&records, &entry, &key)?;
-    }
+    let sweep = docs_axe::record_sweep(&docs_axe::SweepRecordInput {
+        root,
+        records: &records,
+        build_dir: &build_dir,
+        key: &key,
+        host: &host,
+        origin: &head,
+        tree: &tree,
+        at: now,
+        by,
+        expected_content_key: None,
+        pages_file: resolved_pages.as_deref(),
+        junit: &resolved_junit,
+    })?;
     output::line(&format!(
-        "content_key={content_key}\nrecorded_pages={}\nrecorded=true",
-        page_entries.len()
+        "content_key={}\nrecorded_pages={}\nrecorded=true",
+        sweep.content_key, sweep.recorded_pages
     ));
     Ok(())
 }

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 
 use super::attribution::{Evidence, Judged, StressEvidence};
-use super::docs_axe::{self, CachePolicy, PageEntry, SiteEntry};
+use super::docs_axe::{self, CachePolicy, SiteEntry, SweepRecordInput};
 use super::plan::{Layer, Outcome, unit};
 use super::runs::{self, Key};
 use super::steps::{Form, Step};
@@ -314,12 +314,7 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
             content_key: None,
         }
     };
-    let text: String = if *step == Step::DocsSiteAxe
-        && *status == Status::Pass
-        && (docs_axe.reused.is_some()
-            || docs_axe.content_key.is_some()
-            || !docs_axe.junit.is_empty())
-    {
+    let text: String = if *step == Step::DocsSiteAxe && *status == Status::Pass {
         record_docs_site_axe(root, records, key, (head, &tree, *now, *by), docs_axe)?
     } else if step.per_member() {
         members
@@ -403,73 +398,55 @@ fn record_docs_site_axe(
         );
     }
 
-    let computed = docs_axe::compute_content_key(root, &docs_axe.build_dir)?;
-    if let Some(given) = &docs_axe.content_key {
-        anyhow::ensure!(
-            given == &computed,
-            "given docs-site-axe content key {given} does not match computed key {computed}"
-        );
-    }
-    let page_keys = docs_axe::compute_page_keys(root, &docs_axe.build_dir)?;
-    let (target_ids, full_sweep) = if let Some(pages_file) = &docs_axe.pages_file {
-        let ids = docs_axe::read_pages_file(pages_file)?;
-        for id in &ids {
-            anyhow::ensure!(
-                page_keys.contains_key(id),
-                "targeted docs-site axe page {id} is not present in built `next` sitemap"
-            );
-        }
-        let is_full = ids.len() == page_keys.len();
-        (ids, is_full)
-    } else {
-        (page_keys.keys().cloned().collect::<BTreeSet<_>>(), true)
-    };
-    docs_axe::verify_junit_pages(&docs_axe.junit, &target_ids, full_sweep)?;
-
-    let page_entries: Vec<PageEntry> = target_ids
-        .iter()
-        .map(|page_id| PageEntry {
-            page_id: page_id.clone(),
-            audit_key: page_keys[page_id].audit_key.clone(),
-            host: existing_record.host.clone(),
-            origin: head.to_owned(),
-            tree: tree.to_owned(),
-            at: now,
-            by,
-        })
-        .collect();
-    docs_axe::append_page_entries(records, &page_entries, key)?;
-    if full_sweep {
-        let entry = SiteEntry {
-            content_key: computed.clone(),
-            host: existing_record.host.clone(),
-            origin: head.to_owned(),
-            tree: tree.to_owned(),
-            at: now,
-            by,
-        };
-        docs_axe::append_site_entry(records, &entry, key)?;
-    }
+    let sweep = docs_axe::record_sweep(&SweepRecordInput {
+        root,
+        records,
+        build_dir: &docs_axe.build_dir,
+        key,
+        host: &existing_record.host,
+        origin: head,
+        tree,
+        at: now,
+        by,
+        expected_content_key: docs_axe.content_key.as_deref(),
+        pages_file: docs_axe.pages_file.as_deref(),
+        junit: &docs_axe.junit,
+    })?;
 
     // Fail closed unless freshly audited pages + unexpired cached entries cover
     // 100% of the built `next` sitemap.
     let coverage = docs_axe::verify_full_sitemap_coverage(
         records,
         key,
-        &page_keys,
-        &computed,
+        &sweep.page_keys,
+        &sweep.content_key,
         &existing_record.host,
         now,
         None,
     )?;
+    let effective_at = coverage.oldest_at.min(now);
+    if !sweep.full_sweep {
+        // Persist a signed whole-site entry with `at = effective_at` so offline
+        // `xtask gate verify` (when `sitemap.xml` is absent in a clean worktree)
+        // succeeds while preserving the oldest constituent page pass's 24h expiry.
+        let entry = SiteEntry {
+            content_key: sweep.content_key.clone(),
+            host: existing_record.host.clone(),
+            origin: head.to_owned(),
+            tree: tree.to_owned(),
+            at: effective_at,
+            by,
+        };
+        docs_axe::append_site_entry(records, &entry, key)?;
+    }
     let fresh_outcome = Outcome {
         green: true,
         origin: head.to_owned(),
         tree: tree.to_owned(),
-        at: coverage.oldest_at.min(now),
+        at: effective_at,
         by,
         earned_on: None,
-        content_key: Some(computed),
+        content_key: Some(sweep.content_key),
     };
     Ok(runs::line(
         head,
@@ -507,7 +484,20 @@ fn record_reused_docs_site_axe(
             now,
             None,
         )?;
-        coverage.oldest_at.min(reused.at)
+        let effective_at = coverage.oldest_at.min(reused.at);
+        // Ensure a signed whole-site entry exists (e.g., after a `pages`-mode
+        // zero-miss reuse with no prior `SiteEntry`) so offline `gate verify`
+        // succeeds when `sitemap.xml` is absent while preserving expiry.
+        let entry = SiteEntry {
+            content_key: content_key.to_owned(),
+            host: host.to_owned(),
+            origin: reused.origin.clone(),
+            tree: reused.tree.clone(),
+            at: effective_at,
+            by: reused.by,
+        };
+        docs_axe::append_site_entry(records, &entry, key)?;
+        effective_at
     } else {
         let expected = SiteEntry {
             content_key: content_key.to_owned(),

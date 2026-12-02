@@ -201,10 +201,40 @@ fn read_has_cut_versions(root: &Path) -> Result<bool> {
     Ok(!versions.is_empty())
 }
 
+fn has_windows_drive_prefix(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_normal_relative_path(relative: &str) -> bool {
+    let mut has_normal = false;
+    for component in Path::new(relative).components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                let Some(text) = part.to_str() else {
+                    return false;
+                };
+                if has_windows_drive_prefix(text) {
+                    return false;
+                }
+                has_normal = true;
+            }
+            _ => return false,
+        }
+    }
+    has_normal
+}
+
 fn resolve_page_html(build_dir: &Path, sitemap_path: &str) -> Result<String> {
+    ensure!(
+        !sitemap_path.contains('\\'),
+        "docs sitemap page path {sitemap_path:?} contains invalid backslash"
+    );
     let trimmed = sitemap_path.trim_matches('/');
     ensure!(
-        !trimmed.split('/').any(|segment| segment == ".."),
+        !trimmed
+            .split('/')
+            .any(|segment| segment == ".." || has_windows_drive_prefix(segment)),
         "docs sitemap page path {sitemap_path:?} contains invalid traversal segment"
     );
     let candidates = if trimmed.is_empty() {
@@ -212,9 +242,29 @@ fn resolve_page_html(build_dir: &Path, sitemap_path: &str) -> Result<String> {
     } else {
         vec![format!("{trimmed}.html"), format!("{trimmed}/index.html")]
     };
+    let canonical_build_dir = std::fs::canonicalize(build_dir)
+        .with_context(|| format!("canonicalizing {}", build_dir.display()))?;
     for candidate in &candidates {
-        if build_dir.join(candidate).is_file() {
-            return Ok(candidate.clone());
+        ensure!(
+            is_normal_relative_path(candidate),
+            "docs sitemap page path {sitemap_path:?} produced non-normal path {candidate:?}"
+        );
+        let full = build_dir.join(candidate);
+        if full.symlink_metadata().is_ok() {
+            let canonical_target = std::fs::canonicalize(&full).with_context(|| {
+                format!(
+                    "resolving docs sitemap page candidate {} for {sitemap_path:?}",
+                    full.display()
+                )
+            })?;
+            ensure!(
+                canonical_target.starts_with(&canonical_build_dir),
+                "docs sitemap page path {sitemap_path:?} escapes build directory {}",
+                build_dir.display()
+            );
+            if canonical_target.is_file() {
+                return Ok(candidate.clone());
+            }
         }
     }
     bail!(
@@ -358,7 +408,7 @@ fn extract_html_refs(html: &str) -> Vec<String> {
             .expect("invariant: valid script block regex")
     });
     let tag_re = OPEN_TAG_RE.get_or_init(|| {
-        Regex::new(r"<([a-zA-Z][a-zA-Z0-9:-]*)(\s[^<>]*)?/?>")
+        Regex::new(r#"<([a-zA-Z][a-zA-Z0-9:-]*)(\s(?:[^<>"']|"[^"]*"|'[^']*')*)?/?>"#)
             .expect("invariant: valid HTML tag regex")
     });
     let attr_re = ATTR_RE.get_or_init(|| {
@@ -595,6 +645,9 @@ fn has_url_scheme(url: &str) -> bool {
 }
 
 fn existing_normalized(build_dir: &Path, base_dir: &str, relative: &str) -> Option<String> {
+    if base_dir.contains('\\') || relative.contains('\\') {
+        return None;
+    }
     let mut parts: Vec<&str> = if base_dir.is_empty() {
         Vec::new()
     } else {
@@ -609,6 +662,7 @@ fn existing_normalized(build_dir: &Path, base_dir: &str, relative: &str) -> Opti
             ".." => {
                 parts.pop()?;
             }
+            other if has_windows_drive_prefix(other) => return None,
             other => parts.push(other),
         }
     }
@@ -616,7 +670,13 @@ fn existing_normalized(build_dir: &Path, base_dir: &str, relative: &str) -> Opti
         return None;
     }
     let normalized = parts.join("/");
-    build_dir.join(&normalized).is_file().then_some(normalized)
+    if !is_normal_relative_path(&normalized) {
+        return None;
+    }
+    let canonical_build_dir = std::fs::canonicalize(build_dir).ok()?;
+    let canonical_target = std::fs::canonicalize(build_dir.join(&normalized)).ok()?;
+    (canonical_target.starts_with(&canonical_build_dir) && canonical_target.is_file())
+        .then_some(normalized)
 }
 
 #[cfg(test)]
@@ -819,5 +879,34 @@ mod tests {
 
         let pages = next_pages(dir.path(), &build).unwrap();
         assert_eq!(pages, vec!["next/collie/install".to_owned()]);
+    }
+
+    #[test]
+    fn html_tag_with_gt_inside_quoted_attr_still_extracts_trailing_src() {
+        let html = r#"<img alt="A -> B" src="/docs/img/x.png"><link title="x > y" href="/docs/assets/css/styles.css">"#;
+        let refs = extract_html_refs(html);
+        assert!(refs.iter().any(|r| r == "/docs/img/x.png"), "refs={refs:?}");
+        assert!(
+            refs.iter().any(|r| r == "/docs/assets/css/styles.css"),
+            "refs={refs:?}"
+        );
+    }
+
+    #[test]
+    fn path_resolution_rejects_backslashes_drive_prefixes_and_escaping_symlinks() {
+        let (dir, build) = synthetic_site();
+        assert!(resolve_page_html(&build, r"collie\..\..\secret").is_err());
+        assert!(resolve_page_html(&build, "C:/Windows/win.ini").is_err());
+        assert!(existing_normalized(&build, "", r"assets\css\styles.css").is_none());
+        assert!(existing_normalized(&build, "", "C:/Windows/win.ini").is_none());
+
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside.html");
+            std::fs::write(&outside, "<html>secret</html>").unwrap();
+            std::os::unix::fs::symlink(&outside, build.join("escape.html")).unwrap();
+            assert!(resolve_page_html(&build, "escape").is_err());
+            assert!(existing_normalized(&build, "", "escape.html").is_none());
+        }
     }
 }

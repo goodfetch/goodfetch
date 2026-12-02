@@ -41,6 +41,12 @@ SAMPLES: list[DocsSample] = (
     if MANIFEST_PATH.exists()
     else []
 )
+if SAMPLES_FILTER is not None and not SAMPLES:
+    msg = (
+        "GOODFETCH_DOCS_SAMPLES_FILTER matched 0 Collie Python docs samples "
+        f"(manifest={MANIFEST_PATH})"
+    )
+    raise RuntimeError(msg)
 
 
 @pytest.fixture

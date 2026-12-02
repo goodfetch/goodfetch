@@ -179,9 +179,7 @@ docs-samples-changed base="" head="":
     rustdoc_collie=$(output_value rustdoc_collie "$summary")
     rustdoc_foxhound=$(output_value rustdoc_foxhound "$summary")
     echo "docs-samples-changed: executing $count changed runnable sample(s) via [$runners]"
-    if [[ ! -f target/docs-samples/manifest.json ]]; then
-      cargo run --quiet --bin xtask -- docs-samples extract
-    fi
+    cargo run --quiet --bin xtask -- docs-samples extract
     tools=(--tool proving_ground --tool test_env)
     if (( vitest_collie + pytest_collie + trycmd_collie + rmcp_collie > 0 )) || [[ -n "$rustdoc_collie" ]]; then
       tools+=(--tool collie)
@@ -219,52 +217,15 @@ docs-samples-changed base="" head="":
       cargo nextest run --cargo-profile {{ test_profile }} -p goodfetch-foxhound --test it -E 'test(=docs_samples::rmcp_docs_samples_run_against_local_proving_ground)'
     fi
     if [[ -n "$rustdoc_collie" || -n "$rustdoc_foxhound" ]]; then
-      doc_env_pid=""
-      doc_env_fifo=""
-      doc_env_out=""
-      cleanup_doc_env() {
-        if [[ -n "$doc_env_pid" ]]; then
-          exec 9>&- 2>/dev/null || true
-          wait "$doc_env_pid" 2>/dev/null || true
-          doc_env_pid=""
-        fi
-        rm -f "$doc_env_fifo" "$doc_env_out"
-      }
-      trap cleanup_doc_env EXIT
-      doc_cmd_env=("GOODFETCH_DOCS_SAMPLES_DIR=${PWD}/target/docs-samples")
-      test_env_bin=$(jq -r '.test_env // empty' "$GOODFETCH_TEST_TOOLS")
-      if [[ -n "$test_env_bin" && -x "$test_env_bin" ]]; then
-        doc_env_fifo=$(mktemp -u "${TMPDIR:-/tmp}/goodfetch-doctest-env.XXXXXX")
-        mkfifo "$doc_env_fifo"
-        doc_env_out=$(mktemp "${TMPDIR:-/tmp}/goodfetch-doctest-out.XXXXXX")
-        "$test_env_bin" --browser --proving-ground 0 < "$doc_env_fifo" > "$doc_env_out" &
-        doc_env_pid=$!
-        exec 9>"$doc_env_fifo"
-        for _ in $(seq 1 300); do
-          if [[ $(wc -l < "$doc_env_out") -ge 1 ]]; then break; fi
-          sleep 0.1
+      ci/doctest-env.sh bash -euo pipefail -c '
+        profile=$1; collie=$2; foxhound=$3
+        for ident in $collie; do
+          cargo test -p goodfetch-collie --doc --profile "$profile" "docs_samples::${ident}"
         done
-        pg_addr=$(jq -r '.proving_ground.address // empty' "$doc_env_out" 2>/dev/null || true)
-        if [[ -n "$pg_addr" ]]; then
-          pg_port="${pg_addr##*:}"
-          doc_cmd_env+=("GOODFETCH_DOCS_ORIGIN=http://search.test:${pg_port}")
-        fi
-        while IFS= read -r kv; do
-          [[ -n "$kv" ]] && doc_cmd_env+=("$kv")
-        done < <(jq -r '.env // {} | to_entries[] | select(.key | startswith("GOODFETCH_")) | "\(.key)=\(.value)"' "$doc_env_out" 2>/dev/null || true)
-      fi
-      host_triple=$(rustc -vV | awk '/^host:/ { print $2 }')
-      runner_var="CARGO_TARGET_${host_triple^^}_RUNNER"
-      runner_var="${runner_var//-/_}"
-      doc_cmd_env+=("${runner_var}=${PWD}/ci/doctest-run.sh")
-      for ident in $rustdoc_collie; do
-        env "${doc_cmd_env[@]}" cargo test -p goodfetch-collie --doc --profile {{ test_profile }} "docs_samples::${ident}"
-      done
-      for ident in $rustdoc_foxhound; do
-        env "${doc_cmd_env[@]}" cargo test -p goodfetch-foxhound --doc --profile {{ test_profile }} "docs_samples::${ident}"
-      done
-      cleanup_doc_env
-      trap - EXIT
+        for ident in $foxhound; do
+          cargo test -p goodfetch-foxhound --doc --profile "$profile" "docs_samples::${ident}"
+        done
+      ' _ "{{ test_profile }}" "$rustdoc_collie" "$rustdoc_foxhound"
     fi
 
 # Extracts every docs and published-package README sample (enforcing ADR 0097's
@@ -1193,55 +1154,10 @@ test suite *packages:
             # run with isolated `GOODFETCH_HOME`/`GOODFETCH_BROWSERS_PATH` while
             # `ci/doctest-run.sh` strips non-allowlisted `GOODFETCH_*` vars at runtime
             # (ADRs 0034, 0059, 0068).
-            doc_env_pid=""
-            doc_env_fifo=""
-            doc_env_out=""
             doc_test_log=$(mktemp "${TMPDIR:-/tmp}/goodfetch-doctest-log.XXXXXX")
-            cleanup_doc_env() {
-              if [[ -n "$doc_env_pid" ]]; then
-                exec 9>&- 2>/dev/null || true
-                wait "$doc_env_pid" 2>/dev/null || true
-                doc_env_pid=""
-              fi
-              rm -f "$doc_env_fifo" "$doc_env_out" "$doc_test_log"
-              doc_env_fifo=""
-              doc_env_out=""
-            }
-            trap cleanup_doc_env EXIT
-            doc_cmd_env=()
-            if [[ -f "target/docs-samples/manifest.json" ]]; then
-              doc_cmd_env+=("GOODFETCH_DOCS_SAMPLES_DIR=${PWD}/target/docs-samples")
-            fi
-            if [[ -z "${GOODFETCH_DOCS_ORIGIN:-}" && -f "${GOODFETCH_TEST_TOOLS:-}" ]]; then
-              test_env_bin=$(jq -r '.test_env // empty' "$GOODFETCH_TEST_TOOLS")
-              if [[ -n "$test_env_bin" && -x "$test_env_bin" ]]; then
-                doc_env_fifo=$(mktemp -u "${TMPDIR:-/tmp}/goodfetch-doctest-env.XXXXXX")
-                mkfifo "$doc_env_fifo"
-                doc_env_out=$(mktemp "${TMPDIR:-/tmp}/goodfetch-doctest-out.XXXXXX")
-                "$test_env_bin" --browser --proving-ground 0 < "$doc_env_fifo" > "$doc_env_out" &
-                doc_env_pid=$!
-                exec 9>"$doc_env_fifo"
-                for _ in $(seq 1 300); do
-                  if [[ $(wc -l < "$doc_env_out") -ge 1 ]]; then break; fi
-                  sleep 0.1
-                done
-                pg_addr=$(jq -r '.proving_ground.address // empty' "$doc_env_out" 2>/dev/null || true)
-                if [[ -n "$pg_addr" ]]; then
-                  pg_port="${pg_addr##*:}"
-                  doc_cmd_env+=("GOODFETCH_DOCS_ORIGIN=http://search.test:${pg_port}")
-                fi
-                while IFS= read -r kv; do
-                  [[ -n "$kv" ]] && doc_cmd_env+=("$kv")
-                done < <(jq -r '.env // {} | to_entries[] | select(.key | startswith("GOODFETCH_")) | "\(.key)=\(.value)"' "$doc_env_out" 2>/dev/null || true)
-              fi
-            fi
-            host_triple=$(rustc -vV | awk '/^host:/ { print $2 }')
-            runner_var="CARGO_TARGET_${host_triple^^}_RUNNER"
-            runner_var="${runner_var//-/_}"
-            doc_cmd_env+=("${runner_var}=${PWD}/ci/doctest-run.sh")
             doc_status=0
             set +e
-            env "${doc_cmd_env[@]}" cargo test "${doc_packages[@]}" --doc --profile {{ test_profile }} 2>&1 | tee "$doc_test_log"
+            ci/doctest-env.sh cargo test "${doc_packages[@]}" --doc --profile {{ test_profile }} 2>&1 | tee "$doc_test_log"
             doc_status=${PIPESTATUS[0]}
             set -e
             if [[ $doc_status -eq 0 && -f "target/docs-samples/manifest.json" ]]; then
@@ -1254,8 +1170,7 @@ test suite *packages:
                 fi
               done
             fi
-            cleanup_doc_env
-            trap - EXIT
+            rm -f "$doc_test_log"
             if [[ $doc_status -ne 0 ]]; then
               mkdir -p target
               echo "doctests:$doc_status" >> target/non-junit-failure.txt
@@ -2753,7 +2668,13 @@ _gate-ingest-results form status:
 # `head` or reused from an earlier signed run on an ancestor with that
 # ancestor's tree. Prints each reused ancestor as `origin\t<commit>`.
 _gate-verify form head:
-    cargo run --quiet --bin xtask -- gate verify --records "$(ci/gate-records.sh)" --form {{ form }} --head {{ head }}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    verify_args=(--records "$(ci/gate-records.sh)" --form "{{ form }}" --head "{{ head }}")
+    if [[ ${GOODFETCH_OBSERVE_T2:-0} == 1 ]]; then
+      verify_args+=(--observe-t2)
+    fi
+    cargo run --quiet --bin xtask -- gate verify "${verify_args[@]}"
 
 # Content-keyed docs-site Playwright accessibility sweep helper (`N3`, #4340).
 _gate-docs-axe *args:

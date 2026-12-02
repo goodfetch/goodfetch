@@ -638,8 +638,9 @@ suite_and_audit() {
   local status=0 audit_status=0 docs_env=()
   suite_nextest_status=0
   suite_audit_failed=0
+  docs_env=(GOODFETCH_DOCS_AXE_SEPARATE=1 GOODFETCH_DOCS_LINKS_SEPARATE=1)
   if [[ -f target/docs-site/build/sitemap.xml ]]; then
-    docs_env=(GOODFETCH_DOCS_SITE_PREBUILT=1 GOODFETCH_DOCS_AXE_SEPARATE=1 GOODFETCH_DOCS_LINKS_SEPARATE=1)
+    docs_env+=(GOODFETCH_DOCS_SITE_PREBUILT=1)
   fi
   if [[ $suite_step == t2-suite ]]; then
     env ${docs_env[@]+"${docs_env[@]}"} GOODFETCH_TEST_KEEP_GOING=1 GOODFETCH_VITEST_T2_TAGS_FILTER="${vitest_t2_filter:-}" just "${suite[@]}" || status=$?
@@ -739,8 +740,9 @@ pre_merge_suite_chunked() {
   if [[ -z $halted ]]; then
     local non_rust_log="target/t2-logs/${step_name}-non-rust.log" docs_env=()
     rm -rf target/junit/*.xml target/non-junit-failure.txt
+    docs_env=(GOODFETCH_DOCS_AXE_SEPARATE=1 GOODFETCH_DOCS_LINKS_SEPARATE=1)
     if [[ -f target/docs-site/build/sitemap.xml ]]; then
-      docs_env=(GOODFETCH_DOCS_SITE_PREBUILT=1 GOODFETCH_DOCS_AXE_SEPARATE=1 GOODFETCH_DOCS_LINKS_SEPARATE=1)
+      docs_env+=(GOODFETCH_DOCS_SITE_PREBUILT=1)
     fi
     if [[ $step_name == t2-suite ]]; then
       timed "$step_name" run_logged "$non_rust_log" env ${docs_env[@]+"${docs_env[@]}"} GOODFETCH_TEST_KEEP_GOING=1 GOODFETCH_VITEST_T2_TAGS_FILTER="${vitest_t2_filter:-}" just test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
@@ -860,6 +862,15 @@ red_elsewhere() {
 # a subset misses, or runs all 32 shards on a full sweep, recording reusable
 # signed entries only on dual-theme (`light` + `dark`) JUnit proof.
 run_docs_site_axe() {
+  if [[ ! -f target/docs-site/build/sitemap.xml && $(action docs-site-build) == reuse ]]; then
+    local build_status=0
+    timed docs-site-axe just docs-site-build || build_status=$?
+    if [[ $build_status -ne 0 ]]; then
+      record docs-site-axe "$build_status"
+      went_red docs-site-axe "$build_status"
+      return 0
+    fi
+  fi
   if [[ ! -f target/docs-site/build/sitemap.xml ]]; then
     gated docs-site-axe just docs-site-axe
     return 0
@@ -939,8 +950,11 @@ run_docs_site_axe() {
       if ! just _gate-record "$layer" "$planned" docs-site-axe pass "${record_args[@]}"; then
         status=$?
       fi
-    elif [[ $status -eq 0 ]]; then
-      just _gate-record "$layer" "$planned" docs-site-axe pass --observe-t2
+    elif [[ $form == t2 && ${GOODFETCH_OBSERVE_T2:-0} == 1 ]]; then
+      # Never record a reusable green docs-site-axe pass during --observe-t2.
+      # Record `fail` so plan.rs never reuses it; `gate verify --observe-t2`
+      # allows it only when `--observe-t2` is explicitly active on verify.
+      record docs-site-axe 1
     else
       record docs-site-axe "$status"
     fi

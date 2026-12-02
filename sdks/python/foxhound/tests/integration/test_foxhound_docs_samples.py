@@ -39,6 +39,12 @@ RUN_SAMPLES: list[DocsSample] = filter_samples(
     select_samples(ALL_SAMPLES, runner="pytest", product="foxhound", check="run"),
     SAMPLES_FILTER,
 )
+if SAMPLES_FILTER is not None and not RUN_SAMPLES:
+    msg = (
+        "GOODFETCH_DOCS_SAMPLES_FILTER matched 0 Foxhound Python docs samples "
+        f"(manifest={MANIFEST_PATH})"
+    )
+    raise RuntimeError(msg)
 STATIC_SAMPLES: list[DocsSample] = select_samples(
     ALL_SAMPLES, runner="pytest", product="foxhound", check="static"
 )

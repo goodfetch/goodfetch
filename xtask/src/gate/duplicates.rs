@@ -414,4 +414,31 @@ mod tests {
 
         assert_eq!(found(&records), NONE);
     }
+
+    #[test]
+    fn check_ignores_docs_axe_ledger_tsv_in_records_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = dir.path();
+        let key = super::runs::Key::new(vec![0x42; 32]);
+        let head = "a".repeat(40);
+        let run = run(&head, "host", AT, Layer::Merge, &[("lint", true)], &[]);
+        std::fs::write(
+            super::runs::file(records, &head),
+            super::runs::render(&run, &key),
+        )
+        .unwrap();
+        // A signed docs-axe.tsv ledger in the same records directory must not
+        // be misread as a commit head record by `runs::heads` or `duplicates::check`.
+        std::fs::write(
+            records.join("docs-axe.tsv"),
+            "site\tdeadbeef\t1000\thost\tsig\n",
+        )
+        .unwrap();
+
+        assert_eq!(super::runs::heads(records).unwrap(), vec![head]);
+        assert_eq!(
+            super::check(records, None, &key).unwrap(),
+            super::ExitCode::SUCCESS
+        );
+    }
 }

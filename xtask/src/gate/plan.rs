@@ -91,10 +91,17 @@ const NARROWED: [Narrowed; 47] = [
         &[Step::Perf, Step::Counts, Step::CountsFast],
     ),
     read_by("ci/linux.sh", &[Step::Linux]),
-    // ci/vm/common.sh, which ci/perf.sh and ci/linux.sh source, reads the pin.
+    // ci/vm/common.sh, which ci/perf.sh and ci/linux.sh source, reads the pin,
+    // and docs-site-axe hashes it into its audit config key.
     read_by(
         "ci/visual/image.toml",
-        &[Step::Perf, Step::Counts, Step::Linux, Step::Visual],
+        &[
+            Step::Perf,
+            Step::Counts,
+            Step::Linux,
+            Step::Visual,
+            Step::DocsSiteAxe,
+        ],
     ),
     read_by("ci/visual", &[Step::Visual]),
     read_by("ci/vm/visual.sh", &[Step::Visual]),

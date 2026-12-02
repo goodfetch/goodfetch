@@ -80,12 +80,11 @@ pub(crate) const PAGE_PASS_MARKER: &str = "goodfetch-docs-axe-pass";
 /// Workspace files that pin Playwright, Chromium, `axe-core`, and
 /// `@axe-core/playwright` versions, axe tags, or the docs-site accessibility
 /// harness and helper modules.
-const AUDIT_INPUT_FILES: [&str; 10] = [
+const AUDIT_INPUT_FILES: [&str; 9] = [
     "pnpm-workspace.yaml",
     "test-support/typescript/package.json",
     "ci/visual/image.toml",
-    "node_modules/playwright-core/browsers.json",
-    "crates/collie/src/pins.json",
+    concat!(crate::products::collie_folder!(), "/src/pins.json"),
     "test-support/typescript/src/accessibility.ts",
     "test-support/typescript/src/playwright.ts",
     "website/tests/pages.spec.ts",
@@ -396,6 +395,10 @@ fn hash_audit_config(root: &Path, digest: &mut Sha256) -> Result<()> {
         }
     }
 
+    // 2b. Resolved `playwright-core/browsers.json` under pnpm's non-hoisted
+    //     `.pnpm` store (falling back to a hoisted `node_modules/playwright-core/browsers.json`).
+    hash_playwright_browsers_json(root, digest)?;
+
     // 3. Resolved Playwright / axe-core / @axe-core/playwright entries from
     //    `pnpm-lock.yaml` (scoped to those packages so unrelated npm package
     //    changes do not spuriously invalidate docs-site accessibility passes).
@@ -418,7 +421,66 @@ fn hash_audit_config(root: &Path, digest: &mut Sha256) -> Result<()> {
     Ok(())
 }
 
+fn hash_playwright_browsers_json(root: &Path, digest: &mut Sha256) -> Result<()> {
+    digest.update(b"audit-input\0playwright-core/browsers.json\0");
+    let mut candidates = Vec::new();
+    let pnpm_dir = root.join("node_modules/.pnpm");
+    if pnpm_dir.is_dir() {
+        for entry in std::fs::read_dir(&pnpm_dir)
+            .with_context(|| format!("reading {}", pnpm_dir.display()))?
+        {
+            let entry =
+                entry.with_context(|| format!("reading entry in {}", pnpm_dir.display()))?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with("playwright-core@") {
+                let candidate = entry
+                    .path()
+                    .join("node_modules/playwright-core/browsers.json");
+                if candidate.is_file() {
+                    candidates.push((name, candidate));
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    if !candidates.is_empty() {
+        digest.update(b"present\0");
+        digest.update((candidates.len() as u64).to_le_bytes());
+        for (name, path) in candidates {
+            let bytes = std::fs::read(&path)
+                .with_context(|| format!("reading audit input {}", path.display()))?;
+            digest.update(name.as_bytes());
+            digest.update(b"\0");
+            digest.update((bytes.len() as u64).to_le_bytes());
+            digest.update(&bytes);
+        }
+        return Ok(());
+    }
+    let hoisted = root.join("node_modules/playwright-core/browsers.json");
+    match std::fs::read(&hoisted) {
+        Ok(bytes) => {
+            digest.update(b"present\0");
+            digest.update(1u64.to_le_bytes());
+            digest.update(b"hoisted\0");
+            digest.update((bytes.len() as u64).to_le_bytes());
+            digest.update(&bytes);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            digest.update(b"absent\0");
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("reading audit input {}", hoisted.display()));
+        }
+    }
+    Ok(())
+}
+
 fn collect_files(base: &Path, directory: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
+    let canonical_base = std::fs::canonicalize(base)
+        .with_context(|| format!("canonicalizing {}", base.display()))?;
     for entry in std::fs::read_dir(directory)
         .with_context(|| format!("reading directory {}", directory.display()))?
     {
@@ -427,6 +489,22 @@ fn collect_files(base: &Path, directory: &Path, out: &mut Vec<(String, PathBuf)>
         let file_type = entry
             .file_type()
             .with_context(|| format!("reading file type of {}", path.display()))?;
+        if file_type.is_symlink() {
+            let canonical_target = std::fs::canonicalize(&path).with_context(|| {
+                format!(
+                    "resolving symlink {} in built docs site {}",
+                    path.display(),
+                    base.display()
+                )
+            })?;
+            ensure!(
+                canonical_target.starts_with(&canonical_base),
+                "built docs site symlink {} escapes {}",
+                path.display(),
+                base.display()
+            );
+            continue;
+        }
         if file_type.is_dir() {
             collect_files(base, &path, out)?;
         } else if file_type.is_file() {
@@ -505,8 +583,11 @@ pub(crate) fn has_quarantined_docs_axe(root: &Path) -> Result<bool> {
         if entry.runner != Runner::Playwright {
             return false;
         }
-        let id = entry.test.to_string();
-        id.contains("website/tests/pages.spec.ts")
+        let id = entry.test.to_string().replace('\\', "/");
+        let file = id.split_once(" › ").map_or(id.as_str(), |(file, _)| file);
+        (file == "website/tests/pages.spec.ts"
+            || file == "pages.spec.ts"
+            || file.ends_with("/pages.spec.ts"))
             && (id.contains("passes axe")
                 || id.contains("in the light theme")
                 || id.contains("in the dark theme")
@@ -524,9 +605,15 @@ fn match_axe_shard_with_theme(test_id: &str) -> Option<(&'static str, &str)> {
     if normalized != "website/tests/pages.spec.ts" && normalized != "pages.spec.ts" {
         return None;
     }
+    let suffix = format!("/{AXE_SHARDS})");
     for theme in THEMES {
         let prefix = format!("in the {theme} theme › every page of next passes axe (shard ");
-        if rest.starts_with(&prefix) && rest.ends_with(&format!("/{AXE_SHARDS})")) {
+        if let Some(middle) = rest
+            .strip_prefix(&prefix)
+            .and_then(|tail| tail.strip_suffix(&suffix))
+            && let Ok(shard) = middle.parse::<usize>()
+            && (1..=AXE_SHARDS).contains(&shard)
+        {
             return Some((theme, rest));
         }
     }
@@ -568,7 +655,7 @@ pub(crate) fn verify_junit_pages(
                 match case.ending {
                     Ending::Passed => {
                         passed_shards.insert(suffix.to_owned());
-                        for line in case.output.lines() {
+                        for line in case.stdout.lines() {
                             let fields: Vec<&str> = line.trim().split('\t').collect();
                             if let [marker, theme, page_id] = fields.as_slice()
                                 && *marker == PAGE_PASS_MARKER
@@ -792,6 +879,94 @@ pub(crate) fn read_ledger(records: &Path, key: &Key) -> Result<Vec<SiteEntry>> {
             LedgerEntry::Page(_) => None,
         })
         .collect())
+}
+
+/// Inputs for the shared fresh docs-site accessibility sweep recorder
+/// (`record_sweep`), used by both `xtask gate docs-axe record` and
+/// `xtask gate record --step docs-site-axe --status pass`.
+pub(crate) struct SweepRecordInput<'a> {
+    pub(crate) root: &'a Path,
+    pub(crate) records: &'a Path,
+    pub(crate) build_dir: &'a Path,
+    pub(crate) key: &'a Key,
+    pub(crate) host: &'a str,
+    pub(crate) origin: &'a str,
+    pub(crate) tree: &'a str,
+    pub(crate) at: u64,
+    pub(crate) by: Layer,
+    pub(crate) expected_content_key: Option<&'a str>,
+    pub(crate) pages_file: Option<&'a Path>,
+    pub(crate) junit: &'a [PathBuf],
+}
+
+/// Summary returned by [`record_sweep`].
+pub(crate) struct RecordedSweep {
+    pub(crate) content_key: String,
+    pub(crate) page_keys: BTreeMap<String, PageAuditKey>,
+    pub(crate) recorded_pages: usize,
+    pub(crate) full_sweep: bool,
+}
+
+/// Verifies Playwright JUnit dual-theme page proofs for a fresh docs-site
+/// accessibility sweep and appends the corresponding signed entries to
+/// `docs-axe.tsv`.
+pub(crate) fn record_sweep(input: &SweepRecordInput<'_>) -> Result<RecordedSweep> {
+    let content_key = compute_content_key(input.root, input.build_dir)?;
+    if let Some(given) = input.expected_content_key {
+        ensure!(
+            given == content_key,
+            "given docs-site-axe content key {given} does not match computed key {content_key}"
+        );
+    }
+    let page_keys = compute_page_keys(input.root, input.build_dir)?;
+    let (target_ids, require_all_32_shards) = if let Some(pages_file) = input.pages_file {
+        let ids = read_pages_file(pages_file)?;
+        for id in &ids {
+            ensure!(
+                page_keys.contains_key(id),
+                "targeted docs-site axe page {id} is not present in built `next` sitemap"
+            );
+        }
+        // When `--pages-file` is passed, `website/tests/pages.spec.ts` runs
+        // `Math.min(16, N)` shards per theme, so sites with < 16 `next` pages
+        // emit `2 * N` shards rather than 32.
+        (ids, false)
+    } else {
+        (page_keys.keys().cloned().collect::<BTreeSet<_>>(), true)
+    };
+    let full_sweep = require_all_32_shards || target_ids.len() == page_keys.len();
+    verify_junit_pages(input.junit, &target_ids, require_all_32_shards)?;
+
+    let page_entries: Vec<PageEntry> = target_ids
+        .iter()
+        .map(|page_id| PageEntry {
+            page_id: page_id.clone(),
+            audit_key: page_keys[page_id].audit_key.clone(),
+            host: input.host.to_owned(),
+            origin: input.origin.to_owned(),
+            tree: input.tree.to_owned(),
+            at: input.at,
+            by: input.by,
+        })
+        .collect();
+    append_page_entries(input.records, &page_entries, input.key)?;
+    if full_sweep {
+        let entry = SiteEntry {
+            content_key: content_key.clone(),
+            host: input.host.to_owned(),
+            origin: input.origin.to_owned(),
+            tree: input.tree.to_owned(),
+            at: input.at,
+            by: input.by,
+        };
+        append_site_entry(input.records, &entry, input.key)?;
+    }
+    Ok(RecordedSweep {
+        content_key,
+        page_keys,
+        recorded_pages: page_entries.len(),
+        full_sweep,
+    })
 }
 
 /// Appends one HMAC-SHA256 signed site entry to `records/docs-axe.tsv` after
@@ -1206,12 +1381,12 @@ mod tests {
         );
         write(
             root,
-            "node_modules/playwright-core/browsers.json",
+            "node_modules/.pnpm/playwright-core@1.64.1/node_modules/playwright-core/browsers.json",
             r#"{"browsers":[{"name":"chromium","revision":"1200"}]}"#,
         );
         write(
             root,
-            "crates/collie/src/pins.json",
+            concat!(crate::products::collie_folder!(), "/src/pins.json"),
             r#"{"chromium":"135.0.0.0"}"#,
         );
         write(
@@ -1340,8 +1515,12 @@ mod tests {
                 "catalog:\n  playwright: 1.65.0\n  \"@playwright/test\": 1.65.0\n",
             ),
             (
-                "node_modules/playwright-core/browsers.json",
+                "node_modules/.pnpm/playwright-core@1.64.1/node_modules/playwright-core/browsers.json",
                 r#"{"browsers":[{"name":"chromium","revision":"1201"}]}"#,
+            ),
+            (
+                concat!(crate::products::collie_folder!(), "/src/pins.json"),
+                r#"{"chromium":"136.0.0.0"}"#,
             ),
             (
                 "test-support/typescript/package.json",

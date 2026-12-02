@@ -37,6 +37,9 @@ pub(crate) struct TestCase {
     /// The text of its `<system-out>` and `<system-err>` elements, where a
     /// test prints its seed.
     pub(crate) output: String,
+    /// The text of its `<system-out>` elements alone (excluding `<system-err>`),
+    /// used when structured pass markers must come from stdout only.
+    pub(crate) stdout: String,
 }
 
 /// A `<failure>` or an `<error>` element.
@@ -106,7 +109,8 @@ pub(crate) fn file_runtime(file_name: &str) -> Option<&str> {
 #[derive(Clone, Copy)]
 enum Capture {
     FirstFailure,
-    Output,
+    Stdout,
+    Stderr,
 }
 
 /// Every test case of `text`, in document order.
@@ -233,7 +237,8 @@ fn child(case: &mut TestCase, element: &BytesStart<'_>) -> Result<Option<Capture
             }
             None
         }
-        b"system-out" | b"system-err" => Some(Capture::Output),
+        b"system-out" => Some(Capture::Stdout),
+        b"system-err" => Some(Capture::Stderr),
         _ => None,
     })
 }
@@ -246,7 +251,11 @@ fn append(case: Option<&mut TestCase>, capture: Option<Capture>, text: &str) {
                 failure.text.push_str(text);
             }
         }
-        Some(Capture::Output) => case.output.push_str(text),
+        Some(Capture::Stdout) => {
+            case.output.push_str(text);
+            case.stdout.push_str(text);
+        }
+        Some(Capture::Stderr) => case.output.push_str(text),
         None => {}
     }
 }
@@ -287,6 +296,7 @@ fn test_case(runner: &str, suite: &str, element: &BytesStart<'_>) -> Result<Test
         duration_seconds,
         first_failure: None,
         output: String::new(),
+        stdout: String::new(),
     })
 }
 

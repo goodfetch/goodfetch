@@ -2,10 +2,6 @@
 //! base commit and head commit (`N5`, spec `#4339` / `#4344`), so `docs` and
 //! `quick` gates execute only changed runnable samples and invoke zero sample
 //! runners on prose-only or `no_run` edits.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -111,7 +107,8 @@ pub(super) fn run(
         super::write(filter_path, &format!("{json}\n"))?;
     }
 
-    let (rustdoc_collie, rustdoc_foxhound) = compute_rustdoc_idents(root, &all_sources, &selected)?;
+    let (rustdoc_collie, rustdoc_foxhound) =
+        compute_rustdoc_idents(root, &head_commit, &all_sources, &selected)?;
 
     let summary = render_summary(&selected, &rustdoc_collie, &rustdoc_foxhound);
     output::line(summary.trim_end());
@@ -176,6 +173,7 @@ fn extract_runnable_for_source(source: &Source, text: &str) -> Vec<(SampleKey, S
 /// samples, doing zero full-workspace work when no `rustdoc` sample changed.
 fn compute_rustdoc_idents(
     root: &Path,
+    head_commit: &str,
     all_sources: &[Source],
     selected: &[SelectedSample],
 ) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
@@ -190,8 +188,9 @@ fn compute_rustdoc_idents(
 
     let mut extraction = Extraction::default();
     for source in all_sources {
-        let text = std::fs::read_to_string(root.join(&source.path))
-            .with_context(|| format!("reading {}", source.path))?;
+        let Some(text) = read_commit_file(root, head_commit, &source.path)? else {
+            continue;
+        };
         let renderings = match source.readme_of {
             Some(product) => vec![render::readme(product, &text)],
             None => match render::page(&source.path, &text) {

@@ -870,7 +870,7 @@ pre_merge_suite_chunked() {
       [[ $overall -ne 0 ]] || overall=$chunk_status
       halted="--halted"
       breaker_tripped=$dirty_worktree_halted
-      break
+      continue
     fi
     if [[ $step_name == t2-suite && $chunk_manifest_missing -eq 0 ]]; then
       if [[ -f $chunk_ev_dir/nextest.xml ]]; then

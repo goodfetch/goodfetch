@@ -13,6 +13,7 @@ use super::attribution::{Evidence, Judged, StressEvidence};
 use super::docs_axe::{self, CachePolicy, SiteEntry, SweepRecordInput};
 use super::plan::{Layer, Outcome, unit};
 use super::runs::{self, Key};
+use super::shadow;
 use super::steps::{Form, Step};
 use super::{Status, plan_list, plan_value};
 use crate::affected::{self, WorkspaceMembers};
@@ -515,16 +516,20 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
             content_key: None,
         }
     };
+    let mut recorded_units: Vec<(String, Status)> = Vec::new();
     let text: String = if *step == Step::DocsSiteAxe && *status == Status::Pass {
+        recorded_units.push((unit(Step::DocsSiteAxe, None), Status::Pass));
         record_docs_site_axe(root, records, key, &id, (head, &tree, *now, *by), docs_axe)?
     } else if step.per_member() {
         members
             .iter()
             .map(|member| {
                 let unit_status = member_status(member, &judged, recorded);
+                let unit_name = unit(*step, Some(member));
+                recorded_units.push((unit_name.clone(), unit_status));
                 runs::line_keyed(
                     &id,
-                    &unit(*step, Some(member)),
+                    &unit_name,
                     &outcome(Some(member.as_str()), unit_status),
                     key,
                 )
@@ -536,7 +541,9 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
         } else {
             *status
         };
-        runs::line_keyed(&id, &unit(*step, None), &outcome(None, unit_status), key)
+        let unit_name = unit(*step, None);
+        recorded_units.push((unit_name.clone(), unit_status));
+        runs::line_keyed(&id, &unit_name, &outcome(None, unit_status), key)
     };
     output::append(&runs::file_for(records, &id), &text)?;
     if step.counts_passes() {
@@ -544,6 +551,7 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
         let kept = runs::add_earned(&earned, judged.clean, head, started.unwrap_or(*now));
         runs::write_earned_for(records, &id, &kept)?;
     }
+    shadow::record_step_telemetry_best_effort(records, &id, *now, *step, &recorded_units);
     Ok(())
 }
 

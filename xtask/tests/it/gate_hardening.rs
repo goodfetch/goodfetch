@@ -2540,3 +2540,359 @@ fn r3_p19_per_unit_ancestor_walk_not_run_closed_marker_and_verify_end_to_end() {
         cmp.stdout
     );
 }
+
+fn read_shadow_plan_keys(records: &Path, head: &str, host_tag: &str) -> BTreeMap<String, String> {
+    let path = records
+        .join("shadow")
+        .join("plans")
+        .join(format!("{head}--{host_tag}.tsv"));
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("reading shadow plan {}: {err}", path.display()));
+    let mut keys = BTreeMap::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("key\t")
+            && let Some((unit, key)) = rest.split_once('\t')
+        {
+            keys.insert(unit.to_owned(), key.to_owned());
+        }
+    }
+    keys
+}
+
+fn record_step_raw(
+    workspace: &Workspace,
+    records: &Path,
+    head: &str,
+    step: &str,
+    status: &str,
+) -> Outcome {
+    workspace.xtask(&[
+        "gate",
+        "record",
+        "--by",
+        "merge",
+        "--records",
+        &records.to_string_lossy(),
+        "--head",
+        head,
+        "--now",
+        NOW,
+        "--step",
+        step,
+        "--status",
+        status,
+    ])
+}
+
+/// R5 (#4349): Shadow content keys are deterministic for identical inputs,
+/// change on source, transitive dependency, narrowed recipe/CI, and host/tool
+/// input edits, stay isolated from signed gate records, and never alter plan
+/// actions or verify verdicts.
+#[test]
+fn shadow_keys_determinism_narrowing_and_isolation_end_to_end() {
+    let workspace = repository();
+    let (_folder, records) = records_dir();
+
+    let p1 = plan_raw(&workspace, &records, "CI=", &["--form", "t2"]);
+    assert_eq!(p1.code, 0, "{}", p1.stderr);
+    let (_, h1, actions1) = parse_plan_actions(&p1);
+    let tag1 = value(&p1, "host.tag");
+    let keys1 = read_shadow_plan_keys(&records, &h1, &tag1);
+    assert_eq!(keys1["t2-suite:goodfetch-engine"].len(), 64);
+
+    // Record every planned step and verify signed `.tsv`/`.plan` stay clean.
+    record_all_planned(&workspace, &records, &h1, &actions1, &[]);
+    let signed_tsv = std::fs::read_to_string(records.join(format!("{h1}--{tag1}.tsv"))).unwrap();
+    assert!(!signed_tsv.contains("shadow"));
+    let v1 = verify(&workspace, &records, &h1, "t2");
+    assert_eq!(v1.code, 0, "verify h1: {}", v1.stderr);
+
+    // Re-plan identically with --full: keys must match 1:1, real plan still
+    // runs every step (zero shadow interference), and recording yields `hit`.
+    let p2 = plan_raw(&workspace, &records, "CI=", &["--form", "t2", "--full"]);
+    assert_eq!(p2.code, 0, "{}", p2.stderr);
+    let (_, h2, actions2) = parse_plan_actions(&p2);
+    assert_eq!(actions2.get("t2-suite").map(String::as_str), Some("run"));
+    let keys2 = read_shadow_plan_keys(&records, &h2, &tag1);
+    assert_eq!(keys1, keys2);
+    let rec_hit = record_step_raw(&workspace, &records, &h2, "t2-suite", "pass");
+    assert_eq!(rec_hit.code, 0, "{}", rec_hit.stderr);
+    assert!(
+        rec_hit.stderr.contains("Gate shadow: step=t2-suite hits=")
+            && rec_hit.stderr.contains("false_hits=0"),
+        "expected agreeing shadow hits:\n{}",
+        rec_hit.stderr
+    );
+
+    // Transitive dependency edit: changing goodfetch-engine changes both
+    // goodfetch-engine and dependant goodfetch-frontier, not unrelated
+    // goodfetch-conformance.
+    workspace.write(
+        "crates/goodfetch-engine/src/lib.rs",
+        b"//! Engine v2.\npub fn version() -> u32 { 2 }\n",
+    );
+    commit_all(&workspace, "Modify goodfetch-engine source");
+    let p3 = plan_raw(&workspace, &records, "CI=", &["--form", "t2"]);
+    assert_eq!(p3.code, 0, "{}", p3.stderr);
+    let (_, h3, _) = parse_plan_actions(&p3);
+    let keys3 = read_shadow_plan_keys(&records, &h3, &tag1);
+    assert_ne!(
+        keys3["t2-suite:goodfetch-engine"],
+        keys1["t2-suite:goodfetch-engine"]
+    );
+    assert_ne!(
+        keys3["t2-suite:goodfetch-frontier"],
+        keys1["t2-suite:goodfetch-frontier"]
+    );
+    assert_eq!(
+        keys3["t2-suite:goodfetch-conformance"],
+        keys1["t2-suite:goodfetch-conformance"]
+    );
+
+    // Narrowed recipe edit: changing `ci/just/perf.just` changes `counts-fast`
+    // (mapped by `ci/just/perf.just`) without changing `t2-suite:goodfetch-conformance`.
+    workspace.write("ci/just/perf.just", b"# perf recipe v2\n");
+    commit_all(&workspace, "Edit narrowed perf recipe");
+    let p4 = plan_raw(&workspace, &records, "CI=", &["--form", "t2"]);
+    assert_eq!(p4.code, 0, "{}", p4.stderr);
+    let (_, h4, _) = parse_plan_actions(&p4);
+    let keys4 = read_shadow_plan_keys(&records, &h4, &tag1);
+    assert_ne!(keys4["counts-fast"], keys3["counts-fast"]);
+    assert_eq!(
+        keys4["t2-suite:goodfetch-conformance"],
+        keys3["t2-suite:goodfetch-conformance"]
+    );
+
+    // Host/tool environment input change alters shadow keys.
+    let p5 = plan_raw(&workspace, &records, "CI=1", &["--form", "t2"]);
+    assert_eq!(p5.code, 0, "{}", p5.stderr);
+    let (_, h5, _) = parse_plan_actions(&p5);
+    let tag5 = value(&p5, "host.tag");
+    let keys5 = read_shadow_plan_keys(&records, &h5, &tag5);
+    assert_ne!(
+        keys5["t2-suite:goodfetch-conformance"],
+        keys4["t2-suite:goodfetch-conformance"]
+    );
+}
+
+/// R5 (#4349): Planted undeclared-input test.
+/// (a) Mutating a runtime file omitted from a step's declared inputs flips the
+///     step `pass -> fail` under an identical shadow key: the shadow comparator
+///     detects and reports the false hit while the real gate verdict fails
+///     accurately.
+/// (b) Declaring the planted input (via Cargo dep-info `include_str!`) changes
+///     the computed content key and eliminates the shadow false hit.
+#[test]
+fn shadow_planted_undeclared_input_detects_false_hit_and_declaration_eliminates_it() {
+    let workspace = repository();
+    let (_folder, records) = records_dir();
+    let unit = "t2-suite:goodfetch-conformance";
+
+    let tag = assert_undeclared_input_flags_false_hit(&workspace, &records, unit);
+    assert_declared_input_eliminates_false_hit(&workspace, &records, unit, &tag);
+}
+
+fn assert_undeclared_input_flags_false_hit(
+    workspace: &Workspace,
+    records: &Path,
+    unit: &str,
+) -> String {
+    // Phase (a): undeclared runtime file read via std::fs (outside crate folder
+    // and absent from dep-info, GATE_INPUTS, and NARROWED).
+    workspace.write("runtime-flag.txt", b"ok\n");
+    workspace.write(
+        "crates/goodfetch-conformance/src/lib.rs",
+        b"//! Conformance.\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn flag_is_ok() {\n        let path = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../runtime-flag.txt\");\n        assert_eq!(std::fs::read_to_string(path).unwrap().trim(), \"ok\");\n    }\n}\n",
+    );
+    let run1 = cargo_test(workspace, records, &["-p", "goodfetch-conformance"]);
+    assert!(
+        run1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run1.stderr)
+    );
+    commit_all(workspace, "Add undeclared runtime flag reader");
+
+    let p1 = plan_raw(workspace, records, "CI=", &["--form", "t2", "--full"]);
+    assert_eq!(p1.code, 0, "{}", p1.stderr);
+    let (_, h1, actions1) = parse_plan_actions(&p1);
+    let tag = value(&p1, "host.tag");
+    let key_c1 = read_shadow_plan_keys(records, &h1, &tag)[unit].clone();
+    record_all_planned(workspace, records, &h1, &actions1, &[]);
+    assert_eq!(verify(workspace, records, &h1, "t2").code, 0);
+
+    // Mutate the undeclared input -> real test flips pass -> fail under the
+    // IDENTICAL shadow key.
+    workspace.write("runtime-flag.txt", b"broken\n");
+    commit_all(workspace, "Mutate undeclared runtime flag");
+    let p2 = plan_raw(workspace, records, "CI=", &["--form", "t2"]);
+    assert_eq!(p2.code, 0, "{}", p2.stderr);
+    let (_, h2, actions2) = parse_plan_actions(&p2);
+    let key_c2 = read_shadow_plan_keys(records, &h2, &tag)[unit].clone();
+    assert_eq!(
+        key_c2, key_c1,
+        "undeclared input mutation must keep shadow key identical"
+    );
+    assert_ne!(actions2.get("t2-suite").map(String::as_str), Some("reuse"));
+    let run2 = cargo_test(workspace, records, &["-p", "goodfetch-conformance"]);
+    assert!(!run2.status.success(), "planted break must turn test red");
+
+    let rec_fail = record_step_raw(workspace, records, &h2, "t2-suite", "fail");
+    assert_eq!(rec_fail.code, 0, "{}", rec_fail.stderr);
+    assert!(
+        rec_fail.stderr.contains(&format!(
+            "Gate shadow [false-hit]: unit={unit} key={key_c2} prior=pass"
+        )),
+        "expected false-hit diagnostic on stderr:\n{}",
+        rec_fail.stderr
+    );
+    let verdicts = std::fs::read_to_string(records.join("shadow").join("verdicts.tsv")).unwrap();
+    assert!(
+        verdicts.lines().any(|line| {
+            line.contains(&h2)
+                && line.contains(unit)
+                && line.contains(&key_c2)
+                && line.contains("\tfail\tfalse-hit\tpass\t")
+        }),
+        "expected false-hit row in verdicts.tsv:\n{verdicts}"
+    );
+    close_run(workspace, records, &h2);
+    assert_eq!(
+        verify(workspace, records, &h2, "t2").code,
+        1,
+        "real gate verify must fail accurately on red h2"
+    );
+    tag
+}
+
+fn assert_declared_input_eliminates_false_hit(
+    workspace: &Workspace,
+    records: &Path,
+    unit: &str,
+    tag: &str,
+) {
+    // Phase (b): declare the planted input via Cargo dep-info (`include_str!`)
+    // so the computed key includes it and eliminates the false hit.
+    workspace.write("runtime-flag.txt", b"ok\n");
+    workspace.write(
+        "crates/goodfetch-conformance/src/lib.rs",
+        b"//! Conformance.\npub const FLAG: &str = include_str!(\"../../../runtime-flag.txt\");\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn flag_is_ok() {\n        assert_eq!(super::FLAG.trim(), \"ok\");\n    }\n}\n",
+    );
+    let run3 = cargo_test(workspace, records, &["-p", "goodfetch-conformance"]);
+    assert!(
+        run3.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run3.stderr)
+    );
+    commit_all(workspace, "Declare runtime flag via include_str! dep-info");
+
+    let p3 = plan_raw(workspace, records, "CI=", &["--form", "t2", "--full"]);
+    assert_eq!(p3.code, 0, "{}", p3.stderr);
+    let (_, h3, actions3) = parse_plan_actions(&p3);
+    let key_c3 = read_shadow_plan_keys(records, &h3, tag)[unit].clone();
+    record_all_planned(workspace, records, &h3, &actions3, &[]);
+    assert_eq!(verify(workspace, records, &h3, "t2").code, 0);
+
+    workspace.write("runtime-flag.txt", b"broken\n");
+    commit_all(workspace, "Mutate declared runtime flag");
+    let p4 = plan_raw(workspace, records, "CI=", &["--form", "t2", "--full"]);
+    assert_eq!(p4.code, 0, "{}", p4.stderr);
+    let (_, h4, _) = parse_plan_actions(&p4);
+    let key_c4 = read_shadow_plan_keys(records, &h4, tag)[unit].clone();
+    assert_ne!(
+        key_c4, key_c3,
+        "declaring the planted input must change the computed shadow key"
+    );
+    let run4 = cargo_test(workspace, records, &["-p", "goodfetch-conformance"]);
+    assert!(
+        !run4.status.success(),
+        "declared break must still turn test red"
+    );
+
+    let rec_declared_fail = record_step_raw(workspace, records, &h4, "t2-suite", "fail");
+    assert_eq!(rec_declared_fail.code, 0, "{}", rec_declared_fail.stderr);
+    assert!(
+        !rec_declared_fail.stderr.contains(&format!(
+            "Gate shadow [false-hit]: unit={unit} key={key_c4}"
+        )),
+        "declaring input must eliminate false hit for {unit}:\n{}",
+        rec_declared_fail.stderr
+    );
+    let verdicts2 = std::fs::read_to_string(records.join("shadow").join("verdicts.tsv")).unwrap();
+    assert!(
+        verdicts2.lines().any(|line| {
+            line.contains(&h4)
+                && line.contains(unit)
+                && line.contains(&key_c4)
+                && line.contains("\tfail\tmiss\t-\t-")
+        }),
+        "expected miss (not false-hit) for declared input mutation:\n{verdicts2}"
+    );
+    close_run(workspace, records, &h4);
+    assert_eq!(verify(workspace, records, &h4, "t2").code, 1);
+}
+
+/// R5 (#4349): Shadow recording or comparison errors emit diagnostics without
+/// failing a green gate run or masking a red gate verdict.
+#[test]
+fn shadow_errors_emit_diagnostics_without_failing_green_or_masking_red() {
+    let workspace = repository();
+    let (_folder, records) = records_dir();
+    std::fs::create_dir_all(&records).unwrap();
+    // Block `<records>/shadow` with a regular file so every shadow write/read fails.
+    std::fs::write(records.join("shadow"), b"not-a-directory").unwrap();
+
+    // 1. Green run succeeds despite shadow storage error, emitting diagnostic.
+    let p1 = plan_raw(&workspace, &records, "CI=", &["--form", "t2"]);
+    assert_eq!(p1.code, 0, "shadow error must not fail plan: {}", p1.stderr);
+    assert!(
+        p1.stderr.contains("Gate shadow:"),
+        "expected shadow diagnostic in plan stderr:\n{}",
+        p1.stderr
+    );
+    let (_, h1, actions1) = parse_plan_actions(&p1);
+    let mut saw_record_diag = false;
+    for (step, action) in &actions1 {
+        if action == "run" || action == "part" {
+            if step == "docs-site-axe" {
+                record_step(&workspace, &records, &h1, step, "pass");
+            } else {
+                let rec = record_step_raw(&workspace, &records, &h1, step, "pass");
+                assert_eq!(
+                    rec.code, 0,
+                    "shadow error must not fail green record: {}",
+                    rec.stderr
+                );
+                if rec.stderr.contains("Gate shadow:") {
+                    saw_record_diag = true;
+                }
+            }
+        }
+    }
+    assert!(saw_record_diag, "expected shadow diagnostic during record");
+    close_run(&workspace, &records, &h1);
+    let v1 = verify(&workspace, &records, &h1, "t2");
+    assert_eq!(v1.code, 0, "green verify must still pass: {}", v1.stderr);
+
+    // 2. Red run still fails verify despite shadow error (never masks red).
+    workspace.write("README.md", b"# Second commit\n");
+    commit_all(
+        &workspace,
+        "Second commit for red verdict under shadow error",
+    );
+    let p2 = plan_raw(&workspace, &records, "CI=", &["--form", "t2"]);
+    assert_eq!(p2.code, 0, "{}", p2.stderr);
+    let (_, h2, _) = parse_plan_actions(&p2);
+    let rec_red = record_step_raw(&workspace, &records, &h2, "lint", "fail");
+    assert_eq!(rec_red.code, 0, "{}", rec_red.stderr);
+    assert!(
+        rec_red.stderr.contains("Gate shadow:"),
+        "expected shadow diagnostic on red record:\n{}",
+        rec_red.stderr
+    );
+    close_run(&workspace, &records, &h2);
+    let v2 = verify(&workspace, &records, &h2, "t2");
+    assert_eq!(
+        v2.code, 1,
+        "shadow error must never mask a red gate verdict"
+    );
+}

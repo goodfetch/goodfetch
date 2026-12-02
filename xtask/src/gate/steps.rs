@@ -497,6 +497,21 @@ pub(crate) enum Form {
     Preflight,
 }
 
+impl Form {
+    /// Stable lowercase identifier for this gate form (matches CLI value).
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Changed => "changed",
+            Self::Quick => "quick",
+            Self::T2 => "t2",
+            Self::Batch => "batch",
+            Self::Docs => "docs",
+            Self::Preflight => "preflight",
+        }
+    }
+}
+
 /// How the gate runs an entry of its list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -739,7 +754,7 @@ const fn in_the_quick_form(step: Step) -> bool {
 /// The `just` arguments `step` runs in `form`. A step whose recipe runs
 /// over the whole workspace or over what changed takes `all` for the
 /// first, nothing for the second.
-fn just(step: Step, form: Form) -> Vec<&'static str> {
+pub(crate) fn just(step: Step, form: Form) -> Vec<&'static str> {
     let mut arguments = match step {
         Step::JourneysTasks => return vec!["journeys-tasks", "--check"],
         // It reads the change itself, and runs no test when the change

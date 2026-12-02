@@ -83,6 +83,7 @@ mod quick_runs;
 mod record;
 mod release;
 mod runs;
+mod shadow;
 mod shards;
 mod steps;
 pub(crate) mod t3;
@@ -1087,10 +1088,8 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
         head: &head,
         target: &target,
     };
-    // The Release suite reads a result of its own tree alone, whose change
-    // since its head is none; the other heads may not even be fetched.
     let of_tree = (options.layer == Layer::Release).then_some(tree.as_str());
-    let (touched, beyond) =
+    let touched_result =
         reader.touched_by_origin(earlier.reachable_runs().chain(&hosted), of_tree)?;
     let planned = plan::plan(
         &gated,
@@ -1099,20 +1098,10 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
             no_previous: &earlier.why_none,
             hosted: &hosted,
         },
-        &touched,
+        &touched_result.touched,
     );
     let perf_base = earlier::perf_base(root, records, &head, &base, &key)?;
-    let product_version =
-        crate::product_version::read(root).unwrap_or_else(|_| steps::PRE_RELEASE_ZERO.to_owned());
-    let run_meta = PlanRecordMeta {
-        head,
-        base,
-        tree,
-        now: options.now,
-        layer: options.layer,
-        form: options.form,
-        product_version,
-    };
+    let run_meta = PlanRecordMeta::new(root, head, base, tree, options);
     emit_and_write_plan(
         records,
         &run_meta,
@@ -1123,10 +1112,74 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
         &unowned,
         &planned,
         &perf_base,
-        &beyond,
+        &touched_result.beyond,
         options.dry_run,
         &key,
-    )
+    )?;
+    if !options.dry_run {
+        write_shadow_plan(
+            (root, &environment.cargo, &target, &members_read),
+            records,
+            &record_key,
+            &run_meta,
+            &host_details,
+            (&members, &shuffled, &unowned),
+            touched_result.rust_inputs,
+        );
+    }
+    Ok(())
+}
+
+impl PlanRecordMeta {
+    fn new(root: &Path, head: String, base: String, tree: String, options: &PlanArguments) -> Self {
+        let product_version = crate::product_version::read(root)
+            .unwrap_or_else(|_| steps::PRE_RELEASE_ZERO.to_owned());
+        Self {
+            head,
+            base,
+            tree,
+            now: options.now,
+            layer: options.layer,
+            form: options.form,
+            product_version,
+        }
+    }
+}
+
+fn write_shadow_plan(
+    (root, cargo, target, workspace): (&Path, &OsStr, &Path, &WorkspaceMembers),
+    records: &Path,
+    record_key: &runs::RecordKey,
+    meta: &PlanRecordMeta,
+    host_details: &host::HostFingerprint,
+    (members, shuffled, unowned): (&BTreeSet<String>, &BTreeSet<String>, &[String]),
+    cached_rust: Option<RustInputs>,
+) {
+    let rust_inputs = cached_rust.or_else(|| {
+        target
+            .is_dir()
+            .then(|| evidence::rust_inputs(root, cargo, target, workspace).ok())
+            .flatten()
+    });
+    shadow::write_plan_keys_best_effort(
+        records,
+        record_key,
+        &shadow::PlanShadowContext {
+            root,
+            head: &meta.head,
+            tree: &meta.tree,
+            base: &meta.base,
+            form: meta.form,
+            layer: meta.layer,
+            host_fingerprint: &host_details.fingerprint,
+            host_inputs: &host_details.inputs,
+            workspace,
+            members,
+            shuffled,
+            unowned,
+            rust_inputs: rust_inputs.as_ref(),
+        },
+    );
 }
 
 /// Metadata identifying the planned run for emitting `not-run` ledger rows.
@@ -1560,6 +1613,14 @@ struct Reader<'a> {
     target: &'a Path,
 }
 
+/// Output of [`Reader::touched_by_origin`], carrying any lazily-loaded Rust
+/// dep-info forward for shadow key computation.
+struct TouchedByOrigin {
+    touched: BTreeMap<String, Touched>,
+    beyond: Vec<String>,
+    rust_inputs: Option<RustInputs>,
+}
+
 impl Reader<'_> {
     /// What the change since each head a green result of `previous` ran on
     /// reaches, by that head, and the log's lines for the members the
@@ -1568,7 +1629,7 @@ impl Reader<'_> {
         &self,
         runs: impl IntoIterator<Item = &'r GateRun>,
         of_tree: Option<&str>,
-    ) -> Result<(BTreeMap<String, Touched>, Vec<String>)> {
+    ) -> Result<TouchedByOrigin> {
         let origins: BTreeSet<&String> = runs
             .into_iter()
             .flat_map(|run| {
@@ -1596,7 +1657,11 @@ impl Reader<'_> {
             }));
             touched.insert(origin.clone(), since);
         }
-        Ok((touched, beyond))
+        Ok(TouchedByOrigin {
+            touched,
+            beyond,
+            rust_inputs: rust,
+        })
     }
 
     /// What the change from `origin` to the head reaches: `xtask

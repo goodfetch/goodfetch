@@ -204,6 +204,17 @@ pub(crate) struct Read {
 }
 
 impl RustInputs {
+    /// Repository paths read by `krate`'s library, binaries, benchmarks,
+    /// examples, and build scripts (from Cargo dep-info).
+    pub(crate) fn crate_inputs(&self, krate: &str) -> Option<&BTreeSet<String>> {
+        self.by_crate.get(krate)
+    }
+
+    /// Repository paths read solely by `krate`'s integration `test` targets.
+    pub(crate) fn test_inputs(&self, krate: &str) -> Option<&BTreeSet<String>> {
+        self.by_tests.get(krate)
+    }
+
     /// Each crate a changed path reaches through what its build read, and
     /// each crate with no dep-info, which reruns with its dependants.
     pub(crate) fn reached(

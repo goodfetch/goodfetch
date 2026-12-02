@@ -221,6 +221,267 @@ impl WorkspaceMembers {
     pub(crate) fn select(&self, paths: &[RepoPath]) -> Selection {
         selection::select(&self.workspace, paths, &ChangedParts::default())
     }
+
+    /// The ecosystem kind of workspace `member`, if it is a known crate or
+    /// package.
+    pub(crate) fn kind(&self, member: &str) -> Option<Kind> {
+        let bare = selection::strip_runner_prefix(member);
+        if self.workspace.crates.iter().any(|k| k.name == bare) {
+            return Some(Kind::Crate);
+        }
+        let expected = if member.starts_with("ts:") {
+            Some(Ecosystem::TypeScript)
+        } else if member.starts_with("pytest:") {
+            Some(Ecosystem::Python)
+        } else {
+            None
+        };
+        self.workspace
+            .packages
+            .iter()
+            .find(|pkg| {
+                pkg.folder.as_str() == bare && expected.is_none_or(|eco| pkg.ecosystem == eco)
+            })
+            .map(|pkg| match pkg.ecosystem {
+                Ecosystem::TypeScript => Kind::TypeScript,
+                Ecosystem::Python => Kind::Python,
+            })
+    }
+
+    /// Workspace crates that `member` transitively depends on or executes
+    /// (for Rust dep-info and source-tree content keys, `R5`).
+    pub(crate) fn transitive_dependency_crates(
+        &self,
+        member: &str,
+    ) -> std::collections::BTreeSet<String> {
+        let bare = selection::strip_runner_prefix(member);
+        let mut seed_crates = std::collections::BTreeSet::new();
+        if let Some(krate) = self.workspace.crates.iter().find(|k| k.name == bare) {
+            seed_crates.insert(krate.name.clone());
+            seed_crates.extend(krate.dependencies.iter().cloned());
+            seed_crates.extend(krate.runs.iter().cloned());
+        } else {
+            let pkgs = self.transitive_packages(member);
+            for pkg in pkgs {
+                seed_crates.extend(pkg.runs.iter().cloned());
+            }
+        }
+        self.expand_built_from(seed_crates)
+    }
+
+    /// Repository-relative folders of `member` and every transitive workspace
+    /// dependency (`dependencies`, `built_from`, `runs`, `reads`, and
+    /// `loaded_by_every_run` ecosystem packages; `R5`).
+    pub(crate) fn transitive_dependency_folders(
+        &self,
+        member: &str,
+    ) -> std::collections::BTreeSet<String> {
+        let bare = selection::strip_runner_prefix(member);
+        let mut folders = std::collections::BTreeSet::new();
+        for crate_name in self.transitive_dependency_crates(member) {
+            if let Some(krate) = self.workspace.crates.iter().find(|k| k.name == crate_name) {
+                folders.insert(krate.folder.as_str().to_owned());
+            }
+        }
+        if let Some(krate) = self.workspace.crates.iter().find(|k| k.name == bare) {
+            for read_folder in &krate.reads {
+                folders.insert(read_folder.as_str().to_owned());
+                for pkg in self.runtime_transitive_packages(read_folder.as_str()) {
+                    folders.insert(pkg.folder.as_str().to_owned());
+                }
+            }
+        } else {
+            for pkg in self.transitive_packages(member) {
+                folders.insert(pkg.folder.as_str().to_owned());
+            }
+        }
+        folders
+    }
+
+    /// Declared repository paths/folders that reach a `Reach::Job(job)` gate
+    /// step (`R5`).
+    pub(crate) fn job_input_paths(&self, job: Job) -> std::collections::BTreeSet<String> {
+        let mut paths = std::collections::BTreeSet::new();
+        match job {
+            Job::Perf => {
+                for krate in self
+                    .workspace
+                    .crates
+                    .iter()
+                    .filter(|k| !k.benches.is_empty())
+                {
+                    paths.extend(self.transitive_dependency_folders(&krate.name));
+                }
+            }
+            Job::Docs => {
+                paths.insert("docs".to_owned());
+                paths.insert("website".to_owned());
+                paths.insert(path_rules::CATALOG_CRATE.to_owned());
+                for (name, _) in self.all() {
+                    if let Some(folder) = self.folder(&name) {
+                        paths.insert(format!("{folder}/README.md"));
+                    }
+                }
+            }
+            Job::Visual => {
+                for input in [
+                    "playwright.config.ts",
+                    "vitest.config.ts",
+                    "ci/visual",
+                    "ci/vm/visual.sh",
+                ] {
+                    paths.insert(input.to_owned());
+                }
+                for test in &self.workspace.visual_tests {
+                    paths.insert(test.as_str().to_owned());
+                    if let Some(owner) = self.owner(test.as_str()) {
+                        paths.extend(self.transitive_dependency_folders(&owner));
+                    }
+                }
+            }
+            Job::Tlc => {
+                paths.insert(crate::tlc::MODELS_FOLDER.to_owned());
+                for input in path_rules::TLC_INPUTS {
+                    paths.insert(input.to_owned());
+                }
+                for model in &self.workspace.models {
+                    paths.insert(model.folder.as_str().to_owned());
+                    for trace in &model.traces {
+                        paths.insert(trace.as_str().to_owned());
+                    }
+                }
+            }
+            Job::Miri => {
+                paths.insert("ci/miri.toml".to_owned());
+                for krate in &self.workspace.miri_crates {
+                    paths.extend(self.transitive_dependency_folders(krate));
+                }
+            }
+            Job::Loom => {
+                paths.insert("ci/loom.toml".to_owned());
+                for krate in &self.workspace.loom_crates {
+                    paths.extend(self.transitive_dependency_folders(krate));
+                }
+            }
+            Job::Kennel => {
+                paths.insert(crate::kennel::FOLDER.to_owned());
+                let seed: std::collections::BTreeSet<String> = self
+                    .workspace
+                    .kennel
+                    .dependencies
+                    .iter()
+                    .chain(self.workspace.kennel.runs.iter())
+                    .cloned()
+                    .collect();
+                for krate_name in self.expand_built_from(seed) {
+                    if let Some(krate) = self.workspace.crates.iter().find(|k| k.name == krate_name)
+                    {
+                        paths.insert(krate.folder.as_str().to_owned());
+                    }
+                }
+            }
+            Job::PreMerge | Job::Sinks | Job::Evaluation => {
+                for (name, _) in self.all() {
+                    if let Some(folder) = self.folder(&name) {
+                        paths.insert(folder);
+                    }
+                }
+            }
+        }
+        paths
+    }
+
+    fn expand_built_from(
+        &self,
+        mut visited: std::collections::BTreeSet<String>,
+    ) -> std::collections::BTreeSet<String> {
+        let mut queue: Vec<String> = visited.iter().cloned().collect();
+        while let Some(name) = queue.pop() {
+            if let Some(krate) = self.workspace.crates.iter().find(|k| k.name == name) {
+                for dep in &krate.built_from {
+                    if visited.insert(dep.clone()) {
+                        queue.push(dep.clone());
+                    }
+                }
+            }
+        }
+        visited
+    }
+
+    fn transitive_packages(&self, member: &str) -> Vec<&workspace::Package> {
+        let bare = selection::strip_runner_prefix(member);
+        let expected = if member.starts_with("ts:") {
+            Some(Ecosystem::TypeScript)
+        } else if member.starts_with("pytest:") {
+            Some(Ecosystem::Python)
+        } else {
+            None
+        };
+        let Some(root_pkg) = self.workspace.packages.iter().find(|pkg| {
+            pkg.folder.as_str() == bare && expected.is_none_or(|eco| pkg.ecosystem == eco)
+        }) else {
+            return Vec::new();
+        };
+        let eco = root_pkg.ecosystem;
+        let mut visited: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        let mut queue: Vec<&workspace::Package> = Vec::new();
+        visited.insert(root_pkg.name.as_str());
+        queue.push(root_pkg);
+        for pkg in &self.workspace.packages {
+            if pkg.ecosystem == eco && pkg.loaded_by_every_run && visited.insert(pkg.name.as_str())
+            {
+                queue.push(pkg);
+            }
+        }
+        let mut result = Vec::new();
+        while let Some(pkg) = queue.pop() {
+            result.push(pkg);
+            for dep_name in &pkg.dependencies {
+                if let Some(dep) = self
+                    .workspace
+                    .packages
+                    .iter()
+                    .find(|p| p.ecosystem == eco && p.name == *dep_name)
+                    && visited.insert(dep.name.as_str())
+                {
+                    queue.push(dep);
+                }
+            }
+        }
+        result
+    }
+
+    fn runtime_transitive_packages(&self, folder: &str) -> Vec<&workspace::Package> {
+        let mut visited: std::collections::BTreeSet<(u8, &str)> = std::collections::BTreeSet::new();
+        let mut queue: Vec<&workspace::Package> = Vec::new();
+        let eco_id = |eco: Ecosystem| match eco {
+            Ecosystem::TypeScript => 0u8,
+            Ecosystem::Python => 1u8,
+        };
+        for pkg in &self.workspace.packages {
+            if pkg.folder.as_str() == folder
+                && visited.insert((eco_id(pkg.ecosystem), pkg.name.as_str()))
+            {
+                queue.push(pkg);
+            }
+        }
+        let mut result = Vec::new();
+        while let Some(pkg) = queue.pop() {
+            result.push(pkg);
+            for dep_name in &pkg.runtime_dependencies {
+                if let Some(dep) = self
+                    .workspace
+                    .packages
+                    .iter()
+                    .find(|p| p.ecosystem == pkg.ecosystem && p.name == *dep_name)
+                    && visited.insert((eco_id(dep.ecosystem), dep.name.as_str()))
+                {
+                    queue.push(dep);
+                }
+            }
+        }
+        result
+    }
 }
 
 /// `xtask affected`'s arguments: a base and a head, or `--local`.

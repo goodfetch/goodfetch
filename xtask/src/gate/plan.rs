@@ -295,9 +295,21 @@ pub(crate) fn narrowed(path: &RepoPath) -> Option<&'static Narrowed> {
 }
 
 /// Whether `path` lies inside [`GATE_INPUTS`] (regardless of [`NARROWED`]).
-#[cfg(test)]
 pub(crate) fn is_gate_input_path(path: &RepoPath) -> bool {
     GATE_INPUTS.iter().any(|input| path.is_in(input))
+}
+
+/// Narrowed CI, domain recipe, and allowlist paths reaching `(step, member)`
+/// according to [`NARROWED`] (canonical source of truth shared with `shadow`).
+pub(crate) fn narrowed_paths_for(step: Step, member: Option<&str>) -> Vec<&'static str> {
+    NARROWED
+        .iter()
+        .filter(|entry| {
+            entry.steps.contains(&step)
+                || (step.per_member() && member.is_some_and(|name| entry.member == Some(name)))
+        })
+        .map(|entry| entry.path)
+        .collect()
 }
 
 /// The first changed path that is one of the gate's inputs and reruns every

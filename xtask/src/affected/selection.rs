@@ -66,7 +66,7 @@ impl Job {
         Self::Kennel,
     ];
 
-    const fn id(self) -> &'static str {
+    pub(crate) const fn id(self) -> &'static str {
         match self {
             Self::PreMerge => "pre-merge",
             Self::Sinks => "sinks",

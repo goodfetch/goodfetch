@@ -24,6 +24,7 @@ use super::plan::{
 use super::steps::{self, Form, Kind, Owner, Step, entries};
 use super::{plan_value, render, runs};
 use crate::affected::{Job, RepoPath};
+use crate::justfile::Justfile;
 
 const BASE: &str = "base";
 const EARLIER: &str = "earlier";
@@ -712,137 +713,630 @@ fn a_path_outside_the_gate_inputs_is_none(#[case] path: &str) {
     assert_eq!(gate_input(&[RepoPath::new(path)]), None);
 }
 
-/// A `justfile`'s recipes: each name, with what it depends on and its lines
-/// without its comments.
-fn recipes(justfile: &str) -> BTreeMap<&str, String> {
-    let mut recipes: BTreeMap<&str, String> = BTreeMap::new();
-    let mut current = None;
-    for line in justfile.lines() {
-        if line.trim_start().starts_with('#') || line.starts_with('[') || line.is_empty() {
-            continue;
-        }
-        if line.starts_with(char::is_whitespace) {
-            if let Some(name) = current {
-                let lines = recipes.entry(name).or_default();
-                lines.push_str(line);
-                lines.push('\n');
-            }
-            continue;
-        }
-        current = None;
-        if line.contains(":=") {
-            continue;
-        }
-        if let Some((head, dependencies)) = line.rsplit_once(':') {
-            let name = head.split_whitespace().next().unwrap_or(head);
-            let name = name.trim_start_matches('@');
-            current = Some(name);
-            let mut calls = String::new();
-            for dependency in dependencies.split_whitespace() {
-                calls.push_str("just ");
-                calls.push_str(dependency);
-                calls.push('\n');
-            }
-            recipes.insert(name, calls);
+/// Shared pre-merge bootstrap recipes whose inputs reach every gate step
+/// regardless of form (`All`, `T2`, `Quick`, `Preflight`).
+const BOOTSTRAP_RECIPES: [&str; 4] = ["pre-merge", "_gate-plan", "_gate-record", "_os-services"];
+
+/// Every gate form Guard v2 validates against the narrowing map.
+const GUARD_FORMS: [Form; 4] = [Form::All, Form::T2, Form::Quick, Form::Preflight];
+
+/// Splits a shell line into command segments and strips pure diagnostic
+/// (`echo`/`printf`/`skip`) output while preserving any `$(...)` command
+/// substitutions inside them.
+fn executable_shell_code(line: &str) -> String {
+    let mut kept = Vec::new();
+    for segment in split_shell_segments(line) {
+        let trimmed = segment.trim();
+        let first = trimmed.split_whitespace().next().unwrap_or("");
+        if matches!(first, "echo" | "printf" | "skip") {
+            kept.extend(command_substitutions(trimmed));
+        } else if !trimmed.is_empty() {
+            kept.push(trimmed.to_owned());
         }
     }
-    recipes
+    kept.join("\n")
 }
 
-/// The `ci/` paths `text` names.
-fn ci_paths(text: &str) -> BTreeSet<String> {
-    text.match_indices("ci/")
+/// Splits `line` on unquoted `&&`, `||`, and `;` command separators.
+fn split_shell_segments(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut index = 0;
+    let mut quote: Option<u8> = None;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match quote {
+            Some(q) => {
+                if byte == b'\\' && q == b'"' && index + 1 < bytes.len() {
+                    index += 2;
+                    continue;
+                }
+                if byte == q {
+                    quote = None;
+                }
+                index += 1;
+            }
+            None => match byte {
+                b'\'' | b'"' => {
+                    quote = Some(byte);
+                    index += 1;
+                }
+                b'\\' if index + 1 < bytes.len() => {
+                    index += 2;
+                }
+                b';' => {
+                    segments.push(&line[start..index]);
+                    index += 1;
+                    start = index;
+                }
+                b'&' if bytes.get(index + 1) == Some(&b'&') => {
+                    segments.push(&line[start..index]);
+                    index += 2;
+                    start = index;
+                }
+                b'|' if bytes.get(index + 1) == Some(&b'|') => {
+                    segments.push(&line[start..index]);
+                    index += 2;
+                    start = index;
+                }
+                _ => index += 1,
+            },
+        }
+    }
+    segments.push(&line[start..]);
+    segments
+}
+
+/// Extracts top-level `$(...)` command substitution bodies from `text`.
+fn command_substitutions(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    let mut index = 0;
+    while index + 1 < bytes.len() {
+        if bytes[index] == b'$' && bytes[index + 1] == b'(' {
+            let start = index + 2;
+            let mut depth = 1usize;
+            let mut cursor = start;
+            while cursor < bytes.len() && depth > 0 {
+                match bytes[cursor] {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                cursor += 1;
+            }
+            if depth == 0 {
+                found.push(text[start..cursor - 1].to_owned());
+                index = cursor;
+                continue;
+            }
+        }
+        index += 1;
+    }
+    found
+}
+
+fn is_path_char(character: char) -> bool {
+    character.is_alphanumeric() || ['_', '.', '/', '-'].contains(&character)
+}
+
+/// Resolves `rel` against `base_dir` (POSIX `/`-separated) and returns it if it
+/// lands under `ci/`.
+fn resolve_relative_ci_path(base_dir: &str, rel: &str) -> Option<String> {
+    let mut parts: Vec<&str> = base_dir
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    for part in rel.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    let resolved = parts.join("/");
+    resolved.starts_with("ci/").then_some(resolved)
+}
+
+/// The `ci/` paths `text` names directly, plus sibling/relative paths resolved
+/// from `$here/...`, `${here}/...`, `$dir/...`, `${dir}/...`, and
+/// `$(dirname ...)/...` when scanning a script under `script_path`.
+fn ci_paths(text: &str, script_path: Option<&str>) -> BTreeSet<String> {
+    let mut paths: BTreeSet<String> = text
+        .match_indices("ci/")
         .map(|(start, _)| {
             text[start..]
                 .chars()
-                .take_while(|character| {
-                    character.is_alphanumeric() || ['_', '.', '/', '-'].contains(character)
-                })
+                .take_while(|character| is_path_char(*character))
                 .collect::<String>()
+                .trim_end_matches('.')
+                .to_owned()
         })
-        .collect()
-}
+        .filter(|path| path.len() > "ci/".len())
+        .collect();
 
-/// The `ci/` paths running the `recipes` named `from` reads: those named in
-/// their lines, in those of the recipes they call, and in the scripts these
-/// name, comments aside.
-fn ci_paths_run(
-    root: &std::path::Path,
-    recipes: &BTreeMap<&str, String>,
-    from: &[&str],
-) -> BTreeSet<String> {
-    let mut seen = BTreeSet::new();
-    let mut todo: Vec<&str> = from.to_vec();
-    let mut paths = BTreeSet::new();
-    while let Some(name) = todo.pop() {
-        if !seen.insert(name) {
-            continue;
-        }
-        let Some(body) = recipes.get(name) else {
-            continue;
-        };
-        paths.extend(ci_paths(body));
-        let words: Vec<&str> = body.split_whitespace().collect();
-        for pair in words.windows(2) {
-            if pair[0].ends_with("}}") || pair[0].contains("just") {
-                todo.push(pair[1]);
+    if let Some(base_dir) = script_path.and_then(|script| script.rsplit_once('/').map(|(d, _)| d)) {
+        const PREFIXES: [&str; 6] = [
+            "$here/",
+            "${here}/",
+            "$dir/",
+            "${dir}/",
+            "$(dirname \"$0\")/",
+            "$(dirname \"${BASH_SOURCE[0]}\")/",
+        ];
+        for prefix in PREFIXES {
+            for (start, _) in text.match_indices(prefix) {
+                let rel: String = text[start + prefix.len()..]
+                    .chars()
+                    .take_while(|character| is_path_char(*character))
+                    .collect();
+                let rel = rel.trim_end_matches('.');
+                if !rel.is_empty()
+                    && let Some(resolved) = resolve_relative_ci_path(base_dir, rel)
+                {
+                    paths.insert(resolved);
+                }
             }
         }
     }
-    let mut unread: Vec<String> = paths.iter().cloned().collect();
-    while let Some(script) = unread.pop() {
-        let Ok(text) = std::fs::read_to_string(root.join(&script)) else {
-            continue;
-        };
-        let code: Vec<&str> = text
-            .lines()
-            .filter(|line| !line.trim_start().starts_with('#'))
-            .collect();
-        for path in ci_paths(&code.join("\n")) {
-            if paths.insert(path.clone()) {
-                unread.push(path);
-            }
-        }
-    }
+
     paths
 }
 
-/// The map says which steps read each path it names, so a step that starts
-/// to run one must say so here: its next change would otherwise reuse that
-/// step's result. Read from the repository's own justfile and scripts.
-#[test]
-fn every_step_a_path_the_map_names_reaches_is_in_the_map() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask sits in the repository");
-    let justfile = std::fs::read_to_string(root.join("justfile")).expect("the repository's");
-    let recipes = recipes(&justfile);
-    let mut wrong = Vec::new();
-    for path in ci_paths_run(
-        root,
-        &recipes,
-        &["pre-merge", "_gate-plan", "_gate-record", "_os-services"],
-    ) {
-        if narrowed(&RepoPath::new(path.as_str())).is_some() {
-            wrong.push(format!("every step reads {path}"));
+/// Recipe namepaths invoked via `just`, `$just`, `$JUST`, or
+/// `{{just_executable()}}` in executable shell code `text`.
+fn just_calls(text: &str, justfile: &Justfile) -> Vec<String> {
+    let mut calls = Vec::new();
+    for line in text.lines() {
+        let tokens: Vec<&str> = line
+            .split(|character: char| {
+                character.is_whitespace() || [';', '|', '&', '\'', '"', '`'].contains(&character)
+            })
+            .map(|token| {
+                let mut trimmed = token;
+                loop {
+                    if let Some(rest) = trimmed.strip_prefix("$(") {
+                        trimmed = rest;
+                    } else if let Some(rest) = trimmed.strip_prefix('(') {
+                        trimmed = rest;
+                    } else {
+                        break;
+                    }
+                }
+                while !trimmed.ends_with("}}")
+                    && let Some(rest) = trimmed.strip_suffix(')')
+                {
+                    trimmed = rest;
+                }
+                trimmed
+            })
+            .filter(|token| !token.is_empty())
+            .collect();
+        for (index, token) in tokens.iter().enumerate() {
+            let is_just = matches!(*token, "just" | "$just" | "${just}" | "$JUST" | "${JUST}")
+                || token.contains("just_executable");
+            if is_just {
+                calls.extend(justfile.recipe_names_in_invocation(&tokens[index + 1..]));
+            }
         }
     }
-    for listed in entries(Form::All) {
+    calls
+}
+
+/// The `ci/` paths reachable from `from` recipes by following:
+/// - recipe-to-recipe dependencies and calls inside recipe bodies,
+/// - script-to-recipe hops (scripts invoking `just <recipe>`),
+/// - script-to-script reads and sourced helpers (including `$here/...`), and
+/// - imported recipes and `mod` submodules resolved by `just --dump --dump-format json`.
+fn ci_paths_run(root: &Path, justfile: &Justfile, from: &[&str]) -> BTreeSet<String> {
+    let mut seen_recipes = BTreeSet::new();
+    let mut seen_scripts = BTreeSet::new();
+    let mut todo_recipes: Vec<String> = from.iter().map(|name| (*name).to_owned()).collect();
+    let mut todo_scripts: Vec<String> = Vec::new();
+    let mut paths = BTreeSet::new();
+
+    while !todo_recipes.is_empty() || !todo_scripts.is_empty() {
+        while let Some(name) = todo_recipes.pop() {
+            let Some(recipe) = justfile.resolve_recipe(&name) else {
+                continue;
+            };
+            if !seen_recipes.insert(recipe.namepath.clone()) {
+                continue;
+            }
+            let module_prefix = recipe.namepath.rsplit_once("::").map(|(prefix, _)| prefix);
+            for dependency in &recipe.dependencies {
+                let qualified = module_prefix
+                    .map(|prefix| format!("{prefix}::{dependency}"))
+                    .filter(|candidate| justfile.resolve_recipe(candidate).is_some())
+                    .unwrap_or_else(|| dependency.clone());
+                todo_recipes.push(qualified);
+            }
+            for line in recipe.code_lines() {
+                let code = executable_shell_code(line);
+                for path in ci_paths(&code, None) {
+                    if paths.insert(path.clone()) {
+                        todo_scripts.push(path);
+                    }
+                }
+                for called in just_calls(&code, justfile) {
+                    todo_recipes.push(called);
+                }
+            }
+        }
+        while let Some(script) = todo_scripts.pop() {
+            let trimmed = script.trim_end_matches('/');
+            if !seen_scripts.insert(trimmed.to_owned()) {
+                continue;
+            }
+            let file = root.join(trimmed);
+            if !file.is_file() {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&file) else {
+                continue;
+            };
+            for line in text.lines() {
+                if line.trim_start().starts_with('#') {
+                    continue;
+                }
+                let code = executable_shell_code(line);
+                for path in ci_paths(&code, Some(trimmed)) {
+                    if paths.insert(path.clone()) {
+                        todo_scripts.push(path);
+                    }
+                }
+                for called in just_calls(&code, justfile) {
+                    todo_recipes.push(called);
+                }
+            }
+        }
+    }
+
+    paths
+}
+
+/// Validates a workspace's `justfile` and `ci/` scripts against the gate
+/// narrowing map for one gate `form` (plus imports and shared bootstrap
+/// recipes).
+fn check_narrowing_map_for_form(root: &Path, justfile: &Justfile, form: Form) -> Vec<String> {
+    let mut wrong = BTreeSet::new();
+
+    for imported in justfile.imported_files() {
+        if gate_input(&[RepoPath::new(imported.as_str())]).is_none() {
+            wrong.insert(format!("unlisted justfile import {imported}"));
+        }
+    }
+
+    for path in ci_paths_run(root, justfile, &BOOTSTRAP_RECIPES) {
+        if narrowed(&RepoPath::new(path.as_str())).is_some() {
+            wrong.insert(format!("every step reads {path}"));
+        }
+    }
+
+    for listed in entries(form) {
         let Some(step) = Step::from_name(listed.name) else {
             continue;
         };
         if ALWAYS.contains(&step.name()) {
             continue;
         }
-        for path in ci_paths_run(root, &recipes, &[listed.just[0]]) {
+        let start_owned = justfile.recipe_names_in_invocation(&listed.just);
+        let starts: Vec<&str> = if start_owned.is_empty() {
+            vec![listed.just[0]]
+        } else {
+            start_owned.iter().map(String::as_str).collect()
+        };
+        for path in ci_paths_run(root, justfile, &starts) {
             if narrowed(&RepoPath::new(path.as_str()))
                 .is_some_and(|entry| !entry.steps.contains(&step))
             {
-                wrong.push(format!("{} reads {path}", step.name()));
+                wrong.insert(format!("{} reads {path}", step.name()));
             }
         }
     }
-    assert_eq!(wrong, Vec::<String>::new());
+
+    wrong.into_iter().collect()
+}
+
+/// Validates a workspace's `justfile` and `ci/` scripts across every gate form
+/// (`All`, `T2`, `Quick`, `Preflight`), shared bootstrap recipes, and imports.
+fn check_narrowing_map(root: &Path, justfile: &Justfile) -> Vec<String> {
+    let mut wrong = BTreeSet::new();
+    for form in GUARD_FORMS {
+        wrong.extend(check_narrowing_map_for_form(root, justfile, form));
+    }
+    wrong.into_iter().collect()
+}
+
+/// The map says which steps read each path it names, so a step that starts
+/// to run one must say so here: its next change would otherwise reuse that
+/// step's result. Read from the repository's own `just --dump --dump-format
+/// json` and scripts across `All`, `T2`, `Quick`, and `Preflight`.
+#[test]
+fn every_step_a_path_the_map_names_reaches_is_in_the_map() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits in the repository");
+    let justfile = Justfile::load(root).expect("load repository justfile");
+    assert_eq!(check_narrowing_map(root, &justfile), Vec::<String>::new());
+}
+
+/// Minimal clean fixture workspace covering the bootstrap recipes and gate
+/// step recipes across `All`, `T2`, `Quick`, and `Preflight`.
+fn guard_v2_fixture() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("ci/windows")).expect("mkdir ci/windows");
+    std::fs::write(
+        dir.path().join("ci/pre-merge.sh"),
+        "#!/usr/bin/env bash\nset -euo pipefail\njust _gate-plan all local\n",
+    )
+    .expect("write ci/pre-merge.sh");
+    std::fs::write(
+        dir.path().join("ci/cross-compile.sh"),
+        "#!/usr/bin/env bash\nset -euo pipefail\nhere=$(cd \"$(dirname \"$0\")\" && pwd)\nsource \"$here/container.sh\"\ncat \"$here/windows/Containerfile\" >/dev/null\n",
+    )
+    .expect("write ci/cross-compile.sh");
+    std::fs::write(dir.path().join("ci/container.sh"), "#!/usr/bin/env bash\n")
+        .expect("write ci/container.sh");
+    std::fs::write(
+        dir.path().join("ci/windows/Containerfile"),
+        "FROM scratch\n",
+    )
+    .expect("write ci/windows/Containerfile");
+    std::fs::write(dir.path().join("ci/msrv.sh"), "#!/usr/bin/env bash\n")
+        .expect("write ci/msrv.sh");
+    std::fs::write(
+        dir.path().join("ci/perf.sh"),
+        "#!/usr/bin/env bash\nset -euo pipefail\n",
+    )
+    .expect("write ci/perf.sh");
+    std::fs::write(
+        dir.path().join("justfile"),
+        "\
+pre-merge *all:
+    ci/pre-merge.sh {{ all }}
+
+_gate-plan form layer:
+    echo plan
+
+_gate-record by head step status *evidence:
+    echo record
+
+_os-services:
+    echo services
+
+cross-compile:
+    ci/cross-compile.sh
+
+_suite suite all=\"\":
+    echo suite {{ suite }} {{ all }}
+
+journeys *args:
+    echo journeys {{ args }}
+
+counts *args:
+    echo counts {{ args }}
+
+counted-rows:
+    ci/perf.sh
+
+perf:
+    ci/perf.sh
+
+stress *args:
+    echo stress {{ args }}
+
+codegen-tests *args:
+    echo codegen-tests {{ args }}
+
+_tlc *args:
+    echo tlc {{ args }}
+
+_kennel *args:
+    echo kennel {{ args }}
+
+linux:
+    echo linux
+
+visual:
+    echo visual
+
+windows:
+    echo windows
+
+msrv:
+    ci/msrv.sh
+
+miri:
+    echo miri
+
+loom:
+    echo loom
+
+simulation:
+    echo simulation
+",
+    )
+    .expect("write justfile");
+    let justfile = Justfile::load(dir.path()).expect("load clean fixture justfile");
+    assert_eq!(
+        check_narrowing_map(dir.path(), &justfile),
+        Vec::<String>::new(),
+        "clean guard fixture must pass before planting a break"
+    );
+    dir
+}
+
+/// Planted break 1: an unmapped recipe-to-recipe call in any gate form (`All`,
+/// `T2`, `Quick`, `Preflight`) is rejected by Guard v2.
+#[rstest]
+#[case::all(
+    Form::All,
+    "perf",
+    "perf:\n    ci/perf.sh",
+    "perf: _planted-msrv\n    ci/perf.sh"
+)]
+#[case::t2(
+    Form::T2,
+    "smoke-journeys",
+    "journeys *args:\n    echo journeys {{ args }}",
+    "journeys *args:\n    {{ just_executable() }} _planted-msrv"
+)]
+#[case::quick(
+    Form::Quick,
+    "counts-fast",
+    "counts *args:\n    echo counts {{ args }}",
+    "counts *args:\n    {{ just_executable() }} _planted-msrv"
+)]
+#[case::preflight(
+    Form::Preflight,
+    "counts",
+    "counted-rows:\n    ci/perf.sh",
+    "counted-rows: _planted-msrv\n    ci/perf.sh"
+)]
+fn guard_v2_rejects_unmapped_recipe_to_recipe_call_in_every_form(
+    #[case] form: Form,
+    #[case] expected_step: &str,
+    #[case] from: &str,
+    #[case] to: &str,
+) {
+    let dir = guard_v2_fixture();
+    let justfile_path = dir.path().join("justfile");
+    let text = std::fs::read_to_string(&justfile_path).expect("read fixture justfile");
+    let updated = format!(
+        "{}\n_planted-msrv:\n    ci/msrv.sh\n",
+        text.replacen(from, to, 1)
+    );
+    std::fs::write(&justfile_path, updated).expect("write mutated justfile");
+
+    let justfile = Justfile::load(dir.path()).expect("load mutated justfile");
+    let form_findings = check_narrowing_map_for_form(dir.path(), &justfile, form);
+    assert!(
+        form_findings.contains(&format!("{expected_step} reads ci/msrv.sh")),
+        "expected {expected_step} -> ci/msrv.sh in {form:?}, got {form_findings:?}"
+    );
+    assert!(
+        check_narrowing_map(dir.path(), &justfile)
+            .contains(&format!("{expected_step} reads ci/msrv.sh"))
+    );
+}
+
+/// Planted break 2: an unmapped script-to-recipe hop from `ci/pre-merge.sh`
+/// into a recipe reading a narrowed path is rejected across every gate form.
+#[test]
+fn guard_v2_rejects_unmapped_script_to_recipe_hop_from_pre_merge() {
+    let dir = guard_v2_fixture();
+    let justfile_path = dir.path().join("justfile");
+    let mut just_text = std::fs::read_to_string(&justfile_path).expect("read fixture justfile");
+    just_text.push_str("\n_planted-bootstrap:\n    ci/msrv.sh\n");
+    std::fs::write(&justfile_path, just_text).expect("write mutated justfile");
+
+    let pre_merge_path = dir.path().join("ci/pre-merge.sh");
+    let mut script = std::fs::read_to_string(&pre_merge_path).expect("read ci/pre-merge.sh");
+    script.push_str("just _planted-bootstrap\n");
+    std::fs::write(&pre_merge_path, script).expect("write mutated ci/pre-merge.sh");
+
+    let justfile = Justfile::load(dir.path()).expect("load mutated justfile");
+    for form in GUARD_FORMS {
+        let findings = check_narrowing_map_for_form(dir.path(), &justfile, form);
+        assert!(
+            findings.contains(&"every step reads ci/msrv.sh".to_owned()),
+            "expected bootstrap hop rejection in {form:?}, got {findings:?}"
+        );
+    }
+}
+
+/// Planted break 3: an unmapped file read from `ci/cross-compile.sh` (via
+/// `$here/...` relative resolution) is rejected across every form that runs
+/// `CrossCompile` (`All`, `T2`, `Quick`).
+#[test]
+fn guard_v2_rejects_unmapped_file_read_from_cross_compile_script() {
+    let dir = guard_v2_fixture();
+    let cross_path = dir.path().join("ci/cross-compile.sh");
+    let mut script = std::fs::read_to_string(&cross_path).expect("read ci/cross-compile.sh");
+    script.push_str("source \"$here/msrv.sh\"\n");
+    std::fs::write(&cross_path, script).expect("write mutated ci/cross-compile.sh");
+
+    let justfile = Justfile::load(dir.path()).expect("load fixture justfile");
+    for form in [Form::All, Form::T2, Form::Quick] {
+        let findings = check_narrowing_map_for_form(dir.path(), &justfile, form);
+        assert!(
+            findings.contains(&"cross-compile reads ci/msrv.sh".to_owned()),
+            "expected cross-compile read rejection in {form:?}, got {findings:?}"
+        );
+    }
+}
+
+/// Planted break 4: an unlisted Justfile import (outside `GATE_INPUTS`, or
+/// narrowed away by `NARROWED`, or declared via `mod`) is rejected across every
+/// gate form, while an un-narrowed `ci/just/*.just` import is allowed unless
+/// its recipes introduce an unmapped edge.
+#[test]
+fn guard_v2_rejects_unlisted_justfile_import() {
+    let dir = guard_v2_fixture();
+    std::fs::create_dir_all(dir.path().join("scripts")).expect("mkdir scripts");
+    std::fs::write(
+        dir.path().join("scripts/unlisted.just"),
+        "_extra:\n    echo extra\n",
+    )
+    .expect("write unlisted.just");
+    let justfile_path = dir.path().join("justfile");
+    let original = std::fs::read_to_string(&justfile_path).expect("read fixture justfile");
+    std::fs::write(
+        &justfile_path,
+        format!("import 'scripts/unlisted.just'\n{original}"),
+    )
+    .expect("write justfile with unlisted import");
+
+    let justfile = Justfile::load(dir.path()).expect("load mutated justfile");
+    for form in GUARD_FORMS {
+        let findings = check_narrowing_map_for_form(dir.path(), &justfile, form);
+        assert!(
+            findings.contains(&"unlisted justfile import scripts/unlisted.just".to_owned()),
+            "expected unlisted import rejection in {form:?}, got {findings:?}"
+        );
+    }
+
+    // A narrowed path imported by justfile is also rejected because changing it
+    // would not invalidate every step.
+    std::fs::create_dir_all(dir.path().join("ci/release")).expect("mkdir ci/release");
+    std::fs::write(
+        dir.path().join("ci/release/narrowed.just"),
+        "_extra:\n    echo extra\n",
+    )
+    .expect("write narrowed.just");
+    std::fs::write(
+        &justfile_path,
+        format!("import 'ci/release/narrowed.just'\n{original}"),
+    )
+    .expect("write justfile with narrowed import");
+    let narrowed_justfile = Justfile::load(dir.path()).expect("load narrowed import justfile");
+    assert!(
+        check_narrowing_map(dir.path(), &narrowed_justfile)
+            .contains(&"unlisted justfile import ci/release/narrowed.just".to_owned())
+    );
+
+    // Positive contrast: an un-narrowed `ci/just/*.just` import is covered by
+    // GATE_INPUTS and passes cleanly when its recipes add no unmapped edges.
+    std::fs::create_dir_all(dir.path().join("ci/just")).expect("mkdir ci/just");
+    std::fs::write(
+        dir.path().join("ci/just/listed.just"),
+        "_listed:\n    echo listed\n",
+    )
+    .expect("write listed.just");
+    std::fs::write(
+        &justfile_path,
+        format!("import 'ci/just/listed.just'\n{original}"),
+    )
+    .expect("write justfile with listed import");
+    let listed_justfile = Justfile::load(dir.path()).expect("load listed import justfile");
+    assert_eq!(
+        check_narrowing_map(dir.path(), &listed_justfile),
+        Vec::<String>::new()
+    );
 }
 
 const SHORT: &str = "goodfetch-engine";

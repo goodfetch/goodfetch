@@ -60,6 +60,7 @@ mod journeys;
 mod judged_commits;
 mod junit;
 mod junit_summary;
+mod justfile;
 mod kennel;
 mod known_failures;
 mod lazyfs;

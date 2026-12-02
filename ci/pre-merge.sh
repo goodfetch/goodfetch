@@ -67,14 +67,16 @@ os_services() {
 }
 
 # Dynamically size NEXTEST_TEST_THREADS, CARGO_BUILD_JOBS, and reserved-prefix
-# runner grants from the gate's portable budget (#4201, #4328, #4329). A run
-# over what changed keeps the caller's thread/job values.
-gate_cores=${GATE_DEFAULT_CORES:-12}
-gate_memory_high_gb=45
+# runner grants from the gate's portable elastic budget (#4201, #4328, #4329, #4330).
+# A run over what changed keeps the caller's thread/job values.
+gate_cores=1
+gate_memory_high_gb=4
+gate_slot_job_budget=1
+gate_co_tenant_slots=0
 if [[ $form != changed ]]; then
   gate_compute_budget
   if [[ -z ${GOODFETCH_GATE_IN_CGROUP:-} ]]; then
-    echo "Gate budget: cores=$gate_cores/$gate_total_cpus (AllowedCPUs=$gate_cpus), MemoryHigh=${gate_memory_high_gb}G, NEXTEST_TEST_THREADS=$NEXTEST_TEST_THREADS, CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS"
+    echo "Gate budget: cores=$gate_cores/$gate_total_cpus (AllowedCPUs=$gate_cpus, co_tenant_slots=$gate_co_tenant_slots, slot_job_budget=$gate_slot_job_budget), MemoryHigh=${gate_memory_high_gb}G, NEXTEST_TEST_THREADS=$NEXTEST_TEST_THREADS, CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS"
   fi
 fi
 
@@ -112,6 +114,7 @@ trap '
     dag_pid=""
   fi
   [[ -z ${run_tmp:-} ]] || rm -rf "$run_tmp"
+  gate_restore_slot_job_budget
   gate_release_quiet_share_lock
   [[ ${#locks[@]} -eq 0 ]] || rm -rf "${locks[@]}"
   just _skips-report
@@ -192,6 +195,7 @@ if [[ -n $planning ]]; then
   take_lock target/gate-lock "this worktree's gate"
   take_lock "$records/$(git rev-parse --verify --quiet HEAD 2>/dev/null || echo none).lock" "the record of this head"
   gate_acquire_quiet_share_lock "gate:$form" "$records"
+  gate_mirror_slot_job_budget
 fi
 
 os_services

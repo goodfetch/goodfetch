@@ -4,10 +4,14 @@
 # `ci/merge-pr.sh` (spec #4186, #4201; ADR 0135).
 # Sourced, never run. Keeps to bash 3.2, which stock macOS runs.
 
-# Default gate resource floors (spec #4186, #4201).
-GATE_DEFAULT_CORES=12
+# Portable default gate elastic fractions and floors (`S6`, spec #4312 / #4330; #4201).
+GATE_DEFAULT_RESERVE_PCT=12
+GATE_DEFAULT_FLOOR_PCT=38
+GATE_DEFAULT_CEILING_PCT=88
+GATE_DEFAULT_CO_TENANT_SLOT_PCT=12
 GATE_DEFAULT_MIN_FREE_GB=65
 GATE_QUIET_SHARE_LOCK_FILE="goodfetch-bench-host.lock"
+GATE_SLOT_JOB_BUDGET_FILE="job-budget-gate"
 
 # Expands a Linux cpuset list (e.g. "0-1,4,8-9") into sorted, unique,
 # space-separated CPU IDs. Fails with non-zero on empty or malformed input.
@@ -278,8 +282,64 @@ gate_exec_without_launcher_vars() {
   fi
 }
 
-# Computes dynamic CPU, RAM, and thread/job budgets from the host capacity,
-# profile (`standard`, `t3-quiet-window`, `t3-disjoint-cores`), and explicit
+# Half-up integer percentage scaling matching `xtask::gate::budget::scale_pct_*`.
+gate_scale_pct() {
+  printf '%s\n' $((($1 * $2 + 50) / 100))
+}
+
+# Resolves the host slot coordination directory when present (`S6`, #4330):
+# `GOODFETCH_GATE_SLOT_RUN_DIR`, else `GF_RUN_DIR`, else
+# `<git-common-dir>/../.claude/handoff/run` if that directory already exists.
+gate_resolve_slot_run_dir() {
+  if [[ -n ${GOODFETCH_GATE_SLOT_RUN_DIR:-} ]]; then
+    [[ -d $GOODFETCH_GATE_SLOT_RUN_DIR ]] && printf '%s\n' "$GOODFETCH_GATE_SLOT_RUN_DIR"
+    return 0
+  fi
+  if [[ -n ${GF_RUN_DIR:-} ]]; then
+    [[ -d $GF_RUN_DIR ]] && printf '%s\n' "$GF_RUN_DIR"
+    return 0
+  fi
+  local common parent candidate
+  if common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && [[ -n $common ]]; then
+    parent=$(dirname "$common")
+    candidate="$parent/.claude/handoff/run"
+    if [[ -d $candidate ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  fi
+  if [[ -d ".claude/handoff/run" ]]; then
+    printf '%s\n' ".claude/handoff/run"
+  fi
+}
+
+# Counts occupied concurrent implementer slots in `<run_dir>/slots/slot-*/owner`
+# (parity with `xtask::gate::budget::detect_co_tenant_slots`).
+gate_detect_co_tenant_slots() {
+  local run_dir=${1:-}
+  if [[ -z $run_dir || ! -d "$run_dir/slots" ]]; then
+    printf '0\n'
+    return 0
+  fi
+  local count=0 slot_dir owner_file trimmed prefix
+  for slot_dir in "$run_dir"/slots/slot-*; do
+    [[ -d $slot_dir ]] || continue
+    owner_file="$slot_dir/owner"
+    [[ -r $owner_file ]] || continue
+    trimmed=$(awk 'NF { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); print; exit }' "$owner_file" 2>/dev/null || true)
+    [[ -n $trimmed ]] || continue
+    prefix=$(printf '%s' "$trimmed" | cut -c1-4 | tr '[:upper:]' '[:lower:]')
+    [[ $prefix != free ]] || continue
+    count=$((count + 1))
+  done
+  printf '%s\n' "$count"
+}
+
+# Computes dynamic CPU, RAM, elastic co-tenant headroom, and thread/job budgets
+# from host capacity, profile (`standard`, `t3-quiet-window`, `t3-disjoint-cores`),
+# portable elastic fractions (`GOODFETCH_GATE_RESERVE_PCT`,
+# `GOODFETCH_GATE_FLOOR_PCT`, `GOODFETCH_GATE_CEILING_PCT`,
+# `GOODFETCH_GATE_CO_TENANT_SLOT_PCT`), co-tenant occupancy, and explicit
 # overrides (`GOODFETCH_GATE_CORES`, `GOODFETCH_GATE_CPUS`,
 # `GOODFETCH_GATE_MEMORY_HIGH_GB`), exporting `NEXTEST_TEST_THREADS`,
 # `CARGO_BUILD_JOBS`, and `GOODFETCH_GATE_RUNTIME_GRANT_*` while preserving
@@ -296,6 +356,35 @@ gate_compute_budget() {
       ;;
   esac
 
+  # Inside a re-exec'd cgroup scope, reuse the outer launch-time elastic budget
+  # verbatim so host reserve and co-tenant demand are never subtracted twice.
+  if [[ -n ${GOODFETCH_GATE_IN_CGROUP:-} &&
+    -n ${GOODFETCH_GATE_RUNTIME_LAUNCHER_ALLOCATED_CORES:-} &&
+    -n ${GOODFETCH_GATE_RUNTIME_LAUNCHER_ALLOWED_CPUS:-} &&
+    -n ${GOODFETCH_GATE_RUNTIME_LAUNCHER_MEMORY_HIGH_GB:-} &&
+    -n ${GOODFETCH_GATE_RUNTIME_LAUNCHER_SLOT_JOB_BUDGET:-} ]]; then
+    gate_host_os=$(uname -s)
+    gate_total_cpus=${GOODFETCH_GATE_RUNTIME_LAUNCHER_TOTAL_CPUS:-$GOODFETCH_GATE_RUNTIME_LAUNCHER_ALLOCATED_CORES}
+    gate_total_mem_gb=${GOODFETCH_GATE_RUNTIME_LAUNCHER_TOTAL_MEM_GB:-$GOODFETCH_GATE_RUNTIME_LAUNCHER_MEMORY_HIGH_GB}
+    gate_cores=$GOODFETCH_GATE_RUNTIME_LAUNCHER_ALLOCATED_CORES
+    gate_cpus=$GOODFETCH_GATE_RUNTIME_LAUNCHER_ALLOWED_CPUS
+    gate_memory_high_gb=$GOODFETCH_GATE_RUNTIME_LAUNCHER_MEMORY_HIGH_GB
+    gate_reserve_cpus=${GOODFETCH_GATE_RUNTIME_LAUNCHER_RESERVE_CPUS:-0}
+    gate_co_tenant_slots=${GOODFETCH_GATE_RUNTIME_LAUNCHER_CO_TENANT_SLOTS:-0}
+    gate_co_tenant_cpus=${GOODFETCH_GATE_RUNTIME_LAUNCHER_CO_TENANT_CPUS:-0}
+    gate_remaining_slot_cpus=${GOODFETCH_GATE_RUNTIME_LAUNCHER_REMAINING_SLOT_CPUS:-0}
+    gate_slot_job_budget=$GOODFETCH_GATE_RUNTIME_LAUNCHER_SLOT_JOB_BUDGET
+    local ram_cap=$((gate_memory_high_gb / 2))
+    ((ram_cap >= 1)) || ram_cap=1
+    gate_cargo_jobs=$gate_cores
+    ((ram_cap < gate_cargo_jobs)) && gate_cargo_jobs=$ram_cap
+    gate_nextest_threads=$gate_cores
+    ((ram_cap < gate_nextest_threads)) && gate_nextest_threads=$ram_cap
+    gate_derive_runner_grants "$gate_cores" "$gate_memory_high_gb"
+    gate_export_runner_grants
+    return 0
+  fi
+
   gate_detect_host_capacity
 
   if [[ -n ${GOODFETCH_GATE_CORES:-} ]] && { ! [[ $GOODFETCH_GATE_CORES =~ ^[0-9]+$ ]] || ((GOODFETCH_GATE_CORES < 1)); }; then
@@ -311,17 +400,71 @@ gate_compute_budget() {
     exit 2
   fi
 
+  local reserve_pct=${GOODFETCH_GATE_RESERVE_PCT:-$GATE_DEFAULT_RESERVE_PCT}
+  local floor_pct=${GOODFETCH_GATE_FLOOR_PCT:-$GATE_DEFAULT_FLOOR_PCT}
+  local ceiling_pct=${GOODFETCH_GATE_CEILING_PCT:-$GATE_DEFAULT_CEILING_PCT}
+  local slot_pct=${GOODFETCH_GATE_CO_TENANT_SLOT_PCT:-$GATE_DEFAULT_CO_TENANT_SLOT_PCT}
+
+  if ! [[ $reserve_pct =~ ^[0-9]+$ ]] || ((reserve_pct > 100)); then
+    echo "error: GOODFETCH_GATE_RESERVE_PCT must be within 0..=100, not '$reserve_pct'" >&2
+    exit 2
+  fi
+  if ! [[ $floor_pct =~ ^[0-9]+$ ]] || ((floor_pct < 1 || floor_pct > 100)); then
+    echo "error: GOODFETCH_GATE_FLOOR_PCT must be within 1..=100, not '$floor_pct'" >&2
+    exit 2
+  fi
+  if ! [[ $ceiling_pct =~ ^[0-9]+$ ]] || ((ceiling_pct < 1 || ceiling_pct > 100)); then
+    echo "error: GOODFETCH_GATE_CEILING_PCT must be within 1..=100, not '$ceiling_pct'" >&2
+    exit 2
+  fi
+  if ((floor_pct > ceiling_pct)); then
+    echo "error: GOODFETCH_GATE_FLOOR_PCT ($floor_pct) must not exceed GOODFETCH_GATE_CEILING_PCT ($ceiling_pct)" >&2
+    exit 2
+  fi
+  if ! [[ $slot_pct =~ ^[0-9]+$ ]] || ((slot_pct > 100)); then
+    echo "error: GOODFETCH_GATE_CO_TENANT_SLOT_PCT must be within 0..=100, not '$slot_pct'" >&2
+    exit 2
+  fi
+  if [[ -n ${GOODFETCH_GATE_CO_TENANT_SLOTS:-} ]] && ! [[ $GOODFETCH_GATE_CO_TENANT_SLOTS =~ ^[0-9]+$ ]]; then
+    echo "error: GOODFETCH_GATE_CO_TENANT_SLOTS must be a non-negative integer, not '$GOODFETCH_GATE_CO_TENANT_SLOTS'" >&2
+    exit 2
+  fi
+  if [[ -n ${GOODFETCH_GATE_CO_TENANT_CORES:-} ]] && ! [[ $GOODFETCH_GATE_CO_TENANT_CORES =~ ^[0-9]+$ ]]; then
+    echo "error: GOODFETCH_GATE_CO_TENANT_CORES must be a non-negative integer, not '$GOODFETCH_GATE_CO_TENANT_CORES'" >&2
+    exit 2
+  fi
+
+  local slot_run_dir
+  slot_run_dir=$(gate_resolve_slot_run_dir)
+  local active_slots
+  if [[ -n ${GOODFETCH_GATE_CO_TENANT_SLOTS:-} ]]; then
+    active_slots=$GOODFETCH_GATE_CO_TENANT_SLOTS
+  else
+    active_slots=$(gate_detect_co_tenant_slots "$slot_run_dir")
+  fi
+
   local xtask_bin=${GOODFETCH_XTASK_BIN:-target/debug/xtask} hc_out="" hc_args=()
   if [[ -x $xtask_bin && -z ${GOODFETCH_GATE_HOST_SHELL_ONLY:-} ]]; then
-    hc_args=(gate host-check --lock-held --profile "$profile")
+    hc_args=(
+      gate host-check --lock-held --profile "$profile"
+      --reserve-pct "$reserve_pct"
+      --floor-pct "$floor_pct"
+      --ceiling-pct "$ceiling_pct"
+      --co-tenant-slot-pct "$slot_pct"
+      --co-tenant-slots "$active_slots"
+    )
     [[ -z ${GOODFETCH_GATE_CORES:-} ]] || hc_args+=(--cores "$GOODFETCH_GATE_CORES")
     [[ -z ${GOODFETCH_GATE_CPUS:-} ]] || hc_args+=(--cpus "$GOODFETCH_GATE_CPUS")
     [[ -z ${GOODFETCH_GATE_MEMORY_HIGH_GB:-} ]] || hc_args+=(--memory-high-gib "$GOODFETCH_GATE_MEMORY_HIGH_GB")
+    [[ -z ${GOODFETCH_GATE_CO_TENANT_CORES:-} ]] || hc_args+=(--co-tenant-cores "$GOODFETCH_GATE_CO_TENANT_CORES")
+    [[ -z $slot_run_dir ]] || hc_args+=(--slot-run-dir "$slot_run_dir")
     [[ -z ${GATE_CGROUP_ROOT:-} ]] || hc_args+=(--cgroup-root "$GATE_CGROUP_ROOT")
     [[ -z ${GATE_PROC_CGROUP:-} ]] || hc_args+=(--proc-cgroup "$GATE_PROC_CGROUP")
     if hc_out=$("$xtask_bin" "${hc_args[@]}" 2>/dev/null); then
       local key val
       gate_cores="" gate_cpus="" gate_memory_high_gb="" gate_nextest_threads="" gate_cargo_jobs=""
+      gate_reserve_cpus="" gate_co_tenant_slots="" gate_co_tenant_cpus=""
+      gate_remaining_slot_cpus="" gate_slot_job_budget=""
       gate_playwright_workers="" gate_docs_page_concurrency="" gate_docs_axe_concurrency=""
       gate_vitest_workers="" gate_pytest_workers="" gate_tlc_workers="" gate_tlc_heap_mb=""
       gate_miri_jobs="" gate_miri_threads="" gate_loom_jobs="" gate_loom_threads=""
@@ -329,9 +472,14 @@ gate_compute_budget() {
         case "$key" in
           effective_cpus) gate_total_cpus=$val ;;
           effective_memory_gib) gate_total_mem_gb=$val ;;
+          reserve_cpus) gate_reserve_cpus=$val ;;
+          co_tenant_slots) gate_co_tenant_slots=$val ;;
+          co_tenant_cpus) gate_co_tenant_cpus=$val ;;
           allocated_cpus) gate_cores=$val ;;
           allowed_cpus) gate_cpus=$val ;;
           memory_high_gib) gate_memory_high_gb=$val ;;
+          remaining_slot_cpus) gate_remaining_slot_cpus=$val ;;
+          slot_job_budget) gate_slot_job_budget=$val ;;
           nextest_test_threads) gate_nextest_threads=$val ;;
           cargo_build_jobs) gate_cargo_jobs=$val ;;
           playwright_workers) gate_playwright_workers=$val ;;
@@ -347,7 +495,8 @@ gate_compute_budget() {
           loom_threads) gate_loom_threads=$val ;;
         esac
       done <<<"$hc_out"
-      if [[ -n $gate_cores && -n $gate_cpus && -n $gate_memory_high_gb && -n $gate_nextest_threads && -n $gate_cargo_jobs &&
+      if [[ -n $gate_cores && -n $gate_cpus && -n $gate_memory_high_gb && -n $gate_slot_job_budget &&
+        -n $gate_nextest_threads && -n $gate_cargo_jobs &&
         -n $gate_playwright_workers && -n $gate_docs_page_concurrency && -n $gate_docs_axe_concurrency &&
         -n $gate_vitest_workers && -n $gate_pytest_workers && -n $gate_tlc_workers && -n $gate_tlc_heap_mb &&
         -n $gate_miri_jobs && -n $gate_miri_threads && -n $gate_loom_jobs && -n $gate_loom_threads ]]; then
@@ -357,9 +506,31 @@ gate_compute_budget() {
     fi
   fi
 
+  gate_reserve_cpus=$(gate_scale_pct "$gate_total_cpus" "$reserve_pct")
+  local elastic_floor elastic_ceiling per_slot_cpus elastic_cores
+  elastic_floor=$(gate_scale_pct "$gate_total_cpus" "$floor_pct")
+  ((elastic_floor >= 1)) || elastic_floor=1
+  ((elastic_floor <= gate_total_cpus)) || elastic_floor=$gate_total_cpus
+  elastic_ceiling=$(gate_scale_pct "$gate_total_cpus" "$ceiling_pct")
+  ((elastic_ceiling >= elastic_floor)) || elastic_ceiling=$elastic_floor
+  ((elastic_ceiling <= gate_total_cpus)) || elastic_ceiling=$gate_total_cpus
+
+  per_slot_cpus=$(gate_scale_pct "$gate_total_cpus" "$slot_pct")
+  ((per_slot_cpus >= 1)) || per_slot_cpus=1
+  gate_co_tenant_slots=$active_slots
+  if [[ -n ${GOODFETCH_GATE_CO_TENANT_CORES:-} ]]; then
+    gate_co_tenant_cpus=$GOODFETCH_GATE_CO_TENANT_CORES
+  else
+    gate_co_tenant_cpus=$((active_slots * per_slot_cpus))
+  fi
+
+  elastic_cores=$((gate_total_cpus - gate_reserve_cpus - gate_co_tenant_cpus))
+  ((elastic_cores >= elastic_floor)) || elastic_cores=$elastic_floor
+  ((elastic_cores <= elastic_ceiling)) || elastic_cores=$elastic_ceiling
+
   local default_cores
   case "$profile" in
-    standard) default_cores=$GATE_DEFAULT_CORES ;;
+    standard) default_cores=$elastic_cores ;;
     t3-quiet-window) default_cores=$gate_total_cpus ;;
     t3-disjoint-cores)
       default_cores=$((gate_total_cpus / 2))
@@ -367,7 +538,17 @@ gate_compute_budget() {
       ;;
   esac
 
-  gate_cores=${GOODFETCH_GATE_CORES:-$default_cores}
+  local has_cpu_override=0
+  if [[ -n ${GOODFETCH_GATE_CORES:-} ]]; then
+    has_cpu_override=1
+    gate_cores=$GOODFETCH_GATE_CORES
+  elif [[ -n ${GOODFETCH_GATE_CPUS:-} ]]; then
+    has_cpu_override=1
+    gate_cores=$(gate_expand_cpuset "$GOODFETCH_GATE_CPUS" | awk '{ print NF }')
+  else
+    gate_cores=$default_cores
+  fi
+  ((gate_cores >= 1)) || gate_cores=1
   if ((gate_cores > gate_total_cpus)); then
     gate_cores=$gate_total_cpus
   fi
@@ -380,6 +561,21 @@ gate_compute_budget() {
 
   if [[ -n ${GOODFETCH_GATE_MEMORY_HIGH_GB:-} ]]; then
     gate_memory_high_gb=$GOODFETCH_GATE_MEMORY_HIGH_GB
+  elif [[ $profile == standard && $has_cpu_override -eq 0 ]]; then
+    local reserve_mem min_mem floor_mem ceiling_mem co_tenant_mem
+    reserve_mem=$(gate_scale_pct "$gate_total_mem_gb" "$reserve_pct")
+    min_mem=1
+    ((gate_total_mem_gb >= 4)) && min_mem=4
+    floor_mem=$(gate_scale_pct "$gate_total_mem_gb" "$floor_pct")
+    ((floor_mem >= min_mem)) || floor_mem=$min_mem
+    ((floor_mem <= gate_total_mem_gb)) || floor_mem=$gate_total_mem_gb
+    ceiling_mem=$(gate_scale_pct "$gate_total_mem_gb" "$ceiling_pct")
+    ((ceiling_mem >= floor_mem)) || ceiling_mem=$floor_mem
+    ((ceiling_mem <= gate_total_mem_gb)) || ceiling_mem=$gate_total_mem_gb
+    co_tenant_mem=$((gate_total_mem_gb * gate_co_tenant_cpus / gate_total_cpus))
+    gate_memory_high_gb=$((gate_total_mem_gb - reserve_mem - co_tenant_mem))
+    ((gate_memory_high_gb >= floor_mem)) || gate_memory_high_gb=$floor_mem
+    ((gate_memory_high_gb <= ceiling_mem)) || gate_memory_high_gb=$ceiling_mem
   else
     gate_memory_high_gb=$((gate_total_mem_gb * gate_cores / gate_total_cpus))
     if ((gate_total_mem_gb >= 4 && gate_memory_high_gb < 4)); then
@@ -391,6 +587,11 @@ gate_compute_budget() {
       gate_memory_high_gb=$gate_total_mem_gb
     fi
   fi
+
+  gate_remaining_slot_cpus=$((gate_total_cpus - gate_cores - gate_reserve_cpus))
+  ((gate_remaining_slot_cpus >= 0)) || gate_remaining_slot_cpus=0
+  gate_slot_job_budget=$gate_remaining_slot_cpus
+  ((gate_slot_job_budget >= 1)) || gate_slot_job_budget=1
 
   local ram_cap=$((gate_memory_high_gb / 2))
   ((ram_cap >= 1)) || ram_cap=1
@@ -407,6 +608,54 @@ gate_compute_budget() {
 
   gate_derive_runner_grants "$gate_cores" "$gate_memory_high_gb"
   gate_export_runner_grants
+}
+
+gate_slot_budget_mirror_path=""
+gate_slot_budget_mirror_had_prev=0
+gate_slot_budget_mirror_prev=""
+
+# Atomically mirrors the remaining non-gate slot job budget (`gate_slot_job_budget`,
+# always >= 1) to `<slot_run_dir>/job-budget-gate` so concurrent implementer builds
+# stay within unreserved headroom without stopping any running slot (`S6`, #4330).
+gate_mirror_slot_job_budget() {
+  local run_dir target budget tmp
+  run_dir=$(gate_resolve_slot_run_dir)
+  if [[ -z $run_dir || ! -d $run_dir ]]; then
+    return 0
+  fi
+  budget=${gate_slot_job_budget:-1}
+  ((budget >= 1)) || budget=1
+  target="$run_dir/$GATE_SLOT_JOB_BUDGET_FILE"
+  if [[ -f $target ]]; then
+    gate_slot_budget_mirror_had_prev=1
+    gate_slot_budget_mirror_prev=$(cat "$target" 2>/dev/null || true)
+  else
+    gate_slot_budget_mirror_had_prev=0
+    gate_slot_budget_mirror_prev=""
+  fi
+  tmp="$run_dir/.${GATE_SLOT_JOB_BUDGET_FILE}.tmp.$$"
+  printf '%s\n' "$budget" >"$tmp"
+  mv -f "$tmp" "$target"
+  gate_slot_budget_mirror_path="$target"
+}
+
+# Restores `<slot_run_dir>/job-budget-gate` to its state prior to gate launch.
+gate_restore_slot_job_budget() {
+  if [[ -z ${gate_slot_budget_mirror_path:-} ]]; then
+    return 0
+  fi
+  local target=$gate_slot_budget_mirror_path
+  local run_dir
+  run_dir=$(dirname "$target")
+  if [[ ${gate_slot_budget_mirror_had_prev:-0} -eq 1 ]]; then
+    local tmp="$run_dir/.${GATE_SLOT_JOB_BUDGET_FILE}.restore.$$"
+    printf '%s\n' "$gate_slot_budget_mirror_prev" >"$tmp" && mv -f "$tmp" "$target" || true
+  else
+    rm -f "$target" 2>/dev/null || true
+  fi
+  gate_slot_budget_mirror_path=""
+  gate_slot_budget_mirror_had_prev=0
+  gate_slot_budget_mirror_prev=""
 }
 
 # Resolves the nearest existing ancestor directory for disk-space checks.
@@ -518,7 +767,19 @@ gate_maybe_enter_cgroup() {
         -p "AllowedCPUs=$gate_cpus" \
         -p "MemoryAccounting=yes" \
         -p "MemoryHigh=${gate_memory_high_gb}G" \
-        -- env GOODFETCH_GATE_IN_CGROUP=1 "$BASH" "$script_path" "$@"
+        -- env \
+        GOODFETCH_GATE_IN_CGROUP=1 \
+        "GOODFETCH_GATE_RUNTIME_LAUNCHER_TOTAL_CPUS=${gate_total_cpus:-$gate_cores}" \
+        "GOODFETCH_GATE_RUNTIME_LAUNCHER_TOTAL_MEM_GB=${gate_total_mem_gb:-$gate_memory_high_gb}" \
+        "GOODFETCH_GATE_RUNTIME_LAUNCHER_ALLOCATED_CORES=$gate_cores" \
+        "GOODFETCH_GATE_RUNTIME_LAUNCHER_ALLOWED_CPUS=$gate_cpus" \
+        "GOODFETCH_GATE_RUNTIME_LAUNCHER_MEMORY_HIGH_GB=$gate_memory_high_gb" \
+        "GOODFETCH_GATE_RUNTIME_LAUNCHER_RESERVE_CPUS=${gate_reserve_cpus:-0}" \
+        "GOODFETCH_GATE_RUNTIME_LAUNCHER_CO_TENANT_SLOTS=${gate_co_tenant_slots:-0}" \
+        "GOODFETCH_GATE_RUNTIME_LAUNCHER_CO_TENANT_CPUS=${gate_co_tenant_cpus:-0}" \
+        "GOODFETCH_GATE_RUNTIME_LAUNCHER_REMAINING_SLOT_CPUS=${gate_remaining_slot_cpus:-0}" \
+        "GOODFETCH_GATE_RUNTIME_LAUNCHER_SLOT_JOB_BUDGET=${gate_slot_job_budget:-1}" \
+        "$BASH" "$script_path" "$@"
     fi
     if [[ $mode == required ]]; then
       echo "error: Linux cgroup v2 isolation (systemd-run --user --scope) is required (GOODFETCH_GATE_CGROUP=required) but unavailable on this host" >&2

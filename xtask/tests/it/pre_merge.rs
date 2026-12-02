@@ -2861,3 +2861,151 @@ fn t2_chunked_suite_excludes_top_level_non_rust_packages_from_rust_chunks() {
         run.calls
     );
 }
+
+#[cfg(target_os = "linux")]
+struct ElasticFixture {
+    slot_run: std::path::PathBuf,
+    slots: std::path::PathBuf,
+    budget_file: std::path::PathBuf,
+    cg_root: std::path::PathBuf,
+    proc_cg: std::path::PathBuf,
+    systemd_log: std::path::PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+fn setup_elastic_pre_merge_fixture(
+    workspace: &Workspace,
+    stand_in: &std::path::Path,
+) -> ElasticFixture {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let slot_run = workspace.path().join("slot-run");
+    let slots = slot_run.join("slots");
+    for s in ["slot-1", "slot-2", "slot-3", "slot-4", "slot-5"] {
+        std::fs::create_dir_all(slots.join(s)).unwrap();
+    }
+    for s in ["slot-1", "slot-2", "slot-3", "slot-4"] {
+        std::fs::write(slots.join(s).join("owner"), format!("{s}-active\n")).unwrap();
+    }
+    std::fs::write(slots.join("slot-5/owner"), "free since 2026-12-02T00:00Z\n").unwrap();
+    let budget_file = slot_run.join("job-budget-gate");
+    std::fs::write(&budget_file, "20\n").unwrap();
+
+    let cg_root = workspace.path().join("cg");
+    let leaf = cg_root.join("gate.scope");
+    std::fs::create_dir_all(&leaf).unwrap();
+    std::fs::write(leaf.join("cpuset.cpus.effective"), "0-31\n").unwrap();
+    std::fs::write(leaf.join("memory.high"), format!("{}\n", 122u64 << 30)).unwrap();
+    let proc_cg = workspace.path().join("proc-cgroup");
+    std::fs::write(&proc_cg, "0::/gate.scope\n").unwrap();
+
+    let just_path = stand_in.join("just");
+    let original_just = std::fs::read_to_string(&just_path).unwrap();
+    let wrapped_just = original_just.replace(
+        "echo \"$*\" >>",
+        "if [ \"$1\" = \"_gate-run\" ] && [ -n \"${OBSERVE_BUDGET_OUT:-}\" ] && [ -f \"${GOODFETCH_GATE_SLOT_RUN_DIR}/job-budget-gate\" ]; then cat \"${GOODFETCH_GATE_SLOT_RUN_DIR}/job-budget-gate\" >\"$OBSERVE_BUDGET_OUT\"; fi\necho \"$*\" >>",
+    );
+    std::fs::write(&just_path, wrapped_just).unwrap();
+
+    let systemd_log = stand_in.join("systemd-run.log");
+    let fake_systemd = stand_in.join("systemd-run");
+    std::fs::write(
+        &fake_systemd,
+        format!(
+            "#!/bin/sh\necho \"$*\" >>\"{log}\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--\" ]; then shift; break; fi\n  shift\ndone\nexec \"$@\"\n",
+            log = systemd_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_systemd, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    ElasticFixture {
+        slot_run,
+        slots,
+        budget_file,
+        cg_root,
+        proc_cg,
+        systemd_log,
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pre_merge_elastic_sizing_preserves_launch_budget_across_cgroup_and_mirrors_slot_job_budget() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+    let fx = setup_elastic_pre_merge_fixture(&workspace, &stand_in);
+
+    // 1. Shared host (4 active slots, 1 free slot): 32c -> 12c gate, 16 mirrored slot jobs.
+    let observed_shared = workspace.path().join("observed-shared.txt");
+    let shared_run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["quick"],
+        &[
+            ("GOODFETCH_GATE_HOST_SHELL_ONLY", "1"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_SLOT_RUN_DIR", fx.slot_run.to_str().unwrap()),
+            ("GATE_CGROUP_ROOT", fx.cg_root.to_str().unwrap()),
+            ("GATE_PROC_CGROUP", fx.proc_cg.to_str().unwrap()),
+            ("OBSERVE_BUDGET_OUT", observed_shared.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(shared_run.code, Some(0), "stderr:\n{}", shared_run.stderr);
+    let logged_shared = std::fs::read_to_string(&fx.systemd_log).unwrap();
+    assert!(
+        logged_shared.contains("AllowedCPUs=0-11")
+            && logged_shared.contains("GOODFETCH_GATE_RUNTIME_LAUNCHER_ALLOCATED_CORES=12"),
+        "expected shared 12-core cgroup launch budget, got:\n{logged_shared}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&observed_shared).unwrap().trim(),
+        "16"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fx.budget_file).unwrap().trim(),
+        "20"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.slots.join("slot-1/owner"))
+            .unwrap()
+            .trim(),
+        "slot-1-active"
+    );
+
+    // 2. Idle host (all slots freed): 32c -> 28c gate, 1 mirrored slot job (never 0).
+    for s in ["slot-1", "slot-2", "slot-3", "slot-4"] {
+        std::fs::write(
+            fx.slots.join(s).join("owner"),
+            "free since 2026-12-02T01:00Z\n",
+        )
+        .unwrap();
+    }
+    std::fs::write(&fx.systemd_log, "").unwrap();
+    let observed_idle = workspace.path().join("observed-idle.txt");
+    let idle_run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["quick"],
+        &[
+            ("GOODFETCH_GATE_HOST_SHELL_ONLY", "1"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_SLOT_RUN_DIR", fx.slot_run.to_str().unwrap()),
+            ("GATE_CGROUP_ROOT", fx.cg_root.to_str().unwrap()),
+            ("GATE_PROC_CGROUP", fx.proc_cg.to_str().unwrap()),
+            ("OBSERVE_BUDGET_OUT", observed_idle.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(idle_run.code, Some(0), "stderr:\n{}", idle_run.stderr);
+    let logged_idle = std::fs::read_to_string(&fx.systemd_log).unwrap();
+    assert!(
+        logged_idle.contains("AllowedCPUs=0-27")
+            && logged_idle.contains("GOODFETCH_GATE_RUNTIME_LAUNCHER_ALLOCATED_CORES=28"),
+        "expected idle 28-core cgroup launch budget, got:\n{logged_idle}"
+    );
+    assert_eq!(std::fs::read_to_string(&observed_idle).unwrap().trim(), "1");
+    assert_eq!(
+        std::fs::read_to_string(&fx.budget_file).unwrap().trim(),
+        "20"
+    );
+}

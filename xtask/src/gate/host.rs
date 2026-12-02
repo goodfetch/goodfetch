@@ -14,8 +14,10 @@ use sha2::{Digest as _, Sha256};
 pub(super) use super::budget::DEFAULT_MIN_FREE_GB;
 #[cfg(test)]
 pub(super) use super::budget::{
-    BudgetOverrides, BudgetProfile, DEFAULT_GATE_CORES, HostCapacity, HostOs, IsolationMode,
-    compute_budget, compute_budget_for_profile, detect_host_capacity,
+    BudgetOverrides, BudgetProfile, CoTenantDemand, DEFAULT_CEILING_PCT, DEFAULT_FLOOR_PCT,
+    DEFAULT_RESERVE_PCT, ElasticPolicy, HostCapacity, HostOs, IsolationMode, compute_budget,
+    compute_budget_for_profile, detect_host_capacity, mirror_slot_job_budget,
+    restore_slot_job_budget,
 };
 
 /// Shared exclusive host lock filename coordinated with `goodfetch-bench` (#4152).
@@ -82,18 +84,25 @@ fn read_quiet_share_holder(lock_path: &Path) -> String {
 /// once a figure past its threshold fails `perf`, it changes the step's
 /// verdict and leaves this list. None changes what a step runs or how beyond
 /// what the key holds, so every layer fingerprints one host alike.
-const LAUNCHER_VARIABLES: [&str; 27] = [
+const LAUNCHER_VARIABLES: [&str; 34] = [
     "GOODFETCH_GATE_CGROUP",
+    "GOODFETCH_GATE_CEILING_PCT",
+    "GOODFETCH_GATE_CO_TENANT_CORES",
+    "GOODFETCH_GATE_CO_TENANT_SLOTS",
+    "GOODFETCH_GATE_CO_TENANT_SLOT_PCT",
     "GOODFETCH_GATE_CORES",
     "GOODFETCH_GATE_CPUS",
     "GOODFETCH_GATE_FAIL_FAST",
+    "GOODFETCH_GATE_FLOOR_PCT",
     "GOODFETCH_GATE_FULL",
     "GOODFETCH_GATE_IN_CGROUP",
     "GOODFETCH_GATE_KEY",
     "GOODFETCH_GATE_MEMORY_HIGH_GB",
     "GOODFETCH_GATE_MIN_FREE_GB",
     "GOODFETCH_GATE_RECORDS",
+    "GOODFETCH_GATE_RESERVE_PCT",
     "GOODFETCH_GATE_LAYER",
+    "GOODFETCH_GATE_SLOT_RUN_DIR",
     "GOODFETCH_GATE_T2_CHUNK_SIZE",
     "GOODFETCH_GATE_TIMING_FILE",
     "GOODFETCH_PYTEST_WORKERS",

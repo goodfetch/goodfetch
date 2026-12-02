@@ -1,4 +1,10 @@
-//! Portable host-capacity detection and gate resource budgeting (`S1`, spec `#4312` / `#4328`).
+//! Portable host-capacity detection, launch-time elastic sizing, explicit
+//! runner grants, and mirrored slot job budgeting (`S1`/`S2`/`S6`, spec `#4312`).
+//!
+//! Size: one cohesive concern — detecting effective CPU/RAM capacity across
+//! Linux `cgroup v2`, macOS, and Windows, applying portable launch-time elastic
+//! fractions and co-tenant headroom, deriving runner grants, and mirroring the
+//! remaining slot job budget are tightly coupled around [`ResourceBudget`].
 //!
 //! Serves `T1`, `T2`, and `T3` gates consistently across Linux `cgroup v2` hosts,
 //! nested containers, GitHub Actions runners, macOS, and Windows:
@@ -10,17 +16,34 @@
 //!   thread/job caps on macOS, Windows, and Linux hosts without systemd user scopes.
 
 use std::collections::BTreeSet;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command as Process;
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 
-/// Default core target for `Standard` (`T1`/`T2`) gates when no override or
-/// elastic policy overrides it.
-pub(super) const DEFAULT_GATE_CORES: usize = 12;
+/// Default portable fraction of effective host capacity reserved for the host
+/// OS, coordinator, and background daemons (`S6`, spec `#4312` / `#4330`).
+pub(super) const DEFAULT_RESERVE_PCT: u64 = 12;
+
+/// Default portable floor fraction of effective host capacity guaranteed to a
+/// `Standard` gate even under heavy co-tenant load (`38%` resolves to `12`
+/// cores on a 32-core host while scaling proportionally on smaller hosts).
+pub(super) const DEFAULT_FLOOR_PCT: u64 = 38;
+
+/// Default portable ceiling fraction of effective host capacity a `Standard`
+/// gate may claim on an idle host (`88%` resolves to `28` cores on a 32-core
+/// host while scaling proportionally on laptops and CI runners).
+pub(super) const DEFAULT_CEILING_PCT: u64 = 88;
+
+/// Default portable fraction of effective host capacity reserved per active
+/// co-tenant implementer slot (`12%`, floored at `1` core per active slot).
+pub(super) const DEFAULT_CO_TENANT_SLOT_PCT: u64 = 12;
 
 /// Default minimum free disk space (GB) required before a gate starts (`#4201`).
 pub(super) const DEFAULT_MIN_FREE_GB: u64 = 65;
+
+/// Filename read every second by the host slot job broker while a gate runs.
+pub(super) const SLOT_JOB_BUDGET_GATE_FILE: &str = "job-budget-gate";
 
 /// Operating system family for gate resource isolation planning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +135,89 @@ impl HostCapacity {
     }
 }
 
+/// Portable percentage fractions (`0..=100`) controlling launch-time elastic
+/// cgroup sizing (`S6`, owner decision `P7`, spec `#4312` / `#4330`).
+///
+/// Contains zero hardcoded host core counts: every host size scales from its
+/// effective CPU and memory capacity using these percentages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ElasticPolicy {
+    /// Percentage (`0..=100`) of effective capacity reserved for the host OS
+    /// and coordination daemons.
+    pub(super) reserve: u64,
+    /// Minimum percentage (`1..=100`) of effective capacity guaranteed to a
+    /// `Standard` gate even under heavy co-tenant load.
+    pub(super) floor: u64,
+    /// Maximum percentage (`1..=100`) of effective capacity a `Standard` gate
+    /// may claim on an idle host.
+    pub(super) ceiling: u64,
+    /// Percentage (`0..=100`) of effective capacity budgeted per active
+    /// co-tenant implementer slot (floored at 1 core per active slot).
+    pub(super) co_tenant_slot: u64,
+}
+
+impl Default for ElasticPolicy {
+    fn default() -> Self {
+        Self {
+            reserve: DEFAULT_RESERVE_PCT,
+            floor: DEFAULT_FLOOR_PCT,
+            ceiling: DEFAULT_CEILING_PCT,
+            co_tenant_slot: DEFAULT_CO_TENANT_SLOT_PCT,
+        }
+    }
+}
+
+impl ElasticPolicy {
+    /// Validates elastic sizing fractions, failing closed on out-of-range or
+    /// inverted (`floor > ceiling`) bounds.
+    pub(super) fn validate(&self) -> Result<()> {
+        if self.reserve > 100 {
+            bail!(
+                "elastic reserve_pct must be within 0..=100, got {}",
+                self.reserve
+            );
+        }
+        if !(1..=100).contains(&self.floor) {
+            bail!(
+                "elastic floor_pct must be within 1..=100, got {}",
+                self.floor
+            );
+        }
+        if !(1..=100).contains(&self.ceiling) {
+            bail!(
+                "elastic ceiling_pct must be within 1..=100, got {}",
+                self.ceiling
+            );
+        }
+        if self.floor > self.ceiling {
+            bail!(
+                "elastic floor_pct ({}) must not exceed ceiling_pct ({})",
+                self.floor,
+                self.ceiling
+            );
+        }
+        if self.co_tenant_slot > 100 {
+            bail!(
+                "elastic co_tenant_slot_pct must be within 0..=100, got {}",
+                self.co_tenant_slot
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Measured concurrent co-tenant implementer demand observed at gate launch
+/// (`S6`, spec `#4312` / `#4330`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct CoTenantDemand {
+    /// Observable active concurrent implementer slots (non-free `slot-*/owner`
+    /// entries or explicitly injected count).
+    pub(super) active_slots: usize,
+    /// Optional explicit co-tenant CPU core demand override (takes precedence
+    /// over `active_slots * per_slot_cpus` when supplied).
+    pub(super) explicit_cores: Option<usize>,
+}
+
 /// Optional explicit overrides supplied via CLI flags or `GOODFETCH_GATE_*` /
 /// `GOODFETCH_T3_*` variables.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -119,10 +225,13 @@ pub(super) struct BudgetOverrides {
     pub(super) cores: Option<usize>,
     pub(super) cpus_spec: Option<String>,
     pub(super) memory_high_gib: Option<u64>,
+    pub(super) elastic: ElasticPolicy,
+    pub(super) co_tenant: CoTenantDemand,
 }
 
 impl BudgetOverrides {
-    /// Validates explicit overrides, failing closed on zero or malformed CPU lists.
+    /// Validates explicit overrides and elastic fractions, failing closed on
+    /// zero, out-of-range, inverted, or malformed values.
     pub(super) fn validate(&self) -> Result<()> {
         if let Some(0) = self.cores {
             bail!("core budget override must be a positive integer, not 0");
@@ -133,6 +242,7 @@ impl BudgetOverrides {
         if let Some(spec) = self.cpus_spec.as_deref() {
             parse_cpuset_list(spec)?;
         }
+        self.elastic.validate()?;
         Ok(())
     }
 }
@@ -280,18 +390,194 @@ pub(super) fn derive_runner_grants(allocated_cpus: usize, memory_high_gib: u64) 
     }
 }
 
-/// Computed CPU, memory, and thread/job budget for a gate run (`#4201`, `#4328`).
+/// Computed CPU, memory, elastic headroom, and thread/job budget for a gate run
+/// (`#4201`, `#4328`, `#4329`, `#4330`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ResourceBudget {
     pub(super) effective_cpus: usize,
     pub(super) effective_memory_gib: u64,
+    pub(super) reserve_cpus: usize,
+    pub(super) co_tenant_slots: usize,
+    pub(super) co_tenant_cpus: usize,
+    pub(super) elastic_floor_cpus: usize,
+    pub(super) elastic_ceiling_cpus: usize,
     pub(super) allocated_cpus: usize,
     pub(super) allowed_cpus_spec: String,
     pub(super) memory_high_gib: u64,
+    pub(super) remaining_slot_cpus: usize,
+    pub(super) slot_job_budget: usize,
     pub(super) nextest_test_threads: usize,
     pub(super) cargo_build_jobs: usize,
     pub(super) grants: RunnerGrants,
     pub(super) isolation: IsolationMode,
+}
+
+/// Snapshot returned when mirroring the remaining non-gate slot job budget into
+/// a host coordination directory so callers can restore the prior value on exit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SlotBudgetMirror {
+    pub(super) path: PathBuf,
+    pub(super) previous_contents: Option<String>,
+    pub(super) written_budget: usize,
+}
+
+/// Half-up integer percentage scaling `(value * pct + 50) / 100`, matching the
+/// bash 3.2 fallback in `ci/gate-host.sh` identically.
+fn scale_pct_usize(value: usize, pct: u64) -> usize {
+    let scaled = (u128::try_from(value).unwrap_or(0) * u128::from(pct) + 50) / 100;
+    usize::try_from(scaled).unwrap_or(usize::MAX)
+}
+
+/// Half-up integer percentage scaling for `u64` values (GiB).
+fn scale_pct_u64(value: u64, pct: u64) -> u64 {
+    let scaled = (u128::from(value) * u128::from(pct) + 50) / 100;
+    u64::try_from(scaled).unwrap_or(u64::MAX)
+}
+
+/// Counts occupied concurrent implementer slots in `<run_dir>/slots/slot-*/owner`.
+///
+/// A slot counts as active when its `owner` file exists, contains non-whitespace
+/// text, and does not begin with `"free"` (case-insensitive), matching the host
+/// coordinator's slot-occupancy contract. Missing directories or unreadable
+/// files count as `0` so laptops and CI runners without agent slots report idle.
+pub(super) fn detect_co_tenant_slots(run_dir: &Path) -> usize {
+    let slots_dir = run_dir.join("slots");
+    let Ok(entries) = std::fs::read_dir(&slots_dir) else {
+        return 0;
+    };
+    let mut active = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("slot-") {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(path.join("owner")) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("free"))
+        {
+            continue;
+        }
+        active += 1;
+    }
+    active
+}
+
+/// Resolves the host slot coordination directory when present: explicit path,
+/// else `GOODFETCH_GATE_SLOT_RUN_DIR`, else `GF_RUN_DIR`, else
+/// `<repo_common_parent>/.claude/handoff/run` if that directory already exists.
+pub(super) fn resolve_slot_run_dir(root: &Path, explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = explicit {
+        return path.is_dir().then(|| path.to_path_buf());
+    }
+    for var in ["GOODFETCH_GATE_SLOT_RUN_DIR", "GF_RUN_DIR"] {
+        if let Some(value) = std::env::var_os(var)
+            && !value.is_empty()
+        {
+            let candidate = PathBuf::from(value);
+            return candidate.is_dir().then_some(candidate);
+        }
+    }
+    let common_parent = crate::git::line(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .ok()
+    .and_then(|common| PathBuf::from(common).parent().map(Path::to_path_buf));
+    for base in [common_parent.as_deref(), Some(root)].into_iter().flatten() {
+        let candidate = base.join(".claude/handoff/run");
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Atomically mirrors `slot_job_budget` (always `>= 1` so the slot job broker
+/// never interprets `0` as "cap disabled") into `<run_dir>/job-budget-gate`.
+///
+/// Never signals, terminates, or modifies any running implementer slot or its
+/// `slots/slot-*/owner` marker.
+pub(super) fn mirror_slot_job_budget(
+    run_dir: &Path,
+    slot_job_budget: usize,
+) -> Result<SlotBudgetMirror> {
+    if !run_dir.is_dir() {
+        bail!(
+            "slot coordination directory `{}` does not exist",
+            run_dir.display()
+        );
+    }
+    let clamped = slot_job_budget.max(1);
+    let target = run_dir.join(SLOT_JOB_BUDGET_GATE_FILE);
+    let previous_contents = std::fs::read_to_string(&target).ok();
+    let temp = run_dir.join(format!(
+        ".{SLOT_JOB_BUDGET_GATE_FILE}.tmp.{}",
+        std::process::id()
+    ));
+    std::fs::write(&temp, format!("{clamped}\n"))
+        .with_context(|| format!("writing temporary slot job budget `{}`", temp.display()))?;
+    std::fs::rename(&temp, &target).with_context(|| {
+        format!(
+            "atomically updating mirrored slot job budget `{}`",
+            target.display()
+        )
+    })?;
+    Ok(SlotBudgetMirror {
+        path: target,
+        previous_contents,
+        written_budget: clamped,
+    })
+}
+
+/// Restores `<run_dir>/job-budget-gate` to its state prior to
+/// [`mirror_slot_job_budget`].
+#[cfg(test)]
+pub(super) fn restore_slot_job_budget(mirror: &SlotBudgetMirror) -> Result<()> {
+    match &mirror.previous_contents {
+        Some(prev) => {
+            let parent = mirror
+                .path
+                .parent()
+                .expect("invariant: mirror path has parent directory");
+            let temp = parent.join(format!(
+                ".{SLOT_JOB_BUDGET_GATE_FILE}.restore.{}",
+                std::process::id()
+            ));
+            std::fs::write(&temp, prev)
+                .with_context(|| format!("writing restore slot job budget `{}`", temp.display()))?;
+            std::fs::rename(&temp, &mirror.path).with_context(|| {
+                format!(
+                    "restoring mirrored slot job budget `{}`",
+                    mirror.path.display()
+                )
+            })?;
+        }
+        None => {
+            if mirror.path.exists() {
+                std::fs::remove_file(&mirror.path).with_context(|| {
+                    format!(
+                        "removing temporary mirrored slot job budget `{}`",
+                        mirror.path.display()
+                    )
+                })?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Parses a Linux cpuset list (e.g. `"0-3,8,10-11"`) into sorted, deduplicated
@@ -516,8 +802,46 @@ pub(super) fn compute_budget(host: &HostCapacity, overrides: BudgetOverrides) ->
     compute_budget_for_profile(host, BudgetProfile::Standard, overrides)
 }
 
+fn compute_memory_high_gib(
+    effective_memory_gib: u64,
+    effective_cpus: usize,
+    allocated_cpus: usize,
+    co_tenant_cpus: usize,
+    policy: ElasticPolicy,
+    use_elastic_memory: bool,
+    explicit_override: Option<u64>,
+) -> u64 {
+    if let Some(explicit) = explicit_override {
+        return explicit.max(1);
+    }
+    if use_elastic_memory {
+        let reserve_mem = scale_pct_u64(effective_memory_gib, policy.reserve);
+        let min_mem = if effective_memory_gib >= 4 { 4 } else { 1 };
+        let floor_mem = scale_pct_u64(effective_memory_gib, policy.floor)
+            .max(min_mem)
+            .min(effective_memory_gib);
+        let ceiling_mem = scale_pct_u64(effective_memory_gib, policy.ceiling)
+            .clamp(floor_mem, effective_memory_gib);
+        let co_tenant_mem = effective_memory_gib
+            .saturating_mul(u64::try_from(co_tenant_cpus).unwrap_or(u64::MAX))
+            / u64::try_from(effective_cpus).unwrap_or(1);
+        return effective_memory_gib
+            .saturating_sub(reserve_mem)
+            .saturating_sub(co_tenant_mem)
+            .clamp(floor_mem, ceiling_mem);
+    }
+    let proportional = effective_memory_gib * (allocated_cpus as u64) / (effective_cpus as u64);
+    let floored = if effective_memory_gib >= 4 {
+        proportional.max(4)
+    } else {
+        proportional.max(1)
+    };
+    floored.min(effective_memory_gib)
+}
+
 /// Computes the gate's portable CPU/RAM budget for `profile` (`Standard`,
-/// `T3QuietWindow`, or `T3DisjointCores`) and explicit `overrides`.
+/// `T3QuietWindow`, or `T3DisjointCores`), portable launch-time elasticity, and
+/// explicit `overrides` (`S1`/`S2`/`S6`, spec `#4312`).
 pub(super) fn compute_budget_for_profile(
     host: &HostCapacity,
     profile: BudgetProfile,
@@ -526,13 +850,44 @@ pub(super) fn compute_budget_for_profile(
     let effective_cpus_count = host.total_cpus.max(1);
     let effective_memory_gib = host.total_memory_gib.max(1);
     let effective_ids = host.effective_cpu_ids();
+    let policy = overrides.elastic;
+
+    let reserve_cpus = scale_pct_usize(effective_cpus_count, policy.reserve);
+    let elastic_floor_cpus = scale_pct_usize(effective_cpus_count, policy.floor)
+        .max(1)
+        .min(effective_cpus_count);
+    let elastic_ceiling_cpus = scale_pct_usize(effective_cpus_count, policy.ceiling)
+        .clamp(elastic_floor_cpus, effective_cpus_count);
+
+    let per_slot_cpus = scale_pct_usize(effective_cpus_count, policy.co_tenant_slot).max(1);
+    let co_tenant_slots = overrides.co_tenant.active_slots;
+    let co_tenant_cpus = overrides
+        .co_tenant
+        .explicit_cores
+        .unwrap_or_else(|| co_tenant_slots.saturating_mul(per_slot_cpus));
+
+    let elastic_cpus = effective_cpus_count
+        .saturating_sub(reserve_cpus)
+        .saturating_sub(co_tenant_cpus)
+        .clamp(elastic_floor_cpus, elastic_ceiling_cpus);
 
     let default_cores = match profile {
-        BudgetProfile::Standard => DEFAULT_GATE_CORES,
+        BudgetProfile::Standard => elastic_cpus,
         BudgetProfile::T3QuietWindow => effective_cpus_count,
         BudgetProfile::T3DisjointCores => (effective_cpus_count / 2).max(1),
     };
-    let requested_cores = overrides.cores.unwrap_or(default_cores).max(1);
+
+    let explicit_cpu_count = overrides
+        .cpus_spec
+        .as_deref()
+        .and_then(|spec| parse_cpuset_list(spec).ok())
+        .map(|ids| ids.len().max(1));
+    let has_cpu_override = overrides.cores.is_some() || overrides.cpus_spec.is_some();
+    let requested_cores = overrides
+        .cores
+        .or(explicit_cpu_count)
+        .unwrap_or(default_cores)
+        .max(1);
     let allocated_cpus = requested_cores.min(effective_cpus_count);
 
     let allowed_cpus_spec = overrides.cpus_spec.unwrap_or_else(|| {
@@ -540,19 +895,20 @@ pub(super) fn compute_budget_for_profile(
         format_cpuset_list(&effective_ids[..count])
     });
 
-    let memory_high_gib = overrides.memory_high_gib.map_or_else(
-        || {
-            let proportional =
-                effective_memory_gib * (allocated_cpus as u64) / (effective_cpus_count as u64);
-            let floored = if effective_memory_gib >= 4 {
-                proportional.max(4)
-            } else {
-                proportional.max(1)
-            };
-            floored.min(effective_memory_gib)
-        },
-        |explicit| explicit.max(1),
+    let memory_high_gib = compute_memory_high_gib(
+        effective_memory_gib,
+        effective_cpus_count,
+        allocated_cpus,
+        co_tenant_cpus,
+        policy,
+        profile == BudgetProfile::Standard && !has_cpu_override,
+        overrides.memory_high_gib,
     );
+
+    let remaining_slot_cpus = effective_cpus_count
+        .saturating_sub(allocated_cpus)
+        .saturating_sub(reserve_cpus);
+    let slot_job_budget = remaining_slot_cpus.max(1);
 
     let ram_cap = usize::try_from((memory_high_gib / 2).max(1)).unwrap_or(usize::MAX);
     let cargo_build_jobs = allocated_cpus.min(ram_cap).max(1);
@@ -578,9 +934,16 @@ pub(super) fn compute_budget_for_profile(
     ResourceBudget {
         effective_cpus: effective_cpus_count,
         effective_memory_gib,
+        reserve_cpus,
+        co_tenant_slots,
+        co_tenant_cpus,
+        elastic_floor_cpus,
+        elastic_ceiling_cpus,
         allocated_cpus,
         allowed_cpus_spec,
         memory_high_gib,
+        remaining_slot_cpus,
+        slot_job_budget,
         nextest_test_threads,
         cargo_build_jobs,
         grants,
@@ -681,12 +1044,19 @@ pub(super) fn render_budget(budget: &ResourceBudget) -> String {
     };
     let g = &budget.grants;
     format!(
-        "effective_cpus={}\neffective_memory_gib={}\nallocated_cpus={}\nallowed_cpus={}\nmemory_high_gib={}\nnextest_test_threads={}\ncargo_build_jobs={}\nplaywright_workers={}\ndocs_page_concurrency={}\ndocs_axe_concurrency={}\nvitest_workers={}\npytest_workers={}\ntlc_workers={}\ntlc_heap_mb={}\nmiri_jobs={}\nmiri_threads={}\nloom_jobs={}\nloom_threads={}\nmin_free_gb={}\nisolation={isolation}",
+        "effective_cpus={}\neffective_memory_gib={}\nreserve_cpus={}\nco_tenant_slots={}\nco_tenant_cpus={}\nelastic_floor_cpus={}\nelastic_ceiling_cpus={}\nallocated_cpus={}\nallowed_cpus={}\nmemory_high_gib={}\nremaining_slot_cpus={}\nslot_job_budget={}\nnextest_test_threads={}\ncargo_build_jobs={}\nplaywright_workers={}\ndocs_page_concurrency={}\ndocs_axe_concurrency={}\nvitest_workers={}\npytest_workers={}\ntlc_workers={}\ntlc_heap_mb={}\nmiri_jobs={}\nmiri_threads={}\nloom_jobs={}\nloom_threads={}\nmin_free_gb={}\nisolation={isolation}",
         budget.effective_cpus,
         budget.effective_memory_gib,
+        budget.reserve_cpus,
+        budget.co_tenant_slots,
+        budget.co_tenant_cpus,
+        budget.elastic_floor_cpus,
+        budget.elastic_ceiling_cpus,
         budget.allocated_cpus,
         budget.allowed_cpus_spec,
         budget.memory_high_gib,
+        budget.remaining_slot_cpus,
+        budget.slot_job_budget,
         budget.nextest_test_threads,
         budget.cargo_build_jobs,
         g.playwright_workers,
@@ -764,21 +1134,22 @@ mod tests {
         assert_eq!(limits.memory_limit_gib, Some(24));
 
         // Resolving against a 32-core / 128 GiB host yields 6 CPUs (from quota)
-        // and 24 GiB RAM (from ancestor memory.high), slicing non-contiguous CPUs.
+        // and 24 GiB RAM (from ancestor memory.high); elastic sizing reserves
+        // 12% (1 core, 3 GiB) and slices non-contiguous CPUs cleanly.
         let capacity = resolve_host_capacity(HostOs::Linux, 32, 128, &limits, true);
         assert_eq!(capacity.total_cpus, 6);
         assert_eq!(capacity.total_memory_gib, 24);
         let budget = compute_budget(&capacity, BudgetOverrides::default());
-        assert_eq!(budget.allocated_cpus, 6);
-        assert_eq!(budget.allowed_cpus_spec, "2-5,10-11");
-        assert_eq!(budget.memory_high_gib, 24);
-        assert_eq!(budget.nextest_test_threads, 6);
-        assert_eq!(budget.cargo_build_jobs, 6);
+        assert_eq!(budget.allocated_cpus, 5);
+        assert_eq!(budget.allowed_cpus_spec, "2-5,10");
+        assert_eq!(budget.memory_high_gib, 21);
+        assert_eq!(budget.nextest_test_threads, 5);
+        assert_eq!(budget.cargo_build_jobs, 5);
         assert_eq!(
             budget.isolation,
             IsolationMode::LinuxCgroupV2 {
-                allowed_cpus: "2-5,10-11".to_owned(),
-                memory_high_gib: 24,
+                allowed_cpus: "2-5,10".to_owned(),
+                memory_high_gib: 21,
             }
         );
 
@@ -797,9 +1168,9 @@ mod tests {
         assert_eq!(fallback_cap.effective_cpus, (0..8).collect::<Vec<_>>());
         assert_eq!(fallback_cap.total_memory_gib, 32);
         let fallback_budget = compute_budget(&fallback_cap, BudgetOverrides::default());
-        assert_eq!(fallback_budget.allocated_cpus, 8);
-        assert_eq!(fallback_budget.allowed_cpus_spec, "0-7");
-        assert_eq!(fallback_budget.memory_high_gib, 32);
+        assert_eq!(fallback_budget.allocated_cpus, 7);
+        assert_eq!(fallback_budget.allowed_cpus_spec, "0-6");
+        assert_eq!(fallback_budget.memory_high_gib, 28);
         assert!(matches!(
             fallback_budget.isolation,
             IsolationMode::ExplicitCapsFallback { .. }
@@ -815,7 +1186,7 @@ mod tests {
         );
         assert_eq!(gha.allocated_cpus, 4);
         assert_eq!(gha.allowed_cpus_spec, "0-3");
-        assert_eq!(gha.memory_high_gib, 16);
+        assert_eq!(gha.memory_high_gib, 14);
         assert_eq!(gha.nextest_test_threads, 4);
         assert_eq!(gha.cargo_build_jobs, 4);
         assert!(matches!(
@@ -823,17 +1194,17 @@ mod tests {
             IsolationMode::ExplicitCapsFallback { .. }
         ));
 
-        // 2. macOS & Windows laptops.
+        // 2. macOS & Windows laptops (10 cores / 32 GiB idle -> 9 cores / 28 GiB).
         for os in [HostOs::MacOs, HostOs::Windows] {
             let laptop = compute_budget(
                 &HostCapacity::simple(os, 10, 32, true),
                 BudgetOverrides::default(),
             );
-            assert_eq!(laptop.allocated_cpus, 10);
-            assert_eq!(laptop.allowed_cpus_spec, "0-9");
-            assert_eq!(laptop.memory_high_gib, 32);
-            assert_eq!(laptop.nextest_test_threads, 10);
-            assert_eq!(laptop.cargo_build_jobs, 10);
+            assert_eq!(laptop.allocated_cpus, 9);
+            assert_eq!(laptop.allowed_cpus_spec, "0-8");
+            assert_eq!(laptop.memory_high_gib, 28);
+            assert_eq!(laptop.nextest_test_threads, 9);
+            assert_eq!(laptop.cargo_build_jobs, 9);
             assert!(matches!(
                 laptop.isolation,
                 IsolationMode::ExplicitCapsFallback { .. }
@@ -865,7 +1236,7 @@ mod tests {
         assert_eq!(disjoint.nextest_test_threads, 16);
         assert_eq!(disjoint.cargo_build_jobs, 16);
 
-        // 5. Explicit T3 overrides take precedence and invalid values fail closed.
+        // 5. Explicit overrides take precedence and invalid values fail closed.
         let overridden = compute_budget_for_profile(
             &host32,
             BudgetProfile::T3DisjointCores,
@@ -873,36 +1244,227 @@ mod tests {
                 cores: Some(8),
                 cpus_spec: Some("2-5,10-13".to_owned()),
                 memory_high_gib: Some(32),
+                ..Default::default()
             },
         );
         assert_eq!(overridden.allocated_cpus, 8);
         assert_eq!(overridden.allowed_cpus_spec, "2-5,10-13");
         assert_eq!(overridden.memory_high_gib, 32);
 
-        assert!(
+        // Explicit `cpus_spec` alone derives core count and overrides elastic sizing.
+        let cpus_only = compute_budget(
+            &host32,
+            BudgetOverrides {
+                cpus_spec: Some("0-3,8-11".to_owned()),
+                co_tenant: CoTenantDemand {
+                    active_slots: 6,
+                    explicit_cores: None,
+                },
+                ..Default::default()
+            },
+        );
+        assert_eq!(cpus_only.allocated_cpus, 8);
+        assert_eq!(cpus_only.allowed_cpus_spec, "0-3,8-11");
+        assert_eq!(cpus_only.memory_high_gib, 30);
+    }
+
+    #[test]
+    fn invalid_overrides_and_elastic_fractions_fail_closed() {
+        for invalid in [
             BudgetOverrides {
                 cores: Some(0),
                 ..Default::default()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
+            },
             BudgetOverrides {
                 memory_high_gib: Some(0),
                 ..Default::default()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
+            },
             BudgetOverrides {
                 cpus_spec: Some("5-2".to_owned()),
                 ..Default::default()
-            }
-            .validate()
-            .is_err()
+            },
+            BudgetOverrides {
+                elastic: ElasticPolicy {
+                    reserve: 101,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            BudgetOverrides {
+                elastic: ElasticPolicy {
+                    floor: 0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            BudgetOverrides {
+                elastic: ElasticPolicy {
+                    floor: 80,
+                    ceiling: 60,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            BudgetOverrides {
+                elastic: ElasticPolicy {
+                    ceiling: 101,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            BudgetOverrides {
+                elastic: ElasticPolicy {
+                    co_tenant_slot: 101,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ] {
+            assert!(invalid.validate().is_err(), "expected invalid: {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn elastic_sizing_scales_proportionally_across_host_sizes_and_co_tenant_loads() {
+        let with_slots = |slots| BudgetOverrides {
+            co_tenant: CoTenantDemand {
+                active_slots: slots,
+                explicit_cores: None,
+            },
+            ..Default::default()
+        };
+
+        // 4-core / 16 GiB CI runner: idle=4c, shared(2+)=2c floor.
+        let ci4 = HostCapacity::simple(HostOs::Linux, 4, 16, false);
+        let ci4_idle = compute_budget(&ci4, with_slots(0));
+        assert_eq!(ci4_idle.allocated_cpus, 4);
+        assert_eq!(ci4_idle.memory_high_gib, 14);
+        assert_eq!(ci4_idle.slot_job_budget, 1);
+        let ci4_shared = compute_budget(&ci4, with_slots(3));
+        assert_eq!(ci4_shared.allocated_cpus, 2);
+        assert_eq!(ci4_shared.memory_high_gib, 6);
+        assert_eq!(ci4_shared.slot_job_budget, 2);
+
+        // 8-core / 32 GiB laptop: idle=7c, shared(4+)=3c floor.
+        let laptop8 = HostCapacity::simple(HostOs::MacOs, 8, 32, false);
+        let l8_idle = compute_budget(&laptop8, with_slots(0));
+        assert_eq!(l8_idle.allocated_cpus, 7);
+        assert_eq!(l8_idle.memory_high_gib, 28);
+        assert_eq!(l8_idle.slot_job_budget, 1);
+        let l8_shared = compute_budget(&laptop8, with_slots(5));
+        assert_eq!(l8_shared.allocated_cpus, 3);
+        assert_eq!(l8_shared.memory_high_gib, 12);
+        assert_eq!(l8_shared.slot_job_budget, 4);
+
+        // 16-core / 32 GiB workstation: idle=14c, 2 slots=10c, shared(4+)=6c floor.
+        let ws16 = HostCapacity::simple(HostOs::Linux, 16, 32, true);
+        assert_eq!(compute_budget(&ws16, with_slots(0)).allocated_cpus, 14);
+        assert_eq!(compute_budget(&ws16, with_slots(2)).allocated_cpus, 10);
+        let ws16_shared = compute_budget(&ws16, with_slots(4));
+        assert_eq!(ws16_shared.allocated_cpus, 6);
+        assert_eq!(ws16_shared.memory_high_gib, 12);
+        assert_eq!(ws16_shared.slot_job_budget, 8);
+
+        // 32-core / 122 GiB server: idle=28c (14 pw, 12 vitest/pytest),
+        // 1 slot=24c, 2 slots=20c, 3 slots=16c, 4+ slots=12c (6 pw, 8 vitest/pytest).
+        let srv32 = HostCapacity::simple(HostOs::Linux, 32, 122, true);
+        let idle32 = compute_budget(&srv32, with_slots(0));
+        assert_eq!(idle32.allocated_cpus, 28);
+        assert_eq!(idle32.allowed_cpus_spec, "0-27");
+        assert_eq!(idle32.memory_high_gib, 107);
+        assert_eq!(idle32.grants.playwright_workers, 14);
+        assert_eq!(idle32.grants.vitest_workers, 12);
+        assert_eq!(idle32.grants.pytest_workers, 12);
+        assert_eq!(idle32.remaining_slot_cpus, 0);
+        assert_eq!(idle32.slot_job_budget, 1);
+
+        assert_eq!(compute_budget(&srv32, with_slots(1)).allocated_cpus, 24);
+        assert_eq!(compute_budget(&srv32, with_slots(2)).allocated_cpus, 20);
+        assert_eq!(compute_budget(&srv32, with_slots(3)).allocated_cpus, 16);
+
+        for active_slots in [4, 6, 9] {
+            let shared32 = compute_budget(&srv32, with_slots(active_slots));
+            assert_eq!(shared32.allocated_cpus, 12);
+            assert_eq!(shared32.allowed_cpus_spec, "0-11");
+            assert_eq!(shared32.memory_high_gib, 46);
+            assert_eq!(shared32.grants.playwright_workers, 6);
+            assert_eq!(shared32.grants.vitest_workers, 8);
+            assert_eq!(shared32.grants.pytest_workers, 8);
+            assert_eq!(shared32.remaining_slot_cpus, 16);
+            assert_eq!(shared32.slot_job_budget, 16);
+        }
+
+        // Custom portable fractions override defaults cleanly.
+        let custom = compute_budget(
+            &srv32,
+            BudgetOverrides {
+                elastic: ElasticPolicy {
+                    reserve: 25,
+                    floor: 25,
+                    ceiling: 75,
+                    co_tenant_slot: 12,
+                },
+                ..Default::default()
+            },
         );
+        assert_eq!(custom.reserve_cpus, 8);
+        assert_eq!(custom.elastic_floor_cpus, 8);
+        assert_eq!(custom.elastic_ceiling_cpus, 24);
+        assert_eq!(custom.allocated_cpus, 24);
+    }
+
+    #[test]
+    fn co_tenant_slot_detection_and_budget_mirror_preserve_running_slots() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let run_dir = dir.path();
+        let slots = run_dir.join("slots");
+        std::fs::create_dir_all(slots.join("slot-1")).unwrap();
+        std::fs::create_dir_all(slots.join("slot-2")).unwrap();
+        std::fs::create_dir_all(slots.join("slot-3")).unwrap();
+        std::fs::create_dir_all(slots.join("slot-4")).unwrap();
+        std::fs::create_dir_all(slots.join("other-dir")).unwrap();
+
+        std::fs::write(slots.join("slot-1/owner"), "4312-sd-r3-nh\n").unwrap();
+        std::fs::write(slots.join("slot-2/owner"), "  4334-se-r2-nm  \n").unwrap();
+        std::fs::write(slots.join("slot-3/owner"), "free since 2026-12-02T00:00Z\n").unwrap();
+        std::fs::write(slots.join("slot-4/owner"), "   \n").unwrap();
+        std::fs::write(slots.join("other-dir/owner"), "ignored\n").unwrap();
+
+        assert_eq!(detect_co_tenant_slots(run_dir), 2);
+
+        // Pre-existing operator job-budget-gate is updated atomically and restored.
+        let target = run_dir.join(SLOT_JOB_BUDGET_GATE_FILE);
+        std::fs::write(&target, "20\n").unwrap();
+
+        let srv32 = HostCapacity::simple(HostOs::Linux, 32, 122, true);
+        let shared = compute_budget(
+            &srv32,
+            BudgetOverrides {
+                co_tenant: CoTenantDemand {
+                    active_slots: 5,
+                    explicit_cores: None,
+                },
+                ..Default::default()
+            },
+        );
+        let mirror = mirror_slot_job_budget(run_dir, shared.slot_job_budget).expect("mirror");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "16\n");
+        // Running slot owner markers remain untouched.
+        assert_eq!(
+            std::fs::read_to_string(slots.join("slot-1/owner")).unwrap(),
+            "4312-sd-r3-nh\n"
+        );
+        assert_eq!(detect_co_tenant_slots(run_dir), 2);
+
+        // Idle elastic allocation mirrors floor of 1 (never 0, which disables broker cap).
+        let idle = compute_budget(&srv32, BudgetOverrides::default());
+        assert_eq!(idle.slot_job_budget, 1);
+        let _idle_mirror = mirror_slot_job_budget(run_dir, idle.slot_job_budget).expect("mirror");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "1\n");
+
+        // Restoring original mirror recovers prior operator value.
+        restore_slot_job_budget(&mirror).expect("restore");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "20\n");
     }
 
     #[test]

@@ -167,7 +167,9 @@ while [[ ${1:-} == --xtask ]]; do
   gate_xtask_bin=${2:?usage: ci/pre-merge.sh [--xtask <path>] [all|t2|quick|batch|docs|preflight]}
   shift 2
 done
+gate_just_args=()
 if [[ -n $gate_xtask_bin ]]; then
+  gate_just_args=(xtask_bin="$gate_xtask_bin")
   # Pass the resolved xtask binary path explicitly into every `just` recipe
   # invoked by this gate (never via an ambient environment variable; Spec #4301 / #4311).
   just() {
@@ -589,7 +591,7 @@ clear_evidence() {
   case $1 in
     stress) rm -rf target/stress-selection.tsv target/stress-red-commands.tsv target/junit/repeat-* ;;
     smoke-journeys) rm -rf target/smoke-junit target/non-junit-failure.txt ;;
-    t2-suite) rm -rf target/t2-junit target/nextest/t2/junit.xml target/junit/*.xml target/non-junit-failure.txt ;;
+    pre-merge | t2-suite) rm -rf target/t2-junit target/nextest/t2/junit.xml target/junit/*.xml target/non-junit-failure.txt target/docs-samples-counts ;;
   esac
 }
 # When the gated step began, which a failed stress run's clean passes age from.
@@ -623,13 +625,23 @@ gated() {
   if [[ ${current_stage:-} == t2-integration && $fail_fast != 0 ]]; then
     log_file="target/t2-logs/${step}.log"
     if [[ $form == t2 && $step == smoke-journeys ]]; then
-      timed "$step" run_logged "$log_file" env GOODFETCH_TEST_KEEP_GOING=1 "$@" || status=$?
+      if [[ ${1:-} == just ]]; then
+        shift
+        timed "$step" run_logged "$log_file" env GOODFETCH_TEST_KEEP_GOING=1 just ${gate_just_args[@]+"${gate_just_args[@]}"} "$@" || status=$?
+      else
+        timed "$step" run_logged "$log_file" env GOODFETCH_TEST_KEEP_GOING=1 "$@" || status=$?
+      fi
     else
       timed "$step" run_logged "$log_file" "$@" || status=$?
     fi
   else
     if [[ $form == t2 && $step == smoke-journeys ]]; then
-      timed "$step" env GOODFETCH_TEST_KEEP_GOING=1 "$@" || status=$?
+      if [[ ${1:-} == just ]]; then
+        shift
+        timed "$step" env GOODFETCH_TEST_KEEP_GOING=1 just ${gate_just_args[@]+"${gate_just_args[@]}"} "$@" || status=$?
+      else
+        timed "$step" env GOODFETCH_TEST_KEEP_GOING=1 "$@" || status=$?
+      fi
     else
       timed "$step" "$@" || status=$?
     fi
@@ -691,11 +703,38 @@ pre_merge_suite() {
   clear_evidence "$step_name"
   pre_merge_chunked=0
   suite=("$@")
+  mkdir -p target/docs-samples-counts
+  local docs_counts_dir="$PWD/target/docs-samples-counts"
+  local docs_run_id
+  docs_run_id="gate-$(date -u +%Y%m%dT%H%M%SZ)-$$-${step_name}"
+  local docs_expected_products="" has_shuffled_all=0 has_collie=0 has_foxhound=0 arg
+  for arg in "$@"; do
+    case "$arg" in
+      --shuffled-all) has_shuffled_all=1 ;;
+      goodfetch-collie) has_collie=1 ;;
+      goodfetch-foxhound) has_foxhound=1 ;;
+    esac
+  done
+  if [[ $has_shuffled_all -eq 0 ]]; then
+    if [[ $has_collie -eq 1 && $has_foxhound -eq 1 ]]; then
+      docs_expected_products=""
+    elif [[ $has_collie -eq 1 ]]; then
+      docs_expected_products="collie"
+    elif [[ $has_foxhound -eq 1 ]]; then
+      docs_expected_products="foxhound"
+    else
+      docs_expected_products="none"
+    fi
+  fi
+  export GOODFETCH_DOCS_SAMPLES_COUNTS_DIR="$docs_counts_dir"
+  export GOODFETCH_DOCS_SAMPLES_RUN_ID="$docs_run_id"
+  export GOODFETCH_DOCS_SAMPLES_EXPECTED_PRODUCTS="$docs_expected_products"
   if [[ $fail_fast != 0 ]]; then
     timed "$step_name" run_logged "$log_file" suite_and_audit || status=$?
   else
     timed "$step_name" suite_and_audit || status=$?
   fi
+  unset GOODFETCH_DOCS_SAMPLES_COUNTS_DIR GOODFETCH_DOCS_SAMPLES_RUN_ID GOODFETCH_DOCS_SAMPLES_EXPECTED_PRODUCTS
   if [[ $step_name == t2-suite ]]; then
     if evaluate_t2_ratchet "$step_name" "$status"; then
       status=0
@@ -779,7 +818,7 @@ pre_merge_suite_chunked() {
     else
       chunk_env+=(INSTA_SNAPSHOT_REFERENCES_FILE="$PWD/target/t2-references/chunk-${chunk_num}.txt")
     fi
-    timed "$step_name" run_logged "$chunk_log" env "${chunk_env[@]}" just test "$suite_name" "${chunk[@]}" || chunk_status=$?
+    timed "$step_name" run_logged "$chunk_log" env "${chunk_env[@]}" just ${gate_just_args[@]+"${gate_just_args[@]}"} test "$suite_name" "${chunk[@]}" || chunk_status=$?
     if [[ -f $junit_file ]]; then
       cp "$junit_file" "target/t2-junit/chunk-${chunk_num}.xml"
     fi
@@ -817,7 +856,7 @@ pre_merge_suite_chunked() {
       GOODFETCH_TEST_TOOLS="$tools_manifest" \
       GOODFETCH_DOCS_SAMPLES_COUNTS_DIR="$docs_counts_dir" \
       GOODFETCH_DOCS_SAMPLES_RUN_ID="$docs_run_id" \
-      just _test-doctests "${rust_crates[@]}" || doc_status=$?
+      just ${gate_just_args[@]+"${gate_just_args[@]}"} _test-doctests "${rust_crates[@]}" || doc_status=$?
     if [[ $doc_status -ne 0 ]]; then
       mkdir -p target
       echo "doctests:$doc_status" >>target/non-junit-failure.txt
@@ -836,7 +875,7 @@ pre_merge_suite_chunked() {
       overall=$unref_status
     fi
   fi
-  if [[ -z $halted ]]; then
+  if [[ -z $halted && $suite_compile_failed -eq 0 ]]; then
     local non_rust_log="target/t2-logs/${step_name}-non-rust.log"
     rm -rf target/junit/*.xml target/non-junit-failure.txt
     local non_rust_env=(
@@ -849,12 +888,12 @@ pre_merge_suite_chunked() {
     )
     if [[ $step_name == t2-suite ]]; then
       non_rust_env+=(GOODFETCH_TEST_KEEP_GOING=1)
-      timed "$step_name" run_logged "$non_rust_log" env "${non_rust_env[@]}" just test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
+      timed "$step_name" run_logged "$non_rust_log" env "${non_rust_env[@]}" just ${gate_just_args[@]+"${gate_just_args[@]}"} test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
       if evaluate_t2_ratchet "$step_name" "$non_rust_status" "target/junit"; then
         non_rust_status=0
       fi
     else
-      timed "$step_name" run_logged "$non_rust_log" env "${non_rust_env[@]}" just test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
+      timed "$step_name" run_logged "$non_rust_log" env "${non_rust_env[@]}" just ${gate_just_args[@]+"${gate_just_args[@]}"} test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
     fi
     if [[ $non_rust_status -ne 0 ]]; then
       [[ $overall -ne 0 ]] || overall=$non_rust_status
@@ -864,7 +903,21 @@ pre_merge_suite_chunked() {
     fi
   fi
   if [[ -z $halted && $overall -eq 0 && -f "target/docs-samples/manifest.json" ]]; then
-    local docs_check_args=(--runner-counts-dir "$docs_counts_dir" --require-runner-counts --expected-run-id "$docs_run_id")
+    local has_collie=0 has_foxhound=0 crate_name
+    for crate_name in "${rust_crates[@]}"; do
+      [[ $crate_name != goodfetch-collie ]] || has_collie=1
+      [[ $crate_name != goodfetch-foxhound ]] || has_foxhound=1
+    done
+    local docs_check_args=(--runner-counts-dir "$docs_counts_dir" --expected-run-id "$docs_run_id")
+    if [[ $has_collie -eq 1 && $has_foxhound -eq 1 ]]; then
+      docs_check_args+=(--require-runner-counts)
+    elif [[ $has_collie -eq 1 ]]; then
+      docs_check_args+=(--require-runner-counts --expected-product collie)
+    elif [[ $has_foxhound -eq 1 ]]; then
+      docs_check_args+=(--require-runner-counts --expected-product foxhound)
+    else
+      docs_check_args+=(--expected-product none)
+    fi
     if [[ -f "target/docs-site/language-check.json" ]]; then
       docs_check_args+=(--language-check target/docs-site/language-check.json)
     fi
@@ -888,7 +941,7 @@ pre_merge_suite_chunked() {
       overall=$audit_status
     fi
   fi
-  if [[ $step_name == t2-suite && -n $halted && ${GOODFETCH_OBSERVE_T2:-0} == 1 ]]; then
+  if [[ $step_name == t2-suite && -n $halted && ${suite_compile_failed:-0} -eq 0 && ${GOODFETCH_OBSERVE_T2:-0} == 1 ]]; then
     echo "note[observe-t2] chunked $step_name halted ($breaker_tripped) during --observe-t2 ramp (non-blocking)" >&2
     overall=0
     halted=""
@@ -1038,6 +1091,16 @@ wait_beside() {
   beside_names=()
   beside_pids=()
 }
+# Extract docs samples once before Stage 2 (`cross-compile`) so Collie and
+# Foxhound `build.rs` compile against up-to-date `include.rs` files on the first
+# build and Stage 3 (`lint`) causes zero mid-gate mtime invalidation (Spec #4301 / #4304).
+if [[ $form != docs && -z ${GOODFETCH_GATE_ONLY:-} && -d docs ]]; then
+  if [[ -n $gate_xtask_bin ]]; then
+    "$gate_xtask_bin" docs-samples extract
+  elif command -v cargo >/dev/null 2>&1 && [[ -f xtask/Cargo.toml ]]; then
+    cargo run --quiet --bin xtask -- docs-samples extract
+  fi
+fi
 # The form's steps in explicit ordered stages (`pre-filter` -> `cross-compile`
 # -> `quick-and-lint` -> `t2-integration`; spec #4186, #4202).
 after=()

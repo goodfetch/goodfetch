@@ -52,7 +52,16 @@ test.describe("single-pass sitemap sweep", () => {
       "b.html": VALID_PAGE,
     });
     try {
+      const requested = new Map<string, number>();
+      context.on("request", (request) => {
+        if (request.resourceType() === "document") {
+          const pathname = new URL(request.url()).pathname;
+          requested.set(pathname, (requested.get(pathname) ?? 0) + 1);
+        }
+      });
       await sweepSitemapPages(context, fixture.site, ["a.html", "b.html"], 2);
+      expect(requested.get("/docs/a.html")).toBe(1);
+      expect(requested.get("/docs/b.html")).toBe(1);
     } finally {
       await fixture.close();
     }

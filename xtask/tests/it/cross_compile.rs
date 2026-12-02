@@ -235,8 +235,12 @@ impl StampFixture {
         );
 
         let xwin_cache = root.join("xwin-cache");
-        std::fs::create_dir_all(&xwin_cache).unwrap();
-        std::fs::write(xwin_cache.join("manifest.json"), b"{\"v\":1}\n").unwrap();
+        std::fs::create_dir_all(xwin_cache.join("xwin")).unwrap();
+        std::fs::write(
+            xwin_cache.join("xwin/DONE"),
+            b"arches=x86_64\nsdk=10.0.22621\n",
+        )
+        .unwrap();
 
         Self {
             dir,
@@ -310,11 +314,25 @@ fn cross_compile_stamp_invalidation_empties_only_mutated_target_directory() {
     assert!(!win_sentinel.exists());
     assert!(kennel_sentinel.exists());
 
-    // Mutate xwin SDK cache manifest -> empties ONLY windows-check.
+    // Mutate xwin SDK cache xwin/DONE (real cargo-xwin marker) -> empties ONLY windows-check.
     std::fs::write(&win_sentinel, b"keep").unwrap();
-    std::fs::write(fixture.xwin_cache.join("manifest.json"), b"{\"v\":2}\n").unwrap();
+    std::fs::write(
+        fixture.xwin_cache.join("xwin/DONE"),
+        b"arches=x86_64\nsdk=10.0.26100\n",
+    )
+    .unwrap();
     assert!(fixture.run().status.success());
     assert!(musl_sentinel.exists());
     assert!(!win_sentinel.exists());
     assert!(kennel_sentinel.exists());
+
+    // Musl stamp includes Zig archive SHA-256 hashes from ci/musl/toolchain.sh.
+    let musl_stamp_text = std::fs::read_to_string(
+        root.join("target/x86_64-unknown-linux-musl/.goodfetch-input-stamp"),
+    )
+    .unwrap();
+    assert!(
+        musl_stamp_text.contains("zig_sha_x86_64=") && musl_stamp_text.contains("zig_sha_aarch64="),
+        "musl stamp missing Zig archive SHA-256s:\n{musl_stamp_text}"
+    );
 }

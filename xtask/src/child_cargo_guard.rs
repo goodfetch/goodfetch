@@ -25,7 +25,13 @@ const SANCTIONED_LAUNCHERS: [&str; 2] = [
 ];
 
 /// Roots scanned for raw Cargo command construction.
-const SCAN_ROOTS: [&str; 2] = ["crates", "xtask"];
+const SCAN_ROOTS: [&str; 5] = [
+    "crates",
+    "xtask",
+    "goodfetch-bench",
+    "proving-ground",
+    "conformance/mcp/fixture-server",
+];
 
 pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
     let mut findings = Vec::new();
@@ -40,7 +46,7 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
             }
             let source = std::fs::read_to_string(root.join(&path))
                 .with_context(|| format!("reading {path}"))?;
-            scan_source(&path, &source, &mut findings);
+            scan_source(&path, &source, &mut findings)?;
         }
     }
     findings.sort_by(|a, b| a.subject.cmp(&b.subject).then(a.kind.cmp(b.kind)));
@@ -57,16 +63,17 @@ fn should_scan(path: &str) -> bool {
     if path.contains("/generated/") || path.contains("/tests/it/fixtures/") {
         return false;
     }
-    // Scan all test suites under `crates/` and `xtask/`, plus all of `xtask/src/`.
-    path.contains("/tests/") || path.starts_with("xtask/src/")
+    // Scan all of `crates/` (including inline `#[cfg(test)]` modules and
+    // `crates/goodfetch-test-support/src/`), all of `xtask/src/`, and all
+    // `/tests/` suites across workspace members.
+    path.starts_with("crates/") || path.starts_with("xtask/src/") || path.contains("/tests/")
 }
 
-fn scan_source(path: &str, source: &str, findings: &mut Vec<Finding>) {
-    let Ok(file) = syn::parse_file(source) else {
-        return;
-    };
+fn scan_source(path: &str, source: &str, findings: &mut Vec<Finding>) -> Result<()> {
+    let file = syn::parse_file(source).with_context(|| format!("parsing {path}"))?;
     let mut visitor = CargoCommandVisitor { path, findings };
     visitor.visit_file(&file);
+    Ok(())
 }
 
 struct CargoCommandVisitor<'a> {
@@ -119,7 +126,11 @@ fn is_cargo_program(arg: &Expr) -> bool {
             lit: Lit::Str(lit), ..
         }) => matches!(lit.value().as_str(), "cargo" | "cargo.exe"),
         Expr::Macro(ExprMacro { mac, .. }) => {
-            mac.path.is_ident("env") && mac.tokens.to_string().trim() == "\"CARGO\""
+            mac.path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "env" || s.ident == "option_env")
+                && mac.tokens.to_string().trim() == "\"CARGO\""
         }
         Expr::Path(ExprPath { path, .. }) => path.is_ident("cargo"),
         Expr::Field(ExprField { member, .. }) => match member {
@@ -132,4 +143,53 @@ fn is_cargo_program(arg: &Expr) -> bool {
 
 fn call_line(call: &ExprCall) -> usize {
     call.paren_token.span.open().start().line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catches_qualified_env_and_option_env_cargo_macros() {
+        let source = r#"
+            fn f() {
+                let _ = std::process::Command::new(std::env!("CARGO"));
+                let _ = std::process::Command::new(core::env!("CARGO"));
+                let _ = std::process::Command::new(option_env!("CARGO"));
+            }
+        "#;
+        let mut findings = Vec::new();
+        scan_source("crates/example/tests/t.rs", source, &mut findings).unwrap();
+        assert_eq!(findings.len(), 3);
+    }
+
+    #[test]
+    fn fails_closed_on_rust_parse_error() {
+        let mut findings = Vec::new();
+        let err = scan_source(
+            "crates/example/tests/broken.rs",
+            "fn broken( {",
+            &mut findings,
+        )
+        .expect_err("parse error must fail closed");
+        assert!(
+            err.to_string()
+                .contains("parsing crates/example/tests/broken.rs")
+        );
+    }
+
+    #[test]
+    fn should_scan_covers_crates_src_and_member_tests_but_skips_sanctioned_and_bench_src() {
+        assert!(should_scan("crates/goodfetch-engine/src/lib.rs"));
+        assert!(should_scan("crates/goodfetch-test-support/src/other.rs"));
+        assert!(should_scan(
+            "goodfetch-bench/tests/validate_core_competitors.rs"
+        ));
+        assert!(should_scan("xtask/src/foo.rs"));
+        assert!(!should_scan(
+            "crates/goodfetch-test-support/src/child_cargo.rs"
+        ));
+        assert!(!should_scan("xtask/src/child_cargo.rs"));
+        assert!(!should_scan("goodfetch-bench/src/runner.rs"));
+    }
 }

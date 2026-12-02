@@ -37,7 +37,7 @@ case "$where" in
   vm) ci/vm/exec.sh "${xtask[@]}" || status=$? ;;
   container) ci/hosted/exec.sh "${xtask[@]}" || status=$? ;;
   *)
-    echo "usage: ci/junit-summary.sh [vm|container]" >&2
+    echo "usage: ci/junit-summary.sh [--xtask <path>] [vm|container]" >&2
     exit 2
     ;;
 esac

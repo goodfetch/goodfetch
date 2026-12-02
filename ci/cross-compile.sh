@@ -66,8 +66,8 @@ rustc_vv=$(rustc -vV 2>/dev/null | tr '\n' '|' || true)
 if [[ $use_musl_zig -eq 1 ]]; then
   zig_bin_ver=$("${musl_toolchain}/zig/zig" version 2>/dev/null || true)
   zigbuild_bin_ver=$("${musl_toolchain}/bin/cargo-zigbuild" --version 2>/dev/null || true)
-  musl_stamp=$(printf 'mode=zig\ntarget=%s\nzig_pin=%s\nzig_bin=%s\nzigbuild_pin=%s\nzigbuild_bin=%s\nrustc=%s' \
-    "$musl_target" "${ZIG_VERSION:-}" "$zig_bin_ver" "${CARGO_ZIGBUILD_VERSION:-}" "$zigbuild_bin_ver" "$rustc_vv")
+  musl_stamp=$(printf 'mode=zig\ntarget=%s\nzig_pin=%s\nzig_sha_x86_64=%s\nzig_sha_aarch64=%s\nzig_bin=%s\nzigbuild_pin=%s\nzigbuild_bin=%s\nrustc=%s' \
+    "$musl_target" "${ZIG_VERSION:-}" "${ZIG_SHA256_X86_64:-}" "${ZIG_SHA256_AARCH64:-}" "$zig_bin_ver" "${CARGO_ZIGBUILD_VERSION:-}" "$zigbuild_bin_ver" "$rustc_vv")
   target_stamp_ensure "$target_root/$musl_target" "$musl_stamp"
   run_subcheck linux-musl compile "$here/musl/cargo" check "${locked[@]}" \
     --target "$musl_target" --workspace --all-targets
@@ -106,8 +106,8 @@ if [[ $use_win_container -eq 1 ]]; then
     source "$here/windows/xwin-env.sh"
     printf 'xwin=%s|%s|%s\n' "${XWIN_VERSION:-}" "${XWIN_CRT_VERSION:-}" "${XWIN_SDK_VERSION:-}"
     if [[ -d "$win_cache_real" ]]; then
-      find "$win_cache_real" -maxdepth 2 -type f \
-        \( -name '*.json' -o -name '*.stamp' -o -name '*manifest*' -o -name 'VERSION*' \) 2>/dev/null \
+      find "$win_cache_real" -maxdepth 3 -type f \
+        \( -name 'DONE' -o -name '*.cmake' -o -name '*.json' -o -name '*.stamp' -o -name '*manifest*' -o -name 'VERSION*' \) 2>/dev/null \
         | LC_ALL=C sort \
         | while IFS= read -r f; do
             printf '%s:%s\n' "${f#"$win_cache_real"/}" "$(shasum -a 256 "$f" | awk '{print $1}')"

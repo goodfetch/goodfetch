@@ -1,8 +1,8 @@
 // The built docs site in a browser (ADRs 0068, 0073 and 0097; TESTING.md,
-// Docs site): every page of every kept version loads, `next`'s pages pass
-// axe in both themes, every footer links the accessibility statement, and
-// the header's switcher, the version switcher, the copy buttons and the
-// section-scoped search work.
+// Docs site): every page of every kept version loads and links the
+// accessibility statement in its footer, and the header's switcher, the
+// version switcher, the copy buttons and the section-scoped search work.
+// Accessibility (axe) shards live in `pages-axe.spec.ts`.
 import { expect, test } from "@goodfetch/test-support/playwright";
 import type { Locator, Page } from "@playwright/test";
 import { keptVersions, serveSite, sitemapPages, type Site } from "./site.ts";

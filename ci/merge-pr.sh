@@ -869,9 +869,9 @@ set -m
   [[ -z $gate_xtask_bin ]] || pre_merge_just_args+=(xtask_bin="$gate_xtask_bin")
   if [[ $gate == quick || $gate == docs || $gate == t2 ]]; then
     if [[ $gate == t2 && -n $observe_t2 ]]; then
-      GOODFETCH_OBSERVE_T2=1 just "${pre_merge_just_args[@]}" pre-merge "$gate"
+      GOODFETCH_OBSERVE_T2=1 just ${pre_merge_just_args[@]+"${pre_merge_just_args[@]}"} pre-merge "$gate"
     else
-      just "${pre_merge_just_args[@]}" pre-merge "$gate"
+      just ${pre_merge_just_args[@]+"${pre_merge_just_args[@]}"} pre-merge "$gate"
     fi
   else
     # What the pull request's "Performance change" section and its owner's
@@ -886,7 +886,7 @@ set -m
     else
       echo "warning: the pull request's acceptance could not be read; the gate's steps decide" >&2
     fi
-    just "${pre_merge_just_args[@]}" pre-merge all
+    just ${pre_merge_just_args[@]+"${pre_merge_just_args[@]}"} pre-merge all
   fi
 ) &
 steps=$!
@@ -902,8 +902,10 @@ fi
 # of every required step holds a signed green result on `head` or reused from
 # an earlier signed run on an ancestor with that ancestor's tree. The merge
 # commit names every earlier run it reused, not only the nearest.
+verify_just_args=()
+[[ -z $gate_xtask_bin ]] || verify_just_args+=(xtask_bin="$gate_xtask_bin")
 if [[ $gate == all || $gate == quick || $gate == t2 ]]; then
-  if ! verdict=$(cd "$worktree" && if [[ $gate == t2 && -n $observe_t2 ]]; then GOODFETCH_OBSERVE_T2=1 just _gate-verify "$gate" "$head"; else just _gate-verify "$gate" "$head"; fi); then
+  if ! verdict=$(cd "$worktree" && if [[ $gate == t2 && -n $observe_t2 ]]; then GOODFETCH_OBSERVE_T2=1 just ${verify_just_args[@]+"${verify_just_args[@]}"} _gate-verify "$gate" "$head"; else just ${verify_just_args[@]+"${verify_just_args[@]}"} _gate-verify "$gate" "$head"; fi); then
     verdict_epoch=$(date -u +%s)
     echo "error: the gate's verdict of $head did not hold; refusing to merge" >&2
     keep_failed_gate
@@ -924,7 +926,9 @@ gh pr merge "$number" --merge --match-head-commit "$head" \
 
 Signed-off-by: $(git config user.name) <$(git config user.email)>"
 echo "Merged #$number at $head"
-"$here/t3-debt.sh" record-merge || true
+t3_debt_args=()
+[[ -z $gate_xtask_bin ]] || t3_debt_args+=(--xtask "$gate_xtask_bin")
+"$here/t3-debt.sh" record-merge ${t3_debt_args[@]+"${t3_debt_args[@]}"} || true
 
 # The next gate's stress run reads its base's listings from here, the base
 # being the tip of the base branch it must contain: this merge, whose tree is

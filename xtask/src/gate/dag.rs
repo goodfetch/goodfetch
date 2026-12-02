@@ -680,6 +680,26 @@ pub(crate) struct PlanHeader {
     pub(crate) previous: String,
     pub(crate) planned_head: String,
     pub(crate) perf_base: Option<String>,
+    pub(crate) host_tag: Option<String>,
+    pub(crate) earned_file: Option<String>,
+}
+
+/// Three-state record outcome for a gate step (`E7`, ADR 0135 `P1`/`P2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecordStatus {
+    Pass,
+    Waived,
+    Fail,
+}
+
+impl RecordStatus {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Waived => "waived",
+            Self::Fail => "fail",
+        }
+    }
 }
 
 /// Resolved execution request handed to a [`StepExecutor`].
@@ -689,9 +709,30 @@ pub(crate) struct StepExecutionRequest {
     pub(crate) action: StepAction,
     pub(crate) members: Vec<String>,
     pub(crate) all_plan_members: Vec<String>,
+    pub(crate) plan_members_raw: Option<String>,
     pub(crate) previous: String,
     pub(crate) planned_head: String,
     pub(crate) perf_base: Option<String>,
+    pub(crate) earned_file: Option<String>,
+}
+
+/// Why a step halted remaining gate execution (`E2` dirty worktree vs `t2` circuit breaker).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum HaltKind {
+    #[default]
+    None,
+    CircuitBreaker,
+    DirtyWorktree,
+}
+
+impl HaltKind {
+    pub(crate) const fn is_halted(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub(crate) const fn is_dirty_worktree(self) -> bool {
+        matches!(self, Self::DirtyWorktree)
+    }
 }
 
 /// Result returned by a [`StepExecutor`] for one executed step.
@@ -699,11 +740,12 @@ pub(crate) struct StepExecutionRequest {
 pub(crate) struct RawExecutionResult {
     pub(crate) raw_exit_status: i32,
     pub(crate) effective_status: i32,
+    pub(crate) record_status: RecordStatus,
     pub(crate) elapsed_secs: u64,
     pub(crate) failure_class: FailureClass,
     pub(crate) log_path: Option<PathBuf>,
     pub(crate) junit_path: Option<PathBuf>,
-    pub(crate) halted: bool,
+    pub(crate) halt_kind: HaltKind,
     pub(crate) breaker_reason: Option<String>,
     pub(crate) record_evidence: Vec<String>,
     pub(crate) ran_test_step: bool,
@@ -897,6 +939,7 @@ struct SchedulerState<'a> {
     first_red_status: Option<i32>,
     halted_reason: Option<String>,
     breaker_tripped: Option<String>,
+    dirty_halted: Option<String>,
     ran_test_step: bool,
     running_count: usize,
     deferred_beside: BTreeMap<usize, RawExecutionResult>,
@@ -938,6 +981,7 @@ impl<'a> SchedulerState<'a> {
             first_red_status: None,
             halted_reason: None,
             breaker_tripped: None,
+            dirty_halted: None,
             ran_test_step: false,
             running_count: 0,
             deferred_beside: BTreeMap::new(),
@@ -1017,7 +1061,16 @@ impl<'a> SchedulerState<'a> {
         if exec_res.ran_test_step {
             self.ran_test_step = true;
         }
-        if let Some(reason) = &exec_res.breaker_reason
+        if exec_res.halt_kind.is_dirty_worktree() {
+            let reason = exec_res
+                .breaker_reason
+                .clone()
+                .unwrap_or_else(|| format!("worktree dirtied by {}", node.name));
+            if self.dirty_halted.is_none() {
+                self.dirty_halted = Some(reason.clone());
+                self.halted_reason = Some(reason);
+            }
+        } else if let Some(reason) = &exec_res.breaker_reason
             && self.breaker_tripped.is_none()
         {
             self.breaker_tripped = Some(reason.clone());
@@ -1027,10 +1080,10 @@ impl<'a> SchedulerState<'a> {
             ));
         }
         self.executor.record(node, &exec_res)?;
+        if exec_res.record_status != RecordStatus::Pass && matches!(node.kind, Kind::Step) {
+            self.executor.keep_results(node);
+        }
         if exec_res.effective_status != 0 {
-            if matches!(node.kind, Kind::Step) {
-                self.executor.keep_results(node);
-            }
             self.red
                 .push((node.name.clone(), exec_res.effective_status));
             self.first_red_status
@@ -1244,14 +1297,23 @@ impl<'a> SchedulerState<'a> {
         self.scheduled_actions[idx] = action;
         self.states[idx] = NodeState::Running;
         self.running_count += 1;
+        let plan_members_raw = self.config.plan.as_ref().and_then(|plan| match action {
+            StepAction::Part => plan
+                .optional(&format!("{}.members", self.nodes[idx].name))
+                .map(str::to_owned),
+            StepAction::Run => plan.optional("members").map(str::to_owned),
+            _ => None,
+        });
         let request = StepExecutionRequest {
             node: self.nodes[idx].clone(),
             action,
             members,
             all_plan_members: self.all_plan_members.clone(),
+            plan_members_raw,
             previous: self.config.plan_header.previous.clone(),
             planned_head: self.config.plan_header.planned_head.clone(),
             perf_base: self.config.plan_header.perf_base.clone(),
+            earned_file: self.config.plan_header.earned_file.clone(),
         };
         let exec = Arc::clone(self.executor);
         let tx = self.tx.clone();
@@ -1312,9 +1374,10 @@ fn outcome_from_execution(
     action: StepAction,
     exec_res: RawExecutionResult,
 ) -> StepOutcome {
+    let halted = exec_res.halt_kind.is_halted();
     let verdict = if exec_res.effective_status == 0 {
         StepVerdict::Passed
-    } else if exec_res.halted {
+    } else if halted {
         StepVerdict::Halted
     } else {
         StepVerdict::Failed
@@ -1329,7 +1392,7 @@ fn outcome_from_execution(
         failure_class: exec_res.failure_class,
         log_path: exec_res.log_path,
         junit_path: exec_res.junit_path.or_else(|| node.junit_path.clone()),
-        halted: exec_res.halted,
+        halted,
         reason: exec_res.breaker_reason,
     }
 }
@@ -1361,6 +1424,21 @@ pub(crate) fn schedule_dag_with_pool(
     loop {
         if let Some(sig) = executor.stop_signal() {
             return Ok(scheduler.finish_on_signal(sig));
+        }
+
+        if scheduler.dirty_halted.is_some() {
+            if scheduler.running_count > 0 {
+                if let Err(fatal) = scheduler.wait_one_completion() {
+                    scheduler.abort_running();
+                    return Err(fatal);
+                }
+                continue;
+            }
+            if let Err(fatal) = scheduler.flush_deferred_beside() {
+                scheduler.abort_running();
+                return Err(fatal);
+            }
+            break;
         }
 
         let next_stage = nodes
@@ -1452,10 +1530,11 @@ mod tests {
     use std::sync::mpsc;
 
     use super::{
-        DagNode, ExclusiveToken, FailureClass, FatalGateError, KeyValues, ListedStep, PlanHeader,
-        RawExecutionResult, ResourceDemand, SchedulerConfig, StepAction, StepExecutionRequest,
-        StepExecutor, StepOutcome, StepVerdict, TokenPool, build_dag, build_non_rust_dag,
-        derive_runner_grants, parse_listing, schedule_dag, schedule_dag_with_pool, step_demand,
+        DagNode, ExclusiveToken, FailureClass, FatalGateError, HaltKind, KeyValues, ListedStep,
+        PlanHeader, RawExecutionResult, RecordStatus, ResourceDemand, SchedulerConfig, StepAction,
+        StepExecutionRequest, StepExecutor, StepOutcome, StepVerdict, TokenPool, build_dag,
+        build_non_rust_dag, derive_runner_grants, parse_listing, schedule_dag,
+        schedule_dag_with_pool, step_demand,
     };
     use crate::gate::steps::{Kind, Stage};
     use std::collections::{BTreeMap, BTreeSet};
@@ -1587,6 +1666,21 @@ mod tests {
                 .unwrap()
                 .push(request.node.name.clone());
 
+            Ok(self.build_result(request))
+        }
+
+        fn record(
+            &self,
+            node: &DagNode,
+            _result: &RawExecutionResult,
+        ) -> Result<(), super::FatalGateError> {
+            self.recorded.lock().unwrap().push(node.name.clone());
+            Ok(())
+        }
+    }
+
+    impl FakeExecutor {
+        fn build_result(&self, request: &StepExecutionRequest) -> RawExecutionResult {
             let status = self
                 .fail_steps
                 .get(&request.node.name)
@@ -1596,9 +1690,20 @@ mod tests {
                 .trip_breaker_on
                 .contains(&request.node.name)
                 .then(|| format!("circuit breaker tripped after {}", request.node.name));
-            Ok(RawExecutionResult {
+            let record_status = if status == 0 {
+                RecordStatus::Pass
+            } else {
+                RecordStatus::Fail
+            };
+            let halt_kind = if breaker.is_some() {
+                HaltKind::CircuitBreaker
+            } else {
+                HaltKind::None
+            };
+            RawExecutionResult {
                 raw_exit_status: status,
                 effective_status: status,
+                record_status,
                 elapsed_secs: 0,
                 failure_class: if status == 0 {
                     FailureClass::None
@@ -1612,21 +1717,12 @@ mod tests {
                     request.node.name
                 ))),
                 junit_path: request.node.junit_path.clone(),
-                halted: breaker.is_some(),
+                halt_kind,
                 breaker_reason: breaker,
                 record_evidence: Vec::new(),
                 ran_test_step: false,
                 interrupted: false,
-            })
-        }
-
-        fn record(
-            &self,
-            node: &DagNode,
-            _result: &RawExecutionResult,
-        ) -> Result<(), super::FatalGateError> {
-            self.recorded.lock().unwrap().push(node.name.clone());
-            Ok(())
+            }
         }
     }
 
@@ -1815,6 +1911,8 @@ smoke-journeys.action=run\n";
                 previous: "abc".to_owned(),
                 planned_head: "def".to_owned(),
                 perf_base: None,
+                host_tag: None,
+                earned_file: None,
             },
         };
         let exec: Arc<dyn StepExecutor> = Arc::clone(&fake) as Arc<dyn StepExecutor>;
@@ -2299,11 +2397,12 @@ smoke-journeys.action=run\n";
             Ok(RawExecutionResult {
                 raw_exit_status: 0,
                 effective_status: 0,
+                record_status: RecordStatus::Pass,
                 elapsed_secs: 0,
                 failure_class: FailureClass::None,
                 log_path: None,
                 junit_path: None,
-                halted: false,
+                halt_kind: HaltKind::None,
                 breaker_reason: None,
                 record_evidence: Vec::new(),
                 ran_test_step: true,
@@ -2336,11 +2435,12 @@ smoke-journeys.action=run\n";
             Ok(RawExecutionResult {
                 raw_exit_status: 0,
                 effective_status: 0,
+                record_status: RecordStatus::Pass,
                 elapsed_secs: 0,
                 failure_class: FailureClass::None,
                 log_path: None,
                 junit_path: None,
-                halted: false,
+                halt_kind: HaltKind::None,
                 breaker_reason: None,
                 record_evidence: Vec::new(),
                 ran_test_step: false,

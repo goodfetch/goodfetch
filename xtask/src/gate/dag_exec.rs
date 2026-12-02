@@ -18,7 +18,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -26,13 +26,15 @@ use anyhow::{Context as _, Result};
 
 use super::budget::DEFAULT_MIN_FREE_GB;
 use super::dag::{
-    DagNode, FailureClass, FatalGateError, KeyValues, NON_RUST_OVERLAP_MIN_CORES, PlanHeader,
-    RawExecutionResult, ResourceDemand, SchedulerConfig, StepAction, StepExecutionRequest,
-    StepExecutor, StepOutcome, StepVerdict, TokenPool, build_dag, build_non_rust_dag,
-    parse_listing, schedule_dag_with_pool,
+    DagNode, FailureClass, FatalGateError, HaltKind, KeyValues, NON_RUST_OVERLAP_MIN_CORES,
+    PlanHeader, RawExecutionResult, RecordStatus, ResourceDemand, SchedulerConfig, StepAction,
+    StepExecutionRequest, StepExecutor, StepOutcome, StepVerdict, TokenPool, build_dag,
+    build_non_rust_dag, parse_listing, schedule_dag_with_pool,
 };
 use super::host;
 use super::steps::{Form, Kind, Stage};
+use super::verdict::{RATCHET_WAIVED_EXIT_CODE, RatchetOutcome};
+use crate::budgets::timings::{format_step_cgroup, resolve_cgroup_dir, sample_cgroup_snapshot};
 use crate::output;
 
 /// CLI arguments for `xtask gate run`.
@@ -164,14 +166,36 @@ impl ActiveProcessGroups {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunMode {
+    Unplanned,
+    Planned { worktree_guard: bool },
+}
+
+impl RunMode {
+    const fn is_planned(self) -> bool {
+        matches!(self, Self::Planned { .. })
+    }
+
+    const fn has_worktree_guard(self) -> bool {
+        matches!(
+            self,
+            Self::Planned {
+                worktree_guard: true
+            }
+        )
+    }
+}
+
 #[derive(Clone)]
 struct ProcessStepExecutor {
     root: PathBuf,
     form: Form,
-    planning: bool,
+    run_mode: RunMode,
     layer: String,
     records: String,
     planned_head: String,
+    host_tag: Option<String>,
     fail_fast: bool,
     observe_t2: bool,
     t2_chunk_size: usize,
@@ -183,6 +207,9 @@ struct ProcessStepExecutor {
     active_groups: Arc<ActiveProcessGroups>,
     output_lock: Arc<Mutex<()>>,
     shared_pool: Arc<Mutex<TokenPool>>,
+    evidence_seq: Arc<AtomicUsize>,
+    dirty_worktree_halted: Arc<Mutex<Option<String>>>,
+    t2_smoke_evidence: Arc<Mutex<Option<String>>>,
 }
 
 struct ComputeLeaseGuard {
@@ -250,12 +277,219 @@ impl ProcessStepExecutor {
         }
     }
 
-    fn append_timing(&self, step: &str, elapsed: u64, status: i32) {
+    fn append_timing(
+        &self,
+        step: &str,
+        elapsed: u64,
+        status: i32,
+        started_epoch: i64,
+        ended_epoch: i64,
+        cg_json: &str,
+    ) {
         let Some(path) = &self.timing_file else {
             return;
         };
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(file, "step\t{step}\t{elapsed}\t{status}");
+            let _ = writeln!(
+                file,
+                "step\t{step}\t{elapsed}\t{status}\t{started_epoch}\t{ended_epoch}\t{cg_json}"
+            );
+        }
+    }
+
+    fn step_requires_evidence(step: &str) -> bool {
+        matches!(step, "quick" | "pre-merge" | "t2-suite" | "smoke-journeys")
+    }
+
+    fn allocate_evidence_dir(&self, step: &str, chunk: Option<&str>) -> String {
+        let seq = self.evidence_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let slug = match chunk {
+            Some(c) if !c.is_empty() => format!("{step}-{c}"),
+            _ => step.to_owned(),
+        };
+        let rel = format!("target/gate-evidence/{seq:03}-{slug}");
+        let _ = std::fs::create_dir_all(self.root.join(&rel));
+        rel
+    }
+
+    fn require_evidence_manifest(&self, step: &str, ev_dir: &str) -> bool {
+        let ok = self
+            .build_just_command(
+                &["_gate-validate-evidence".to_owned(), ev_dir.to_owned()],
+                &[],
+            )
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            output::error(&format!(
+                "error: test-producing step {step} finished without a valid evidence manifest at {ev_dir}/manifest.json"
+            ));
+        }
+        ok
+    }
+
+    fn is_dirty_halted(&self) -> Option<String> {
+        self.dirty_worktree_halted
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    fn check_worktree_clean(&self, label: &str) -> bool {
+        if !self.run_mode.has_worktree_guard() {
+            return true;
+        }
+        let out = Command::new("git")
+            .args(["status", "--porcelain", "--untracked-files=all"])
+            .current_dir(&self.root)
+            .output();
+        let dirty = match out {
+            Ok(output) if output.status.success() => {
+                String::from_utf8_lossy(&output.stdout).into_owned()
+            }
+            _ => String::new(),
+        };
+        if !dirty.trim().is_empty() {
+            output::error(&format!("error: gate step {label} dirtied the worktree:"));
+            for line in dirty.lines() {
+                output::error(&format!("  {line}"));
+            }
+            if let Ok(mut guard) = self.dirty_worktree_halted.lock()
+                && guard.is_none()
+            {
+                *guard = Some(format!("worktree dirtied by {label}"));
+            }
+            return false;
+        }
+        true
+    }
+
+    fn inventory_check(
+        &self,
+        step_name: &str,
+        plan_members_raw: Option<&str>,
+        step_evidence_dirs: &[String],
+    ) -> bool {
+        if !self.run_mode.is_planned()
+            || self.planned_head == "none"
+            || step_evidence_dirs.is_empty()
+        {
+            return true;
+        }
+        let mut args = vec![
+            "_gate-inventory".to_owned(),
+            "--step".to_owned(),
+            step_name.to_owned(),
+            "--summary-file".to_owned(),
+            format!("target/gate-evidence/{step_name}-inventory.json"),
+        ];
+        if let Some(members) = plan_members_raw
+            && !members.is_empty()
+            && members != "-"
+        {
+            args.push("--members".to_owned());
+            args.push(members.to_owned());
+        }
+        for ev_dir in step_evidence_dirs {
+            if self.root.join(ev_dir).join("manifest.json").is_file() {
+                args.push("--evidence-dir".to_owned());
+                args.push(ev_dir.clone());
+            }
+        }
+        let ok = self
+            .build_just_command(&args, &[])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            let target = self.root.join("target");
+            let _ = std::fs::create_dir_all(&target);
+            if let Ok(mut file) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(target.join("non-junit-failure.txt"))
+            {
+                let _ = writeln!(file, "inventory-fault:{step_name}");
+            }
+        }
+        ok
+    }
+
+    fn capture_t2_smoke_evidence(
+        &self,
+        passed_cleanly: bool,
+        halted: bool,
+        inv_failed: bool,
+        ev_dirs: &[String],
+    ) {
+        if let Ok(mut guard) = self.t2_smoke_evidence.lock() {
+            *guard = None;
+        }
+        let smoke_dir = self.root.join("target/t2-smoke-evidence");
+        let _ = std::fs::remove_dir_all(&smoke_dir);
+        if self.form != Form::T2 || !passed_cleanly || halted || inv_failed {
+            return;
+        }
+        let target = self.root.join("target");
+        if std::fs::metadata(target.join("non-junit-failure.txt")).is_ok_and(|m| m.len() > 0) {
+            return;
+        }
+        let mut manifests = Vec::new();
+        for rel_dir in ev_dirs {
+            let abs_dir = self.root.join(rel_dir);
+            if !abs_dir.join("manifest.json").is_file() {
+                continue;
+            }
+            let Ok(manifest) = crate::junit::manifest::read_manifest(&abs_dir) else {
+                return;
+            };
+            if !manifest.non_test_failures.is_empty() {
+                return;
+            }
+            manifests.push((abs_dir, manifest));
+        }
+        if manifests.is_empty() {
+            return;
+        }
+        let head = Command::new("git")
+            .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+            .current_dir(&self.root)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_default();
+        if head.is_empty() {
+            return;
+        }
+        if std::fs::create_dir_all(&smoke_dir).is_err() {
+            return;
+        }
+        let mut copied = false;
+        for runner_name in ["vitest", "pytest"] {
+            let found = manifests.iter().find_map(|(abs_dir, manifest)| {
+                manifest.runners.iter().find_map(|r| {
+                    (r.runner == runner_name && r.exit_status == 0 && !r.junit_paths.is_empty())
+                        .then(|| abs_dir.join(&r.junit_paths[0]))
+                })
+            });
+            if let Some(src) = found
+                && src.is_file()
+                && std::fs::copy(&src, smoke_dir.join(format!("{runner_name}.xml"))).is_ok()
+            {
+                copied = true;
+            }
+        }
+        if !copied {
+            let _ = std::fs::remove_dir_all(&smoke_dir);
+            return;
+        }
+        let provenance = format!(
+            "{{\"head\":\"{head}\",\"step\":\"t2-suite\",\"status\":\"pass\",\"waived\":false,\"inventory_fault\":false}}\n"
+        );
+        if std::fs::write(smoke_dir.join("provenance.json"), provenance).is_ok()
+            && let Ok(mut guard) = self.t2_smoke_evidence.lock()
+        {
+            *guard = Some("target/t2-smoke-evidence".to_owned());
         }
     }
 
@@ -330,8 +564,10 @@ impl ProcessStepExecutor {
                 let _ = std::fs::remove_dir_all(target.join("smoke-junit"));
                 let _ = std::fs::remove_file(target.join("non-junit-failure.txt"));
             }
-            "t2-suite" => {
+            "pre-merge" | "t2-suite" => {
                 let _ = std::fs::remove_dir_all(target.join("t2-junit"));
+                let _ = std::fs::remove_dir_all(target.join("t2-smoke-evidence"));
+                let _ = std::fs::remove_dir_all(target.join("docs-samples-counts"));
                 let _ = std::fs::remove_file(target.join("nextest/t2/junit.xml"));
                 for xml in sorted_xml_files(&target.join("junit")) {
                     let _ = std::fs::remove_file(xml);
@@ -367,10 +603,15 @@ impl ProcessStepExecutor {
         &self,
         step: &str,
         status: i32,
-        explicit_junit: Option<&Path>,
-    ) -> Result<i32, FatalGateError> {
+        explicit_evidence_or_junit: Option<&Path>,
+        inv_fault: bool,
+    ) -> Result<RatchetOutcome, FatalGateError> {
         if self.form != Form::T2 {
-            return Ok(status);
+            return Ok(if status == 0 {
+                RatchetOutcome::Pass
+            } else {
+                RatchetOutcome::Fail
+            });
         }
         let target = self.root.join("target");
         let mut args = vec![
@@ -386,9 +627,26 @@ impl ProcessStepExecutor {
         if has_non_junit {
             args.push("--non-test-failure".to_owned());
         }
-        let has_junit = collect_ratchet_junits(&target, step, explicit_junit, &mut args);
-        if status == 0 && !has_junit && !has_non_junit {
-            return Ok(0);
+        if inv_fault {
+            args.push("--inventory-fault".to_owned());
+        }
+        let has_junit = if let Some(explicit) = explicit_evidence_or_junit {
+            if explicit.is_dir() && explicit.join("manifest.json").is_file() {
+                args.push("--evidence-dir".to_owned());
+                args.push(explicit.display().to_string());
+                true
+            } else if explicit.exists() {
+                args.push("--junit".to_owned());
+                args.push(explicit.display().to_string());
+                true
+            } else {
+                false
+            }
+        } else {
+            collect_ratchet_junits(&target, step, None, &mut args)
+        };
+        if status == 0 && !has_junit && !inv_fault && !has_non_junit {
+            return Ok(RatchetOutcome::Pass);
         }
 
         let code = self
@@ -402,20 +660,18 @@ impl ProcessStepExecutor {
             .unwrap_or(1);
         if code == 0 {
             if status != 0 {
-                let msg = if self.observe_t2 {
-                    format!(
-                        "Gate step {step}: non-blocking under --observe-t2 observation window (exit status {status})"
-                    )
-                } else {
-                    format!(
-                        "Gate step {step}: all failures accounted for in the known-failures ratchet (no-new-red T2 pass)"
-                    )
-                };
-                output::error(&msg);
+                output::error(&format!(
+                    "Gate step {step}: all failures accounted for in the known-failures ratchet (no-new-red T2 pass)"
+                ));
             }
-            Ok(0)
+            Ok(RatchetOutcome::Pass)
+        } else if code == i32::from(RATCHET_WAIVED_EXIT_CODE) && self.observe_t2 {
+            output::error(&format!(
+                "Gate step {step}: JUnit-only unlisted failures recorded as waived under --observe-t2 (raw exit status {status})"
+            ));
+            Ok(RatchetOutcome::Waived)
         } else {
-            Ok(status)
+            Ok(RatchetOutcome::Fail)
         }
     }
 
@@ -425,6 +681,7 @@ impl ProcessStepExecutor {
         status: i32,
         log_file: Option<&Path>,
         explicit_junit: Option<&Path>,
+        evidence_dirs: &[String],
     ) -> Option<String> {
         if !self.fail_fast {
             return None;
@@ -445,32 +702,42 @@ impl ProcessStepExecutor {
             args.push("--log".to_owned());
             args.push(lp.display().to_string());
         }
-        let chunk_xmls = sorted_xml_files(&target.join("t2-junit"));
-        if chunk_xmls.is_empty() {
-            for candidate in [
-                target.join("nextest/ci/junit.xml"),
-                target.join("nextest/t2/junit.xml"),
-            ] {
-                if candidate.is_file() {
-                    args.push("--junit".to_owned());
-                    args.push(candidate.display().to_string());
-                }
-            }
-        } else {
-            for xml in chunk_xmls {
-                args.push("--junit".to_owned());
-                args.push(xml.display().to_string());
+        let mut has_ev = false;
+        for ev_dir in evidence_dirs {
+            if self.root.join(ev_dir).join("manifest.json").is_file() {
+                args.push("--evidence-dir".to_owned());
+                args.push(ev_dir.clone());
+                has_ev = true;
             }
         }
-        if let Some(explicit) = explicit_junit {
-            if explicit.is_file() {
-                args.push("--junit".to_owned());
-                args.push(explicit.display().to_string());
+        if !has_ev {
+            let chunk_xmls = sorted_xml_files(&target.join("t2-junit"));
+            if chunk_xmls.is_empty() {
+                for candidate in [
+                    target.join("nextest/ci/junit.xml"),
+                    target.join("nextest/t2/junit.xml"),
+                ] {
+                    if candidate.is_file() {
+                        args.push("--junit".to_owned());
+                        args.push(candidate.display().to_string());
+                    }
+                }
+            } else {
+                for xml in chunk_xmls {
+                    args.push("--junit".to_owned());
+                    args.push(xml.display().to_string());
+                }
             }
-        } else {
-            for xml in sorted_xml_files(&target.join("junit")) {
-                args.push("--junit".to_owned());
-                args.push(xml.display().to_string());
+            if let Some(explicit) = explicit_junit {
+                if explicit.is_file() {
+                    args.push("--junit".to_owned());
+                    args.push(explicit.display().to_string());
+                }
+            } else {
+                for xml in sorted_xml_files(&target.join("junit")) {
+                    args.push("--junit".to_owned());
+                    args.push(xml.display().to_string());
+                }
             }
         }
 
@@ -490,6 +757,13 @@ impl ProcessStepExecutor {
         stderr_log: Option<&Path>,
     ) -> Result<(i32, u64), FatalGateError> {
         let start = Instant::now();
+        let started_epoch = jiff::Timestamp::now().as_second();
+        let cg_dir = self
+            .timing_file
+            .is_some()
+            .then(resolve_cgroup_dir)
+            .flatten();
+        let cg_before = cg_dir.as_deref().and_then(sample_cgroup_snapshot);
         self.emit_line(
             prefix,
             &format!("Gate step {step}: started at {}", Self::utc_now()),
@@ -497,6 +771,7 @@ impl ProcessStepExecutor {
         let cmd = self.build_just_command(args, extra_env);
         let status = self.spawn_and_wait(cmd, prefix, stderr_log)?;
         let elapsed = start.elapsed().as_secs();
+        let ended_epoch = jiff::Timestamp::now().as_second();
         self.emit_line(
             prefix,
             &format!(
@@ -504,7 +779,11 @@ impl ProcessStepExecutor {
                 Self::utc_now()
             ),
         );
-        self.append_timing(step, elapsed, status);
+        if self.timing_file.is_some() {
+            let cg_after = cg_dir.as_deref().and_then(sample_cgroup_snapshot);
+            let cg_json = format_step_cgroup(cg_before, cg_after);
+            self.append_timing(step, elapsed, status, started_epoch, ended_epoch, &cg_json);
+        }
         Ok((status, elapsed))
     }
 
@@ -518,7 +797,7 @@ impl ProcessStepExecutor {
         } else {
             ("pre-merge", "target/nextest/ci/junit.xml")
         };
-        if self.planning {
+        if self.run_mode.is_planned() {
             let rust_crates = self.rust_crates_for_suite(request);
             return self.execute_suite_chunked(
                 request,
@@ -530,28 +809,37 @@ impl ProcessStepExecutor {
         }
 
         self.clear_evidence(step_name);
+        let ev_dir = self.allocate_evidence_dir(step_name, None);
         let log_path = self.root.join(format!("target/t2-logs/{step_name}.log"));
         let log_opt = self.fail_fast.then_some(log_path.as_path());
         let suite_args = suite_command_args(request, suite_name);
-        let extra_env: &[(&str, &str)] = if step_name == "t2-suite" {
-            &[("GOODFETCH_TEST_KEEP_GOING", "1")]
-        } else {
-            &[]
-        };
+        let extra_env_owned = self.unplanned_suite_env(step_name, &ev_dir, &suite_args);
+        let extra_env: Vec<(&str, &str)> = extra_env_owned
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
 
         let start = Instant::now();
+        let started_epoch = jiff::Timestamp::now().as_second();
+        let cg_dir = self
+            .timing_file
+            .is_some()
+            .then(resolve_cgroup_dir)
+            .flatten();
+        let cg_before = cg_dir.as_deref().and_then(sample_cgroup_snapshot);
         self.emit_line(
             None,
             &format!("Gate step {step_name}: started at {}", Self::utc_now()),
         );
         let nextest_status = self.spawn_and_wait(
-            self.build_just_command(&suite_args, extra_env),
+            self.build_just_command(&suite_args, &extra_env),
             None,
             log_opt,
         )?;
-        let (mut status, audit_failed) =
+        let (status, audit_failed) =
             self.maybe_run_features_audit(step_name, nextest_status, log_opt)?;
         let elapsed = start.elapsed().as_secs();
+        let ended_epoch = jiff::Timestamp::now().as_second();
         self.emit_line(
             None,
             &format!(
@@ -559,40 +847,199 @@ impl ProcessStepExecutor {
                 Self::utc_now()
             ),
         );
-        self.append_timing(step_name, elapsed, status);
-
+        if self.timing_file.is_some() {
+            let cg_after = cg_dir.as_deref().and_then(sample_cgroup_snapshot);
+            let cg_json = format_step_cgroup(cg_before, cg_after);
+            self.append_timing(
+                step_name,
+                elapsed,
+                status,
+                started_epoch,
+                ended_epoch,
+                &cg_json,
+            );
+        }
         if self.interrupted() {
             return Ok(interrupted_result(status, elapsed, log_opt, true));
         }
-        let raw_exit = status;
-        if step_name == "t2-suite" {
-            status = self.evaluate_t2_ratchet(step_name, status, None)?;
-        }
-        let breaker_reason = (status != 0 && self.fail_fast)
-            .then(|| self.check_t2_circuit_breaker(step_name, status, log_opt, None))
-            .flatten();
-        let halted = breaker_reason.is_some();
-        let evidence = suite_record_evidence(
-            &self.root,
+        self.finalize_unplanned_suite(
+            request,
+            step_name,
             junit_rel,
+            &ev_dir,
+            log_opt,
             status,
             nextest_status,
             audit_failed,
-            halted,
+            elapsed,
+        )
+    }
+
+    fn unplanned_suite_env(
+        &self,
+        step_name: &str,
+        ev_dir: &str,
+        suite_args: &[String],
+    ) -> Vec<(&'static str, String)> {
+        let docs_counts_dir = self.root.join("target/docs-samples-counts");
+        let _ = std::fs::create_dir_all(&docs_counts_dir);
+        let docs_run_id = format!(
+            "gate-{}-{}-{step_name}",
+            jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ"),
+            std::process::id()
+        );
+        let mut env = vec![
+            ("GOODFETCH_EVIDENCE_DIR", ev_dir.to_owned()),
+            ("GOODFETCH_EVIDENCE_STEP", step_name.to_owned()),
+            (
+                "GOODFETCH_DOCS_SAMPLES_COUNTS_DIR",
+                docs_counts_dir.display().to_string(),
+            ),
+            ("GOODFETCH_DOCS_SAMPLES_RUN_ID", docs_run_id),
+            (
+                "GOODFETCH_DOCS_SAMPLES_EXPECTED_PRODUCTS",
+                expected_docs_products(suite_args).to_owned(),
+            ),
+        ];
+        if step_name == "t2-suite" {
+            env.push(("GOODFETCH_TEST_KEEP_GOING", "1".to_owned()));
+        }
+        env
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal finalizer for unplanned suite step outcomes"
+    )]
+    fn finalize_unplanned_suite(
+        &self,
+        request: &StepExecutionRequest,
+        step_name: &str,
+        junit_rel: &str,
+        ev_dir: &str,
+        log_opt: Option<&Path>,
+        mut status: i32,
+        nextest_status: i32,
+        audit_failed: bool,
+        elapsed: u64,
+    ) -> Result<RawExecutionResult, FatalGateError> {
+        let step_evidence_dirs = vec![ev_dir.to_owned()];
+        let raw_exit = status;
+        let manifest_missing = !self.require_evidence_manifest(step_name, ev_dir);
+        if manifest_missing && status == 0 {
+            status = 1;
+        }
+        let dirty_tree = !self.check_worktree_clean(step_name);
+        if dirty_tree && status == 0 {
+            status = 1;
+        }
+        let inv_failed = !manifest_missing
+            && !dirty_tree
+            && !self.inventory_check(
+                step_name,
+                request.plan_members_raw.as_deref(),
+                &step_evidence_dirs,
+            );
+        if inv_failed && status == 0 {
+            status = 1;
+        }
+        let mut record_status = if status == 0 {
+            RecordStatus::Pass
+        } else {
+            RecordStatus::Fail
+        };
+        if step_name == "t2-suite" && !manifest_missing && !dirty_tree {
+            let outcome = self.evaluate_t2_ratchet(
+                step_name,
+                status,
+                Some(&self.root.join(ev_dir)),
+                inv_failed,
+            )?;
+            record_status = ratchet_to_record_status(outcome);
+        }
+        let (halt_kind, breaker_reason) = self.resolve_step_halt(
+            step_name,
+            raw_exit,
+            record_status,
+            dirty_tree,
+            log_opt,
+            &step_evidence_dirs,
+        );
+        if halt_kind == HaltKind::CircuitBreaker {
+            record_status = RecordStatus::Fail;
+        }
+        if step_name == "t2-suite" {
+            self.capture_t2_smoke_evidence(
+                record_status == RecordStatus::Pass,
+                halt_kind.is_halted(),
+                inv_failed,
+                &step_evidence_dirs,
+            );
+        }
+        let effective_status = effective_exit(record_status, status);
+        let faults = SuiteFaults {
+            audit_failed,
+            compile_failed: false,
+            inventory_failed: inv_failed,
+        };
+        let evidence = suite_record_evidence(
+            &self.root,
+            junit_rel,
+            record_status,
+            nextest_status,
+            faults,
+            halt_kind.is_halted(),
+            &step_evidence_dirs,
         );
         Ok(RawExecutionResult {
             raw_exit_status: raw_exit,
-            effective_status: status,
+            effective_status,
+            record_status,
             elapsed_secs: elapsed,
-            failure_class: classify_failure(raw_exit, status, halted),
+            failure_class: classify_failure(
+                raw_exit,
+                effective_status,
+                record_status,
+                halt_kind.is_halted(),
+            ),
             log_path: log_opt.map(Path::to_path_buf),
             junit_path: None,
-            halted,
+            halt_kind,
             breaker_reason,
             record_evidence: evidence,
             ran_test_step: true,
             interrupted: false,
         })
+    }
+
+    fn resolve_step_halt(
+        &self,
+        step_name: &str,
+        raw_exit: i32,
+        record_status: RecordStatus,
+        dirty_tree: bool,
+        log_opt: Option<&Path>,
+        step_evidence_dirs: &[String],
+    ) -> (HaltKind, Option<String>) {
+        if dirty_tree {
+            let reason = self
+                .is_dirty_halted()
+                .unwrap_or_else(|| format!("worktree dirtied by {step_name}"));
+            return (HaltKind::DirtyWorktree, Some(reason));
+        }
+        if record_status != RecordStatus::Pass
+            && self.fail_fast
+            && let Some(reason) = self.check_t2_circuit_breaker(
+                step_name,
+                raw_exit,
+                log_opt,
+                None,
+                step_evidence_dirs,
+            )
+        {
+            return (HaltKind::CircuitBreaker, Some(reason));
+        }
+        (HaltKind::None, None)
     }
 
     fn rust_crates_for_suite(&self, request: &StepExecutionRequest) -> Vec<String> {
@@ -646,6 +1093,7 @@ impl ProcessStepExecutor {
         step_name: &str,
         target: &Path,
         start: Instant,
+        started_epoch: i64,
     ) -> Result<Option<RawExecutionResult>, FatalGateError> {
         if self
             .root
@@ -673,6 +1121,7 @@ impl ProcessStepExecutor {
         }
         if extract_status != 0 {
             let elapsed = start.elapsed().as_secs();
+            let ended_epoch = jiff::Timestamp::now().as_second();
             self.emit_line(
                 None,
                 &format!(
@@ -680,15 +1129,28 @@ impl ProcessStepExecutor {
                     Self::utc_now()
                 ),
             );
-            self.append_timing(step_name, elapsed, extract_status);
+            self.append_timing(
+                step_name,
+                elapsed,
+                extract_status,
+                started_epoch,
+                ended_epoch,
+                "null",
+            );
             return Ok(Some(RawExecutionResult {
                 raw_exit_status: extract_status,
                 effective_status: extract_status,
+                record_status: RecordStatus::Fail,
                 elapsed_secs: elapsed,
-                failure_class: classify_failure(extract_status, extract_status, false),
+                failure_class: classify_failure(
+                    extract_status,
+                    extract_status,
+                    RecordStatus::Fail,
+                    false,
+                ),
                 log_path: Some(extract_log),
                 junit_path: None,
-                halted: false,
+                halt_kind: HaltKind::None,
                 breaker_reason: None,
                 record_evidence: Vec::new(),
                 ran_test_step: true,
@@ -696,6 +1158,134 @@ impl ProcessStepExecutor {
             }));
         }
         Ok(None)
+    }
+
+    fn hoist_chunked_setup(
+        &self,
+        step_name: &str,
+        quarantine_file: &Path,
+    ) -> Result<i32, FatalGateError> {
+        let mut tool_args = vec!["_test-tools".to_owned()];
+        if let Ok(engine) = std::env::var("GOODFETCH_TEST_ENGINE")
+            && !engine.is_empty()
+        {
+            tool_args.push("--engine".to_owned());
+            tool_args.push(engine);
+        }
+        let (tools_status, _) = self.run_timed(step_name, None, &tool_args, &[], None)?;
+        if self.interrupted() || tools_status != 0 {
+            return Ok(tools_status);
+        }
+        let start = Instant::now();
+        let started_epoch = jiff::Timestamp::now().as_second();
+        let cg_dir = self
+            .timing_file
+            .is_some()
+            .then(resolve_cgroup_dir)
+            .flatten();
+        let cg_before = cg_dir.as_deref().and_then(sample_cgroup_snapshot);
+        self.emit_line(
+            None,
+            &format!("Gate step {step_name}: started at {}", Self::utc_now()),
+        );
+        let output = self
+            .build_just_command(&["_quarantine-exclude".to_owned()], &[])
+            .output()
+            .map_err(|err| FatalGateError {
+                exit_code: 1,
+                message: format!("failed running `_quarantine-exclude`: {err}"),
+            })?;
+        let quarantine_status = output.status.code().unwrap_or(1);
+        if quarantine_status == 0 {
+            let _ = std::fs::write(quarantine_file, &output.stdout);
+        } else if !output.stderr.is_empty() {
+            output::error(&String::from_utf8_lossy(&output.stderr));
+        }
+        let elapsed = start.elapsed().as_secs();
+        let ended_epoch = jiff::Timestamp::now().as_second();
+        self.emit_line(
+            None,
+            &format!(
+                "Gate step {step_name}: ended at {} after {elapsed} s, exit status {quarantine_status}",
+                Self::utc_now()
+            ),
+        );
+        if self.timing_file.is_some() {
+            let cg_after = cg_dir.as_deref().and_then(sample_cgroup_snapshot);
+            let cg_json = format_step_cgroup(cg_before, cg_after);
+            self.append_timing(
+                step_name,
+                elapsed,
+                quarantine_status,
+                started_epoch,
+                ended_epoch,
+                &cg_json,
+            );
+        }
+        Ok(quarantine_status)
+    }
+
+    fn run_post_chunk_rust_checks(
+        &self,
+        step_name: &str,
+        rust_crates: &[String],
+        paths: &ChunkedPaths<'_>,
+        state: &mut ChunkedSuiteState,
+    ) -> Result<(), FatalGateError> {
+        let target = self.root.join("target");
+        if !state.halt_kind.is_halted()
+            && state.overall == 0
+            && !rust_crates.is_empty()
+            && !self.interrupted()
+        {
+            let doc_log = target.join(format!("t2-logs/{step_name}-doctests.log"));
+            let mut doc_args = vec!["_test-doctests".to_owned()];
+            doc_args.extend(rust_crates.iter().cloned());
+            let tools_str = paths.tools_manifest.display().to_string();
+            let counts_str = paths.docs_counts_dir.display().to_string();
+            let doc_env = [
+                ("GOODFETCH_TEST_TOOLS", tools_str.as_str()),
+                ("GOODFETCH_DOCS_SAMPLES_COUNTS_DIR", counts_str.as_str()),
+                ("GOODFETCH_DOCS_SAMPLES_RUN_ID", paths.docs_run_id),
+            ];
+            let (doc_status, _) =
+                self.run_timed(step_name, None, &doc_args, &doc_env, Some(&doc_log))?;
+            if doc_status != 0 {
+                append_non_junit_failure(&target, &format!("doctests:{doc_status}"));
+                state.doctests_failed = true;
+                state.suite_compile_failed = true;
+                state.overall = doc_status;
+                if state.raw_overall == 0 {
+                    state.raw_overall = doc_status;
+                }
+            }
+        }
+        if step_name == "pre-merge"
+            && !state.halt_kind.is_halted()
+            && state.overall == 0
+            && !rust_crates.is_empty()
+            && !self.interrupted()
+        {
+            let mut unref_args = vec![
+                "_test-unreferenced-snapshots".to_owned(),
+                paths.quarantine_file.display().to_string(),
+                "target/t2-references".to_owned(),
+            ];
+            unref_args.extend(rust_crates.iter().cloned());
+            let (unref_status, _) = self.run_timed(step_name, None, &unref_args, &[], None)?;
+            if unref_status != 0 {
+                append_non_junit_failure(
+                    &target,
+                    &format!("unreferenced-snapshots:{unref_status}"),
+                );
+                state.suite_compile_failed = true;
+                state.overall = unref_status;
+                if state.raw_overall == 0 {
+                    state.raw_overall = unref_status;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn execute_suite_chunked(
@@ -707,10 +1297,10 @@ impl ProcessStepExecutor {
         rust_crates: &[String],
     ) -> Result<RawExecutionResult, FatalGateError> {
         let target = self.root.join("target");
-        let t2_junit_dir = target.join("t2-junit");
-        let _ = std::fs::remove_dir_all(&t2_junit_dir);
-        let _ = std::fs::remove_file(target.join("non-junit-failure.txt"));
-        let _ = std::fs::create_dir_all(&t2_junit_dir);
+        let owned_paths = prepare_chunked_dirs(&target, step_name);
+        let paths = owned_paths.as_paths();
+        let chunked_rust =
+            self.fail_fast && self.t2_chunk_size > 0 && rust_crates.len() > self.t2_chunk_size;
         let extra_env: &[(&str, &str)] = if step_name == "t2-suite" {
             &[("GOODFETCH_TEST_KEEP_GOING", "1")]
         } else {
@@ -718,89 +1308,240 @@ impl ProcessStepExecutor {
         };
 
         let start = Instant::now();
+        let started_epoch = jiff::Timestamp::now().as_second();
+        let cg_dir = self
+            .timing_file
+            .is_some()
+            .then(resolve_cgroup_dir)
+            .flatten();
+        let cg_before = cg_dir.as_deref().and_then(sample_cgroup_snapshot);
         self.emit_line(
             None,
             &format!("Gate step {step_name}: started at {}", Self::utc_now()),
         );
-        if let Some(early) = self.ensure_docs_samples_extracted(step_name, &target, start)? {
+        if !chunked_rust
+            && let Some(early) =
+                self.ensure_docs_samples_extracted(step_name, &target, start, started_epoch)?
+        {
             return Ok(early);
         }
 
-        let RustChunksOutcome {
-            mut overall,
-            suite_nextest_status,
-            mut halted,
-            mut breaker_reason,
-            doctests_failed,
-        } = self.run_rust_chunks(
-            request,
-            suite_name,
-            junit_rel,
-            rust_crates,
-            extra_env,
-            &t2_junit_dir,
-        )?;
+        let mut state = ChunkedSuiteState::default();
+        if chunked_rust {
+            let hoist_status = self.hoist_chunked_setup(step_name, paths.quarantine_file)?;
+            if self.interrupted() {
+                return Ok(interrupted_result(
+                    hoist_status,
+                    start.elapsed().as_secs(),
+                    None,
+                    true,
+                ));
+            }
+            if hoist_status != 0 {
+                state.suite_compile_failed = true;
+                state.overall = hoist_status;
+                state.raw_overall = hoist_status;
+                state.halt_kind = HaltKind::CircuitBreaker;
+            }
+        }
 
-        if !halted && !self.interrupted() {
-            let (nr_status, nr_breaker) = self.run_non_rust_dag(
+        if !state.halt_kind.is_halted() && !self.interrupted() {
+            self.run_rust_chunks(
+                request,
+                suite_name,
+                junit_rel,
+                rust_crates,
+                chunked_rust,
+                extra_env,
+                &paths,
+                &mut state,
+            )?;
+        }
+        if chunked_rust {
+            self.run_post_chunk_rust_checks(step_name, rust_crates, &paths, &mut state)?;
+        }
+
+        let mut non_rust_waived = false;
+        if !state.halt_kind.is_halted() && !state.suite_compile_failed && !self.interrupted() {
+            let nr = self.run_non_rust_dag(
                 step_name,
                 suite_name,
                 extra_env,
-                doctests_failed,
+                state.doctests_failed,
                 request.node.demand,
+                chunked_rust,
+                &paths,
             )?;
-            if nr_status != 0 && overall == 0 {
-                overall = nr_status;
+            if nr.status != 0 && state.overall == 0 {
+                state.overall = nr.status;
             }
-            if let Some(reason) = nr_breaker {
-                breaker_reason = Some(reason);
-                halted = true;
+            if nr.raw_status != 0 && state.raw_overall == 0 {
+                state.raw_overall = nr.raw_status;
+            }
+            if nr.any_waived {
+                state.any_waived = true;
+                non_rust_waived = true;
+            }
+            if nr.halt_kind.is_halted() {
+                state.halt_kind = nr.halt_kind;
+                state.breaker_reason = nr.breaker_reason.or_else(|| self.is_dirty_halted());
             }
         }
 
-        let (suite_audit_failed, mut overall) =
-            self.run_chunked_features_audit(step_name, halted, overall)?;
+        self.finalize_chunked_suite(
+            request,
+            step_name,
+            &paths,
+            state,
+            non_rust_waived,
+            start,
+            started_epoch,
+            cg_dir.as_deref(),
+            cg_before,
+        )
+    }
 
+    fn emit_step_end_and_timing(
+        &self,
+        step_name: &str,
+        start: Instant,
+        started_epoch: i64,
+        exit_status: i32,
+        cg_dir: Option<&Path>,
+        cg_before: Option<crate::budgets::timings::CgroupSnapshot>,
+    ) -> u64 {
         let elapsed = start.elapsed().as_secs();
+        let ended_epoch = jiff::Timestamp::now().as_second();
         self.emit_line(
             None,
             &format!(
-                "Gate step {step_name}: ended at {} after {elapsed} s, exit status {overall}",
+                "Gate step {step_name}: ended at {} after {elapsed} s, exit status {exit_status}",
                 Self::utc_now()
             ),
         );
-        self.append_timing(step_name, elapsed, overall);
-        if self.interrupted() {
-            return Ok(interrupted_result(overall, elapsed, None, true));
+        if self.timing_file.is_some() {
+            let cg_after = cg_dir.and_then(sample_cgroup_snapshot);
+            let cg_json = format_step_cgroup(cg_before, cg_after);
+            self.append_timing(
+                step_name,
+                elapsed,
+                exit_status,
+                started_epoch,
+                ended_epoch,
+                &cg_json,
+            );
+        }
+        elapsed
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal chunked suite finalizer recording timing, inventory, dedup, and evidence"
+    )]
+    fn finalize_chunked_suite(
+        &self,
+        request: &StepExecutionRequest,
+        step_name: &str,
+        paths: &ChunkedPaths<'_>,
+        mut state: ChunkedSuiteState,
+        non_rust_waived: bool,
+        start: Instant,
+        started_epoch: i64,
+        cg_dir: Option<&Path>,
+        cg_before: Option<crate::budgets::timings::CgroupSnapshot>,
+    ) -> Result<RawExecutionResult, FatalGateError> {
+        let (suite_audit_failed, next_overall) = self.run_chunked_features_audit(
+            step_name,
+            state.halt_kind.is_halted() || state.suite_compile_failed,
+            state.overall,
+        )?;
+        state.overall = next_overall;
+        if suite_audit_failed && state.raw_overall == 0 {
+            state.raw_overall = state.overall;
         }
 
-        let raw_exit = overall;
-        if step_name == "t2-suite" && halted && self.observe_t2 {
-            let br = breaker_reason.as_deref().unwrap_or("circuit breaker");
-            output::error(&format!(
-                "note[observe-t2] chunked {step_name} halted ({br}) during --observe-t2 ramp (non-blocking)"
-            ));
-            overall = 0;
-            halted = false;
-            breaker_reason = None;
+        let ev_dirs_snapshot = paths
+            .step_evidence_dirs
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let mut inv_failed = false;
+        if !state.halt_kind.is_halted()
+            && !state.suite_compile_failed
+            && !self.interrupted()
+            && !self.inventory_check(
+                step_name,
+                request.plan_members_raw.as_deref(),
+                &ev_dirs_snapshot,
+            )
+        {
+            inv_failed = true;
+            if state.overall == 0 {
+                state.overall = 1;
+            }
+            if step_name == "t2-suite" {
+                let _ = self.evaluate_t2_ratchet(step_name, state.overall, None, true)?;
+            }
         }
+
+        let timing_exit = if state.raw_overall != 0 {
+            state.raw_overall
+        } else {
+            state.overall
+        };
+        let elapsed = self.emit_step_end_and_timing(
+            step_name,
+            start,
+            started_epoch,
+            timing_exit,
+            cg_dir,
+            cg_before,
+        );
+        if self.interrupted() {
+            return Ok(interrupted_result(timing_exit, elapsed, None, true));
+        }
+
+        let halted = state.halt_kind.is_halted();
+        let record_status = if state.overall != 0 || halted || inv_failed {
+            RecordStatus::Fail
+        } else if state.any_waived {
+            RecordStatus::Waived
+        } else {
+            RecordStatus::Pass
+        };
+        let effective_status = effective_exit(record_status, state.overall);
+        if step_name == "t2-suite" {
+            self.capture_t2_smoke_evidence(
+                record_status == RecordStatus::Pass && !non_rust_waived,
+                halted,
+                inv_failed,
+                &ev_dirs_snapshot,
+            );
+        }
+        let faults = SuiteFaults {
+            audit_failed: suite_audit_failed,
+            compile_failed: state.suite_compile_failed,
+            inventory_failed: inv_failed,
+        };
         let evidence = chunked_record_evidence(
             &self.root,
-            &t2_junit_dir,
-            overall,
-            suite_nextest_status,
-            suite_audit_failed,
+            paths.t2_junit_dir,
+            record_status,
+            state.suite_nextest_status,
+            faults,
             halted,
+            &ev_dirs_snapshot,
         );
         Ok(RawExecutionResult {
-            raw_exit_status: raw_exit,
-            effective_status: overall,
+            raw_exit_status: timing_exit,
+            effective_status,
+            record_status,
             elapsed_secs: elapsed,
-            failure_class: classify_failure(raw_exit, overall, halted),
+            failure_class: classify_failure(timing_exit, effective_status, record_status, halted),
             log_path: None,
             junit_path: None,
-            halted,
-            breaker_reason,
+            halt_kind: state.halt_kind,
+            breaker_reason: state.breaker_reason,
             record_evidence: evidence,
             ran_test_step: true,
             interrupted: false,
@@ -832,29 +1573,24 @@ impl ProcessStepExecutor {
         Ok((false, overall))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal suite chunk runner receiving resolved step context and shared evidence dirs"
+    )]
     fn run_rust_chunks(
         &self,
         request: &StepExecutionRequest,
         suite_name: &str,
         junit_rel: &str,
         rust_crates: &[String],
+        chunked_rust: bool,
         extra_env: &[(&str, &str)],
-        t2_junit_dir: &Path,
-    ) -> Result<RustChunksOutcome, FatalGateError> {
-        let action = request.action;
+        paths: &ChunkedPaths<'_>,
+        state: &mut ChunkedSuiteState,
+    ) -> Result<(), FatalGateError> {
         let step_name = request.node.name.as_str();
-        let target = self.root.join("target");
-        let mut overall = 0;
-        let mut suite_nextest_status = 0;
-        let mut halted = false;
-        let mut breaker_reason = None;
-        let mut doctests_failed = false;
-
-        let mut rust_env: Vec<(&str, &str)> = extra_env.to_vec();
-        rust_env.push(("GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK", "1"));
-
         let batches: Vec<Vec<String>> = if !rust_crates.is_empty() {
-            if self.fail_fast && self.t2_chunk_size > 0 && rust_crates.len() > self.t2_chunk_size {
+            if chunked_rust {
                 rust_crates
                     .chunks(self.t2_chunk_size)
                     .map(<[String]>::to_vec)
@@ -862,74 +1598,207 @@ impl ProcessStepExecutor {
             } else {
                 vec![rust_crates.to_vec()]
             }
-        } else if action == StepAction::Run {
+        } else if request.action == StepAction::Run {
             vec![vec!["--rust-only".to_owned()]]
         } else {
             Vec::new()
         };
 
         for (idx, chunk) in batches.iter().enumerate() {
-            if halted || self.interrupted() {
+            if state.halt_kind.is_halted() || self.interrupted() {
                 continue;
             }
-            let chunk_num = idx + 1;
-            let chunk_log = target.join(format!("t2-logs/{step_name}-chunk-{chunk_num}.log"));
-            let _ = std::fs::remove_file(self.root.join(junit_rel));
-            let _ = std::fs::remove_file(target.join("non-junit-failure.txt"));
-
-            let mut args = vec!["test".to_owned(), suite_name.to_owned()];
-            args.extend(chunk.iter().cloned());
-            let (mut chunk_status, _) = self.run_timed(
-                &format!("{step_name}-chunk-{chunk_num}"),
-                None,
-                &args,
-                &rust_env,
-                Some(&chunk_log),
+            self.run_one_rust_chunk(
+                step_name,
+                suite_name,
+                junit_rel,
+                idx + 1,
+                chunk,
+                chunked_rust,
+                extra_env,
+                paths,
+                state,
             )?;
-
-            if std::fs::read_to_string(target.join("non-junit-failure.txt"))
-                .is_ok_and(|text| text.lines().any(|line| line.starts_with("doctests:")))
-            {
-                doctests_failed = true;
-            }
-
-            let chunk_xml = t2_junit_dir.join(format!("chunk-{chunk_num}.xml"));
-            if self.root.join(junit_rel).is_file() {
-                let _ = std::fs::copy(self.root.join(junit_rel), &chunk_xml);
-            }
-            if step_name == "t2-suite" {
-                chunk_status =
-                    self.evaluate_t2_ratchet(step_name, chunk_status, Some(&chunk_xml))?;
-            }
-            if chunk_status != 0 {
-                if overall == 0 {
-                    overall = chunk_status;
-                }
-                if suite_nextest_status == 0 || chunk_status != 100 {
-                    suite_nextest_status = chunk_status;
-                }
-                if self.fail_fast
-                    && let Some(reason) = self.check_t2_circuit_breaker(
-                        step_name,
-                        chunk_status,
-                        Some(&chunk_log),
-                        None,
-                    )
-                {
-                    breaker_reason = Some(reason);
-                    halted = true;
-                }
-            }
         }
-        Ok(RustChunksOutcome {
-            overall,
-            suite_nextest_status,
-            halted,
-            breaker_reason,
-            doctests_failed,
-        })
+        Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal single Rust chunk executor updating shared chunked suite state"
+    )]
+    fn run_one_rust_chunk(
+        &self,
+        step_name: &str,
+        suite_name: &str,
+        junit_rel: &str,
+        chunk_num: usize,
+        chunk: &[String],
+        chunked_rust: bool,
+        extra_env: &[(&str, &str)],
+        paths: &ChunkedPaths<'_>,
+        state: &mut ChunkedSuiteState,
+    ) -> Result<(), FatalGateError> {
+        let target = self.root.join("target");
+        let chunk_label = format!("chunk-{chunk_num}");
+        let chunk_log = target.join(format!("t2-logs/{step_name}-{chunk_label}.log"));
+        let chunk_ev_dir = self.allocate_evidence_dir(step_name, Some(&chunk_label));
+        if let Ok(mut dirs) = paths.step_evidence_dirs.lock() {
+            dirs.push(chunk_ev_dir.clone());
+        }
+        let _ = std::fs::remove_file(self.root.join(junit_rel));
+        let _ = std::fs::remove_file(target.join("non-junit-failure.txt"));
+
+        let env_owned = build_rust_chunk_env(
+            step_name,
+            &chunk_label,
+            &chunk_ev_dir,
+            chunked_rust,
+            extra_env,
+            paths,
+        );
+        let env_pairs: Vec<(&str, &str)> = env_owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+
+        let mut args = vec!["test".to_owned(), suite_name.to_owned()];
+        args.extend(chunk.iter().cloned());
+        let (mut chunk_status, _) = self.run_timed(
+            &format!("{step_name}-{chunk_label}"),
+            None,
+            &args,
+            &env_pairs,
+            Some(&chunk_log),
+        )?;
+        if self.interrupted() {
+            return Ok(());
+        }
+        if chunk_status != 0 && state.raw_overall == 0 {
+            state.raw_overall = chunk_status;
+        }
+        let non_junit_text =
+            std::fs::read_to_string(target.join("non-junit-failure.txt")).unwrap_or_default();
+        if non_junit_text
+            .lines()
+            .any(|line| line.starts_with("doctests:"))
+        {
+            state.doctests_failed = true;
+        }
+        let junit_abs = self.root.join(junit_rel);
+        let chunk_xml = paths.t2_junit_dir.join(format!("{chunk_label}.xml"));
+        if junit_abs.is_file() {
+            let _ = std::fs::copy(&junit_abs, &chunk_xml);
+        }
+        let chunk_compile_error = !non_junit_text.trim().is_empty()
+            || (chunk_status != 0 && chunk_status != 100 && !junit_abs.is_file());
+        let chunk_manifest_missing = !self.require_evidence_manifest(step_name, &chunk_ev_dir);
+        if chunk_manifest_missing && chunk_status == 0 {
+            chunk_status = 1;
+        }
+        if !self.check_worktree_clean(&format!("{step_name} {chunk_label}")) {
+            if chunk_status == 0 {
+                chunk_status = 1;
+            }
+            if state.overall == 0 {
+                state.overall = chunk_status;
+            }
+            state.halt_kind = HaltKind::DirtyWorktree;
+            state.breaker_reason = self.is_dirty_halted();
+            return Ok(());
+        }
+        self.record_chunk_outcome(
+            step_name,
+            chunk_status,
+            &chunk_ev_dir,
+            &chunk_log,
+            chunk_compile_error,
+            chunk_manifest_missing,
+            paths,
+            state,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal chunk ratchet and circuit-breaker evaluator"
+    )]
+    fn record_chunk_outcome(
+        &self,
+        step_name: &str,
+        chunk_status: i32,
+        chunk_ev_dir: &str,
+        chunk_log: &Path,
+        chunk_compile_error: bool,
+        chunk_manifest_missing: bool,
+        paths: &ChunkedPaths<'_>,
+        state: &mut ChunkedSuiteState,
+    ) -> Result<(), FatalGateError> {
+        let mut chunk_record = if chunk_status == 0 {
+            RecordStatus::Pass
+        } else {
+            RecordStatus::Fail
+        };
+        if step_name == "t2-suite" && !chunk_compile_error && !chunk_manifest_missing {
+            let outcome = self.evaluate_t2_ratchet(
+                step_name,
+                chunk_status,
+                Some(&self.root.join(chunk_ev_dir)),
+                false,
+            )?;
+            chunk_record = ratchet_to_record_status(outcome);
+        }
+        let ev_dirs_now = paths
+            .step_evidence_dirs
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if chunk_record == RecordStatus::Waived {
+            if let Some(reason) = self.check_t2_circuit_breaker(
+                step_name,
+                chunk_status,
+                Some(chunk_log),
+                None,
+                &ev_dirs_now,
+            ) {
+                chunk_record = RecordStatus::Fail;
+                state.breaker_reason = Some(reason);
+                state.halt_kind = HaltKind::CircuitBreaker;
+            } else {
+                state.any_waived = true;
+            }
+        }
+        if chunk_record == RecordStatus::Fail {
+            if state.overall == 0 {
+                state.overall = if chunk_status != 0 { chunk_status } else { 1 };
+            }
+            if state.suite_nextest_status == 0 || chunk_status != 100 {
+                state.suite_nextest_status = chunk_status;
+            }
+            if chunk_compile_error {
+                state.suite_compile_failed = true;
+                state.halt_kind = HaltKind::CircuitBreaker;
+            } else if !state.halt_kind.is_halted()
+                && self.fail_fast
+                && let Some(reason) = self.check_t2_circuit_breaker(
+                    step_name,
+                    chunk_status,
+                    Some(chunk_log),
+                    None,
+                    &ev_dirs_now,
+                )
+            {
+                state.breaker_reason = Some(reason);
+                state.halt_kind = HaltKind::CircuitBreaker;
+            }
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal split non-Rust DAG runner receiving parent budget demand and shared paths"
+    )]
     fn run_non_rust_dag(
         &self,
         step_name: &str,
@@ -937,31 +1806,25 @@ impl ProcessStepExecutor {
         extra_env: &[(&str, &str)],
         doctests_failed: bool,
         parent_demand: ResourceDemand,
-    ) -> Result<(i32, Option<String>), FatalGateError> {
+        tools_already_built: bool,
+        paths: &ChunkedPaths<'_>,
+    ) -> Result<NonRustOutcome, FatalGateError> {
         let target = self.root.join("target");
         for xml in sorted_xml_files(&target.join("junit")) {
             let _ = std::fs::remove_file(xml);
         }
         let _ = std::fs::remove_file(target.join("non-junit-failure.txt"));
 
-        if suite_name != "quick" {
-            let mut tool_args = vec!["_test-tools".to_owned()];
-            if let Ok(engine) = std::env::var("GOODFETCH_TEST_ENGINE")
-                && !engine.is_empty()
-            {
-                tool_args.push("--engine".to_owned());
-                tool_args.push(engine);
-            }
-            let tools_log = target.join(format!("t2-logs/{step_name}-test-tools.log"));
-            let (tools_status, _) = self.run_timed(
-                &format!("{step_name}-test-tools"),
-                None,
-                &tool_args,
-                &[],
-                Some(&tools_log),
-            )?;
+        if suite_name != "quick" && !tools_already_built {
+            let tools_status = self.run_non_rust_tools_setup(step_name, &target)?;
             if self.interrupted() || tools_status != 0 {
-                return Ok((tools_status, None));
+                return Ok(NonRustOutcome {
+                    status: tools_status,
+                    raw_status: tools_status,
+                    any_waived: false,
+                    halt_kind: HaltKind::None,
+                    breaker_reason: None,
+                });
             }
         }
 
@@ -983,10 +1846,8 @@ impl ProcessStepExecutor {
         let sub_exec: Arc<dyn StepExecutor> = Arc::new(NonRustSubExecutor {
             parent: self.clone(),
             step_name: step_name.to_owned(),
-            extra_env: extra_env
-                .iter()
-                .map(|&(k, v)| (k.to_owned(), v.to_owned()))
-                .collect(),
+            extra_env: build_non_rust_extra_env(extra_env, paths),
+            step_evidence_dirs: Arc::clone(paths.step_evidence_dirs),
         });
         let _compute_lease = ComputeLeaseGuard::new(Arc::clone(&self.shared_pool), parent_demand);
         let summary = schedule_dag_with_pool(
@@ -996,29 +1857,388 @@ impl ProcessStepExecutor {
             Arc::clone(&self.shared_pool),
         )?;
         if summary.interrupted_signal.is_some() {
-            return Ok((143, None));
+            return Ok(NonRustOutcome {
+                status: 143,
+                raw_status: 143,
+                any_waived: false,
+                halt_kind: HaltKind::None,
+                breaker_reason: None,
+            });
         }
         let status = summary.first_red_status.unwrap_or(0);
+        let raw_status = summary
+            .outcomes
+            .iter()
+            .find_map(|o| o.raw_exit_status.filter(|&c| c != 0))
+            .unwrap_or(status);
+        let any_waived = summary
+            .outcomes
+            .iter()
+            .any(|o| o.failure_class == FailureClass::RatchetWaived);
         let breaker = summary
             .outcomes
             .iter()
             .find_map(|o| o.halted.then(|| o.reason.clone()).flatten());
-        Ok((status, breaker))
+        let halt_kind = if self.is_dirty_halted().is_some() {
+            HaltKind::DirtyWorktree
+        } else if breaker.is_some() {
+            HaltKind::CircuitBreaker
+        } else {
+            HaltKind::None
+        };
+        Ok(NonRustOutcome {
+            status,
+            raw_status,
+            any_waived,
+            halt_kind,
+            breaker_reason: breaker,
+        })
+    }
+
+    fn run_non_rust_tools_setup(
+        &self,
+        step_name: &str,
+        target: &Path,
+    ) -> Result<i32, FatalGateError> {
+        let mut tool_args = vec!["_test-tools".to_owned()];
+        if let Ok(engine) = std::env::var("GOODFETCH_TEST_ENGINE")
+            && !engine.is_empty()
+        {
+            tool_args.push("--engine".to_owned());
+            tool_args.push(engine);
+        }
+        let tools_log = target.join(format!("t2-logs/{step_name}-test-tools.log"));
+        let (tools_status, _) = self.run_timed(
+            &format!("{step_name}-test-tools"),
+            None,
+            &tool_args,
+            &[],
+            Some(&tools_log),
+        )?;
+        Ok(tools_status)
     }
 }
 
-struct RustChunksOutcome {
+struct OwnedChunkedPaths {
+    t2_junit_dir: PathBuf,
+    t2_refs_dir: PathBuf,
+    docs_counts_dir: PathBuf,
+    docs_run_id: String,
+    quarantine_file: PathBuf,
+    tools_manifest: PathBuf,
+    step_evidence_dirs: Arc<Mutex<Vec<String>>>,
+}
+
+impl OwnedChunkedPaths {
+    fn as_paths(&self) -> ChunkedPaths<'_> {
+        ChunkedPaths {
+            t2_junit_dir: &self.t2_junit_dir,
+            t2_refs_dir: &self.t2_refs_dir,
+            docs_counts_dir: &self.docs_counts_dir,
+            docs_run_id: &self.docs_run_id,
+            quarantine_file: &self.quarantine_file,
+            tools_manifest: &self.tools_manifest,
+            step_evidence_dirs: &self.step_evidence_dirs,
+        }
+    }
+}
+
+fn prepare_chunked_dirs(target: &Path, step_name: &str) -> OwnedChunkedPaths {
+    let t2_junit_dir = target.join("t2-junit");
+    let t2_refs_dir = target.join("t2-references");
+    let docs_counts_dir = target.join("docs-samples-counts");
+    let quarantine_file = target.join("t2-quarantine.json");
+    let tools_manifest = target.join("test-tools.json");
+    let _ = std::fs::remove_dir_all(&t2_junit_dir);
+    let _ = std::fs::remove_dir_all(target.join("t2-smoke-evidence"));
+    let _ = std::fs::remove_dir_all(&t2_refs_dir);
+    let _ = std::fs::remove_dir_all(&docs_counts_dir);
+    let _ = std::fs::remove_file(&quarantine_file);
+    let _ = std::fs::remove_file(target.join("non-junit-failure.txt"));
+    let _ = std::fs::create_dir_all(&t2_junit_dir);
+    let _ = std::fs::create_dir_all(&t2_refs_dir);
+    let _ = std::fs::create_dir_all(&docs_counts_dir);
+    let docs_run_id = format!(
+        "gate-{}-{}-{step_name}",
+        jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ"),
+        std::process::id()
+    );
+    OwnedChunkedPaths {
+        t2_junit_dir,
+        t2_refs_dir,
+        docs_counts_dir,
+        docs_run_id,
+        quarantine_file,
+        tools_manifest,
+        step_evidence_dirs: Arc::new(Mutex::new(Vec::new())),
+    }
+}
+
+fn build_rust_chunk_env(
+    step_name: &str,
+    chunk_label: &str,
+    chunk_ev_dir: &str,
+    chunked_rust: bool,
+    extra_env: &[(&str, &str)],
+    paths: &ChunkedPaths<'_>,
+) -> Vec<(String, String)> {
+    let mut env_owned: Vec<(String, String)> = extra_env
+        .iter()
+        .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+    env_owned.push(("GOODFETCH_EVIDENCE_DIR".to_owned(), chunk_ev_dir.to_owned()));
+    env_owned.push(("GOODFETCH_EVIDENCE_STEP".to_owned(), step_name.to_owned()));
+    env_owned.push((
+        "GOODFETCH_EVIDENCE_CHUNK".to_owned(),
+        chunk_label.to_owned(),
+    ));
+    env_owned.push((
+        "GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK".to_owned(),
+        "1".to_owned(),
+    ));
+    env_owned.push((
+        "GOODFETCH_DOCS_SAMPLES_DEFER_CHECK".to_owned(),
+        "1".to_owned(),
+    ));
+    env_owned.push((
+        "GOODFETCH_DOCS_SAMPLES_COUNTS_DIR".to_owned(),
+        paths.docs_counts_dir.display().to_string(),
+    ));
+    env_owned.push((
+        "GOODFETCH_DOCS_SAMPLES_RUN_ID".to_owned(),
+        paths.docs_run_id.to_owned(),
+    ));
+    if chunked_rust {
+        env_owned.push((
+            "GOODFETCH_TEST_UNIFIED_WORKSPACE".to_owned(),
+            "1".to_owned(),
+        ));
+        env_owned.push((
+            "GOODFETCH_TEST_TOOLS".to_owned(),
+            paths.tools_manifest.display().to_string(),
+        ));
+        env_owned.push(("GOODFETCH_TEST_TOOLS_PREPARED".to_owned(), "1".to_owned()));
+        env_owned.push((
+            "GOODFETCH_TEST_QUARANTINE_FILE".to_owned(),
+            paths.quarantine_file.display().to_string(),
+        ));
+        env_owned.push(("GOODFETCH_TEST_SKIP_DOCTESTS".to_owned(), "1".to_owned()));
+        env_owned.push((
+            "GOODFETCH_TEST_DEFER_UNREFERENCED".to_owned(),
+            "1".to_owned(),
+        ));
+        if step_name != "t2-suite" {
+            env_owned.push((
+                "INSTA_SNAPSHOT_REFERENCES_FILE".to_owned(),
+                paths
+                    .t2_refs_dir
+                    .join(format!("{chunk_label}.txt"))
+                    .display()
+                    .to_string(),
+            ));
+        }
+    }
+    env_owned
+}
+
+fn build_non_rust_extra_env(
+    extra_env: &[(&str, &str)],
+    paths: &ChunkedPaths<'_>,
+) -> Vec<(String, String)> {
+    let mut sub_extra: Vec<(String, String)> = extra_env
+        .iter()
+        .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+    if paths.tools_manifest.is_file() {
+        sub_extra.push((
+            "GOODFETCH_TEST_TOOLS".to_owned(),
+            paths.tools_manifest.display().to_string(),
+        ));
+        sub_extra.push(("GOODFETCH_TEST_TOOLS_PREPARED".to_owned(), "1".to_owned()));
+    }
+    if paths.quarantine_file.is_file() {
+        sub_extra.push((
+            "GOODFETCH_TEST_QUARANTINE_FILE".to_owned(),
+            paths.quarantine_file.display().to_string(),
+        ));
+    }
+    sub_extra.push((
+        "GOODFETCH_DOCS_SAMPLES_DEFER_CHECK".to_owned(),
+        "1".to_owned(),
+    ));
+    sub_extra.push((
+        "GOODFETCH_DOCS_SAMPLES_COUNTS_DIR".to_owned(),
+        paths.docs_counts_dir.display().to_string(),
+    ));
+    sub_extra.push((
+        "GOODFETCH_DOCS_SAMPLES_RUN_ID".to_owned(),
+        paths.docs_run_id.to_owned(),
+    ));
+    sub_extra
+}
+
+fn append_non_junit_failure(target: &Path, line: &str) {
+    let _ = std::fs::create_dir_all(target);
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(target.join("non-junit-failure.txt"))
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+fn effective_exit(record_status: RecordStatus, raw_or_status: i32) -> i32 {
+    match record_status {
+        RecordStatus::Pass | RecordStatus::Waived => 0,
+        RecordStatus::Fail => {
+            if raw_or_status != 0 {
+                raw_or_status
+            } else {
+                1
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct SuiteFaults {
+    audit_failed: bool,
+    compile_failed: bool,
+    inventory_failed: bool,
+}
+
+struct ChunkedPaths<'a> {
+    t2_junit_dir: &'a Path,
+    t2_refs_dir: &'a Path,
+    docs_counts_dir: &'a Path,
+    docs_run_id: &'a str,
+    quarantine_file: &'a Path,
+    tools_manifest: &'a Path,
+    step_evidence_dirs: &'a Arc<Mutex<Vec<String>>>,
+}
+
+#[derive(Default)]
+struct ChunkedSuiteState {
     overall: i32,
+    raw_overall: i32,
     suite_nextest_status: i32,
-    halted: bool,
+    suite_compile_failed: bool,
+    halt_kind: HaltKind,
+    any_waived: bool,
     breaker_reason: Option<String>,
     doctests_failed: bool,
+}
+
+struct NonRustOutcome {
+    status: i32,
+    raw_status: i32,
+    any_waived: bool,
+    halt_kind: HaltKind,
+    breaker_reason: Option<String>,
 }
 
 struct NonRustSubExecutor {
     parent: ProcessStepExecutor,
     step_name: String,
     extra_env: Vec<(String, String)>,
+    step_evidence_dirs: Arc<Mutex<Vec<String>>>,
+}
+
+impl NonRustSubExecutor {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal finalizer for a single split non-Rust DAG unit"
+    )]
+    fn finalize_unit(
+        &self,
+        request: &StepExecutionRequest,
+        unit: &str,
+        label: &str,
+        ev_dir: Option<&str>,
+        log_path: PathBuf,
+        junit_abs: Option<&Path>,
+        raw_status: i32,
+        elapsed: u64,
+    ) -> Result<RawExecutionResult, FatalGateError> {
+        let mut status = raw_status;
+        let manifest_missing =
+            ev_dir.is_some_and(|dir| !self.parent.require_evidence_manifest(&self.step_name, dir));
+        if manifest_missing && status == 0 {
+            status = 1;
+        }
+        let dirty_tree = !self
+            .parent
+            .check_worktree_clean(&format!("{} {unit}", self.step_name));
+        if dirty_tree && status == 0 {
+            status = 1;
+        }
+
+        let mut record_status = if status == 0 {
+            RecordStatus::Pass
+        } else {
+            RecordStatus::Fail
+        };
+        if unit == "docs-samples-check" {
+            if raw_status != 0 {
+                append_non_junit_failure(
+                    &self.parent.root.join("target"),
+                    &format!("docs-samples-check:{raw_status}"),
+                );
+            }
+        } else if self.step_name == "t2-suite" && !manifest_missing && !dirty_tree {
+            let explicit_path = ev_dir
+                .map(|d| self.parent.root.join(d))
+                .or_else(|| junit_abs.map(Path::to_path_buf));
+            let outcome =
+                self.parent
+                    .evaluate_t2_ratchet(label, status, explicit_path.as_deref(), false)?;
+            record_status = ratchet_to_record_status(outcome);
+        }
+
+        let ev_dirs_now = self
+            .step_evidence_dirs
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let (halt_kind, breaker_reason) = if dirty_tree {
+            (HaltKind::DirtyWorktree, self.parent.is_dirty_halted())
+        } else if record_status != RecordStatus::Pass
+            && let Some(reason) = self.parent.check_t2_circuit_breaker(
+                label,
+                raw_status,
+                Some(&log_path),
+                junit_abs,
+                &ev_dirs_now,
+            )
+        {
+            record_status = RecordStatus::Fail;
+            (HaltKind::CircuitBreaker, Some(reason))
+        } else {
+            (HaltKind::None, None)
+        };
+        let effective_status = effective_exit(record_status, status);
+
+        Ok(RawExecutionResult {
+            raw_exit_status: raw_status,
+            effective_status,
+            record_status,
+            elapsed_secs: elapsed,
+            failure_class: classify_failure(
+                raw_status,
+                effective_status,
+                record_status,
+                halt_kind.is_halted(),
+            ),
+            log_path: Some(log_path),
+            junit_path: request.node.junit_path.clone(),
+            halt_kind,
+            breaker_reason,
+            record_evidence: Vec::new(),
+            ran_test_step: unit != "docs-samples-check",
+            interrupted: false,
+        })
+    }
 }
 
 impl StepExecutor for NonRustSubExecutor {
@@ -1040,6 +2260,18 @@ impl StepExecutor for NonRustSubExecutor {
 
         let mut env_owned = self.extra_env.clone();
         env_owned.extend(request.node.env_overrides.iter().cloned());
+        let ev_dir = (unit != "docs-samples-check").then(|| {
+            let dir = self
+                .parent
+                .allocate_evidence_dir(&self.step_name, Some(unit));
+            if let Ok(mut dirs) = self.step_evidence_dirs.lock() {
+                dirs.push(dir.clone());
+            }
+            env_owned.push(("GOODFETCH_EVIDENCE_DIR".to_owned(), dir.clone()));
+            env_owned.push(("GOODFETCH_EVIDENCE_STEP".to_owned(), self.step_name.clone()));
+            env_owned.push(("GOODFETCH_EVIDENCE_CHUNK".to_owned(), unit.to_owned()));
+            dir
+        });
         let env_pairs: Vec<(&str, &str)> = env_owned
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -1061,56 +2293,16 @@ impl StepExecutor for NonRustSubExecutor {
             ));
         }
 
-        let mut status = raw_status;
-        if unit == "docs-samples-check" {
-            if raw_status != 0 {
-                let target = self.parent.root.join("target");
-                let _ = std::fs::create_dir_all(&target);
-                if let Ok(mut file) = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(target.join("non-junit-failure.txt"))
-                {
-                    let _ = writeln!(file, "docs-samples-check:{raw_status}");
-                }
-                if self.step_name == "t2-suite" && self.parent.observe_t2 {
-                    output::error(&format!(
-                        "note[observe-t2] gate step {label} exited {raw_status} during --observe-t2 ramp (non-blocking)"
-                    ));
-                    status = 0;
-                }
-            }
-        } else if self.step_name == "t2-suite" {
-            status = self
-                .parent
-                .evaluate_t2_ratchet(&label, status, junit_abs.as_deref())?;
-        }
-
-        let breaker_reason = (status != 0)
-            .then(|| {
-                self.parent.check_t2_circuit_breaker(
-                    &label,
-                    status,
-                    Some(&log_path),
-                    junit_abs.as_deref(),
-                )
-            })
-            .flatten();
-        let halted = breaker_reason.is_some();
-
-        Ok(RawExecutionResult {
-            raw_exit_status: raw_status,
-            effective_status: status,
-            elapsed_secs: elapsed,
-            failure_class: classify_failure(raw_status, status, halted),
-            log_path: Some(log_path),
-            junit_path: request.node.junit_path.clone(),
-            halted,
-            breaker_reason,
-            record_evidence: Vec::new(),
-            ran_test_step: unit != "docs-samples-check",
-            interrupted: false,
-        })
+        self.finalize_unit(
+            request,
+            unit,
+            &label,
+            ev_dir.as_deref(),
+            log_path,
+            junit_abs.as_deref(),
+            raw_status,
+            elapsed,
+        )
     }
 
     fn terminate_active(&self) {
@@ -1124,6 +2316,106 @@ impl StepExecutor for NonRustSubExecutor {
 
     fn on_non_executed(&self, outcome: &StepOutcome) {
         self.parent.on_non_executed(outcome);
+    }
+}
+
+impl ProcessStepExecutor {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal finalizer for standard gate step outcomes"
+    )]
+    fn finalize_standard_step(
+        &self,
+        request: &StepExecutionRequest,
+        step: &str,
+        ev_dir: Option<&str>,
+        log_opt: Option<&Path>,
+        raw_status: i32,
+        elapsed: u64,
+        started_epoch: i64,
+        ran_test: bool,
+    ) -> Result<RawExecutionResult, FatalGateError> {
+        let mut status = raw_status;
+        let step_evidence_dirs: Vec<String> = ev_dir.map(str::to_owned).into_iter().collect();
+        let manifest_missing = ev_dir.is_some_and(|dir| !self.require_evidence_manifest(step, dir));
+        if manifest_missing && status == 0 {
+            status = 1;
+        }
+        let dirty_tree = !self.check_worktree_clean(step);
+        if dirty_tree && status == 0 {
+            status = 1;
+        }
+        let inv_failed = ev_dir.is_some()
+            && !manifest_missing
+            && !dirty_tree
+            && !self.inventory_check(
+                step,
+                request.plan_members_raw.as_deref(),
+                &step_evidence_dirs,
+            );
+        if inv_failed && status == 0 {
+            status = 1;
+        }
+
+        let mut record_status = if status == 0 {
+            RecordStatus::Pass
+        } else {
+            RecordStatus::Fail
+        };
+        if self.form == Form::T2
+            && request.node.stage == Stage::T2Integration
+            && step == "smoke-journeys"
+            && !manifest_missing
+            && !dirty_tree
+        {
+            let ev_path = ev_dir.map(|d| self.root.join(d));
+            let outcome = self.evaluate_t2_ratchet(step, status, ev_path.as_deref(), inv_failed)?;
+            record_status = ratchet_to_record_status(outcome);
+        }
+
+        let (halt_kind, breaker_reason) = if dirty_tree {
+            (
+                HaltKind::DirtyWorktree,
+                self.is_dirty_halted()
+                    .or_else(|| Some(format!("worktree dirtied by {step}"))),
+            )
+        } else if record_status != RecordStatus::Pass
+            && request.node.stage == Stage::T2Integration
+            && self.fail_fast
+            && let Some(reason) =
+                self.check_t2_circuit_breaker(step, raw_status, log_opt, None, &step_evidence_dirs)
+        {
+            record_status = RecordStatus::Fail;
+            (HaltKind::CircuitBreaker, Some(reason))
+        } else {
+            (HaltKind::None, None)
+        };
+        let effective_status = effective_exit(record_status, status);
+        let evidence = if record_status != RecordStatus::Pass && step == "stress" {
+            stress_record_evidence(&self.root, started_epoch)
+        } else {
+            Vec::new()
+        };
+
+        Ok(RawExecutionResult {
+            raw_exit_status: raw_status,
+            effective_status,
+            record_status,
+            elapsed_secs: elapsed,
+            failure_class: classify_failure(
+                raw_status,
+                effective_status,
+                record_status,
+                halt_kind.is_halted(),
+            ),
+            log_path: log_opt.map(Path::to_path_buf),
+            junit_path: None,
+            halt_kind,
+            breaker_reason,
+            record_evidence: evidence,
+            ran_test_step: ran_test,
+            interrupted: false,
+        })
     }
 }
 
@@ -1145,61 +2437,49 @@ impl StepExecutor for ProcessStepExecutor {
         }
         let started_epoch = jiff::Timestamp::now().as_second();
         let args = standard_step_args(request, &self.records);
-        let extra_env: &[(&str, &str)] = if self.form == Form::T2 && step == "smoke-journeys" {
-            &[("GOODFETCH_TEST_KEEP_GOING", "1")]
-        } else {
-            &[]
-        };
+        let mut extra_env_owned: Vec<(String, String)> = Vec::new();
+        let ev_dir = (node.kind == Kind::Step && Self::step_requires_evidence(step)).then(|| {
+            let dir = self.allocate_evidence_dir(step, None);
+            extra_env_owned.push(("GOODFETCH_EVIDENCE_DIR".to_owned(), dir.clone()));
+            extra_env_owned.push(("GOODFETCH_EVIDENCE_STEP".to_owned(), step.to_owned()));
+            dir
+        });
+        if self.form == Form::T2 && step == "smoke-journeys" {
+            extra_env_owned.push(("GOODFETCH_TEST_KEEP_GOING".to_owned(), "1".to_owned()));
+            if let Some(smoke_ev) = self.t2_smoke_evidence.lock().ok().and_then(|g| g.clone()) {
+                extra_env_owned.push(("GOODFETCH_T2_SMOKE_EVIDENCE".to_owned(), smoke_ev));
+            }
+        }
+        let extra_env: Vec<(&str, &str)> = extra_env_owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
 
         let log_path = self.root.join(format!("target/t2-logs/{step}.log"));
         let capture_log = matches!(node.kind, Kind::Beside | Kind::After)
             || (node.stage == Stage::T2Integration && self.fail_fast);
         let log_opt = capture_log.then_some(log_path.as_path());
 
-        let (raw_status, elapsed) = self.run_timed(step, prefix, &args, extra_env, log_opt)?;
+        let (raw_status, elapsed) = self.run_timed(step, prefix, &args, &extra_env, log_opt)?;
         if self.interrupted() {
             return Ok(interrupted_result(raw_status, elapsed, log_opt, ran_test));
         }
 
-        let mut status = raw_status;
-        if self.form == Form::T2 && node.stage == Stage::T2Integration {
-            if step == "smoke-journeys" {
-                status = self.evaluate_t2_ratchet(step, status, None)?;
-            } else if status != 0 && self.observe_t2 {
-                output::error(&format!(
-                    "note[observe-t2] gate step {step} exited {status} during --observe-t2 ramp (non-blocking)"
-                ));
-                status = 0;
-            }
-        }
-
-        let breaker_reason = (status != 0 && node.stage == Stage::T2Integration && self.fail_fast)
-            .then(|| self.check_t2_circuit_breaker(step, status, log_opt, None))
-            .flatten();
-        let evidence = if status != 0 && step == "stress" {
-            stress_record_evidence(&self.root, started_epoch)
-        } else {
-            Vec::new()
-        };
-        let halted = breaker_reason.is_some();
-
-        Ok(RawExecutionResult {
-            raw_exit_status: raw_status,
-            effective_status: status,
-            elapsed_secs: elapsed,
-            failure_class: classify_failure(raw_status, status, halted),
-            log_path: log_opt.map(Path::to_path_buf),
-            junit_path: None,
-            halted,
-            breaker_reason,
-            record_evidence: evidence,
-            ran_test_step: ran_test,
-            interrupted: false,
-        })
+        self.finalize_standard_step(
+            request,
+            step,
+            ev_dir.as_deref(),
+            log_opt,
+            raw_status,
+            elapsed,
+            started_epoch,
+            ran_test,
+        )
     }
 
     fn record(&self, node: &DagNode, result: &RawExecutionResult) -> Result<(), FatalGateError> {
-        if !self.planning || self.planned_head == "none" || node.kind == Kind::Command {
+        if !self.run_mode.is_planned() || self.planned_head == "none" || node.kind == Kind::Command
+        {
             return Ok(());
         }
         let mut args = vec![
@@ -1207,13 +2487,13 @@ impl StepExecutor for ProcessStepExecutor {
             self.layer.clone(),
             self.planned_head.clone(),
             node.name.clone(),
-            if result.effective_status == 0 {
-                "pass".to_owned()
-            } else {
-                "fail".to_owned()
-            },
+            result.record_status.as_str().to_owned(),
         ];
-        if result.effective_status != 0 {
+        if let Some(tag) = &self.host_tag {
+            args.push("--host-tag".to_owned());
+            args.push(tag.clone());
+        }
+        if result.record_status != RecordStatus::Pass {
             args.extend(result.record_evidence.iter().cloned());
         }
         let status = self
@@ -1224,6 +2504,9 @@ impl StepExecutor for ProcessStepExecutor {
                 message: format!("failed running `_gate-record` for {}: {err}", node.name),
             })?;
         if !status.success() {
+            if result.halt_kind.is_dirty_worktree() || self.is_dirty_halted().is_some() {
+                return Ok(());
+            }
             return Err(FatalGateError {
                 exit_code: status.code().unwrap_or(1),
                 message: format!(
@@ -1238,7 +2521,12 @@ impl StepExecutor for ProcessStepExecutor {
 
     fn keep_results(&self, node: &DagNode) {
         let kept = self.root.join("target/red-steps").join(&node.name);
-        for rel in ["target/nextest", "target/junit", "target/smoke-junit"] {
+        for rel in [
+            "target/nextest",
+            "target/junit",
+            "target/smoke-junit",
+            "target/gate-evidence",
+        ] {
             let src = self.root.join(rel);
             if !src.exists() {
                 continue;
@@ -1386,10 +2674,45 @@ fn suite_command_args(request: &StepExecutionRequest, suite_name: &str) -> Vec<S
     }
 }
 
+fn ratchet_to_record_status(outcome: RatchetOutcome) -> RecordStatus {
+    match outcome {
+        RatchetOutcome::Pass => RecordStatus::Pass,
+        RatchetOutcome::Waived => RecordStatus::Waived,
+        RatchetOutcome::Fail => RecordStatus::Fail,
+    }
+}
+
+fn expected_docs_products(args: &[String]) -> &'static str {
+    let mut has_shuffled_all = false;
+    let mut has_collie = false;
+    let mut has_foxhound = false;
+    for arg in args {
+        match arg.as_str() {
+            "--shuffled-all" => has_shuffled_all = true,
+            "goodfetch-collie" => has_collie = true,
+            "goodfetch-foxhound" => has_foxhound = true,
+            _ => {}
+        }
+    }
+    if has_shuffled_all || (has_collie && has_foxhound) {
+        ""
+    } else if has_collie {
+        "collie"
+    } else if has_foxhound {
+        "foxhound"
+    } else {
+        "none"
+    }
+}
+
 fn standard_step_args(request: &StepExecutionRequest, records: &str) -> Vec<String> {
     let mut args = match (request.node.name.as_str(), request.action) {
         ("stress", StepAction::Part) => {
-            let earned = format!("{records}/{}.earned", request.planned_head);
+            let earned_rel = request
+                .earned_file
+                .clone()
+                .unwrap_or_else(|| format!("{}.earned", request.planned_head));
+            let earned = format!("{records}/{earned_rel}");
             let mut a = vec![
                 "stress".to_owned(),
                 String::new(),
@@ -1427,23 +2750,41 @@ fn standard_step_args(request: &StepExecutionRequest, records: &str) -> Vec<Stri
 fn suite_record_evidence(
     root: &Path,
     junit_rel: &str,
-    status: i32,
+    record_status: RecordStatus,
     nextest_status: i32,
-    audit_failed: bool,
+    faults: SuiteFaults,
     halted: bool,
+    step_evidence_dirs: &[String],
 ) -> Vec<String> {
     let mut evidence = Vec::new();
-    if status != 0 && !audit_failed {
-        let junit_path = root.join(junit_rel);
-        if halted && nextest_status != 0 && junit_path.is_file() {
-            evidence.extend([
-                "--junit".to_owned(),
-                junit_rel.to_owned(),
-                "--halted".to_owned(),
-            ]);
-        } else if nextest_status == 100 && status == 100 {
+    if record_status == RecordStatus::Pass || faults.audit_failed || faults.inventory_failed {
+        return evidence;
+    }
+    let collect_ev = |out: &mut Vec<String>| -> bool {
+        let mut has_ev = false;
+        for ev_dir in step_evidence_dirs {
+            if root.join(ev_dir).join("manifest.json").is_file() {
+                out.push("--evidence-dir".to_owned());
+                out.push(ev_dir.clone());
+                has_ev = true;
+            }
+        }
+        has_ev
+    };
+    let junit_path = root.join(junit_rel);
+    if record_status == RecordStatus::Waived {
+        if !collect_ev(&mut evidence) && junit_path.is_file() {
             evidence.extend(["--junit".to_owned(), junit_rel.to_owned()]);
         }
+    } else if halted && nextest_status != 0 {
+        if !collect_ev(&mut evidence) && junit_path.is_file() {
+            evidence.extend(["--junit".to_owned(), junit_rel.to_owned()]);
+        }
+        if !evidence.is_empty() {
+            evidence.push("--halted".to_owned());
+        }
+    } else if nextest_status == 100 && !collect_ev(&mut evidence) && junit_path.is_file() {
+        evidence.extend(["--junit".to_owned(), junit_rel.to_owned()]);
     }
     evidence
 }
@@ -1451,23 +2792,42 @@ fn suite_record_evidence(
 fn chunked_record_evidence(
     root: &Path,
     t2_junit_dir: &Path,
-    overall: i32,
+    record_status: RecordStatus,
     suite_nextest_status: i32,
-    suite_audit_failed: bool,
+    faults: SuiteFaults,
     halted: bool,
+    step_evidence_dirs: &[String],
 ) -> Vec<String> {
     let mut evidence = Vec::new();
-    if overall != 0 && !suite_audit_failed && (halted || suite_nextest_status == 100) {
-        let xmls = sorted_xml_files(t2_junit_dir);
-        for xml in &xmls {
+    if record_status == RecordStatus::Pass
+        || faults.audit_failed
+        || faults.compile_failed
+        || faults.inventory_failed
+    {
+        return evidence;
+    }
+    let eligible = record_status == RecordStatus::Waived || halted || suite_nextest_status == 100;
+    if !eligible {
+        return evidence;
+    }
+    let mut has_ev = false;
+    for ev_dir in step_evidence_dirs {
+        if root.join(ev_dir).join("manifest.json").is_file() {
+            evidence.push("--evidence-dir".to_owned());
+            evidence.push(ev_dir.clone());
+            has_ev = true;
+        }
+    }
+    if !has_ev {
+        for xml in sorted_xml_files(t2_junit_dir) {
             if let Ok(rel) = xml.strip_prefix(root) {
                 evidence.push("--junit".to_owned());
                 evidence.push(rel.display().to_string());
             }
         }
-        if halted && !xmls.is_empty() {
-            evidence.push("--halted".to_owned());
-        }
+    }
+    if record_status == RecordStatus::Fail && halted && !evidence.is_empty() {
+        evidence.push("--halted".to_owned());
     }
     evidence
 }
@@ -1503,8 +2863,15 @@ fn stress_record_evidence(root: &Path, started_epoch: i64) -> Vec<String> {
     evidence
 }
 
-fn classify_failure(raw_status: i32, effective_status: i32, halted: bool) -> FailureClass {
-    if effective_status == 0 {
+fn classify_failure(
+    raw_status: i32,
+    effective_status: i32,
+    record_status: RecordStatus,
+    halted: bool,
+) -> FailureClass {
+    if record_status == RecordStatus::Waived {
+        FailureClass::RatchetWaived
+    } else if effective_status == 0 {
         if raw_status == 0 {
             FailureClass::None
         } else {
@@ -1526,11 +2893,12 @@ fn interrupted_result(
     RawExecutionResult {
         raw_exit_status: status,
         effective_status: status,
+        record_status: RecordStatus::Fail,
         elapsed_secs: elapsed,
         failure_class: FailureClass::None,
         log_path: log_opt.map(Path::to_path_buf),
         junit_path: None,
-        halted: false,
+        halt_kind: HaltKind::None,
         breaker_reason: None,
         record_evidence: Vec::new(),
         ran_test_step,
@@ -1580,14 +2948,40 @@ fn parse_plan_file(path: &Path) -> Result<(KeyValues, PlanHeader)> {
     let planned_head = kv.require("head")?.to_owned();
     let perf_raw = kv.require("perf.base")?;
     let perf_base = (perf_raw != "-").then(|| perf_raw.to_owned());
+    let host_tag = kv
+        .optional("host.tag")
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let earned_file = kv
+        .optional("earned.file")
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     Ok((
         kv,
         PlanHeader {
             previous,
             planned_head,
             perf_base,
+            host_tag,
+            earned_file,
         },
     ))
+}
+
+fn is_clean_git_worktree(root: &Path) -> bool {
+    let inside = Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .current_dir(root)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !inside {
+        return false;
+    }
+    Command::new("git")
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .current_dir(root)
+        .output()
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim().is_empty())
 }
 
 /// CLI entry point for `xtask gate run`: executes a planned or unplanned gate
@@ -1622,6 +3016,12 @@ pub(crate) fn run(arguments: &RunArguments, root: &Path) -> Result<ExitCode> {
     };
 
     let planning = plan.is_some();
+    let run_mode = if planning {
+        let worktree_guard = plan_header.planned_head != "none" && is_clean_git_worktree(root);
+        RunMode::Planned { worktree_guard }
+    } else {
+        RunMode::Unplanned
+    };
     let config = SchedulerConfig {
         total_cpu: arguments.budget_cores,
         total_memory_gib: arguments.budget_memory_gib,
@@ -1634,10 +3034,11 @@ pub(crate) fn run(arguments: &RunArguments, root: &Path) -> Result<ExitCode> {
     let executor = Arc::new(ProcessStepExecutor {
         root: root.to_path_buf(),
         form: arguments.form,
-        planning,
+        run_mode,
         layer: arguments.layer.clone(),
         records: arguments.records.clone(),
         planned_head: config.plan_header.planned_head.clone(),
+        host_tag: config.plan_header.host_tag.clone(),
         fail_fast: arguments.fail_fast,
         observe_t2: arguments.observe_t2,
         t2_chunk_size: arguments.t2_chunk_size,
@@ -1649,6 +3050,9 @@ pub(crate) fn run(arguments: &RunArguments, root: &Path) -> Result<ExitCode> {
         active_groups: Arc::new(ActiveProcessGroups::new()),
         output_lock: Arc::new(Mutex::new(())),
         shared_pool: Arc::clone(&shared_pool),
+        evidence_seq: Arc::new(AtomicUsize::new(0)),
+        dirty_worktree_halted: Arc::new(Mutex::new(None)),
+        t2_smoke_evidence: Arc::new(Mutex::new(None)),
     });
 
     let dyn_exec: Arc<dyn StepExecutor> = Arc::clone(&executor) as Arc<dyn StepExecutor>;

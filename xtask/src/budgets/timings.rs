@@ -107,6 +107,202 @@ pub(crate) struct StepCgroupCounters {
     pub(crate) memory_peak_bytes: Option<u64>,
 }
 
+/// Resolves the gate's Linux cgroup v2 directory for observational
+/// step-boundary telemetry (`M2`, #4317). When `GOODFETCH_GATE_CGROUP_DIR` is
+/// set in the environment (even empty or non-existent), honors it exclusively
+/// without falling back to `/proc`.
+pub(crate) fn resolve_cgroup_dir() -> Option<PathBuf> {
+    if let Some(raw) = std::env::var_os("GOODFETCH_GATE_CGROUP_DIR") {
+        if raw.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(raw);
+        return path.is_dir().then_some(path);
+    }
+    let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let rel = text.lines().find_map(|line| {
+        let mut parts = line.splitn(3, ':');
+        let hierarchy = parts.next()?;
+        let controllers = parts.next()?;
+        let path = parts.next()?;
+        (hierarchy == "0" && controllers.is_empty() && !path.is_empty()).then_some(path)
+    })?;
+    let dir = PathBuf::from(format!("/sys/fs/cgroup{rel}"));
+    dir.is_dir().then_some(dir)
+}
+
+/// Samples a single point-in-time snapshot of Linux cgroup v2 counters from
+/// `dir`. Returns `None` when none of the six counter files exist.
+pub(crate) fn sample_cgroup_snapshot(dir: &Path) -> Option<CgroupSnapshot> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let mut any = false;
+    let cpu = std::fs::read_to_string(dir.join("cpu.stat"))
+        .ok()
+        .and_then(|text| {
+            any = true;
+            let mut stat = CgroupCpuStat {
+                usage_usec: None,
+                user_usec: None,
+                system_usec: None,
+                nr_throttled: None,
+                throttled_usec: None,
+            };
+            for line in text.lines() {
+                let mut parts = line.split_whitespace();
+                let (Some(k), Some(v)) = (parts.next(), parts.next()) else {
+                    continue;
+                };
+                let Ok(num) = v.parse::<u64>() else {
+                    continue;
+                };
+                match k {
+                    "usage_usec" => stat.usage_usec = Some(num),
+                    "user_usec" => stat.user_usec = Some(num),
+                    "system_usec" => stat.system_usec = Some(num),
+                    "nr_throttled" => stat.nr_throttled = Some(num),
+                    "throttled_usec" => stat.throttled_usec = Some(num),
+                    _ => {}
+                }
+            }
+            (stat.usage_usec.is_some()
+                || stat.user_usec.is_some()
+                || stat.system_usec.is_some()
+                || stat.nr_throttled.is_some()
+                || stat.throttled_usec.is_some())
+            .then_some(stat)
+        });
+
+    let read_pressure = |name: &str, any: &mut bool| -> Option<CgroupPressure> {
+        let text = std::fs::read_to_string(dir.join(name)).ok()?;
+        *any = true;
+        let mut some_total_usec = None;
+        let mut full_total_usec = None;
+        for line in text.lines() {
+            let total = line
+                .split_whitespace()
+                .find_map(|tok| tok.strip_prefix("total="))
+                .and_then(|v| v.parse::<u64>().ok());
+            if line.starts_with("some ") {
+                some_total_usec = total;
+            } else if line.starts_with("full ") {
+                full_total_usec = total;
+            }
+        }
+        (some_total_usec.is_some() || full_total_usec.is_some()).then_some(CgroupPressure {
+            some_total_usec,
+            full_total_usec,
+        })
+    };
+
+    let cpu_pressure = read_pressure("cpu.pressure", &mut any);
+    let memory_pressure = read_pressure("memory.pressure", &mut any);
+    let io_pressure = read_pressure("io.pressure", &mut any);
+
+    let read_u64 = |name: &str, any: &mut bool| -> Option<u64> {
+        let text = std::fs::read_to_string(dir.join(name)).ok()?;
+        *any = true;
+        text.split_whitespace().next()?.parse::<u64>().ok()
+    };
+    let memory_current_bytes = read_u64("memory.current", &mut any);
+    let memory_peak_bytes = read_u64("memory.peak", &mut any);
+
+    any.then_some(CgroupSnapshot {
+        cpu,
+        cpu_pressure,
+        memory_pressure,
+        io_pressure,
+        memory_current_bytes,
+        memory_peak_bytes,
+    })
+}
+
+/// Formats before/after cgroup v2 snapshots into a compact JSON object
+/// matching [`StepCgroupCounters`], or literal `"null"` when both are absent.
+pub(crate) fn format_step_cgroup(
+    before: Option<CgroupSnapshot>,
+    after: Option<CgroupSnapshot>,
+) -> String {
+    if before.is_none() && after.is_none() {
+        return "null".to_owned();
+    }
+    let delta = |b: Option<u64>, a: Option<u64>| -> Option<u64> { Some(a?.saturating_sub(b?)) };
+    let counters = StepCgroupCounters {
+        cpu_usage_delta_usec: delta(
+            before.as_ref().and_then(|s| s.cpu.as_ref()?.usage_usec),
+            after.as_ref().and_then(|s| s.cpu.as_ref()?.usage_usec),
+        ),
+        cpu_user_delta_usec: delta(
+            before.as_ref().and_then(|s| s.cpu.as_ref()?.user_usec),
+            after.as_ref().and_then(|s| s.cpu.as_ref()?.user_usec),
+        ),
+        cpu_system_delta_usec: delta(
+            before.as_ref().and_then(|s| s.cpu.as_ref()?.system_usec),
+            after.as_ref().and_then(|s| s.cpu.as_ref()?.system_usec),
+        ),
+        cpu_throttled_delta_usec: delta(
+            before.as_ref().and_then(|s| s.cpu.as_ref()?.throttled_usec),
+            after.as_ref().and_then(|s| s.cpu.as_ref()?.throttled_usec),
+        ),
+        cpu_pressure_some_delta_usec: delta(
+            before
+                .as_ref()
+                .and_then(|s| s.cpu_pressure.as_ref()?.some_total_usec),
+            after
+                .as_ref()
+                .and_then(|s| s.cpu_pressure.as_ref()?.some_total_usec),
+        ),
+        cpu_pressure_full_delta_usec: delta(
+            before
+                .as_ref()
+                .and_then(|s| s.cpu_pressure.as_ref()?.full_total_usec),
+            after
+                .as_ref()
+                .and_then(|s| s.cpu_pressure.as_ref()?.full_total_usec),
+        ),
+        memory_pressure_some_delta_usec: delta(
+            before
+                .as_ref()
+                .and_then(|s| s.memory_pressure.as_ref()?.some_total_usec),
+            after
+                .as_ref()
+                .and_then(|s| s.memory_pressure.as_ref()?.some_total_usec),
+        ),
+        memory_pressure_full_delta_usec: delta(
+            before
+                .as_ref()
+                .and_then(|s| s.memory_pressure.as_ref()?.full_total_usec),
+            after
+                .as_ref()
+                .and_then(|s| s.memory_pressure.as_ref()?.full_total_usec),
+        ),
+        io_pressure_some_delta_usec: delta(
+            before
+                .as_ref()
+                .and_then(|s| s.io_pressure.as_ref()?.some_total_usec),
+            after
+                .as_ref()
+                .and_then(|s| s.io_pressure.as_ref()?.some_total_usec),
+        ),
+        io_pressure_full_delta_usec: delta(
+            before
+                .as_ref()
+                .and_then(|s| s.io_pressure.as_ref()?.full_total_usec),
+            after
+                .as_ref()
+                .and_then(|s| s.io_pressure.as_ref()?.full_total_usec),
+        ),
+        memory_peak_bytes: after
+            .as_ref()
+            .and_then(|s| s.memory_peak_bytes)
+            .or_else(|| before.as_ref().and_then(|s| s.memory_peak_bytes)),
+        before,
+        after,
+    };
+    serde_json::to_string(&counters).unwrap_or_else(|_| "null".to_owned())
+}
+
 /// Duration, exit status, and optional request-relative offsets and cgroup v2
 /// counters of one gate step inside a merge run.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

@@ -15,7 +15,7 @@
 )]
 
 mod table;
-mod timings;
+pub(crate) mod timings;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;

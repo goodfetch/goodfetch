@@ -104,7 +104,7 @@ pub(super) fn run(
         let filter_vec: Vec<&str> = filter_files.iter().map(String::as_str).collect();
         let json = serde_json::to_string_pretty(&filter_vec)
             .context("serializing changed docs-samples filter")?;
-        super::write(filter_path, &format!("{json}\n"))?;
+        super::write_if_changed(filter_path, &format!("{json}\n"))?;
     }
 
     let (rustdoc_collie, rustdoc_foxhound) =

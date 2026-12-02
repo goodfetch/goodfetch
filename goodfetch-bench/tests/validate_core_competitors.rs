@@ -9,7 +9,6 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use goodfetch_bench::competitor::{
     CompetitorTier, RowClass, discover_competitors, load_competitor_dir,
@@ -110,7 +109,7 @@ fn all_eight_core_competitors_discover_and_validate_manifests() {
 #[test]
 fn spider_and_external_competitors_stay_isolated_from_product_dependency_graph() {
     let root = workspace_root();
-    let out = Command::new("cargo")
+    let out = goodfetch_test_support::child_cargo::command("cargo")
         .args(["metadata", "--format-version", "1", "--locked", "--offline"])
         .current_dir(&root)
         .output()

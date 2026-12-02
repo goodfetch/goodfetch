@@ -65,14 +65,18 @@
 )]
 
 mod attribution;
+mod budget;
 mod circuit_breaker;
 mod compare;
+mod dag;
+mod dag_exec;
 mod docs_axe;
 mod docs_axe_deps;
 mod duplicates;
 mod earlier;
 mod evidence;
 mod host;
+mod inventory;
 mod lint;
 mod plan;
 mod quick_runs;
@@ -105,12 +109,7 @@ use steps::Step;
 /// The branch whose merge base with the head is the change's base.
 const BASE_BRANCH: &str = "origin/main";
 
-#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub(crate) enum Status {
-    Pass,
-    Fail,
-}
-
+pub(crate) use plan::Status;
 pub(crate) use runs::earned_passes;
 
 /// `xtask gate`'s commands.
@@ -122,6 +121,9 @@ pub(crate) enum Command {
         #[arg(long, value_enum)]
         form: steps::Form,
     },
+    /// Executes a gate form through the resource-token step DAG scheduler
+    /// (`S3`, spec `#4312` / `#4331`).
+    Run(dag_exec::RunArguments),
 
     /// Prints which steps this run reruns, over which members, and which it
     /// reuses from an earlier run on an ancestor head, and writes the plan
@@ -154,10 +156,20 @@ pub(crate) enum Command {
         /// (defaults to `target/docs-site/build`).
         #[arg(long)]
         docs_build_dir: Option<std::path::PathBuf>,
+        /// Explicit 16-char lowercase hex host tag selecting the `(head, host_tag)`
+        /// ledger slot instead of relying on `<head>.active` (`E3`).
+        #[arg(long)]
+        host_tag: Option<String>,
         /// Allow a non-reusable `docs-site-axe` observation failure during a
         /// `--observe-t2` T2 ramp (`GOODFETCH_OBSERVE_T2=1`).
         #[arg(long)]
         observe_t2: bool,
+        /// Accept `waived` units solely for waivable `T2` JUnit steps
+        /// (`t2-suite`, `smoke-journeys`) and non-reusable `docs-site-axe`
+        /// observation outcomes recorded on `head` itself during an explicit
+        /// `--observe-t2` merge (`E7`, ADR 0135 `P1`/`P2`).
+        #[arg(long)]
+        allow_observe_t2_waived: bool,
     },
     /// Prints, as a JSON array, each result an incremental run on the full
     /// run's tree reused and the full run on `full` did not find green, with
@@ -183,6 +195,10 @@ pub(crate) enum Command {
         /// it holds has been checked. With none, every run `full` holds counts.
         #[arg(long)]
         since: Option<String>,
+        /// Explicit 16-char lowercase hex host tag selecting the `(full, host_tag)`
+        /// ledger slot instead of relying on `<full>.active` (`E3`).
+        #[arg(long)]
+        host_tag: Option<String>,
     },
     /// Fails, naming both layers, on each unit a run ran, not reused, on a
     /// tree where an earlier run had recorded it green (`duplicates`).
@@ -209,25 +225,7 @@ pub(crate) enum Command {
     },
     /// Computes the host's dynamic gate resource budget and verifies the
     /// shared `quiet share` host lock (`#4152`, `#4201`) is not held.
-    HostCheck {
-        /// Optional path to the shared `quiet share` lock file; defaults to
-        /// `<git-common-dir>/goodfetch-bench-host.lock`.
-        #[arg(long)]
-        quiet_share_lock: Option<std::path::PathBuf>,
-        /// Skip probing the shared `quiet share` lock when the parent launcher
-        /// already acquired it (`GOODFETCH_QUIET_SHARE_LOCK_HELD=1`).
-        #[arg(long)]
-        lock_held: bool,
-        /// Optional core budget override (`GOODFETCH_GATE_CORES`).
-        #[arg(long)]
-        cores: Option<usize>,
-        /// Optional CPU affinity override (`GOODFETCH_GATE_CPUS`).
-        #[arg(long)]
-        cpus: Option<String>,
-        /// Optional memory high cap override in GiB (`GOODFETCH_GATE_MEMORY_HIGH_GB`).
-        #[arg(long)]
-        memory_high_gib: Option<u64>,
-    },
+    HostCheck(HostCheckArguments),
     /// Evaluates the `t2-integration` bounded circuit breaker (`#4202`):
     /// trips on > 15 new failing tests (excluding `ci/known-failures.toml`),
     /// >= 3 independent failing packages, or an infrastructure fault.
@@ -240,6 +238,9 @@ pub(crate) enum Command {
         /// JUnit XML files or directories containing `.xml` files.
         #[arg(long = "junit")]
         junit: Vec<std::path::PathBuf>,
+        /// Immutable per-invocation evidence directory containing `manifest.json` (`E1`).
+        #[arg(long = "evidence-dir")]
+        evidence_dirs: Vec<std::path::PathBuf>,
         /// Observation-window ramp toggle (3-5 merges): report new failures
         /// without blocking the merge.
         #[arg(long)]
@@ -251,10 +252,26 @@ pub(crate) enum Command {
         exit_status: i32,
         /// Whether a non-JUnit sub-step (such as doctests or a compile/crash
         /// exit) failed alongside JUnit-producing runners; always fails closed
-        /// unless `--observe-t2` is set.
+        /// even under `--observe-t2`.
         #[arg(long)]
         non_test_failure: bool,
+        /// Whether the active expected-vs-observed test inventory guard (`E6`)
+        /// failed; always classifies as a non-JUnit/inventory failure and fails
+        /// closed in both strict `T2` and `--observe-t2`.
+        #[arg(long)]
+        inventory_fault: bool,
     },
+    /// Validates that a test-producing invocation's immutable evidence folder
+    /// contains a valid structured `manifest.json` (`E1`, #4320).
+    ValidateEvidence {
+        /// Path to the invocation's immutable evidence directory.
+        #[arg(long)]
+        dir: std::path::PathBuf,
+    },
+    /// Enforces expected runner test listings against observed JUnit inventory
+    /// per `(runner, member)` (`E6`, #4308): fails closed on unexpected
+    /// zero-test units, missing/unmatched test IDs, or unreadable manifests/listings.
+    Inventory(inventory::Arguments),
     /// Event-driven `T3` full-workspace safety net debt tracking and host
     /// preflight checks (`D1`, spec `#4188` / `#4213`).
     T3 {
@@ -290,6 +307,10 @@ pub(crate) enum DocsAxeCommand {
         /// Planned head whose `<head>.tsv` carries the host fingerprint.
         #[arg(long)]
         head: Option<String>,
+        /// Explicit 16-char lowercase hex host tag selecting the `(head, host_tag)`
+        /// ledger slot instead of relying on `<head>.active` (`E3`).
+        #[arg(long)]
+        host_tag: Option<String>,
         /// Gate form (`t2`, `all`, `quick`, `batch`, `docs`).
         #[arg(long, value_enum, default_value = "t2")]
         form: steps::Form,
@@ -337,6 +358,10 @@ pub(crate) enum DocsAxeCommand {
         /// Commit head that passed.
         #[arg(long)]
         head: String,
+        /// Explicit 16-char lowercase hex host tag selecting the `(head, host_tag)`
+        /// ledger slot instead of relying on `<head>.active` (`E3`).
+        #[arg(long)]
+        host_tag: Option<String>,
         /// Layer that ran the sweep.
         #[arg(long, value_enum, default_value = "merge")]
         by: Layer,
@@ -365,6 +390,80 @@ pub(crate) enum DocsAxeCommand {
         #[arg(long)]
         pages_file: Option<std::path::PathBuf>,
     },
+}
+
+/// Returns the gate's allocated CPU budget for parallel sub-runners such as
+/// `xtask lint` (`#4335`).
+pub(crate) fn allocated_cpus(cores_override: Option<usize>) -> usize {
+    let capacity = budget::detect_host_capacity_with_paths(None, None);
+    budget::compute_budget_for_profile(
+        &capacity,
+        budget::BudgetProfile::Standard,
+        budget::BudgetOverrides {
+            cores: cores_override,
+            ..budget::BudgetOverrides::default()
+        },
+    )
+    .allocated_cpus
+}
+
+/// What `xtask gate host-check` takes.
+#[derive(clap::Args)]
+pub(crate) struct HostCheckArguments {
+    /// Optional path to the shared `quiet share` lock file; defaults to
+    /// `<git-common-dir>/goodfetch-bench-host.lock`.
+    #[arg(long)]
+    quiet_share_lock: Option<std::path::PathBuf>,
+    /// Skip probing the shared `quiet share` lock when the parent launcher
+    /// already acquired it (`GOODFETCH_QUIET_SHARE_LOCK_HELD=1`).
+    #[arg(long)]
+    lock_held: bool,
+    /// Gate budget profile (`standard`, `t3-quiet-window`, `t3-disjoint-cores`).
+    #[arg(long, value_enum, default_value = "standard")]
+    profile: budget::BudgetProfile,
+    /// Optional core budget override (`GOODFETCH_GATE_CORES`).
+    #[arg(long)]
+    cores: Option<usize>,
+    /// Optional CPU affinity override (`GOODFETCH_GATE_CPUS`).
+    #[arg(long)]
+    cpus: Option<String>,
+    /// Optional memory high cap override in GiB (`GOODFETCH_GATE_MEMORY_HIGH_GB`).
+    #[arg(long, alias = "memory-high-gb")]
+    memory_high_gib: Option<u64>,
+    /// Portable host reserve fraction in percent (`0..=100`, default `12`).
+    #[arg(long)]
+    reserve_pct: Option<u64>,
+    /// Portable elastic floor fraction in percent (`1..=100`, default `38`).
+    #[arg(long)]
+    floor_pct: Option<u64>,
+    /// Portable elastic ceiling fraction in percent (`1..=100`, default `88`).
+    #[arg(long)]
+    ceiling_pct: Option<u64>,
+    /// Portable per-co-tenant-slot demand fraction in percent (`0..=100`, default `12`).
+    #[arg(long)]
+    co_tenant_slot_pct: Option<u64>,
+    /// Optional observed active co-tenant implementer slot count override.
+    #[arg(long)]
+    co_tenant_slots: Option<usize>,
+    /// Optional explicit measured co-tenant CPU demand in cores.
+    #[arg(long)]
+    co_tenant_cores: Option<usize>,
+    /// Optional slot coordination directory to inspect for active co-tenant
+    /// slots (`<dir>/slots/slot-*/owner`).
+    #[arg(long)]
+    slot_run_dir: Option<std::path::PathBuf>,
+    /// Print a human-readable, secret-free diagnostic breakdown of host
+    /// capacity, isolation, budget, tracked build environment variables,
+    /// resolved linker / `mold` version, fingerprint inputs/exclusions,
+    /// and shared `quiet share` lock status (`H1`, spec #4334, #4338).
+    #[arg(long)]
+    explain: bool,
+    /// Internal test seam: override Linux cgroup v2 mount root.
+    #[arg(long, hide = true)]
+    cgroup_root: Option<std::path::PathBuf>,
+    /// Internal test seam: override `/proc/self/cgroup` path.
+    #[arg(long, hide = true)]
+    proc_cgroup: Option<std::path::PathBuf>,
 }
 
 /// What `xtask gate plan` takes.
@@ -460,6 +559,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
                 .unwrap_or_else(|_| steps::PRE_RELEASE_ZERO.to_owned());
             output::line(steps::render_for_version(form, &version).trim_end());
         }
+        Command::Run(arguments) => return dag_exec::run(&arguments, root),
         Command::Plan(arguments) => plan_run(environment, &arguments)?,
         Command::Record(arguments) => record::run(arguments, environment)?,
         Command::Verify {
@@ -469,7 +569,9 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             form,
             now,
             docs_build_dir,
+            host_tag,
             observe_t2,
+            allow_observe_t2_waived,
         } => {
             return run_verify(
                 environment,
@@ -479,7 +581,8 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
                 form,
                 now,
                 docs_build_dir.as_deref(),
-                observe_t2,
+                host_tag.as_deref(),
+                allow_observe_t2_waived || observe_t2,
             );
         }
         Command::Compare {
@@ -488,11 +591,13 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             key,
             full,
             since,
+            host_tag,
         } => {
             let records = environment.path(&records);
             let runs = runs.map_or_else(|| records.clone(), |runs| environment.path(&runs));
             let key = resolve_key(environment, key.as_deref(), false)?;
-            return compare::compare(root, &records, &runs, &key, &full, since.as_deref());
+            let (s, h) = (since.as_deref(), host_tag.as_deref());
+            return compare::compare(root, &records, &runs, &key, &full, s, h);
         }
         Command::Duplicates {
             records,
@@ -505,70 +610,38 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         }
         Command::Shards(arguments) => return shards::run(&arguments, environment),
         Command::Quick { command } => return quick_runs::run(command, environment),
-        Command::HostCheck {
-            quiet_share_lock,
-            lock_held,
-            cores,
-            cpus,
-            memory_high_gib,
-        } => run_host_check(
-            environment,
-            quiet_share_lock.as_deref(),
-            lock_held,
-            host::BudgetOverrides {
-                cores,
-                cpus_spec: cpus,
-                memory_high_gib,
-            },
-        )?,
+        Command::HostCheck(arguments) => run_host_check(root, environment, arguments)?,
         Command::CircuitBreaker(arguments) => {
             return circuit_breaker::run(&arguments, environment);
         }
         Command::EvaluateRatchet {
             junit,
+            evidence_dirs,
             observe_t2,
             exit_status,
             non_test_failure,
+            inventory_fault,
         } => {
-            let paths: Vec<std::path::PathBuf> =
-                junit.iter().map(|path| environment.path(path)).collect();
-            return verdict::evaluate_ratchet(
-                root,
-                &paths,
+            return run_evaluate_ratchet(
+                environment,
+                &junit,
+                &evidence_dirs,
                 observe_t2,
                 exit_status,
                 non_test_failure,
+                inventory_fault,
             );
+        }
+        Command::ValidateEvidence { dir } => {
+            crate::junit::manifest::validate_dir(&environment.path(&dir))?;
+        }
+        Command::Inventory(arguments) => {
+            return Ok(inventory::run(&arguments, environment));
         }
         Command::T3 { command } => return t3::run(command, environment),
         Command::DocsAxe { command } => run_docs_axe(command, environment)?,
     }
     Ok(ExitCode::SUCCESS)
-}
-
-fn run_host_check(
-    environment: &Environment,
-    quiet_share_lock: Option<&Path>,
-    lock_held: bool,
-    overrides: host::BudgetOverrides,
-) -> Result<()> {
-    let root = environment.root.as_path();
-    if !lock_held {
-        let lock_path = if let Some(path) = quiet_share_lock {
-            environment.path(path)
-        } else {
-            let common = git::line(
-                root,
-                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            )
-            .map_or_else(|_| root.join("target"), std::path::PathBuf::from);
-            common.join(host::DEFAULT_QUIET_SHARE_LOCK_FILE)
-        };
-        host::check_quiet_share_lock(&lock_path)?;
-    }
-    let budget = host::compute_budget(host::detect_host_capacity(), overrides);
-    output::line(&host::render_budget(&budget));
-    Ok(())
 }
 
 #[expect(
@@ -583,7 +656,8 @@ fn run_verify(
     form: steps::Form,
     now: Option<u64>,
     docs_build_dir: Option<&Path>,
-    observe_t2: bool,
+    host_tag: Option<&str>,
+    allow_observe_t2_waived: bool,
 ) -> Result<ExitCode> {
     let key = resolve_key(environment, key, false)?;
     let now = now.unwrap_or_else(|| {
@@ -602,7 +676,9 @@ fn run_verify(
         head,
         form,
         now,
-        (&build_dir, observe_t2),
+        &build_dir,
+        host_tag,
+        allow_observe_t2_waived,
     )
 }
 
@@ -619,6 +695,7 @@ fn run_docs_axe(command: DocsAxeCommand, environment: &Environment) -> Result<()
             records,
             key,
             head,
+            host_tag,
             form,
             layer,
             now,
@@ -642,6 +719,7 @@ fn run_docs_axe(command: DocsAxeCommand, environment: &Environment) -> Result<()
                 &records,
                 key.as_deref(),
                 head.as_deref(),
+                host_tag.as_deref(),
                 build_dir.as_deref(),
                 write_missing_pages.as_deref(),
                 &env_vars,
@@ -653,6 +731,7 @@ fn run_docs_axe(command: DocsAxeCommand, environment: &Environment) -> Result<()
             records,
             key,
             head,
+            host_tag,
             by,
             now,
             junit,
@@ -677,7 +756,7 @@ fn run_docs_axe(command: DocsAxeCommand, environment: &Environment) -> Result<()
                     build_dir.as_deref(),
                     pages_file.as_deref(),
                 ),
-                (&head, by, now, &env_vars),
+                (&head, host_tag.as_deref(), by, now, &env_vars),
                 &junit,
                 policy,
             )
@@ -697,13 +776,14 @@ fn resolve_docs_build_dir(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "CLI lookup unpacks records, key, head, build dir, missing pages path, env vars, timestamp, and policy"
+    reason = "CLI lookup unpacks records, key, head, host tag, build dir, missing pages path, env vars, timestamp, and policy"
 )]
 fn run_docs_axe_lookup(
     environment: &Environment,
     records: &Path,
     key: Option<&Path>,
     head: Option<&str>,
+    host_tag: Option<&str>,
     build_dir: Option<&Path>,
     write_missing_pages: Option<&Path>,
     env_vars: &str,
@@ -715,7 +795,8 @@ fn run_docs_axe_lookup(
     let build_dir = resolve_docs_build_dir(environment, build_dir);
     let key = resolve_key(environment, key, true)?;
     let host = if let Some(head) = head.filter(|head| *head != NO_HEAD) {
-        runs::read(&records, head, &key)?.host
+        let id = runs::resolve_key(&records, head, host_tag)?;
+        runs::read_keyed(&records, &id, &key)?.host
     } else {
         let worktree = host::worktree(root)?;
         let variables = host::step_variables(env_vars, &worktree);
@@ -748,7 +829,7 @@ fn run_docs_axe_lookup(
 fn run_docs_axe_record(
     environment: &Environment,
     (records, key, build_dir, pages_file): (&Path, Option<&Path>, Option<&Path>, Option<&Path>),
-    (head, by, now, env_vars): (&str, Layer, u64, &str),
+    (head, host_tag, by, now, env_vars): (&str, Option<&str>, Layer, u64, &str),
     junit: &[std::path::PathBuf],
     policy: docs_axe::CachePolicy,
 ) -> Result<()> {
@@ -765,7 +846,9 @@ fn run_docs_axe_record(
         root,
         &["rev-parse", "--verify", &format!("{head}^{{tree}}")],
     )?;
-    let host = if let Ok(run) = runs::read(&records, &head, &key) {
+    let host = if let Ok(id) = runs::resolve_key(&records, &head, host_tag)
+        && let Ok(run) = runs::read_keyed(&records, &id, &key)
+    {
         run.host
     } else {
         let worktree = host::worktree(root)?;
@@ -791,6 +874,48 @@ fn run_docs_axe_record(
         sweep.content_key, sweep.recorded_pages
     ));
     Ok(())
+}
+
+fn run_evaluate_ratchet(
+    environment: &Environment,
+    junit: &[std::path::PathBuf],
+    evidence_dirs: &[std::path::PathBuf],
+    observe_t2: bool,
+    exit_status: i32,
+    non_test_failure: bool,
+    inventory_fault: bool,
+) -> Result<ExitCode> {
+    let paths: Vec<std::path::PathBuf> = junit.iter().map(|path| environment.path(path)).collect();
+    let mut runner_runs = Vec::new();
+    let mut has_non_test_failure = non_test_failure;
+    for dir in evidence_dirs {
+        let resolved_dir = environment.path(dir);
+        let manifest = crate::junit::manifest::read_manifest(&resolved_dir)?;
+        if !manifest.non_test_failures.is_empty() {
+            has_non_test_failure = true;
+        }
+        for runner in &manifest.runners {
+            let junit_files = runner
+                .junit_paths
+                .iter()
+                .map(|rel| resolved_dir.join(rel))
+                .collect();
+            runner_runs.push(verdict::RunnerRun {
+                runner: runner.runner.clone(),
+                exit_status: runner.exit_status,
+                junit_files,
+            });
+        }
+    }
+    verdict::evaluate_ratchet(
+        environment.root.as_path(),
+        &runner_runs,
+        &paths,
+        observe_t2,
+        exit_status,
+        has_non_test_failure,
+        inventory_fault,
+    )
 }
 
 /// Collects `.xml` files from explicit file or directory paths (recursively),
@@ -829,21 +954,92 @@ pub(super) fn collect_xml_files(inputs: &[std::path::PathBuf]) -> Result<Vec<std
     Ok(files)
 }
 
+fn run_host_check(
+    root: &Path,
+    environment: &Environment,
+    arguments: HostCheckArguments,
+) -> Result<()> {
+    let defaults = budget::ElasticPolicy::default();
+    let elastic = budget::ElasticPolicy {
+        reserve: arguments.reserve_pct.unwrap_or(defaults.reserve),
+        floor: arguments.floor_pct.unwrap_or(defaults.floor),
+        ceiling: arguments.ceiling_pct.unwrap_or(defaults.ceiling),
+        co_tenant_slot: arguments
+            .co_tenant_slot_pct
+            .unwrap_or(defaults.co_tenant_slot),
+    };
+    let resolved_slot_dir = arguments
+        .slot_run_dir
+        .as_deref()
+        .map(|path| environment.path(path))
+        .or_else(|| budget::resolve_slot_run_dir(root, None));
+    let active_slots = arguments.co_tenant_slots.unwrap_or_else(|| {
+        resolved_slot_dir
+            .as_deref()
+            .map_or(0, budget::detect_co_tenant_slots)
+    });
+    let overrides = budget::BudgetOverrides {
+        cores: arguments.cores,
+        cpus_spec: arguments.cpus,
+        memory_high_gib: arguments.memory_high_gib,
+        elastic,
+        co_tenant: budget::CoTenantDemand {
+            active_slots,
+            explicit_cores: arguments.co_tenant_cores,
+        },
+    };
+    overrides.validate()?;
+    let lock_path = if let Some(path) = arguments.quiet_share_lock {
+        environment.path(&path)
+    } else {
+        let common = git::line(
+            root,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .map_or_else(|_| root.join("target"), std::path::PathBuf::from);
+        common.join(host::DEFAULT_QUIET_SHARE_LOCK_FILE)
+    };
+    let capacity = budget::detect_host_capacity_with_paths(
+        arguments.cgroup_root.as_deref(),
+        arguments.proc_cgroup.as_deref(),
+    );
+    let budget = budget::compute_budget_for_profile(&capacity, arguments.profile, overrides);
+    if arguments.explain {
+        let lock_status = host::probe_quiet_share_lock(&lock_path, arguments.lock_held);
+        let mold_version = host::probe_mold_version(root);
+        output::line(&host::render_host_explain(
+            &capacity,
+            &budget,
+            &environment.tracked_build_env,
+            mold_version.as_deref(),
+            &lock_status,
+        ));
+    } else {
+        if !arguments.lock_held {
+            host::check_quiet_share_lock(&lock_path)?;
+        }
+        output::line(&budget::render_budget(&budget));
+    }
+    Ok(())
+}
+
 fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
     let root = environment.root.as_path();
     let records = environment.path(&options.records);
     let records = records.as_path();
     let head = git::commit(root, "HEAD")?;
-    let plan_file = runs::plan_file(records, &head);
+    let tree = git::line(root, &["rev-parse", "--verify", "HEAD^{tree}"])?;
+    let image = host::ci_image(root, &tree).unwrap_or_default();
+    let host_details = plan_host(environment, options, &image)?;
+    let host = host_details.fingerprint.clone();
+    let record_key = runs::RecordKey::for_host(&head, &host);
+    let plan_file = runs::plan_file_for(records, &record_key);
     let dirty = !git::line(root, &["status", "--porcelain"])?.is_empty();
     if dirty && !options.dry_run {
         return plan_dirty(&plan_file, options.form);
     }
 
     let base = plan_base(root, options.layer, &head)?;
-    let tree = git::line(root, &["rev-parse", "--verify", "HEAD^{tree}"])?;
-    let image = host::ci_image(root, &tree).unwrap_or_default();
-    let host = plan_host(environment, options, &image)?;
     let members_read = WorkspaceMembers::read(&environment.cargo, root)?;
     let unowned = evidence::unowned_tests(root, &members_read)?;
     let (members, shuffled) = head_members(&members_read, &unowned);
@@ -902,28 +1098,78 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
         },
         &touched,
     );
-    let previous_head = previous.map(|record| record.head.as_str());
     let perf_base = earlier::perf_base(root, records, &head, &base, &key)?;
-    let machine = render(
-        previous_head,
-        perf_base.last_green_perf(),
-        &head,
+    emit_and_write_plan(
+        records,
+        head,
+        base,
+        &host_details,
+        &earlier,
+        &hosted,
         &members,
         &unowned,
         &planned,
+        &perf_base,
+        &beyond,
+        options.dry_run,
+        &key,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper factoring out plan output rendering and persistence"
+)]
+fn emit_and_write_plan(
+    records: &Path,
+    head: String,
+    base: String,
+    host_details: &host::HostFingerprint,
+    earlier: &Previous,
+    hosted: &[GateRun],
+    members: &BTreeSet<String>,
+    unowned: &[String],
+    planned: &[Planned],
+    perf_base: &PerfBase,
+    beyond: &[String],
+    dry_run: bool,
+    key: &runs::Key,
+) -> Result<()> {
+    let previous_head = earlier.record.as_ref().map(|record| record.head.as_str());
+    let record_key = runs::RecordKey::for_host(&head, &host_details.fingerprint);
+    let mut machine = render(
+        previous_head,
+        perf_base.last_green_perf(),
+        &head,
+        members,
+        unowned,
+        planned,
     );
+    if let Some(tag) = &record_key.host_tag {
+        let _ = writeln!(machine, "host.tag={tag}");
+    }
+    let _ = writeln!(machine, "earned.file={}.earned", record_key.stem());
     output::error(&plan_log(
-        records, &earlier, &hosted, &planned, &perf_base, &beyond,
+        records,
+        host_details,
+        earlier,
+        hosted,
+        planned,
+        perf_base,
+        beyond,
     ));
     output::line(machine.trim_end());
-    if options.dry_run {
+    if dry_run {
         return Ok(());
     }
+    let carried_run = carried(head, base, host_details.fingerprint.clone(), planned);
     write(
         records,
-        &carried(head, base, host, &planned),
+        &record_key,
+        &carried_run,
+        &host_details.inputs,
         &machine,
-        &key,
+        key,
     )
 }
 
@@ -993,20 +1239,31 @@ pub(super) fn change_selects_docs(
     Ok(members.select(&paths).selects(Job::Docs))
 }
 
-/// The fingerprint the plan's records carry: the hosted one on the hosted
-/// layer, else the gate host's.
-fn plan_host(environment: &Environment, options: &PlanArguments, image: &str) -> Result<String> {
+/// The fingerprint the plan's records carry and its per-input digest table:
+/// the hosted one on the hosted layer, else the gate host's (`M3`, #4319).
+fn plan_host(
+    environment: &Environment,
+    options: &PlanArguments,
+    image: &str,
+) -> Result<host::HostFingerprint> {
     let worktree = host::worktree(&environment.root)?;
     let variables = host::step_variables(&options.environment, &worktree);
     Ok(if options.layer == Layer::Hosted {
-        plan::hosted_fingerprint(
+        let fingerprint = plan::hosted_fingerprint(
             image,
             &options.head_repository,
             &options.runner_image,
             &host::variables_digest(&variables),
+        );
+        host::hosted_fingerprint_details(
+            fingerprint,
+            image,
+            &options.head_repository,
+            &options.runner_image,
+            &variables,
         )
     } else {
-        host::host_fingerprint(&environment.root, &environment.cargo, &variables)
+        host::host_fingerprint_details(&environment.root, &environment.cargo, &variables)
     })
 }
 
@@ -1028,11 +1285,33 @@ fn carried(head: String, base: String, host: String, planned: &[Planned]) -> Gat
     }
 }
 
+/// Formats the differing input key explanation between a prior host
+/// fingerprint and the current host's digest table, degrading gracefully when
+/// the prior record lacks a stored digest table (`M3`, #4319).
+fn describe_host_diff(
+    records: &Path,
+    other_host: &str,
+    current_inputs: &[host::FingerprintInput],
+) -> String {
+    match runs::read_host_inputs(records, other_host) {
+        Some(other_inputs) => {
+            let differing = host::diff_inputs(&other_inputs, current_inputs);
+            if differing.is_empty() {
+                " Differing host inputs: (none; digest table order/format changed).".to_owned()
+            } else {
+                format!(" Differing host inputs: {}.", differing.join(", "))
+            }
+        }
+        None => String::new(),
+    }
+}
+
 /// The plan's log: each record passed over for another host fingerprint,
 /// the plan in words, the stress run's base, and the members the evidence
 /// reaches beyond `xtask affected`'s selection.
 fn plan_log(
     records: &Path,
+    current_host: &host::HostFingerprint,
     previous: &Previous,
     hosted: &[GateRun],
     planned: &[Planned],
@@ -1048,18 +1327,41 @@ fn plan_log(
             run.host
         );
     }
-    for (other, layers) in &previous.other_hosts {
+    for other in &previous.other_hosts {
+        let diff = describe_host_diff(records, &other.host, &current_host.inputs);
         let _ = writeln!(
             log,
-            "Gate (ADR 0135): the record {} (by {}) is of another host fingerprint, so its results cannot be reused: it is passed over.",
-            runs::file(records, other).display(),
-            layer_names(layers)
+            "Gate (ADR 0135): the record {} (by {}) is of another host fingerprint, so its results cannot be reused: it is passed over.{diff}",
+            runs::file_for(records, &other.key).display(),
+            layer_names(&other.layers)
         );
     }
-    let record = previous
-        .record
-        .as_ref()
-        .map(|record| (record.head.as_str(), runs::file(records, &record.head)));
+    if let Some(prev) = previous.record.as_ref()
+        && prev.host != current_host.fingerprint
+    {
+        let diff = describe_host_diff(records, &prev.host, &current_host.inputs);
+        let prev_path = previous.record_key.as_ref().map_or_else(
+            || runs::file_for(records, &runs::RecordKey::for_host(&prev.head, &prev.host)),
+            |rk| runs::file_for(records, rk),
+        );
+        let _ = writeln!(
+            log,
+            "Gate (ADR 0135): the nearest record {} has another host fingerprint.{diff}",
+            prev_path.display(),
+        );
+    }
+    let record = previous.record.as_ref().map(|record| {
+        let path = previous.record_key.as_ref().map_or_else(
+            || {
+                runs::file_for(
+                    records,
+                    &runs::RecordKey::for_host(&record.head, &record.host),
+                )
+            },
+            |rk| runs::file_for(records, rk),
+        );
+        (record.head.as_str(), path)
+    });
     log.push_str(&describe(
         record.as_ref().map(|(head, file)| (*head, file.as_path())),
         planned,
@@ -1114,15 +1416,26 @@ fn plan_dirty(plan_file: &Path, form: steps::Form) -> Result<()> {
     Ok(())
 }
 
-/// Writes the run's signed record, its carried results and earned passes, and its plan.
-fn write(records: &Path, carried: &GateRun, plan: &str, key: &runs::Key) -> Result<()> {
+/// Writes the run's signed record keyed by `(head, host_tag)` (`E3`, #4322),
+/// its carried results and earned passes, its host fingerprint digest table
+/// (`M3`), its plan, and the active slot pointer for `head`.
+fn write(
+    records: &Path,
+    record_key: &runs::RecordKey,
+    carried: &GateRun,
+    host_inputs: &[host::FingerprintInput],
+    plan: &str,
+    key: &runs::Key,
+) -> Result<()> {
     std::fs::create_dir_all(records).with_context(|| format!("creating {}", records.display()))?;
-    let record_file = runs::file(records, &carried.head);
-    std::fs::write(&record_file, runs::render(carried, key))
+    let record_file = runs::file_for(records, record_key);
+    std::fs::write(&record_file, runs::render_keyed(record_key, carried, key))
         .with_context(|| format!("writing {}", record_file.display()))?;
-    runs::write_earned(records, &carried.head, &carried.earned)?;
-    let plan_file = runs::plan_file(records, &carried.head);
-    std::fs::write(&plan_file, plan).with_context(|| format!("writing {}", plan_file.display()))
+    runs::write_host_inputs(records, &carried.host, host_inputs)?;
+    runs::write_earned_for(records, record_key, &carried.earned)?;
+    let plan_file = runs::plan_file_for(records, record_key);
+    std::fs::write(&plan_file, plan).with_context(|| format!("writing {}", plan_file.display()))?;
+    runs::write_active(records, record_key)
 }
 
 /// Every member of the head's workspaces, with [`UNOWNED`] when some test
@@ -1171,7 +1484,7 @@ impl Reader<'_> {
                 run.units
                     .values()
                     .filter(|outcome| {
-                        outcome.green && of_tree.is_none_or(|tree| outcome.tree == tree)
+                        outcome.status.is_pass() && of_tree.is_none_or(|tree| outcome.tree == tree)
                     })
                     .map(|outcome| &outcome.origin)
                     .chain(
@@ -1319,7 +1632,7 @@ fn assumed_green(root: &Path, assumed: &str, head: &Head<'_>) -> Result<GateRun>
         &["rev-parse", "--verify", &format!("{assumed}^{{tree}}")],
     )?;
     let outcome = Outcome {
-        green: true,
+        status: Status::Pass,
         origin: assumed.to_owned(),
         tree,
         at: head.now,

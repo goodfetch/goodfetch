@@ -264,6 +264,20 @@ def filter_samples(
     ]
 
 
+def docs_samples_counts_dir(repo_root: Path) -> Path:
+    """Returns the external per-run counts directory for docs-samples reports."""
+    override = os.environ.get("GOODFETCH_DOCS_SAMPLES_COUNTS_DIR", "")
+    if override:
+        return Path(override)
+    return repo_root / "target" / "docs-samples-counts"
+
+
+def active_docs_samples_run_id() -> str | None:
+    """Returns the active docs-samples run ID from ``GOODFETCH_DOCS_SAMPLES_RUN_ID``."""
+    value = os.environ.get("GOODFETCH_DOCS_SAMPLES_RUN_ID", "")
+    return value or None
+
+
 def write_runner_count(
     output_path: Path,
     *,
@@ -271,6 +285,7 @@ def write_runner_count(
     product: DocsSampleProduct,
     count: int,
     check: DocsSampleCheck | None = None,
+    run_id: str | None = None,
 ) -> None:
     """Writes a runner case-count JSON report for ``xtask docs-samples check``."""
     payload: dict[str, object] = {
@@ -280,5 +295,7 @@ def write_runner_count(
     }
     if check is not None:
         payload["check"] = check
+    if run_id is not None:
+        payload["run_id"] = run_id
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(f"{json.dumps(payload, indent=2)}\n", encoding="utf-8")

@@ -29,6 +29,20 @@ impl fmt::Debug for SecretToken {
 /// at once from: test support's `callgrind::bounded` reads it (#2520).
 pub(crate) const CALLGRIND_AT_ONCE_VARIABLE: &str = "GOODFETCH_COUNTS_CALLGRIND_AT_ONCE";
 
+/// Non-secret tracked gate build environment variables inspected by
+/// `xtask gate host-check --explain` (`H1`, spec #4334, #4338).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TrackedBuildEnv {
+    pub(crate) cargo_incremental: Option<String>,
+    pub(crate) cargo_profile_dev_debug: Option<String>,
+    pub(crate) cargo_profile_test_debug: Option<String>,
+    pub(crate) linux_x86_64_rustflags: Option<String>,
+    pub(crate) sccache_verbatim_env_deps: Option<String>,
+    pub(crate) rustc_wrapper: Option<String>,
+    pub(crate) goodfetch_sccache: Option<String>,
+    pub(crate) tmpdir: Option<String>,
+}
+
 pub(crate) struct Environment {
     /// The names of the process's `GOODFETCH_*` variables, which a
     /// measured executable runs without, as shipped: an engine stops on one
@@ -69,6 +83,21 @@ pub(crate) struct Environment {
     pub(crate) order_seed: Option<String>,
     /// `GOODFETCH_TEST_SEED`, when set and non-empty: `Entropy` seed.
     pub(crate) test_seed: Option<String>,
+    /// `GOODFETCH_STEPS_DIR`, when set and non-empty: keep-going log directory
+    /// shared with an outer runner (`ci/keep-going.sh`).
+    pub(crate) steps_dir: Option<PathBuf>,
+    /// `GOODFETCH_STEP`, when set and non-empty: outer keep-going step name.
+    pub(crate) steps_parent: Option<String>,
+    /// Whether `GOODFETCH_STEPS_LIST=1` is set (`just quick-steps`).
+    pub(crate) steps_list: bool,
+    /// `GOODFETCH_GATE_TIMING_FILE`, when set and non-empty: TSV timing log.
+    pub(crate) gate_timing_file: Option<PathBuf>,
+    /// `GOODFETCH_XTASK_BIN`, when set and non-empty: prebuilt `xtask` binary.
+    pub(crate) xtask_bin: Option<PathBuf>,
+    /// `GOODFETCH_GATE_CORES`, when set and valid: gate core budget override.
+    pub(crate) gate_cores: Option<usize>,
+    /// Non-secret tracked gate build environment variables (`ci/gate-build-env.sh`).
+    pub(crate) tracked_build_env: TrackedBuildEnv,
     /// Whether `CI` is set: CI runs every part, so a missing tool fails
     /// there rather than listing its part as skipped (ADR 0061).
     pub(crate) ci: bool,
@@ -121,6 +150,39 @@ impl Environment {
             test_seed: variable("GOODFETCH_TEST_SEED")
                 .and_then(|value| value.into_string().ok())
                 .filter(|value| !value.trim().is_empty()),
+            steps_dir: variable("GOODFETCH_STEPS_DIR")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+            steps_parent: variable("GOODFETCH_STEP")
+                .and_then(|value| value.into_string().ok())
+                .filter(|value| !value.is_empty()),
+            steps_list: variable("GOODFETCH_STEPS_LIST").is_some_and(|value| value == "1"),
+            gate_timing_file: variable("GOODFETCH_GATE_TIMING_FILE")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+            xtask_bin: variable("GOODFETCH_XTASK_BIN")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+            gate_cores: variable("GOODFETCH_GATE_CORES")
+                .and_then(|value| value.into_string().ok())
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .filter(|cores| *cores > 0),
+            tracked_build_env: TrackedBuildEnv {
+                cargo_incremental: variable("CARGO_INCREMENTAL")
+                    .and_then(|value| value.into_string().ok()),
+                cargo_profile_dev_debug: variable("CARGO_PROFILE_DEV_DEBUG")
+                    .and_then(|value| value.into_string().ok()),
+                cargo_profile_test_debug: variable("CARGO_PROFILE_TEST_DEBUG")
+                    .and_then(|value| value.into_string().ok()),
+                linux_x86_64_rustflags: variable("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS")
+                    .and_then(|value| value.into_string().ok()),
+                sccache_verbatim_env_deps: variable("SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS")
+                    .and_then(|value| value.into_string().ok()),
+                rustc_wrapper: variable("RUSTC_WRAPPER").and_then(|value| value.into_string().ok()),
+                goodfetch_sccache: variable("GOODFETCH_SCCACHE")
+                    .and_then(|value| value.into_string().ok()),
+                tmpdir: variable("TMPDIR").and_then(|value| value.into_string().ok()),
+            },
             ci: variable("CI").is_some_and(|value| !value.is_empty()),
             programs: variable("PATH")
                 .map(|path| std::env::split_paths(&path).collect())

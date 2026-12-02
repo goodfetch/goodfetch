@@ -8,11 +8,11 @@
 // `skip` or `todo`. An optional `--changed=<rev>` argument restricts collection
 // to tests reached by changes since `<rev>`.
 import { writeFileSync } from "node:fs";
-import { createVitest } from "vitest/node";
+import { createVitest, parseCLI } from "vitest/node";
 
 const out = process.argv[1];
-const changedArg = process.argv.slice(2).find((argument) => argument.startsWith("--changed="));
-const changed = changedArg === undefined ? undefined : changedArg.slice("--changed=".length);
+const cliArgs = process.argv.slice(2);
+const { filter, options } = parseCLI(["vitest", "run", ...cliArgs]);
 // Vitest's own commands set these before they load the configuration, and
 // `createVitest` does not: a configuration or a plugin that reads them
 // would otherwise collect other tests than a run collects.
@@ -20,16 +20,18 @@ process.env["TEST"] = "true";
 process.env["VITEST"] = "true";
 process.env["NODE_ENV"] ??= "test";
 const vitest = await createVitest({
+  ...options,
   watch: false,
   run: true,
-  ...(changed === undefined ? {} : { changed }),
 });
 try {
   // A module that fails to collect, such as one with an undeclared tag,
   // sets the exit code, which fails the listing. `collect` runs no reporter,
   // so nothing would say why: each error goes to stderr, which the failure
   // quotes.
-  const { testModules, unhandledErrors } = await vitest.collect();
+  const { testModules, unhandledErrors } = await vitest.collect(
+    filter.length > 0 ? filter : undefined,
+  );
   for (const testModule of testModules) {
     for (const error of testModule.errors()) {
       process.stderr.write(`${testModule.moduleId}: ${error.message}\n`);

@@ -42,6 +42,15 @@ export RUSTC_WRAPPER := if GOODFETCH_SCCACHE != "" { justfile_directory() / "ci/
 # In CI, test builds use the `ci-test` Cargo profile (ADR 0061).
 test_profile := if env("CI", "") != "" { "ci-test" } else { "test" }
 
+# Explicit prebuilt xtask binary path passed by the gate orchestrator
+# (`just xtask_bin=/abs/path/to/xtask ...`) after building from the gated
+# commit (Spec #4301 / #4311). Never read from an ambient environment variable:
+# standalone developer invocations leave it empty and fall back to Cargo.
+xtask_bin := ""
+_xtask := if xtask_bin != "" { quote(xtask_bin) } else { "cargo run --quiet --bin xtask --" }
+_xtask_build := if xtask_bin != "" { "test -x " + quote(xtask_bin) } else { "cargo build --quiet --bin xtask" }
+_just_xtask := if xtask_bin != "" { "xtask_bin=" + quote(xtask_bin) } else { "" }
+
 # The exercise audit's verdict in the Pre-merge and Release suites (ADR 0072):
 # `gate`, so a declaring test that never reached its Feature fails them;
 # `report` lists the findings and fails nothing, for a local look
@@ -59,43 +68,20 @@ fmt:
     pnpm exec oxfmt .
     uv run ruff format .
 
-# Checks formatting only (the pre-commit hook). Each check runs even after
-# one failed, and the run ends with the list of those that failed, each with
-# its log under target/steps/ (ci/keep-going.sh), as in `lint-documents`
-# and `lint`.
+# Checks formatting only (the pre-commit hook). Delegates to the declarative
+# `xtask lint --profile fmt` table via `ci/lint.sh` (spec #4334, #4335).
 fmt-check:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    source ci/keep-going.sh
-    steps_begin fmt-check
-    step cargo-fmt 'cargo fmt --all --check'
-    step kennel-fmt 'cd kennel && cargo fmt --check'
-    step oxfmt 'pnpm exec oxfmt --check .'
-    step ruff-format 'uv run ruff format --check .'
-    steps_end
+    ci/lint.sh fmt
 
 # The checks of `just lint` that read documents: formatting, typos, the
 # Quality register, the Feature and Journey checks, the wording, the docs
 # samples' extraction/names/count check and the repository's policy files.
 # The docs gate runs them alone for a change of documents (`xtask affected`'s
-# `gate=docs`, ADR 0135). Every check runs even after one failed; the `xtask`
-# checks come after xtask's build, and are skipped, named so, when it fails.
+# `gate=docs`, ADR 0135). Delegates to `xtask lint --profile documents` via
+# `ci/lint.sh` (falling back to formatting and non-Cargo checks if `xtask`
+# fails to compile).
 lint-documents:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    source ci/keep-going.sh
-    steps_begin lint-documents
-    step fmt-check '{{ just_executable() }} fmt-check'
-    step typos 'ci/tool.sh typos typos'
-    step xtask 'cargo build --quiet --bin xtask'
-    step --after xtask xtask-register 'cargo run --quiet --bin xtask -- register check'
-    step --after xtask xtask-features 'cargo run --quiet --bin xtask -- features check'
-    step --after xtask xtask-wording 'cargo run --quiet --bin xtask -- wording'
-    step --after xtask xtask-nextest-parity 'cargo run --quiet --bin xtask -- nextest-parity'
-    step --after xtask xtask-journeys 'cargo run --quiet --bin xtask -- journeys check'
-    step --after xtask xtask-docs-samples '{{ just_executable() }} docs-samples'
-    step repository-files 'ci/repository-files.sh'
-    steps_end
+    ci/lint.sh documents
 
 # Builds the deterministic Docusaurus docs site into `target/docs-site/build/`,
 # extracts docs samples, and verifies language-check parity (`N3`, #4340;
@@ -234,160 +220,41 @@ docs-samples-changed base="" head="":
 docs-samples:
     #!/usr/bin/env bash
     set -euo pipefail
-    cargo run --quiet --bin xtask -- docs-samples extract
+    {{ _xtask }} docs-samples extract
     check_args=()
     if [[ -f "target/docs-site/language-check.json" ]]; then
       check_args+=(--language-check target/docs-site/language-check.json)
     fi
-    for count_file in target/docs-samples/counts/*.json; do
+    counts_dir="${GOODFETCH_DOCS_SAMPLES_COUNTS_DIR:-target/docs-samples-counts}"
+    for count_file in "$counts_dir"/*.json; do
       if [[ -f "$count_file" ]]; then
         check_args+=(--runner-counts "$count_file")
       fi
     done
-    cargo run --quiet --bin xtask -- docs-samples check ${check_args[@]+"${check_args[@]}"}
+    {{ _xtask }} docs-samples check ${check_args[@]+"${check_args[@]}"}
 
 # The checks of `just lint` that a combination of changes can fail though
 # each change passed them alone: the lockfiles and the workspace-hack match
 # the manifests, and the files generated from the workspace match it (the
 # module list, the protocol's generated code, the clients, the SDK
-# manifests and what the SDKs export, the compatibility tables). `just batch-check` runs them on a
-# batch's combined tree. Every check runs even after one failed; the `xtask`
-# checks come after xtask's build, and are skipped, named so, when it fails.
+# manifests and what the SDKs export, the compatibility tables). Delegates to
+# `xtask lint --profile drift` via `ci/lint.sh`.
 lint-drift:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    source ci/keep-going.sh
-    steps_begin lint-drift
-    step fuzz-lock 'ci/fuzz-check.sh locked'
-    step pnpm-lock 'pnpm install --lockfile-only --frozen-lockfile'
-    # Offline: a lock that matches the manifests reads no index, and one that
-    # does not is resolved again, which must not ask the index what it holds
-    # today (ADR 0135: lint's verdict follows from the tree).
-    step uv-lock 'uv lock --check --offline'
-    # The workspace-hack is current and every member takes it (ADR 0094).
-    step workspace-hack 'ci/tool.sh cargo-hakari ci/workspace-hack.sh check'
-    step xtask 'cargo build --quiet --bin xtask'
-    step --after xtask xtask-modules 'cargo run --quiet --bin xtask -- modules'
-    step --after xtask xtask-codegen 'cargo run --quiet --bin xtask -- codegen --check'
-    step --after xtask xtask-clients 'cargo run --quiet --bin xtask -- clients check'
-    step --after xtask xtask-mcp 'cargo run --quiet --bin xtask -- mcp check'
-    step --after xtask xtask-sdk-manifests 'cargo run --quiet --bin xtask -- sdk-manifests'
-    step --after xtask xtask-sdk-exports 'cargo run --quiet --bin xtask -- sdk-exports'
-    step --after xtask xtask-compat 'cargo run --quiet --bin xtask -- compat check'
-    step --after xtask xtask-api-check 'cargo run --quiet --bin xtask -- api-check'
-    step --after xtask xtask-sdk-api 'cargo run --quiet --bin xtask -- sdk-api'
-    steps_end
+    ci/lint.sh drift
 
 # The type checks of the TypeScript and Python code, over the workspace: the
-# root's scripts, each pnpm package's `typecheck`, pyright and mypy. `just
-# lint` runs them, and `just batch-check` on a batch's combined tree, where
-# one package's types can break another's though each change passed alone.
-# Every check runs even after one failed.
+# root's scripts, each pnpm package's `typecheck`, pyright and mypy. Delegates
+# to `xtask lint --profile types` via `ci/lint.sh`.
 lint-types:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    source ci/keep-going.sh
-    steps_begin lint-types
-    step tsc 'pnpm exec tsc -p tsconfig.json'
-    step pnpm-typecheck 'pnpm -r --if-present run typecheck'
-    step pyright 'uv run pyright'
-    step mypy 'uv run mypy .'
-    steps_end
+    ci/lint.sh types
 
 # Formatting checks and the checks that read documents, then every linter and
-# the repository's own static checks. Every check runs even after one failed,
-# and the run ends with the list of those that failed, each with its log
-# under target/steps/lint/ (ci/keep-going.sh). A check that needs an earlier
-# one's output comes after it and is skipped, named so, when it failed:
-# Clippy after the lockfile check, the `xtask` checks after xtask's build.
-# The gate reuses a green lint on the same tree and host (ADR 0135's note
-# of 2026-11-13). A check added here or to `lint-documents` that reads more
-# than the tree and the host's tools (the day, the network, GitHub) needs
-# `xtask gate plan` to read the same again (xtask/src/gate/lint.rs), or to
-# stop reusing lint.
+# the repository's own static checks. Delegates to `xtask lint --profile all`
+# via `ci/lint.sh`, running read-only checks concurrently up to the gate CPU
+# budget while serializing Cargo/target-mutating checks and isolating GitHub
+# token access strictly to `xtask-quarantine` (spec #4334, #4335).
 lint:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    source ci/keep-going.sh
-    steps_begin lint
-    # The steps that build nothing run one after another in a background
-    # lane while Cargo builds for the steps after it (ci/keep-going.sh).
-    steps_lane_begin
-    step lint-types '{{ just_executable() }} lint-types'
-    step oxlint 'pnpm exec oxlint'
-    step n8n-lint 'pnpm --dir integrations/collie/n8n run lint'
-    step activepieces-lint 'pnpm --dir integrations/collie/activepieces run lint'
-    step n8n-lint-foxhound 'pnpm --dir integrations/foxhound/n8n run lint'
-    step activepieces-lint-foxhound 'pnpm --dir integrations/foxhound/activepieces run lint'
-    step ruff 'uv run ruff check .'
-    step copies 'ci/copies.sh'
-    step zizmor 'ci/tool.sh zizmor zizmor --config zizmor.yml --persona=regular .github/workflows .github/actions'
-    step actionlint 'ci/tool.sh actionlint actionlint'
-    step gitleaks 'ci/tool.sh gitleaks ci/canary-rule.sh'
-    step shellcheck 'ci/tool.sh shellcheck shellcheck ci/*.sh ci/compiler-cache/sccache ci/deny/*.sh ci/egress/*.sh ci/host/*.sh ci/hosted/*.sh ci/musl/*.sh ci/musl/cargo ci/musl/link-cc ci/musl/stable-metadata/sccache ci/release/*.sh ci/release/deploy-smoke/*.sh ci/results/*.sh ci/runner/*.sh ci/source-build/*.sh ci/test-health/*.sh ci/vm/*.sh ci/visual/*.sh ci/windows/*.sh ci/proofs/run.sh ci/proofs/live.sh install/*.sh kennel/scripts/*.sh proving-ground/deploy/*.sh scripts/seccomp-profile.sh .githooks/pre-commit .githooks/pre-push'
-    step cargo-deny 'ci/tool.sh cargo-deny cargo deny check -A unused-wrapper -A license-not-encountered bans licenses sources'
-    step cargo-deny-products 'ci/tool.sh cargo-deny ci/deny/products.sh'
-    # The Collie client crate, which takes no OpenTelemetry crate: the
-    # SDK's `opentelemetry` feature reads the Trace context (ADR 0132).
-    step cargo-deny-client 'ci/tool.sh cargo-deny cargo deny --manifest-path crates/goodfetch-collie-client/Cargo.toml --config ci/deny/collie-client.toml --all-features --exclude-dev check -A unused-wrapper bans'
-    # External Rust competitor adapters discovered declaratively from
-    # `goodfetch-bench/competitors/*/competitor.toml` (spec #4144).
-    step cargo-deny-competitors 'bash -euo pipefail -c "for d in goodfetch-bench/competitors/*; do [[ -f \"\$d/competitor.toml\" && -f \"\$d/Cargo.toml\" ]] || continue; ci/tool.sh cargo-deny cargo deny --all-features --manifest-path \"\$d/Cargo.toml\" --config deny.toml check -A license-not-encountered licenses; done"'
-    # The Kennel's workspace (ADR 0141), read without a build: its lock's
-    # licenses against the root allowlist, and its bans and sources with its
-    # own deny.toml.
-    step cargo-deny-kennel-licenses 'ci/tool.sh cargo-deny cargo deny --manifest-path kennel/Cargo.toml --config deny.toml check -A license-not-encountered licenses'
-    step cargo-deny-kennel 'ci/tool.sh cargo-deny cargo deny --manifest-path kennel/Cargo.toml --config kennel/deny.toml check bans sources'
-    step cargo-shear 'ci/tool.sh cargo-shear cargo shear'
-    step tool-versions 'ci/tool-versions.sh'
-    steps_lane_end
-    step lint-documents '{{ just_executable() }} lint-documents'
-    step ignored-sources 'ci/ignored-sources.sh'
-    step cargo-lock 'cargo metadata --locked --format-version 1 > /dev/null'
-    step kennel-lock 'cd kennel && cargo metadata --locked --offline --format-version 1 > /dev/null'
-    step lint-drift '{{ just_executable() }} lint-drift'
-    step xtask 'cargo build --quiet --bin xtask'
-    step --after cargo-lock clippy 'cargo clippy --workspace --all-targets --all-features -- -D warnings'
-    # The first-party crates the workspace excludes, the forks under vendor/ aside.
-    step --after cargo-lock --after kennel-lock clippy-excluded 'ci/clippy-excluded.sh'
-    # External competitor lockfiles discovered declaratively from
-    # `goodfetch-bench/competitors/*/competitor.toml` (spec #4144).
-    step competitors-install 'bash -euo pipefail -c "for d in goodfetch-bench/competitors/*; do [[ -f \"\$d/competitor.toml\" ]] || continue; if [[ -f \"\$d/pnpm-lock.yaml\" ]]; then pnpm install --frozen-lockfile --reporter=silent --dir \"\$d\"; fi; if [[ -f \"\$d/uv.lock\" ]]; then uv sync --frozen --quiet --directory \"\$d\"; fi; done"'
-    step --after xtask --after competitors-install xtask-notices 'cargo run --quiet --bin xtask -- notices --competitors-dir goodfetch-bench/competitors'
-    # The Kennel's manifest's lints, `rust-version` and shared dependency
-    # versions against the root's (ADR 0141).
-    step --after xtask xtask-kennel-manifest 'cargo run --quiet --bin xtask -- kennel-manifest'
-    step --after xtask xtask-workflow-policy 'cargo run --quiet --bin xtask -- workflow-policy'
-    step --after xtask xtask-egress 'cargo run --quiet --bin xtask -- egress check'
-    step --after xtask xtask-os-services 'cargo run --quiet --bin xtask -- os-services workflows'
-    step --after xtask xtask-fixture-size 'cargo run --quiet --bin xtask -- fixture-size'
-    step --after xtask xtask-image-pins 'cargo run --quiet --bin xtask -- image-pins'
-    # The SDKs' runtime matrix holds ADR 0069's runtimes in each suite's set.
-    step --after xtask xtask-runtimes 'cargo run --quiet --bin xtask -- runtimes'
-    step --after xtask xtask-output-scans 'cargo run --quiet --bin xtask -- output-scans'
-    step --after xtask xtask-screenshots 'cargo run --quiet --bin xtask -- screenshots check'
-    step --after xtask xtask-dependency-direction 'cargo run --quiet --bin xtask -- dependency-direction'
-    step --after xtask xtask-package-dependencies 'cargo run --quiet --bin xtask -- package-dependencies'
-    step --after xtask xtask-mocking-lockfile 'cargo run --quiet --bin xtask -- mocking-lockfile'
-    step --after xtask xtask-telemetry 'cargo run --quiet --bin xtask -- telemetry'
-    step --after xtask xtask-no-retry 'cargo run --quiet --bin xtask -- no-retry'
-    step --after xtask xtask-test-seams 'cargo run --quiet --bin xtask -- test-seams'
-    step --after xtask xtask-test-tiers 'cargo run --quiet --bin xtask -- test-tiers'
-    step --after xtask xtask-received-requests 'cargo run --quiet --bin xtask -- received-requests'
-    step --after xtask xtask-recordings 'cargo run --quiet --bin xtask -- recordings check'
-    step --after xtask xtask-mask-writers 'cargo run --quiet --bin xtask -- mask-writers'
-    step --after xtask xtask-interrupted-locks 'cargo run --quiet --bin xtask -- interrupted-locks'
-    step --after xtask xtask-expect-invariant 'cargo run --quiet --bin xtask -- expect-invariant'
-    step --after xtask xtask-quarantine 'GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token 2>/dev/null || true)}" cargo run --quiet --bin xtask -- quarantine check --cargo-profile {{ test_profile }}'
-    # The Goodfetch Chromium's patches each have a tested row of the surface
-    # table, and the driver's CDP use is in the build's protocol JSON
-    # (ADR 0074); both pass while `chromium/` is empty.
-    step --after xtask xtask-chromium-surfaces 'cargo run --quiet --bin xtask -- chromium surfaces check --cargo-profile {{ test_profile }}'
-    step --after xtask xtask-chromium-protocol 'cargo run --quiet --bin xtask -- chromium protocol check'
-    step --after xtask xtask-probes 'cargo run --quiet --bin xtask -- probes check'
-    step --after xtask xtask-seccomp 'cargo run --quiet --bin xtask -- seccomp check'
-    step --after xtask xtask-containment 'cargo run --quiet --bin xtask -- containment'
-    steps_end
+    ci/lint.sh all {{ test_profile }}
 
 # Regenerates every file generated from goodfetch-protocol's types: the JSON
 # Schema bundle and catalog, each Product's projection, the names only
@@ -403,8 +270,8 @@ codegen:
 # a seed no Journey uses (ADR 0063). Commit what it writes. `--check` writes
 # nothing and fails on a list that differs: the Pre-merge suite's drift check.
 journeys-tasks *check:
-    {{ just_executable() }} _test-tools
-    proving_ground=$(cargo run --quiet --bin xtask -- test-tools path proving_ground --manifest target/test-tools.json); cargo run --quiet --bin xtask -- journeys tasks --proving-ground "$proving_ground" {{ check }}
+    {{ just_executable() }} {{ _just_xtask }} _test-tools
+    proving_ground=$({{ _xtask }} test-tools path proving_ground --manifest target/test-tools.json); {{ _xtask }} journeys tasks --proving-ground "$proving_ground" {{ check }}
 
 # ADR 0063's rule on the tests of each Journey variant, in the Pre-merge
 # suite: lists the four runners' tests into target/journey-listings/ (nextest
@@ -412,8 +279,8 @@ journeys-tasks *check:
 # It fails on a test of an unknown or retired Journey or of an unlisted
 # surface, on two tests of one variant, and notes each untested variant.
 journeys-tests:
-    cargo run --quiet --bin xtask -- journeys listings --out target/journey-listings --cargo-profile {{ test_profile }}
-    cargo run --quiet --bin xtask -- journeys check --listings target/journey-listings
+    {{ _xtask }} journeys listings --out target/journey-listings --cargo-profile {{ test_profile }}
+    {{ _xtask }} journeys check --listings target/journey-listings
 
 # ADR 0072's Feature check over every runner's declarations, in the Pre-merge
 # suite: after `journeys-tests`, it reads the same listings, so the Vitest
@@ -422,7 +289,7 @@ journeys-tests:
 # generated Feature none of them declares fails it; the Quick suite's check,
 # which reads no listing, only notes one.
 features-tests: journeys-tests
-    cargo run --quiet --bin xtask -- features check --listings target/journey-listings
+    {{ _xtask }} features check --listings target/journey-listings
 
 # ADR 0069's Client conformance case-list check with the runners' listings,
 # in the Pre-merge suite: after `journeys-tests`, it reads Vitest's and
@@ -432,7 +299,7 @@ features-tests: journeys-tests
 # the Python SDK packages marked `client_case(id=..., mode=...)`; the Quick
 # suite's `xtask clients check`, which reads no listing, only notes them.
 clients-tests: journeys-tests
-    cargo run --quiet --bin xtask -- clients check --listings target/journey-listings
+    {{ _xtask }} clients check --listings target/journey-listings
 
 # ADR 0072's exercise audit, after `just test pre-merge` or `release`: each
 # Rust test that declares an `operation:`, `error:`, `event:`, `command:` or
@@ -471,7 +338,7 @@ features-audit scope="ran" verdict=exercise_audit:
       *) echo "error: the scope is ran or all, not {{ scope }}" >&2; exit 2 ;;
     esac
     status=0
-    cargo run --quiet --bin xtask -- features audit ${audit[@]+"${audit[@]}"} || status=$?
+    {{ _xtask }} features audit ${audit[@]+"${audit[@]}"} || status=$?
     if [[ $status -eq 1 && "{{ verdict }}" == report ]]; then
       echo "The exercise audit reports its findings above and fails nothing: the verdict is report, not the suites' gate."
       exit 0
@@ -508,7 +375,7 @@ journeys *arguments:
     #!/usr/bin/env bash
     set -euo pipefail
     just="{{ just_executable() }}"
-    select=() engine="" tag="" junit=""
+    select=() engine="" tag="" junit="" t2_evidence="" smoke=false
     while [[ $# -gt 0 ]]; do
       case "$1" in
         --junit) junit="${2:?--junit takes a folder}"; shift 2 ;;
@@ -517,9 +384,18 @@ journeys *arguments:
         --engine=*) engine="${1#--engine=}"; shift ;;
         --tag) tag="${2:?--tag takes a tag}"; select+=(--tag "$tag"); shift 2 ;;
         --tag=*) tag="${1#--tag=}"; select+=(--tag "$tag"); shift ;;
+        --t2-evidence) t2_evidence="${2:?--t2-evidence takes a folder}"; shift 2 ;;
+        --t2-evidence=*) t2_evidence="${1#--t2-evidence=}"; shift ;;
+        --smoke) smoke=true; select+=("$1"); shift ;;
         *) select+=("$1"); shift ;;
       esac
     done
+    if $smoke && [[ -z "$t2_evidence" && -n "${GOODFETCH_T2_SMOKE_EVIDENCE:-}" ]]; then
+      t2_evidence="$GOODFETCH_T2_SMOKE_EVIDENCE"
+    fi
+    if [[ -n "$t2_evidence" ]]; then
+      select+=(--t2-evidence "$t2_evidence")
+    fi
     if [[ -n "$tag" && -z "$engine" ]]; then
       echo "error: --tag runs an old tag's Journeys against a current executable: give --engine <path>" >&2
       exit 2
@@ -536,11 +412,11 @@ journeys *arguments:
     # its own, so a `--tag` run lists none.
     listings=()
     if [[ -z "$tag" ]]; then
-      cargo run --quiet --bin xtask -- journeys listings --out "$scratch/listings" \
+      {{ _xtask }} journeys listings --out "$scratch/listings" \
         --cargo-profile {{ test_profile }}
       listings=(--listings "$scratch/listings")
     fi
-    cargo run --quiet --bin xtask -- journeys select ${select[@]+"${select[@]}"} \
+    {{ _xtask }} journeys select ${select[@]+"${select[@]}"} \
       ${listings[@]+"${listings[@]}"} > "$scratch/selection"
     if [[ ! -s "$scratch/selection" ]]; then
       echo "No chosen variant has a runner yet."
@@ -559,22 +435,37 @@ journeys *arguments:
       mkdir -p "$junit"
       junit=$(cd "$junit" && pwd)
     fi
+    if [[ -n "${GOODFETCH_EVIDENCE_DIR:-}" ]]; then
+      mkdir -p "$GOODFETCH_EVIDENCE_DIR"
+      GOODFETCH_EVIDENCE_DIR=$(cd "$GOODFETCH_EVIDENCE_DIR" && pwd)
+      export GOODFETCH_EVIDENCE_DIR
+      cp "$scratch/selection" "$GOODFETCH_EVIDENCE_DIR/selection.tsv"
+    fi
     if [[ -n "$tag" ]]; then
       git worktree add --quiet --detach "$tree" "$tag^{commit}"
       cd "$tree"
       pnpm install --frozen-lockfile
       uv sync --frozen --all-extras
-    elif [[ -n "$junit" ]]; then
+    elif [[ -n "$junit" && -z "${GOODFETCH_EVIDENCE_DIR:-}" ]]; then
       rm -f "${reports[@]/#/target/}"
     fi
     status=0
-    "$just" test pre-merge || status=$?
-    if [[ -n "$junit" ]]; then
-      for report in "${reports[@]}"; do
-        runner=$(basename "$report" .xml)
-        [[ "$runner" != junit ]] || runner=nextest
-        if [[ -f "target/$report" ]]; then mv "target/$report" "$junit/$runner.xml"; fi
-      done
+    if [[ -n "${GOODFETCH_EVIDENCE_DIR:-}" ]]; then
+      GOODFETCH_EVIDENCE_STEP="${GOODFETCH_EVIDENCE_STEP:-smoke-journeys}" "$just" {{ _just_xtask }} test pre-merge || status=$?
+      if [[ -n "$junit" ]]; then
+        for xml in "$GOODFETCH_EVIDENCE_DIR"/*.xml; do
+          [[ ! -f "$xml" ]] || cp "$xml" "$junit/$(basename "$xml")"
+        done
+      fi
+    else
+      "$just" {{ _just_xtask }} test pre-merge || status=$?
+      if [[ -n "$junit" ]]; then
+        for report in "${reports[@]}"; do
+          runner=$(basename "$report" .xml)
+          [[ "$runner" != junit ]] || runner=nextest
+          if [[ -f "target/$report" ]]; then mv "target/$report" "$junit/$runner.xml"; fi
+        done
+      fi
     fi
     exit "$status"
 
@@ -863,13 +754,51 @@ test suite *packages:
     # is the full run's; the crates given narrow nextest alone.
     # `--non-rust-only` (spec #4186, #4202): runs only Vitest, Playwright and
     # pytest once after chunked Rust crate batches finish.
+    # `--vitest-only`, `--playwright-only`, `--pytest-only` (`S4`, spec #4312 /
+    # #4333): isolate a single non-Rust runner so the xtask DAG scheduler can
+    # overlap or serialize them under resource tokens without wiping Rust
+    # exercise records or racing on `_test-tools` / `docs-samples check`.
+    # Explicit `(runner, member)` prefixes (`nextest:`, `ts:`, `vitest:`,
+    # `playwright:`, `pytest:`, `E5` #4324) preserve runner identity for
+    # dual-manifest folders (such as `adapters/{collie,foxhound}/langchain`);
+    # bare dual-manifest folders run both TypeScript and Python instead of
+    # dropping Python behind `package.json`.
     shuffled_all=false
     non_rust_only=false
+    rust_only=false
+    vitest_only=false
+    playwright_only=false
+    pytest_only=false
+    playwright_folders=()
+    vitest_only_folders=()
     for package in {{ packages }}; do
       if [[ "$package" == --shuffled-all ]]; then shuffled_all=true
       elif [[ "$package" == --non-rust-only ]]; then non_rust_only=true
-      elif [[ -f "$package/package.json" ]]; then vitest+=("$package/")
-      elif [[ -f "$package/pyproject.toml" ]]; then pytest+=("$package")
+      elif [[ "$package" == --rust-only ]]; then rust_only=true
+      elif [[ "$package" == --vitest-only ]]; then vitest_only=true
+      elif [[ "$package" == --playwright-only ]]; then playwright_only=true
+      elif [[ "$package" == --pytest-only ]]; then pytest_only=true
+      elif [[ "$package" == nextest:* ]]; then packages+=(-p "${package#nextest:}")
+      elif [[ "$package" == ts:* ]]; then
+        folder="${package#ts:}"
+        vitest+=("$folder/")
+        playwright_folders+=("$folder/")
+      elif [[ "$package" == vitest:* ]]; then
+        folder="${package#vitest:}"
+        vitest_only_folders+=("$folder/")
+      elif [[ "$package" == playwright:* ]]; then
+        target="${package#playwright:}"
+        if [[ -d "$target" ]]; then playwright_folders+=("$target/"); else playwright_files+=("$target"); fi
+      elif [[ "$package" == pytest:* ]]; then
+        pytest+=("${package#pytest:}")
+      elif [[ -d "$package" && ( -f "$package/package.json" || -f "$package/pyproject.toml" ) ]]; then
+        if [[ -f "$package/package.json" ]]; then
+          vitest+=("$package/")
+          playwright_folders+=("$package/")
+        fi
+        if [[ -f "$package/pyproject.toml" ]]; then
+          pytest+=("$package")
+        fi
       # A test file that no package owns, as the incremental gate passes
       # them (ADR 0135), runs in its own runner only.
       elif [[ -f "$package" && "$package" == *.spec.ts ]]; then playwright_files+=("$package")
@@ -880,24 +809,42 @@ test suite *packages:
     rust=true typescript=true python=true vitest_given=true playwright_given=true
     if [[ -n "{{ packages }}" ]]; then
       [[ ${#packages[@]} -gt 0 ]] || rust=false
-      [[ ${#vitest[@]} -gt 0 || ${#vitest_files[@]} -gt 0 ]] || vitest_given=false
-      [[ ${#vitest[@]} -gt 0 || ${#playwright_files[@]} -gt 0 ]] || playwright_given=false
+      [[ ${#vitest[@]} -gt 0 || ${#vitest_only_folders[@]} -gt 0 || ${#vitest_files[@]} -gt 0 ]] || vitest_given=false
+      [[ ${#playwright_folders[@]} -gt 0 || ${#playwright_files[@]} -gt 0 ]] || playwright_given=false
       $vitest_given || $playwright_given || typescript=false
       [[ ${#pytest[@]} -gt 0 ]] || python=false
     else
       packages=(--workspace)
     fi
     if $shuffled_all; then
-      vitest=() pytest=() vitest_files=() playwright_files=()
+      vitest=() pytest=() vitest_files=() playwright_files=() playwright_folders=() vitest_only_folders=()
       typescript=true python=true vitest_given=true playwright_given=true
     fi
     if $non_rust_only; then
       rust=false
     fi
-    # Vitest takes the package folders and its own files; Playwright the
-    # folders and its own files.
-    vitest_folders=(${vitest[@]+"${vitest[@]}"})
-    vitest+=(${vitest_files[@]+"${vitest_files[@]}"})
+    if $rust_only; then
+      rust=true
+      typescript=false
+      vitest_given=false
+      playwright_given=false
+      python=false
+      [[ ${#packages[@]} -gt 0 ]] || packages=(--workspace)
+    fi
+    if $vitest_only || $playwright_only || $pytest_only; then
+      rust=false
+      typescript=false
+      vitest_given=false
+      playwright_given=false
+      python=false
+      if $vitest_only; then typescript=true; vitest_given=true; fi
+      if $playwright_only; then typescript=true; playwright_given=true; fi
+      if $pytest_only; then python=true; fi
+    fi
+    # Vitest takes the package folders and its own files; Playwright its
+    # folders and files.
+    vitest_folders=(${playwright_folders[@]+"${playwright_folders[@]}"})
+    vitest+=(${vitest_only_folders[@]+"${vitest_only_folders[@]}"} ${vitest_files[@]+"${vitest_files[@]}"})
     # Every runner's tests read the canonical suite (`quick`, `pre-merge`, or
     # `release`) from GOODFETCH_TEST_SUITE — operational tier `t2` maps to the
     # `pre-merge` canonical suite (ADR 0061 and TESTING.md) while selecting
@@ -964,8 +911,14 @@ test suite *packages:
           tool_args=(--tool collie --tool proving_ground --tool test_env --tool scripted_engine --tool scripted_plugin)
         fi
       fi
-      {{ just_executable() }} _test-tools ${GOODFETCH_TEST_ENGINE:+--engine "$GOODFETCH_TEST_ENGINE"} ${tool_args[@]+"${tool_args[@]}"}
-      export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
+      if [[ "${GOODFETCH_TEST_TOOLS_PREPARED:-0}" == 1 && -f "${GOODFETCH_TEST_TOOLS:-}" ]]; then
+        export GOODFETCH_TEST_TOOLS
+      elif [[ "${GOODFETCH_GATE_RUNTIME_TEST_TOOLS_READY:-0}" == 1 && -f "$PWD/target/test-tools.json" ]]; then
+        export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
+      else
+        {{ just_executable() }} {{ _just_xtask }} _test-tools ${GOODFETCH_TEST_ENGINE:+--engine "$GOODFETCH_TEST_ENGINE"} ${tool_args[@]+"${tool_args[@]}"}
+        export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
+      fi
       if [[ -n "${GOODFETCH_TEST_ENGINE:-}" ]]; then
         echo "Engine: $GOODFETCH_TEST_ENGINE, for both Products"
       fi
@@ -1005,19 +958,24 @@ test suite *packages:
     # in its own process.
     GOODFETCH_ORDER_SEED=$(ci/order-seed.sh)
     export GOODFETCH_ORDER_SEED
-    echo "Test order seed: $GOODFETCH_ORDER_SEED (set GOODFETCH_ORDER_SEED to repeat an order)"
     # The arguments that order each runner's tests by that seed, one source
     # for every recipe (ci/order-arguments.sh, which xtask's stress tests run).
     mapfile -t vitest_order < <(ci/order-arguments.sh vitest)
     mapfile -t playwright_order < <(ci/order-arguments.sh playwright)
     mapfile -t pytest_order < <(ci/order-arguments.sh pytest)
+    vitest_seed="${vitest_order[2]#--sequence.seed=}"
+    echo "Test order seed: $GOODFETCH_ORDER_SEED (Vitest seed: $vitest_seed; set GOODFETCH_ORDER_SEED to repeat an order)"
     # Each runner skips the tests on the test quarantine list through its own
     # filter (ADR 0064): `xtask quarantine exclude` prints each runner's
     # arguments as JSON. nextest's, which also skip the tests of an OS service
     # a local host lacks, come from ci/nextest-skips.sh, as for ci/mutants.sh
     # and ci/asan.sh.
     skip_nextest=() skip_vitest=() skip_playwright=() skip_pytest=()
-    exclusions=$(cargo run --quiet --bin xtask -- quarantine exclude)
+    if [[ -n "${GOODFETCH_TEST_QUARANTINE_FILE:-}" && -s "$GOODFETCH_TEST_QUARANTINE_FILE" ]]; then
+      exclusions=$(cat "$GOODFETCH_TEST_QUARANTINE_FILE")
+    else
+      exclusions=$({{ _xtask }} quarantine exclude)
+    fi
     for runner in vitest playwright pytest; do
       arguments=$(jq -r --arg runner "$runner" '.[$runner][]' <<< "$exclusions")
       while IFS= read -r argument; do
@@ -1031,13 +989,16 @@ test suite *packages:
     done
     skips=$(ci/nextest-skips.sh "$exclusions")
     while IFS= read -r argument; do [[ -z "$argument" ]] || skip_nextest+=("$argument"); done <<< "$skips"
-    # Bound pytest-xdist workers to the host/gate budget (`ci/gate-host.sh`
-    # exports `NEXTEST_TEST_THREADS`; `GOODFETCH_PYTEST_WORKERS` overrides or
-    # disables xdist with `0`). Capped at 8 so parallel engine/browser
-    # subprocesses stay within the gate's memory and CPU slice.
+    # Bound pytest-xdist workers to explicit operator override
+    # (`GOODFETCH_PYTEST_WORKERS`, including `0` for single-process mode), then
+    # the gate budget grant (`GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS`,
+    # derived as `clamp(round(cores * 0.65), 2, 12)`), and finally a bounded
+    # local default (`CI ? 8 : 4`, or `NEXTEST_TEST_THREADS` capped at 8).
     pytest_workers=()
     if [[ -n "${GOODFETCH_PYTEST_WORKERS:-}" ]]; then
       pytest_workers=(-n "$GOODFETCH_PYTEST_WORKERS" --dist=loadgroup)
+    elif [[ -n "${GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS:-}" && "${GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS}" =~ ^[1-9][0-9]*$ ]]; then
+      pytest_workers=(-n "$((10#${GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS}))" --dist=loadgroup)
     else
       pw="${NEXTEST_TEST_THREADS:-}"
       if [[ "$pw" =~ ^[0-9]+$ ]]; then
@@ -1051,8 +1012,47 @@ test suite *packages:
       (( pw > 8 )) && pw=8
       pytest_workers=(-n "$pw" --dist=loadgroup)
     fi
-    # A selection may hold no test of a suite yet (NEXTEST_NO_TESTS=pass);
-    # every test it holds still runs.
+    # Immutable per-invocation evidence directory (`E1`, #4320): when set by
+    # `ci/pre-merge.sh`, copy each executed runner's fresh JUnit XML into
+    # `$GOODFETCH_EVIDENCE_DIR` and write `manifest.json` before exiting so no
+    # later step can overwrite or wipe earlier JUnit artifacts.
+    evidence_dir="${GOODFETCH_EVIDENCE_DIR:-}"
+    evidence_runners=()
+    evidence_non_test=()
+    evidence_capture_runner() {
+      local rname=$1 rrc=$2 src_xml=${3:-} dest_name=""
+      if [[ -n "$evidence_dir" ]]; then
+        mkdir -p "$evidence_dir"
+        if [[ -n "$src_xml" && -f "$src_xml" ]]; then
+          dest_name="${rname}.xml"
+          cp "$src_xml" "$evidence_dir/$dest_name"
+        fi
+        evidence_runners+=("${rname}:${rrc}:${dest_name}")
+      fi
+    }
+    evidence_write_manifest() {
+      local overall_rc=$1
+      [[ -n "$evidence_dir" ]] || return 0
+      local inv_id step_name chunk_name item
+      inv_id=$(basename "$evidence_dir")
+      step_name="${GOODFETCH_EVIDENCE_STEP:-{{ suite }}}"
+      chunk_name="${GOODFETCH_EVIDENCE_CHUNK:-}"
+      local margs=(--dir "$evidence_dir" --invocation-id "$inv_id" --step "$step_name" --exit-status "$overall_rc")
+      [[ -z "$chunk_name" ]] || margs+=(--chunk "$chunk_name")
+      for item in ${evidence_runners[@]+"${evidence_runners[@]}"}; do
+        margs+=(--runner "$item")
+      done
+      for item in ${evidence_non_test[@]+"${evidence_non_test[@]}"}; do
+        margs+=(--non-test-failure "$item")
+      done
+      ci/evidence-manifest.sh "${margs[@]}"
+    }
+    # Planned gate runs (`GOODFETCH_EVIDENCE_DIR` set) disable silent empty-pass
+    # loopholes (`NEXTEST_NO_TESTS=fail`, Vitest `--passWithNoTests=false`,
+    # Playwright without `--pass-with-no-tests`, pytest exit 5 failing closed)
+    # on workspace-wide and explicitly selected scopes; narrowed member subsets
+    # are additionally verified against runner listings by `xtask gate inventory`
+    # (`E6`, #4308).
     case "{{ suite }}" in
       quick)
         # In-process tests only (nextest's quick profile); snapshots are
@@ -1066,28 +1066,71 @@ test suite *packages:
         # crates. ci/quick-nextest.sh then runs the selected members' tests
         # alone, through a nextest filterset.
         if $rust; then
+          [[ -z "$evidence_dir" ]] || rm -f target/nextest/quick/junit.xml
           names=()
           [[ ${packages[0]} == --workspace ]] || for ((i = 1; i < ${#packages[@]}; i += 2)); do names+=("${packages[i]}"); done
+          nextest_no_tests=pass
+          if [[ -n "$evidence_dir" && "${packages[0]:-}" == --workspace ]]; then
+            nextest_no_tests=fail
+          fi
           targets=$(ci/quick-targets.sh --workspace)
           mapfile -t quick_targets <<< "$targets"
+          rc=0
           GOODFETCH_QUICK_PACKAGES="${names[*]-}" INSTA_CARGO_NEXTEST_BIN="$PWD/ci/quick-nextest.sh" \
-            NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo insta test --workspace "${quick_targets[@]}" --check \
+            NEXTEST_NO_TESTS="$nextest_no_tests" INSTA_UPDATE=no cargo insta test --workspace "${quick_targets[@]}" --check \
             --test-runner nextest --nextest-profile quick --profile {{ test_profile }} \
-            --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"}
+            --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || rc=$?
+          evidence_capture_runner nextest "$rc" target/nextest/quick/junit.xml
+          if [[ $rc -ne 0 ]]; then
+            evidence_write_manifest "$rc"
+            exit "$rc"
+          fi
         fi
         if $vitest_runs; then
-          pnpm exec vitest run --project unit --slowTestThreshold=1000 "${vitest_order[@]}" ${vitest[@]+"${vitest[@]}"} ${skip_vitest[@]+"${skip_vitest[@]}"}
+          [[ -z "$evidence_dir" ]] || rm -f target/junit/vitest.xml
+          vitest_empty_guard=()
+          if [[ -n "$evidence_dir" && ${#vitest[@]} -eq 0 ]]; then
+            vitest_empty_guard=(--passWithNoTests=false)
+          fi
+          rc=0
+          pnpm exec vitest run --project unit --slowTestThreshold=1000 "${vitest_order[@]}" ${vitest_empty_guard[@]+"${vitest_empty_guard[@]}"} ${vitest[@]+"${vitest[@]}"} ${skip_vitest[@]+"${skip_vitest[@]}"} || rc=$?
+          evidence_capture_runner vitest "$rc" target/junit/vitest.xml
+          if [[ $rc -ne 0 ]]; then
+            evidence_write_manifest "$rc"
+            exit "$rc"
+          fi
         fi
-        # pytest exits 5 when it collects no test, as before any Python test exists.
+        # pytest exits 5 when it collects no test; fail closed on workspace-wide
+        # planned gate runs (`E6`, #4308).
         if $python; then
-          uv run pytest "${pytest_workers[@]}" --timeout=15 "${pytest_order[@]}" --ignore-glob='*/tests/integration/*' --ignore-glob='*/tests/journeys/*' ${pytest[@]+"${pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} || [[ $? -eq 5 ]]
+          [[ -z "$evidence_dir" ]] || rm -f target/junit/pytest.xml
+          rc=0
+          uv run pytest "${pytest_workers[@]}" --timeout=15 "${pytest_order[@]}" --ignore-glob='*/tests/integration/*' --ignore-glob='*/tests/journeys/*' ${pytest[@]+"${pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} || rc=$?
+          if [[ $rc -eq 5 ]]; then
+            if [[ -n "$evidence_dir" && ${#pytest[@]} -eq 0 ]]; then
+              mkdir -p target
+              echo "pytest-no-tests:5" >> target/non-junit-failure.txt
+              evidence_non_test+=("pytest-no-tests:5")
+            else
+              rc=0
+            fi
+          fi
+          evidence_capture_runner pytest "$rc" target/junit/pytest.xml
+          if [[ $rc -ne 0 ]]; then
+            evidence_write_manifest "$rc"
+            exit "$rc"
+          fi
         fi
+        evidence_write_manifest 0
         ;;
       pre-merge|t2|release)
         # Each test nextest runs leaves its exercise record here, which
         # `just features-audit` reads (ADR 0072) with the run's JUnit file;
-        # a run starts with neither.
-        {{ just_executable() }} _clear-exercise-records
+        # a Rust run starts with neither. Non-Rust-only runs leave Rust
+        # records and JUnit files intact so concurrent runners never race.
+        if $rust; then
+          {{ just_executable() }} _clear-exercise-records
+        fi
         export GOODFETCH_TEST_RECORDS="$PWD/target/test-records"
         nextest_profile=ci
         [[ "{{ suite }}" != t2 ]] || nextest_profile=t2
@@ -1098,7 +1141,7 @@ test suite *packages:
         # `tests/it/` modules that own committed snapshots), unreferenced
         # snapshots are ignored and judged only in full `pre-merge`/`release`.
         unreferenced=reject
-        if [[ "{{ suite }}" == t2 ]]; then
+        if [[ "{{ suite }}" == t2 || "${GOODFETCH_TEST_DEFER_UNREFERENCED:-0}" == 1 ]]; then
           unreferenced=ignore
         elif [[ ${#skip_nextest[@]} -gt 0 ]]; then
           unreferenced=warn
@@ -1116,127 +1159,228 @@ test suite *packages:
         # run ends the suite with its own status.
         failed_runners=() first_failure=0
         runner_failed() {
-          [[ -n "${GOODFETCH_TEST_KEEP_GOING:-}" ]] || exit "$2"
+          if [[ -z "${GOODFETCH_TEST_KEEP_GOING:-}" ]]; then
+            evidence_write_manifest "$2"
+            exit "$2"
+          fi
           echo "$1 failed with status $2; the other runners still run (GOODFETCH_TEST_KEEP_GOING)" >&2
           failed_runners+=("$1")
           [[ $first_failure -ne 0 ]] || first_failure=$2
         }
         nextest=0
+        insta_status=0
+        nextest_raw=""
         used_insta=false
+        nextest_no_tests=pass
+        if [[ -n "$evidence_dir" ]] && { [[ ${#select_nextest[@]} -gt 0 ]] || [[ "${packages[0]:-}" == --workspace ]]; }; then
+          nextest_no_tests=fail
+        fi
         if $rust && [[ ${#select_nextest[@]} -gt 0 ]]; then
+          [[ -z "$evidence_dir" ]] || rm -f "target/nextest/${nextest_profile}/junit.xml"
           # `cargo insta test` hands nextest no filterset, so a selection runs
           # nextest itself: the selected tests' snapshots are still checked,
           # never written, and unreferenced ones are judged when all run.
-          NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo nextest run "${packages[@]}" --profile "$nextest_profile" \
+          NEXTEST_NO_TESTS="$nextest_no_tests" INSTA_UPDATE=no cargo nextest run "${packages[@]}" --profile "$nextest_profile" \
             --cargo-profile {{ test_profile }} "${select_nextest[@]}" ${skip_nextest[@]+"${skip_nextest[@]}"} || nextest=$?
+          evidence_capture_runner nextest "$nextest" "target/nextest/${nextest_profile}/junit.xml"
         elif $rust; then
+          [[ -z "$evidence_dir" ]] || rm -f "target/nextest/${nextest_profile}/junit.xml"
           used_insta=true
-          NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo insta test "${packages[@]}" --check --unreferenced "$unreferenced" \
-            --test-runner nextest --nextest-profile "$nextest_profile" --profile {{ test_profile }} \
-            --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || nextest=$?
-          # nextest runs no doctests; cargo-insta's own doctest pass would take
-          # nextest's profile flag, which `cargo test` refuses. `cargo test
-          # --doc` also refuses a selection with no library target ("no
-          # library targets found"), such as a binary-only crate alone, so it
-          # gets only the selected packages that have one, and none skips it.
-          doc_packages=("${packages[@]}")
+          use_unified_workspace=false
+          unified_names=()
           if [[ "${packages[0]}" == -p ]]; then
-            libraries=$(cargo metadata --no-deps --format-version 1 \
-              | jq -r '.packages[] | select(any(.targets[].kind[]; IN("lib", "rlib", "dylib", "proc-macro"))) | .name')
-            doc_packages=()
-            for ((i = 1; i < ${#packages[@]}; i += 2)); do
-              if grep -qxF -- "${packages[i]}" <<< "$libraries"; then doc_packages+=(-p "${packages[i]}"); fi
-            done
-          fi
-          if [[ ${#doc_packages[@]} -gt 0 ]]; then
-            # Start a local Proving ground and Browser cache via `goodfetch-test-env`
-            # so Rust doctests from `docs/` compile with `GOODFETCH_DOCS_ORIGIN` and
-            # run with isolated `GOODFETCH_HOME`/`GOODFETCH_BROWSERS_PATH` while
-            # `ci/doctest-run.sh` strips non-allowlisted `GOODFETCH_*` vars at runtime
-            # (ADRs 0034, 0059, 0068).
-            doc_test_log=$(mktemp "${TMPDIR:-/tmp}/goodfetch-doctest-log.XXXXXX")
-            doc_status=0
-            set +e
-            ci/doctest-env.sh cargo test "${doc_packages[@]}" --doc --profile {{ test_profile }} 2>&1 | tee "$doc_test_log"
-            doc_status=${PIPESTATUS[0]}
-            set -e
-            if [[ $doc_status -eq 0 && -f "target/docs-samples/manifest.json" ]]; then
-              mkdir -p target/docs-samples/counts
-              for prod in collie foxhound; do
-                if grep -qF "Doc-tests goodfetch_${prod}" "$doc_test_log"; then
-                  cnt=$(grep -cE "^test .* - docs_samples::sample_[0-9]+_rust_${prod}_.* \.\.\. ok" "$doc_test_log" || true)
-                  printf '{\n  "runner": "rustdoc",\n  "product": "%s",\n  "count": %s\n}\n' "$prod" "$cnt" \
-                    > "target/docs-samples/counts/rustdoc-${prod}.json"
-                fi
-              done
+            if [[ "${GOODFETCH_TEST_UNIFIED_WORKSPACE:-0}" == 1 || $(( ${#packages[@]} / 2 )) -gt 8 ]]; then
+              use_unified_workspace=true
+              for ((i = 1; i < ${#packages[@]}; i += 2)); do unified_names+=("${packages[i]}"); done
             fi
-            rm -f "$doc_test_log"
+          fi
+          nextest_exit_file=$(mktemp "${TMPDIR:-/tmp}/goodfetch-nextest-exit.XXXXXX")
+          rm -f "$nextest_exit_file"
+          if $use_unified_workspace; then
+            if [[ "$unreferenced" != ignore ]]; then
+              unified_ref_dir=$(mktemp -d "${TMPDIR:-/tmp}/goodfetch-insta-refs.XXXXXX")
+              GOODFETCH_QUICK_PACKAGES="${unified_names[*]-}" INSTA_CARGO_NEXTEST_BIN="$PWD/ci/quick-nextest.sh" \
+                GOODFETCH_NEXTEST_EXIT_FILE="$nextest_exit_file" \
+                INSTA_SNAPSHOT_REFERENCES_FILE="$unified_ref_dir/refs.txt" \
+                NEXTEST_NO_TESTS="$nextest_no_tests" INSTA_UPDATE=no cargo insta test --workspace --check --unreferenced ignore \
+                --test-runner nextest --nextest-profile "$nextest_profile" --profile {{ test_profile }} \
+                --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || insta_status=$?
+            else
+              GOODFETCH_QUICK_PACKAGES="${unified_names[*]-}" INSTA_CARGO_NEXTEST_BIN="$PWD/ci/quick-nextest.sh" \
+                GOODFETCH_NEXTEST_EXIT_FILE="$nextest_exit_file" \
+                NEXTEST_NO_TESTS="$nextest_no_tests" INSTA_UPDATE=no cargo insta test --workspace --check --unreferenced ignore \
+                --test-runner nextest --nextest-profile "$nextest_profile" --profile {{ test_profile }} \
+                --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || insta_status=$?
+            fi
+          else
+            INSTA_CARGO_NEXTEST_BIN="$PWD/ci/insta-nextest-wrapper.sh" \
+              GOODFETCH_NEXTEST_EXIT_FILE="$nextest_exit_file" \
+              NEXTEST_NO_TESTS="$nextest_no_tests" INSTA_UPDATE=no cargo insta test "${packages[@]}" --check --unreferenced "$unreferenced" \
+              --test-runner nextest --nextest-profile "$nextest_profile" --profile {{ test_profile }} \
+              --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || insta_status=$?
+          fi
+          if [[ -s "$nextest_exit_file" ]]; then
+            nextest_raw=$(tr -d '[:space:]' <"$nextest_exit_file")
+          fi
+          rm -f "$nextest_exit_file"
+          if [[ -n "$nextest_raw" ]]; then
+            nextest=$nextest_raw
+          else
+            nextest=$insta_status
+          fi
+          evidence_capture_runner nextest "$nextest" "target/nextest/${nextest_profile}/junit.xml"
+          if $use_unified_workspace && [[ "$unreferenced" != ignore ]]; then
+            if [[ $nextest -eq 0 && $insta_status -eq 0 ]]; then
+              unref_status=0
+              {{ just_executable() }} {{ _just_xtask }} _test-unreferenced-snapshots "${GOODFETCH_TEST_QUARANTINE_FILE:-}" "$unified_ref_dir" "${unified_names[@]}" || unref_status=$?
+              if [[ $unref_status -ne 0 ]]; then
+                insta_status=$unref_status
+                [[ -n "$nextest_raw" ]] || nextest_raw=0
+              fi
+            fi
+            rm -rf "$unified_ref_dir"
+          fi
+          if [[ "${GOODFETCH_TEST_SKIP_DOCTESTS:-0}" != 1 ]]; then
+            doc_args=()
+            if [[ "${packages[0]}" == -p ]]; then
+              for ((i = 1; i < ${#packages[@]}; i += 2)); do doc_args+=("${packages[i]}"); done
+            fi
+            doc_status=0
+            {{ just_executable() }} {{ _just_xtask }} _test-doctests ${doc_args[@]+"${doc_args[@]}"} || doc_status=$?
+            evidence_capture_runner doctests "$doc_status" ""
             if [[ $doc_status -ne 0 ]]; then
               mkdir -p target
               echo "doctests:$doc_status" >> target/non-junit-failure.txt
+              evidence_non_test+=("doctests:$doc_status")
               runner_failed doctests "$doc_status"
             fi
-          else
-            echo "Doctests: no selected package has a library target"
           fi
         fi
-        if [[ $nextest -ne 0 ]]; then
-          # Direct `cargo nextest run` exits 100 on test failures and another
-          # code on build/runner crashes. `cargo insta test --test-runner nextest`
-          # collapses any non-zero nextest exit (including 100) and its own
-          # post-run snapshot checks into exit 1; only treat exit 1 from
-          # `cargo insta` as a JUnit-reported test failure when this run's
-          # fresh JUnit file recorded at least one `<failure>` or `<error>`
-          # (so compile errors, runner crashes, missing JUnit, or unreferenced-
-          # snapshot rejections after a green test run still fail closed as
-          # `nextest-crash:1`).
+        if [[ $nextest -ne 0 || $insta_status -ne 0 ]]; then
+          # Separate `cargo-insta` snapshot failures (pending `*.snap.new`
+          # mismatches and `--unreferenced reject` rejections) from
+          # `cargo-nextest`'s true exit status (`100` for test failures vs
+          # non-100 for compile/runner crashes, `E5` #4324).
           nextest_junit="target/nextest/${nextest_profile}/junit.xml"
+          pending_snaps=$(find . -maxdepth 8 -path './target' -prune -o -path './node_modules' -prune -o -path './.git' -prune -o -name '*.snap.new' -print 2>/dev/null | head -n 1 || true)
+          junit_insta_mismatch=false
+          if [[ -f "$nextest_junit" ]] \
+            && grep -qE "snapshot assertion (from glob )?for '.*' failed in line [0-9]+" "$nextest_junit"; then
+            junit_insta_mismatch=true
+          fi
+          if $used_insta && { [[ -n "$pending_snaps" ]] || $junit_insta_mismatch; }; then
+            mkdir -p target
+            echo "insta-snapshot:${insta_status:-1}" >> target/non-junit-failure.txt
+            evidence_non_test+=("insta-snapshot:${insta_status:-1}")
+            evidence_capture_runner insta "${insta_status:-1}" ""
+          elif $used_insta && [[ -n "$nextest_raw" && $nextest_raw -eq 0 && $insta_status -ne 0 ]]; then
+            mkdir -p target
+            echo "insta-unreferenced:$insta_status" >> target/non-junit-failure.txt
+            evidence_non_test+=("insta-unreferenced:$insta_status")
+            evidence_capture_runner insta "$insta_status" ""
+          fi
           junit_recorded_failure=false
-          if $used_insta && [[ $nextest -eq 1 && -f "$nextest_junit" ]] \
+          if $used_insta && [[ -z "$nextest_raw" && $nextest -eq 1 && -f "$nextest_junit" ]] \
             && grep -qE '<(failure|error)([[:space:]>])' "$nextest_junit"; then
             junit_recorded_failure=true
           fi
-          if [[ $nextest -ne 100 ]] && ! $junit_recorded_failure; then
+          if [[ $nextest -ne 0 && $nextest -ne 100 ]] && ! $junit_recorded_failure; then
             mkdir -p target
             echo "nextest-crash:$nextest" >> target/non-junit-failure.txt
+            evidence_non_test+=("nextest-crash:$nextest")
           fi
           if [[ -z "${GOODFETCH_TEST_KEEP_GOING:-}" ]]; then
+            if [[ $nextest -eq 0 && $insta_status -ne 0 ]]; then
+              echo "cargo-insta snapshot check failed with status $insta_status; Vitest, Playwright and pytest do not run after it" >&2
+              evidence_write_manifest "$insta_status"
+              exit "$insta_status"
+            fi
             echo "nextest failed with status $nextest; Vitest, Playwright and pytest do not run after it" >&2
+            evidence_write_manifest 100
             exit 100
           fi
-          runner_failed nextest "$nextest"
+          if [[ $nextest -ne 0 ]]; then
+            runner_failed nextest "$nextest"
+          else
+            runner_failed insta "$insta_status"
+          fi
         fi
         if $vitest_runs; then
+          [[ -z "$evidence_dir" ]] || rm -f target/junit/vitest.xml
+          vitest_empty_guard=()
+          if [[ -n "$evidence_dir" ]] && { $shuffled_all || [[ ${#select_vitest[@]} -gt 0 ]] || [[ ${#vitest[@]} -eq 0 ]]; }; then
+            vitest_empty_guard=(--passWithNoTests=false)
+          fi
           vitest_tier=()
           if [[ "{{ suite }}" == t2 && ${#select_vitest[@]} -eq 0 && -n "${GOODFETCH_VITEST_T2_TAGS_FILTER:-}" ]]; then
             vitest_tier=("--tags-filter=${GOODFETCH_VITEST_T2_TAGS_FILTER}")
           fi
-          pnpm exec vitest run "${vitest_order[@]}" ${vitest_tier[@]+"${vitest_tier[@]}"} ${vitest[@]+"${vitest[@]}"} ${select_vitest[@]+"${select_vitest[@]}"} ${skip_vitest[@]+"${skip_vitest[@]}"} \
-            || runner_failed Vitest $?
+          rc=0
+          pnpm exec vitest run "${vitest_order[@]}" ${vitest_empty_guard[@]+"${vitest_empty_guard[@]}"} ${vitest_tier[@]+"${vitest_tier[@]}"} ${vitest[@]+"${vitest[@]}"} ${select_vitest[@]+"${select_vitest[@]}"} ${skip_vitest[@]+"${skip_vitest[@]}"} || rc=$?
+          evidence_capture_runner vitest "$rc" target/junit/vitest.xml
+          [[ $rc -eq 0 ]] || runner_failed Vitest "$rc"
         fi
         if $playwright_runs; then
-          pnpm exec playwright test --pass-with-no-tests "${playwright_order[@]}" ${vitest_folders[@]+"${vitest_folders[@]}"} ${playwright_files[@]+"${playwright_files[@]}"} ${select_playwright[@]+"${select_playwright[@]}"} ${skip_playwright[@]+"${skip_playwright[@]}"} \
-            || runner_failed Playwright $?
+          [[ -z "$evidence_dir" ]] || rm -f target/junit/playwright.xml
+          playwright_empty_flag=(--pass-with-no-tests)
+          if [[ -n "$evidence_dir" ]] && { $shuffled_all || [[ ${#select_playwright[@]} -gt 0 ]] || [[ ${#vitest_folders[@]} -eq 0 && ${#playwright_files[@]} -eq 0 ]]; }; then
+            playwright_empty_flag=()
+          fi
+          rc=0
+          pnpm exec playwright test ${playwright_empty_flag[@]+"${playwright_empty_flag[@]}"} "${playwright_order[@]}" ${vitest_folders[@]+"${vitest_folders[@]}"} ${playwright_files[@]+"${playwright_files[@]}"} ${select_playwright[@]+"${select_playwright[@]}"} ${skip_playwright[@]+"${skip_playwright[@]}"} || rc=$?
+          evidence_capture_runner playwright "$rc" target/junit/playwright.xml
+          [[ $rc -eq 0 ]] || runner_failed Playwright "$rc"
         fi
         if $python; then
-          uv run pytest "${pytest_workers[@]}" "${pytest_order[@]}" ${pytest[@]+"${pytest[@]}"} ${select_pytest[@]+"${select_pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} \
-            || { code=$?; [[ $code -eq 5 ]] || runner_failed pytest "$code"; }
+          [[ -z "$evidence_dir" ]] || rm -f target/junit/pytest.xml
+          rc=0
+          uv run pytest "${pytest_workers[@]}" "${pytest_order[@]}" ${pytest[@]+"${pytest[@]}"} ${select_pytest[@]+"${select_pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} || rc=$?
+          if [[ $rc -eq 5 ]]; then
+            if [[ -n "$evidence_dir" ]] && { $shuffled_all || [[ ${#select_pytest[@]} -gt 0 ]] || [[ ${#pytest[@]} -eq 0 ]]; }; then
+              mkdir -p target
+              echo "pytest-no-tests:5" >> target/non-junit-failure.txt
+              evidence_non_test+=("pytest-no-tests:5")
+            else
+              rc=0
+            fi
+          fi
+          evidence_capture_runner pytest "$rc" target/junit/pytest.xml
+          [[ $rc -eq 0 ]] || runner_failed pytest "$rc"
         fi
-        if [[ -f "target/docs-samples/manifest.json" ]] && ! printf '%s\n' "${failed_runners[@]-}" | grep -qxE 'doctests|Vitest'; then
+        if [[ "${GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK:-0}" != 1 ]] \
+          && [[ -z "${GOODFETCH_DOCS_SAMPLES_DEFER_CHECK:-}" ]] \
+          && ! $vitest_only && ! $playwright_only && ! $pytest_only \
+          && [[ -f "target/docs-samples/manifest.json" ]] \
+          && ! printf '%s\n' "${failed_runners[@]-}" | grep -qxE 'doctests|Vitest'; then
           docs_check_args=()
           if [[ -f "target/docs-site/language-check.json" ]]; then
             docs_check_args+=(--language-check target/docs-site/language-check.json)
           fi
-          for count_file in target/docs-samples/counts/*.json; do
+          counts_dir="${GOODFETCH_DOCS_SAMPLES_COUNTS_DIR:-target/docs-samples-counts}"
+          for count_file in "$counts_dir"/*.json; do
             if [[ -f "$count_file" ]]; then
               docs_check_args+=(--runner-counts "$count_file")
             fi
           done
+          if [[ -n "${GOODFETCH_DOCS_SAMPLES_RUN_ID:-}" ]]; then
+            docs_check_args+=(--expected-run-id "$GOODFETCH_DOCS_SAMPLES_RUN_ID")
+            if [[ -n "${GOODFETCH_DOCS_SAMPLES_EXPECTED_PRODUCTS:-}" ]]; then
+              for prod in $GOODFETCH_DOCS_SAMPLES_EXPECTED_PRODUCTS; do
+                docs_check_args+=(--expected-product "$prod")
+              done
+              if [[ "$GOODFETCH_DOCS_SAMPLES_EXPECTED_PRODUCTS" != none ]]; then
+                docs_check_args+=(--require-runner-counts)
+              fi
+            else
+              docs_check_args+=(--require-runner-counts)
+            fi
+          fi
           if [[ ${#docs_check_args[@]} -gt 0 ]]; then
-            cargo run --quiet --bin xtask -- docs-samples check "${docs_check_args[@]}" \
-              || { code=$?; mkdir -p target; echo "docs-samples-check:$code" >> target/non-junit-failure.txt; runner_failed docs-samples-check "$code"; }
+            {{ _xtask }} docs-samples check "${docs_check_args[@]}" \
+              || { code=$?; mkdir -p target; echo "docs-samples-check:$code" >> target/non-junit-failure.txt; evidence_non_test+=("docs-samples-check:$code"); runner_failed docs-samples-check "$code"; }
           fi
         fi
+        evidence_write_manifest "$first_failure"
         if [[ ${#failed_runners[@]} -gt 0 ]]; then
           printf -v named '%s, ' "${failed_runners[@]}"
           echo "Failed runners: ${named%, }" >&2
@@ -1397,15 +1541,16 @@ _repeat count *selection:
     export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
     GOODFETCH_ORDER_SEED=$(ci/order-seed.sh)
     export GOODFETCH_ORDER_SEED
-    echo "Test order seed: $GOODFETCH_ORDER_SEED (set GOODFETCH_ORDER_SEED to repeat an order)"
     # The arguments that order each runner's tests by that seed, one source
     # for every recipe (ci/order-arguments.sh, which xtask's stress tests run).
     mapfile -t vitest_order < <(ci/order-arguments.sh vitest)
     mapfile -t playwright_order < <(ci/order-arguments.sh playwright)
     mapfile -t pytest_order < <(ci/order-arguments.sh pytest)
+    vitest_seed="${vitest_order[2]#--sequence.seed=}"
+    echo "Test order seed: $GOODFETCH_ORDER_SEED (Vitest seed: $vitest_seed; set GOODFETCH_ORDER_SEED to repeat an order)"
     # Each runner's commands, as JSON: `{"<runner>": [[<argument>, …], …]}`,
     # one list of arguments a command, a batch of its tests.
-    batched=$(cargo run --quiet --bin xtask -- repeat --count "{{ count }}" "$@")
+    batched=$({{ _xtask }} repeat --count "{{ count }}" "$@")
     status=0
     for runner in nextest vitest playwright pytest; do
       if $until_red && (( status != 0 )); then
@@ -1503,9 +1648,9 @@ stress base="" since="" earned="" merged="" *within:
     # Vitest lists a file's tests by loading it, as a run does, so the
     # listings get the variables `just repeat` runs the tests with.
     export GOODFETCH_TEST_SUITE="${GOODFETCH_TEST_SUITE:-pre-merge}"
-    {{ just_executable() }} _test-tools
+    {{ just_executable() }} {{ _just_xtask }} _test-tools
     export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
-    selection=$(cargo run --quiet --bin xtask -- stress select --base "$base" \
+    selection=$({{ _xtask }} stress select --base "$base" \
       --tier "$tier" --saved "$target/stress-listings" --cargo-profile {{ test_profile }} \
       ${narrowing[@]+"${narrowing[@]}"})
     echo "Stressed tests (<count>, <runner>, <test ID>):"
@@ -1534,7 +1679,7 @@ stress base="" since="" earned="" merged="" *within:
       echo "Stress run: $(wc -l < "$tests" | tr -d ' ') test(s), $count times each"
       [[ -s "$tests" ]] || continue
       rm -f target/nextest/*/junit.xml
-      {{ just_executable() }} _repeat "$count" --until-red --tests-file "$tests" || status=$?
+      {{ just_executable() }} {{ _just_xtask }} _repeat "$count" --until-red --tests-file "$tests" || status=$?
       folder="target/junit/repeat-$count"
       mkdir -p "$folder"
       find target/junit -maxdepth 1 -name '*.xml' -exec mv {} "$folder/" \;
@@ -1556,14 +1701,26 @@ test-affected suite *change:
     set -euo pipefail
     change=({{ change }})
     [[ ${#change[@]} -gt 0 ]] || change=(--local)
-    selection=$(cargo run --quiet --bin xtask -- affected "${change[@]}")
+    selection=$({{ _xtask }} affected "${change[@]}")
     echo "$selection"
     source ci/output-value.sh
     crates=$(output_value crates "$selection")
     vitest=$(output_value vitest-packages "$selection")
     vitest_t2_filter=$(output_value vitest-t2-tags-filter "$selection")
     pytest=$(output_value pytest-packages "$selection")
-    read -ra packages <<< "$crates $vitest $pytest"
+    read -ra crate_list <<< "$crates"
+    read -ra vitest_list <<< "$vitest"
+    read -ra pytest_list <<< "$pytest"
+    packages=()
+    for crate in ${crate_list[@]+"${crate_list[@]}"}; do
+      packages+=("nextest:$crate")
+    done
+    for pkg in ${vitest_list[@]+"${vitest_list[@]}"}; do
+      packages+=("ts:$pkg")
+    done
+    for pkg in ${pytest_list[@]+"${pytest_list[@]}"}; do
+      packages+=("pytest:$pkg")
+    done
     if [[ ${#packages[@]} -eq 0 ]]; then
       echo "The change needs no {{ suite }} tests."
       # So `just features-audit` reads no earlier run's records.
@@ -1571,9 +1728,9 @@ test-affected suite *change:
       exit 0
     fi
     if [[ "{{ suite }}" == t2 && -n "$vitest_t2_filter" ]]; then
-      GOODFETCH_VITEST_T2_TAGS_FILTER="$vitest_t2_filter" {{ just_executable() }} test {{ suite }} "${packages[@]}"
+      GOODFETCH_VITEST_T2_TAGS_FILTER="$vitest_t2_filter" {{ just_executable() }} {{ _just_xtask }} test {{ suite }} "${packages[@]}"
     else
-      {{ just_executable() }} test {{ suite }} "${packages[@]}"
+      {{ just_executable() }} {{ _just_xtask }} test {{ suite }} "${packages[@]}"
     fi
 
 # xtask's codegen tests (xtask/tests/it/codegen.rs) when the change reaches
@@ -1592,14 +1749,14 @@ codegen-tests *change:
     set -euo pipefail
     change=({{ change }})
     [[ ${#change[@]} -gt 0 ]] || change=(--local)
-    selection=$(cargo run --quiet --bin xtask -- affected "${change[@]}")
+    selection=$({{ _xtask }} affected "${change[@]}")
     source ci/output-value.sh
     reached=$(output_value codegen-tests "$selection")
     if [[ $reached != true ]]; then
       echo "The change reaches nothing that only xtask's codegen tests check."
       exit 0
     fi
-    exclusions=$(cargo run --quiet --bin xtask -- quarantine exclude)
+    exclusions=$({{ _xtask }} quarantine exclude)
     skips=$(ci/nextest-skips.sh "$exclusions")
     skip_nextest=()
     while IFS= read -r argument; do [[ -z "$argument" ]] || skip_nextest+=("$argument"); done <<< "$skips"
@@ -1680,7 +1837,7 @@ batch-check base="origin/main":
 # members' tests the change since then reaches, with every whole-change
 # check, and reuses the other green results (ADR 0135, `xtask gate`).
 pre-merge *all:
-    PATH="$(dirname "{{ just_executable() }}"):$PATH" ci/pre-merge.sh {{ all }}
+    PATH="$(dirname "{{ just_executable() }}"):$PATH" ci/pre-merge.sh {{ if xtask_bin != "" { "--xtask " + quote(xtask_bin) + " " } else { "" } }}{{ all }}
 
 # This host's cell of the Release suite. The other cells run in CI only:
 # `just release-ci`.
@@ -1895,7 +2052,7 @@ pgo-validate trials="9":
 # and Linux `strace`; `--prove` (or `--prove-if-changed <rev>`) plants one
 # extra unit of each row's work and fails on a counter that misses it.
 counts *args:
-    cargo run --quiet --bin xtask -- counts {{ args }}
+    {{ _xtask }} counts {{ args }}
 
 # The counted performance figures of what changed, against `base` (the merge
 # base with `origin/main` by default), with CI's thresholds (ADR 0071), or
@@ -1959,15 +2116,15 @@ screenshots-update:
 # Downloads the pinned pair of TLA+ tools, before the outbound-traffic deny.
 tlc-fetch:
     GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token 2>/dev/null || true)}" \
-      cargo run --quiet --bin xtask -- tlc fetch
+      {{ _xtask }} tlc fetch
 
 # Each model of test-support/models/ runs with its small.cfg; `--config
 # large` takes the nightly job's constants, and `--config <variant>` a
 # model's own variant (ADR 0060). Needs Java 11 or later.
 # Model-checks TLA+ models with TLC: `just tlc <model>…` or `just tlc --all`.
 tlc *arguments:
-    {{ just_executable() }} tlc-fetch
-    cargo run --quiet --bin xtask -- tlc run {{ arguments }}
+    {{ just_executable() }} {{ _just_xtask }} tlc-fetch
+    {{ _xtask }} tlc run {{ arguments }}
 
 # Each model's trace spec (`trace_spec` in its model.toml) checks the
 # committed traces of real runs it names, built on the template of
@@ -1976,22 +2133,22 @@ tlc *arguments:
 # `--expect unmatched` expects it to fail. Needs Java 11 or later.
 # Validates traces of real runs against TLA+ models: `just tlc-validate <model>…` or `--all`.
 tlc-validate *arguments:
-    {{ just_executable() }} tlc-fetch
-    cargo run --quiet --bin xtask -- tlc validate {{ arguments }}
+    {{ just_executable() }} {{ _just_xtask }} tlc-fetch
+    {{ _xtask }} tlc validate {{ arguments }}
 
 # A job that passes the models is so shown able to fail, run fencing's
 # model to reach the zombie copy its destinations fence (`zombie.cfg`), and
 # each trace validation to refuse a trace altered by hand.
 # The TLC job's self-test: the sample's broken variant and run fencing's zombie variant must fail their invariants, and a slices trace with a Slice past the Limit and a lease trace with a late commit counted must fail their validation.
 tlc-self-test:
-    {{ just_executable() }} tlc-fetch
-    cargo run --quiet --bin xtask -- tlc run sample --config broken --expect invariant-violated
-    cargo run --quiet --bin xtask -- tlc run run-fencing --config zombie --expect invariant-violated
-    cargo run --quiet --bin xtask -- tlc validate slices --trace test-support/models/slices/slice-past-the-limit.ndjson --expect unmatched
-    cargo run --quiet --bin xtask -- tlc validate run-fencing --trace test-support/models/run-fencing/commit-after-expiry.ndjson --expect unmatched
-    cargo run --quiet --bin xtask -- tlc validate lead-epoch --trace test-support/models/lead-epoch/ack-without-raise.ndjson --expect unmatched
-    cargo run --quiet --bin xtask -- tlc validate partition-handoff --trace test-support/models/partition-handoff/admit-before-ack.ndjson --expect unmatched
-    cargo run --quiet --bin xtask -- tlc validate degraded-shares --trace test-support/models/degraded-shares/admit-after-degraded-max.ndjson --expect unmatched
+    {{ just_executable() }} {{ _just_xtask }} tlc-fetch
+    {{ _xtask }} tlc run sample --config broken --expect invariant-violated
+    {{ _xtask }} tlc run run-fencing --config zombie --expect invariant-violated
+    {{ _xtask }} tlc validate slices --trace test-support/models/slices/slice-past-the-limit.ndjson --expect unmatched
+    {{ _xtask }} tlc validate run-fencing --trace test-support/models/run-fencing/commit-after-expiry.ndjson --expect unmatched
+    {{ _xtask }} tlc validate lead-epoch --trace test-support/models/lead-epoch/ack-without-raise.ndjson --expect unmatched
+    {{ _xtask }} tlc validate partition-handoff --trace test-support/models/partition-handoff/admit-before-ack.ndjson --expect unmatched
+    {{ _xtask }} tlc validate degraded-shares --trace test-support/models/degraded-shares/admit-after-degraded-max.ndjson --expect unmatched
 
 # Keeps each archive of test-support/lazyfs/sources.toml in
 # target/lazyfs/sources/, downloading only a file that lacks its pinned
@@ -2143,7 +2300,7 @@ v8-corruption phase="test":
 # license ADR 0018's allowlist refuses for its use. `--out <file>` writes the
 # inventory, and `--inputs <file>` adds a file of inputs.
 notices *arguments:
-    cargo run --quiet --bin xtask -- notices {{ arguments }}
+    {{ _xtask }} notices {{ arguments }}
 
 # The security advisories of the Cargo, pnpm and uv lockfiles (the workspace's
 # and external competitor adapters discovered declaratively from
@@ -2223,10 +2380,11 @@ feature-combinations:
 # It builds both trees' rustdoc, minutes, so the full gate runs it and the
 # Quick suite's `xtask api-check` does not.
 semver-checks:
-    ci/tool.sh cargo-semver-checks cargo run --quiet --bin xtask -- semver-checks
+    ci/tool.sh cargo-semver-checks {{ _xtask }} semver-checks
 
 # Miri over the pure-Rust `unsafe` modules that opt in through ci/miri.toml
-# (STYLE.md, `unsafe`).
+# (STYLE.md, `unsafe`). Honors gate budget grants under
+# `GOODFETCH_GATE_RUNTIME_GRANT_MIRI_{JOBS,THREADS}` with bounded local defaults.
 miri:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -2237,24 +2395,33 @@ miri:
       exit 0
     fi
     toolchain=$(read_list 'print(miri["toolchain"])')
+    miri_jobs="${GOODFETCH_GATE_RUNTIME_GRANT_MIRI_JOBS:-4}"
+    [[ "$miri_jobs" =~ ^[1-9][0-9]*$ ]] || miri_jobs=4
+    miri_threads="${GOODFETCH_GATE_RUNTIME_GRANT_MIRI_THREADS:-4}"
+    [[ "$miri_threads" =~ ^[1-9][0-9]*$ ]] || miri_threads=4
     # Each module runs once; a `for` loop with no `break` retries nothing
     # (xtask no-retry).
     set -f
     IFS=$'\n'
     for module in $modules; do
-      cargo "+$toolchain" miri test --package "${module%%$'\t'*}" --lib -- "${module#*$'\t'}"
+      cargo "+$toolchain" miri test --jobs "$miri_jobs" --package "${module%%$'\t'*}" --lib -- "${module#*$'\t'}" --test-threads="$miri_threads"
     done
 
 # loom over the modules that opt in through ci/loom.toml (ADR 0060): each
 # crate's unit tests built with `--cfg goodfetch_loom`, under which its
 # `sync` module maps its locks to loom's, in a build folder of their own,
-# `target/loom/`, which no other step reads.
+# `target/loom/`, which no other step reads. Honors gate budget grants under
+# `GOODFETCH_GATE_RUNTIME_GRANT_LOOM_{JOBS,THREADS}` with bounded local defaults.
 loom:
     #!/usr/bin/env bash
     set -euo pipefail
     read_list() { uv run --frozen --quiet python -c "import tomllib; loom = tomllib.load(open('ci/loom.toml', 'rb')); $1"; }
     modules=$(read_list 'print("\n".join(m["crate"] + "\t" + m["filter"] for m in loom["module"]))')
     preemptions=$(read_list 'print(loom["preemptions"])')
+    loom_jobs="${GOODFETCH_GATE_RUNTIME_GRANT_LOOM_JOBS:-4}"
+    [[ "$loom_jobs" =~ ^[1-9][0-9]*$ ]] || loom_jobs=4
+    loom_threads="${GOODFETCH_GATE_RUNTIME_GRANT_LOOM_THREADS:-4}"
+    [[ "$loom_threads" =~ ^[1-9][0-9]*$ ]] || loom_threads=4
     # Each module runs once; a `for` loop with no `break` retries nothing
     # (xtask no-retry).
     set -f
@@ -2262,7 +2429,7 @@ loom:
     for module in $modules; do
       RUSTFLAGS="${RUSTFLAGS:-} --cfg goodfetch_loom" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/loom" \
         LOOM_MAX_PREEMPTIONS="$preemptions" \
-        cargo test --locked --package "${module%%$'\t'*}" --lib -- "${module#*$'\t'}"
+        cargo test --locked --jobs "$loom_jobs" --package "${module%%$'\t'*}" --lib -- "${module#*$'\t'}" --test-threads="$loom_threads"
     done
 
 # The gate's Simulation step (ADR 0060, issue 359): every scenario of every
@@ -2405,7 +2572,7 @@ dco base="" head="HEAD":
     set -euo pipefail
     base="{{ base }}"
     [[ -n "$base" ]] || base=$(git merge-base origin/main "{{ head }}")
-    cargo run --quiet --bin xtask -- dco --base "$base" --head "{{ head }}" \
+    {{ _xtask }} dco --base "$base" --head "{{ head }}" \
       --records "$(ci/gate-records.sh)"
 
 # The recorded starting point of the Conventional Commits rule
@@ -2423,7 +2590,7 @@ commit-messages base="" head="HEAD":
     set -euo pipefail
     base="{{ base }}"
     [[ -n "$base" ]] || base=$(git merge-base origin/main "{{ head }}")
-    cargo run --quiet --bin xtask -- commit-messages --base "$base" --head "{{ head }}" \
+    {{ _xtask }} commit-messages --base "$base" --head "{{ head }}" \
       --since "{{ conventional_commits_since }}" --records "$(ci/gate-records.sh)"
 
 # Whether this checkout's builds reuse the C and C++ objects other checkouts
@@ -2455,7 +2622,7 @@ preflight:
 # since the merge base with `base` does to the bar. A flagged change passes only
 # when a `Quality-change: <file or row>: <reason>` trailer of the change names it.
 floor-guard base="origin/main" head="HEAD":
-    cargo run --quiet --bin xtask -- floor-guard --base "{{ base }}" --head "{{ head }}"
+    {{ _xtask }} floor-guard --base "{{ base }}" --head "{{ head }}"
 
 # Removes from ci/copies.json the copies of Rust code the tree no longer
 # holds, after a change that removed one (ci/copies.sh, a step of `just
@@ -2522,7 +2689,7 @@ merge number *override:
 # none read in the last `--keep-hours` (2 by default), until they do; the
 # disk monitor runs it every few minutes.
 sweep-target *args:
-    cargo run --quiet --bin xtask -- sweep-target {{ args }}
+    {{ _xtask }} sweep-target {{ args }}
 
 # Runs ADR 0135's Rosetta trial in a throwaway Lima VM: Callgrind, the pinned
 # Playwright image and `cargo fuzz check` under Rosetta for Linux.
@@ -2540,20 +2707,215 @@ rosetta-trial:
 # recipe starts.
 [positional-arguments]
 _test-tools *arguments:
-    cargo run --quiet --bin xtask -- test-tools build --cargo-profile {{ test_profile }} --out "$PWD/target/test-tools.json" "$@"
+    {{ _xtask }} test-tools build --cargo-profile {{ test_profile }} --out "$PWD/target/test-tools.json" "$@"
+
+# Prints the quarantine exclusions JSON once so chunked T2/pre-merge runs
+# hoist the lookup before chunk 1 (Spec #4301 / #4307).
+_quarantine-exclude:
+    {{ _xtask }} quarantine exclude
+
+# Runs Rust doctests over the selected library crates (or `--workspace` when
+# none are named), with the local Proving ground and docs-samples count
+# reporting. Hoisted once after all Rust chunks in chunked T2/pre-merge runs
+# (Spec #4301 / #4307).
+[positional-arguments]
+_test-doctests *packages:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    doc_packages=()
+    if [[ $# -eq 0 ]]; then
+      doc_packages=(--workspace)
+    else
+      libraries=$(cargo metadata --no-deps --format-version 1 \
+        | jq -r '.packages[] | select(any(.targets[].kind[]; IN("lib", "rlib", "dylib", "proc-macro"))) | .name')
+      for pkg in "$@"; do
+        if grep -qxF -- "$pkg" <<< "$libraries"; then doc_packages+=(-p "$pkg"); fi
+      done
+      all_libs=true
+      while IFS= read -r lib; do
+        [[ -z "$lib" ]] && continue
+        found=false
+        for pkg in "$@"; do
+          if [[ "$pkg" == "$lib" ]]; then found=true; break; fi
+        done
+        if ! $found; then all_libs=false; break; fi
+      done <<< "$libraries"
+      if $all_libs && [[ ${#doc_packages[@]} -gt 0 ]]; then
+        doc_packages=(--workspace)
+      fi
+    fi
+    if [[ ${#doc_packages[@]} -eq 0 ]]; then
+      echo "Doctests: no selected package has a library target"
+      exit 0
+    fi
+    doc_env_pid=""
+    doc_env_fifo=""
+    doc_env_out=""
+    doc_test_log=$(mktemp "${TMPDIR:-/tmp}/goodfetch-doctest-log.XXXXXX")
+    cleanup_doc_env() {
+      if [[ -n "$doc_env_pid" ]]; then
+        exec 9>&- 2>/dev/null || true
+        wait "$doc_env_pid" 2>/dev/null || true
+        doc_env_pid=""
+      fi
+      rm -f "$doc_env_fifo" "$doc_env_out" "$doc_test_log"
+      doc_env_fifo=""
+      doc_env_out=""
+    }
+    trap cleanup_doc_env EXIT
+    doc_cmd_env=()
+    if [[ -f "target/docs-samples/manifest.json" ]]; then
+      doc_cmd_env+=("GOODFETCH_DOCS_SAMPLES_DIR=${PWD}/target/docs-samples")
+    fi
+    if [[ -z "${GOODFETCH_DOCS_ORIGIN:-}" && -f "${GOODFETCH_TEST_TOOLS:-}" ]]; then
+      test_env_bin=$(jq -r '.test_env // empty' "$GOODFETCH_TEST_TOOLS")
+      if [[ -n "$test_env_bin" && -x "$test_env_bin" ]]; then
+        doc_env_fifo=$(mktemp -u "${TMPDIR:-/tmp}/goodfetch-doctest-env.XXXXXX")
+        mkfifo "$doc_env_fifo"
+        doc_env_out=$(mktemp "${TMPDIR:-/tmp}/goodfetch-doctest-out.XXXXXX")
+        "$test_env_bin" --browser --proving-ground 0 < "$doc_env_fifo" > "$doc_env_out" &
+        doc_env_pid=$!
+        exec 9>"$doc_env_fifo"
+        for _ in $(seq 1 300); do
+          if [[ $(wc -l < "$doc_env_out") -ge 1 ]]; then break; fi
+          sleep 0.1
+        done
+        pg_addr=$(jq -r '.proving_ground.address // empty' "$doc_env_out" 2>/dev/null || true)
+        if [[ -n "$pg_addr" ]]; then
+          pg_port="${pg_addr##*:}"
+          doc_cmd_env+=("GOODFETCH_DOCS_ORIGIN=http://search.test:${pg_port}")
+        fi
+        while IFS= read -r kv; do
+          [[ -n "$kv" ]] && doc_cmd_env+=("$kv")
+        done < <(jq -r '.env // {} | to_entries[] | select(.key | startswith("GOODFETCH_")) | "\(.key)=\(.value)"' "$doc_env_out" 2>/dev/null || true)
+      fi
+    fi
+    host_triple=$(rustc -vV | awk '/^host:/ { print $2 }')
+    runner_var="CARGO_TARGET_${host_triple^^}_RUNNER"
+    runner_var="${runner_var//-/_}"
+    doc_cmd_env+=("${runner_var}=${PWD}/ci/doctest-run.sh")
+    doc_status=0
+    set +e
+    env "${doc_cmd_env[@]}" cargo test "${doc_packages[@]}" --doc --profile {{ test_profile }} 2>&1 | tee "$doc_test_log"
+    doc_status=${PIPESTATUS[0]}
+    set -e
+    if [[ $doc_status -eq 0 && -f "target/docs-samples/manifest.json" ]]; then
+      counts_dir="${GOODFETCH_DOCS_SAMPLES_COUNTS_DIR:-target/docs-samples-counts}"
+      mkdir -p "$counts_dir"
+      for prod in collie foxhound; do
+        if grep -qF "Doc-tests goodfetch_${prod}" "$doc_test_log"; then
+          cnt=$(grep -cE "^test .* - docs_samples::sample_[0-9]+_rust_${prod}_.* \.\.\. ok" "$doc_test_log" || true)
+          if [[ -n "${GOODFETCH_DOCS_SAMPLES_RUN_ID:-}" ]]; then
+            jq -n --arg runner rustdoc --arg product "$prod" --argjson count "$cnt" \
+              --arg run_id "$GOODFETCH_DOCS_SAMPLES_RUN_ID" \
+              '{runner: $runner, product: $product, count: $count, run_id: $run_id}' \
+              > "${counts_dir}/rustdoc-${prod}.json"
+          else
+            jq -n --arg runner rustdoc --arg product "$prod" --argjson count "$cnt" \
+              '{runner: $runner, product: $product, count: $count}' \
+              > "${counts_dir}/rustdoc-${prod}.json"
+          fi
+        fi
+      done
+    fi
+    cleanup_doc_env
+    trap - EXIT
+    exit "$doc_status"
+
+# Judges unreferenced insta snapshots once across all Rust chunks of a
+# chunked `pre-merge` run (Spec #4301 / #4307).
+[positional-arguments]
+_test-unreferenced-snapshots quarantine_file references_dir *packages:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    quarantine_file=$1
+    references_dir=$2
+    shift 2
+    ref_files=()
+    for f in "$references_dir"/*.txt; do
+      [[ -f "$f" ]] && ref_files+=("$f")
+    done
+    referenced=""
+    if [[ ${#ref_files[@]} -gt 0 ]]; then
+      referenced=$(sort -u "${ref_files[@]}")
+    fi
+    warn_only=false
+    if [[ -s "$quarantine_file" ]] && jq -e '(.nextest // []) | length > 0' "$quarantine_file" >/dev/null 2>&1; then
+      warn_only=true
+    fi
+    meta=$(cargo metadata --no-deps --format-version 1)
+    missing=()
+    for pkg in "$@"; do
+      manifest_dir=$(jq -r --arg name "$pkg" '.packages[] | select(.name == $name) | .manifest_path' <<< "$meta")
+      manifest_dir=${manifest_dir%/Cargo.toml}
+      [[ -n "$manifest_dir" && -d "$manifest_dir" ]] || continue
+      while IFS= read -r snap; do
+        [[ -n "$snap" ]] || continue
+        if ! grep -qxF -- "$snap" <<< "$referenced"; then
+          missing+=("$snap")
+        fi
+      done < <(find "$manifest_dir" -type f -name '*.snap' | sort)
+    done
+    if [[ ${#missing[@]} -gt 0 ]]; then
+      for snap in "${missing[@]}"; do
+        echo "insta: unreferenced snapshot: $snap" >&2
+      done
+      if $warn_only; then
+        echo "insta: unreferenced snapshots warn while the quarantine list skips a nextest test" >&2
+        exit 0
+      fi
+      exit 1
+    fi
 
 # Removes the exercise records and the nextest JUnit file of an earlier
 # Pre-merge, T2 or Release run, which `just features-audit` would read.
 _clear-exercise-records:
     rm -rf target/test-records target/nextest/ci/junit.xml target/nextest/t2/junit.xml target/non-junit-failure.txt
 
+# Extracts docs code samples into `target/docs-samples/` before concurrent
+# suite runners start so doctests and non-Rust runners share one manifest
+# without racing (`S4`, spec #4312 / #4333).
+_docs-samples-extract:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    xtask_bin="${GOODFETCH_XTASK_BIN:-${CARGO_TARGET_DIR:-target}/debug/xtask}"
+    if [[ -x "$xtask_bin" ]]; then
+      exec "$xtask_bin" docs-samples extract
+    fi
+    exec cargo run --quiet --bin xtask -- docs-samples extract
+
+# Verifies extracted docs code samples against language-check and every runner
+# count file left by doctests, Vitest, and pytest (`S4`, spec #4312 / #4333).
+_docs-samples-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ ! -f "target/docs-samples/manifest.json" ]]; then
+      if [[ -f "target/docs-site/language-check.json" ]]; then
+        echo "error: target/docs-site/language-check.json exists but target/docs-samples/manifest.json is missing; run \`xtask docs-samples extract\` first" >&2
+        exit 1
+      fi
+      exit 0
+    fi
+    docs_check_args=()
+    if [[ -f "target/docs-site/language-check.json" ]]; then
+      docs_check_args+=(--language-check target/docs-site/language-check.json)
+    fi
+    for count_file in target/docs-samples/counts/*.json; do
+      if [[ -f "$count_file" ]]; then
+        docs_check_args+=(--runner-counts "$count_file")
+      fi
+    done
+    if [[ ${#docs_check_args[@]} -gt 0 ]]; then
+      cargo run --quiet --bin xtask -- docs-samples check "${docs_check_args[@]}"
+    fi
+
 # One suite's tests over the whole workspace with `all`, else over what changed.
 _suite suite all="":
     #!/usr/bin/env bash
     set -euo pipefail
     case "{{ all }}" in
-      all) {{ just_executable() }} test {{ suite }} ;;
-      "") {{ just_executable() }} test-affected {{ suite }} ;;
+      all) {{ just_executable() }} {{ _just_xtask }} test {{ suite }} ;;
+      "") {{ just_executable() }} {{ _just_xtask }} test-affected {{ suite }} ;;
       *) echo "error: the only argument is \`all\`, not {{ all }}" >&2; exit 2 ;;
     esac
 
@@ -2615,7 +2977,20 @@ _visual-elsewhere:
 # `batch`, `docs` or `preflight`), in their order, with each one's `just` command, which
 # ci/pre-merge.sh follows (`xtask gate steps`, ADR 0135).
 _gate-steps form:
-    cargo run --quiet --bin xtask -- gate steps --form {{ form }}
+    {{ _xtask }} gate steps --form {{ form }}
+
+# Executes a gate form through the resource-token step DAG scheduler
+# (`xtask gate run`, S3, spec #4312 / #4331). Uses a prebuilt `xtask` binary
+# when available so `SIGTERM` reaches the scheduler directly via `exec`.
+[positional-arguments]
+_gate-run *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    xtask_bin="${GOODFETCH_XTASK_BIN:-${CARGO_TARGET_DIR:-target}/debug/xtask}"
+    if [[ -x "$xtask_bin" ]]; then
+      exec "$xtask_bin" gate run "$@"
+    fi
+    exec cargo run --quiet --bin xtask -- gate run "$@"
 
 # The incremental gate's plan for HEAD (ADR 0135), from the results earlier
 # gate runs of every layer recorded in the folder every worktree shares
@@ -2633,52 +3008,64 @@ _gate-steps form:
 # names; a hosted job's fingerprint names its runner image
 # (GOODFETCH_GATE_RUNNER_IMAGE).
 _gate-plan form="all" layer="merge":
-    ci/gate-plan.sh {{ form }} {{ layer }}
+    ci/gate-plan.sh {{ form }} {{ layer }} {{ quote(xtask_bin) }}
 
-# Records a gate step's result (`pass` or `fail`) for the head the plan was
+# Records a gate step's result (`pass`, `fail`, or `waived`) for the head the plan was
 # made for, which must still be checked out on a clean tree (ADR 0135), by
 # the layer `by` that ran it (`merge`, `preflight`, `backstop`); a failed
 # step run per member's `evidence` (`--junit`, `--selection`) records each
 # crate that passed in full green.
 _gate-record by head step status *evidence:
-    cargo run --quiet --bin xtask -- gate record --records "$(ci/gate-records.sh)" --by {{ by }} --head {{ head }} \
+    {{ _xtask }} gate record --records "$(ci/gate-records.sh)" --by {{ by }} --head {{ head }} \
       --now "$(date +%s)" --step {{ step }} --status {{ status }} {{ evidence }}
 
 # Evaluates the `t2-integration` bounded circuit breaker (`#4202`): exits 0
 # to continue or 1 when tripped (> 15 new failing tests excluding
 # `ci/known-failures.toml`, >= 3 failing packages, or an infrastructure fault).
 _gate-circuit-breaker *args:
-    cargo run --quiet --bin xtask -- gate circuit-breaker {{ args }}
+    {{ _xtask }} gate circuit-breaker {{ args }}
 
 # Evaluates T2 JUnit XML outcomes against `ci/known-failures.toml` in
-# no-new-red ratchet mode (`D2`, spec #4187 / #4212): exits 0 when every
-# failure is accounted for (or `--observe-t2` is active) and emits
-# `note[ratchet-cleanup]` reminders whenever a listed failure now passes.
+# no-new-red ratchet mode (`D2`, spec #4187 / #4212): exits `0` (`pass`) when
+# every failure is accounted for, `10` (`waived`) when `--observe-t2` waives
+# unlisted test failures, or `1` (`fail`), and emits `note[ratchet-cleanup]`
+# reminders whenever a listed failure now passes.
 _gate-evaluate-ratchet *args:
-    cargo run --quiet --bin xtask -- gate evaluate-ratchet {{ args }}
+    {{ _xtask }} gate evaluate-ratchet {{ args }}
+
+# Validates an invocation's immutable evidence directory manifest (`E1`, #4320).
+_gate-validate-evidence dir:
+    {{ _xtask }} gate validate-evidence --dir {{ dir }}
+
+# Enforces expected runner listings against observed JUnit evidence per
+# `(runner, member)` (`E6`, #4308): fails closed on unexpected zero-test units,
+# missing/unmatched test IDs, or unreadable manifests/listings.
+_gate-inventory *args:
+    {{ _xtask }} gate inventory {{ args }}
 
 # Automatically ingests passing and failing JUnit XML outputs from a local T1
 # or T2 gate run into the persistent local history store (`GOODFETCH_RESULTS_DIR`,
 # defaulting to `<git-common-dir>/goodfetch-test-results`; spec #4186, #4203).
 _gate-ingest-results form status:
-    cargo run --quiet --bin xtask -- results ingest --local --store "$(ci/results/store-dir.sh)" --form {{ form }} --status {{ status }}
+    {{ _xtask }} results ingest --local --store "$(ci/results/store-dir.sh)" --form {{ form }} --status {{ status }}
 
 # Checks a gate run's signed verdict before `just merge` merges it (ADR 0135):
 # every unit of every required step of `form` holds a signed green result on
 # `head` or reused from an earlier signed run on an ancestor with that
-# ancestor's tree. Prints each reused ancestor as `origin\t<commit>`.
-_gate-verify form head:
+# ancestor's tree. Prints each reused ancestor as `origin\t<commit>`. Pass
+# `--allow-observe-t2-waived` only from `--observe-t2` merges (`E7`).
+_gate-verify form head *args:
     #!/usr/bin/env bash
     set -euo pipefail
     verify_args=(--records "$(ci/gate-records.sh)" --form "{{ form }}" --head "{{ head }}")
     if [[ ${GOODFETCH_OBSERVE_T2:-0} == 1 ]]; then
       verify_args+=(--observe-t2)
     fi
-    cargo run --quiet --bin xtask -- gate verify "${verify_args[@]}"
+    {{ _xtask }} gate verify "${verify_args[@]}" {{ args }}
 
 # Content-keyed docs-site Playwright accessibility sweep helper (`N3`, #4340).
 _gate-docs-axe *args:
-    cargo run --quiet --bin xtask -- gate docs-axe {{ args }}
+    {{ _xtask }} gate docs-axe {{ args }}
 
 # Exits 0, naming the run, when `just quick` in the form `form` (`changed` or
 # `all`) already passed on `head`'s tree against `base`, on this host and in
@@ -2693,7 +3080,7 @@ _quick-held head base form:
     variables=$(ci/gate-variables.sh)
     zizmor_token="${GH_TOKEN:-}${GITHUB_TOKEN:-}${ZIZMOR_GITHUB_TOKEN:-}"
     GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token 2>/dev/null || true)}" \
-      cargo run --quiet --bin xtask -- gate quick held --records "$records" --head "{{ head }}" \
+      {{ _xtask }} gate quick held --records "$records" --head "{{ head }}" \
       --base "{{ base }}" --form {{ form }} --now "$(date +%s)" --environment "$variables" \
       ${zizmor_token:+--zizmor-online}
 

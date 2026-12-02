@@ -1370,3 +1370,57 @@ fn a_draining_daemon_refuses_runs_and_ends_at_its_grace_leaving_a_stuck_run_resu
         "{records:#?}"
     );
 }
+
+/// Regression for #4313 (`E8a`): an invalid call to an operation guarded by
+/// [`crate::kept_by_the_daemon`] (`group.*`, `schedule.*`) is rejected in
+/// process with `invalid_params` without invoking [`DaemonReach::running_or_started`].
+#[test]
+fn an_invalid_kept_by_the_daemon_call_answers_invalid_params_without_starting_the_daemon() {
+    struct CountingReach(Arc<crate::sync::Mutex<usize>>);
+
+    impl crate::DaemonReach for CountingReach {
+        fn running_or_started(
+            &self,
+        ) -> Result<
+            (goodfetch_protocol::daemon::DaemonEndpoint, String),
+            goodfetch_protocol::jsonrpc::ErrorObject,
+        > {
+            *self.0.lock() += 1;
+            Err(goodfetch_protocol::jsonrpc::ErrorObject {
+                code: -32603,
+                message: "should not be called for invalid params".to_owned(),
+                data: goodfetch_protocol::jsonrpc::ErrorData {
+                    code: "internal_error".to_owned(),
+                    retryable: false,
+                    details: serde_json::Map::new(),
+                },
+            })
+        }
+    }
+
+    let starts = Arc::new(crate::sync::Mutex::new(0));
+    let attached = engine_with(Product::Collie, Some(crate::group::contribution()))
+        .with_daemon_reach(Arc::new(CountingReach(Arc::clone(&starts))));
+    let received = super::exchange(
+        &attached,
+        &[
+            super::hello("collie", "0.1"),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "group.init",
+                "params": [],
+            }),
+        ],
+    );
+
+    assert_eq!(
+        received[1]["error"]["data"]["code"],
+        json!("invalid_params")
+    );
+    assert_eq!(
+        *starts.lock(),
+        0,
+        "invalid params must not start the Daemon"
+    );
+}

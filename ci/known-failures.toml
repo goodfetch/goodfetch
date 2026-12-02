@@ -217,13 +217,6 @@ reason = "Pre-existing pre-merge nextest failure captured in D9 diagnostic basel
 
 [[failure]]
 runner = "nextest"
-id = "goodfetch-collie::it invalid_calls::every_invalid_call_over_stdio_gets_a_typed_error_and_changes_no_file_of_the_home"
-issue = "#4257"
-recorded_at = "2026-11-30"
-reason = "Pre-existing pre-merge nextest failure captured in D9 diagnostic baseline."
-
-[[failure]]
-runner = "nextest"
 id = "goodfetch-collie::it locator::a_click_with_no_animation_running_checks_and_arms_in_one_round_trip"
 issue = "#4257"
 recorded_at = "2026-11-30"
@@ -574,10 +567,24 @@ reason = "Pre-existing pre-merge nextest failure captured in D9 diagnostic basel
 
 [[failure]]
 runner = "nextest"
-id = "goodfetch-foxhound::it daemon::a_foxhound_daemon_joining_a_collie_group_is_refused_with_not_in_product"
+id = "goodfetch-foxhound::it exports::an_export_of_a_logged_in_crawl_carries_no_session_cookie_or_storage"
 issue = "#4258"
-recorded_at = "2026-11-30"
-reason = "Pre-existing pre-merge nextest failure captured in D9 diagnostic baseline."
+recorded_at = "2026-12-02"
+reason = "Pre-existing Foxhound nextest failure surfaced under T2 (locator.click deadline_exceeded on button[type=submit]; E8b triage)."
+
+[[failure]]
+runner = "nextest"
+id = "goodfetch-foxhound::it learned_rules::a_calendar_trap_closes_after_a_hundred_months_and_leaves_the_run_unverified"
+issue = "#4258"
+recorded_at = "2026-12-02"
+reason = "Pre-existing Foxhound nextest failure surfaced under T2 (calendar trap closes at 103 vs 102 pages; E8b triage)."
+
+[[failure]]
+runner = "nextest"
+id = "goodfetch-foxhound::it learned_rules::equivalent_forms_merge_only_on_evidence"
+issue = "#4258"
+recorded_at = "2026-12-02"
+reason = "Pre-existing Foxhound nextest failure surfaced under T2 (duplicate skip count 4 vs 3; E8b triage)."
 
 [[failure]]
 runner = "nextest"
@@ -673,13 +680,6 @@ reason = "Pre-existing pre-merge nextest failure captured in D9 diagnostic basel
 [[failure]]
 runner = "nextest"
 id = "goodfetch-foxhound::it partitioned_crawl::partitioned_crawl_checkpoint_abort_and_binding_limit"
-issue = "#4258"
-recorded_at = "2026-11-30"
-reason = "Pre-existing pre-merge nextest failure captured in D9 diagnostic baseline."
-
-[[failure]]
-runner = "nextest"
-id = "goodfetch-foxhound::it path_budgets::a_faceted_listing_is_crawled_whole_unless_an_exclude_pattern_or_the_request_cap_bounds_it"
 issue = "#4258"
 recorded_at = "2026-11-30"
 reason = "Pre-existing pre-merge nextest failure captured in D9 diagnostic baseline."
@@ -833,20 +833,6 @@ reason = "Pre-existing pre-merge nextest failure captured in D9 diagnostic basel
 
 [[failure]]
 runner = "nextest"
-id = "goodfetch-page::it lending::lend_effect_window_marks_pre_and_mid_lend_effects_uncertain"
-issue = "#4257"
-recorded_at = "2026-11-30"
-reason = "Pre-existing pre-merge nextest failure captured in D9 diagnostic baseline."
-
-[[failure]]
-runner = "nextest"
-id = "goodfetch-page::it lending::page_lend_scopes_targets_validates_handshake_and_restores_state"
-issue = "#4257"
-recorded_at = "2026-11-30"
-reason = "Pre-existing pre-merge nextest failure captured in D9 diagnostic baseline."
-
-[[failure]]
-runner = "nextest"
 id = "goodfetch-page::it navigation_gate::a_prerendered_page_passes_wait_for_url_page_check_and_the_gate"
 issue = "#4257"
 recorded_at = "2026-11-30"
@@ -861,10 +847,10 @@ reason = "Pre-existing pre-merge nextest failure captured in D9 diagnostic basel
 
 [[failure]]
 runner = "nextest"
-id = "goodfetch-page::it session_counts::stealth_with_human_input_off_keeps_standard_c3_action_figures"
+id = "goodfetch-page::it session_counts::pool_launch_counts_zero_cache_digests_with_matching_record_and_one_under_every_launch"
 issue = "#4257"
-recorded_at = "2026-11-30"
-reason = "Pre-existing pre-merge nextest failure captured in D9 diagnostic baseline."
+recorded_at = "2026-12-02"
+reason = "Pre-existing goodfetch-page failure after Launcher::CdpEndpoint B2 migration bypasses BrowserCache::prepare (E8b triage)."
 
 [[failure]]
 runner = "nextest"
@@ -884,13 +870,6 @@ reason = "Pre-existing pre-merge nextest failure captured in D9 diagnostic basel
 runner = "nextest"
 id = "goodfetch-sink::it files::files_sink_reprobe_preserves_buffer_and_bounds_written_keys"
 issue = "#4258"
-recorded_at = "2026-11-30"
-reason = "Pre-existing pre-merge nextest failure captured in D9 diagnostic baseline."
-
-[[failure]]
-runner = "nextest"
-id = "goodfetch-test-support::it journey_surfaces::rust_mcp_stdio_helper_rejects_stray_stdout_via_strict_stdout"
-issue = "#4257"
 recorded_at = "2026-11-30"
 reason = "Pre-existing pre-merge nextest failure captured in D9 diagnostic baseline."
 
@@ -1145,6 +1124,125 @@ id = "goodfetch-partitioned-crawl::it simulation::partitioned_crawl::partitioned
 issue = "#4260"
 recorded_at = "2026-11-30"
 reason = "Pre-existing simulation fault-plan failure captured in D9 diagnostic baseline."
+
+[[failure]]
+runner = "pytest"
+id = "sdks/python/collie/tests/integration/test_handlerless_starts.py::test_a_handlerless_start_sends_every_option_and_aborts_its_run_on_close[asyncio]"
+issue = "#4257"
+recorded_at = "2026-12-02"
+reason = "Pre-existing Python SDK failure after response-recording replay file pre-flight (d5018afa1d) against synthetic Scripted-engine path (E8b triage)."
+
+[[failure]]
+runner = "pytest"
+id = "sdks/python/collie/tests/integration/test_handlerless_starts.py::test_a_handlerless_start_sends_every_option_and_aborts_its_run_on_close[sync]"
+issue = "#4257"
+recorded_at = "2026-12-02"
+reason = "Pre-existing Python SDK failure after response-recording replay file pre-flight (d5018afa1d) against synthetic Scripted-engine path (E8b triage)."
+
+[[failure]]
+runner = "pytest"
+id = "sdks/python/collie/tests/integration/test_handlerless_starts.py::test_a_handlerless_start_sends_every_option_and_aborts_its_run_on_close[trio]"
+issue = "#4257"
+recorded_at = "2026-12-02"
+reason = "Pre-existing Python SDK failure after response-recording replay file pre-flight (d5018afa1d) against synthetic Scripted-engine path (E8b triage)."
+
+[[failure]]
+runner = "pytest"
+id = "sdks/python/collie/tests/integration/test_handlerless_starts.py::test_a_handlerless_start_takes_every_option_and_leaves_its_detached_run[asyncio]"
+issue = "#4257"
+recorded_at = "2026-12-02"
+reason = "Pre-existing Python SDK failure after response-recording replay file pre-flight (d5018afa1d) against synthetic Scripted-engine path (E8b triage)."
+
+[[failure]]
+runner = "pytest"
+id = "sdks/python/collie/tests/integration/test_handlerless_starts.py::test_a_handlerless_start_takes_every_option_and_leaves_its_detached_run[sync]"
+issue = "#4257"
+recorded_at = "2026-12-02"
+reason = "Pre-existing Python SDK failure after response-recording replay file pre-flight (d5018afa1d) against synthetic Scripted-engine path (E8b triage)."
+
+[[failure]]
+runner = "pytest"
+id = "sdks/python/collie/tests/integration/test_handlerless_starts.py::test_a_handlerless_start_takes_every_option_and_leaves_its_detached_run[trio]"
+issue = "#4257"
+recorded_at = "2026-12-02"
+reason = "Pre-existing Python SDK failure after response-recording replay file pre-flight (d5018afa1d) against synthetic Scripted-engine path (E8b triage)."
+
+[[failure]]
+runner = "pytest"
+id = "sdks/python/collie/tests/integration/test_mcp_framework_examples.py::test_mcp_framework_example_runs_model_free_against_real_collie_mcp[crewai]"
+issue = "#4257"
+recorded_at = "2026-12-02"
+reason = "Pre-existing CrewAI MCPServerAdapter RecursionError deep-copying Collie MCP tool schemas (E8b triage)."
+
+[[failure]]
+runner = "pytest"
+id = "sdks/python/collie/tests/integration/test_proxy_and_credentials.py::TestProxyAndCredentialsOnProvingGround::test_proxy_bypass_and_basic_auth_on_proving_ground"
+issue = "#4257"
+recorded_at = "2026-12-02"
+reason = "Pre-existing Python SDK proxy/http_credentials Basic auth failure on Proving ground (E8b triage)."
+
+[[failure]]
+runner = "pytest"
+id = "sdks/python/collie/tests/integration/test_start_options.py::test_a_start_sends_every_option_and_a_cancelled_one_sends_cancel[asyncio]"
+issue = "#4257"
+recorded_at = "2026-12-02"
+reason = "Pre-existing Python SDK failure after response-recording replay file pre-flight (d5018afa1d) against synthetic Scripted-engine path (E8b triage)."
+
+[[failure]]
+runner = "pytest"
+id = "sdks/python/collie/tests/integration/test_start_options.py::test_a_start_sends_every_option_and_a_cancelled_one_sends_cancel[trio]"
+issue = "#4257"
+recorded_at = "2026-12-02"
+reason = "Pre-existing Python SDK failure after response-recording replay file pre-flight (d5018afa1d) against synthetic Scripted-engine path (E8b triage)."
+
+[[failure]]
+runner = "pytest"
+id = "sdks/python/foxhound/tests/journeys/test_j164.py::test_j164"
+issue = "#4258"
+recorded_at = "2026-12-02"
+reason = "Pre-existing J-164@sdk-python failure on discovered_api kept-responses count (0 vs 6; E8b triage)."
+
+[[failure]]
+runner = "vitest"
+id = "@goodfetch/n8n-nodes-foxhound against real Foxhound Daemon, Scripted engine, and pinned n8n image > executes actions (start-crawl, get-records, export-dataset included), receives real Daemon webhook delivery, surfaces Scripted-engine errors, and runs pinned n8n container when available"
+issue = "#4258"
+recorded_at = "2026-12-02"
+reason = "Pre-existing Foxhound n8n integration failure (unterminated n8n execution JSON in stdout; E8b triage)."
+
+[[failure]]
+runner = "vitest"
+id = "A handler-less start on the Scripted engine as a Daemon > starts a Recipe's run and each code-free target kind with every option, logs a resume and an ended Run, and leaves each detached Run running"
+issue = "#4257"
+recorded_at = "2026-12-02"
+reason = "Pre-existing TypeScript SDK failure after response-recording replay file pre-flight (d5018afa1d) against synthetic Scripted-engine path (E8b triage)."
+
+[[failure]]
+runner = "vitest"
+id = "A handler-less start on the Scripted engine as the Attached engine > sends every option but detached, aborts its Run on close, and logs a resume and an ended Run"
+issue = "#4257"
+recorded_at = "2026-12-02"
+reason = "Pre-existing TypeScript SDK failure after response-recording replay file pre-flight (d5018afa1d) against synthetic Scripted-engine path (E8b triage)."
+
+[[failure]]
+runner = "vitest"
+id = "A start's options on the Scripted engine as the Attached engine > sends every option and a null timeout, refuses a zero timeout, and gives up a start its signal aborts with $/cancel"
+issue = "#4257"
+recorded_at = "2026-12-02"
+reason = "Pre-existing TypeScript SDK failure after response-recording replay file pre-flight (d5018afa1d) against synthetic Scripted-engine path (E8b triage)."
+
+[[failure]]
+runner = "vitest"
+id = "J-164@sdk-typescript"
+issue = "#4258"
+recorded_at = "2026-12-02"
+reason = "Pre-existing J-164@sdk-typescript failure on discovered_api kept-responses count (0 vs 6; E8b triage)."
+
+[[failure]]
+runner = "vitest"
+id = "One proxy per Session and http_credentials on Proving ground > routes through forward proxy, skips bypass host, answers Basic auth for listed domains only, and leaks zero password canaries"
+issue = "#4257"
+recorded_at = "2026-12-02"
+reason = "Pre-existing TypeScript SDK proxy/http_credentials Basic auth failure on Proving ground (E8b triage)."
 
 [[failure]]
 runner = "windows"

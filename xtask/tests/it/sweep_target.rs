@@ -463,3 +463,61 @@ fn under_the_free_space_line_a_profile_a_cargo_process_has_locked_is_left_whole(
         outcome.stdout
     );
 }
+
+#[test]
+fn nested_cross_target_profiles_are_pruned_under_time_and_free_space_sweeps() {
+    let profiles = [
+        "target/x86_64-unknown-linux-musl/debug",
+        "target/aarch64-apple-darwin/debug",
+        "target/windows-check/x86_64-pc-windows-msvc/debug",
+    ];
+
+    // Time-based sweep (--unused-hours)
+    {
+        let workspace = Workspace::from_fixture("empty");
+        let mut dead = Vec::new();
+        let mut live = Vec::new();
+        for profile in profiles {
+            dead.extend(library(&workspace, profile, "stale", DEAD, 72));
+            live.extend(library(&workspace, profile, "fresh", LIVE, 1));
+        }
+
+        let outcome = sweep(&workspace, &[]);
+        assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+        for file in &dead {
+            assert!(!exists(&workspace, file), "time sweep kept stale {file}");
+        }
+        for file in &live {
+            assert!(exists(&workspace, file), "time sweep dropped fresh {file}");
+        }
+    }
+
+    // Free-space sweep (--free-gb)
+    {
+        let workspace = Workspace::from_fixture("empty");
+        let mut dead = Vec::new();
+        let mut live = Vec::new();
+        for profile in profiles {
+            dead.extend(library(&workspace, profile, "stale", DEAD, 30));
+            live.extend(library(&workspace, profile, "fresh", LIVE, 5));
+        }
+
+        let outcome = sweep(
+            &workspace,
+            &["--free-gb", ALWAYS_UNDER, "--keep-hours", "3"],
+        );
+        assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+        for file in &dead {
+            assert!(
+                !exists(&workspace, file),
+                "free-space sweep kept stale {file}"
+            );
+        }
+        for file in &live {
+            assert!(
+                exists(&workspace, file),
+                "free-space sweep dropped fresh {file}"
+            );
+        }
+    }
+}

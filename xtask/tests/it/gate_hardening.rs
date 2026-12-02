@@ -477,10 +477,16 @@ fn every_gate_step_turns_red_on_a_planted_break() {
                 "planted break in {file} must rerun step `{step}` in form `{form}`, got action `{act}`"
             );
         }
-        // Record every non-target step green and each target step red one by one,
-        // proving `gate verify` refuses every single red gate step.
+        // Record every non-target step green and each non-lint target step red
+        // one by one, proving `gate verify` refuses every single red gate step.
+        // `lint` is verified via real planted-break fixtures per lint check
+        // class in `every_lint_check_class_turns_red_on_a_real_planted_break`
+        // rather than synthetic `"fail"` injection (`L1b`, spec #4334, #4336).
         record_all_planned(&workspace, &records, &second, &second_actions, &[]);
         for step in &steps {
+            if step == "lint" {
+                continue;
+            }
             record_step(&workspace, &records, &second, step, "fail");
             let verdict = verify(&workspace, &records, &second, form);
             assert_ne!(
@@ -494,6 +500,384 @@ fn every_gate_step_turns_red_on_a_planted_break() {
             );
             record_step(&workspace, &records, &second, step, "pass");
         }
+    }
+}
+
+/// Prepares stand-in external tool shims in an external temp dir plus real
+/// tracked `ci/` scripts inside `workspace` so the real `xtask lint` runner can
+/// execute every check class rapidly and deterministically while keeping the
+/// git tree clean across `gate plan` -> `xtask lint` -> `gate record` ->
+/// `gate verify`.
+fn prepare_lint_fixture_workspace(workspace: &Workspace, bin_dir: &Path) {
+    use crate::workspace::write_executable;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::create_dir_all(bin_dir).unwrap();
+    workspace.write("kennel/.gitkeep", b"");
+
+    // Seed valid published policy files and a fuzz crate manifest so the real
+    // `ci/repository-files.sh` and `ci/fuzz-check.sh` pass until a case plants
+    // a real break.
+    workspace.write("LICENSE-MIT", b"The Goodfetch contributors\n");
+    workspace.write("LICENSE-APACHE", b"The Goodfetch contributors\n");
+    workspace.write("TRADEMARKS.md", b"# Trademarks\n");
+    workspace.write(
+        "SECURITY.md",
+        b"## Reporting a vulnerability\n\
+          private vulnerability reporting\n\
+          ## Acknowledgement\n\
+          three business days\n\
+          ## Coordinated disclosure\n\
+          90 days\n\
+          ## What counts as a vulnerability\n\
+          trust boundary\n\
+          memory unsafety\n\
+          limit that never fires\n",
+    );
+    workspace.write(
+        "fuzz/Cargo.toml",
+        b"[package]\nname = \"fixture-fuzz\"\n[package.metadata]\ncargo-fuzz = true\n",
+    );
+    workspace.write("fuzz/Cargo.lock", b"# clean\n");
+
+    // Stand-in `cargo`: checks `crates/` for `BAD_FMT_BREAK` on `fmt`,
+    // `fuzz/Cargo.lock` or `Cargo.lock` on `metadata`, and `crates/` for
+    // `CLIPPY_BREAK` on `clippy`.
+    write_executable(
+        &bin_dir.join("cargo"),
+        "#!/usr/bin/env bash\n\
+         set -euo pipefail\n\
+         case ${1:-} in\n\
+           fmt)\n\
+             if grep -Rqs 'BAD_FMT_BREAK' crates/ 2>/dev/null; then\n\
+               echo 'Diff in crates/: unformatted Rust source (BAD_FMT_BREAK)' >&2\n\
+               exit 1\n\
+             fi\n\
+             exit 0\n\
+             ;;\n\
+           metadata)\n\
+             if [[ $* == *'--manifest-path fuzz/Cargo.toml'* ]]; then\n\
+               if grep -qs 'FUZZ_LOCK_DRIFT' fuzz/Cargo.lock 2>/dev/null; then\n\
+                 echo 'error: fuzz/Cargo.lock is out of date (FUZZ_LOCK_DRIFT)' >&2\n\
+                 exit 101\n\
+               fi\n\
+               exit 0\n\
+             fi\n\
+             if grep -qs 'BROKEN_LOCK' Cargo.lock 2>/dev/null; then\n\
+               echo 'error: Cargo.lock is out of date (BROKEN_LOCK)' >&2\n\
+               exit 101\n\
+             fi\n\
+             exit 0\n\
+             ;;\n\
+           clippy)\n\
+             if grep -Rqs 'CLIPPY_BREAK' crates/ 2>/dev/null; then\n\
+               echo 'error: clippy lint violation (CLIPPY_BREAK)' >&2\n\
+               exit 101\n\
+             fi\n\
+             exit 0\n\
+             ;;\n\
+           *) exit 0 ;;\n\
+         esac\n",
+    );
+
+    // Stand-in `pnpm` and `uv` that fail only when a matching break marker is planted.
+    write_executable(
+        &bin_dir.join("pnpm"),
+        "#!/usr/bin/env bash\n\
+         set -euo pipefail\n\
+         if [[ $* == *oxlint* ]] && grep -Rqs 'EXTERNAL_TOOL_BREAK' docs/ 2>/dev/null; then\n\
+           echo 'oxlint: planted external tool defect (EXTERNAL_TOOL_BREAK)' >&2\n\
+           exit 1\n\
+         fi\n\
+         exit 0\n",
+    );
+    write_executable(&bin_dir.join("uv"), "#!/usr/bin/env bash\nexit 0\n");
+
+    // Copy real owned policy and fuzz-lock scripts into the fixture workspace.
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    for rel in ["ci/repository-files.sh", "ci/fuzz-check.sh"] {
+        let dst = workspace.path().join(rel);
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::fs::copy(repo_root.join(rel), &dst).unwrap();
+        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Minimal boundary shims for unrelated external-tool wrapper scripts.
+    write_executable(
+        &workspace.path().join("ci/tool.sh"),
+        "#!/usr/bin/env bash\nexit 0\n",
+    );
+    for script in [
+        "ci/copies.sh",
+        "ci/tool-versions.sh",
+        "ci/ignored-sources.sh",
+        "ci/clippy-excluded.sh",
+    ] {
+        write_executable(
+            &workspace.path().join(script),
+            "#!/usr/bin/env bash\nexit 0\n",
+        );
+    }
+}
+
+/// Stand-in `xtask` wrapper in `bin_dir` that dispatches real
+/// `xtask expect-invariant` while short-circuiting unrelated workspace-wide
+/// static checks on minimal fixture repos so every lint check class runs
+/// cleanly in milliseconds.
+fn write_xtask_lint_delegate(bin_dir: &Path) -> PathBuf {
+    let delegate = bin_dir.join("xtask-delegate");
+    let real_xtask = env!("CARGO_BIN_EXE_xtask");
+    crate::workspace::write_executable(
+        &delegate,
+        &format!(
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             if [[ ${{1:-}} == expect-invariant ]]; then\n\
+               exec '{real_xtask}' expect-invariant\n\
+             fi\n\
+             exit 0\n"
+        ),
+    );
+    delegate
+}
+
+struct LintBreakCase {
+    class_name: &'static str,
+    profile: &'static str,
+    planted_file: &'static str,
+    planted_bytes: &'static [u8],
+    expected_failed_check: &'static str,
+    expected_log_needle: &'static str,
+    expected_passing_sibling: &'static str,
+    expected_skipped_dependents: &'static [&'static str],
+}
+
+fn assert_lint_results(case: &LintBreakCase, steps_dir: &Path) {
+    let results = std::fs::read_to_string(steps_dir.join("results")).unwrap();
+    assert!(
+        results.contains(&format!("failed\t{}\t", case.expected_failed_check)),
+        "class `{}`: expected `{}` to fail in results:\n{results}",
+        case.class_name,
+        case.expected_failed_check
+    );
+    assert!(
+        results.contains(&format!("passed\t{}\t", case.expected_passing_sibling)),
+        "class `{}`: expected sibling `{}` to still pass in results:\n{results}",
+        case.class_name,
+        case.expected_passing_sibling
+    );
+    let skipped: BTreeMap<&str, &str> = results
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let status = parts.next()?;
+            let name = parts.next()?;
+            let reason = parts.next()?;
+            (status == "skipped").then_some((name, reason))
+        })
+        .collect();
+    let expected_skipped: BTreeSet<&str> =
+        case.expected_skipped_dependents.iter().copied().collect();
+    let actual_skipped: BTreeSet<&str> = skipped.keys().copied().collect();
+    assert_eq!(
+        actual_skipped, expected_skipped,
+        "class `{}`: skipped checks must match only dependents of `{}`:\n{results}",
+        case.class_name, case.expected_failed_check
+    );
+    let expected_reason = format!("{} did not pass", case.expected_failed_check);
+    for (dep, reason) in &skipped {
+        assert_eq!(
+            *reason, expected_reason,
+            "class `{}`: unexpected skip reason for `{dep}`:\n{results}",
+            case.class_name
+        );
+    }
+
+    let log_path = steps_dir.join(format!("{}.log", case.expected_failed_check));
+    let log_text = std::fs::read_to_string(&log_path).unwrap_or_else(|e| {
+        panic!(
+            "class `{}`: missing failure log {}: {e}",
+            case.class_name,
+            log_path.display()
+        )
+    });
+    assert!(
+        log_text.contains(case.expected_log_needle),
+        "class `{}`: expected `{}` in failure log:\n{log_text}",
+        case.class_name,
+        case.expected_log_needle
+    );
+}
+
+fn assert_lint_break_case(case: &LintBreakCase) {
+    let workspace = repository();
+    let (_folder, records) = records_dir();
+    let aux_dir = tempfile::tempdir().unwrap();
+    let bin = aux_dir.path().join("bin");
+    let steps_dir = aux_dir.path().join("steps");
+    prepare_lint_fixture_workspace(&workspace, &bin);
+    let xtask_delegate = write_xtask_lint_delegate(&bin);
+    commit_all(&workspace, "Add lint fixture scripts");
+
+    let first_out = plan_raw(&workspace, &records, "CI=", &["--form", "all"]);
+    assert_eq!(first_out.code, 0, "{}", first_out.stderr);
+    let (_, first_head, first_actions) = parse_plan_actions(&first_out);
+    record_all_planned(&workspace, &records, &first_head, &first_actions, &[]);
+
+    workspace.write(case.planted_file, case.planted_bytes);
+    commit_all(&workspace, &format!("Plant {} break", case.class_name));
+
+    let second_out = plan_raw(&workspace, &records, "CI=", &["--form", "all"]);
+    assert_eq!(second_out.code, 0, "{}", second_out.stderr);
+    let (_, second_head, second_actions) = parse_plan_actions(&second_out);
+    assert_eq!(
+        second_actions.get("lint").map(String::as_str),
+        Some("run"),
+        "class `{}`: gate plan must rerun `lint`",
+        case.class_name
+    );
+
+    let current_path = std::env::var("PATH").unwrap_or_default();
+    let lint_output = std::process::Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args([
+            "lint",
+            "--profile",
+            case.profile,
+            "--jobs",
+            "4",
+            "--steps-dir",
+            &steps_dir.to_string_lossy(),
+            "--xtask-bin",
+            &xtask_delegate.to_string_lossy(),
+        ])
+        .env("PATH", format!("{}:{current_path}", bin.display()))
+        .current_dir(workspace.path())
+        .output()
+        .unwrap();
+
+    let lint_stdout = String::from_utf8_lossy(&lint_output.stdout);
+    let lint_stderr = String::from_utf8_lossy(&lint_output.stderr);
+    assert!(
+        !lint_output.status.success(),
+        "class `{}`: real `xtask lint` must fail on planted break\nstdout:\n{lint_stdout}\nstderr:\n{lint_stderr}",
+        case.class_name
+    );
+
+    assert_lint_results(case, &steps_dir);
+
+    record_all_planned(&workspace, &records, &second_head, &second_actions, &[]);
+    let actual_lint_status = if lint_output.status.success() {
+        "pass"
+    } else {
+        "fail"
+    };
+    record_step(
+        &workspace,
+        &records,
+        &second_head,
+        "lint",
+        actual_lint_status,
+    );
+
+    let verdict = verify(&workspace, &records, &second_head, "all");
+    assert_ne!(
+        verdict.code, 0,
+        "class `{}`: `xtask gate verify` must refuse merge on real lint failure",
+        case.class_name
+    );
+    assert!(
+        verdict.stderr.contains("lint is red on"),
+        "class `{}`: expected `lint is red on` in stderr, got: {}",
+        case.class_name,
+        verdict.stderr
+    );
+}
+
+/// `L1b` (spec #4334, #4336): replaces synthetic `"fail"` injection for `lint`
+/// with real planted-break fixtures covering every lint check class in
+/// `xtask lint`'s declarative table.
+#[test]
+fn every_lint_check_class_turns_red_on_a_real_planted_break() {
+    let cases = [
+        LintBreakCase {
+            class_name: "formatting",
+            profile: "fmt",
+            planted_file: "crates/goodfetch-engine/src/lib.rs",
+            planted_bytes: b"pub fn bad() { /* BAD_FMT_BREAK */ }\n",
+            expected_failed_check: "cargo-fmt",
+            expected_log_needle: "BAD_FMT_BREAK",
+            expected_passing_sibling: "oxfmt",
+            expected_skipped_dependents: &[],
+        },
+        LintBreakCase {
+            class_name: "document-policy",
+            profile: "documents",
+            planted_file: "TRADEMARKS.md",
+            planted_bytes: b"",
+            expected_failed_check: "repository-files",
+            expected_log_needle: "TRADEMARKS.md",
+            expected_passing_sibling: "typos",
+            expected_skipped_dependents: &[],
+        },
+        LintBreakCase {
+            class_name: "drift-manifest",
+            profile: "drift",
+            planted_file: "fuzz/Cargo.lock",
+            planted_bytes: b"FUZZ_LOCK_DRIFT\n",
+            expected_failed_check: "fuzz-lock",
+            expected_log_needle: "FUZZ_LOCK_DRIFT",
+            expected_passing_sibling: "uv-lock",
+            expected_skipped_dependents: &[],
+        },
+        LintBreakCase {
+            class_name: "read-only-static-xtask",
+            profile: "all",
+            planted_file: "crates/goodfetch-engine/src/lib.rs",
+            planted_bytes: b"pub fn boom(v: Option<u32>) -> u32 { v.expect(\"missing prefix\") }\n",
+            expected_failed_check: "xtask-expect-invariant",
+            expected_log_needle: "invariant:",
+            expected_passing_sibling: "cargo-fmt",
+            expected_skipped_dependents: &[],
+        },
+        LintBreakCase {
+            class_name: "external-tool-script",
+            profile: "all",
+            planted_file: "docs/ext-break.md",
+            planted_bytes: b"EXTERNAL_TOOL_BREAK\n",
+            expected_failed_check: "oxlint",
+            expected_log_needle: "EXTERNAL_TOOL_BREAK",
+            expected_passing_sibling: "ruff",
+            expected_skipped_dependents: &[],
+        },
+        LintBreakCase {
+            class_name: "cargo-target-exclusive",
+            profile: "all",
+            planted_file: "crates/goodfetch-engine/src/lib.rs",
+            planted_bytes: b"pub fn warn() { /* CLIPPY_BREAK */ }\n",
+            expected_failed_check: "clippy",
+            expected_log_needle: "CLIPPY_BREAK",
+            expected_passing_sibling: "oxlint",
+            expected_skipped_dependents: &[],
+        },
+        LintBreakCase {
+            class_name: "prerequisite-skip-propagation",
+            profile: "all",
+            planted_file: "Cargo.lock",
+            planted_bytes: b"# BROKEN_LOCK\n",
+            expected_failed_check: "cargo-lock",
+            expected_log_needle: "BROKEN_LOCK",
+            expected_passing_sibling: "oxlint",
+            expected_skipped_dependents: &[
+                "clippy",
+                "clippy-excluded",
+                "xtask-quarantine",
+                "xtask-chromium-surfaces",
+            ],
+        },
+    ];
+
+    for case in &cases {
+        assert_lint_break_case(case);
     }
 }
 
@@ -516,8 +900,15 @@ fn verify_t2_rejects_missing_smoke_journeys_when_only_xtask_pre_merge_is_green()
     // `smoke-journeys` is absent and other members' `pre-merge:<m>` are missing.
     let tree = workspace.git(&["rev-parse", "--verify", &format!("{head}^{{tree}}")]);
     let tree = tree.trim();
-    let record_file = records.join(format!("{head}.tsv"));
+    let active_file = records.join(format!("{head}.active"));
+    let record_file = if let Ok(tag) = std::fs::read_to_string(&active_file) {
+        records.join(format!("{head}--{}.tsv", tag.trim()))
+    } else {
+        records.join(format!("{head}.tsv"))
+    };
     let existing = std::fs::read_to_string(&record_file).unwrap();
+    let _ = std::fs::remove_file(&active_file);
+    let _ = std::fs::remove_file(&record_file);
     let mut raw_lines: Vec<String> = existing
         .lines()
         .filter_map(|line| line.rsplit_once('\t').map(|(body, _)| body.to_owned()))

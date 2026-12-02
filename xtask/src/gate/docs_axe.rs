@@ -80,7 +80,7 @@ pub(crate) const PAGE_PASS_MARKER: &str = "goodfetch-docs-axe-pass";
 /// Workspace files that pin Playwright, Chromium, `axe-core`, and
 /// `@axe-core/playwright` versions, axe tags, or the docs-site accessibility
 /// harness and helper modules.
-const AUDIT_INPUT_FILES: [&str; 9] = [
+const AUDIT_INPUT_FILES: [&str; 11] = [
     "pnpm-workspace.yaml",
     "test-support/typescript/package.json",
     "ci/visual/image.toml",
@@ -88,6 +88,8 @@ const AUDIT_INPUT_FILES: [&str; 9] = [
     "test-support/typescript/src/accessibility.ts",
     "test-support/typescript/src/playwright.ts",
     "website/tests/pages.spec.ts",
+    "website/tests/pages-axe.spec.ts",
+    "website/tests/sitemap-sweep.ts",
     "website/tests/site.ts",
     "playwright.config.ts",
 ];
@@ -585,9 +587,15 @@ pub(crate) fn has_quarantined_docs_axe(root: &Path) -> Result<bool> {
         }
         let id = entry.test.to_string().replace('\\', "/");
         let file = id.split_once(" › ").map_or(id.as_str(), |(file, _)| file);
-        (file == "website/tests/pages.spec.ts"
-            || file == "pages.spec.ts"
-            || file.ends_with("/pages.spec.ts"))
+        let is_axe_spec = matches!(
+            file,
+            "website/tests/pages-axe.spec.ts"
+                | "pages-axe.spec.ts"
+                | "website/tests/pages.spec.ts"
+                | "pages.spec.ts"
+        ) || file.ends_with("/pages-axe.spec.ts")
+            || file.ends_with("/pages.spec.ts");
+        is_axe_spec
             && (id.contains("passes axe")
                 || id.contains("in the light theme")
                 || id.contains("in the dark theme")
@@ -602,7 +610,13 @@ fn expected_shard_suffix(theme: &str, shard: usize) -> String {
 fn match_axe_shard_with_theme(test_id: &str) -> Option<(&'static str, &str)> {
     let (file, rest) = test_id.split_once(" › ")?;
     let normalized = file.replace('\\', "/");
-    if normalized != "website/tests/pages.spec.ts" && normalized != "pages.spec.ts" {
+    if !matches!(
+        normalized.as_str(),
+        "website/tests/pages-axe.spec.ts"
+            | "pages-axe.spec.ts"
+            | "website/tests/pages.spec.ts"
+            | "pages.spec.ts"
+    ) {
         return None;
     }
     let suffix = format!("/{AXE_SHARDS})");

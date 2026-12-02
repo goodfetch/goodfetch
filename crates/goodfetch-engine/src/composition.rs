@@ -553,6 +553,12 @@ impl Enclose {
 pub struct ReadParams<'read>(Option<&'read dyn Any>);
 
 impl<'read> ReadParams<'read> {
+    /// Whether the call's params parsed into its handler's type.
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        self.0.is_some()
+    }
+
     /// The params as `P`: `None` when they did not read into the handler's
     /// type or its type is not `P`.
     #[must_use]

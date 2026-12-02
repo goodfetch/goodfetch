@@ -91,7 +91,8 @@ fn image(engine: &str) -> String {
 /// test's folder.
 fn vendor(env: &TestEnv) -> PathBuf {
     let vendor = env.folder().join("vendor");
-    let output = Command::new("cargo")
+    let target_dir = env.folder().join("cargo-vendor-target");
+    let output = goodfetch_test_support::child_cargo::command_with_target_dir("cargo", &target_dir)
         .arg("vendor")
         .arg("--manifest-path")
         .arg(workspace().join("Cargo.toml"))

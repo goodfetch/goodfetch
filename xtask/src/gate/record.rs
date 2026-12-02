@@ -48,6 +48,9 @@ pub(crate) struct Arguments {
     /// accessibility shards passed when recording `docs-site-axe`.
     #[arg(long)]
     junit: Vec<PathBuf>,
+    /// Immutable per-invocation evidence directories containing `manifest.json` (`E1`).
+    #[arg(long = "evidence-dir")]
+    evidence_dirs: Vec<PathBuf>,
     /// The stress run's selection, its `<count>\t<runner>\t<test ID>`
     /// lines: a crate passed in full when each of its selected nextest
     /// tests passed its count of times in the `--junit` files.
@@ -100,6 +103,10 @@ pub(crate) struct Arguments {
     /// shards and every `next` page must be proven in both themes.
     #[arg(long)]
     pages_file: Option<PathBuf>,
+    /// Explicit 16-char lowercase hex host tag selecting the `(head, host_tag)`
+    /// ledger slot instead of relying on `<head>.active` (`E3`).
+    #[arg(long)]
+    host_tag: Option<String>,
 }
 
 pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()> {
@@ -113,6 +120,7 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
         step,
         status,
         junit,
+        evidence_dirs,
         selection,
         red_commands,
         started,
@@ -126,19 +134,21 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
         observe_t2,
         waived,
         pages_file,
+        host_tag,
     } = arguments;
     let key = super::resolve_key(environment, key.as_deref(), true)?;
     let Some(step) = Step::from_name(&step) else {
         bail!("no gate step is named {step}");
     };
-    let resolved_junit: Vec<PathBuf> = junit.iter().map(|path| environment.path(path)).collect();
+    let (resolved_junit, has_non_rust_junit_failure, unhalted_non_test_failure) =
+        collect_evidence_junit(environment, &junit, &evidence_dirs, step, status, halted)?;
     let resolved_docs_build = docs_build_dir.map_or_else(
         || root.join(docs_axe::DEFAULT_BUILD_DIR),
         |path| environment.path(&path),
     );
     let resolved_pages_file = pages_file.map(|path| environment.path(&path));
     // The step's crates are read only for a result they can change.
-    let evidence = if status == Status::Fail
+    let evidence = if matches!(status, Status::Fail | Status::Waived)
         && step.per_member()
         && (!resolved_junit.is_empty() || selection.is_some())
     {
@@ -167,6 +177,7 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
             crates,
             unjudged,
             halted,
+            allow_empty_nextest_failures: status == Status::Waived && has_non_rust_junit_failure,
         })
     } else {
         None
@@ -183,10 +194,13 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<()>
         &key,
         &Recorded {
             head,
+            host_tag,
             by,
             now,
             step,
             status,
+            halted,
+            unhalted_non_test_failure,
             evidence,
             docs_axe: DocsAxeEvidence {
                 content_key,
@@ -220,14 +234,118 @@ struct DocsAxeEvidence {
     waived: bool,
 }
 
+/// Resolves nextest JUnit inputs and detects non-Rust JUnit failures or
+/// unhalted non-test failures from `--junit` and `--evidence-dir` arguments.
+fn collect_evidence_junit(
+    environment: &Environment,
+    junit: &[PathBuf],
+    evidence_dirs: &[PathBuf],
+    step: Step,
+    status: Status,
+    halted: bool,
+) -> Result<(Vec<PathBuf>, bool, bool)> {
+    let mut resolved_junit: Vec<PathBuf> =
+        junit.iter().map(|path| environment.path(path)).collect();
+    let mut non_rust_junit: Vec<(String, PathBuf)> = Vec::new();
+    let mut unhalted_non_test_failure = false;
+    for dir in evidence_dirs {
+        let resolved_dir = environment.path(dir);
+        let manifest = crate::junit::manifest::read_manifest(&resolved_dir)?;
+        if !manifest.non_test_failures.is_empty() {
+            if halted {
+                continue;
+            }
+            unhalted_non_test_failure = true;
+            continue;
+        }
+        resolved_junit.extend(crate::junit::manifest::resolved_nextest_junit_paths(
+            &resolved_dir,
+            &manifest,
+        )?);
+        for runner in &manifest.runners {
+            if runner.runner != "nextest" {
+                for rel in &runner.junit_paths {
+                    non_rust_junit.push((runner.runner.clone(), resolved_dir.join(rel)));
+                }
+            }
+        }
+    }
+    if unhalted_non_test_failure {
+        resolved_junit.clear();
+        non_rust_junit.clear();
+    }
+    resolved_junit.sort();
+    resolved_junit.dedup();
+    let has_non_rust_junit_failure = status == Status::Waived
+        && step.per_member()
+        && non_rust_junit.iter().any(|(runner, path)| {
+            std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| crate::junit::test_cases(runner, &text).ok())
+                .is_some_and(|cases| {
+                    cases
+                        .iter()
+                        .any(|case| case.ending == crate::junit::Ending::Failed)
+                })
+        });
+    Ok((
+        resolved_junit,
+        has_non_rust_junit_failure,
+        unhalted_non_test_failure,
+    ))
+}
+
+/// Resolves one member's recorded status under `Pass`, `Fail`, or `Waived`
+/// per-member attribution (`E7`).
+fn member_status(member: &str, judged: &Judged, recorded: &Recorded) -> Status {
+    match recorded.status {
+        Status::Pass => Status::Pass,
+        Status::Fail => {
+            if judged.passed.contains(member) {
+                Status::Pass
+            } else {
+                Status::Fail
+            }
+        }
+        Status::Waived => {
+            if recorded.unhalted_non_test_failure {
+                Status::Fail
+            } else if let Some(ev) = &recorded.evidence {
+                if !judged.accounted {
+                    Status::Fail
+                } else if ev.crates.contains(member) {
+                    if judged.passed.contains(member) {
+                        Status::Pass
+                    } else if judged.failed.contains(member) {
+                        Status::Waived
+                    } else {
+                        Status::Fail
+                    }
+                } else if recorded.halted {
+                    Status::Fail
+                } else {
+                    Status::Waived
+                }
+            } else if recorded.halted {
+                Status::Fail
+            } else {
+                Status::Waived
+            }
+        }
+    }
+}
+
 /// A step's result, for the head its plan was made for.
 struct Recorded {
     head: String,
+    host_tag: Option<String>,
     by: Layer,
     now: u64,
     step: Step,
     status: Status,
-    /// What a failed step run per member's crates are judged by.
+    halted: bool,
+    unhalted_non_test_failure: bool,
+    /// What a failed or waived step run per member's crates are judged by.
     evidence: Option<Evidence>,
     /// Content-keyed recording parameters for `Step::DocsSiteAxe`.
     docs_axe: DocsAxeEvidence,
@@ -247,6 +365,19 @@ fn snapshot_holders(root: &Path, members: &WorkspaceMembers) -> Result<BTreeSet<
         .collect())
 }
 
+fn dirty_worktree_detail(porcelain: &str) -> String {
+    if porcelain.is_empty() {
+        return String::new();
+    }
+    let paths = porcelain
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(" with uncommitted changes ({paths})")
+}
+
 /// Appends a step's result to the record of the run on the planned head,
 /// for the units its plan ran. HEAD must still be that head and the tree
 /// clean, else the result holds for another tree: the plan is dropped, so
@@ -254,14 +385,18 @@ fn snapshot_holders(root: &Path, members: &WorkspaceMembers) -> Result<BTreeSet<
 fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Result<()> {
     let Recorded {
         head,
+        host_tag,
         by,
         now,
         step,
         status,
+        halted,
+        unhalted_non_test_failure,
         evidence,
         docs_axe,
     } = recorded;
-    let plan_file = runs::plan_file(records, head);
+    let id = runs::resolve_key(records, head, host_tag.as_deref())?;
+    let plan_file = runs::plan_file_for(records, &id);
     let Ok(plan) = std::fs::read_to_string(&plan_file) else {
         output::error(&format!(
             "Gate: no plan for {head}, so {} is not recorded",
@@ -270,9 +405,15 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
         return Ok(());
     };
     let checked_out = git::commit(root, "HEAD")?;
-    let dirty = !git::line(root, &["status", "--porcelain"])?.is_empty();
-    if &checked_out != head || dirty {
-        return fail_mismatched_head(&plan_file, head, &checked_out, dirty, *step);
+    let dirty_output = git::line(root, &["status", "--porcelain", "--untracked-files=all"])?;
+    if &checked_out != head || !dirty_output.is_empty() {
+        std::fs::remove_file(&plan_file)
+            .with_context(|| format!("removing {}", plan_file.display()))?;
+        bail!(
+            "the gate planned {head} on a clean tree, but HEAD is {checked_out}{}: {} is not recorded, and nothing more of this run is",
+            dirty_worktree_detail(&dirty_output),
+            step.name()
+        );
     }
     let value = |key: &str| {
         plan_value(&plan, key).with_context(|| format!("reading {}", plan_file.display()))
@@ -288,24 +429,26 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
         Vec::new()
     };
     let judged = match evidence {
-        Some(evidence) if *status == Status::Fail => evidence.judge(*step, &members),
+        Some(evidence) if matches!(*status, Status::Fail | Status::Waived) => {
+            evidence.judge(*step, &members)
+        }
         _ => Judged::default(),
     };
     let earned = if step.counts_passes() {
         let kept = plan_list(value(&format!("{}.earned", step.name()))?);
-        runs::earned_the_plan_kept(records, head, &kept)
+        runs::earned_the_plan_kept_for(records, &id, &kept)
             .with_context(|| format!("{} is not recorded", step.name()))?
     } else {
         BTreeMap::new()
     };
     let tree = git::line(root, &["rev-parse", "--verify", "HEAD^{tree}"])?;
-    let outcome = |member: Option<&str>, green: bool| {
+    let outcome = |member: Option<&str>, unit_status: Status| {
         // A green result that counted earlier passes is as old as they are.
         let counted = member
             .and_then(|member| earned.get(member))
-            .filter(|_| green);
+            .filter(|_| unit_status.is_pass());
         Outcome {
-            green,
+            status: unit_status,
             origin: head.clone(),
             tree: tree.clone(),
             at: counted.map_or(*now, |passes| passes.at),
@@ -315,54 +458,35 @@ fn record_run(root: &Path, records: &Path, key: &Key, recorded: &Recorded) -> Re
         }
     };
     let text: String = if *step == Step::DocsSiteAxe && *status == Status::Pass {
-        record_docs_site_axe(root, records, key, (head, &tree, *now, *by), docs_axe)?
+        record_docs_site_axe(root, records, key, &id, (head, &tree, *now, *by), docs_axe)?
     } else if step.per_member() {
         members
             .iter()
             .map(|member| {
-                let green = *status == Status::Pass || judged.passed.contains(member);
-                runs::line(
-                    head,
+                let unit_status = member_status(member, &judged, recorded);
+                runs::line_keyed(
+                    &id,
                     &unit(*step, Some(member)),
-                    &outcome(Some(member.as_str()), green),
+                    &outcome(Some(member.as_str()), unit_status),
                     key,
                 )
             })
             .collect()
     } else {
-        runs::line(
-            head,
-            &unit(*step, None),
-            &outcome(None, *status == Status::Pass),
-            key,
-        )
+        let unit_status = if *status == Status::Waived && (*unhalted_non_test_failure || *halted) {
+            Status::Fail
+        } else {
+            *status
+        };
+        runs::line_keyed(&id, &unit(*step, None), &outcome(None, unit_status), key)
     };
-    output::append(&runs::file(records, head), &text)?;
+    output::append(&runs::file_for(records, &id), &text)?;
     if step.counts_passes() {
         let started = evidence.as_ref().and_then(|evidence| evidence.started);
         let kept = runs::add_earned(&earned, judged.clean, head, started.unwrap_or(*now));
-        runs::write_earned(records, head, &kept)?;
+        runs::write_earned_for(records, &id, &kept)?;
     }
     Ok(())
-}
-
-fn fail_mismatched_head(
-    plan_file: &Path,
-    head: &str,
-    checked_out: &str,
-    dirty: bool,
-    step: Step,
-) -> Result<()> {
-    std::fs::remove_file(plan_file).with_context(|| format!("removing {}", plan_file.display()))?;
-    bail!(
-        "the gate planned {head} on a clean tree, but HEAD is {checked_out}{}: {} is not recorded, and nothing more of this run is",
-        if dirty {
-            " with uncommitted changes"
-        } else {
-            ""
-        },
-        step.name()
-    )
 }
 
 /// Validates fail-closed guards and renders the signed `docs-site-axe` record
@@ -374,6 +498,7 @@ fn record_docs_site_axe(
     root: &Path,
     records: &Path,
     key: &Key,
+    id: &runs::RecordKey,
     (head, tree, now, by): (&str, &str, u64, Layer),
     docs_axe: &DocsAxeEvidence,
 ) -> Result<String> {
@@ -386,13 +511,14 @@ fn record_docs_site_axe(
         quarantined,
     );
     policy.check_recordable()?;
-    let existing_record = runs::read(records, head, key)?;
+    let existing_record = runs::read_keyed(records, id, key)?;
     if let Some(reused) = &docs_axe.reused {
         return record_reused_docs_site_axe(
             root,
             records,
             key,
-            (head, &existing_record.host, now),
+            id,
+            (&existing_record.host, now),
             docs_axe,
             reused,
         );
@@ -440,7 +566,7 @@ fn record_docs_site_axe(
         docs_axe::append_site_entry(records, &entry, key)?;
     }
     let fresh_outcome = Outcome {
-        green: true,
+        status: Status::Pass,
         origin: head.to_owned(),
         tree: tree.to_owned(),
         at: effective_at,
@@ -448,8 +574,8 @@ fn record_docs_site_axe(
         earned_on: None,
         content_key: Some(sweep.content_key),
     };
-    Ok(runs::line(
-        head,
+    Ok(runs::line_keyed(
+        id,
         &unit(Step::DocsSiteAxe, None),
         &fresh_outcome,
         key,
@@ -460,7 +586,8 @@ fn record_reused_docs_site_axe(
     root: &Path,
     records: &Path,
     key: &Key,
-    (head, host, now): (&str, &str, u64),
+    id: &runs::RecordKey,
+    (host, now): (&str, u64),
     docs_axe: &DocsAxeEvidence,
     reused: &ReusedDocsAxe,
 ) -> Result<String> {
@@ -511,7 +638,7 @@ fn record_reused_docs_site_axe(
         reused.at
     };
     let reused_outcome = Outcome {
-        green: true,
+        status: Status::Pass,
         origin: reused.origin.clone(),
         tree: reused.tree.clone(),
         at: recorded_at,
@@ -519,8 +646,8 @@ fn record_reused_docs_site_axe(
         earned_on: None,
         content_key: Some(content_key.to_owned()),
     };
-    Ok(runs::line(
-        head,
+    Ok(runs::line_keyed(
+        id,
         &unit(Step::DocsSiteAxe, None),
         &reused_outcome,
         key,

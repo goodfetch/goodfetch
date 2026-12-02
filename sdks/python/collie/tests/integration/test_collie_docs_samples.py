@@ -9,6 +9,8 @@ import pytest
 from goodfetch_test_support.docs_samples import (
     DOCS_ORIGIN_PLACEHOLDER,
     DocsSample,
+    active_docs_samples_run_id,
+    docs_samples_counts_dir,
     filter_samples,
     lint_python_samples,
     proving_ground_docs_origin,
@@ -68,10 +70,11 @@ def executed_samples() -> Iterator[set[str]]:
     yield executed
     if SAMPLES_FILTER is None and MANIFEST_PATH.exists():
         write_runner_count(
-            MANIFEST_DIR / "counts" / "pytest-collie.json",
+            docs_samples_counts_dir(REPO_ROOT) / "pytest-collie.json",
             runner="pytest",
             product="collie",
             count=len(executed),
+            run_id=active_docs_samples_run_id(),
         )
 
 

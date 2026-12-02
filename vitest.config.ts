@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { CaseLogReporter, clientCaseTags, readClientCases } from "@goodfetch/test-support/case-log";
 import { readFeatureIds } from "@goodfetch/test-support/features";
 import { browserCommands } from "@goodfetch/test-support/vitest-browser/commands";
+import { resolveVitestWorkers } from "@goodfetch/test-support/runner-grants";
 import { VITEST_VISUAL_TESTS, visualConfig } from "@goodfetch/test-support/visual-config";
 import { playwright } from "@vitest/browser-playwright";
 import {
@@ -125,9 +126,10 @@ const config: ViteUserConfig = defineConfig({
             exclude: [...outside, "**/generated/**"],
           },
         }),
-    // Bound per-run worker fan-out on shared multi-slot hosts (defaults to
-    // availableParallelism() - 1 = 31 Node workers on a 32-thread host).
-    maxWorkers: process.env["CI"] ? 8 : 4,
+    // Honor explicit budget-derived worker grants inside a gate
+    // (`GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS`, #4329) while keeping
+    // bounded local defaults outside a gate.
+    maxWorkers: resolveVitestWorkers(process.env),
     // Every project extends this, so none collects a file outside the
     // sources, such as another checkout's tests under `.claude/worktrees/`.
     exclude: outside,

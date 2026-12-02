@@ -124,6 +124,9 @@ pub(crate) fn finding(kind: &str, subject: &str) -> Finding {
 #[cfg(unix)]
 pub(crate) fn write_executable(path: &Path, contents: &str) {
     use std::os::unix::fs::PermissionsExt as _;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
     std::fs::write(path, contents).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }

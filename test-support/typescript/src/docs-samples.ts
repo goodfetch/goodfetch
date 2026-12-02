@@ -76,6 +76,26 @@ export interface RunnerCountReport {
   readonly product: DocsSampleProduct;
   readonly count: number;
   readonly check?: DocsSampleCheck | undefined;
+  readonly run_id?: string | undefined;
+}
+
+/**
+ * Returns the external per-run counts directory for docs-samples runner
+ * reports (`GOODFETCH_DOCS_SAMPLES_COUNTS_DIR` when set, otherwise
+ * `<repoRoot>/target/docs-samples-counts`).
+ */
+export function docsSamplesCountsDir(repoRoot: string): string {
+  const override = process.env["GOODFETCH_DOCS_SAMPLES_COUNTS_DIR"];
+  if (override !== undefined && override.length > 0) {
+    return override;
+  }
+  return join(repoRoot, "target/docs-samples-counts");
+}
+
+/** Returns the active docs-samples run ID when set via `GOODFETCH_DOCS_SAMPLES_RUN_ID`. */
+export function activeDocsSamplesRunId(): string | undefined {
+  const value = process.env["GOODFETCH_DOCS_SAMPLES_RUN_ID"];
+  return value !== undefined && value.length > 0 ? value : undefined;
 }
 
 export interface DocsSamplesSuiteOptions {
@@ -190,7 +210,7 @@ function buildChildEnv(
  * `target/` is a symlink outside the repository root.
  */
 function prepareRunDirectory(repoRoot: string): string {
-  const runRoot = join(repoRoot, "target/docs-samples/run");
+  const runRoot = join(repoRoot, "target/docs-samples-run");
   mkdirSync(runRoot, { recursive: true });
   const runDir = mkdtempSync(join(runRoot, "sample-"));
   writeFileSync(join(runDir, "package.json"), '{\n  "type": "module"\n}\n');
@@ -335,10 +355,12 @@ export function defineDocsSamplesSuite(options: DocsSamplesSuiteOptions): void {
 
     afterAll(() => {
       if (filterSet === null && existsSync(manifestPath)) {
-        writeRunnerCount(join(manifestDir, `counts/vitest-${product}.json`), {
+        const runId = activeDocsSamplesRunId();
+        writeRunnerCount(join(docsSamplesCountsDir(repoRoot), `vitest-${product}.json`), {
           runner: "vitest",
           product,
           count: executed,
+          ...(runId === undefined ? {} : { run_id: runId }),
         });
       }
     });

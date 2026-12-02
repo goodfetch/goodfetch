@@ -8,21 +8,28 @@ use std::path::Path;
 
 use rstest::rstest;
 
+use super::budget::detect_host_capacity_with_paths;
 use super::circuit_breaker::{
     self, BreakerDecision, BreakerInput, InfraFault, MAX_FAILING_PACKAGES, MAX_NEW_FAILING_TESTS,
     TripReason,
 };
 use super::host::{
-    BudgetOverrides, CONCURRENCY_VARIABLES, DEFAULT_GATE_CORES, DEFAULT_MIN_FREE_GB, HostCapacity,
-    HostOs, IsolationMode, check_quiet_share_lock, compute_budget, step_variables, worktree,
+    BudgetOverrides, BudgetProfile, CONCURRENCY_VARIABLES, CoTenantDemand, DEFAULT_CEILING_PCT,
+    DEFAULT_FLOOR_PCT, DEFAULT_MIN_FREE_GB, DEFAULT_RESERVE_PCT, ElasticPolicy, FingerprintInput,
+    HostCapacity, HostOs, IsolationMode, LAUNCHER_INTERNAL_PREFIX, RESERVED_RUNTIME_PREFIX,
+    RUNNER_GRANT_PREFIX, check_quiet_share_lock, compute_budget, compute_budget_for_profile,
+    detect_host_capacity, diff_inputs, fingerprint_from_inputs, host_fingerprint,
+    host_fingerprint_details, mirror_slot_job_budget, restore_slot_job_budget, step_variables,
+    worktree,
 };
 use super::plan::{
     Action, Earlier, EarnedPasses, GateRun, Head, Layer, LintReads, MAX_AGE, Outcome, Pin, Planned,
-    Touched, UNOWNED, gate_input, hosted_fingerprint, narrowed, plan, unit,
+    Status, Touched, UNOWNED, gate_input, hosted_fingerprint, narrowed, plan, unit,
 };
 use super::steps::{self, Form, Kind, Owner, Step, entries};
 use super::{plan_value, render, runs};
 use crate::affected::{Job, RepoPath};
+use crate::justfile::Justfile;
 
 const BASE: &str = "base";
 const EARLIER: &str = "earlier";
@@ -46,7 +53,7 @@ fn members() -> BTreeSet<String> {
 
 fn green(origin: &str) -> Outcome {
     Outcome {
-        green: true,
+        status: Status::Pass,
         origin: origin.to_owned(),
         tree: format!("{origin}-tree"),
         at: NOW - 60,
@@ -213,7 +220,7 @@ const ALWAYS: [&str; 14] = [
 
 #[test]
 fn a_variable_only_the_launcher_reads_is_not_one_of_the_steps() {
-    let launched = "CARGO_INCREMENTAL=0\nGOODFETCH_GATE_CGROUP=auto\nGOODFETCH_GATE_CORES=12\nGOODFETCH_GATE_CPUS=0-11\nGOODFETCH_GATE_FAIL_FAST=1\nGOODFETCH_GATE_FULL=1\nGOODFETCH_GATE_IN_CGROUP=1\nGOODFETCH_GATE_KEY=/keys/gate.key\nGOODFETCH_GATE_MEMORY_HIGH_GB=45\nGOODFETCH_GATE_MIN_FREE_GB=65\nGOODFETCH_GATE_RECORDS=/records\nGOODFETCH_GATE_LAYER=backstop\nGOODFETCH_GATE_T2_CHUNK_SIZE=1\nGOODFETCH_GATE_TIMING_FILE=/tmp/timings.tsv\nGOODFETCH_LAZYFS=/lazyfs\nGOODFETCH_PERF_PULL_REQUEST=/merge-gate/target/perf-pull-request.json\nGOODFETCH_PYTEST_WORKERS=4\nGOODFETCH_QUICK_BASE=origin/spec\nGOODFETCH_QUIET_SHARE_LOCK=/locks/bench.lock\nGOODFETCH_QUIET_SHARE_LOCK_HELD=1\nGOODFETCH_RESULTS_DIR=/vol/results\nGOODFETCH_STEPS_DIR=/steps\nGOODFETCH_STEP=lint\nGOODFETCH_T3_CORES=16\nGOODFETCH_T3_MEMORY_HIGH_GB=64\nGOODFETCH_T3_MODE=disjoint-cores\nGOODFETCH_T3_STATE=/vol/t3-state.json";
+    let launched = "CARGO_INCREMENTAL=0\nGOODFETCH_EVIDENCE_CHUNK=chunk-1\nGOODFETCH_EVIDENCE_DIR=target/gate-evidence/001-t2\nGOODFETCH_EVIDENCE_STEP=t2-suite\nGOODFETCH_GATE_CGROUP=auto\nGOODFETCH_GATE_CGROUP_DIR=/sys/fs/cgroup/gate\nGOODFETCH_GATE_CORES=12\nGOODFETCH_GATE_CPUS=0-11\nGOODFETCH_GATE_FAIL_FAST=1\nGOODFETCH_GATE_FULL=1\nGOODFETCH_GATE_IN_CGROUP=1\nGOODFETCH_GATE_KEY=/keys/gate.key\nGOODFETCH_GATE_MEMORY_HIGH_GB=45\nGOODFETCH_GATE_MIN_FREE_GB=65\nGOODFETCH_GATE_RECORDS=/records\nGOODFETCH_GATE_LAYER=backstop\nGOODFETCH_GATE_T2_CHUNK_SIZE=1\nGOODFETCH_GATE_TIMINGS=/tmp/goodfetch-gate-timings.jsonl\nGOODFETCH_GATE_TIMING_FILE=/tmp/timings.tsv\nGOODFETCH_LAZYFS=/lazyfs\nGOODFETCH_PERF_PULL_REQUEST=/merge-gate/target/perf-pull-request.json\nGOODFETCH_PYTEST_WORKERS=4\nGOODFETCH_QUICK_BASE=origin/spec\nGOODFETCH_QUIET_SHARE_LOCK=/locks/bench.lock\nGOODFETCH_QUIET_SHARE_LOCK_HELD=1\nGOODFETCH_RESULTS_DIR=/vol/results\nGOODFETCH_STEPS_DIR=/steps\nGOODFETCH_STEP=lint\nGOODFETCH_T3_CORES=16\nGOODFETCH_T3_MEMORY_HIGH_GB=64\nGOODFETCH_T3_MODE=disjoint-cores\nGOODFETCH_T3_STATE=/vol/t3-state.json";
 
     assert_eq!(
         step_variables(launched, Path::new("/merge-gate")),
@@ -229,6 +236,89 @@ fn pytest_workers_override_does_not_alter_host_fingerprint_inputs() {
     assert_eq!(
         step_variables(without, Path::new("/worktree")),
         step_variables(with_override, Path::new("/worktree")),
+    );
+}
+
+#[test]
+fn host_fingerprint_is_reproduced_from_digest_table_without_leaking_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let sentinel = "SENTINEL_RAW_ENV_VALUE_DO_NOT_PERSIST";
+    let base_env = format!(
+        "CARGO_INCREMENTAL=0\nMY_SENTINEL_VAR={sentinel}\nGOODFETCH_GATE_CORES=12\nGOODFETCH_STEP=lint\nNEXTEST_TEST_THREADS=12"
+    );
+    let excluded_changed = format!(
+        "CARGO_INCREMENTAL=0\nMY_SENTINEL_VAR={sentinel}\nGOODFETCH_GATE_CORES=8\nGOODFETCH_STEP=perf\nNEXTEST_TEST_THREADS=4"
+    );
+    let cargo = std::ffi::OsStr::new("cargo");
+    let first = host_fingerprint_details(dir.path(), cargo, &step_variables(&base_env, dir.path()));
+    let second = host_fingerprint_details(
+        dir.path(),
+        cargo,
+        &step_variables(&excluded_changed, dir.path()),
+    );
+
+    assert_eq!(
+        fingerprint_from_inputs(&first.inputs),
+        first.fingerprint,
+        "host fingerprint must be deterministically reproduced from its digest table"
+    );
+    assert_eq!(first.inputs, second.inputs);
+    assert_eq!(first.fingerprint, second.fingerprint);
+    assert!(
+        first
+            .inputs
+            .iter()
+            .any(|entry| entry.name == "env:MY_SENTINEL_VAR"),
+        "expected env:MY_SENTINEL_VAR in {:?}",
+        first.inputs
+    );
+    for entry in &first.inputs {
+        assert!(
+            !entry.name.contains(sentinel) && !entry.digest.contains(sentinel),
+            "raw env value must never appear in digest table: {entry:?}"
+        );
+        assert_eq!(entry.digest.len(), 64, "expected sha256 hex: {entry:?}");
+    }
+}
+
+#[test]
+fn diff_inputs_names_exact_changed_added_and_removed_keys() {
+    let before = vec![
+        FingerprintInput {
+            name: "probe:rustc".to_owned(),
+            digest: "a".repeat(64),
+        },
+        FingerprintInput {
+            name: "env:CI".to_owned(),
+            digest: "b".repeat(64),
+        },
+        FingerprintInput {
+            name: "env:REMOVED".to_owned(),
+            digest: "c".repeat(64),
+        },
+    ];
+    let after = vec![
+        FingerprintInput {
+            name: "probe:rustc".to_owned(),
+            digest: "a".repeat(64),
+        },
+        FingerprintInput {
+            name: "env:CI".to_owned(),
+            digest: "d".repeat(64),
+        },
+        FingerprintInput {
+            name: "env:ADDED".to_owned(),
+            digest: "e".repeat(64),
+        },
+    ];
+
+    assert_eq!(
+        diff_inputs(&before, &after),
+        vec![
+            "env:ADDED".to_owned(),
+            "env:CI".to_owned(),
+            "env:REMOVED".to_owned(),
+        ]
     );
 }
 
@@ -317,58 +407,63 @@ fn concurrency_variables_are_left_out_of_fingerprint_and_exported_by_gate_host()
 
 #[test]
 fn dynamic_budget_reserves_12_cores_on_linux_ccx53_and_falls_back_on_macos_and_windows() {
-    assert_eq!(DEFAULT_GATE_CORES, 12);
+    assert_eq!(DEFAULT_RESERVE_PCT, 12);
+    assert_eq!(DEFAULT_FLOOR_PCT, 38);
+    assert_eq!(DEFAULT_CEILING_PCT, 88);
     assert_eq!(DEFAULT_MIN_FREE_GB, 65);
 
-    let linux_ccx53 = compute_budget(
-        HostCapacity {
-            os: HostOs::Linux,
-            total_cpus: 32,
-            total_memory_gib: 122,
-            systemd_user_cgroup_v2: true,
+    // Under co-tenant load, 32-core CCX53 resolves to 12 cores (38% floor).
+    let linux_ccx53_shared = compute_budget(
+        &HostCapacity::simple(HostOs::Linux, 32, 122, true),
+        BudgetOverrides {
+            co_tenant: CoTenantDemand {
+                active_slots: 5,
+                explicit_cores: None,
+            },
+            ..Default::default()
         },
-        BudgetOverrides::default(),
     );
-    assert_eq!(linux_ccx53.allocated_cpus, 12);
-    assert_eq!(linux_ccx53.allowed_cpus_spec, "0-11");
-    assert_eq!(linux_ccx53.memory_high_gib, 45);
-    assert_eq!(linux_ccx53.nextest_test_threads, 12);
-    assert_eq!(linux_ccx53.cargo_build_jobs, 12);
+    assert_eq!(linux_ccx53_shared.allocated_cpus, 12);
+    assert_eq!(linux_ccx53_shared.allowed_cpus_spec, "0-11");
+    assert_eq!(linux_ccx53_shared.memory_high_gib, 46);
+    assert_eq!(linux_ccx53_shared.nextest_test_threads, 12);
+    assert_eq!(linux_ccx53_shared.cargo_build_jobs, 12);
+    assert_eq!(linux_ccx53_shared.slot_job_budget, 16);
     assert_eq!(
-        linux_ccx53.isolation,
+        linux_ccx53_shared.isolation,
         IsolationMode::LinuxCgroupV2 {
             allowed_cpus: "0-11".to_owned(),
-            memory_high_gib: 45,
+            memory_high_gib: 46,
         }
     );
 
-    let ram_bounded = compute_budget(
-        HostCapacity {
-            os: HostOs::Linux,
-            total_cpus: 16,
-            total_memory_gib: 16,
-            systemd_user_cgroup_v2: true,
-        },
+    // Idle 32-core CCX53 expands automatically to 28 cores (88% ceiling).
+    let linux_ccx53_idle = compute_budget(
+        &HostCapacity::simple(HostOs::Linux, 32, 122, true),
         BudgetOverrides::default(),
     );
-    assert_eq!(ram_bounded.allocated_cpus, 12);
-    assert_eq!(ram_bounded.memory_high_gib, 12);
-    assert_eq!(ram_bounded.nextest_test_threads, 6);
-    assert_eq!(ram_bounded.cargo_build_jobs, 6);
+    assert_eq!(linux_ccx53_idle.allocated_cpus, 28);
+    assert_eq!(linux_ccx53_idle.allowed_cpus_spec, "0-27");
+    assert_eq!(linux_ccx53_idle.memory_high_gib, 107);
+    assert_eq!(linux_ccx53_idle.slot_job_budget, 1);
+
+    let ram_bounded = compute_budget(
+        &HostCapacity::simple(HostOs::Linux, 16, 16, true),
+        BudgetOverrides::default(),
+    );
+    assert_eq!(ram_bounded.allocated_cpus, 14);
+    assert_eq!(ram_bounded.memory_high_gib, 14);
+    assert_eq!(ram_bounded.nextest_test_threads, 7);
+    assert_eq!(ram_bounded.cargo_build_jobs, 7);
 
     for os in [HostOs::MacOs, HostOs::Windows] {
         let fallback = compute_budget(
-            HostCapacity {
-                os,
-                total_cpus: 16,
-                total_memory_gib: 32,
-                systemd_user_cgroup_v2: false,
-            },
+            &HostCapacity::simple(os, 16, 32, false),
             BudgetOverrides::default(),
         );
-        assert_eq!(fallback.allocated_cpus, 12);
-        assert_eq!(fallback.nextest_test_threads, 12);
-        assert_eq!(fallback.cargo_build_jobs, 12);
+        assert_eq!(fallback.allocated_cpus, 14);
+        assert_eq!(fallback.nextest_test_threads, 14);
+        assert_eq!(fallback.cargo_build_jobs, 14);
         assert!(
             matches!(
                 fallback.isolation,
@@ -418,7 +513,7 @@ fn no_plan_runs_the_quick_suite_whose_tests_the_pre_merge_suite_holds() {
     let mut red_quick = full_green_run();
     for member in members() {
         let outcome = Outcome {
-            green: false,
+            status: Status::Fail,
             ..green(EARLIER)
         };
         red_quick
@@ -635,137 +730,630 @@ fn a_path_outside_the_gate_inputs_is_none(#[case] path: &str) {
     assert_eq!(gate_input(&[RepoPath::new(path)]), None);
 }
 
-/// A `justfile`'s recipes: each name, with what it depends on and its lines
-/// without its comments.
-fn recipes(justfile: &str) -> BTreeMap<&str, String> {
-    let mut recipes: BTreeMap<&str, String> = BTreeMap::new();
-    let mut current = None;
-    for line in justfile.lines() {
-        if line.trim_start().starts_with('#') || line.starts_with('[') || line.is_empty() {
-            continue;
-        }
-        if line.starts_with(char::is_whitespace) {
-            if let Some(name) = current {
-                let lines = recipes.entry(name).or_default();
-                lines.push_str(line);
-                lines.push('\n');
-            }
-            continue;
-        }
-        current = None;
-        if line.contains(":=") {
-            continue;
-        }
-        if let Some((head, dependencies)) = line.rsplit_once(':') {
-            let name = head.split_whitespace().next().unwrap_or(head);
-            let name = name.trim_start_matches('@');
-            current = Some(name);
-            let mut calls = String::new();
-            for dependency in dependencies.split_whitespace() {
-                calls.push_str("just ");
-                calls.push_str(dependency);
-                calls.push('\n');
-            }
-            recipes.insert(name, calls);
+/// Shared pre-merge bootstrap recipes whose inputs reach every gate step
+/// regardless of form (`All`, `T2`, `Quick`, `Preflight`).
+const BOOTSTRAP_RECIPES: [&str; 4] = ["pre-merge", "_gate-plan", "_gate-record", "_os-services"];
+
+/// Every gate form Guard v2 validates against the narrowing map.
+const GUARD_FORMS: [Form; 4] = [Form::All, Form::T2, Form::Quick, Form::Preflight];
+
+/// Splits a shell line into command segments and strips pure diagnostic
+/// (`echo`/`printf`/`skip`) output while preserving any `$(...)` command
+/// substitutions inside them.
+fn executable_shell_code(line: &str) -> String {
+    let mut kept = Vec::new();
+    for segment in split_shell_segments(line) {
+        let trimmed = segment.trim();
+        let first = trimmed.split_whitespace().next().unwrap_or("");
+        if matches!(first, "echo" | "printf" | "skip") {
+            kept.extend(command_substitutions(trimmed));
+        } else if !trimmed.is_empty() {
+            kept.push(trimmed.to_owned());
         }
     }
-    recipes
+    kept.join("\n")
 }
 
-/// The `ci/` paths `text` names.
-fn ci_paths(text: &str) -> BTreeSet<String> {
-    text.match_indices("ci/")
+/// Splits `line` on unquoted `&&`, `||`, and `;` command separators.
+fn split_shell_segments(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut index = 0;
+    let mut quote: Option<u8> = None;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match quote {
+            Some(q) => {
+                if byte == b'\\' && q == b'"' && index + 1 < bytes.len() {
+                    index += 2;
+                    continue;
+                }
+                if byte == q {
+                    quote = None;
+                }
+                index += 1;
+            }
+            None => match byte {
+                b'\'' | b'"' => {
+                    quote = Some(byte);
+                    index += 1;
+                }
+                b'\\' if index + 1 < bytes.len() => {
+                    index += 2;
+                }
+                b';' => {
+                    segments.push(&line[start..index]);
+                    index += 1;
+                    start = index;
+                }
+                b'&' if bytes.get(index + 1) == Some(&b'&') => {
+                    segments.push(&line[start..index]);
+                    index += 2;
+                    start = index;
+                }
+                b'|' if bytes.get(index + 1) == Some(&b'|') => {
+                    segments.push(&line[start..index]);
+                    index += 2;
+                    start = index;
+                }
+                _ => index += 1,
+            },
+        }
+    }
+    segments.push(&line[start..]);
+    segments
+}
+
+/// Extracts top-level `$(...)` command substitution bodies from `text`.
+fn command_substitutions(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    let mut index = 0;
+    while index + 1 < bytes.len() {
+        if bytes[index] == b'$' && bytes[index + 1] == b'(' {
+            let start = index + 2;
+            let mut depth = 1usize;
+            let mut cursor = start;
+            while cursor < bytes.len() && depth > 0 {
+                match bytes[cursor] {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                cursor += 1;
+            }
+            if depth == 0 {
+                found.push(text[start..cursor - 1].to_owned());
+                index = cursor;
+                continue;
+            }
+        }
+        index += 1;
+    }
+    found
+}
+
+fn is_path_char(character: char) -> bool {
+    character.is_alphanumeric() || ['_', '.', '/', '-'].contains(&character)
+}
+
+/// Resolves `rel` against `base_dir` (POSIX `/`-separated) and returns it if it
+/// lands under `ci/`.
+fn resolve_relative_ci_path(base_dir: &str, rel: &str) -> Option<String> {
+    let mut parts: Vec<&str> = base_dir
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    for part in rel.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    let resolved = parts.join("/");
+    resolved.starts_with("ci/").then_some(resolved)
+}
+
+/// The `ci/` paths `text` names directly, plus sibling/relative paths resolved
+/// from `$here/...`, `${here}/...`, `$dir/...`, `${dir}/...`, and
+/// `$(dirname ...)/...` when scanning a script under `script_path`.
+fn ci_paths(text: &str, script_path: Option<&str>) -> BTreeSet<String> {
+    let mut paths: BTreeSet<String> = text
+        .match_indices("ci/")
         .map(|(start, _)| {
             text[start..]
                 .chars()
-                .take_while(|character| {
-                    character.is_alphanumeric() || ['_', '.', '/', '-'].contains(character)
-                })
+                .take_while(|character| is_path_char(*character))
                 .collect::<String>()
+                .trim_end_matches('.')
+                .to_owned()
         })
-        .collect()
-}
+        .filter(|path| path.len() > "ci/".len())
+        .collect();
 
-/// The `ci/` paths running the `recipes` named `from` reads: those named in
-/// their lines, in those of the recipes they call, and in the scripts these
-/// name, comments aside.
-fn ci_paths_run(
-    root: &std::path::Path,
-    recipes: &BTreeMap<&str, String>,
-    from: &[&str],
-) -> BTreeSet<String> {
-    let mut seen = BTreeSet::new();
-    let mut todo: Vec<&str> = from.to_vec();
-    let mut paths = BTreeSet::new();
-    while let Some(name) = todo.pop() {
-        if !seen.insert(name) {
-            continue;
-        }
-        let Some(body) = recipes.get(name) else {
-            continue;
-        };
-        paths.extend(ci_paths(body));
-        let words: Vec<&str> = body.split_whitespace().collect();
-        for pair in words.windows(2) {
-            if pair[0].ends_with("}}") || pair[0].contains("just") {
-                todo.push(pair[1]);
+    if let Some(base_dir) = script_path.and_then(|script| script.rsplit_once('/').map(|(d, _)| d)) {
+        const PREFIXES: [&str; 6] = [
+            "$here/",
+            "${here}/",
+            "$dir/",
+            "${dir}/",
+            "$(dirname \"$0\")/",
+            "$(dirname \"${BASH_SOURCE[0]}\")/",
+        ];
+        for prefix in PREFIXES {
+            for (start, _) in text.match_indices(prefix) {
+                let rel: String = text[start + prefix.len()..]
+                    .chars()
+                    .take_while(|character| is_path_char(*character))
+                    .collect();
+                let rel = rel.trim_end_matches('.');
+                if !rel.is_empty()
+                    && let Some(resolved) = resolve_relative_ci_path(base_dir, rel)
+                {
+                    paths.insert(resolved);
+                }
             }
         }
     }
-    let mut unread: Vec<String> = paths.iter().cloned().collect();
-    while let Some(script) = unread.pop() {
-        let Ok(text) = std::fs::read_to_string(root.join(&script)) else {
-            continue;
-        };
-        let code: Vec<&str> = text
-            .lines()
-            .filter(|line| !line.trim_start().starts_with('#'))
-            .collect();
-        for path in ci_paths(&code.join("\n")) {
-            if paths.insert(path.clone()) {
-                unread.push(path);
-            }
-        }
-    }
+
     paths
 }
 
-/// The map says which steps read each path it names, so a step that starts
-/// to run one must say so here: its next change would otherwise reuse that
-/// step's result. Read from the repository's own justfile and scripts.
-#[test]
-fn every_step_a_path_the_map_names_reaches_is_in_the_map() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask sits in the repository");
-    let justfile = std::fs::read_to_string(root.join("justfile")).expect("the repository's");
-    let recipes = recipes(&justfile);
-    let mut wrong = Vec::new();
-    for path in ci_paths_run(
-        root,
-        &recipes,
-        &["pre-merge", "_gate-plan", "_gate-record", "_os-services"],
-    ) {
-        if narrowed(&RepoPath::new(path.as_str())).is_some() {
-            wrong.push(format!("every step reads {path}"));
+/// Recipe namepaths invoked via `just`, `$just`, `$JUST`, or
+/// `{{just_executable()}}` in executable shell code `text`.
+fn just_calls(text: &str, justfile: &Justfile) -> Vec<String> {
+    let mut calls = Vec::new();
+    for line in text.lines() {
+        let tokens: Vec<&str> = line
+            .split(|character: char| {
+                character.is_whitespace() || [';', '|', '&', '\'', '"', '`'].contains(&character)
+            })
+            .map(|token| {
+                let mut trimmed = token;
+                loop {
+                    if let Some(rest) = trimmed.strip_prefix("$(") {
+                        trimmed = rest;
+                    } else if let Some(rest) = trimmed.strip_prefix('(') {
+                        trimmed = rest;
+                    } else {
+                        break;
+                    }
+                }
+                while !trimmed.ends_with("}}")
+                    && let Some(rest) = trimmed.strip_suffix(')')
+                {
+                    trimmed = rest;
+                }
+                trimmed
+            })
+            .filter(|token| !token.is_empty())
+            .collect();
+        for (index, token) in tokens.iter().enumerate() {
+            let is_just = matches!(*token, "just" | "$just" | "${just}" | "$JUST" | "${JUST}")
+                || token.contains("just_executable");
+            if is_just {
+                calls.extend(justfile.recipe_names_in_invocation(&tokens[index + 1..]));
+            }
         }
     }
-    for listed in entries(Form::All) {
+    calls
+}
+
+/// The `ci/` paths reachable from `from` recipes by following:
+/// - recipe-to-recipe dependencies and calls inside recipe bodies,
+/// - script-to-recipe hops (scripts invoking `just <recipe>`),
+/// - script-to-script reads and sourced helpers (including `$here/...`), and
+/// - imported recipes and `mod` submodules resolved by `just --dump --dump-format json`.
+fn ci_paths_run(root: &Path, justfile: &Justfile, from: &[&str]) -> BTreeSet<String> {
+    let mut seen_recipes = BTreeSet::new();
+    let mut seen_scripts = BTreeSet::new();
+    let mut todo_recipes: Vec<String> = from.iter().map(|name| (*name).to_owned()).collect();
+    let mut todo_scripts: Vec<String> = Vec::new();
+    let mut paths = BTreeSet::new();
+
+    while !todo_recipes.is_empty() || !todo_scripts.is_empty() {
+        while let Some(name) = todo_recipes.pop() {
+            let Some(recipe) = justfile.resolve_recipe(&name) else {
+                continue;
+            };
+            if !seen_recipes.insert(recipe.namepath.clone()) {
+                continue;
+            }
+            let module_prefix = recipe.namepath.rsplit_once("::").map(|(prefix, _)| prefix);
+            for dependency in &recipe.dependencies {
+                let qualified = module_prefix
+                    .map(|prefix| format!("{prefix}::{dependency}"))
+                    .filter(|candidate| justfile.resolve_recipe(candidate).is_some())
+                    .unwrap_or_else(|| dependency.clone());
+                todo_recipes.push(qualified);
+            }
+            for line in recipe.code_lines() {
+                let code = executable_shell_code(line);
+                for path in ci_paths(&code, None) {
+                    if paths.insert(path.clone()) {
+                        todo_scripts.push(path);
+                    }
+                }
+                for called in just_calls(&code, justfile) {
+                    todo_recipes.push(called);
+                }
+            }
+        }
+        while let Some(script) = todo_scripts.pop() {
+            let trimmed = script.trim_end_matches('/');
+            if !seen_scripts.insert(trimmed.to_owned()) {
+                continue;
+            }
+            let file = root.join(trimmed);
+            if !file.is_file() {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&file) else {
+                continue;
+            };
+            for line in text.lines() {
+                if line.trim_start().starts_with('#') {
+                    continue;
+                }
+                let code = executable_shell_code(line);
+                for path in ci_paths(&code, Some(trimmed)) {
+                    if paths.insert(path.clone()) {
+                        todo_scripts.push(path);
+                    }
+                }
+                for called in just_calls(&code, justfile) {
+                    todo_recipes.push(called);
+                }
+            }
+        }
+    }
+
+    paths
+}
+
+/// Validates a workspace's `justfile` and `ci/` scripts against the gate
+/// narrowing map for one gate `form` (plus imports and shared bootstrap
+/// recipes).
+fn check_narrowing_map_for_form(root: &Path, justfile: &Justfile, form: Form) -> Vec<String> {
+    let mut wrong = BTreeSet::new();
+
+    for imported in justfile.imported_files() {
+        if gate_input(&[RepoPath::new(imported.as_str())]).is_none() {
+            wrong.insert(format!("unlisted justfile import {imported}"));
+        }
+    }
+
+    for path in ci_paths_run(root, justfile, &BOOTSTRAP_RECIPES) {
+        if narrowed(&RepoPath::new(path.as_str())).is_some() {
+            wrong.insert(format!("every step reads {path}"));
+        }
+    }
+
+    for listed in entries(form) {
         let Some(step) = Step::from_name(listed.name) else {
             continue;
         };
         if ALWAYS.contains(&step.name()) {
             continue;
         }
-        for path in ci_paths_run(root, &recipes, &[listed.just[0]]) {
+        let start_owned = justfile.recipe_names_in_invocation(&listed.just);
+        let starts: Vec<&str> = if start_owned.is_empty() {
+            vec![listed.just[0]]
+        } else {
+            start_owned.iter().map(String::as_str).collect()
+        };
+        for path in ci_paths_run(root, justfile, &starts) {
             if narrowed(&RepoPath::new(path.as_str()))
                 .is_some_and(|entry| !entry.steps.contains(&step))
             {
-                wrong.push(format!("{} reads {path}", step.name()));
+                wrong.insert(format!("{} reads {path}", step.name()));
             }
         }
     }
-    assert_eq!(wrong, Vec::<String>::new());
+
+    wrong.into_iter().collect()
+}
+
+/// Validates a workspace's `justfile` and `ci/` scripts across every gate form
+/// (`All`, `T2`, `Quick`, `Preflight`), shared bootstrap recipes, and imports.
+fn check_narrowing_map(root: &Path, justfile: &Justfile) -> Vec<String> {
+    let mut wrong = BTreeSet::new();
+    for form in GUARD_FORMS {
+        wrong.extend(check_narrowing_map_for_form(root, justfile, form));
+    }
+    wrong.into_iter().collect()
+}
+
+/// The map says which steps read each path it names, so a step that starts
+/// to run one must say so here: its next change would otherwise reuse that
+/// step's result. Read from the repository's own `just --dump --dump-format
+/// json` and scripts across `All`, `T2`, `Quick`, and `Preflight`.
+#[test]
+fn every_step_a_path_the_map_names_reaches_is_in_the_map() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits in the repository");
+    let justfile = Justfile::load(root).expect("load repository justfile");
+    assert_eq!(check_narrowing_map(root, &justfile), Vec::<String>::new());
+}
+
+/// Minimal clean fixture workspace covering the bootstrap recipes and gate
+/// step recipes across `All`, `T2`, `Quick`, and `Preflight`.
+fn guard_v2_fixture() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("ci/windows")).expect("mkdir ci/windows");
+    std::fs::write(
+        dir.path().join("ci/pre-merge.sh"),
+        "#!/usr/bin/env bash\nset -euo pipefail\njust _gate-plan all local\n",
+    )
+    .expect("write ci/pre-merge.sh");
+    std::fs::write(
+        dir.path().join("ci/cross-compile.sh"),
+        "#!/usr/bin/env bash\nset -euo pipefail\nhere=$(cd \"$(dirname \"$0\")\" && pwd)\nsource \"$here/container.sh\"\ncat \"$here/windows/Containerfile\" >/dev/null\n",
+    )
+    .expect("write ci/cross-compile.sh");
+    std::fs::write(dir.path().join("ci/container.sh"), "#!/usr/bin/env bash\n")
+        .expect("write ci/container.sh");
+    std::fs::write(
+        dir.path().join("ci/windows/Containerfile"),
+        "FROM scratch\n",
+    )
+    .expect("write ci/windows/Containerfile");
+    std::fs::write(dir.path().join("ci/msrv.sh"), "#!/usr/bin/env bash\n")
+        .expect("write ci/msrv.sh");
+    std::fs::write(
+        dir.path().join("ci/perf.sh"),
+        "#!/usr/bin/env bash\nset -euo pipefail\n",
+    )
+    .expect("write ci/perf.sh");
+    std::fs::write(
+        dir.path().join("justfile"),
+        "\
+pre-merge *all:
+    ci/pre-merge.sh {{ all }}
+
+_gate-plan form layer:
+    echo plan
+
+_gate-record by head step status *evidence:
+    echo record
+
+_os-services:
+    echo services
+
+cross-compile:
+    ci/cross-compile.sh
+
+_suite suite all=\"\":
+    echo suite {{ suite }} {{ all }}
+
+journeys *args:
+    echo journeys {{ args }}
+
+counts *args:
+    echo counts {{ args }}
+
+counted-rows:
+    ci/perf.sh
+
+perf:
+    ci/perf.sh
+
+stress *args:
+    echo stress {{ args }}
+
+codegen-tests *args:
+    echo codegen-tests {{ args }}
+
+_tlc *args:
+    echo tlc {{ args }}
+
+_kennel *args:
+    echo kennel {{ args }}
+
+linux:
+    echo linux
+
+visual:
+    echo visual
+
+windows:
+    echo windows
+
+msrv:
+    ci/msrv.sh
+
+miri:
+    echo miri
+
+loom:
+    echo loom
+
+simulation:
+    echo simulation
+",
+    )
+    .expect("write justfile");
+    let justfile = Justfile::load(dir.path()).expect("load clean fixture justfile");
+    assert_eq!(
+        check_narrowing_map(dir.path(), &justfile),
+        Vec::<String>::new(),
+        "clean guard fixture must pass before planting a break"
+    );
+    dir
+}
+
+/// Planted break 1: an unmapped recipe-to-recipe call in any gate form (`All`,
+/// `T2`, `Quick`, `Preflight`) is rejected by Guard v2.
+#[rstest]
+#[case::all(
+    Form::All,
+    "perf",
+    "perf:\n    ci/perf.sh",
+    "perf: _planted-msrv\n    ci/perf.sh"
+)]
+#[case::t2(
+    Form::T2,
+    "smoke-journeys",
+    "journeys *args:\n    echo journeys {{ args }}",
+    "journeys *args:\n    {{ just_executable() }} _planted-msrv"
+)]
+#[case::quick(
+    Form::Quick,
+    "counts-fast",
+    "counts *args:\n    echo counts {{ args }}",
+    "counts *args:\n    {{ just_executable() }} _planted-msrv"
+)]
+#[case::preflight(
+    Form::Preflight,
+    "counts",
+    "counted-rows:\n    ci/perf.sh",
+    "counted-rows: _planted-msrv\n    ci/perf.sh"
+)]
+fn guard_v2_rejects_unmapped_recipe_to_recipe_call_in_every_form(
+    #[case] form: Form,
+    #[case] expected_step: &str,
+    #[case] from: &str,
+    #[case] to: &str,
+) {
+    let dir = guard_v2_fixture();
+    let justfile_path = dir.path().join("justfile");
+    let text = std::fs::read_to_string(&justfile_path).expect("read fixture justfile");
+    let updated = format!(
+        "{}\n_planted-msrv:\n    ci/msrv.sh\n",
+        text.replacen(from, to, 1)
+    );
+    std::fs::write(&justfile_path, updated).expect("write mutated justfile");
+
+    let justfile = Justfile::load(dir.path()).expect("load mutated justfile");
+    let form_findings = check_narrowing_map_for_form(dir.path(), &justfile, form);
+    assert!(
+        form_findings.contains(&format!("{expected_step} reads ci/msrv.sh")),
+        "expected {expected_step} -> ci/msrv.sh in {form:?}, got {form_findings:?}"
+    );
+    assert!(
+        check_narrowing_map(dir.path(), &justfile)
+            .contains(&format!("{expected_step} reads ci/msrv.sh"))
+    );
+}
+
+/// Planted break 2: an unmapped script-to-recipe hop from `ci/pre-merge.sh`
+/// into a recipe reading a narrowed path is rejected across every gate form.
+#[test]
+fn guard_v2_rejects_unmapped_script_to_recipe_hop_from_pre_merge() {
+    let dir = guard_v2_fixture();
+    let justfile_path = dir.path().join("justfile");
+    let mut just_text = std::fs::read_to_string(&justfile_path).expect("read fixture justfile");
+    just_text.push_str("\n_planted-bootstrap:\n    ci/msrv.sh\n");
+    std::fs::write(&justfile_path, just_text).expect("write mutated justfile");
+
+    let pre_merge_path = dir.path().join("ci/pre-merge.sh");
+    let mut script = std::fs::read_to_string(&pre_merge_path).expect("read ci/pre-merge.sh");
+    script.push_str("just _planted-bootstrap\n");
+    std::fs::write(&pre_merge_path, script).expect("write mutated ci/pre-merge.sh");
+
+    let justfile = Justfile::load(dir.path()).expect("load mutated justfile");
+    for form in GUARD_FORMS {
+        let findings = check_narrowing_map_for_form(dir.path(), &justfile, form);
+        assert!(
+            findings.contains(&"every step reads ci/msrv.sh".to_owned()),
+            "expected bootstrap hop rejection in {form:?}, got {findings:?}"
+        );
+    }
+}
+
+/// Planted break 3: an unmapped file read from `ci/cross-compile.sh` (via
+/// `$here/...` relative resolution) is rejected across every form that runs
+/// `CrossCompile` (`All`, `T2`, `Quick`).
+#[test]
+fn guard_v2_rejects_unmapped_file_read_from_cross_compile_script() {
+    let dir = guard_v2_fixture();
+    let cross_path = dir.path().join("ci/cross-compile.sh");
+    let mut script = std::fs::read_to_string(&cross_path).expect("read ci/cross-compile.sh");
+    script.push_str("source \"$here/msrv.sh\"\n");
+    std::fs::write(&cross_path, script).expect("write mutated ci/cross-compile.sh");
+
+    let justfile = Justfile::load(dir.path()).expect("load fixture justfile");
+    for form in [Form::All, Form::T2, Form::Quick] {
+        let findings = check_narrowing_map_for_form(dir.path(), &justfile, form);
+        assert!(
+            findings.contains(&"cross-compile reads ci/msrv.sh".to_owned()),
+            "expected cross-compile read rejection in {form:?}, got {findings:?}"
+        );
+    }
+}
+
+/// Planted break 4: an unlisted Justfile import (outside `GATE_INPUTS`, or
+/// narrowed away by `NARROWED`, or declared via `mod`) is rejected across every
+/// gate form, while an un-narrowed `ci/just/*.just` import is allowed unless
+/// its recipes introduce an unmapped edge.
+#[test]
+fn guard_v2_rejects_unlisted_justfile_import() {
+    let dir = guard_v2_fixture();
+    std::fs::create_dir_all(dir.path().join("scripts")).expect("mkdir scripts");
+    std::fs::write(
+        dir.path().join("scripts/unlisted.just"),
+        "_extra:\n    echo extra\n",
+    )
+    .expect("write unlisted.just");
+    let justfile_path = dir.path().join("justfile");
+    let original = std::fs::read_to_string(&justfile_path).expect("read fixture justfile");
+    std::fs::write(
+        &justfile_path,
+        format!("import 'scripts/unlisted.just'\n{original}"),
+    )
+    .expect("write justfile with unlisted import");
+
+    let justfile = Justfile::load(dir.path()).expect("load mutated justfile");
+    for form in GUARD_FORMS {
+        let findings = check_narrowing_map_for_form(dir.path(), &justfile, form);
+        assert!(
+            findings.contains(&"unlisted justfile import scripts/unlisted.just".to_owned()),
+            "expected unlisted import rejection in {form:?}, got {findings:?}"
+        );
+    }
+
+    // A narrowed path imported by justfile is also rejected because changing it
+    // would not invalidate every step.
+    std::fs::create_dir_all(dir.path().join("ci/release")).expect("mkdir ci/release");
+    std::fs::write(
+        dir.path().join("ci/release/narrowed.just"),
+        "_extra:\n    echo extra\n",
+    )
+    .expect("write narrowed.just");
+    std::fs::write(
+        &justfile_path,
+        format!("import 'ci/release/narrowed.just'\n{original}"),
+    )
+    .expect("write justfile with narrowed import");
+    let narrowed_justfile = Justfile::load(dir.path()).expect("load narrowed import justfile");
+    assert!(
+        check_narrowing_map(dir.path(), &narrowed_justfile)
+            .contains(&"unlisted justfile import ci/release/narrowed.just".to_owned())
+    );
+
+    // Positive contrast: an un-narrowed `ci/just/*.just` import is covered by
+    // GATE_INPUTS and passes cleanly when its recipes add no unmapped edges.
+    std::fs::create_dir_all(dir.path().join("ci/just")).expect("mkdir ci/just");
+    std::fs::write(
+        dir.path().join("ci/just/listed.just"),
+        "_listed:\n    echo listed\n",
+    )
+    .expect("write listed.just");
+    std::fs::write(
+        &justfile_path,
+        format!("import 'ci/just/listed.just'\n{original}"),
+    )
+    .expect("write justfile with listed import");
+    let listed_justfile = Justfile::load(dir.path()).expect("load listed import justfile");
+    assert_eq!(
+        check_narrowing_map(dir.path(), &listed_justfile),
+        Vec::<String>::new()
+    );
 }
 
 const SHORT: &str = "goodfetch-engine";
@@ -777,7 +1365,7 @@ fn run_short_of_its_passes() -> GateRun {
     record.units.insert(
         unit(Step::Stress, Some(SHORT)),
         Outcome {
-            green: false,
+            status: Status::Fail,
             ..green(EARLIER)
         },
     );
@@ -990,14 +1578,14 @@ fn a_red_result_is_never_reused() {
     record.units.insert(
         unit(Step::Visual, None),
         Outcome {
-            green: false,
+            status: Status::Fail,
             ..green(EARLIER)
         },
     );
     record.units.insert(
         unit(Step::PreMerge, Some("xtask")),
         Outcome {
-            green: false,
+            status: Status::Fail,
             ..green(EARLIER)
         },
     );
@@ -1105,7 +1693,7 @@ fn a_record_reads_back_as_written_and_its_last_line_for_a_unit_wins() {
     assert_eq!(
         record.units.get("perf"),
         Some(&Outcome {
-            green: false,
+            status: Status::Fail,
             origin: "feed".to_owned(),
             tree: "t2".to_owned(),
             at: 20,
@@ -1136,6 +1724,57 @@ fn a_result_that_names_no_known_layer_is_an_error(#[case] lines: &[&str]) {
     let key = test_key();
     let text = sign_lines("feed", lines, &key);
     assert!(runs::parse("feed", &text, &key).is_err());
+}
+
+#[test]
+fn keyed_record_hmac_binds_to_head_and_host_tag_and_coexists_with_legacy() {
+    let key = test_key();
+    let dir = tempfile::tempdir().unwrap();
+    let head = "abcdef1234567890abcdef1234567890abcdef12";
+    let key_a = runs::RecordKey::for_host(
+        head,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    );
+    let key_b = runs::RecordKey::for_host(
+        head,
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    );
+    let run_a = GateRun {
+        head: head.to_owned(),
+        base: "base".to_owned(),
+        host: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+        units: BTreeMap::from([(
+            "lint".to_owned(),
+            Outcome {
+                status: Status::Fail,
+                origin: head.to_owned(),
+                tree: "tree".to_owned(),
+                at: 100,
+                by: Layer::Merge,
+                earned_on: None,
+            },
+        )]),
+        earned: BTreeMap::new(),
+    };
+    let rendered_a = runs::render_keyed(&key_a, &run_a, &key);
+    assert_eq!(
+        runs::parse_keyed(&key_a, &rendered_a, &key).unwrap().units,
+        run_a.units
+    );
+    // Copying a signed line from (head, fpA) into (head, fpB) must fail HMAC verification.
+    assert!(runs::parse_keyed(&key_b, &rendered_a, &key).is_err());
+
+    // Legacy `<head>.tsv` and keyed `<head>--<tag>.tsv` enumerate cleanly together.
+    std::fs::write(runs::file_for(dir.path(), &key_a), &rendered_a).unwrap();
+    let legacy = runs::RecordKey::legacy(head);
+    std::fs::write(
+        runs::file_for(dir.path(), &legacy),
+        runs::render_keyed(&legacy, &run_a, &key),
+    )
+    .unwrap();
+    let listed = runs::keys(dir.path()).unwrap();
+    // Keyed slots sort ahead of legacy `<head>.tsv` so `earlier::nearest` agrees with `read_for_host_or_legacy`.
+    assert_eq!(listed, vec![key_a, legacy]);
 }
 
 /// The checks a run on the tree of their green result reuses (the codegen
@@ -1247,10 +1886,18 @@ fn lint_reruns_on_the_same_tree_when_what_it_reads_besides_the_tree_no_longer_ho
 #[case::red(
     |record: &mut GateRun| {
         for step in TREE_ONLY {
-            record.units.insert(unit(step, None), Outcome { green: false, ..green(EARLIER) });
+            record.units.insert(unit(step, None), Outcome { status: Status::Fail, ..green(EARLIER) });
         }
     },
     "red on earlier"
+)]
+#[case::waived(
+    |record: &mut GateRun| {
+        for step in TREE_ONLY {
+            record.units.insert(unit(step, None), Outcome { status: Status::Waived, ..green(EARLIER) });
+        }
+    },
+    "waived on earlier"
 )]
 fn a_result_on_the_same_tree_reruns(#[case] change: fn(&mut GateRun), #[case] why: &str) {
     let mut record = full_green_run();
@@ -1521,9 +2168,10 @@ fn the_whole_changes_checks_end_the_full_gate_before_any_step_beside(#[case] for
     assert!(last_check < first_beside, "{last_check:?} {first_beside:?}");
 }
 
-/// Under stage-level fail-fast (spec #4186, #4202), `beside` steps belong to
-/// `t2-integration` and start only after `pre-filter`, `cross-compile`, and
-/// `quick-and-lint` have passed, and before `pre-merge`.
+/// Under stage-level fail-fast (spec #4186, #4202; P8, #4332), `beside` steps
+/// belong to `t2-integration` and start only after `pre-filter` and the merged
+/// keep-going `quick-and-lint` stage (`cross-compile`, `lint`, and siblings)
+/// have passed, and before `pre-merge`.
 #[rstest]
 #[case::all(Form::All)]
 #[case::changed(Form::Changed)]
@@ -1567,9 +2215,42 @@ fn steps_are_strictly_ordered_by_stage() {
     }
     let rendered = steps::render(Form::All);
     assert!(rendered.contains("dco.stage=pre-filter"));
-    assert!(rendered.contains("cross-compile.stage=cross-compile"));
+    assert!(rendered.contains("cross-compile.stage=quick-and-lint"));
     assert!(rendered.contains("lint.stage=quick-and-lint"));
     assert!(rendered.contains("pre-merge.stage=t2-integration"));
+}
+
+#[rstest]
+#[case::quick(Form::Quick)]
+#[case::t2(Form::T2)]
+#[case::batch(Form::Batch)]
+#[case::all(Form::All)]
+#[case::changed(Form::Changed)]
+fn cross_compile_and_lint_siblings_share_keep_going_quick_and_lint_stage(#[case] form: Form) {
+    let list = entries(form);
+    let cross = list
+        .iter()
+        .find(|e| e.name == "cross-compile")
+        .unwrap_or_else(|| panic!("form {form:?} missing cross-compile"));
+    let lint = list
+        .iter()
+        .find(|e| e.name == "lint")
+        .unwrap_or_else(|| panic!("form {form:?} missing lint"));
+
+    assert_eq!(cross.stage, super::steps::Stage::QuickAndLint);
+    assert_eq!(lint.stage, super::steps::Stage::QuickAndLint);
+    assert!(super::steps::Stage::PreFilter < cross.stage);
+    assert!(cross.stage < super::steps::Stage::T2Integration);
+
+    for sibling in ["counts-fast", "journeys-tasks", "codegen-tests", "quick"] {
+        if let Some(entry) = list.iter().find(|e| e.name == sibling) {
+            assert_eq!(
+                entry.stage,
+                super::steps::Stage::QuickAndLint,
+                "{sibling} must share QuickAndLint stage in {form:?}"
+            );
+        }
+    }
 }
 
 fn make_breaker_junit(cases: &[(&str, &str, bool)]) -> String {
@@ -2179,7 +2860,7 @@ fn a_red_hosted_unit(#[case] tree: &str, #[case] red: bool) {
         .units
         .get_mut(&unit(Step::Quick, Some("goodfetch-engine")))
         .unwrap()
-        .green = false;
+        .status = Status::Fail;
 
     let plan = planned_from_hosted(
         (Form::Quick, Layer::Merge),
@@ -2507,7 +3188,7 @@ fn a_red_hosted_pre_merge_unit_makes_the_quick_gate_red() {
         .units
         .get_mut(&unit(Step::PreMerge, Some(HELD)))
         .unwrap()
-        .green = false;
+        .status = Status::Fail;
 
     let plan = planned_for_a_batch((Form::Quick, Layer::Merge), &[hosted]);
 
@@ -2754,6 +3435,20 @@ fn t3_preflight_fails_closed_on_low_disk_and_held_quiet_share_lock() {
         "expected quiet-share refusal with holder metadata: {held_stderr}"
     );
     drop(lock_file);
+}
+
+#[cfg(unix)]
+#[test]
+fn t3_preflight_uses_portable_budget_for_both_modes() {
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let script = repo_root.join("ci/t3-run.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let lock_path = dir.path().join("goodfetch-bench-host.lock");
 
     // Passing dry-run in both modes verifies fail-fast=false and mode phase/resource splits.
     let run_dry = |mode: &str| {
@@ -2784,21 +3479,36 @@ fn t3_preflight_fails_closed_on_low_disk_and_held_quiet_share_lock() {
         stdout
     };
 
+    let capacity = detect_host_capacity();
     let quiet_stdout = run_dry("quiet-window");
-    assert!(quiet_stdout.contains("fail-fast=false"), "{quiet_stdout}");
+    let expected_quiet = compute_budget_for_profile(
+        &capacity,
+        BudgetProfile::T3QuietWindow,
+        BudgetOverrides::default(),
+    );
+    let expected_quiet_budget = format!(
+        "fail-fast=false, cores={}, memory_high={}G",
+        expected_quiet.allocated_cpus, expected_quiet.memory_high_gib
+    );
+    assert!(
+        quiet_stdout.contains(&expected_quiet_budget),
+        "expected `{expected_quiet_budget}` in:\n{quiet_stdout}"
+    );
     assert!(quiet_stdout.contains("counts-deep"), "{quiet_stdout}");
     assert!(quiet_stdout.contains("perf"), "{quiet_stdout}");
     assert!(quiet_stdout.contains("daemon-soak"), "{quiet_stdout}");
     assert!(quiet_stdout.contains("fuzz-32"), "{quiet_stdout}");
 
     let disjoint_stdout = run_dry("disjoint-cores");
-    // `disjoint-cores` requests 16 cores and 64 GiB, clamped by the visible CPU
-    // affinity (e.g. 12 cores inside a parent gate's `goodfetch-gate.slice` cgroup).
-    let expected_disjoint_cores = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZero::get)
-        .min(16);
-    let expected_budget =
-        format!("fail-fast=false, cores={expected_disjoint_cores}, memory_high=64G");
+    let expected_disjoint = compute_budget_for_profile(
+        &capacity,
+        BudgetProfile::T3DisjointCores,
+        BudgetOverrides::default(),
+    );
+    let expected_budget = format!(
+        "fail-fast=false, cores={}, memory_high={}G",
+        expected_disjoint.allocated_cpus, expected_disjoint.memory_high_gib
+    );
     assert!(
         disjoint_stdout.contains(&expected_budget),
         "expected `{expected_budget}` in:\n{disjoint_stdout}"
@@ -2950,4 +3660,1278 @@ fn docs_verification_fast_path_and_job_invalidation(#[case] form: Form) {
             action(&docs_plan, step)
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn t3_preflight_honors_explicit_overrides() {
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let dir = tempfile::tempdir().unwrap();
+    let capacity = detect_host_capacity();
+    let mut cmd = Command::new(repo_root.join("ci/t3-run.sh"));
+    cmd.args(["--mode", "disjoint-cores", "--dry-run", "--records"])
+        .arg(dir.path().join("records"))
+        .current_dir(repo_root)
+        .env("GOODFETCH_GATE_MIN_FREE_GB", "1")
+        .env("GOODFETCH_QUIET_SHARE_LOCK", dir.path().join("host.lock"))
+        .env("GOODFETCH_T3_CORES", "4")
+        .env("GOODFETCH_T3_MEMORY_HIGH_GB", "16")
+        .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
+        .env_remove("GOODFETCH_GATE_CORES")
+        .env_remove("GOODFETCH_GATE_CPUS")
+        .env_remove("GOODFETCH_GATE_MEMORY_HIGH_GB")
+        .env_remove("GOODFETCH_GATE_IN_CGROUP");
+    let out = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "overridden dry-run failed:\n{stdout}\n{stderr}"
+    );
+    let expected_cores = capacity.total_cpus.min(4);
+    assert!(
+        stdout.contains(&format!(
+            "fail-fast=false, cores={expected_cores}, memory_high=16G"
+        )),
+        "expected T3 overrides in:\n{stdout}"
+    );
+}
+
+#[cfg(unix)]
+struct ShellParityCase {
+    name: &'static str,
+    profile: BudgetProfile,
+    cores: Option<usize>,
+    cpus: Option<&'static str>,
+    memory_high_gib: Option<u64>,
+    co_tenant_slots: usize,
+    elastic: Option<ElasticPolicy>,
+    synthetic_cgroup: bool,
+}
+
+#[cfg(unix)]
+fn assert_budget_shell_parity(
+    repo_root: &Path,
+    probe_script: &str,
+    cg_root: &Path,
+    proc_cg: &Path,
+    slot_run_dir: &Path,
+    case: &ShellParityCase,
+) {
+    use std::process::Command;
+
+    let capacity = if case.synthetic_cgroup {
+        super::budget::detect_host_capacity_with_paths(Some(cg_root), Some(proc_cg))
+    } else {
+        detect_host_capacity()
+    };
+    let elastic = case.elastic.unwrap_or_default();
+    let rust_budget = compute_budget_for_profile(
+        &capacity,
+        case.profile,
+        BudgetOverrides {
+            cores: case.cores,
+            cpus_spec: case.cpus.map(str::to_owned),
+            memory_high_gib: case.memory_high_gib,
+            elastic,
+            co_tenant: CoTenantDemand {
+                active_slots: case.co_tenant_slots,
+                explicit_cores: None,
+            },
+        },
+    );
+    let g = &rust_budget.grants;
+    let expected = format!(
+        "allocated_cpus={}\nallowed_cpus={}\nmemory_high_gib={}\nslot_job_budget={}\nnextest_test_threads={}\ncargo_build_jobs={}\nplaywright_workers={}\ndocs_page_concurrency={}\ndocs_axe_concurrency={}\nvitest_workers={}\npytest_workers={}\ntlc_workers={}\ntlc_heap_mb={}\nmiri_jobs={}\nmiri_threads={}\nloom_jobs={}\nloom_threads={}\n",
+        rust_budget.allocated_cpus,
+        rust_budget.allowed_cpus_spec,
+        rust_budget.memory_high_gib,
+        rust_budget.slot_job_budget,
+        rust_budget.nextest_test_threads,
+        rust_budget.cargo_build_jobs,
+        g.playwright_workers,
+        g.docs_page_concurrency,
+        g.docs_axe_concurrency,
+        g.vitest_workers,
+        g.pytest_workers,
+        g.tlc_workers,
+        g.tlc_heap_mb,
+        g.miri_jobs,
+        g.miri_threads,
+        g.loom_jobs,
+        g.loom_threads,
+    );
+
+    let mut cmd = Command::new("bash");
+    cmd.args(["-c", probe_script, "_", case.profile.as_str()])
+        .current_dir(repo_root)
+        .env("GOODFETCH_GATE_HOST_SHELL_ONLY", "1")
+        .env("GOODFETCH_GATE_SLOT_RUN_DIR", slot_run_dir)
+        .env(
+            "GOODFETCH_GATE_CO_TENANT_SLOTS",
+            case.co_tenant_slots.to_string(),
+        )
+        .env_remove("GOODFETCH_GATE_IN_CGROUP")
+        .env_remove("GOODFETCH_GATE_CORES")
+        .env_remove("GOODFETCH_GATE_CPUS")
+        .env_remove("GOODFETCH_GATE_MEMORY_HIGH_GB")
+        .env_remove("GOODFETCH_GATE_RESERVE_PCT")
+        .env_remove("GOODFETCH_GATE_FLOOR_PCT")
+        .env_remove("GOODFETCH_GATE_CEILING_PCT")
+        .env_remove("GOODFETCH_GATE_CO_TENANT_SLOT_PCT")
+        .env_remove("GOODFETCH_GATE_CO_TENANT_CORES")
+        .env_remove("GATE_CGROUP_ROOT")
+        .env_remove("GATE_PROC_CGROUP");
+    if let Some(c) = case.cores {
+        cmd.env("GOODFETCH_GATE_CORES", c.to_string());
+    }
+    if let Some(spec) = case.cpus {
+        cmd.env("GOODFETCH_GATE_CPUS", spec);
+    }
+    if let Some(mem) = case.memory_high_gib {
+        cmd.env("GOODFETCH_GATE_MEMORY_HIGH_GB", mem.to_string());
+    }
+    if let Some(policy) = case.elastic {
+        cmd.env("GOODFETCH_GATE_RESERVE_PCT", policy.reserve.to_string())
+            .env("GOODFETCH_GATE_FLOOR_PCT", policy.floor.to_string())
+            .env("GOODFETCH_GATE_CEILING_PCT", policy.ceiling.to_string())
+            .env(
+                "GOODFETCH_GATE_CO_TENANT_SLOT_PCT",
+                policy.co_tenant_slot.to_string(),
+            );
+    }
+    if case.synthetic_cgroup {
+        cmd.env("GATE_CGROUP_ROOT", cg_root);
+        cmd.env("GATE_PROC_CGROUP", proc_cg);
+    }
+    let out = cmd.output().expect("run shell fallback");
+    assert!(
+        out.status.success(),
+        "case `{}` failed: {}",
+        case.name,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        expected,
+        "case `{}` diverged between Rust budget and shell fallback",
+        case.name
+    );
+}
+
+#[cfg(unix)]
+const SHELL_PARITY_CASES: [ShellParityCase; 11] = [
+    ShellParityCase {
+        name: "live-standard-idle",
+        profile: BudgetProfile::Standard,
+        cores: None,
+        cpus: None,
+        memory_high_gib: None,
+        co_tenant_slots: 0,
+        elastic: None,
+        synthetic_cgroup: false,
+    },
+    ShellParityCase {
+        name: "live-standard-shared",
+        profile: BudgetProfile::Standard,
+        cores: None,
+        cpus: None,
+        memory_high_gib: None,
+        co_tenant_slots: 5,
+        elastic: None,
+        synthetic_cgroup: false,
+    },
+    ShellParityCase {
+        name: "live-standard-partial-custom-policy",
+        profile: BudgetProfile::Standard,
+        cores: None,
+        cpus: None,
+        memory_high_gib: None,
+        co_tenant_slots: 2,
+        elastic: Some(ElasticPolicy {
+            reserve: 15,
+            floor: 30,
+            ceiling: 80,
+            co_tenant_slot: 10,
+        }),
+        synthetic_cgroup: false,
+    },
+    ShellParityCase {
+        name: "live-overrides",
+        profile: BudgetProfile::Standard,
+        cores: Some(6),
+        cpus: None,
+        memory_high_gib: Some(10),
+        co_tenant_slots: 4,
+        elastic: None,
+        synthetic_cgroup: false,
+    },
+    ShellParityCase {
+        name: "live-explicit-cpus",
+        profile: BudgetProfile::Standard,
+        cores: Some(4),
+        cpus: Some("0,2,4-5"),
+        memory_high_gib: None,
+        co_tenant_slots: 0,
+        elastic: None,
+        synthetic_cgroup: false,
+    },
+    ShellParityCase {
+        name: "live-explicit-cpus-only",
+        profile: BudgetProfile::Standard,
+        cores: None,
+        cpus: Some("0,2,4-5"),
+        memory_high_gib: None,
+        co_tenant_slots: 6,
+        elastic: None,
+        synthetic_cgroup: false,
+    },
+    ShellParityCase {
+        name: "live-t3-quiet",
+        profile: BudgetProfile::T3QuietWindow,
+        cores: None,
+        cpus: None,
+        memory_high_gib: None,
+        co_tenant_slots: 0,
+        elastic: None,
+        synthetic_cgroup: false,
+    },
+    ShellParityCase {
+        name: "live-t3-disjoint",
+        profile: BudgetProfile::T3DisjointCores,
+        cores: None,
+        cpus: None,
+        memory_high_gib: None,
+        co_tenant_slots: 0,
+        elastic: None,
+        synthetic_cgroup: false,
+    },
+    ShellParityCase {
+        name: "cg-standard",
+        profile: BudgetProfile::Standard,
+        cores: None,
+        cpus: None,
+        memory_high_gib: None,
+        co_tenant_slots: 1,
+        elastic: None,
+        synthetic_cgroup: true,
+    },
+    ShellParityCase {
+        name: "cg-t3-disjoint",
+        profile: BudgetProfile::T3DisjointCores,
+        cores: None,
+        cpus: None,
+        memory_high_gib: None,
+        co_tenant_slots: 0,
+        elastic: None,
+        synthetic_cgroup: true,
+    },
+    ShellParityCase {
+        name: "cg-t3-quiet",
+        profile: BudgetProfile::T3QuietWindow,
+        cores: None,
+        cpus: None,
+        memory_high_gib: None,
+        co_tenant_slots: 0,
+        elastic: None,
+        synthetic_cgroup: true,
+    },
+];
+
+#[cfg(unix)]
+#[test]
+fn rust_host_check_and_shell_bootstrap_fallback_match_across_profiles_overrides_and_cgroups() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cg_root = dir.path().join("cgroup");
+    let slice = cg_root.join("user.slice/goodfetch.slice");
+    let leaf = slice.join("gate.scope");
+    std::fs::create_dir_all(&leaf).unwrap();
+    std::fs::write(slice.join("memory.high"), format!("{}\n", 18u64 << 30)).unwrap();
+    std::fs::write(slice.join("cpu.max"), "750000 100000\n").unwrap();
+    std::fs::write(leaf.join("cpuset.cpus.effective"), "1-3,6,9-12,18\n").unwrap();
+    std::fs::write(leaf.join("memory.max"), format!("{}\n", 32u64 << 30)).unwrap();
+    let proc_cg = dir.path().join("proc-cgroup");
+    std::fs::write(&proc_cg, "0::/user.slice/goodfetch.slice/gate.scope\n").unwrap();
+    let slot_run_dir = dir.path().join("slot-run");
+    std::fs::create_dir_all(&slot_run_dir).unwrap();
+
+    let probe_script = format!(
+        "set -euo pipefail\nsource '{}'\ngate_compute_budget \"$1\"\nprintf 'allocated_cpus=%s\\nallowed_cpus=%s\\nmemory_high_gib=%s\\nslot_job_budget=%s\\nnextest_test_threads=%s\\ncargo_build_jobs=%s\\nplaywright_workers=%s\\ndocs_page_concurrency=%s\\ndocs_axe_concurrency=%s\\nvitest_workers=%s\\npytest_workers=%s\\ntlc_workers=%s\\ntlc_heap_mb=%s\\nmiri_jobs=%s\\nmiri_threads=%s\\nloom_jobs=%s\\nloom_threads=%s\\n' \"$gate_cores\" \"$gate_cpus\" \"$gate_memory_high_gb\" \"$gate_slot_job_budget\" \"$gate_nextest_threads\" \"$gate_cargo_jobs\" \"$GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS\" \"$GOODFETCH_GATE_RUNTIME_GRANT_DOCS_PAGE_CONCURRENCY\" \"$GOODFETCH_GATE_RUNTIME_GRANT_DOCS_AXE_CONCURRENCY\" \"$GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS\" \"$GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS\" \"$GOODFETCH_GATE_RUNTIME_GRANT_TLC_WORKERS\" \"$GOODFETCH_GATE_RUNTIME_GRANT_TLC_HEAP_MB\" \"$GOODFETCH_GATE_RUNTIME_GRANT_MIRI_JOBS\" \"$GOODFETCH_GATE_RUNTIME_GRANT_MIRI_THREADS\" \"$GOODFETCH_GATE_RUNTIME_GRANT_LOOM_JOBS\" \"$GOODFETCH_GATE_RUNTIME_GRANT_LOOM_THREADS\"\n",
+        repo_root.join("ci/gate-host.sh").display()
+    );
+
+    for case in &SHELL_PARITY_CASES {
+        assert_budget_shell_parity(
+            repo_root,
+            &probe_script,
+            &cg_root,
+            &proc_cg,
+            &slot_run_dir,
+            case,
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cgroup_v2_colon_path_and_trailing_slash_root_match_between_rust_and_shell() {
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Place a decoy `memory.max` in the parent of `cg_root` so a trailing-slash
+    // bug that walks above `cg_root` would erroneously pick up 1 GiB.
+    std::fs::write(tmp.path().join("memory.max"), format!("{}\n", 1u64 << 30))
+        .expect("write parent decoy memory.max");
+    let cg_root = tmp.path().join("cg2");
+    let colon_leaf = cg_root.join("system.slice/app:worker.scope");
+    std::fs::create_dir_all(&colon_leaf).expect("create colon cgroup leaf");
+    std::fs::write(colon_leaf.join("cpuset.cpus.effective"), "2-5\n").expect("write cpuset");
+    std::fs::write(colon_leaf.join("cpu.max"), "200000 100000\n").expect("write cpu.max");
+    std::fs::write(colon_leaf.join("memory.high"), format!("{}\n", 8u64 << 30))
+        .expect("write memory.high");
+
+    let proc_cg = tmp.path().join("proc-cgroup");
+    std::fs::write(&proc_cg, "0::/system.slice/app:worker.scope\n").expect("write proc cgroup");
+
+    let capacity = detect_host_capacity_with_paths(Some(&cg_root), Some(&proc_cg));
+    assert_eq!(capacity.total_cpus, 2);
+    assert_eq!(capacity.total_memory_gib, 8);
+
+    let cg_root_with_slash = format!("{}/", cg_root.display());
+    let script = format!(
+        "set -euo pipefail\nsource '{}'\ngate_detect_host_capacity\nprintf '%s %s\\n' \"$gate_total_cpus\" \"$gate_total_mem_gb\"\n",
+        repo_root.join("ci/gate-host.sh").display()
+    );
+    let out = Command::new("bash")
+        .args(["-c", &script])
+        .env("GATE_CGROUP_ROOT", &cg_root_with_slash)
+        .env("GATE_PROC_CGROUP", &proc_cg)
+        .output()
+        .expect("run gate_detect_host_capacity");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!("{} {}", capacity.total_cpus, capacity.total_memory_gib),
+        "shell cgroup v2 parsing must match Rust on colon paths and trailing-slash roots"
+    );
+}
+
+#[test]
+fn reserved_runtime_prefix_variables_are_fingerprint_invariant_while_outside_vars_affect_it() {
+    let base = "CARGO_INCREMENTAL=0\nGOODFETCH_LAZYFS=/lazyfs";
+    let budget_12c = format!(
+        "{base}\n{RUNNER_GRANT_PREFIX}PLAYWRIGHT_WORKERS=6\n{RUNNER_GRANT_PREFIX}VITEST_WORKERS=8\n{LAUNCHER_INTERNAL_PREFIX}ELASTIC_TIER=shared\nGOODFETCH_XTASK_BIN=/tmp/xtask\nGOODFETCH_GATE_HOST_SHELL_ONLY=1"
+    );
+    let budget_28c = format!(
+        "{base}\n{RUNNER_GRANT_PREFIX}PLAYWRIGHT_WORKERS=14\n{RUNNER_GRANT_PREFIX}VITEST_WORKERS=12\n{LAUNCHER_INTERNAL_PREFIX}ELASTIC_TIER=idle"
+    );
+    let outside_var = format!("{base}\nGOODFETCH_GATE_MIN_FREE_GB_PER_STEP=2");
+
+    let wt = Path::new("/worktree");
+    assert_eq!(step_variables(base, wt), step_variables(&budget_12c, wt));
+    assert_eq!(
+        step_variables(&budget_12c, wt),
+        step_variables(&budget_28c, wt)
+    );
+    assert_ne!(step_variables(base, wt), step_variables(&outside_var, wt));
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cargo = std::ffi::OsStr::new("cargo");
+    let fp_12c = host_fingerprint(dir.path(), cargo, &step_variables(&budget_12c, wt));
+    let fp_28c = host_fingerprint(dir.path(), cargo, &step_variables(&budget_28c, wt));
+    let fp_outside = host_fingerprint(dir.path(), cargo, &step_variables(&outside_var, wt));
+    assert_eq!(fp_12c, fp_28c);
+    assert_ne!(fp_12c, fp_outside);
+    assert!(RUNNER_GRANT_PREFIX.starts_with(RESERVED_RUNTIME_PREFIX));
+    assert!(LAUNCHER_INTERNAL_PREFIX.starts_with(RESERVED_RUNTIME_PREFIX));
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_variables_excludes_reserved_prefix_and_launcher_stripping_preserves_old_head_parity() {
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+
+    let run_gate_vars = |extra: &[(&str, &str)]| -> String {
+        let mut cmd = Command::new("bash");
+        cmd.arg(repo_root.join("ci/gate-variables.sh"))
+            .current_dir(repo_root);
+        for &(k, v) in extra {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("run ci/gate-variables.sh");
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    let baseline = run_gate_vars(&[]);
+    let with_reserved = run_gate_vars(&[
+        ("GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS", "14"),
+        ("GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS", "12"),
+        ("GOODFETCH_GATE_RUNTIME_LAUNCHER_MODE", "elastic-idle"),
+    ]);
+    let with_outside = run_gate_vars(&[("GOODFETCH_GATE_CUSTOM_OUTSIDE_VAR", "on")]);
+    assert_eq!(baseline, with_reserved);
+    assert!(with_outside.contains("GOODFETCH_GATE_CUSTOM_OUTSIDE_VAR=on"));
+
+    // Simulate an older commit's `ci/gate-variables.sh` (capturing all
+    // `^GOODFETCH_[A-Z0-9_]+=` without the reserved prefix exclusion) invoked
+    // via `gate_exec_without_runtime_vars` as `ci/pre-merge.sh` does for
+    // `just _gate-plan`: neither `LAUNCHER_*` nor `GRANT_*` may leak.
+    let old_vars_cmd = "env | grep -E '^GOODFETCH_[A-Z0-9_]+=' | LC_ALL=C sort || true";
+    let shell_probe = format!(
+        "set -euo pipefail\nsource '{}'\ngate_exec_without_runtime_vars bash -c '{}'\n",
+        repo_root.join("ci/gate-host.sh").display(),
+        old_vars_cmd
+    );
+    let stripped = Command::new("bash")
+        .args(["-c", &shell_probe])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("GOODFETCH_GATE_RUNTIME_LAUNCHER_SESSION", "abc123")
+        .env("GOODFETCH_GATE_RUNTIME_LAUNCHER_ELASTIC_MODE", "idle")
+        .env("GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS", "10")
+        .env("GOODFETCH_KEEP_ME", "yes")
+        .output()
+        .expect("run runtime strip probe");
+    assert!(stripped.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&stripped.stdout),
+        "GOODFETCH_KEEP_ME=yes\n",
+        "both LAUNCHER_* and GRANT_* must be stripped before _gate-plan for old-head parity"
+    );
+
+    // Rust helper `strip_launcher_internal_vars_from` actually strips
+    // `GOODFETCH_GATE_RUNTIME_LAUNCHER_*` while preserving `GRANT_*` at runtime.
+    let mut rust_cmd = Command::new("bash");
+    rust_cmd
+        .args([
+            "-c",
+            "printf '%s|%s' \"${GOODFETCH_GATE_RUNTIME_LAUNCHER_PROBE:-}\" \"${GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS:-}\"",
+        ])
+        .env("GOODFETCH_GATE_RUNTIME_LAUNCHER_PROBE", "leaked")
+        .env("GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS", "8");
+    super::host::strip_launcher_internal_vars_from(
+        &mut rust_cmd,
+        [
+            std::ffi::OsString::from("GOODFETCH_GATE_RUNTIME_LAUNCHER_PROBE"),
+            std::ffi::OsString::from("GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS"),
+        ],
+    );
+    let rust_out = rust_cmd.output().expect("execute rust_cmd");
+    assert!(rust_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&rust_out.stdout),
+        "|8",
+        "strip_launcher_internal_vars_from must strip LAUNCHER_* and preserve GRANT_*"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pre_merge_narrowing_guard_accepts_reserved_grants_and_refuses_disallowed_vars() {
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let script = format!(
+        "set -euo pipefail\nsource '{}'\ngate_find_narrowing_variables\n",
+        repo_root.join("ci/gate-host.sh").display()
+    );
+
+    // 1. All reserved-prefix runner grants are accepted (empty output).
+    let mut allowed_cmd = Command::new("bash");
+    allowed_cmd.args(["-c", &script]).env_clear();
+    let sample_grants = super::budget::derive_runner_grants(28, 106);
+    for (k, v) in sample_grants.env_vars() {
+        allowed_cmd.env(k, v);
+    }
+    allowed_cmd
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("NEXTEST_TEST_THREADS", "12");
+    let allowed = allowed_cmd.output().expect("run narrowing guard");
+    assert!(allowed.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&allowed.stdout).trim(),
+        "",
+        "reserved grant variables must be permitted by narrowing guard"
+    );
+
+    // 2. Disallowed narrowing variables remain refused.
+    for disallowed in [
+        "GOODFETCH_TEST_SELECTION",
+        "GOODFETCH_TEST_ENGINE",
+        "GOODFETCH_ORDER_SEED",
+        "PYTEST_ADDOPTS",
+        "VITEST_MAX_WORKERS",
+        "PWTEST_WORKERS",
+        "PW_TEST_HTML_REPORT_OPEN",
+        "INSTA_UPDATE",
+        "NEXTEST_PROFILE",
+    ] {
+        let out = Command::new("bash")
+            .args(["-c", &script])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env(disallowed, "1")
+            .output()
+            .expect("run narrowing guard");
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            disallowed,
+            "narrowing variable `{disallowed}` must still be refused"
+        );
+    }
+
+    // 3. End-to-end `ci/pre-merge.sh` refuses disallowed narrowing variable with exit 2.
+    let refused = Command::new("bash")
+        .args([
+            repo_root.join("ci/pre-merge.sh").as_os_str(),
+            "quick".as_ref(),
+        ])
+        .current_dir(repo_root)
+        .env("GOODFETCH_TEST_SELECTION", "only-one")
+        .output()
+        .expect("run pre-merge narrowing check");
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("GOODFETCH_TEST_SELECTION is set"),
+        "stderr: {}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+}
+
+fn elastic_env_lines(budget: &super::budget::ResourceBudget) -> String {
+    let mut lines = vec![
+        "CARGO_INCREMENTAL=0".to_owned(),
+        "GOODFETCH_LAZYFS=/lazyfs".to_owned(),
+        format!("NEXTEST_TEST_THREADS={}", budget.nextest_test_threads),
+        format!("CARGO_BUILD_JOBS={}", budget.cargo_build_jobs),
+        format!("GOODFETCH_GATE_CO_TENANT_SLOTS={}", budget.co_tenant_slots),
+        format!("GOODFETCH_GATE_RESERVE_PCT={DEFAULT_RESERVE_PCT}"),
+        format!("GOODFETCH_GATE_FLOOR_PCT={DEFAULT_FLOOR_PCT}"),
+        format!("GOODFETCH_GATE_CEILING_PCT={DEFAULT_CEILING_PCT}"),
+        format!(
+            "{LAUNCHER_INTERNAL_PREFIX}ALLOCATED_CORES={}",
+            budget.allocated_cpus
+        ),
+        format!(
+            "{LAUNCHER_INTERNAL_PREFIX}SLOT_JOB_BUDGET={}",
+            budget.slot_job_budget
+        ),
+    ];
+    for (k, v) in budget.grants.env_vars() {
+        lines.push(format!("{k}={v}"));
+    }
+    lines.sort();
+    lines.join("\n")
+}
+
+#[test]
+fn elastic_12c_shared_and_28c_idle_budgets_share_host_fingerprint_and_reuse_signed_records() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wt = Path::new("/merge-gate");
+    let cargo = std::ffi::OsStr::new("cargo");
+    let host32 = HostCapacity::simple(HostOs::Linux, 32, 122, true);
+
+    let shared = compute_budget(
+        &host32,
+        BudgetOverrides {
+            co_tenant: CoTenantDemand {
+                active_slots: 5,
+                explicit_cores: None,
+            },
+            ..Default::default()
+        },
+    );
+    let idle = compute_budget(&host32, BudgetOverrides::default());
+    assert_eq!((shared.allocated_cpus, idle.allocated_cpus), (12, 28));
+    assert_eq!(
+        (
+            shared.grants.playwright_workers,
+            idle.grants.playwright_workers
+        ),
+        (6, 14)
+    );
+    assert_eq!(
+        (shared.grants.vitest_workers, idle.grants.vitest_workers),
+        (8, 12)
+    );
+
+    let shared_vars = step_variables(&elastic_env_lines(&shared), wt);
+    let idle_vars = step_variables(&elastic_env_lines(&idle), wt);
+    assert_eq!(shared_vars, idle_vars);
+
+    let fp_shared = host_fingerprint(dir.path(), cargo, &shared_vars);
+    let fp_idle = host_fingerprint(dir.path(), cargo, &idle_vars);
+    assert_eq!(
+        fp_shared, fp_idle,
+        "12c shared and 28c idle elastic runs must produce the exact same host fingerprint"
+    );
+
+    // Write a signed green record under the 12c shared fingerprint and prove
+    // planning under the 28c idle fingerprint reuses every signed unit seamlessly.
+    let key = runs::Key::new(
+        b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_vec(),
+    );
+    let mut units = BTreeMap::new();
+    units.insert(
+        unit(Step::Lint, None),
+        Outcome {
+            status: Status::Pass,
+            origin: EARLIER.to_owned(),
+            tree: HEAD_TREE.to_owned(),
+            at: NOW - 60,
+            by: Layer::Merge,
+            earned_on: None,
+        },
+    );
+    let shared_record = GateRun {
+        head: EARLIER.to_owned(),
+        base: BASE.to_owned(),
+        host: fp_shared,
+        units,
+        earned: BTreeMap::new(),
+    };
+    let signed = runs::render(&shared_record, &key);
+    let verified_record = runs::parse(EARLIER, &signed, &key).expect("parse signed record");
+
+    let lint_holds = || Ok(());
+    let empty_members = BTreeSet::new();
+    let release_differs = BTreeMap::new();
+    let head_idle = Head {
+        base: BASE,
+        members: &empty_members,
+        shuffled: &empty_members,
+        tree: HEAD_TREE,
+        host: &fp_idle,
+        now: NOW,
+        lint: LintReads::new(&lint_holds),
+        form: Form::Quick,
+        layer: Layer::Merge,
+        pin: PIN,
+        release_differs: &release_differs,
+    };
+    let planned = plan(
+        &head_idle,
+        &earlier(Some(&verified_record), &[]),
+        &touched_since_earlier(Touched::default()),
+    );
+    assert!(
+        matches!(action(&planned, Step::Lint), Action::Reuse { .. }),
+        "expected signed green record from 12c shared run to be reused under 28c idle run, got {:?}",
+        action(&planned, Step::Lint)
+    );
+
+    let slot_dir = dir.path().join("slot-run");
+    std::fs::create_dir_all(&slot_dir).unwrap();
+    let mirror = mirror_slot_job_budget(&slot_dir, shared.slot_job_budget).expect("mirror");
+    assert_eq!(
+        std::fs::read_to_string(slot_dir.join("job-budget-gate")).unwrap(),
+        "16\n"
+    );
+    restore_slot_job_budget(&mirror).expect("restore");
+    assert!(!slot_dir.join("job-budget-gate").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_host_shell_fails_closed_on_invalid_elastic_and_override_env_vars() {
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let probe = format!(
+        "set -euo pipefail\nsource '{}'\ngate_compute_budget standard\n",
+        repo_root.join("ci/gate-host.sh").display()
+    );
+
+    for (k, v, extra) in [
+        ("GOODFETCH_GATE_CORES", "0", None),
+        ("GOODFETCH_GATE_CPUS", "9-4", None),
+        ("GOODFETCH_GATE_MEMORY_HIGH_GB", "0", None),
+        ("GOODFETCH_GATE_RESERVE_PCT", "105", None),
+        ("GOODFETCH_GATE_FLOOR_PCT", "0", None),
+        (
+            "GOODFETCH_GATE_FLOOR_PCT",
+            "90",
+            Some(("GOODFETCH_GATE_CEILING_PCT", "50")),
+        ),
+        ("GOODFETCH_GATE_CO_TENANT_SLOTS", "-1", None),
+    ] {
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", &probe])
+            .current_dir(repo_root)
+            .env("GOODFETCH_GATE_HOST_SHELL_ONLY", "1")
+            .env_remove("GOODFETCH_GATE_IN_CGROUP")
+            .env(k, v);
+        if let Some((ek, ev)) = extra {
+            cmd.env(ek, ev);
+        }
+        let out = cmd.output().expect("run gate-host validation");
+        assert!(
+            !out.status.success(),
+            "expected fail-closed exit for {k}={v} (extra={extra:?}), stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
+
+#[test]
+fn record_key_orders_keyed_before_legacy_and_rejects_unvalidated_tags() {
+    let keyed = runs::RecordKey::for_host("abc123", "host-alpha");
+    let legacy = runs::RecordKey::legacy("abc123");
+    assert!(
+        keyed < legacy,
+        "keyed slot must sort ahead of legacy slot for the same head"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("abc123.active"), "../../evil\n").unwrap();
+    assert_eq!(
+        runs::active_key(dir.path(), "abc123"),
+        runs::RecordKey::legacy("abc123"),
+        "invalid traversal content in .active must be ignored"
+    );
+    assert!(runs::resolve_key(dir.path(), "abc123", Some("../evil")).is_err());
+
+    let key = runs::Key::load_or_create(&dir.path().join("gate.key")).unwrap();
+    let mismatched_id = runs::RecordKey::for_host("abc123", "host-other");
+    let context = mismatched_id.signing_context();
+    let signed = format!(
+        "{}\n{}\n",
+        runs::signed_line(&context, "base\t0000", &key),
+        runs::signed_line(&context, "host\thost-alpha", &key),
+    );
+    let err = runs::parse_keyed(&mismatched_id, &signed, &key).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("does not match slot tag"),
+        "expected host tag mismatch error, got: {err:#}"
+    );
+}
+
+fn init_two_commit_demo_repo(root: &Path) -> ((String, String), (String, String)) {
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    let run_git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+
+    run_git(&["init", "--quiet"]);
+    run_git(&["add", "--all"]);
+    run_git(&["commit", "--quiet", "--no-verify", "-m", "base"]);
+    let h1 = run_git(&["rev-parse", "HEAD"]);
+    let h1_tree = run_git(&["rev-parse", "HEAD^{tree}"]);
+
+    std::fs::write(root.join("README.md"), "docs change\n").unwrap();
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "--quiet", "--no-verify", "-m", "child"]);
+    let h2 = run_git(&["rev-parse", "HEAD"]);
+    let h2_tree = run_git(&["rev-parse", "HEAD^{tree}"]);
+    ((h1, h1_tree), (h2, h2_tree))
+}
+
+#[test]
+fn earlier_nearest_and_verdict_prefer_keyed_slot_over_coexisting_legacy_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let records = dir.path().join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let ((h1, h1_tree), (h2, h2_tree)) = init_two_commit_demo_repo(&root);
+
+    let key = runs::Key::load_or_create(&records.join("gate.key")).unwrap();
+    let host = "host-alpha";
+    let keyed_h1 = runs::RecordKey::for_host(&h1, host);
+    let legacy_h1 = runs::RecordKey::legacy(&h1);
+    let keyed_h2 = runs::RecordKey::for_host(&h2, host);
+
+    let mk_outcome = |status, origin: &str, tree: &str| Outcome {
+        status,
+        origin: origin.to_owned(),
+        tree: tree.to_owned(),
+        at: NOW,
+        by: Layer::Merge,
+        earned_on: None,
+    };
+    let pass_on_h1 = mk_outcome(Status::Pass, &h1, &h1_tree);
+    let fail_on_h1 = mk_outcome(Status::Fail, &h1, &h1_tree);
+    let pass_on_h2 = mk_outcome(Status::Pass, &h2, &h2_tree);
+
+    // Write coexisting legacy `<H1>.tsv` (red `lint`) and keyed `<H1>--<tag>.tsv` (green `lint`).
+    let write_record = |rk: &runs::RecordKey, head: &str, units| {
+        let run = GateRun {
+            head: head.to_owned(),
+            base: h1.clone(),
+            host: host.to_owned(),
+            units,
+            earned: BTreeMap::new(),
+        };
+        std::fs::write(
+            runs::file_for(&records, rk),
+            runs::render_keyed(rk, &run, &key),
+        )
+        .unwrap();
+    };
+    write_record(
+        &legacy_h1,
+        &h1,
+        BTreeMap::from([(unit(Step::Lint, None), fail_on_h1)]),
+    );
+    write_record(
+        &keyed_h1,
+        &h1,
+        BTreeMap::from([(unit(Step::Lint, None), pass_on_h1.clone())]),
+    );
+
+    // 1) `earlier::previous` (via `earlier::nearest`) must select keyed `<H1>--<tag>.tsv`
+    //    with green `lint` rather than legacy `<H1>.tsv` with red `lint`.
+    let demo_members = BTreeSet::from(["demo".to_owned()]);
+    let empty_shuffled = BTreeSet::new();
+    let empty_release = BTreeMap::new();
+    let lint_holds = || Ok(());
+    let gated = Head {
+        base: &h1,
+        members: &demo_members,
+        shuffled: &empty_shuffled,
+        tree: &h2_tree,
+        host,
+        now: NOW,
+        lint: LintReads::new(&lint_holds),
+        form: Form::Quick,
+        layer: Layer::Merge,
+        pin: PIN,
+        release_differs: &empty_release,
+    };
+    let prev = super::earlier::previous(&root, &records, &h2, &gated, &key, false, None).unwrap();
+    assert_eq!(prev.record_key.as_ref(), Some(&keyed_h1));
+    assert!(
+        prev.record.unwrap().units[&unit(Step::Lint, None)]
+            .status
+            .is_pass(),
+        "earlier::nearest must return the green keyed slot over the red legacy slot"
+    );
+
+    // 2) `verdict::verify` on `H2` (whose `lint` reuses `H1`) must resolve `H1`'s keyed
+    //    slot and pass instead of failing against the coexisting red legacy `<H1>.tsv`.
+    let mut h2_units = BTreeMap::new();
+    for step in Step::ALL {
+        if !steps::runs_in_version(step, Form::Quick, steps::PRE_RELEASE_ZERO) {
+            continue;
+        }
+        if step.per_member() {
+            h2_units.insert(unit(step, Some("demo")), pass_on_h2.clone());
+        } else if step == Step::Lint {
+            h2_units.insert(unit(step, None), pass_on_h1.clone());
+        } else {
+            h2_units.insert(unit(step, None), pass_on_h2.clone());
+        }
+    }
+    write_record(&keyed_h2, &h2, h2_units);
+
+    let mut env = crate::environment::Environment::of(&[]);
+    env.root = root;
+    let host_tag = runs::host_tag(host);
+    let (h2_ref, tag_ref) = (h2.as_str(), Some(host_tag.as_str()));
+    let code =
+        super::verdict::verify(&env, &records, &key, h2_ref, Form::Quick, tag_ref, false).unwrap();
+    assert_eq!(
+        code,
+        std::process::ExitCode::SUCCESS,
+        "verdict must pass by reading keyed <H1>--<tag>.tsv rather than red legacy <H1>.tsv"
+    );
+}
+
+#[test]
+fn multiline_env_continuation_with_equals_is_not_parsed_as_env_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let cargo = std::ffi::OsStr::new("cargo");
+    let raw = "CI=1\nMULTILINE_CERT=line1\nAbCdEf0123456789==\n9bad_key=val\n";
+    let details = host_fingerprint_details(dir.path(), cargo, raw);
+    let names: Vec<&str> = details.inputs.iter().map(|i| i.name.as_str()).collect();
+    assert!(names.contains(&"env:CI"), "{names:?}");
+    assert!(names.contains(&"env:MULTILINE_CERT"), "{names:?}");
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.contains("AbCdEf") || n.contains("9bad_key")),
+        "continuation lines must not become env keys: {names:?}"
+    );
+}
+
+#[test]
+fn evidence_manifest_script_refuses_to_overwrite_existing_manifest() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let script = repo_root.join("ci/evidence-manifest.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let first = std::process::Command::new("bash")
+        .arg(&script)
+        .args([
+            "--dir",
+            dir.path().to_str().unwrap(),
+            "--invocation-id",
+            "001-t2",
+            "--step",
+            "t2-suite",
+            "--exit-status",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "first manifest write failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let original = std::fs::read_to_string(dir.path().join("manifest.json")).unwrap();
+
+    let second = std::process::Command::new("bash")
+        .arg(&script)
+        .args([
+            "--dir",
+            dir.path().to_str().unwrap(),
+            "--invocation-id",
+            "002-overwrite",
+            "--step",
+            "t2-suite",
+            "--exit-status",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !second.status.success(),
+        "second write to existing manifest.json must fail closed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("manifest.json")).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn signed_ledger_round_trips_pass_fail_waived_and_rejects_unknown_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = runs::Key::load_or_create(&dir.path().join("gate.key")).unwrap();
+    let id = runs::RecordKey::for_host("head-abc", HOST);
+    let record = GateRun {
+        head: "head-abc".to_owned(),
+        base: BASE.to_owned(),
+        host: HOST.to_owned(),
+        units: BTreeMap::from([
+            (
+                unit(Step::Lint, None),
+                Outcome {
+                    status: Status::Pass,
+                    ..green("head-abc")
+                },
+            ),
+            (
+                unit(Step::T2Suite, Some("goodfetch-engine")),
+                Outcome {
+                    status: Status::Waived,
+                    ..green("head-abc")
+                },
+            ),
+            (
+                unit(Step::Stress, Some("goodfetch-engine")),
+                Outcome {
+                    status: Status::Fail,
+                    ..green("head-abc")
+                },
+            ),
+        ]),
+        earned: BTreeMap::new(),
+    };
+    let rendered = runs::render_keyed(&id, &record, &key);
+    assert!(
+        rendered.contains("t2-suite:goodfetch-engine\twaived\t"),
+        "rendered ledger must emit literal `waived` token:\n{rendered}"
+    );
+    let parsed = runs::parse_keyed(&id, &rendered, &key).unwrap();
+    assert_eq!(parsed, record);
+
+    // Unknown status token must fail closed even when validly signed.
+    let bogus_line = runs::signed_line(
+        &id.signing_context(),
+        &format!("lint\tmaybe\thead-abc\thead-abc-tree\t{NOW}\tmerge"),
+        &key,
+    );
+    let corrupted = format!("{rendered}{bogus_line}");
+    let err = runs::parse_keyed(&id, &corrupted, &key).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("pass, fail, or waived, not maybe"),
+        "unexpected error: {err:#}"
+    );
+}
+
+fn build_demo_t2_units(
+    h2: &str,
+    h2_tree: &str,
+    overrides: &[(String, Outcome)],
+) -> BTreeMap<String, Outcome> {
+    let mut units = BTreeMap::new();
+    for step in Step::ALL {
+        if !steps::runs_in_version(step, Form::T2, steps::PRE_RELEASE_ZERO) {
+            continue;
+        }
+        let key_name = if step.per_member() {
+            unit(step, Some("demo"))
+        } else {
+            unit(step, None)
+        };
+        units.insert(
+            key_name,
+            Outcome {
+                status: Status::Pass,
+                origin: h2.to_owned(),
+                tree: h2_tree.to_owned(),
+                at: NOW,
+                by: Layer::Merge,
+                earned_on: None,
+            },
+        );
+    }
+    for (k, v) in overrides {
+        units.insert(k.clone(), v.clone());
+    }
+    units
+}
+
+#[test]
+fn verify_strict_rejects_waived_while_observe_t2_accepts_only_waivable_head_units() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let records = dir.path().join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let ((h1, h1_tree), (h2, h2_tree)) = init_two_commit_demo_repo(&root);
+    let key = runs::Key::load_or_create(&records.join("gate.key")).unwrap();
+    let host = "host-observe";
+    let rk_h1 = runs::RecordKey::for_host(&h1, host);
+    let rk_h2 = runs::RecordKey::for_host(&h2, host);
+    let host_tag = rk_h2.host_tag.clone().unwrap();
+    let mut env = crate::environment::Environment::of(&[]);
+    env.root = root;
+
+    let mk = |status: Status, origin: &str, tree: &str| Outcome {
+        status,
+        origin: origin.to_owned(),
+        tree: tree.to_owned(),
+        at: NOW,
+        by: Layer::Merge,
+        earned_on: None,
+    };
+    let write_rec = |rk: &runs::RecordKey, head: &str, units| {
+        let run = GateRun {
+            head: head.to_owned(),
+            base: h1.clone(),
+            host: host.to_owned(),
+            units,
+            earned: BTreeMap::new(),
+        };
+        std::fs::write(
+            runs::file_for(&records, rk),
+            runs::render_keyed(rk, &run, &key),
+        )
+        .unwrap();
+    };
+    let check = |allow: bool| {
+        super::verdict::verify(&env, &records, &key, &h2, Form::T2, Some(&host_tag), allow).unwrap()
+    };
+
+    // 1) Waived `t2-suite:demo` and `smoke-journeys` on `h2`:
+    //    strict rejects; observation accepts.
+    write_rec(
+        &rk_h2,
+        &h2,
+        build_demo_t2_units(
+            &h2,
+            &h2_tree,
+            &[
+                (
+                    unit(Step::T2Suite, Some("demo")),
+                    mk(Status::Waived, &h2, &h2_tree),
+                ),
+                (
+                    unit(Step::SmokeJourneys, None),
+                    mk(Status::Waived, &h2, &h2_tree),
+                ),
+            ],
+        ),
+    );
+    assert_eq!(check(false), std::process::ExitCode::FAILURE);
+    assert_eq!(check(true), std::process::ExitCode::SUCCESS);
+
+    // 2) Waived non-waivable step MUST be rejected even in observation mode.
+    for non_waivable in [
+        unit(Step::Stress, Some("demo")),
+        unit(Step::Tlc, None),
+        unit(Step::Lint, None),
+        unit(Step::CrossCompile, None),
+    ] {
+        write_rec(
+            &rk_h2,
+            &h2,
+            build_demo_t2_units(
+                &h2,
+                &h2_tree,
+                &[(non_waivable.clone(), mk(Status::Waived, &h2, &h2_tree))],
+            ),
+        );
+        assert_eq!(
+            check(true),
+            std::process::ExitCode::FAILURE,
+            "non-waivable {non_waivable} must be rejected"
+        );
+    }
+
+    // 3) Reused ancestor `waived` unit MUST be rejected even in observation mode.
+    write_rec(
+        &rk_h1,
+        &h1,
+        BTreeMap::from([(
+            unit(Step::T2Suite, Some("demo")),
+            mk(Status::Waived, &h1, &h1_tree),
+        )]),
+    );
+    write_rec(
+        &rk_h2,
+        &h2,
+        build_demo_t2_units(
+            &h2,
+            &h2_tree,
+            &[(
+                unit(Step::T2Suite, Some("demo")),
+                mk(Status::Waived, &h1, &h1_tree),
+            )],
+        ),
+    );
+    assert_eq!(check(true), std::process::ExitCode::FAILURE);
+}
+
+#[test]
+fn duplicates_and_perf_base_treat_waived_as_non_green() {
+    // 1) Rerunning a unit on the same tree after `waived` is NOT a duplicate.
+    let first = GateRun {
+        head: "head-1".to_owned(),
+        base: BASE.to_owned(),
+        host: HOST.to_owned(),
+        units: BTreeMap::from([(
+            unit(Step::T2Suite, Some("goodfetch-engine")),
+            Outcome {
+                status: Status::Waived,
+                origin: "head-1".to_owned(),
+                tree: HEAD_TREE.to_owned(),
+                at: NOW - 120,
+                by: Layer::Merge,
+                earned_on: None,
+            },
+        )]),
+        earned: BTreeMap::new(),
+    };
+    let rerun = GateRun {
+        head: "head-2".to_owned(),
+        base: BASE.to_owned(),
+        host: HOST.to_owned(),
+        units: BTreeMap::from([(
+            unit(Step::T2Suite, Some("goodfetch-engine")),
+            Outcome {
+                status: Status::Pass,
+                origin: "head-2".to_owned(),
+                tree: HEAD_TREE.to_owned(),
+                at: NOW - 60,
+                by: Layer::Merge,
+                earned_on: None,
+            },
+        )]),
+        earned: BTreeMap::new(),
+    };
+    let findings = super::duplicates::duplicates(&[first, rerun]);
+    assert!(
+        findings.is_empty(),
+        "rerun after waived must not be flagged as a duplicate (got {} finding(s))",
+        findings.len()
+    );
+
+    // 2) `perf_base` walkback skips an ancestor whose `perf` unit is `waived`.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let records = dir.path().join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let ((h1, h1_tree), (h2, h2_tree)) = init_two_commit_demo_repo(&root);
+    let key = runs::Key::load_or_create(&records.join("gate.key")).unwrap();
+    let rk_h1 = runs::RecordKey::for_host(&h1, HOST);
+    let rk_h2 = runs::RecordKey::for_host(&h2, HOST);
+    let write_perf = |rk: &runs::RecordKey, head: &str, tree: &str, status| {
+        let run = GateRun {
+            head: head.to_owned(),
+            base: h1.clone(),
+            host: HOST.to_owned(),
+            units: BTreeMap::from([(
+                unit(Step::Perf, None),
+                Outcome {
+                    status,
+                    origin: head.to_owned(),
+                    tree: tree.to_owned(),
+                    at: NOW,
+                    by: Layer::Merge,
+                    earned_on: None,
+                },
+            )]),
+            earned: BTreeMap::new(),
+        };
+        std::fs::write(
+            runs::file_for(&records, rk),
+            runs::render_keyed(rk, &run, &key),
+        )
+        .unwrap();
+    };
+    write_perf(&rk_h1, &h1, &h1_tree, Status::Pass);
+    write_perf(&rk_h2, &h2, &h2_tree, Status::Waived);
+
+    let pb = super::earlier::perf_base(&root, &records, "other-head", &h2, &key).unwrap();
+    assert_eq!(
+        pb.last_green_perf(),
+        Some(h1.as_str()),
+        "perf_base must skip waived perf on h2 and walk back to passing h1"
+    );
 }

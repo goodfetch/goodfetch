@@ -38,6 +38,7 @@ use goodfetch_bench::extraction::{
 };
 use goodfetch_bench::first_party::{run_collie_competitor_cli, run_foxhound_competitor_cli};
 use goodfetch_bench::open_loop::{ArrivalSchedule, OpenLoopRequest, OpenLoopTarget, run_open_loop};
+use goodfetch_bench::publish::{IsoDate, PublishRequest, publish_run};
 use goodfetch_bench::release_gate::{ReleaseGateMode, evaluate_release_gate_path};
 use goodfetch_bench::runner::{MicroRunRequest, run_micro};
 use goodfetch_bench::schema::{MeasurementMode, TrialMode};
@@ -87,6 +88,8 @@ enum Command {
     /// Run full Layers 1-3 Baseline 0 campaign, self-checks, release-gate, private archival, E-Divisive checkpoint, and Innovation Brief (`#4179`, `#4180`).
     #[command(name = "baseline-0")]
     Baseline0(Baseline0Args),
+    /// Publish a validated benchmark/comparison run folder into `bench/results/` and `docs/root/benchmarks.md`.
+    Publish(PublishArgs),
     /// Internal first-party Foxhound competitive adapter speaking symmetric `cold`/`warm` NDJSON.
     #[command(name = "__competitor-foxhound", hide = true)]
     CompetitorFoxhound(FirstPartyAdapterArgs),
@@ -593,6 +596,40 @@ struct Baseline0Args {
     lock_path: Option<PathBuf>,
 }
 
+#[derive(Args)]
+struct PublishArgs {
+    /// Run folder containing `report.json`, `trials.ndjson` (or `trials.json`), and optional `traces/` or `callgrind/`.
+    #[arg(long)]
+    run_dir: PathBuf,
+    /// Repository root containing `bench/` and `docs/root/` (defaults to workspace root).
+    #[arg(long)]
+    repo_root: Option<PathBuf>,
+    /// Release version (`x.y.0`, including `0.y.0` previews; refuses patch and nightly).
+    #[arg(long, conflicts_with = "commit")]
+    version: Option<String>,
+    /// Owner-requested inter-version commit SHA on public `main`.
+    #[arg(long, conflicts_with = "version")]
+    commit: Option<String>,
+    /// Optional publication date override (`YYYY-MM-DD`; defaults to today UTC).
+    #[arg(long)]
+    date: Option<String>,
+    /// Optional GitHub Release tag for digest-linked release asset URLs.
+    #[arg(long)]
+    release_tag: Option<String>,
+    /// Optional staging directory for redacted release assets.
+    #[arg(long)]
+    assets_out: Option<PathBuf>,
+    /// Optional commit/PR link recorded on a harness-only correction run.
+    #[arg(long)]
+    correction_link: Option<String>,
+    /// Minimum required paired blocks per matrix cell (must be >= `5`, ADR 0025).
+    #[arg(long, default_value_t = goodfetch_bench::stats::MIN_PAIRED_BLOCKS)]
+    min_blocks: usize,
+    /// Proving ground seed recorded for standalone reproduction.
+    #[arg(long, default_value_t = DEFAULT_COMPARE_SEED)]
+    seed: u64,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
@@ -605,6 +642,7 @@ fn main() -> ExitCode {
         Command::Compare(args) => run_compare_cli(args),
         Command::CalibrateAa(args) => run_calibrate_aa_cli(args),
         Command::Baseline0(args) => run_baseline_0_cli(args),
+        Command::Publish(args) => run_publish_cli(args),
         Command::CompetitorFoxhound(args) => {
             match run_foxhound_competitor_cli(args.spec.as_deref(), args.out.as_deref(), args.warm)
             {
@@ -1233,6 +1271,58 @@ fn run_worker_cli(args: &WorkerArgs) -> ExitCode {
         }
         Err(err) => {
             eprintln!("error: serializing worker output: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_publish_cli(args: PublishArgs) -> ExitCode {
+    if args.min_blocks < goodfetch_bench::stats::MIN_PAIRED_BLOCKS {
+        eprintln!(
+            "error: `--min-blocks` ({}) must be at least {} (ADR 0025)",
+            args.min_blocks,
+            goodfetch_bench::stats::MIN_PAIRED_BLOCKS
+        );
+        return ExitCode::from(2);
+    }
+    let publish_date = match args.date.as_deref() {
+        Some(raw) => match IsoDate::parse(raw) {
+            Ok(d) => Some(d),
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+    let repo_root = args
+        .repo_root
+        .unwrap_or_else(goodfetch_bench::competitor::default_workspace_root);
+    let request = PublishRequest {
+        run_dir: args.run_dir,
+        repo_root,
+        version: args.version,
+        commit: args.commit,
+        publish_date,
+        release_tag: args.release_tag,
+        assets_out_dir: args.assets_out,
+        correction_link: args.correction_link,
+        min_blocks: args.min_blocks,
+        proving_ground_seed: args.seed,
+    };
+    match publish_run(&request) {
+        Ok(outcome) => {
+            println!(
+                "published benchmark results -> {} (compare report: {}, docs: {}, assets: {})",
+                outcome.result_dir.display(),
+                outcome.compare_dir.join("report.md").display(),
+                outcome.benchmarks_doc_path.display(),
+                outcome.assets_staging_dir.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
             ExitCode::FAILURE
         }
     }

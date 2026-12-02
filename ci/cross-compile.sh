@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Early CrossCompile guard step for the T1 (quick) and full gate forms (ADR
-# 0135; spec #4185, issue 4195): compiles every workspace test binary
-# (including all `tests/it/` integration test binaries) without executing tests,
-# checks all benchmark targets, and runs `cargo check` for the Linux musl and
-# Windows targets so cross-platform and integration-test compile errors can
+# 0135; spec #4185, issue 4195; spec #4360, issue 4361): builds and links every
+# workspace library, binary, unit test, and `tests/it/` integration test binary
+# without executing tests (`host-tests`), checks all benchmark and example
+# targets (`host-benches-examples`), and runs `cargo check` for the Linux musl
+# and Windows targets so cross-platform and integration-test compile errors can
 # never merge silently onto `main`.
 #
 # Set GOODFETCH_CROSS_COMPILE_DIRECT=1 to invoke `cargo check --target ...`
@@ -46,14 +47,22 @@ run_subcheck() {
   fi
 }
 
-# 1. Check all workspace targets on host first (attributed to compile_seconds),
-#    then build and link all workspace test binaries including tests/it/
-#    without executing them (attributed to link_seconds).
-run_subcheck host-check compile cargo check "${locked[@]}" --workspace --all-targets
-run_subcheck host-tests link cargo test "${locked[@]}" --no-run --workspace
-
-# 2. Check all workspace benchmark targets.
-run_subcheck benches compile cargo check "${locked[@]}" --workspace --benches
+# 1. Build and link all workspace libraries, binaries, unit tests, and
+#    `tests/it/` integration test binaries in a single pass (attributed to
+#    link_seconds), aligning the Cargo profile with `justfile`'s `test_profile`
+#    (`ci-test` when `CI` is non-empty, default `test` locally). Then check
+#    benchmark and example targets reusing those `.rlib`s (attributed to
+#    compile_seconds).
+test_profile_args=()
+if [[ -n "${GOODFETCH_TEST_PROFILE:-}" ]]; then
+  if [[ "$GOODFETCH_TEST_PROFILE" != "test" ]]; then
+    test_profile_args=(--profile "$GOODFETCH_TEST_PROFILE")
+  fi
+elif [[ -n "${CI:-}" ]]; then
+  test_profile_args=(--profile ci-test)
+fi
+run_subcheck host-tests link cargo test ${locked[@]+"${locked[@]}"} ${test_profile_args[@]+"${test_profile_args[@]}"} --no-run --workspace
+run_subcheck host-benches-examples compile cargo check ${locked[@]+"${locked[@]}"} --workspace --benches --examples
 
 # 3. Check Linux musl target (x86_64-unknown-linux-musl).
 musl_target=${GOODFETCH_CROSS_COMPILE_MUSL_TARGET:-x86_64-unknown-linux-musl}
@@ -156,4 +165,4 @@ if [[ $status -ne 0 ]]; then
   echo "error: cross-compile failed in: ${failed[*]}" >&2
   exit "$status"
 fi
-echo "cross-compile: host-check, host-tests, benches, linux-musl ($musl_target), and windows ($win_target) passed."
+echo "cross-compile: host-tests, host-benches-examples, linux-musl ($musl_target), and windows ($win_target) passed."

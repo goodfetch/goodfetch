@@ -16,7 +16,13 @@ use tempfile::TempDir;
 use crate::affected::value;
 use crate::workspace::{Workspace, repo_root};
 
-fn minimal_workspace(lib_rs: &str, it_rs: &str, bench_rs: &str) -> TempDir {
+fn minimal_workspace(
+    lib_rs: &str,
+    main_rs: &str,
+    it_rs: &str,
+    bench_rs: &str,
+    example_rs: &str,
+) -> TempDir {
     let dir = tempfile::tempdir().unwrap();
     let write = |rel: &str, content: &str| {
         let path = dir.path().join(rel);
@@ -43,8 +49,10 @@ harness = false
 "#,
     );
     write("sample/src/lib.rs", lib_rs);
+    write("sample/src/main.rs", main_rs);
     write("sample/tests/it.rs", it_rs);
     write("sample/benches/sample_bench.rs", bench_rs);
+    write("sample/examples/sample_example.rs", example_rs);
     dir
 }
 
@@ -55,6 +63,7 @@ fn run_cross_compile(workspace: &Path) -> std::process::Output {
         .current_dir(workspace)
         .env("GOODFETCH_CROSS_COMPILE_DIRECT", "1")
         .env("CARGO_TARGET_DIR", workspace.join("target"))
+        .env_remove("CI")
         .env_remove("GOODFETCH_GATE_TIMING_FILE")
         .output()
         .expect("run ci/cross-compile.sh")
@@ -124,7 +133,9 @@ pub fn windows_only() -> u32 { 1 }
 #[cfg(target_env = "musl")]
 pub fn musl_only() -> u32 { 2 }
 "#,
+        "fn main() { let _ = sample::answer(); }\n",
         "#[test]\nfn it_compiles() { assert_eq!(sample::answer(), 42); }\n",
+        "fn main() { let _ = sample::answer(); }\n",
         "fn main() { let _ = sample::answer(); }\n",
     );
 
@@ -135,11 +146,17 @@ pub fn musl_only() -> u32 { 2 }
         "expected clean workspace to pass\nstdout:\n{stdout}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    // P8 (#4332): sub-checks stay strictly sequential in fixed order.
+    assert!(
+        !stdout.contains("== cross-compile[host-check]:"),
+        "redundant host-check must be removed:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("== cross-compile[benches]:"),
+        "no-op benches subcheck must be removed:\n{stdout}"
+    );
     let markers = [
-        "== cross-compile[host-check]:",
         "== cross-compile[host-tests]:",
-        "== cross-compile[benches]:",
+        "== cross-compile[host-benches-examples]:",
         "== cross-compile[linux-musl]:",
         "== cross-compile[windows]:",
     ];
@@ -154,7 +171,7 @@ pub fn musl_only() -> u32 { 2 }
     for pair in positions.windows(2) {
         assert!(
             pair[0] < pair[1],
-            "cross-compile sub-checks must run sequentially in order: {positions:?}\n{stdout}"
+            "cross-compile sub-checks must appear in deterministic order: {positions:?}\n{stdout}"
         );
     }
 }
@@ -163,7 +180,9 @@ pub fn musl_only() -> u32 { 2 }
 fn cross_compile_emits_named_phase_timings_with_start_and_end_epochs() {
     let workspace = minimal_workspace(
         "pub fn answer() -> u32 { 42 }\n",
+        "fn main() { let _ = sample::answer(); }\n",
         "#[test]\nfn it_compiles() { assert_eq!(sample::answer(), 42); }\n",
+        "fn main() { let _ = sample::answer(); }\n",
         "fn main() { let _ = sample::answer(); }\n",
     );
     let timing_file = workspace.path().join("timing.tsv");
@@ -174,6 +193,7 @@ fn cross_compile_emits_named_phase_timings_with_start_and_end_epochs() {
         .env("GOODFETCH_CROSS_COMPILE_DIRECT", "1")
         .env("CARGO_TARGET_DIR", workspace.path().join("target"))
         .env("GOODFETCH_GATE_TIMING_FILE", &timing_file)
+        .env_remove("CI")
         .output()
         .expect("run ci/cross-compile.sh");
     assert!(
@@ -183,56 +203,198 @@ fn cross_compile_emits_named_phase_timings_with_start_and_end_epochs() {
         String::from_utf8_lossy(&output.stderr)
     );
     let raw = std::fs::read_to_string(&timing_file).expect("timing file written");
-    let mut seen_names = Vec::new();
+    let mut seen: Vec<(String, String)> = Vec::new();
     for line in raw.lines().filter(|l| l.starts_with("phase\t")) {
         let cols: Vec<&str> = line.split('\t').collect();
         assert_eq!(cols.len(), 7, "expected 7 TSV columns in `{line}`");
         let t0: u64 = cols[4].parse().expect("start epoch");
         let t1: u64 = cols[5].parse().expect("end epoch");
         assert!(t1 >= t0, "end epoch < start epoch in `{line}`");
-        seen_names.push(cols[6].to_owned());
+        seen.push((cols[1].to_owned(), cols[6].to_owned()));
     }
-    for expected in [
-        "host-check",
-        "host-tests",
-        "benches",
-        "linux-musl",
-        "windows",
+    for (phase, name) in [
+        ("link", "host-tests"),
+        ("compile", "host-benches-examples"),
+        ("compile", "linux-musl"),
+        ("compile", "windows"),
     ] {
         assert!(
-            seen_names.iter().any(|n| n == expected),
-            "missing subcheck `{expected}` in {seen_names:?}"
+            seen.iter().any(|(p, n)| p == phase && n == name),
+            "missing ({phase}, {name}) in {seen:?}"
+        );
+    }
+    for removed in ["host-check", "benches"] {
+        assert!(
+            !seen.iter().any(|(_, n)| n == removed),
+            "removed subcheck `{removed}` still emitted in {seen:?}"
         );
     }
 }
 
+fn run_logged_cargo_cross_compile(
+    root: &Path,
+    path_env: &std::ffi::OsStr,
+    cargo_log: &Path,
+    ci: Option<&str>,
+) -> Vec<String> {
+    let _ = std::fs::remove_file(cargo_log);
+    let mut command = Command::new("bash");
+    command
+        .arg(repo_root().join("ci/cross-compile.sh"))
+        .current_dir(root)
+        .env("PATH", path_env)
+        .env("GOODFETCH_CROSS_COMPILE_DIRECT", "1")
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .env_remove("GOODFETCH_GATE_TIMING_FILE");
+    match ci {
+        Some(value) => {
+            command.env("CI", value);
+        }
+        None => {
+            command.env_remove("CI");
+        }
+    }
+    let out = command.output().expect("run ci/cross-compile.sh");
+    assert!(
+        out.status.success(),
+        "run (CI={ci:?}) failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::read_to_string(cargo_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn cross_compile_aligns_host_tests_profile_with_ci_env() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = minimal_workspace(
+        "pub fn answer() -> u32 { 42 }\n",
+        "fn main() {}\n",
+        "#[test]\nfn ok() {}\n",
+        "fn main() {}\n",
+        "fn main() {}\n",
+    );
+    let root = dir.path();
+    let stand_in = root.join("stand-in");
+    std::fs::create_dir_all(&stand_in).unwrap();
+    let cargo_log = root.join("cargo.log");
+    let write_exec = |path: &Path, body: &str| {
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_exec(
+        &stand_in.join("cargo"),
+        &format!(
+            "#!/bin/sh\necho \"$*\" >>\"{}\"\nexit 0\n",
+            cargo_log.display()
+        ),
+    );
+    write_exec(
+        &stand_in.join("rustc"),
+        "#!/bin/sh\necho 'rustc 1.90.0 (test)'\n",
+    );
+    let path_env = std::env::join_paths(
+        std::iter::once(stand_in).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+
+    // 1. Local run (CI unset): default test profile, host-tests before host-benches-examples.
+    let local_calls = run_logged_cargo_cross_compile(root, &path_env, &cargo_log, None);
+    assert_eq!(
+        local_calls.len(),
+        4,
+        "expected 4 cargo calls: {local_calls:?}"
+    );
+    assert!(
+        local_calls[0].starts_with("test ")
+            && local_calls[0].contains("--no-run")
+            && !local_calls[0].contains("--profile"),
+        "local host-tests should omit --profile: {:?}",
+        local_calls[0]
+    );
+    assert!(
+        local_calls[1].starts_with("check ")
+            && local_calls[1].contains("--benches")
+            && local_calls[1].contains("--examples"),
+        "second call must be host-benches-examples: {:?}",
+        local_calls[1]
+    );
+
+    // 2. CI run (CI=1): host-tests uses --profile ci-test.
+    let ci_calls = run_logged_cargo_cross_compile(root, &path_env, &cargo_log, Some("1"));
+    assert_eq!(ci_calls.len(), 4, "expected 4 cargo calls: {ci_calls:?}");
+    assert!(
+        ci_calls[0].starts_with("test ")
+            && ci_calls[0].contains("--profile ci-test")
+            && ci_calls[0].contains("--no-run"),
+        "CI=1 host-tests must pass --profile ci-test: {:?}",
+        ci_calls[0]
+    );
+}
+
 #[rstest]
+#[case::lib_error(
+    "pub fn answer() -> u32 { \"not a u32\" }\n",
+    "fn main() {}\n",
+    "#[test]\nfn ok() {}\n",
+    "fn main() {}\n",
+    "fn main() {}\n"
+)]
+#[case::bin_error(
+    "pub fn answer() -> u32 { 42 }\n",
+    "fn main() { let _: u32 = \"not a u32\"; }\n",
+    "#[test]\nfn ok() {}\n",
+    "fn main() {}\n",
+    "fn main() {}\n"
+)]
 #[case::integration_test_error(
     "pub fn answer() -> u32 { 42 }\n",
+    "fn main() {}\n",
     "#[test]\nfn broken_it() { let _: u32 = \"not a u32\"; }\n",
+    "fn main() {}\n",
     "fn main() {}\n"
 )]
 #[case::benchmark_error(
     "pub fn answer() -> u32 { 42 }\n",
+    "fn main() {}\n",
     "#[test]\nfn ok() {}\n",
+    "fn main() { let _: u32 = \"not a u32\"; }\n",
+    "fn main() {}\n"
+)]
+#[case::example_error(
+    "pub fn answer() -> u32 { 42 }\n",
+    "fn main() {}\n",
+    "#[test]\nfn ok() {}\n",
+    "fn main() {}\n",
     "fn main() { let _: u32 = \"not a u32\"; }\n"
 )]
 #[case::windows_target_gated_error(
     "pub fn answer() -> u32 { 42 }\n#[cfg(windows)]\npub fn broken_win() -> u32 { \"not a u32\" }\n",
+    "fn main() {}\n",
     "#[test]\nfn ok() {}\n",
+    "fn main() {}\n",
     "fn main() {}\n"
 )]
 #[case::musl_target_gated_error(
     "pub fn answer() -> u32 { 42 }\n#[cfg(target_env = \"musl\")]\npub fn broken_musl() -> u32 { \"not a u32\" }\n",
+    "fn main() {}\n",
     "#[test]\nfn ok() {}\n",
+    "fn main() {}\n",
     "fn main() {}\n"
 )]
 fn cross_compile_fails_on_planted_compile_errors(
     #[case] lib_rs: &str,
+    #[case] main_rs: &str,
     #[case] it_rs: &str,
     #[case] bench_rs: &str,
+    #[case] example_rs: &str,
 ) {
-    let workspace = minimal_workspace(lib_rs, it_rs, bench_rs);
+    let workspace = minimal_workspace(lib_rs, main_rs, it_rs, bench_rs, example_rs);
 
     let output = run_cross_compile(workspace.path());
     assert!(
@@ -258,7 +420,9 @@ impl StampFixture {
 
         let dir = minimal_workspace(
             "pub fn answer() -> u32 { 42 }\n",
+            "fn main() {}\n",
             "#[test]\nfn ok() {}\n",
+            "fn main() {}\n",
             "fn main() {}\n",
         );
         let root = dir.path();

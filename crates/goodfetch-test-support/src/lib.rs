@@ -53,6 +53,7 @@ pub mod callgrind;
 mod canaries;
 mod cargo_consumer;
 mod certified_fake_cdp;
+pub mod child_cargo;
 mod claude_code;
 mod cli;
 mod colour;

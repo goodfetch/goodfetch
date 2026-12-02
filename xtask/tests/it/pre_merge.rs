@@ -256,6 +256,48 @@ fn stand_in_just(workspace: &Workspace) -> PathBuf {
     std::fs::create_dir_all(&folder).unwrap();
     let script = format!(
         r#"#!/bin/sh
+call_args="$*"
+write_standin_manifest() {{
+  case "$1" in
+    _gate-*) return 0 ;;
+  esac
+  [ -n "${{GOODFETCH_EVIDENCE_DIR:-}}" ] || return 0
+  if [ -f "{omit_manifest}" ] && grep -qxF -- "$call_args" "{omit_manifest}"; then
+    return 0
+  fi
+  rc=${{2:-0}}
+  mkdir -p "$GOODFETCH_EVIDENCE_DIR"
+  inv=$(basename "$GOODFETCH_EVIDENCE_DIR")
+  step="${{GOODFETCH_EVIDENCE_STEP:-step}}"
+  runners=""
+  add_xml() {{
+    if [ -f "$2" ]; then
+      cp "$2" "$GOODFETCH_EVIDENCE_DIR/$1.xml"
+      [ -z "$runners" ] || runners="$runners,"
+      runners="$runners{{\"runner\":\"$1\",\"exit_status\":$rc,\"junit_paths\":[\"$1.xml\"]}}"
+    fi
+  }}
+  add_xml nextest target/nextest/t2/junit.xml
+  add_xml nextest target/nextest/ci/junit.xml
+  add_xml nextest target/nextest/quick/junit.xml
+  add_xml vitest target/junit/vitest.xml
+  add_xml playwright target/junit/playwright.xml
+  add_xml pytest target/junit/pytest.xml
+  if [ "$step" = smoke-journeys ]; then
+    for sxml in target/smoke-junit/*.xml; do
+      [ -f "$sxml" ] || continue
+      base=$(basename "$sxml")
+      rname=${{base%.xml}}
+      cp "$sxml" "$GOODFETCH_EVIDENCE_DIR/$base"
+      [ -z "$runners" ] || runners="$runners,"
+      runners="$runners{{\"runner\":\"$rname\",\"exit_status\":$rc,\"junit_paths\":[\"$base\"]}}"
+    done
+  fi
+  printf '{{"schema_version":1,"invocation_id":"%s","step":"%s","exit_status":%s,"runners":[%s],"non_test_failures":[]}}\n' \
+    "$inv" "$step" "$rc" "$runners" >"$GOODFETCH_EVIDENCE_DIR/manifest.json"
+}}
+first_arg="$1"
+trap 'ec=$?; write_standin_manifest "$first_arg" "$ec"' EXIT
 echo "$*" >>"{calls}"
 echo "$*|${{DBUS_SESSION_BUS_ADDRESS:-}}|${{GOODFETCH_OS_SERVICES:-}}|${{GOODFETCH_TEST_DNS_NAMESPACE:-}}" >>"{variables}"
 echo "$*|${{NEXTEST_TEST_THREADS-unset}}|${{CARGO_BUILD_JOBS-unset}}" >>"{caps}"
@@ -270,6 +312,17 @@ fi
 if [ "$1" = _gate-run ]; then shift; exec "{xtask}" gate run "$@"; fi
 if [ "$1" = _gate-circuit-breaker ]; then shift; exec "{xtask}" gate circuit-breaker "$@"; fi
 if [ "$1" = _gate-evaluate-ratchet ]; then shift; exec "{xtask}" gate evaluate-ratchet "$@"; fi
+if [ "$1" = _gate-validate-evidence ]; then shift; exec "{xtask}" gate validate-evidence --dir "$1"; fi
+if [ "$1" = _gate-inventory ]; then
+  shift
+  if [ -f "{inventory_listings}" ]; then
+    exec "{xtask}" gate inventory --listings-dir "$(cat "{inventory_listings}")" "$@"
+  fi
+  exit 0
+fi
+if [ "$1" = _gate-ingest-results ] && [ -f "{real_ingest}" ]; then
+  exec "{xtask}" results ingest --local --store "$(cat "{real_ingest}")" --form "$2" --status "$3"
+fi
 if [ "$1" = _gate-plan ]; then
   if [ -f "{plan}" ]; then cat "{plan}"; else cat "{default_plan}"; fi
 fi
@@ -322,6 +375,9 @@ fi
         plan = folder.join("plan").display(),
         default_plan = folder.join("default-plan").display(),
         xtask = env!("CARGO_BIN_EXE_xtask"),
+        omit_manifest = folder.join("omit-manifest").display(),
+        inventory_listings = folder.join("inventory-listings").display(),
+        real_ingest = folder.join("real-ingest").display(),
         failing = folder.join("failing").display(),
         statuses = folder.join("statuses").display(),
         leaving = folder.join("leaving").display(),
@@ -426,6 +482,8 @@ fn pre_merge_with_env(
                 && !call.starts_with("_gate-run ")
                 && !call.starts_with("_gate-circuit-breaker ")
                 && !call.starts_with("_gate-evaluate-ratchet ")
+                && !call.starts_with("_gate-validate-evidence ")
+                && !call.starts_with("_gate-inventory ")
                 && !call.starts_with("_gate-ingest-results ")
         })
         .partition(is_gate);
@@ -1702,7 +1760,7 @@ fn a_failed_stress_run_is_recorded_with_when_it_began() {
     "",
     Some(100),
     true,
-    "pre-merge fail --junit target/t2-junit/chunk-1.xml"
+    "pre-merge fail --evidence-dir target/gate-evidence/001-pre-merge"
 )]
 #[case::the_audit_fails("features-audit=1\n", Some(1), true, "pre-merge fail")]
 #[case::another_failure("test pre-merge --rust-only=3\n", Some(3), false, "pre-merge fail")]
@@ -2631,9 +2689,10 @@ fi
         run2.gate.iter().any(|g| {
             g.starts_with("_gate-record merge planned pre-merge fail ")
                 && g.contains("--halted")
-                && g.contains("target/t2-junit/chunk-1.xml")
+                && g.contains("--evidence-dir target/gate-evidence/001-pre-merge-chunk-1")
+                && !g.contains("target/t2-junit/chunk-1.xml")
         }),
-        "halted pre-merge must record partial JUnit with --halted: {:?}",
+        "halted pre-merge must record immutable --evidence-dir with --halted (no duplicate legacy --junit): {:?}",
         run2.gate
     );
 }
@@ -2703,6 +2762,11 @@ fn run_t2_with_junit(known_manifest: &[u8], junit_xml: &str, exit_code: i32, obs
     let workspace = Workspace::from_fixture("empty");
     workspace.write("ci/known-failures.toml", known_manifest);
     let stand_in = stand_in_just(&workspace);
+    std::fs::write(
+        stand_in.join("plan"),
+        plan(&workspace, "earlier", "planned", "-", "-", &[]),
+    )
+    .unwrap();
     let junit_payload = stand_in.join("t2-junit.xml");
     std::fs::write(&junit_payload, junit_xml).unwrap();
     let just_path = stand_in.join("just");
@@ -2825,6 +2889,22 @@ fn t2_ratchet_observe_t2_allows_unlisted_failure_non_blocking() {
         "expected note[observe-t2] for observed failure:\nstdout:{}\nstderr:{}",
         observed.stdout,
         observed.stderr
+    );
+    assert!(
+        observed
+            .gate
+            .iter()
+            .any(|c| c.starts_with("_gate-record merge planned t2-suite waived")),
+        "--observe-t2 unlisted JUnit failure must record `waived` (never `pass`): {:?}",
+        observed.gate
+    );
+    assert!(
+        !observed
+            .gate
+            .iter()
+            .any(|c| c == "_gate-record merge planned t2-suite pass"),
+        "--observe-t2 unlisted JUnit failure must NEVER record `pass`: {:?}",
+        observed.gate
     );
 }
 
@@ -4066,4 +4146,1601 @@ printf 'allocated_cpus=%s\nallowed_cpus=%s\nmemory_high_gib=%s\nnextest_test_thr
         fallback_kv,
         "gate-host.sh xtask delegation branch must match shell fallback exactly"
     );
+}
+
+#[test]
+fn chunked_suite_hoists_tools_quarantine_and_runs_doctests_and_unreferenced_once() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+    let members = "crate-a crate-b crate-c";
+    let part_plan = plan(
+        &workspace,
+        "earlier",
+        "planned",
+        members,
+        "-",
+        &[("pre-merge", "part", members, "members to rerun")],
+    );
+    std::fs::write(stand_in.join("plan"), part_plan).unwrap();
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["all"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_T2_CHUNK_SIZE", "2"),
+        ],
+    );
+    assert_eq!(
+        run.code,
+        Some(0),
+        "stdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+
+    let tools_pos = run.calls.iter().position(|c| c == "_test-tools");
+    let quarantine_pos = run.calls.iter().position(|c| c == "_quarantine-exclude");
+    let chunk1_pos = run
+        .calls
+        .iter()
+        .position(|c| c == "test pre-merge crate-a crate-b");
+    let chunk2_pos = run.calls.iter().position(|c| c == "test pre-merge crate-c");
+    let doctests_pos = run
+        .calls
+        .iter()
+        .position(|c| c == "_test-doctests crate-a crate-b crate-c");
+    let unref_pos = run.calls.iter().position(|c| {
+        c.starts_with("_test-unreferenced-snapshots ") && c.ends_with(" crate-a crate-b crate-c")
+    });
+
+    assert_eq!(
+        run.calls
+            .iter()
+            .filter(|c| c.as_str() == "_test-tools")
+            .count(),
+        1,
+        "_test-tools must run exactly once: {:?}",
+        run.calls
+    );
+    assert_eq!(
+        run.calls
+            .iter()
+            .filter(|c| c.as_str() == "_quarantine-exclude")
+            .count(),
+        1,
+        "_quarantine-exclude must run exactly once: {:?}",
+        run.calls
+    );
+    assert!(
+        tools_pos < chunk1_pos && quarantine_pos < chunk1_pos,
+        "hoisted setup must precede chunk 1: {:?}",
+        run.calls
+    );
+    assert!(
+        chunk2_pos < doctests_pos && doctests_pos < unref_pos,
+        "doctests and unreferenced snapshot judgment must run once after all chunks: {:?}",
+        run.calls
+    );
+}
+
+#[test]
+fn chunked_suite_fails_closed_on_planted_doctest_failure() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+    let members = "crate-a crate-b crate-c";
+    let part_plan = plan(
+        &workspace,
+        "earlier",
+        "planned",
+        members,
+        "-",
+        &[("t2-suite", "part", members, "members to rerun")],
+    );
+    std::fs::write(stand_in.join("plan"), part_plan).unwrap();
+    std::fs::write(
+        stand_in.join("statuses"),
+        "_test-doctests crate-a crate-b crate-c=101\n",
+    )
+    .unwrap();
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_T2_CHUNK_SIZE", "2"),
+        ],
+    );
+    assert_eq!(
+        run.code,
+        Some(101),
+        "planted doctest failure must turn the gate red:\nstdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.gate
+            .iter()
+            .any(|g| g == "_gate-record merge planned t2-suite fail"),
+        "planted doctest failure must record t2-suite fail with no partial green JUnit: {:?}",
+        run.gate
+    );
+}
+
+#[test]
+fn chunked_suite_compile_error_marks_every_planned_crate_red() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+    let members = "crate-green crate-compile-err crate-unrun";
+    let part_plan = plan(
+        &workspace,
+        "earlier",
+        "planned",
+        members,
+        "-",
+        &[("t2-suite", "part", members, "members to rerun")],
+    );
+    std::fs::write(stand_in.join("plan"), part_plan).unwrap();
+
+    let chunk_just = stand_in.join("just");
+    let base_script = std::fs::read_to_string(&chunk_just).unwrap();
+    let hook = r#"
+if [ "$1" = test ] && [ "$2" = t2 ] && [ "$3" != --shuffled-all ]; then
+  member="$3"
+  mkdir -p target/nextest/t2
+  case "$member" in
+    crate-green)
+      printf '<?xml version="1.0" encoding="UTF-8"?><testsuites tests="1" failures="0"><testsuite name="crate-green::it" tests="1" failures="0"><testcase classname="crate-green::it" name="ok"/></testsuite></testsuites>\n' >target/nextest/t2/junit.xml
+      exit 0
+      ;;
+    crate-compile-err)
+      exit 101
+      ;;
+  esac
+fi
+"#;
+    let patched = base_script.replacen(
+        "if [ \"$1\" = _gate-steps ]; then",
+        &format!("{hook}\nif [ \"$1\" = _gate-steps ]; then"),
+        1,
+    );
+    std::fs::write(&chunk_just, patched).unwrap();
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_T2_CHUNK_SIZE", "1"),
+        ],
+    );
+    assert_eq!(run.code, Some(101), "{}", run.stderr);
+    assert!(
+        !run.calls.iter().any(|c| c == "test t2 crate-unrun"),
+        "compile error must halt remaining chunks: {:?}",
+        run.calls
+    );
+    assert!(
+        run.gate
+            .iter()
+            .any(|g| g == "_gate-record merge planned t2-suite fail"),
+        "compile error must fail closed with zero --junit evidence so every planned crate is marked red: {:?}",
+        run.gate
+    );
+}
+
+#[test]
+fn pre_merge_passes_explicit_xtask_arg_and_ignores_ambient_env() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+    let xtask_calls = stand_in.join("explicit-xtask-calls");
+    let explicit_xtask = stand_in.join("gated-xtask");
+    std::fs::write(
+        &explicit_xtask,
+        format!(
+            "#!/bin/sh\necho \"$*\" >>\"{}\"\n\
+             if [ \"$1\" = gate ] && [ \"$2\" = host-check ]; then\n\
+               printf 'allocated_cpus=4\\nallowed_cpus=0-3\\nmemory_high_gib=8\\nnextest_test_threads=4\\ncargo_build_jobs=4\\n'\n\
+             fi\n",
+            xtask_calls.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&explicit_xtask, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Update stand-in `just` to unwrap leading `xtask_bin=...` before dispatching `_gate-steps`.
+    let just_path = stand_in.join("just");
+    let just_script = std::fs::read_to_string(&just_path).unwrap();
+    let unwrap = "echo \"$*\" >>";
+    let patched = just_script.replacen(
+        "if [ \"$1\" = _gate-steps ]; then",
+        "case \"$1\" in xtask_bin=*) shift ;; esac\nif [ \"$1\" = _gate-steps ]; then",
+        1,
+    );
+    assert!(patched.contains(unwrap));
+    std::fs::write(&just_path, patched).unwrap();
+
+    let ambient_stale = stand_in.join("ambient-stale-xtask");
+    let ambient_log = stand_in.join("ambient-stale.log");
+    std::fs::write(
+        &ambient_stale,
+        format!(
+            "#!/bin/sh\necho \"$*\" >>\"{}\"\nexit 0\n",
+            ambient_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ambient_stale, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["--xtask", explicit_xtask.to_str().unwrap(), "docs"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_XTASK_BIN", ambient_stale.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(
+        run.code,
+        Some(0),
+        "stdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        !ambient_log.exists(),
+        "gate_compute_budget must ignore ambient GOODFETCH_XTASK_BIN"
+    );
+    let explicit_log = std::fs::read_to_string(&xtask_calls).unwrap_or_default();
+    assert!(
+        explicit_log.contains("gate host-check --lock-held"),
+        "expected explicit xtask binary to run host-check, got:\n{explicit_log}"
+    );
+    let expected_prefix = format!("xtask_bin={} ", explicit_xtask.display());
+    assert!(
+        run.calls
+            .iter()
+            .any(|c| c.starts_with(&expected_prefix) && c.contains("lint-documents")),
+        "expected pre-merge.sh to pass explicit xtask_bin= to downstream just calls: {:?}",
+        run.calls
+    );
+}
+
+fn write_cgroup_v2_fixture(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join("cpu.stat"),
+        "usage_usec 10000\nuser_usec 7000\nsystem_usec 3000\nnr_throttled 1\nthrottled_usec 50\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("cpu.pressure"),
+        "some avg10=0.10 avg60=0.20 avg300=0.30 total=100\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=20\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("memory.pressure"),
+        "some avg10=0.05 avg60=0.05 avg300=0.05 total=200\nfull avg10=0.01 avg60=0.01 avg300=0.01 total=40\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("io.pressure"),
+        "some avg10=0.02 avg60=0.02 avg300=0.02 total=300\nfull avg10=0.01 avg60=0.01 avg300=0.01 total=60\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("memory.current"), "10485760\n").unwrap();
+    std::fs::write(dir.join("memory.peak"), "20971520\n").unwrap();
+}
+
+#[test]
+fn step_boundary_cgroup_v2_sampling_emits_structured_counters_and_degrades_to_null_when_absent() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+
+    let cgroup_dir = workspace.path().join("cgroup-fixture");
+    write_cgroup_v2_fixture(&cgroup_dir);
+
+    // Mutate the fixture cgroup counters during `dco` so before != after.
+    let just_path = stand_in.join("just");
+    let just_orig = std::fs::read_to_string(&just_path).unwrap();
+    let mutate = format!(
+        "if [ \"$1\" = dco ] && [ -d \"{cg}\" ]; then\n\
+           printf 'usage_usec 16500\\nuser_usec 11500\\nsystem_usec 5000\\nnr_throttled 2\\nthrottled_usec 175\\n' >\"{cg}/cpu.stat\"\n\
+           printf 'some avg10=0.20 avg60=0.20 avg300=0.30 total=145\\nfull avg10=0.05 avg60=0.00 avg300=0.00 total=32\\n' >\"{cg}/cpu.pressure\"\n\
+           printf 'some avg10=0.10 avg60=0.05 avg300=0.05 total=260\\nfull avg10=0.02 avg60=0.01 avg300=0.01 total=55\\n' >\"{cg}/memory.pressure\"\n\
+           printf 'some avg10=0.04 avg60=0.02 avg300=0.02 total=390\\nfull avg10=0.02 avg60=0.01 avg300=0.01 total=85\\n' >\"{cg}/io.pressure\"\n\
+           printf '15728640\\n' >\"{cg}/memory.current\"\n\
+           printf '31457280\\n' >\"{cg}/memory.peak\"\n\
+         fi\n",
+        cg = cgroup_dir.display(),
+    );
+    let patched = just_orig.replacen("#!/bin/sh\n", &format!("#!/bin/sh\n{mutate}"), 1);
+    std::fs::write(&just_path, patched).unwrap();
+
+    let timing_with_cg = workspace.path().join("timings-cg.tsv");
+    let run_cg = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["docs"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            (
+                "GOODFETCH_GATE_TIMING_FILE",
+                timing_with_cg.to_str().unwrap(),
+            ),
+            ("GOODFETCH_GATE_CGROUP_DIR", cgroup_dir.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(run_cg.code, Some(0), "{}{}", run_cg.stdout, run_cg.stderr);
+
+    let events = std::fs::read_to_string(&timing_with_cg).unwrap();
+    let dco_line = events
+        .lines()
+        .find(|line| line.starts_with("step\tdco\t"))
+        .unwrap_or_else(|| panic!("missing dco step line in:\n{events}"));
+    let cols: Vec<&str> = dco_line.splitn(7, '\t').collect();
+    assert_eq!(cols.len(), 7, "expected 7th cgroup column: {dco_line}");
+    let cg: serde_json::Value = serde_json::from_str(cols[6])
+        .unwrap_or_else(|e| panic!("invalid cgroup JSON in `{}`: {e}", cols[6]));
+    assert_eq!(cg["cpu_usage_delta_usec"], 6500);
+    assert_eq!(cg["cpu_user_delta_usec"], 4500);
+    assert_eq!(cg["cpu_system_delta_usec"], 2000);
+    assert_eq!(cg["cpu_throttled_delta_usec"], 125);
+    assert_eq!(cg["cpu_pressure_some_delta_usec"], 45);
+    assert_eq!(cg["cpu_pressure_full_delta_usec"], 12);
+    assert_eq!(cg["memory_pressure_some_delta_usec"], 60);
+    assert_eq!(cg["memory_pressure_full_delta_usec"], 15);
+    assert_eq!(cg["io_pressure_some_delta_usec"], 90);
+    assert_eq!(cg["io_pressure_full_delta_usec"], 25);
+    assert_eq!(cg["memory_peak_bytes"], 31_457_280);
+    assert_eq!(cg["before"]["memory_current_bytes"], 10_485_760);
+    assert_eq!(cg["after"]["memory_current_bytes"], 15_728_640);
+
+    // Absent cgroup directory degrades cleanly to `null` with zero warning noise.
+    let missing_cg = workspace.path().join("no-such-cgroup");
+    let timing_absent = workspace.path().join("timings-absent.tsv");
+    let run_absent = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["docs"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            (
+                "GOODFETCH_GATE_TIMING_FILE",
+                timing_absent.to_str().unwrap(),
+            ),
+            ("GOODFETCH_GATE_CGROUP_DIR", missing_cg.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(
+        run_absent.code,
+        Some(0),
+        "{}{}",
+        run_absent.stdout,
+        run_absent.stderr
+    );
+    assert!(
+        !run_absent.stderr.to_lowercase().contains("cgroup"),
+        "absent cgroup must not emit warning noise: {}",
+        run_absent.stderr
+    );
+    let absent_events = std::fs::read_to_string(&timing_absent).unwrap();
+    let absent_dco = absent_events
+        .lines()
+        .find(|line| line.starts_with("step\tdco\t"))
+        .unwrap_or_else(|| panic!("missing dco step line in:\n{absent_events}"));
+    let absent_cols: Vec<&str> = absent_dco.splitn(7, '\t').collect();
+    assert_eq!(
+        absent_cols.len(),
+        7,
+        "expected 7th null column: {absent_dco}"
+    );
+    assert_eq!(absent_cols[6], "null");
+}
+
+#[test]
+fn missing_evidence_manifest_fails_test_producing_step_red() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+    std::fs::write(stand_in.join("plan"), no_earlier_run(&workspace, "planned")).unwrap();
+    std::fs::write(
+        stand_in.join("omit-manifest"),
+        "journeys --smoke --junit target/smoke-junit\n",
+    )
+    .unwrap();
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
+    );
+
+    assert_ne!(
+        run.code,
+        Some(0),
+        "test-producing step without manifest.json must fail red:\nstdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr
+            .contains("finished without a valid evidence manifest"),
+        "expected missing-manifest error:\n{}",
+        run.stderr
+    );
+    assert!(
+        run.gate
+            .contains(&"_gate-record merge planned smoke-journeys fail".to_owned()),
+        "expected smoke-journeys recorded fail: {:?}",
+        run.gate
+    );
+}
+
+#[test]
+fn immutable_evidence_folders_preserve_non_rust_junit_across_smoke_journeys_for_local_ingest() {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.git(&["init", "--quiet"]);
+    workspace.write("README.md", b"# fixture\n");
+    workspace.git(&["add", "--all"]);
+    workspace.git(&["commit", "--quiet", "--no-verify", "-m", "fixture"]);
+
+    let stand_in = stand_in_just(&workspace);
+    let store_dir = workspace.path().join("local-results-store");
+    std::fs::write(
+        stand_in.join("real-ingest"),
+        format!("{}\n", store_dir.display()),
+    )
+    .unwrap();
+    let part_plan = plan(
+        &workspace,
+        "earlier",
+        "planned",
+        "crate-a crate-b",
+        "-",
+        &[("t2-suite", "part", "crate-a crate-b", "members to rerun")],
+    );
+    std::fs::write(stand_in.join("plan"), part_plan).unwrap();
+
+    // Hook stand-in just so chunk-1 writes nextest XML, non-rust writes Vitest +
+    // Playwright + pytest XMLs, and smoke-journeys wipes `target/junit/*.xml`
+    // (reproducing the historical bug!) while writing its own smoke nextest XML.
+    let just_path = stand_in.join("just");
+    let orig = std::fs::read_to_string(&just_path).unwrap();
+    let hook = r#"
+if [ "$1" = test ] && [ "$2" = t2 ] && [ "$3" = crate-a ]; then
+  mkdir -p target/nextest/t2
+  printf '<testsuites><testsuite name="crate-a::it"><testcase name="rust_ok" time="0.1"/></testsuite></testsuites>\n' >target/nextest/t2/junit.xml
+elif [ "$1" = test ] && [ "$2" = t2 ] && [ "$4" = --non-rust-only ]; then
+  mkdir -p target/junit
+  printf '<testsuites><testsuite name="sdks/ts"><testcase classname="a.test.ts" name="vitest_ok" time="0.1"/></testsuite></testsuites>\n' >target/junit/vitest.xml
+  printf '<testsuites><testsuite name="docs/e2e"><testcase classname="docs.spec.ts" name="pw_ok" time="0.2"/></testsuite></testsuites>\n' >target/junit/playwright.xml
+  printf '<testsuites><testsuite name="pytest"><testcase classname="tests.test_py" name="pytest_ok" time="0.1"/></testsuite></testsuites>\n' >target/junit/pytest.xml
+elif [ "$1" = journeys ]; then
+  rm -f target/junit/*.xml
+  mkdir -p target/smoke-junit
+  printf '<testsuites><testsuite name="journeys::smoke"><testcase name="smoke_ok" time="0.1"/></testsuite></testsuites>\n' >target/smoke-junit/nextest.xml
+fi
+"#;
+    let patched = orig.replacen("#!/bin/sh\n", &format!("#!/bin/sh\n{hook}\n"), 1);
+    std::fs::write(&just_path, patched).unwrap();
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_T2_CHUNK_SIZE", "1"),
+        ],
+    );
+    assert_eq!(
+        run.code,
+        Some(0),
+        "stdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+
+    // Every invocation has its own distinct immutable evidence folder + manifest.
+    let ev_dirs: Vec<PathBuf> = std::fs::read_dir(workspace.path().join("target/gate-evidence"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|p| p.join("manifest.json").is_file())
+        .collect();
+    assert!(
+        ev_dirs.len() >= 4,
+        "expected distinct evidence dirs for chunks + non-rust + smoke: {ev_dirs:?}"
+    );
+
+    let index_text = std::fs::read_to_string(store_dir.join("index.jsonl"))
+        .expect("local results index.jsonl must exist");
+    for expected in ["rust_ok", "vitest_ok", "pw_ok", "pytest_ok", "smoke_ok"] {
+        assert!(
+            index_text.contains(expected),
+            "expected `{expected}` persisted in local results index:\n{index_text}"
+        );
+    }
+}
+
+fn init_clean_git_fixture(workspace: &Workspace) {
+    workspace.git(&["init", "--quiet"]);
+    workspace.write(
+        ".gitignore",
+        b"/stand-in/\n/target/\n/records/\n/runner-temp/\n",
+    );
+    workspace.write("README.md", b"# clean fixture\n");
+    workspace.git(&["add", "--all"]);
+    workspace.git(&["commit", "--quiet", "--no-verify", "-m", "clean fixture"]);
+}
+
+#[test]
+fn step_that_dirties_worktree_fails_immediately_names_files_and_does_not_record_green() {
+    let workspace = Workspace::from_fixture("empty");
+    init_clean_git_fixture(&workspace);
+    let stand_in = stand_in_just(&workspace);
+    std::fs::write(stand_in.join("plan"), no_earlier_run(&workspace, "planned")).unwrap();
+
+    let just_path = stand_in.join("just");
+    let orig = std::fs::read_to_string(&just_path).unwrap();
+    let hook = r#"
+if [ "$1" = lint ]; then
+  echo "dirty edit" >>README.md
+  echo "untracked" >stray-artifact.tmp
+fi
+"#;
+    let dirty_record_hook = r#"if [ "$1" = _gate-record ] && [ -n "$(git status --porcelain --untracked-files=all 2>/dev/null || true)" ]; then
+  echo "error: refusing to record on dirty worktree" >&2
+  exit 1
+fi
+"#;
+    let patched = orig
+        .replacen("#!/bin/sh\n", &format!("#!/bin/sh\n{hook}\n"), 1)
+        .replacen(
+            "if [ \"$1\" = _gate-steps ]; then",
+            &format!("{dirty_record_hook}if [ \"$1\" = _gate-steps ]; then"),
+            1,
+        );
+    std::fs::write(&just_path, patched).unwrap();
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["quick"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
+    );
+
+    assert_ne!(
+        run.code,
+        Some(0),
+        "step that dirtied worktree must fail red:\nstdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("lint")
+            && run.stderr.contains("README.md")
+            && run.stderr.contains("stray-artifact.tmp"),
+        "stderr must name offending step and dirty files:\n{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr
+            .contains("error: the gate is red: 1 step failed (worktree dirtied by lint)"),
+        "conclude summary must still run even when _gate-record exits 1 on dirty tree:\nstdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.gate
+            .contains(&"_gate-record merge planned lint fail".to_owned())
+            && !run
+                .gate
+                .contains(&"_gate-record merge planned lint pass".to_owned()),
+        "dirty step must record fail, never pass: {:?}",
+        run.gate
+    );
+    assert!(
+        !run.calls.iter().any(|c| c.starts_with("_suite quick")),
+        "downstream steps must not run after dirty worktree: {:?}",
+        run.calls
+    );
+}
+
+#[test]
+fn chunk_that_dirties_worktree_fails_immediately_without_running_subsequent_chunks() {
+    let workspace = Workspace::from_fixture("empty");
+    init_clean_git_fixture(&workspace);
+    let stand_in = stand_in_just(&workspace);
+    let part_plan = plan(
+        &workspace,
+        "earlier",
+        "planned",
+        "crate-a crate-b crate-c",
+        "-",
+        &[(
+            "t2-suite",
+            "part",
+            "crate-a crate-b crate-c",
+            "members to rerun",
+        )],
+    );
+    std::fs::write(stand_in.join("plan"), part_plan).unwrap();
+
+    let just_path = stand_in.join("just");
+    let orig = std::fs::read_to_string(&just_path).unwrap();
+    let hook = r#"
+if [ "$1" = test ] && [ "$2" = t2 ] && [ "$3" = crate-a ]; then
+  echo "leaked" >leaked-by-chunk.txt
+fi
+"#;
+    let patched = orig.replacen("#!/bin/sh\n", &format!("#!/bin/sh\n{hook}\n"), 1);
+    std::fs::write(&just_path, patched).unwrap();
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_T2_CHUNK_SIZE", "1"),
+        ],
+    );
+
+    assert_ne!(
+        run.code,
+        Some(0),
+        "chunk that dirtied worktree must fail red:\nstdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("t2-suite chunk-1") && run.stderr.contains("leaked-by-chunk.txt"),
+        "stderr must name offending chunk and dirty file:\n{}",
+        run.stderr
+    );
+    assert!(
+        !run.calls.iter().any(|c| c.contains("crate-b")
+            || c.contains("crate-c")
+            || c.contains("--non-rust-only")),
+        "subsequent chunks must not run on dirty tree: {:?}",
+        run.calls
+    );
+    assert!(
+        !run.gate
+            .contains(&"_gate-record merge planned t2-suite pass".to_owned()),
+        "dirty chunk must not record t2-suite green: {:?}",
+        run.gate
+    );
+}
+
+#[test]
+fn observe_t2_does_not_turn_missing_manifest_green_in_chunked_t2_suite() {
+    let workspace = Workspace::from_fixture("empty");
+    init_clean_git_fixture(&workspace);
+    let stand_in = stand_in_just(&workspace);
+    let part_plan = plan(
+        &workspace,
+        "earlier",
+        "planned",
+        "crate-a crate-b",
+        "-",
+        &[("t2-suite", "part", "crate-a crate-b", "members to rerun")],
+    );
+    std::fs::write(stand_in.join("plan"), part_plan).unwrap();
+
+    let just_path = stand_in.join("just");
+    let orig = std::fs::read_to_string(&just_path).unwrap();
+    // Simulate a missing manifest on chunk-1 and a circuit-breaker trip while --observe-t2 is active.
+    let hook = r#"
+if [ "$1" = _gate-validate-evidence ]; then
+  echo "error: missing evidence manifest in $2" >&2
+  exit 1
+fi
+if [ "$1" = _gate-circuit-breaker ]; then
+  exit 1
+fi
+"#;
+    let patched = orig.replacen(
+        "if [ \"$1\" = _gate-steps ]; then",
+        &format!("{hook}if [ \"$1\" = _gate-steps ]; then"),
+        1,
+    );
+    std::fs::write(&just_path, patched).unwrap();
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_T2_CHUNK_SIZE", "1"),
+            ("GOODFETCH_OBSERVE_T2", "1"),
+        ],
+    );
+
+    assert_ne!(
+        run.code,
+        Some(0),
+        "missing evidence manifest must stay red even under --observe-t2:\nstdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        !run.gate
+            .contains(&"_gate-record merge planned t2-suite pass".to_owned()),
+        "missing manifest must never record t2-suite pass under --observe-t2: {:?}",
+        run.gate
+    );
+}
+
+fn write_inventory_fixture_listings() -> tempfile::TempDir {
+    let listings_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        listings_dir.path().join("nextest.json"),
+        r#"{
+          "rust-suites": {
+            "crate-alpha::it": {
+              "package-name": "crate-alpha",
+              "kind": "test",
+              "binary-name": "it",
+              "testcases": { "ok_one": {}, "ok_two": {} }
+            },
+            "crate-silent::it": {
+              "package-name": "crate-silent",
+              "kind": "test",
+              "binary-name": "it",
+              "testcases": { "never_ran": {} }
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+    listings_dir
+}
+
+fn run_inventory_fixture_gate(
+    listings_str: &str,
+    members: &str,
+    observe_t2: bool,
+    hook: &str,
+) -> (Workspace, Run) {
+    let ws = Workspace::from_fixture("empty");
+    ws.write("ci/known-failures.toml", b"");
+    let standin = stand_in_just(&ws);
+    let part_plan = plan(
+        &ws,
+        "earlier",
+        "planned",
+        members,
+        "-",
+        &[("t2-suite", "part", members, "members to rerun")],
+    );
+    std::fs::write(standin.join("plan"), &part_plan).unwrap();
+    std::fs::write(standin.join("inventory-listings"), listings_str).unwrap();
+    let just = standin.join("just");
+    let orig = std::fs::read_to_string(&just).unwrap();
+    std::fs::write(
+        &just,
+        orig.replacen("#!/bin/sh\n", &format!("#!/bin/sh\n{hook}\n"), 1),
+    )
+    .unwrap();
+    let mut env = vec![
+        ("GOODFETCH_GATE_CGROUP", "off"),
+        ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ("GOODFETCH_GATE_T2_CHUNK_SIZE", "0"),
+    ];
+    if observe_t2 {
+        env.push(("GOODFETCH_OBSERVE_T2", "1"));
+    }
+    let run = pre_merge_with_env(&ws, &standin, &["t2"], &env);
+    (ws, run)
+}
+
+/// Active test inventory guard (`E6`, #4308): a planned unit whose runner exits
+/// `0` while producing zero observed JUnit test cases fails closed with an
+/// explicit inventory diagnostic in BOTH strict `T2` and `--observe-t2` (never
+/// waivable, never recorded `pass` or `waived`).
+#[test]
+fn active_inventory_guard_fails_closed_on_zero_test_unit_in_strict_and_observe_t2() {
+    let listings_dir = write_inventory_fixture_listings();
+    let listings_str = listings_dir.path().to_str().unwrap();
+    let members = "crate-alpha crate-silent crate-empty";
+    let zero_test_hook = r#"
+if [ "$1" = test ] && [ "$2" = t2 ]; then
+  mkdir -p target/nextest/t2
+  cat >target/nextest/t2/junit.xml <<'XML'
+<testsuites tests="2"><testsuite name="crate-alpha::it"><testcase classname="crate-alpha::it" name="ok_one"/><testcase classname="crate-alpha::it" name="ok_two"/></testsuite></testsuites>
+XML
+fi
+"#;
+    for observe_t2 in [false, true] {
+        let (ws, run) =
+            run_inventory_fixture_gate(listings_str, members, observe_t2, zero_test_hook);
+        assert_ne!(
+            run.code,
+            Some(0),
+            "unexpected zero-test unit must fail closed (observe_t2={observe_t2}):\nstdout:{}\nstderr:{}",
+            run.stdout,
+            run.stderr
+        );
+        assert!(
+            run.gate
+                .contains(&"_gate-record merge planned t2-suite fail".to_owned()),
+            "inventory fault must record fail (observe_t2={observe_t2}): {:?}",
+            run.gate
+        );
+        assert!(
+            !run.gate
+                .iter()
+                .any(|c| c.contains("t2-suite pass") || c.contains("t2-suite waived")),
+            "inventory fault must never record pass or waived (observe_t2={observe_t2}): {:?}",
+            run.gate
+        );
+        assert!(
+            run.stderr.contains(
+                "error[inventory] step=t2-suite runner=nextest member=crate-silent expected=1 observed=0 status=zero-tests-executed missing=[crate-silent::it never_ran]"
+            ),
+            "expected explicit zero-test inventory diagnostic (observe_t2={observe_t2}):\n{}",
+            run.stderr
+        );
+        assert!(
+            run.stderr.contains("error[inventory-fault]"),
+            "expected ratchet inventory-fault classification (observe_t2={observe_t2}):\n{}",
+            run.stderr
+        );
+        assert!(
+            !run.stderr.contains("member=crate-empty"),
+            "legitimate zero-test unit crate-empty must NOT be flagged:\n{}",
+            run.stderr
+        );
+        let summary_path = ws
+            .path()
+            .join("target/gate-evidence/t2-suite-inventory.json");
+        let summary_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&summary_path).unwrap()).unwrap();
+        assert_eq!(summary_json["zero_tests_count"], 1, "{summary_json}");
+        assert_eq!(summary_json["ok_count"], 2, "{summary_json}");
+    }
+}
+
+/// Regression for K1: when `smoke-journeys` is reused so `t2-suite` is the sole
+/// failing step and its runner exits `0` while failing the active inventory
+/// guard, `ci/pre-merge.sh` must exit `1` (never `0` false green).
+#[test]
+fn active_inventory_guard_exits_nonzero_when_smoke_journeys_is_reused() {
+    let listings_dir = write_inventory_fixture_listings();
+    let listings_str = listings_dir.path().to_str().unwrap();
+    let members = "crate-alpha crate-silent crate-empty";
+    let zero_test_hook = r#"
+if [ "$1" = test ] && [ "$2" = t2 ]; then
+  mkdir -p target/nextest/t2
+  cat >target/nextest/t2/junit.xml <<'XML'
+<testsuites tests="2"><testsuite name="crate-alpha::it"><testcase classname="crate-alpha::it" name="ok_one"/><testcase classname="crate-alpha::it" name="ok_two"/></testsuite></testsuites>
+XML
+fi
+"#;
+    for observe_t2 in [false, true] {
+        let ws = Workspace::from_fixture("empty");
+        ws.write("ci/known-failures.toml", b"");
+        let standin = stand_in_just(&ws);
+        let part_plan = plan(
+            &ws,
+            "earlier",
+            "planned",
+            members,
+            "-",
+            &[
+                ("t2-suite", "part", members, "members to rerun"),
+                ("smoke-journeys", "reuse", "-", "reused"),
+            ],
+        );
+        std::fs::write(standin.join("plan"), &part_plan).unwrap();
+        std::fs::write(standin.join("inventory-listings"), listings_str).unwrap();
+        let just = standin.join("just");
+        let orig = std::fs::read_to_string(&just).unwrap();
+        std::fs::write(
+            &just,
+            orig.replacen("#!/bin/sh\n", &format!("#!/bin/sh\n{zero_test_hook}\n"), 1),
+        )
+        .unwrap();
+        let mut env = vec![
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_T2_CHUNK_SIZE", "0"),
+        ];
+        if observe_t2 {
+            env.push(("GOODFETCH_OBSERVE_T2", "1"));
+        }
+        let run = pre_merge_with_env(&ws, &standin, &["t2"], &env);
+        assert_eq!(
+            run.code,
+            Some(1),
+            "sole failing 0-exit t2-suite must exit 1 (observe_t2={observe_t2}):\nstdout:{}\nstderr:{}",
+            run.stdout,
+            run.stderr
+        );
+        assert!(
+            run.stderr.contains("t2-suite: exit status 1"),
+            "expected normalized exit status 1 in stderr (observe_t2={observe_t2}):\n{}",
+            run.stderr
+        );
+    }
+}
+
+/// Regression for K1 (chunked): when a chunked `t2-suite` runner exits `0` but
+/// leaves `target/non-junit-failure.txt` so `evaluate_t2_ratchet` fails the
+/// chunk, the gate must exit non-zero (never `0`).
+#[test]
+fn chunked_t2_suite_exits_nonzero_when_zero_exit_chunk_leaves_non_junit_failure() {
+    let ws = Workspace::from_fixture("empty");
+    ws.write("ci/known-failures.toml", b"");
+    let standin = stand_in_just(&ws);
+    let members = "crate-alpha crate-beta";
+    let part_plan = plan(
+        &ws,
+        "earlier",
+        "planned",
+        members,
+        "-",
+        &[
+            ("t2-suite", "part", members, "members to rerun"),
+            ("smoke-journeys", "reuse", "-", "reused"),
+        ],
+    );
+    std::fs::write(standin.join("plan"), &part_plan).unwrap();
+    let hook = r#"
+if [ "$1" = test ] && [ "$2" = t2 ]; then
+  mkdir -p target/nextest/t2
+  printf '<testsuites tests="1"><testsuite name="crate-alpha::it"><testcase classname="crate-alpha::it" name="ok"/></testsuite></testsuites>' >target/nextest/t2/junit.xml
+  printf 'non-junit-fault:1\n' >target/non-junit-failure.txt
+  exit 0
+fi
+"#;
+    let just = standin.join("just");
+    let orig = std::fs::read_to_string(&just).unwrap();
+    std::fs::write(
+        &just,
+        orig.replacen("#!/bin/sh\n", &format!("#!/bin/sh\n{hook}\n"), 1),
+    )
+    .unwrap();
+    let run = pre_merge_with_env(
+        &ws,
+        &standin,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_T2_CHUNK_SIZE", "1"),
+        ],
+    );
+    assert_ne!(
+        run.code,
+        Some(0),
+        "0-exit chunk with non-junit failure must exit non-zero:\nstdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("t2-suite: exit status 1"),
+        "expected normalized exit status 1 in stderr:\n{}",
+        run.stderr
+    );
+}
+
+/// Active test inventory guard (`E6`, #4308): a planted listing-to-JUnit
+/// mismatch (dropped listed test) fails closed naming runner, member, and
+/// missing ID even under `--observe-t2`, while a complete run with a legitimate
+/// zero-expected planned unit passes cleanly.
+#[test]
+fn active_inventory_guard_fails_on_dropped_test_and_allows_legitimate_zero_expected() {
+    let listings_dir = write_inventory_fixture_listings();
+    let listings_str = listings_dir.path().to_str().unwrap();
+    let members = "crate-alpha crate-silent crate-empty";
+
+    let dropped_test_hook = r#"
+if [ "$1" = test ] && [ "$2" = t2 ]; then
+  mkdir -p target/nextest/t2
+  cat >target/nextest/t2/junit.xml <<'XML'
+<testsuites tests="2"><testsuite name="crate-alpha::it"><testcase classname="crate-alpha::it" name="ok_one"/></testsuite><testsuite name="crate-silent::it"><testcase classname="crate-silent::it" name="never_ran"/></testsuite></testsuites>
+XML
+fi
+"#;
+    let (_mismatch_ws, mismatch_run) =
+        run_inventory_fixture_gate(listings_str, members, true, dropped_test_hook);
+    assert_ne!(
+        mismatch_run.code,
+        Some(0),
+        "dropped listed test must fail closed even under --observe-t2:\nstdout:{}\nstderr:{}",
+        mismatch_run.stdout,
+        mismatch_run.stderr
+    );
+    assert!(
+        mismatch_run.stderr.contains(
+            "error[inventory] step=t2-suite runner=nextest member=crate-alpha expected=2 observed=1 status=missing-tests missing=[crate-alpha::it ok_two]"
+        ),
+        "expected missing-tests diagnostic naming runner, member, and ID:\n{}",
+        mismatch_run.stderr
+    );
+
+    let complete_hook = r#"
+if [ "$1" = test ] && [ "$2" = t2 ]; then
+  mkdir -p target/nextest/t2
+  cat >target/nextest/t2/junit.xml <<'XML'
+<testsuites tests="3"><testsuite name="crate-alpha::it"><testcase classname="crate-alpha::it" name="ok_one"/><testcase classname="crate-alpha::it" name="ok_two"/></testsuite><testsuite name="crate-silent::it"><testcase classname="crate-silent::it" name="never_ran"/></testsuite></testsuites>
+XML
+fi
+"#;
+    let (ok_ws, ok_run) = run_inventory_fixture_gate(listings_str, members, false, complete_hook);
+    assert_eq!(
+        ok_run.code,
+        Some(0),
+        "complete run with legitimate zero-expected member must pass:\nstdout:{}\nstderr:{}",
+        ok_run.stdout,
+        ok_run.stderr
+    );
+    assert!(
+        ok_run
+            .gate
+            .contains(&"_gate-record merge planned t2-suite pass".to_owned()),
+        "expected clean pass recorded: {:?}",
+        ok_run.gate
+    );
+    let ok_summary: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            ok_ws
+                .path()
+                .join("target/gate-evidence/t2-suite-inventory.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ok_summary["ok_count"], 3, "{ok_summary}");
+    assert_eq!(ok_summary["zero_tests_count"], 0, "{ok_summary}");
+    assert_eq!(ok_summary["missing_tests_count"], 0, "{ok_summary}");
+}
+
+/// Fixture `T2` gate workspace with one smoke Journey (`J-001`) across
+/// nextest, Vitest, and pytest, where `smoke-journeys` runs the real
+/// `xtask journeys select --smoke` against the `GOODFETCH_T2_SMOKE_EVIDENCE`
+/// handed off by `ci/pre-merge.sh`.
+fn t2_smoke_dedup_fixture(
+    t2_vitest_xml: Option<&str>,
+    t2_pytest_xml: Option<&str>,
+    t2_exit: i32,
+    t2_reused: bool,
+) -> (Workspace, PathBuf, PathBuf) {
+    let workspace = Workspace::from_fixture("journey-listings");
+    workspace.write("ci/known-failures.toml", SAMPLE_KNOWN_MANIFEST);
+    workspace.edit(
+        "journeys/J-001.toml",
+        "status = \"active\"",
+        "status = \"active\"\nsmoke = true",
+    );
+    workspace.write(
+        "listings/nextest.json",
+        br#"{ "rust-suites": { "goodfetch-collie::it": { "package-name": "goodfetch-collie", "kind": "test", "binary-name": "it", "testcases": { "journeys::j001::cli": {} } } } }"#,
+    );
+    workspace.write(
+        "listings/vitest.json",
+        br#"[{ "file": "sdks/typescript/collie/tests/journeys/J-001.test.ts", "name": "J-001@sdk-typescript", "tags": ["J-001", "sdk-typescript"] }]"#,
+    );
+    workspace.write(
+        "listings/pytest.json",
+        br#"{ "tests": [{ "id": "sdks/python/collie/tests/journeys/test_j001.py::test_j001_sdk_python", "journey": [{ "id": "J-001", "surface": "sdk-python" }] }] }"#,
+    );
+    workspace.commit_all();
+    let stand_in = stand_in_just(&workspace);
+    let selected_file = stand_in.join("smoke-selected.tsv");
+    if let Some(xml) = t2_vitest_xml {
+        std::fs::write(stand_in.join("t2-vitest.xml"), xml).unwrap();
+    }
+    if let Some(xml) = t2_pytest_xml {
+        std::fs::write(stand_in.join("t2-pytest.xml"), xml).unwrap();
+    }
+    if t2_reused {
+        let reused_plan = plan(
+            &workspace,
+            "earlier",
+            "planned",
+            "-",
+            "-",
+            &[("t2-suite", "reuse", "-", "reused from earlier")],
+        );
+        std::fs::write(stand_in.join("plan"), reused_plan).unwrap();
+    }
+    let just_path = stand_in.join("just");
+    let original = std::fs::read_to_string(&just_path).unwrap();
+    let xtask = env!("CARGO_BIN_EXE_xtask");
+    let hook = format!(
+        r#"if [ "$*" = "_suite t2 all" ]; then
+  mkdir -p target/junit
+  if [ -f "{vitest_src}" ]; then cp "{vitest_src}" target/junit/vitest.xml; fi
+  if [ -f "{pytest_src}" ]; then cp "{pytest_src}" target/junit/pytest.xml; fi
+  exit {t2_exit}
+fi
+if [ "$*" = "journeys --smoke --junit target/smoke-junit" ]; then
+  if [ -n "${{GOODFETCH_T2_SMOKE_EVIDENCE:-}}" ]; then
+    "{xtask}" journeys select --smoke --listings listings --t2-evidence "$GOODFETCH_T2_SMOKE_EVIDENCE" >"{selected}"
+  else
+    "{xtask}" journeys select --smoke --listings listings >"{selected}"
+  fi
+  exit 0
+fi
+"#,
+        vitest_src = stand_in.join("t2-vitest.xml").display(),
+        pytest_src = stand_in.join("t2-pytest.xml").display(),
+        selected = selected_file.display(),
+    );
+    let patched = original.replacen(
+        "if [ \"$1\" = _gate-steps ]; then",
+        &format!("{hook}if [ \"$1\" = _gate-steps ]; then"),
+        1,
+    );
+    std::fs::write(&just_path, patched).unwrap();
+    (workspace, stand_in, selected_file)
+}
+
+#[test]
+fn t2_gate_deduplicates_smoke_journeys_when_t2_suite_proves_all_smoke_variants() {
+    let vitest_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites><testsuite name="vitest"><testcase classname="sdks/typescript/collie/tests/journeys/J-001.test.ts" name="J-001@sdk-typescript" time="0.1"/></testsuite></testsuites>"#;
+    let pytest_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites><testsuite name="pytest"><testcase classname="sdks.python.collie.tests.journeys.test_j001" name="test_j001_sdk_python" time="0.1"/></testsuite></testsuites>"#;
+    let (workspace, stand_in, selected_file) =
+        t2_smoke_dedup_fixture(Some(vitest_xml), Some(pytest_xml), 0, false);
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
+    );
+
+    assert_eq!(
+        run.code,
+        Some(0),
+        "stdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    let selected = std::fs::read_to_string(&selected_file).unwrap();
+    let runners: Vec<&str> = selected
+        .lines()
+        .filter_map(|line| line.split('\t').next())
+        .collect();
+    assert_eq!(
+        runners,
+        vec!["nextest"],
+        "smoke-journeys must execute only nextest when t2-suite proved Vitest and pytest:\nselected:\n{selected}\nstderr:\n{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("note[smoke-dedup] vitest:")
+            && run.stderr.contains("note[smoke-dedup] pytest:"),
+        "gate log must record verified t2-suite provenance for skipped halves:\n{}",
+        run.stderr
+    );
+}
+
+#[rstest]
+#[case::waived_t2_suite(
+    Some(r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="vitest"><testcase classname="sdks/typescript/collie/tests/journeys/J-001.test.ts" name="J-001@sdk-typescript" time="0.1"/></testsuite></testsuites>"#),
+    Some(r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="pytest"><testcase classname="sdks.python.collie.tests.journeys.test_j001" name="test_j001_sdk_python" time="0.1"/></testsuite></testsuites>"#),
+    100,
+    false,
+    true,
+    &["nextest", "vitest", "pytest"]
+)]
+#[case::omitted_pytest_variant(
+    Some(r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="vitest"><testcase classname="sdks/typescript/collie/tests/journeys/J-001.test.ts" name="J-001@sdk-typescript" time="0.1"/></testsuite></testsuites>"#),
+    Some(r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="pytest"><testcase classname="sdks.python.collie.tests.test_other" name="test_other" time="0.1"/></testsuite></testsuites>"#),
+    0,
+    false,
+    false,
+    &["nextest", "pytest"]
+)]
+#[case::reused_t2_suite(None, None, 0, true, false, &["nextest", "vitest", "pytest"])]
+fn t2_gate_smoke_journeys_fails_closed_when_t2_suite_proof_is_waived_incomplete_or_reused(
+    #[case] vitest_xml: Option<&str>,
+    #[case] pytest_xml: Option<&str>,
+    #[case] t2_exit: i32,
+    #[case] t2_reused: bool,
+    #[case] observe_t2: bool,
+    #[case] expected_runners: &[&str],
+) {
+    let (workspace, stand_in, selected_file) =
+        t2_smoke_dedup_fixture(vitest_xml, pytest_xml, t2_exit, t2_reused);
+    if t2_exit == 100 {
+        // Put an unlisted failure in nextest JUnit with GOODFETCH_OBSERVE_T2=1 so
+        // evaluate_t2_ratchet records `waived`, which must fail closed for N2 dedup.
+        let just_path = stand_in.join("just");
+        let original = std::fs::read_to_string(&just_path).unwrap();
+        let patched = original.replacen(
+            "exit 100",
+            r#"mkdir -p target/nextest/t2 && printf '<testsuites><testsuite name="goodfetch-engine::it"><testcase classname="goodfetch-engine::it" name="lease::unlisted_new_bug"><failure message="new"/></testcase></testsuite></testsuites>' >target/nextest/t2/junit.xml
+  if [ -n "${GOODFETCH_EVIDENCE_DIR:-}" ]; then
+    mkdir -p "$GOODFETCH_EVIDENCE_DIR"
+    cp target/nextest/t2/junit.xml "$GOODFETCH_EVIDENCE_DIR/nextest.xml"
+    cp target/junit/vitest.xml "$GOODFETCH_EVIDENCE_DIR/vitest.xml"
+    cp target/junit/pytest.xml "$GOODFETCH_EVIDENCE_DIR/pytest.xml"
+    printf '{"schema_version":1,"invocation_id":"%s","step":"t2-suite","exit_status":100,"runners":[{"runner":"nextest","exit_status":100,"junit_paths":["nextest.xml"]},{"runner":"vitest","exit_status":0,"junit_paths":["vitest.xml"]},{"runner":"pytest","exit_status":0,"junit_paths":["pytest.xml"]}],"non_test_failures":[]}\n' "$(basename "$GOODFETCH_EVIDENCE_DIR")" >"$GOODFETCH_EVIDENCE_DIR/manifest.json"
+    trap - EXIT
+  fi
+  exit 100"#,
+            1,
+        );
+        std::fs::write(&just_path, patched).unwrap();
+    }
+
+    let mut env = vec![
+        ("GOODFETCH_GATE_CGROUP", "off"),
+        ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+    ];
+    if observe_t2 {
+        env.push(("GOODFETCH_OBSERVE_T2", "1"));
+    }
+    let run = pre_merge_with_env(&workspace, &stand_in, &["t2"], &env);
+
+    assert_eq!(
+        run.code,
+        Some(0),
+        "stdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    let selected = std::fs::read_to_string(&selected_file).unwrap();
+    let mut runners: Vec<&str> = selected
+        .lines()
+        .filter_map(|line| line.split('\t').next())
+        .collect();
+    runners.dedup();
+    assert_eq!(
+        runners, expected_runners,
+        "unexpected smoke-journeys runners:\nselected:\n{selected}\nstderr:\n{}",
+        run.stderr
+    );
+}
+
+fn run_t2_dedup_manifest_case(
+    vitest_xml: &str,
+    pytest_xml: &str,
+    t2_exit: i32,
+    extra_known_toml: Option<&str>,
+    exit_patch: &str,
+) -> (Run, Vec<String>) {
+    let (workspace, stand_in, selected_file) =
+        t2_smoke_dedup_fixture(Some(vitest_xml), Some(pytest_xml), t2_exit, false);
+    if let Some(extra) = extra_known_toml {
+        let merged = format!(
+            "{}\n{extra}\n",
+            std::str::from_utf8(SAMPLE_KNOWN_MANIFEST).unwrap()
+        );
+        workspace.write("ci/known-failures.toml", merged.as_bytes());
+        workspace.commit_all();
+    }
+    let just_path = stand_in.join("just");
+    let original = std::fs::read_to_string(&just_path).unwrap();
+    let patched = original.replacen(&format!("exit {t2_exit}"), exit_patch, 1);
+    std::fs::write(&just_path, patched).unwrap();
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
+    );
+    let selected = std::fs::read_to_string(&selected_file).unwrap();
+    let mut runners: Vec<String> = selected
+        .lines()
+        .filter_map(|line| line.split('\t').next())
+        .map(str::to_owned)
+        .collect();
+    runners.dedup();
+    (run, runners)
+}
+
+/// Regression for K8 (`#4309` N2): `capture_t2_smoke_evidence` reads per-runner
+/// `exit_status == 0` and `junit_paths[0]` from immutable `$ev_dir/manifest.json`
+/// so a known failure in `nextest` or a sibling non-Rust runner does not block
+/// deduplication of cleanly passing non-Rust halves.
+#[test]
+fn t2_gate_deduplicates_clean_non_rust_runners_independently_from_manifest() {
+    let vitest_ok = r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="vitest"><testcase classname="sdks/typescript/collie/tests/journeys/J-001.test.ts" name="J-001@sdk-typescript" time="0.1"/></testsuite></testsuites>"#;
+    let vitest_known_fail = r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="vitest"><testcase classname="sdks/typescript/collie/tests/journeys/J-001.test.ts" name="J-001@sdk-typescript" time="0.1"/><testcase classname="sdks/typescript/collie/tests/other.test.ts" name="vitest_known_bug" time="0.1"><failure message="known"/></testcase></testsuite></testsuites>"#;
+    let pytest_ok = r#"<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="pytest"><testcase classname="sdks.python.collie.tests.journeys.test_j001" name="test_j001_sdk_python" time="0.1"/></testsuite></testsuites>"#;
+
+    // (a) strict T2 pass: nextest exits 100 (known failure), vitest/pytest exit 0 -> ["nextest"]
+    let (run_a, runners_a) = run_t2_dedup_manifest_case(
+        vitest_ok,
+        pytest_ok,
+        100,
+        None,
+        r#"mkdir -p target/nextest/t2 && printf '<testsuites><testsuite name="goodfetch-engine::it"><testcase classname="goodfetch-engine::it" name="lease::known_bug"><failure message="known"/></testcase></testsuite></testsuites>' >target/nextest/t2/junit.xml
+  if [ -n "${GOODFETCH_EVIDENCE_DIR:-}" ]; then
+    mkdir -p "$GOODFETCH_EVIDENCE_DIR"
+    cp target/nextest/t2/junit.xml "$GOODFETCH_EVIDENCE_DIR/nextest.xml"
+    cp target/junit/vitest.xml "$GOODFETCH_EVIDENCE_DIR/vitest.xml"
+    cp target/junit/pytest.xml "$GOODFETCH_EVIDENCE_DIR/pytest.xml"
+    printf '{"schema_version":1,"invocation_id":"%s","step":"t2-suite","exit_status":100,"runners":[{"runner":"nextest","exit_status":100,"junit_paths":["nextest.xml"]},{"runner":"vitest","exit_status":0,"junit_paths":["vitest.xml"]},{"runner":"pytest","exit_status":0,"junit_paths":["pytest.xml"]}],"non_test_failures":[]}\n' "$(basename "$GOODFETCH_EVIDENCE_DIR")" >"$GOODFETCH_EVIDENCE_DIR/manifest.json"
+    trap - EXIT
+  fi
+  exit 100"#,
+    );
+    assert_eq!(
+        run_a.code,
+        Some(0),
+        "stdout:{}\nstderr:{}",
+        run_a.stdout,
+        run_a.stderr
+    );
+    assert_eq!(
+        runners_a,
+        vec!["nextest"],
+        "clean vitest & pytest must deduplicate despite known nextest failure:\nstderr:\n{}",
+        run_a.stderr
+    );
+
+    // (b) strict T2 pass: vitest exits 1 (known failure), pytest exits 0 -> ["nextest", "vitest"]
+    let (run_b, runners_b) = run_t2_dedup_manifest_case(
+        vitest_known_fail,
+        pytest_ok,
+        1,
+        Some(
+            "[[failure]]\nrunner = \"vitest\"\nid = \"vitest_known_bug\"\nissue = 4259\nrecorded_at = \"2026-11-30\"\nreason = \"Known vitest failure.\"",
+        ),
+        r#"if [ -n "${GOODFETCH_EVIDENCE_DIR:-}" ]; then
+    mkdir -p "$GOODFETCH_EVIDENCE_DIR"
+    cp target/junit/vitest.xml "$GOODFETCH_EVIDENCE_DIR/vitest.xml"
+    cp target/junit/pytest.xml "$GOODFETCH_EVIDENCE_DIR/pytest.xml"
+    printf '{"schema_version":1,"invocation_id":"%s","step":"t2-suite","exit_status":1,"runners":[{"runner":"vitest","exit_status":1,"junit_paths":["vitest.xml"]},{"runner":"pytest","exit_status":0,"junit_paths":["pytest.xml"]}],"non_test_failures":[]}\n' "$(basename "$GOODFETCH_EVIDENCE_DIR")" >"$GOODFETCH_EVIDENCE_DIR/manifest.json"
+    trap - EXIT
+  fi
+  exit 1"#,
+    );
+    assert_eq!(
+        run_b.code,
+        Some(0),
+        "stdout:{}\nstderr:{}",
+        run_b.stdout,
+        run_b.stderr
+    );
+    assert_eq!(
+        runners_b,
+        vec!["nextest", "vitest"],
+        "clean pytest must deduplicate while failing vitest stays in smoke-journeys:\nstderr:\n{}",
+        run_b.stderr
+    );
+}
+
+#[test]
+fn t2_gate_rejects_externally_injected_inventory_listing_dir_env() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_INVENTORY_LISTING_DIR", "/tmp/forged-listings"),
+        ],
+    );
+
+    assert_eq!(
+        run.code,
+        Some(2),
+        "stdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr
+            .contains("GOODFETCH_INVENTORY_LISTING_DIR is set"),
+        "expected narrowing error for GOODFETCH_INVENTORY_LISTING_DIR:\n{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn t2_gate_rejects_externally_injected_t2_smoke_evidence_env() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_T2_SMOKE_EVIDENCE", "/tmp/forged"),
+        ],
+    );
+
+    assert_eq!(
+        run.code,
+        Some(2),
+        "stdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("GOODFETCH_T2_SMOKE_EVIDENCE is set"),
+        "expected narrowing error for GOODFETCH_T2_SMOKE_EVIDENCE:\n{}",
+        run.stderr
+    );
+}
+
+/// Under `--observe-t2` (`E7`, #4306), unlisted JUnit-only failures in
+/// `t2-suite` record `waived`, keep raw exit status in timing telemetry, and
+/// preserve failure artifacts on disk.
+#[test]
+fn observe_t2_records_waived_and_preserves_raw_telemetry_and_artifacts() {
+    let ws = Workspace::from_fixture("empty");
+    ws.write("ci/known-failures.toml", SAMPLE_KNOWN_MANIFEST);
+    let stand_in = stand_in_just(&ws);
+    std::fs::write(
+        stand_in.join("plan"),
+        plan(&ws, "earlier", "planned", "-", "-", &[]),
+    )
+    .unwrap();
+    let timing_file = stand_in.join("timing.tsv");
+    let just_path = stand_in.join("just");
+    let orig = std::fs::read_to_string(&just_path).unwrap();
+    let hook = r#"
+if [ "$1" = _suite ] && [ "$2" = t2 ]; then
+  mkdir -p target/nextest/t2
+  printf '<testsuites><testsuite name="goodfetch-engine::it"><testcase classname="goodfetch-engine::it" name="lease::brand_new_red"><failure message="boom"/></testcase></testsuite></testsuites>' >target/nextest/t2/junit.xml
+  exit 100
+fi
+"#;
+    std::fs::write(
+        &just_path,
+        orig.replacen(
+            "if [ \"$1\" = _gate-steps ]; then",
+            &format!("{hook}if [ \"$1\" = _gate-steps ]; then"),
+            1,
+        ),
+    )
+    .unwrap();
+    let run = pre_merge_with_env(
+        &ws,
+        &stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_OBSERVE_T2", "1"),
+            ("GOODFETCH_GATE_TIMING_FILE", timing_file.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(
+        run.code,
+        Some(0),
+        "stdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.gate
+            .iter()
+            .any(|c| c.starts_with("_gate-record merge planned t2-suite waived")),
+        "expected waived record: {:?}",
+        run.gate
+    );
+    let timing = std::fs::read_to_string(&timing_file).unwrap();
+    assert!(
+        timing
+            .lines()
+            .any(|line| line.starts_with("step\tt2-suite\t")
+                && line.split('\t').nth(3) == Some("100")),
+        "timing telemetry must preserve raw exit status 100 for waived t2-suite:\n{timing}"
+    );
+    assert!(
+        ws.path().join("target/red-steps/t2-suite").exists(),
+        "failure artifacts must be preserved for waived t2-suite"
+    );
+}
+
+/// Under `--observe-t2` (`E7`, #4306), `stress`, beside formal checks (`tlc`),
+/// non-JUnit crashes, and circuit-breaker halts stay blocking `fail`.
+#[test]
+fn observe_t2_keeps_stress_formal_crash_and_breaker_blocking() {
+    for (label, step_name, fail_hook) in [
+        (
+            "stress",
+            "stress",
+            r#"if [ "$1" = stress ]; then exit 1; fi"#,
+        ),
+        ("tlc", "tlc", r#"if [ "$1" = _tlc ]; then exit 1; fi"#),
+        (
+            "crash",
+            "t2-suite",
+            r#"if [ "$1" = _suite ] && [ "$2" = t2 ]; then exit 101; fi"#,
+        ),
+        (
+            "breaker-halt",
+            "t2-suite",
+            r#"if [ "$1" = _suite ] && [ "$2" = t2 ]; then
+  mkdir -p target/nextest/t2
+  printf '<testsuites><testsuite name="goodfetch-engine::it"><testcase classname="goodfetch-engine::it" name="lease::brand_new_red"><failure message="boom"/></testcase></testsuite></testsuites>' >target/nextest/t2/junit.xml
+  exit 100
+fi
+if [ "$1" = _gate-circuit-breaker ]; then exit 1; fi"#,
+        ),
+    ] {
+        let ws = Workspace::from_fixture("empty");
+        ws.write("ci/known-failures.toml", SAMPLE_KNOWN_MANIFEST);
+        let stand_in = stand_in_just(&ws);
+        std::fs::write(
+            stand_in.join("plan"),
+            plan(&ws, "earlier", "planned", "-", "-", &[]),
+        )
+        .unwrap();
+        let just_path = stand_in.join("just");
+        let orig = std::fs::read_to_string(&just_path).unwrap();
+        std::fs::write(
+            &just_path,
+            orig.replacen(
+                "if [ \"$1\" = _gate-steps ]; then",
+                &format!("{fail_hook}\nif [ \"$1\" = _gate-steps ]; then"),
+                1,
+            ),
+        )
+        .unwrap();
+        let run = pre_merge_with_env(
+            &ws,
+            &stand_in,
+            &["t2"],
+            &[
+                ("GOODFETCH_GATE_CGROUP", "off"),
+                ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+                ("GOODFETCH_OBSERVE_T2", "1"),
+            ],
+        );
+        assert_ne!(
+            run.code,
+            Some(0),
+            "case `{label}` must stay blocking under --observe-t2:\nstdout:{}\nstderr:{}",
+            run.stdout,
+            run.stderr
+        );
+        assert!(
+            run.gate
+                .iter()
+                .any(|c| c.starts_with(&format!("_gate-record merge planned {step_name} fail"))),
+            "case `{label}` must record `fail` (not pass/waived): {:?}",
+            run.gate
+        );
+    }
 }

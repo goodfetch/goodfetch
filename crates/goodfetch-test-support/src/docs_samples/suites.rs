@@ -21,8 +21,9 @@ use super::mcp::{
     with_strict_mcp_client,
 };
 use super::{
-    DOCS_ORIGIN_PLACEHOLDER, DocsSamplesError, RunnerCountReport, SampleCheck, read_manifest,
-    run_trycmd_file, select_samples, write_runner_count,
+    DOCS_ORIGIN_PLACEHOLDER, DocsSamplesError, RunnerCountReport, SampleCheck,
+    active_docs_samples_run_id, docs_samples_counts_dir, read_manifest, run_trycmd_file,
+    select_samples, write_runner_count,
 };
 
 fn env_pairs(env: &TestEnv) -> Vec<(String, String)> {
@@ -220,11 +221,12 @@ pub fn run_trycmd_docs_samples(
         }
         if batch_errors.is_empty() {
             write_runner_count(
-                &manifest_dir.join(format!("counts/trycmd-{product}.json")),
+                &docs_samples_counts_dir(&manifest_dir).join(format!("trycmd-{product}.json")),
                 &RunnerCountReport {
                     runner: "trycmd".to_owned(),
                     product: product.to_owned(),
                     count: executed,
+                    run_id: active_docs_samples_run_id(),
                 },
             )?;
         }
@@ -456,11 +458,12 @@ pub fn run_rmcp_docs_samples(
         });
     }
     write_runner_count(
-        &manifest_dir.join(format!("counts/rmcp-{product}.json")),
+        &docs_samples_counts_dir(&manifest_dir).join(format!("rmcp-{product}.json")),
         &RunnerCountReport {
             runner: "rmcp".to_owned(),
             product: product.to_owned(),
             count: executed,
+            run_id: active_docs_samples_run_id(),
         },
     )
 }

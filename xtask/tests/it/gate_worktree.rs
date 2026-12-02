@@ -200,3 +200,134 @@ fn checkout_preserves_competitor_environments_while_cleaning_unrelated_untracked
         "second\n"
     );
 }
+
+#[test]
+fn preserved_target_dirs_registry_includes_cross_targets_and_excludes_miri_and_loom() {
+    let registry_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../ci/preserved-target-dirs.txt");
+    let content = std::fs::read_to_string(&registry_path)
+        .unwrap_or_else(|e| panic!("missing {}: {e}", registry_path.display()));
+    let entries: Vec<&str> = content
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or("").trim())
+        .filter(|line| !line.is_empty())
+        .collect();
+    for expected in [
+        "CACHEDIR.TAG",
+        "debug",
+        "release",
+        "ci-test",
+        "msrv",
+        "x86_64-unknown-linux-musl",
+        "windows-check",
+        "aarch64-apple-darwin",
+        "docs-samples",
+    ] {
+        assert!(
+            entries.contains(&expected),
+            "registry missing {expected}: {entries:?}"
+        );
+    }
+    for excluded in ["miri", "loom", "junit", "tlc", "docs-samples-counts"] {
+        assert!(
+            !entries.contains(&excluded),
+            "registry must exclude {excluded}: {entries:?}"
+        );
+    }
+}
+
+#[test]
+fn gate_worktree_checkout_preserves_cross_targets_and_deletes_ephemeral_outputs() {
+    let workspace = repository();
+    workspace.write(".gitignore", b"/target/\n");
+    assert!(
+        workspace
+            .command("git")
+            .args(["add", ".gitignore"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        workspace
+            .command("git")
+            .args(["commit", "-m", "ignore target"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let head = String::from_utf8(
+        workspace
+            .command("git")
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let head = head.trim();
+
+    let first_checkout = format!(
+        "source '{}'; gate_worktree_checkout '{}'; echo \"$worktree\"",
+        script().display(),
+        head
+    );
+    let out = workspace
+        .command("bash")
+        .args(["-c", &first_checkout])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "first checkout failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let wt = PathBuf::from(String::from_utf8(out.stdout).unwrap().trim());
+
+    let preserved = [
+        "target/debug/sentinel",
+        "target/x86_64-unknown-linux-musl/sentinel",
+        "target/windows-check/sentinel",
+        "target/aarch64-apple-darwin/sentinel",
+        "target/docs-samples/manifest.json",
+    ];
+    let ephemeral = [
+        "target/junit/report.xml",
+        "target/miri/sentinel",
+        "target/loom/sentinel",
+        "target/tlc/state.txt",
+        "target/skipped.txt",
+        "target/docs-samples-counts/trycmd-collie.json",
+    ];
+    for rel in preserved.iter().chain(&ephemeral) {
+        let path = wt.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"marker").unwrap();
+    }
+
+    let second_checkout = format!(
+        "source '{}'; gate_worktree_checkout '{}'",
+        script().display(),
+        head
+    );
+    let out = workspace
+        .command("bash")
+        .args(["-c", &second_checkout])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "second checkout failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    for rel in preserved {
+        assert!(wt.join(rel).exists(), "expected {rel} to survive checkout");
+    }
+    for rel in ephemeral {
+        assert!(
+            !wt.join(rel).exists(),
+            "expected ephemeral {rel} to be deleted on checkout"
+        );
+    }
+}

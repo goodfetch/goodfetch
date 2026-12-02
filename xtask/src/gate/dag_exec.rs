@@ -64,6 +64,8 @@ pub(crate) struct RunArguments {
     pub(crate) timing_file: Option<PathBuf>,
     #[arg(long, default_value_t = DEFAULT_MIN_FREE_GB)]
     pub(crate) min_free_gb: u64,
+    #[arg(long)]
+    pub(crate) xtask_bin: Option<PathBuf>,
 }
 
 static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
@@ -177,6 +179,7 @@ struct ProcessStepExecutor {
     budget_memory_gib: u64,
     timing_file: Option<PathBuf>,
     min_free_gb: u64,
+    xtask_bin: Option<PathBuf>,
     active_groups: Arc<ActiveProcessGroups>,
     output_lock: Arc<Mutex<()>>,
     shared_pool: Arc<Mutex<TokenPool>>,
@@ -258,6 +261,9 @@ impl ProcessStepExecutor {
 
     fn build_just_command(&self, args: &[String], extra_env: &[(&str, &str)]) -> Command {
         let mut cmd = Command::new("just");
+        if let Some(bin) = &self.xtask_bin {
+            cmd.arg(format!("xtask_bin={}", bin.display()));
+        }
         cmd.args(args).current_dir(&self.root);
         host::strip_launcher_internal_vars(&mut cmd);
         for &(k, v) in extra_env {
@@ -1639,6 +1645,7 @@ pub(crate) fn run(arguments: &RunArguments, root: &Path) -> Result<ExitCode> {
         budget_memory_gib: arguments.budget_memory_gib,
         timing_file: arguments.timing_file.clone(),
         min_free_gb: arguments.min_free_gb,
+        xtask_bin: arguments.xtask_bin.clone(),
         active_groups: Arc::new(ActiveProcessGroups::new()),
         output_lock: Arc::new(Mutex::new(())),
         shared_pool: Arc::clone(&shared_pool),

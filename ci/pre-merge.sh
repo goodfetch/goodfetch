@@ -15,24 +15,46 @@ set -euo pipefail
 
 # Runs a setup command between UTC start/end timing lines, stripping
 # launcher-internal `GOODFETCH_GATE_RUNTIME_LAUNCHER_*` variables (#4329).
+# When telemetry is active, also samples observational Linux cgroup v2 counters
+# at step entry and exit (`M2`).
 timed() {
-  local step=$1 status=0 started elapsed
+  local step=$1 status=0 timed_started timed_ended elapsed cg_dir="" cg_before="" cg_after="" cg_json="null"
   shift
-  started=$(date -u +%s)
+  timed_started=$(date -u +%s)
+  if [[ -n ${GOODFETCH_GATE_TIMING_FILE:-} ]]; then
+    cg_dir=$(gate_resolve_cgroup_dir)
+    cg_before=$(gate_sample_cgroup_snapshot "$cg_dir")
+  fi
   echo "Gate step $step: started at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   if declare -F gate_exec_without_launcher_vars >/dev/null 2>&1; then
     gate_exec_without_launcher_vars "$@" || status=$?
   else
     "$@" || status=$?
   fi
-  elapsed=$(($(date -u +%s) - started))
+  timed_ended=$(date -u +%s)
+  elapsed=$((timed_ended - timed_started))
   echo "Gate step $step: ended at $(date -u +%Y-%m-%dT%H:%M:%SZ) after $elapsed s, exit status $status"
   if [[ -n ${GOODFETCH_GATE_TIMING_FILE:-} ]]; then
-    printf 'step\t%s\t%s\t%s\n' "$step" "$elapsed" "$status" >>"$GOODFETCH_GATE_TIMING_FILE" || true
+    cg_after=$(gate_sample_cgroup_snapshot "$cg_dir")
+    cg_json=$(gate_format_step_cgroup "$cg_before" "$cg_after")
+    printf 'step\t%s\t%s\t%s\t%s\t%s\t%s\n' "$step" "$elapsed" "$status" "$timed_started" "$timed_ended" "$cg_json" >>"$GOODFETCH_GATE_TIMING_FILE" || true
   fi
   return "$status"
 }
 
+orig_args=("$@")
+gate_xtask_bin=""
+while [[ ${1:-} == --xtask ]]; do
+  gate_xtask_bin=${2:?usage: ci/pre-merge.sh [--xtask <path>] [all|t2|quick|batch|docs|preflight]}
+  shift 2
+done
+if [[ -n $gate_xtask_bin ]]; then
+  # Pass the resolved xtask binary path explicitly into every `just` recipe
+  # invoked by this gate (never via an ambient environment variable; Spec #4301 / #4311).
+  just() {
+    command just xtask_bin="$gate_xtask_bin" "$@"
+  }
+fi
 all=${1:-}
 case "$all" in
   all | t2 | quick | batch | docs | preflight | "") ;;
@@ -74,7 +96,7 @@ gate_memory_high_gb=4
 gate_slot_job_budget=1
 gate_co_tenant_slots=0
 if [[ $form != changed ]]; then
-  gate_compute_budget
+  gate_compute_budget standard "$gate_xtask_bin"
   if [[ -z ${GOODFETCH_GATE_IN_CGROUP:-} ]]; then
     echo "Gate budget: cores=$gate_cores/$gate_total_cpus (AllowedCPUs=$gate_cpus, co_tenant_slots=$gate_co_tenant_slots, slot_job_budget=$gate_slot_job_budget), MemoryHigh=${gate_memory_high_gb}G, NEXTEST_TEST_THREADS=$NEXTEST_TEST_THREADS, CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS"
   fi
@@ -98,7 +120,7 @@ if [[ -n $planning ]]; then
   records=$("$(dirname "${BASH_SOURCE[0]}")/gate-records.sh")
   if [[ -z ${GOODFETCH_GATE_IN_CGROUP:-} ]]; then
     gate_check_free_disk target "The gate's target/"
-    gate_maybe_enter_cgroup "${BASH_SOURCE[0]}" "$@"
+    gate_maybe_enter_cgroup "${BASH_SOURCE[0]}" ${orig_args[@]+"${orig_args[@]}"}
   fi
 fi
 
@@ -136,7 +158,7 @@ trap '
 # Fetch step list from `xtask gate steps` (validated by `xtask gate run`).
 just _gate-steps "$form" >"$run_tmp/listing"
 
-rm -rf target/skipped.txt target/red-steps target/t2-junit target/t2-logs target/smoke-junit target/non-junit-failure.txt target/junit target/nextest/*/junit.xml
+rm -rf target/skipped.txt target/red-steps target/t2-junit target/t2-smoke-evidence target/t2-logs target/smoke-junit target/non-junit-failure.txt target/junit target/nextest/*/junit.xml target/gate-evidence
 
 fail_fast_flag=true
 [[ ${GOODFETCH_GATE_FAIL_FAST:-1} != 0 ]] || fail_fast_flag=false
@@ -162,15 +184,16 @@ build_dag_args() {
   [[ -z ${GOODFETCH_GATE_ONLY:-} ]] || dag_args+=(--only "$GOODFETCH_GATE_ONLY")
   [[ -z ${GOODFETCH_GATE_TIMING_FILE:-} ]] || dag_args+=(--timing-file "$GOODFETCH_GATE_TIMING_FILE")
   [[ ! -f $run_tmp/plan ]] || dag_args+=(--plan-file "$run_tmp/plan")
+  [[ -z $gate_xtask_bin ]] || dag_args+=(--xtask-bin "$gate_xtask_bin")
 }
 
-# Spawns `xtask gate run` directly when the prebuilt binary is available so
-# `dag_pid` IS `xtask` and receives `SIGTERM`/`SIGINT` directly (real `just`
-# traps `SIGTERM` without forwarding it to a shebang child).
+# Spawns `xtask gate run` directly when an explicit `--xtask` binary is provided
+# so `dag_pid` IS `xtask` and receives `SIGTERM`/`SIGINT` directly (real `just`
+# traps `SIGTERM` without forwarding it to a shebang child; never reading an
+# unverified ambient `GOODFETCH_XTASK_BIN`, Spec #4301 / #4311).
 start_gate_dag() {
-  local xtask_bin="${GOODFETCH_XTASK_BIN:-${CARGO_TARGET_DIR:-target}/debug/xtask}"
-  if [[ -x $xtask_bin ]]; then
-    "$xtask_bin" gate run "${dag_args[@]}" &
+  if [[ -n $gate_xtask_bin && -x $gate_xtask_bin ]]; then
+    "$gate_xtask_bin" gate run "${dag_args[@]}" &
   else
     just _gate-run "${dag_args[@]}" &
   fi
@@ -226,7 +249,24 @@ if [[ -n $planning ]]; then
       echo "The T2 gate (no-new-red ratchet mode; ADR 0135, D2): runs affected hermetic integration suites, non-Rust surfaces, path-triggered formal checks, lightweight stress and the 8-Journey E2E Smoke Core."
     fi
   fi
+  plan_started=$(date -u +%s)
   gate_exec_without_runtime_vars just _gate-plan "$form" "$layer" >"$run_tmp/plan"
+  plan_ended=$(date -u +%s)
+  if [[ -n ${GOODFETCH_GATE_TIMING_FILE:-} ]]; then
+    printf 'lead_in\tgate-plan\t%s\t0\t%s\t%s\n' "$((plan_ended - plan_started))" "$plan_started" "$plan_ended" >>"$GOODFETCH_GATE_TIMING_FILE" || true
+  fi
+fi
+
+# Extract docs samples once before Stage 2 (`quick-and-lint` / `cross-compile`)
+# so Collie and Foxhound `build.rs` compile against up-to-date `include.rs`
+# files on the first build and `lint` causes zero mid-gate mtime invalidation
+# (Spec #4301 / #4304).
+if [[ $form != docs && -z ${GOODFETCH_GATE_ONLY:-} && -d docs ]]; then
+  if [[ -n $gate_xtask_bin ]]; then
+    "$gate_xtask_bin" docs-samples extract
+  elif command -v cargo >/dev/null 2>&1 && [[ -f xtask/Cargo.toml ]]; then
+    cargo run --quiet --bin xtask -- docs-samples extract
+  fi
 fi
 
 build_dag_args

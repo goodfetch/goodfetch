@@ -72,7 +72,7 @@ const fn read_by(path: &'static str, steps: &'static [Step]) -> Narrowed {
 /// recipe or script names such a file with a root-relative path. A step that
 /// reads one any other way, by a sibling's relative path or from xtask's code,
 /// is out of the guard's sight, so naming a folder here rests on what it holds.
-const NARROWED: [Narrowed; 49] = [
+const NARROWED: [Narrowed; 51] = [
     // xtask's own tests, with their fixtures. `just linux` runs some of them
     // on a host that is not Linux (ci/linux.sh).
     Narrowed {
@@ -168,7 +168,11 @@ const NARROWED: [Narrowed; 49] = [
     read_by("ci/merge-cap.sh", &[]),
     read_by("ci/backstop-green.sh", &[]),
     read_by("ci/quick.sh", &[]),
-    read_by("ci/results", &[]),
+    // ci/results/store-dir.sh is run by `just _gate-ingest-results` from
+    // `ci/pre-merge.sh`, so it stays an un-narrowed gate input.
+    read_by("ci/results/daily-ingest.sh", &[]),
+    read_by("ci/results/ingest.sh", &[]),
+    read_by("ci/results/push.sh", &[]),
     read_by("ci/release", &[]),
     read_by("ci/stop-format.sh", &[]),
     read_by("ci/v8-corruption.sh", &[]),
@@ -323,11 +327,33 @@ impl Layer {
     }
 }
 
+/// The recorded verdict of one gate unit (`E7`, ADR 0135 `P1`/`P2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Status {
+    Pass,
+    Fail,
+    Waived,
+}
+
+impl Status {
+    pub(crate) const fn is_pass(self) -> bool {
+        matches!(self, Self::Pass)
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::Waived => "waived",
+        }
+    }
+}
+
 /// A recorded result of one unit: a whole step, or a step's tests of one
 /// member.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Outcome {
-    pub(crate) green: bool,
+    pub(crate) status: Status,
     /// The head the unit ran on, and its tree.
     pub(crate) origin: String,
     pub(crate) tree: String,
@@ -849,13 +875,17 @@ fn judge(
         return rerun(format!("no result in the run on {}", short(&previous.head)));
     };
     let origin = short(&outcome.origin);
-    if !outcome.green {
-        // A hosted unit red on this very tree is the gate's verdict: running
-        // it again here could only hide a flaky test (ADR 0064).
-        if rule == Rule::Pinned && outcome.tree == head.tree {
-            return Err(Unreused::Red(format!("red in the hosted run on {origin}")));
+    match outcome.status {
+        Status::Pass => {}
+        Status::Waived => return rerun(format!("waived on {origin}")),
+        Status::Fail => {
+            // A hosted unit red on this very tree is the gate's verdict: running
+            // it again here could only hide a flaky test (ADR 0064).
+            if rule == Rule::Pinned && outcome.tree == head.tree {
+                return Err(Unreused::Red(format!("red in the hosted run on {origin}")));
+            }
+            return rerun(format!("red on {origin}"));
         }
-        return rerun(format!("red on {origin}"));
     }
     // The Release suite's verdict is on the tree it tests: a green result
     // on another holds for the merge gate by what the change reaches, never

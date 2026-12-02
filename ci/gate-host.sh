@@ -267,7 +267,7 @@ gate_derive_runner_grants() {
 # thread `NEXTEST_*` knobs while refusing all narrowing variables (`#4329`).
 gate_find_narrowing_variables() {
   compgen -e |
-    grep -E '^(GOODFETCH_TEST_SELECTION|GOODFETCH_TEST_ENGINE|GOODFETCH_ORDER_SEED|PYTEST_ADDOPTS|PYTEST_PLUGINS|PYTEST_DISABLE_PLUGIN_AUTOLOAD|INSTA_.*|VITEST_.*|NEXTEST_.*|PWTEST_.*|PW_TEST_.*)$' |
+    grep -E '^(GOODFETCH_TEST_SELECTION|GOODFETCH_TEST_ENGINE|GOODFETCH_ORDER_SEED|GOODFETCH_T2_SMOKE_EVIDENCE|GOODFETCH_INVENTORY_LISTING_DIR|PYTEST_ADDOPTS|PYTEST_PLUGINS|PYTEST_DISABLE_PLUGIN_AUTOLOAD|INSTA_.*|VITEST_.*|NEXTEST_.*|PWTEST_.*|PW_TEST_.*)$' |
     grep -Ev '^(GOODFETCH_GATE_RUNTIME_GRANT_[A-Z0-9_]+|NEXTEST_(DOUBLE_SPAWN|TEST_THREADS|STATUS_LEVEL|FINAL_STATUS_LEVEL|FAILURE_OUTPUT|SUCCESS_OUTPUT|HIDE_PROGRESS_BAR|SHOW_PROGRESS|MAX_PROGRESS_BAR_WIDTH|NO_INPUT_HANDLER|COLOR))$' || true
 }
 
@@ -373,15 +373,24 @@ gate_detect_co_tenant_slots() {
 # `GOODFETCH_GATE_MEMORY_HIGH_GB`), exporting `NEXTEST_TEST_THREADS`,
 # `CARGO_BUILD_JOBS`, and `GOODFETCH_GATE_RUNTIME_GRANT_*` while preserving
 # `.config/nextest.toml` concurrency groups.
-# Calls a prebuilt `xtask gate host-check` when available and falls back to the
-# equivalent shell math before `xtask` is built.
+# Calls an explicitly passed prebuilt `xtask` binary (`gate_compute_budget
+# [profile] [xtask_bin]` or `gate_compute_budget <xtask_bin>`) when provided
+# and falls back to the equivalent shell math when omitted (never reading an
+# unverified ambient binary path; Spec #4301 / #4311).
 gate_compute_budget() {
-  local profile=${1:-standard}
-  case "$profile" in
-    standard | t3-quiet-window | t3-disjoint-cores) ;;
+  local profile="standard" xtask_bin="" hc_out="" hc_args=()
+  case "${1:-}" in
+    "" | standard | t3-quiet-window | t3-disjoint-cores)
+      profile=${1:-standard}
+      xtask_bin=${2:-}
+      ;;
     *)
-      echo "error: gate budget profile must be standard, t3-quiet-window, or t3-disjoint-cores, not '$profile'" >&2
-      exit 2
+      if [[ -z ${2:-} && (-x $1 || $1 == */*) ]]; then
+        xtask_bin=$1
+      else
+        echo "error: gate budget profile must be standard, t3-quiet-window, or t3-disjoint-cores, not '$1'" >&2
+        exit 2
+      fi
       ;;
   esac
 
@@ -472,8 +481,7 @@ gate_compute_budget() {
     active_slots=$(gate_detect_co_tenant_slots "$slot_run_dir")
   fi
 
-  local xtask_bin=${GOODFETCH_XTASK_BIN:-${CARGO_TARGET_DIR:-target}/debug/xtask} hc_out="" hc_args=()
-  if [[ -x $xtask_bin && -z ${GOODFETCH_GATE_HOST_SHELL_ONLY:-} ]]; then
+  if [[ -n $xtask_bin && -x $xtask_bin && -z ${GOODFETCH_GATE_HOST_SHELL_ONLY:-} ]]; then
     hc_args=(
       gate host-check --lock-held --profile "$profile"
       --reserve-pct "$reserve_pct"
@@ -818,4 +826,144 @@ gate_maybe_enter_cgroup() {
     return 0
   fi
   echo "Gate isolation: $gate_host_os explicit cap fallback (NEXTEST_TEST_THREADS=$gate_nextest_threads, CARGO_BUILD_JOBS=$gate_cargo_jobs)"
+}
+
+# Resolves the gate's Linux cgroup v2 directory for observational step-boundary
+# telemetry (`M2`, #4317). When `GOODFETCH_GATE_CGROUP_DIR` is set (even empty
+# or non-existent), honors it exclusively without falling back to `/proc`.
+gate_resolve_cgroup_dir() {
+  if [[ ${GOODFETCH_GATE_CGROUP_DIR+x} ]]; then
+    if [[ -n $GOODFETCH_GATE_CGROUP_DIR && -d $GOODFETCH_GATE_CGROUP_DIR ]]; then
+      printf '%s\n' "$GOODFETCH_GATE_CGROUP_DIR"
+    fi
+    return 0
+  fi
+  if [[ -r /proc/self/cgroup ]]; then
+    local cg_rel=""
+    cg_rel=$(awk -F: '$1 == "0" && $2 == "" { print $3; exit }' /proc/self/cgroup 2>/dev/null || true)
+    if [[ -n $cg_rel && -d "/sys/fs/cgroup${cg_rel}" ]]; then
+      printf '%s\n' "/sys/fs/cgroup${cg_rel}"
+    fi
+  fi
+}
+
+# Samples a single point-in-time snapshot of Linux cgroup v2 counters from `$1`
+# as 13 space-separated tokens (`-` when an individual file/field is absent).
+# Outputs nothing when `$1` is absent or exposes none of the six counter files.
+gate_sample_cgroup_snapshot() {
+  local dir=${1:-}
+  [[ -n $dir && -d $dir ]] || return 0
+  perl -e '
+    use strict;
+    use warnings;
+    my ($dir) = @ARGV;
+    my $any = 0;
+    my @vals = ("-") x 13;
+    if (open my $fh, "<", "$dir/cpu.stat") {
+      $any = 1;
+      my %k;
+      while (<$fh>) {
+        $k{$1} = $2 if /^(\S+)\s+(\d+)/;
+      }
+      close $fh;
+      $vals[0] = $k{usage_usec}     if defined $k{usage_usec};
+      $vals[1] = $k{user_usec}      if defined $k{user_usec};
+      $vals[2] = $k{system_usec}    if defined $k{system_usec};
+      $vals[3] = $k{nr_throttled}   if defined $k{nr_throttled};
+      $vals[4] = $k{throttled_usec} if defined $k{throttled_usec};
+    }
+    my @pfiles = (["cpu.pressure", 5, 6], ["memory.pressure", 7, 8], ["io.pressure", 9, 10]);
+    for my $pf (@pfiles) {
+      my ($name, $si, $fi) = @$pf;
+      if (open my $fh, "<", "$dir/$name") {
+        $any = 1;
+        while (<$fh>) {
+          $vals[$si] = $1 if /^some\b.*\btotal=(\d+)/;
+          $vals[$fi] = $1 if /^full\b.*\btotal=(\d+)/;
+        }
+        close $fh;
+      }
+    }
+    if (open my $fh, "<", "$dir/memory.current") {
+      $any = 1;
+      my $line = <$fh>;
+      close $fh;
+      $vals[11] = $1 if defined $line && $line =~ /^\s*(\d+)/;
+    }
+    if (open my $fh, "<", "$dir/memory.peak") {
+      $any = 1;
+      my $line = <$fh>;
+      close $fh;
+      $vals[12] = $1 if defined $line && $line =~ /^\s*(\d+)/;
+    }
+    print join(" ", @vals), "\n" if $any;
+  ' "$dir" 2>/dev/null || true
+}
+
+# Formats before/after snapshots from `gate_sample_cgroup_snapshot` into one
+# compact JSON object matching `StepCgroupCounters`, or literal `null` when
+# both snapshots are empty. Strictly observational; never fails.
+gate_format_step_cgroup() {
+  local before=${1:-} after=${2:-}
+  if [[ -z $before && -z $after ]]; then
+    printf 'null\n'
+    return 0
+  fi
+  perl -e '
+    use strict;
+    use warnings;
+    my ($before_str, $after_str) = @ARGV;
+    sub num_or_null {
+      my ($v) = @_;
+      return (defined $v && $v =~ /^\d+$/) ? $v : "null";
+    }
+    sub snap_json {
+      my ($s) = @_;
+      return "null" unless defined $s && $s ne "";
+      my @v = split /\s+/, $s;
+      return "null" unless @v == 13;
+      my $cpu = (grep { $_ =~ /^\d+$/ } @v[0..4])
+        ? sprintf(
+            qq{{"usage_usec":%s,"user_usec":%s,"system_usec":%s,"nr_throttled":%s,"throttled_usec":%s}},
+            map { num_or_null($_) } @v[0..4]
+          )
+        : "null";
+      my $cp = ($v[5] =~ /^\d+$/ || $v[6] =~ /^\d+$/)
+        ? sprintf(qq{{"some_total_usec":%s,"full_total_usec":%s}}, num_or_null($v[5]), num_or_null($v[6]))
+        : "null";
+      my $mp = ($v[7] =~ /^\d+$/ || $v[8] =~ /^\d+$/)
+        ? sprintf(qq{{"some_total_usec":%s,"full_total_usec":%s}}, num_or_null($v[7]), num_or_null($v[8]))
+        : "null";
+      my $ip = ($v[9] =~ /^\d+$/ || $v[10] =~ /^\d+$/)
+        ? sprintf(qq{{"some_total_usec":%s,"full_total_usec":%s}}, num_or_null($v[9]), num_or_null($v[10]))
+        : "null";
+      return sprintf(
+        qq{{"cpu":%s,"cpu_pressure":%s,"memory_pressure":%s,"io_pressure":%s,"memory_current_bytes":%s,"memory_peak_bytes":%s}},
+        $cpu, $cp, $mp, $ip, num_or_null($v[11]), num_or_null($v[12])
+      );
+    }
+    my @b = ($before_str ne "") ? split(/\s+/, $before_str) : ();
+    my @a = ($after_str ne "") ? split(/\s+/, $after_str) : ();
+    sub delta_at {
+      my ($idx) = @_;
+      return "null" unless @b == 13 && @a == 13;
+      return "null" unless $b[$idx] =~ /^\d+$/ && $a[$idx] =~ /^\d+$/;
+      my $d = $a[$idx] - $b[$idx];
+      $d = 0 if $d < 0;
+      return "$d";
+    }
+    my $peak = "null";
+    if (@a == 13 && $a[12] =~ /^\d+$/) {
+      $peak = $a[12];
+    } elsif (@b == 13 && $b[12] =~ /^\d+$/) {
+      $peak = $b[12];
+    }
+    printf(
+      qq{{"before":%s,"after":%s,"cpu_usage_delta_usec":%s,"cpu_user_delta_usec":%s,"cpu_system_delta_usec":%s,"cpu_throttled_delta_usec":%s,"cpu_pressure_some_delta_usec":%s,"cpu_pressure_full_delta_usec":%s,"memory_pressure_some_delta_usec":%s,"memory_pressure_full_delta_usec":%s,"io_pressure_some_delta_usec":%s,"io_pressure_full_delta_usec":%s,"memory_peak_bytes":%s}\n},
+      snap_json($before_str), snap_json($after_str),
+      delta_at(0), delta_at(1), delta_at(2), delta_at(4),
+      delta_at(5), delta_at(6), delta_at(7), delta_at(8),
+      delta_at(9), delta_at(10), $peak
+    );
+  ' "$before" "$after" 2>/dev/null || printf 'null\n'
 }

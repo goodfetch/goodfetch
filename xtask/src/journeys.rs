@@ -220,6 +220,11 @@ pub(crate) struct Select {
     /// variants has a test fails.
     #[arg(long)]
     listings: Option<PathBuf>,
+    /// Verified `t2-suite` evidence directory from the same `T2` gate run
+    /// (`#4309` `N2`): in `--smoke` mode with `--listings`, skips the Vitest
+    /// and/or pytest smoke halves already proved cleanly on `HEAD`.
+    #[arg(long)]
+    t2_evidence: Option<PathBuf>,
 }
 
 fn parse_id(text: &str) -> Result<JourneyId, String> {
@@ -901,7 +906,7 @@ fn select_command(arguments: &Select, environment: &Environment) -> Result<ExitC
         output::error("error: no variant of an active Journey matches the flags");
         return Ok(ExitCode::from(1));
     }
-    if let Some(folder) = &arguments.listings {
+    let carried = if let Some(folder) = &arguments.listings {
         let carried = variant_tests(&environment.root, &environment.path(folder))?;
         let untested: Vec<String> = chosen
             .iter()
@@ -923,6 +928,14 @@ fn select_command(arguments: &Select, environment: &Environment) -> Result<ExitC
         if arguments.smoke {
             chosen.retain(|variant| carried.contains_key(&variant.id()));
         }
+        Some(carried)
+    } else {
+        None
+    };
+    if arguments.smoke
+        && let Some(evidence_dir) = &arguments.t2_evidence
+    {
+        apply_t2_smoke_dedup(environment, evidence_dir, &mut chosen, carried.as_ref())?;
     }
     let (filters, unrun) = select::filters(&chosen);
     for variant in unrun {
@@ -934,6 +947,53 @@ fn select_command(arguments: &Select, environment: &Environment) -> Result<ExitC
         output::line(&format!("{}\t{argument}", runner.name()));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Applies verified `t2-suite` smoke-deduplication (`#4309` `N2`), removing
+/// `Runner::Vitest` and/or `Runner::Pytest` variants already proved cleanly on
+/// `HEAD` and logging provenance or fail-closed fallback notes.
+fn apply_t2_smoke_dedup(
+    environment: &Environment,
+    evidence_dir: &Path,
+    chosen: &mut Vec<variants::Variant<'_>>,
+    carried: Option<&BTreeMap<String, Vec<(String, String)>>>,
+) -> Result<()> {
+    let Some(carried) = carried else {
+        output::error(
+            "note[smoke-dedup-fallback] running all smoke-journeys halves in full (--listings is required to verify smoke variant coverage)",
+        );
+        return Ok(());
+    };
+    let current_head = crate::git::commit(&environment.root, "HEAD")?;
+    let dedup = select::evaluate_t2_smoke_evidence(
+        &environment.path(evidence_dir),
+        &current_head,
+        chosen,
+        carried,
+    );
+    for skipped in &dedup.skipped {
+        chosen.retain(|variant| select::runner(&variant.surface) != Some(skipped.runner));
+        let short_head = &skipped.head[..skipped.head.len().min(12)];
+        output::error(&format!(
+            "note[smoke-dedup] {}: skipped smoke-journeys half — verified t2-suite evidence on {short_head} ({}) proved all {} smoke variant(s): {}",
+            skipped.runner.name(),
+            skipped.junit_path.display(),
+            skipped.variants.len(),
+            skipped.variants.join(", ")
+        ));
+    }
+    for (runner, reason) in &dedup.fallbacks {
+        match runner {
+            Some(runner) => output::error(&format!(
+                "note[smoke-dedup-fallback] {}: running smoke-journeys half in full ({reason})",
+                runner.name()
+            )),
+            None => output::error(&format!(
+                "note[smoke-dedup-fallback] running all smoke-journeys halves in full ({reason})"
+            )),
+        }
+    }
+    Ok(())
 }
 
 /// The tests that carry each variant, by its ID, from the runners' listings

@@ -36,10 +36,10 @@ pub(crate) fn check(records: &Path, hosted: Option<&Path>, key: &runs::Key) -> R
             .with_context(|| format!("reading the hosted records in {}", folder.display()))?,
         None => Vec::new(),
     };
-    for head in runs::heads(records)? {
+    for id in runs::keys(records)? {
         read.push(
-            runs::read(records, &head, key)
-                .with_context(|| format!("reading the gate's record of {}", short(&head)))?,
+            runs::read_keyed(records, &id, key)
+                .with_context(|| format!("reading the gate's record of {}", short(&id.head)))?,
         );
     }
     read.extend(quick_runs::as_gate_runs(quick_runs::read(records)?));
@@ -102,7 +102,7 @@ pub(super) fn duplicates(records: &[GateRun]) -> Vec<Finding> {
                 .iter()
                 .rev()
                 .find(|earlier| run.reads(unit, earlier));
-            if let Some(green) = read.filter(|earlier| earlier.outcome.green)
+            if let Some(green) = read.filter(|earlier| earlier.outcome.status.is_pass())
                 && !past_max_age(run.outcome.at, green.outcome.at)
             {
                 findings.push(Finding::new(
@@ -162,7 +162,11 @@ mod tests {
         reused: &[(&str, &str)],
     ) -> GateRun {
         let outcome = |origin: &str, green| Outcome {
-            green,
+            status: if green {
+                crate::gate::Status::Pass
+            } else {
+                crate::gate::Status::Fail
+            },
             origin: origin.to_owned(),
             tree: TREE.to_owned(),
             at,

@@ -19,8 +19,9 @@ RUN apt-get update \
       cmake ninja-build nasm \
  && rm -rf /var/lib/apt/lists/*
 
+# cargo-nextest stays at ci/image/Containerfile's version (ci/tool-versions.sh checks they agree).
 ARG CARGO_XWIN_VERSION=0.23.1
-ARG NEXTEST_VERSION=0.9.149
+ARG NEXTEST_VERSION=0.9.152
 RUN cargo install --locked --root /usr/local "cargo-xwin@${CARGO_XWIN_VERSION}" "cargo-nextest@${NEXTEST_VERSION}" \
  && rm -rf "${CARGO_HOME}/registry" "${CARGO_HOME}/git"
 

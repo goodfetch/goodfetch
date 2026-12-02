@@ -217,6 +217,15 @@ impl Step {
         }
     }
 
+    /// Whether a step's JUnit-only unlisted failures may be recorded and
+    /// accepted as `waived` under an explicit `--observe-t2` merge (`E7`,
+    /// ADR 0135 `P1`/`P2`). `stress`, formal checks (`tlc`, `miri`, `loom`),
+    /// `pre-filter`, `cross-compile`, and `quick-and-lint` steps are never
+    /// waivable.
+    pub(crate) const fn is_t2_waivable(self) -> bool {
+        matches!(self, Self::T2Suite | Self::SmokeJourneys)
+    }
+
     /// The step's name in the plan, the record and `ci/pre-merge.sh`.
     pub(crate) const fn name(self) -> &'static str {
         match self {

@@ -607,3 +607,37 @@ fn timings_flag_reports_all_attempts_and_passed_only_distributions_without_a_sto
         outcome.stdout
     );
 }
+
+/// Telemetry v2 (`M1`, #4314): `xtask budgets --timings` reads legacy v1
+/// records, v2 records (with additive spans, mode, and Cargo build events),
+/// mixed v1/v2 logs, and archived `.v1.jsonl` sibling files without losing
+/// historical runs or regressing distributions.
+#[test]
+fn timings_flag_parses_mixed_v1_and_v2_and_archived_legacy_records() {
+    let workspace = Workspace::from_fixture("empty");
+    let archived_v1 = concat!(
+        r#"{"recorded_at":"2026-11-30T04:00:00Z","pr":201,"head":"aaa111","gate":"quick","outcome":"pass","exit_status":0,"pre_filter_seconds":2,"lock_wait_seconds":5,"compile_seconds":20,"link_seconds":10,"compat_check_seconds":15,"request_to_verdict_seconds":60,"steps":[{"name":"cross-compile","duration_seconds":20,"exit_status":0},{"name":"lint","duration_seconds":35,"exit_status":0}]}"#,
+        "\n",
+    );
+    let mixed_v1_v2 = concat!(
+        r#"{"recorded_at":"2026-12-01T04:00:00Z","pr":202,"head":"bbb222","gate":"t2","outcome":"fail","exit_status":1,"pre_filter_seconds":3,"lock_wait_seconds":120,"compile_seconds":25,"link_seconds":12,"compat_check_seconds":18,"request_to_verdict_seconds":300,"steps":[{"name":"cross-compile","duration_seconds":25,"exit_status":0},{"name":"lint","duration_seconds":90,"exit_status":1}]}"#,
+        "\n",
+        r#"{"schema_version":2,"recorded_at":"2026-12-01T05:00:00Z","pr":203,"head":"ccc333","gate":"t2","mode":"observe-t2","outcome":"pass","exit_status":0,"pre_filter_seconds":4,"lock_wait_seconds":10,"compile_seconds":30,"link_seconds":15,"compat_check_seconds":12,"request_to_verdict_seconds":120,"steps":[{"name":"cross-compile","duration_seconds":45,"exit_status":0,"start_offset_seconds":15,"end_offset_seconds":60},{"name":"lint","duration_seconds":55,"exit_status":0,"start_offset_seconds":60,"end_offset_seconds":115}],"substeps":[{"name":"xtask-compat","duration_seconds":12,"exit_status":0,"start_offset_seconds":60,"end_offset_seconds":72}],"phases":[{"name":"host-check","category":"compile","duration_seconds":30,"exit_status":0,"start_offset_seconds":15,"end_offset_seconds":45},{"name":"host-tests","category":"link","duration_seconds":15,"exit_status":0,"start_offset_seconds":45,"end_offset_seconds":60}],"lead_in":[{"name":"read-pr","duration_seconds":1,"exit_status":0,"start_offset_seconds":0,"end_offset_seconds":1},{"name":"pre-filter","duration_seconds":4,"exit_status":0,"start_offset_seconds":1,"end_offset_seconds":5},{"name":"lock-wait","duration_seconds":10,"exit_status":0,"start_offset_seconds":5,"end_offset_seconds":15}],"tail":[{"name":"verify","duration_seconds":5,"exit_status":0,"start_offset_seconds":115,"end_offset_seconds":120},{"name":"merge-push","duration_seconds":3,"exit_status":0,"start_offset_seconds":120,"end_offset_seconds":123}],"cargo_builds":[{"name":"check","duration_seconds":30,"exit_status":0,"start_offset_seconds":15,"end_offset_seconds":45}]}"#,
+        "\n",
+    );
+    workspace.write("timings.v1.jsonl", archived_v1.as_bytes());
+    workspace.write("timings.jsonl", mixed_v1_v2.as_bytes());
+
+    let outcome = workspace.xtask(&["budgets", "--timings", "timings.jsonl"]);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    // All 3 runs (1 archived v1 + 1 inline v1 + 1 v2) appear in all-attempts; 2 passed in passed-only.
+    assert!(
+        outcome.stdout.contains("(3 runs, 1 failed)")
+            && outcome.stdout.contains("(2 runs, 0 failed)")
+            && outcome.stdout.contains("gate-timing gate/t2:")
+            && outcome.stdout.contains("gate-timing step/lint:"),
+        "{}",
+        outcome.stdout
+    );
+}

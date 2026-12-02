@@ -27,6 +27,7 @@ use regex::Regex;
 
 use crate::check::{self, Finding};
 use crate::environment::Environment;
+use crate::justfile::Justfile;
 use crate::markdown;
 use crate::perf;
 
@@ -132,7 +133,7 @@ fn checked(root: &Path, today: Date, xtask: &clap::Command) -> Result<Checked> {
             notes: Vec::new(),
         });
     };
-    let justfile = read(&root.join("justfile"))?;
+    let justfile = Justfile::load(root)?;
     findings.extend(no_competitive_ratios(&register));
     findings.extend(enforced_commands(&register, root, &justfile, xtask));
     let Checked {
@@ -215,7 +216,7 @@ fn no_competitive_ratios(register: &QualityRegister) -> Vec<Finding> {
 fn enforced_commands(
     register: &QualityRegister,
     root: &Path,
-    justfile: &str,
+    justfile: &Justfile,
     xtask: &clap::Command,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();

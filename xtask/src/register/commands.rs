@@ -1,5 +1,6 @@
-//! Whether a command an enforced row names exists: a recipe of the justfile, a
-//! command of `xtask`, a file of the repository, or text a recipe runs.
+//! Whether a command an enforced row names exists: a recipe or alias of the
+//! justfile, a command of `xtask`, a file of the repository, or text a recipe
+//! runs.
 
 #![expect(
     clippy::disallowed_methods,
@@ -8,38 +9,44 @@
 
 use std::path::Path;
 
+use crate::justfile::Justfile;
+
 /// `…` in a command elides arguments: each part is looked for on its own.
 const ELISION: char = '…';
 
-pub(crate) fn exists(command: &str, root: &Path, justfile: &str, xtask: &clap::Command) -> bool {
+pub(crate) fn exists(
+    command: &str,
+    root: &Path,
+    justfile: &Justfile,
+    xtask: &clap::Command,
+) -> bool {
     let mut words = command.split_whitespace();
     match words.next() {
         None => false,
-        Some("just") => words.next().is_some_and(|name| is_recipe(justfile, name)),
+        Some("just") => match words.next() {
+            None => false,
+            Some(name) => {
+                justfile.has_recipe_or_alias(name)
+                    || words
+                        .next()
+                        .is_some_and(|sub| justfile.has_recipe_or_alias(&format!("{name}::{sub}")))
+            }
+        },
         Some("xtask") => is_command(xtask, words),
         Some(program) if program.contains('/') => root.join(program).is_file(),
         Some(_) => {
-            let lint_table =
-                std::fs::read_to_string(root.join("xtask/src/lint/table.rs")).unwrap_or_default();
-            command.split(ELISION).all(|part| {
-                let needle = part.trim();
-                justfile.contains(needle) || lint_table.contains(needle)
-            })
+            let parts: Vec<&str> = command
+                .split(ELISION)
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .collect();
+            justfile.runs_text(&parts) || {
+                let lint_table = std::fs::read_to_string(root.join("xtask/src/lint/table.rs"))
+                    .unwrap_or_default();
+                !parts.is_empty() && parts.iter().all(|part| lint_table.contains(part))
+            }
         }
     }
-}
-
-/// Whether a line of `justfile` starts the recipe `name`, or aliases it.
-fn is_recipe(justfile: &str, name: &str) -> bool {
-    justfile.lines().any(|line| {
-        if let Some(alias) = line.strip_prefix("alias ") {
-            return alias.split_whitespace().next() == Some(name);
-        }
-        let start = line.strip_prefix('@').unwrap_or(line);
-        start.strip_prefix(name).is_some_and(|rest| {
-            rest.starts_with([':', ' ']) && rest.contains(':') && !rest.contains(":=")
-        })
-    })
 }
 
 /// Whether `words` walk `xtask`'s commands: each word a subcommand while there

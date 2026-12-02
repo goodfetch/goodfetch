@@ -608,3 +608,224 @@ fn migration_guide_included_before_program_is_not_extracted_as_sample() {
         Vec::<Value>::new()
     );
 }
+
+fn collect_mtimes(
+    root: &std::path::Path,
+) -> std::collections::BTreeMap<String, std::time::SystemTime> {
+    fn walk(
+        base: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut std::collections::BTreeMap<String, std::time::SystemTime>,
+    ) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                walk(base, &path, out);
+            } else {
+                let rel = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+                out.insert(rel, mtime);
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+#[test]
+fn extract_second_run_preserves_all_mtimes_when_inputs_unchanged() {
+    let workspace = Workspace::from_fixture("docs-samples");
+    let first = workspace.xtask(&["docs-samples", "extract"]);
+    assert_eq!(first.code, 0, "{}", first.stderr);
+
+    let out_dir = workspace.path().join(OUTPUT);
+    let before = collect_mtimes(&out_dir);
+    assert!(before.contains_key("manifest.json"));
+    assert!(before.contains_key("rust/collie/include.rs"));
+    assert!(before.contains_key("rust/foxhound/include.rs"));
+
+    let old = std::time::SystemTime::now() - std::time::Duration::from_hours(1);
+    for rel in before.keys() {
+        std::fs::File::open(out_dir.join(rel))
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+    }
+    let aged = collect_mtimes(&out_dir);
+
+    let second = workspace.xtask(&["docs-samples", "extract"]);
+    assert_eq!(second.code, 0, "{}", second.stderr);
+
+    let after = collect_mtimes(&out_dir);
+    assert_eq!(
+        aged, after,
+        "second extract with unchanged inputs modified mtimes"
+    );
+}
+
+#[test]
+fn extract_selectively_updates_and_prunes_while_preserving_untouched_mtimes() {
+    let workspace = Workspace::from_fixture("docs-samples");
+    workspace.write(
+        "docs/extra.mdx",
+        b"---\nproducts: [collie]\n---\n\n```ts\nconsole.log(\"v1\");\n```\n",
+    );
+    assert_eq!(workspace.xtask(&["docs-samples", "extract"]).code, 0);
+
+    let out_dir = workspace.path().join(OUTPUT);
+    let old = std::time::SystemTime::now() - std::time::Duration::from_hours(1);
+    let initial = collect_mtimes(&out_dir);
+    let extra_rel = initial
+        .keys()
+        .find(|k| k.contains("extra"))
+        .expect("extra sample extracted")
+        .clone();
+    let untouched_rel = initial
+        .keys()
+        .find(|k| !k.contains("extra") && *k != "manifest.json" && !k.ends_with("include.rs"))
+        .expect("untouched sample extracted")
+        .clone();
+
+    for rel in initial.keys() {
+        std::fs::File::open(out_dir.join(rel))
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+    }
+    let aged_untouched = std::fs::metadata(out_dir.join(&untouched_rel))
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    workspace.write(
+        "docs/extra.mdx",
+        b"---\nproducts: [collie]\n---\n\n```ts\nconsole.log(\"v2\");\n```\n",
+    );
+    assert_eq!(workspace.xtask(&["docs-samples", "extract"]).code, 0);
+    assert!(
+        std::fs::metadata(out_dir.join(&extra_rel))
+            .unwrap()
+            .modified()
+            .unwrap()
+            > aged_untouched,
+        "edited sample should have updated mtime"
+    );
+    assert_eq!(
+        std::fs::metadata(out_dir.join(&untouched_rel))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        aged_untouched,
+        "untouched sample mtime must be preserved on edit"
+    );
+
+    std::fs::remove_file(workspace.path().join("docs/extra.mdx")).unwrap();
+    assert_eq!(workspace.xtask(&["docs-samples", "extract"]).code, 0);
+    assert!(
+        !out_dir.join(&extra_rel).exists(),
+        "removed sample file must be pruned"
+    );
+    assert_eq!(
+        std::fs::metadata(out_dir.join(&untouched_rel))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        aged_untouched,
+        "untouched sample mtime must be preserved on delete"
+    );
+}
+
+#[test]
+fn check_fails_closed_on_zero_count_files_and_run_id_mismatches() {
+    let workspace = Workspace::from_fixture("docs-samples");
+    assert_eq!(workspace.xtask(&["docs-samples", "extract"]).code, 0);
+
+    let counts_dir = workspace.path().join("target/docs-samples-counts");
+    std::fs::create_dir_all(&counts_dir).unwrap();
+
+    let empty_outcome = workspace.xtask(&[
+        "docs-samples",
+        "check",
+        "--runner-counts-dir",
+        counts_dir.to_str().unwrap(),
+        "--require-runner-counts",
+        "--expected-run-id",
+        "run-2",
+    ]);
+    assert_eq!(empty_outcome.code, 1, "zero count files must fail closed");
+
+    std::fs::write(
+        counts_dir.join("all.json"),
+        serde_json::to_string_pretty(&json!({
+            "counts": [
+                {"runner": "vitest", "product": "collie", "count": 2, "run_id": "run-1"},
+                {"runner": "vitest", "product": "foxhound", "count": 1, "run_id": "run-2"},
+                {"runner": "pytest", "product": "collie", "count": 2, "run_id": "run-2"},
+                {"runner": "rustdoc", "product": "collie", "count": 1, "run_id": "run-2"},
+                {"runner": "rustdoc", "product": "foxhound", "count": 1, "run_id": "run-2"},
+                {"runner": "trycmd", "product": "collie", "count": 1, "run_id": "run-2"},
+                {"runner": "rmcp", "product": "collie", "count": 1},
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let stale_outcome = workspace.xtask(&[
+        "docs-samples",
+        "check",
+        "--runner-counts-dir",
+        counts_dir.to_str().unwrap(),
+        "--expected-run-id",
+        "run-2",
+    ]);
+    assert_eq!(
+        stale_outcome.code, 1,
+        "stale/missing run_id must fail closed"
+    );
+    let findings = stale_outcome.findings();
+    assert!(
+        findings.contains(&finding("docs-samples-runner-run-id", "vitest:collie")),
+        "expected mismatched run_id finding, got {findings:?}"
+    );
+    assert!(
+        findings.contains(&finding("docs-samples-runner-run-id", "rmcp:collie")),
+        "expected missing run_id finding, got {findings:?}"
+    );
+
+    std::fs::write(
+        counts_dir.join("all.json"),
+        serde_json::to_string_pretty(&json!({
+            "counts": [
+                {"runner": "vitest", "product": "collie", "count": 2, "run_id": "run-2"},
+                {"runner": "vitest", "product": "foxhound", "count": 1, "run_id": "run-2"},
+                {"runner": "pytest", "product": "collie", "count": 2, "run_id": "run-2"},
+                {"runner": "rustdoc", "product": "collie", "count": 1, "run_id": "run-2"},
+                {"runner": "rustdoc", "product": "foxhound", "count": 1, "run_id": "run-2"},
+                {"runner": "trycmd", "product": "collie", "count": 1, "run_id": "run-2"},
+                {"runner": "rmcp", "product": "collie", "count": 1, "run_id": "run-2"},
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let ok_outcome = workspace.xtask(&[
+        "docs-samples",
+        "check",
+        "--runner-counts-dir",
+        counts_dir.to_str().unwrap(),
+        "--require-runner-counts",
+        "--expected-run-id",
+        "run-2",
+    ]);
+    assert_eq!(
+        ok_outcome.code, 0,
+        "{}\n{}",
+        ok_outcome.stdout, ok_outcome.stderr
+    );
+}

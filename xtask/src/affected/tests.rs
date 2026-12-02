@@ -1916,3 +1916,67 @@ fn crate_reads_keeps_foxhound_and_collie_isolated_across_runs_and_dev_cycles(
         );
     }
 }
+
+/// Guard-v2-verified zero-step narrowed entries (`R4`, #4347): editing only
+/// `ci/just/dev.just` (with no test literal-reader hitting it) routes to
+/// `gate=quick` (never `gate=full` or `gate=docs`), even when paired with a
+/// document edit, while a non-zero-step narrowed domain file such as
+/// `ci/just/formal.just` stays `gate=full`, and a test literal-reader naming
+/// `ci/just/dev.just` widens to `gate=full`.
+#[test]
+fn zero_step_narrowed_dev_just_routes_to_quick_unless_read_by_a_test() {
+    let dev_only = select_paths(&["ci/just/dev.just"]);
+    assert_eq!(value(&dev_only, "gate"), "quick", "{dev_only}");
+    assert_eq!(value(&dev_only, "jobs"), "[]", "{dev_only}");
+
+    let dev_and_doc = select_paths(&["ci/just/dev.just", "docs/adr/0135.md"]);
+    assert_eq!(value(&dev_and_doc, "gate"), "quick", "{dev_and_doc}");
+    assert_eq!(value(&dev_and_doc, "jobs"), "[\"docs\"]", "{dev_and_doc}");
+
+    let formal = select_paths(&["ci/just/formal.just"]);
+    assert_eq!(value(&formal, "gate"), "full", "{formal}");
+
+    let (widened, conformance_selected) = selection_with_readers(
+        &[(
+            "crates/goodfetch-conformance/src/lib.rs",
+            "const DEV_RECIPES: &str = \"ci/just/dev.just\";\n",
+        )],
+        "ci/just/dev.just",
+    );
+    assert!(
+        conformance_selected,
+        "expected literal reader crate to be selected:\n{widened}"
+    );
+    assert_eq!(value(&widened, "gate"), "full", "{widened}");
+}
+
+/// `.just` domain recipe files strip `#` comments in `tests_read_elsewhere`
+/// just like the root `justfile` (`R4`, #4347), so a `#`-commented test path
+/// inside a `.just` file does not falsely widen selection while an uncommented
+/// recipe line naming the test path does.
+#[test]
+fn dot_just_files_strip_hash_comments_in_reader_scan() {
+    let (_comment_only, comment_hits) = selection_with_readers(
+        &[(
+            "ci/just/dev.just",
+            "# crates/goodfetch-collie/tests/it/log.rs\ndev-helper:\n    echo ok\n",
+        )],
+        "crates/goodfetch-collie/tests/it/log.rs",
+    );
+    assert!(
+        !comment_hits,
+        "commented path in .just file must not widen selection"
+    );
+
+    let (_active_line, active_hits) = selection_with_readers(
+        &[(
+            "ci/just/dev.just",
+            "dev-helper:\n    cat crates/goodfetch-collie/tests/it/log.rs\n",
+        )],
+        "crates/goodfetch-collie/tests/it/log.rs",
+    );
+    assert!(
+        active_hits,
+        "uncommented path in .just file must widen selection"
+    );
+}

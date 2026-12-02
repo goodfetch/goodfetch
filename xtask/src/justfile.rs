@@ -29,6 +29,8 @@ pub(crate) struct Justfile {
     modules: BTreeMap<String, Justfile>,
     #[cfg(test)]
     imported_files: BTreeSet<String>,
+    #[cfg(test)]
+    hygiene_violations: Vec<String>,
 }
 
 /// One recipe from `just --dump --dump-format json`.
@@ -36,6 +38,8 @@ pub(crate) struct Justfile {
 pub(crate) struct Recipe {
     #[cfg(test)]
     pub(crate) namepath: String,
+    #[cfg(test)]
+    pub(crate) source_file: String,
     #[cfg(test)]
     pub(crate) dependencies: Vec<String>,
     #[cfg(test)]
@@ -70,12 +74,32 @@ impl Recipe {
 struct Dump {
     #[serde(default)]
     aliases: BTreeMap<String, DumpAlias>,
+    #[cfg(test)]
+    #[serde(default)]
+    assignments: BTreeMap<String, DumpAssignment>,
     #[serde(default)]
     modules: BTreeMap<String, Dump>,
     #[serde(default)]
     recipes: BTreeMap<String, DumpRecipe>,
     #[cfg(test)]
+    #[serde(default)]
+    settings: DumpSettings,
+    #[cfg(test)]
     source: PathBuf,
+}
+
+#[cfg(test)]
+#[derive(Debug, Default, Deserialize)]
+struct DumpSettings {
+    #[serde(default)]
+    allow_duplicate_recipes: bool,
+}
+
+#[cfg(test)]
+#[derive(Debug, Default, Deserialize)]
+struct DumpAssignment {
+    #[serde(default)]
+    export: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -142,47 +166,75 @@ impl Justfile {
             )
         })?;
         #[cfg(test)]
-        let imported_files = collect_imported_files(root, &dump)?;
+        let metadata = collect_source_metadata(root, &dump)?;
         let parsed = Self::from_dump(
             dump,
             #[cfg(test)]
-            imported_files,
-        );
+            &metadata.recipe_sources,
+            #[cfg(test)]
+            metadata.imported_files,
+            #[cfg(test)]
+            metadata.hygiene_violations,
+        )?;
         Ok(parsed)
     }
 
-    fn from_dump(dump: Dump, #[cfg(test)] imported_files: BTreeSet<String>) -> Self {
-        let recipes = dump
-            .recipes
-            .into_iter()
-            .map(|(name, recipe)| (name, Recipe::from_dump(&recipe)))
-            .collect();
+    fn from_dump(
+        dump: Dump,
+        #[cfg(test)] recipe_sources: &BTreeMap<String, String>,
+        #[cfg(test)] imported_files: BTreeSet<String>,
+        #[cfg(test)] hygiene_violations: Vec<String>,
+    ) -> Result<Self> {
+        let mut recipes = BTreeMap::new();
+        for (name, recipe) in dump.recipes {
+            #[cfg(test)]
+            let source_file = recipe_sources
+                .get(&recipe.namepath)
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "could not attribute recipe `{}` to its defining source file",
+                        recipe.namepath
+                    )
+                })?;
+            recipes.insert(
+                name,
+                Recipe::from_dump(
+                    &recipe,
+                    #[cfg(test)]
+                    source_file,
+                ),
+            );
+        }
         let aliases = dump
             .aliases
             .into_iter()
             .map(|(name, alias)| (name, alias.target))
             .collect();
-        let modules = dump
-            .modules
-            .into_iter()
-            .map(|(name, module)| {
-                (
-                    name,
-                    Self::from_dump(
-                        module,
-                        #[cfg(test)]
-                        BTreeSet::new(),
-                    ),
-                )
-            })
-            .collect();
-        Self {
+        let mut modules = BTreeMap::new();
+        for (name, module) in dump.modules {
+            modules.insert(
+                name,
+                Self::from_dump(
+                    module,
+                    #[cfg(test)]
+                    recipe_sources,
+                    #[cfg(test)]
+                    BTreeSet::new(),
+                    #[cfg(test)]
+                    Vec::new(),
+                )?,
+            );
+        }
+        Ok(Self {
             recipes,
             aliases,
             modules,
             #[cfg(test)]
             imported_files,
-        }
+            #[cfg(test)]
+            hygiene_violations,
+        })
     }
 
     /// Whether `name` (or a `module::recipe` path) names a recipe or alias in
@@ -237,6 +289,15 @@ impl Justfile {
         &self.imported_files
     }
 
+    /// Static literal-import modularity violations (`R4`, owner decision `P18`):
+    /// rejects `mod` declarations, glob imports, optional `import?`,
+    /// `set allow-duplicate-recipes`, and settings or exports placed outside
+    /// the root `justfile`.
+    #[cfg(test)]
+    pub(crate) fn hygiene_violations(&self) -> &[String] {
+        &self.hygiene_violations
+    }
+
     /// Resolves the recipe namepaths invoked by a `just <args...>` argument
     /// slice, accounting for recipe parameter counts and submodule prefixes
     /// (`just mod recipe` and `just mod::recipe`).
@@ -276,7 +337,7 @@ impl Justfile {
 }
 
 impl Recipe {
-    fn from_dump(dump: &DumpRecipe) -> Self {
+    fn from_dump(dump: &DumpRecipe, #[cfg(test)] source_file: String) -> Self {
         let body_lines = dump
             .body
             .iter()
@@ -298,6 +359,8 @@ impl Recipe {
         Self {
             #[cfg(test)]
             namepath: dump.namepath.clone(),
+            #[cfg(test)]
+            source_file,
             #[cfg(test)]
             dependencies,
             #[cfg(test)]
@@ -397,97 +460,325 @@ fn render_expression(value: &serde_json::Value, out: &mut String) {
 }
 
 #[cfg(test)]
-fn collect_imported_files(root: &Path, dump: &Dump) -> Result<BTreeSet<String>> {
-    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| normalize_path(root));
-    let mut imported = BTreeSet::new();
-    let mut seen_sources = BTreeSet::new();
-    let mut todo_sources = Vec::new();
+struct SourceMetadata {
+    imported_files: BTreeSet<String>,
+    recipe_sources: BTreeMap<String, String>,
+    hygiene_violations: Vec<String>,
+}
 
-    todo_sources.push(dump.source.clone());
-    collect_module_sources(dump, &canonical_root, &mut imported, &mut todo_sources)?;
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+struct ImportDirective {
+    path: String,
+    optional: bool,
+}
+
+#[cfg(test)]
+impl ImportDirective {
+    fn is_glob(&self) -> bool {
+        self.path.contains(['*', '?', '[', ']', '{', '}'])
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct FileDirectives {
+    imports: Vec<ImportDirective>,
+    has_mod: bool,
+    settings: Vec<String>,
+    exports: Vec<String>,
+    exported_names: BTreeSet<String>,
+    recipes: Vec<String>,
+}
+
+#[cfg(test)]
+fn collect_source_metadata(root: &Path, dump: &Dump) -> Result<SourceMetadata> {
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| normalize_path(root));
+    let mut imported_files = BTreeSet::new();
+    let mut recipe_sources = BTreeMap::new();
+    let mut violations = BTreeSet::new();
+    let mut root_exports = BTreeSet::new();
+
+    if dump.settings.allow_duplicate_recipes {
+        violations.insert("set allow-duplicate-recipes is forbidden".to_owned());
+    }
+    for module_name in dump.modules.keys() {
+        violations.insert(format!("mod declaration `{module_name}` is forbidden"));
+    }
+
+    walk_namespace(
+        root,
+        &canonical_root,
+        dump,
+        None,
+        &mut imported_files,
+        &mut recipe_sources,
+        &mut violations,
+        &mut root_exports,
+    )?;
+
+    for (name, assignment) in &dump.assignments {
+        if assignment.export && !root_exports.contains(name) {
+            violations.insert(format!("non-root export `{name}`"));
+        }
+    }
+
+    Ok(SourceMetadata {
+        imported_files,
+        recipe_sources,
+        hygiene_violations: violations.into_iter().collect(),
+    })
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive walk shares mutable accumulators across root and module namespaces"
+)]
+fn walk_namespace(
+    root: &Path,
+    canonical_root: &Path,
+    dump: &Dump,
+    module_prefix: Option<&str>,
+    imported_files: &mut BTreeSet<String>,
+    recipe_sources: &mut BTreeMap<String, String>,
+    violations: &mut BTreeSet<String>,
+    root_exports: &mut BTreeSet<String>,
+) -> Result<()> {
+    let mut seen_sources = BTreeSet::new();
+    let mut todo_sources = vec![dump.source.clone()];
 
     while let Some(source) = todo_sources.pop() {
         let canonical = std::fs::canonicalize(&source).unwrap_or_else(|_| normalize_path(&source));
         if !seen_sources.insert(canonical.clone()) {
             continue;
         }
+        let source_rel = repo_relative_path(&canonical, root, canonical_root)?;
+        let is_root = module_prefix.is_none() && source_rel == "justfile";
         let Ok(text) = std::fs::read_to_string(&canonical) else {
             continue;
         };
-        let parent = canonical.parent().unwrap_or(&canonical_root);
-        for raw_import in parse_import_directives(&text) {
-            let resolved = normalize_path(&parent.join(&raw_import));
-            let repo_relative = repo_relative_path(&resolved, root, &canonical_root)?;
-            imported.insert(repo_relative);
+        let directives = parse_file_directives(&text);
+        if directives.has_mod {
+            violations.insert(format!("mod declaration in {source_rel} is forbidden"));
+        }
+        if is_root {
+            root_exports.extend(directives.exported_names);
+        } else {
+            for setting in directives.settings {
+                violations.insert(format!("non-root setting in {source_rel}: {setting}"));
+            }
+            for export in directives.exports {
+                violations.insert(format!("non-root export in {source_rel}: {export}"));
+            }
+        }
+        for recipe in directives.recipes {
+            let namepath = match module_prefix {
+                Some(prefix) => format!("{prefix}::{recipe}"),
+                None => recipe,
+            };
+            recipe_sources.insert(namepath, source_rel.clone());
+        }
+        let parent = canonical.parent().unwrap_or(canonical_root);
+        for import in directives.imports {
+            if import.optional {
+                violations.insert(format!(
+                    "optional import? `{}` in {source_rel} is forbidden",
+                    import.path
+                ));
+            }
+            if import.is_glob() {
+                violations.insert(format!(
+                    "glob import `{}` in {source_rel} is forbidden",
+                    import.path
+                ));
+            }
+            let resolved = normalize_path(&parent.join(&import.path));
+            let repo_relative = repo_relative_path(&resolved, root, canonical_root)?;
+            imported_files.insert(repo_relative);
             if resolved.is_file() {
                 todo_sources.push(resolved);
             }
         }
     }
 
-    Ok(imported)
-}
-
-#[cfg(test)]
-fn collect_module_sources(
-    dump: &Dump,
-    canonical_root: &Path,
-    imported: &mut BTreeSet<String>,
-    todo_sources: &mut Vec<PathBuf>,
-) -> Result<()> {
-    for module in dump.modules.values() {
+    for (name, module) in &dump.modules {
         let canonical = std::fs::canonicalize(&module.source)
             .unwrap_or_else(|_| normalize_path(&module.source));
-        imported.insert(repo_relative_path(
-            &canonical,
+        imported_files.insert(repo_relative_path(&canonical, root, canonical_root)?);
+        let child_prefix = match module_prefix {
+            Some(prefix) => format!("{prefix}::{name}"),
+            None => name.clone(),
+        };
+        walk_namespace(
+            root,
             canonical_root,
-            canonical_root,
-        )?);
-        todo_sources.push(canonical);
-        collect_module_sources(module, canonical_root, imported, todo_sources)?;
+            module,
+            Some(&child_prefix),
+            imported_files,
+            recipe_sources,
+            violations,
+            root_exports,
+        )?;
     }
     Ok(())
 }
 
 #[cfg(test)]
-fn parse_import_directives(text: &str) -> Vec<String> {
-    let mut imports = Vec::new();
-    let mut multiline_delimiter: Option<&str> = None;
+fn parse_import_directives(text: &str) -> Vec<ImportDirective> {
+    parse_file_directives(text).imports
+}
 
-    for line in text.lines() {
+#[cfg(test)]
+fn parse_file_directives(text: &str) -> FileDirectives {
+    let mut directives = FileDirectives::default();
+    let mut multiline_delimiter: Option<&str> = None;
+    let mut pending_continuation = String::new();
+
+    for raw_line in text.lines() {
         if let Some(delim) = multiline_delimiter {
-            if line.contains(delim) {
+            if raw_line.contains(delim) {
                 multiline_delimiter = None;
             }
             continue;
         }
-        // Only top-level directives (column 0) are valid `import` statements.
-        if line.starts_with(char::is_whitespace) || line.starts_with('#') {
+        let line: std::borrow::Cow<'_, str> = if pending_continuation.is_empty() {
+            // Only top-level statements (column 0) are directives or recipe headers.
+            if raw_line.starts_with(char::is_whitespace) || raw_line.starts_with('#') {
+                continue;
+            }
+            if let Some(stripped) = raw_line.strip_suffix('\\') {
+                pending_continuation.push_str(stripped);
+                continue;
+            }
+            std::borrow::Cow::Borrowed(raw_line)
+        } else {
+            pending_continuation.push(' ');
+            pending_continuation.push_str(raw_line.trim_start());
+            if pending_continuation.ends_with('\\') {
+                pending_continuation.pop();
+                continue;
+            }
+            std::borrow::Cow::Owned(std::mem::take(&mut pending_continuation))
+        };
+
+        let trimmed = line.as_ref().trim_end();
+        if trimmed.is_empty() {
             continue;
         }
+        if trimmed.starts_with('[') {
+            if trimmed.contains("export") {
+                directives.exports.push(trimmed.to_owned());
+            }
+            continue;
+        }
+
         for delim in ["\"\"\"", "'''"] {
-            if line.matches(delim).count() % 2 == 1 {
+            if trimmed.matches(delim).count() % 2 == 1 {
                 multiline_delimiter = Some(delim);
                 break;
             }
         }
         if multiline_delimiter.is_some() {
+            // Still record export/set if it opens a multiline string on the same line.
+            if let Some(rest) = trimmed.strip_prefix("export")
+                && rest.starts_with([' ', '\t'])
+            {
+                directives.exports.push(trimmed.to_owned());
+                if let Some(name) = assignment_name(rest.trim_start()) {
+                    directives.exported_names.insert(name.to_owned());
+                }
+            }
             continue;
         }
-        let Some(rest) = line.strip_prefix("import") else {
-            continue;
-        };
-        let rest = rest.strip_prefix('?').unwrap_or(rest);
-        if !rest.starts_with([' ', '\t']) {
+
+        if let Some(rest) = trimmed.strip_prefix("import") {
+            let (optional, after_opt) = match rest.strip_prefix('?') {
+                Some(after) => (true, after),
+                None => (false, rest),
+            };
+            if after_opt.starts_with([' ', '\t'])
+                && let Some(path) = parse_quoted_string(after_opt.trim_start())
+            {
+                directives.imports.push(ImportDirective { path, optional });
+                continue;
+            }
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("mod") {
+            let after_opt = rest.strip_prefix('?').unwrap_or(rest);
+            if after_opt.starts_with([' ', '\t']) {
+                directives.has_mod = true;
+                continue;
+            }
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("set")
+            && rest.starts_with([' ', '\t'])
+        {
+            directives.settings.push(trimmed.to_owned());
             continue;
         }
-        let rest = rest.trim_start();
-        if let Some(path) = parse_quoted_string(rest) {
-            imports.push(path);
+
+        if let Some(rest) = trimmed.strip_prefix("export")
+            && rest.starts_with([' ', '\t'])
+        {
+            directives.exports.push(trimmed.to_owned());
+            if let Some(name) = assignment_name(rest.trim_start()) {
+                directives.exported_names.insert(name.to_owned());
+            }
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("alias")
+            && rest.starts_with([' ', '\t'])
+        {
+            continue;
+        }
+
+        if let Some(recipe_name) = parse_recipe_header(trimmed) {
+            directives.recipes.push(recipe_name.to_owned());
         }
     }
 
-    imports
+    directives
+}
+
+#[cfg(test)]
+fn assignment_name(input: &str) -> Option<&str> {
+    let ident_len = input
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-')
+        .count();
+    if ident_len == 0 {
+        return None;
+    }
+    let name = &input[..ident_len];
+    let rest = input[ident_len..].trim_start();
+    rest.starts_with(":=").then_some(name)
+}
+
+#[cfg(test)]
+fn parse_recipe_header(line: &str) -> Option<&str> {
+    let stripped = line.strip_prefix('@').unwrap_or(line);
+    let ident_len = stripped
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-')
+        .count();
+    if ident_len == 0 {
+        return None;
+    }
+    let name = &stripped[..ident_len];
+    let rest = &stripped[ident_len..];
+    if rest.trim_start().starts_with(":=") {
+        return None;
+    }
+    // Recipe header must have a `:` separator after the name (and optional params).
+    if rest.starts_with(':') || (rest.starts_with([' ', '\t']) && rest.contains(':')) {
+        Some(name)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -642,6 +933,123 @@ clients-tests:
         assert_eq!(
             justfile.recipe_names_in_invocation(&["mymod", "mod-alias"]),
             vec!["mymod::mod-recipe"]
+        );
+        for (name, expected_source) in [
+            ("lint", "justfile"),
+            ("imported-recipe", "ci/just/sub.just"),
+            ("nested-recipe", "ci/just/nested.just"),
+            ("mymod::mod-recipe", "ci/just/modfile.just"),
+        ] {
+            assert_eq!(
+                justfile.resolve_recipe(name).expect(name).source_file,
+                expected_source
+            );
+        }
+    }
+
+    #[test]
+    fn hygiene_accepts_thin_root_with_literal_imports() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("ci/just")).expect("mkdir ci/just");
+        std::fs::write(
+            dir.path().join("ci/just/dev.just"),
+            "# developer helper\nfmt:\n    echo fmt\n",
+        )
+        .expect("write dev.just");
+        std::fs::write(
+            dir.path().join("justfile"),
+            "\
+set shell := [\"bash\", \"-euo\", \"pipefail\", \"-c\"]
+export NEXTEST_DOUBLE_SPAWN := \"0\"
+shared := \"ok\"
+
+default:
+    @just --list
+
+import 'ci/just/dev.just'
+",
+        )
+        .expect("write justfile");
+
+        let justfile = Justfile::load(dir.path()).expect("load clean justfile");
+        assert_eq!(justfile.hygiene_violations(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn hygiene_rejects_mod_optional_import_duplicate_recipes_and_non_root_settings_or_exports() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("ci/just")).expect("mkdir ci/just");
+
+        // 1. mod declaration
+        std::fs::write(dir.path().join("ci/just/sub.just"), "a:\n    echo a\n")
+            .expect("write sub.just");
+        std::fs::write(
+            dir.path().join("justfile"),
+            "mod sub 'ci/just/sub.just'\ndefault:\n    @just --list\n",
+        )
+        .expect("write justfile");
+        let loaded = Justfile::load(dir.path()).expect("load mod");
+        let violations = loaded.hygiene_violations();
+        assert!(
+            violations.iter().any(|v| v.contains("mod")),
+            "expected mod violation, got {violations:?}"
+        );
+
+        // 2. optional import?
+        std::fs::write(
+            dir.path().join("justfile"),
+            "import? 'ci/just/optional.just'\ndefault:\n    @just --list\n",
+        )
+        .expect("write optional import");
+        let loaded = Justfile::load(dir.path()).expect("load optional");
+        let violations = loaded.hygiene_violations();
+        assert!(
+            violations.iter().any(|v| v.contains("import?")),
+            "expected import? violation, got {violations:?}"
+        );
+
+        // 3. allow-duplicate-recipes
+        std::fs::write(
+            dir.path().join("justfile"),
+            "set allow-duplicate-recipes\ndefault:\n    @just --list\n",
+        )
+        .expect("write duplicate recipes");
+        let loaded = Justfile::load(dir.path()).expect("load duplicate");
+        let violations = loaded.hygiene_violations();
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("allow-duplicate-recipes")),
+            "expected allow-duplicate-recipes violation, got {violations:?}"
+        );
+
+        // 4. non-root setting and export
+        std::fs::write(
+            dir.path().join("ci/just/bad.just"),
+            "set quiet\nexport LEAKED := \"1\"\nbad:\n    echo bad\n",
+        )
+        .expect("write bad.just");
+        std::fs::write(
+            dir.path().join("justfile"),
+            "default:\n    @just --list\nimport 'ci/just/bad.just'\n",
+        )
+        .expect("write non-root setting/export");
+        let loaded = Justfile::load(dir.path()).expect("load non-root");
+        let violations = loaded.hygiene_violations();
+        assert!(
+            violations.iter().any(|v| v.contains("non-root setting")),
+            "expected non-root setting violation, got {violations:?}"
+        );
+        assert!(
+            violations.iter().any(|v| v.contains("non-root export")),
+            "expected non-root export violation, got {violations:?}"
+        );
+
+        // 5. glob import syntax check
+        let glob_directives = parse_import_directives("import 'ci/just/*.just'\n");
+        assert!(
+            glob_directives.iter().any(ImportDirective::is_glob),
+            "expected glob import detection, got {glob_directives:?}"
         );
     }
 

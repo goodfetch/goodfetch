@@ -8,7 +8,7 @@
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::workspace::Workspace;
 
@@ -49,13 +49,7 @@ pub(crate) struct Fixture {
 pub(crate) fn fixture() -> Fixture {
     let workspace = Workspace::from_fixture("empty");
     workspace.link_installed_runners();
-    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    std::fs::copy(
-        repository.join("justfile"),
-        workspace.path().join("justfile"),
-    )
-    .unwrap();
-    std::os::unix::fs::symlink(repository.join("ci"), workspace.path().join("ci")).unwrap();
+    workspace.copy_justfile_and_ci();
     workspace.write(".gitignore", b"node_modules\n.venv\ntarget\nstand-ins\n");
     workspace.write(
         "pyproject.toml",

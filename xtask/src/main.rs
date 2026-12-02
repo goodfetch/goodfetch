@@ -52,6 +52,7 @@ mod foxhound_module;
 mod foxhound_side;
 mod gate;
 mod gate_key;
+mod gate_narrowed;
 mod git;
 mod github;
 mod image_pins;

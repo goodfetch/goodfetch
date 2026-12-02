@@ -15,7 +15,7 @@ use super::workspace::{Crate, Ecosystem, Package, Workspace};
 use super::{ChangedParts, RepoPath};
 use crate::register;
 use crate::test_tiers::CostTier;
-use crate::{features, foxhound_side, kennel, perf, tlc};
+use crate::{features, foxhound_side, gate_narrowed, kennel, perf, tlc};
 
 /// A job of the pull-request tier that the selection may skip, by its job ID
 /// in `.github/workflows/pull-request.yml`. Jobs that are not written yet
@@ -429,12 +429,17 @@ fn changed<'a>(workspace: &'a Workspace, paths: &[RepoPath], products: Products)
         let path_owners = owners(workspace, path);
         if path_owners.is_empty() {
             // The models are checked by TLC alone, the Kennel by its job,
-            // and `ci/miri.toml` / `ci/loom.toml` by Miri / loom alone.
+            // `ci/miri.toml` / `ci/loom.toml` by Miri / loom alone, and
+            // Guard-v2-verified zero-step narrowed entries (such as
+            // `ci/just/dev.just`, `R4` #4347) reach zero gate steps and no
+            // workspace member, routing to `gate=quick` unless a test has a
+            // literal-reader hit on them.
             if !(needs_no_tests(path)
                 || path.is_in(tlc::MODELS_FOLDER)
                 || path.is_in(kennel::FOLDER)
                 || path.as_str() == "ci/miri.toml"
-                || path.as_str() == "ci/loom.toml")
+                || path.as_str() == "ci/loom.toml"
+                || gate_narrowed::is_zero_step(path.as_str()))
             {
                 everything = true;
             }

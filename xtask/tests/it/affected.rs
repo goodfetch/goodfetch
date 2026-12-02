@@ -651,3 +651,57 @@ fn xtask_manifest_reads_covers_non_rust_packages_read_by_its_tests() {
         );
     }
 }
+
+/// Editing only a Guard-v2-verified zero-step narrowed domain recipe file
+/// (`ci/just/dev.just`) produces `gate=quick` (never `gate=full` or
+/// `gate=docs`), while a literal-reader test naming it or a non-zero-step
+/// domain recipe file (`ci/just/formal.just`) produces `gate=full` (`R4`, #4347).
+#[test]
+fn dev_just_edit_routes_to_quick_unless_read_by_a_test() {
+    let workspace = repository();
+    workspace.write("ci/just/dev.just", b"fmt:\n    echo fmt\n");
+    commit_all(&workspace, "Edit dev helper recipe");
+
+    let dev_only = workspace.xtask(&["affected", "--base", "main", "--head", "change"]);
+    assert_eq!(dev_only.code, 0, "{}", dev_only.stderr);
+    assert_eq!(value(&dev_only, "gate"), "quick", "{}", dev_only.stdout);
+    assert_eq!(value(&dev_only, "jobs"), "[]", "{}", dev_only.stdout);
+
+    // Adding a test literal-reader in a crate widens to gate=full.
+    workspace.write(
+        "crates/goodfetch-conformance/src/lib.rs",
+        b"pub const RECIPES: &str = \"ci/just/dev.just\";\n",
+    );
+    workspace.git(&["checkout", "main"]);
+    workspace.write(
+        "crates/goodfetch-conformance/src/lib.rs",
+        b"pub const RECIPES: &str = \"ci/just/dev.just\";\n",
+    );
+    commit_all(&workspace, "Add reader on main");
+    workspace.git(&["checkout", "change"]);
+    workspace.git(&["merge", "--no-edit", "main"]);
+    workspace.write("ci/just/dev.just", b"fmt:\n    echo fmt2\n");
+    commit_all(&workspace, "Edit dev helper again");
+
+    let with_reader = workspace.xtask(&["affected", "--base", "main", "--head", "change"]);
+    assert_eq!(with_reader.code, 0, "{}", with_reader.stderr);
+    assert_eq!(
+        value(&with_reader, "gate"),
+        "full",
+        "{}",
+        with_reader.stdout
+    );
+    assert!(
+        value(&with_reader, "crates").contains("goodfetch-conformance"),
+        "{}",
+        with_reader.stdout
+    );
+
+    // Non-zero-step narrowed domain file routes to gate=full.
+    let formal_ws = repository();
+    formal_ws.write("ci/just/formal.just", b"miri:\n    echo miri\n");
+    commit_all(&formal_ws, "Edit formal recipe");
+    let formal = formal_ws.xtask(&["affected", "--base", "main", "--head", "change"]);
+    assert_eq!(formal.code, 0, "{}", formal.stderr);
+    assert_eq!(value(&formal, "gate"), "full", "{}", formal.stdout);
+}

@@ -24,12 +24,13 @@ use super::host::{
 };
 use super::plan::{
     Action, Earlier, EarnedPasses, GateRun, Head, Layer, LintReads, LocalAncestor, MAX_AGE,
-    Outcome, Pin, Planned, Status, Touched, UNOWNED, gate_input, hosted_fingerprint, narrowed,
-    plan, unit,
+    Outcome, Pin, Planned, Status, Touched, UNOWNED, gate_input, hosted_fingerprint,
+    is_gate_input_path, narrowed, plan, unit,
 };
-use super::steps::{self, Form, Kind, Owner, Step, entries};
+use super::steps::{self, Form, Kind, Owner, Reach, Step, entries};
 use super::{plan_value, render, runs};
 use crate::affected::{Job, RepoPath};
+use crate::gate_narrowed;
 use crate::justfile::Justfile;
 
 const BASE: &str = "base";
@@ -753,7 +754,13 @@ const BOOTSTRAP_RECIPES: [&str; 5] = [
 ];
 
 /// Every gate form Guard v2 validates against the narrowing map.
-const GUARD_FORMS: [Form; 4] = [Form::All, Form::T2, Form::Quick, Form::Preflight];
+const GUARD_FORMS: [Form; 5] = [
+    Form::All,
+    Form::T2,
+    Form::Quick,
+    Form::Preflight,
+    Form::Docs,
+];
 
 /// Splits a shell line into command segments and strips pure diagnostic
 /// (`echo`/`printf`/`skip`) output while preserving any `$(...)` command
@@ -981,6 +988,9 @@ fn ci_paths_run(root: &Path, justfile: &Justfile, from: &[&str]) -> BTreeSet<Str
             if !seen_recipes.insert(recipe.namepath.clone()) {
                 continue;
             }
+            if recipe.source_file != "justfile" {
+                paths.insert(recipe.source_file.clone());
+            }
             let module_prefix = recipe.namepath.rsplit_once("::").map(|(prefix, _)| prefix);
             for dependency in &recipe.dependencies {
                 let qualified = module_prefix
@@ -1040,14 +1050,24 @@ fn check_narrowing_map_for_form(root: &Path, justfile: &Justfile, form: Form) ->
     let mut wrong = BTreeSet::new();
 
     for imported in justfile.imported_files() {
-        if gate_input(&[RepoPath::new(imported.as_str())]).is_none() {
+        let repo_path = RepoPath::new(imported.as_str());
+        if !is_gate_input_path(&repo_path) {
             wrong.insert(format!("unlisted justfile import {imported}"));
         }
     }
 
     for path in ci_paths_run(root, justfile, &BOOTSTRAP_RECIPES) {
-        if narrowed(&RepoPath::new(path.as_str())).is_some() {
+        let repo_path = RepoPath::new(path.as_str());
+        if gate_narrowed::is_zero_step(repo_path.as_str()) {
             wrong.insert(format!("every step reads {path}"));
+        } else if let Some(entry) = narrowed(&repo_path) {
+            let covers_all_reusable = Step::ALL
+                .into_iter()
+                .filter(|step| !matches!(step.reach(), Reach::Always))
+                .all(|step| entry.steps.contains(&step));
+            if !covers_all_reusable {
+                wrong.insert(format!("every step reads {path}"));
+            }
         }
     }
 
@@ -1055,18 +1075,18 @@ fn check_narrowing_map_for_form(root: &Path, justfile: &Justfile, form: Form) ->
         let Some(step) = Step::from_name(listed.name) else {
             continue;
         };
-        if ALWAYS.contains(&step.name()) {
-            continue;
-        }
         let start_owned = justfile.recipe_names_in_invocation(&listed.just);
         let starts: Vec<&str> = if start_owned.is_empty() {
             vec![listed.just[0]]
         } else {
             start_owned.iter().map(String::as_str).collect()
         };
+        let is_always = ALWAYS.contains(&step.name()) || step == Step::LintDocuments;
         for path in ci_paths_run(root, justfile, &starts) {
-            if narrowed(&RepoPath::new(path.as_str()))
-                .is_some_and(|entry| !entry.steps.contains(&step))
+            let repo_path = RepoPath::new(path.as_str());
+            if gate_narrowed::is_zero_step(repo_path.as_str())
+                || (!is_always
+                    && narrowed(&repo_path).is_some_and(|entry| !entry.steps.contains(&step)))
             {
                 wrong.insert(format!("{} reads {path}", step.name()));
             }
@@ -1077,7 +1097,8 @@ fn check_narrowing_map_for_form(root: &Path, justfile: &Justfile, form: Form) ->
 }
 
 /// Validates a workspace's `justfile` and `ci/` scripts across every gate form
-/// (`All`, `T2`, `Quick`, `Preflight`), shared bootstrap recipes, and imports.
+/// (`All`, `T2`, `Quick`, `Preflight`, `Docs`), shared bootstrap recipes, and
+/// imports.
 fn check_narrowing_map(root: &Path, justfile: &Justfile) -> Vec<String> {
     let mut wrong = BTreeSet::new();
     for form in GUARD_FORMS {
@@ -1089,7 +1110,7 @@ fn check_narrowing_map(root: &Path, justfile: &Justfile) -> Vec<String> {
 /// The map says which steps read each path it names, so a step that starts
 /// to run one must say so here: its next change would otherwise reuse that
 /// step's result. Read from the repository's own `just --dump --dump-format
-/// json` and scripts across `All`, `T2`, `Quick`, and `Preflight`.
+/// json` and scripts across `All`, `T2`, `Quick`, `Preflight`, and `Docs`.
 #[test]
 fn every_step_a_path_the_map_names_reaches_is_in_the_map() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1097,6 +1118,44 @@ fn every_step_a_path_the_map_names_reaches_is_in_the_map() {
         .expect("xtask sits in the repository");
     let justfile = Justfile::load(root).expect("load repository justfile");
     assert_eq!(check_narrowing_map(root, &justfile), Vec::<String>::new());
+
+    // Every imported domain recipe file in the repository must be explicitly
+    // registered in the narrowing map (NARROWED or ZERO_STEP_NARROWED).
+    assert!(
+        !justfile.imported_files().is_empty(),
+        "repository justfile must import domain recipe files"
+    );
+    for imported in justfile.imported_files() {
+        assert!(
+            narrowed(&RepoPath::new(imported.as_str())).is_some(),
+            "imported domain file {imported} must be registered in the narrowing map"
+        );
+    }
+}
+
+/// Static literal-import modularity guard (`R4`, owner decision `P18`, #4347):
+/// the repository's root `justfile` uses literal `import 'ci/just/*.just'`
+/// directives only, with zero `mod` declarations, zero globs, zero `import?`,
+/// zero `set allow-duplicate-recipes`, and zero non-root settings or exports.
+#[test]
+fn repository_justfile_satisfies_literal_import_hygiene() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits in the repository");
+    let justfile = Justfile::load(root).expect("load repository justfile");
+    assert_eq!(justfile.hygiene_violations(), &[] as &[String]);
+    assert_eq!(
+        justfile.imported_files(),
+        &BTreeSet::from([
+            "ci/just/dev.just".to_owned(),
+            "ci/just/formal.just".to_owned(),
+            "ci/just/gate.just".to_owned(),
+            "ci/just/lint.just".to_owned(),
+            "ci/just/perf.just".to_owned(),
+            "ci/just/release.just".to_owned(),
+            "ci/just/test.just".to_owned(),
+        ])
+    );
 }
 
 /// Minimal clean fixture workspace covering the bootstrap recipes and gate
@@ -1305,10 +1364,11 @@ fn guard_v2_rejects_unmapped_file_read_from_cross_compile_script() {
     }
 }
 
-/// Planted break 4: an unlisted Justfile import (outside `GATE_INPUTS`, or
-/// narrowed away by `NARROWED`, or declared via `mod`) is rejected across every
-/// gate form, while an un-narrowed `ci/just/*.just` import is allowed unless
-/// its recipes introduce an unmapped edge.
+/// Planted break 4: an unlisted Justfile import (outside `GATE_INPUTS`) is
+/// rejected across every gate form, while an import inside `GATE_INPUTS` passes
+/// cleanly when no gate step calls into an unmapped narrowed domain file — and
+/// a planted cross-domain call from a gate step into a zero-step narrowed
+/// domain file (`ci/just/dev.just`) fails Guard v2 until mapped.
 #[test]
 fn guard_v2_rejects_unlisted_justfile_import() {
     let dir = guard_v2_fixture();
@@ -1335,43 +1395,156 @@ fn guard_v2_rejects_unlisted_justfile_import() {
         );
     }
 
-    // A narrowed path imported by justfile is also rejected because changing it
-    // would not invalidate every step.
-    std::fs::create_dir_all(dir.path().join("ci/release")).expect("mkdir ci/release");
-    std::fs::write(
-        dir.path().join("ci/release/narrowed.just"),
-        "_extra:\n    echo extra\n",
-    )
-    .expect("write narrowed.just");
-    std::fs::write(
-        &justfile_path,
-        format!("import 'ci/release/narrowed.just'\n{original}"),
-    )
-    .expect("write justfile with narrowed import");
-    let narrowed_justfile = Justfile::load(dir.path()).expect("load narrowed import justfile");
-    assert!(
-        check_narrowing_map(dir.path(), &narrowed_justfile)
-            .contains(&"unlisted justfile import ci/release/narrowed.just".to_owned())
-    );
-
-    // Positive contrast: an un-narrowed `ci/just/*.just` import is covered by
-    // GATE_INPUTS and passes cleanly when its recipes add no unmapped edges.
+    // Positive contrast: importing `ci/just/dev.just` (registered as a
+    // zero-step narrowed file) passes cleanly while no gate step reaches its
+    // recipes.
     std::fs::create_dir_all(dir.path().join("ci/just")).expect("mkdir ci/just");
     std::fs::write(
-        dir.path().join("ci/just/listed.just"),
-        "_listed:\n    echo listed\n",
+        dir.path().join("ci/just/dev.just"),
+        "_dev_only:\n    echo dev\n",
     )
-    .expect("write listed.just");
+    .expect("write dev.just");
     std::fs::write(
         &justfile_path,
-        format!("import 'ci/just/listed.just'\n{original}"),
+        format!("import 'ci/just/dev.just'\n{original}"),
     )
-    .expect("write justfile with listed import");
-    let listed_justfile = Justfile::load(dir.path()).expect("load listed import justfile");
+    .expect("write justfile with dev import");
+    let clean_dev = Justfile::load(dir.path()).expect("load clean dev import");
     assert_eq!(
-        check_narrowing_map(dir.path(), &listed_justfile),
+        check_narrowing_map(dir.path(), &clean_dev),
         Vec::<String>::new()
     );
+
+    // Planted cross-domain call: a gate step (`perf`) calling a recipe in
+    // `ci/just/dev.just` fails Guard v2 until mapped.
+    let mutated = original.replacen(
+        "perf:\n    ci/perf.sh",
+        "perf: _dev_only\n    ci/perf.sh",
+        1,
+    );
+    std::fs::write(
+        &justfile_path,
+        format!("import 'ci/just/dev.just'\n{mutated}"),
+    )
+    .expect("write justfile with cross-domain call");
+    let broken_dev = Justfile::load(dir.path()).expect("load cross-domain call justfile");
+    assert!(
+        check_narrowing_map(dir.path(), &broken_dev)
+            .contains(&"perf reads ci/just/dev.just".to_owned()),
+        "expected cross-domain call rejection, got {:?}",
+        check_narrowing_map(dir.path(), &broken_dev)
+    );
+}
+
+/// Planted break 5 (`R4`, #4347): even an `ALWAYS` step (such as `lint`)
+/// calling a recipe in a zero-step narrowed file (`ci/just/dev.just`) fails
+/// Guard v2 across every form that runs that step.
+#[test]
+fn guard_v2_rejects_always_step_calling_zero_step_dev_just() {
+    let dir = guard_v2_fixture();
+    std::fs::create_dir_all(dir.path().join("ci/just")).expect("mkdir ci/just");
+    std::fs::write(
+        dir.path().join("ci/just/dev.just"),
+        "_dev_helper:\n    echo dev\n",
+    )
+    .expect("write dev.just");
+    let justfile_path = dir.path().join("justfile");
+    let original = std::fs::read_to_string(&justfile_path).expect("read fixture justfile");
+    std::fs::write(
+        &justfile_path,
+        format!("import 'ci/just/dev.just'\n{original}\nlint: _dev_helper\n    echo lint\n"),
+    )
+    .expect("write mutated justfile");
+
+    let justfile = Justfile::load(dir.path()).expect("load mutated justfile");
+    for form in [Form::All, Form::T2, Form::Quick] {
+        let findings = check_narrowing_map_for_form(dir.path(), &justfile, form);
+        assert!(
+            findings.contains(&"lint reads ci/just/dev.just".to_owned()),
+            "expected lint -> ci/just/dev.just rejection in {form:?}, got {findings:?}"
+        );
+    }
+}
+
+/// Editing only `ci/just/dev.just` invalidates zero reusable gate steps in
+/// planning, while editing `ci/just/formal.just` invalidates only the formal
+/// steps (`tlc`, `miri`, `loom`, `simulation`) and reuses unrelated steps.
+#[test]
+fn domain_justfile_narrowing_invalidates_only_mapped_steps() {
+    let record = full_green_run();
+    let dev_paths = [RepoPath::new("ci/just/dev.just")];
+    let dev_touched = Touched {
+        gate_input: gate_input(&dev_paths).map(|p| p.as_str().to_owned()),
+        steps: dev_paths
+            .iter()
+            .filter_map(narrowed)
+            .flat_map(|e| e.steps.iter().copied())
+            .collect(),
+        ..Touched::default()
+    };
+    assert_eq!(dev_touched.gate_input, None);
+    assert!(dev_touched.steps.is_empty());
+
+    let dev_plan = planned(Some(&record), &touched_since_earlier(dev_touched));
+    for reusable in [
+        Step::Perf,
+        Step::Counts,
+        Step::Linux,
+        Step::Visual,
+        Step::Tlc,
+        Step::Miri,
+        Step::Loom,
+        Step::Simulation,
+        Step::CrossCompile,
+        Step::Msrv,
+        Step::Windows,
+        Step::Kennel,
+    ] {
+        assert!(
+            matches!(action(&dev_plan, reusable), Action::Reuse { .. }),
+            "expected {} to be reused on ci/just/dev.just edit, got {:?}",
+            reusable.name(),
+            action(&dev_plan, reusable)
+        );
+    }
+
+    let formal_paths = [RepoPath::new("ci/just/formal.just")];
+    let formal_touched = Touched {
+        gate_input: gate_input(&formal_paths).map(|p| p.as_str().to_owned()),
+        steps: formal_paths
+            .iter()
+            .filter_map(narrowed)
+            .flat_map(|e| e.steps.iter().copied())
+            .collect(),
+        ..Touched::default()
+    };
+    assert_eq!(formal_touched.gate_input, None);
+    let formal_plan = planned(Some(&record), &touched_since_earlier(formal_touched));
+    for formal_step in [Step::Tlc, Step::Miri, Step::Loom, Step::Simulation] {
+        assert!(
+            matches!(action(&formal_plan, formal_step), Action::Run { .. }),
+            "expected {} to rerun on ci/just/formal.just edit, got {:?}",
+            formal_step.name(),
+            action(&formal_plan, formal_step)
+        );
+    }
+    for unrelated in [
+        Step::Perf,
+        Step::Counts,
+        Step::Linux,
+        Step::Visual,
+        Step::CrossCompile,
+        Step::Msrv,
+        Step::Windows,
+        Step::Kennel,
+    ] {
+        assert!(
+            matches!(action(&formal_plan, unrelated), Action::Reuse { .. }),
+            "expected {} to be reused on ci/just/formal.just edit, got {:?}",
+            unrelated.name(),
+            action(&formal_plan, unrelated)
+        );
+    }
 }
 
 const SHORT: &str = "goodfetch-engine";

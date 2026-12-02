@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::steps::{self, Form, Owner, Reach, Step};
 use crate::affected::{Job, RepoPath, Selection};
-use crate::products;
+use crate::{gate_narrowed, products};
 
 /// The paths whose change reruns every step in full, but those [`NARROWED`]
 /// names: the gate's own commands and scripts, the tools' versions and
@@ -69,6 +69,52 @@ const fn read_by(path: &'static str, steps: &'static [Step]) -> Narrowed {
     }
 }
 
+/// Every gate step that is not [`Reach::Always`]: used for `ci/just/gate.just`,
+/// which holds the bootstrap orchestration recipes reached by every gate step.
+const ALL_REUSABLE_STEPS: [Step; 32] = [
+    Step::CrossCompile,
+    Step::Lint,
+    Step::LintDocuments,
+    Step::FeatureCombinations,
+    Step::SemverChecks,
+    Step::DeslopPlease,
+    Step::FuzzCheck,
+    Step::Proofs,
+    Step::Msrv,
+    Step::Quick,
+    Step::CountsFast,
+    Step::JourneysTasks,
+    Step::FeaturesTests,
+    Step::CodegenTests,
+    Step::Perf,
+    Step::Counts,
+    Step::Linux,
+    Step::Visual,
+    Step::Tlc,
+    Step::Miri,
+    Step::Loom,
+    Step::Simulation,
+    Step::DocsSiteBuild,
+    Step::DocsSiteLinks,
+    Step::DocsSiteAxe,
+    Step::DocsSamplesChanged,
+    Step::PreMerge,
+    Step::T2Suite,
+    Step::Stress,
+    Step::SmokeJourneys,
+    Step::Kennel,
+    Step::Windows,
+];
+
+/// Shared [`Narrowed`] record returned for any path in
+/// [`gate_narrowed::ZERO_STEP_NARROWED`]: zero mapped steps, no mapped member,
+/// verified by Guard v2 across all gate forms.
+const ZERO_STEP_ENTRY: Narrowed = Narrowed {
+    path: "",
+    steps: &[],
+    member: None,
+};
+
 /// The paths of the gate's inputs that reach less than every step; the first
 /// that holds a path names it. Any other path of the inputs reruns every step.
 /// So a new file directly in `ci/` reruns every step until it is named here,
@@ -78,7 +124,12 @@ const fn read_by(path: &'static str, steps: &'static [Step]) -> Narrowed {
 /// recipe or script names such a file with a root-relative path. A step that
 /// reads one any other way, by a sibling's relative path or from xtask's code,
 /// is out of the guard's sight, so naming a folder here rests on what it holds.
-const NARROWED: [Narrowed; 51] = [
+///
+/// Paths reached by zero gate steps (`ci/just/dev.just`, `ci/just/release.just`,
+/// and non-gate helper scripts) live canonically in
+/// [`gate_narrowed::ZERO_STEP_NARROWED`] so `xtask affected` and the planner
+/// share one Guard-v2-verified source of truth.
+const NARROWED: [Narrowed; 39] = [
     // xtask's own tests, with their fixtures. `just linux` runs some of them
     // on a host that is not Linux (ci/linux.sh).
     Narrowed {
@@ -86,6 +137,54 @@ const NARROWED: [Narrowed; 51] = [
         steps: &[Step::Linux],
         member: Some(XTASK),
     },
+    // Literally imported domain recipe files (`R4`, owner decision `P18`,
+    // #4347): `ci/just/dev.just` and `ci/just/release.just` live in
+    // `gate_narrowed::ZERO_STEP_NARROWED` (zero gate steps).
+    read_by(
+        "ci/just/lint.just",
+        &[
+            Step::Lint,
+            Step::LintDocuments,
+            Step::FeatureCombinations,
+            Step::SemverChecks,
+            Step::DeslopPlease,
+            Step::FuzzCheck,
+            Step::Proofs,
+            Step::JourneysTasks,
+            Step::FeaturesTests,
+        ],
+    ),
+    read_by(
+        "ci/just/test.just",
+        &[
+            Step::Quick,
+            Step::PreMerge,
+            Step::T2Suite,
+            Step::Stress,
+            Step::SmokeJourneys,
+            Step::CodegenTests,
+            Step::Linux,
+            Step::Visual,
+            Step::Windows,
+            Step::CrossCompile,
+            Step::Msrv,
+            Step::Kennel,
+            Step::DocsSiteBuild,
+            Step::DocsSiteLinks,
+            Step::DocsSiteAxe,
+            Step::DocsSamplesChanged,
+            Step::JourneysTasks,
+        ],
+    ),
+    read_by(
+        "ci/just/formal.just",
+        &[Step::Tlc, Step::Miri, Step::Loom, Step::Simulation],
+    ),
+    read_by(
+        "ci/just/perf.just",
+        &[Step::Perf, Step::Counts, Step::CountsFast],
+    ),
+    read_by("ci/just/gate.just", &ALL_REUSABLE_STEPS),
     // What one step of those a run on another tree may reuse runs or reads.
     read_by("ci/perf.sh", &[Step::Perf, Step::Counts, Step::CountsFast]),
     read_by("ci/perf-reference.toml", &[Step::Perf]),
@@ -145,6 +244,8 @@ const NARROWED: [Narrowed; 51] = [
     read_by("ci/repository-files.sh", &[]),
     read_by("ci/keep-going.sh", &[]),
     read_by("ci/lint.sh", &[]),
+    read_by("ci/release", &[]),
+    read_by("ci/test-health", &[]),
     read_by(
         "ci/gate-build-env.sh",
         &[
@@ -168,33 +269,20 @@ const NARROWED: [Narrowed; 51] = [
             Step::Loom,
         ],
     ),
-    // What no gate step runs.
-    read_by("ci/coverage.sh", &[]),
-    read_by("ci/mutants.sh", &[]),
-    read_by("ci/mutants-typescript.sh", &[]),
-    read_by("ci/asan.sh", &[]),
-    read_by("ci/gate-backstop.sh", &[]),
-    read_by("ci/gate-backstop.state", &[]),
-    read_by("ci/t3-run.sh", &[]),
-    read_by("ci/t3-debt.sh", &[]),
-    read_by("ci/test-health", &[]),
-    read_by("ci/merge-cap.sh", &[]),
-    read_by("ci/backstop-green.sh", &[]),
-    read_by("ci/quick.sh", &[]),
-    // ci/results/store-dir.sh is run by `just _gate-ingest-results` from
-    // `ci/pre-merge.sh`, so it stays an un-narrowed gate input.
-    read_by("ci/results/daily-ingest.sh", &[]),
-    read_by("ci/results/ingest.sh", &[]),
-    read_by("ci/results/push.sh", &[]),
-    read_by("ci/release", &[]),
-    read_by("ci/stop-format.sh", &[]),
-    read_by("ci/v8-corruption.sh", &[]),
-    read_by("ci/junit-summary.sh", &[]),
 ];
 
 /// What the map says of `path`.
 pub(crate) fn narrowed(path: &RepoPath) -> Option<&'static Narrowed> {
-    NARROWED.iter().find(|entry| path.is_in(entry.path))
+    NARROWED
+        .iter()
+        .find(|entry| path.is_in(entry.path))
+        .or_else(|| gate_narrowed::is_zero_step(path.as_str()).then_some(&ZERO_STEP_ENTRY))
+}
+
+/// Whether `path` lies inside [`GATE_INPUTS`] (regardless of [`NARROWED`]).
+#[cfg(test)]
+pub(crate) fn is_gate_input_path(path: &RepoPath) -> bool {
+    GATE_INPUTS.iter().any(|input| path.is_in(input))
 }
 
 /// The first changed path that is one of the gate's inputs and reruns every

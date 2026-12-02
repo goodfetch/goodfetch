@@ -5,8 +5,6 @@
 //! Repository tooling: the module declares no Feature.
 #![cfg(unix)]
 
-use std::path::Path;
-
 use rstest::rstest;
 
 use crate::workspace::{Outcome, Workspace, write_executable};
@@ -15,12 +13,7 @@ use crate::workspace::{Outcome, Workspace, write_executable};
 /// justfile and scripts, and a nextest that fails when `failing` is there.
 fn workspace() -> Workspace {
     let workspace = Workspace::from_fixture("empty");
-    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    workspace.write(
-        "justfile",
-        &std::fs::read(repository.join("justfile")).unwrap(),
-    );
-    std::os::unix::fs::symlink(repository.join("ci"), workspace.path().join("ci")).unwrap();
+    workspace.copy_justfile_and_ci();
     workspace.write(
         ".gitignore",
         b"/target/\n/stand-in/\n/failing\n/reports/\n/engine\n",
@@ -122,12 +115,7 @@ fn an_earlier_runs_junit_file_is_not_this_runs() {
 /// select`, and stand-in `cargo`/`pnpm`/`uv` that log which runners executed.
 fn smoke_recipe_workspace() -> (Workspace, String) {
     let workspace = Workspace::from_fixture("journey-listings");
-    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    workspace.write(
-        "justfile",
-        &std::fs::read(repository.join("justfile")).unwrap(),
-    );
-    std::os::unix::fs::symlink(repository.join("ci"), workspace.path().join("ci")).unwrap();
+    workspace.copy_justfile_and_ci();
     workspace.write(
         ".gitignore",
         b"/target/\n/stand-in/\n/reports/\n/ran.log\n/evidence/\n",

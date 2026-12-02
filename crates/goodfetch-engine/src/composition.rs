@@ -251,8 +251,8 @@ impl CallContext {
 
     /// The call's id, which the handler requests it sends its Client may
     /// name, such as a route's `route.handle`.
-    pub fn id(&self) -> &RequestId {
-        &self.id
+    pub fn id(&self) -> RequestId {
+        self.id.clone()
     }
 
     /// The call's stream of input from its Client, which only a handler
@@ -426,10 +426,26 @@ impl CallContext {
         self.engine().person().to_owned()
     }
 
-    /// Cancelled when the call is: a handler that waits watches it at each
-    /// cancellation point.
-    pub fn cancellation(&self) -> &CancellationToken {
-        &self.token
+    /// Resolves when the call is cancelled: a handler that waits watches it at
+    /// each cancellation point.
+    pub async fn cancelled(&self) {
+        self.token.cancelled().await;
+    }
+
+    /// Whether the call has been cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        self.token.is_cancelled()
+    }
+
+    /// A child token that is cancelled when the call is, without exposing the
+    /// call's own cancellation token to be cancelled by callers.
+    pub fn child_cancellation(&self) -> CancellationToken {
+        self.token.child_token()
+    }
+
+    /// Encodes a JSON-RPC success line for this call's id and `result`.
+    fn encode_answer(&self, result: &impl Serialize) -> Result<Answered, CallError> {
+        Answered::of(&self.id, result)
     }
 }
 
@@ -448,7 +464,7 @@ impl Answered {
     /// `internal_error` when `result` does not encode as JSON, such as a
     /// map whose keys are no strings.
     pub fn encode(context: &CallContext, result: &impl Serialize) -> Result<Self, CallError> {
-        Self::of(context.id(), result)
+        context.encode_answer(result)
     }
 
     fn of(id: &RequestId, result: &impl Serialize) -> Result<Self, CallError> {
@@ -636,7 +652,7 @@ impl Handler {
             // is read, so what it does before its future (arming a route or
             // a waiter, ADR 0080) is done in the Connection's arrival order.
             let answering = read.map(|params| {
-                let id = context.id().clone();
+                let id = context.id();
                 (id, handle(params, context))
             });
             Ok(Box::pin(async move {

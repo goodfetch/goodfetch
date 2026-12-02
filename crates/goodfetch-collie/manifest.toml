@@ -785,10 +785,19 @@ form = "runtime"
 [[member]]
 crate = "goodfetch-collie"
 receiver = "executable::catalog_commands::Call"
-member = "params"
+member = "params_value"
 entry = "none"
-reason = "The params its command line gave."
-words = ["params"]
+reason = "The params its command line gave, as a JSON object value."
+words = ["params", "value"]
+form = "runtime"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::catalog_commands::Call"
+member = "param_str"
+entry = "none"
+reason = "The string parameter `name` its command line gave, if present and a string."
+words = ["param", "str"]
 form = "runtime"
 
 [[member]]

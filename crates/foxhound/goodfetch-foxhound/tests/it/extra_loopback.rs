@@ -245,7 +245,7 @@ fn a_replacement_after_a_block_reaches_the_site_from_an_unblocked_block() {
 fn a_run_that_sets_a_proxy_reaches_the_site_only_through_it_a_replacement_from_another_exit() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
-    let fixtures = &proving_ground.description().fixtures;
+    let fixtures = proving_ground.description().fixtures;
     env.user_configuration(&format!(
         "[settings.proxy.providers.oxylabs]\nusername = \"{}\"\npassword = \"env:{PASSWORD_VARIABLE}\"\nendpoint = \"http://{}\"\n",
         fixtures.proxy_credentials.username, fixtures.proxies["residential"],

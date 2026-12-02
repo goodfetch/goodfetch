@@ -2854,7 +2854,7 @@ async fn handle_report(
             break;
         }
         tokio::select! {
-            () = context.cancellation().cancelled() => {
+            () = context.cancelled() => {
                 return Err(CallError::protocol(
                     ProtocolFailure::InternalError,
                     "call cancelled while waiting for Partitioned crawl to end",

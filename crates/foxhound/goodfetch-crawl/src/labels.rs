@@ -21,7 +21,7 @@ use goodfetch_engine::run_state::RunStateTables;
 use goodfetch_engine::runs::FixedSettingChanged;
 use goodfetch_engine::settings::Resolved;
 use goodfetch_fetch_tier::{
-    Choosing, ContentTypes, HandOver, HttpFrom, KeptResponsesConfig, LabelSettings, RunTier,
+    Choosing, ContentTypes, HttpFrom, KeptResponsesConfig, LabelSettings, RunTier,
 };
 use goodfetch_protocol::foxhound::continuous::{
     LastmodHint, RevisitChangeCheck, RevisitOnUnchanged, RevisitPolicy,
@@ -37,6 +37,15 @@ use goodfetch_protocol::settings::{
 };
 use goodfetch_session_pool::{LabelPools, PoolKey};
 use rusqlite::{Connection, params};
+
+/// Per-attempt Label overrides resolved for a fetch-tier hand-over.
+pub(crate) struct HandOverSettings {
+    pub(crate) page_check: Option<PageCheck>,
+    pub(crate) extractor: Option<goodfetch_extractor::BuiltIn>,
+    pub(crate) encoding: Option<&'static goodfetch_frontier::Encoding>,
+    pub(crate) content_types: ContentTypes,
+    pub(crate) label_settings: goodfetch_engine::settings::Values,
+}
 
 /// What a crawl's declared Labels set: each one's tier, encoding and Page
 /// check, which have a Session pool of their own, and which requests keep
@@ -183,20 +192,21 @@ impl Declared {
         self.settings.page_check(label)
     }
 
-    /// Applies `label`'s `page_check`, `extractor`, `encoding`,
-    /// `content_types`, and `label_settings` onto `hand_over`.
-    pub(crate) fn apply_hand_over_settings(
+    /// Resolves `label`'s `page_check`, `extractor`, `encoding`,
+    /// `content_types`, and `label_settings` for a fetch-tier hand-over.
+    pub(crate) fn hand_over_settings(
         &self,
         label: &str,
         run_encoding: Option<&str>,
         run_content_types: &ContentTypes,
-        hand_over: &mut HandOver,
-    ) {
-        hand_over.page_check = self.settings.page_check(label).cloned();
-        hand_over.extractor = self.settings.extractor(label);
-        hand_over.encoding = self.settings.encoding(label, run_encoding);
-        hand_over.content_types = self.settings.content_types(label, run_content_types);
-        hand_over.label_settings = self.settings.session_values(label);
+    ) -> HandOverSettings {
+        HandOverSettings {
+            page_check: self.settings.page_check(label).cloned(),
+            extractor: self.settings.extractor(label),
+            encoding: self.settings.encoding(label, run_encoding),
+            content_types: self.settings.content_types(label, run_content_types),
+            label_settings: self.settings.session_values(label),
+        }
     }
 
     /// Whether `label` overrides `crawl.retry.handler_failed`.

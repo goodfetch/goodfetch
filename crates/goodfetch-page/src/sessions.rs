@@ -2329,7 +2329,7 @@ impl Sessions {
                     actor: caller_actor_label(context, is_recipe_run),
                     run: Some(&open.run),
                     engine: context.engine(),
-                    cancellation: context.cancellation().clone(),
+                    cancellation: context.child_cancellation(),
                 })
                 .await?;
         }
@@ -4822,7 +4822,7 @@ async fn opening_source(
                 actor: caller_actor_label(context, is_recipe_run),
                 run: Some(run),
                 engine: context.engine(),
-                cancellation: context.cancellation().clone(),
+                cancellation: context.child_cancellation(),
             })
             .await?;
     }

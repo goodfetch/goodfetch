@@ -2040,7 +2040,12 @@ impl Fetching<'_> {
         conditional_revisit: Option<ConditionalRevisit>,
     ) -> std::sync::Arc<HandOver> {
         let label = leased.crawl_request.label.as_str();
-        let mut hand_over = HandOver {
+        let label_overrides = self.labels.hand_over_settings(
+            label,
+            self.run_encoding.as_deref(),
+            &self.run_content_types,
+        );
+        std::sync::Arc::new(HandOver {
             of_run: std::sync::Arc::clone(of_run),
             crawl_request: leased.crawl_request.id.clone(),
             lease_epoch: leased.lease_epoch,
@@ -2049,10 +2054,10 @@ impl Fetching<'_> {
             lease: handler_lease(run, (leased, lease, watch), &self.in_flight),
             fetch_admission,
             reserved_send,
-            page_check: None,
-            extractor: None,
-            encoding: None,
-            content_types: ContentTypes::default(),
+            page_check: label_overrides.page_check,
+            extractor: label_overrides.extractor,
+            encoding: label_overrides.encoding,
+            content_types: label_overrides.content_types,
             untouched: std::sync::Arc::clone(self.untouched.of_label(label)),
             capture: None,
             kept_config: {
@@ -2065,20 +2070,13 @@ impl Fetching<'_> {
             kept_responses: None,
             site_files: site_files.map(HttpTier::robots_txt_fetch),
             conditional_revisit,
-            label_settings: goodfetch_engine::settings::Values::default(),
+            label_settings: label_overrides.label_settings,
             secret_headers: BTreeMap::new(),
             browser_stop: goodfetch_fetch_tier::BrowserStop::default(),
             browser_chain: goodfetch_fetch_tier::BrowserChain::default(),
             attempt_bytes,
             navigation_cancelled: None,
-        };
-        self.labels.apply_hand_over_settings(
-            label,
-            self.run_encoding.as_deref(),
-            &self.run_content_types,
-            &mut hand_over,
-        );
-        std::sync::Arc::new(hand_over)
+        })
     }
 
     /// How `leased`'s attempt runs in the pool Session `session`, sending

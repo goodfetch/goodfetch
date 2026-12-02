@@ -869,7 +869,7 @@ async fn start_with_options(
     check_client_start(&params, &context)?;
     let given = std::mem::take(&mut params.limits);
     let limits = StartLimits::checked(given, run_id.as_ref(), &context).await?;
-    let work = context.runs().metrics().counted_work().clone();
+    let work = context.runs().counted_work();
     let pages = code_free::declare(&mut params, &pages, &work, &context).await?;
     let own_sinks = run_own_sinks(&params.settings);
     let settings = opened_settings(&mut params, &context).await?;

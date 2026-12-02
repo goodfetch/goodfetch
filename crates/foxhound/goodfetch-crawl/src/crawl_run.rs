@@ -11,7 +11,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use goodfetch_engine::admission::{self, Admission, AdmissionError, Gates};
+use goodfetch_engine::admission::{Admission, AdmissionError};
 use goodfetch_engine::egress::Policy;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::governor::RunGovernor;
@@ -53,8 +53,6 @@ use goodfetch_sink::{Delivery, Sinks};
 pub(crate) struct CrawlRun {
     /// Its end, with whether `run.finish` let it finish.
     end: RunEnd,
-    /// The gate in admission the composition passes in, if any.
-    gates: Option<Arc<dyn Gates>>,
     /// The page crate's record of the Run, which holds the shared Run powers
     /// and which the fetch tier's interfaces take.
     browser: Arc<BrowserRun>,
@@ -195,7 +193,6 @@ impl CrawlRun {
                 own_sinks,
             ),
             end: parts.end.clone(),
-            gates: context.runs().admission_gates().cloned(),
             browser: BrowserRun::of(parts, context.engine()),
             clean_up_refresher: context.runs().clean_up_refresher(parts, RunKind::Crawl),
             warc: crate::warc::WarcSettings::from_resolved(settings, parts.identity.folder()),
@@ -521,30 +518,30 @@ impl CrawlRun {
         self.end.end(ending).await;
     }
 
-    /// The Run's admission under `settings`: [`admission::of_run`] over its
-    /// run file's writer, its clock, its entropy and the Politeness it
+    /// The Run's admission under `settings`: [`goodfetch_engine::admission::of_run`]
+    /// over its run file's writer, its clock, its entropy and the Politeness it
     /// shares, through the composition's gate.
     ///
     /// # Errors
     ///
-    /// As [`admission::of_run`].
+    /// As [`goodfetch_engine::admission::of_run`].
     ///
     /// # Cancel safety
     ///
-    /// As [`admission::of_run`]'s.
+    /// As [`goodfetch_engine::admission::of_run`]'s.
     pub(crate) async fn admission(
         &self,
         settings: &Resolved,
     ) -> Result<Option<Admission>, AdmissionError> {
         let replaying = self.is_replaying();
-        admission::of_run(
-            self.gates.as_ref(),
-            (&self.browser.state, self.browser.identity.clock()),
-            &self.browser.entropy,
-            &self.browser.politeness,
-            settings,
-            replaying,
-        )
-        .await
+        self.runs
+            .open_admission(
+                (&self.browser.state, self.browser.identity.clock()),
+                &self.browser.entropy,
+                &self.browser.politeness,
+                settings,
+                replaying,
+            )
+            .await
     }
 }

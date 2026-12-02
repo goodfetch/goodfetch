@@ -842,7 +842,7 @@ fn with_route_handlers(
                             Scope::Page(owner.interception()),
                             &params.url,
                             context.client(),
-                            context.id(),
+                            &context.id(),
                         )
                     },
                 );
@@ -866,7 +866,7 @@ fn with_route_handlers(
                             Scope::Session(session),
                             &params.url,
                             context.client(),
-                            context.id(),
+                            &context.id(),
                         )
                     },
                 );
@@ -967,7 +967,7 @@ fn with_dialog_handlers(
             move |params: PageOnDialogParams, context: CallContext| {
                 let armed = arming
                     .page_dialogs(&params.page_id)
-                    .and_then(|dialogs| dialogs.arm(context.client(), context.id()));
+                    .and_then(|dialogs| dialogs.arm(context.client(), &context.id()));
                 async move { armed?.ended().await }
             },
         ))

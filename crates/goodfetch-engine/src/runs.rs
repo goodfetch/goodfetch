@@ -148,7 +148,7 @@ pub(crate) use self::slices::Limits;
 use self::takeover::TakeOver;
 use self::writer::{LockError, take_lock};
 use crate::CallError;
-use crate::admission::{self, Gates};
+use crate::admission::{self, Admission, AdmissionError, Gates};
 use crate::audit::Origin;
 use crate::checkpoint::{self, CHECKPOINT_FILE, WriteError};
 use crate::clock::Clock;
@@ -2305,10 +2305,10 @@ impl Runs {
         self.commands.downgrade()
     }
 
-    /// The runtime's metrics, which what a start does before its Run exists
-    /// records in (ADR 0050).
-    pub fn metrics(&self) -> &Metrics {
-        &self.metrics
+    /// The runtime's counted-work tracker, which what a start does before its
+    /// Run exists records in (ADR 0050).
+    pub fn counted_work(&self) -> goodfetch_counted_work::CountedWork {
+        self.metrics.counted_work().clone()
     }
 
     /// Lets each area that registered an [`ExplainPart`] annotate a live Run's
@@ -2523,10 +2523,33 @@ impl Runs {
         self.gates.as_ref().map(|gates| gates.keys(settings))
     }
 
-    /// The gate in admission the composition passes in, if any, which a
-    /// Run's admission opens ([`admission::of_run`]).
-    pub fn admission_gates(&self) -> Option<&Arc<dyn Gates>> {
-        self.gates.as_ref()
+    /// Opens a Run's admission through the composition's gate, if any
+    /// ([`admission::of_run`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`admission::of_run`].
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`admission::of_run`]'s.
+    pub async fn open_admission(
+        &self,
+        state_clock: (&RunState, Clock),
+        entropy: &RunEntropy,
+        politeness: &RunPoliteness,
+        settings: &Resolved,
+        replaying: bool,
+    ) -> Result<Option<Admission>, AdmissionError> {
+        admission::of_run(
+            self.gates.as_ref(),
+            state_clock,
+            entropy,
+            politeness,
+            settings,
+            replaying,
+        )
+        .await
     }
 
     /// The scope of the Client connection these Runs stand in, as the

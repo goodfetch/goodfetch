@@ -1,6 +1,8 @@
+use bytes::Bytes;
 use goodfetch_engine::CallError;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::events::EventData;
+use goodfetch_engine::response_limits::Limits;
 use goodfetch_engine::settings::RunSettings;
 use goodfetch_protocol::connection::Form;
 use goodfetch_protocol::page::PageId;
@@ -11,20 +13,49 @@ use goodfetch_test_support::{TestEnv, runtime};
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::error::TryRecvError;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-use super::{Listening, PageEvents, Refusals, Requested, listener_fell_behind};
+use super::{Listening, PageEvents, Refusals, Requested, StagedBody, listener_fell_behind, lock};
 use crate::access_mode::runtime_under_stealth;
 use crate::cdp::TargetSession;
 use crate::cdp::driver::PageDriver;
 use crate::cdp::driver::replay::{self, answer, event};
 use crate::live_run::{LiveRun, played_page};
 use crate::page_children::{Child, ChildKind};
+use crate::page_value::{Kept, ObservedResponse, Observer, ResponseObserver};
 use crate::url_pattern::UrlPattern;
 
 /// The session of the page's out-of-process iframe.
 const IFRAME: &str = "iframe";
+
+/// Reads the stored body file that `handle` points to through `live`'s
+/// blocking policy.
+pub(crate) async fn read_body_handle(
+    live: &LiveRun,
+    handle: &goodfetch_protocol::page::BodyHandle,
+) -> Vec<u8> {
+    let path = std::path::PathBuf::from(&handle.path);
+    live.run
+        .identity
+        .owner()
+        .blocking(move || {
+            use std::io::Read as _;
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            let mut file = goodfetch_counted_work::CountedWork::default()
+                .open_file(
+                    goodfetch_counted_work::Row::InterceptedFileOpens,
+                    &options,
+                    &path,
+                )
+                .expect("stored body file");
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).expect("read stored body file");
+            bytes
+        })
+        .await
+}
 
 /// The events of the page whose request's Page ID `page_id` holds, which
 /// `driver` drives for the test's Run, read as its Session reads them.
@@ -159,13 +190,13 @@ fn a_replaced_request_asks_for_runtime_again_and_its_events_name_its_page_id() {
         let cell = watch::Sender::new(first.clone());
         let events = started(cell.subscribe(), &driver, &live);
         let replaced = async {
-            let mut earlier = events.listen(PageEventName::Console);
+            let mut earlier = events.listen(PageEventName::Console, false);
             let enable = played.command().await;
             assert_eq!(enable["method"], "Runtime.enable", "{enable}");
             assert!(played.send(&[answer(&enable, json!({}))]).await);
             events.replace_request(&cell, next.clone());
             let (_, earlier_ended) = earlier.taken();
-            let mut listening = events.listen(PageEventName::Console);
+            let mut listening = events.listen(PageEventName::Console, false);
             let again = played.command().await;
             assert!(played.send(&[answer(&again, json!({}))]).await);
             let called = event(
@@ -224,7 +255,7 @@ fn a_page_that_refuses_runtime_refuses_what_needs_it(
         let cell = watch::Sender::new(PageId("page-1".to_owned()));
         let events = started(cell.subscribe(), &driver, &live);
         events.refuse_runtime(runtime_under_stealth(SettingsLayer::Run));
-        let mut listening = events.listen(event);
+        let mut listening = events.listen(event, false);
         let refused = match listening.armed.take() {
             Some(armed) => armed
                 .await
@@ -287,13 +318,13 @@ fn a_replaced_request_asks_for_runtime_again_on_the_frames_it_followed() {
                 [(json!(IFRAME), json!("Network.enable"))],
                 "the frame's network is read"
             );
-            let _earlier = events.listen(PageEventName::Console);
+            let _earlier = events.listen(PageEventName::Console, false);
             asked(2).await;
             if let Some(arming) = events.arming() {
                 arming.await;
             }
             events.replace_request(&cell, next.clone());
-            let _listening = events.listen(PageEventName::Console);
+            let _listening = events.listen(PageEventName::Console, false);
             asked(2).await
         };
         let ran = tokio::select! {
@@ -347,10 +378,10 @@ fn a_replaced_request_answers_its_waits_closed_and_keeps_none_of_its_bodies() {
             },
         );
         let pattern = || UrlPattern::glob("https://next.test/**").expect("invariant: a valid glob");
-        let request = events.wait_for_request(Some(pattern()), deadline());
-        let response = events.wait_for_response(Some(pattern()), deadline());
+        let request = events.wait_for_request(Some(pattern()), deadline(), false);
+        let response = events.wait_for_response(Some(pattern()), deadline(), false);
         let finished =
-            events.wait_for_request_finished(Some(pattern()), Form::Typescript, deadline());
+            events.wait_for_request_finished(Some(pattern()), Form::Typescript, deadline(), false);
         let url = events.wait_for_url(pattern(), LoadState::Load, deadline());
         events.replace_request(&cell, PageId("page-2".to_owned()));
         let replaced = async {
@@ -384,4 +415,1127 @@ fn a_replaced_request_answers_its_waits_closed_and_keeps_none_of_its_bodies() {
         [closed.clone(), closed.clone(), closed.clone(), closed]
     );
     assert!(!kept, "the earlier request's body is still kept");
+}
+
+#[derive(Debug)]
+struct RecordingObserver {
+    kept: Kept,
+    seen: mpsc::UnboundedSender<(String, Option<Vec<u8>>)>,
+}
+
+impl ResponseObserver for RecordingObserver {
+    fn kept(&self) -> Kept {
+        self.kept.clone()
+    }
+
+    fn on_response(&self, response: &ObservedResponse<'_>, body: Option<&[u8]>) {
+        let _ = self
+            .seen
+            .send((response.url.to_owned(), body.map(<[u8]>::to_vec)));
+    }
+}
+
+fn started_with_observer(
+    page_id: watch::Receiver<PageId>,
+    driver: &PageDriver,
+    live: &LiveRun,
+    observer: Option<Observer>,
+) -> PageEvents {
+    PageEvents::start(
+        page_id,
+        driver.clone(),
+        crate::sessions::events_run(&live.run),
+        live.events.clone(),
+        Refusals::default(),
+        Deadline::of_resolved(
+            live.run.identity.settings().map(RunSettings::resolved),
+            &TIMEOUT_WAIT,
+        ),
+        observer,
+    )
+}
+
+fn network_events(request_id: &str, url: &str, headers: &Value, encoded_length: f64) -> [Value; 3] {
+    [
+        event(
+            "Network.requestWillBeSent",
+            json!({
+                "requestId": request_id,
+                "loaderId": "loader-1",
+                "documentURL": url,
+                "request": {
+                    "url": url,
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "VeryHigh",
+                    "referrerPolicy": "strict-origin-when-cross-origin",
+                },
+                "timestamp": 1.0,
+                "wallTime": 1.0,
+                "initiator": { "type": "other" },
+                "redirectHasExtraInfo": false,
+                "type": "Document",
+                "frameId": replay::FRAME,
+            }),
+        ),
+        event(
+            "Network.responseReceived",
+            json!({
+                "requestId": request_id,
+                "loaderId": "loader-1",
+                "timestamp": 1.0,
+                "type": "Document",
+                "response": {
+                    "url": url,
+                    "status": 200,
+                    "statusText": "OK",
+                    "headers": headers,
+                    "mimeType": "text/html",
+                    "charset": "utf-8",
+                    "connectionReused": false,
+                    "connectionId": 1.0,
+                    "encodedDataLength": 67.0,
+                    "securityState": "neutral",
+                },
+                "hasExtraInfo": false,
+                "frameId": replay::FRAME,
+            }),
+        ),
+        event(
+            "Network.loadingFinished",
+            json!({
+                "requestId": request_id,
+                "timestamp": 1.0,
+                "encodedDataLength": encoded_length,
+            }),
+        ),
+    ]
+}
+
+fn main_frame_navigated(loader_id: &str, url: &str) -> Value {
+    frame_navigated_event(replay::FRAME, loader_id, url)
+}
+
+/// Replacing the page's request clears staged response-stage wire bodies so
+/// pooled-page reuse never leaks bodies across requests (F1 / ADR 0146).
+#[test]
+fn replace_request_clears_staged_bodies() {
+    let first = PageId("page-1".to_owned());
+
+    let still_staged = runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, engine) = LiveRun::start(&env).await;
+        let (driver, played, connection) = played_page();
+        let cell = watch::Sender::new(first);
+        let events = started(cell.subscribe(), &driver, &live);
+        events.bodies().stage(
+            "req-1".to_owned(),
+            StagedBody::Whole(Bytes::from_static(b"ok")),
+        );
+        assert!(lock(&events.shared.state).staged.get("req-1").is_some());
+
+        events.replace_request(&cell, PageId("page-2".to_owned()));
+        let still_staged = lock(&events.shared.state).staged.get("req-1").is_some();
+
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+        still_staged
+    });
+
+    assert!(!still_staged, "staged body leaked across replace_request");
+}
+
+/// `LoadingFinished` marks a response `Ended::Cut` -> `response_truncated` on
+/// zero-byte network finishes even when unstaged (`#1732`), on `StagedBody::Cut`,
+/// and when staged bytes are shorter than declared `Content-Length` (F2).
+#[test]
+fn loading_finished_marks_cut_on_zero_encoded_or_cut_or_short_staged_body() {
+    let codes = runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+        let deadline = || {
+            events
+                .wait_deadline(Some(Some(5_000)))
+                .expect("invariant: five seconds is a valid wait")
+        };
+        let bodies = events.bodies();
+        // req-2: explicitly marked Cut (e.g. cached.rs short body).
+        bodies.stage("req-2".to_owned(), StagedBody::Cut);
+        // req-3: staged bytes shorter than declared Content-Length.
+        bodies.stage(
+            "req-3".to_owned(),
+            StagedBody::Whole(Bytes::from_static(b"short")),
+        );
+
+        let check = async {
+            let mut loaded = events.listen(PageEventName::Load, false);
+            let mut batch = Vec::new();
+            batch.extend(network_events(
+                "req-1",
+                "https://site.test/unstaged-zero",
+                &json!({}),
+                0.0,
+            ));
+            batch.extend(network_events(
+                "req-2",
+                "https://site.test/staged-cut",
+                &json!({ "content-length": "100" }),
+                120.0,
+            ));
+            batch.extend(network_events(
+                "req-3",
+                "https://site.test/staged-short",
+                &json!({ "content-length": "100" }),
+                120.0,
+            ));
+            batch.push(event("Page.loadEventFired", json!({ "timestamp": 2.0 })));
+            assert!(played.send(&batch).await);
+            assert!(loaded.heard().await.is_some());
+
+            let mut codes = Vec::new();
+            for id in ["req-1", "req-2", "req-3"] {
+                let error = events
+                    .body(id, Form::Catalog, deadline())
+                    .await
+                    .expect_err("cut response must not return whole body");
+                codes.push(error.code().to_owned());
+            }
+            codes
+        };
+        let codes = tokio::select! {
+            biased;
+            codes = check => codes,
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        };
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+        codes
+    });
+
+    assert_eq!(
+        codes,
+        [
+            "response_truncated",
+            "response_truncated",
+            "response_truncated"
+        ]
+    );
+}
+
+/// A `StagedBody::PastLimit` sentinel surfaces `response_limit_exceeded`
+/// without pinning body bytes or issuing a second CDP `Network.getResponseBody`
+/// call (F1 / F2).
+#[test]
+fn staged_past_limit_raises_response_limit_exceeded_without_cdp_read() {
+    let code = runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+        let deadline = events
+            .wait_deadline(Some(Some(5_000)))
+            .expect("invariant: five seconds is a valid wait");
+        let url = "https://site.test/huge";
+        events.bodies().stage(
+            "req-huge".to_owned(),
+            StagedBody::PastLimit(Limits::default().past_the_size(url).error()),
+        );
+
+        let check = async {
+            let mut loaded = events.listen(PageEventName::Load, false);
+            let mut batch = Vec::from(network_events("req-huge", url, &json!({}), 120.0));
+            batch.push(event("Page.loadEventFired", json!({ "timestamp": 2.0 })));
+            assert!(played.send(&batch).await);
+            assert!(loaded.heard().await.is_some());
+            events
+                .body("req-huge", Form::Catalog, deadline)
+                .await
+                .expect_err("oversize body must fail")
+                .code()
+                .to_owned()
+        };
+        let code = tokio::select! {
+            biased;
+            code = check => code,
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        };
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+        code
+    });
+
+    assert_eq!(code, "response_limit_exceeded");
+}
+
+/// `LoadingFinished` snapshots staged wire bytes synchronously so a
+/// `FrameNavigated` arriving immediately after cannot evict them before
+/// spawned `answer_waiters` and `observe` tasks run (F4); once
+/// `answer_waiters` persists a body to `state.kept`, it evicts the RAM copy
+/// from `state.staged` (F1).
+#[test]
+fn frame_navigated_does_not_race_waiter_or_observer_and_waiter_evicts_staged() {
+    const SHIFT_JIS: [u8; 6] = [0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA];
+
+    let (waited_bytes, observed_bytes, second_still_staged, second_kept) =
+        runtime().block_on(async {
+            let env = TestEnv::new();
+            let (live, mut engine) = LiveRun::start(&env).await;
+            let (driver, mut played, mut connection) = played_page();
+            let cell = watch::Sender::new(PageId("page-1".to_owned()));
+            let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+            let observer = Observer::new(RecordingObserver {
+                kept: Kept {
+                    urls: vec![UrlPattern::glob("https://site.test/**").expect("valid glob")],
+                    byte_cap: 1024,
+                },
+                seen: seen_tx,
+            });
+            let events = started_with_observer(cell.subscribe(), &driver, &live, Some(observer));
+            let deadline = || {
+                events
+                    .wait_deadline(Some(Some(5_000)))
+                    .expect("invariant: five seconds is a valid wait")
+            };
+            let bodies = events.bodies();
+
+            let check = async {
+                let first_url = "https://site.test/shift-jis";
+                let first_waiter = events.wait_for_request_finished(
+                    Some(UrlPattern::glob("**/shift-jis").expect("valid glob")),
+                    Form::Catalog,
+                    deadline(),
+                    false,
+                );
+                bodies.stage(
+                    "req-1".to_owned(),
+                    StagedBody::Whole(Bytes::from_static(&SHIFT_JIS)),
+                );
+                // Send LoadingFinished and an immediate main-frame FrameNavigated
+                // for a new loader in the same batch so FrameNavigated evicts
+                // `state.staged` before the spawned tasks acquire the state lock.
+                let mut batch = Vec::new();
+                batch.extend(network_events("req-1", first_url, &json!({}), 64.0));
+                batch.push(main_frame_navigated("loader-2", "https://site.test/next"));
+                assert!(played.send(&batch).await);
+
+                let exchange = first_waiter.await.expect("waiter must receive wire bytes");
+                let handle = events
+                    .body(&exchange.response.request_id, Form::Catalog, deadline())
+                    .await
+                    .expect("kept body handle");
+                let waited_bytes = read_body_handle(&live, &handle).await;
+                let (observed_url, observed_bytes) = seen_rx
+                    .recv()
+                    .await
+                    .expect("observer must receive response");
+                assert_eq!(observed_url, first_url);
+
+                // Second request without navigation: persisting into `state.kept`
+                // must evict the in-RAM copy from `state.staged`.
+                let second_url = "https://site.test/second";
+                let second_waiter = events.wait_for_request_finished(
+                    Some(UrlPattern::glob("**/second").expect("valid glob")),
+                    Form::Catalog,
+                    deadline(),
+                    false,
+                );
+                bodies.stage(
+                    "req-2".to_owned(),
+                    StagedBody::Whole(Bytes::from_static(&SHIFT_JIS)),
+                );
+                assert!(
+                    played
+                        .send(&network_events("req-2", second_url, &json!({}), 64.0))
+                        .await
+                );
+                let _ = second_waiter.await.expect("second waiter must resolve");
+                let second_still_staged = lock(&events.shared.state).staged.get("req-2").is_some();
+                let second_kept = events.kept("req-2").is_some();
+                (
+                    waited_bytes,
+                    observed_bytes,
+                    second_still_staged,
+                    second_kept,
+                )
+            };
+            let ran = tokio::select! {
+                biased;
+                ran = check => ran,
+                () = &mut engine => panic!("the engine ended before the test"),
+                () = &mut connection => panic!("the page's connection ended before the test"),
+            };
+            drop((events, live));
+            drop((driver, played));
+            tokio::join!(engine, connection);
+            ran
+        });
+
+    assert_eq!(waited_bytes, SHIFT_JIS);
+    assert_eq!(observed_bytes, Some(SHIFT_JIS.to_vec()));
+    assert!(
+        !second_still_staged,
+        "staged RAM copy should be evicted once persisted to state.kept"
+    );
+    assert!(second_kept, "persisted handle should remain in state.kept");
+}
+
+/// `PageBodies::wants_response_body` reflects response observers, `response`
+/// and `request_finished` listeners, and open vs dropped waiters.
+#[test]
+fn wants_response_body_tracks_observers_listeners_and_open_waiters() {
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, engine) = LiveRun::start(&env).await;
+        let (driver, played, connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        let (seen_tx, _seen_rx) = mpsc::unbounded_channel();
+        let observer = Observer::new(RecordingObserver {
+            kept: Kept {
+                urls: vec![UrlPattern::glob("**/observed/*").expect("valid glob")],
+                byte_cap: 128,
+            },
+            seen: seen_tx,
+        });
+        let events = started_with_observer(cell.subscribe(), &driver, &live, Some(observer));
+        let bodies = events.bodies();
+        let deadline = || {
+            events
+                .wait_deadline(Some(Some(5_000)))
+                .expect("invariant: five seconds is a valid wait")
+        };
+
+        assert!(bodies.wants_response_body("https://site.test/observed/a"));
+        assert!(!bodies.wants_response_body("https://site.test/plain"));
+
+        let response_listener = events.listen(PageEventName::Response, false);
+        assert!(bodies.wants_response_body("https://site.test/plain"));
+        drop(response_listener);
+        assert!(!bodies.wants_response_body("https://site.test/plain"));
+
+        let finished_listener = events.listen(PageEventName::RequestFinished, false);
+        assert!(bodies.wants_response_body("https://site.test/plain"));
+        drop(finished_listener);
+        assert!(!bodies.wants_response_body("https://site.test/plain"));
+
+        let waiter = events.wait_for_request_finished(
+            Some(UrlPattern::glob("**/api/*").expect("valid glob")),
+            Form::Catalog,
+            deadline(),
+            false,
+        );
+        assert!(bodies.wants_response_body("https://site.test/api/x"));
+        assert!(!bodies.wants_response_body("https://site.test/plain"));
+        drop(waiter);
+        assert!(!bodies.wants_response_body("https://site.test/api/x"));
+
+        let response_waiter = events.wait_for_response(
+            Some(UrlPattern::glob("**/resp/*").expect("valid glob")),
+            deadline(),
+            false,
+        );
+        assert!(bodies.wants_response_body("https://site.test/resp/x"));
+        drop(response_waiter);
+        assert!(!bodies.wants_response_body("https://site.test/resp/x"));
+
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// While a Human pause holds a page, `emit` withholds events from `for_model`
+/// listeners without encoding when no program listener is armed (`E1.encodes`),
+/// delivers them to program listeners, counts withheld events, and resumes
+/// delivery to model listeners once the pause ends (ADR 0092).
+#[test]
+fn human_pause_withholds_page_events_from_model_listeners_without_encoding() {
+    use goodfetch_counted_work::Row;
+    use goodfetch_protocol::page::events::{PAGE_REQUEST, PageRequest};
+
+    let sample_request = |url: &str| PageRequest {
+        page_id: PageId("page-1".to_owned()),
+        request_id: "req-1".to_owned(),
+        url: url.to_owned(),
+        method: "POST".to_owned(),
+        headers: std::collections::BTreeMap::new(),
+        post_data: Some("typed=secret".to_owned()),
+        resource_type: "xhr".to_owned(),
+        is_navigation_request: false,
+        redirect_chain: Vec::new(),
+        redirected_from: None,
+        failure: None,
+    };
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, engine) = LiveRun::start(&env).await;
+        let (driver, played, connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+        let work = live.run.identity.metrics().counted_work().clone();
+
+        // 1. Only a model listener armed during a Human pause: withheld with
+        // ZERO `Row::MessageEncodes` (ADR 0140's E1).
+        let mut model = events.listen(PageEventName::Request, true);
+        let encodes_before = work.read(Row::MessageEncodes);
+        let hold = events.hold_for_human_pause();
+        events.publish(PageEventName::Request, &PAGE_REQUEST, || {
+            sample_request("https://login.test/during-model-only")
+        });
+        assert_eq!(
+            work.read(Row::MessageEncodes),
+            encodes_before,
+            "withheld event with only model listeners must never be encoded"
+        );
+        let (seen, ended) = model.taken();
+        assert!(seen.is_empty() && !ended);
+        assert_eq!(hold.finish(), 1);
+
+        // 2. Both a program listener and a model listener armed during a Human
+        // pause: program receives it (1 encode), model receives nothing.
+        let mut program = events.listen(PageEventName::Request, false);
+        let encodes_before = work.read(Row::MessageEncodes);
+        let hold = events.hold_for_human_pause();
+        events.publish(PageEventName::Request, &PAGE_REQUEST, || {
+            sample_request("https://login.test/during-both")
+        });
+        assert_eq!(work.read(Row::MessageEncodes), encodes_before + 1);
+        let (prog_seen, _) = program.taken();
+        let (model_seen, _) = model.taken();
+        assert_eq!(prog_seen.len(), 1);
+        assert_eq!(model_seen, Vec::<Value>::new());
+        assert_eq!(hold.finish(), 1);
+
+        // 3. After pause ends, model listener receives subsequent events.
+        events.publish(PageEventName::Request, &PAGE_REQUEST, || {
+            sample_request("https://login.test/after-pause")
+        });
+        let (model_after, _) = model.taken();
+        assert_eq!(model_after.len(), 1);
+        assert_eq!(
+            model_after[0]["url"],
+            json!("https://login.test/after-pause")
+        );
+
+        drop((model, program, events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+fn frame_navigated_event(frame_id: &str, loader_id: &str, url: &str) -> Value {
+    event(
+        "Page.frameNavigated",
+        json!({
+            "frame": {
+                "id": frame_id,
+                "loaderId": loader_id,
+                "url": url,
+                "domainAndRegistry": "login.test",
+                "securityOrigin": "https://login.test",
+                "mimeType": "text/html",
+                "secureContextType": "Secure",
+                "crossOriginIsolatedContextType": "NotIsolated",
+                "gatedAPIFeatures": [],
+            },
+            "type": "Navigation",
+        }),
+    )
+}
+
+fn lifecycle_event(frame_id: &str, loader_id: &str, name: &str, timestamp: f64) -> Value {
+    event(
+        "Page.lifecycleEvent",
+        json!({
+            "frameId": frame_id,
+            "loaderId": loader_id,
+            "name": name,
+            "timestamp": timestamp,
+        }),
+    )
+}
+
+async fn commit_in_progress_navigation(
+    played: &mut replay::Played,
+    events: &PageEvents,
+    frame_id: &str,
+) {
+    assert!(
+        played
+            .send(&[
+                frame_navigated_event(frame_id, "loader-before-pause", "https://login.test/start"),
+                lifecycle_event(frame_id, "loader-before-pause", "DOMContentLoaded", 0.5),
+            ])
+            .await
+    );
+    let start_pattern =
+        UrlPattern::glob("https://login.test/start").expect("invariant: a valid glob");
+    let deadline = events
+        .wait_deadline(Some(Some(30_000)))
+        .expect("invariant: thirty seconds is a valid wait");
+    events
+        .wait_for_url_for(start_pattern, LoadState::DomContentLoaded, deadline, false)
+        .await
+        .expect("initial in-progress navigation commits before pause");
+}
+
+/// While a Human pause holds a page, `wait_for_load_state_for` (whether armed
+/// before or during the pause) and `wait_for_url_for` stay withheld from model
+/// callers (`for_model = true`), resolve normally for program callers
+/// (`for_model = false`), and resolve for model callers as soon as the pause
+/// ends without needing another navigation or lifecycle event (ADR 0092).
+#[test]
+fn human_pause_withholds_model_load_state_and_url_waits_until_release() {
+    use std::future::Future as _;
+    use std::task::{Context, Waker};
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+        let deadline = || {
+            events
+                .wait_deadline(Some(Some(30_000)))
+                .expect("invariant: thirty seconds is a valid wait")
+        };
+        let pattern =
+            || UrlPattern::glob("https://login.test/done*").expect("invariant: a valid glob");
+
+        let ran = async {
+            let frame_id = driver.main_frame().as_str().to_owned();
+            // Commit an in-progress non-blank navigation first (without `load`)
+            // so `Document::blank()`'s initial `load = true` is cleared before
+            // arming `model_load_before`.
+            commit_in_progress_navigation(&mut played, &events, &frame_id).await;
+
+            // Arm model waits BEFORE the Human pause starts (S2 & S3).
+            let model_load_before =
+                events.wait_for_load_state_for(LoadState::Load, deadline(), true);
+            let model_url =
+                events.wait_for_url_for(pattern(), LoadState::DomContentLoaded, deadline(), true);
+            let program_load = events.wait_for_load_state_for(LoadState::Load, deadline(), false);
+            let program_url =
+                events.wait_for_url_for(pattern(), LoadState::DomContentLoaded, deadline(), false);
+            tokio::pin!(model_load_before, model_url);
+
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(
+                model_load_before.as_mut().poll(&mut cx).is_pending(),
+                "model wait_for_load_state must be pending before the pause begins"
+            );
+
+            let hold = events.hold_for_human_pause();
+            assert!(
+                played
+                    .send(&[
+                        frame_navigated_event(
+                            &frame_id,
+                            "loader-pause-1",
+                            "https://login.test/done"
+                        ),
+                        lifecycle_event(&frame_id, "loader-pause-1", "DOMContentLoaded", 1.0),
+                        lifecycle_event(&frame_id, "loader-pause-1", "load", 2.0),
+                    ])
+                    .await
+            );
+
+            // Program waits resolve during the pause once the events arrive.
+            program_url
+                .await
+                .expect("program URL wait resolves during pause");
+            program_load
+                .await
+                .expect("program load-state wait resolves during pause");
+
+            // A model load-state wait armed DURING the pause (when `load` is
+            // already reached) must also stay pending until release.
+            let model_load_during =
+                events.wait_for_load_state_for(LoadState::Load, deadline(), true);
+            tokio::pin!(model_load_during);
+
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                model_load_before.as_mut().poll(&mut cx).is_pending(),
+                "model wait_for_load_state armed before pause must stay pending while paused"
+            );
+            assert!(
+                model_load_during.as_mut().poll(&mut cx).is_pending(),
+                "model wait_for_load_state armed during pause must stay pending while paused"
+            );
+            assert!(
+                model_url.as_mut().poll(&mut cx).is_pending(),
+                "model wait_for_url must stay pending while paused"
+            );
+
+            // Ending the pause releases all withheld model waits with no
+            // further navigation or lifecycle event.
+            let _ = hold.finish();
+            model_load_before
+                .await
+                .expect("model wait_for_load_state armed before pause resolves on release");
+            model_load_during
+                .await
+                .expect("model wait_for_load_state armed during pause resolves on release");
+            model_url
+                .await
+                .expect("model wait_for_url resolves on pause release");
+        };
+
+        tokio::select! {
+            biased;
+            () = ran => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// Two `Network.requestWillBeSent` events for a single redirected request: the
+/// initial hop to `from_url` and the redirected hop to `to_url` carrying its
+/// 302 `redirectResponse`.
+fn redirect_events(frame_id: &str, request_id: &str, from_url: &str, to_url: &str) -> [Value; 2] {
+    [
+        event(
+            "Network.requestWillBeSent",
+            json!({
+                "requestId": request_id,
+                "loaderId": request_id,
+                "documentURL": from_url,
+                "request": {
+                    "url": from_url,
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "High",
+                    "referrerPolicy": "strict-origin-when-cross-origin",
+                },
+                "timestamp": 1.15,
+                "wallTime": 1.15,
+                "initiator": { "type": "other" },
+                "redirectHasExtraInfo": false,
+                "type": "Fetch",
+                "frameId": frame_id,
+            }),
+        ),
+        event(
+            "Network.requestWillBeSent",
+            json!({
+                "requestId": request_id,
+                "loaderId": request_id,
+                "documentURL": from_url,
+                "request": {
+                    "url": to_url,
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "High",
+                    "referrerPolicy": "strict-origin-when-cross-origin",
+                },
+                "timestamp": 1.16,
+                "wallTime": 1.16,
+                "initiator": { "type": "other" },
+                "redirectHasExtraInfo": false,
+                "redirectResponse": {
+                    "url": from_url,
+                    "status": 302,
+                    "statusText": "Found",
+                    "headers": { "location": to_url },
+                    "mimeType": "text/html",
+                    "charset": "utf-8",
+                    "connectionReused": false,
+                    "connectionId": 1.0,
+                    "encodedDataLength": 0.0,
+                    "securityState": "neutral",
+                },
+                "type": "Fetch",
+                "frameId": frame_id,
+            }),
+        ),
+    ]
+}
+
+/// WebSocket lifecycle and frame CDP events for one socket.
+fn websocket_cdp_events(request_id: &str) -> [Value; 4] {
+    let socket_id = format!("{request_id}-ws");
+    [
+        event(
+            "Network.webSocketCreated",
+            json!({
+                "requestId": socket_id,
+                "url": "wss://example.test/socket",
+            }),
+        ),
+        event(
+            "Network.webSocketFrameSent",
+            json!({
+                "requestId": socket_id,
+                "timestamp": 1.3,
+                "response": { "opcode": 1.0, "mask": true, "payloadData": "ping" },
+            }),
+        ),
+        event(
+            "Network.webSocketFrameReceived",
+            json!({
+                "requestId": socket_id,
+                "timestamp": 1.4,
+                "response": { "opcode": 1.0, "mask": false, "payloadData": "pong" },
+            }),
+        ),
+        event(
+            "Network.webSocketClosed",
+            json!({
+                "requestId": socket_id,
+                "timestamp": 1.5,
+            }),
+        ),
+    ]
+}
+
+/// Every network, WebSocket, lifecycle, console, and uncaught-exception CDP
+/// event a page can fire (including a redirect hop).
+fn all_page_cdp_events(frame_id: &str, request_id: &str, url: &str) -> Vec<Value> {
+    let [sent, response, finished] = network_events(request_id, url, &json!({}), 100.0);
+    let [redirect_from, redirect_to] = redirect_events(
+        frame_id,
+        &format!("{request_id}-redirect"),
+        &format!("{url}/old"),
+        &format!("{url}/new"),
+    );
+    let [ws_created, ws_sent, ws_received, ws_closed] = websocket_cdp_events(request_id);
+    vec![
+        sent,
+        response,
+        event(
+            "Network.dataReceived",
+            json!({
+                "requestId": request_id,
+                "timestamp": 0.5,
+                "dataLength": 100,
+                "encodedDataLength": 100,
+            }),
+        ),
+        finished,
+        redirect_from,
+        redirect_to,
+        event(
+            "Network.requestWillBeSent",
+            json!({
+                "requestId": format!("{request_id}-failed"),
+                "loaderId": request_id,
+                "documentURL": url,
+                "request": {
+                    "url": format!("{url}/blocked.png"),
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "Low",
+                    "referrerPolicy": "strict-origin-when-cross-origin",
+                },
+                "timestamp": 1.1,
+                "wallTime": 1.1,
+                "initiator": { "type": "parser" },
+                "redirectHasExtraInfo": false,
+                "type": "Image",
+                "frameId": frame_id,
+            }),
+        ),
+        event(
+            "Network.loadingFailed",
+            json!({
+                "requestId": format!("{request_id}-failed"),
+                "timestamp": 1.2,
+                "type": "Image",
+                "errorText": "net::ERR_BLOCKED_BY_CLIENT",
+            }),
+        ),
+        ws_created,
+        ws_sent,
+        ws_received,
+        ws_closed,
+        event("Page.domContentEventFired", json!({ "timestamp": 1.6 })),
+        event("Page.loadEventFired", json!({ "timestamp": 1.7 })),
+        event(
+            "Runtime.consoleAPICalled",
+            json!({
+                "type": "log",
+                "args": [{ "type": "string", "value": "unheard console line" }],
+                "executionContextId": 1,
+                "timestamp": 1.0e15,
+            }),
+        ),
+        event(
+            "Runtime.exceptionThrown",
+            json!({
+                "timestamp": 1.0e15,
+                "exceptionDetails": {
+                    "exceptionId": 1,
+                    "text": "Uncaught Error: unheard",
+                    "lineNumber": 1,
+                    "columnNumber": 1,
+                },
+            }),
+        ),
+    ]
+}
+
+/// A page with no `page.on` listener formats and encodes no page event across
+/// every network (including redirects), WebSocket, lifecycle, console,
+/// exception, close, and popup event (ADR 0140's `C1.page_events_no_listener`,
+/// #2374).
+/// Covers: story:5-48
+#[test]
+fn a_page_with_no_listener_formats_and_encodes_no_page_event() {
+    use goodfetch_counted_work::Row;
+    use goodfetch_protocol::page::events::PAGE_CLOSE;
+    use goodfetch_protocol::page::session_pages::{PAGE_POPUP, PagePopup};
+    use goodfetch_protocol::page::{PageOpened, SessionId};
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-unheard".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+        let work = live.run.identity.metrics().counted_work().clone();
+        let encodes_before = work.read(Row::MessageEncodes);
+        let formatted_before = work.read(Row::PageEventsNoListener);
+
+        let ran = async {
+            let mut batch = all_page_cdp_events(replay::FRAME, "req-1", "https://example.test/");
+            batch.push(main_frame_navigated("req-1", "https://example.test/"));
+            batch.push(lifecycle_event(
+                replay::FRAME,
+                "req-1",
+                "DOMContentLoaded",
+                1.8,
+            ));
+            assert!(played.send(&batch).await);
+            // Wait until the trailing main-frame navigation reaches
+            // DOMContentLoaded so every event before it has passed through
+            // `take_in`.
+            let deadline = events
+                .wait_deadline(Some(Some(30_000)))
+                .expect("invariant: thirty seconds is a valid wait");
+            events
+                .wait_for_url(
+                    UrlPattern::glob("https://example.test/").expect("invariant: valid glob"),
+                    LoadState::DomContentLoaded,
+                    deadline,
+                )
+                .await
+                .expect("document advances");
+
+            events.publish_end(PageEventName::Close, &PAGE_CLOSE);
+            let mut popup_built = false;
+            events.publish(PageEventName::Popup, &PAGE_POPUP, || {
+                popup_built = true;
+                PagePopup {
+                    page_id: PageId("page-unheard".to_owned()),
+                    popup: PageOpened {
+                        page_id: PageId("popup-1".to_owned()),
+                        session_id: SessionId("session-1".to_owned()),
+                    },
+                }
+            });
+            assert!(
+                !popup_built,
+                "publish must not build a payload when no listener is armed"
+            );
+        };
+
+        tokio::select! {
+            biased;
+            () = ran => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        assert_eq!(work.read(Row::PageEventsNoListener), formatted_before);
+        assert_eq!(work.read(Row::MessageEncodes), encodes_before);
+
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// Arming one `page.on` listener counts and encodes only events of that kind,
+/// leaving un-listened events (including `page_error` while `Runtime` is on
+/// and `console` once the listener drops) unformatted and uncounted (#2374).
+/// Covers: story:5-48
+#[test]
+fn a_page_with_one_listener_formats_and_counts_only_its_listened_events() {
+    use goodfetch_counted_work::Row;
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-console".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+        let work = live.run.identity.metrics().counted_work().clone();
+        let encodes_before = work.read(Row::MessageEncodes);
+        let formatted_before = work.read(Row::PageEventsNoListener);
+
+        let ran = async {
+            let mut console = events.listen(PageEventName::Console, false);
+            let enable = played.command().await;
+            assert_eq!(enable["method"], "Runtime.enable", "{enable}");
+            assert!(played.send(&[answer(&enable, json!({}))]).await);
+
+            let mut first = all_page_cdp_events(replay::FRAME, "req-1", "https://example.test/1");
+            first.push(main_frame_navigated("req-1", "https://example.test/1"));
+            first.push(lifecycle_event(
+                replay::FRAME,
+                "req-1",
+                "DOMContentLoaded",
+                1.8,
+            ));
+            assert!(played.send(&first).await);
+
+            let heard = console
+                .heard()
+                .await
+                .expect("console listener receives log");
+            assert_eq!(heard["text"], "unheard console line");
+            let deadline = events
+                .wait_deadline(Some(Some(30_000)))
+                .expect("invariant: thirty seconds is a valid wait");
+            events
+                .wait_for_url(
+                    UrlPattern::glob("https://example.test/1").expect("invariant: valid glob"),
+                    LoadState::DomContentLoaded,
+                    deadline,
+                )
+                .await
+                .expect("first document advances");
+
+            assert_eq!(work.read(Row::PageEventsNoListener), formatted_before + 1);
+            assert_eq!(work.read(Row::MessageEncodes), encodes_before + 1);
+
+            // Drop the console listener while `Runtime` stays enabled: later
+            // console and exception events must not be formatted or encoded.
+            drop(console);
+            let mut second = all_page_cdp_events(replay::FRAME, "req-2", "https://example.test/2");
+            second.push(main_frame_navigated("req-2", "https://example.test/2"));
+            second.push(lifecycle_event(
+                replay::FRAME,
+                "req-2",
+                "DOMContentLoaded",
+                1.8,
+            ));
+            assert!(played.send(&second).await);
+            let deadline = events
+                .wait_deadline(Some(Some(30_000)))
+                .expect("invariant: thirty seconds is a valid wait");
+            events
+                .wait_for_url(
+                    UrlPattern::glob("https://example.test/2").expect("invariant: valid glob"),
+                    LoadState::DomContentLoaded,
+                    deadline,
+                )
+                .await
+                .expect("second document advances");
+
+            assert_eq!(work.read(Row::PageEventsNoListener), formatted_before + 1);
+            assert_eq!(work.read(Row::MessageEncodes), encodes_before + 1);
+        };
+
+        tokio::select! {
+            biased;
+            () = ran => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// On a redirect hop with only a `request_finished` listener armed (no
+/// `response` listener, observer, or waiter), only the prior hop's
+/// `request_finished` event is formatted and encoded (#2374).
+/// Covers: story:5-48
+#[test]
+fn redirect_hop_with_request_finished_listener_only_emits_prior_hop() {
+    use goodfetch_counted_work::Row;
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-redirect".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+        let work = live.run.identity.metrics().counted_work().clone();
+        let encodes_before = work.read(Row::MessageEncodes);
+        let formatted_before = work.read(Row::PageEventsNoListener);
+
+        let ran = async {
+            let mut finished = events.listen(PageEventName::RequestFinished, false);
+            let [first_hop, second_hop] = redirect_events(
+                replay::FRAME,
+                "req-redir",
+                "https://example.test/from",
+                "https://example.test/to",
+            );
+            assert!(
+                played
+                    .send(&[
+                        first_hop,
+                        second_hop,
+                        main_frame_navigated("loader-redir", "https://example.test/done"),
+                        lifecycle_event(replay::FRAME, "loader-redir", "DOMContentLoaded", 1.8),
+                    ])
+                    .await
+            );
+
+            let heard = finished
+                .heard()
+                .await
+                .expect("request_finished listener receives prior hop");
+            assert_eq!(heard["url"], "https://example.test/from");
+            assert_eq!(heard["request_id"], "req-redir");
+
+            let deadline = events
+                .wait_deadline(Some(Some(30_000)))
+                .expect("invariant: thirty seconds is a valid wait");
+            events
+                .wait_for_url(
+                    UrlPattern::glob("https://example.test/done").expect("invariant: valid glob"),
+                    LoadState::DomContentLoaded,
+                    deadline,
+                )
+                .await
+                .expect("document advances");
+
+            assert_eq!(work.read(Row::PageEventsNoListener), formatted_before + 1);
+            assert_eq!(work.read(Row::MessageEncodes), encodes_before + 1);
+            let (extra, ended) = finished.taken();
+            assert!(extra.is_empty(), "no extra event emitted: {extra:?}");
+            assert!(!ended);
+        };
+
+        tokio::select! {
+            biased;
+            () = ran => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
 }

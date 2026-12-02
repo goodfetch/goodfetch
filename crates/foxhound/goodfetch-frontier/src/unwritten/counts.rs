@@ -75,10 +75,7 @@ impl Holding<'_> {
             self.reads_state();
             let counts = read()?;
             let held = &mut *self.held;
-            let journal = held.journal.under(self.committed);
-            if matches!(journal.counts, CountsBefore::Unchanged) {
-                journal.counts = CountsBefore::Unread;
-            }
+            held.journal.record_counts_unread(self.committed);
             held.counts = Some(counts);
         }
         Ok(self.held.counts.as_ref())
@@ -90,10 +87,7 @@ impl Holding<'_> {
     pub(crate) fn counted(&mut self, pattern: Option<&str>) {
         let held = &mut *self.held;
         if let Some(counts) = &mut held.counts {
-            let journal = held.journal.under(self.committed);
-            if matches!(journal.counts, CountsBefore::Unchanged) {
-                journal.counts = CountsBefore::Held(counts.clone());
-            }
+            held.journal.record_counts_before(self.committed, counts);
             counts.count(pattern);
         }
     }

@@ -10,6 +10,9 @@
 //! at the network layer too, with no relaunch. The domain policy is judged
 //! there again, for the connections no interception sees.
 //!
+//! Size: one concern, the per-Session loopback egress relay lifecycle,
+//! credentials, TLS termination handle, and refusal/outcome recording.
+//!
 //! [`EgressRelay::endpoint`] is `relay_for(session)`: a loopback address
 //! and the Session's own credentials, which the engine's interception
 //! gives the browser when it asks (Chromium's `Fetch.authRequired`), so no
@@ -86,7 +89,7 @@ use goodfetch_engine::runs::outcome::record_outcome;
 use goodfetch_engine::settings::{Resolved as ResolvedSettings, RunSettings};
 use goodfetch_engine::tasks;
 use goodfetch_engine::tls::{
-    CertificateExceptions, CertificateInvalid, Examiner, ExceptionUsed, Trust,
+    CertificateExceptions, CertificateInvalid, ClientCertificates, Examiner, ExceptionUsed, Trust,
 };
 use goodfetch_protocol::audit::{Listener, RefusalReason};
 use goodfetch_protocol::jsonrpc::ErrorData;
@@ -135,6 +138,9 @@ pub(crate) struct EgressRelay {
     /// The local addresses its connections leave from, when the Session
     /// has them.
     local: Option<SessionAddresses>,
+    /// Primed once per Session's browser context when a clean page skips
+    /// `Fetch.enable`, so the browser caches the relay's credentials (#1895).
+    auth_primed: tokio::sync::OnceCell<()>,
     _closed_when_dropped: DropGuard,
 }
 
@@ -150,12 +156,14 @@ pub(crate) struct Local {
 }
 
 /// What a Session's relay takes of its Run's TLS settings (ADR 0042): the
-/// Run's authority, when it lists an exception, its exceptions and the
-/// authorities its `tls.trusted_cas` trusts.
+/// Run's authority, when it lists an exception, trusted CA or client
+/// certificate, its exceptions, the authorities its `tls.trusted_cas` trusts,
+/// and the client certificates `tls.client_certificates` lists.
 pub(crate) struct RelayTls {
     pub(crate) authority: Option<Arc<Authority>>,
     pub(crate) exceptions: CertificateExceptions,
     pub(crate) trust: Trust,
+    pub(crate) client_certificates: ClientCertificates,
     /// The ALPS payload of the Run's browser build, captured when it was
     /// pinned, which the relay's own handshakes send.
     pub(crate) application_settings: Arc<ApplicationSettings>,
@@ -178,6 +186,7 @@ impl Refusal {
             Self::Egress(refused) => refused.error(),
             Self::Certificate(Stop::Changed(changed)) => changed.error(),
             Self::Certificate(Stop::Invalid(invalid)) => invalid.error(),
+            Self::Certificate(Stop::ClientCertificate(error)) => error.clone(),
         }
     }
 
@@ -361,6 +370,36 @@ pub(crate) fn relayed(settings: &ResolvedSettings) -> bool {
     settings.get(&SECURITY_RAW_CDP_EGRESS_PROXY)
 }
 
+struct UnpackedChain {
+    upstream: Upstream,
+    address: Option<(String, u16)>,
+    bypasses: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    met: Option<MetTold>,
+    judged: Option<EndpointPolicy>,
+    upstream_in_tls: bool,
+}
+
+fn unpack_chain(chain: Option<Chain>) -> UnpackedChain {
+    match chain {
+        None => UnpackedChain {
+            upstream: Upstream::Direct,
+            address: None,
+            bypasses: Box::new(|_| false),
+            met: None,
+            judged: None,
+            upstream_in_tls: false,
+        },
+        Some(c) => UnpackedChain {
+            upstream: c.upstream,
+            address: Some(c.address),
+            bypasses: c.bypasses,
+            met: Some(c.met),
+            judged: c.judged,
+            upstream_in_tls: c.tls,
+        },
+    }
+}
+
 impl EgressRelay {
     /// Opens the relay of a Session of `run`'s Run, chained through `chain`
     /// when the Session has an upstream proxy, its connections leaving from
@@ -377,25 +416,14 @@ impl EgressRelay {
         tls: RelayTls,
         local: Option<Local>,
     ) -> io::Result<Self> {
-        type Bypasses = Box<dyn Fn(&str) -> bool + Send + Sync>;
-        let (upstream, address, bypasses, met, judged, upstream_in_tls) = match chain {
-            None => (
-                Upstream::Direct,
-                None,
-                Box::new(|_: &str| false) as Bypasses,
-                None,
-                None,
-                false,
-            ),
-            Some(chain) => (
-                chain.upstream,
-                Some(chain.address),
-                chain.bypasses,
-                Some(chain.met),
-                chain.judged,
-                chain.tls,
-            ),
-        };
+        let UnpackedChain {
+            upstream,
+            address,
+            bypasses,
+            met,
+            judged,
+            upstream_in_tls,
+        } = unpack_chain(chain);
         let password = new_token().map_err(io::Error::other)?;
         let authorization = format!(
             "Basic {}",
@@ -409,14 +437,16 @@ impl EgressRelay {
             authority,
             exceptions,
             trust,
+            client_certificates,
             application_settings,
         } = tls;
         let terminating = authority.map(|authority| {
             Arc::new(Terminating {
                 authority,
                 exceptions,
-                examiner: trust.examiner(clock),
+                examiner: Arc::new(trust.examiner(clock)),
                 trust: trust.clone(),
+                client_certificates,
                 application_settings: Arc::clone(&application_settings),
                 sessions: Arc::default(),
             })
@@ -474,8 +504,23 @@ impl EgressRelay {
             examiner: OnceLock::new(),
             clock,
             local: addresses,
+            auth_primed: tokio::sync::OnceCell::new(),
             _closed_when_dropped: stop.drop_guard(),
         })
+    }
+
+    /// Runs `prime` at most once (successfully) to prime this Session's
+    /// browser context with relay authentication credentials (#1895).
+    ///
+    /// # Errors
+    ///
+    /// Propagates the error returned by `prime`.
+    pub(crate) async fn ensure_auth_primed<F, Fut, E>(&self, prime: F) -> Result<(), E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), E>>,
+    {
+        self.auth_primed.get_or_try_init(prime).await.map(|&()| ())
     }
 
     /// The local addresses its connections leave from, when the Session
@@ -537,6 +582,13 @@ impl EgressRelay {
     /// `tls.trusted_cas`.
     pub(crate) fn exception(&self, host: &str) -> Option<ExceptionUsed> {
         lock(&self.record.terminated).get(host).cloned().flatten()
+    }
+
+    /// Whether the relay has any TLS invalid-certificate exception configured,
+    /// so callers can skip URL parsing and cookie checks on normal Sessions
+    /// (ADR 0042, #1895).
+    pub(crate) fn has_exceptions(&self) -> bool {
+        self.terminating.is_some()
     }
 
     /// Whether the relay terminates `host`'s connections for an
@@ -764,7 +816,7 @@ impl Observe for Record {
         }
     }
 
-    fn unauthenticated(&self, given: bool) {
+    async fn unauthenticated(&self, given: bool) {
         // Every client's first request, the browser's included, carries no
         // credentials until the relay asks for them: only wrong ones are a
         // refusal, recorded in the Audit log.
@@ -776,12 +828,10 @@ impl Observe for Record {
             );
             return;
         }
-        let refusals = self.run.refusals.clone();
-        self.spawn(async move {
-            refusals
-                .refused(Listener::EgressRelay, RefusalReason::TokenWrong)
-                .await;
-        });
+        self.run
+            .refusals
+            .refused(Listener::EgressRelay, RefusalReason::TokenWrong)
+            .await;
     }
 }
 

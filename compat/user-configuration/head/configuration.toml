@@ -69,6 +69,8 @@ address = "example"
 drain_grace = 30000
 trusted_proxies = ["10.0.0.0/8", "192.0.2.7"]
 advertise_url = "example"
+setup_token = "env:EXAMPLE"
+program_tokens = ["env:EXAMPLE"]
 
 [settings.daemon.tls]
 cert_file = "example"
@@ -117,6 +119,9 @@ contexts_per_process = 4
 recycle_pages = 4
 recycle_idle = 30000
 memory_cap = 4
+warm_up_pages = 4
+memory_growth = 4
+recycle_at_once = 4
 page_memory_cap = 4
 
 [settings.storage]
@@ -126,6 +131,7 @@ critical_free = 4
 [settings.browser_cache]
 max_unused_age = 30000
 read_only = true
+verify = "changed"
 
 [settings.browser]
 mirror = "https://mirror.example/chrome-for-testing-public"
@@ -133,6 +139,7 @@ executable_path = "example"
 headless = true
 headless_shell = true
 cdp_command_log = true
+block_classification = true
 block_resources = ["image"]
 service_workers = "allow"
 host = { address = "127.0.0.1:9444", mode = "hosted", token_file = "/run/goodfetch/browser-host.token" }
@@ -147,6 +154,7 @@ geolocation = { accuracy = 10.0, latitude = 48.8566, longitude = 2.3522 }
 has_touch = true
 is_mobile = true
 permissions = ["geolocation"]
+backend = "example"
 
 [settings.resolver]
 resolution_delay = 30000
@@ -223,9 +231,11 @@ brand = ["example"]
 [settings.identified]
 signing_key = "env:EXAMPLE"
 signature_agent = "https://bot.example"
+contact = "https://bot.example/contact"
 
 [settings.saved_identity]
 max_unused_age = 30000
+cookie_expiry_window = 30000
 
 [settings.run_state]
 location = "example"
@@ -430,6 +440,12 @@ max_crawl_delay = 30000
 [settings.plugin.index]
 url = "https://plugins.example/plugin-index/index.json"
 
+[settings.challenge]
+solver = "example"
+
+[settings.search]
+provider = "example"
+
 [settings.crawl]
 sample_pages = 4
 handle_statuses = [4]
@@ -487,6 +503,15 @@ engine_panicked = true
 [settings.crawl.handler]
 concurrency = 4
 
+[settings.crawl.analysis]
+max_pending_bytes = 4
+budget_scope = "waiting"
+
+[settings.crawl.browser]
+page_reuse = true
+spare_page = "live"
+spare_page_idle = 30000
+
 [settings.crawl.scope]
 strategy = "same_hostname"
 include = ["example"]
@@ -528,6 +553,7 @@ tier_race = true
 light_browser = true
 http_from = "browser"
 backend = "example"
+backend_capabilities = ["http2"]
 encoding = "example"
 coalesce = true
 block_classification = true
@@ -547,7 +573,8 @@ max = 4
 max_delay = 30000
 
 [settings.fetch.kept_responses]
-urls = ["example"]
+urls = ["**/api/**"]
+max_size = 4
 
 [settings.frontier]
 learning = true

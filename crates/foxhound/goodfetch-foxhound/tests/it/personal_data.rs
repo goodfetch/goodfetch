@@ -125,7 +125,7 @@ fn run_contact_crawl(
                 }),
             );
             assert!(pushed.get("result").is_some(), "{pushed}");
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let (_, stderr) = engine.finish_with_stderr();
@@ -297,7 +297,7 @@ fn an_export_metadata_lists_the_personal_columns_from_the_schema() {
                 }),
             );
             assert!(pushed_note.get("result").is_some(), "{pushed_note}");
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(report["result"]["lifecycle"], json!("finished"), "{report}");
@@ -365,7 +365,7 @@ fn crawl_with_canaries(person: &mut Attached, site: &Site, ada_canary: &str, bob
                 }),
             );
             assert!(pushed.get("result").is_some(), "{pushed}");
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(report["result"]["lifecycle"], json!("finished"), "{report}");
@@ -585,7 +585,7 @@ fn crawl_contacts_with_nested_phone_and_rejected(
                 json!("record_invalid"),
                 "{pushed}"
             );
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(report["result"]["lifecycle"], json!("finished"), "{report}");

@@ -118,6 +118,16 @@ count = 3
 how = "holds no value: Session pool entries: identities, counts and local-address positions, and the address blocks blocked on a domain, settings by reference"
 
 [[writer]]
+path = "crates/foxhound/goodfetch-sink/src/bridge.rs"
+count = 1
+how = "holds no value: `write_private_file` writes the Bridge Sink's own released configuration JSON (`config.json`, `0o444` inside a `0o700` private directory mounted read-only into the rootless container) and Airbyte dataset schema/write-mode catalog (`catalog.json`), never a Run's value"
+
+[[writer]]
+path = "crates/foxhound/goodfetch-sink/src/bridge/bridge_sink.rs"
+count = 2
+how = "holds no value: `#[cfg(all(test, target_os = \"linux\"))]` container confinement tests write only static probe JSON (`{\"probe\":\"ok\"}`) and a fake rootful-podman shell fixture"
+
+[[writer]]
 path = "crates/foxhound/goodfetch-sink/src/dead_letters.rs"
 count = 1
 how = "masked: `sink_dead_letters` stores the rejected Record JSON and destination error reason after masking both through `Masks` at `Scope::Kept` (`Failure::masked_reason`, ADR 0127)"
@@ -243,6 +253,11 @@ count = 1
 how = "holds no value: the Daemon's serving and start locks, opened empty and only locked; its runtime file, tokens and service record, written through `durable::replace`, hold no Run's value either"
 
 [[writer]]
+path = "crates/goodfetch-engine/src/daemon/program_tokens.rs"
+count = 2
+how = "holds no value: unit-test fixtures writing temporary `configuration.toml` with `op://` Secret references under `TestEnv`, no production writer and no Run's value"
+
+[[writer]]
 path = "crates/goodfetch-engine/src/effect/journal.rs"
 count = 2
 how = "masked: a body's output is masked as `Scope::Kept` before the journal keeps it (in `effect.rs`); keys, namespaces, states, the first command's name, the person who answered and points in time are the program's or the engine's own, and the Run's secret is random bytes the engine made"
@@ -319,8 +334,8 @@ how = "masked: warnings, the progress message and the Run report, its error incl
 
 [[writer]]
 path = "crates/goodfetch-engine/src/runs/report.rs"
-count = 1
-how = "holds no value: each started Plugin's name, form, origin, digest, network level, confinement state and missing confinement parts, plus accepted third-party Plugin digest changes on resume"
+count = 3
+how = "masked: `ReportWarnings` masks every warning's `message` as `Scope::Kept` before writing to `warnings` (`code`, `sessions` and `folder` hold no value); `record_nothing_done` and `add_redone` write only `NothingDone` reasons and retry counts; `record_plugin` and `record_plugin_change_acceptance` record each started Plugin's name, form, origin, digest, network level, confinement state and missing confinement parts, plus accepted third-party Plugin digest changes on resume"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/run_state/install.rs"
@@ -339,8 +354,8 @@ how = "masked: every WARC exchange passes through `SanitizedExchange::from_raw`,
 
 [[writer]]
 path = "crates/goodfetch-engine/src/saved_identities.rs"
-count = 2
-how = "holds no value: every secret field (cookies and storage) is sealed with XChaCha20-Poly1305 under a wrapped per-identity data key before reaching SQLite, and the lock file is empty"
+count = 3
+how = "holds no value: every secret field (cookies and storage) is sealed with XChaCha20-Poly1305 under a wrapped per-identity data key before reaching SQLite, cookie_expiry_notifications records only identity names and RFC 3339 timestamps, and the lock file is empty"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/rpc/connection.rs"
@@ -431,3 +446,13 @@ how = "holds no value: group membership metadata, mTLS certificates, revocation 
 path = "crates/foxhound/goodfetch-partitioned-crawl/src/store.rs"
 count = 3
 how = "holds no value: Partitioned crawl ID, Partition map (member names, peer addresses, Partition Run IDs, map epoch), creation timestamp, and transferred Partition domain state metadata"
+
+[[writer]]
+path = "crates/goodfetch-test-client/src/journey_steps/j051.rs"
+count = 5
+how = "holds no value: test-only journey helper crate (`goodfetch-test-client`) writing synthetic test fixtures, temp config files, and mock plugin payloads inside TestEnv"
+
+[[writer]]
+path = "crates/goodfetch-test-client/src/journey_steps/j075.rs"
+count = 2
+how = "holds no value: test-only journey helper crate (`goodfetch-test-client`) writing synthetic test fixtures and temp files inside TestEnv"

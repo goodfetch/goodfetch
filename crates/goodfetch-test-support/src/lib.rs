@@ -52,6 +52,7 @@ mod browsers;
 pub mod callgrind;
 mod canaries;
 mod cargo_consumer;
+mod certified_fake_cdp;
 mod claude_code;
 mod cli;
 mod colour;
@@ -70,6 +71,7 @@ mod env;
 mod exercise;
 mod facts;
 mod fault_plan;
+mod foreground;
 mod fuzz;
 mod held_vfs;
 mod host_test;
@@ -99,6 +101,7 @@ mod no_exec;
 mod observation;
 mod oci_registry;
 mod older_engine;
+mod ops;
 mod player;
 mod process;
 mod protocol_fuzz;
@@ -155,6 +158,10 @@ pub use canaries::{
 pub use cargo_consumer::{
     CargoRun, Consumer, ConsumerError, cargo_command, cargo_consumer, cargo_install,
 };
+pub use certified_fake_cdp::{
+    CdpExchange, CdpPipeAction, CdpPipeHook, CertifiedFakeCdp, CertifiedFakeCdpWs,
+    RecordedCdpCommand,
+};
 pub use claude_code::{ClaudeCodeError, PluginValidation, claude_code_copy, validate_plugin};
 pub use cli::{
     Cli, CliError, CliJson, CliOutput, Mode, Stream, cli, record_command, record_command_in,
@@ -166,8 +173,8 @@ pub use command_tree::{
 pub use counting_vfs::CountingVfs;
 pub use crash_dumps::{CRASH_DUMP_VARIABLE, CrashDumps};
 pub use crash_vfs::{
-    AfterCrashError, Crash, CrashKind, CrashVfs, CrashVfsError, CrashedFile, IoFault, Landed,
-    after_crash,
+    AfterCrashError, Crash, CrashKind, CrashVfs, CrashVfsError, CrashedDirectory, CrashedFile,
+    IoFault, Landed, LandedDir, after_crash,
 };
 pub use daemon::{DAEMON_DEADLINE, Daemon, DaemonDescription, DaemonError};
 pub use description::{Description, schemas};
@@ -188,6 +195,7 @@ pub use fault_plan::{
     FAULT_PLAN_FILE, FAULT_PLAN_SOURCE_FILE, FaultPlan, FaultPlanAction, FaultPlanError,
     FaultPlanFailure, FaultPlanGenerator, FaultPlanStep,
 };
+pub use foreground::Foreground;
 pub use fuzz::{CRASHERS_FOLDER, FuzzReplayError, Replayed, SEEDS_FOLDER, replay_fuzz_target};
 pub use held_vfs::{HeldAccess, HeldVfs, LONGEST_HOLD};
 pub use host_test::{HOST_DEADLINE, HostRun, past_the_harness, run_host_test};
@@ -246,6 +254,9 @@ pub use observation::{
 };
 pub use oci_registry::OciRegistryStandIn;
 pub use older_engine::older_engine;
+pub use ops::{Series, StorageMetrics, ops_get, prometheus_series, scrape_storage_metrics};
+#[cfg(target_os = "linux")]
+pub use ops::{filesystem_left, wait_storage_metrics_at};
 pub use player::{
     ATTACHED_ENVIRONMENT, ATTACHED_RECORD, ATTACHED_SCRIPT, Ending, PlayError, play, play_relinking,
 };
@@ -263,9 +274,10 @@ pub use proving_ground::{
     path_of, serve_arguments,
 };
 pub use proving_ground_format::{
-    ArticleAnswer, ArticleAnswers, ArticleLink, ChainAccounts, FixtureAddresses, OWN_TARGETS,
-    Observations, ObservedRequest, OracleSubmission, ProxyCredentials, ROUTES, ReceivedRequests,
-    RequestTiming, Routes, ServeLine, ToolStatus,
+    ArticleAnswer, ArticleAnswers, ArticleLink, CORPUS_ANSWERS_ROUTE, ChainAccounts, CorpusAnswer,
+    CorpusAnswers, CorpusBlock, CorpusBlockKind, FixtureAddresses, OBSERVATIONS_RESET_ROUTE,
+    OWN_TARGETS, Observations, ObservedRequest, OracleSubmission, ProxyCredentials, ROUTES,
+    ReceivedRequests, RequestTiming, Routes, ServeLine, ToolStatus,
 };
 pub use proxy_in_front::proxy_in_front;
 pub use pty::{Pty, PtyError, PtyOutput, PtyRun, pty, run_command_in_pty};
@@ -277,8 +289,9 @@ pub use recordings::{
 pub use resident::{peak_resident_bytes, private_resident_bytes_of};
 pub use resolver::{Lookup, LookupFailure, ResolverHandle, ScriptedResolver};
 pub use runtime::{
-    proptest_config, proptest_config_for, real_time_runtime, runtime,
-    runtime_with_one_blocking_thread, with_the_blocking_pool_held,
+    ProptestConfigError, T3_MIN_PROPTEST_CASES, proptest_config, proptest_config_for,
+    proptest_config_from, real_time_runtime, runtime, runtime_with_one_blocking_thread,
+    with_the_blocking_pool_held,
 };
 pub use runtime_file::{
     DAEMON_SERVING_LOCK, DAEMON_SOCKET, DaemonEndpoint, RUNTIME_FILE, RuntimeFile,
@@ -305,8 +318,8 @@ pub use strict_stdout::{
     StrictStdoutErrorKind,
 };
 pub use tmpfs::{
-    fill_filesystem, free_filesystem, inside_mount, read_only_mounted, tmpfs_mounted,
-    tmpfs_mounted_home,
+    allowed_unshare, fill_filesystem, free_filesystem, inside_mount, read_only_mounted,
+    tmpfs_mounted, tmpfs_mounted_home,
 };
 pub use tools::{Product, Tool, Tools, ToolsError, tools};
 pub use toxiproxy::{TOXIPROXY_DEADLINE, Toxiproxy, ToxiproxyError, toxiproxy_copy};
@@ -332,9 +345,10 @@ pub use variables::{
     CLAUDE_CODE_DOWNLOADS_VARIABLE, CallgrindAtOnceError, DNS_NAMESPACE_VARIABLE,
     DROP_KEPT_FOLDER_VARIABLE, ENGINE_VARIABLE, FAULT_PLAN_VARIABLE, LAZYFS_FOLDER_VARIABLE,
     LAZYFS_VARIABLE, LIGHTPANDA_DOWNLOADS_VARIABLE, LOCAL_MODELS_DOWNLOADS_VARIABLE, MAX_SEED,
-    MODEL_TRACES_VARIABLE, NO_GUI_SESSION_VARIABLE, OLDER_ENGINE_VARIABLE, RECORDS_VARIABLE,
-    RESULT_DOCUMENTS_VARIABLE, SEED_VARIABLE, SUITE_VARIABLE, SeedError, Suite, SuiteError,
-    TOOLS_VARIABLE, TOXIPROXY_DOWNLOADS_VARIABLE, Variables, case_logs, current_test, model_traces,
+    MODEL_TRACES_VARIABLE, NO_GUI_SESSION_VARIABLE, OLDER_ENGINE_VARIABLE, PROPTEST_CASES_VARIABLE,
+    PROPTEST_ROTATING_VARIABLE, ProptestCasesError, RECORDS_VARIABLE, RESULT_DOCUMENTS_VARIABLE,
+    SEED_VARIABLE, SUITE_VARIABLE, SWARM_T3_VARIABLE, SeedError, Suite, SuiteError, TOOLS_VARIABLE,
+    TOXIPROXY_DOWNLOADS_VARIABLE, Variables, case_logs, current_test, model_traces,
 };
 pub use webhook_signatures::{
     SignedVector, VerificationCase, VerificationOutcome, WebhookSignatures, webhook_signatures,

@@ -10,7 +10,6 @@
 )]
 
 use goodfetch_protocol::catalog::Product;
-#[cfg(unix)]
 use goodfetch_protocol::page::{PageOpened, SessionId};
 #[cfg(unix)]
 use goodfetch_test_client::HomeLayout;
@@ -23,8 +22,9 @@ use rstest::rstest;
 use serde_json::{Value, json};
 
 use crate::COLLIE;
+use crate::page::opened;
 #[cfg(unix)]
-use crate::page::{opened, started, started_with};
+use crate::page::{started, started_with};
 #[cfg(unix)]
 use crate::page_events::Exchange;
 use goodfetch_test_client::Attached;
@@ -34,14 +34,12 @@ use goodfetch_test_client::Attached;
 const SEED: u64 = 697;
 
 /// The Session `run.new_session` answered.
-#[cfg(unix)]
 pub(crate) fn session_of(answer: &Value) -> SessionId {
     serde_json::from_value(answer["result"]["session_id"].clone())
         .unwrap_or_else(|error| panic!("{error}: {answer}"))
 }
 
 /// Opens a page in the Session `session`.
-#[cfg(unix)]
 pub(crate) fn page_in(engine: &mut Attached, id: i64, session: &SessionId) -> PageOpened {
     opened(&engine.ask(id, "session.new_page", &json!({ "session_id": session })))
 }
@@ -595,6 +593,10 @@ fn sealed_session_state_check(
         .collect();
     let recorded_states: Vec<(u32, bool, bool)> = {
         let connection = rusqlite::Connection::open(&files[0]).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+        )]
         let mut statement = connection
             .prepare(
                 "SELECT position, closed, state IS NOT NULL FROM page_sessions ORDER BY position",

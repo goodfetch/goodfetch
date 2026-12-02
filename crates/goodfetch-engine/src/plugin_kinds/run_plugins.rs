@@ -46,7 +46,7 @@ use super::hook::{ProcessHook, hook_failed};
 use super::notification::{ProcessNotificationChannel, unavailable as notification_unavailable};
 use super::secret::ProcessSecretProvider;
 use crate::audit::{AuditLog, Origin as AuditOrigin};
-use crate::browser_cache::{BrowserCache, CacheLocation, HeldArtifact};
+use crate::browser_cache::{BrowserCache, CacheLocation, HeldArtifact, VerifyMode};
 use crate::call_error::CallError;
 use crate::client::Client;
 use crate::clock::Clock;
@@ -562,6 +562,32 @@ impl RunPlugins {
     #[must_use]
     pub fn sdk_handlers(&self) -> Option<&SdkHandlers> {
         self.sdk_handlers.as_ref()
+    }
+
+    /// Resolves a registered SDK handler of `kind` named `name` on this Run's
+    /// owning Connection, recording it once into `RunReport::plugins` as an
+    /// unconfined SDK handler (ADR 0104).
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel safe: once `recorded_sdk_handlers` records `(kind, name)`
+    /// before awaiting `record_sdk_handler`, dropping the future skips the
+    /// persistence write and suppresses recording on later calls for the same
+    /// handler in this Run.
+    pub async fn sdk_handler(&self, kind: &str, name: &str) -> Option<(Client, Clock)> {
+        let handlers = self.sdk_handlers.as_ref()?;
+        if !handlers.has(kind, name) {
+            return None;
+        }
+        if self
+            .recorded_sdk_handlers
+            .lock()
+            .await
+            .insert((kind.to_owned(), name.to_owned()))
+        {
+            self.record_sdk_handler(kind, name).await;
+        }
+        Some((handlers.client().clone(), self.clock))
     }
 
     /// Attaches the engine's [`AuditLog`] so Plugin revocations enforced
@@ -1338,7 +1364,9 @@ impl RunPlugins {
         if let Some(helper) = self.sandbox_helper_for(probe, network_level).await {
             return Ok((helper, true));
         }
-        let cache = BrowserCache::new(&self.cache, self.owner.blocking_threads());
+        let cache = BrowserCache::new(&self.cache, self.owner.blocking_threads()).with_verify(
+            VerifyMode::of(resolved.get(&goodfetch_protocol::browser_cache::VERIFY)),
+        );
         let fetching = if self.shim.needs_cache() {
             Some(Fetching::of(resolved, self.clock, &self.owner).await)
         } else {
@@ -1462,6 +1490,39 @@ impl RunPlugins {
                     digest: None,
                     network_level: "unconfined".to_owned(),
                     confinement: PluginConfinement::Unconfined,
+                    confinement_missing: Vec::new(),
+                })
+                .await;
+        }
+    }
+
+    /// Audits and records a Bridge Sink (Airbyte destination or Singer target)
+    /// started in a rootless container at `direct` network level so
+    /// `RunReport::plugins` marks it as a Bridge Sink (ADRs 0016, 0026 and
+    /// 0033).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future after the audit entry is recorded may skip recording
+    /// the Bridge Sink row in `RunReport::plugins`.
+    pub async fn record_bridge_sink(
+        &self,
+        name: &str,
+        digest: &str,
+        layer: Option<goodfetch_protocol::settings::SettingsLayer>,
+    ) {
+        self.audit_direct_start(name, Origin::ThirdParty, Some(digest), layer)
+            .await;
+        if let Some(recorder) = &self.run_recorder {
+            recorder
+                .record(PluginRun {
+                    name: name.to_owned(),
+                    form: PluginForm::BridgeSink,
+                    kind: Some("sink".to_owned()),
+                    origin: Some(Origin::ThirdParty),
+                    digest: Some(digest.to_owned()),
+                    network_level: NetworkLevel::Direct.as_str().to_owned(),
+                    confinement: PluginConfinement::Container,
                     confinement_missing: Vec::new(),
                 })
                 .await;
@@ -1726,7 +1787,9 @@ impl RunPlugins {
             .effective(&EGRESS_OFFLINE)
             .filter(|effective| effective.value == Value::Bool(true))
             .map(|effective| effective.layer);
-        let cache = BrowserCache::new(&self.cache, self.owner.blocking_threads());
+        let cache = BrowserCache::new(&self.cache, self.owner.blocking_threads()).with_verify(
+            VerifyMode::of(resolved.get(&goodfetch_protocol::browser_cache::VERIFY)),
+        );
         let catalog = RuntimeCatalog::built_in();
         let resolved_rt = plugin_runtime::resolve_for_start(
             runtime,

@@ -484,7 +484,7 @@ fn webhook_without_signing_secret_is_refused_at_start_with_setting_invalid() {
     let own = BTreeSet::from(["hooks".to_owned()]);
     let resolved = resolve(&layers, Product::Foxhound, Product::Foxhound).unwrap();
     let refusal = Sinks::new()
-        .check(&resolved, &declared, &own)
+        .check(&resolved, &declared, &own, &BTreeSet::new())
         .expect_err("webhook without signing_secret must be refused");
     assert_eq!(refusal.code(), "setting_invalid");
     assert!(
@@ -514,7 +514,7 @@ fn webhook_without_signing_secret_is_refused_at_start_with_setting_invalid() {
     };
     let ok_resolved = resolve(&ok_layers, Product::Foxhound, Product::Foxhound).unwrap();
     Sinks::new()
-        .check(&ok_resolved, &declared, &own)
+        .check(&ok_resolved, &declared, &own, &BTreeSet::new())
         .expect("webhook with signing_secret is accepted");
 }
 

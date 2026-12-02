@@ -600,3 +600,152 @@ fn the_protocols_client_transcript_replays_against_the_daemon() {
     let recorded = without_engine_instances(&mut expected);
     assert_eq!((received, named), (expected, recorded));
 }
+
+/// The CLI's `--group-member` flag pins a Run start to the named Group member
+/// on the wire (ADR 0055, issue 1358).
+///
+/// Covers: story:11-133
+#[test]
+fn cli_group_member_flag_pins_run_start_on_the_wire() {
+    let env = TestEnv::new();
+    let daemon = scripted_daemon(&env, "daemon/cli-group-member.json");
+
+    let output = cli(&env, COLLIE)
+        .args([
+            "run",
+            "start",
+            "--group-member",
+            "member-a",
+            "--daemon",
+            "--json",
+        ])
+        .run()
+        .unwrap();
+    let status = daemon.child().wait().unwrap();
+
+    assert_eq!(output.exit, Some(0), "stderr: {}", output.stderr);
+    assert!(
+        status.success(),
+        "scripted daemon did not match group_member"
+    );
+    let parsed: Value = serde_json::from_str(&output.stdout).unwrap();
+    assert_eq!(parsed["run_id"], json!("01ke6p4ym0j8x3v5wq2rtbn7hc"));
+}
+
+/// Whether the Daemon of `env`'s home currently holds its serving lock.
+fn serving_lock_held(env: &TestEnv) -> bool {
+    let lock = std::fs::File::open(HomeLayout::of(env.home()).daemon_file(DaemonFile::ServingLock))
+        .unwrap();
+    matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+}
+
+/// Asks the Daemon `found` names to stop and keeps the asking Connection open
+/// so the Daemon stays held between closing its listener socket and removing
+/// its runtime file (in `close_all_but`, up to `STOP_GRACE`). Dropping the
+/// returned Client lets the Daemon finish unpublishing and release its
+/// serving lock.
+fn hold_stopping_daemon(env: &TestEnv, found: &RuntimeFile) -> DaemonClient {
+    let mut stopper = crate::daemon_client(found);
+    stopper.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "daemon.stop",
+        "params": {},
+    }));
+    let reply = stopper.next().unwrap();
+    assert!(reply.get("result").is_some(), "{reply}");
+    let closed = (0..500).any(|_| {
+        if DaemonClient::is_listening(&found.endpoint) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            false
+        } else {
+            true
+        }
+    });
+    assert!(
+        closed,
+        "the stopping Daemon did not close its listener socket in time"
+    );
+    assert!(
+        runtime_file(env).exists() && serving_lock_held(env),
+        "the stopping Daemon should still hold its serving lock and keep its runtime file while the asking Connection stays open"
+    );
+    stopper
+}
+
+/// A CLI command that meets a local Daemon which has closed its listener
+/// socket while still holding its serving lock and runtime file waits for
+/// that Daemon to finish stopping, then starts the next Daemon instead of
+/// failing.
+///
+/// Covers: story:3-11
+#[test]
+fn a_cli_command_racing_a_stopping_daemon_waits_for_it_and_starts_the_next_daemon() {
+    let env = TestEnv::new();
+    short_idle(&env, 60_000);
+    let _stops = StopsTheDaemon::of(&env, COLLIE);
+    json_of(COLLIE.as_ref(), &env, &["daemon", "start", "--json"]);
+    let first = RuntimeFile::read(&runtime_file(&env)).unwrap();
+    let stopper = hold_stopping_daemon(&env, &first);
+
+    let mut command = env.process_command(COLLIE);
+    command
+        .args(["config", "explain", "daemon", "--daemon", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    env.user_configuration("daemon.idle_timeout = 60000\nlog.level = \"debug\"\n");
+    let mut racing = command.spawn().unwrap();
+    let mut stderr = BufReader::new(racing.stderr.take().unwrap());
+    let mut stderr_log = String::new();
+    let mut line = String::new();
+    let mut waited = false;
+    while stderr.read_line(&mut line).unwrap() > 0 {
+        stderr_log.push_str(&line);
+        if line.contains("waiting for the stopping Daemon to release its serving lock") {
+            waited = true;
+            break;
+        }
+        line.clear();
+    }
+    assert!(
+        waited,
+        "the racing CLI never waited for the stopping Daemon; stderr:\n{stderr_log}"
+    );
+    assert!(
+        racing.try_wait().unwrap().is_none(),
+        "the racing CLI exited before the stopping Daemon was released; stderr:\n{stderr_log}"
+    );
+    assert!(
+        runtime_file(&env).exists()
+            && serving_lock_held(&env)
+            && RuntimeFile::read(&runtime_file(&env))
+                .ok()
+                .map(|found| found.pid)
+                == Some(first.pid),
+        "the stopping Daemon finished before the test released it"
+    );
+    drop(stopper);
+    let output = std::thread::scope(|scope| {
+        let drain = scope.spawn(|| {
+            let _ = std::io::Read::read_to_string(&mut stderr, &mut stderr_log);
+        });
+        let output = racing.wait_with_output().unwrap();
+        drain.join().unwrap();
+        output
+    });
+    let next_pid = RuntimeFile::read(&runtime_file(&env))
+        .ok()
+        .map(|found| found.pid);
+
+    assert_eq!(
+        (
+            output.status.code(),
+            next_pid.is_some_and(|pid| pid != first.pid),
+        ),
+        (Some(0), true),
+        "stdout: {}\nstderr: {stderr_log}",
+        String::from_utf8_lossy(&output.stdout),
+    );
+    let explained: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(explained.is_object(), "{explained}");
+}

@@ -286,6 +286,108 @@ pub mod crawl {
         }
     }
 
+    /// The `crawl.analysis.*` settings.
+    pub mod analysis {
+
+        /// What `crawl.analysis.max_pending_bytes` counts. `waiting` counts complete pages until their analysis and handler finish. `all_bodies` also counts every body from the moment the Run commits to fetching it, at `network.max_body_size` until its real size is known: the bodies kept then never pass the budget, at most budget ÷ `network.max_body_size` requests download at once, a hedge's second copy is sent only when the budget has room for it, and a rendered page's document obeys `network.max_body_size` too. A body a browser hands over is judged once the engine has it and is not counted before, whereas the engine's own HTTP client reads piece by piece and stops at the limit. `all_bodies` with a per-body limit larger than the budget, or with no budget, is refused when the crawl starts.
+        ///
+        /// `crawl.analysis.budget_scope`.
+        pub const BUDGET_SCOPE: crate::settings::Setting<BudgetScope> =
+            crate::settings::Setting::new(
+                "crawl.analysis.budget_scope",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
+
+        /// The most bytes of fetched pages this Run lets wait for analysis. Past it, the Run starts no new request until analysis catches up. Under `waiting`, requests already started still finish, so the bytes held can pass it by their bodies, each at most `network.max_body_size`, and one request always goes through when nothing waits. It counts the bytes of bodies only: not what analysis builds from them, nor bytes still in the network stack or inside a browser; the Resource governor measures the engine's memory. Unset bounds waiting pages only by the handler slots.
+        ///
+        /// `crawl.analysis.max_pending_bytes`. `None` clears it.
+        pub const MAX_PENDING_BYTES: crate::settings::Setting<Option<u64>> =
+            crate::settings::Setting::new(
+                "crawl.analysis.max_pending_bytes",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
+
+        /// A word a setting of this module takes, as the catalog spells it.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum BudgetScope {
+            /// `waiting`.
+            Waiting,
+            /// `all_bodies`.
+            AllBodies,
+        }
+
+        impl ::goodfetch_protocol::catalog::SettingWord for BudgetScope {
+            fn word(&self) -> &'static str {
+                match self {
+                    Self::Waiting => "waiting",
+                    Self::AllBodies => "all_bodies",
+                }
+            }
+        }
+    }
+
+    /// The `crawl.browser.*` settings.
+    pub mod browser {
+
+        /// Whether a crawl releases a healthy browser page back to its Session as a Spare page so the Session's next request navigates it instead of opening a new page target: on by default (ADR 0143). Off opens and closes one page target per request.
+        ///
+        /// `crawl.browser.page_reuse`.
+        pub const PAGE_REUSE: crate::settings::Setting<bool> = crate::settings::Setting::new(
+            "crawl.browser.page_reuse",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+
+        /// What a Spare page holds while it waits for its Session's next request (ADR 0143). `live`, the default, keeps the last document loaded and closes the page if that document starts a main-frame navigation on its own; `blank` navigates it to `about:blank` at release.
+        ///
+        /// `crawl.browser.spare_page`.
+        pub const SPARE_PAGE: crate::settings::Setting<SparePage> = crate::settings::Setting::new(
+            "crawl.browser.spare_page",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+
+        /// How long a Spare page waits with no request before closing: 30 s by default (ADR 0143). Unset (`null`), it stays open until its Session retires, its browser is recycled, or the Resource governor closes it.
+        ///
+        /// `crawl.browser.spare_page_idle`. `None` clears it.
+        pub const SPARE_PAGE_IDLE: crate::settings::Setting<Option<::std::time::Duration>> =
+            crate::settings::Setting::new(
+                "crawl.browser.spare_page_idle",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
+
+        /// A word a setting of this module takes, as the catalog spells it.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum SparePage {
+            /// `live`.
+            Live,
+            /// `blank`.
+            Blank,
+        }
+
+        impl ::goodfetch_protocol::catalog::SettingWord for SparePage {
+            fn word(&self) -> &'static str {
+                match self {
+                    Self::Live => "live",
+                    Self::Blank => "blank",
+                }
+            }
+        }
+    }
+
     /// The `crawl.continuous.*` settings.
     pub mod continuous {
 
@@ -717,7 +819,7 @@ pub mod crawl {
 /// The `dataset.*` settings.
 pub mod dataset {
 
-    /// Whether the crawl keeps Records (ADR 0103): each Record a handler answers or pushes, or a code-free crawl reads from a page, checked against its Dataset's schema and committed with its attempt. On by default. Off, for a crawl that only fetches and follows, no Record is validated, encoded or committed, and a code-free crawl reads no format or field for one; a Record named for a Dataset the crawl does not declare is still refused with `dataset_unknown`. Each succeeded request's outcome says `records_off`, `run.records` reads none, and the Run report's warning `records_off` says why; it is recorded in the Audit log and listed in the run's result.
+    /// Whether the crawl keeps Records (ADR 0103): each Record a handler pushes, or a code-free crawl reads from a page, checked against its Dataset's schema and committed with its attempt. On by default. Off, for a crawl that only fetches and follows, no Record is validated, encoded or committed, and a code-free crawl reads no format or field for one; a Record named for a Dataset the crawl does not declare is still refused with `dataset_unknown`. Each succeeded request's outcome says `records_off`, `run.records` reads none, and the Run report's warning `records_off` says why; it is recorded in the Audit log and listed in the run's result.
     ///
     /// `dataset.records`.
     pub const RECORDS: crate::settings::Setting<bool> = crate::settings::Setting::new(
@@ -1036,6 +1138,18 @@ pub mod fetch {
         ],
     );
 
+    /// Fetch backend capabilities that must be proved before a crawl Run starts (`http2`, `proxies`, `tls_impersonation`); empty (`[]`) by default. When `fetch.backend` names a Plugin, every listed capability must be recorded as `proved` in its `fetch-backend` conformance result (from `plugin test` or the signed Plugin index); an unproved, failed or missing capability refuses the Run's start with `capability_unavailable`. When `fetch.backend` is unset, the engine's own HTTP client supplies `http2` and `proxies`, and `tls_impersonation` only under `browser.access_mode: stealth`. Set for the Run only.
+    ///
+    /// `fetch.backend_capabilities`.
+    pub const BACKEND_CAPABILITIES: crate::settings::Setting<Vec<BackendCapabilitiesItem>> =
+        crate::settings::Setting::new(
+            "fetch.backend_capabilities",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+
     /// Whether each document a tier short of the browser serves, its request's own or one a handler's navigation reaches, is read by the Block classification rules (ADR 0035) for a Challenge or a captcha, which moves its request to the browser under `fetch.tier: auto` and ends it `blocked` under a forced tier. On by default. Off, no document is read by them, so nothing a page holds moves its request or ends it `blocked`, and a Challenge page is handled as the page it is; a status the Politeness rule reads, such as 429, still backs its domain off. It is recorded in the Audit log, listed in the run's result, and the Run report's warning `block_classification_off` says so; the Run's Verdict is then `needs_review`, with a reason naming this key (ADR 0029).
     ///
     /// `fetch.block_classification`.
@@ -1093,7 +1207,7 @@ pub mod fetch {
         ],
     );
 
-    /// The tier that fetches each crawl request's document, set for the Run or for one of its Labels: `auto` (the default) lets the engine choose, whether set or left at the built-in default: it learns the tier per Label on each domain by sample comparison, the first `fetch.sample.count` requests (3) of a Label on a domain each run on `http` and then on `browser`, whose run commits (sent from one Session, or from two that share nothing where `fetch.http_from` sends the Label's HTTP from the transport), and, under `fetch.http_from: learned`, where its `http` run differed, once more on `browser_fetch` from the hop page of the browser run's Session, its run discarded, the Label moving to `http` once all of them staged the same Records (compared after Unicode NFC and whitespace normalization of their strings, in any order) and the same enqueues, the browser's run never matching where it ended on another URL or read its document in another `document.characterSet`, and staying on `browser` for the Run where its browser sample met a consent wall; split by the first segment of its URL paths when its samples disagree by segment (a segment whose own samples disagree stays on `browser`; at most 16 segments per Label and domain, the rest on `browser`), to `browser_fetch` under `learned` once every sample matched there or over `http`, and on `browser` otherwise; a choice is sampled again as `fetch.sample.refresh_after` says; the choice is kept in the run file, so a resumed crawl takes it again, and Provenance records the tier that sent each attempt's document, `browser_fetch` where a document tier's request left from inside the Session's browser, as it does under `auto` unless `fetch.http_from` sends it from the Session's own transport, and whether it was forced; a request on `http` escalates to the browser at the first call that tier cannot serve exactly, in a Session of its own whose client is its browser where the request was sent from a Session's own transport; `http` and `browser` force those tiers, nothing escalating, and a call the forced tier cannot serve fails with `browser_required`; a `standard` Session forced onto `http` sends from its own transport, which presents its browser's `User-Agent` and document request headers (where the browser is an installed one, such as the distribution's Chromium on Linux arm64 and musl, those of the version its executable prints for `--version`, read once per Run without starting a browser; none, with the Run warned `browser_version_unread`, where no browser is installed or it does not print a version and exit within 10 seconds), as do the reads of robots.txt, sitemaps and AI-use signal files that transport sends under every tier, and keeps the Session's cookies in a jar of its own, over reqwest's TLS fingerprint, not the browser's; `light_browser` forces the Lightpanda tier where `fetch.light_browser` allows it, and under `auto` a Run that allows it also runs a sample on `light_browser` where its `http` run differed, the Label moving to `light_browser` once every sample matched there or over `http`; under `auto`, a sample whose `http` run escalated at a network wait also runs on `discovered_api` once its browser run answered: the JSON calls the browser's page made, read as a page-number or cursor plan, are replayed over HTTP for the same request, from the client its `http` run was sent from, and under `fetch.http_from: learned` once more from inside the Session's browser where that replay differed, each replayed call passing the navigation gate, a `page.wait_for_response` armed before a navigation of its page answered from the calls that navigation replays and any other escalating, and a Label whose samples all matched there, or over `http`, moves to `discovered_api`, its later requests replaying the plan for their own pages from the client every sample's replay matched from, its own transport where each matched there and the browser otherwise, which Provenance names in `calls_sent_on`; `browser_fetch` forces the HTTP tier sent from inside the Session's browser context, the one tier that sends HTTP with the browser's own TLS fingerprint, its cookies the Session's, nothing escalating; forcing `discovered_api` is refused with `capability_unavailable` at the crawl's start until a forced tier takes its browser sample.
+    /// The tier that fetches each crawl request's document, set for the Run or for one of its Labels: `auto` (the default) lets the engine choose, whether set or left at the built-in default: it learns the tier per Label on each domain by sample comparison, the first `fetch.sample.count` requests (3) of a Label on a domain each run on `http` and then on `browser`, whose run commits (sent from one Session, or from two that share nothing where `fetch.http_from` sends the Label's HTTP from the transport), and, under `fetch.http_from: learned`, where its `http` run differed, once more on `browser_fetch` from the hop page of the browser run's Session, its run discarded, the Label moving to `http` once all of them staged the same Records (compared after Unicode NFC and whitespace normalization of their strings, in any order) and the same enqueues, the browser's run never matching where it ended on another URL or read its document in another `document.characterSet`, and staying on `browser` for the Run where its browser sample met a consent wall; split by the first segment of its URL paths when its samples disagree by segment (a segment whose own samples disagree stays on `browser`; at most 16 segments per Label and domain, the rest on `browser`), to `browser_fetch` under `learned` once every sample matched there or over `http`, and on `browser` otherwise; a choice is sampled again as `fetch.sample.refresh_after` says; the choice is kept in the run file, so a resumed crawl takes it again, and Provenance records the tier that sent each attempt's document, `browser_fetch` where a document tier's request left from inside the Session's browser, as it does under `auto` unless `fetch.http_from` sends it from the Session's own transport, and whether it was forced; a request on `http` escalates to the browser at the first call that tier cannot serve exactly, in a Session of its own whose client is its browser where the request was sent from a Session's own transport; `http` and `browser` force those tiers, nothing escalating, and a call the forced tier cannot serve fails with `browser_required`; a `standard` Session forced onto `http` sends from its own transport, which presents its browser's `User-Agent` and document request headers (where the browser is an installed one, such as the distribution's Chromium on Linux arm64 and musl, those of the version its executable prints for `--version`, read once per Run without starting a browser; none, with the Run warned `browser_version_unread`, where no browser is installed or it does not print a version and exit within 10 seconds), as do the reads of robots.txt, sitemaps and AI-use signal files that transport sends under every tier, and keeps the Session's cookies in a jar of its own, over reqwest's TLS fingerprint, not the browser's; `light_browser` forces the Lightpanda tier where `fetch.light_browser` allows it, and under `auto` a Run that allows it also runs a sample on `light_browser` where its `http` run differed, the Label moving to `light_browser` once every sample matched there or over `http`; under `auto`, a sample whose `http` run escalated at a network wait also runs on `discovered_api` once its browser run answered: the JSON calls the browser's page made, read as a page-number or cursor plan, are replayed over HTTP for the same request, from the client its `http` run was sent from, and under `fetch.http_from: learned` once more from inside the Session's browser where that replay differed, each replayed call passing the navigation gate, a `page.wait_for_response` armed before a navigation of its page answered from the calls that navigation replays and any other escalating, and a Label whose samples all matched there, or over `http`, moves to `discovered_api`, its later requests replaying the plan for their own pages from the client every sample's replay matched from, its own transport where each matched there and the browser otherwise, which Provenance names in `calls_sent_on`; `browser_fetch` forces the HTTP tier sent from inside the Session's browser context, the one tier that sends HTTP with the browser's own TLS fingerprint, its cookies the Session's, nothing escalating; `discovered_api` forces the discovered-API tier, taking one blocking-off browser sample for each Label on a domain to capture the replay plan and run the consent wall test, then replaying that plan for later requests; forced `http`, `browser_fetch` and `light_browser` take one blocking-off browser wall probe per Label on a domain when a browser is installed and `consent.handling` is not `off` (recording `no_wall_test` in the Run trace's Provenance when no browser is available).
     ///
     /// `fetch.tier`.
     pub const TIER: crate::settings::Setting<Tier> = crate::settings::Setting::new(
@@ -1115,6 +1229,27 @@ pub mod fetch {
             ::goodfetch_protocol::catalog::SettingScope::Run,
         ],
     );
+
+    /// A word a setting of this module takes, as the catalog spells it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum BackendCapabilitiesItem {
+        /// `http2`.
+        Http2,
+        /// `proxies`.
+        Proxies,
+        /// `tls_impersonation`.
+        TlsImpersonation,
+    }
+
+    impl ::goodfetch_protocol::catalog::SettingWord for BackendCapabilitiesItem {
+        fn word(&self) -> &'static str {
+            match self {
+                Self::Http2 => "http2",
+                Self::Proxies => "proxies",
+                Self::TlsImpersonation => "tls_impersonation",
+            }
+        }
+    }
 
     /// A word a setting of this module takes, as the catalog spells it.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1196,10 +1331,24 @@ pub mod fetch {
     /// The `fetch.kept_responses.*` settings.
     pub mod kept_responses {
 
-        /// URL patterns, each a glob or a regular expression matched in the engine, naming the responses of a crawl request's own navigation kept for its handler's `keptResponse` and `keptResponses`, set for the Run or for one of its Labels, whose own list wins for its requests. None by default: nothing is kept. Only a tier that runs the page's scripts, or `discovered_api`, can keep them: forcing `http` or `browser_fetch` where a list is set fails the crawl's start with `setting_not_applicable`; any other list set is refused at the start with `capability_unavailable` until the engine keeps responses.
+        /// The most bytes of kept response bodies one crawl attempt holds for its handler's `keptResponse` and `keptResponses`, 16 MiB (16777216) by default; set for the Run or for one of its Labels, whose own value wins for its requests. A matching response past it is still kept and listed, but reading its body raises `body_unavailable` naming this setting, and the Run trace records it.
+        ///
+        /// `fetch.kept_responses.max_size`.
+        pub const MAX_SIZE: crate::settings::Setting<u64> = crate::settings::Setting::new(
+            "fetch.kept_responses.max_size",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+                ::goodfetch_protocol::catalog::SettingScope::Label,
+            ],
+        );
+
+        /// URL patterns, each a glob or a regular expression matched in the engine, naming the responses of a crawl request's own navigation kept for its handler's `keptResponse` and `keptResponses`, set for the Run or for one of its Labels, whose own list wins for its requests. None by default: nothing is kept. Only a tier that runs the page's scripts, or `discovered_api`, can keep them: forcing `http` or `browser_fetch` where a list is set fails the crawl's start with `setting_not_applicable`.
         ///
         /// `fetch.kept_responses.urls`.
-        pub const URLS: crate::settings::Setting<Vec<String>> = crate::settings::Setting::new(
+        pub const URLS: crate::settings::Setting<
+            Vec<::goodfetch_protocol::foxhound::fetch::KeptResponseUrl>,
+        > = crate::settings::Setting::new(
             "fetch.kept_responses.urls",
             &[
                 ::goodfetch_protocol::catalog::SettingScope::Connection,
@@ -1277,6 +1426,22 @@ pub mod frontier {
     /// `frontier.learning`.
     pub const LEARNING: crate::settings::Setting<bool> = crate::settings::Setting::new(
         "frontier.learning",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+        ],
+    );
+}
+
+/// The `identified.*` settings.
+pub mod identified {
+    pub use ::goodfetch_collie_client::settings::identified::*;
+
+    /// The contact address an `identified` Session's HTTP transport appends to its product `User-Agent`, as `goodfetch-foxhound/<version> (+<address>)`, such as `https://bot.example/contact` or `ops@bot.example`. None by default, in which case the header ends at the version. When the Access mode is not `identified`, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
+    ///
+    /// `identified.contact`. `None` clears it.
+    pub const CONTACT: crate::settings::Setting<Option<String>> = crate::settings::Setting::new(
+        "identified.contact",
         &[
             ::goodfetch_protocol::catalog::SettingScope::Connection,
             ::goodfetch_protocol::catalog::SettingScope::Run,

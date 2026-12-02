@@ -42,8 +42,9 @@ pub enum Refusal {
     TargetGone,
     /// The URL is not one the browser can navigate to.
     InvalidUrl,
-    /// The execution context the command named is gone with its document,
-    /// such as after a navigation: a world made in it must be made again.
+    /// The execution context or remote-object handle the command named is
+    /// gone, such as after a navigation or release: a world or handle made
+    /// in it must be made again.
     ContextGone,
     /// A message this table does not know yet: logged at `warn`, and the
     /// call that met it raises its own generic code (ADR 0127).
@@ -103,7 +104,7 @@ pub enum Failure {
 
 /// The messages the browser refuses with, each with its meaning. Chromium's
 /// texts, as its protocol handlers word them.
-const REFUSALS: [(&str, Refusal); 8] = [
+const REFUSALS: [(&str, Refusal); 9] = [
     ("Target closed", Refusal::TargetGone),
     ("Session with given id not found", Refusal::TargetGone),
     ("No target with given id found", Refusal::TargetGone),
@@ -115,20 +116,20 @@ const REFUSALS: [(&str, Refusal); 8] = [
     ),
     ("Execution context was destroyed", Refusal::ContextGone),
     ("Inspected target navigated or closed", Refusal::ContextGone),
+    ("Could not find object with given id", Refusal::ContextGone),
 ];
 
 impl Failure {
-    /// The failure an error object of the browser's answer to `method` is.
-    pub(crate) fn refused(method: impl Into<Cow<'static, str>>, error: &serde_json::Value) -> Self {
+    /// The failure an error object of the browser's answer to `method` is,
+    /// from its `code` and `message` fields directly without allocating a
+    /// `serde_json::Value` (ADR 0140's C1).
+    pub(crate) fn refused_parts(
+        method: impl Into<Cow<'static, str>>,
+        code: i64,
+        message: impl Into<String>,
+    ) -> Self {
         let method = method.into();
-        let code = error
-            .get("code")
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or_default();
-        let message = error
-            .get("message")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
+        let message = message.into();
         let refusal = REFUSALS
             .iter()
             .find(|(text, _)| message.starts_with(text))
@@ -137,7 +138,7 @@ impl Failure {
             tracing::warn!(
                 method = method.as_ref(),
                 code,
-                message,
+                message = message.as_str(),
                 "an unrecognized refusal of the browser's"
             );
         }

@@ -12,11 +12,13 @@ import type {
   KeyValueStore,
   Locator,
   Page,
+  Response,
   SchemaInput,
   SchemaOutput,
   Sequence,
   TypedSchema,
 } from "@goodfetch/collie-client";
+import type { UrlMatcher } from "@goodfetch/collie-client/generated";
 import { nonJSON, parse, wireSchema, type SchemaIssue } from "@goodfetch/collie-client/runtime";
 import type { RecordsOptions, RejectedRecordsOptions } from "./crawl-run.ts";
 import type {
@@ -574,9 +576,10 @@ export interface CrawlContext {
    * when the attempt ends any other way. Each Record is checked first. A
    * push of no Record fails with `invalid_params`. A Dataset the crawl does
    * not declare fails with `dataset_unknown`, and none of the Records is
-   * staged. A Record that is no JSON object, fails its Dataset's JSON
-   * Schema or lacks one of its key's fields is not staged: its rejection is
-   * staged instead, entering the Dataset's rejection table
+   * staged. A Record that is no JSON object, has a top-level field whose
+   * name starts with `#` (reserved for the engine), fails its Dataset's
+   * JSON Schema or lacks one of its key's fields is not staged: its
+   * rejection is staged instead, entering the Dataset's rejection table
    * (`run.rejected_records`) if the attempt commits, while the Records that
    * hold are staged and the attempt keeps what it staged before; the call
    * then fails with `record_invalid`, naming each such Record by its
@@ -599,6 +602,42 @@ export interface CrawlContext {
     dataset: Dataset<I, O>,
     records: NoInfer<I> | readonly NoInfer<I>[],
   ): Promise<void>;
+  /**
+   * Returns the first kept response of the crawl request's own page whose URL
+   * matches `url`, in arrival order, waiting under `timeout.wait` for one to
+   * arrive from the start of the request's navigation (redirects and service
+   * workers included) until its attempt ends (ADRs 0110 and 0121). The
+   * response's body is read with `response.body`, raising `body_unavailable`
+   * naming `fetch.kept_responses.max_size` when it passed the cap. On a Label
+   * that sets no `fetch.kept_responses.urls`, fails at once with
+   * `responses_not_kept`. On `http` or `browser_fetch`, escalates under
+   * `fetch.tier: auto` and fails with `browser_required` under a forced tier.
+   * Past `timeout`, raises `deadline_exceeded` naming `timeout.wait` and the
+   * matcher, with a fix naming `fetch.kept_responses.urls`. Fails with
+   * `attempt_ended` once the attempt ends.
+   *
+   * @experimental
+   */
+  keptResponse(
+    url: UrlMatcher,
+    options?: {
+      readonly timeout?: number | null | undefined;
+      readonly signal?: AbortSignal | undefined;
+    },
+  ): Promise<Response>;
+  /**
+   * Lists the kept responses of the crawl request's own page kept so far,
+   * optionally filtered by `url`, in arrival order and without waiting (ADRs
+   * 0110 and 0121). Each response's body is read with `response.body`, raising
+   * `body_unavailable` naming `fetch.kept_responses.max_size` when it passed
+   * the cap. On a Label that sets no `fetch.kept_responses.urls`, fails at once
+   * with `responses_not_kept`. On `http` or `browser_fetch`, escalates under
+   * `fetch.tier: auto` and fails with `browser_required` under a forced tier.
+   * Fails with `attempt_ended` once the attempt ends.
+   *
+   * @experimental
+   */
+  keptResponses(url?: UrlMatcher, options?: CallOptions): Promise<readonly Response[]>;
 }
 
 /**

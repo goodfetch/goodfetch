@@ -2,8 +2,8 @@
 //! origin's robots.txt, kept in the per-user Politeness file beside the
 //! domains' state, is used for at most [`FRESH_FOR`] after it was fetched,
 //! by every run of the user that shares Politeness, then fetched again. An
-//! answer that applies as it is, a `2xx` file or a `4xx` other than `429`
-//! read as no rules, replaces the copy. A `429`, a `5xx` or no answer is
+//! answer that applies as it is, a `2xx` file, a `3xx` past the redirect
+//! limit or a `4xx` other than `429` read as no rules, replaces the copy. A `429`, a `5xx` or no answer is
 //! never kept as no rules: the last good copy, however old, keeps applying
 //! meanwhile, and with none everything is disallowed (RFC 9309 §2.3.1.4;
 //! pitfall U16). Whether a copy is used and what applies after a fetch are
@@ -78,7 +78,8 @@ const STORE: &str =
 pub(crate) struct Copy {
     /// When it was fetched, in milliseconds since the Unix epoch.
     pub(crate) fetched_at: i64,
-    /// Its status: a `2xx` with a file, or a `4xx` other than `429`.
+    /// Its status: a `2xx` with a file, a `3xx` past the redirect limit, or
+    /// a `4xx` other than `429`.
     pub(crate) status: u16,
     /// Its body, at most [`MAX_SIZE`] bytes.
     pub(crate) body: Vec<u8>,
@@ -305,10 +306,15 @@ impl Held {
         }
     }
 
-    fn reading(&self) -> &Reading {
-        self.reading
+    async fn get_or_init<F>(&self, init: impl FnOnce() -> F) -> Arc<Fetched>
+    where
+        F: Future<Output = Arc<Fetched>>,
+    {
+        let reading = self
+            .reading
             .as_ref()
-            .expect("invariant: a hold keeps its reading until it drops")
+            .expect("invariant: a hold keeps its reading until it drops");
+        Arc::clone(reading.get_or_init(init).await)
     }
 }
 
@@ -374,11 +380,7 @@ impl SharedRobotsTxt {
             return applies;
         }
         let held = Held::on(&self.in_flight, location.as_str().to_owned());
-        let applied = held
-            .reading()
-            .get_or_init(|| self.fetched(location, fetch))
-            .await;
-        Arc::clone(applied)
+        held.get_or_init(|| self.fetched(location, fetch)).await
     }
 
     /// What applies at `location`, the parse the Run keeps, else from the

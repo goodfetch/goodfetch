@@ -26,6 +26,7 @@ mod engine_exited;
 mod errors_and_outcomes;
 mod events;
 mod exported_spans;
+mod fakes;
 #[cfg(unix)]
 mod fork;
 mod handlerless_starts;

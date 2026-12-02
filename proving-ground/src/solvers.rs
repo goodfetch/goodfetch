@@ -21,7 +21,7 @@ use crate::generator;
 use crate::observation;
 use crate::protection;
 use crate::sync::Mutex;
-use sensor_service::{Named, Sensor};
+use sensor_service::{Named, ValidatedSensor};
 use token_service::{Refusal, SERVICES, Service};
 
 /// The generator places of the stand-ins' values: their own first, then the
@@ -227,6 +227,11 @@ pub(crate) fn hosts() -> impl Iterator<Item = &'static str> {
 }
 
 impl Solvers {
+    /// Clears opened solver accounts and call history for a fresh attempt.
+    pub(crate) fn reset(&self) {
+        *self.0.lock() = State::default();
+    }
+
     /// Opens the account `body` describes, on its service, and answers its
     /// name and key.
     pub(crate) fn open(&self, seed: u64, body: &Bytes) -> Reply {
@@ -236,30 +241,13 @@ impl Solvers {
         if let (Provider::Sensor(_), Told::ResultError(_)) = (service, &told) {
             return Reply::error(StatusCode::BAD_REQUEST, "malformed_solver_account");
         }
-        let mut state = self.0.lock();
-        if state.accounts.len() >= MOST_ACCOUNTS {
-            return Reply::error(StatusCode::TOO_MANY_REQUESTS, "too_many_solver_accounts");
-        }
-        state.opened += 1;
-        let number = state.opened;
-        let half = |half| generator::draw(seed, &[PLACE, KEY_PLACE, number, half]);
-        let key = service.key(half(0), half(1));
-        let name = format!("account-{number}");
-        let reply = Reply::json(StatusCode::OK, &json!({ "account": name, "key": key }));
-        state
-            .accounts
-            .insert((service.host(), key), Account { name, told });
-        reply
+        self.0.lock().open(seed, service, told)
     }
 
     /// Every call the stand-ins received, in order, as the JSON of
     /// `GET /solver-calls`.
     pub(crate) fn document(&self) -> Reply {
-        let state = self.0.lock();
-        Reply::json(
-            StatusCode::OK,
-            &json!({ "calls": state.calls, "unrecorded_calls": state.unrecorded_calls }),
-        )
+        self.0.lock().document()
     }
 
     /// Answers a call on a stand-in's host name; `None` when `host` is none
@@ -289,19 +277,50 @@ impl Solvers {
     /// How long a call on a stand-in's host name is held, if it is: a
     /// sensor call whose account was told to stall.
     pub(crate) fn hold(&self, host: &str, request: &Request<'_>) -> Option<Duration> {
-        if host != sensor_service::HOST || request.method != Method::POST {
+        if host != sensor_service::HOST
+            || request.method != Method::POST
+            || request.path != sensor_service::SENSOR
+        {
             return None;
         }
         let key = request.headers.get(sensor_service::KEY_HEADER)?;
         let key = key.to_str().ok()?.to_owned();
-        let state = self.0.lock();
-        let account = state.accounts.get(&(sensor_service::HOST, key))?;
-        (matches!(account.told, Told::Stall) && request.path == sensor_service::SENSOR)
-            .then_some(STALL)
+        self.0.lock().hold(key)
     }
 }
 
 impl State {
+    /// Opens an account on `service` told `told`, returning its name and key.
+    fn open(&mut self, seed: u64, service: Provider, told: Told) -> Reply {
+        if self.accounts.len() >= MOST_ACCOUNTS {
+            return Reply::error(StatusCode::TOO_MANY_REQUESTS, "too_many_solver_accounts");
+        }
+        self.opened += 1;
+        let number = self.opened;
+        let half = |half| generator::draw(seed, &[PLACE, KEY_PLACE, number, half]);
+        let key = service.key(half(0), half(1));
+        let name = format!("account-{number}");
+        let reply = Reply::json(StatusCode::OK, &json!({ "account": name, "key": key }));
+        self.accounts
+            .insert((service.host(), key), Account { name, told });
+        reply
+    }
+
+    /// Renders the recorded calls as `GET /solver-calls`.
+    fn document(&self) -> Reply {
+        Reply::json(
+            StatusCode::OK,
+            &json!({ "calls": self.calls, "unrecorded_calls": self.unrecorded_calls }),
+        )
+    }
+
+    /// How long a sensor call for `key` is held, if its account was told to
+    /// stall.
+    fn hold(&self, key: String) -> Option<Duration> {
+        let account = self.accounts.get(&(sensor_service::HOST, key))?;
+        matches!(account.told, Told::Stall).then_some(STALL)
+    }
+
     /// Creates the task `body` asks `service` for.
     fn create(&mut self, seed: u64, service: Service, body: &Bytes) -> Answered {
         let mut answered = Answered {
@@ -494,34 +513,28 @@ impl State {
 /// The sensor `number` for the sensor call `body`, as the service answers
 /// it, or why it refuses the call.
 fn sensor(seed: u64, number: u64, body: &Bytes) -> Result<Value, Failed> {
-    let Ok(mut call) = serde_json::from_slice::<Sensor>(body) else {
-        return Err(sensor_service::invalid("The body misses a field."));
-    };
-    if !matches!(call.version.as_str(), "2" | "3") {
-        return Err(sensor_service::invalid("version is neither 2 nor 3"));
-    }
-    let script_hash = match call.named()? {
-        Named::Script(script) => protection::hash(&script),
-        Named::Hash(hash) if hash == protection::script_hash(seed) => hash,
-        Named::Hash(_) => return Err(sensor_service::script_required()),
-        Named::Context(context) => match context.split_once('.') {
-            Some((hash, _)) if context == self::context(seed, hash) => hash.to_owned(),
-            _ => return Err(sensor_service::invalid("context is no earlier call's")),
-        },
-    };
-    let page = call.page_url.parse::<Uri>().ok();
-    let Some((host, path)) = page
-        .as_ref()
-        .and_then(|url| Some((url.host()?, url.path())))
-    else {
-        return Err(sensor_service::invalid("pageUrl is not a URL"));
-    };
-    let sensed = protection::Sensed {
-        abck: &call.abck,
-        bm_sz: &call.bmsz,
-        host: &observation::host_name(host),
+    let ValidatedSensor {
+        abck,
+        bmsz,
+        host,
         path,
-        user_agent: &call.user_agent,
+        user_agent,
+        script_hash,
+    } = sensor_service::parse(body, |named| match named {
+        Named::Script(script) => Ok(protection::hash(&script)),
+        Named::Hash(hash) if hash == protection::script_hash(seed) => Ok(hash),
+        Named::Hash(_) => Err(sensor_service::script_required()),
+        Named::Context(context) => match context.split_once('.') {
+            Some((hash, _)) if context == self::context(seed, hash) => Ok(hash.to_owned()),
+            _ => Err(sensor_service::invalid("context is no earlier call's")),
+        },
+    })?;
+    let sensed = protection::Sensed {
+        abck: &abck,
+        bm_sz: &bmsz,
+        host: &observation::host_name(&host),
+        path: &path,
+        user_agent: &user_agent,
         script_hash: &script_hash,
     };
     let data = protection::sensor_data(seed, &sensed, number);

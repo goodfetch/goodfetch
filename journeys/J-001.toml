@@ -8,6 +8,7 @@ unused."""
 area = 3
 product = "collie"
 status = "active"
+smoke = true
 covers = ["story:3-18"]
 
 [surfaces]

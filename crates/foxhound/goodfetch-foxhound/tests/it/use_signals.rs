@@ -74,7 +74,7 @@ fn crawl(host: &str, paths: &[&str], site_preferences: &Value) -> Crawled {
         &settings,
         &mut |_, handle| {
             handled.push(path_of(&handle["crawl_request"]["url"]));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(report["result"]["lifecycle"], "finished", "{report}");

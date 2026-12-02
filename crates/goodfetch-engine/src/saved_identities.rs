@@ -15,7 +15,7 @@
 //! and writes serialize under an install-wide exclusive file lock
 //! (`saved-identities.lock`) beside the store.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -36,6 +36,7 @@ use sha2::Sha256;
 use tokio::sync::watch;
 
 use crate::lowest_minor::{self, Opener};
+use crate::response_cache::{ResponseCache, ResponseCacheError};
 use crate::run_key::KeyError;
 use crate::run_state::RunStateError;
 use crate::sqlite_store::{
@@ -91,6 +92,11 @@ const SCHEMA: &[&str] = &[
         key_reference TEXT NOT NULL,
         sealed_payload BLOB NOT NULL
     ) STRICT",
+    "CREATE TABLE IF NOT EXISTS cookie_expiry_notifications (
+        name TEXT NOT NULL PRIMARY KEY,
+        earliest_expiry TEXT NOT NULL,
+        sent_at TEXT NOT NULL
+    ) STRICT",
 ];
 
 const COLUMNS: &str = "name, access_mode, identity_seed, browser_family, user_agent, locale, \
@@ -123,6 +129,17 @@ pub enum StoreError {
         name: String,
         /// Parse error message.
         message: String,
+    },
+    /// Clearing the Saved identity's Response cache partition failed.
+    #[error(
+        "could not clear the Response cache partition for Saved identity `{name}`: {source}; retry `identity.delete` or run `cache clear --partition {name}`"
+    )]
+    ResponseCache {
+        /// Saved identity name whose Response cache partition could not be cleared.
+        name: String,
+        /// Underlying Response cache failure.
+        #[source]
+        source: ResponseCacheError,
     },
 }
 
@@ -227,12 +244,26 @@ impl SealedSavedIdentity {
     }
 }
 
+/// A Saved identity's earliest persistent cookie expiry across its domains,
+/// awaiting a one-time `identity_cookie_expiry` Notification (ADR 0056).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CookieExpiryEntry {
+    /// The Saved identity's unique name within this Product major's store.
+    pub name: String,
+    /// The normalized cookie domain carrying that earliest expiry.
+    pub domain: String,
+    /// The earliest persistent cookie expiry across all stored domains.
+    pub earliest_expiry: SystemTime,
+}
+
 /// The per-user, per-major Saved identity store as one engine opens it.
 #[derive(Clone, Debug)]
 pub struct SavedIdentityStore {
     store: Arc<KeptStore<IdentityStoreFile>>,
     locked_out: Arc<watch::Sender<bool>>,
+    changed: Arc<watch::Sender<u64>>,
     owner: Arc<TaskOwner>,
+    response_cache: Option<(ResponseCache, String)>,
 }
 
 impl SavedIdentityStore {
@@ -247,6 +278,7 @@ impl SavedIdentityStore {
         owner: Arc<TaskOwner>,
     ) -> Self {
         let locked_out = Arc::new(watch::Sender::new(false));
+        let changed = Arc::new(watch::Sender::new(0));
         let file = IdentityStoreFile::new(
             path,
             lock_path,
@@ -261,8 +293,53 @@ impl SavedIdentityStore {
                 Arc::clone(&owner),
             )),
             locked_out,
+            changed,
             owner,
+            response_cache: None,
         }
+    }
+
+    /// Attaches the Response cache of the same major and the owning `person`
+    /// so deleting or expiring a Saved identity clears its cache partition
+    /// (ADR 0046).
+    #[must_use]
+    pub fn with_response_cache(
+        mut self,
+        response_cache: ResponseCache,
+        person: impl Into<String>,
+    ) -> Self {
+        self.response_cache = Some((response_cache, person.into()));
+        self
+    }
+
+    /// Clears the Response cache partition owned by the deleted Saved identity
+    /// `name`, if a Response cache is attached (ADR 0046). Reserved names that
+    /// never own a Saved identity partition (`public`, `session:*`) are
+    /// ignored; a cache of a format version this engine cannot read keeps its
+    /// entries with a warning.
+    async fn clear_cache_partition(&self, name: &str) -> Result<(), StoreError> {
+        let Some((cache, person)) = &self.response_cache else {
+            return Ok(());
+        };
+        cache
+            .forget_saved_identity(name, Some(person))
+            .await
+            .map_err(|source| StoreError::ResponseCache {
+                name: name.to_owned(),
+                source,
+            })
+    }
+
+    /// Subscribes to store mutations (save, delete, prune) so background
+    /// monitors such as the Daemon's cookie-expiry timer can reschedule
+    /// immediately (ADR 0056).
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    fn notify_changed(&self) {
+        self.changed
+            .send_modify(|version| *version = version.wrapping_add(1));
     }
 
     /// Reads an import source file on the engine's blocking pool up to
@@ -362,7 +439,8 @@ impl SavedIdentityStore {
             now,
             max_unused_age,
         };
-        self.store
+        let info = self
+            .store
             .write(None, move |file, connection| {
                 let _lock = file.lock_exclusive()?;
                 let result = file.in_transaction(connection, true, |connection| {
@@ -371,7 +449,9 @@ impl SavedIdentityStore {
                 file.restrict_permissions();
                 result
             })
-            .await
+            .await?;
+        self.notify_changed();
+        Ok(info)
     }
 
     /// Prunes any identities unused for at least `max_unused_age` at `now` and
@@ -385,7 +465,9 @@ impl SavedIdentityStore {
     /// # Cancel safety
     ///
     /// Not cancel-safe once the delete transaction is queued: dropping the
-    /// future may still delete expired rows without returning their names.
+    /// future may still delete expired rows without returning their names, and
+    /// dropping it after the delete commits may leave expired identities'
+    /// Response cache partitions un-cleared.
     pub async fn prune_expired(
         &self,
         now: SystemTime,
@@ -405,22 +487,40 @@ impl SavedIdentityStore {
         if expired.is_empty() {
             return Ok(Vec::new());
         }
-        self.store
+        let deleted = self
+            .store
             .write(None, move |file, connection| {
                 let _lock = file.lock_exclusive()?;
                 let deleted = file.in_transaction(connection, true, |connection| {
                     let names = find_expired_names(connection, now, max_age)?;
                     let mut stmt = connection
                         .prepare_cached("DELETE FROM saved_identities WHERE name = ?1")?;
+                    let mut notif_stmt = connection.prepare_cached(
+                        "DELETE FROM cookie_expiry_notifications WHERE name = ?1",
+                    )?;
                     for name in &names {
                         stmt.execute([name.as_str()])?;
+                        notif_stmt.execute([name.as_str()])?;
                     }
                     Ok(names)
                 })?;
                 file.restrict_permissions();
                 Ok(deleted)
             })
-            .await
+            .await?;
+        if !deleted.is_empty() {
+            self.notify_changed();
+            for name in &deleted {
+                if let Err(error) = self.clear_cache_partition(name).await {
+                    tracing::warn!(
+                        saved_identity = %name,
+                        %error,
+                        "the expired Saved identity's Response cache partition was not cleared"
+                    );
+                }
+            }
+        }
+        Ok(deleted)
     }
 
     /// Lists all non-expired Saved identities (metadata only, never decrypting
@@ -547,32 +647,245 @@ impl SavedIdentityStore {
     /// `true` if a row existed and was deleted. If the store does not exist
     /// yet, returns `false` without creating it.
     ///
+    /// Clears the identity's Response cache partition before committing the
+    /// SQLite deletion so a Response cache failure leaves the identity row in
+    /// place and retryable via `identity.delete` (without skipping deletion
+    /// audit logging once the delete succeeds).
+    ///
     /// # Errors
     ///
-    /// [`StoreError`] on SQLite, lock, or format failure.
+    /// [`StoreError`] on SQLite, lock, format, or Response cache failure
+    /// ([`StoreError::ResponseCache`] leaves the identity row intact so
+    /// retrying `identity.delete` retries cache clearing).
     ///
     /// # Cancel safety
     ///
-    /// Not cancel-safe once the delete is queued on the writer: dropping the
-    /// future may still delete the row without returning whether it existed.
+    /// Not cancel-safe once cache clearing or the SQLite delete is queued on
+    /// its writer: dropping the future may clear the cache partition or delete
+    /// the row without returning whether it existed.
     pub async fn delete(&self, name: String) -> Result<bool, StoreError> {
         if !self.exists(&name).await? {
             return Ok(false);
         }
-        self.store
+        self.clear_cache_partition(&name).await?;
+        let deleted = self
+            .store
             .write(None, move |file, connection| {
                 let _lock = file.lock_exclusive()?;
                 let deleted = file.in_transaction(connection, true, |connection| {
                     let count = connection
                         .prepare_cached("DELETE FROM saved_identities WHERE name = ?1")?
                         .execute([name.as_str()])?;
+                    connection
+                        .prepare_cached("DELETE FROM cookie_expiry_notifications WHERE name = ?1")?
+                        .execute([name.as_str()])?;
                     Ok(count > 0)
                 })?;
                 file.restrict_permissions();
                 Ok(deleted)
             })
+            .await?;
+        if deleted {
+            self.notify_changed();
+        }
+        Ok(deleted)
+    }
+
+    /// All active Saved identities whose cookies have a recorded expiry,
+    /// including ones already notified by a Daemon (ADR 0056: Attached engines
+    /// warn at run start regardless of Daemon notification state). Returns
+    /// empty without creating the store file when none exists yet.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] on SQLite, format, or metadata failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: dropping the future discards only the read query.
+    pub async fn cookie_expiries(
+        &self,
+        now: SystemTime,
+        max_unused_age: Option<Duration>,
+    ) -> Result<Vec<CookieExpiryEntry>, StoreError> {
+        self.read_cookie_expiries(now, max_unused_age, false).await
+    }
+
+    /// All active Saved identities whose cookies have a recorded expiry and
+    /// whose cookie expiry has not yet been recorded as notified (ADR 0056).
+    /// Returns empty without creating the store file when none exists yet.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] on SQLite, format, or metadata failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: dropping the future discards only the read query.
+    pub async fn pending_cookie_expiries(
+        &self,
+        now: SystemTime,
+        max_unused_age: Option<Duration>,
+    ) -> Result<Vec<CookieExpiryEntry>, StoreError> {
+        self.read_cookie_expiries(now, max_unused_age, true).await
+    }
+
+    async fn read_cookie_expiries(
+        &self,
+        now: SystemTime,
+        max_unused_age: Option<Duration>,
+        exclude_notified: bool,
+    ) -> Result<Vec<CookieExpiryEntry>, StoreError> {
+        self.store
+            .read(Some(Vec::new()), move |file, connection| {
+                file.in_transaction(connection, false, |connection| {
+                    let mut notified = BTreeMap::<String, StoredTime>::new();
+                    if exclude_notified {
+                        let has_notifications_table: bool = connection
+                            .prepare_cached(
+                                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cookie_expiry_notifications'",
+                            )?
+                            .query_row([], |_| Ok(true))
+                            .optional()?
+                            .unwrap_or(false);
+                        if has_notifications_table {
+                            let mut notif_stmt = connection.prepare_cached(
+                                "SELECT name, earliest_expiry FROM cookie_expiry_notifications",
+                            )?;
+                            let rows = notif_stmt.query_map([], |row| {
+                                Ok((row.get::<_, String>(0)?, row.get::<_, StoredTime>(1)?))
+                            })?;
+                            for item in rows {
+                                let (name, expiry) = item?;
+                                notified.insert(name, expiry);
+                            }
+                        }
+                    }
+                    let mut stmt = connection.prepare_cached(
+                        "SELECT name, domain_expiries, last_used_at FROM saved_identities ORDER BY name",
+                    )?;
+                    let rows = stmt.query_map([], |row| {
+                        let name: String = row.get(0)?;
+                        let domain_expiries_json: String = row.get(1)?;
+                        let domain_expiries: Vec<DomainCookieExpiry> =
+                            serde_json::from_str(&domain_expiries_json).map_err(|error| {
+                                rusqlite::Error::FromSqlConversionFailure(
+                                    1,
+                                    rusqlite::types::Type::Text,
+                                    Box::new(error),
+                                )
+                            })?;
+                        let last_used_at = row.get::<_, StoredTime>(2)?.0;
+                        Ok((name, domain_expiries, last_used_at))
+                    })?;
+                    let mut entries = Vec::new();
+                    for item in rows {
+                        let (name, domain_expiries, last_used_at) = item?;
+                        if let Some(max_age) = max_unused_age
+                            && now
+                                .duration_since(last_used_at)
+                                .is_ok_and(|elapsed| elapsed >= max_age)
+                        {
+                            continue;
+                        }
+                        let Some(earliest) = earliest_domain_expiry(&domain_expiries) else {
+                            continue;
+                        };
+                        if exclude_notified
+                            && notified
+                                .get(&name)
+                                .is_some_and(|sent| same_stored_time(*sent, earliest.earliest_expiry))
+                        {
+                            continue;
+                        }
+                        entries.push(CookieExpiryEntry {
+                            name,
+                            domain: earliest.domain.clone(),
+                            earliest_expiry: earliest.earliest_expiry,
+                        });
+                    }
+                    Ok(entries)
+                })
+            })
             .await
     }
+
+    /// Records that `identity_cookie_expiry` was sent for Saved identity `name`
+    /// at `earliest_expiry`, preventing duplicate Notifications across runs and
+    /// Daemon restarts until the identity is re-saved with a different earliest
+    /// expiry (ADR 0056). Returns `true` if newly recorded, `false` if already
+    /// recorded or if the identity no longer exists.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] on SQLite, lock, or format failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel-safe once queued on the writer: dropping the future may still
+    /// commit the notification record.
+    pub async fn mark_cookie_expiry_notified(
+        &self,
+        name: String,
+        earliest_expiry: SystemTime,
+        sent_at: SystemTime,
+    ) -> Result<bool, StoreError> {
+        if !self.exists(&name).await? {
+            return Ok(false);
+        }
+        self.store
+            .write(None, move |file, connection| {
+                let _lock = file.lock_exclusive()?;
+                let recorded = file.in_transaction(connection, true, |connection| {
+                    let exists: Option<i64> = connection
+                        .prepare_cached("SELECT 1 FROM saved_identities WHERE name = ?1")?
+                        .query_row([name.as_str()], |row| row.get(0))
+                        .optional()?;
+                    if exists.is_none() {
+                        return Ok(false);
+                    }
+                    let existing: Option<StoredTime> = connection
+                        .prepare_cached(
+                            "SELECT earliest_expiry FROM cookie_expiry_notifications WHERE name = ?1",
+                        )?
+                        .query_row([name.as_str()], |row| row.get(0))
+                        .optional()?;
+                    if existing.is_some_and(|sent| same_stored_time(sent, earliest_expiry)) {
+                        return Ok(false);
+                    }
+                    connection
+                        .prepare_cached(
+                            "INSERT INTO cookie_expiry_notifications (name, earliest_expiry, sent_at)
+                             VALUES (?1, ?2, ?3)
+                             ON CONFLICT (name) DO UPDATE SET
+                                 earliest_expiry = excluded.earliest_expiry,
+                                 sent_at = excluded.sent_at",
+                        )?
+                        .execute(params![
+                            name.as_str(),
+                            StoredTime(earliest_expiry),
+                            StoredTime(sent_at),
+                        ])?;
+                    Ok(true)
+                })?;
+                file.restrict_permissions();
+                Ok(recorded)
+            })
+            .await
+    }
+}
+
+fn earliest_domain_expiry(expiries: &[DomainCookieExpiry]) -> Option<&DomainCookieExpiry> {
+    expiries.iter().min_by(|left, right| {
+        left.earliest_expiry
+            .cmp(&right.earliest_expiry)
+            .then_with(|| left.domain.cmp(&right.domain))
+    })
+}
+
+fn same_stored_time(stored: StoredTime, candidate: SystemTime) -> bool {
+    goodfetch_protocol::point_in_time::to_rfc3339(stored.0).ok()
+        == goodfetch_protocol::point_in_time::to_rfc3339(candidate).ok()
 }
 
 fn find_expired_names(
@@ -1073,6 +1386,23 @@ fn upsert_row(connection: &Connection, p: PreparedSave) -> rusqlite::Result<Save
         p.key_reference.as_str(),
         p.sealed_payload.as_slice(),
     ])?;
+    match earliest_domain_expiry(&p.domain_expiries) {
+        Some(earliest) => {
+            connection
+                .prepare_cached(
+                    "DELETE FROM cookie_expiry_notifications WHERE name = ?1 AND earliest_expiry <> ?2",
+                )?
+                .execute(params![
+                    p.new_identity.name.as_str(),
+                    StoredTime(earliest.earliest_expiry),
+                ])?;
+        }
+        None => {
+            connection
+                .prepare_cached("DELETE FROM cookie_expiry_notifications WHERE name = ?1")?
+                .execute([p.new_identity.name.as_str()])?;
+        }
+    }
     Ok(SavedIdentityInfo {
         name: p.new_identity.name,
         access_mode: p.new_identity.access_mode,

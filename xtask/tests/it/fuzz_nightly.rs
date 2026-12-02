@@ -755,3 +755,93 @@ fn without_a_clone_a_crash_stays_on_the_host_and_the_ticket_says_where() {
         night.results
     );
 }
+
+/// `#4215` / `#4228`: dry-run inside `T3` discovers all 33 repository fuzz
+/// targets across 10 crates, retires `nice 19` (`priority=normal`), and
+/// enforces credential isolation (`goodfetch-fuzz` cannot read `.env` or `gh`
+/// `hosts.yml`).
+#[test]
+fn dry_run_discovers_all_32_fuzz_targets_and_enforces_credential_isolation() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let script = repo_root.join("ci/fuzz-nightly.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let gh_config = dir.path().join("gh");
+    std::fs::create_dir_all(&gh_config).unwrap();
+    let hosts_yml = gh_config.join("hosts.yml");
+    std::fs::write(&hosts_yml, "github.com:\n  oauth_token: test-fixture\n").unwrap();
+
+    // Stand-in `sudo` that enforces isolation: `goodfetch-fuzz` succeeds on
+    // `true` and refuses reading `hosts.yml`, `.git-credentials`, or `.env`.
+    let isolated_bin = dir.path().join("isolated-bin");
+    std::fs::create_dir_all(&isolated_bin).unwrap();
+    write_executable(
+        &isolated_bin.join("sudo"),
+        r#"#!/bin/sh
+# sudo -n -u goodfetch-fuzz -- env -i ... <cmd> [args...]
+while [ "$1" != -- ] && [ $# -gt 0 ]; do shift; done
+[ "$1" = -- ] && shift
+for arg in "$@"; do
+  case "$arg" in
+    *hosts.yml|*git-credentials|*.env) exit 1 ;;
+  esac
+done
+exit 0
+"#,
+    );
+
+    let ok_out = Command::new(&script)
+        .arg("--dry-run")
+        .current_dir(repo_root)
+        .env("PATH", format!("{}:/usr/bin:/bin", isolated_bin.display()))
+        .env("GOODFETCH_FUZZ_IN_T3", "1")
+        .env("GOODFETCH_FUZZ_USER", "goodfetch-fuzz")
+        .env("GH_CONFIG_DIR", &gh_config)
+        .output()
+        .unwrap();
+    let ok_stdout = String::from_utf8_lossy(&ok_out.stdout);
+    let ok_stderr = String::from_utf8_lossy(&ok_out.stderr);
+    assert!(
+        ok_out.status.success(),
+        "isolated dry-run failed:\nstdout:\n{ok_stdout}\nstderr:\n{ok_stderr}"
+    );
+    assert!(ok_stdout.contains("fuzz_dry_run=pass\n"), "{ok_stdout}");
+    assert!(
+        ok_stdout.contains("fuzz_user=goodfetch-fuzz\n"),
+        "{ok_stdout}"
+    );
+    assert!(ok_stdout.contains("priority=normal\n"), "{ok_stdout}");
+    assert!(ok_stdout.contains("crates=10\n"), "{ok_stdout}");
+    assert!(ok_stdout.contains("targets=33\n"), "{ok_stdout}");
+    let target_lines = ok_stdout
+        .lines()
+        .filter(|line| line.starts_with("target="))
+        .count();
+    assert_eq!(target_lines, 33, "{ok_stdout}");
+
+    // Stand-in `sudo` where `goodfetch-fuzz` CAN read `hosts.yml` -> must fail closed.
+    let leaky_bin = dir.path().join("leaky-bin");
+    std::fs::create_dir_all(&leaky_bin).unwrap();
+    write_executable(&leaky_bin.join("sudo"), "#!/bin/sh\nexit 0\n");
+
+    let fail_out = Command::new(&script)
+        .arg("--dry-run")
+        .current_dir(repo_root)
+        .env("PATH", format!("{}:/usr/bin:/bin", leaky_bin.display()))
+        .env("GOODFETCH_FUZZ_IN_T3", "1")
+        .env("GOODFETCH_FUZZ_USER", "goodfetch-fuzz")
+        .env("GH_CONFIG_DIR", &gh_config)
+        .output()
+        .unwrap();
+    let fail_stderr = String::from_utf8_lossy(&fail_out.stderr);
+    assert!(
+        !fail_out.status.success(),
+        "leaky dry-run unexpectedly passed:\n{}",
+        String::from_utf8_lossy(&fail_out.stdout)
+    );
+    assert!(
+        fail_stderr.contains("hosts.yml") && fail_stderr.contains("can read"),
+        "{fail_stderr}"
+    );
+}

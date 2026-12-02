@@ -787,6 +787,10 @@
       "operation_class": "effect",
       "parameters": {
         "properties": {
+          "attempt": {
+            "default": null,
+            "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
+          },
           "session_id": {
             "description": "The Session."
           },
@@ -1613,6 +1617,10 @@
       "operation_class": "effect",
       "parameters": {
         "properties": {
+          "attempt": {
+            "default": null,
+            "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
+          },
           "session_id": {
             "description": "The Session."
           },
@@ -2758,6 +2766,10 @@
       "operation_class": "effect",
       "parameters": {
         "properties": {
+          "attempt": {
+            "default": null,
+            "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
+          },
           "session_id": {
             "description": "The Session."
           },
@@ -3370,6 +3382,33 @@
       "read_only": true
     },
     {
+      "description": "Lists the kept responses of the crawl request's own page kept so far, optionally filtered by `url`, in arrival order and without waiting (ADRs 0110 and 0121). Each response's body is read with `response.body`, raising `body_unavailable` naming `fetch.kept_responses.max_size` when it passed the cap. On a Label that sets no `fetch.kept_responses.urls`, fails at once with `responses_not_kept`. On `http` or `browser_fetch`, escalates under `fetch.tier: auto` and fails with `browser_required` under a forced tier. Fails with `attempt_ended` once the attempt ends.",
+      "name": "crawl_request_kept_responses",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "crawl_request_id": {
+            "description": "The ID of the crawl request whose attempt lists the responses.",
+            "type": "string"
+          },
+          "lease_epoch": {
+            "description": "The attempt's lease epoch, as `crawl_request.handle` gave it.",
+            "type": "integer"
+          },
+          "run_id": {
+            "description": "The crawl's Run."
+          },
+          "url": {
+            "default": null,
+            "description": "Optional URL matcher; when absent, every kept response so far is\nreturned."
+          }
+        },
+        "required": ["crawl_request_id", "lease_epoch", "run_id"],
+        "type": "object"
+      },
+      "read_only": true
+    },
+    {
       "description": "Starts a crawl from its seeds, and answers once its Run is started. The engine then leases each work item to the program's handler as a `crawl_request.handle` request, and the crawl's Run finishes once every work item is done, or, with `crawl.keep_alive`, once `run.finish` lets it and every work item is done. A Run ID works as `run.start`'s.",
       "name": "crawl_start",
       "operation_class": "idempotent_write",
@@ -3467,6 +3506,22 @@
         "type": "object"
       },
       "read_only": true
+    },
+    {
+      "description": "Completes a fresh Exposed Daemon's one-time setup with its setup code (from `daemon.setup_token` or printed once at startup), lifting `setup_required` and recording `exposed_daemon_set_up` in the Audit log (ADR 0049).",
+      "name": "daemon_setup",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "code": {
+            "description": "The one-time setup code from `daemon.setup_token` or the Daemon's\nstartup log.",
+            "type": "string"
+          }
+        },
+        "required": ["code"],
+        "type": "object"
+      },
+      "read_only": false
     },
     {
       "description": "Says what the Daemon runs as, where it listens, how many Clients and live Runs it has, when it stops idle, and its live heap.",
@@ -5001,6 +5056,10 @@
       "operation_class": "effect",
       "parameters": {
         "properties": {
+          "attempt": {
+            "default": null,
+            "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
+          },
           "run_id": {
             "description": "The Run."
           },
@@ -5600,6 +5659,10 @@
       "operation_class": "effect",
       "parameters": {
         "properties": {
+          "attempt": {
+            "default": null,
+            "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
+          },
           "session_id": {
             "description": "The Session."
           },

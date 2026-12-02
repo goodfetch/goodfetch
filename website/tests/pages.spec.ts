@@ -8,12 +8,15 @@ import type { BrowserContext, Locator, Page } from "@playwright/test";
 import { keptVersions, nextPages, serveSite, sitemapPages, type Site } from "./site.ts";
 
 const PAGE_CONCURRENCY = 4;
+const AXE_SHARDS = 16;
+const AXE_PAGE_CONCURRENCY = 2;
 
 /** Visits every path in `paths` across a bounded pool of pages in `context`. */
 async function visitAll(
   context: BrowserContext,
   paths: readonly string[],
   check: (page: Page, path: string) => Promise<void>,
+  concurrency: number = PAGE_CONCURRENCY,
 ): Promise<void> {
   let cursor = 0;
   const worker = async (): Promise<void> => {
@@ -30,7 +33,7 @@ async function visitAll(
     }
   };
   await Promise.all(
-    Array.from({ length: Math.min(PAGE_CONCURRENCY, Math.max(1, paths.length)) }, () => worker()),
+    Array.from({ length: Math.min(concurrency, Math.max(1, paths.length)) }, () => worker()),
   );
 }
 
@@ -65,17 +68,27 @@ for (const colorScheme of ["light", "dark"] as const) {
   test.describe(`in the ${colorScheme} theme`, () => {
     test.use({ colorScheme });
 
-    test(
-      "every page of next passes axe",
-      { annotation: { type: "covers", description: "story:1-116" } },
-      async ({ context }) => {
-        await visitAll(context, nextPages(sitemapPages()), async (tab, path) => {
-          await open(tab, path);
-          await expect(tab.locator("html")).toHaveAttribute("data-theme", colorScheme);
-          await expectAccessible(tab);
-        });
-      },
-    );
+    for (let shard = 0; shard < AXE_SHARDS; shard++) {
+      test(
+        `every page of next passes axe (shard ${shard + 1}/${AXE_SHARDS})`,
+        { annotation: { type: "covers", description: "story:1-116" } },
+        async ({ context }) => {
+          const pages = nextPages(sitemapPages()).filter(
+            (_, index) => index % AXE_SHARDS === shard,
+          );
+          await visitAll(
+            context,
+            pages,
+            async (tab, path) => {
+              await open(tab, path);
+              await expect(tab.locator("html")).toHaveAttribute("data-theme", colorScheme);
+              await expectAccessible(tab);
+            },
+            AXE_PAGE_CONCURRENCY,
+          );
+        },
+      );
+    }
   });
 }
 
@@ -156,6 +169,60 @@ test.describe("a code block's copy button", () => {
   });
 });
 
+test(
+  "language tabs on generated reference pages switch surfaces",
+  { annotation: { type: "covers", description: "story:1-42" } },
+  async ({ page }) => {
+    await open(page, "collie/reference/operations/run-start");
+
+    const tablist = page.getByRole("tablist").first();
+    await expect(tablist.getByRole("tab", { name: "TypeScript" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await expect(page.getByRole("tabpanel")).toContainText("Promise<");
+
+    await tablist.getByRole("tab", { name: "Python" }).click();
+    await expect(tablist.getByRole("tab", { name: "Python" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await expect(page.getByRole("tabpanel")).toContainText("async def ");
+
+    await tablist.getByRole("tab", { name: "Rust" }).click();
+    await expect(tablist.getByRole("tab", { name: "Rust" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await expect(page.getByRole("tabpanel")).toContainText("pub fn ");
+
+    await tablist.getByRole("tab", { name: "CLI" }).click();
+    await expect(tablist.getByRole("tab", { name: "CLI" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await expect(page.getByRole("tabpanel")).toContainText("goodfetch-collie run start");
+
+    await tablist.getByRole("tab", { name: "MCP" }).click();
+    await expect(tablist.getByRole("tab", { name: "MCP" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await expect(page.getByRole("tabpanel")).toContainText("tool: run_start");
+  },
+);
+
+test(
+  "generated reference pages show Added in and Deprecated in badges",
+  { annotation: { type: "covers", description: "story:1-41" } },
+  async ({ page }) => {
+    await open(page, "collie/reference/operations/sample-echo");
+
+    await expect(page.locator("article")).toContainText("Added in:");
+    await expect(page.locator("article")).toContainText("Deprecated in 0.1");
+  },
+);
+
 /** Opens `path` and types `query` in the header's search box. */
 async function search(page: Page, path: string, query: string): Promise<Locator> {
   await open(page, path);
@@ -167,8 +234,9 @@ async function search(page: Page, path: string, query: string): Promise<Locator>
 
 test.describe("search", { annotation: { type: "covers", description: "story:1-119" } }, () => {
   test("from a section finds its pages, not the other section's", async ({ page }) => {
-    // Both sections have a page titled "Runs": the result is Collie's.
-    const box = await search(page, "collie/runs", "Checkpoint");
+    // Both sections mention "Checkpoint": starting from `collie/install`,
+    // pressing Enter must navigate away from `collie/install` to another Collie page.
+    const box = await search(page, "collie/install", "Checkpoint");
     await expect(page.getByRole("option").first()).toBeVisible();
     await expect(page.getByRole("link", { name: /^See all results within/ })).toHaveAttribute(
       "href",
@@ -177,7 +245,8 @@ test.describe("search", { annotation: { type: "covers", description: "story:1-11
 
     await box.press("Enter");
 
-    await expect(page).toHaveURL(/\/docs\/collie\/runs(\?|#|$)/);
+    await expect(page).not.toHaveURL(/\/docs\/collie\/install(\?|#|$)/);
+    await expect(page).toHaveURL(/\/docs\/collie\//);
   });
 
   test("from a section also finds the root pages", async ({ page }) => {

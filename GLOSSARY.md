@@ -865,7 +865,7 @@ One thing the Proving ground asks a tool to do on one page family, with its star
 _Avoid_: fixture, test case
 
 **Standing**:
-What a comparison report says of the Product's figure against a competitor's on one metric: ahead when every trial of the Product's is better than every trial of the competitor's, behind when every one is worse, overlapping when their ranges overlap.
+What a benchmark report says of a Product's figure against a comparator on one metric, computed by paired-block statistical inference with a practical equivalence band (ROPE/TOST calibrated by A/A runs) and worst-rank completion for failed or timed-out trials: `ahead`, `behind`, `equivalent`, `inconclusive`, or `unreliable`.
 _Avoid_: verdict, winner
 
 **Result document**:
@@ -879,6 +879,10 @@ _Avoid_: test log, results log
 **Journey**:
 A goal a person reaches through a Product's public surfaces, written as steps from a starting state to an outcome checked from outside the engine, kept under a stable ID and run on each surface that offers it.
 _Avoid_: scenario, user story, critical user journey, flow, end-to-end test (for the Journey itself)
+
+**Smoke journey**:
+A Journey marked `smoke = true` in the catalog that belongs to the 8-Journey E2E Smoke Core run in the `T2` merge gate (`just journeys --smoke`), verifying CLI, Daemon, real Chromium, egress confinement, Audit log, and SDK wiring across Collie and Foxhound.
+_Avoid_: sanity test, canary journey, quick e2e
 
 **Golden scenario**:
 A complete program for a task developers commonly write, in every SDK language beside the leader's program for the same task, by which the SDK API's shape is judged. Unlike a Journey, it is judged against a competitor's program, not by the Proving ground's oracle.
@@ -915,6 +919,10 @@ _Avoid_: size limit (alone), quota, bloat check
 **Compatibility corpus**:
 The committed files of each contract format: those its current version writes, and one frozen set per released version, which every later engine of that major must read as the release wrote them.
 _Avoid_: golden files, legacy fixtures, test data (for these files)
+
+**Certified stand-in**:
+A shared test-only stand-in (such as `CertifiedFakeCdp`) whose observable protocol semantics are proved by running one parameterized conformance suite identically against both the stand-in and the real pinned dependency, so any behavioral divergence fails the suite.
+_Avoid_: uncertified fake, mock browser, scripted mock
 
 **Scripted engine**:
 A stand-in for the engine used only in tests, which plays one script of protocol messages to a Client and fails on any message it did not expect or any step left unused.
@@ -963,6 +971,10 @@ _Avoid_: performance budget (for a contract), budget (alone), SLA
 **Quality register**:
 The written record of Goodfetch's quality bar: the rules every change keeps, the limits that fail a merge, the figures that may only improve and the exceptions that expire.
 _Avoid_: constraints file, quality gate (for the record), CONSTRAINTS.md
+
+**Known-failure ratchet**:
+The version-controlled manifest (`ci/known-failures.toml`) that freezes pre-existing failures captured from an owner-authorized diagnostic baseline, each linked to a tracking issue, under a monotonic ratchet enforced by `xtask floor-guard` (removals allowed freely; additions refused without an explicit owner-authorized `Quality-change` trailer) and cleared to zero before `0.1.0` (`xtask release check`).
+_Avoid_: allowlist (for failing tests), xfail list, ignore list
 
 **Quick suite**:
 The tests and checks of Goodfetch that run in-process, on what a change touches or on everything, run after every edit.

@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::entropy::Entropy;
@@ -29,139 +29,24 @@ use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::page::pause::{PagePauseParams, PauseResolvedBy};
 
 use crate::pages::Pages;
-use goodfetch_test_support::runtime;
+use goodfetch_test_support::{CertifiedFakeCdp, CertifiedFakeCdpWs};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
 use super::AgentPauseOutcome;
 use crate::blocks::NoBlocks;
-use crate::cdp::launch::{Launcher, ScriptedBrowsers};
+use crate::cdp::launch::Launcher;
 use crate::page_value::ProgramPages;
 use crate::pages::contribution_with_pages;
 
 const TOKEN: &str = "agent-pause-token";
 const RUN: &str = "agent-pause-run";
 
-fn scripted_cdp_reply(
-    method: &str,
-    cmd: &Value,
-    next_target: &mut u64,
-    next_session: &mut u64,
-) -> Value {
-    match method {
-        "Target.getBrowserContexts" => json!({
-            "browserContextIds": [],
-            "defaultBrowserContextId": "bc0"
-        }),
-        "Target.createBrowserContext" => json!({ "browserContextId": "bc1" }),
-        "Target.createTarget" => {
-            *next_target += 1;
-            json!({ "targetId": format!("t{next_target}") })
-        }
-        "Target.closeTarget" => json!({ "success": true }),
-        "Target.attachToTarget" => {
-            *next_session += 1;
-            json!({ "sessionId": format!("s{next_session}") })
-        }
-        "Page.getFrameTree" => json!({
-            "frameTree": {
-                "frame": {
-                    "id": "f1",
-                    "loaderId": "l1",
-                    "url": "about:blank",
-                    "domainAndRegistry": "",
-                    "securityOrigin": "null",
-                    "mimeType": "text/html",
-                    "adFrameStatus": { "adFrameType": "none" },
-                    "secureContextType": "InsecureScheme",
-                    "crossOriginIsolatedContextType": "NotIsolated",
-                    "gatedAPIFeatures": []
-                }
-            }
-        }),
-        "Page.createIsolatedWorld" => json!({ "executionContextId": 1 }),
-        "Page.addScriptToEvaluateOnNewDocument" => json!({ "identifier": "script1" }),
-        "Page.navigate" => {
-            let url = cmd["params"]["url"].as_str().unwrap_or("");
-            if url.starts_with("chrome://") {
-                json!({ "frameId": "f1" })
-            } else {
-                json!({ "frameId": "f1", "loaderId": "l2" })
-            }
-        }
-        "DOM.getDocument" => json!({
-            "root": {
-                "nodeId": 1,
-                "backendNodeId": 1,
-                "nodeType": 9,
-                "nodeName": "#document",
-                "localName": "",
-                "nodeValue": "",
-                "documentURL": "about:blank",
-                "baseURL": "about:blank"
-            }
-        }),
-        "Runtime.evaluate" => {
-            let expr = cmd["params"]["expression"].as_str().unwrap_or("");
-            if expr.contains("navigator.userAgentData") {
-                json!({
-                    "result": {
-                        "type": "object",
-                        "value": {
-                            "brands": [],
-                            "fullVersionList": [],
-                            "platform": "Linux",
-                            "platformVersion": "",
-                            "architecture": "",
-                            "model": "",
-                            "mobile": false
-                        }
-                    }
-                })
-            } else {
-                json!({ "result": { "type": "undefined" } })
-            }
-        }
-        "Browser.getVersion" => json!({
-            "protocolVersion": "1.3",
-            "product": "Chrome/130.0.0.0",
-            "revision": "@0",
-            "userAgent": "Chrome/130.0.0.0",
-            "jsVersion": "13.0"
-        }),
-        _ => json!({}),
-    }
-}
-
-async fn scripted_browser(mut launched: ScriptedBrowsers) {
-    let Some(pipe) = launched.next().await else {
-        return;
-    };
-    let (reader, mut writer) = tokio::io::split(pipe);
-    let mut reader = BufReader::new(reader);
-    let (mut next_target, mut next_session) = (0_u64, 0_u64);
-    loop {
-        let mut raw = Vec::new();
-        if reader.read_until(0, &mut raw).await.is_err() || raw.pop() != Some(0) {
-            return;
-        }
-        let Ok(text) = String::from_utf8(raw) else {
-            return;
-        };
-        let cmd: Value = serde_json::from_str(&text).unwrap();
-        let method = cmd["method"].as_str().unwrap_or("");
-        let result = scripted_cdp_reply(method, &cmd, &mut next_target, &mut next_session);
-        let mut reply = json!({ "id": cmd["id"], "result": result });
-        if let Some(session_id) = cmd.get("sessionId") {
-            reply["sessionId"] = session_id.clone();
-        }
-        let mut encoded = reply.to_string().into_bytes();
-        encoded.push(0);
-        if writer.write_all(&encoded).await.is_err() || method == "Browser.close" {
-            return;
-        }
-        let _ = writer.flush().await;
-    }
+fn live_runtime() -> tokio::runtime::Runtime {
+    goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: test runtime starts")
 }
 
 struct Client {
@@ -316,13 +201,13 @@ async fn run_agent_pause_scenarios(
                 page_id: page_id.clone(),
                 reason: Some("wait briefly".to_owned()),
                 until: None,
-                timeout: Some(Some(500)),
+                timeout: Some(Some(50)),
             },
             Form::Catalog,
         ),
         async {
             let _ = wait_for_pause_id(client).await;
-            clock.sleep(Duration::from_millis(600)).await;
+            clock.sleep(Duration::from_millis(80)).await;
         }
     )
     .0
@@ -337,9 +222,11 @@ async fn run_agent_pause_scenarios(
 #[test]
 fn agent_human_pause_answered_declined_and_timed_out_return_as_outcomes() {
     let home = tempfile::tempdir().unwrap();
-    runtime().block_on(async {
-        let clock = Clock::paused(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
-        let (launcher, browsers) = Launcher::scripted(None);
+    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    live_runtime().block_on(async {
+        let clock = Clock::system();
+        let launcher = Launcher::cdp_endpoint(fake.url(), None);
         let (page_contrib, pages) =
             contribution_with_pages((Vec::new(), launcher), ProgramPages, Arc::new(NoBlocks));
         let identity = Identity {
@@ -358,7 +245,10 @@ fn agent_human_pause_answered_declined_and_timed_out_return_as_outcomes() {
         let driver = async {
             let mut client = Client::connect(&dialer, "cli").await;
             let started = client
-                .call("run.start", &json!({ "run_id": RUN, "settings": {} }))
+                .call(
+                    "run.start",
+                    &json!({ "run_id": RUN, "settings": { "browser": { "headless": false } } }),
+                )
                 .await;
             assert!(started.get("result").is_some(), "{started}");
             let opened = client.call("run.new_page", &json!({ "run_id": RUN })).await;
@@ -385,11 +275,11 @@ fn agent_human_pause_answered_declined_and_timed_out_return_as_outcomes() {
             run_state: RunStateOptions::default(),
             politeness: PolitenessOptions::default(),
         };
-        let (ended, (), ()) = tokio::join!(
+        let (ended, ()) = tokio::join!(
             engine.run_attached(Network::InMemory(network), dependencies),
             driver,
-            scripted_browser(browsers),
         );
         ended.expect("engine ended cleanly");
     });
+    fake.shutdown();
 }

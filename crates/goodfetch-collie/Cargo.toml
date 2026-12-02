@@ -22,7 +22,7 @@ opentelemetry = []
 # The testing kit (ADR 0105), `goodfetch_collie::testing`: a test engine in a
 # temporary Goodfetch home, which builds test values alone and never a
 # capability (ADR 0087), and `Error::fake` (`testing::FakeError`).
-test-util = ["dep:tempfile"]
+test-util = ["dep:tempfile", "goodfetch-collie-client/test-util"]
 
 [dependencies]
 # The command line both executables carry (ADR 0090): owned names and help,
@@ -218,8 +218,8 @@ pkg-fmt = "txz"
 bin-dir = "{ bin }{ binary-ext }"
 
 [package.metadata.cargo-shear]
-# The dev-dependency on itself only turns its executable on for its tests.
-ignored = ["goodfetch-collie"]
+# Included via `include!()` or starter templates not linked into the crate graph.
+ignored-paths = ["generated/*.rs", "starters/**/*.rs"]
 
 [[bin]]
 name = "goodfetch-collie"

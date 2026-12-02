@@ -11,7 +11,7 @@
 //! revocation of the portal's sessions (`POST /revoke-sessions`), which a
 //! harness asks for while a tool is stopped.
 
-use crate::interface::ROUTES;
+use crate::interface::{OBSERVATIONS_RESET_ROUTE, ROUTES};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -455,6 +455,9 @@ impl Site {
             }
             return self.family(host, &name, request);
         }
+        if let Some(reply) = crawl::url_identity_page(self.seed, host, request) {
+            return reply;
+        }
         self.control(request)
     }
 
@@ -535,6 +538,12 @@ impl Site {
                 headers: Vec::new(),
                 body: self.observations.document().into(),
             },
+            (&Method::POST, path) if path == OBSERVATIONS_RESET_ROUTE => {
+                self.reset_observations(request)
+            }
+            (&Method::DELETE, path) if path == ROUTES.observations => {
+                self.reset_observations(request)
+            }
             (&Method::GET, "/request-count") => Reply::json(
                 StatusCode::OK,
                 &serde_json::json!({ "requests": self.observations.request_count() }),
@@ -558,30 +567,44 @@ impl Site {
                     None => Reply::not_found(),
                 }
             }
+            (&Method::GET, path)
+                if let Some(pages) = path
+                    .strip_prefix(crate::interface::CORPUS_ANSWERS_ROUTE)
+                    .and_then(|rest| rest.strip_prefix('/')) =>
+            {
+                match crate::crawl::corpus_answers(self.seed, pages) {
+                    Some(answers) => Reply::json(StatusCode::OK, &answers),
+                    None => Reply::not_found(),
+                }
+            }
             (&Method::GET, "/network-fixtures") => match self.observations.network_fixtures() {
                 Some(fixtures) => Reply::json(StatusCode::OK, &fixtures),
                 None => Reply::not_found(),
             },
-            (&Method::GET, "/certificate-authority") => Reply {
-                status: StatusCode::OK,
-                content_type: "application/x-pem-file",
-                headers: Vec::new(),
-                body: self.pems.certificate_authority.clone().into(),
-            },
-            (&Method::GET, path) if path == ROUTES.client_certificate => Reply {
-                status: StatusCode::OK,
-                content_type: "application/x-pem-file",
-                headers: Vec::new(),
-                body: self.pems.client_certificate.clone().into(),
-            },
-            (&Method::GET, path) if path == ROUTES.client_key => Reply {
-                status: StatusCode::OK,
-                content_type: "application/x-pem-file",
-                headers: Vec::new(),
-                body: self.pems.client_key.clone().into(),
-            },
+            (&Method::GET, "/certificate-authority") => pem_reply(&self.pems.certificate_authority),
+            (&Method::GET, path) if path == ROUTES.client_certificate => {
+                pem_reply(&self.pems.client_certificate)
+            }
+            (&Method::GET, path) if path == ROUTES.client_key => pem_reply(&self.pems.client_key),
             _ => Reply::not_found(),
         }
+    }
+
+    /// Resets per-attempt observations and mutable site state for a loopback
+    /// harness so attempt `t-1` can never leak into attempt `t`.
+    fn reset_observations(&self, request: &Request<'_>) -> Reply {
+        if !request.peer.is_loopback() {
+            return Reply::error(StatusCode::FORBIDDEN, "observations_reset_refused");
+        }
+        self.observations.reset();
+        self.logins.reset();
+        self.canaries.reset();
+        self.portal.reset();
+        self.model.reset();
+        self.refusals.reset();
+        self.solvers.reset();
+        self.crawl.reset();
+        Reply::no_content()
     }
 
     /// Plants a Secret canary for a test on a loopback address, never for a
@@ -876,5 +899,14 @@ impl Site {
                 observed: report.observed.into(),
             })
             .collect()
+    }
+}
+
+fn pem_reply(pem: &str) -> Reply {
+    Reply {
+        status: StatusCode::OK,
+        content_type: "application/x-pem-file",
+        headers: Vec::new(),
+        body: pem.to_owned().into(),
     }
 }

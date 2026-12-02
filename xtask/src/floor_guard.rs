@@ -1,19 +1,19 @@
-//! The floor guard (ADR 0140; `TESTING.md`, Quality register): what a change
-//! does to the bar, from the merge base to its head. It fails on a new
-//! suppression outside the Floor's forms, a stub or an empty catch, a skipped or
-//! deleted test, a weakened register row and an edit to the gate's own files,
-//! unless a `Quality-change: <file or row>: <reason>` trailer of the change
-//! names it. Adapted from `constraint-driven-development`'s floor guard, reading
-//! `TESTING.md`: tightening is silent, loosening is loud, and a guard that could
-//! not run exits 2, never 0.
+//! The floor guard (ADR 0140; `ci/quality-register.toml` and `TESTING.md`,
+//! Quality register): what a change does to the bar, from the merge base to
+//! its head. It fails on a new suppression outside the Floor's forms, a stub
+//! or an empty catch, a skipped or deleted test, a weakened register row and
+//! an edit to the gate's own files, unless a
+//! `Quality-change: <file or row>: <reason>` trailer of the change names it.
+//! Adapted from `constraint-driven-development`'s floor guard: tightening is
+//! silent, loosening is loud, and a guard that could not run exits 2, never 0.
 #![expect(
     clippy::disallowed_methods,
-    reason = "xtask compiles each of its patterns once, in a `LazyLock`; `CountedWork` counts the engine's compilations (ADR 0140)"
+    reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
 )]
 
 mod diff;
 mod moves;
-/// `xtask counts`' tests read the gate's own files from it too.
+/// Quality register and Floor text-section readers for `xtask floor-guard`.
 pub(crate) mod register;
 
 use std::collections::BTreeSet;
@@ -23,7 +23,8 @@ use std::process::ExitCode;
 use anyhow::{Context as _, Result, anyhow};
 
 use crate::check::{self, Finding};
-use crate::register::document::FILE as REGISTER_FILE;
+use crate::known_failures;
+use crate::register::{MANIFEST, TESTING_FILE};
 
 /// Runs `git <args>` in `root` and answers its standard output, a byte that
 /// is no UTF-8 replaced: a diff may show a file of any encoding.
@@ -122,15 +123,26 @@ impl Trailers {
 
 pub(crate) fn run(root: &Path, base: &str, head: &str) -> Result<ExitCode> {
     let merge_base = git(root, &["merge-base", base, head])?.trim().to_owned();
-    let head_testing = file_at(root, head, REGISTER_FILE)?
-        .ok_or_else(|| anyhow!("{head} has no {REGISTER_FILE}"))?;
-    let head_register = register::read(&head_testing)
-        .with_context(|| format!("reading {head}'s register"))?
-        .ok_or_else(|| anyhow!("{head}'s {REGISTER_FILE} has no Quality register"))?;
-    let base_register = match file_at(root, &merge_base, REGISTER_FILE)? {
-        Some(testing) => {
-            register::read(&testing).with_context(|| format!("reading {merge_base}'s register"))?
-        }
+    let head_testing = file_at(root, head, TESTING_FILE)?
+        .ok_or_else(|| anyhow!("{head} has no {TESTING_FILE}"))?;
+    let head_sections = register::read_testing_sections(&head_testing)
+        .with_context(|| format!("reading {head}'s {TESTING_FILE} register sections"))?
+        .ok_or_else(|| anyhow!("{head}'s {TESTING_FILE} has no Quality register"))?;
+    let base_sections = match file_at(root, &merge_base, TESTING_FILE)? {
+        Some(testing) => register::read_testing_sections(&testing)
+            .with_context(|| format!("reading {merge_base}'s {TESTING_FILE} register sections"))?,
+        None => None,
+    };
+
+    let head_manifest_text =
+        file_at(root, head, MANIFEST)?.ok_or_else(|| anyhow!("{head} has no {MANIFEST}"))?;
+    let head_manifest = register::read_manifest(&head_manifest_text)
+        .with_context(|| format!("reading {head}'s {MANIFEST}"))?;
+    let base_manifest = match file_at(root, &merge_base, MANIFEST)? {
+        Some(toml_text) => Some(
+            register::read_manifest(&toml_text)
+                .with_context(|| format!("reading {merge_base}'s {MANIFEST}"))?,
+        ),
         None => None,
     };
 
@@ -157,11 +169,11 @@ pub(crate) fn run(root: &Path, base: &str, head: &str) -> Result<ExitCode> {
     let mut lowered = moves::findings(&files, |path, at_head| {
         file_at(root, if at_head { head } else { &merge_base }, path)
     })?;
-    if let Some(base_register) = &base_register {
+    if let Some(base_sections) = &base_sections {
         lowered.extend(
             files
                 .iter()
-                .filter(|file| file.existed && base_register.is_gate_file(&file.path))
+                .filter(|file| file.existed && base_sections.is_gate_file(&file.path))
                 .map(|file| {
                     Finding::new(
                         "gate-file-edited",
@@ -170,12 +182,24 @@ pub(crate) fn run(root: &Path, base: &str, head: &str) -> Result<ExitCode> {
                     )
                 }),
         );
-        lowered.extend(register::findings(base_register, &head_register));
+        lowered.extend(register::text_section_findings(
+            base_sections,
+            &head_sections,
+        ));
     }
+    if let Some(base_manifest) = &base_manifest {
+        lowered.extend(register::manifest_findings(base_manifest, &head_manifest));
+    }
+
+    let base_known = file_at(root, &merge_base, known_failures::MANIFEST)?;
+    let head_known = file_at(root, head, known_failures::MANIFEST)?;
+    let ratchet = known_failures::check_diff(base_known.as_deref(), head_known.as_deref());
+    lowered.extend(ratchet.added);
 
     let trailers = Trailers::read(root, &format!("{merge_base}..{head}"))?;
     let (accepted, refused) = trailers.judge(lowered);
     let mut findings = trailers.invalid;
+    findings.extend(ratchet.invalid);
     findings.extend(refused);
     check::note(&accepted);
     Ok(check::report(&findings))

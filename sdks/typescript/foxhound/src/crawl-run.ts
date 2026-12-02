@@ -5,13 +5,7 @@
 // is answered once the handler's result settles; closing the Run stops
 // every attempt still running. `records(dataset)` reads a Dataset's
 // committed Records as the engine streams them, one per credit granted.
-import {
-  ClosedError,
-  GoodfetchError,
-  Run,
-  type CallOptions,
-  type Page,
-} from "@goodfetch/collie-client";
+import { ClosedError, GoodfetchError, Run, type CallOptions } from "@goodfetch/collie-client";
 import {
   collieOperations,
   type Caller,
@@ -27,7 +21,9 @@ import {
   ensureRunOpen,
   idOfLocator,
   pageOf,
+  responseOf,
   resumable,
+  timeoutOf,
   FOLLOWED_VALUE,
   paged,
   Sequence,
@@ -66,11 +62,7 @@ import {
 } from "./crawl.ts";
 import { makeExport, type Export, type ExportOptions } from "./export.ts";
 import { openSeedStream } from "./seed-stream.ts";
-import {
-  HandlerFailedError,
-  RecordInvalidError,
-  ResponseNotDocumentError,
-} from "./generated/errors.ts";
+import { HandlerFailedError, RecordInvalidError } from "./generated/errors.ts";
 import {
   foxhoundOperations,
   type CrawlRequestEnqueueLinksParams,
@@ -804,9 +796,8 @@ export class CrawlRun extends Run {
     const attempt = { runId: this.id(), ...lease };
     const calls = this.#crawlHost.calls;
     const options: CallOptions = { signal };
-    const pageId = request.pageId ?? undefined;
-    const page =
-      pageId === undefined ? undefined : pageOf(this, pageId, request.session.id, signal);
+    const pageId = request.pageId;
+    const page = pageOf(this, pageId, request.session.id, signal, lease);
     return {
       request: request.crawlRequest,
       run: {
@@ -833,15 +824,7 @@ export class CrawlRun extends Run {
             lease,
           ),
       },
-      get page(): Page {
-        if (page === undefined) {
-          throw new ResponseNotDocumentError(
-            `the crawl request ${request.crawlRequest.id}'s response is not a document, so its handler has no page`,
-            {},
-          );
-        }
-        return page;
-      },
+      page,
       async enqueue(url, label, ...rest) {
         warnEntry(foxhoundOperations, "crawl_request.enqueue");
         signal.throwIfAborted();
@@ -850,12 +833,11 @@ export class CrawlRun extends Run {
         const payload = payloadOf(label, given.payload);
         await checkPayload(label, payload.payload);
         // A relative URL resolves against the base URL of the page's document.
-        const on = pageId === undefined ? {} : { pageId };
         return calls.call(
           "crawl_request.enqueue",
           {
             ...attempt,
-            ...on,
+            pageId,
             url,
             label: name,
             ...payload,
@@ -936,6 +918,43 @@ export class CrawlRun extends Run {
           );
         }
         if (refused.length > 0) throw recordsRefused(dataset.name, refused);
+      },
+      keptResponse: async (url, callOptions = {}) => {
+        warnEntry(foxhoundOperations, "crawl_request.kept_response");
+        signal.throwIfAborted();
+        const timeout = timeoutOf(callOptions.timeout, "timeout.wait");
+        const merged = mergeSignals(signal, callOptions.signal);
+        const callOpts: CallOptions = {
+          ...(merged === undefined ? {} : { signal: merged }),
+          deadline: { key: "timeout.wait", value: callOptions.timeout },
+        };
+        const response = await calls.call(
+          "crawl_request.kept_response",
+          {
+            ...attempt,
+            url,
+            ...(timeout === undefined ? {} : { timeout }),
+          },
+          callOpts,
+        );
+        return responseOf(this, pageId, request.session.id, signal, response);
+      },
+      keptResponses: async (url, callOptions = {}) => {
+        warnEntry(foxhoundOperations, "crawl_request.kept_responses");
+        signal.throwIfAborted();
+        const merged = mergeSignals(signal, callOptions.signal);
+        const callOpts: CallOptions = merged === undefined ? {} : { signal: merged };
+        const listed = await calls.call(
+          "crawl_request.kept_responses",
+          {
+            ...attempt,
+            ...(url === undefined ? {} : { url }),
+          },
+          callOpts,
+        );
+        return listed.responses.map((response) =>
+          responseOf(this, pageId, request.session.id, signal, response),
+        );
       },
     };
   }

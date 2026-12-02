@@ -597,6 +597,26 @@ entry = "typescript @goodfetch/collie-client/generated/types EngineStep"
 reason = "`approval` and `browser_offline` join the `EngineStep` union for Human pauses waiting on a person's approval or an offline personal Browser host (ADRs 0056 and 0096, issues 745 and 755): a switch over every step gains those members."
 
 [[announced]]
+entry = "typescript @goodfetch/collie ConnectOverOptions"
+reason = "Collie's connect options register the program's SDK handlers for every Plugin kind by name (ADR 0104, issue 3400): `ConnectOverOptions` now extends the generated `SdkHandlerOptions`."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client ConnectOverOptions"
+reason = "Collie's connect options register the program's SDK handlers for every Plugin kind by name (ADR 0104, issue 3400): `ConnectOverOptions` now extends the generated `SdkHandlerOptions`."
+
+[[announced]]
+entry = "typescript @goodfetch/collie/testing ConnectOverOptions"
+reason = "Collie's connect options register the program's SDK handlers for every Plugin kind by name (ADR 0104, issue 3400): `ConnectOverOptions` now extends the generated `SdkHandlerOptions`."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound ConnectOverOptions"
+reason = "Collie's connect options register the program's SDK handlers for every Plugin kind by name (ADR 0104, issue 3400): `ConnectOverOptions` now extends the generated `SdkHandlerOptions`."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound/testing ConnectOverOptions"
+reason = "Collie's connect options register the program's SDK handlers for every Plugin kind by name (ADR 0104, issue 3400): `ConnectOverOptions` now extends the generated `SdkHandlerOptions`."
+
+[[announced]]
 entry = "typescript @goodfetch/collie-client/generated FetchTier"
 reason = "`FetchTier` reported by the engine is now an open union (`| (string & {})`) so a newer engine's tier reads as the string it sent (ADRs 0079 and 0095, issue 3968)."
 
@@ -619,3 +639,35 @@ reason = "`agent` joins the `PauseOrigin` union for Human pauses raised by an Ag
 [[announced]]
 entry = "typescript @goodfetch/collie-client/generated/types PauseOrigin"
 reason = "`agent` joins the `PauseOrigin` union for Human pauses raised by an Agent (ADRs 0092 and 0100, issue 967): a switch over every pause origin gains that member."
+
+[[announced]]
+entry = "collie settings governor.browser.recycle_pages"
+reason = "`governor.browser.recycle_pages` requires at least 1 (`ValueKind::CountFromOne`, ADR 0143, issue 3242): `0` retired fresh browsers before opening a page; unset (`null`) turns page-count recycling off."
+
+[[announced]]
+entry = "foxhound settings governor.browser.recycle_pages"
+reason = "`governor.browser.recycle_pages` requires at least 1 (`ValueKind::CountFromOne`, ADR 0143, issue 3242): `0` retired fresh browsers before opening a page; unset (`null`) turns page-count recycling off."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound/generated CrawlRequestHandleParams"
+reason = "`crawl_request.handle` requires `tier` and `pageId` on every handler call (issue 2511): both fields are no longer optional."
+
+[[announced]]
+entry = "collie settings session.page_check"
+reason = "`session.page_check` gains `{ off: true }` to switch the Page check off (built-in detector included), which weakens the run (ADR 0023, issue 3107)."
+
+[[announced]]
+entry = "foxhound settings session.page_check"
+reason = "`session.page_check` gains `{ off: true }` to switch the Page check off (built-in detector included), which weakens the run and sets a crawl's Verdict to `needs_review` (ADRs 0023 and 0029, issue 3107)."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound/generated InFlightPhase"
+reason = "`InFlightPhase` gains `\"waiting_for_admission\"` to name a handler waiting on the Resource governor for a browser page in `run.progress` (ADR 0040, issue 1627): a switch over every phase gains that member."
+
+[[announced]]
+entry = "python goodfetch_foxhound.generated.models CrawlRequestHandled"
+reason = "`crawl_request.handle` retires its answer `records` field in favour of `crawl_request.push` (ADR 0103 S2, issue 1626): handlers push Records via `crawl_request.push` before answering."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound/generated CrawlRequestHandled"
+reason = "`crawl_request.handle` retires its answer `records` field in favour of `crawl_request.push` (ADR 0103 S2, issue 1626): handlers push Records via `crawl_request.push` before answering."

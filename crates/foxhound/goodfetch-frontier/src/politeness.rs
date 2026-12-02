@@ -191,12 +191,12 @@ fn whole_milliseconds(duration: Duration) -> u64 {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Limits {
     /// No request before this moment, in milliseconds.
-    pub(crate) ready_at: Option<i64>,
+    ready_at: Option<i64>,
     /// The last wait of the backoffs in a row, in milliseconds; `None`
     /// once a request succeeded.
     backoff: Option<i64>,
     /// The most requests in flight a 429 left it.
-    pub(crate) ceiling: Option<u64>,
+    ceiling: Option<u64>,
     /// When the ceiling last changed, in milliseconds.
     ceiling_changed_at: Option<i64>,
     /// The last request start by any sharing run, in milliseconds.
@@ -211,6 +211,21 @@ impl Limits {
     /// backoff in a row, and no ceiling.
     pub(crate) fn is_clear(&self) -> bool {
         self.backoff.is_none() && self.ceiling.is_none()
+    }
+
+    /// Whether `in_flight` requests reach or exceed the 429 ceiling.
+    pub(crate) fn is_full(&self, in_flight: usize) -> bool {
+        self.ceiling
+            .is_some_and(|ceiling| u64::try_from(in_flight).unwrap_or(u64::MAX) >= ceiling)
+    }
+
+    /// The remaining wait duration until `ready_at` after `wall_now`; `None`
+    /// when none applies or it has already elapsed.
+    pub(crate) fn wait_duration(&self, wall_now: i64) -> Option<Duration> {
+        self.ready_at
+            .and_then(|ready_at| u64::try_from(ready_at - wall_now).ok())
+            .filter(|wait| *wait > 0)
+            .map(Duration::from_millis)
     }
 
     fn read(connection: &Connection, key: &str) -> rusqlite::Result<Self> {
@@ -278,10 +293,7 @@ impl Limits {
             .zip(self.last_start)
             .map(|(delay, last_start)| last_start.saturating_add(duration_milliseconds(delay)))
             .filter(|next| *next > now);
-        let rated = rule
-            .pace
-            .rate
-            .and_then(|rate| rate.waits_until(pacing.theoretical_start, now));
+        let rated = rule.pace.rate_waits_until(pacing.theoretical_start, now);
         if let Some(next) = delayed.max(rated) {
             return Verdict::Until(moment(next), Hold::Delay);
         }
@@ -339,18 +351,12 @@ impl Limits {
                 (true, asked)
             }
         };
-        let Some(backoff) = &waits.backoff else {
+        let Some((backoff, until)) = waits.next_wait(backs_off, self.backoff, asked, now, entropy)
+        else {
             return self;
         };
-        let mut until = asked.map(milliseconds);
-        if backs_off {
-            let previous = self
-                .backoff
-                .and_then(|wait| u64::try_from(wait).ok())
-                .map(Duration::from_millis);
-            let wait = duration_milliseconds(backoff.next(previous, entropy));
+        if let Some(wait) = backoff {
             self.backoff = Some(wait);
-            until = until.max(Some(now.saturating_add(wait)));
         }
         if let Some(until) = until {
             self.ready_at = Some(self.ready_at.map_or(until, |ready_at| ready_at.max(until)));
@@ -504,10 +510,35 @@ impl Waits {
         Some(self.retry_after_max.max(backoff.max()))
     }
 
-    /// The backoff it draws, `None` while `politeness.backoff.enabled` is
+    /// Whether `politeness.backoff.enabled` is on.
+    pub(crate) fn backs_off(&self) -> bool {
+        self.backoff.is_some()
+    }
+
+    /// Computes the next backoff wait (in ms) and target `ready_at` (in ms)
+    /// when backoff is enabled; `None` while `politeness.backoff.enabled` is
     /// off.
-    pub(crate) fn backoff(&self) -> Option<Backoff> {
-        self.backoff
+    fn next_wait(
+        &self,
+        backs_off: bool,
+        previous_ms: Option<i64>,
+        asked: Option<SystemTime>,
+        now: i64,
+        entropy: &mut Entropy,
+    ) -> Option<(Option<i64>, Option<i64>)> {
+        let backoff = self.backoff?;
+        let mut until = asked.map(milliseconds);
+        let next_backoff = if backs_off {
+            let previous = previous_ms
+                .and_then(|wait| u64::try_from(wait).ok())
+                .map(Duration::from_millis);
+            let wait = duration_milliseconds(backoff.next(previous, entropy));
+            until = until.max(Some(now.saturating_add(wait)));
+            Some(wait)
+        } else {
+            None
+        };
+        Some((next_backoff, until))
     }
 }
 
@@ -912,6 +943,15 @@ impl DomainState {
 }
 
 impl DomainState {
+    /// Saves `limits` for `key` into the in-memory `Domains` table.
+    fn save_limits_to(tables: &mut MemoryTables, key: &str, limits: Limits) {
+        Self {
+            limits,
+            ..Self::default()
+        }
+        .save_to(tables, key, &Wrote::LIMITS);
+    }
+
     /// The Crawl-delays the robots.txt of its hosts ask for.
     fn asked(&self) -> impl Iterator<Item = Duration> + '_ {
         self.crawl_delays.values().copied()
@@ -944,12 +984,12 @@ impl DomainState {
         let mut wrote = Wrote::default();
         if let Some(pace) = pace {
             if let Some(until) =
-                pace.send_waits_until(&self.limits, &self.pacing, self.asked(), checked)
+                pace.send_waits_until(self.limits.last_send, &self.pacing, self.asked(), checked)
             {
                 return (Some(moment(until)), wrote);
             }
-            if let Some(rate) = pace.rate {
-                self.pacing.theoretical_send = Some(rate.taken(self.pacing.theoretical_send, now));
+            if let Some(next_send) = pace.take_send(self.pacing.theoretical_send, now) {
+                self.pacing.theoretical_send = Some(next_send);
                 wrote = Wrote::PACING;
             }
         }
@@ -965,7 +1005,12 @@ impl DomainState {
     /// sends, and notes the true send, of which the later is kept.
     pub(crate) fn send_reserved(&mut self, now: SystemTime, pace: Pace) -> (SystemTime, Wrote) {
         let at = pace
-            .send_waits_until(&self.limits, &self.pacing, self.asked(), milliseconds(now))
+            .send_waits_until(
+                self.limits.last_send,
+                &self.pacing,
+                self.asked(),
+                milliseconds(now),
+            )
             .map_or(now, moment);
         let (_, wrote) = self.send_taken(at, Some(pace));
         (at, wrote)
@@ -978,14 +1023,55 @@ impl DomainState {
     /// counts its interval from the true send.
     pub(crate) fn send_settled(&mut self, now: SystemTime, reserved: SystemTime) -> Wrote {
         let late = milliseconds_from(now).saturating_sub(milliseconds_from(reserved));
+        let before_send = self.pacing.theoretical_send;
         let wrote = self.send_taken(now, None).1;
-        match self.pacing.theoretical_send {
-            Some(theoretical) if late > 0 => {
-                self.pacing.theoretical_send = Some(theoretical.saturating_add(late));
-                wrote.and(Wrote::PACING)
+        match (before_send, self.pacing.theoretical_send) {
+            (Some(before), Some(after)) if late > 0 => {
+                let target = after.max(before.saturating_add(late));
+                if target != after {
+                    self.pacing.theoretical_send = Some(target);
+                    return wrote.and(Wrote::PACING);
+                }
+                wrote
             }
             _ => wrote,
         }
+    }
+
+    /// Settles at `now` the send [`send_reserved`](Self::send_reserved)
+    /// reserved for `reserved`, checking whether another request sent or
+    /// reserved after `reserved` first: when one did, always honours unmet
+    /// delay after the key's last send, and checks the rate bucket / takes a
+    /// fresh token only when the reserved token expired unused before the
+    /// overtaking send (`last_send >= reserved + interval`), never
+    /// double-charging a concurrent burst reservation whose token is still
+    /// stacked in `theoretical_send`; otherwise settles as
+    /// [`send_settled`](Self::send_settled).
+    pub(crate) fn send_settled_checked(
+        &mut self,
+        now: SystemTime,
+        reserved: SystemTime,
+        pace: Pace,
+    ) -> (Option<SystemTime>, Wrote) {
+        let reserved_ms = milliseconds_from(reserved);
+        if let Some(last) = self.limits.last_send.filter(|last| *last > reserved_ms) {
+            let checked = milliseconds(now);
+            if let Some(until) =
+                pace.delay_waits_until(Some(last), &self.pacing, self.asked(), checked)
+            {
+                return (Some(moment(until)), Wrote::default());
+            }
+            if let Some(interval) = pace.rate_interval_ms()
+                && last >= reserved_ms.saturating_add(interval)
+            {
+                if let Some(until) = pace.rate_waits_until(self.pacing.theoretical_send, checked) {
+                    return (Some(moment(until)), Wrote::default());
+                }
+                let (_, wrote) = self.take_paced_at(milliseconds_from(now), pace);
+                return (None, wrote);
+            }
+        }
+        (None, self.send_settled(now, reserved))
     }
 
     /// Records a second start at `now`: the later of it and the last start
@@ -997,15 +1083,82 @@ impl DomainState {
         Wrote::LIMITS.and(self.start_moved(now))
     }
 
-    /// Takes the next start for a request that may go `spacing` after
-    /// `after`: no sooner than `spacing` after the last start any sharing
-    /// run took either, which it then becomes. Answers when it is.
-    pub(crate) fn start_taken(
+    /// Records a second start at `now`, advancing the send bucket too when
+    /// `pace` carries a rate (such as a cross-domain hop whose admission
+    /// took its `theoretical_start` token beside the Run's own, #1621).
+    pub(crate) fn start_noted_with_pace(&mut self, now: SystemTime, pace: Option<Pace>) -> Wrote {
+        let wrote = self.start_noted(now);
+        let Some(pace) = pace else {
+            return wrote;
+        };
+        let now_ms = milliseconds_from(now);
+        let Some(next_send) = pace.take_send(self.pacing.theoretical_send, now_ms) else {
+            return wrote;
+        };
+        self.limits.last_send = Some(
+            self.limits
+                .last_send
+                .map_or(now_ms, |last| last.max(now_ms)),
+        );
+        self.pacing.theoretical_send = Some(next_send);
+        wrote.and(Wrote::PACING)
+    }
+
+    /// Takes the next start at or after `now` for a request on the attempt's
+    /// own domain key (a redirect hop or a handler's navigation) under
+    /// `pace`, whose host's robots.txt asks for `crawl_delay` and, when
+    /// freshly fetched, completed at `robots_txt_fetched_at` (#1621):
+    /// no sooner than `pace.between_starts` (its delay, its Crawl-delays and
+    /// its adaptive delay) after the key's last start or send by any sharing
+    /// run and after any fresh robots.txt fetch, and once the key's rate
+    /// bucket holds a token. Advances both the admission and send buckets at
+    /// that moment so every sharing run's admissions and sends count from it
+    /// (ADR 0086). Answers when it is.
+    pub(crate) fn start_paced(
         &mut self,
-        after: SystemTime,
-        spacing: Duration,
+        now: SystemTime,
+        crawl_delay: Option<Duration>,
+        pace: Pace,
+        robots_txt_fetched_at: Option<SystemTime>,
     ) -> (SystemTime, Wrote) {
-        (self.limits.start_taken(after, spacing), Wrote::LIMITS)
+        let checked = milliseconds(now);
+        let now_ms = milliseconds_from(now);
+        let spacing = pace.between_starts(self.asked().chain(crawl_delay), self.pacing.latency);
+        let delayed = spacing
+            .zip(self.limits.last_start.max(self.limits.last_send))
+            .map(|(delay, last)| last.saturating_add(duration_milliseconds(delay)))
+            .filter(|next| *next > checked);
+        let after_robots = spacing.and_then(|spacing| {
+            document_waits(robots_txt_fetched_at, spacing, now).map(|after| {
+                milliseconds_from(after).saturating_add(duration_milliseconds(spacing))
+            })
+        });
+        let rated = pace
+            .rate_waits_until(self.pacing.theoretical_start, checked)
+            .max(pace.rate_waits_until(self.pacing.theoretical_send, checked));
+        let start = delayed
+            .max(after_robots)
+            .max(rated)
+            .map_or(now_ms, |earliest| earliest.max(now_ms));
+        self.take_paced_at(start, pace)
+    }
+
+    /// Records a paced start at `start` milliseconds across both admission
+    /// and send buckets.
+    fn take_paced_at(&mut self, start: i64, pace: Pace) -> (SystemTime, Wrote) {
+        self.limits.last_start = Some(self.limits.last_start.map_or(start, |last| last.max(start)));
+        self.limits.last_send = Some(self.limits.last_send.map_or(start, |last| last.max(start)));
+        let mut wrote = Wrote::LIMITS;
+        if let Some((next_start, interval)) = pace.take_start(self.pacing.theoretical_start, start)
+        {
+            self.pacing.theoretical_start = Some(next_start);
+            self.pacing.interval = Some(interval);
+            if let Some(next_send) = pace.take_send(self.pacing.theoretical_send, start) {
+                self.pacing.theoretical_send = Some(next_send);
+            }
+            wrote = wrote.and(Wrote::PACING);
+        }
+        (moment(start), wrote)
     }
 
     /// Records that the robots.txt at `location` asks for the Crawl-delay
@@ -1034,23 +1187,34 @@ impl DomainState {
         Wrote::PACING
     }
 
-    /// Moves the token a request sent at `sent` took to its send: while the
-    /// bucket is still refilling past `sent`, it is full again no sooner
-    /// than one interval after the send, so a start whose send came after
-    /// its admission never lets the next come sooner than the rate (ADR
-    /// 0086's starts are sends). It only ever moves the bucket later.
+    /// Moves the token a request sent at `sent` took to its send: while
+    /// either the admission or send bucket is still refilling past `sent`, it
+    /// is full again no sooner than one interval after the send, so a start
+    /// whose send came after its admission never lets the next admission or
+    /// send come sooner than the rate (ADR 0086's starts are sends). It only
+    /// ever moves the buckets later.
     pub(crate) fn start_moved(&mut self, sent: SystemTime) -> Wrote {
         let sent = milliseconds_from(sent);
-        let (Some(theoretical), Some(interval)) =
-            (self.pacing.theoretical_start, self.pacing.interval)
-        else {
+        let Some(interval) = self.pacing.interval else {
             return Wrote::default();
         };
-        if theoretical <= sent {
-            return Wrote::default();
+        let shifted = sent.saturating_add(interval);
+        let mut wrote = Wrote::default();
+        if let Some(theoretical) = self.pacing.theoretical_start
+            && theoretical > sent
+            && shifted > theoretical
+        {
+            self.pacing.theoretical_start = Some(shifted);
+            wrote = Wrote::PACING;
         }
-        self.pacing.theoretical_start = Some(theoretical.max(sent.saturating_add(interval)));
-        Wrote::PACING
+        if let Some(theoretical) = self.pacing.theoretical_send
+            && theoretical > sent
+            && shifted > theoretical
+        {
+            self.pacing.theoretical_send = Some(shifted);
+            wrote = Wrote::PACING;
+        }
+        wrote
     }
 }
 
@@ -1183,12 +1347,7 @@ impl KeyState for DocumentStart {
 
     fn save_to(&self, tables: &mut MemoryTables, (key, _): &(String, String), took: &bool) {
         if *took {
-            tables
-                .get_mut::<Domains>()
-                .0
-                .entry(key.clone())
-                .or_default()
-                .limits = self.limits;
+            DomainState::save_limits_to(tables, key, self.limits);
         }
     }
 
@@ -1215,6 +1374,117 @@ impl KeyState for DocumentStart {
     }
 }
 
+/// A domain key's full state together with an optional cached robots.txt
+/// fetch timestamp, so [`start_paced`] applies post-robots.txt spacing,
+/// `politeness.domain.delay`, Crawl-delays, `politeness.domain.adaptive_delay`
+/// and `politeness.domain.rate`/`burst` in one Politeness step (#1621).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PacedStart {
+    copy_fetched_at: Option<i64>,
+    domain: DomainState,
+}
+
+impl KeyState for PacedStart {
+    /// The domain key and optional robots.txt location.
+    type Key = (String, Option<String>);
+    /// When the attempt fetched robots.txt itself; `None` reads any stored copy.
+    type Reads = Option<SystemTime>;
+    type Writes = Wrote;
+
+    fn load(
+        connection: &Connection,
+        (key, location): &Self::Key,
+        fetched: Self::Reads,
+    ) -> rusqlite::Result<Self> {
+        let copy_fetched_at = match (location, fetched) {
+            (Some(location), None) => {
+                robots_txt::stored(connection, location)?.map(|copy| copy.fetched_at)
+            }
+            _ => None,
+        };
+        let domain = DomainState::load(connection, key, Parts::ALL)?;
+        Ok(Self {
+            copy_fetched_at,
+            domain,
+        })
+    }
+
+    fn save(
+        &self,
+        connection: &Connection,
+        (key, _): &Self::Key,
+        wrote: &Self::Writes,
+    ) -> rusqlite::Result<()> {
+        self.domain.save(connection, key, wrote)
+    }
+
+    fn load_from(tables: &MemoryTables, (key, location): &Self::Key, fetched: Self::Reads) -> Self {
+        let copy_fetched_at = match (location, fetched) {
+            (Some(location), None) => {
+                robots_txt::kept_in(tables, location).map(|copy| copy.fetched_at)
+            }
+            _ => None,
+        };
+        let domain = DomainState::load_from(tables, key, Parts::ALL);
+        Self {
+            copy_fetched_at,
+            domain,
+        }
+    }
+
+    fn save_to(&self, tables: &mut MemoryTables, (key, _): &Self::Key, wrote: &Self::Writes) {
+        self.domain.save_to(tables, key, wrote);
+    }
+
+    fn delegated_under((key, _): &Self::Key) -> Option<&str> {
+        Some(key)
+    }
+
+    fn load_delegated(
+        connection: &Connection,
+        tables: &MemoryTables,
+        (key, location): &Self::Key,
+        fetched: Self::Reads,
+    ) -> rusqlite::Result<Self> {
+        let copy_fetched_at = match (location, fetched) {
+            (Some(location), None) => {
+                robots_txt::stored(connection, location)?.map(|copy| copy.fetched_at)
+            }
+            _ => None,
+        };
+        let domain = DomainState::load_from(tables, key, Parts::ALL);
+        Ok(Self {
+            copy_fetched_at,
+            domain,
+        })
+    }
+
+    const STORE_PART: Option<&'static str> = DomainState::STORE_PART;
+
+    fn store_key((key, _): &Self::Key) -> Option<&str> {
+        Some(key)
+    }
+
+    fn encode_store(&self) -> Option<Vec<u8>> {
+        self.domain.encode_store()
+    }
+
+    fn load_store(bytes: Option<&[u8]>, _reads: Self::Reads) -> Option<Self> {
+        DomainState::load_store(bytes, Parts::ALL).map(|domain| Self {
+            copy_fetched_at: None,
+            domain,
+        })
+    }
+
+    fn encode_store_from(tables: &MemoryTables, (key, _): &Self::Key) -> Option<Vec<u8>> {
+        DomainState::encode_store_from(tables, key)
+    }
+
+    fn decode_store_into(tables: &mut MemoryTables, (key, _): &Self::Key, bytes: &[u8]) {
+        DomainState::decode_store_into(tables, key, bytes);
+    }
+}
+
 impl PermitRule for DomainRule {
     type State = DomainState;
 
@@ -1236,11 +1506,7 @@ impl PermitRule for DomainRule {
     }
 
     fn store_pace(&self) -> Option<(Duration, u32)> {
-        self.pace.rate.map(|rate| {
-            let interval = Duration::from_millis(u64::try_from(rate.interval).unwrap_or(1).max(1));
-            let burst = u32::try_from(rate.burst.saturating_sub(1)).unwrap_or(u32::MAX);
-            (interval, burst)
-        })
+        self.pace.store_pace()
     }
 
     fn store_delay(&self, state: &DomainState) -> Option<Duration> {
@@ -1288,11 +1554,13 @@ impl PermitRule for DomainRule {
     fn started(&self, state: &mut DomainState, now: SystemTime) -> Wrote {
         let now = milliseconds(now);
         state.limits.last_start = Some(now);
-        let Some(rate) = self.pace.rate else {
+        let Some((next_start, interval)) =
+            self.pace.take_start(state.pacing.theoretical_start, now)
+        else {
             return Wrote::LIMITS;
         };
-        state.pacing.theoretical_start = Some(rate.taken(state.pacing.theoretical_start, now));
-        state.pacing.interval = Some(rate.interval);
+        state.pacing.theoretical_start = Some(next_start);
+        state.pacing.interval = Some(interval);
         Wrote::LIMITS.and(Wrote::PACING)
     }
 
@@ -1330,9 +1598,12 @@ impl PermitRule for DomainRule {
 }
 
 /// A second request under the Permit a request of `key` holds started at
-/// `now`, such as its document after its origin's robots.txt: every run
-/// sharing `politeness` counts its delay from it (ADR 0086). On a
-/// Politeness held in memory it is noted without waiting (#2171).
+/// `now`, such as its document after its origin's robots.txt or a
+/// cross-domain navigation beside the Run's own: every run sharing
+/// `politeness` counts its delay from it (ADR 0086). When `pace` carries a
+/// rate, its send bucket advances too so sharing runs' sends wait an
+/// interval after it (#1621). On a Politeness held in memory it is noted
+/// without waiting (#2171).
 ///
 /// # Errors
 ///
@@ -1345,12 +1616,13 @@ pub async fn started_again(
     politeness: &Politeness,
     key: &str,
     now: SystemTime,
+    pace: Option<Pace>,
 ) -> Result<(), PolitenessError> {
     politeness
         .note(
             key.to_owned(),
             Parts::PACED,
-            move |state: &mut DomainState| state.start_noted(now),
+            move |state: &mut DomainState| state.start_noted_with_pace(now, pace),
         )
         .await
 }
@@ -1451,11 +1723,11 @@ fn sent_now(politeness: &Politeness, clock: Clock) -> Option<SystemTime> {
     politeness.held_in_memory().then(|| clock.wall())
 }
 
-/// Takes the next start of `key`, for every run sharing `politeness`, for
-/// a request that may go `spacing` after `after`, such as a handler's
-/// navigation after the last start of its own key: no sooner than
-/// `spacing` after the last start any sharing run took either (ADR 0086).
-/// Answers when it is; the caller waits until then.
+/// Settles a crawl request's own send of `key` whose reserved moment
+/// `reserved` has already passed (e.g. after a slow browser launch): when
+/// another request sent or reserved after `reserved` and the delay under
+/// `pace` has not yet elapsed, records nothing and answers when to ask
+/// again; otherwise settles as [`settled_at_send`].
 ///
 /// # Errors
 ///
@@ -1464,17 +1736,58 @@ fn sent_now(politeness: &Politeness, clock: Clock) -> Option<SystemTime> {
 /// # Cancel safety
 ///
 /// Dropping the future does not withdraw a transaction already queued.
-pub async fn start_after(
+pub async fn settle_late_send(
     politeness: &Politeness,
     key: &str,
-    after: SystemTime,
-    spacing: Duration,
-) -> Result<SystemTime, PolitenessError> {
+    clock: Clock,
+    reserved: SystemTime,
+    pace: Pace,
+) -> Result<Option<SystemTime>, PolitenessError> {
     politeness
         .change(
             key.to_owned(),
-            Parts::LIMITS,
-            move |state: &mut DomainState| state.start_taken(after, spacing),
+            Parts::ALL,
+            move |state: &mut DomainState| state.send_settled_checked(clock.wall(), reserved, pace),
+        )
+        .await
+}
+
+/// Takes the next paced start of `key` at or after `now`, for every run
+/// sharing `politeness`, for a redirect hop or handler navigation on the
+/// attempt's own domain key under `pace`, `crawl_delay`, and optional
+/// `robots_txt` (`(location, fetched)`) (#1621): obeys post-robots.txt
+/// spacing, `politeness.domain.delay`, Crawl-delays,
+/// `politeness.domain.adaptive_delay` and `politeness.domain.rate`/`burst` in
+/// one Politeness step (ADR 0086, ADR 0140). Answers when it is; the caller
+/// waits until then.
+///
+/// # Errors
+///
+/// When the Politeness file's transaction failed.
+///
+/// # Cancel safety
+///
+/// Dropping the future does not withdraw a transaction already queued.
+pub async fn start_paced(
+    politeness: &Politeness,
+    key: &str,
+    now: SystemTime,
+    crawl_delay: Option<Duration>,
+    pace: Pace,
+    robots_txt: Option<(&str, Option<SystemTime>)>,
+) -> Result<SystemTime, PolitenessError> {
+    let (location, fetched) = match robots_txt {
+        Some((location, fetched)) => (Some(location.to_owned()), fetched),
+        None => (None, None),
+    };
+    politeness
+        .change(
+            (key.to_owned(), location),
+            fetched,
+            move |state: &mut PacedStart| {
+                let after = DocumentStart::after(fetched, state.copy_fetched_at);
+                state.domain.start_paced(now, crawl_delay, pace, after)
+            },
         )
         .await
 }

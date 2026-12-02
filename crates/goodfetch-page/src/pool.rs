@@ -5,11 +5,13 @@
 //! `governor.browser.contexts_per_process`, or in a browser launched for
 //! it; one of a per-process Fingerprint method gets a browser of its own.
 //!
-//! A browser is recycled after `governor.browser.recycle_pages` pages, past
-//! its memory cap (`governor.browser.memory_cap`, else twice what it used
-//! once its first page had run), or once it held no open page for
+//! A browser is recycled past `governor.browser.memory_cap` at any time,
+//! after `governor.browser.recycle_pages` requests when set, past
+//! `governor.browser.memory_growth` percent of its warm-up size once it has
+//! served `governor.browser.warm_up_pages` requests since its open pages last
+//! reached a new high-water mark, or once it held no open page for
 //! `governor.browser.recycle_idle`, the time a Session spends seated in it
-//! or opening a page there not counted. Recycled, it opens no new program
+//! or opening a page there not counted (ADRs 0040, 0143). Recycled, it opens no new program
 //! page: each of its Sessions takes its next page in another browser, launched for it
 //! when none has room, carrying its cookies and `localStorage` there (ADR
 //! 0040: a Session is not its browser); the pages a Session left behind
@@ -43,24 +45,25 @@ use std::time::Duration;
 
 use crate::sync::{Mutex as SyncMutex, MutexGuard};
 
-use goodfetch_counted_work::Row;
 use goodfetch_engine::CALLER;
 use goodfetch_engine::CallError;
 use goodfetch_engine::browser_cache::{
     BrowserChoice, BrowserSource, Pins, Platform, browser_source,
 };
+use goodfetch_engine::clock::Clock;
+use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::dns::{Dns, HostMapping, ResolverConfiguration};
-use goodfetch_engine::governor::{BrowserUse, GovernedBrowser, PageHold, footprint_of};
+use goodfetch_engine::governor::{BrowserUse, GovernedBrowser, PageHold};
 use goodfetch_engine::home::Home;
 use goodfetch_engine::host_name;
 use goodfetch_engine::local_addresses::{self, BlockSizes, LocalAddresses, Rotation, Unavailable};
 use goodfetch_engine::runs::outcome::record_panicked;
 use goodfetch_engine::settings::{RunSettings, Values};
 use goodfetch_engine::tasks::TaskStarter;
-use goodfetch_engine::tls::{CertificateExceptions, PinBook, Trust};
-use goodfetch_protocol::connection::PanicEnded;
+use goodfetch_engine::tls::{CertificateExceptions, ClientCertificates, PinBook, Trust};
+use goodfetch_protocol::connection::{PanicEnded, WaitedFor};
 use goodfetch_protocol::egress::EGRESS_LOCAL_ADDRESSES;
-use goodfetch_protocol::tls::{TLS_ACCEPT_INVALID_CERTS, TLS_TRUSTED_CAS};
+use goodfetch_protocol::tls::{TLS_ACCEPT_INVALID_CERTS, TLS_CLIENT_CERTIFICATES, TLS_TRUSTED_CAS};
 use tokio::sync::{OnceCell, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
@@ -178,6 +181,10 @@ struct Shared {
     /// The Run's exceptions, which every Session's relay shares, so a host
     /// stopped as a changed key stays stopped for the whole Run.
     exceptions: CertificateExceptions,
+    /// The Run's client certificates (`tls.client_certificates`), which every
+    /// Session's relay shares so each listed domain's key is resolved at most
+    /// once per Run.
+    client_certificates: ClientCertificates,
     /// The authorities the Run's `tls.trusted_cas` trusts, read once.
     trust: OnceCell<Trust>,
     /// The Run's `egress.local_addresses`, which each Session draws its
@@ -189,6 +196,10 @@ struct Shared {
     browsers: SyncMutex<Browsers>,
     /// Where each browser that quit or crashed goes, for its Sessions.
     losses: mpsc::Sender<BrowserLoss>,
+    /// Bumped whenever any browser of the pool transitions out of `Serving`
+    /// (recycled, shed, or lost), so Spare pages sitting in that browser
+    /// close immediately and let it drain (ADR 0143; #2182).
+    recycled: tokio::sync::watch::Sender<u64>,
 }
 
 #[derive(Default)]
@@ -220,8 +231,8 @@ struct Pooled {
     window: Window,
     /// The seats in it, by their number.
     seated: BTreeMap<u64, Weak<SeatShared>>,
-    /// How many pages it opened.
-    served: u64,
+    /// Requests served, open-page high-water mark, warm-up and footprint.
+    usage: Use,
     /// Its open pages, by the number of the seat that opened each.
     open: BTreeMap<u64, usize>,
     /// How many of its pages are held.
@@ -233,8 +244,6 @@ struct Pooled {
     /// How many Sessions are being seated in it or opening a page there,
     /// which keeps it from being idle or closing.
     opening: usize,
-    /// What it used once its first page had run.
-    warm_up: Option<u64>,
     /// Where it is in its life.
     stage: Stage,
     /// Counts each time it went from no open or opening page to one, so an
@@ -305,6 +314,7 @@ impl Pool {
         let (losses, lost) = mpsc::channel(LOSSES);
         let limits = Limits::of(run.identity.settings().map(RunSettings::resolved));
         let exceptions = exceptions_of(&run);
+        let client_certificates = client_certificates_of(&run);
         let authority = authority_of(&run, &exceptions);
         let rotation = run
             .identity
@@ -321,13 +331,16 @@ impl Pool {
                 limits,
                 authority,
                 exceptions,
+                client_certificates,
                 trust: OnceCell::new(),
                 rotation,
                 dns: OnceCell::new(),
                 browsers,
                 losses,
+                recycled: tokio::sync::watch::Sender::new(0),
             }),
         };
+        pool.follow_samples();
         (pool, lost)
     }
 
@@ -508,6 +521,7 @@ impl Pool {
             authority: shared.authority.clone(),
             exceptions: shared.exceptions.clone(),
             trust,
+            client_certificates: shared.client_certificates.clone(),
             application_settings: Arc::new(application_settings_of(&shared.pins)),
         }
     }
@@ -640,6 +654,33 @@ impl Pool {
         tasks: TaskStarter,
     ) -> Seat {
         self.seat_of((placement, egress, emulation), None, carried, tasks)
+    }
+
+    /// A seat for a Session on an engine-managed loopback CDP server (such
+    /// as `lightpanda serve`, issue 1653): never enters Chromium's pool,
+    /// creates its own browser context on that server, and closes its
+    /// connection when the Run ends.
+    pub(crate) fn local_cdp_seat(&self, ws_url: String, tasks: TaskStarter) -> Seat {
+        let browser = Arc::new(BorrowedBrowser::new_local(
+            Arc::clone(&self.shared.run),
+            ws_url,
+        ));
+        lock(&self.shared.browsers)
+            .borrowed
+            .push(Arc::clone(&browser));
+        self.seat_of(
+            (
+                (BrowserPlacement::Shared, Window::Headless),
+                SessionEgress::default(),
+                SessionEmulation::borrowed(),
+            ),
+            Some(BorrowedSeat {
+                browser,
+                context: None,
+            }),
+            Carried::default(),
+            tasks,
+        )
     }
 
     /// A seat for a Session on the Borrowed browser at `cdp_url`, which
@@ -829,13 +870,12 @@ impl Pool {
                     own: seat.placement.rule() == Placement::OwnProcess,
                     window: seat.window,
                     seated: BTreeMap::new(),
-                    served: 0,
+                    usage: Use::default(),
                     open: BTreeMap::new(),
                     held: 0,
                     persons: 0,
                     governed: None,
                     opening: 0,
-                    warm_up: None,
                     stage: Stage::Serving,
                     busy: 0,
                     waiting: false,
@@ -875,59 +915,28 @@ impl Pool {
         }
     }
 
-    /// Where the browser `number` is once judged: recycled if it was
-    /// already, or if it reached its pages or passed its memory cap,
-    /// measured now; closing once it left the pool.
-    async fn judged(&self, number: u64) -> Stage {
-        let (process, served) = {
-            let browsers = lock(&self.shared.browsers);
-            let Some(pooled) = browsers.list.get(&number) else {
-                return Stage::Closing;
-            };
-            if pooled.stage != Stage::Serving {
-                return pooled.stage;
-            }
-            (pooled.browser.process(), pooled.served)
-        };
-        let footprint = match process {
-            Some(process) if served > 0 => {
-                self.shared
-                    .run
-                    .identity
-                    .metrics()
-                    .counted_work()
-                    .count(Row::PoolWalks);
-                Some(
-                    self.shared
-                        .run
-                        .identity
-                        .owner()
-                        .blocking(move || footprint_of(process))
-                        .await,
-                )
-            }
-            _ => None,
-        };
-        let mut browsers = lock(&self.shared.browsers);
+    /// How many browsers of the Run are currently draining (retiring or closing).
+    fn draining(browsers: &Browsers) -> u64 {
+        u64::try_from(
+            browsers
+                .list
+                .values()
+                .filter(|pooled| pooled.stage != Stage::Serving)
+                .count(),
+        )
+        .unwrap_or(u64::MAX)
+    }
+
+    /// Retires browser `number` for `why`, records its metric and settles it.
+    fn retire(&self, browsers: &mut Browsers, number: u64, why: rules::Recycle) {
         let Some(pooled) = browsers.list.get_mut(&number) else {
-            return Stage::Closing;
-        };
-        if pooled.warm_up.is_none() && served > 0 {
-            pooled.warm_up = footprint;
-        }
-        let browser = Use {
-            served: pooled.served,
-            footprint,
-            warm_up: pooled.warm_up,
-            held: pooled.held > 0,
-        };
-        let Some(why) = rules::recycle(&browser, &self.shared.limits) else {
-            return pooled.stage;
+            return;
         };
         tracing::info!(
             browser = number,
             ?why,
-            ?footprint,
+            footprint = ?pooled.usage.footprint(),
+            warm_up = ?pooled.usage.warm_up(),
             "a browser of the Run is recycled"
         );
         self.shared
@@ -936,8 +945,101 @@ impl Pool {
             .metrics()
             .browser_recycled(why.as_str());
         pooled.stage = Stage::Retiring;
-        // The asker's `Opening` keeps it from closing here.
-        self.settle(&mut browsers, number);
+        self.shared.recycled.send_modify(|n| *n += 1);
+        self.settle(browsers, number);
+    }
+
+    /// Judges `recycle_pages` alone for browser `number`, with no memory read,
+    /// returning `true` if the browser moved to [`Stage::Retiring`].
+    fn judge_pages(&self, browsers: &mut Browsers, number: u64) -> bool {
+        let draining = Self::draining(browsers);
+        let Some(pooled) = browsers.list.get(&number) else {
+            return false;
+        };
+        if pooled.stage != Stage::Serving {
+            return false;
+        }
+        let Some(why) = rules::recycle_pages(
+            &pooled.usage,
+            pooled.held > 0,
+            draining,
+            &self.shared.limits,
+        ) else {
+            return false;
+        };
+        self.retire(browsers, number, why);
+        true
+    }
+
+    /// Judges each serving browser's memory on every governor sample, using
+    /// the governor's last measure per browser with no process walk of its own
+    /// (ADRs 0040, 0143).
+    fn follow_samples(&self) {
+        let pool = self.clone();
+        let mut samples = self.shared.run.governor.share().samples();
+        let stopping = self.shared.run.identity.owner().child_token();
+        self.shared.run.identity.spawn(async move {
+            loop {
+                tokio::select! {
+                    () = stopping.cancelled() => return,
+                    changed = samples.changed() => if changed.is_err() { return },
+                }
+                let _ = *samples.borrow_and_update();
+                pool.judge_on_sample();
+            }
+        });
+    }
+
+    /// Records the governor's latest measured footprint for each serving
+    /// browser that has served at least one request and retires any that now
+    /// meets its recycle rule.
+    fn judge_on_sample(&self) {
+        let mut browsers = lock(&self.shared.browsers);
+        let numbers: Vec<u64> = browsers.list.keys().copied().collect();
+        for number in numbers {
+            let _ = self.judge_in(&mut browsers, number);
+        }
+    }
+
+    /// Where the browser `number` is once judged on its request count and
+    /// the governor's latest measured footprint, with no process walk of its
+    /// own: recycled if it was already, or if it reached its pages, grew past
+    /// its warm-up or passed its memory cap; closing once it left the pool.
+    fn judged(&self, number: u64) -> Stage {
+        let mut browsers = lock(&self.shared.browsers);
+        self.judge_in(&mut browsers, number)
+    }
+
+    /// Evaluates browser `number` under `browsers`, recording the governor's
+    /// latest measured footprint once it has served a request and retiring it
+    /// if its recycle rule triggers.
+    fn judge_in(&self, browsers: &mut Browsers, number: u64) -> Stage {
+        let draining = Self::draining(browsers);
+        let Some(pooled) = browsers.list.get_mut(&number) else {
+            return Stage::Closing;
+        };
+        if pooled.stage != Stage::Serving {
+            return pooled.stage;
+        }
+        if pooled.usage.served() > 0
+            && let Some(footprint) = pooled
+                .governed
+                .as_ref()
+                .and_then(GovernedBrowser::footprint)
+        {
+            pooled
+                .usage
+                .record_footprint(footprint, &self.shared.limits);
+        }
+        let Some(why) = rules::recycle(
+            &pooled.usage,
+            pooled.held > 0,
+            draining,
+            &self.shared.limits,
+        ) else {
+            return pooled.stage;
+        };
+        self.retire(browsers, number, why);
         Stage::Retiring
     }
 
@@ -948,14 +1050,22 @@ impl Pool {
             if pooled.open_pages() == 0 {
                 pooled.busy += 1;
             }
-            pooled.served += 1;
             *pooled.open.entry(seat).or_default() += 1;
+            let open_pages = pooled.open_pages();
+            pooled.usage.record_request(open_pages);
             pooled.report();
         }
+        self.judge_pages(&mut browsers, number);
+        #[expect(
+            clippy::disallowed_types,
+            reason = "active hold count on one page, never paired with any lock (ADR 0060)"
+        )]
+        let holds = Arc::new(std::sync::atomic::AtomicU32::new(0));
         InBrowser {
             pool: self.clone(),
             number,
             seat,
+            holds,
         }
     }
 
@@ -986,6 +1096,18 @@ impl Pool {
     /// The seat `seat` left the browser `number`.
     fn leave(&self, number: u64, seat: u64) {
         let mut browsers = lock(&self.shared.browsers);
+        if let Some(pooled) = browsers.list.get_mut(&number) {
+            pooled.seated.remove(&seat);
+        }
+        self.settle(&mut browsers, number);
+    }
+
+    /// As [`Self::leave`], for `Drop` clean-up that must not double-panic
+    /// while unwinding.
+    fn leave_on_drop(&self, number: u64, seat: u64) {
+        let Some(mut browsers) = self.shared.browsers.lock_on_drop() else {
+            return;
+        };
         if let Some(pooled) = browsers.list.get_mut(&number) {
             pooled.seated.remove(&seat);
         }
@@ -1073,6 +1195,7 @@ impl Pool {
             );
             self.shared.run.identity.metrics().browser_recycled("shed");
             pooled.stage = Stage::Retiring;
+            self.shared.recycled.send_modify(|n| *n += 1);
         }
         self.settle(&mut browsers, number);
     }
@@ -1094,6 +1217,7 @@ impl Pool {
                 "a browser of the Run lost some of its own events: it opens no page any more"
             );
             pooled.stage = Stage::Retiring;
+            self.shared.recycled.send_modify(|n| *n += 1);
         }
         self.settle(&mut browsers, number);
     }
@@ -1114,8 +1238,14 @@ impl Pool {
             );
             self.shared.run.identity.metrics().browser_recycled("idle");
             pooled.stage = Stage::Retiring;
+            self.shared.recycled.send_modify(|n| *n += 1);
         }
         self.settle(&mut browsers, number);
+    }
+
+    /// Subscribes to browser recycle events in this pool (ADR 0143; #2182).
+    pub(crate) fn recycled(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.shared.recycled.subscribe()
     }
 
     /// Closes the browser `number`, each Session still seated in it taking
@@ -1166,12 +1296,52 @@ pub(crate) struct InBrowser {
     pool: Pool,
     number: u64,
     seat: u64,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "per-page active hold count, never locked or held across `.await` (ADR 0060)"
+    )]
+    holds: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl InBrowser {
     /// The number of the page's browser in its Run's pool.
     pub(crate) fn browser(&self) -> u64 {
         self.number
+    }
+
+    /// Whether a Human pause, Live view, or raw CDP attach currently holds
+    /// this page (ADR 0143: a held page closes on release instead of becoming
+    /// a Spare page).
+    pub(crate) fn is_held(&self) -> bool {
+        self.holds.load(std::sync::atomic::Ordering::Acquire) > 0
+    }
+
+    /// Whether the page's browser is being recycled or closed (no longer
+    /// `Serving`, ADR 0143; #2182). Always `false` for Borrowed browsers
+    /// (which are outside the pool and never recycled).
+    pub(crate) fn is_recycled(&self) -> bool {
+        if self.number == BORROWED {
+            return false;
+        }
+        lock(&self.pool.shared.browsers)
+            .list
+            .get(&self.number)
+            .is_none_or(|pooled| pooled.stage != Stage::Serving)
+    }
+
+    /// Counts one more request served on this page's browser (ADR 0143:
+    /// warm-up and `recycle_pages` count requests served on reused pages too).
+    pub(crate) fn record_request_served(&self) {
+        if self.number == BORROWED {
+            return;
+        }
+        let mut browsers = lock(&self.pool.shared.browsers);
+        if let Some(pooled) = browsers.list.get_mut(&self.number) {
+            let open_pages = pooled.open_pages();
+            pooled.usage.record_request(open_pages);
+            pooled.report();
+        }
+        self.pool.judge_pages(&mut browsers, self.number);
     }
 
     /// Holds the page's browser from being recycled or shed until the
@@ -1188,10 +1358,12 @@ impl InBrowser {
             }
             pooled.report();
         }
+        self.holds.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Hold {
             pool: self.pool.clone(),
             number: self.number,
             by,
+            page_holds: Arc::clone(&self.holds),
         }
     }
 }
@@ -1226,10 +1398,17 @@ pub(crate) struct Hold {
     pool: Pool,
     number: u64,
     by: PageHold,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "per-page active hold count decremented on drop, never locked (ADR 0060)"
+    )]
+    page_holds: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl Drop for Hold {
     fn drop(&mut self) {
+        self.page_holds
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         let Some(mut browsers) = self.pool.shared.browsers.lock_on_drop() else {
             return;
         };
@@ -1287,13 +1466,83 @@ struct SeatShared {
     tasks: TaskStarter,
 }
 
+/// The remaining `timeout.navigation` budget for opening a page as a whole
+/// (ADR 0080, #2683): bounds making or moving the Session's browser context
+/// (including recycle carry-over), creating and preparing the target, and
+/// taking it into the Session, while excluding browser launch/connection
+/// (`timeout.launch`, #2813).
+#[derive(Clone)]
+pub(crate) struct OpenBudget {
+    deadline: Deadline,
+    clock: Clock,
+    spent: Duration,
+}
+
+impl OpenBudget {
+    /// Starts a fresh budget for `deadline` on `clock`.
+    pub(crate) fn new(deadline: Deadline, clock: Clock) -> Self {
+        Self {
+            deadline,
+            clock,
+            spent: Duration::ZERO,
+        }
+    }
+
+    /// Runs `work` within the remaining budget, charging its elapsed time
+    /// against `timeout.navigation`.
+    ///
+    /// # Errors
+    ///
+    /// `deadline_exceeded` naming `timeout.navigation` and
+    /// `WaitedFor::BROWSER_ANSWER` once the non-launch opening time reaches
+    /// the deadline.
+    pub(crate) async fn within<T>(
+        &mut self,
+        work: impl Future<Output = T>,
+    ) -> Result<T, CallError> {
+        let limit = self.deadline.duration();
+        let Some(left) = limit.checked_sub(self.spent).filter(|d| !d.is_zero()) else {
+            return Err(self.deadline.exceeded(WaitedFor::BROWSER_ANSWER, limit));
+        };
+        let started = self.clock.now();
+        let answer = tokio::select! {
+            biased;
+            answer = work => Ok(answer),
+            () = self.clock.sleep_until(started + left) => {
+                self.spent = limit;
+                Err(self.deadline.exceeded(WaitedFor::BROWSER_ANSWER, limit))
+            }
+        }?;
+        self.spent = self.spent.saturating_add(self.clock.now() - started);
+        Ok(answer)
+    }
+}
+
+/// Runs `work` under `budget` when one is active, or directly otherwise.
+async fn within_budget<T>(
+    budget: Option<&mut OpenBudget>,
+    work: impl Future<Output = T>,
+) -> Result<T, CallError> {
+    let work = Box::pin(work);
+    match budget {
+        Some(budget) => budget.within(work).await,
+        None => Ok(work.await),
+    }
+}
+
+/// What a seat's place actor answers for [`PlaceCommand::Seated`].
+type SeatedAnswer = Result<((u64, Driver, Opening), Option<OpenBudget>), CallError>;
+
 /// What a seat's place actor is asked, each with where its answer goes.
 enum PlaceCommand {
     /// Seat it where it is in no browser; for a page it `opens`, judge its
-    /// browser, and move it first when [`rules::leaves`] says so.
+    /// browser, and move it first when [`rules::leaves`] says so. When
+    /// `budget` is `Some`, non-launch seating work is bounded by it and
+    /// cancelled immediately if the budget expires or the caller drops.
     Seated {
         opens: Option<Opens>,
-        answer: oneshot::Sender<Result<(u64, Driver, Opening), CallError>>,
+        budget: Option<OpenBudget>,
+        answer: oneshot::Sender<SeatedAnswer>,
     },
     /// Whether it is seated in the browser of this number now.
     IsIn(u64, oneshot::Sender<bool>),
@@ -1357,11 +1606,14 @@ impl Seat {
 
     /// Opens a page of the Session in its browser, of `visibility`,
     /// unless that one is recycled, in which case the Session moves first.
+    /// Non-launch seating work and target creation/preparation share `budget`.
     pub(crate) async fn new_page(
         &self,
         visibility: Visibility,
+        budget: &mut OpenBudget,
     ) -> Result<(PageDriver, InBrowser), CallError> {
-        self.page_seated(Opens::ProgramPage, visibility).await
+        self.page_seated(Opens::ProgramPage, visibility, budget)
+            .await
     }
 
     /// Opens a page the engine drives itself, which counts toward its
@@ -1371,11 +1623,13 @@ impl Seat {
     /// document wrote it, so the page opens beside it, in a browser that is
     /// not closing, and the Session's next page moves it. Hidden, so Chromium
     /// asks no site for the icon of the document it loads (ticket #1608).
+    /// Non-launch seating work and target creation/preparation share `budget`.
     pub(crate) async fn new_engine_page(
         &self,
         races: bool,
+        budget: &mut OpenBudget,
     ) -> Result<(PageDriver, InBrowser), CallError> {
-        self.page_seated(Opens::EnginePage { races }, Visibility::Hidden)
+        self.page_seated(Opens::EnginePage { races }, Visibility::Hidden, budget)
             .await
     }
 
@@ -1385,11 +1639,19 @@ impl Seat {
         &self,
         opens: Opens,
         visibility: Visibility,
+        budget: &mut OpenBudget,
     ) -> Result<(PageDriver, InBrowser), CallError> {
-        let (number, driver, opening) = self.shared.seated(Some(opens)).await?;
+        let (number, driver, opening) = self.shared.seated_for_page(opens, budget).await?;
         let in_browser = self.shared.pool.page_opening(number, self.shared.number);
         drop(opening);
-        let page = driver.new_page(visibility).await?;
+        let page = match opens {
+            Opens::ProgramPage => {
+                budget
+                    .within(Box::pin(driver.new_page(visibility)))
+                    .await??
+            }
+            Opens::EnginePage { .. } => budget.within(Box::pin(driver.new_engine_page())).await??,
+        };
         self.shared.read(&page);
         Ok((page, in_browser))
     }
@@ -1578,16 +1840,87 @@ impl Seat {
     }
 }
 
+/// Cleans up a launched browser placement if seating or leaving fails or is
+/// cancelled (e.g. on page-open timeout or caller drop): removes the seat
+/// from the browser's `seated` set and disposes its browser context if one
+/// was already created.
+struct SeatingGuard {
+    pool: Pool,
+    number: u64,
+    seat: u64,
+    driver: Option<Driver>,
+    tasks: TaskStarter,
+}
+
+impl SeatingGuard {
+    fn arm(pool: Pool, number: u64, seat: u64, driver: Driver, tasks: TaskStarter) -> Self {
+        Self {
+            pool,
+            number,
+            seat,
+            driver: Some(driver),
+            tasks,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.driver = None;
+    }
+}
+
+impl Drop for SeatingGuard {
+    fn drop(&mut self) {
+        let Some(driver) = self.driver.take() else {
+            return;
+        };
+        self.pool.leave_on_drop(self.number, self.seat);
+        if driver.has_context() {
+            self.tasks.spawn(async move {
+                driver.close().await;
+            });
+        }
+    }
+}
+
 impl SeatShared {
     /// Asks its place actor for the browser it is seated in, as
     /// [`PlaceCommand::Seated`] says.
     async fn seated(&self, opens: Option<Opens>) -> Result<(u64, Driver, Opening), CallError> {
         let (answer, answered) = oneshot::channel();
         self.place
-            .send(PlaceCommand::Seated { opens, answer })
+            .send(PlaceCommand::Seated {
+                opens,
+                budget: None,
+                answer,
+            })
             .await
             .map_err(|_| self.place_ended())?;
-        answered.await.map_err(|_| self.place_ended())?
+        let (seated, _) = answered.await.map_err(|_| self.place_ended())??;
+        Ok(seated)
+    }
+
+    /// As [`Self::seated`], for opening a page under `budget`: non-launch
+    /// seating work spends `budget`, and `keep_place` cancels the work if
+    /// `budget` expires or this future is dropped.
+    async fn seated_for_page(
+        &self,
+        opens: Opens,
+        budget: &mut OpenBudget,
+    ) -> Result<(u64, Driver, Opening), CallError> {
+        let (answer, answered) = oneshot::channel();
+        self.place
+            .send(PlaceCommand::Seated {
+                opens: Some(opens),
+                budget: Some(budget.clone()),
+                answer,
+            })
+            .await
+            .map_err(|_| self.place_ended())?;
+        let (seated, returned_budget) = answered.await.map_err(|_| self.place_ended())??;
+        if let Some(returned) = returned_budget {
+            *budget = returned;
+        }
+        Ok(seated)
     }
 
     /// The failure of an ask its place actor never answered: the actor
@@ -1674,10 +2007,27 @@ async fn keep_place(
             PlaceCommand::Seated { answer, .. } if place.lost.is_some() => {
                 let _ = answer.send(Err(crate::errors::browser_crashed(None)));
             }
-            PlaceCommand::Seated { opens, answer } => {
-                let seated = seat.seated_moving(&mut place, opens).await;
-                // An asker that left drops what it asked for.
-                let _ = answer.send(seated);
+            PlaceCommand::Seated {
+                opens,
+                budget,
+                mut answer,
+            } => {
+                if let Some(mut budget) = budget {
+                    let seated = tokio::select! {
+                        biased;
+                        () = answer.closed() => None,
+                        seated = seat.seated_moving(&mut place, opens, Some(&mut budget)) => {
+                            Some(seated.map(|seated| (seated, Some(budget))))
+                        }
+                    };
+                    if let Some(seated) = seated {
+                        let _ = answer.send(seated);
+                    }
+                } else {
+                    let seated = seat.seated_moving(&mut place, opens, None).await;
+                    // An asker that left drops what it asked for.
+                    let _ = answer.send(seated.map(|seated| (seated, None)));
+                }
             }
             PlaceCommand::IsIn(number, answer) => {
                 let seated = place.at.as_ref().is_some_and(|(at, _)| *at == number);
@@ -1701,7 +2051,7 @@ async fn keep_place(
                     place.carried = Carried::default();
                     seat.pool.leave(number, seat.number);
                 } else if here {
-                    seat.leave(&mut place).await;
+                    let _ = seat.leave(&mut place, None).await;
                 }
                 let _ = answer.send(());
             }
@@ -1721,29 +2071,32 @@ impl SeatShared {
         self: &Arc<Self>,
         place: &mut Place,
         opens: Option<Opens>,
+        mut budget: Option<&mut OpenBudget>,
     ) -> Result<(u64, Driver, Opening), CallError> {
         loop {
-            let (number, driver, opening) = self.seated_in(place).await?;
+            let (number, driver, opening) = self.seated_in(place, budget.as_deref_mut()).await?;
             if driver.browser_lost() {
                 return Err(crate::errors::browser_crashed(None));
             }
             let Some(opens) = opens.filter(|_| self.borrowed.is_none()) else {
                 return Ok((number, driver, opening));
             };
-            if !rules::leaves(opens, self.pool.judged(number).await) {
+            if !rules::leaves(opens, self.pool.judged(number)) {
                 return Ok((number, driver, opening));
             }
             drop(opening);
-            self.leave(place).await;
+            self.leave(place, budget.as_deref_mut()).await?;
         }
     }
 
     /// The browser the Session is seated in and its driver there, seating
     /// it with what it carries when it is in none; the browser is not idle
-    /// while the [`Opening`] lives.
+    /// while the [`Opening`] lives. Bringing up the browser itself stays
+    /// under `timeout.launch` (#2813) and does not spend `budget`.
     async fn seated_in(
         self: &Arc<Self>,
         place: &mut Place,
+        budget: Option<&mut OpenBudget>,
     ) -> Result<(u64, Driver, Opening), CallError> {
         if let Some((number, driver)) = &place.at {
             if !driver.browser_lost() {
@@ -1762,7 +2115,8 @@ impl SeatShared {
                     SessionEmulation::borrowed(),
                     self.borrowed_context.clone(),
                 ));
-                driver.open().await?;
+                let connected = driver.connect().await?;
+                within_budget(budget, driver.open_context(&connected)).await??;
                 place.at = Some((BORROWED, Arc::clone(&driver)));
                 self.pool.follow_borrowed(self.number, borrowed);
                 return Ok((BORROWED, driver, self.pool.opening(BORROWED)));
@@ -1781,7 +2135,8 @@ impl SeatShared {
                 SessionEmulation::borrowed(),
                 self.borrowed_context.clone(),
             ));
-            driver.open().await?;
+            let connected = driver.connect().await?;
+            within_budget(budget, driver.open_context(&connected)).await??;
             place.at = Some((BORROWED, Arc::clone(&driver)));
             self.pool.follow_borrowed(self.number, active);
             return Ok((BORROWED, driver, self.pool.opening(BORROWED)));
@@ -1793,14 +2148,23 @@ impl SeatShared {
             self.emulation.clone(),
             None,
         ));
-        let opened = match driver.open().await {
-            Ok(()) => driver.restore(&place.carried).await,
-            Err(error) => Err(error),
-        };
-        if let Err(error) = opened {
-            self.pool.leave(number, self.number);
-            return Err(error);
-        }
+        let mut seating = SeatingGuard::arm(
+            self.pool.clone(),
+            number,
+            self.number,
+            Arc::clone(&driver),
+            self.tasks.clone(),
+        );
+        // Browser launch/bring-up stays under `timeout.launch` (ADR 0080,
+        // #2813) and does not spend `timeout.navigation`.
+        let connected = driver.connect().await?;
+        let carried = &place.carried;
+        within_budget(budget, async {
+            driver.open_context(&connected).await?;
+            driver.restore(carried).await
+        })
+        .await??;
+        seating.disarm();
         place.carried = Carried::default();
         place.at = Some((number, Arc::clone(&driver)));
         self.pool.govern(number);
@@ -1811,45 +2175,66 @@ impl SeatShared {
     /// The Session leaves its browser, recycled, taking its cookies and
     /// storage along; its context stays while it holds pages it opened
     /// there.
-    async fn leave(&self, place: &mut Place) {
-        let Some((number, driver)) = place.at.take() else {
-            return;
+    async fn leave(
+        &self,
+        place: &mut Place,
+        mut budget: Option<&mut OpenBudget>,
+    ) -> Result<(), CallError> {
+        let Some((number, driver)) = place.at.as_ref().map(|(n, d)| (*n, Arc::clone(d))) else {
+            return Ok(());
         };
-        place.carried = match driver.capture(&self.origins).await {
-            Ok(carried) => carried,
-            Err(error) => {
-                tracing::warn!(%error, "a Session's cookies and storage are not carried over");
-                Carried::default()
-            }
-        };
+        // Capture while `place.at` is still intact so expiry or cancellation
+        // during capture leaves the seat consistent.
+        let carried =
+            match within_budget(budget.as_deref_mut(), driver.capture(&self.origins)).await? {
+                Ok(carried) => carried,
+                Err(error) => {
+                    tracing::warn!(%error, "a Session's cookies and storage are not carried over");
+                    Carried::default()
+                }
+            };
+        place.at = None;
+        place.carried = carried;
         if self.pool.has_pages(number, self.number) {
             place.left.push((number, driver));
-        } else {
-            driver.close().await;
+            self.pool.leave(number, self.number);
+            return Ok(());
         }
+        let mut leaving = SeatingGuard::arm(
+            self.pool.clone(),
+            number,
+            self.number,
+            Arc::clone(&driver),
+            self.tasks.clone(),
+        );
+        within_budget(budget, driver.close()).await?;
+        leaving.disarm();
         self.pool.leave(number, self.number);
+        Ok(())
     }
 }
 
 /// The egress relay's certificate authority of `run`, made in memory now,
-/// constrained to the domains its `tls.accept_invalid_certs` and
-/// `tls.trusted_cas` list, its key's
+/// constrained to the domains its `tls.accept_invalid_certs`,
+/// `tls.trusted_cas` and `tls.client_certificates` list, its key's
 /// hash and its domains recorded in the Run's Provenance: none when it
 /// lists none. A Run whose authority cannot be made has none: its
 /// listed hosts are tunnelled, and the browser refuses their certificates.
 fn authority_of(run: &BrowserRun, exceptions: &CertificateExceptions) -> Option<Arc<Authority>> {
     let mut domains = exceptions.domains();
-    let trusted = run
-        .identity
-        .settings()
-        .map(|settings| settings.resolved().value(&TLS_TRUSTED_CAS))
-        .and_then(serde_json::Value::as_object);
-    for domain in trusted.into_iter().flat_map(serde_json::Map::keys) {
-        let Some(domain) = host_name::key(domain) else {
-            continue;
-        };
-        if !domains.contains(&domain) {
-            domains.push(domain);
+    for setting in [&TLS_TRUSTED_CAS, &TLS_CLIENT_CERTIFICATES] {
+        let listed = run
+            .identity
+            .settings()
+            .map(|settings| settings.resolved().value(setting))
+            .and_then(serde_json::Value::as_object);
+        for domain in listed.into_iter().flat_map(serde_json::Map::keys) {
+            let Some(domain) = host_name::key(domain) else {
+                continue;
+            };
+            if !domains.contains(&domain) {
+                domains.push(domain);
+            }
         }
     }
     if domains.is_empty() {
@@ -1897,4 +2282,27 @@ fn exceptions_of(run: &BrowserRun) -> CertificateExceptions {
             tracing::warn!(%error, "`tls.accept_invalid_certs` names no host, so it makes no exception");
             CertificateExceptions::default()
         })
+}
+
+/// The client certificates of `run`'s `tls.client_certificates`, whose
+/// private keys are resolved only when a handshake with a listed host opens
+/// (ADR 0042).
+fn client_certificates_of(run: &BrowserRun) -> ClientCertificates {
+    let Some(settings) = run.identity.settings() else {
+        return ClientCertificates::default();
+    };
+    let resolved = settings.resolved();
+    let layer = resolved
+        .effective(&TLS_CLIENT_CERTIFICATES)
+        .map(|effective| effective.layer);
+    ClientCertificates::listed(
+        resolved.value(&TLS_CLIENT_CERTIFICATES),
+        run.keys.secrets().clone(),
+        layer,
+        Some(run.identity.id().clone()),
+    )
+    .unwrap_or_else(|failure| {
+        tracing::warn!(%failure, "`tls.client_certificates` cannot be read, so no client certificate is presented");
+        ClientCertificates::default()
+    })
 }

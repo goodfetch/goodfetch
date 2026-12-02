@@ -200,9 +200,25 @@ fn shuffled_all_runs_the_shuffling_runners_unfiltered_in_the_heads_order() {
             "pnpm exec playwright test --pass-with-no-tests --shuffle={seed}"
         )]
     );
+    let pytest_calls = ran("uv run pytest");
+    assert_eq!(pytest_calls.len(), 1, "{pytest_calls:?}");
+    let pytest_argv: Vec<&str> = pytest_calls[0].split_whitespace().collect();
     assert_eq!(
-        ran("uv run pytest"),
-        [&format!("uv run pytest -p randomly --randomly-seed={seed}")]
+        pytest_argv.get(..4),
+        Some(["uv", "run", "pytest", "-n"].as_slice()),
+        "{pytest_calls:?}"
+    );
+    assert!(
+        pytest_argv
+            .get(4)
+            .is_some_and(|w| w.parse::<usize>().is_ok() || *w == "auto"),
+        "expected xdist worker count in {pytest_calls:?}"
+    );
+    let seed_arg = format!("--randomly-seed={seed}");
+    assert_eq!(
+        pytest_argv.get(5..),
+        Some(["--dist=loadgroup", "-p", "randomly", seed_arg.as_str()].as_slice()),
+        "{pytest_calls:?}"
     );
 }
 

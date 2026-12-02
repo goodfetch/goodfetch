@@ -3,14 +3,29 @@
 
 mod model;
 
-use goodfetch_engine::admission::Waiting;
-use goodfetch_engine::run_state::{BatchRows, BatchWriter};
+use std::sync::Arc;
+
+use goodfetch_counted_work::{CountedWork, Row};
+use goodfetch_engine::admission::{Keys, Waiting};
+use goodfetch_engine::clock::Clock;
+use goodfetch_engine::entropy::Entropy;
+use goodfetch_engine::metrics::Metrics;
+use goodfetch_engine::run_state::{
+    BatchRows, BatchWriter, RunState as EngineRunState, RunStateOptions,
+};
+use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_fetch_tier::{HttpFrom, TierChoice};
 use goodfetch_protocol::foxhound::fetch::FetchTier;
+use goodfetch_test_support::TestEnv;
 use rusqlite::Connection;
 
-use super::{Learned, in_queue_order};
+use super::stored::{Stored, Within};
+use super::{Learned, RunState, in_queue_order};
+use crate::intake::Intake;
+use crate::invariants::fixture;
+use crate::staging::Staging;
 use crate::tier_choice::{self, AttemptPlan, Sampling, TierChoices, Weighed};
+use crate::work_items;
 
 const KEY: &str = "tiers.test";
 
@@ -44,7 +59,7 @@ fn sample(learned: &mut Learned, page: u32) {
     let AttemptPlan::Sample(sampled) = plan(learned, page) else {
         panic!("page {page} is no sample");
     };
-    learned.classify(&sampled, Weighed::Matched, NOW);
+    learned.classify(&sampled, Weighed::Matched, false, NOW);
 }
 
 /// What a crawl whose Label `static` matched its three samples learned.
@@ -155,5 +170,122 @@ fn the_items_known_pending_merge_in_the_order_the_run_file_reads() {
                 .map(String::from)
                 .to_vec(),
         )
+    );
+}
+
+/// Learned tier choices stay in memory across `RunState::spill()`: spilling
+/// drops only the pending work items from memory, while subsequent requests
+/// still serve the learned tier from memory without reading `tier_choices`
+/// from the run file (issue 2384; ADR 0142).
+///
+/// Covers: story:5-114
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tests use the deterministic Clock and Entropy (ADR 0059)"
+)]
+fn learned_tier_choices_stay_in_memory_across_spill() {
+    let env = TestEnv::new();
+    let work = CountedWork::default();
+    let (was_whole, is_whole_after_spill, served_after_spill, writer_reads_delta) =
+        goodfetch_test_support::runtime().block_on(async {
+            let owner = TaskOwner::root(BlockingPolicy::Inline);
+            let writer = EngineRunState::open(
+                env.folder().join("run.sqlite"),
+                &RunStateOptions {
+                    work: work.clone(),
+                    ..RunStateOptions::default()
+                },
+                vec![
+                    work_items::TABLES,
+                    crate::labels::TABLES,
+                    goodfetch_session_pool::TABLES,
+                    tier_choice::TABLES,
+                    goodfetch_frontier::VISITED_TABLES,
+                    goodfetch_frontier::SCOPE_TABLES,
+                    goodfetch_frontier::BOUNDS_TABLES,
+                    goodfetch_frontier::payload::TABLES,
+                    fixture::PAGE_DECLARED,
+                    goodfetch_frontier::sitemap::TABLES,
+                    goodfetch_frontier::syndication::TABLES,
+                    goodfetch_frontier::trap_links::TABLES,
+                    goodfetch_frontier::RULES_TABLES,
+                ],
+                1,
+                &owner,
+            )
+            .await
+            .unwrap();
+            let invariants = writer
+                .write(|connection| {
+                    fixture::within(connection, goodfetch_frontier::Scope::default())
+                })
+                .await
+                .unwrap();
+            let egress =
+                Arc::new(goodfetch_engine::egress::Policy::new(&["*"], &[] as &[&str]).unwrap());
+            let intake = Intake::default();
+            let metrics = Metrics::none();
+            let stored = Stored::new(
+                writer.clone(),
+                Within {
+                    egress,
+                    invariants,
+                    staging: Staging::default(),
+                    intake,
+                },
+                (
+                    Keys::new(|_| KEY.to_owned()),
+                    Clock::paused(env.start_time()),
+                ),
+                &metrics,
+            );
+            let (pool, opening) = stored
+                .open(Entropy::seeded(env.seed()), false)
+                .await
+                .unwrap();
+
+            // Learn `FetchTier::Http` in memory only (the run file's
+            // `tier_choices` table is empty).
+            let mut choices = TierChoices::default().sampled_as(SAMPLING);
+            for page in 1..=3 {
+                let url = format!("http://tiers.test/products/{page}");
+                let (AttemptPlan::Sample(sampled), _) =
+                    choices.serve_attempt("static", KEY, &url, HttpFrom::Browser, NOW)
+                else {
+                    panic!("expected sample for page {page}");
+                };
+                choices.classify(&sampled, Weighed::Matched, false, NOW);
+            }
+
+            let mut state = RunState::new(pool, choices, opening, stored);
+            let was_whole = state.kept.whole(|| 0).is_some();
+
+            state.spill();
+            let is_whole_after_spill = state.kept.whole(|| 0).is_some();
+
+            let reads_before = work.read(Row::WriterReads);
+            let served_after_spill = tier(&mut state.learned, 4);
+            let writer_reads_delta = work.read(Row::WriterReads) - reads_before;
+
+            drop(state);
+            drop(writer);
+            owner.wait().await;
+            (
+                was_whole,
+                is_whole_after_spill,
+                served_after_spill,
+                writer_reads_delta,
+            )
+        });
+
+    assert_eq!(
+        (
+            was_whole,
+            is_whole_after_spill,
+            served_after_spill,
+            writer_reads_delta
+        ),
+        (true, false, Some(FetchTier::Http), 0)
     );
 }

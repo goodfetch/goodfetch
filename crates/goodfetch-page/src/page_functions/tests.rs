@@ -1,12 +1,15 @@
 use goodfetch_protocol::connection::Form;
 use goodfetch_protocol::page::functions::{
-    LOCATOR_EVALUATE_ALL, LOCATOR_SCROLL_COLLECT, PAGE_EVALUATE,
+    LOCATOR_EVALUATE_ALL, LOCATOR_SCROLL_COLLECT, PAGE_EVALUATE, World,
 };
 use goodfetch_protocol::page::waits::{LOCATOR_WAIT_FOR_FUNCTION, PAGE_WAIT_FOR_FUNCTION};
 use rstest::rstest;
 use serde_json::json;
 
-use super::{Thrown, error_message, failed, init_script};
+use super::{
+    COLLECT, Matches, Prepared, TARGETS, Thrown, WALK, error_message, failed, init_script, prepare,
+    prepare_on_locator, prepare_scroll_collect, walker_installer,
+};
 
 /// A source that is one function, comments and a closing `;` around it
 /// allowed, is called with its argument: it takes one, which the script
@@ -132,4 +135,57 @@ fn a_reference_errors_fix_spells_the_call_of_its_operation(
         fix.contains("`x`") && fix.contains(&format!("`{call}`")),
         "{fix}"
     );
+}
+
+/// Isolated-world prepared page functions invoke the context's installed
+/// walker handle and carry none of `walk.js`, `targets.js`, `collect.js`, or
+/// `resolve.js`, while the one-time installer carries all four.
+#[test]
+fn isolated_prepared_calls_omit_walker_and_helpers_which_installer_bundles() {
+    let installer = walker_installer();
+    assert!(installer.contains(WALK));
+    assert!(installer.contains(TARGETS));
+    assert!(installer.contains(COLLECT));
+    assert!(installer.contains(crate::locator::RESOLVE_JS));
+
+    let eval = prepare("() => 1", None, World::Isolated);
+    let Prepared::Isolated(eval_body) = eval else {
+        panic!("expected isolated call");
+    };
+    assert!(!eval_body.contains(WALK));
+    assert!(eval_body.contains("this.walk("));
+    assert!(eval_body.contains(".bind(globalThis)"));
+
+    let locator = prepare_on_locator(
+        "(el) => el.textContent",
+        None,
+        (crate::locator::LocatorRef::plain(".item"), Matches::One),
+        World::Isolated,
+    )
+    .expect("plain locator validates");
+    let Prepared::Isolated(locator_body) = locator else {
+        panic!("expected isolated locator call");
+    };
+    assert!(!locator_body.contains(WALK));
+    assert!(!locator_body.contains(TARGETS));
+    assert!(!locator_body.contains(crate::locator::RESOLVE_JS));
+    assert!(locator_body.contains("this.targets("));
+    assert!(locator_body.contains("this.resolveLocator"));
+
+    let collect = prepare_scroll_collect(
+        "(row) => ({ key: row.id, value: null })",
+        None,
+        crate::locator::LocatorRef::plain("li"),
+        World::Isolated,
+    )
+    .expect("plain locator validates");
+    let Prepared::Isolated(collect_body) = collect else {
+        panic!("expected isolated scroll_collect call");
+    };
+    assert!(!collect_body.contains(WALK));
+    assert!(!collect_body.contains(TARGETS));
+    assert!(!collect_body.contains(COLLECT));
+    assert!(!collect_body.contains(crate::locator::RESOLVE_JS));
+    assert!(collect_body.contains("this.collect"));
+    assert!(collect_body.contains("this.resolveLocator"));
 }

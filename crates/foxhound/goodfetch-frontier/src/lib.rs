@@ -29,6 +29,8 @@ mod identity;
 mod invariants;
 pub mod lastmod_trust;
 mod learn;
+#[cfg(test)]
+mod metamorphic;
 pub mod payload;
 mod politeness;
 mod queues;
@@ -59,10 +61,8 @@ pub use behind::Lesson;
 pub use bounds::{Bounds, TABLES as BOUNDS_TABLES, completeness_reasons};
 pub use domain_key::{DomainKeys, host_of};
 pub use identity::{
-    Declared, Hop, PendingVisit, Reached, TABLES as VISITED_TABLES, admit_hop, admit_reached,
-    canonical_identity, declared_key_of, ensure_forget_indexes, forget_stale, fuzz_url_key,
-    hold_reached, read_lookup, redirect_hop, redirect_reached, rewrite, stamp_unseen_visited,
-    touch_visited, url_key, visit_pending,
+    Declared, Hop, PendingVisit, Reached, TABLES as VISITED_TABLES, VisitedStore,
+    canonical_identity, declared_key_of, fuzz_url_key, url_key,
 };
 pub use invariants::Invariants;
 pub use learn::{
@@ -71,8 +71,8 @@ pub use learn::{
 };
 pub use politeness::{
     CrawlDelays, Pace, crawl_delay_read, last_start, latency_measured, longest_wait, paces,
-    refuse_second_copies, settled_at_send, start_after, start_after_robots_txt, started_again,
-    started_at_send,
+    refuse_second_copies, settle_late_send, settled_at_send, start_after_robots_txt, start_paced,
+    started_again, started_at_send,
 };
 pub use queues::{DomainQueues, LANE_FIRST_VISIT, LANE_REVISIT, LANE_SOURCE};
 pub use robots_txt::{SharedRobotsTxt, TABLES as ROBOTS_TXT_TABLES};
@@ -140,7 +140,7 @@ pub fn contribution() -> Contribution {
 ///
 /// When the run file cannot be read.
 pub fn keep_memory(invariants: &Invariants, connection: &Connection) -> rusqlite::Result<()> {
-    admit::keep_memory(connection, invariants)?;
+    invariants.keep_memory(connection)?;
     invariants.unwritten().map_or(Ok(()), |unwritten| {
         trap_links::keep_marks(connection, unwritten)
     })
@@ -161,27 +161,9 @@ pub fn keep_memory(invariants: &Invariants, connection: &Connection) -> rusqlite
 /// methods that finds a rule's hosts' identities (#2169).
 #[must_use]
 pub fn admission_statements(invariants: &Invariants) -> Vec<&'static str> {
-    invariants
-        .scope()
-        .strategy()
-        .query()
-        .into_iter()
-        .chain([
-            rules::STREAK_ENDED,
-            rules::OFFSET_SEEN,
-            rules::PAGED_OFFSETS,
-        ])
-        .chain(trap_links::SEEN_AGAIN)
-        .chain(sitemap::READ)
-        .chain(syndication::READ)
-        .chain([
-            rules::HOLDING,
-            rules::HELD,
-            identity::VISITOR,
-            identity::LEARNED,
-            identity::FIRST_VISITED,
-            unwritten::EVERY_LEARNED,
-            unwritten::LEARNED_WITHIN,
-        ])
-        .collect()
+    let mut statements = invariants.admission_statements();
+    statements.extend(trap_links::SEEN_AGAIN);
+    statements.extend(sitemap::READ);
+    statements.extend(syndication::READ);
+    statements
 }

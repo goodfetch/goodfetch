@@ -23,7 +23,7 @@ use serde_json::{Map, Value, json};
 
 use crate::crawl_plants::{Counted, politeness_plant, run_state_plant};
 use crate::crawl_scenario::{
-    Frontier, Handler, Options, PAGES, Plant, body_bytes, crawl, crawl_with, entries,
+    Frontier, Handler, Options, PAGES, Plant, Recording, body_bytes, crawl, crawl_with, entries,
     page_analysis_plant, run_trace_plant,
 };
 
@@ -1119,5 +1119,338 @@ fn a_planted_unit_per_page_moves_its_politeness_row_by_a_page_each(
         "{name}: {} planted, {} not",
         planted.read(row),
         default.read(row)
+    );
+}
+
+/// B1's `recording_replay` cell (ADR 0105, ADR 0140 `F1.file_opens`, #1024):
+/// replays the scenario site from a WARC 1.1 recording opened and indexed once
+/// at Run start, extracting every page with zero live site requests, zero file
+/// opens per page, zero Politeness permits/opens/transactions and no
+/// `politeness.sqlite` created, while still seeing a planted `F1.file_opens`
+/// unit per page.
+///
+/// Covers: story:6-249
+#[test]
+fn the_recording_replay_cell_answers_every_page_with_zero_file_opens_and_zero_politeness() {
+    let env = TestEnv::new();
+    let metrics = Metrics::none();
+    let work = metrics.counted_work().clone();
+    let started_reads = Arc::new(std::sync::OnceLock::new());
+    let first_page: Plant = {
+        let (work, started_reads) = (work.clone(), Arc::clone(&started_reads));
+        Arc::new(move |_: &str| {
+            started_reads.get_or_init(|| {
+                (
+                    work.read(Row::PageFileOpens),
+                    work.read(Row::PageReadabilityRuns),
+                    work.read(Row::PageSelectorCompilations),
+                )
+            });
+        })
+    };
+    let crawled = crawl_with(
+        env.home(),
+        env.start_time(),
+        env.seed(),
+        Options {
+            metrics,
+            plant: Some(first_page),
+            robots_txt: true,
+            recording: Recording::Replay,
+            ..Options::default()
+        },
+    );
+    let pages = u64::try_from(PAGES.len() + 1).unwrap();
+    assert_eq!(crawled.records.len(), PAGES.len() + 1);
+    assert_eq!(crawled.body_bytes, 0);
+    assert_eq!(crawled.requests, 0);
+    assert_eq!(crawled.attempts, pages);
+    assert_eq!(work.read(Row::PageFileOpens), 0);
+    let (start_opens, start_readability, start_compilations) = *started_reads
+        .get()
+        .expect("recording_replay must invoke the first-page hook");
+    assert_eq!(start_opens, 0);
+    assert_eq!(start_readability, 0);
+    assert_eq!(start_compilations, work.read(Row::PageSelectorCompilations));
+    assert_eq!(work.read(Row::PolitenessTransactions), 0);
+    assert_eq!(work.read(Row::PolitenessOpens), 0);
+    assert_eq!(work.read(Row::PolitenessDelegations), 0);
+    assert_eq!(work.read(Row::PolitenessRunTransactions), 0);
+    assert_eq!(work.read(Row::PolitenessOriginTransactions), 0);
+    assert_eq!(work.read(Row::RobotsReads), 0);
+    assert!(
+        !env.home().join("politeness.sqlite").exists(),
+        "replaying a recording must not create politeness.sqlite"
+    );
+
+    let planted_env = TestEnv::new();
+    let planted_metrics = Metrics::none();
+    let planted_work = planted_metrics.counted_work().clone();
+    let plant = page_analysis_plant(Row::PageFileOpens, &planted_work);
+    let planted = crawl_with(
+        planted_env.home(),
+        planted_env.start_time(),
+        planted_env.seed(),
+        Options {
+            metrics: planted_metrics,
+            plant,
+            robots_txt: true,
+            recording: Recording::Replay,
+            ..Options::default()
+        },
+    );
+    assert_eq!(planted.records.len(), PAGES.len() + 1);
+    assert_eq!(planted_work.read(Row::PageFileOpens), pages);
+}
+
+/// B1's `auto_tier` cell (issue 2513): leaves `fetch.tier` unset (`auto`),
+/// drives the browser side from an in-memory stand-in (no browser process, no
+/// socket), records engine-chosen tiers (`sample` and `compared`, zero
+/// `forced`), stays within `F2.transactions`'s limit, and sees a planted extra
+/// transaction per page.
+#[test]
+fn the_auto_tier_cell_chooses_tiers_in_memory_and_sees_a_planted_transaction() {
+    let run_crawl = |auto_tier: bool, planted: Option<&str>| {
+        let env = TestEnv::new();
+        let metrics = Metrics::none();
+        let work = metrics.counted_work().clone();
+        let vfs = CountingVfs::register();
+        let plant = planted.map(|row| {
+            run_state_plant(
+                row,
+                &Counted {
+                    work: &work,
+                    vfs: vfs.name(),
+                },
+            )
+        });
+        let crawled = crawl_with(
+            env.home(),
+            env.start_time(),
+            env.seed(),
+            Options {
+                metrics,
+                plant,
+                run_state_vfs: Some(vfs.name().to_owned()),
+                robots_txt: true,
+                tier_mode: if auto_tier {
+                    crate::crawl_scenario::TierMode::Auto
+                } else {
+                    crate::crawl_scenario::TierMode::ForcedHttp
+                },
+                ..Options::default()
+            },
+        );
+        let chosen = crate::crawl_scenario::tier_choices_chosen(env.home());
+        (crawled, work.read(Row::RunTransactions), chosen)
+    };
+
+    let (forced_crawled, _, (forced_sampled, forced_compared, forced_count)) =
+        run_crawl(false, None);
+    assert_eq!(forced_crawled.records.len(), PAGES.len() + 1);
+    assert_eq!(
+        (forced_sampled, forced_compared),
+        (0, 0),
+        "forced http must not record engine-chosen tiers"
+    );
+    assert!(
+        forced_count > 0,
+        "forced http must record forced tier entries"
+    );
+
+    let (crawled, transactions, (sampled, compared, forced)) = run_crawl(true, None);
+    let pages = u64::try_from(PAGES.len() + 1).unwrap();
+    assert_eq!(crawled.records.len(), PAGES.len() + 1);
+    assert_eq!(crawled.body_bytes, body_bytes());
+    assert_eq!(
+        crawled.attempts, pages,
+        "expected every page served over http (samples + learned http): attempts={}, sampled={sampled}, compared={compared}, forced={forced}, transactions={transactions}",
+        crawled.attempts
+    );
+    assert!(
+        sampled > 0 && compared > 0 && forced == 0,
+        "expected engine-chosen tiers under auto: sampled={sampled}, compared={compared}, forced={forced}"
+    );
+    assert!(
+        transactions * 1_000 <= crawled.attempts * 1_616,
+        "F2.transactions on auto_tier ({transactions} / {}) exceeded Today limit 1.616",
+        crawled.attempts,
+    );
+
+    let (_, planted_transactions, _) = run_crawl(true, Some("F2.transactions"));
+    assert!(
+        planted_transactions >= transactions + pages,
+        "planted F2.transactions ({planted_transactions}) did not exceed unplanted ({transactions}) by at least {pages}"
+    );
+}
+
+/// B1's `light_browser` cell (issues 936 and 1653): serves each page from its
+/// document on `fetch.tier: light_browser` (`fetch.light_browser: true`)
+/// through the handler that runs served waits and reads its heading from the
+/// page's one analysis, holding `F1.parses` to 1 per page and
+/// `F1.selector_compilations` to 1 across the crawl (0.077 per page).
+#[test]
+fn the_light_browser_cell_keeps_parses_and_selector_compilations_from_its_document() {
+    let run_crawl = |plant_row: Option<Row>| {
+        let env = TestEnv::new();
+        let metrics = Metrics::none();
+        let work = metrics.counted_work().clone();
+        let started = Arc::new(std::sync::OnceLock::new());
+        let inner = plant_row.and_then(|row| page_analysis_plant(row, &work));
+        let plant: Plant = {
+            let (work, started) = (work.clone(), Arc::clone(&started));
+            Arc::new(move |head: &str| {
+                started.get_or_init(|| work.read(Row::PageSelectorCompilations));
+                if let Some(inner) = &inner {
+                    inner(head);
+                }
+            })
+        };
+        let mut settings = Map::new();
+        settings.insert(
+            "fetch".to_owned(),
+            json!({ "tier": "light_browser", "light_browser": true }),
+        );
+        let crawled = crawl_with(
+            env.home(),
+            env.start_time(),
+            env.seed(),
+            Options {
+                metrics,
+                settings,
+                plant: Some(plant),
+                fields: Map::new(),
+                handler: Some(Handler::Waits),
+                robots_txt: true,
+                ..Options::default()
+            },
+        );
+        let compilations_from_first_page =
+            work.read(Row::PageSelectorCompilations) - started.get().copied().unwrap_or(0);
+        (
+            crawled,
+            work.read(Row::PageParses),
+            compilations_from_first_page,
+        )
+    };
+
+    let (crawled, parses, compilations) = run_crawl(None);
+    let pages = u64::try_from(PAGES.len() + 1).unwrap();
+    assert_eq!(crawled.attempts, pages);
+    assert_eq!(crawled.body_bytes, body_bytes());
+    assert_eq!(
+        parses, pages,
+        "F1.parses on light_browser must stay at 1 per page"
+    );
+    assert_eq!(
+        compilations, 1,
+        "F1.selector_compilations on light_browser ({compilations} / {pages}) must compile once for the crawl (0.077)"
+    );
+
+    let (_, _, planted_compilations) = run_crawl(Some(Row::PageSelectorCompilations));
+    assert_eq!(planted_compilations - compilations, pages);
+}
+
+/// B1's `key_value_writes` cell (issue 2386, moved from 791): each handled
+/// attempt stages a `key_value_store.set`, reads back its own staged key, and
+/// reads an untouched key through the run file's read-only connections. Staged
+/// writes commit inside the attempt's outcome — never in a transaction of their
+/// own — holding `F2.transactions` (within Today 1.616) and `F2.batches` to
+/// the no-KV handler baseline at `batch`, `F2.transactions` to the no-KV
+/// baseline at `full`, `F2.page_waits` to 0, and `F2.writer_reads` to 0, while
+/// planted units still move each counter.
+#[test]
+fn the_key_value_writes_cell_commits_staged_writes_with_no_extra_transaction_or_writer_read() {
+    let run_crawl = |handler: Handler, durability: Option<&str>, planted: Option<&str>| {
+        let env = TestEnv::new();
+        let metrics = Metrics::none();
+        let work = metrics.counted_work().clone();
+        let vfs = CountingVfs::register();
+        let plant = planted.map(|row| {
+            run_state_plant(
+                row,
+                &Counted {
+                    work: &work,
+                    vfs: vfs.name(),
+                },
+            )
+        });
+        let mut settings = Map::new();
+        if let Some(level) = durability {
+            settings.insert("run_state".to_owned(), json!({ "durability": level }));
+        }
+        let crawled = crawl_with(
+            env.home(),
+            env.start_time(),
+            env.seed(),
+            Options {
+                metrics,
+                settings,
+                plant,
+                fields: Map::new(),
+                handler: Some(handler),
+                run_state_vfs: Some(vfs.name().to_owned()),
+                robots_txt: true,
+                ..Options::default()
+            },
+        );
+        let committed = crate::crawl_scenario::committed_key_values(env.home());
+        (
+            crawled,
+            committed,
+            work.read(Row::RunTransactions),
+            work.read(Row::WriterReads),
+            work.read(Row::RunBatches),
+            work.read(Row::RunPageWaits),
+        )
+    };
+
+    let pages = u64::try_from(PAGES.len() + 1).unwrap();
+    let (_, _, base_batch_tx, _, base_batch_early, _) = run_crawl(Handler::Waits, None, None);
+    let (crawled, committed, batch_tx, batch_writer_reads, batch_early, batch_waits) =
+        run_crawl(Handler::KeyValueWrites, None, None);
+    assert_eq!(crawled.handled, pages);
+    assert_eq!(crawled.body_bytes, body_bytes());
+    assert_eq!(
+        committed,
+        usize::try_from(pages).unwrap(),
+        "every page's staged Key-value write must commit into the run file"
+    );
+    assert_eq!(
+        batch_tx, base_batch_tx,
+        "in-attempt Key-value writes must ride the Run-state batch without adding a transaction"
+    );
+    assert!(
+        batch_tx * 1_000 <= pages * 1_616,
+        "F2.transactions on key_value_writes ({batch_tx} / {pages}) exceeded Today limit 1.616"
+    );
+    assert_eq!(batch_writer_reads, 0, "F2.writer_reads must stay 0");
+    assert_eq!(
+        batch_early, base_batch_early,
+        "in-attempt Key-value writes must not seal extra early batches"
+    );
+    assert_eq!(batch_waits, 0, "F2.page_waits must stay 0");
+
+    let (_, _, base_full_tx, _, _, _) = run_crawl(Handler::Waits, Some("full"), None);
+    let (_, full_committed, full_tx, full_writer_reads, _, _) =
+        run_crawl(Handler::KeyValueWrites, Some("full"), None);
+    assert_eq!(full_committed, usize::try_from(pages).unwrap());
+    assert_eq!(
+        full_tx, base_full_tx,
+        "in-attempt Key-value writes at full must commit in their attempt's outcome transaction"
+    );
+    assert_eq!(full_writer_reads, 0, "F2.writer_reads at full must stay 0");
+
+    let (_, _, planted_tx, _, _, _) =
+        run_crawl(Handler::KeyValueWrites, None, Some("F2.transactions"));
+    assert!(
+        planted_tx >= batch_tx + pages,
+        "planted F2.transactions ({planted_tx}) did not exceed unplanted ({batch_tx}) by at least {pages}"
+    );
+    let (_, _, _, planted_writer_reads, _, _) =
+        run_crawl(Handler::KeyValueWrites, None, Some("F2.writer_reads"));
+    assert!(
+        planted_writer_reads >= batch_writer_reads + pages,
+        "planted F2.writer_reads ({planted_writer_reads}) did not exceed unplanted ({batch_writer_reads}) by at least {pages}"
     );
 }

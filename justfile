@@ -41,8 +41,6 @@ export RUSTC_WRAPPER := if GOODFETCH_SCCACHE != "" { justfile_directory() / "ci/
 
 # In CI, test builds use the `ci-test` Cargo profile (ADR 0061).
 test_profile := if env("CI", "") != "" { "ci-test" } else { "test" }
-# Where `just compare` builds Spider (see that recipe).
-compare_spider_builds := env("GOODFETCH_COMPARE_SPIDER_BUILDS", "target/compare-spider")
 
 # The exercise audit's verdict in the Pre-merge and Release suites (ADR 0072):
 # `gate`, so a declaring test that never reached its Feature fails them;
@@ -93,6 +91,7 @@ lint-documents:
     step --after xtask xtask-register 'cargo run --quiet --bin xtask -- register check'
     step --after xtask xtask-features 'cargo run --quiet --bin xtask -- features check'
     step --after xtask xtask-wording 'cargo run --quiet --bin xtask -- wording'
+    step --after xtask xtask-nextest-parity 'cargo run --quiet --bin xtask -- nextest-parity'
     step --after xtask xtask-journeys 'cargo run --quiet --bin xtask -- journeys check'
     step --after xtask xtask-docs-samples '{{ just_executable() }} docs-samples'
     step repository-files 'ci/repository-files.sh'
@@ -102,8 +101,19 @@ lint-documents:
 # cross-Product names check) and compares the manifest against `language-check`
 # (issue 150).
 docs-samples:
+    #!/usr/bin/env bash
+    set -euo pipefail
     cargo run --quiet --bin xtask -- docs-samples extract
-    cargo run --quiet --bin xtask -- docs-samples check
+    check_args=()
+    if [[ -f "target/docs-site/language-check.json" ]]; then
+      check_args+=(--language-check target/docs-site/language-check.json)
+    fi
+    for count_file in target/docs-samples/counts/*.json; do
+      if [[ -f "$count_file" ]]; then
+        check_args+=(--runner-counts "$count_file")
+      fi
+    done
+    cargo run --quiet --bin xtask -- docs-samples check ${check_args[@]+"${check_args[@]}"}
 
 # The checks of `just lint` that a combination of changes can fail though
 # each change passed them alone: the lockfiles and the workspace-hack match
@@ -183,28 +193,15 @@ lint:
     step zizmor 'ci/tool.sh zizmor zizmor --config zizmor.yml --persona=regular .github/workflows .github/actions'
     step actionlint 'ci/tool.sh actionlint actionlint'
     step gitleaks 'ci/tool.sh gitleaks ci/canary-rule.sh'
-    step shellcheck 'ci/tool.sh shellcheck shellcheck ci/*.sh ci/compiler-cache/sccache ci/deny/*.sh ci/egress/*.sh ci/host/*.sh ci/hosted/*.sh ci/musl/*.sh ci/musl/cargo ci/musl/link-cc ci/musl/stable-metadata/sccache ci/release/*.sh ci/release/deploy-smoke/*.sh ci/results/*.sh ci/runner/*.sh ci/source-build/*.sh ci/test-health/*.sh ci/vm/*.sh ci/visual/*.sh ci/proofs/run.sh ci/proofs/live.sh install/*.sh kennel/scripts/*.sh proving-ground/deploy/*.sh scripts/seccomp-profile.sh .githooks/pre-commit .githooks/pre-push'
+    step shellcheck 'ci/tool.sh shellcheck shellcheck ci/*.sh ci/compiler-cache/sccache ci/deny/*.sh ci/egress/*.sh ci/host/*.sh ci/hosted/*.sh ci/musl/*.sh ci/musl/cargo ci/musl/link-cc ci/musl/stable-metadata/sccache ci/release/*.sh ci/release/deploy-smoke/*.sh ci/results/*.sh ci/runner/*.sh ci/source-build/*.sh ci/test-health/*.sh ci/vm/*.sh ci/visual/*.sh ci/windows/*.sh ci/proofs/run.sh ci/proofs/live.sh install/*.sh kennel/scripts/*.sh proving-ground/deploy/*.sh scripts/seccomp-profile.sh .githooks/pre-commit .githooks/pre-push'
     step cargo-deny 'ci/tool.sh cargo-deny cargo deny check -A unused-wrapper -A license-not-encountered bans licenses sources'
     step cargo-deny-products 'ci/tool.sh cargo-deny ci/deny/products.sh'
     # The Collie client crate, which takes no OpenTelemetry crate: the
     # SDK's `opentelemetry` feature reads the Trace context (ADR 0132).
     step cargo-deny-client 'ci/tool.sh cargo-deny cargo deny --manifest-path crates/goodfetch-collie-client/Cargo.toml --config ci/deny/collie-client.toml --all-features --exclude-dev check -A unused-wrapper bans'
-    # Spider's side of `just compare`, no workspace member, which no
-    # gate builds: its lock's licenses, its `chrome` feature's included,
-    # read without a build (ADR 0134).
-    step cargo-deny-spider 'ci/tool.sh cargo-deny cargo deny --all-features --manifest-path xtask/compare-spider/Cargo.toml --config deny.toml check -A license-not-encountered licenses'
-    # crawlee-rs's side, no workspace member either, read the same way.
-    step cargo-deny-crawlee-rs 'ci/tool.sh cargo-deny cargo deny --manifest-path xtask/compare-crawlee-rs/Cargo.toml --config deny.toml check -A license-not-encountered licenses'
-    # pagesift's side, the same.
-    step cargo-deny-pagesift 'ci/tool.sh cargo-deny cargo deny --manifest-path xtask/compare-pagesift/Cargo.toml --config deny.toml check -A license-not-encountered licenses'
-    # OpenSpider's side, the same.
-    step cargo-deny-openspider 'ci/tool.sh cargo-deny cargo deny --manifest-path xtask/compare-openspider/Cargo.toml --config deny.toml check -A license-not-encountered licenses'
-    # fastCRW's driver side, the same; fastCRW's server (AGPL-3.0) is in no
-    # lock of this repository: `just compare` installs it from its own.
-    step cargo-deny-fastcrw 'ci/tool.sh cargo-deny cargo deny --manifest-path xtask/compare-fastcrw/Cargo.toml --config deny.toml check -A license-not-encountered licenses'
-    # crawlberg's side, the same, its `browser` feature included.
-    step cargo-deny-crawlberg 'ci/tool.sh cargo-deny cargo deny --manifest-path xtask/compare-crawlberg/Cargo.toml --config deny.toml check -A license-not-encountered licenses'
-    step cargo-deny-chromiumoxide 'ci/tool.sh cargo-deny cargo deny --manifest-path xtask/compare-chromiumoxide/Cargo.toml --config deny.toml check -A license-not-encountered licenses'
+    # External Rust competitor adapters discovered declaratively from
+    # `goodfetch-bench/competitors/*/competitor.toml` (spec #4144).
+    step cargo-deny-competitors 'bash -euo pipefail -c "for d in goodfetch-bench/competitors/*; do [[ -f \"\$d/competitor.toml\" && -f \"\$d/Cargo.toml\" ]] || continue; ci/tool.sh cargo-deny cargo deny --all-features --manifest-path \"\$d/Cargo.toml\" --config deny.toml check -A license-not-encountered licenses; done"'
     # The Kennel's workspace (ADR 0141), read without a build: its lock's
     # licenses against the root allowlist, and its bans and sources with its
     # own deny.toml.
@@ -222,15 +219,10 @@ lint:
     step --after cargo-lock clippy 'cargo clippy --workspace --all-targets --all-features -- -D warnings'
     # The first-party crates the workspace excludes, the forks under vendor/ aside.
     step --after cargo-lock --after kennel-lock clippy-excluded 'ci/clippy-excluded.sh'
-    # Crawlee's, Scrapy's and the Collie scenario's arms' sides, no
-    # workspace member either: their locks' licenses against the same
-    # allowlist, read from what their frozen installs leave beside them, with
-    # each side's own exceptions (ADR 0138).
-    step compare-crawlee-install 'pnpm install --frozen-lockfile --reporter=silent --dir xtask/compare-crawlee'
-    step compare-scrapy-install 'uv sync --frozen --quiet --directory xtask/compare-scrapy'
-    step compare-collie-arms-install 'pnpm install --frozen-lockfile --reporter=silent --dir xtask/compare-collie-arms'
-    step --after compare-collie-arms-install compare-collie-arms-typecheck 'pnpm --dir xtask/compare-collie-arms run --silent typecheck'
-    step --after xtask --after compare-crawlee-install --after compare-scrapy-install --after compare-collie-arms-install xtask-notices 'cargo run --quiet --bin xtask -- notices --side xtask/compare-crawlee --side xtask/compare-scrapy --side xtask/compare-collie-arms'
+    # External competitor lockfiles discovered declaratively from
+    # `goodfetch-bench/competitors/*/competitor.toml` (spec #4144).
+    step competitors-install 'bash -euo pipefail -c "for d in goodfetch-bench/competitors/*; do [[ -f \"\$d/competitor.toml\" ]] || continue; if [[ -f \"\$d/pnpm-lock.yaml\" ]]; then pnpm install --frozen-lockfile --reporter=silent --dir \"\$d\"; fi; if [[ -f \"\$d/uv.lock\" ]]; then uv sync --frozen --quiet --directory \"\$d\"; fi; done"'
+    step --after xtask --after competitors-install xtask-notices 'cargo run --quiet --bin xtask -- notices --competitors-dir goodfetch-bench/competitors'
     # The Kennel's manifest's lints, `rust-version` and shared dependency
     # versions against the root's (ADR 0141).
     step --after xtask xtask-kennel-manifest 'cargo run --quiet --bin xtask -- kennel-manifest'
@@ -248,10 +240,13 @@ lint:
     step --after xtask xtask-mocking-lockfile 'cargo run --quiet --bin xtask -- mocking-lockfile'
     step --after xtask xtask-telemetry 'cargo run --quiet --bin xtask -- telemetry'
     step --after xtask xtask-no-retry 'cargo run --quiet --bin xtask -- no-retry'
+    step --after xtask xtask-test-seams 'cargo run --quiet --bin xtask -- test-seams'
+    step --after xtask xtask-test-tiers 'cargo run --quiet --bin xtask -- test-tiers'
     step --after xtask xtask-received-requests 'cargo run --quiet --bin xtask -- received-requests'
     step --after xtask xtask-recordings 'cargo run --quiet --bin xtask -- recordings check'
     step --after xtask xtask-mask-writers 'cargo run --quiet --bin xtask -- mask-writers'
     step --after xtask xtask-interrupted-locks 'cargo run --quiet --bin xtask -- interrupted-locks'
+    step --after xtask xtask-expect-invariant 'cargo run --quiet --bin xtask -- expect-invariant'
     step --after xtask xtask-quarantine 'GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token 2>/dev/null || true)}" cargo run --quiet --bin xtask -- quarantine check --cargo-profile {{ test_profile }}'
     # The Goodfetch Chromium's patches each have a tested row of the surface
     # table, and the driver's CDP use is in the build's protocol JSON
@@ -352,9 +347,25 @@ features-audit scope="ran" verdict=exercise_audit:
     fi
     exit "$status"
 
+# Multi-axis test slicing across cargo nextest, Vitest, pytest, and Playwright
+# by `--product`, `--surface`, `--cost`, `--module`/`--area`, `--milestone`, or
+# `--test` (spec #4187, #4208). Pass `--dry-run` to print resolved runner
+# commands without running them. Direct runner invocations stay unchanged.
+[positional-arguments]
+test-slice *arguments:
+    cargo run --quiet --bin xtask -- test-slice "$@"
+
+# Conformance test slice with the same aligned `--product`, `--surface`,
+# `--cost`, `--module`/`--area`, `--milestone`, `--test`, and `--dry-run` flags
+# as `just test-slice` and `just journeys` (spec #4187, #4208).
+[positional-arguments]
+conformance *arguments:
+    cargo run --quiet --bin xtask -- test-slice --conformance "$@"
+
 # Runs chosen Journey variants through `just test pre-merge` (ADRs 0063 and
-# 0066): `--id J-001`, `--surface cli`, `--milestone M1`, `--area 3` and
-# `--product collie`, each repeatable; values of one flag add variants,
+# 0066): `--id J-001`, `--surface cli`, `--milestone M1`, `--area 3`,
+# `--product collie`, `--test J-001@cli`, and `--smoke` (the 8 Smoke journeys),
+# each repeatable where applicable; values of one flag add variants,
 # different flags intersect. `--exclude J-001@cli`, repeatable, removes one.
 # `--engine <path>` runs them against that executable, for both Products.
 # `--tag <tag>` (with `--engine`) runs the tag's own Journey tests and helpers,
@@ -661,19 +672,15 @@ mutants-sdks sdk="all":
 # Makes every download the pull-request tier needs, before the egress deny.
 fetch:
     cargo fetch --locked
-    cargo fetch --locked --manifest-path xtask/compare-spider/Cargo.toml
-    cargo fetch --locked --manifest-path xtask/compare-crawlee-rs/Cargo.toml
-    cargo fetch --locked --manifest-path xtask/compare-pagesift/Cargo.toml
-    cargo fetch --locked --manifest-path xtask/compare-openspider/Cargo.toml
-    cargo fetch --locked --manifest-path xtask/compare-fastcrw/Cargo.toml
-    cargo fetch --locked --manifest-path xtask/compare-crawlberg/Cargo.toml
-    cargo fetch --locked --manifest-path xtask/compare-chromiumoxide/Cargo.toml
+    for d in goodfetch-bench/competitors/*; do \
+      [[ -f "$d/competitor.toml" ]] || continue; \
+      if [[ -f "$d/Cargo.toml" ]]; then cargo fetch --locked --manifest-path "$d/Cargo.toml"; fi; \
+      if [[ -f "$d/pnpm-lock.yaml" ]]; then pnpm install --frozen-lockfile --dir "$d"; fi; \
+      if [[ -f "$d/uv.lock" ]]; then uv sync --frozen --directory "$d"; fi; \
+    done
     # The Rust advisories' proof (ci/proofs/run.sh) runs cargo-deny offline
     # over this fixture, which locks a crate no workspace takes.
     cargo fetch --locked --manifest-path ci/proofs/advisories/Cargo.toml
-    pnpm install --frozen-lockfile --dir xtask/compare-crawlee
-    pnpm install --frozen-lockfile --dir xtask/compare-collie-arms
-    uv sync --frozen --directory xtask/compare-scrapy
     cd kennel && cargo fetch --locked
     ci/fuzz-check.sh fetch
     pnpm install --frozen-lockfile
@@ -705,7 +712,9 @@ build profile="dev":
     pnpm -r --if-present run build
     uv build --all-packages --out-dir target/python-dist
 
-# Runs one suite's tests without lints: `quick`, `pre-merge` or `release`.
+# Runs one suite's tests without lints: `quick`, `pre-merge`, `t2` or `release`
+# (`t2` runs nextest's `t2` profile under the `pre-merge` canonical suite,
+# ADR 0061 and TESTING.md).
 # Packages, when given, narrow the tests: a crate's name the Rust tests
 # (`-p <crate>`), a pnpm package's folder Vitest's and Playwright's, a uv
 # package's folder pytest's; a runner given none of its packages is skipped.
@@ -721,9 +730,13 @@ test suite *packages:
     # `--shuffled-all` (the incremental gate, ADR 0135): Vitest, Playwright
     # and pytest run every test, as over the whole workspace, so their order
     # is the full run's; the crates given narrow nextest alone.
+    # `--non-rust-only` (spec #4186, #4202): runs only Vitest, Playwright and
+    # pytest once after chunked Rust crate batches finish.
     shuffled_all=false
+    non_rust_only=false
     for package in {{ packages }}; do
       if [[ "$package" == --shuffled-all ]]; then shuffled_all=true
+      elif [[ "$package" == --non-rust-only ]]; then non_rust_only=true
       elif [[ -f "$package/package.json" ]]; then vitest+=("$package/")
       elif [[ -f "$package/pyproject.toml" ]]; then pytest+=("$package")
       # A test file that no package owns, as the incremental gate passes
@@ -747,11 +760,17 @@ test suite *packages:
       vitest=() pytest=() vitest_files=() playwright_files=()
       typescript=true python=true vitest_given=true playwright_given=true
     fi
+    if $non_rust_only; then
+      rust=false
+    fi
     # Vitest takes the package folders and its own files; Playwright the
     # folders and its own files.
     vitest_folders=(${vitest[@]+"${vitest[@]}"})
     vitest+=(${vitest_files[@]+"${vitest_files[@]}"})
-    # Every runner's tests read the suite from GOODFETCH_TEST_SUITE, and find
+    # Every runner's tests read the canonical suite (`quick`, `pre-merge`, or
+    # `release`) from GOODFETCH_TEST_SUITE — operational tier `t2` maps to the
+    # `pre-merge` canonical suite (ADR 0061 and TESTING.md) while selecting
+    # nextest's `t2` profile below — and find
     # the commit's executables through the test tool manifest (ADRs 0062 and
     # 0094): those the workspace has, built here with the tests' profile. The
     # Quick suite builds none and leaves GOODFETCH_TEST_TOOLS unset, a stale
@@ -764,7 +783,14 @@ test suite *packages:
     # for one fails at once, naming `just test` (`tools()`).
     # Each Rust Journey variant writes its result document, `<id>@<surface>.json`,
     # into target/result-documents/ (ADR 0063).
-    export GOODFETCH_TEST_SUITE="{{ suite }}"
+    case "{{ suite }}" in
+      quick | pre-merge | release) export GOODFETCH_TEST_SUITE="{{ suite }}" ;;
+      t2) export GOODFETCH_TEST_SUITE=pre-merge ;;
+      *)
+        echo "error: the suite is quick, pre-merge, t2 or release, not {{ suite }}" >&2
+        exit 2
+        ;;
+    esac
     if [[ "{{ suite }}" == quick ]]; then
       unset GOODFETCH_TEST_TOOLS
     else
@@ -874,6 +900,26 @@ test suite *packages:
     done
     skips=$(ci/nextest-skips.sh "$exclusions")
     while IFS= read -r argument; do [[ -z "$argument" ]] || skip_nextest+=("$argument"); done <<< "$skips"
+    # Bound pytest-xdist workers to the host/gate budget (`ci/gate-host.sh`
+    # exports `NEXTEST_TEST_THREADS`; `GOODFETCH_PYTEST_WORKERS` overrides or
+    # disables xdist with `0`). Capped at 8 so parallel engine/browser
+    # subprocesses stay within the gate's memory and CPU slice.
+    pytest_workers=()
+    if [[ -n "${GOODFETCH_PYTEST_WORKERS:-}" ]]; then
+      pytest_workers=(-n "$GOODFETCH_PYTEST_WORKERS" --dist=loadgroup)
+    else
+      pw="${NEXTEST_TEST_THREADS:-}"
+      if [[ "$pw" =~ ^[0-9]+$ ]]; then
+        pw=$((10#$pw))
+      else
+        pw=0
+      fi
+      if (( pw < 1 )); then
+        if [[ -n "${CI:-}" ]]; then pw=8; else pw=4; fi
+      fi
+      (( pw > 8 )) && pw=8
+      pytest_workers=(-n "$pw" --dist=loadgroup)
+    fi
     # A selection may hold no test of a suite yet (NEXTEST_NO_TESTS=pass);
     # every test it holds still runs.
     case "{{ suite }}" in
@@ -903,21 +949,27 @@ test suite *packages:
         fi
         # pytest exits 5 when it collects no test, as before any Python test exists.
         if $python; then
-          uv run pytest --timeout=60 "${pytest_order[@]}" --ignore-glob='*/tests/integration/*' --ignore-glob='*/tests/journeys/*' ${pytest[@]+"${pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} || [[ $? -eq 5 ]]
+          uv run pytest "${pytest_workers[@]}" --timeout=15 "${pytest_order[@]}" --ignore-glob='*/tests/integration/*' --ignore-glob='*/tests/journeys/*' ${pytest[@]+"${pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} || [[ $? -eq 5 ]]
         fi
         ;;
-      pre-merge|release)
+      pre-merge|t2|release)
         # Each test nextest runs leaves its exercise record here, which
         # `just features-audit` reads (ADR 0072) with the run's JUnit file;
         # a run starts with neither.
         {{ just_executable() }} _clear-exercise-records
         export GOODFETCH_TEST_RECORDS="$PWD/target/test-records"
+        nextest_profile=ci
+        [[ "{{ suite }}" != t2 ]] || nextest_profile=t2
         # A quarantined test that owns an insta snapshot does not run, so its
         # snapshot looks unreferenced: while nextest skips any quarantined
         # test, unreferenced snapshots warn instead of failing (TESTING.md,
-        # Snapshots).
+        # Snapshots). Under `t2` (partial `[profile.t2]` excluding non-hermetic
+        # `tests/it/` modules that own committed snapshots), unreferenced
+        # snapshots are ignored and judged only in full `pre-merge`/`release`.
         unreferenced=reject
-        if [[ ${#skip_nextest[@]} -gt 0 ]]; then
+        if [[ "{{ suite }}" == t2 ]]; then
+          unreferenced=ignore
+        elif [[ ${#skip_nextest[@]} -gt 0 ]]; then
           unreferenced=warn
           echo "insta: unreferenced snapshots warn while the quarantine list skips a nextest test"
         fi
@@ -939,15 +991,17 @@ test suite *packages:
           [[ $first_failure -ne 0 ]] || first_failure=$2
         }
         nextest=0
+        used_insta=false
         if $rust && [[ ${#select_nextest[@]} -gt 0 ]]; then
           # `cargo insta test` hands nextest no filterset, so a selection runs
           # nextest itself: the selected tests' snapshots are still checked,
           # never written, and unreferenced ones are judged when all run.
-          NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo nextest run "${packages[@]}" --profile ci \
+          NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo nextest run "${packages[@]}" --profile "$nextest_profile" \
             --cargo-profile {{ test_profile }} "${select_nextest[@]}" ${skip_nextest[@]+"${skip_nextest[@]}"} || nextest=$?
         elif $rust; then
+          used_insta=true
           NEXTEST_NO_TESTS=pass INSTA_UPDATE=no cargo insta test "${packages[@]}" --check --unreferenced "$unreferenced" \
-            --test-runner nextest --nextest-profile ci --profile {{ test_profile }} \
+            --test-runner nextest --nextest-profile "$nextest_profile" --profile {{ test_profile }} \
             --disable-nextest-doctest ${skip_nextest[@]+"${skip_nextest[@]}"} || nextest=$?
           # nextest runs no doctests; cargo-insta's own doctest pass would take
           # nextest's profile flag, which `cargo test` refuses. `cargo test
@@ -1033,6 +1087,8 @@ test suite *packages:
             cleanup_doc_env
             trap - EXIT
             if [[ $doc_status -ne 0 ]]; then
+              mkdir -p target
+              echo "doctests:$doc_status" >> target/non-junit-failure.txt
               runner_failed doctests "$doc_status"
             fi
           else
@@ -1040,6 +1096,25 @@ test suite *packages:
           fi
         fi
         if [[ $nextest -ne 0 ]]; then
+          # Direct `cargo nextest run` exits 100 on test failures and another
+          # code on build/runner crashes. `cargo insta test --test-runner nextest`
+          # collapses any non-zero nextest exit (including 100) and its own
+          # post-run snapshot checks into exit 1; only treat exit 1 from
+          # `cargo insta` as a JUnit-reported test failure when this run's
+          # fresh JUnit file recorded at least one `<failure>` or `<error>`
+          # (so compile errors, runner crashes, missing JUnit, or unreferenced-
+          # snapshot rejections after a green test run still fail closed as
+          # `nextest-crash:1`).
+          nextest_junit="target/nextest/${nextest_profile}/junit.xml"
+          junit_recorded_failure=false
+          if $used_insta && [[ $nextest -eq 1 && -f "$nextest_junit" ]] \
+            && grep -qE '<(failure|error)([[:space:]>])' "$nextest_junit"; then
+            junit_recorded_failure=true
+          fi
+          if [[ $nextest -ne 100 ]] && ! $junit_recorded_failure; then
+            mkdir -p target
+            echo "nextest-crash:$nextest" >> target/non-junit-failure.txt
+          fi
           if [[ -z "${GOODFETCH_TEST_KEEP_GOING:-}" ]]; then
             echo "nextest failed with status $nextest; Vitest, Playwright and pytest do not run after it" >&2
             exit 100
@@ -1055,18 +1130,29 @@ test suite *packages:
             || runner_failed Playwright $?
         fi
         if $python; then
-          uv run pytest "${pytest_order[@]}" ${pytest[@]+"${pytest[@]}"} ${select_pytest[@]+"${select_pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} \
+          uv run pytest "${pytest_workers[@]}" "${pytest_order[@]}" ${pytest[@]+"${pytest[@]}"} ${select_pytest[@]+"${select_pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} \
             || { code=$?; [[ $code -eq 5 ]] || runner_failed pytest "$code"; }
+        fi
+        if [[ -f "target/docs-samples/manifest.json" ]] && ! printf '%s\n' "${failed_runners[@]-}" | grep -qxE 'doctests|Vitest'; then
+          docs_check_args=()
+          if [[ -f "target/docs-site/language-check.json" ]]; then
+            docs_check_args+=(--language-check target/docs-site/language-check.json)
+          fi
+          for count_file in target/docs-samples/counts/*.json; do
+            if [[ -f "$count_file" ]]; then
+              docs_check_args+=(--runner-counts "$count_file")
+            fi
+          done
+          if [[ ${#docs_check_args[@]} -gt 0 ]]; then
+            cargo run --quiet --bin xtask -- docs-samples check "${docs_check_args[@]}" \
+              || { code=$?; mkdir -p target; echo "docs-samples-check:$code" >> target/non-junit-failure.txt; runner_failed docs-samples-check "$code"; }
+          fi
         fi
         if [[ ${#failed_runners[@]} -gt 0 ]]; then
           printf -v named '%s, ' "${failed_runners[@]}"
           echo "Failed runners: ${named%, }" >&2
           exit "$first_failure"
         fi
-        ;;
-      *)
-        echo "error: the suite is quick, pre-merge or release, not {{ suite }}" >&2
-        exit 2
         ;;
     esac
 
@@ -1145,6 +1231,58 @@ snapshots *arguments:
 repeat count *selection:
     {{ just_executable() }} _test-tools
     {{ just_executable() }} _repeat "$@"
+
+# Fast diagnostic 5x isolated replay of one failing test across nextest,
+# vitest, playwright, or pytest under locked `retries = 0` (ADR 0064;
+# spec #4186, #4204): reports pass/fail split and exact seeds without ever
+# altering a gate verdict or gate record.
+[positional-arguments]
+flake-check runner test_id *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    runner=$1
+    test_id=$2
+    shift 2
+    {{ just_executable() }} _test-tools
+    export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
+    exec cargo run --quiet --bin xtask -- flake-check \
+      --runner "$runner" \
+      --test "$test_id" \
+      --cargo-profile "{{ test_profile }}" \
+      "$@"
+
+# Automated `T3` red-run triage (ADR 0064 & ADR 0135, spec #4188 / #4217):
+# runs 5 isolated replays of only `<test_id>`; if flaky, files/updates a
+# `flaky-test` issue for same-day `quarantine.toml` and skips bisect; if
+# deterministic, runs single-test `git bisect --first-parent` from the last
+# green `T3` commit to `HEAD` and emits a structured culprit report.
+[positional-arguments]
+t3-triage runner test_id *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    runner=$1
+    test_id=$2
+    shift 2
+    exec cargo run --quiet --bin xtask -- t3-triage \
+      --runner "$runner" \
+      --test "$test_id" \
+      "$@"
+
+# Produces (or appends with `--write`) a validated `quarantine.toml` entry
+# linked to an open `flaky-test` issue using captured flake evidence (#4204).
+[positional-arguments]
+quarantine-triage runner test_id issue *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    runner=$1
+    test_id=$2
+    issue=$3
+    shift 3
+    exec cargo run --quiet --bin xtask -- quarantine triage \
+      --runner "$runner" \
+      --id "$test_id" \
+      --issue "$issue" \
+      "$@"
 
 # `just repeat` once the test tool manifest is built: the stress run builds
 # it once for all its counts.
@@ -1231,9 +1369,10 @@ _repeat count *selection:
     done
     exit "$status"
 
-# The stress run before merge (ADR 0064): each test the change since `base`
-# (the merge base with `origin/main` by default) adds or changes runs 20
-# times, and each test it takes off the quarantine list 200 times, through
+# The stress run before merge (ADR 0064): each lightweight test the change since
+# `base` (the merge base with `origin/main` by default) adds or changes runs 20
+# times in `T2` (heavy tests deferred to `T3`), and each test it takes off the
+# quarantine list runs 200 times (lightweight) or 50 times (heavy), through
 # `just repeat`, in the order the tree under test seeds. `xtask stress select`
 # chooses them; the base's listings are those the cache-warming job saved,
 # else listed from a checkout of the base. Each count's JUnit files go to
@@ -1251,12 +1390,12 @@ _repeat count *selection:
 # passes `merged`: every commit since `base` is on `main` already, each judged
 # by its own gate, so a test or member gone since is noted, not refused.
 #
-# `just merge`'s full gate passes as `base` the head of the last full gate
-# whose stress run passed, when a test reads what `main` gained since (the
-# plan's `stress.base`, `xtask gate plan`): the tests the quick merges since
-# then added or changed run here too, and the deleted tests, with the trailers
-# that accept them, are read from that head (ADR 0135's amendment of
-# 2026-11-10).
+# Tiered PR-scoped lightweight stress testing (ADR 0064, amended 2026-11-30;
+# spec #4186, #4205): defaults to `--tier t2` (lightweight hermetic tests of
+# the current PR diff against `git merge-base origin/main HEAD`, 20x
+# `--until-red`), deferring heavy browser/container/E2E tests to asynchronous
+# `T3` (`GOODFETCH_STRESS_TIER=t3`). Cumulative `stress.base` walkback is
+# retired.
 # Stresses new and changed tests: `just stress [base] [since] [earned] [merged] [within…]`.
 [positional-arguments]
 stress base="" since="" earned="" merged="" *within:
@@ -1265,6 +1404,7 @@ stress base="" since="" earned="" merged="" *within:
     shift 4
     base="{{ base }}"
     [[ -n "$base" ]] || base=$(git merge-base origin/main HEAD)
+    tier="${GOODFETCH_STRESS_TIER:-t2}"
     narrowing=()
     for member in "$@"; do narrowing+=(--within "$member"); done
     [[ -z "{{ since }}" ]] || narrowing+=(--since "{{ since }}")
@@ -1277,7 +1417,7 @@ stress base="" since="" earned="" merged="" *within:
     {{ just_executable() }} _test-tools
     export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
     selection=$(cargo run --quiet --bin xtask -- stress select --base "$base" \
-      --saved "$target/stress-listings" --cargo-profile {{ test_profile }} \
+      --tier "$tier" --saved "$target/stress-listings" --cargo-profile {{ test_profile }} \
       ${narrowing[@]+"${narrowing[@]}"})
     echo "Stressed tests (<count>, <runner>, <test ID>):"
     echo "$selection"
@@ -1457,6 +1597,7 @@ release:
     rm -f target/skipped.txt
     trap '"$just" _skips-report' EXIT
     "$just" lint
+    "$just" semver-checks
     "$just" test quick
     "$just" test release
     "$just" features-audit
@@ -1556,191 +1697,6 @@ rss-propose *scenarios:
     cargo run --quiet --bin xtask -- rss measure {{ scenarios }} --runs 20 --tools target/rss/test-tools.json --out target/rss/propose.jsonl
     cargo run --quiet --bin xtask -- rss propose --peaks target/rss/propose.jsonl
 
-# The comparison matrix (ADRs 0134 and 0138; the owner's comments of
-# 2026-10-30 on #1577), on one machine with nothing else running: each
-# scenario sets every tool to its closest equivalent configuration and the
-# report writes that mapping, a cell saying so where a tool cannot do the
-# scenario and marking pending each Foxhound value that does not exist yet.
-# Five scenarios: 1, raw; 2, durable (killed once half the site is served,
-# then resumed); 3, polite, on the Proving ground's 50-domain site; 4,
-# extraction of each page's title and Main content to the tool's dataset,
-# on the Proving ground's article site, each page held to its right answer
-# (#2136: a Foxhound trial that differs is refused, a competitor's is
-# labelled), with a second Foxhound row whose Filter lists are off; 5,
-# headless browser, on its script-rendered site. Five more run scenario
-# 1's settings and carry no bar (#2316): `realistic`, on the realistic-page
-# site, pages of tens of kilobytes with 30 to 100 links; `long`, over a
-# 100,000-page site, its timed trials only; `raw-64` and `raw-256`, at 64
-# and 256 requests at once; and `crawl-like` (#2284), the article site over
-# TLS and HTTP/2 behind the Proving ground's `rtt-20` profile, each tool
-# trusting its local authority. Foxhound against Spider
-# 2.53.9 (xtask/compare-spider, no workspace member: its HTTP mode, and its
-# `chrome` feature's executable for scenario 5, and its `extraction`
-# feature's, which reads each page with `llm_readability`, for scenario 4;
-# its main rows read its
-# pages at the smallest channel capacity that loses none, and its
-# sensitivity rows, each labelled, run the capacity of 4,096 it had before,
-# its default features, its `bloom` feature and the allocator its README
-# recommends, each a build of its own), both built with the
-# release profile (`profile` changes it for a quicker try), Crawlee 3.18.2
-# on Node.js (xtask/compare-crawlee: `CheerioCrawler`, and
-# `PlaywrightCrawler` for scenario 5), Scrapy 2.19.0 on CPython
-# (xtask/compare-scrapy, with scrapy-playwright for scenario 5),
-# crawlee-rs at a pinned commit (xtask/compare-crawlee-rs: its
-# `HtmlCrawler`, built like Spider's side; it has no browser crawler, so
-# scenario 5 says so), pagesift 1.3.0 (xtask/compare-pagesift: its
-# `Scraper`'s crawl, built like Spider's side, its browser engine for
-# scenario 5) and OpenSpider at its release v1.0.0-rc.1's commit
-# (xtask/compare-openspider: its engine's spider crawl, built like
-# Spider's side; its crawl file holds nothing yet when a kill lands
-# halfway, so scenario 2 says so; it has no per-domain pace, so scenario 3
-# says so; and it keeps at most 6 requests in flight on a host, so the
-# 64 and 256 cells say so), fastCRW 0.44.2 (xtask/compare-fastcrw: a driver of its
-# server, `crw-server`, AGPL-3.0, installed from crates.io with the lock it
-# ships beside the driver and run, never linked, a crawl job of its HTTP
-# API polled until it ends; it keeps its jobs in memory, follows links on
-# one origin, fetches one page at a time and crawls at most 1,000 pages, so
-# scenarios 2 and 3, `long` and the 64 and 256 cells say so, and it reaches
-# the hostile pages' hosts through the Proving ground's open proxy) and
-# crawlberg 1.13.0 (xtask/compare-crawlberg: its engine's streaming crawl,
-# MIT, built like Spider's side, its Chrome backend for scenario 5; it keeps
-# its frontier in memory and follows page links on its first page's host
-# alone, so scenarios 2 and 3 say so), each
-# side installed from its own lock, outside the Products'. Scenario 5's tools
-# all run the Chrome for Testing build Foxhound pins, as Playwright
-# installed it (`pnpm exec playwright install chromium`). A cell a tool
-# cannot run says why: 10 trials of each measured cell in random order,
-# each tool in a fresh process against a fresh Proving ground at 16
-# requests at once over the scenario's 1,000-page site, unless the scenario
-# names another site or concurrency; then the sizes cell, scenario 1's main
-# rows over the sites of 100, 1,000 and 10,000 pages, every tool's at 16
-# requests at once and Foxhound's and Spider's at 1 and 64, for their peak
-# memory (spec #2165).
-# Foxhound is built for the Rust target it ships for here (the static musl
-# one on Linux, ADR 0024), Spider for the host's; every executable is
-# dropped from the page cache before each trial.
-# Every metric is measured from outside the tools (the OS's accounting of
-# the waited-for children, /proc samples of the process tree, the Proving
-# ground's observations, the data folder left), then each cell's system
-# calls and syncs are counted under strace, and scenario 1's and scenario
-# 4's instructions per page under Callgrind
-# (`foxhound.spider_instruction_ratio` and scenario 4's two ratios, ADR
-# 0140), each run's output kept in target/compare/callgrind/, which the
-# reports repository files with the run (TESTING.md); `--growth` adds the 100,000-page crawls whose resident memory is
-# read at 1,000, 10,000 and 100,000 pages (hours). Once every trial passed
-# the same-work check, it writes each cell's median and spread of every
-# metric, with Foxhound's standings against each competitor, to
-# target/compare/report.md and report.json, `local-controlled`, measured on
-# the machine `--machine "<name>"` names, with the command that reruns it;
-# otherwise it fails naming the trial. A host without strace or Valgrind
-# reports that cell as not run. A pre-flight first runs each cell once under each
-# tool the run runs it under, and fails before the first timed trial at a
-# broken one; `just compare <profile> --redo [--cell <scenario>/<cell>]`
-# measures again, into the trials file, the cells it reads as not measured
-# or those named, then writes the report (issue 2521); without `--redo`,
-# `--cell` limits a run to the cells it names, every part over those
-# alone (issue 2200). The Collie scenario (issue 2282) runs Collie
-# over raw JSON-RPC, with its TypeScript SDK program arm beside it (issue
-# 2406), against Playwright, Guard on, and the arms, Puppeteer 25.17.0's locators
-# and page methods, Stagehand 4.4.0 with no model and agent-browser
-# 0.43.0's command line (xtask/compare-collie-arms, its own lock) and
-# chromiumoxide 0.9.1
-# (xtask/compare-chromiumoxide, a Rust program built like Spider's side),
-# all attached to one Chrome for
-# Testing xtask launched through a relay that counts each tool's CDP
-# commands, on the Proving ground's actionability.test and portal.test
-# pages in its cells, and gives per action the commands, CPU and wall time,
-# each tool's peak memory, the pages each got right, which Collie row each
-# arm is read against and `collie.playwright_command_ratio` against its
-# register row's Today;
-# `--scenario collie` runs it alone. It gates nothing and is no Live check;
-# each timed trial waits for the quiet check (its cores idle, no CPU or
-# memory pressure, nothing left of the previous trial), and
-# `--quiet-until <time>` stops the run at that time on a machine still
-# failing it (issue 3352).
-# The handled scenario (issue 2317) crawls the article site with a program's
-# handler on each page, which reads its twenty fields, pushes them as one
-# Record and enqueues its links: Foxhound's is a TypeScript program on its
-# SDK (xtask/compare-foxhound, a member of the repository's pnpm workspace),
-# run by Node.js with Foxhound's executable its Attached engine, and the
-# same program in Rust on its Rust SDK, `goodfetch-foxhound`'s
-# `compare-handled` example, its engine linked in (issue 2858); Spider's is
-# its `handled` build.
-# Spider's, crawlee-rs's, pagesift's, OpenSpider's, fastCRW's, crawlberg's
-# and chromiumoxide's crates and the sides' packages are downloaded once,
-# free. Spider's nine builds, crawlee-rs's, pagesift's, OpenSpider's,
-# fastCRW's (its server's build in fastcrw-server, the server installed into
-# the side's profile folder), crawlberg's, chromiumoxide's and the Rust
-# program's (in foxhound-rust) go to target/compare-spider/, or to the folder GOODFETCH_COMPARE_SPIDER_BUILDS
-# names: one outside every checkout keeps them from one measurement to the
-# next, whichever worktree measures and whatever sweeps its target/ (Cargo
-# still rebuilds what a changed side needs). Each build's executables are
-# read from the folder Cargo writes the profile to: `debug/` for `dev` and
-# `test`, `release/` for `release` and `bench`, the profile's own name for
-# every other. fastCRW's server is installed into the same one, and xtask
-# takes the profile and maps it to that folder the same way.
-# xtask is built once and runs from its copy in the target folder's
-# compare/xtask: a build in the checkout while the matrix runs, for hours,
-# relinks or sweeps its debug executable, never the one measuring.
-# Runs the comparison matrix on this machine.
-[positional-arguments]
-compare profile="release" *args:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    folder={{ if profile == "dev" { "debug" } else if profile == "test" { "debug" } else if profile == "bench" { "release" } else { profile } }}
-    {{ if os() == "linux" { "ci/musl/install.sh" } else { "true" } }}
-    cargo build --quiet --locked --bin xtask
-    target=$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)
-    mkdir -p "$target/compare"
-    cp "$target/debug/xtask" "$target/compare/xtask"
-    xtask=$target/compare/xtask
-    "$xtask" test-tools build --cargo-profile {{ profile }} --shipped-target --out "$PWD/target/compare/test-tools.json"
-    cargo build --quiet --locked --manifest-path xtask/compare-spider/Cargo.toml --profile {{ profile }} --target-dir {{ compare_spider_builds }}/spider
-    cargo build --quiet --locked --manifest-path xtask/compare-spider/Cargo.toml --profile {{ profile }} --features chrome --target-dir {{ compare_spider_builds }}/spider-chrome
-    cargo build --quiet --locked --manifest-path xtask/compare-spider/Cargo.toml --profile {{ profile }} --features defaults --target-dir {{ compare_spider_builds }}/spider-defaults
-    cargo build --quiet --locked --manifest-path xtask/compare-spider/Cargo.toml --profile {{ profile }} --features bloom --target-dir {{ compare_spider_builds }}/spider-bloom
-    cargo build --quiet --locked --manifest-path xtask/compare-spider/Cargo.toml --profile {{ profile }} --features jemalloc --target-dir {{ compare_spider_builds }}/spider-jemalloc
-    cargo build --quiet --locked --manifest-path xtask/compare-spider/Cargo.toml --profile {{ profile }} --features extraction --target-dir {{ compare_spider_builds }}/spider-extraction
-    cargo build --quiet --locked --manifest-path xtask/compare-spider/Cargo.toml --profile {{ profile }} --features extraction,mimalloc --target-dir {{ compare_spider_builds }}/spider-extraction-mimalloc
-    cargo build --quiet --locked --manifest-path xtask/compare-spider/Cargo.toml --profile {{ profile }} --features smart --target-dir {{ compare_spider_builds }}/spider-smart
-    cargo build --quiet --locked --manifest-path xtask/compare-spider/Cargo.toml --profile {{ profile }} --features handled --target-dir {{ compare_spider_builds }}/spider-handled
-    cargo build --quiet --locked --manifest-path xtask/compare-crawlee-rs/Cargo.toml --profile {{ profile }} --target-dir {{ compare_spider_builds }}/crawlee-rs
-    cargo build --quiet --locked --manifest-path xtask/compare-pagesift/Cargo.toml --profile {{ profile }} --target-dir {{ compare_spider_builds }}/pagesift
-    cargo build --quiet --locked --manifest-path xtask/compare-openspider/Cargo.toml --profile {{ profile }} --target-dir {{ compare_spider_builds }}/openspider
-    cargo --config xtask/compare-fastcrw/server-profile.toml install --quiet --locked --force crw-server --version =0.44.2 --features cdp --profile {{ profile }} --target-dir {{ compare_spider_builds }}/fastcrw-server --root {{ compare_spider_builds }}/fastcrw/"$folder"
-    cargo build --quiet --locked --manifest-path xtask/compare-fastcrw/Cargo.toml --profile {{ profile }} --target-dir {{ compare_spider_builds }}/fastcrw
-    cargo build --quiet --locked --manifest-path xtask/compare-crawlberg/Cargo.toml --profile {{ profile }} --target-dir {{ compare_spider_builds }}/crawlberg
-    cargo build --quiet --locked --manifest-path xtask/compare-chromiumoxide/Cargo.toml --profile {{ profile }} --target-dir {{ compare_spider_builds }}/chromiumoxide
-    cargo build --quiet --locked -p goodfetch-foxhound --example compare-handled --profile {{ profile }} --target-dir {{ compare_spider_builds }}/foxhound-rust
-    pnpm install --frozen-lockfile --reporter=silent --dir xtask/compare-crawlee
-    uv sync --frozen --quiet --directory xtask/compare-scrapy
-    pnpm install --frozen-lockfile --reporter=silent --filter goodfetch-compare-collie...
-    pnpm install --frozen-lockfile --reporter=silent --filter goodfetch-compare-foxhound...
-    pnpm install --frozen-lockfile --reporter=silent --dir xtask/compare-collie-arms
-    "$xtask" compare run --tools target/compare/test-tools.json --spider-builds {{ compare_spider_builds }} --spider-profile {{ profile }} "${@:2}"
-
-# Admission's time per URL at 1 and 10 million URLs (#2318), with no bar
-# until the owner sets one: the Frontier's `admission` example at the Run
-# state's default memory budget, and Spider with its `disk` feature on (the
-# main rows' build, in spider/) and off (spider-without-disk/), each the
-# only child of `xtask rss probe`, with every answer checked so each
-# visited set is exact. `--urls <n>`, repeated, sets the counts and
-# `--side <name>` the sides. It writes target/compare/admission/, gates
-# nothing and is no Live check; run it when the 1-minute load is under 4.
-# Spider with `disk` on writes each URL past its first 15,000 to SQLite one
-# statement at a time, so its 10 million take hours.
-# Times admission per URL at scale, Foxhound's against Spider's.
-[positional-arguments]
-compare-admission *args:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    cargo build --quiet --locked --bin xtask
-    cargo build --quiet --locked --release -p goodfetch-frontier --example admission
-    cargo build --quiet --locked --manifest-path xtask/compare-spider/Cargo.toml --release --target-dir {{ compare_spider_builds }}/spider
-    cargo build --quiet --locked --manifest-path xtask/compare-spider/Cargo.toml --release --no-default-features --target-dir {{ compare_spider_builds }}/spider-without-disk
-    target=$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)
-    "$target/debug/xtask" compare admission --foxhound "$target/release/examples/admission" --spider {{ compare_spider_builds }}/spider/release/goodfetch-compare-spider --spider-without-disk {{ compare_spider_builds }}/spider-without-disk/release/goodfetch-compare-spider "$@"
-
 # The Kennel (ADR 0141), from the repository. On macOS: its release
 # executable in `Kennel.app`, signed ad hoc under the stable bundle
 # identifier `dev.goodfetch.kennel` (a rebuild keeps the desktop-notice
@@ -1824,7 +1780,6 @@ targets:
 # Retrains the release build's committed profile and order file.
 pgo-refresh *arguments:
     ci/musl/install.sh
-    pnpm install --frozen-lockfile --reporter=silent --filter goodfetch-compare-collie...
     cargo run --quiet --bin xtask -- pgo refresh {{ arguments }}
 
 # Times a plain release build against the profile-guided one on scenario 1
@@ -1834,28 +1789,32 @@ pgo-refresh *arguments:
 # Times the profile-guided release build against a plain one.
 pgo-validate trials="9":
     ci/musl/install.sh
-    pnpm install --frozen-lockfile --reporter=silent --filter goodfetch-compare-collie...
     cargo run --quiet --bin xtask -- test-tools build --cargo-profile release --shipped-target --out "$PWD/target/pgo/guided-tools.json" --tool collie --tool foxhound --tool proving_ground
     GOODFETCH_PGO=off CARGO_TARGET_DIR="$PWD/target/pgo/plain-target" cargo run --quiet --bin xtask -- test-tools build --cargo-profile release --shipped-target --out "$PWD/target/pgo/plain-tools.json" --tool collie --tool foxhound
     cargo run --quiet --bin xtask -- pgo validate --plain target/pgo/plain-tools.json --guided target/pgo/guided-tools.json --proving-ground target/pgo/guided-tools.json --trials {{ trials }}
 
 # The Counted work of each row of the Quality register on its benchmark,
-# against its limit (ADR 0140; TESTING.md, Quality register); `--prove` plants
-# one extra unit of each row's work and fails on a counter that misses it.
+# against its limit (ADR 0140; TESTING.md, Quality register): `--fast` runs
+# deterministic in-memory `CountedWork` + `CountingVfs` invariants natively
+# across OSes with zero Valgrind/`strace`/`--prove`; `--deep` runs Callgrind,
+# DHAT (`bench` profile including B4 median-of-3), `E1.handled_page_wire_share`
+# and Linux `strace`; `--prove` (or `--prove-if-changed <rev>`) plants one
+# extra unit of each row's work and fails on a counter that misses it.
 counts *args:
     cargo run --quiet --bin xtask -- counts {{ args }}
 
 # The counted performance figures of what changed, against `base` (the merge
-# base with `origin/main` by default), with CI's thresholds (ADR 0071); the
-# Quality register's counted rows are `just counted-rows`'. Natively on
-# Linux, in the pinned CI image through Docker or Podman elsewhere, and
-# listed as skipped without either (ci/perf.sh).
-perf base="":
-    ci/perf.sh {{ base }}
+# base with `origin/main` by default), with CI's thresholds (ADR 0071), or
+# `just perf drift-scan` / `just perf checkpoint` for the local E-Divisive
+# checkpoint series (amended ADR 0071); the Quality register's counted rows
+# are `just counted-rows`'. Natively on Linux, in the pinned CI image through
+# Docker or Podman elsewhere, and listed as skipped without either (ci/perf.sh).
+perf *args:
+    ci/perf.sh {{ args }}
 
 # The Quality register's counted rows alone, as the gate runs them, a step
-# of their own beside perf's: each row against its limit and against a
-# planted unit of its work, the plain rows, then under strace and Callgrind
+# of their own beside perf's: `counts --fast`, then `counts --deep`, and
+# conditional `--prove-if-changed` when counter-infrastructure inputs changed
 # (ADR 0140; ci/perf.sh), where perf runs and is skipped where it is.
 counted-rows:
     ci/perf.sh --counted-rows
@@ -1867,6 +1826,13 @@ counted-rows:
 # either (ci/linux.sh).
 linux:
     ci/linux.sh
+
+# Early cross-compile guard (ADR 0135; spec #4185, issue 4195): compiles every
+# workspace test binary (including all `tests/it/` binaries) without running
+# tests, checks benchmark targets, and runs `cargo check` for Linux musl and
+# Windows targets.
+cross-compile:
+    ci/cross-compile.sh
 
 # The workspace built for Windows x64 (x86_64-pc-windows-msvc) with
 # cargo-xwin, clippy over it, and the Pre-merge suite's Rust tests under
@@ -2085,34 +2051,12 @@ v8-corruption phase="test":
 notices *arguments:
     cargo run --quiet --bin xtask -- notices {{ arguments }}
 
-# The security advisories of the Cargo, pnpm and uv lockfiles (the
-# workspace's, and the sides of `just compare`: Spider's xtask/compare-spider,
-# crawlee-rs's xtask/compare-crawlee-rs, pagesift's xtask/compare-pagesift,
-# OpenSpider's xtask/compare-openspider, fastCRW's driver's
-# xtask/compare-fastcrw (its server's own lock, in its crate, is not read),
-# crawlberg's xtask/compare-crawlberg,
-# Crawlee's xtask/compare-crawlee, Scrapy's xtask/compare-scrapy and the
-# Collie scenario's arms' xtask/compare-collie-arms and
-# xtask/compare-chromiumoxide), against
-# the advisory snapshot ci/advisories.toml pins (ADR 0064), offline:
-# cargo-deny's and cargo-audit's over RustSec's pinned commit, OSV-Scanner's
-# over OSV's pinned npm and PyPI databases (ci/audit.sh), every lockfile at
-# once after one fetch of the snapshot. Its first run downloads the snapshot
-# into target/advisories/; a fail is always the commit's.
+# The security advisories of the Cargo, pnpm and uv lockfiles (the workspace's
+# and external competitor adapters discovered declaratively from
+# `goodfetch-bench/competitors/*/competitor.toml`), against the advisory
+# snapshot ci/advisories.toml pins (ADR 0064), offline.
 audit:
-    ci/audit.sh each rust \
-      rust=xtask/compare-spider/Cargo.toml \
-      rust=xtask/compare-crawlee-rs/Cargo.toml \
-      rust=xtask/compare-pagesift/Cargo.toml \
-      rust=xtask/compare-openspider/Cargo.toml \
-      rust=xtask/compare-fastcrw/Cargo.toml \
-      rust=xtask/compare-crawlberg/Cargo.toml \
-      rust=xtask/compare-chromiumoxide/Cargo.toml \
-      npm=xtask/compare-crawlee/pnpm-lock.yaml \
-      npm=xtask/compare-collie-arms/pnpm-lock.yaml \
-      python=xtask/compare-scrapy/uv.lock \
-      rust=kennel/Cargo.toml \
-      npm python
+    ci/audit.sh all-with-competitors rust rust=kennel/Cargo.toml npm python
 
 # The live advisory audit, a Live check (ADR 0064) that runs daily on
 # `main`'s head (from the server's cron while the hosted workflows are off):
@@ -2257,14 +2201,36 @@ simulation:
       exit 0
     fi
     # Each seed runs once; a `for` loop with no `break` retries nothing
-    # (xtask no-retry).
+    # (xtask no-retry). In T3 (`GOODFETCH_SWARM_T3=1`), seeds rotate from a
+    # fresh base seed (printed for replay) with Swarm Testing active; T1/T2
+    # stay on fixed deterministic seeds 1..=16.
     red=()
-    for seed in $(seq 1 16); do
-      echo "The Simulation from seed $seed of 16:"
+    sim_filter='test(/^simulation::/)'
+    if [[ ${GOODFETCH_SWARM_T3:-0} == 1 ]]; then
+      sim_filter='test(/^simulation::.*fault_plans$/)'
+      if [[ -n ${GOODFETCH_SWARM_BASE_SEED:-} ]]; then
+        base_seed=$GOODFETCH_SWARM_BASE_SEED
+      else
+        raw_hex=$(od -An -tx1 -N7 /dev/urandom 2>/dev/null | tr -d '[:space:]' || printf '%x' "$(date +%s)")
+        base_seed=$((0x${raw_hex} & 0x1fffffffffffff))
+        ((base_seed > 0)) || base_seed=1
+      fi
+      echo "T3 Swarm DST mode: rotating 16 seeds starting at base_seed=$base_seed"
+      seeds=()
+      for offset in $(seq 0 15); do
+        seeds+=($((base_seed + offset)))
+      done
+    else
+      seeds=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
+    fi
+    idx=0
+    for seed in "${seeds[@]}"; do
+      idx=$((idx + 1))
+      echo "The Simulation from seed $seed ($idx of ${#seeds[@]}):"
       GOODFETCH_TEST_SEED="$seed" GOODFETCH_TEST_SUITE=pre-merge GOODFETCH_MODEL_TRACES="$traces" \
         RUSTFLAGS="${RUSTFLAGS:-} --cfg tokio_unstable" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/simulation" \
         cargo nextest run --locked "${packages[@]}" --test it --cargo-profile {{ test_profile }} \
-        -E 'test(/^simulation::/)' || red+=("$seed")
+        -E "$sim_filter" || red+=("$seed")
     done
     # Each trace is validated once, whatever the others' verdicts.
     unmatched=()
@@ -2379,9 +2345,8 @@ compiler-cache:
 # The full gate's units that only the gate host runs, on this worktree's HEAD
 # before `just merge` of a pull request that will take it (the 2026-11-13
 # retro: six of nine full gates failed on defects the branch could show
-# without the gate's lock): the counted rows and the stress run, planned and
-# recorded as the full gate's are, its stress run against the head of the
-# last full gate whose stress run passed (`xtask gate plan`'s `stress.base`).
+# without the gate's lock): the counted rows and the PR-scoped stress run,
+# planned and recorded as the full gate's are.
 # Each result goes into the record every worktree shares
 # (ci/gate-records.sh), by the layer `preflight`, so `just merge`'s full gate
 # on the same tree reuses it; a red step ends no step after it, and the end
@@ -2431,14 +2396,16 @@ hooks:
 # the base's tip when it lacks it (ADR 0135's amendment of 2026-11-17), in a
 # clean checkout in the gate's own worktree (AGENTS.md, "Merging"): `just
 # pre-merge docs` when it is documents alone (`xtask affected`'s
-# `gate=docs`), and `just pre-merge quick` for every other change, a spec's
-# last pull request included. Only the owner asks for the full gate, `just
-# pre-merge all`, which starts with `just quick all`'s lint and runs the
-# Quick suite's tests in its Pre-merge suite: `just merge <number> --full`
+# `gate=docs`), `just pre-merge quick` (`T1`) when no test reads the change
+# (`gate=quick`), and `just pre-merge t2` (`T2` no-new-red ratchet mode, D2;
+# pass `--observe-t2` during the initial 3-5 merge observation window) when
+# a test reads the change (`gate=full`). Only the owner asks for the full
+# gate, `just pre-merge all`, which starts with `just quick all`'s lint and
+# runs the Quick suite's tests in its Pre-merge suite: `just merge <number> --full`
 # (ADR 0135's note of 2026-11-26). It refuses once 10 merges have landed on
 # `main` since the backstop's last green run (ci/merge-cap.sh) unless the
 # owner passes `--past-cap`: `just merge <number> --past-cap`. It refuses to start a gate
-# under GOODFETCH_GATE_MIN_FREE_GB (30) free on the file system of the gate's
+# under GOODFETCH_GATE_MIN_FREE_GB (65) free on the file system of the gate's
 # `target/` or, on Linux, a full gate unless GOODFETCH_LAZYFS names the LazyFS
 # build `just stress` needs, keeps a failing gate's log and test results in the common Git
 # folder's `goodfetch-gate-failures/` for 30 days, and sweeps the gate's
@@ -2482,9 +2449,9 @@ _test-tools *arguments:
     cargo run --quiet --bin xtask -- test-tools build --cargo-profile {{ test_profile }} --out "$PWD/target/test-tools.json" "$@"
 
 # Removes the exercise records and the nextest JUnit file of an earlier
-# Pre-merge or Release run, which `just features-audit` would read.
+# Pre-merge, T2 or Release run, which `just features-audit` would read.
 _clear-exercise-records:
-    rm -rf target/test-records target/nextest/ci/junit.xml
+    rm -rf target/test-records target/nextest/ci/junit.xml target/nextest/t2/junit.xml target/non-junit-failure.txt
 
 # One suite's tests over the whole workspace with `all`, else over what changed.
 _suite suite all="":
@@ -2550,7 +2517,7 @@ _visual-elsewhere:
     @mkdir -p target
     @echo "visual projects: skipped, they run only in the pinned Playwright image (CI's visual job, ADR 0073)" >>target/skipped.txt
 
-# The steps a form of `just pre-merge` runs (`all`, `changed`, `quick`,
+# The steps a form of `just pre-merge` runs (`all`, `changed`, `quick`, `t2`,
 # `batch`, `docs` or `preflight`), in their order, with each one's `just` command, which
 # ci/pre-merge.sh follows (`xtask gate steps`, ADR 0135).
 _gate-steps form:
@@ -2582,6 +2549,25 @@ _gate-plan form="all" layer="merge":
 _gate-record by head step status *evidence:
     cargo run --quiet --bin xtask -- gate record --records "$(ci/gate-records.sh)" --by {{ by }} --head {{ head }} \
       --now "$(date +%s)" --step {{ step }} --status {{ status }} {{ evidence }}
+
+# Evaluates the `t2-integration` bounded circuit breaker (`#4202`): exits 0
+# to continue or 1 when tripped (> 15 new failing tests excluding
+# `ci/known-failures.toml`, >= 3 failing packages, or an infrastructure fault).
+_gate-circuit-breaker *args:
+    cargo run --quiet --bin xtask -- gate circuit-breaker {{ args }}
+
+# Evaluates T2 JUnit XML outcomes against `ci/known-failures.toml` in
+# no-new-red ratchet mode (`D2`, spec #4187 / #4212): exits 0 when every
+# failure is accounted for (or `--observe-t2` is active) and emits
+# `note[ratchet-cleanup]` reminders whenever a listed failure now passes.
+_gate-evaluate-ratchet *args:
+    cargo run --quiet --bin xtask -- gate evaluate-ratchet {{ args }}
+
+# Automatically ingests passing and failing JUnit XML outputs from a local T1
+# or T2 gate run into the persistent local history store (`GOODFETCH_RESULTS_DIR`,
+# defaulting to `<git-common-dir>/goodfetch-test-results`; spec #4186, #4203).
+_gate-ingest-results form status:
+    cargo run --quiet --bin xtask -- results ingest --local --store "$(ci/results/store-dir.sh)" --form {{ form }} --status {{ status }}
 
 # Checks a gate run's signed verdict before `just merge` merges it (ADR 0135):
 # every unit of every required step of `form` holds a signed green result on
@@ -2619,6 +2605,16 @@ _quick-record by head base form status:
     cargo run --quiet --bin xtask -- gate quick record --records "$(ci/gate-records.sh)" --by {{ by }} \
       --head "{{ head }}" --base "{{ base }}" --form {{ form }} --status {{ status }} --now "$(date +%s)" \
       --environment "$variables" ${zizmor_token:+--zizmor-online}
+
+# Event-driven, zero-cron `T3` full-workspace safety net (ADR 0135, spec #4188
+# / #4213, D1): runs with `fail-fast = false`, fails closed under 65 GB free
+# disk or a held `quiet share` lock, and resets `N/10 merges since last green
+# T3` on green. `--mode quiet-window` (default) covers all suites plus
+# `counts --deep`, `xtask perf`, and isolated `Daemon soak`; `--mode
+# disjoint-cores` reserves 16 cores / 64 GiB RAM via `cgroup v2` for functional
+# suites and 32-target fuzzing.
+t3-run *args:
+    ci/t3-run.sh {{ args }}
 
 # The incremental gate's backstop (ADR 0135), started by hand on `main`'s
 # head, since no cron or timer runs tests (ADR 0135's note of 2026-11-26),
@@ -2754,19 +2750,25 @@ mcp-inspector artifact="all":
     esac
     node --experimental-strip-types conformance/mcp/run-inspector.mjs "{{ artifact }}"
 
+# Unified cross-platform benchmarking harness (ADRs 0025, 0071, 0087; specs #4140-#4145).
+# Dispatches Layer 1 atomic microbenchmarks, Layer 2 ablation/open-loop/extraction,
+# and Layer 3 competitive benchmarks/validation/release-gate without affecting
+# `just quick` or `just merge`:
+#   just bench micro <family>[/<case>] [--mode counted|wall|both] [--allow-dev-slot] [--page-cache cold|warm] [--require-valgrind] [--profile] [--json <path>]
+#   just bench extraction [--pages <n>] [--seed <seed>] [--local-corpus <dir>] [--json <path>]
+#   just bench open-loop [--target daemon-rpc|goodfetch-mcp|live-view|collie-pool|politeness-jitter] [--schedule constant-rate|poisson] [--rate <rps>] [--requests <n>] [--trials <n>] [--json <path>]
+#   just bench ablation --product foxhound|collie [--feature <name>] [--mode wall|counted|both] [--allow-dev-slot] [--dry-run] [--json <path>]
+#   just bench validate <competitor-or-dir>
+#   just bench compare [--tier core|full] [--competitor <name>...] [--scenario <name>...] [--blocks <n>] [--json <path>]
+#   just bench release-gate <input.json> [--mode release|patch-correctness-only]
+bench *args:
+    cargo run --release -p goodfetch-bench --bin goodfetch-bench -- {{ args }}
+
 # Runs the benchmark release-gate decision in patch correctness-only mode
-# (ADRs 0025, 0030, 0032, 0094; issue 176). Exits 0 on pass, 1 on block,
-# 75 on inconclusive (e.g. host-gate refusal).
+# (ADRs 0025, 0030, 0032, 0094; spec #4144). Exits 0 on pass, 1 on block/failed,
+# 75 on insufficient_data (e.g. host-gate refusal or missing inputs).
 bench-release-gate-patch input:
-    node bench/src/cli.ts release-gate "{{ input }}" --mode patch-correctness-only
-
-# Builds the pinned Spider competitor adapter from xtask/compare-spider (issue 181).
-bench-build-spider:
-    cargo build --manifest-path xtask/compare-spider/Cargo.toml --locked --release --target-dir "{{ compare_spider_builds }}"
-
-# Builds the pinned Colly (Go, async mode) competitor adapter (issue 181).
-bench-build-colly:
-    cd bench/adapters/colly && go build -o ../../../target/bench-colly .
+    cargo run --release -p goodfetch-bench --bin goodfetch-bench -- release-gate "{{ input }}" --mode patch-correctness-only
 
 _skips-report:
     #!/usr/bin/env bash

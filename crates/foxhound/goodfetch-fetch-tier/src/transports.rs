@@ -42,8 +42,8 @@
 //!
 //! **The resolved-address check (ADR 0017):** a URL the egress policy
 //! refuses opens no connection, nor does the address a URL names in place
-//! of a host, in any spelling, which no resolver answers (the driver's
-//! `judged`). Going direct, every address the resolver answers is judged in
+//! of a host, in any spelling, which no resolver answers ([`judged`]).
+//! Going direct, every address the resolver answers is judged in
 //! the connector, on each connection's own lookup, before the connection
 //! tries any of them, so neither a name answering a public and a private
 //! address nor one whose answer turns private between connections reaches
@@ -94,6 +94,7 @@ use goodfetch_engine::dns::{
 use goodfetch_engine::egress::{Gate, Policy, Refused, RequestKind};
 use goodfetch_engine::happy_eyeballs::Delays;
 use goodfetch_engine::local_addresses::SessionAddresses;
+use goodfetch_engine::request_signing::{RequestSigner, SignedHeaders};
 use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::tls::{
     CertificateExceptions, ClientCertificateFailure, ClientCertificates, Decision, SharedTrust,
@@ -106,9 +107,8 @@ use rustls::sign::CertifiedKey;
 use secrecy::ExposeSecret as _;
 use url::Url;
 
-use crate::driver::{
-    Body, CallFailure, Hop, Reuse, Sending, Sent, Transport, TransportFailure, judged,
-};
+use crate::driver::{Body, CallFailure, Hop, Reuse, Sending, Sent, Transport, TransportFailure};
+use crate::headers::Headers;
 
 mod connect;
 mod impersonated;
@@ -239,6 +239,23 @@ pub enum TransportUnavailable {
     Resolver(#[from] ConfigurationUnreadable),
 }
 
+/// What identity a Session's own HTTP transport presents on each hop
+/// (ADRs 0021, 0045 and 0090; issues 2315 and 2497).
+#[derive(Clone, Debug)]
+pub enum TransportIdentity {
+    /// A `standard` Session's browser document request.
+    Browser(DocumentRequest),
+    /// An `identified` Session's product `User-Agent` and its Web Bot Auth
+    /// signer.
+    Identified {
+        /// `goodfetch-foxhound/<version>` with an optional ` (+<contact>)`.
+        user_agent: String,
+        /// Signs each request with `Signature-Agent`, `Signature-Input` and
+        /// `Signature`.
+        signer: Arc<RequestSigner>,
+    },
+}
+
 /// reqwest, the transport of `standard` and `identified` Sessions.
 #[derive(Clone, Debug)]
 pub struct Reqwest {
@@ -247,6 +264,10 @@ pub struct Reqwest {
     /// presenting none. Clones share them.
     scopes: Scopes,
     http1_origins: Http1Origins,
+    /// Origins whose TLS ALPN negotiated `http/1.1` on `clients.any`, so
+    /// later hops skip the HTTP/2 `priority` attempt and reuse the pooled
+    /// HTTP/1.1 connection directly (ADR 0021; issue 2534).
+    http1_alpn_origins: Http1Origins,
     /// The resolver of its address check and its connections.
     resolver: Arc<Resolver>,
     /// The connector its clients open their TCP connections through.
@@ -254,9 +275,9 @@ pub struct Reqwest {
     trust: SharedTrust,
     client_certificates: Option<ClientCertificates>,
     proxy: Option<ProxyRoute>,
-    /// The document request of its Session's browser, which each hop
-    /// presents; none for a transport that presents none.
-    document_request: Option<DocumentRequest>,
+    /// The identity its Session presents on each hop; none for a transport
+    /// that presents none.
+    identity: Option<TransportIdentity>,
 }
 
 /// The clients of one client-certificate scope: those offering HTTP/2 and
@@ -321,9 +342,10 @@ impl Reqwest {
             config.clock,
         );
         let transport = Self {
-            document_request: None,
+            identity: None,
             scopes: Scopes::default(),
             http1_origins: Http1Origins::default(),
+            http1_alpn_origins: Http1Origins::default(),
             resolver,
             connect,
             trust,
@@ -338,12 +360,13 @@ impl Reqwest {
         Ok(transport)
     }
 
-    /// The transport presenting `request`, the document request of its
-    /// Session's browser, on every hop (ADR 0021): a `standard` Session's
-    /// own transport; with none, a hop leaves with its own headers alone.
+    /// The transport presenting `identity` on every hop (ADR 0021): a
+    /// `standard` Session's browser document request, or an `identified`
+    /// Session's product user agent and Web Bot Auth signer; with none, a
+    /// hop leaves with its own headers alone.
     #[must_use]
-    pub fn presenting(mut self, request: Option<DocumentRequest>) -> Self {
-        self.document_request = request;
+    pub fn presenting(mut self, identity: Option<TransportIdentity>) -> Self {
+        self.identity = identity;
         self
     }
 
@@ -428,6 +451,18 @@ impl Reqwest {
         AddressCheck(Arc::clone(&self.resolver))
     }
 
+    /// The upstream connection policy the light-browser bridge uses for this
+    /// transport: its address check, its Session's local address and device,
+    /// its per-host TLS trust and exceptions, and its client certificates
+    /// (issue 1657).
+    pub(crate) fn bridge_upstream(&self) -> BridgeUpstream {
+        self.connect.bridge_upstream(
+            self.address_check(),
+            self.trust.clone(),
+            self.client_certificates.clone(),
+        )
+    }
+
     /// The client `hop` goes out on among `clients`, as `reuse` allows.
     fn client<'c>(
         &self,
@@ -446,6 +481,45 @@ impl Reqwest {
         }
     }
 
+    /// The `priority` header value this transport's Session presents on an
+    /// HTTP/2 hop (ADR 0021; issue 2534): `None` when the Session is not a
+    /// `standard` one presenting a browser document request.
+    fn http2_priority(&self) -> Option<&'static str> {
+        match self.identity.as_ref() {
+            Some(TransportIdentity::Browser(request)) => Some(request.http2_priority()),
+            _ => None,
+        }
+    }
+
+    /// Dispatches `hop` once on `client`, optionally requiring HTTP/2 and
+    /// appending `priority` at the end of its headers. Returns the reqwest
+    /// result and whether the attempt opened a new connection.
+    async fn send_once(
+        client: &reqwest::Client,
+        hop: &Hop,
+        http2_priority: Option<&str>,
+    ) -> (Result<reqwest::Response, reqwest::Error>, bool) {
+        let mut request = client.request(hop.method.clone(), hop.url.clone());
+        if http2_priority.is_some() {
+            request = request.version(http::Version::HTTP_2);
+        }
+        for (name, value) in &hop.headers {
+            request = request.header(name, value);
+        }
+        if let Some(priority) = http2_priority {
+            request = request.header("priority", priority);
+        }
+        if let Some(body) = &hop.body {
+            request = request.body(body.clone());
+        }
+        CONNECTED
+            .scope(Cell::new(false), async {
+                let response = request.send().await;
+                (response, CONNECTED.with(Cell::get))
+            })
+            .await
+    }
+
     /// Sends `hop` once on `clients`: its answer, or its failure with the
     /// TLS error its handshake ended with, if one did.
     async fn send_on(
@@ -454,21 +528,32 @@ impl Reqwest {
         hop: &Hop,
         reuse: Reuse,
     ) -> Result<Sent, (TransportFailure, Option<Box<rustls::Error>>)> {
-        let mut request = self
-            .client(clients, hop, reuse)
-            .request(hop.method.clone(), hop.url.clone());
-        for (name, value) in &hop.headers {
-            request = request.header(name, value);
+        let client = self.client(clients, hop, reuse);
+        // Over HTTPS on an origin not known to be HTTP/1.1-only, require HTTP/2
+        // when attaching the browser's `priority` header (issue 2534). If ALPN
+        // negotiates `http/1.1`, hyper-util rejects `Version::HTTP_2` before
+        // writing any HTTP bytes and returns the open HTTP/1.1 connection to
+        // the pool, so the immediate retry reuses it without `priority`.
+        let try_http2_priority = if hop.url.scheme() == "https"
+            && !self.http1_origins.contains(&hop.url)
+            && !self.http1_alpn_origins.contains(&hop.url)
+            && !hop.headers.contains("priority")
+        {
+            self.http2_priority()
+        } else {
+            None
+        };
+        let (mut response, mut connected) = Self::send_once(client, hop, try_http2_priority).await;
+        if try_http2_priority.is_some()
+            && response
+                .as_ref()
+                .is_err_and(|error| is_http2_unsupported(error))
+        {
+            self.http1_alpn_origins.insert(&hop.url);
+            let (retry_response, retry_connected) = Self::send_once(client, hop, None).await;
+            response = retry_response;
+            connected |= retry_connected;
         }
-        if let Some(body) = &hop.body {
-            request = request.body(body.clone());
-        }
-        let (response, connected) = CONNECTED
-            .scope(Cell::new(false), async {
-                let response = request.send().await;
-                (response, CONNECTED.with(Cell::get))
-            })
-            .await;
         let reused = reuse == Reuse::Allowed && !connected;
         let response = response.map_err(|error| {
             let failure = match failure_of(&error, &hop.url) {
@@ -584,11 +669,7 @@ fn tls_error(error: &(dyn Error + 'static)) -> Option<rustls::Error> {
         if let Some(tls) = error.downcast_ref::<rustls::Error>() {
             return Some(tls.clone());
         }
-        next = match error.downcast_ref::<std::io::Error>() {
-            // An `io::Error`'s `source` skips the error it wraps.
-            Some(io) => io.get_ref().map(|inner| inner as &(dyn Error + 'static)),
-            None => error.source(),
-        };
+        next = next_source(error);
     }
     None
 }
@@ -606,11 +687,27 @@ impl Transport for Reqwest {
         self.proxy.as_ref().and_then(proxy_named)
     }
 
-    fn presents(&self, url: &Url) -> Vec<(String, String)> {
-        self.document_request
-            .as_ref()
-            .map(|request| request.headers(url).to_vec())
-            .unwrap_or_default()
+    fn presents(&self, url: &Url) -> Headers {
+        match self.identity.as_ref() {
+            Some(TransportIdentity::Browser(request)) => request
+                .headers(url)
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect(),
+            Some(TransportIdentity::Identified { user_agent, .. }) => {
+                let mut headers = Headers::with_capacity(1);
+                headers.push("user-agent", user_agent.as_str());
+                headers
+            }
+            None => Headers::new(),
+        }
+    }
+
+    fn sign(&self, url: &Url) -> Option<SignedHeaders> {
+        match self.identity.as_ref() {
+            Some(TransportIdentity::Identified { signer, .. }) => signer.sign(url),
+            _ => None,
+        }
     }
 
     fn send<'a>(&'a self, hop: &'a Hop, reuse: Reuse) -> Sending<'a, Sent> {
@@ -880,6 +977,65 @@ impl Resolver {
             failure @ (ResolveFailure::NotResolved | ResolveFailure::Family { .. }) => failure,
         })
     }
+
+    /// Judges `url` as a transport connection to it would be judged.
+    /// A name that resolves to no address passes: its fetch then fails
+    /// with `name_not_resolved`.
+    async fn check(&self, url: &Url) -> Result<(), Refused> {
+        judged(url, &self.egress)?;
+        match self.resolved(url).await {
+            Ok(()) | Err(ResolveFailure::NotResolved | ResolveFailure::Family { .. }) => Ok(()),
+            Err(ResolveFailure::Egress(refused)) => Err(refused),
+        }
+    }
+
+    /// The addresses a connection to `url`'s host may use, each judged as
+    /// the transport's own connections are.
+    async fn connectable(&self, url: &Url) -> Result<Vec<IpAddr>, Option<Refused>> {
+        judged(url, &self.egress).map_err(Some)?;
+        match url.host() {
+            Some(url::Host::Ipv4(address)) => Ok(vec![IpAddr::V4(address)]),
+            Some(url::Host::Ipv6(address)) => Ok(vec![IpAddr::V6(address)]),
+            Some(url::Host::Domain(name)) => lookup(
+                (self.dns.clone(), self.route),
+                Some(self.egress.clone()),
+                None,
+                name.to_owned(),
+            )
+            .await
+            .map(|addresses| addresses.iter().map(SocketAddr::ip).collect())
+            .map_err(|failure| match failure {
+                ResolveFailure::Egress(refused) => Some(refused),
+                ResolveFailure::NotResolved | ResolveFailure::Family { .. } => None,
+            }),
+            None => Err(None),
+        }
+    }
+}
+
+/// Judges a hop to `url` under the Session's egress policy `egress` before
+/// anything is sent (ADR 0017): its URL, and the address the URL names in
+/// place of a host, which no resolver answers: a transport connects to it
+/// without a lookup, and a proxy, which would connect to it, is never sent
+/// it.
+///
+/// # Errors
+///
+/// [`Refused`] by the domain policy, or by the address check for an address
+/// a page may not reach.
+pub(crate) fn judged(url: &Url, egress: &Policy) -> Result<(), Refused> {
+    let judged = Gate::Session {
+        policy: egress,
+        kind: RequestKind::Fetch,
+    }
+    .judge(url.as_str())?;
+    let address = match url.host() {
+        Some(url::Host::Ipv4(address)) => IpAddr::V4(address),
+        Some(url::Host::Ipv6(address)) => IpAddr::V6(address),
+        _ => return Ok(()),
+    };
+    let port = url.port_or_known_default().unwrap_or_default();
+    judged.addresses(&[SocketAddr::new(address, port)])
 }
 
 /// The addresses `dns` gives `name` on `route`, the `network.resolve`
@@ -966,11 +1122,7 @@ impl AddressCheck {
     ///
     /// Dropping the future drops its lookup.
     pub async fn check(&self, url: &Url) -> Result<(), Refused> {
-        judged(url, &self.0.egress)?;
-        match self.0.resolved(url).await {
-            Ok(()) | Err(ResolveFailure::NotResolved | ResolveFailure::Family { .. }) => Ok(()),
-            Err(ResolveFailure::Egress(refused)) => Err(refused),
-        }
+        self.0.check(url).await
     }
 
     /// The addresses a connection to `url`'s host may use, each judged as
@@ -987,24 +1139,188 @@ impl AddressCheck {
     ///
     /// Dropping the future drops its lookup.
     pub(crate) async fn connectable(&self, url: &Url) -> Result<Vec<IpAddr>, Option<Refused>> {
-        judged(url, &self.0.egress).map_err(Some)?;
-        match url.host() {
-            Some(url::Host::Ipv4(address)) => Ok(vec![IpAddr::V4(address)]),
-            Some(url::Host::Ipv6(address)) => Ok(vec![IpAddr::V6(address)]),
-            Some(url::Host::Domain(name)) => lookup(
-                (self.0.dns.clone(), self.0.route),
-                Some(self.0.egress.clone()),
-                None,
-                name.to_owned(),
-            )
-            .await
-            .map(|addresses| addresses.iter().map(SocketAddr::ip).collect())
-            .map_err(|failure| match failure {
-                ResolveFailure::Egress(refused) => Some(refused),
-                ResolveFailure::NotResolved | ResolveFailure::Family { .. } => None,
-            }),
-            None => Err(None),
+        self.0.connectable(url).await
+    }
+}
+
+/// An upstream TLS failure from [`BridgeUpstream::connect_tls`], opaque to
+/// `light_browser` so it does not import `driver` (`modules.toml`).
+#[derive(Debug)]
+pub(crate) struct BridgeTlsFailure(TransportFailure);
+
+impl BridgeTlsFailure {
+    /// Whether this failure is a TLS verification/handshake refusal rather
+    /// than a plain connect/timeout error.
+    pub(crate) fn is_tls(&self) -> bool {
+        matches!(
+            self.0,
+            TransportFailure::CertificateInvalid(_)
+                | TransportFailure::CertificateChanged(_)
+                | TransportFailure::ClientCertificate(_)
+                | TransportFailure::Tls
+        )
+    }
+
+    /// The engine [`CallError`] for a fetch of `url` that hit this failure.
+    pub(crate) fn error(&self, url: &str) -> goodfetch_engine::CallError {
+        self.0.error(url)
+    }
+}
+
+/// Everything the light-browser bridge needs to open an upstream connection
+/// with the same egress, local-address (`egress.local_addresses`) and
+/// per-host TLS (`tls::SharedTrust`, client certificates) rules as the
+/// reqwest tier (issue 1657).
+#[derive(Clone, Debug)]
+pub(crate) struct BridgeUpstream {
+    pub(crate) addresses: AddressCheck,
+    local: Option<LocalSource>,
+    device: goodfetch_engine::local_addresses::Device,
+    trust: SharedTrust,
+    client_certificates: Option<ClientCertificates>,
+}
+
+impl BridgeUpstream {
+    /// Connects TCP to the first of `addresses` on `port` within `deadline` on
+    /// `clock`, binding the Session's local address and interface device when
+    /// configured. Skips addresses whose IP family the Session holds no local
+    /// address for.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the light-browser bridge opens its upstream TCP sockets through this helper (ADR 0060)"
+    )]
+    pub(crate) async fn connect_tcp(
+        &self,
+        addresses: &[IpAddr],
+        port: u16,
+        clock: &Clock,
+        deadline: std::time::Duration,
+    ) -> Option<tokio::net::TcpStream> {
+        for address in addresses {
+            let family = family_of(*address);
+            if let Some(local) = &self.local
+                && local.address(family).is_none()
+            {
+                continue;
+            }
+            let bind = self.local.as_ref().and_then(|local| local.address(family));
+            let connecting = connect::attempt(SocketAddr::new(*address, port), bind, &self.device);
+            if let Some(Ok(stream)) =
+                goodfetch_page::relay_deadlines::within_or_none(clock, deadline, connecting).await
+            {
+                return Some(stream);
+            }
         }
+        None
+    }
+
+    /// Opens a TLS stream to `host` over `addresses`:`port`, applying the same
+    /// per-host [`SharedTrust`] and [`ClientCertificates`] decisions as the
+    /// reqwest tier (`Reqwest::send_to`).
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the light-browser bridge opens its upstream TLS sockets through this helper (ADR 0060)"
+    )]
+    pub(crate) async fn connect_tls(
+        &self,
+        addresses: &[IpAddr],
+        host: &str,
+        port: u16,
+        clock: &Clock,
+        deadline: std::time::Duration,
+    ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, BridgeTlsFailure> {
+        self.connect_tls_inner(addresses, host, port, clock, deadline)
+            .await
+            .map_err(BridgeTlsFailure)
+    }
+
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the light-browser bridge opens its upstream TLS sockets through this helper (ADR 0060)"
+    )]
+    async fn connect_tls_inner(
+        &self,
+        addresses: &[IpAddr],
+        host: &str,
+        port: u16,
+        clock: &Clock,
+        deadline: std::time::Duration,
+    ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, TransportFailure> {
+        self.trust
+            .before(host)
+            .await
+            .map_err(TransportFailure::CertificateChanged)?;
+        let client = match &self.client_certificates {
+            Some(certificates) if certificates.scope_of(host).is_some() => certificates
+                .for_host(host)
+                .await
+                .map_err(|failure| client_certificate_failure(&failure))?,
+            _ => None,
+        };
+        let presents = client.is_some();
+        let mut config = self.trust.client_config(client);
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
+            .map_err(|_| TransportFailure::Tls)?;
+        for _ in 0..DECISIONS {
+            let tcp = self
+                .connect_tcp(addresses, port, clock, deadline)
+                .await
+                .ok_or(TransportFailure::Other)?;
+            let handshake = goodfetch_page::relay_deadlines::within_or_none(
+                clock,
+                deadline,
+                connector.connect(server_name.clone(), tcp),
+            )
+            .await;
+            match handshake {
+                Some(Ok(stream)) => return Ok(stream),
+                None => return Err(TransportFailure::Other),
+                Some(Err(io_error)) => {
+                    let tls = io_error
+                        .get_ref()
+                        .and_then(|error| error.downcast_ref::<rustls::Error>());
+                    let failure = tls.map_or(TransportFailure::Tls, |tls| {
+                        if matches!(tls, rustls::Error::InvalidCertificate(_)) {
+                            certificate_failure(tls)
+                                .map_or(TransportFailure::Tls, TransportFailure::CertificateInvalid)
+                        } else {
+                            TransportFailure::Tls
+                        }
+                    });
+                    let Some(tls) = tls else {
+                        return Err(failure);
+                    };
+                    let Some(decision) = self.trust.decide(host, tls, presents).await else {
+                        return Err(failure);
+                    };
+                    match decision {
+                        Decision::Again => {}
+                        Decision::Changed(changed) => {
+                            return Err(TransportFailure::CertificateChanged(changed));
+                        }
+                        Decision::Excepted => {
+                            return Err(self
+                                .client_certificates
+                                .as_ref()
+                                .and_then(|certificates| certificates.refused(host))
+                                .map_or(TransportFailure::Tls, |refused| {
+                                    TransportFailure::ClientCertificate(CallFailure(secret_error(
+                                        &refused,
+                                    )))
+                                }));
+                        }
+                    }
+                }
+            }
+        }
+        Err(TransportFailure::Tls)
+    }
+
+    /// The certificate exception taken for `host`, if any.
+    pub(crate) fn exception(&self, host: &str) -> Option<goodfetch_engine::tls::ExceptionUsed> {
+        self.trust.exception(host)
     }
 }
 
@@ -1013,6 +1329,15 @@ impl AddressCheck {
 /// translation point.
 pub(crate) fn classify(error: &(dyn Error + 'static)) -> TransportFailure {
     walk(error, named)
+}
+
+/// The next error in `error`'s source chain, including the inner error wrapped
+/// by a [`std::io::Error`] (whose `Error::source` skips `get_ref`).
+fn next_source<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a (dyn Error + 'static)> {
+    match error.downcast_ref::<std::io::Error>() {
+        Some(io) => io.get_ref().map(|inner| inner as &(dyn Error + 'static)),
+        None => error.source(),
+    }
 }
 
 /// The failure `error` is, read down its chain of sources with
@@ -1031,11 +1356,7 @@ fn walk(
         {
             return failure;
         }
-        next = match error.downcast_ref::<std::io::Error>() {
-            // An `io::Error`'s `source` skips the error it wraps.
-            Some(io) => io.get_ref().map(|inner| inner as &(dyn Error + 'static)),
-            None => error.source(),
-        };
+        next = next_source(error);
     }
     TransportFailure::Other
 }
@@ -1116,6 +1437,20 @@ fn tunnel_failure(text: &str) -> Option<TransportFailure> {
         "failed to create underlying connection" => Some(TransportFailure::ProxyUnreachable),
         _ => None,
     }
+}
+
+/// Whether `error` is hyper-util's private `UserUnsupportedVersion`, returned
+/// before any request byte is written when a `Version::HTTP_2` request lands
+/// on a connection whose ALPN negotiated HTTP/1.1 (ADR 0127; issue 2534).
+fn is_http2_unsupported(error: &(dyn Error + 'static)) -> bool {
+    let mut next = Some(error);
+    while let Some(source) = next {
+        if source.to_string() == "client error (UserUnsupportedVersion)" {
+            return true;
+        }
+        next = next_source(source);
+    }
+    false
 }
 
 #[cfg(test)]

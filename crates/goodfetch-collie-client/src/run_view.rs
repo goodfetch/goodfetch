@@ -67,6 +67,19 @@ pub struct StoredBytes {
     pub content_type: String,
 }
 
+#[cfg(feature = "test-util")]
+impl StoredBytes {
+    /// Builds a fake [`StoredBytes`] for a program's unit tests (ADR 0105),
+    /// behind the `test-util` feature.
+    #[must_use]
+    pub fn fake(content: impl Into<Vec<u8>>, content_type: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            content_type: content_type.into(),
+        }
+    }
+}
+
 /// A Run named by its Run ID, opened as a view: one another program
 /// started, such as a detached Run. It takes no writer role.
 #[derive(Debug, Clone)]
@@ -97,7 +110,12 @@ impl RunView {
         } else {
             Ok(params)
         };
-        Call::new(self.core.sender(), method, params)
+        Call::new(
+            self.core.sender(),
+            self.core.redirect_slot(),
+            method,
+            params,
+        )
     }
 
     /// Reads a Run's progress: what it does and why it waits. Without `after`,
@@ -237,7 +255,13 @@ impl futures_core::Stream for ViewProgress {
                 })
             };
             Mutex::new(
-                Call::new(following.core.sender(), RUN_PROGRESS_READ.name, params).into_future(),
+                Call::new(
+                    following.core.sender(),
+                    following.core.redirect_slot(),
+                    RUN_PROGRESS_READ.name,
+                    params,
+                )
+                .into_future(),
             )
         });
         let answer = ready!(read.get_mut().as_mut().poll(context));
@@ -275,7 +299,12 @@ impl KeyValueStoreView {
         } else {
             Ok(params)
         };
-        Call::new(self.core.sender(), method, params)
+        Call::new(
+            self.core.sender(),
+            self.core.redirect_slot(),
+            method,
+            params,
+        )
     }
 
     fn key_params(&self, key: String) -> KeyValueStoreKeyParams {

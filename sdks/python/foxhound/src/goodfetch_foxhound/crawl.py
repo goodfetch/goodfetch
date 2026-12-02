@@ -30,11 +30,17 @@ from typing import (
     overload,
 )
 
-from goodfetch_collie_client.generated.models import KeyValueStoreAttempt
+from goodfetch_collie_client.caller import result_of
+from goodfetch_collie_client.generated.models import (
+    KeyValueStoreAttempt,
+    PageResponse,
+)
 from goodfetch_collie_client.generated.models import Locator as LocatorId
+from goodfetch_collie_client.handle import NotGiven, not_given, timeout_of
 from goodfetch_collie_client.json_values import non_json
 from goodfetch_collie_client.markers import warn_entry
 from goodfetch_collie_client.raw_call import carried_id
+from goodfetch_collie_client.response import AsyncResponse, Response
 from goodfetch_collie_client.schema import (
     SchemaCodec,
     SchemaRejectedError,
@@ -52,11 +58,12 @@ from goodfetch_foxhound.generated.errors import (
     LabelUnknownError,
     PayloadInvalidError,
     RecordInvalidError,
-    ResponseNotDocumentError,
 )
 from goodfetch_foxhound.generated.models import (
     CrawlRequestEnqueueLinksParams,
     CrawlRequestEnqueueParams,
+    CrawlRequestKeptResponseParams,
+    CrawlRequestKeptResponsesParams,
     CrawlRequestLinksParams,
     CrawlRequestPushParams,
     DatasetDeclaration,
@@ -84,6 +91,7 @@ if TYPE_CHECKING:
         Mapping,
         Sequence,
     )
+    from datetime import timedelta
 
     from goodfetch_collie_client.generated.handles import (
         AsyncLocator,
@@ -91,7 +99,8 @@ if TYPE_CHECKING:
         Locator,
         Page,
     )
-    from goodfetch_collie_client.generated.models import PageId
+    from goodfetch_collie_client.generated.models import PageId, RunId, UrlMatcher
+    from goodfetch_collie_client.handle import AsyncHandleHost, HandleHost
     from goodfetch_collie_client.json_values import JSONObject, JSONValue
     from goodfetch_collie_client.key_value_store import (
         AsyncKeyValueStore,
@@ -230,7 +239,7 @@ class HandlerAttempt:
     """The epoch of its lease, which each of its calls carries."""
     crawl: AsyncCrawl | Crawl
     """The crawl whose handler it runs."""
-    page_id: PageId | None
+    page_id: PageId
     """The page it was given, against whose document a relative `enqueue` resolves."""
 
     def lease(self) -> dict[str, object]:
@@ -257,10 +266,9 @@ class HandlerAttempt:
             PayloadInvalidError: `payload` is not JSON, or its Label's model
                 refuses it.
         """
-        on_page = {} if self.page_id is None else {"page_id": self.page_id}
         fields = {
             **self.lease(),
-            **on_page,
+            "page_id": self.page_id,
             "url": url,
             "label": declared_label(self.crawl, label),
             **_payload_field(label, payload),
@@ -306,6 +314,24 @@ class HandlerAttempt:
             **options,
         }
         return CrawlRequestEnqueueLinksParams.model_construct(None, **fields)
+
+    def kept_response_params(
+        self, url: UrlMatcher, timeout: timedelta | NotGiven | None
+    ) -> CrawlRequestKeptResponseParams:
+        """`crawl_request.kept_response`'s params: `url` and optional `timeout`."""
+        fields: dict[str, object] = {**self.lease(), "url": url}
+        if not isinstance(timeout, NotGiven):
+            fields["timeout"] = timeout_of(timeout, "timeout.wait")
+        return CrawlRequestKeptResponseParams.model_construct(None, **fields)
+
+    def kept_responses_params(
+        self, url: UrlMatcher | None
+    ) -> CrawlRequestKeptResponsesParams:
+        """`crawl_request.kept_responses`'s params: optional `url` filter."""
+        fields: dict[str, object] = {**self.lease()}
+        if url is not None:
+            fields["url"] = url
+        return CrawlRequestKeptResponsesParams.model_construct(None, **fields)
 
     def push(self, dataset: Dataset[R], records: R | list[R]) -> _Push:
         """`push`'s Records, one or a list of them, as the program checked them.
@@ -904,7 +930,9 @@ class AsyncCrawlContext(Generic[P]):
         attempt: HandlerAttempt,
         run: AsyncAttemptRun,
         operations: AsyncFoxhoundOperations,
-        page: AsyncPage | None,
+        page: AsyncPage,
+        page_host: AsyncHandleHost[PageId],
+        host: AsyncHandleHost[RunId],
     ) -> None:
         """Takes the attempt's request, lease and Run, that Run's calls and its page."""
         self._request = request
@@ -912,6 +940,8 @@ class AsyncCrawlContext(Generic[P]):
         self._run = run
         self._operations = operations
         self._page = page
+        self._page_host = page_host
+        self._host = host
 
     @property
     def request(self) -> CrawlRequest[P]:
@@ -941,8 +971,6 @@ class AsyncCrawlContext(Generic[P]):
             ResponseNotDocumentError: The response is not a document, such
                 as a PDF its Label's `crawl.content_types` lists.
         """
-        if self._page is None:
-            raise _no_page(self._request)
         return self._page
 
     @overload
@@ -1155,7 +1183,8 @@ class AsyncCrawlContext(Generic[P]):
         with them when the attempt ends any other way. Each Record is checked
         first. A push of no Record fails with `invalid_params`. A Dataset the
         crawl does not declare fails with `dataset_unknown`, and none of the
-        Records is staged. A Record that is no JSON object, fails its
+        Records is staged. A Record that is no JSON object, has a top-level
+        field whose name starts with `#` (reserved for the engine), fails its
         Dataset's JSON Schema or lacks one of its key's fields is not staged:
         its rejection is staged instead, entering the Dataset's rejection
         table (`run.rejected_records`) if the attempt commits, while the
@@ -1186,6 +1215,67 @@ class AsyncCrawlContext(Generic[P]):
         if push.refused:
             raise push.refusal(None)
 
+    async def kept_response(
+        self,
+        url: UrlMatcher,
+        *,
+        timeout: timedelta | NotGiven | None = not_given,
+    ) -> AsyncResponse:
+        """Returns the first kept response matching `url` (ADRs 0110 and 0121).
+
+        Returns the first kept response of the crawl request's own page whose
+        URL matches `url`, in arrival order, waiting under `timeout.wait` for
+        one to arrive from the start of the request's navigation (redirects and
+        service workers included) until its attempt ends (ADRs 0110 and 0121).
+        The response's body is read with `response.body`, raising
+        `body_unavailable` naming `fetch.kept_responses.max_size` when it passed
+        the cap. On a Label that sets no `fetch.kept_responses.urls`, fails at
+        once with `responses_not_kept`. On `http` or `browser_fetch`, escalates
+        under `fetch.tier: auto` and fails with `browser_required` under a
+        forced tier. Past `timeout`, raises `deadline_exceeded` naming
+        `timeout.wait` and the matcher, with a fix naming
+        `fetch.kept_responses.urls`. Fails with `attempt_ended` once the attempt
+        ends.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_entry(
+            "crawl_request.kept_response",
+            EXPERIMENTAL_OPERATIONS,
+            DEPRECATED_OPERATIONS,
+        )
+        params = self._attempt.kept_response_params(url, timeout)
+        answer = await self._host.call(
+            "crawl_request.kept_response", params, timeout_setting="timeout.wait"
+        )
+        return AsyncResponse(self._page_host, result_of(PageResponse, answer))
+
+    async def kept_responses(
+        self,
+        url: UrlMatcher | None = None,
+    ) -> list[AsyncResponse]:
+        """Lists the kept responses kept so far (ADRs 0110 and 0121).
+
+        Lists the kept responses of the crawl request's own page kept so far,
+        optionally filtered by `url`, in arrival order and without waiting
+        (ADRs 0110 and 0121). Each response's body is read with `response.body`,
+        raising `body_unavailable` naming `fetch.kept_responses.max_size` when
+        it passed the cap. On a Label that sets no `fetch.kept_responses.urls`,
+        fails at once with `responses_not_kept`. On `http` or `browser_fetch`,
+        escalates under `fetch.tier: auto` and fails with `browser_required`
+        under a forced tier. Fails with `attempt_ended` once the attempt ends.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_entry(
+            "crawl_request.kept_responses",
+            EXPERIMENTAL_OPERATIONS,
+            DEPRECATED_OPERATIONS,
+        )
+        params = self._attempt.kept_responses_params(url)
+        listed = await self._operations.crawl_request_kept_responses(params)
+        return [AsyncResponse(self._page_host, r) for r in listed.responses]
+
 
 @final
 class CrawlContext(Generic[P]):
@@ -1202,7 +1292,9 @@ class CrawlContext(Generic[P]):
         attempt: HandlerAttempt,
         run: AttemptRun,
         operations: FoxhoundOperations,
-        page: Page | None,
+        page: Page,
+        page_host: HandleHost[PageId],
+        host: HandleHost[RunId],
     ) -> None:
         """Takes the attempt's request, lease and Run, that Run's calls and its page."""
         self._request = request
@@ -1210,6 +1302,8 @@ class CrawlContext(Generic[P]):
         self._run = run
         self._operations = operations
         self._page = page
+        self._page_host = page_host
+        self._host = host
 
     @property
     def request(self) -> CrawlRequest[P]:
@@ -1239,8 +1333,6 @@ class CrawlContext(Generic[P]):
             ResponseNotDocumentError: The response is not a document, such
                 as a PDF its Label's `crawl.content_types` lists.
         """
-        if self._page is None:
-            raise _no_page(self._request)
         return self._page
 
     @overload
@@ -1436,7 +1528,8 @@ class CrawlContext(Generic[P]):
         with them when the attempt ends any other way. Each Record is checked
         first. A push of no Record fails with `invalid_params`. A Dataset the
         crawl does not declare fails with `dataset_unknown`, and none of the
-        Records is staged. A Record that is no JSON object, fails its
+        Records is staged. A Record that is no JSON object, has a top-level
+        field whose name starts with `#` (reserved for the engine), fails its
         Dataset's JSON Schema or lacks one of its key's fields is not staged:
         its rejection is staged instead, entering the Dataset's rejection
         table (`run.rejected_records`) if the attempt commits, while the
@@ -1467,14 +1560,66 @@ class CrawlContext(Generic[P]):
         if push.refused:
             raise push.refusal(None)
 
+    def kept_response(
+        self,
+        url: UrlMatcher,
+        *,
+        timeout: timedelta | NotGiven | None = not_given,
+    ) -> Response:
+        """Returns the first kept response matching `url` (ADRs 0110 and 0121).
 
-def _no_page(request: CrawlRequest[Any]) -> ResponseNotDocumentError:
-    """The error of a handler's page read when its response is not a document."""
-    message = (
-        f"the crawl request {request.id}'s response is not a document, so its "
-        "handler has no page"
-    )
-    return ResponseNotDocumentError(message)
+        Returns the first kept response of the crawl request's own page whose
+        URL matches `url`, in arrival order, waiting under `timeout.wait` for
+        one to arrive from the start of the request's navigation (redirects and
+        service workers included) until its attempt ends (ADRs 0110 and 0121).
+        The response's body is read with `response.body`, raising
+        `body_unavailable` naming `fetch.kept_responses.max_size` when it passed
+        the cap. On a Label that sets no `fetch.kept_responses.urls`, fails at
+        once with `responses_not_kept`. On `http` or `browser_fetch`, escalates
+        under `fetch.tier: auto` and fails with `browser_required` under a
+        forced tier. Past `timeout`, raises `deadline_exceeded` naming
+        `timeout.wait` and the matcher, with a fix naming
+        `fetch.kept_responses.urls`. Fails with `attempt_ended` once the attempt
+        ends.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_entry(
+            "crawl_request.kept_response",
+            EXPERIMENTAL_OPERATIONS,
+            DEPRECATED_OPERATIONS,
+        )
+        params = self._attempt.kept_response_params(url, timeout)
+        answer = self._host.call(
+            "crawl_request.kept_response", params, timeout_setting="timeout.wait"
+        )
+        return Response(self._page_host, result_of(PageResponse, answer))
+
+    def kept_responses(
+        self,
+        url: UrlMatcher | None = None,
+    ) -> list[Response]:
+        """Lists the kept responses kept so far (ADRs 0110 and 0121).
+
+        Lists the kept responses of the crawl request's own page kept so far,
+        optionally filtered by `url`, in arrival order and without waiting
+        (ADRs 0110 and 0121). Each response's body is read with `response.body`,
+        raising `body_unavailable` naming `fetch.kept_responses.max_size` when
+        it passed the cap. On a Label that sets no `fetch.kept_responses.urls`,
+        fails at once with `responses_not_kept`. On `http` or `browser_fetch`,
+        escalates under `fetch.tier: auto` and fails with `browser_required`
+        under a forced tier. Fails with `attempt_ended` once the attempt ends.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_entry(
+            "crawl_request.kept_responses",
+            EXPERIMENTAL_OPERATIONS,
+            DEPRECATED_OPERATIONS,
+        )
+        params = self._attempt.kept_responses_params(url)
+        listed = self._operations.crawl_request_kept_responses(params)
+        return [Response(self._page_host, r) for r in listed.responses]
 
 
 @dataclass

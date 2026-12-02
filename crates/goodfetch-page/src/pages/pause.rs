@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use goodfetch_engine::audit::Origin;
 use goodfetch_engine::deadline::Deadline;
+use goodfetch_engine::events::ModelScopeHold;
 use goodfetch_engine::governor::PageHold;
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
 use goodfetch_protocol::audit::{Actor, HUMAN_PAUSE_ENDED};
@@ -59,9 +60,10 @@ use crate::browser_run::BrowserRun;
 use crate::cdp::CdpPage;
 use crate::cdp::live_view::WatchedTabs;
 use crate::guard::{self, Awaited, Wait, Window};
+use crate::page_events::HumanPauseEventHold;
 use crate::page_functions::{self, Returned};
-use crate::page_reads;
 use crate::sessions::{OpenPage, PageEvent};
+use crate::sync::Mutex;
 use crate::url_pattern::UrlPattern;
 
 /// What an Agent's own Human pause returns to its model as that action's
@@ -169,7 +171,7 @@ impl CompiledUntil {
             Self::Visible { selector } => {
                 let wait = Wait {
                     operation: PAGE_PAUSE.name,
-                    selector,
+                    locator: crate::locator::LocatorRef::plain(selector),
                     awaited: Awaited::State(ElementState::Visible),
                     window: Some(Window {
                         limit: page.action_timeout.0.clone(),
@@ -183,11 +185,12 @@ impl CompiledUntil {
                 guard::wait(&page.driver, wait, &page.clock).await.is_ok()
             }
             Self::Url { pattern, .. } => {
-                let cdp = CdpPage::of(&page.driver);
-                let expression = page_functions::expression("window.location.href", None);
-                let Ok(returned) =
-                    page_reads::evaluate(&cdp, &expression, World::Isolated, PAGE_PAUSE.name).await
-                else {
+                let prepared =
+                    page_functions::prepare("window.location.href", None, World::Isolated);
+                let Ok(reads) = page.owner.reads(CdpPage::of(&page.driver)).await else {
+                    return false;
+                };
+                let Ok(returned) = reads.evaluate(&prepared, PAGE_PAUSE.name).await else {
                     return false;
                 };
                 matches!(
@@ -205,7 +208,7 @@ impl CompiledUntil {
             Self::Visible { selector } => {
                 let wait = Wait {
                     operation: PAGE_PAUSE.name,
-                    selector,
+                    locator: crate::locator::LocatorRef::plain(selector),
                     awaited: Awaited::State(ElementState::Visible),
                     window: None,
                     form,
@@ -250,6 +253,50 @@ enum PauseOutcome {
     },
 }
 
+/// Tracks the start time and count of events withheld from model Clients
+/// across a Human pause, shared between `wait_for_resolution`, `finish_pause`,
+/// and `CancelTrace` so every exit path marks the gap in `trace/pauses.jsonl`
+/// (ADR 0092).
+#[derive(Clone)]
+struct PauseGap {
+    since: Timestamp,
+    withheld: Arc<Mutex<u64>>,
+}
+
+impl PauseGap {
+    fn new(since: std::time::SystemTime) -> Self {
+        Self {
+            since: Timestamp::try_from(since).unwrap_or(Timestamp::UNIX_EPOCH),
+            withheld: Arc::new(Mutex::new(0)),
+        }
+    }
+
+    fn withheld(&self) -> u64 {
+        self.withheld.lock_on_drop().map_or(0, |guard| *guard)
+    }
+}
+
+/// Releases both event holds when `wait_for_resolution` exits (normally or by
+/// cancellation) and records the total withheld count on [`PauseGap`].
+struct ReleaseGap {
+    page_events: Option<HumanPauseEventHold>,
+    stream: Option<ModelScopeHold>,
+    withheld: Arc<Mutex<u64>>,
+}
+
+impl Drop for ReleaseGap {
+    fn drop(&mut self) {
+        let page_count = self
+            .page_events
+            .take()
+            .map_or(0, HumanPauseEventHold::finish);
+        let stream_count = self.stream.take().map_or(0, ModelScopeHold::finish);
+        if let Some(mut total) = self.withheld.lock_on_drop() {
+            *total += page_count + stream_count;
+        }
+    }
+}
+
 /// Writes a `cancelled` entry to `trace/pauses.jsonl` if the `page.pause`
 /// future is dropped by `$/cancel` before its outcome is recorded.
 struct CancelTrace {
@@ -259,6 +306,7 @@ struct CancelTrace {
     reason: Option<String>,
     until: Option<String>,
     started: tokio::time::Instant,
+    gap: PauseGap,
     recorded: bool,
 }
 
@@ -268,6 +316,8 @@ impl Drop for CancelTrace {
             return;
         }
         let waited = millis(self.run.identity.clock().now() - self.started);
+        let ended_at =
+            Timestamp::try_from(self.run.identity.point_in_time()).unwrap_or(Timestamp::UNIX_EPOCH);
         let entry = trace_entry(
             &self.session,
             &self.page_id,
@@ -275,6 +325,7 @@ impl Drop for CancelTrace {
             self.until.as_deref(),
             "cancelled",
             waited,
+            (&self.gap, ended_at),
             json!({}),
         );
         let trace = self.run.trace.clone();
@@ -356,7 +407,7 @@ impl Pages {
         params: PagePauseParams,
         form: Form,
     ) -> Result<AgentPauseOutcome, CallError> {
-        let (page, page_id, reason, until_text, started, call_result) = self
+        let (page, page_id, reason, until_text, started, gap, call_result) = self
             .run_pause_wait(params, form, PauseOrigin::Agent, None)
             .await?;
         match call_result {
@@ -368,6 +419,7 @@ impl Pages {
                     until_text.as_deref(),
                     "condition",
                     waited,
+                    &gap,
                     json!({}),
                 )
                 .await;
@@ -393,6 +445,7 @@ impl Pages {
                         PauseAnswer::Decline => "decline",
                     },
                     waited,
+                    &gap,
                     (&person, None),
                 )
                 .await;
@@ -414,6 +467,7 @@ impl Pages {
                     (reason.as_deref(), until_text.as_deref()),
                     "declined",
                     waited,
+                    &gap,
                     (&person, note.as_deref()),
                 )
                 .await;
@@ -431,6 +485,7 @@ impl Pages {
                     until_text.as_deref(),
                     "timeout",
                     waited,
+                    &gap,
                     json!({}),
                 )
                 .await;
@@ -442,6 +497,7 @@ impl Pages {
                     &page_id,
                     (reason.as_deref(), until_text.as_deref()),
                     started,
+                    &gap,
                     &error,
                 )
                 .await;
@@ -457,7 +513,7 @@ impl Pages {
         raised_by: PauseOrigin,
         consent_domain: Option<String>,
     ) -> Result<HumanPauseResult, CallError> {
-        let (page, page_id, reason, until_text, started, call_result) = self
+        let (page, page_id, reason, until_text, started, gap, call_result) = self
             .run_pause_wait(params, form, raised_by, consent_domain)
             .await?;
         self.finish_pause(
@@ -466,6 +522,7 @@ impl Pages {
             reason.as_deref(),
             until_text.as_deref(),
             started,
+            &gap,
             call_result,
         )
         .await
@@ -484,6 +541,7 @@ impl Pages {
             Option<String>,
             Option<String>,
             tokio::time::Instant,
+            PauseGap,
             Result<PauseOutcome, CallError>,
         ),
         CallError,
@@ -504,6 +562,7 @@ impl Pages {
         }
 
         let started = page.clock.now();
+        let gap = PauseGap::new(page.run.identity.point_in_time());
         let mut cancel_trace = CancelTrace {
             run: Arc::clone(&page.run),
             session: page.session.clone(),
@@ -511,6 +570,7 @@ impl Pages {
             reason: params.reason.clone(),
             until: until_text.clone(),
             started,
+            gap: gap.clone(),
             recorded: false,
         };
 
@@ -519,6 +579,7 @@ impl Pages {
         let page_id = params.page_id.clone();
         let reason = params.reason.clone();
         let until_for_progress = until_text.clone();
+        let withheld = Arc::clone(&gap.withheld);
 
         let call_result = Box::pin(page.life.call(
             PageEvent::Pause,
@@ -534,6 +595,7 @@ impl Pages {
                 form,
                 raised_by,
                 consent_domain,
+                withheld,
             )),
         ))
         .await;
@@ -545,10 +607,15 @@ impl Pages {
             params.reason,
             until_text,
             started,
+            gap,
             call_result,
         ))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper recording both Run trace and Audit log entries for a person's answer"
+    )]
     async fn record_person_end(
         &self,
         page: &OpenPage,
@@ -556,6 +623,7 @@ impl Pages {
         (reason, until_text): (Option<&str>, Option<&str>),
         ended: &str,
         waited: u64,
+        gap: &PauseGap,
         (person, note): (&str, Option<&str>),
     ) {
         let mut trace_extra = json!({ "person": person });
@@ -576,6 +644,7 @@ impl Pages {
             until_text,
             ended,
             waited,
+            gap,
             trace_extra,
         )
         .await;
@@ -590,6 +659,10 @@ impl Pages {
         .await;
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper finishing a Human pause and recording its trace and audit entries"
+    )]
     async fn finish_pause(
         &self,
         page: &OpenPage,
@@ -597,6 +670,7 @@ impl Pages {
         reason: Option<&str>,
         until_text: Option<&str>,
         started: tokio::time::Instant,
+        gap: &PauseGap,
         call_result: Result<PauseOutcome, CallError>,
     ) -> Result<HumanPauseResult, CallError> {
         match call_result {
@@ -608,6 +682,7 @@ impl Pages {
                     until_text,
                     "condition",
                     waited,
+                    gap,
                     json!({}),
                 )
                 .await;
@@ -633,6 +708,7 @@ impl Pages {
                         PauseAnswer::Decline => "decline",
                     },
                     waited,
+                    gap,
                     (&person, None),
                 )
                 .await;
@@ -654,6 +730,7 @@ impl Pages {
                     (reason, until_text),
                     "declined",
                     waited,
+                    gap,
                     (&person, note.as_deref()),
                 )
                 .await;
@@ -667,13 +744,15 @@ impl Pages {
                     until_text,
                     "timeout",
                     waited,
+                    gap,
                     json!({}),
                 )
                 .await;
                 Err(error)
             }
             Err(error) => {
-                record_stopped_error(page, page_id, (reason, until_text), started, &error).await;
+                record_stopped_error(page, page_id, (reason, until_text), started, gap, &error)
+                    .await;
                 Err(error)
             }
         }
@@ -869,9 +948,20 @@ async fn wait_for_resolution(
     form: Form,
     raised_by: PauseOrigin,
     consent_domain: Option<String>,
+    withheld: Arc<Mutex<u64>>,
 ) -> Result<PauseOutcome, CallError> {
     let _pool_hold = page.hold(PageHold::Held);
     let _lease_hold = page.lease().map(|lease| lease.pause_wait());
+    let _gap_hold = ReleaseGap {
+        page_events: Some(page.owner.events().hold_for_human_pause()),
+        stream: Some(
+            page.owner
+                .events()
+                .stream()
+                .hold_scope_from_models(&page_id.0),
+        ),
+        withheld,
+    };
     let since = page.run.identity.point_in_time();
     let pause_started = page.clock.now();
     let deadline_at = deadline.map(|limit| since + limit.duration());
@@ -956,6 +1046,7 @@ async fn record_stopped_error(
     page_id: &PageId,
     (reason, until_text): (Option<&str>, Option<&str>),
     started: tokio::time::Instant,
+    gap: &PauseGap,
     error: &CallError,
 ) {
     let waited = millis(page.clock.now() - started);
@@ -967,6 +1058,7 @@ async fn record_stopped_error(
         until_text,
         ended,
         waited,
+        gap,
         extra.clone(),
     )
     .await;
@@ -1006,6 +1098,8 @@ fn dispatch_pause_waiting_notification(
     });
 }
 
+/// Handles one person's answer to an active Human pause, returning `Some`
+/// when the answer resolves the pause or `None` when `until` still fails.
 async fn handle_answer_request(
     page: &OpenPage,
     form: Form,
@@ -1139,6 +1233,10 @@ fn stopped_details(error: &CallError) -> (&'static str, Value, bool) {
     ("stopped", json!({ "error": error.code() }), false)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal trace entry builder combining pause metadata and gap fields"
+)]
 fn trace_entry(
     session: &SessionId,
     page_id: &PageId,
@@ -1146,6 +1244,7 @@ fn trace_entry(
     until: Option<&str>,
     ended: &str,
     waited: u64,
+    (gap, ended_at): (&PauseGap, Timestamp),
     extra: Value,
 ) -> Value {
     let mut object = serde_json::Map::new();
@@ -1159,6 +1258,13 @@ fn trace_entry(
     }
     object.insert("ended".to_owned(), json!(ended));
     object.insert("waited".to_owned(), json!(waited));
+    object.insert("since".to_owned(), json!(gap.since.to_string()));
+    object.insert("ended_at".to_owned(), json!(ended_at.to_string()));
+    object.insert("model_observation_gap".to_owned(), json!(true));
+    object.insert(
+        "events_withheld_from_models".to_owned(),
+        json!(gap.withheld()),
+    );
     if let Value::Object(fields) = extra {
         for (key, value) in fields {
             if !value.is_null() {
@@ -1169,6 +1275,10 @@ fn trace_entry(
     Value::Object(object)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper recording one Human pause entry in `trace/pauses.jsonl`"
+)]
 async fn record_trace(
     page: &OpenPage,
     page_id: &PageId,
@@ -1176,9 +1286,21 @@ async fn record_trace(
     until: Option<&str>,
     ended: &str,
     waited: u64,
+    gap: &PauseGap,
     extra: Value,
 ) {
-    let entry = trace_entry(&page.session, page_id, reason, until, ended, waited, extra);
+    let ended_at =
+        Timestamp::try_from(page.run.identity.point_in_time()).unwrap_or(Timestamp::UNIX_EPOCH);
+    let entry = trace_entry(
+        &page.session,
+        page_id,
+        reason,
+        until,
+        ended,
+        waited,
+        (gap, ended_at),
+        extra,
+    );
     if let Err(error) = page.run.trace.pause(entry).await {
         tracing::warn!(%error, "could not record Human pause in Run trace");
     }

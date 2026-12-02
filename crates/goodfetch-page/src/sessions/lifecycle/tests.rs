@@ -302,6 +302,7 @@ mod page {
     #[rstest]
     #[case::gesture(PageEvent::Gesture, Ok((PageState::Open, PageEffect::Serve)))]
     #[case::read(PageEvent::Read, Ok((PageState::Open, PageEffect::Serve)))]
+    #[case::model_read(PageEvent::ModelRead, Ok((PageState::Open, PageEffect::Serve)))]
     #[case::goto(PageEvent::Goto, Ok((PageState::Navigating, PageEffect::Serve)))]
     #[case::external_nav(PageEvent::ExternalNav, Ok((PageState::Open, PageEffect::Nothing)))]
     #[case::committed(PageEvent::Committed, INTERNAL)]
@@ -318,6 +319,8 @@ mod page {
     #[case::lease_ended(PageEvent::LeaseEnded, Ok((PageState::Closing, PageEffect::Close)))]
     #[case::memory_exceeded(PageEvent::MemoryExceeded, Ok((PageState::Closing, PageEffect::Close)))]
     #[case::events_lost(PageEvent::EventsLost, Ok((PageState::Closing, PageEffect::Close)))]
+    #[case::release(PageEvent::Release, Ok((PageState::Spare, PageEffect::Spare)))]
+    #[case::reuse(PageEvent::Reuse, INTERNAL)]
     fn open(#[case] event: PageEvent, #[case] expected: Outcome) {
         assert_eq!(outcome(PageState::Open, event), expected);
     }
@@ -328,6 +331,7 @@ mod page {
     #[rstest]
     #[case::gesture(PageEvent::Gesture, Ok((PageState::Navigating, PageEffect::Wait)))]
     #[case::read(PageEvent::Read, Ok((PageState::Navigating, PageEffect::Serve)))]
+    #[case::model_read(PageEvent::ModelRead, Ok((PageState::Navigating, PageEffect::Serve)))]
     #[case::goto(PageEvent::Goto, Ok((PageState::Navigating, PageEffect::Interrupt)))]
     #[case::external_nav(PageEvent::ExternalNav, Ok((PageState::Open, PageEffect::Interrupt)))]
     #[case::committed(PageEvent::Committed, Ok((PageState::Open, PageEffect::Commit)))]
@@ -344,6 +348,8 @@ mod page {
     #[case::lease_ended(PageEvent::LeaseEnded, Ok((PageState::Closing, PageEffect::Close)))]
     #[case::memory_exceeded(PageEvent::MemoryExceeded, Ok((PageState::Closing, PageEffect::Close)))]
     #[case::events_lost(PageEvent::EventsLost, Ok((PageState::Closing, PageEffect::Close)))]
+    #[case::release(PageEvent::Release, INTERNAL)]
+    #[case::reuse(PageEvent::Reuse, INTERNAL)]
     fn navigating(#[case] event: PageEvent, #[case] expected: Outcome) {
         assert_eq!(outcome(PageState::Navigating, event), expected);
     }
@@ -354,6 +360,7 @@ mod page {
     #[rstest]
     #[case::gesture(PageEvent::Gesture, Ok((PageState::Paused, PageEffect::Wait)))]
     #[case::read(PageEvent::Read, Ok((PageState::Paused, PageEffect::Serve)))]
+    #[case::model_read(PageEvent::ModelRead, Ok((PageState::Paused, PageEffect::Wait)))]
     #[case::goto(PageEvent::Goto, Ok((PageState::Paused, PageEffect::Wait)))]
     #[case::external_nav(PageEvent::ExternalNav, Ok((PageState::Paused, PageEffect::Nothing)))]
     #[case::committed(PageEvent::Committed, INTERNAL)]
@@ -370,8 +377,39 @@ mod page {
     #[case::lease_ended(PageEvent::LeaseEnded, Ok((PageState::Closing, PageEffect::Close)))]
     #[case::memory_exceeded(PageEvent::MemoryExceeded, Ok((PageState::Closing, PageEffect::Close)))]
     #[case::events_lost(PageEvent::EventsLost, Ok((PageState::Closing, PageEffect::Close)))]
+    #[case::release(PageEvent::Release, INTERNAL)]
+    #[case::reuse(PageEvent::Reuse, INTERNAL)]
     fn paused(#[case] event: PageEvent, #[case] expected: Outcome) {
         assert_eq!(outcome(PageState::Paused, event), expected);
+    }
+
+    /// `Spare`'s row of ADR 0146 / spec #594's page matrix (#2182).
+    ///
+    /// Covers: story:5-27, story:5-28
+    #[rstest]
+    #[case::gesture(PageEvent::Gesture, CLOSED)]
+    #[case::read(PageEvent::Read, CLOSED)]
+    #[case::model_read(PageEvent::ModelRead, CLOSED)]
+    #[case::goto(PageEvent::Goto, CLOSED)]
+    #[case::external_nav(PageEvent::ExternalNav, Ok((PageState::Closing, PageEffect::Close)))]
+    #[case::committed(PageEvent::Committed, INTERNAL)]
+    #[case::nav_failed(PageEvent::NavFailed, INTERNAL)]
+    #[case::judged(PageEvent::Judged, INTERNAL)]
+    #[case::pause(PageEvent::Pause, CLOSED)]
+    #[case::pause_ended(PageEvent::PauseEnded, INTERNAL)]
+    #[case::close(PageEvent::Close, Ok((PageState::Closing, PageEffect::Close)))]
+    #[case::target_destroyed(PageEvent::TargetDestroyed, Ok((PageState::Closed, PageEffect::ClosedInBrowser)))]
+    #[case::renderer_crash(PageEvent::RendererCrash, Ok((PageState::Crashed, PageEffect::RendererCrash)))]
+    #[case::browser_quit(PageEvent::BrowserQuit, Ok((PageState::Closed, PageEffect::Quit)))]
+    #[case::browser_crash(PageEvent::BrowserCrash, Ok((PageState::Crashed, PageEffect::BrowserCrash)))]
+    #[case::target_event(PageEvent::TargetEvent, Ok((PageState::Spare, PageEffect::Nothing)))]
+    #[case::lease_ended(PageEvent::LeaseEnded, Ok((PageState::Closing, PageEffect::Close)))]
+    #[case::memory_exceeded(PageEvent::MemoryExceeded, Ok((PageState::Closing, PageEffect::Close)))]
+    #[case::events_lost(PageEvent::EventsLost, Ok((PageState::Closing, PageEffect::Close)))]
+    #[case::release(PageEvent::Release, INTERNAL)]
+    #[case::reuse(PageEvent::Reuse, Ok((PageState::Open, PageEffect::Reuse)))]
+    fn spare(#[case] event: PageEvent, #[case] expected: Outcome) {
+        assert_eq!(outcome(PageState::Spare, event), expected);
     }
 
     /// `Crashed`'s row of spec #594's page matrix.
@@ -380,6 +418,7 @@ mod page {
     #[rstest]
     #[case::gesture(PageEvent::Gesture, PAGE_CRASHED)]
     #[case::read(PageEvent::Read, PAGE_CRASHED)]
+    #[case::model_read(PageEvent::ModelRead, PAGE_CRASHED)]
     #[case::goto(PageEvent::Goto, PAGE_CRASHED)]
     #[case::external_nav(PageEvent::ExternalNav, Ok((PageState::Crashed, PageEffect::Nothing)))]
     #[case::committed(PageEvent::Committed, Ok((PageState::Crashed, PageEffect::Nothing)))]
@@ -396,6 +435,8 @@ mod page {
     #[case::lease_ended(PageEvent::LeaseEnded, Ok((PageState::Crashed, PageEffect::Release)))]
     #[case::memory_exceeded(PageEvent::MemoryExceeded, Ok((PageState::Crashed, PageEffect::Release)))]
     #[case::events_lost(PageEvent::EventsLost, Ok((PageState::Crashed, PageEffect::Release)))]
+    #[case::release(PageEvent::Release, INTERNAL)]
+    #[case::reuse(PageEvent::Reuse, INTERNAL)]
     fn crashed(#[case] event: PageEvent, #[case] expected: Outcome) {
         assert_eq!(outcome(PageState::Crashed, event), expected);
     }
@@ -406,6 +447,7 @@ mod page {
     #[rstest]
     #[case::gesture(PageEvent::Gesture, CLOSED)]
     #[case::read(PageEvent::Read, CLOSED)]
+    #[case::model_read(PageEvent::ModelRead, CLOSED)]
     #[case::goto(PageEvent::Goto, CLOSED)]
     #[case::external_nav(PageEvent::ExternalNav, Ok((PageState::Closing, PageEffect::Nothing)))]
     #[case::committed(PageEvent::Committed, Ok((PageState::Closing, PageEffect::Nothing)))]
@@ -422,6 +464,8 @@ mod page {
     #[case::lease_ended(PageEvent::LeaseEnded, Ok((PageState::Closing, PageEffect::Nothing)))]
     #[case::memory_exceeded(PageEvent::MemoryExceeded, Ok((PageState::Closing, PageEffect::Nothing)))]
     #[case::events_lost(PageEvent::EventsLost, Ok((PageState::Closing, PageEffect::Nothing)))]
+    #[case::release(PageEvent::Release, INTERNAL)]
+    #[case::reuse(PageEvent::Reuse, INTERNAL)]
     fn closing(#[case] event: PageEvent, #[case] expected: Outcome) {
         assert_eq!(outcome(PageState::Closing, event), expected);
     }
@@ -432,6 +476,7 @@ mod page {
     #[rstest]
     #[case::gesture(PageEvent::Gesture, CLOSED)]
     #[case::read(PageEvent::Read, CLOSED)]
+    #[case::model_read(PageEvent::ModelRead, CLOSED)]
     #[case::goto(PageEvent::Goto, CLOSED)]
     #[case::external_nav(PageEvent::ExternalNav, Ok((PageState::Closed, PageEffect::Nothing)))]
     #[case::committed(PageEvent::Committed, Ok((PageState::Closed, PageEffect::Nothing)))]
@@ -448,6 +493,8 @@ mod page {
     #[case::lease_ended(PageEvent::LeaseEnded, Ok((PageState::Closed, PageEffect::Nothing)))]
     #[case::memory_exceeded(PageEvent::MemoryExceeded, Ok((PageState::Closed, PageEffect::Nothing)))]
     #[case::events_lost(PageEvent::EventsLost, Ok((PageState::Closed, PageEffect::Nothing)))]
+    #[case::release(PageEvent::Release, INTERNAL)]
+    #[case::reuse(PageEvent::Reuse, INTERNAL)]
     fn closed(#[case] event: PageEvent, #[case] expected: Outcome) {
         assert_eq!(outcome(PageState::Closed, event), expected);
     }
@@ -467,6 +514,25 @@ mod page {
 #[case::hosted_browser_host(Kind::HostedBrowserHost, false)]
 fn only_a_browser_launched_here_holds_a_local_address(#[case] kind: Kind, #[case] holds: bool) {
     assert_eq!(kind.launched_here(), holds);
+}
+
+/// A certificate exception is honoured by any browser launched here or on a
+/// Browser host, and refused on a Borrowed browser (`cdp_url`,
+/// `running_browser` or `client_browser`; ADRs 0042 and 0056).
+///
+/// Covers: story:4-42
+#[rstest::rstest]
+#[case::launched(Kind::Launched, true)]
+#[case::profile_directory(Kind::ProfileDirectory, true)]
+#[case::in_place_profile_directory(Kind::InPlaceProfileDirectory, true)]
+#[case::borrowed(Kind::Borrowed, false)]
+#[case::persons_browser_host(Kind::PersonsBrowserHost, true)]
+#[case::hosted_browser_host(Kind::HostedBrowserHost, true)]
+fn only_a_borrowed_browser_refuses_a_certificate_exception(
+    #[case] kind: Kind,
+    #[case] supported: bool,
+) {
+    assert_eq!(kind.supports_certificate_exception(), supported);
 }
 
 use super::Source as Kind;

@@ -151,7 +151,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "session_new_page",
                     "session_pages",
                 ],
-                "wire_bytes": 155199,
+                "wire_bytes": 174036,
             },
             "data": {
                 "count": 10,
@@ -206,7 +206,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "session_new_page",
                     "session_pages",
                 ],
-                "wire_bytes": 86316,
+                "wire_bytes": 101659,
             },
             "agent": {
                 "count": 33,
@@ -245,7 +245,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "session_new_page",
                     "session_pages",
                 ],
-                "wire_bytes": 86316,
+                "wire_bytes": 101659,
             },
             "run": {
                 "count": 22,
@@ -277,7 +277,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
             },
             "code": {"count": 0, "tools": [], "wire_bytes": 12},
             "full": {
-                "count": 104,
+                "count": 106,
                 "tools": [
                     "audit_export",
                     "audit_verify",
@@ -287,8 +287,10 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "catalog_run_start",
                     "certs_list",
                     "config_explain",
+                    "crawl_request_kept_responses",
                     "crawl_start",
                     "daemon_health",
+                    "daemon_setup",
                     "daemon_status",
                     "daemon_stop",
                     "dataset_list",
@@ -384,7 +386,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "usage_list",
                     "usage_set",
                 ],
-                "wire_bytes": 310312,
+                "wire_bytes": 334869,
             },
         }
     )

@@ -156,7 +156,7 @@ pub(crate) trait Observe: Sync {
     /// A connection for `authority` met the upstream proxy as `met`.
     fn upstream(&self, authority: &str, met: Met);
     /// A client gave no credentials, or wrong ones when `given`.
-    fn unauthenticated(&self, given: bool);
+    fn unauthenticated(&self, given: bool) -> impl Future<Output = ()> + Send;
     /// The relay terminated a connection to `host` and relayed it, through
     /// `used` when an exception let it pass (ADR 0042).
     fn terminated(&self, host: &str, used: Option<&ExceptionUsed>);
@@ -219,6 +219,19 @@ pub(crate) enum Served {
     Failed,
 }
 
+/// The synthetic host of the engine's one-time relay authentication probe
+/// (ADR 0140, #1895): once the browser supplies valid `Proxy-Authorization`,
+/// the relay answers `200 OK` directly without DNS or any external connection
+/// so the browser context caches the relay's credentials for clean pages.
+pub(crate) const AUTH_PROBE_HOST: &str = "goodfetch-relay-auth.invalid";
+
+/// The URL the engine's one-time relay authentication priming page navigates
+/// to, matching [`AUTH_PROBE_HOST`].
+pub(crate) const AUTH_PROBE_URL: &str = "http://goodfetch-relay-auth.invalid/";
+
+/// The relay's direct answer to an authenticated [`AUTH_PROBE_HOST`] probe.
+const AUTH_PROBE_OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
 /// Serves one connection of the browser's.
 ///
 /// # Cancel safety
@@ -251,11 +264,15 @@ where
     };
     let given = head.authorization.as_deref().unwrap_or_default();
     if !same_token(given, &relaying.authorization) {
-        observe.unauthenticated(head.authorization.is_some());
+        observe.unauthenticated(head.authorization.is_some()).await;
         let _ = browser.write_all(AUTHENTICATE).await;
         return Served::Unauthenticated;
     }
-    if let Target::Absolute { .. } = head.target {
+    if let Target::Absolute { ref host, .. } = head.target {
+        if host.eq_ignore_ascii_case(AUTH_PROBE_HOST) {
+            let _ = browser.write_all(AUTH_PROBE_OK).await;
+            return Served::Relayed { up: 0, down: 0 };
+        }
         return plain(browser, head, rest, (relaying, network), observe).await;
     }
     tunnel(browser, &head, rest, (relaying, network), observe).await
@@ -914,7 +931,7 @@ where
             .as_deref()
             .is_some_and(|given| !same_token(given, &relaying.authorization));
         if other {
-            observe.unauthenticated(true);
+            observe.unauthenticated(true).await;
             let _ = to_browser.write_all(AUTHENTICATE).await;
             return Served::Unauthenticated;
         }

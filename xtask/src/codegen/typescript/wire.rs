@@ -448,6 +448,53 @@ fn may_be_text(variant: &Value) -> bool {
     }
 }
 
+impl Walk<'_> {
+    fn build<'b>(
+        &self,
+        own: impl Fn(&str) -> bool,
+        operations: impl IntoIterator<Item = (&'b str, &'b str, &'b str)>,
+        events: impl IntoIterator<Item = (&'b str, &'b str)>,
+    ) -> Result<Wire> {
+        let mut types = BTreeMap::new();
+        for (name, schema) in self.definitions {
+            if !own(name) || !self.holding.contains(name) || is_time(schema) {
+                continue;
+            }
+            let path = self
+                .found(schema)
+                .with_context(|| format!("the type `{name}`"))?
+                .and_then(|found| found.path());
+            let Some(path) = path else {
+                bail!(
+                    "the type `{name}` holds a field to rename or a point in time where the wire table does not look"
+                );
+            };
+            types.insert(name.clone(), path);
+        }
+        let path_of = |name: &str| self.reference(name).and_then(|found| found.path());
+        let mut params = BTreeMap::new();
+        let mut results = BTreeMap::new();
+        for (operation, params_type, result_type) in operations {
+            if let Some(path) = path_of(params_type) {
+                params.insert(operation.to_owned(), path);
+            }
+            if let Some(path) = path_of(result_type) {
+                results.insert(operation.to_owned(), path);
+            }
+        }
+        let events = events
+            .into_iter()
+            .filter_map(|(event, payload)| Some((event.to_owned(), path_of(payload)?)))
+            .collect();
+        Ok(Wire {
+            types,
+            params,
+            results,
+            events,
+        })
+    }
+}
+
 /// The table of `definitions`: the path of each type `own` names that
 /// holds something, of each of `operations`' params and result that does,
 /// an operation given with its params' and its result's types, and of each
@@ -458,44 +505,7 @@ pub(super) fn wire<'a>(
     operations: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
     events: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Result<Wire> {
-    let walk = Walk::new(definitions);
-    let mut types = BTreeMap::new();
-    for (name, schema) in definitions {
-        if !own(name) || !walk.holding.contains(name) || is_time(schema) {
-            continue;
-        }
-        let path = walk
-            .found(schema)
-            .with_context(|| format!("the type `{name}`"))?
-            .and_then(|found| found.path());
-        let Some(path) = path else {
-            bail!(
-                "the type `{name}` holds a field to rename or a point in time where the wire table does not look"
-            );
-        };
-        types.insert(name.clone(), path);
-    }
-    let path_of = |name: &str| walk.reference(name).and_then(|found| found.path());
-    let mut params = BTreeMap::new();
-    let mut results = BTreeMap::new();
-    for (operation, params_type, result_type) in operations {
-        if let Some(path) = path_of(params_type) {
-            params.insert(operation.to_owned(), path);
-        }
-        if let Some(path) = path_of(result_type) {
-            results.insert(operation.to_owned(), path);
-        }
-    }
-    let events = events
-        .into_iter()
-        .filter_map(|(event, payload)| Some((event.to_owned(), path_of(payload)?)))
-        .collect();
-    Ok(Wire {
-        types,
-        params,
-        results,
-        events,
-    })
+    Walk::new(definitions).build(own, operations, events)
 }
 
 /// Where a value schema that references no type, such as a setting's,

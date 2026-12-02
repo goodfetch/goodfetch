@@ -11,9 +11,9 @@ use goodfetch_page::page_value::Permit;
 use goodfetch_protocol::foxhound::crawl::{RESPONSE_NOT_OK, RESPONSE_UNAVAILABLE};
 use url::Url;
 
-use super::HttpTier;
+use super::http_tier::HttpTier;
 use crate::chain::{Gating, HopGate, Skip, Stop, follow};
-use crate::driver::{FetchFailure, Hop, fetch};
+use crate::driver::{FetchFailure, Hop};
 use crate::gate::{ConditionalRevisit, HandOver};
 
 /// Response headers of a syndication source fetch relevant to revisit
@@ -198,19 +198,19 @@ impl HttpTier {
         let hop = Hop {
             url: hub.clone(),
             method: http::Method::POST,
-            headers: vec![(
-                "content-type".to_owned(),
-                "application/x-www-form-urlencoded".to_owned(),
-            )],
+            headers: [("content-type", "application/x-www-form-urlencoded")]
+                .into_iter()
+                .collect(),
             body: Some(Bytes::from(form_body)),
             read: false,
         };
-        let answer = fetch(self.transport.as_ref(), &hop, &self.bounds, clock)
-            .await
-            .map_err(|error| WebSubSubscribeError::Transport {
-                hub_origin: hub_origin.clone(),
-                code: error.error().code().to_owned(),
-            })?;
+        let answer =
+            self.fetch_hop(&hop, clock)
+                .await
+                .map_err(|error| WebSubSubscribeError::Transport {
+                    hub_origin: hub_origin.clone(),
+                    code: error.error().code().to_owned(),
+                })?;
         if (200..300).contains(&answer.status) {
             Ok(())
         } else {
@@ -234,19 +234,18 @@ impl HttpTier {
         let mut hop = Hop::get(url.clone());
         if let Some(cond) = conditional {
             if let Some(etag) = &cond.etag {
-                hop.headers.push(("if-none-match".to_owned(), etag.clone()));
+                hop.headers.push("if-none-match", etag.clone());
             }
             if let Some(last_modified) = &cond.last_modified {
-                hop.headers
-                    .push(("if-modified-since".to_owned(), last_modified.clone()));
+                hop.headers.push("if-modified-since", last_modified.clone());
             }
         }
         let fetched = match follow(
             hop,
-            &self.following,
+            self.following(),
             &gate,
             (&clock, run.owner(), run.metrics().counted_work()),
-            |hop| async move { fetch(self.transport.as_ref(), &hop, &self.bounds, &clock).await },
+            |hop| async move { self.fetch_hop(&hop, &clock).await },
         )
         .await
         {
@@ -280,7 +279,7 @@ impl HttpTier {
         if (200..300).contains(&status) {
             return Ok(SyndicationFetched::Modified {
                 body: fetched.body,
-                headers: SourceHeaders::from_pairs(&fetched.headers),
+                headers: SourceHeaders::from_pairs(fetched.headers.as_pairs()),
             });
         }
         let details = serde_json::json!({ "url": fetched.url.as_str(), "status": status });
@@ -318,6 +317,9 @@ impl HopGate for SitemapHops<'_> {
 
     fn wait_until<'a>(&'a self, _hop: &'a Hop, until: std::time::SystemTime) -> Gating<'a, ()> {
         Box::pin(async move {
+            if self.0.of_run.replaying() {
+                return;
+            }
             let clock = self.0.run().identity.clock();
             if let Ok(wait) = until.duration_since(clock.wall()) {
                 clock.sleep(wait).await;

@@ -100,12 +100,12 @@ fn read_the_list(kind: &'static str) -> impl FnMut(&mut Inside<'_>, &Value) -> V
             .get("result")
             .map(|result| result["response"].clone())
         else {
-            return json!({ "result": { "records": [] } });
+            return json!({ "result": {} });
         };
         let mut items = Vec::new();
         for (id, _, _) in armed.iter().skip(1) {
             let Some(response) = replies[id].get("result").map(|result| &result["response"]) else {
-                return json!({ "result": { "records": [] } });
+                return json!({ "result": {} });
             };
             let read = inside.call(
                 "response.body",
@@ -132,7 +132,7 @@ fn read_the_list(kind: &'static str) -> impl FnMut(&mut Inside<'_>, &Value) -> V
             }),
         );
         assert!(reply.get("result").is_some(), "{reply}");
-        json!({ "result": { "records": [] } })
+        json!({ "result": {} })
     }
 }
 
@@ -146,6 +146,10 @@ fn body_of(path: &str) -> Vec<u8> {
 }
 
 /// The Records the Run `run_id` committed, sorted.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+)]
 fn committed(env: &TestEnv, run_id: &str) -> Vec<Value> {
     let connection = Connection::open(HomeLayout::of(env.home()).run_file(run_id)).unwrap();
     let mut statement = connection.prepare("SELECT data FROM records").unwrap();
@@ -315,7 +319,7 @@ fn read_the_second_call(inside: &mut Inside<'_>, handle: &Value) -> Value {
         }),
     );
     assert!(reply.get("result").is_some(), "{reply}");
-    json!({ "result": { "records": [] } })
+    json!({ "result": {} })
 }
 
 /// A replayed call whose answer nests past `network.max_json_depth` answers
@@ -632,6 +636,64 @@ mod linux {
         Some(reply)
     }
 
+    /// Serves RFC 1035 TCP-framed DNS queries on `dns_tcp` until `stop` is set,
+    /// matching `DnsNamespace`'s `options use-vc` resolver configuration.
+    fn serve_tcp_dns(
+        dns_tcp: TcpListener,
+        rebind_flag: PathBuf,
+        public: Ipv4Addr,
+        stop: Arc<AtomicBool>,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match dns_tcp.accept() {
+                    Ok((mut stream, _)) => {
+                        let flag = rebind_flag.clone();
+                        let stop = Arc::clone(&stop);
+                        thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                            while !stop.load(Ordering::Relaxed) {
+                                let mut len_buf = [0u8; 2];
+                                match stream.read_exact(&mut len_buf) {
+                                    Ok(()) => {}
+                                    Err(err)
+                                        if matches!(
+                                            err.kind(),
+                                            ErrorKind::WouldBlock | ErrorKind::TimedOut
+                                        ) =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                                let len = usize::from(u16::from_be_bytes(len_buf));
+                                let mut query = vec![0u8; len];
+                                if stream.read_exact(&mut query).is_err() {
+                                    break;
+                                }
+                                let ip = if flag.exists() {
+                                    Ipv4Addr::LOCALHOST
+                                } else {
+                                    public
+                                };
+                                if let Some(reply) = dns_reply(&query, ip) {
+                                    let reply_len = u16::try_from(reply.len()).unwrap();
+                                    let _ = stream.write_all(&reply_len.to_be_bytes());
+                                    let _ = stream.write_all(&reply);
+                                }
+                            }
+                        });
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+    }
+
     /// Covers: story:4-98, story:4-102, story:4-103, error:egress_refused
     #[test]
     fn a_refused_replayed_call_on_discovered_api_answers_no_wait_and_reports_the_refusal() {
@@ -640,8 +702,10 @@ mod linux {
         let public = Ipv4Addr::new(127, 0, 0, 2);
         let rebind_flag = env.folder().join("rebind.flag");
 
-        let dns_socket = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
-        let dns_addr = dns_socket.local_addr().unwrap();
+        let dns_tcp = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let dns_addr = dns_tcp.local_addr().unwrap();
+        let dns_socket = UdpSocket::bind(dns_addr).unwrap();
+        dns_tcp.set_nonblocking(true).unwrap();
         dns_socket
             .set_read_timeout(Some(Duration::from_millis(50)))
             .unwrap();
@@ -664,6 +728,7 @@ mod linux {
                 }
             }
         });
+        let dns_tcp_thread = serve_tcp_dns(dns_tcp, rebind_flag.clone(), public, Arc::clone(&stop));
 
         let env = env
             .with_variable(BROWSERS_PATH_VARIABLE, cache.to_str().unwrap())
@@ -678,6 +743,7 @@ mod linux {
             .unwrap();
         stop.store(true, Ordering::Relaxed);
         let _ = dns_thread.join();
+        let _ = dns_tcp_thread.join();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -813,12 +879,12 @@ mod linux {
             .get("result")
             .map(|result| result["response"].clone())
         else {
-            return json!({ "result": { "records": [] } });
+            return json!({ "result": {} });
         };
         let mut items = Vec::new();
         for id in ["finished-0", "finished-1"] {
             let Some(response) = replies[id].get("result").map(|result| &result["response"]) else {
-                return json!({ "result": { "records": [] } });
+                return json!({ "result": {} });
             };
             let read = inside.call(
                 "response.body",
@@ -839,7 +905,7 @@ mod linux {
             }),
         );
         assert!(reply.get("result").is_some(), "{reply}");
-        json!({ "result": { "records": [] } })
+        json!({ "result": {} })
     }
 
     #[ignore = "run as a child by discovered_api::linux::a_refused_replayed_call_on_discovered_api_answers_no_wait_and_reports_the_refusal"]
@@ -934,4 +1000,533 @@ mod linux {
             "{finished}\n{outcomes_reply}\n{tiers_chosen:?}"
         );
     }
+}
+
+/// Forcing `fetch.tier: discovered_api` is accepted at crawl start, takes one
+/// blocking-off browser sample per Label on a domain to capture the replay
+/// plan (even under `consent.handling: off`), and serves later requests on
+/// forced `discovered_api` replaying that plan (ADRs 0020 and 0048; issue
+/// 1638).
+///
+/// Covers: story:5-119, story:5-118, setting:fetch.tier
+#[test]
+fn a_forced_discovered_api_tier_takes_one_browser_sample_and_replays_its_plan() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    let seeds: Vec<Value> = (1..=4)
+        .map(|n| json!({ "url": proving_ground.url(HOST, &format!("/scroll/{n}")), "label": "scroll" }))
+        .collect();
+    let finished = crawl_declaring(
+        &mut engine,
+        "forced-api-scroll",
+        &seeds,
+        &json!({ "scroll": {} }),
+        &settings(
+            &proving_ground,
+            &json!({
+                "fetch": { "tier": "discovered_api" },
+                "consent": { "handling": "off" },
+                "politeness": { "domain": { "concurrency": 1, "delay": 0 } },
+                "site_preferences": { "respect_robots_txt": false },
+            }),
+        ),
+        &mut read_the_list("scroll"),
+    );
+    assert!(engine.finished());
+
+    let records = committed(&env, "forced-api-scroll");
+    assert_eq!(
+        (
+            &finished["result"]["lifecycle"],
+            chosen(&env, "forced-api-scroll"),
+            records.len(),
+            records
+                .iter()
+                .all(|record| record["items"].as_array().unwrap().len() == 4),
+        ),
+        (
+            &json!("finished"),
+            vec![
+                "browser sample".to_owned(),
+                "discovered_api forced".to_owned(),
+                "discovered_api forced".to_owned(),
+                "discovered_api forced".to_owned(),
+            ],
+            4,
+            true,
+        )
+    );
+}
+
+/// Arms one `page.wait_for_*` wait (`method`) matching `glob`, reloads the
+/// page, and returns the wait's reply.
+fn wait_across_reload(inside: &mut Inside<'_>, page_id: &Value, method: &str, glob: &str) -> Value {
+    let rpc = inside.engine();
+    rpc.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "wait",
+        "method": method,
+        "params": {
+            "page_id": page_id,
+            "url": { "kind": "glob", "pattern": glob },
+            "timeout": 15_000,
+        },
+    }));
+    rpc.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "reload",
+        "method": "page.reload",
+        "params": { "page_id": page_id },
+    }));
+    let mut waited = Value::Null;
+    for _ in 0..2 {
+        let reply = rpc.next().unwrap();
+        if reply["id"] == "wait" {
+            waited = reply;
+        }
+    }
+    waited
+}
+
+/// Arms `page.wait_for_request`, `page.wait_for_response`, and
+/// `page.wait_for_request_finished` for `glob`, reloads the page, verifies
+/// each reply's shape and readable `response.body`, and returns `"served"`.
+fn all_replayed_waits(inside: &mut Inside<'_>, page_id: &Value, glob: &str) -> Value {
+    let rpc = inside.engine();
+    let armed = [
+        ("req", "page.wait_for_request"),
+        ("res", "page.wait_for_response"),
+        ("fin", "page.wait_for_request_finished"),
+    ];
+    for (id, method) in armed {
+        rpc.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": {
+                "page_id": page_id,
+                "url": { "kind": "glob", "pattern": glob },
+                "timeout": 15_000,
+            },
+        }));
+    }
+    rpc.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "reload",
+        "method": "page.reload",
+        "params": { "page_id": page_id },
+    }));
+    let mut replies = std::collections::BTreeMap::new();
+    while replies.len() < armed.len() + 1 {
+        let reply = rpc.next().unwrap();
+        let id = reply["id"].as_str().unwrap_or_default().to_owned();
+        replies.insert(id, reply);
+    }
+    assert_eq!(
+        replies["req"]["result"]["method"],
+        json!("GET"),
+        "{replies:?}"
+    );
+    assert!(
+        replies["req"]["result"]["url"]
+            .as_str()
+            .is_some_and(|u| u.contains("/api/")),
+        "{replies:?}"
+    );
+    assert_eq!(
+        replies["res"]["result"]["response"]["status"],
+        json!(200),
+        "{replies:?}"
+    );
+    let finished_id = replies["fin"]["result"]["response"]["request_id"].clone();
+    let body_reply = inside.call(
+        "response.body",
+        &json!({ "page_id": page_id, "request_id": finished_id }),
+    );
+    let path = body_reply["result"]["path"]
+        .as_str()
+        .unwrap_or_else(|| panic!("body failed: {body_reply}"));
+    let parsed: Value = serde_json::from_slice(&body_of(path)).unwrap();
+    assert!(parsed.is_object(), "{parsed}");
+    json!("served")
+}
+
+/// Calls `crawl_request.kept_response` for `glob` on `handle`.
+fn call_kept_response(inside: &mut Inside<'_>, handle: &Value, glob: &str) -> Value {
+    inside.call(
+        "crawl_request.kept_response",
+        &json!({
+            "run_id": handle["run_id"],
+            "crawl_request_id": handle["crawl_request"]["id"],
+            "lease_epoch": handle["lease_epoch"],
+            "url": { "kind": "glob", "pattern": glob },
+            "timeout": 15_000,
+        }),
+    )
+}
+
+/// Calls `crawl_request.kept_responses` on `handle`.
+fn call_kept_responses(inside: &mut Inside<'_>, handle: &Value) -> Value {
+    inside.call(
+        "crawl_request.kept_responses",
+        &json!({
+            "run_id": handle["run_id"],
+            "crawl_request_id": handle["crawl_request"]["id"],
+            "lease_epoch": handle["lease_epoch"],
+        }),
+    )
+}
+
+fn forced_network_wait_step(
+    inside: &mut Inside<'_>,
+    handle: &Value,
+    n: usize,
+) -> (Value, Option<Value>) {
+    let page_id = &handle["page_id"];
+    let err_pair = |reply: Value| {
+        (
+            reply["error"]["data"]["code"].clone(),
+            Some(reply["error"].clone()),
+        )
+    };
+    match n {
+        1 | 2 => {
+            let kept = call_kept_response(inside, handle, "**/api/feed/1");
+            let listed = call_kept_responses(inside, handle);
+            let count = listed["result"]["responses"].as_array().map_or(0, Vec::len);
+            (json!([kept["result"]["status"], count]), None)
+        }
+        3 => (all_replayed_waits(inside, page_id, "**/api/feed/1"), None),
+        4 => err_pair(wait_across_reload(
+            inside,
+            page_id,
+            "page.wait_for_request",
+            "**/feed*",
+        )),
+        5 => err_pair(wait_across_reload(
+            inside,
+            page_id,
+            "page.wait_for_response",
+            "**/feed*",
+        )),
+        6 => err_pair(wait_across_reload(
+            inside,
+            page_id,
+            "page.wait_for_request_finished",
+            "**/feed*",
+        )),
+        7 => err_pair(call_kept_response(inside, handle, "**/api/never")),
+        8 => err_pair(inside.call(
+            "page.on",
+            &json!({ "page_id": page_id, "event": "response" }),
+        )),
+        _ => unreachable!("unexpected seed {n}"),
+    }
+}
+
+/// End-to-end `NetworkWait` row on forced `discovered_api` (ADR 0093, ADR 0110,
+/// issue 1659): after the one browser sample learns `/api/feed/1`, matched
+/// `kept_response`, `kept_responses`, `wait_for_request`, `wait_for_response`,
+/// and `wait_for_request_finished` are served from the replayed call on
+/// `discovered_api`; unanswered waits and unserved `NetworkWait` operations
+/// (`page.on`) fail with `browser_required` in one attempt with no escalation.
+///
+/// Covers: story:6-261, story:6-259, setting:fetch.tier, setting:fetch.kept_responses.urls, error:browser_required, operation:page.wait_for_request, operation:page.wait_for_response, operation:page.wait_for_request_finished, operation:crawl_request.kept_response, operation:crawl_request.kept_responses, operation:page.on
+#[test]
+fn under_a_forced_discovered_api_the_network_wait_row_is_served_or_refused() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    let seeds: Vec<Value> = (1..=8)
+        .map(|n| {
+            json!({
+                "url": proving_ground.url("rendered.test", &format!("/feed?n={n}")),
+                "label": "feed",
+            })
+        })
+        .collect();
+    let mut seen: std::collections::BTreeMap<usize, Vec<(Value, Value)>> =
+        std::collections::BTreeMap::new();
+
+    crawl_declaring(
+        &mut engine,
+        "discovered-api-network-wait-forced",
+        &seeds,
+        &json!({
+            "feed": {
+                "settings": {
+                    "fetch": {
+                        "tier": "discovered_api",
+                        "kept_responses": { "urls": ["**/api/feed/*"] }
+                    }
+                }
+            }
+        }),
+        &settings(
+            &proving_ground,
+            &json!({
+                "consent": { "handling": "off" },
+                "politeness": { "domain": { "concurrency": 1, "delay": 0 } },
+                "site_preferences": { "respect_robots_txt": false },
+            }),
+        ),
+        &mut |inside, handle| {
+            let n: usize = handle["crawl_request"]["url"]
+                .as_str()
+                .unwrap()
+                .rsplit('=')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let (answer, failed) = forced_network_wait_step(inside, handle, n);
+            seen.entry(n)
+                .or_default()
+                .push((handle["tier"].clone(), answer));
+            failed.map_or_else(
+                || json!({ "result": {} }),
+                |error| json!({ "error": error }),
+            )
+        },
+    );
+    let mut ended = crate::served_calls::ended(&mut engine, "discovered-api-network-wait-forced");
+    assert!(engine.finished());
+    ended.sort_by_key(ToString::to_string);
+
+    let refused = || vec![(json!("discovered_api"), json!("browser_required"))];
+    let expected_seen = std::collections::BTreeMap::from([
+        (1, vec![(json!("browser"), json!([200, 1]))]),
+        (2, vec![(json!("discovered_api"), json!([200, 1]))]),
+        (3, vec![(json!("discovered_api"), json!("served"))]),
+        (4, refused()),
+        (5, refused()),
+        (6, refused()),
+        (7, refused()),
+        (8, refused()),
+    ]);
+    let mut expected_ended = vec![
+        json!(["/feed?n=1", "succeeded", null, 1]),
+        json!(["/feed?n=2", "succeeded", null, 1]),
+        json!(["/feed?n=3", "succeeded", null, 1]),
+        json!(["/feed?n=4", "failed", "browser_required", 1]),
+        json!(["/feed?n=5", "failed", "browser_required", 1]),
+        json!(["/feed?n=6", "failed", "browser_required", 1]),
+        json!(["/feed?n=7", "failed", "browser_required", 1]),
+        json!(["/feed?n=8", "failed", "browser_required", 1]),
+    ];
+    expected_ended.sort_by_key(ToString::to_string);
+    assert_eq!((seen, ended), (expected_seen, expected_ended));
+}
+
+fn push_item_sample(inside: &mut Inside<'_>, handle: &Value) -> Value {
+    let kept = call_kept_response(inside, handle, "**/api/items/I-0001");
+    let Some(response) = kept.get("result") else {
+        return json!({ "error": kept["error"] });
+    };
+    let body_reply = inside.call(
+        "response.body",
+        &json!({ "page_id": handle["page_id"], "request_id": response["request_id"] }),
+    );
+    let path = body_reply["result"]["path"].as_str().unwrap();
+    let body: Value = serde_json::from_slice(&body_of(path)).unwrap();
+    let pushed = inside.call(
+        "crawl_request.push",
+        &json!({
+            "run_id": handle["run_id"],
+            "crawl_request_id": handle["crawl_request"]["id"],
+            "lease_epoch": handle["lease_epoch"],
+            "dataset": "pages",
+            "records": [{ "id": body["id"], "name": body["name"] }],
+        }),
+    );
+    assert!(pushed.get("result").is_some(), "{pushed}");
+    json!({ "result": {} })
+}
+
+fn auto_network_wait_step(
+    inside: &mut Inside<'_>,
+    handle: &Value,
+    n: usize,
+) -> (Value, Option<Value>) {
+    let page_id = &handle["page_id"];
+    let tier = &handle["tier"];
+    let unwrap_or_err = |reply: Value, read: fn(&Value) -> Value| {
+        if let Some(error) = reply.get("error") {
+            (error["data"]["code"].clone(), Some(error.clone()))
+        } else {
+            (read(&reply["result"]), None)
+        }
+    };
+    match n {
+        4 => {
+            let kept = call_kept_response(inside, handle, "**/api/items/I-0001");
+            let listed = call_kept_responses(inside, handle);
+            let count = listed["result"]["responses"].as_array().map_or(0, Vec::len);
+            (json!([kept["result"]["status"], count]), None)
+        }
+        5 => (
+            all_replayed_waits(inside, page_id, "**/api/items/I-0001"),
+            None,
+        ),
+        6 => unwrap_or_err(
+            wait_across_reload(inside, page_id, "page.wait_for_request", "**/details"),
+            |r| r["method"].clone(),
+        ),
+        7 => unwrap_or_err(
+            wait_across_reload(inside, page_id, "page.wait_for_response", "**/details"),
+            |r| r["response"]["status"].clone(),
+        ),
+        8 => unwrap_or_err(
+            wait_across_reload(
+                inside,
+                page_id,
+                "page.wait_for_request_finished",
+                "**/details",
+            ),
+            |r| r["response"]["status"].clone(),
+        ),
+        9 => unwrap_or_err(call_kept_response(inside, handle, "**/details"), |r| {
+            r["status"].clone()
+        }),
+        10 if *tier == json!("discovered_api") => {
+            let reply = inside.call(
+                "page.on",
+                &json!({ "page_id": page_id, "event": "response" }),
+            );
+            (
+                reply["error"]["data"]["code"].clone(),
+                Some(reply["error"].clone()),
+            )
+        }
+        10 => {
+            let rpc = inside.engine();
+            rpc.send(&json!({
+                "jsonrpc": "2.0",
+                "id": "sub",
+                "method": "page.on",
+                "params": { "page_id": page_id, "event": "response" },
+            }));
+            rpc.send(&json!({
+                "jsonrpc": "2.0",
+                "method": "$/cancel",
+                "params": { "id": "sub" },
+            }));
+            while rpc.next().unwrap().get("id") != Some(&json!("sub")) {}
+            (json!("subscribed"), None)
+        }
+        _ => unreachable!("unexpected seed {n}"),
+    }
+}
+
+/// End-to-end `NetworkWait` row on `discovered_api` under `fetch.tier: auto`
+/// (ADR 0093, ADR 0110, issue 1659): after three samples move the Label onto
+/// `discovered_api`, matched `kept_response`, `kept_responses`,
+/// `wait_for_request`, `wait_for_response` and `wait_for_request_finished`
+/// succeed on `discovered_api`; unanswered waits for a non-JSON iframe
+/// response (`**/details`) and unserved `page.on` escalate once from
+/// `discovered_api` (`attempt_ended`) and succeed on `browser` in the same
+/// attempt, with Provenance naming each escalating call.
+///
+/// Covers: story:6-261, story:6-259, story:5-115, setting:fetch.tier, setting:fetch.kept_responses.urls, error:attempt_ended, operation:page.wait_for_request, operation:page.wait_for_response, operation:page.wait_for_request_finished, operation:crawl_request.kept_response, operation:crawl_request.kept_responses, operation:page.on
+#[test]
+fn under_auto_unanswered_network_waits_on_discovered_api_escalate_once_to_the_browser() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    let seeds: Vec<Value> = (1..=10)
+        .map(|n| {
+            json!({
+                "url": proving_ground.url("rendered.test", &format!("/items/I-0001?n={n}")),
+                "label": "item",
+            })
+        })
+        .collect();
+    let mut seen: std::collections::BTreeMap<usize, Vec<(Value, Value)>> =
+        std::collections::BTreeMap::new();
+
+    crawl_declaring(
+        &mut engine,
+        "discovered-api-network-wait-auto",
+        &seeds,
+        &json!({
+            "item": {
+                "settings": {
+                    "fetch": {
+                        "kept_responses": { "urls": ["**/api/items/*", "**/details"] }
+                    }
+                }
+            }
+        }),
+        &settings(
+            &proving_ground,
+            &json!({
+                "fetch": { "tier": "auto", "http_from": "browser" },
+                "politeness": { "domain": { "concurrency": 1, "delay": 0 } },
+                "site_preferences": { "respect_robots_txt": false },
+            }),
+        ),
+        &mut |inside, handle| {
+            let n: usize = handle["crawl_request"]["url"]
+                .as_str()
+                .unwrap()
+                .rsplit('=')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            if n <= 3 {
+                return push_item_sample(inside, handle);
+            }
+            let (answer, failed) = auto_network_wait_step(inside, handle, n);
+            seen.entry(n)
+                .or_default()
+                .push((handle["tier"].clone(), answer));
+            failed.map_or_else(
+                || json!({ "result": {} }),
+                |error| json!({ "error": error }),
+            )
+        },
+    );
+    let ended = crate::served_calls::ended(&mut engine, "discovered-api-network-wait-auto");
+    assert!(engine.finished());
+
+    let escalated = |browser_answer: Value| {
+        vec![
+            (json!("discovered_api"), json!("attempt_ended")),
+            (json!("browser"), browser_answer),
+        ]
+    };
+    let expected_seen = std::collections::BTreeMap::from([
+        (4, vec![(json!("discovered_api"), json!([200, 1]))]),
+        (5, vec![(json!("discovered_api"), json!("served"))]),
+        (6, escalated(json!("GET"))),
+        (7, escalated(json!(200))),
+        (8, escalated(json!(200))),
+        (9, escalated(json!(200))),
+        (10, escalated(json!("subscribed"))),
+    ]);
+    let escalations: Vec<Value> = tiers(&env, "discovered-api-network-wait-auto")
+        .into_iter()
+        .filter(|entry| entry[2] == json!("escalation"))
+        .map(|entry| json!([entry[1], entry[2], entry[4]]))
+        .collect();
+    let expected_escalations = vec![
+        json!(["browser", "escalation", "page.wait_for_request"]),
+        json!(["browser", "escalation", "page.wait_for_response"]),
+        json!(["browser", "escalation", "page.wait_for_request_finished"]),
+        json!(["browser", "escalation", "crawl_request.kept_response"]),
+        json!(["browser", "escalation", "page.on"]),
+    ];
+    let not_once: Vec<&Value> = ended
+        .iter()
+        .filter(|outcome| outcome[1] != json!("succeeded") || outcome[3] != json!(1))
+        .collect();
+    assert_eq!(
+        (seen, escalations, not_once),
+        (expected_seen, expected_escalations, Vec::<&Value>::new())
+    );
 }

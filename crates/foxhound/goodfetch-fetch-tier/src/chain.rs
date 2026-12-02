@@ -58,7 +58,8 @@ use serde_json::json;
 use url::Url;
 
 use crate::driver::{FetchFailure, Fetched, Hop};
-use crate::redirects::{self, Next};
+use crate::pending_bytes::PendingBytesGuard;
+pub(crate) use crate::redirects::{self, Next, next as next_redirect};
 use crate::refresh::{self, Refresh};
 
 /// What a crawl request's chain follows under: its crawl's settings.
@@ -216,6 +217,34 @@ pub trait HopGate: Send + Sync {
     /// [`Stop::Skipped`] with `duplicate` when another request's chain or
     /// admission reached `hop`'s key first (ADR 0120).
     fn reached<'a>(&'a self, hop: &'a Hop) -> Gating<'a, Result<(), Stop>>;
+
+    /// Called once a non-redirect hop's body finished downloading, before any
+    /// markup read or CPU-pool analysis runs, to charge bytes under `waiting`
+    /// while leaving an `all_bodies` reservation intact across redirect and
+    /// refresh hops until [`Self::body_fetched`] settles the final document
+    /// (spec #2194).
+    fn body_waiting(&self, _bytes: u64) -> Option<PendingBytesGuard> {
+        None
+    }
+
+    /// Called once the chain ends on its final document, settling any
+    /// `all_bodies` reservation to the document's decoded byte length (or
+    /// charging it under `waiting` when [`Self::body_waiting`] was not used)
+    /// (spec #2194).
+    fn body_fetched(&self, _bytes: u64) -> Option<PendingBytesGuard> {
+        None
+    }
+
+    /// Gives the attempt's HTTP admission back once a hop's fetch finished,
+    /// before its document's markup read waits for the CPU pool (ADR 0138;
+    /// #3246).
+    fn release_fetch_admission(&self) {}
+
+    /// Takes a fresh HTTP admission before sending a follow-up redirect or
+    /// refresh-stub hop (#3246).
+    fn acquire_fetch_admission<'a>(&'a self, _hop: &'a Hop) -> Gating<'a, ()> {
+        Box::pin(std::future::ready(()))
+    }
 }
 
 /// Follows the chain from `first` under `following`, each hop fetched with
@@ -281,11 +310,13 @@ impl Redirected {
 }
 
 /// The document a chain ended on, with what its [`Reading`] read of it,
-/// if it read it, and each redirect hop it followed to reach it, in order.
+/// if it read it, each redirect hop it followed to reach it, in order, and
+/// the pending-bytes guard holding the body until its served page closes.
 pub(crate) struct Followed<T> {
     pub(crate) fetched: Fetched,
     pub(crate) read: Option<T>,
     pub(crate) redirects: Vec<Redirected>,
+    pub(crate) body_guard: Option<PendingBytesGuard>,
 }
 
 /// What a hop's document is read into when the chain reads its markup for
@@ -371,6 +402,16 @@ impl Reading for MarkupRefresh {
 /// whose key `gate` found admitted for another request among them, as a
 /// redirect to it still counts as evidence (ADR 0120).
 ///
+fn is_http_redirect(hop: &Hop, fetched: &Fetched, following: &Following) -> bool {
+    !(following.handled.contains(&fetched.status)
+        || (following.conditional_revisit && fetched.status == 304))
+        && fetched.unaccepted.is_none()
+        && matches!(
+            redirects::next(hop, fetched.status, fetched.headers.get("location")),
+            Next::Follow(_)
+        )
+}
+
 /// # Cancel safety
 ///
 /// Those of [`follow`].
@@ -394,7 +435,13 @@ where
         let mut hop = first;
         let mut permit: Option<Permit> = None;
         loop {
-            gate.sending(&hop, redirects.is_empty()).await?;
+            if !redirects.is_empty() {
+                gate.acquire_fetch_admission(&hop).await;
+            }
+            if let Err(stop) = gate.sending(&hop, redirects.is_empty()).await {
+                gate.release_fetch_admission();
+                return Err(stop);
+            }
             let sent = clock.now();
             let mut fetched = fetch(hop.clone()).await.map_err(|failure| {
                 let failure: FetchFailure = failure.into();
@@ -417,18 +464,37 @@ where
                 })
             })?;
             gate.answered(&hop, clock.now().duration_since(sent)).await;
-            // The hop's answer arrived: its permit is released (ADR 0118).
+            // The hop's answer arrived: its permit and HTTP admission are
+            // released before any markup read waits for the CPU pool (ADRs
+            // 0118 and 0138; #3246).
             drop(permit.take());
+            gate.release_fetch_admission();
+            let actual_len = u64::try_from(fetched.body.len()).unwrap_or(u64::MAX);
+            // Under `waiting`, charge the body before `next_hop` may dispatch
+            // CPU-pool markup analysis, skipping pure HTTP redirects that
+            // never parse a body. Under `all_bodies`, `body_waiting` returns
+            // `None` so the attempt's reserved slot stays held across HTTP
+            // redirect and refresh hops until `Step::End` settles it.
+            let waiting_guard = if is_http_redirect(&hop, &fetched, following) {
+                None
+            } else {
+                gate.body_waiting(actual_len)
+            };
             let next = match next_hop(&hop, &mut fetched, following, (owner, reading)).await? {
-                Step::Next(next) => next,
+                Step::Next(next) => {
+                    drop(waiting_guard);
+                    next
+                }
                 Step::End(read) => {
                     if !redirects.is_empty() {
                         gate.reached(&hop).await?;
                     }
+                    let body_guard = waiting_guard.or_else(|| gate.body_fetched(actual_len));
                     return Ok(Followed {
                         fetched,
                         read,
                         redirects: std::mem::take(redirects),
+                        body_guard,
                     });
                 }
             };
@@ -493,14 +559,14 @@ async fn next_hop<R: Reading>(
     // `unchanged` immediately with zero HTML decode or parse (ADR 0118, ADR 0139).
     if following.conditional_revisit && fetched.status == 304 {
         return Err(Stop::NotModified {
-            headers: fetched.headers.clone(),
+            headers: fetched.headers.as_pairs().to_vec(),
         });
     }
     // A response its Label does not take is the chain's end, unread.
     if following.handled.contains(&fetched.status) || fetched.unaccepted.is_some() {
         return Ok(Step::End(None));
     }
-    let location = header(&fetched.headers, "location");
+    let location = fetched.headers.get("location");
     match redirects::next(hop, fetched.status, location) {
         Next::Follow(next) => return Ok(Step::Next(next)),
         Next::NotOk(reason) => return Err(Stop::failed(not_ok(fetched, &reason))),
@@ -509,15 +575,18 @@ async fn next_hop<R: Reading>(
     if !following.refresh {
         return Ok(Step::End(None));
     }
-    let html = header(&fetched.headers, "content-type").is_none_or(|content_type| {
-        let essence = content_type
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        essence == "text/html" || essence == "application/xhtml+xml"
-    });
+    let html = fetched
+        .headers
+        .get("content-type")
+        .is_none_or(|content_type| {
+            let essence = content_type
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            essence == "text/html" || essence == "application/xhtml+xml"
+        });
     let max_delay = following.refresh_max_delay;
     let refresh = match refresh::in_header(&fetched.url, &fetched.headers) {
         Some(refresh) => refresh,
@@ -563,22 +632,14 @@ async fn next_hop<R: Reading>(
 /// URL other than the document's own. The browser refreshes only to an
 /// HTTP(S) URL: to `javascript:`, `data:` or another scheme, it keeps the
 /// stub as the document.
-fn follows(refresh: &Refresh, max_delay: Option<Duration>, url: &Url) -> bool {
+pub(crate) fn follows(refresh: &Refresh, max_delay: Option<Duration>, url: &Url) -> bool {
     let within = max_delay.is_none_or(|max| refresh.delay <= max);
     let fetchable = matches!(refresh.url.scheme(), "http" | "https");
     within && fetchable && !refresh.reloads(url)
 }
 
-/// The value of the header `name` (lower-cased) among `headers`, if any.
-fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(header, _)| header == name)
-        .map(|(_, value)| value.as_str())
-}
-
 /// What a redirect's `Retry-After` asks of its next hop.
-enum Asked<'f> {
+pub(crate) enum Asked<'f> {
     /// No wait: none was sent, it asks for none, or the crawl waits for
     /// none.
     Nothing,
@@ -595,60 +656,74 @@ enum Asked<'f> {
 ///
 /// `response_unavailable` with the redirect's status and the time, when it
 /// is further away than the crawl waits.
-fn retry_after<'f>(
-    fetched: &'f Fetched,
+pub(crate) fn retry_after_of<'f>(
+    url: &str,
+    status: u16,
+    retry_after_header: Option<&'f str>,
+    date_header: Option<&str>,
     following: &Following,
     clock: &Clock,
 ) -> Result<Asked<'f>, Stop> {
-    let (Some(value), Some(bound)) = (
-        header(&fetched.headers, "retry-after"),
-        following.retry_after_max,
-    ) else {
+    let (Some(value), Some(bound)) = (retry_after_header, following.retry_after_max) else {
         return Ok(Asked::Nothing);
     };
     let now = clock.wall();
-    let until = match retry_after::read(value, header(&fetched.headers, "date"), now) {
+    let until = match retry_after::read(value, date_header, now) {
         RetryAfter::Until(until) => until,
         RetryAfter::NoWait => return Ok(Asked::Nothing),
         RetryAfter::Unparsable => return Ok(Asked::Unparsable(value)),
     };
     if until.duration_since(now).is_ok_and(|wait| wait > bound) {
-        return Err(Stop::failed(unavailable(fetched, until)));
+        return Err(Stop::failed(unavailable_error(url, status, until)));
     }
     Ok(Asked::Until(until))
+}
+
+fn retry_after<'f>(
+    fetched: &'f Fetched,
+    following: &Following,
+    clock: &Clock,
+) -> Result<Asked<'f>, Stop> {
+    retry_after_of(
+        fetched.url.as_str(),
+        fetched.status,
+        fetched.headers.get("retry-after"),
+        fetched.headers.get("date"),
+        following,
+        clock,
+    )
 }
 
 /// The `fix` of a 3xx that is not followed.
 const NOT_OK_FIX: &str =
     "List the status in `crawl.handle_statuses` for the handler to be given the response as it is.";
 
-/// `response_not_ok` for `fetched`, a 3xx not followed for `reason`.
-fn not_ok(fetched: &Fetched, reason: &str) -> CallError {
-    let url = fetched.url.as_str();
+/// `response_not_ok` for a 3xx at `url` with `status` not followed for `reason`.
+pub(crate) fn not_ok_error(url: &str, status: u16, reason: &str) -> CallError {
     CallError::new(
         &RESPONSE_NOT_OK,
-        format!(
-            "{url} answered a {} that is not followed: {reason}.",
-            fetched.status
-        ),
-        &json!({ "url": url, "status": fetched.status, "fix": NOT_OK_FIX }),
+        format!("{url} answered a {status} that is not followed: {reason}."),
+        &json!({ "url": url, "status": status, "fix": NOT_OK_FIX }),
     )
 }
 
-/// `response_unavailable` for `fetched`, a redirect whose `Retry-After`
-/// asks for `until`, further away than the crawl waits (ADR 0118).
-fn unavailable(fetched: &Fetched, until: SystemTime) -> CallError {
-    let url = fetched.url.as_str();
+/// `response_not_ok` for `fetched`, a 3xx not followed for `reason`.
+fn not_ok(fetched: &Fetched, reason: &str) -> CallError {
+    not_ok_error(fetched.url.as_str(), fetched.status, reason)
+}
+
+/// `response_unavailable` for a redirect at `url` with `status` whose
+/// `Retry-After` asks for `until`, further away than the crawl waits (ADR 0118).
+pub(crate) fn unavailable_error(url: &str, status: u16, until: SystemTime) -> CallError {
     CallError::new(
         &RESPONSE_UNAVAILABLE,
         format!(
-            "{url} answered a {} whose `Retry-After` asks for no request before {}, further away than `politeness.retry_after.max`.",
-            fetched.status,
+            "{url} answered a {status} whose `Retry-After` asks for no request before {}, further away than `politeness.retry_after.max`.",
             retry_after::detail(until)
         ),
         &json!({
             "url": url,
-            "status": fetched.status,
+            "status": status,
             "retry_after": retry_after::detail(until),
         }),
     )
@@ -656,7 +731,7 @@ fn unavailable(fetched: &Fetched, until: SystemTime) -> CallError {
 
 /// `too_many_redirects` for the chain from `url` past `max` redirects,
 /// each of `hops` followed.
-fn too_many_redirects(url: &str, hops: Vec<String>, max: u32) -> CallError {
+pub(crate) fn too_many_redirects(url: &str, hops: Vec<String>, max: u32) -> CallError {
     CallError::new(
         &TOO_MANY_REDIRECTS,
         format!(

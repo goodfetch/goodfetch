@@ -23,9 +23,15 @@ if TYPE_CHECKING:
     from datetime import timedelta
 
     from goodfetch_collie import (
+        AsyncExtractHandler,
+        AsyncNotificationHandler,
+        AsyncProxyHandler,
         AsyncSecretResolver,
         EngineChoice,
+        ExtractHandler,
         Limits,
+        NotificationHandler,
+        ProxyHandler,
         SecretResolver,
     )
     from goodfetch_collie_client.generated.handles import AsyncLocator, AsyncPage
@@ -47,6 +53,12 @@ async def open_collie(
     engine: EngineChoice = "auto",
     async_resolve_secret: AsyncSecretResolver | None = None,
     sync_resolve_secret: SecretResolver | None = None,
+    async_extractors: Mapping[str, AsyncExtractHandler] | None = None,
+    sync_extractors: Mapping[str, ExtractHandler] | None = None,
+    async_proxy_providers: Mapping[str, AsyncProxyHandler] | None = None,
+    sync_proxy_providers: Mapping[str, ProxyHandler] | None = None,
+    async_notification_channels: Mapping[str, AsyncNotificationHandler] | None = None,
+    sync_notification_channels: Mapping[str, NotificationHandler] | None = None,
 ) -> AsyncCollie:
     """A Connection this way opened on the engine `engine` and `env` name."""
     return await way.open(
@@ -56,6 +68,9 @@ async def open_collie(
             limits=limits,
             timeout=connect_timeout,
             resolve_secret=async_resolve_secret,
+            extractors=async_extractors,
+            proxy_providers=async_proxy_providers,
+            notification_channels=async_notification_channels,
         ),
         lambda: Collie.connect(
             env=env,
@@ -63,6 +78,9 @@ async def open_collie(
             limits=limits,
             timeout=connect_timeout,
             resolve_secret=sync_resolve_secret,
+            extractors=sync_extractors,
+            proxy_providers=sync_proxy_providers,
+            notification_channels=sync_notification_channels,
         ),
     )
 

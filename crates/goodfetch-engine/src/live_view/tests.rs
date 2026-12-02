@@ -445,6 +445,137 @@ fn a_failed_capture_shows_another_tab_takes_another_tier_or_ends(
     });
 }
 
+#[derive(Clone, Copy)]
+enum BehindStep {
+    FellBehind(usize),
+    Frame(usize),
+}
+
+#[rstest]
+#[case::falls_back_after_bound(
+    &[Start::Answers, Start::Answers],
+    &[
+        BehindStep::FellBehind(0),
+        BehindStep::FellBehind(0),
+        BehindStep::FellBehind(0),
+        BehindStep::FellBehind(0),
+    ],
+    &[
+        "a stop", "a start p2 800x600",
+        "a stop", "a start p2 800x600",
+        "a stop", "a start p2 800x600",
+        "a stop", "b start p2 800x600",
+    ],
+    None,
+)]
+#[case::ends_capture_lost_with_no_tier_left(
+    &[Start::Answers],
+    &[
+        BehindStep::FellBehind(0),
+        BehindStep::FellBehind(0),
+        BehindStep::FellBehind(0),
+        BehindStep::FellBehind(0),
+    ],
+    &[
+        "a stop", "a start p2 800x600",
+        "a stop", "a start p2 800x600",
+        "a stop", "a start p2 800x600",
+        "a stop",
+    ],
+    Some(LiveViewEnd::CaptureLost),
+)]
+#[case::frame_resets_consecutive_count(
+    &[Start::Answers, Start::Answers],
+    &[
+        BehindStep::FellBehind(0),
+        BehindStep::FellBehind(0),
+        BehindStep::FellBehind(0),
+        BehindStep::Frame(0),
+        BehindStep::FellBehind(0),
+        BehindStep::FellBehind(0),
+        BehindStep::FellBehind(0),
+    ],
+    &[
+        "a stop", "a start p2 800x600",
+        "a stop", "a start p2 800x600",
+        "a stop", "a start p2 800x600",
+        "a stop", "a start p2 800x600",
+        "a stop", "a start p2 800x600",
+        "a stop", "a start p2 800x600",
+    ],
+    None,
+)]
+#[case::falls_back_when_bound_hit_again_after_reset(
+    &[Start::Answers, Start::Answers],
+    &[
+        BehindStep::FellBehind(0),
+        BehindStep::FellBehind(0),
+        BehindStep::FellBehind(0),
+        BehindStep::Frame(0),
+        BehindStep::FellBehind(0),
+        BehindStep::FellBehind(0),
+        BehindStep::FellBehind(0),
+        BehindStep::FellBehind(0),
+    ],
+    &[
+        "a stop", "a start p2 800x600",
+        "a stop", "a start p2 800x600",
+        "a stop", "a start p2 800x600",
+        "a stop", "a start p2 800x600",
+        "a stop", "a start p2 800x600",
+        "a stop", "a start p2 800x600",
+        "a stop", "b start p2 800x600",
+    ],
+    None,
+)]
+#[case::next_tier_gets_its_own_restart_budget(
+    &[Start::Answers, Start::Answers],
+    &[
+        BehindStep::FellBehind(0),
+        BehindStep::FellBehind(0),
+        BehindStep::FellBehind(0),
+        BehindStep::FellBehind(0),
+        BehindStep::FellBehind(1),
+    ],
+    &[
+        "a stop", "a start p2 800x600",
+        "a stop", "a start p2 800x600",
+        "a stop", "a start p2 800x600",
+        "a stop", "b start p2 800x600",
+        "b stop", "b start p2 800x600",
+    ],
+    None,
+)]
+fn consecutive_fell_behind_restarts_are_bounded_and_reset_on_frame(
+    #[case] starts: &[Start],
+    #[case] steps: &[BehindStep],
+    #[case] asked: &[&str],
+    #[case] end: Option<LiveViewEnd>,
+) {
+    goodfetch_test_support::runtime().block_on(async {
+        let watched = Watched::new(starts);
+        let mut viewing = watched.viewer(screen(800, 600, 1.0));
+        let mut output = Collected::default();
+        watched.settle().await;
+        told(&mut viewing, &mut output).await;
+        watched.asked();
+
+        for &step in steps {
+            match step {
+                BehindStep::FellBehind(source) => watched.fail(source, WatchFailure::FellBehind),
+                BehindStep::Frame(source) => watched.capture(source, "frame"),
+            }
+            watched.settle().await;
+        }
+        assert_eq!(watched.asked(), asked);
+        let news = told(&mut viewing, &mut output).await;
+        let told_end = news
+            .into_iter()
+            .find(|message| matches!(message, LiveViewEngineMessage::Ended { .. }));
+        assert_eq!(told_end, end.map(ended));
+    });
+}
+
 #[test]
 fn a_page_gone_shows_the_next_tab_and_no_frame_of_it() {
     goodfetch_test_support::runtime().block_on(async {

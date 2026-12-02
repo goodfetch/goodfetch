@@ -139,7 +139,7 @@ fn every_record_names_its_request_tier_encoding_and_clean_up_rules_in_its_proven
             let url = handle["crawl_request"]["url"].clone();
             let pushed = push(inside, handle, "pages", &json!({ "url": url }));
             assert!(pushed.get("result").is_some(), "{pushed}");
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
@@ -278,8 +278,8 @@ fn decompressed_exports(
 /// A Record pushed holding a value the Run resolved, here its
 /// key-encryption key, which `run_state.key_reference` names, is kept as
 /// `%run_state.key_reference%` in its Dataset, as is one its schema
-/// refused in the Dataset's rejection table, and as is a Record of the
-/// handler's answer; `run.records` reads it so, and the canary is found
+/// refused in the Dataset's rejection table; `run.records` reads it so,
+/// and the canary is found
 /// nowhere in the Run's folder nor in the Dataset's Exports: JSON, a CSV
 /// compressed with gzip, and an XLSX workbook, each part of it read
 /// decompressed, each holding the placeholder instead (ticket #972).
@@ -312,14 +312,16 @@ fn a_record_holding_a_resolved_secret_value_is_kept_with_its_placeholder() {
             }],
         }),
         &mut |inside, handle| {
-            let pushed = push(inside, handle, "pages", &json!({ "said": said }));
-            assert!(pushed.get("result").is_some(), "{pushed}");
+            for data in [json!({ "said": said }), json!({ "answered": said })] {
+                let pushed = push(inside, handle, "pages", &data);
+                assert!(pushed.get("result").is_some(), "{pushed}");
+            }
             let refused = push(inside, handle, "pages", &json!({ "count": said }));
             assert_eq!(
                 refused["error"]["data"]["code"], "record_invalid",
                 "{refused}"
             );
-            json!({ "result": { "records": [{ "dataset": "pages", "data": { "answered": said } }] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
@@ -344,20 +346,20 @@ fn a_record_holding_a_resolved_secret_value_is_kept_with_its_placeholder() {
     assert_eq!(canaries.leaks(&exported).unwrap(), Vec::new());
 
     let placeholder = "the key is %run_state.key_reference%";
-    let kept: Vec<String> = run_file(&env, "reflected")
-        .prepare("SELECT data FROM records ORDER BY number")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    let rejected: Vec<String> = run_file(&env, "reflected")
-        .prepare("SELECT data FROM rejected_records ORDER BY number")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
+    let data_of = |table: &str| -> Vec<String> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+        )]
+        run_file(&env, "reflected")
+            .prepare(&format!("SELECT data FROM {table} ORDER BY number"))
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let (kept, rejected) = (data_of("records"), data_of("rejected_records"));
     assert_eq!(
         (
             read,

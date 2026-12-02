@@ -60,7 +60,9 @@ use goodfetch_engine::governor::RunShare;
 use goodfetch_engine::ledger::{ChargeError, RunCharging, UnjournaledCharges};
 use goodfetch_engine::local_addresses::{SessionAddresses, Unavailable};
 use goodfetch_engine::run_state::{BatchRows, BatchWriter, RunStateError};
-use goodfetch_fetch_tier::{Choosing, HeldPlace, HttpFrom, PooledSession, SetTier, TierChoice};
+use goodfetch_fetch_tier::{
+    AttemptBytes, Choosing, HeldPlace, HttpFrom, PendingBytes, PooledSession, RunTier, TierChoice,
+};
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::session_pool::ServingSession;
 use goodfetch_protocol::governor::WorkKind;
@@ -71,7 +73,9 @@ use rusqlite::Connection;
 
 use crate::hooks::Hooks;
 use crate::labels;
-use crate::tier_choice::{AttemptPlan, Sampled, TierChoices, Unit, Weighed};
+use crate::tier_choice::{
+    AttemptPlan, ForcedOutcome, ForcedWallTest, Sampled, TierChoices, Unit, Weighed,
+};
 use crate::tier_race::Latencies;
 use crate::work_items::{Again, Changed, Claiming, Leased};
 use goodfetch_frontier::revisit::{PreviousState, RevisitRow};
@@ -80,6 +84,7 @@ use revisits::RevisitTracker;
 
 pub(crate) mod admission;
 mod asks;
+mod budget;
 mod kept;
 mod revisits;
 mod stored;
@@ -89,8 +94,27 @@ pub(crate) mod teacher;
 pub(crate) use asks::{
     Asked, Asking, Escalated, Message, PartitionCommand, PermitAsk, Question, mailbox,
 };
+use budget::AnalysisBudget;
 pub(crate) use stored::{Opening, QueuedEnd, Ran, Stored, Unkeyed, Within};
 pub(crate) use tally::Tally;
+
+/// Whether the Run's pending-analysis byte budget admits the next dispatch
+/// turn, holds it until pending bytes decrease, or detected a concurrent
+/// release during wake arming and asks the loop to re-check immediately
+/// (spec #2194).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AnalysisAdmission {
+    /// Budget admits dispatch (or dispatch is currently gated on something
+    /// else); any pending wake flag has been disarmed.
+    Allowed,
+    /// Budget cannot admit the next attempt; the wake flag is armed and the
+    /// caller should wait on [`RunState::wait_for_analysis_budget`].
+    Held,
+    /// Pending bytes dropped between the initial check and arming the wake;
+    /// the wake flag has been disarmed and the caller should loop immediately
+    /// to attempt dispatch.
+    RetryCheck,
+}
 
 /// Why the crawl's Run state did not take an operation.
 #[derive(Debug, thiserror::Error)]
@@ -157,6 +181,10 @@ pub(crate) struct Drawn {
     /// and none is open, and the attempt's Session reads them from its own
     /// transport, which never happens to a pool that holds a login.
     pub(crate) site_files: Option<DrawnSession>,
+    /// Per-attempt byte ledger (holding the upfront `all_bodies` reservation
+    /// when `crawl.analysis.budget_scope` is `all_bodies`, or an unreserved
+    /// ledger under `waiting`; spec #2194).
+    pub(crate) attempt_bytes: goodfetch_fetch_tier::AttemptBytes,
 }
 
 /// What the Run's settings say of a draw, resolved as the Run opened, and
@@ -164,9 +192,12 @@ pub(crate) struct Drawn {
 pub(crate) struct Drawing<'a> {
     pub(crate) labels: &'a labels::Declared,
     pub(crate) settings: PoolSettings,
-    pub(crate) run_tier: SetTier,
+    pub(crate) run_tier: RunTier,
     /// The Run's `fetch.http_from`, which a Label's own setting overrides.
     pub(crate) http_from: HttpFrom,
+    /// How forced non-browser tiers run their one-shot consent wall probe
+    /// (ADR 0048; issue 1638).
+    pub(crate) wall_test: ForcedWallTest,
     pub(crate) races: bool,
     /// The Run's Hooks in code: a Label a navigation or after-response Hook
     /// reaches never races ([`Hooks::lets_race`]).
@@ -260,12 +291,57 @@ impl Learned {
         plan
     }
 
+    /// Whether `label` on `domain_key` learned to keep Filter-list blocking
+    /// off (ADR 0047; issue 1637).
+    pub(crate) fn blocking_off(&self, label: &str, domain_key: &str) -> bool {
+        self.choices.blocking_off(label, domain_key)
+    }
+
+    /// How an attempt of `label` on `domain_key` runs under a forced tier.
+    pub(crate) fn serve_forced(
+        &self,
+        label: &str,
+        domain_key: &str,
+        choice: TierChoice,
+        wall_test: ForcedWallTest,
+    ) -> AttemptPlan {
+        self.choices
+            .serve_forced(label, domain_key, choice, wall_test)
+    }
+
+    /// Records the outcome of a forced tier's one-shot browser sample.
+    pub(crate) fn record_forced(
+        &mut self,
+        label: &str,
+        domain_key: &str,
+        outcome: ForcedOutcome,
+    ) -> Unit {
+        let unit = self
+            .choices
+            .record_forced(label, domain_key, outcome)
+            .clone();
+        self.counted
+            .0
+            .remove(&(label.to_owned(), domain_key.to_owned()));
+        unit
+    }
+
     /// Takes the sample `sampled`, as the weighing judged its runs at
-    /// `now`; answers what its Label on its domain now learned, which its
+    /// `now` and whether it needed Filter-list blocking off (`blocking_off`);
+    /// answers what its Label on its domain now learned, which its
     /// attempt's outcome writes into the run file in place of any count
     /// kept for it.
-    pub(crate) fn classify(&mut self, sampled: &Sampled, weighed: Weighed, now: u64) -> Unit {
-        let unit = self.choices.classify(sampled, weighed, now).clone();
+    pub(crate) fn classify(
+        &mut self,
+        sampled: &Sampled,
+        weighed: Weighed,
+        blocking_off: bool,
+        now: u64,
+    ) -> Unit {
+        let unit = self
+            .choices
+            .classify(sampled, weighed, blocking_off, now)
+            .clone();
         self.counted
             .0
             .remove(&(sampled.label.clone(), sampled.domain_key.clone()));
@@ -349,6 +425,8 @@ pub(crate) struct RunState {
     /// Work items that already received one free sample-comparison
     /// re-admission after a transport refusal (#2419; ADR 0093; #1145).
     transport_refusals: BTreeSet<String>,
+    /// Per-Run pending-analysis byte budget gating Lease issuance (spec #2194).
+    analysis_budget: AnalysisBudget,
 }
 
 /// A claim queued with the run-state writer: answers the IDs it did not
@@ -379,6 +457,7 @@ impl RunState {
             undrawn: VecDeque::new(),
             escalations: BTreeMap::new(),
             transport_refusals: BTreeSet::new(),
+            analysis_budget: AnalysisBudget::unlimited(),
         }
     }
 
@@ -401,6 +480,100 @@ impl RunState {
             undrawn: VecDeque::new(),
             escalations: BTreeMap::new(),
             transport_refusals: BTreeSet::new(),
+            analysis_budget: AnalysisBudget::unlimited(),
+        }
+    }
+
+    /// Configures the Run's pending-analysis byte budget from `pending`.
+    pub(crate) fn configure_analysis_budget(&mut self, pending: PendingBytes) {
+        self.analysis_budget = AnalysisBudget::of(
+            pending.scope(),
+            pending.max_pending_bytes(),
+            pending.max_body_size(),
+            pending,
+        );
+    }
+
+    /// How many bodies the next attempt to dispatch needs reserved together
+    /// under the analysis byte budget: the next undrawn item's plan when one
+    /// waits, 2 when tier racing is enabled and two bodies fit in an empty
+    /// budget, else 1.
+    pub(crate) fn needed_analysis_bodies(&self, races: bool) -> u64 {
+        if !self.undrawn.is_empty() {
+            self.next_undrawn_bodies()
+        } else if races && self.analysis_budget.fits_when_empty(2) {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Checks whether the pending-analysis byte budget admits an attempt
+    /// needing `needed_bodies` when `active_in_flight` attempts are active and
+    /// the loop `can_dispatch`, maintaining the Dekker arm/recheck/disarm wake
+    /// protocol so no budget release is missed between check and select.
+    pub(crate) fn check_analysis_admission(
+        &self,
+        active_in_flight: usize,
+        needed_bodies: u64,
+        can_dispatch: bool,
+    ) -> AnalysisAdmission {
+        if !can_dispatch {
+            self.analysis_budget.disarm_wake();
+            return AnalysisAdmission::Allowed;
+        }
+        if self
+            .analysis_budget
+            .allows_plan(active_in_flight, needed_bodies)
+        {
+            self.analysis_budget.disarm_wake();
+            return AnalysisAdmission::Allowed;
+        }
+        self.analysis_budget.arm_wake();
+        if self
+            .analysis_budget
+            .allows_plan(active_in_flight, needed_bodies)
+        {
+            self.analysis_budget.disarm_wake();
+            return AnalysisAdmission::RetryCheck;
+        }
+        AnalysisAdmission::Held
+    }
+
+    /// Resolves when pending analysis bytes decrease after
+    /// [`check_analysis_admission`](Self::check_analysis_admission) returned
+    /// [`AnalysisAdmission::Held`].
+    pub(crate) async fn wait_for_analysis_budget(&self) {
+        self.analysis_budget.notified().await;
+    }
+
+    /// How many new Leases (each holding `bodies_per_lease` bodies together)
+    /// the pending-analysis byte budget admits now, capped by `room`, given
+    /// `in_flight` active attempts.
+    pub(crate) fn max_analysis_leases(
+        &self,
+        in_flight: usize,
+        room: usize,
+        bodies_per_lease: u64,
+    ) -> usize {
+        self.analysis_budget
+            .max_leases(in_flight, room, bodies_per_lease)
+    }
+
+    /// Pre-reserves analysis budget slots for up to `count` attempts before
+    /// claiming or redrawing: undrawn items use their planned body count in
+    /// queue order, while fresh claims reserve `bodies_per_lease` bodies each.
+    pub(crate) fn reserve_analysis_leases(
+        &self,
+        count: usize,
+        bodies_per_lease: u64,
+    ) -> Vec<AttemptBytes> {
+        if self.undrawn.is_empty() {
+            std::iter::from_fn(|| self.analysis_budget.try_reserve(bodies_per_lease, false))
+                .take(count)
+                .collect()
+        } else {
+            self.reserve_undrawn(count)
         }
     }
 
@@ -795,6 +968,7 @@ impl RunState {
         charging: &RunCharging,
         charges: UnjournaledCharges,
         asked: Vec<(String, String)>,
+        mut reserved_bytes: Vec<AttemptBytes>,
         drawing: &Drawing<'_>,
     ) -> Result<Vec<Drawn>, StateError> {
         let leased = self.leasable(asked).await?;
@@ -811,7 +985,10 @@ impl RunState {
         let mut drawn = Vec::with_capacity(leased.len());
         for leased in leased {
             let planned = self.plan(drawing, leased);
-            match self.draw(drawing, planned) {
+            let attempt_bytes = reserved_bytes.pop().expect(
+                "invariant: caller pre-reserved one AttemptBytes per asked work item before claiming",
+            );
+            match self.draw(drawing, planned, attempt_bytes) {
                 Ok(one) => drawn.push(one),
                 Err(waits) => self.undrawn.push_back(*waits),
             }
@@ -819,19 +996,38 @@ impl RunState {
         Ok(drawn)
     }
 
+    /// Pre-reserves analysis budget slots for up to `room` undrawn work items
+    /// in queue order before calling [`redraw`](Self::redraw).
+    fn reserve_undrawn(&self, room: usize) -> Vec<AttemptBytes> {
+        let mut reserved = Vec::new();
+        for planned in self.undrawn.iter().take(room) {
+            let (bodies, keep) = chosen_bodies(&planned.chosen);
+            let Some(bytes) = self.analysis_budget.try_reserve(bodies, keep) else {
+                break;
+            };
+            reserved.push(bytes);
+        }
+        reserved
+    }
+
     /// Draws again, in the order they were leased, the Sessions of at most
-    /// `room` work items whose request waits for a Session of the browser
-    /// client to have room or for a browser-page place (#2178): those
-    /// drawn now, each still waiting kept in its turn.
-    pub(crate) fn redraw(&mut self, drawing: &Drawing<'_>, room: usize) -> Vec<Drawn> {
+    /// `reserved_bytes.len()` work items whose request waits for a Session of
+    /// the browser client to have room or for a browser-page place (#2178):
+    /// those drawn now, each still waiting kept in its turn.
+    pub(crate) fn redraw(
+        &mut self,
+        drawing: &Drawing<'_>,
+        reserved_bytes: Vec<AttemptBytes>,
+    ) -> Vec<Drawn> {
+        let mut reserved = reserved_bytes.into_iter();
         let mut drawn = Vec::new();
         let mut still = VecDeque::with_capacity(self.undrawn.len());
         while let Some(planned) = self.undrawn.pop_front() {
-            if drawn.len() == room {
+            let Some(attempt_bytes) = reserved.next() else {
                 still.push_back(planned);
                 continue;
-            }
-            match self.draw(drawing, planned) {
+            };
+            match self.draw(drawing, planned, attempt_bytes) {
                 Ok(one) => drawn.push(one),
                 Err(waits) => still.push_back(*waits),
             }
@@ -844,6 +1040,14 @@ impl RunState {
     /// ([`redraw`](Self::redraw)).
     pub(crate) fn undrawn(&self) -> usize {
         self.undrawn.len()
+    }
+
+    /// How many bodies the next undrawn work item's plan holds together (or 1
+    /// when none is undrawn).
+    fn next_undrawn_bodies(&self) -> u64 {
+        self.undrawn
+            .front()
+            .map_or(1, |planned| chosen_bodies(&planned.chosen).0)
     }
 
     /// The domain keys of the leased work items waiting for a Session of
@@ -1052,11 +1256,19 @@ impl RunState {
             }),
             Some(Choosing::Engine) if keeps_fragment => Chosen::Planned(browser),
             Some(Choosing::Engine)
-                if drawing.races && !to_browser && drawing.hooks.lets_race(&request.label) =>
+                if drawing.races
+                    && !to_browser
+                    && drawing.hooks.lets_race(&request.label)
+                    && self.analysis_budget.fits_when_empty(2) =>
             {
                 Chosen::Racing(learned())
             }
-            Some(Choosing::Forced(choice)) => Chosen::Planned(AttemptPlan::On(choice)),
+            Some(Choosing::Forced(choice)) => Chosen::Planned(self.learned.serve_forced(
+                &request.label,
+                &leased.waiting.key,
+                choice,
+                drawing.wall_test,
+            )),
             Some(Choosing::Engine) if to_browser => Chosen::Planned(browser),
             Some(Choosing::Engine) => Chosen::Planned(learned()),
         };
@@ -1065,7 +1277,9 @@ impl RunState {
         // that takes a Label's turn to race, serve their pages from the
         // browser; a race's first request leaves from where its Label
         // learned to leave from, a Session's own transport drawn beside
-        // the race's when that is the transport (#2421).
+        // the race's when that is the transport (#2421). A forced non-browser
+        // wall probe draws a transport Session beside the browser Session
+        // when the forced tier sends from the transport (#1638).
         let sends_from = match &chosen {
             Chosen::Planned(plan) => plan.sends_from(from),
             Chosen::Racing(_) => SendsFrom::Browser,
@@ -1073,6 +1287,9 @@ impl RunState {
         let from_transport = match &chosen {
             Chosen::Planned(AttemptPlan::Sample(sampled))
             | Chosen::Racing(AttemptPlan::Sample(sampled)) => sampled.from == SendsFrom::Transport,
+            Chosen::Planned(AttemptPlan::ForcedProbe(probe)) => {
+                crate::tier_choice::sends_from(&probe.choice) == SendsFrom::Transport
+            }
             Chosen::Racing(learned) => learned.sends_from(from) == SendsFrom::Transport,
             Chosen::Planned(_) => false,
         };
@@ -1098,7 +1315,14 @@ impl RunState {
     /// Sessions all send from the browser draws, in the same draw, a
     /// Session of the transport to read them, one already open while there
     /// is one (#2422).
-    fn draw(&mut self, drawing: &Drawing<'_>, planned: Planned) -> Result<Drawn, Box<Planned>> {
+    fn draw(
+        &mut self,
+        drawing: &Drawing<'_>,
+        planned: Planned,
+        attempt_bytes: AttemptBytes,
+    ) -> Result<Drawn, Box<Planned>> {
+        let (bodies, keep_reservation) = chosen_bodies(&planned.chosen);
+        attempt_bytes.fit_plan(bodies, keep_reservation);
         let labels = drawing.labels;
         let (key, sends_from) = (&planned.key, planned.sends_from);
         let domain_key = planned.leased.waiting.key.as_str();
@@ -1116,6 +1340,7 @@ impl RunState {
                 place.is_some()
             });
         let Some(session) = session else {
+            attempt_bytes.release_all();
             return Err(Box::new(planned));
         };
         let place = place.map(HeldPlace::holding).unwrap_or_default();
@@ -1169,6 +1394,7 @@ impl RunState {
             chosen,
             transport,
             site_files,
+            attempt_bytes,
         })
     }
 
@@ -1200,6 +1426,7 @@ impl RunState {
             address_ordinal: self.pool.address_ordinal(&session.id),
             proxy_kind: session.proxy_tier.kind(),
             place,
+            local_cdp: None,
         };
         let local = self.pool.local_addresses(&session.id);
         DrawnSession {
@@ -1216,9 +1443,32 @@ impl RunState {
         self.learned.counted()
     }
 
+    /// Whether `label` on `domain_key` learned to keep Filter-list blocking
+    /// off (ADR 0047; issue 1637).
+    pub(crate) fn blocking_off(&self, label: &str, domain_key: &str) -> bool {
+        self.learned.blocking_off(label, domain_key)
+    }
+
     /// Takes the sample `sampled`, as [`Learned::classify`] does.
-    pub(crate) fn classify(&mut self, sampled: &Sampled, weighed: Weighed, now: u64) -> Unit {
-        self.learned.classify(sampled, weighed, now)
+    pub(crate) fn classify(
+        &mut self,
+        sampled: &Sampled,
+        weighed: Weighed,
+        blocking_off: bool,
+        now: u64,
+    ) -> Unit {
+        self.learned.classify(sampled, weighed, blocking_off, now)
+    }
+
+    /// Records the outcome of a forced tier's one-shot browser sample
+    /// ([`Learned::record_forced`]).
+    pub(crate) fn record_forced(
+        &mut self,
+        label: &str,
+        domain_key: &str,
+        outcome: ForcedOutcome,
+    ) -> Unit {
+        self.learned.record_forced(label, domain_key, outcome)
     }
 
     /// Samples `label` on `domain_key` again at once, its transport having
@@ -1237,6 +1487,20 @@ impl RunState {
     /// navigation.
     pub(crate) fn race_delay(&self, label: &str, domain_key: &str) -> Duration {
         self.latencies.delay(label, domain_key)
+    }
+}
+
+/// How many bodies an attempt's chosen plan holds together, and whether its
+/// reservation stays held across sequential phases (`Sample`, `ForcedProbe`,
+/// `ForcedSample`).
+fn chosen_bodies(chosen: &Chosen) -> (u64, bool) {
+    match chosen {
+        Chosen::Planned(plan) => (
+            plan.bodies_held_together(),
+            plan.holds_reservation_across_phases(),
+        ),
+        Chosen::Racing(AttemptPlan::Sample(_)) => (1, true),
+        Chosen::Racing(_) => (2, false),
     }
 }
 

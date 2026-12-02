@@ -25,6 +25,24 @@ use crate::runners::Runner;
 
 use super::variants::{Variant, VariantId};
 
+/// Expands aligned `just test-slice` surface aliases (`sdk-ts`, `sdk-py`,
+/// `mcp`) into their canonical ADR 0063 Journey surface names.
+pub(super) fn expand_surface_aliases(surfaces: &[String]) -> Vec<String> {
+    let mut expanded = Vec::new();
+    for surface in surfaces {
+        match surface.as_str() {
+            "sdk-ts" => expanded.push("sdk-typescript".to_owned()),
+            "sdk-py" => expanded.push("sdk-python".to_owned()),
+            "mcp" => {
+                expanded.push("mcp-stdio".to_owned());
+                expanded.push("mcp-http".to_owned());
+            }
+            other => expanded.push(other.to_owned()),
+        }
+    }
+    expanded
+}
+
 /// What chooses the variants: an empty list chooses every value.
 pub(super) struct Choice {
     pub(super) ids: Vec<JourneyId>,
@@ -33,6 +51,7 @@ pub(super) struct Choice {
     pub(super) areas: Vec<u8>,
     pub(super) products: Vec<Product>,
     pub(super) excluded: Vec<VariantId>,
+    pub(super) smoke_only: bool,
 }
 
 impl Choice {
@@ -45,7 +64,8 @@ impl Choice {
 
     fn chooses(&self, variant: &Variant<'_>) -> bool {
         let journey = variant.journey;
-        (self.ids.is_empty() || self.ids.contains(&journey.id))
+        (!self.smoke_only || journey.smoke)
+            && (self.ids.is_empty() || self.ids.contains(&journey.id))
             && (self.surfaces.is_empty() || self.surfaces.contains(&variant.surface))
             && (self.milestones.is_empty() || self.milestones.contains(&variant.milestone))
             && (self.areas.is_empty() || self.areas.contains(&journey.area))

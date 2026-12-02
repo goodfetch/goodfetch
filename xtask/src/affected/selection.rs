@@ -8,7 +8,7 @@ use std::path::Path;
 
 use super::workspace::{Crate, Ecosystem, Model, Package, Workspace, is_visual_test};
 use super::{ChangedParts, RepoPath};
-use crate::register::document as register;
+use crate::register;
 use crate::{features, foxhound_side, kennel, perf, screenshots, tlc};
 
 /// A job of the pull-request tier that the selection may skip, by its job ID
@@ -35,6 +35,10 @@ pub(crate) enum Job {
     Evaluation,
     /// TLC on `models`, with their small constants (ADR 0060).
     Tlc,
+    /// Miri on opted-in `unsafe` modules (`ci/miri.toml`, ADR 0067).
+    Miri,
+    /// Loom concurrency model-checking (`ci/loom.toml`, ADR 0060).
+    Loom,
     /// The Kennel's checks, `just kennel-check` (ADR 0141): its module
     /// check and its workspace's tests, run when a change reaches its
     /// workspace, a root crate it is built on, or the code of an executable
@@ -43,7 +47,7 @@ pub(crate) enum Job {
 }
 
 impl Job {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::PreMerge,
         Self::Sinks,
         Self::Perf,
@@ -51,6 +55,8 @@ impl Job {
         Self::Docs,
         Self::Evaluation,
         Self::Tlc,
+        Self::Miri,
+        Self::Loom,
         Self::Kennel,
     ];
 
@@ -63,6 +69,8 @@ impl Job {
             Self::Docs => "docs",
             Self::Evaluation => "evaluation",
             Self::Tlc => "tlc",
+            Self::Miri => "miri",
+            Self::Loom => "loom",
             Self::Kennel => "kennel",
         }
     }
@@ -367,6 +375,13 @@ fn change_everything<'a>(workspace: &'a Workspace, products: Products, changed: 
         .collect();
 }
 
+fn is_package_readme(path: &RepoPath) -> bool {
+    path.as_str().ends_with("/README.md")
+        && ["sdks", "adapters", "integrations", "crates"]
+            .iter()
+            .any(|folder| path.is_in(folder))
+}
+
 fn changed<'a>(workspace: &'a Workspace, paths: &[RepoPath], products: Products) -> Changed<'a> {
     let mut changed = Changed {
         jobs: BTreeSet::new(),
@@ -376,7 +391,11 @@ fn changed<'a>(workspace: &'a Workspace, paths: &[RepoPath], products: Products)
     };
     let mut everything = false;
     for path in paths {
-        if path.is_in("docs") || path.is_in("website") || path.is_in(CATALOG_CRATE) {
+        if path.is_in("docs")
+            || path.is_in("website")
+            || path.is_in(CATALOG_CRATE)
+            || is_package_readme(path)
+        {
             changed.jobs.insert(Job::Docs);
         }
         if is_prompt_affecting(path) {
@@ -395,10 +414,13 @@ fn changed<'a>(workspace: &'a Workspace, paths: &[RepoPath], products: Products)
                 changed.crates.insert(krate.name.clone());
             }
             Some(Owner::Package(package)) => changed.packages.push(package),
-            // The models are checked by TLC alone, the Kennel by its job.
+            // The models are checked by TLC alone, the Kennel by its job,
+            // and `ci/miri.toml` / `ci/loom.toml` by Miri / loom alone.
             None if needs_no_tests(path)
                 || path.is_in(tlc::MODELS_FOLDER)
-                || path.is_in(kennel::FOLDER) => {}
+                || path.is_in(kennel::FOLDER)
+                || path.as_str() == "ci/miri.toml"
+                || path.as_str() == "ci/loom.toml" => {}
             None => everything = true,
         }
     }
@@ -580,10 +602,11 @@ pub(crate) fn select(workspace: &Workspace, paths: &[RepoPath], parts: &ChangedP
         .collect();
     // `xtask counts`, in the perf job, holds the counted rows to the
     // register's limits, so a changed register is counted at once; a
-    // change to another part of its file is not one to the register.
-    let register_moved = paths
-        .iter()
-        .any(|path| path.as_str() == register::FILE && parts.reaches(path, register::SECTION));
+    // change to another part of TESTING.md is not one to the register.
+    let register_moved = paths.iter().any(|path| {
+        path.as_str() == register::MANIFEST
+            || (path.as_str() == register::TESTING_FILE && parts.reaches(path, register::SECTION))
+    });
     if !bench_targets.is_empty() || register_moved {
         jobs.insert(Job::Perf);
     }
@@ -599,6 +622,7 @@ pub(crate) fn select(workspace: &Workspace, paths: &[RepoPath], parts: &ChangedP
     if !models.is_empty() {
         jobs.insert(Job::Tlc);
     }
+    select_formal_jobs(workspace, paths, &reached, &mut jobs);
 
     Selection {
         jobs,
@@ -611,6 +635,32 @@ pub(crate) fn select(workspace: &Workspace, paths: &[RepoPath], parts: &ChangedP
         models,
         documents_only: !paths.is_empty() && paths.iter().all(is_document),
         codegen_tests: paths.iter().any(is_codegen_test_input),
+    }
+}
+
+fn select_formal_jobs(
+    workspace: &Workspace,
+    paths: &[RepoPath],
+    reached: &[&Crate],
+    jobs: &mut BTreeSet<Job>,
+) {
+    let miri_touched = paths
+        .iter()
+        .any(|path| path.as_str() == "ci/miri.toml" || path.is_in("xtask/src/miri"))
+        || reached
+            .iter()
+            .any(|krate| workspace.miri_crates.contains(&krate.name));
+    if miri_touched {
+        jobs.insert(Job::Miri);
+    }
+    let loom_touched = paths
+        .iter()
+        .any(|path| path.as_str() == "ci/loom.toml" || path.is_in("xtask/src/loom"))
+        || reached
+            .iter()
+            .any(|krate| workspace.loom_crates.contains(&krate.name));
+    if loom_touched {
+        jobs.insert(Job::Loom);
     }
 }
 

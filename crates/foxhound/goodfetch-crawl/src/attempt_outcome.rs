@@ -10,7 +10,6 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use goodfetch_counted_work::CountedWork;
-use goodfetch_engine::CallError;
 use goodfetch_engine::admission::Keys;
 use goodfetch_engine::egress::Policy;
 use goodfetch_frontier::lastmod_trust::{self, ClaimKind, TrustThresholds};
@@ -24,14 +23,10 @@ use crate::lease::{Commit, Committed};
 use crate::tier_choice::{self, Unit};
 use crate::work_items::{self, Again, AttemptKey, Changed, EndWrite, Leased, Unsuccessful};
 
-/// How a Record its Datasets refuse ends the attempt instead: the
-/// unsuccessful ending of its work item.
-pub(crate) type Refusing = Box<dyn FnOnce(CallError) -> Unsuccessful + Send>;
-
 /// How an attempt's work item ends.
 pub(crate) enum Ending {
-    /// It commits, or ends as `refused` says when a Record does not hold.
-    Commit { commit: Commit, refused: Refusing },
+    /// It commits what it staged.
+    Commit(Commit),
     /// It ends `unsuccessful`, at `ended_at`.
     End {
         work_item: String,
@@ -241,43 +236,26 @@ impl Outcome {
         }
         let mut changed = Changed::default();
         let ended = match ending {
-            Ending::Commit { commit, refused } => {
-                let (attempt, ended_at) = (commit.attempt().owned(), *commit.ended_at());
-                match commit.write(connection, &mut changed)? {
-                    Some(Ok(mut committed)) => {
-                        if let Some(row) = revisit {
-                            write_revisit_and_claim(
-                                connection,
-                                &row,
-                                touch_visited,
-                                claim_judgement,
-                            )?;
-                        }
-                        if let Some(discovered) = discovered_feeds {
-                            let added = work_items::admit_discovered_feeds(
-                                connection,
-                                &discovered.invariants,
-                                &discovered.egress,
-                                &discovered.feeds,
-                                &discovered.label,
-                                (&discovered.keys, &mut changed),
-                            )?;
-                            committed.keyed.extend(added);
-                        }
-                        Ended::Committed(committed)
+            Ending::Commit(commit) => match commit.write(connection, &mut changed)? {
+                Some(mut committed) => {
+                    if let Some(row) = revisit {
+                        write_revisit_and_claim(connection, &row, touch_visited, claim_judgement)?;
                     }
-                    Some(Err(refusal)) => end(
-                        &mut EndWrite {
+                    if let Some(discovered) = discovered_feeds {
+                        let added = work_items::admit_discovered_feeds(
                             connection,
-                            ended_at,
-                            changed: &mut changed,
-                        },
-                        attempt.borrowed(),
-                        refused(refusal),
-                    )?,
-                    None => Ended::LeaseLost,
+                            &discovered.invariants,
+                            &discovered.egress,
+                            &discovered.feeds,
+                            &discovered.label,
+                            (&discovered.keys, &mut changed),
+                        )?;
+                        committed.keyed.extend(added);
+                    }
+                    Ended::Committed(committed)
                 }
-            }
+                None => Ended::LeaseLost,
+            },
             Ending::End {
                 work_item,
                 lease_epoch,
@@ -352,7 +330,8 @@ fn write_revisit_and_claim(
     revisit::upsert(connection, row)?;
     work_items::prune_old_outcomes(connection, &row.work_item)?;
     if touch_visited && let Some(seen_at_ms) = row.last_fetched_at {
-        goodfetch_frontier::touch_visited(connection, &row.work_item, seen_at_ms)?;
+        goodfetch_frontier::VisitedStore::new(connection)
+            .touch_visited(&row.work_item, seen_at_ms)?;
     }
     if let Some(judge) = claim_judgement {
         lastmod_trust::judge_visit(
@@ -414,8 +393,9 @@ fn write_source(
     if let Some(forget_ms) = invariants.forget_after_ms()
         && let Some(now_ms) = options.revisit.as_ref().map(|plan| plan.now_ms)
     {
-        goodfetch_frontier::stamp_unseen_visited(connection, now_ms)?;
-        let stale = goodfetch_frontier::forget_stale(connection, now_ms.saturating_sub(forget_ms))?;
+        let store = goodfetch_frontier::VisitedStore::new(connection);
+        store.stamp_unseen(now_ms)?;
+        let stale = store.forget_stale(now_ms.saturating_sub(forget_ms))?;
         if !stale.is_empty() {
             let (identities, work_items): (Vec<String>, Vec<String>) = stale.into_iter().unzip();
             if let Some(unwritten) = invariants.unwritten() {

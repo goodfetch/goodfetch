@@ -52,11 +52,11 @@ mod run;
 mod seeds;
 mod start;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod view;
 
 use context::{Attempt, Ending, retry_requested};
-pub use context::{AttemptRun, CrawlContext, Enqueue, EnqueueLinks, LinkPayload};
+pub use context::{AttemptRun, CrawlContext, Enqueue, EnqueueLinks, KeptResponse, LinkPayload};
 pub use declaration::{DatasetDeclaration, LabelDeclaration};
 pub use export::{Export, ExportDataset};
 use handles::Seeded;
@@ -709,6 +709,7 @@ fn delivered(
 fn sent(answered: Result<(), Error>) {
     if let Err(error) = answered {
         tracing::debug!(
+            target: goodfetch_collie_client::logging::CLIENT,
             %error,
             "A Crawl request's answer did not reach the engine: its connection has ended."
         );
@@ -741,8 +742,8 @@ fn answer(
     match (ending, outcome) {
         (Some(Ending::Skipped(message)), _) => call.answer(
             serde_json::to_value(CrawlRequestHandled {
-                records: Vec::new(),
                 skipped: Some(HandlerSkip { message }),
+                expected_records: None,
             })
             .expect("invariant: a skip's answer serializes"),
         ),

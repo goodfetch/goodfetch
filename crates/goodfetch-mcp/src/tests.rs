@@ -1367,6 +1367,105 @@ fn every_profile_projection_is_a_snapshot_and_identical_in_foxhound() {
     });
 }
 
+/// `effect.open` and `effect.close` are SDK-only (ADR 0106) and must never
+/// appear on any MCP profile (including `code` mode).
+/// Covers: story:11-137
+#[test]
+fn effect_open_and_close_never_appear_on_any_mcp_profile() {
+    for product in [Product::Collie, Product::Foxhound] {
+        for profile_name in ProfileName::ALL {
+            let resolved = ResolvedProfile::for_product(product, profile_name);
+            for tool in resolved.list_tools() {
+                let projected = resolved
+                    .get(tool.name.as_ref())
+                    .expect("listed tool exists");
+                assert!(
+                    projected.operation != "effect.open" && projected.operation != "effect.close",
+                    "`{}` leaked into {:?} `{}` MCP profile",
+                    projected.operation,
+                    product,
+                    profile_name.as_str()
+                );
+            }
+        }
+    }
+}
+
+/// Cookies and page Web Storage operations are SDK-only (ADR 0092; issue 1317)
+/// and must never appear on any MCP profile (including Code mode), and
+/// `is_mcp_eligible` refuses them even if marked `Reach::AllSurfaces`.
+/// Covers: story:11-100
+#[test]
+fn cookies_and_storage_never_appear_on_any_mcp_profile_or_code_mode() {
+    use goodfetch_protocol::catalog::{Operation, OperationClass, OperationKind, Reach, Stability};
+    use goodfetch_protocol::mcp_projection::is_mcp_eligible;
+    use goodfetch_protocol::page::storage::{
+        PAGE_LOCAL_STORAGE, PAGE_SESSION_STORAGE, SESSION_ADD_COOKIES, SESSION_CLEAR_COOKIES,
+        SESSION_COOKIES,
+    };
+
+    const SDK_STORAGE_OPS: [&str; 5] = [
+        "session.cookies",
+        "session.add_cookies",
+        "session.clear_cookies",
+        "page.local_storage",
+        "page.session_storage",
+    ];
+
+    for op in [
+        &SESSION_COOKIES,
+        &SESSION_ADD_COOKIES,
+        &SESSION_CLEAR_COOKIES,
+        &PAGE_LOCAL_STORAGE,
+        &PAGE_SESSION_STORAGE,
+    ] {
+        assert!(
+            !is_mcp_eligible(op),
+            "`{}` must not be MCP-eligible",
+            op.name
+        );
+        let synthetic = Operation {
+            name: op.name,
+            description: op.description,
+            class: OperationClass::Read,
+            kind: OperationKind::RoundTrip,
+            reach: Reach::AllSurfaces,
+            params: op.params,
+            result: op.result,
+            events: &[],
+            cancellable: false,
+            input: None,
+            bound: None,
+            stability: Stability::Experimental,
+            deprecated: None,
+            arrived_in: op.arrived_in,
+        };
+        assert!(
+            !is_mcp_eligible(&synthetic),
+            "SDK_ONLY / KEPT_OFF_OPERATIONS guard must refuse `{}` even if marked AllSurfaces",
+            op.name
+        );
+    }
+
+    for product in [Product::Collie, Product::Foxhound] {
+        for profile_name in ProfileName::ALL {
+            let resolved = ResolvedProfile::for_product(product, profile_name);
+            for tool in resolved.list_tools() {
+                let projected = resolved
+                    .get(tool.name.as_ref())
+                    .expect("listed tool exists");
+                assert!(
+                    !SDK_STORAGE_OPS.contains(&projected.operation),
+                    "`{}` leaked into {:?} `{}` MCP profile",
+                    projected.operation,
+                    product,
+                    profile_name.as_str()
+                );
+            }
+        }
+    }
+}
+
 /// Covers: story:11-225, story:11-230, story:11-235
 #[test]
 fn no_kept_off_or_foxhound_operation_appears_and_classes_match_catalog() {
@@ -3834,4 +3933,155 @@ fn code_mode_flag_adds_code_mode_run_and_trims_declarations_to_profile() {
     assert!(!code_decls.contains("run.add_seeds"));
     assert!(!code_decls.contains("page.lend"));
     assert!(!code_decls.contains("plugin.add"));
+}
+
+async fn make_negotiation_server(tasks: &TaskTracker) -> McpServer {
+    let (mcp_engine_side, fake_engine_side) = tokio::io::duplex(64 * 1024);
+    tasks.spawn(hello_only_engine(fake_engine_side));
+    let (link, _hello) = EngineLink::connect(
+        mcp_engine_side,
+        EngineLinkConfig {
+            product: Product::Collie,
+            product_version: ProductVersion::parse("0.1.0").unwrap(),
+            token: None,
+            live_view_base_url: None,
+        },
+    )
+    .await
+    .expect("engine link hello succeeded");
+    McpServer::new(
+        ServerOptions {
+            product: Product::Collie,
+            version: "0.1.0".to_owned(),
+            profile: ResolvedProfile::for_product(Product::Collie, ProfileName::Browser),
+            resources: crate::resources::ResourceStore::default(),
+        },
+        link,
+    )
+}
+
+async fn exchange_single_mcp_request(request: &Value) -> Value {
+    let tasks = TaskTracker::new();
+    let server = make_negotiation_server(&tasks).await;
+    let (client_read, server_write) = tokio::io::duplex(64 * 1024);
+    let (server_read, mut client_write) = tokio::io::duplex(64 * 1024);
+    tasks.spawn(async move {
+        let _ = transports::serve_io(server, server_read, server_write).await;
+    });
+
+    write_line(&mut client_write, request).await;
+
+    let mut lines = BufReader::new(client_read).lines();
+    let reply_line = lines.next_line().await.unwrap().expect("JSON-RPC reply");
+    let reply: Value = serde_json::from_str(&reply_line).unwrap();
+    drop(client_write);
+
+    tasks.close();
+    tasks.wait().await;
+    reply
+}
+
+/// Covers: story:11-233
+#[test]
+fn supported_mcp_revisions_list_all_four_in_order() {
+    use rmcp::ServerHandler as _;
+
+    let supported: Vec<&str> = crate::revisions::SUPPORTED
+        .iter()
+        .map(rmcp::model::ProtocolVersion::as_str)
+        .collect();
+    assert_eq!(
+        supported,
+        vec!["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"]
+    );
+
+    let rt = test_runtime();
+    rt.block_on(async {
+        let tasks = TaskTracker::new();
+        let server = make_negotiation_server(&tasks).await;
+        assert_eq!(
+            server.supported_protocol_versions().as_ref(),
+            crate::revisions::SUPPORTED
+        );
+        server.shutdown().await;
+        tasks.close();
+        tasks.wait().await;
+    });
+}
+
+fn initialize_request(requested: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": requested,
+            "capabilities": {},
+            "clientInfo": { "name": "test-negotiation", "version": "1.0.0" }
+        }
+    })
+}
+
+/// Covers: story:11-233
+#[test]
+fn initialize_with_older_unsupported_revision_falls_back_to_default_handshake_version() {
+    let reply = test_runtime().block_on(exchange_single_mcp_request(&initialize_request(
+        "2024-11-05",
+    )));
+    assert_eq!(
+        reply["result"]["protocolVersion"],
+        crate::revisions::DEFAULT_HANDSHAKE_VERSION.as_str(),
+        "reply: {reply}"
+    );
+}
+
+/// Covers: story:11-233
+#[test]
+fn initialize_with_unknown_newer_revision_falls_back_to_default_handshake_version() {
+    let reply = test_runtime().block_on(exchange_single_mcp_request(&initialize_request(
+        "2099-01-01",
+    )));
+    assert_eq!(
+        reply["result"]["protocolVersion"],
+        crate::revisions::DEFAULT_HANDSHAKE_VERSION.as_str(),
+        "reply: {reply}"
+    );
+}
+
+/// Covers: story:11-233
+#[test]
+fn tools_list_without_meta_version_returns_invalid_params() {
+    let reply = test_runtime().block_on(exchange_single_mcp_request(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list",
+        "params": {},
+    })));
+    assert_eq!(
+        reply["error"]["code"],
+        json!(rmcp::model::ErrorCode::INVALID_PARAMS.0),
+        "reply: {reply}"
+    );
+}
+
+/// Covers: story:11-233
+#[test]
+fn tools_list_with_stale_meta_version_returns_unsupported_protocol_version() {
+    let reply = test_runtime().block_on(exchange_single_mcp_request(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list",
+        "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2024-11-05",
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": { "name": "test-negotiation", "version": "1.0.0" }
+            }
+        },
+    })));
+    assert_eq!(
+        reply["error"]["code"],
+        json!(rmcp::model::ErrorCode::UNSUPPORTED_PROTOCOL_VERSION.0),
+        "reply: {reply}"
+    );
 }

@@ -76,7 +76,7 @@ use crate::task::{self, Entry, Expected, Finding, Kind, Record, Task};
 pub(crate) use limits::Held;
 
 /// The family host names, each with its family's name.
-const FAMILIES: [(&str, &str); 15] = [
+const FAMILIES: [(&str, &str); 16] = [
     (statuses::HOST, statuses::FAMILY),
     (traps::HOST, traps::FAMILY),
     (limits::HOST, limits::FAMILY),
@@ -91,6 +91,7 @@ const FAMILIES: [(&str, &str); 15] = [
     (learning::SHOP_HOST, learning::FAMILY),
     (learning::WWW_HOST, learning::FAMILY),
     (tiers::HOST, tiers::FAMILY),
+    (tiers::IDN_HOST, tiers::FAMILY),
     (rungs::HOST, rungs::FAMILY),
 ];
 
@@ -257,6 +258,17 @@ impl Families {
         }
     }
 
+    /// Resets per-attempt crawl family state (traps, limits, facets, tiers,
+    /// statuses, rungs) so attempt `t-1` never leaks into attempt `t`.
+    pub(crate) fn reset(&self) {
+        self.statuses.reset();
+        self.traps.reset();
+        self.limits.reset();
+        self.facets.reset();
+        self.tiers.reset();
+        self.rungs.reset();
+    }
+
     /// Answers a request to a Crawl family's host name; `None` when the host
     /// is another family's.
     pub(crate) fn respond(
@@ -296,10 +308,42 @@ impl Families {
     }
 }
 
+/// Answers a `/url-identity/...` or `/api/url-identity/...` request on a
+/// host outside the named families, such as literal loopback IPv4
+/// (`127.0.0.1`), for URL identity conformance cases (ADR 0120).
+pub(crate) fn url_identity_page(
+    seed: u64,
+    host: &str,
+    request: &crate::exchange::Request<'_>,
+) -> Option<Reply> {
+    if !matches!(*request.method, Method::GET | Method::HEAD) {
+        return None;
+    }
+    let name = crate::observation::host_name(host);
+    let visit = Request {
+        method: request.method,
+        host: &name,
+        authority: host,
+        path: request.path,
+        query: request.query,
+        cookies: request.cookies,
+        peer: request.peer,
+        tls: request.tls,
+    };
+    tiers::url_identity_page(seed, &visit).map(|page| page.into_reply().0)
+}
+
 /// The right answer of each page of the comparison's article site of `size`
 /// pages, as `size` is written in a path; none when it names no such site.
 pub(crate) fn article_answers(seed: u64, size: &str) -> Option<crate::interface::ArticleAnswers> {
     comparison::article_answers(seed, size)
+}
+
+/// The right answer of each of the first `pages` pages of each family of
+/// the comparison's extraction corpus, as `pages` is written in a path;
+/// none when it names no page count of the corpus.
+pub(crate) fn corpus_answers(seed: u64, pages: &str) -> Option<crate::interface::CorpusAnswers> {
+    comparison::corpus_answers(seed, pages)
 }
 
 /// The family whose host name, or one of whose task host names, `host` is.
@@ -436,6 +480,11 @@ fn numbered(id: &str, prefix: &str, digits: usize, last: u64) -> Option<u64> {
 struct Counts(Mutex<BTreeMap<String, u64>>);
 
 impl Counts {
+    /// Clears all per-host counts.
+    fn reset(&self) {
+        self.0.lock().clear();
+    }
+
     /// Adds one to `host`'s count and returns the new count.
     fn add(&self, host: &str) -> u64 {
         let mut counts = self.0.lock();

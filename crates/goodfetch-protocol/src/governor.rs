@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::catalog::{
-    Authority, Entries, ErrorCodeDefinition, ErrorGroup, Event, EventClass, Instrument, Metric,
-    MetricLabel, ProtocolVersion, Setting, Stability, ValueKind, ValueShape, schema_of,
+    Authority, Entries, ErrorCodeDefinition, ErrorGroup, Event, EventClass, Instrument,
+    LabelValues, Metric, MetricLabel, ProtocolVersion, Setting, Stability, ValueKind, ValueShape,
+    schema_of,
 };
 use crate::page::PageId;
 use crate::settings::SettingLimit;
@@ -452,13 +453,13 @@ pub const BROWSER_CONTEXTS_PER_PROCESS: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
-/// `governor.browser.recycle_pages` (ADR 0040).
+/// `governor.browser.recycle_pages` (ADRs 0040, 0143).
 pub const BROWSER_RECYCLE_PAGES: Setting = Setting {
     name: "governor.browser.recycle_pages",
-    description: "How many pages a browser opens before it is recycled: 100. Recycled, it opens no new page, closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.",
-    kind: ValueKind::Count,
-    default: one_hundred,
-    clearable: false,
+    description: "How many requests a browser serves before it is recycled (at least 1); unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.",
+    kind: ValueKind::CountFromOne,
+    default: unset,
+    clearable: true,
     authority: Authority::Every,
     weakens: None,
     fixed_for_run: false,
@@ -482,12 +483,57 @@ pub const BROWSER_RECYCLE_IDLE: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
-/// `governor.browser.memory_cap` (ADR 0040).
+/// `governor.browser.memory_cap` (ADRs 0040, 0143).
 pub const BROWSER_MEMORY_CAP: Setting = Setting {
     name: "governor.browser.memory_cap",
-    description: "The memory, in bytes, of a browser and its processes past which it is recycled; unset by default, when the cap is twice what the browser used once it had opened its first page.",
+    description: "The memory, in bytes, of a browser and its processes past which it is recycled, during warm-up included; unset by default.",
     kind: ValueKind::Count,
     default: unset,
+    clearable: true,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `governor.browser.warm_up_pages` (ADR 0143).
+pub const BROWSER_WARM_UP_PAGES: Setting = Setting {
+    name: "governor.browser.warm_up_pages",
+    description: "How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32 (at least 1).",
+    kind: ValueKind::CountFromOne,
+    default: thirty_two,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `governor.browser.memory_growth` (ADR 0143).
+pub const BROWSER_MEMORY_GROWTH: Setting = Setting {
+    name: "governor.browser.memory_growth",
+    description: "The percent of a browser's warm-up memory past which it is recycled after its warm-up ends: 200; unset turns growth recycling off.",
+    kind: ValueKind::Count,
+    default: two_hundred,
+    clearable: true,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `governor.browser.recycle_at_once` (ADR 0143).
+pub const BROWSER_RECYCLE_AT_ONCE: Setting = Setting {
+    name: "governor.browser.recycle_at_once",
+    description: "How many browsers of a Run may drain for memory growth or request count at once: 1 (at least 1); unset means no limit. `memory_cap`, idleness and critical shedding never wait.",
+    kind: ValueKind::CountFromOne,
+    default: one,
     clearable: true,
     authority: Authority::Every,
     weakens: None,
@@ -713,6 +759,41 @@ pub const SYSTEM_INFO: Event = Event {
     arrived_in: ARRIVED_IN,
 };
 
+/// Payload of `governor.waiting_for_admission` (ADR 0040, FQ107): emitted when
+/// a page-opening call waits on the Resource governor's admission under load so
+/// Clients can distinguish governor throttling from a hang.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WaitingForAdmission {
+    /// The kind of work waiting for admission (such as `browser_page`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub work_kind: WorkKind,
+    /// The Resource governor's current pressure level, once sampled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub level: Option<GovernorLevel>,
+    /// What holds the governor above `normal`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub pressure_source: Option<PressureSource>,
+    /// Admissions of `work_kind` currently in use across the engine.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub in_use: u32,
+    /// Current admission target for `work_kind`.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub target: u32,
+}
+
+/// `governor.waiting_for_admission` (ADR 0040, FQ107).
+pub const WAITING_FOR_ADMISSION: Event = Event {
+    name: "governor.waiting_for_admission",
+    description: "A call opening a browser page is waiting for the engine's Resource governor to admit it under load, so the Client can distinguish governor throttling from a hang (ADR 0040).",
+    class: EventClass::Telemetry,
+    payload: schema_of::<WaitingForAdmission>,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// `goodfetch.governor.saturation`: how much of its concurrency target the
 /// governor uses, on which the Helm chart autoscales (ADR 0055).
 pub const SATURATION: Metric = Metric {
@@ -728,14 +809,14 @@ pub const SATURATION: Metric = Metric {
 /// The `kind` label of `goodfetch.governor.target`: every [`WorkKind`].
 pub const KIND_LABEL: MetricLabel = MetricLabel {
     name: "kind",
-    values: || crate::wire_name::all(&WorkKind::ALL),
+    values: LabelValues::Static(|| crate::wire_name::all(&WorkKind::ALL)),
 };
 
 /// The `source` label of `goodfetch.governor.pressure_source`: every
 /// [`PressureSource`].
 pub const SOURCE_LABEL: MetricLabel = MetricLabel {
     name: "source",
-    values: || crate::wire_name::all(&PressureSource::ALL),
+    values: LabelValues::Static(|| crate::wire_name::all(&PressureSource::ALL)),
 };
 
 /// `goodfetch.governor.target`: each kind's concurrency target.
@@ -762,7 +843,7 @@ pub const PRESSURE_SOURCE: Metric = Metric {
 };
 
 /// Every setting of the governor, each under `governor.`.
-pub const SETTINGS: [Setting; 21] = [
+pub const SETTINGS: [Setting; 24] = [
     HTTP_FLOOR,
     HTTP_CEILING,
     BROWSER_PAGE_FLOOR,
@@ -783,6 +864,9 @@ pub const SETTINGS: [Setting; 21] = [
     BROWSER_RECYCLE_PAGES,
     BROWSER_RECYCLE_IDLE,
     BROWSER_MEMORY_CAP,
+    BROWSER_WARM_UP_PAGES,
+    BROWSER_MEMORY_GROWTH,
+    BROWSER_RECYCLE_AT_ONCE,
     BROWSER_PAGE_MEMORY_CAP,
 ];
 
@@ -790,7 +874,7 @@ pub const SETTINGS: [Setting; 21] = [
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
     operations: &[],
-    events: &[SYSTEM_INFO],
+    events: &[SYSTEM_INFO, WAITING_FOR_ADMISSION],
     handler_requests: &[],
     error_codes: &[PAGE_MEMORY_EXCEEDED],
     plugin_kinds: &[],

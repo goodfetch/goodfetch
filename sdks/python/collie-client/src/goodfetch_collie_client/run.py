@@ -29,6 +29,12 @@ from goodfetch_collie_client._followed import PagedReading
 from goodfetch_collie_client._framing import object_members
 from goodfetch_collie_client._once import Once
 from goodfetch_collie_client.caller import result_of
+from goodfetch_collie_client.effect import (
+    Effect,
+    EffectResult,
+    run_effect_async,
+    run_effect_sync,
+)
 from goodfetch_collie_client.generated.errors import (
     CallCancelledError,
     ClosedError,
@@ -933,6 +939,43 @@ class AsyncRun(AsyncRunMembers):
             SettingsExplanation, await self._host.call("config.explain", params)
         )
 
+    async def effect(
+        self,
+        key: str,
+        body: Callable[[Effect], Awaitable[_Result]],
+        *,
+        repeatable: bool = False,
+    ) -> EffectResult[_Result]:
+        """Undeclared calls run again whenever the code runs again (ADR 0003).
+
+        Name the Run with a fixed Run ID when declaring Effects so a restart
+        finds them in the Effect journal.
+
+        Declares an Effect (ADR 0106): writes its entry in the Run's Effect
+        journal before its body starts and answers `perform` with the entry and
+        an `idempotency_key`, or the journal's answer, `journal` with the
+        output an earlier attempt or start returned or `reconciled` after a
+        person's "it happened", when the body must not run. An uncertain Effect
+        raises `effect_uncertain`; a key declared again in one attempt while
+        its body runs or after its answer raises `effect_key_reused`; across
+        attempts of one namespace, the call waits until a body still running
+        under its key is judged. Called by the SDKs' `run.effect` only.
+
+        Records how an Effect's body ended (ADR 0106), judged by whether the
+        engine sent anything for it: a body that returned a value the Effect
+        journal keeps is `done` and never runs again; one that did not, with
+        nothing sent or repeatable, is `dropped`, and runs at its next
+        declaration; one that sent something and is not repeatable is
+        `uncertain` until a person reconciles it. A returned value larger than
+        `effect.output.max_size` with nothing sent raises
+        `effect_output_invalid`. Called by the SDKs' `run.effect` only.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        return await run_effect_async(
+            self._host.call, self.id, key, body, repeatable=repeatable
+        )
+
     def progress(self) -> AsyncSequence[RunProgress]:
         """The Run's progress (`run.progress`, ADR 0102), read with `async for`.
 
@@ -1172,6 +1215,43 @@ class Run(RunMembers):
         """
         params = explain_params(keys, run_id=self.id)
         return result_of(SettingsExplanation, self._host.call("config.explain", params))
+
+    def effect(
+        self,
+        key: str,
+        body: Callable[[Effect], _Result],
+        *,
+        repeatable: bool = False,
+    ) -> EffectResult[_Result]:
+        """Undeclared calls run again whenever the code runs again (ADR 0003).
+
+        Name the Run with a fixed Run ID when declaring Effects so a restart
+        finds them in the Effect journal.
+
+        Declares an Effect (ADR 0106): writes its entry in the Run's Effect
+        journal before its body starts and answers `perform` with the entry and
+        an `idempotency_key`, or the journal's answer, `journal` with the
+        output an earlier attempt or start returned or `reconciled` after a
+        person's "it happened", when the body must not run. An uncertain Effect
+        raises `effect_uncertain`; a key declared again in one attempt while
+        its body runs or after its answer raises `effect_key_reused`; across
+        attempts of one namespace, the call waits until a body still running
+        under its key is judged. Called by the SDKs' `run.effect` only.
+
+        Records how an Effect's body ended (ADR 0106), judged by whether the
+        engine sent anything for it: a body that returned a value the Effect
+        journal keeps is `done` and never runs again; one that did not, with
+        nothing sent or repeatable, is `dropped`, and runs at its next
+        declaration; one that sent something and is not repeatable is
+        `uncertain` until a person reconciles it. A returned value larger than
+        `effect.output.max_size` with nothing sent raises
+        `effect_output_invalid`. Called by the SDKs' `run.effect` only.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        return run_effect_sync(
+            self._host.call, self.id, key, body, repeatable=repeatable
+        )
 
     def progress(self) -> Sequence[RunProgress]:
         """The Run's progress, read with `for`, as `AsyncRun.progress` says.

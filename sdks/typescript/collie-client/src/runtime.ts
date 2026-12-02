@@ -30,7 +30,8 @@ export { parse, type SchemaIssue, wireSchema } from "./schema.ts";
 export { thrownException } from "./thrown.ts";
 export { alsoInNamespace } from "./raw-call.ts";
 export { type EntryMarkers, warnDeprecated, warnEntry, warnExperimental } from "./markers.ts";
-export { attemptStoreOf, ensureRunOpen, pageOf, type RunHost } from "./run.ts";
+export { timeoutOf } from "./handle.ts";
+export { attemptStoreOf, ensureRunOpen, pageOf, responseOf, type RunHost } from "./run.ts";
 export { ensureRunViewOpen } from "./run-view.ts";
 export { FOLLOWED_VALUE, paged } from "./followed.ts";
 export { resumable } from "./resumed-stream.ts";
@@ -45,6 +46,7 @@ export {
 export { idOfLocator } from "./generated/handles.ts";
 export { settingsOnWire } from "./generated/settings.ts";
 export { collieOperationClasses, collieOperationNames } from "./generated/operations.ts";
+export { SDK_HANDLER_SPECS, type SdkHandlerSpec } from "./generated/plugins.ts";
 export { collieWire, type CollieWireType } from "./generated/wire.ts";
 export {
   fromWire,
@@ -74,6 +76,7 @@ export {
   isolated,
   makeHome,
   partsOf,
+  reconcileRunEffect,
   removeHome,
   type TestEngineParts,
 } from "./test-engine.ts";

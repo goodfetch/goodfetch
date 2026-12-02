@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use super::{Checks, Site};
 use crate::protocol::connection::{Connection, Gone};
 use crate::protocol::foxhound::{
-    CRAWL_REQUEST_HANDLE, CRAWL_START, RECORD, RUN_OUTCOMES, RUN_RECORDS,
+    CRAWL_REQUEST_HANDLE, CRAWL_REQUEST_PUSH, CRAWL_START, RECORD, RUN_OUTCOMES, RUN_RECORDS,
 };
 use crate::protocol::target::DEADLINE;
 
@@ -58,7 +58,7 @@ impl Crawl {
             .collect();
         let settings = site.mapped(
             &json!({ "fetch": { "tier": "http" }, "timeout": { "handler": 1 } }),
-            connection.acts_for_model(),
+            connection,
         );
         let id = connection.request(
             CRAWL_START,
@@ -90,6 +90,20 @@ impl Crawl {
         }
     }
 
+    /// Sends `method` with `params`, buffers any engine requests or
+    /// notifications that arrive before its answer, and returns the answer.
+    fn request_answer(
+        &mut self,
+        connection: &mut Connection,
+        method: &str,
+        params: &Value,
+    ) -> Result<Value, Gone> {
+        let id = connection.request(method, params)?;
+        let answer = connection.answer(id)?;
+        self.queued.extend(answer.others);
+        Ok(answer.message)
+    }
+
     /// Waits until the engine commits the Run's next outcome, through
     /// `run.outcomes`, which waits for the next commit while the Run is
     /// live, and keeps what the engine sent meanwhile.
@@ -98,10 +112,8 @@ impl Crawl {
         if let Some(position) = self.committed {
             params["after"] = json!(position);
         }
-        let id = connection.request(RUN_OUTCOMES, &params)?;
-        let answer = connection.answer(id)?;
-        self.queued.extend(answer.others);
-        self.committed = answer.message["result"]["next"].as_u64();
+        let message = self.request_answer(connection, RUN_OUTCOMES, &params)?;
+        self.committed = message["result"]["next"].as_u64();
         Ok(())
     }
 
@@ -177,9 +189,32 @@ pub(super) fn is(message: &Value, method: &str) -> bool {
     message["method"] == json!(method)
 }
 
-/// One Record of the Dataset `pages`.
-fn records(data: &Value) -> Value {
-    json!({ "records": [{ "dataset": "pages", "data": data }] })
+/// Pushes one Record of the Dataset `pages` through `crawl_request.push` for
+/// the attempt `request`, keeping any interleaved engine messages on `crawl`.
+fn push_record(
+    connection: &mut Connection,
+    crawl: &mut Crawl,
+    request: &Value,
+    data: &Value,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let params = &request["params"];
+    let message = crawl.request_answer(
+        connection,
+        CRAWL_REQUEST_PUSH,
+        &json!({
+            "run_id": params["run_id"],
+            "crawl_request_id": params["crawl_request"]["id"],
+            "lease_epoch": params["lease_epoch"],
+            "dataset": "pages",
+            "records": [data],
+        }),
+    )?;
+    checks.check(
+        "`crawl_request.push` stages the Record",
+        message.get("result").is_some(),
+    );
+    Ok(())
 }
 
 /// Checks that the Run finished complete and that the engine sent nothing
@@ -241,7 +276,14 @@ pub(super) fn at_least_once(
 ) -> Result<(), Gone> {
     let mut crawl = Crawl::start((connection, site), "at-least-once", 1, checks)?;
     let (_, second) = lost_then_retried(connection, &mut crawl, checks)?;
-    connection.reply(&second["id"], &records(&json!({ "page": 1 })))?;
+    push_record(
+        connection,
+        &mut crawl,
+        &second,
+        &json!({ "page": 1 }),
+        checks,
+    )?;
+    connection.reply(&second["id"], &json!({}))?;
     let (answer, sent) = crawl.finish(connection)?;
     finished_complete(&answer, &sent, checks);
     let (read, numbered) = committed(connection, "at-least-once")?;
@@ -280,7 +322,14 @@ pub(super) fn exactly_once(
         work_items.len() == 2 && work_items[0] != work_items[1],
     );
     for (request, work_item) in asked.iter().zip(&work_items).rev() {
-        connection.reply(&request["id"], &records(&json!({ "work_item": work_item })))?;
+        push_record(
+            connection,
+            &mut crawl,
+            request,
+            &json!({ "work_item": work_item }),
+            checks,
+        )?;
+        connection.reply(&request["id"], &json!({}))?;
         crawl.next_commit(connection)?;
     }
     let (answer, sent) = crawl.finish(connection)?;
@@ -306,8 +355,8 @@ pub(super) fn exactly_once(
 }
 
 /// The answer to an attempt cancelled at its lease's end is a late commit:
-/// it is refused, so it changes nothing; the retry's commit is the one that
-/// counts.
+/// it is refused, so it changes nothing; a late push is refused with
+/// `attempt_ended`, and the retry's commit is the one that counts.
 pub(super) fn late_commit(
     connection: &mut Connection,
     site: &Site,
@@ -315,8 +364,30 @@ pub(super) fn late_commit(
 ) -> Result<(), Gone> {
     let mut crawl = Crawl::start((connection, site), "late-commit", 1, checks)?;
     let (first, second) = lost_then_retried(connection, &mut crawl, checks)?;
-    connection.reply(&first["id"], &records(&json!({ "late": true })))?;
-    connection.reply(&second["id"], &records(&json!({ "late": false })))?;
+    let late_push_message = crawl.request_answer(
+        connection,
+        CRAWL_REQUEST_PUSH,
+        &json!({
+            "run_id": first["params"]["run_id"],
+            "crawl_request_id": first["params"]["crawl_request"]["id"],
+            "lease_epoch": first["params"]["lease_epoch"],
+            "dataset": "pages",
+            "records": [{ "late": true }],
+        }),
+    )?;
+    checks.check(
+        "a push after the attempt's lease ended is refused with `attempt_ended`",
+        late_push_message["error"]["data"]["code"] == json!("attempt_ended"),
+    );
+    connection.reply(&first["id"], &json!({}))?;
+    push_record(
+        connection,
+        &mut crawl,
+        &second,
+        &json!({ "late": false }),
+        checks,
+    )?;
+    connection.reply(&second["id"], &json!({}))?;
     let (answer, sent) = crawl.finish(connection)?;
     checks.check(
         "the late answer gets no answer of its own",

@@ -337,6 +337,10 @@ impl State {
         if !path.exists() {
             return;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the Partitioned crawl store opens a one-off read-only connection to hydrate at startup (ADR 0138)"
+        )]
         if let Ok(conn) = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             && let Ok(mut stmt) = conn.prepare("SELECT record_json FROM partitioned_crawls")
             && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
@@ -2253,6 +2257,10 @@ fn read_partition_records_from_sqlite(
         return by_name;
     };
     let names = if dataset_names.is_empty() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the Partitioned crawl store opens a one-off read-only connection on a Partition run file (ADR 0138)"
+        )]
         conn.prepare("SELECT DISTINCT dataset FROM records")
             .and_then(|mut s| {
                 s.query_map([], |r| r.get::<_, String>(0))
@@ -2590,7 +2598,7 @@ async fn start_partitioned_crawl(
 
     let mut slots = Vec::with_capacity(chosen_members.len());
     for (idx, member) in chosen_members.into_iter().enumerate() {
-        let part_idx = u32::try_from(idx).expect("partition index fits u32");
+        let part_idx = u32::try_from(idx).expect("invariant: partition index fits u32");
         let part_run_id = RunId::parse(&format!("{}-p{part_idx}", crawl_id.as_str()))
             .unwrap_or_else(|_| generate_crawl_id(now));
         slots.push(PartitionSlot {

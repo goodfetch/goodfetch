@@ -13,7 +13,7 @@ use goodfetch_dataset::Datasets;
 use goodfetch_engine::CallError;
 use goodfetch_engine::settings::SettingsError;
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::foxhound::crawl::{CrawlExtraction, CrawlStartParams, PushedRecord, Seed};
+use goodfetch_protocol::foxhound::crawl::{CrawlExtraction, CrawlStartParams, Seed};
 use goodfetch_protocol::foxhound::dataset::RecordData;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::PageFormats;
@@ -33,11 +33,8 @@ fn formats(value: Value) -> PageFormats {
     serde_json::from_value(value).unwrap()
 }
 
-fn pushed(data: &Value) -> Vec<PushedRecord> {
-    vec![PushedRecord {
-        dataset: "pages".to_owned(),
-        data: RecordData::of(data).unwrap(),
-    }]
+fn pushed(data: &Value) -> Vec<RecordData> {
+    vec![RecordData::of(data).unwrap()]
 }
 
 /// The Dataset `pages` is keyed by `url`, its schema generated from the
@@ -72,21 +69,24 @@ fn the_pages_schema_is_generated_from_the_formats_request_and_a_pages_record_hol
             record["status"].clone(),
             record["fetched_at"].clone(),
             datasets
-                .check(
+                .check_pushed(
+                    "pages",
                     pushed(&record),
-                    &goodfetch_counted_work::CountedWork::default()
+                    &goodfetch_counted_work::CountedWork::default(),
                 )
                 .is_ok(),
             datasets
-                .check(
+                .check_pushed(
+                    "pages",
                     pushed(&without_links),
-                    &goodfetch_counted_work::CountedWork::default()
+                    &goodfetch_counted_work::CountedWork::default(),
                 )
                 .is_ok(),
             datasets
-                .check(
+                .check_pushed(
+                    "pages",
                     pushed(&with_html),
-                    &goodfetch_counted_work::CountedWork::default()
+                    &goodfetch_counted_work::CountedWork::default(),
                 )
                 .is_ok(),
         ),
@@ -218,27 +218,31 @@ fn the_pages_schema_holds_each_fields_type() {
         (
             declared.schema.as_ref().unwrap()["properties"]["price"].clone(),
             datasets
-                .check(
+                .check_pushed(
+                    "pages",
                     pushed(&with(json!("Delta kite"), json!(1099.98))),
-                    &goodfetch_counted_work::CountedWork::default()
+                    &goodfetch_counted_work::CountedWork::default(),
                 )
                 .is_ok(),
             datasets
-                .check(
+                .check_pushed(
+                    "pages",
                     pushed(&with(Value::Null, Value::Null)),
-                    &goodfetch_counted_work::CountedWork::default()
+                    &goodfetch_counted_work::CountedWork::default(),
                 )
                 .is_ok(),
             datasets
-                .check(
+                .check_pushed(
+                    "pages",
                     pushed(&without_price),
-                    &goodfetch_counted_work::CountedWork::default()
+                    &goodfetch_counted_work::CountedWork::default(),
                 )
                 .is_ok(),
             datasets
-                .check(
+                .check_pushed(
+                    "pages",
                     pushed(&with(json!("Delta kite"), json!("1099.98"))),
-                    &goodfetch_counted_work::CountedWork::default()
+                    &goodfetch_counted_work::CountedWork::default(),
                 )
                 .is_ok(),
         ),

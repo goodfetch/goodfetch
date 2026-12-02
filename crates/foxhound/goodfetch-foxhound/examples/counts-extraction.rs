@@ -201,10 +201,12 @@ impl Transport for Site {
         let body = page.unwrap_or_default();
         Box::pin(std::future::ready(Ok(Sent {
             status,
-            headers: vec![
-                ("content-type".to_owned(), content_type.to_owned()),
-                ("content-length".to_owned(), body.len().to_string()),
-            ],
+            headers: [
+                ("content-type", content_type.to_owned()),
+                ("content-length", body.len().to_string()),
+            ]
+            .into_iter()
+            .collect(),
             body: Box::new(Whole(Some(Bytes::from_static(body.as_bytes())))),
             reused: false,
             decoded: false,
@@ -519,6 +521,27 @@ fn instructions_beneath(
     }
 }
 
+/// Number of Callgrind trials run per `adblock` hash-seeded row so `xtask
+/// counts --deep` judges the median of 3 runs rather than worst-of-N, with
+/// zero test-only production `cfg` seams.
+const MEDIAN_TRIALS: usize = 3;
+
+/// Runs [`instructions_beneath`] [`MEDIAN_TRIALS`] times and returns all
+/// collected samples (empty if Valgrind is unavailable).
+fn instructions_samples(row: (&str, &str), run: &str, planted: Option<&str>) -> Option<Vec<u64>> {
+    let mut samples = Vec::with_capacity(MEDIAN_TRIALS);
+    for _ in 0..MEDIAN_TRIALS {
+        samples.push(instructions_beneath(row, run, planted)?);
+    }
+    Some(samples)
+}
+
+fn median(samples: &[u64]) -> u64 {
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    sorted[sorted.len() / 2]
+}
+
 /// The cell named `name`, which a parent names for its run under Callgrind.
 fn cell_named(name: &str) -> Cell {
     cells()
@@ -537,6 +560,7 @@ fn main() {
             .map(String::as_str)
     };
     let planted = value_of("--plant");
+    let fast = arguments.iter().any(|argument| argument == "--fast");
     if let Some(name) = value_of("--callgrind-compilations") {
         // A first crawl on an engine of its own sets up what the process
         // sets up once whatever its engines, the table of HTML names among
@@ -566,9 +590,9 @@ fn main() {
     }
     // Side by side, each on its own paused runtime, the run under Callgrind
     // beside them: no cell waits on another, so the family's rows stay
-    // within their minute. A plant of another row has no use for the
-    // instructions and would wait for them.
-    let reads = |row: &str| planted.is_none_or(|planted| planted == row);
+    // within their minute. In `--fast` mode, skip all Callgrind runs completely
+    // so deterministic `CountedWork` counters run natively across every OS.
+    let reads = |row: &str| !fast && planted.is_none_or(|planted| planted == row);
     let (counted, read_under_callgrind) = std::thread::scope(|scope| {
         let runs = [
             ((INSTRUCTIONS, REMOVAL), "callgrind"),
@@ -578,7 +602,7 @@ fn main() {
         .map(|(row, run)| {
             (
                 row.0,
-                reads(row.0).then(|| scope.spawn(move || instructions_beneath(row, run, planted))),
+                reads(row.0).then(|| scope.spawn(move || instructions_samples(row, run, planted))),
             )
         });
         let cells: Vec<_> = cells()
@@ -590,11 +614,11 @@ fn main() {
             .map(|cell| cell.join().expect("invariant: a cell's checks passed"))
             .collect();
         let read_under_callgrind = runs.map(|(row, run)| {
-            let figure = run.and_then(|run| {
+            let samples = run.and_then(|run| {
                 run.join()
                     .expect("invariant: the run under Callgrind passed")
             });
-            (row, figure)
+            (row, samples)
         });
         (counted, read_under_callgrind)
     });
@@ -619,14 +643,16 @@ fn main() {
             .chain(&PER_CRAWL)
             .map(|row| (row.name().to_owned(), json!(work.read(*row))))
             .collect();
+        let mut samples_map: Map<String, Value> = Map::new();
         // The other cells run under no Callgrind: they print the row with
         // none of its unit, which `xtask counts` reads as no figure.
         let read = cell.name == DEFAULT;
-        for (row, figure) in read_under_callgrind {
-            if let Some(figure) = figure.filter(|_| read) {
-                counts.insert(row.to_owned(), json!(figure));
-            } else if !read {
-                counts.insert(row.to_owned(), json!(0));
+        for (row, samples) in &read_under_callgrind {
+            if let Some(samples) = samples.as_ref().filter(|_| read) {
+                counts.insert((*row).to_owned(), json!(median(samples)));
+                samples_map.insert((*row).to_owned(), json!(samples));
+            } else if !read && !fast {
+                counts.insert((*row).to_owned(), json!(0));
             }
         }
         println!(
@@ -636,10 +662,11 @@ fn main() {
                 "units": {
                     "pages": cell.pages(),
                     "crawls": 1,
-                    "callgrind_pages": if read { cell.pages() } else { 0 },
-                    "callgrind_crawls": usize::from(read),
+                    "callgrind_pages": if read && !fast { cell.pages() } else { 0 },
+                    "callgrind_crawls": usize::from(read && !fast),
                 },
                 "counts": counts,
+                "samples": samples_map,
             })
         );
     }

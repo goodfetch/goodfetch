@@ -15,11 +15,12 @@
 //! `trap_link` (ADR 0035, owner decision O26).
 
 use goodfetch_engine::run_state::RunStateTables;
+use goodfetch_protocol::page::LocatorStep;
 use rusqlite::{Connection, OptionalExtension as _};
 use serde_json::{Value, json};
 
 use crate::admit::Keyed;
-use crate::identity::{Seen as Visited, seen, under_rules};
+use crate::identity::{Seen as Visited, seen};
 use crate::unwritten::UnwrittenVisits;
 
 /// The page function that reads what a person sees of each element a
@@ -46,15 +47,19 @@ const OPENING_ROLES: &[&str] = &[
     "tabpanel",
 ];
 
-/// The argument [`READ`] reads the elements `selector` matches with, the
-/// elements and roles that open as [`opens`] reads them included, so both
-/// tiers read one list; the page adds `cosmetic`.
+/// The argument [`READ`] reads the elements `selector` (and composed `steps`)
+/// match with, the elements and roles that open as [`opens`] reads them
+/// included, so both tiers read one list; the page adds `cosmetic`.
 #[must_use]
-pub fn read_params(selector: &str) -> Value {
-    json!({
+pub fn read_params(selector: &str, steps: &[LocatorStep]) -> Value {
+    let mut params = json!({
         "selector": selector,
         "opening": { "elements": OPENING_ELEMENTS, "roles": OPENING_ROLES },
-    })
+    });
+    if !steps.is_empty() {
+        params["steps"] = json!(steps);
+    }
+    params
 }
 
 /// Whether the element `name`, lower-cased, with `attributes`, holds what
@@ -332,10 +337,10 @@ pub fn seen_again(
         if !any_marked(connection)? {
             return Ok(());
         }
-        let Some((key, fixed)) = keyed.identity() else {
+        let Some(fixed) = keyed.identity() else {
             return Ok(());
         };
-        let identities = under_rules(connection, key, fixed, None)?;
+        let identities = fixed.identities(connection, true, None)?;
         // The run file only: a request an attempt staged holds no mark
         // until its commit, which admits this link again in order on the
         // run file.
@@ -349,10 +354,10 @@ pub fn seen_again(
     if !holding.marked_or(|| any_marked(connection))? {
         return Ok(());
     }
-    let Some((key, fixed)) = keyed.identity() else {
+    let Some(fixed) = keyed.identity() else {
         return Ok(());
     };
-    let identities = under_rules(connection, key, fixed, Some(&holding))?;
+    let identities = fixed.identities(connection, true, Some(&holding))?;
     // Memory holds the run file's visits as the writer sees them; a
     // request an attempt staged is not among them.
     let reached = seen(connection, &identities, None, Some(&holding))?;

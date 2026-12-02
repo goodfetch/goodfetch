@@ -4,18 +4,51 @@
 //! point of the page's viewport, wherever in its frames it lies, sent while
 //! the page's pointer is lent to the runner (`gesture_order`).
 
-use goodfetch_cdp::generated::{input, runtime};
+use goodfetch_cdp::generated::{input, page, runtime};
 use goodfetch_cdp::{Command, Failure, Refusal, SessionId as TargetSession, Subscription};
 use goodfetch_engine::CallError;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 
-use super::{PageDriver, UNBOUNDED, world};
-use crate::errors::Unanswered;
+use super::{FrameId, PageDriver, UNBOUNDED, world};
+use crate::errors::{Call, Unanswered};
 
 impl PageDriver {
-    /// The page's own session.
-    pub(crate) fn session(&self) -> &TargetSession {
-        &self.session
+    /// The page's main document key `(session, main_frame)`.
+    pub(crate) fn main_document_key(&self) -> (TargetSession, FrameId) {
+        (self.session.clone(), self.frame.clone())
+    }
+
+    /// The page's own target session and its event subscription from now.
+    pub(in crate::cdp) fn main_events(&self) -> (TargetSession, Subscription) {
+        (self.session.clone(), self.events())
+    }
+
+    /// Whether `session` is the page's own target session.
+    pub(crate) fn is_main_session(&self, session: &TargetSession) -> bool {
+        *session == self.session
+    }
+
+    /// Whether `(session, frame)` is the page's main frame.
+    pub(crate) fn is_main_frame(&self, session: &TargetSession, frame: &str) -> bool {
+        *session == self.session && frame == self.frame
+    }
+
+    /// Reads the main target's frame tree together with its session ID.
+    pub(crate) async fn main_frame_tree(
+        &self,
+    ) -> Result<(TargetSession, page::FrameTree), Failure> {
+        let tree = self.command(&page::GetFrameTreeParams {}).await?;
+        Ok((self.session.clone(), tree.frame_tree))
+    }
+
+    /// Sends `params` on `target`, or on the page's own target when `None`.
+    pub(crate) async fn command_target<C: Command>(
+        &self,
+        target: Option<&TargetSession>,
+        params: &C,
+    ) -> Result<C::Returns, Failure> {
+        let session = target.unwrap_or(&self.session);
+        self.browser.try_send(Some(session), params).await
     }
 
     /// The events of `session`, the page's or one of its frames' targets,
@@ -32,6 +65,17 @@ impl PageDriver {
         params: &C,
     ) -> Result<C::Returns, Failure> {
         self.browser.try_send(Some(session), params).await
+    }
+
+    /// Sends `params` on `session` within the deadline of `call`, recorded in
+    /// the Run trace; a failure raises the code of `call` (ADR 0127).
+    pub(crate) async fn command_for_on<C: Command>(
+        &self,
+        session: &TargetSession,
+        params: &C,
+        call: &Call,
+    ) -> Result<C::Returns, CallError> {
+        self.browser.send(Some(session), params, call).await
     }
 
     /// Sends `params` on `session`, within the limit of a command of the
@@ -56,17 +100,61 @@ impl PageDriver {
         function: &str,
         argument: serde_json::Value,
     ) -> Result<serde_json::Value, Unanswered> {
+        self.call_in_typed::<_, serde_json::Value>(session, context, function, &argument)
+            .await
+            .map(Option::unwrap_or_default)
+    }
+
+    /// As [`Self::call_in`], decoding `result.value` straight into `R` from
+    /// the CDP frame's bytes without an intermediate `serde_json::Value`.
+    pub(crate) async fn call_in_typed<
+        A: serde::Serialize + Sync,
+        R: serde::de::DeserializeOwned,
+    >(
+        &self,
+        session: &TargetSession,
+        context: runtime::ExecutionContextId,
+        function: &str,
+        argument: &A,
+    ) -> Result<Option<R>, Unanswered> {
+        unwrap_typed_call_outcome(
+            self.browser
+                .try_send(
+                    Some(session),
+                    &world::call_typed::<_, R>(function, argument, context),
+                )
+                .await,
+        )
+    }
+
+    /// Evaluates `expression` once in `context` on `session`
+    /// (`Runtime.evaluate`, `returnByValue: false`) and answers its
+    /// remote-object handle (`objectId`).
+    pub(crate) async fn evaluate_handle_in(
+        &self,
+        session: &TargetSession,
+        context: runtime::ExecutionContextId,
+        expression: &str,
+    ) -> Result<String, Unanswered> {
         match self
             .browser
-            .try_send(Some(session), &world::call(function, argument, context))
+            .try_send(Some(session), &world::evaluate_handle(expression, context))
             .await
         {
-            Ok(called) => match called.exception_details {
+            Ok(outcome) => match outcome.exception_details {
                 Some(thrown) => Err(Unanswered::Failed(CallError::protocol(
                     ProtocolFailure::InternalError,
-                    format!("an engine script threw in the page: {}", thrown.text),
+                    format!(
+                        "installing the guard bundle threw in the page: {}",
+                        thrown.text
+                    ),
                 ))),
-                None => Ok(called.result.value.unwrap_or(serde_json::Value::Null)),
+                None => outcome.result.object_id.ok_or_else(|| {
+                    Unanswered::Failed(CallError::protocol(
+                        ProtocolFailure::InternalError,
+                        "the browser returned no remote-object handle for the guard bundle",
+                    ))
+                }),
             },
             Err(Failure::Refused {
                 refusal: Refusal::ContextGone,
@@ -74,9 +162,52 @@ impl PageDriver {
             }) => Err(Unanswered::WorldGone),
             Err(failure) => Err(Unanswered::Failed(CallError::protocol(
                 ProtocolFailure::InternalError,
-                format!("an engine script's call failed: {failure}"),
+                format!("installing the guard bundle failed: {failure}"),
             ))),
         }
+    }
+
+    /// Invokes `function` on the remote-object handle `object_id` on `session`
+    /// with `argument`, decoding `result.value` straight into `R` from the CDP
+    /// frame's bytes.
+    pub(crate) async fn call_handle_in_typed<
+        A: serde::Serialize + Sync,
+        R: serde::de::DeserializeOwned,
+    >(
+        &self,
+        session: &TargetSession,
+        object_id: &str,
+        function: &str,
+        argument: &A,
+        await_promise: bool,
+    ) -> Result<Option<R>, Unanswered> {
+        unwrap_typed_call_outcome(
+            self.browser
+                .try_send(
+                    Some(session),
+                    &world::call_handle_typed::<_, R>(object_id, function, argument, await_promise),
+                )
+                .await,
+        )
+    }
+
+    /// Invokes the zero-argument `function` on `object_id` on `session`,
+    /// decoding `result.value` straight into `R` from the CDP frame's bytes.
+    pub(crate) async fn call_handle_no_args_in_typed<R: serde::de::DeserializeOwned>(
+        &self,
+        session: &TargetSession,
+        object_id: &str,
+        function: &str,
+        await_promise: bool,
+    ) -> Result<Option<R>, Unanswered> {
+        unwrap_typed_call_outcome(
+            self.browser
+                .try_send(
+                    Some(session),
+                    &world::call_handle_no_args_typed::<R>(object_id, function, await_promise),
+                )
+                .await,
+        )
     }
 
     /// Clicks at (`x`, `y`) in the page's viewport with the left button, as
@@ -154,5 +285,29 @@ pub(crate) fn mouse_event(
         delta_x: delta.map(|(dx, _)| dx),
         delta_y: delta.map(|(_, dy)| dy),
         pointer_type: None,
+    }
+}
+
+/// Unwraps the result of a typed `Runtime.callFunctionOn` engine-script call
+/// into its decoded return value or an [`Unanswered`] failure.
+fn unwrap_typed_call_outcome<R>(
+    outcome: Result<world::TypedCallReturns<R>, Failure>,
+) -> Result<Option<R>, Unanswered> {
+    match outcome {
+        Ok(called) => match called.exception_details {
+            Some(thrown) => Err(Unanswered::Failed(CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!("an engine script threw in the page: {}", thrown.text),
+            ))),
+            None => Ok(called.result.value),
+        },
+        Err(Failure::Refused {
+            refusal: Refusal::ContextGone,
+            ..
+        }) => Err(Unanswered::WorldGone),
+        Err(failure) => Err(Unanswered::Failed(CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!("an engine script's call failed: {failure}"),
+        ))),
     }
 }

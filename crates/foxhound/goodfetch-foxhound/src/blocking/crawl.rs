@@ -12,6 +12,7 @@
 use std::fmt;
 use std::future::IntoFuture as _;
 use std::sync::Arc;
+use std::time::Duration;
 
 use goodfetch_collie_client::{Answer, BoxError, Error, Limits};
 use goodfetch_protocol::foxhound::export::ExportFormat;
@@ -19,6 +20,7 @@ use goodfetch_protocol::foxhound::frontier::{Enqueued, EnqueuedLinks, HttpMethod
 use goodfetch_protocol::foxhound::progress::CrawlRunProgress;
 use goodfetch_protocol::foxhound::rejections::RejectedRecord;
 use goodfetch_protocol::foxhound::report::{CrawlRunReport, RUN_REPORT_SO_FAR, RunReportSoFar};
+use goodfetch_protocol::page::route::UrlMatcher;
 use goodfetch_protocol::run::{RunFinishParams, RunId, RunParams, RunStopParams, Tags};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -128,7 +130,7 @@ impl Crawl {
             .handle(label, move |inner: crate::CrawlContext<P>| async move {
                 let connection = inner.connection().clone();
                 match connection
-                    .run_blocking(move || Ok(handler(CrawlContext { inner })))
+                    .run_blocking(move || Ok(handler(CrawlContext::new(inner))))
                     .await
                 {
                     Ok(outcome) => outcome,
@@ -259,6 +261,11 @@ pub struct CrawlContext<P> {
 }
 
 impl<P> CrawlContext<P> {
+    /// Wraps an async [`crate::CrawlContext`] for a blocking handler thread.
+    pub(crate) fn new(inner: crate::CrawlContext<P>) -> Self {
+        Self { inner }
+    }
+
     /// The request's Payload.
     pub fn payload(&self) -> &P {
         self.inner.payload()
@@ -340,9 +347,11 @@ impl<P> CrawlContext<P> {
     /// with them when the attempt ends any other way. Each Record is
     /// checked first. A push of no Record fails with `invalid_params`. A
     /// Dataset the crawl does not declare fails with `dataset_unknown`, and
-    /// none of the Records is staged. A Record that is no JSON object,
-    /// fails its Dataset's JSON Schema or lacks one of its key's fields is
-    /// not staged: its rejection is staged instead, entering the Dataset's
+    /// none of the Records is staged. A Record that is no JSON object, has
+    /// a top-level field whose name starts with `#` (reserved for the
+    /// engine), fails its Dataset's JSON Schema or lacks one of its key's
+    /// fields is not staged: its rejection is staged instead, entering the
+    /// Dataset's
     /// rejection table (`run.rejected_records`) if the attempt commits,
     /// while the Records that hold are staged and the attempt keeps what it
     /// staged before; the call then fails with `record_invalid`, naming
@@ -437,10 +446,97 @@ impl<P> CrawlContext<P> {
         }
     }
 
+    /// Returns the first kept response of the crawl request's own page whose
+    /// URL matches `url`, in arrival order, waiting under `timeout.wait` for
+    /// one to arrive from the start of the request's navigation (redirects and
+    /// service workers included) until its attempt ends (ADRs 0110 and 0121).
+    /// The response's body is read with `response.body`, raising
+    /// `body_unavailable` naming `fetch.kept_responses.max_size` when it passed
+    /// the cap. On a Label that sets no `fetch.kept_responses.urls`, fails at
+    /// once with `responses_not_kept`. On `http` or `browser_fetch`, escalates
+    /// under `fetch.tier: auto` and fails with `browser_required` under a
+    /// forced tier. Past `timeout`, raises `deadline_exceeded` naming
+    /// `timeout.wait` and the matcher, with a fix naming
+    /// `fetch.kept_responses.urls`. Fails with `attempt_ended` once the attempt
+    /// ends.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn kept_response(&self, url: UrlMatcher) -> KeptResponse {
+        KeptResponse {
+            kept: self.inner.kept_response(url),
+            connection: self.blocking_connection(),
+        }
+    }
+
+    /// Lists the kept responses of the crawl request's own page kept so far,
+    /// optionally filtered by `url`, in arrival order and without waiting
+    /// (ADRs 0110 and 0121). Each response's body is read with `response.body`,
+    /// raising `body_unavailable` naming `fetch.kept_responses.max_size` when
+    /// it passed the cap. On a Label that sets no `fetch.kept_responses.urls`,
+    /// fails at once with `responses_not_kept`. On `http` or `browser_fetch`,
+    /// escalates under `fetch.tier: auto` and fails with `browser_required`
+    /// under a forced tier. Fails with `attempt_ended` once the attempt ends.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::CrawlContext::kept_responses`].
+    pub fn kept_responses(
+        &self,
+        url: Option<UrlMatcher>,
+    ) -> Result<Vec<blocking::Response>, Error> {
+        let responses = self
+            .blocking_connection()
+            .wait(self.inner.kept_responses(url))?;
+        Ok(responses
+            .into_iter()
+            .map(blocking::Response::from_async)
+            .collect())
+    }
+
     /// The attempt's connection, blocking, whose runtime the calls run on
     /// while the handler's thread waits.
     fn blocking_connection(&self) -> blocking::ClientConnection {
         blocking::ClientConnection::from(self.inner.connection().clone())
+    }
+}
+
+/// The wait for one kept response of a blocking handler's attempt
+/// (`crawl_request.kept_response`, ADR 0110), which `send()` sends.
+#[must_use = "a kept_response wait is sent only when `send()` is called"]
+#[derive(Debug)]
+pub struct KeptResponse {
+    kept: crate::KeptResponse,
+    connection: blocking::ClientConnection,
+}
+
+impl KeptResponse {
+    /// How long the wait may take, as [`crate::KeptResponse::timeout`].
+    pub fn timeout(self, duration: Duration) -> Self {
+        Self {
+            kept: self.kept.timeout(duration),
+            ..self
+        }
+    }
+
+    /// Waits with no per-call timeout, as [`crate::KeptResponse::no_timeout`].
+    pub fn no_timeout(self) -> Self {
+        Self {
+            kept: self.kept.no_timeout(),
+            ..self
+        }
+    }
+
+    /// Waits for the kept response and blocks the calling thread until it arrives.
+    ///
+    /// # Errors
+    ///
+    /// As awaiting [`crate::KeptResponse`].
+    pub fn send(self) -> Result<blocking::Response, Error> {
+        self.connection
+            .wait(self.kept.into_future())
+            .map(blocking::Response::from_async)
     }
 }
 
@@ -614,6 +710,16 @@ impl Enqueue {
     /// [`crate::Enqueue::header`].
     pub fn header(self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.with(|enqueue| enqueue.header(name, value))
+    }
+
+    /// The request, sent with the Secret-placeholder header `name`, as
+    /// [`crate::Enqueue::secret_header`].
+    pub fn secret_header(
+        self,
+        name: impl Into<String>,
+        value: goodfetch_protocol::page::request::SecretHeader,
+    ) -> Self {
+        self.with(|enqueue| enqueue.secret_header(name, value))
     }
 
     /// The request, sent with `body`, as [`crate::Enqueue::body`].
@@ -1155,3 +1261,76 @@ const _: () = {
     send_sync_static::<ReadRecords<()>>();
     send_sync_static::<ReadRejectedRecords>();
 };
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use goodfetch_collie_client::transport::Endpoint;
+    use goodfetch_collie_client::{ClientConnection, ConnectionRuntime};
+    use serde_json::Value;
+
+    use super::{Crawl, CrawlContext};
+    use crate::crawl::tests::{
+        assert_attempt_new_pages, foxhound_hello, run_fake_attempt_engine, scripted_network,
+    };
+    use crate::crawl_requests::CrawlRequests;
+    use crate::{Seed, StartCrawl};
+
+    /// Blocking [`CrawlContext`] handlers bind `ctx.page()?.session().new_page()`
+    /// to their `(crawl_request_id, lease_epoch)` across worker threads, while
+    /// program `Run::new_page()` omits `attempt` (#2288).
+    #[test]
+    fn blocking_crawl_handler_attaches_attempt_pair_on_session_new_page() {
+        let (network, lines, writer) = scripted_network();
+        let runtime = goodfetch_test_support::real_time_runtime();
+        let seen = runtime.block_on(async {
+            let peer = run_fake_attempt_engine(
+                lines,
+                writer,
+                "run-blocking-crawl",
+                &[("req-1", 3), ("req-2", 4)],
+            );
+            let program = async {
+                let (connection, _) = ClientConnection::open(
+                    ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+                    &network,
+                    &Endpoint::InMemory,
+                    foxhound_hello(),
+                )
+                .await
+                .unwrap();
+                let requests = Arc::new(CrawlRequests::default());
+                let mut crawl = Crawl::new();
+                let page = crawl.label::<Value>("page").unwrap();
+                crawl
+                    .handle(&page, |ctx: CrawlContext<Value>| {
+                        let _opened = ctx.page()?.session().new_page().send()?;
+                        Ok(())
+                    })
+                    .unwrap();
+
+                let run = StartCrawl::new(
+                    &connection,
+                    &requests,
+                    &crawl,
+                    [Seed::new("https://shop.test/req-1", &page, Value::Null)],
+                )
+                .await
+                .unwrap();
+                let program_page = run.run().new_page().await.unwrap();
+                let report = crawl.inner.serve(&run).await.unwrap();
+                assert_eq!(
+                    report.report.lifecycle,
+                    goodfetch_protocol::run::Lifecycle::Finished
+                );
+                drop(program_page);
+                connection.close().await.unwrap();
+            };
+            let (recorded, ()) = tokio::join!(peer, program);
+            recorded
+        });
+
+        assert_attempt_new_pages(&seen, &[("req-1", 3), ("req-2", 4)]);
+    }
+}

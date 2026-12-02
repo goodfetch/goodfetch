@@ -282,8 +282,8 @@ pub const IDENTIFIED_SIGNATURE_AGENT: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
-/// What an `identified` Session signs its requests with, which a Session in
-/// another mode never does.
+/// What an `identified` Session sends as its declared identity, which a
+/// Session in another mode never does.
 pub const IDENTIFIED_ITEMS: [&Setting; 2] = [&IDENTIFIED_SIGNING_KEY, &IDENTIFIED_SIGNATURE_AGENT];
 
 /// The items of a Session's Identity profile, which a `stealth` Session

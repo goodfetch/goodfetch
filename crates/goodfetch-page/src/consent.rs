@@ -54,7 +54,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_clean_up_rules::consent::{self as bundle, Runner, World};
-use goodfetch_counted_work::{CountedWork, Row};
+use goodfetch_counted_work::Row;
 use goodfetch_engine::audit::{AuditLog, Origin};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::run_identity::RunIdentity;
@@ -66,12 +66,12 @@ use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::settings::{CONSENT_DOMAINS, CONSENT_ON_WALL};
 use jiff::Timestamp;
 use serde_json::{Value, json};
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, watch};
 
 use crate::sync::AsyncMutex as Mutex;
 
 use self::frames::{Frame, Frames};
-use self::messages::{ANSWER, Action, BINDING, DETECTING, Message, Outcome, RESTART, START};
+use self::messages::{ANSWER, Action, BINDING, Message, Outcome, RESTART, START};
 use crate::cdp::driver::{GUARD_WORLD, PageDriver};
 use crate::cdp::{CdpPage, ConsentEvent, ConsentEvents, NotTaken, TargetSession};
 use crate::consent_walls::{Approval, Wall, Walls};
@@ -80,7 +80,6 @@ use crate::guard::{self, Element, Readiness};
 use crate::hiding::{Part, Sheets};
 use crate::interception::{ConsentHandling, domain_key};
 use crate::page_children::{Child, ChildKind, OnChild};
-use crate::page_reads::Reads;
 use crate::trace::provenance;
 
 /// How long the runner's click may wait for its target to be ready.
@@ -146,7 +145,7 @@ impl Consent {
     /// The code of opening a page when the browser refuses a command.
     pub(crate) async fn start(
         &self,
-        page_id: &PageId,
+        page_id: watch::Receiver<PageId>,
         (driver, pointer): (&PageDriver, PointerAsks),
         run: RunPowers,
         sheets: &Arc<Sheets>,
@@ -175,8 +174,7 @@ impl Consent {
             })
             .await;
         let cdp = CdpPage::of(driver);
-        let session = driver.session().clone();
-        let events = cdp.consent_events(&session);
+        let (session, events) = cdp.main_consent_events();
         let state_owner = run.identity.owner().state_owner();
         let shared = Arc::new(Shared {
             driver: driver.clone(),
@@ -191,16 +189,21 @@ impl Consent {
             pending_accept_snapshot: Mutex::new(None),
             runner: Arc::clone(runner),
             frames: Mutex::owned(
-                Frames::new(driver.session().clone(), driver.main_frame().clone()),
+                Frames::new(session.clone(), driver.main_frame().clone()),
                 state_owner,
             ),
             sheets: Arc::clone(sheets),
-            page_id: page_id.clone(),
+            page_id,
             answering,
             ask_on_wall,
             approval,
             walls: walls.clone(),
         });
+        shared
+            .identity
+            .metrics()
+            .counted_work()
+            .count(Row::RunnerRegistrations);
         prepare(&shared, &shared.cdp).await?;
         shared
             .identity
@@ -223,22 +226,6 @@ impl Consent {
             })
         }))
     }
-}
-
-/// Whether the runner's first pass on the main document of the page `driver`
-/// drives found a prompt, ended or not, as the runner answers in its world:
-/// a vendor's, a pre-hide rule's or one the heuristics know, or one the page
-/// shows now that its pass would find. The read is one of its navigation's
-/// detection reads, counted on `work` (ADR 0140's C4).
-pub(crate) async fn first_pass_found(driver: &PageDriver, work: &CountedWork) -> bool {
-    work.count(Row::NavigationDetectionReads);
-    matches!(
-        // A navigation's detection read, the Page's own work: no call's.
-        Reads::of(CdpPage::of(driver))
-            .in_frame(driver.main_frame(), DETECTING, Value::Null)
-            .await,
-        Ok(Some(Value::String(stands))) if stands != "none"
-    )
 }
 
 /// One page's runner: its driver, its frames, its hiding sheets, whether
@@ -268,7 +255,7 @@ struct Shared {
     runner: Arc<Runner>,
     frames: Mutex<Frames>,
     sheets: Arc<Sheets>,
-    page_id: PageId,
+    page_id: watch::Receiver<PageId>,
     answering: bool,
     ask_on_wall: bool,
     approval: Option<Approval>,
@@ -302,7 +289,7 @@ async fn listen(shared: Arc<Shared>, session: TargetSession, mut events: Consent
         react(&shared, &session, event).await;
     }
     // The page's own target is gone: so is any wall it left.
-    if session == *shared.driver.session() {
+    if shared.driver.is_main_session(&session) {
         shared.walls.new_document();
     }
 }
@@ -320,7 +307,7 @@ async fn react(shared: &Arc<Shared>, session: &TargetSession, event: ConsentEven
                 .navigated(session, &navigated.frame, &navigated.loader);
             // A new document in the page's main frame leaves the last one's
             // wall behind.
-            if *session == *shared.driver.session() && navigated.main {
+            if shared.driver.is_main_session(session) && navigated.main {
                 shared.walls.new_document();
             }
             let shared = Arc::clone(shared);
@@ -413,16 +400,13 @@ async fn attach(
 /// Starts the runner in the guard's world of `frame`'s new document on
 /// `session`, the document of `loader`, once its binding is there.
 async fn begin(shared: &Shared, session: &TargetSession, frame: String, loader: String) {
-    let made = shared
-        .cdp
-        .isolated_world((session, &frame), GUARD_WORLD)
-        .await;
+    let made = shared.cdp.guard_world_on((session, &frame)).await;
     let Ok(context) = made else { return };
     shared
         .frames
         .lock()
         .await
-        .document(session, frame, context, loader);
+        .document(session, frame.clone(), context, loader);
     if shared
         .cdp
         .bind(session, BINDING, GUARD_WORLD)
@@ -441,10 +425,16 @@ async fn begin(shared: &Shared, session: &TargetSession, frame: String, loader: 
         .counted_work()
         .count(Row::NavigationDetectionReads);
     let driver = &shared.driver;
-    if let Ok(Value::String(started)) = driver.call_in(session, context, START, options).await
-        && started == "absent"
-    {
-        tracing::debug!("a document's guard world never ran the Consent prompt runner's bundle");
+    match driver.call_in(session, context, START, options).await {
+        Ok(Value::String(started)) if started == "absent" => {
+            tracing::debug!(
+                "a document's guard world never ran the Consent prompt runner's bundle"
+            );
+        }
+        Err(unanswered) if unanswered.is_world_gone() => {
+            shared.cdp.forget_guard_world_on((session, &frame), context);
+        }
+        _ => {}
     }
 }
 
@@ -534,7 +524,7 @@ async fn document_url(shared: &Shared, frame: &Frame) -> Option<String> {
 async fn recorded(shared: &Shared, frame: &Frame, outcome: &Outcome) {
     let mut entry = json!({
         "action": "consent",
-        "page_id": shared.page_id,
+        "page_id": shared.page_id.borrow().clone(),
         "url": outcome.url,
         "answer": outcome.action,
         "rule": outcome.rule,
@@ -624,7 +614,7 @@ async fn recorded(shared: &Shared, frame: &Frame, outcome: &Outcome) {
 
 /// Whether `frame` is the page's main frame.
 fn main(shared: &Shared, frame: &Frame) -> bool {
-    frame.session == *shared.driver.session() && frame.id == *shared.driver.main_frame()
+    shared.driver.is_main_frame(&frame.session, &frame.id)
 }
 
 /// Whether `frame`'s document is its frame's current one.
@@ -691,6 +681,7 @@ async fn click(shared: &Shared, frame: &Frame, handle: u64) -> bool {
     let driver = &shared.driver;
     let element = Element {
         session: &frame.session,
+        frame: &frame.id,
         context: frame.context,
         handle,
     };

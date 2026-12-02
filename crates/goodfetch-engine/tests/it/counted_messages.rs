@@ -108,7 +108,7 @@ fn each_decode_of_a_requests_params_is_counted(
     let (_, _, decodes_planted, _) = run(carriage, Logs::On, Some(Row::MessageDecodes));
 
     assert_eq!(sent.handler_requests, TRAFFIC.plugin, "{sent:?}");
-    assert_eq!(requests, 12);
+    assert_eq!(requests, 14);
     assert_eq!(decodes, requests);
     assert_eq!(decodes_planted - decodes, calls());
 }

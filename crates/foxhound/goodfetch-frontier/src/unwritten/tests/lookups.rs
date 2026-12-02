@@ -9,7 +9,7 @@ use goodfetch_protocol::foxhound::frontier::HttpMethod;
 use url::Url;
 
 use super::{commit, holding, no_file, run_file, seed, visited};
-use crate::identity::{Declared, Fixed, Key, Seen, read_lookup};
+use crate::identity::{Declared, Fixed, Seen, VisitedStore};
 
 /// A job reads none of the identities its batch looked up while their
 /// answers stand; once a job visits one, its answer is stale, so a job
@@ -22,7 +22,7 @@ fn a_looked_up_answer_stands_until_memory_notes_a_visit_of_its_identity() {
     let unwritten = invariants.unwritten().unwrap();
     let get = HttpMethod::get();
     let fixed = Fixed::of(
-        &Key::of(&Url::parse("http://shop.test/a").unwrap(), false),
+        &Url::parse("http://shop.test/a").unwrap(),
         Declared {
             method: &get,
             body: None,
@@ -32,7 +32,9 @@ fn a_looked_up_answer_stands_until_memory_notes_a_visit_of_its_identity() {
     );
 
     let lookup = unwritten.look_up([fixed.plain()]).unwrap();
-    read_lookup(&file.reader, unwritten, &lookup).unwrap();
+    VisitedStore::new(&file.reader)
+        .read_lookup(unwritten, &lookup)
+        .unwrap();
     let answered = visited(&no_file(), &invariants, "http://shop.test/a");
     file.writer.execute_batch("BEGIN").unwrap();
     seed(&file.writer, &invariants, "http://shop.test/a", "1");

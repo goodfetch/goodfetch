@@ -11,9 +11,11 @@
 //!
 //! A popup waits for the governor's admission of one more browser page, as
 //! a page the program opens does, paused in the browser meanwhile.
+//!
+//! Size: page adoption (`take_in`/`finish_adopt` and `Unadopted`/`TakenIn`
+//! drop cleanup), popup hand-off, target watching, and `session.pages`/
+//! `page.close` share the Session's page-table and admission invariants.
 
-use std::collections::BTreeSet;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -25,7 +27,6 @@ use goodfetch_engine::settings::Values;
 use goodfetch_engine::tasks::TaskStarter;
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_protocol::connection::ClosedValue;
-use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::page::events::PageEventName;
 use goodfetch_protocol::page::session_pages::{
     PAGE_CLOSE, PAGE_POPUP, PagePopup, SESSION_PAGE, SessionOnEnded, SessionPages,
@@ -33,14 +34,17 @@ use goodfetch_protocol::page::session_pages::{
 use goodfetch_protocol::page::{PageId, PageOpened, SessionId};
 use goodfetch_protocol::settings::page_check::PageCheck;
 use tokio::sync::watch;
+use tracing::Instrument as _;
 
+use super::charset_refetch;
 use super::life::{Ending, PageLife};
 use super::lifecycle::PageEffect;
 use super::robots_txt;
 use super::{
-    OpenPage, Session, Sessions, State, action_timeout, events_run, interception_run, wait_deadline,
+    OpenPage, OpenPageInner, Session, Sessions, State, action_timeout, events_run,
+    interception_run, wait_deadline,
 };
-use crate::cdp::driver::{OnPopup, PageDriver, PopupHandler, SessionEgress};
+use crate::cdp::driver::{PageDriver, SessionEgress};
 use crate::cdp::{CdpPage, TargetId};
 use crate::consent;
 use crate::consent_walls::Walls;
@@ -50,23 +54,22 @@ use crate::fingerprint_method::{self, FingerprintPlan};
 use crate::gesture_order::{GestureOrder, PointerAsks};
 use crate::hiding::{Hiding, PageHiding, Sheets};
 use crate::init_scripts::InitScripts;
-use crate::interception::{OnDocument, PageInterception};
+use crate::interception::{CharsetRefetch, OnDocument, PageHooks, PageInterception};
 use crate::page_children::{self, OnChild};
 use crate::page_events::{self, PageEvents, Refusals};
 use crate::page_owner::{BrowserPagePart, PageOwner, PageParts, RequestPart};
 use crate::page_value::{Observer, PageValue, Reader};
-use crate::page_worlds::PageWorlds;
 use crate::pool::InBrowser;
 use crate::recovery::{Checking, Declared};
 
-/// A page being taken in by its Session.
+/// A page being taken in by its Session. Dropping an [`Adopting`] before
+/// [`Sessions::take_in`] transfers it into [`TakenIn`] — even before the
+/// future is first polled — closes its target and releases its browser slot.
 pub(super) struct Adopting {
     /// Its Session.
     pub(super) open: Arc<Session>,
-    /// Its driver, carrying its value.
-    pub(super) driver: PageDriver,
-    /// Its place among its browser's open pages.
-    pub(super) in_browser: InBrowser,
+    /// Its driver and browser slot, closed on drop until handed to [`TakenIn`].
+    pub(super) page: Unadopted,
     /// Its admission of the governor's `browser_page` kind.
     pub(super) admission: Permit,
     /// The engine's event stream its events go on.
@@ -75,6 +78,56 @@ pub(super) struct Adopting {
     pub(super) observer: Option<Observer>,
     /// Its own settings: none for a popup, which takes its Session's.
     pub(super) settings: Values,
+    /// When adopting a popup, decrements its opener's `open_popups` count on drop.
+    pub(super) popup_of: Option<Arc<super::PopupOfOpener>>,
+}
+
+/// A page that has been committed to its Session's tables and watcher and only
+/// needs popup registration and `SESSION_PAGE` publication (outside any
+/// cancellable opening deadline, so a committed page never returns
+/// `deadline_exceeded`).
+pub(super) struct Adopted {
+    page: PageId,
+    session: SessionId,
+    open: Arc<Session>,
+    driver: PageDriver,
+    stream: Events,
+}
+
+/// Closes a newly opened target and releases its browser slot if dropped
+/// before [`TakenIn`] is constructed (whether before first poll or while
+/// awaiting `next_page_id()`).
+pub(super) struct Unadopted {
+    page: Option<(PageDriver, InBrowser)>,
+    run: Arc<BrowserRun>,
+}
+
+impl Unadopted {
+    pub(super) fn new(driver: PageDriver, in_browser: InBrowser, run: Arc<BrowserRun>) -> Self {
+        Self {
+            page: Some((driver, in_browser)),
+            run,
+        }
+    }
+
+    /// Consumes this guard, disarming its drop-close cleanup and returning the
+    /// opened `(PageDriver, InBrowser)` for immediate transfer into [`TakenIn`].
+    fn into_parts(mut self) -> (PageDriver, InBrowser) {
+        self.page
+            .take()
+            .expect("invariant: unadopted page taken once")
+    }
+}
+
+impl Drop for Unadopted {
+    fn drop(&mut self) {
+        if let Some((driver, in_browser)) = self.page.take() {
+            self.run.identity.spawn(async move {
+                driver.close().await;
+                drop(in_browser);
+            });
+        }
+    }
 }
 
 /// A page its Session is taking in, until it is kept: if its taking in
@@ -144,7 +197,7 @@ impl TakenIn {
                 browser: BrowserPagePart {
                     walls: self.walls.clone(),
                     hiding,
-                    worlds: PageWorlds::default(),
+                    worlds: self.driver.worlds().clone(),
                 },
                 request: RequestPart {
                     page_id: Arc::clone(&self.served),
@@ -207,52 +260,6 @@ impl PageListeners {
     fn listen(&self) -> Listening {
         self.0.fetch_add(1, Ordering::AcqRel);
         Listening(Some(self.clone()))
-    }
-}
-
-/// On a Borrowed browser, the main frames of every page a Session held:
-/// only their popups are the Session's, since the person's own windows share
-/// its browser context (ADR 0056).
-#[derive(Clone, Default)]
-pub(super) struct HeldFrames(Arc<crate::sync::AsyncMutex<BTreeSet<TargetId>>>);
-
-/// What a Session does with the page targets its browser context's pages
-/// open: in a browser context of its own, each is its popup; on a Borrowed
-/// browser, only one a page it held opened.
-struct SessionPopups {
-    sessions: Sessions,
-    session: SessionId,
-    /// On a Borrowed browser, the frames it held.
-    held: Option<HeldFrames>,
-}
-
-impl PopupHandler for SessionPopups {
-    fn holds(&self, opener: TargetId) -> Pin<Box<dyn Future<Output = bool> + Send>> {
-        let held = self.held.clone();
-        Box::pin(async move {
-            match held {
-                Some(held) => held.0.lock().await.contains(&opener),
-                None => true,
-            }
-        })
-    }
-
-    fn take_in(
-        &self,
-        driver: PageDriver,
-        opener: TargetId,
-    ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
-        let (sessions, session) = (self.sessions.clone(), self.session.clone());
-        Box::pin(async move { sessions.popup(&session, driver, &opener, true).await })
-    }
-
-    fn take_in_lent(
-        &self,
-        driver: PageDriver,
-        lent_page: TargetId,
-    ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
-        let (sessions, session) = (self.sessions.clone(), self.session.clone());
-        Box::pin(async move { sessions.popup(&session, driver, &lent_page, false).await })
     }
 }
 
@@ -327,25 +334,36 @@ impl Sessions {
     /// Takes in the page `adopting` describes as one of its Session's: it is
     /// named, followed and announced, and its Session's popups handed back
     /// to it; `closed` when its Session closed meanwhile.
+    pub(super) async fn adopt(&self, adopting: Adopting) -> Result<PageId, CallError> {
+        let adopted = self.take_in(adopting).await?;
+        Ok(self.finish_adopt(adopted).await)
+    }
+
+    /// Takes in the page `adopting` describes and commits it to its Session's
+    /// tables and watcher, returning an [`Adopted`] handle for
+    /// [`Self::finish_adopt`]; `closed` when its Session closed meanwhile.
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future before the page is in its Session's table
-    /// leaves none of its parts behind, and closes its target.
-    pub(super) async fn adopt(&self, adopting: Adopting) -> Result<PageId, CallError> {
+    /// Fully cancel-safe: dropping the future at any `.await` leaves no
+    /// `OpenPage`, governor `Permit`, `InBrowser`, or unwatched tab behind,
+    /// and closes the target. Once the page commits to its Session's tables,
+    /// nothing awaits before returning `Ok(Adopted)`.
+    pub(super) async fn take_in(&self, adopting: Adopting) -> Result<Adopted, CallError> {
         let Adopting {
             open,
-            driver,
-            in_browser,
+            page: unadopted,
             admission,
             events: stream,
             observer,
             settings,
+            popup_of,
         } = adopting;
         let run = Arc::clone(&open.run);
-        let session = &super::session_id(run.identity.id(), open.position);
+        let session = super::session_id(run.identity.id(), open.position);
         let action_timeout = action_timeout(&run.identity);
         let page = self.next_page_id().await;
+        let (driver, in_browser) = unadopted.into_parts();
         let browser = in_browser.browser();
         // The owner's tasks, which start before it does, its parts' among
         // them: their following ends with the page if the page is never
@@ -371,23 +389,23 @@ impl Sessions {
         let (order, pointer) = GestureOrder::new();
         let routed = self
             .hold(
-                (&mut taken_in, session, (&tasks, &starting)),
-                (&driver, open.as_ref()),
+                (&mut taken_in, &session, (&tasks, &starting)),
+                (&driver, &open),
                 (refusals, in_frames, pointer),
             )
             .await?;
         if !open.pages.open() {
-            return Err(self.closed_session(session));
+            return Err(self.closed_session(&session));
         }
         let life = PageLife::new(page.clone(), driver.value().lease().cloned(), routed);
-        let page_check = open.checking(driver.value().page_check());
+        let page_check = open.checking(driver.value().page_check())?;
         let human_input = match &open.human_input {
             Some(plan) => Some(plan.for_page(run.entropy.fork().await)),
             None => None,
         };
-        // Nothing awaits from here until the page is in the table.
+        // Nothing awaits from here until `Ok(Adopted)` returns, so a
+        // committed page can never be dropped by a timeout wrapper.
         let (in_browser, parts) = taken_in.kept();
-        // Its owner, under its Session's (ADR 0146).
         let owner = PageOwner::start(
             (&open.owner, tasks),
             run.identity.span(),
@@ -397,16 +415,17 @@ impl Sessions {
         );
         unkept.disarm();
         self.page_owners.kept(page.clone(), owner.clone());
-        let opened = OpenPage {
+        let popup_driver = driver.clone();
+        let opened = OpenPage::new(OpenPageInner {
             clock: run.identity.clock(),
+            page_check,
+            action_timeout,
             run,
             session: session.clone(),
             settings,
             driver,
             owner,
             life,
-            action_timeout,
-            page_check,
             injections: open.injections.clone(),
             human_input,
             browser_family: open.browser_family,
@@ -414,33 +433,52 @@ impl Sessions {
             proxy: open.proxy.clone(),
             identified: open.access_mode == crate::access_mode::AccessMode::Identified,
             always_logged_in: open.is_profile_directory || open.borrowed_source.is_some(),
-            _admission: Arc::new(admission),
+            admission: Arc::new(admission),
             in_browser: Arc::new(in_browser),
-        };
+            open_popups: super::new_popup_counter(),
+            _popup_of: popup_of,
+        });
         // Its Session holds it before the index names it: a Session that
         // ended meanwhile, or ends now, takes it with its own pages.
         if !open.pages.hold(page.clone(), opened.clone()) {
             self.page_owners.close(std::slice::from_ref(&page));
-            return Err(self.closed_session(session));
+            return Err(self.closed_session(&session));
         }
-        if !self.index.kept(&page, (session, &open)) {
-            return Err(self.closed_session(session));
+        if !self.index.kept(&page, (&session, &open)) {
+            return Err(self.closed_session(&session));
         }
+        self.watch(&opened, Arc::clone(&open), browser);
+        Ok(Adopted {
+            page,
+            session,
+            open,
+            driver: popup_driver,
+            stream,
+        })
+    }
+
+    /// Completes popup registration and `SESSION_PAGE` announcement for a page
+    /// already committed by [`Self::take_in`].
+    pub(super) async fn finish_adopt(&self, adopted: Adopted) -> PageId {
+        let Adopted {
+            page,
+            session,
+            open,
+            driver,
+            stream,
+        } = adopted;
         // Its popups are followed once it is in its Session, so no lock of
         // the Sessions is held across the Session's frames' lock
         // (STYLE.md); a popup it opens finds its opener there.
-        self.follow_popups(session, &open, &opened.driver).await;
-        self.watch(opened, Arc::clone(&open), browser);
+        self.follow_popups(&session, &open, &driver).await;
         if open.page_listeners.any() {
-            let opened = PageOpened {
+            let ev = PageOpened {
                 page_id: page.clone(),
                 session_id: session.clone(),
             };
-            stream
-                .publish(&SESSION_PAGE, Some(&session.0), &opened)
-                .await;
+            stream.publish(&SESSION_PAGE, Some(&session.0), &ev).await;
         }
-        Ok(page)
+        page
     }
 
     /// Puts the page `taken_in` takes in, of the Session `session`, `open`,
@@ -460,7 +498,7 @@ impl Sessions {
             &SessionId,
             (&TaskStarter, &RunIdentity),
         ),
-        (driver, open): (&PageDriver, &Session),
+        (driver, open): (&PageDriver, &Arc<Session>),
         (refusals, in_frames, pointer): (Refusals, Vec<OnChild>, PointerAsks),
     ) -> Result<watch::Receiver<usize>, CallError> {
         let (run, settings) = (&open.run, &open.settings);
@@ -482,8 +520,29 @@ impl Sessions {
         // A page a program opened reads robots.txt for each document its
         // main frame receives, beside its navigation, never before it (ADR
         // 0086).
-        let reader = robots_txt::Reader::of(self, page, session, &driver.value(), (run, starting))
-            .map(|reader| Arc::new(reader) as Arc<dyn OnDocument>);
+        let reader = robots_txt::Reader::of(
+            Arc::downgrade(open),
+            taken_in.served.subscribe(),
+            session,
+            &driver.value(),
+            (run, starting),
+        )
+        .map(|reader| Arc::new(reader) as Arc<dyn OnDocument>);
+        // A page with a document reader verifies chunked or coded documents on
+        // the charset path with a single second GET (ADR 0118, D13, #1783).
+        let refetch = driver.reader().is_some().then(|| {
+            Arc::new(charset_refetch::Refetcher::of(
+                Arc::downgrade(open),
+                session,
+                driver,
+                run,
+            )) as Arc<dyn CharsetRefetch>
+        });
+        let bodies = taken_in
+            .events
+            .as_ref()
+            .map(PageEvents::bodies)
+            .unwrap_or_default();
         let held = self
             .interception
             .start(
@@ -492,7 +551,12 @@ impl Sessions {
                 driver,
                 (&interception_run(run), starting),
                 settings,
-                (refusals, reader),
+                PageHooks {
+                    refusals,
+                    bodies,
+                    on_document: reader,
+                    charset_refetch: refetch,
+                },
             )
             .await?;
         taken_in.interception = Some(held.page);
@@ -500,7 +564,7 @@ impl Sessions {
         // one hiding sheet.
         let sheets = Arc::new(Sheets::new(driver, starting));
         let live = PageHiding::start(
-            (page, session),
+            (taken_in.served.subscribe(), session),
             driver,
             (starting, &run.trace),
             &held.clean_up,
@@ -512,7 +576,7 @@ impl Sessions {
         let consent = self
             .consent
             .start(
-                page,
+                taken_in.served.subscribe(),
                 (driver, pointer),
                 consent::RunPowers {
                     identity: starting.clone(),
@@ -531,25 +595,21 @@ impl Sessions {
         // comes after the interception, which must hold its first request.
         let identity =
             fingerprint_method::children(open.fingerprint.as_ref(), &CdpPage::of(driver));
-        let mut handlers = vec![held.children, identity, consent];
+        let oopif_worlds = driver.worlds().clone();
+        let track_oopifs: page_children::OnChild = Arc::new(move |child| {
+            if child.kind == page_children::ChildKind::Frame {
+                oopif_worlds.register_oopif(
+                    child.session.0.clone(),
+                    child.parent.0.clone(),
+                    child.target.clone(),
+                );
+            }
+            Box::pin(async { true })
+        });
+        let mut handlers = vec![held.children, identity, consent, track_oopifs];
         handlers.extend(in_frames);
         page_children::follow(&CdpPage::of(driver), (tasks, run.identity.span()), handlers).await?;
         Ok(held.routed)
-    }
-
-    /// Hands the page targets the pages of `driver`'s browser context open
-    /// to the Session `session`, `open`, which on a Borrowed browser now
-    /// holds `driver`'s main frame too.
-    async fn follow_popups(&self, session: &SessionId, open: &Session, driver: &PageDriver) {
-        if let Some(held) = &open.held_frames {
-            held.0.lock().await.insert(driver.target());
-        }
-        let popups: OnPopup = Arc::new(SessionPopups {
-            sessions: self.clone(),
-            session: session.clone(),
-            held: open.held_frames.clone(),
-        });
-        driver.follow_popups(popups);
     }
 
     /// Takes in `driver`'s popup (or library-created tab on a Lent page when
@@ -558,7 +618,7 @@ impl Sessions {
     /// announces it on its opener when `announce_popup` is true: whether it
     /// did. A popup of a page the engine no longer holds, or of a Session
     /// gone, is not taken in.
-    async fn popup(
+    pub(super) async fn popup(
         &self,
         session: &SessionId,
         driver: PageDriver,
@@ -580,7 +640,19 @@ impl Sessions {
             .get(&opener_id)
             .and_then(|owner| owner.interception().discovery());
         let run = Arc::clone(&open.run);
-        let admission = run.governor.share().admit(WorkKind::BrowserPage).await;
+        let opener_value = PageValue::clone(&opener.driver.value());
+        let Ok(admission) = self
+            .admit_browser_page(
+                &run,
+                &opener_value,
+                opener_events.stream(),
+                &open.evicting_spares,
+            )
+            .await
+        else {
+            return false;
+        };
+        let popup_of = Some(opener.track_popup());
         let in_browser = open.seat.popup_in(opener.in_browser.browser(), &driver);
         let driver = driver
             .for_session(SessionEgress {
@@ -593,16 +665,16 @@ impl Sessions {
                 run.identity.clock(),
             )
             .with_progress(run.progress.clone(), run.identity.clock())
-            .with_reader(opener.driver.reader().map(Reader::for_page));
+            .with_reader(opener.driver.reader().as_ref().map(Reader::for_page));
         let adopted = self
             .adopt(Adopting {
                 open,
-                driver,
-                in_browser,
+                page: Unadopted::new(driver, in_browser, run),
                 admission,
                 events: opener_events.stream().clone(),
                 observer: None,
                 settings: Values::default(),
+                popup_of,
             })
             .await;
         match adopted {
@@ -611,21 +683,22 @@ impl Sessions {
                     discovery.popup_opened(popup.clone());
                     if let Some(popup_owner) = self.page_owners.get(&popup) {
                         popup_owner.interception().set_popup_discovery(discovery);
+                        if let Err(error) = popup_owner.interception().ensure_fetch().await {
+                            tracing::warn!(%error, "popup discovery could not enable Fetch; closing popup");
+                            let _ = self.close_page(&popup, false).await;
+                            return false;
+                        }
                     }
                     return true;
                 }
                 if announce_popup {
-                    opener_events.publish(
-                        PageEventName::Popup,
-                        &PAGE_POPUP,
-                        &PagePopup {
-                            page_id: opener_id,
-                            popup: PageOpened {
-                                page_id: popup,
-                                session_id: session.clone(),
-                            },
+                    opener_events.publish(PageEventName::Popup, &PAGE_POPUP, || PagePopup {
+                        page_id: opener_id,
+                        popup: PageOpened {
+                            page_id: popup,
+                            session_id: session.clone(),
                         },
-                    );
+                    });
                 }
                 true
             }
@@ -722,6 +795,90 @@ impl Sessions {
         Ok(())
     }
 
+    /// Closes the page `page_id` off the caller's path, on a task of its
+    /// Session's owner (ADR 0143, ADR 0146; #2181). Calls in flight end and
+    /// later calls raise `closed` before this returns, while `Target.closeTarget`
+    /// and the unified teardown finish on the Session's owner, which the
+    /// Session's retirement and its Run's end wait for.
+    pub(crate) fn close_page_detached(&self, page_id: &PageId) {
+        self.close_page_detached_inner(page_id, None);
+    }
+
+    /// Canonical detached-close implementation shared by [`Self::close_page_detached`]
+    /// and Spare-eviction release paths that hold an [`EvictingGuard`](super::EvictingGuard)
+    /// until the page's governor permit drops.
+    pub(super) fn close_page_detached_inner(
+        &self,
+        page_id: &PageId,
+        evicting: Option<super::EvictingGuard>,
+    ) {
+        let Some(page) = self.index.page(page_id) else {
+            drop(evicting);
+            return;
+        };
+        let Some(open) = self.index.session(&page.session) else {
+            drop(evicting);
+            return;
+        };
+        let effect = match page.life.end(&Ending::Closed(ClosedValue::Page)) {
+            Ok(effect) => effect,
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    page_id = %page_id.0,
+                    "a handler's browser page was closed already"
+                );
+                drop(evicting);
+                return;
+            }
+        };
+        // Evict `page_id` from both open-page tables synchronously before
+        // returning so `page.on`, `page.route`, `page.on_dialog`, and every
+        // other page call immediately raise `closed` while `Target.closeTarget`
+        // runs in the background.
+        if effect != PageEffect::Quit
+            && let Some(owner) = self.page_owners.get(page_id)
+        {
+            owner.events().publish_end(
+                PageEventName::Close,
+                &goodfetch_protocol::page::events::PAGE_CLOSE,
+            );
+        }
+        let _ = self.index.remove_page(page_id);
+        self.page_owners.close(std::slice::from_ref(page_id));
+        let sessions = self.clone();
+        let span = page.run.identity.span().clone();
+        let page_id_owned = page_id.clone();
+        open.owner.spawn(
+            async move {
+                match effect {
+                    PageEffect::Close => {
+                        page.driver.close().await;
+                        match page.life.end(&Ending::Destroyed) {
+                            Ok(destroyed) => {
+                                sessions.page_ended(&page.run, &page.life, destroyed).await;
+                            }
+                            Err(error) => {
+                                tracing::debug!(
+                                    %error,
+                                    page_id = %page_id_owned.0,
+                                    "detached page close confirmation skipped"
+                                );
+                            }
+                        }
+                    }
+                    other => sessions.page_ended(&page.run, &page.life, other).await,
+                }
+                // Drop `page` (releasing its governor `Permit` and `InBrowser`)
+                // BEFORE `evicting` so the governor observes the returned
+                // permit before `evicting_spares` decrements.
+                drop(page);
+                drop(evicting);
+            }
+            .instrument(span),
+        );
+    }
+
     /// Marks a borrowed page closed without sending `Target.closeTarget`,
     /// after its CDP session detached or its `run.borrow()` relay ended
     /// (ADRs 0056 and 0089).
@@ -778,13 +935,10 @@ impl Sessions {
         let Some(session) = self.index.session(&page.session) else {
             return Err(page_closed(page_id));
         };
+        let page_check = session.checking(value.page_check())?;
         let next = next_page_id(&mut state);
         let owner = page.owner.for_request(&next);
-        let renamed = OpenPage {
-            owner: owner.clone(),
-            page_check: session.checking(value.page_check()),
-            ..page.clone()
-        };
+        let renamed = page.for_next_request(owner.clone(), page_check);
         if !self.index.renamed(page_id, next.clone(), renamed) {
             return Err(page_closed(page_id));
         }
@@ -792,6 +946,7 @@ impl Sessions {
         page.life.renamed(next.clone(), value.lease().cloned());
         // Every clone of the page's driver, its frames' and workers'
         // included, serves the next request under its value.
+        session.interception.replace_worker_value(value.clone());
         page.driver.replace_value(value);
         Ok(next)
     }
@@ -806,7 +961,7 @@ impl Sessions {
 
 /// The next Page ID `state` gives, a page's the engine opens or a request's
 /// a page serves next, in one order.
-fn next_page_id(state: &mut State) -> PageId {
+pub(super) fn next_page_id(state: &mut State) -> PageId {
     state.page_ids_given += 1;
     PageId(format!("page-{}", state.page_ids_given))
 }
@@ -819,18 +974,20 @@ fn opening_number(page: &PageId) -> Option<u64> {
 impl Session {
     /// How its pages are judged: by `page_check`, the one a page's value
     /// carries from its crawl request's Label, when given (ADR 0093), else
-    /// by its Page check, when it declares one; and its shared login state
-    /// for ADR 0006's built-in detector (ticket #2447), marked held on a
-    /// Borrowed browser and otherwise promoted once a filled password field
-    /// reaches a document outside a login path.
-    fn checking(&self, page_check: Option<&PageCheck>) -> Arc<Checking> {
+    /// by the Session's own Page check compiled once when the Session opened
+    /// (ADR 0140's C4); and its shared login state for ADR 0006's built-in
+    /// detector (ticket #2447), marked held on a Borrowed browser and
+    /// otherwise promoted once a filled password field reaches a document
+    /// outside a login path.
+    pub(super) fn checking(
+        &self,
+        page_check: Option<&PageCheck>,
+    ) -> Result<Arc<Checking>, CallError> {
         let login = self.pages.login_for_page(self.held_frames.is_some());
-        Arc::new(Checking {
-            declared: page_check.map_or_else(
-                || Declared::of(&self.run.identity, &self.settings),
-                |check| Some(Declared::label(check)),
-            ),
-            login,
-        })
+        let declared = match page_check {
+            Some(check) => Some(Arc::new(Declared::label(check)?)),
+            None => self.page_check.clone(),
+        };
+        Ok(Arc::new(Checking { declared, login }))
     }
 }

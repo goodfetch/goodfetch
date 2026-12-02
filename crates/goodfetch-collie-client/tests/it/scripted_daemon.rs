@@ -3,10 +3,13 @@
 //! for the cases that reach a Daemon through the client crate, and the
 //! lines a start the Daemon answers logs.
 
+use goodfetch_collie_client::transport::{Endpoint, ExposedDaemon};
+use goodfetch_protocol::catalog::PROTOCOL_VERSION;
 use goodfetch_protocol::connection::{DaemonEndpoint, HelloParams};
 use goodfetch_protocol::log::LogLevel;
 use goodfetch_test_support::{
-    RuntimeFile, SCRIPTED_DAEMON_TOKEN, TestEnv, Tool, engine_script, reported_address, tools,
+    Process, RuntimeFile, SCRIPTED_DAEMON_TOKEN, TestEnv, Tool, engine_script, reported_address,
+    tools,
 };
 use serde_json::Value;
 
@@ -94,4 +97,44 @@ pub(crate) fn scripted_daemon_hearing(
     let found = RuntimeFile::read(runtime_file.as_ref()).unwrap();
     let endpoint = serde_json::from_value(serde_json::to_value(found.endpoint).unwrap()).unwrap();
     (process, endpoint)
+}
+
+/// Starts the Scripted engine playing `script` as an Exposed Daemon over
+/// WebSocket, answering this Client's subprotocol, and returns the process,
+/// its [`Endpoint`], and its `ws://<address>` URL.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test writes the Scripted engine's script before any async worker runs"
+)]
+pub(crate) fn ws_scripted_daemon(
+    env: &TestEnv,
+    name: &str,
+    script: &Value,
+) -> (Process, Endpoint, String) {
+    let path = env.folder().join(name);
+    std::fs::write(&path, serde_json::to_vec(script).unwrap()).unwrap();
+    let scripted = tools()
+        .unwrap()
+        .path(Tool::ScriptedEngine)
+        .unwrap()
+        .to_owned();
+    let mut command = env.process_command(scripted);
+    command
+        .arg("--script")
+        .arg(&path)
+        .args(["--mode", "websocket", "--subprotocol"])
+        .arg(PROTOCOL_VERSION.websocket_subprotocol())
+        .stderr(std::process::Stdio::null());
+    let process = env.spawn(&mut command).unwrap();
+    let reported = reported_address(&mut process.child()).unwrap();
+    let parsed: std::net::SocketAddr = reported.address.parse().unwrap();
+    let ws_url = format!("ws://{}", reported.address);
+    let endpoint = Endpoint::Exposed(ExposedDaemon {
+        host: parsed.ip().to_string(),
+        port: parsed.port(),
+        authority: reported.address,
+        tls: false,
+        ca_file: None,
+    });
+    (process, endpoint, ws_url)
 }

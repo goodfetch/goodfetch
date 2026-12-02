@@ -41,6 +41,10 @@ type JournalRow = (
     Option<String>,
 );
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+)]
 fn journal(env: &TestEnv, run_id: &str) -> Vec<JournalRow> {
     Connection::open(HomeLayout::of(env.home()).run_file(run_id))
         .unwrap()
@@ -102,7 +106,7 @@ fn an_attempts_fetch_hop_marks_its_own_body_sent_and_not_another_attempts() {
                 &json!({ "page_id": handle["page_id"], "url": next }),
             ));
         }
-        json!({ "result": { "records": [] } })
+        json!({ "result": {} })
     });
     assert!(engine.finished());
 

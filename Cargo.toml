@@ -15,6 +15,7 @@ members = [
   "crates/goodfetch-*",
   "crates/foxhound/goodfetch-*",
   "conformance/mcp/fixture-server",
+  "goodfetch-bench",
   "proving-ground",
   "xtask",
 ]
@@ -602,6 +603,7 @@ allow_attributes_without_reason = "deny"
 clone_on_ref_ptr = "deny"
 exit = "deny"
 iter_over_hash_type = "deny"
+mod_module_files = "deny"
 undocumented_unsafe_blocks = "deny"
 unused_result_ok = "deny"
 

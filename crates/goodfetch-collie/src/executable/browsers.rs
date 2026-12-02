@@ -17,7 +17,7 @@ use std::process::ExitCode;
 use goodfetch_engine::Identity;
 use goodfetch_engine::browser_cache::{
     BrowserCache, CHROME_FOR_TESTING, CHROME_HEADLESS_SHELL, CacheError, CleanUp, MaxUnusedAge,
-    PROVING_GROUND, PROVING_GROUND_SEED, Pins, Platform, kept_artifacts,
+    PROVING_GROUND, PROVING_GROUND_SEED, Pins, Platform, VerifyMode, kept_artifacts,
 };
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::home::Home;
@@ -114,7 +114,9 @@ pub(super) fn install(
     };
     let pinned_by = pinned_by(identity);
     let owner = TaskOwner::root(BlockingPolicy::Threads);
-    let cache = BrowserCache::new(&machine.cache_location(), owner.blocking_threads());
+    let cache = BrowserCache::new(&machine.cache_location(), owner.blocking_threads()).with_verify(
+        VerifyMode::of(settings.get(&goodfetch_protocol::browser_cache::VERIFY)),
+    );
     let pins = Pins {
         pinned_by,
         artifacts: crate::pinned_artifacts(),
@@ -200,7 +202,9 @@ pub(super) fn clean(
     };
     let pinned_by = pinned_by(identity);
     let owner = TaskOwner::root(BlockingPolicy::Threads);
-    let cache = BrowserCache::new(&machine.cache_location(), owner.blocking_threads());
+    let cache = BrowserCache::new(&machine.cache_location(), owner.blocking_threads()).with_verify(
+        VerifyMode::of(settings.get(&goodfetch_protocol::browser_cache::VERIFY)),
+    );
     let pins = Pins {
         pinned_by,
         artifacts: crate::pinned_artifacts(),

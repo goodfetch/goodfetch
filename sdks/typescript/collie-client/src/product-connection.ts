@@ -14,6 +14,7 @@ import {
   connectLimit,
   type EngineInfo,
   type Reached,
+  type Served,
   type WorkerTarget,
 } from "./client-connection.ts";
 import { checkDeploymentVariables } from "./deployment-variables.ts";
@@ -39,11 +40,14 @@ import {
   EngineNotFoundError,
   PRODUCT_VERSION,
   SettingInvalidError,
-  type ExtractHandler,
   type Product,
   type RunLimit,
+  type SdkHandlerOptions,
+  type SdkHandlerSpec,
 } from "./generated/index.ts";
 import type { Settings } from "./generated/settings.ts";
+import { hasSdkHandlers, pickSdkHandlers } from "./sdk-handlers.ts";
+import type { WireTypes } from "./wire.ts";
 import { timeoutOf } from "./handle.ts";
 import { readProject, TIMEOUT_CONNECT, type ProjectFile } from "./project-file.ts";
 import { wouldBeThePick } from "./installed-executables.ts";
@@ -68,7 +72,7 @@ import type { SettingsOnWire } from "./settings.ts";
  * transport a test holds, with `S`, the settings its Product's `connect()`
  * takes: Collie's `Settings` by default.
  */
-export interface ConnectOverOptions<S = Settings> {
+export interface ConnectOverOptions<S = Settings> extends SdkHandlerOptions {
   /**
    * Cancels the opening: it rejects with the signal's reason, once the
    * Attached engine it started has stopped and its streams are closed.
@@ -111,12 +115,6 @@ export interface ConnectOverOptions<S = Settings> {
    * SDK is silent and the engine sends no log events.
    */
   readonly logger?: Logger | undefined;
-  /**
-   * The program's own Extractor SDK handlers, registered under the names
-   * `content.extractor` chooses them by (ADR 0104). Handlers run with the
-   * program's full rights, never confined.
-   */
-  readonly extractors?: Readonly<Record<string, ExtractHandler>> | undefined;
   /**
    * Answers `caller:<name>` Secret references at the moment of use, for Runs
    * this Connection opened (ADRs 0092 and 0104). The value goes straight to
@@ -189,6 +187,10 @@ export interface ProductPackage<S = Settings> {
   readonly moduleUrl: string;
   /** Sends its `connect()`'s settings by their wire spelling, which `hello` carries. */
   readonly settingsOnWire: (settings: S | undefined) => SettingsOnWire | undefined;
+  /** The Product's generated SDK handler specs, when extending Collie's. */
+  readonly handlerSpecs?: readonly SdkHandlerSpec[] | undefined;
+  /** The Product's generated wire types for handler params/results, when extending Collie's. */
+  readonly wireTypes?: WireTypes | undefined;
 }
 
 /** Where to start a Product's engine, and what to do when it is not there. */
@@ -260,13 +262,20 @@ export function locateEngine<S>(
  * its fix naming this executable's `daemon restart`. A remote Daemon's
  * refusal fails unchanged.
  */
+/** Product-supplied SDK handlers beyond Collie's built-in `extract` kind (ADR 0104). */
+export interface ExtraHandlers {
+  readonly extraHandlers?: Readonly<Record<string, readonly string[]>> | undefined;
+  readonly extraServed?: Readonly<Record<string, Served>> | undefined;
+}
+
 export async function openEngine<S>(
   product: ProductPackage<S>,
   options: ConnectOptions<S>,
+  extra?: ExtraHandlers,
 ): Promise<ClientConnection> {
   options.signal?.throwIfAborted();
   // Read before an engine starts, so a refused option leaves none behind.
-  const own = opening(product, options);
+  const own = opening(product, options, extra);
   const env = options.env ?? processEnvironment();
   checkDeploymentVariables(env);
   const common = { ...own, project: await readProject(options.project, () => process.cwd()) };
@@ -529,18 +538,19 @@ export function openOver<S>(
   product: ProductPackage<S>,
   transport: Transport,
   options: ConnectOverOptions<S>,
+  extra?: ExtraHandlers,
 ): Promise<ClientConnection> {
   return ClientConnection.open({
     transport,
     needs: product.needs,
     errorClasses: product.errorClasses,
     operationNames: product.operationNames,
-    ...opening(product, options),
+    ...opening(product, options, extra),
   });
 }
 
 /** The common Connection's part of a Product's options. */
-interface Opening {
+interface Opening extends SdkHandlerOptions {
   readonly bounds: ChannelBounds;
   readonly listenerQueue: number;
   readonly signal: AbortSignal | undefined;
@@ -548,8 +558,11 @@ interface Opening {
   readonly settings: SettingsOnWire | undefined;
   readonly timeout: number | null | undefined;
   readonly logger: Logger | undefined;
-  readonly extractors: Readonly<Record<string, ExtractHandler>> | undefined;
+  readonly extraHandlers: Readonly<Record<string, readonly string[]>> | undefined;
+  readonly extraServed: Readonly<Record<string, Served>> | undefined;
   readonly resolveSecret: SecretResolver | undefined;
+  readonly handlerSpecs: readonly SdkHandlerSpec[] | undefined;
+  readonly wireTypes: WireTypes | undefined;
   /** The project file `connect()` read, which a Connection over a transport a test holds has none of. */
   readonly project?: ProjectFile | undefined;
 }
@@ -562,9 +575,17 @@ interface Opening {
  * a Limit's amount does not turn exactly into the wire's, or the `timeout`
  * is 0, negative, fractional or not finite.
  */
-function opening<S>(product: ProductPackage<S>, options: ConnectOverOptions<S>): Opening {
-  const { signal, logger, extractors, resolveSecret } = options;
-  if (extractors !== undefined && Object.keys(extractors).length > 0) {
+function opening<S>(
+  product: ProductPackage<S>,
+  options: ConnectOverOptions<S>,
+  extra?: ExtraHandlers,
+): Opening {
+  const { signal, logger, resolveSecret } = options;
+  const specs = product.handlerSpecs;
+  const hasExtraHandlers =
+    extra?.extraHandlers !== undefined &&
+    Object.values(extra.extraHandlers).some((names) => names.length > 0);
+  if (hasSdkHandlers(options, specs) || hasExtraHandlers) {
     refuseHandlersOnEdge({
       operation: "connect",
       names: product.operationNames,
@@ -591,8 +612,12 @@ function opening<S>(product: ProductPackage<S>, options: ConnectOverOptions<S>):
     settings,
     timeout: timeoutOf(options.timeout, TIMEOUT_CONNECT),
     logger,
-    extractors,
+    ...pickSdkHandlers(options, specs),
+    extraHandlers: extra?.extraHandlers,
+    extraServed: extra?.extraServed,
     resolveSecret,
+    handlerSpecs: specs,
+    wireTypes: product.wireTypes,
   };
 }
 

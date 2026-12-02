@@ -66,7 +66,7 @@ async fn retry_failed(
             }
             // Its intake closed, or it ended since.
             Ok(None) | Err(StateError::Closed) => {}
-            Err(error) => return Err(unwritten(&run.identity, &error)),
+            Err(error) => return Err(unwritten(&run.browser.identity, &error)),
         }
         // The crawl is ending its Run: once it ended, its failures are
         // re-admitted as an ended Run's are.
@@ -158,6 +158,7 @@ async fn reopened(
             settings: Some(settings.clone()),
             retry_failed: true,
             redeclared: claim.is_some(),
+            detached: false,
             accept_plugin_change: Vec::new(),
             accepted_by: None,
         })

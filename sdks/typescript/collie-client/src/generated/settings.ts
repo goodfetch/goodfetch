@@ -32,6 +32,18 @@ export interface Settings {
      */
     readonly accessMode?: "standard" | "identified" | "stealth";
     /**
+     * The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`).
+     *
+     * `browser.backend`.
+     */
+    readonly backend?: string | null;
+    /**
+     * Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).
+     *
+     * `browser.block_classification`.
+     */
+    readonly blockClassification?: boolean;
+    /**
      * The resource kinds the Session's pages never load, failed as `BlockedByClient` by its interception before every navigation: any of `image`, `media`, `font` and `stylesheet`; none by default. The never-block list still loads a challenge's own. In `standard` and `stealth` the Run warns once per Session that the site can see the missing loads.
      *
      * `browser.block_resources`.
@@ -143,6 +155,14 @@ export interface Settings {
      * `cache.mode`.
      */
     readonly mode?: "off" | "revalidate" | "replay";
+  };
+  readonly challenge?: {
+    /**
+     * The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default.
+     *
+     * `challenge.solver`.
+     */
+    readonly solver?: string | null;
   };
   readonly checkpoint?: {
     /**
@@ -435,11 +455,17 @@ export interface Settings {
        */
       readonly contextsPerProcess?: number;
       /**
-       * The memory, in bytes, of a browser and its processes past which it is recycled; unset by default, when the cap is twice what the browser used once it had opened its first page.
+       * The memory, in bytes, of a browser and its processes past which it is recycled, during warm-up included; unset by default.
        *
        * `governor.browser.memory_cap`.
        */
       readonly memoryCap?: number | null;
+      /**
+       * The percent of a browser's warm-up memory past which it is recycled after its warm-up ends: 200; unset turns growth recycling off.
+       *
+       * `governor.browser.memory_growth`.
+       */
+      readonly memoryGrowth?: number | null;
       /**
        * The memory, in bytes, of one page's JavaScript heap and the buffers it holds, past which the Resource governor ends the page while memory is critical: 1 GiB. The page ends at its safe point, once no call on it is in flight, and its calls raise `page_memory_exceeded`, which is retryable.
        *
@@ -447,17 +473,29 @@ export interface Settings {
        */
       readonly pageMemoryCap?: number;
       /**
+       * How many browsers of a Run may drain for memory growth or request count at once: 1 (at least 1); unset means no limit. `memory_cap`, idleness and critical shedding never wait.
+       *
+       * `governor.browser.recycle_at_once`.
+       */
+      readonly recycleAtOnce?: number | null;
+      /**
        * How long a browser may hold no open page before it closes, each of its Sessions keeping its cookies and storage for the browser that replaces it: 5 minutes.
        *
        * `governor.browser.recycle_idle`.
        */
       readonly recycleIdle?: number;
       /**
-       * How many pages a browser opens before it is recycled: 100. Recycled, it opens no new page, closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
+       * How many requests a browser serves before it is recycled (at least 1); unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
        *
        * `governor.browser.recycle_pages`.
        */
-      readonly recyclePages?: number;
+      readonly recyclePages?: number | null;
+      /**
+       * How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32 (at least 1).
+       *
+       * `governor.browser.warm_up_pages`.
+       */
+      readonly warmUpPages?: number;
     };
     /**
      * The share, in percent, of each kind's concurrency one Run may hold at once, at least one: 100. An Operator policy cap bounds every Run's share.
@@ -516,7 +554,7 @@ export interface Settings {
   };
   readonly network?: {
     /**
-     * The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
+     * The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply, and a crawl's rendered document under `crawl.analysis.budget_scope: all_bodies`. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
      *
      * `network.max_body_size`.
      */
@@ -551,7 +589,7 @@ export interface Settings {
    *
    * `plugins`.
    */
-  readonly plugins?: { readonly [key: string]: { readonly allow?: boolean; readonly approved?: { readonly browsers?: readonly string[]; readonly direct?: boolean; readonly effects?: readonly string[]; readonly pageScript?: readonly string[]; readonly secretValues?: readonly string[]; readonly secrets?: readonly string[]; readonly sessionCredentials?: readonly string[]; readonly targetConnections?: boolean; readonly unblocker?: boolean }; readonly digest?: string; readonly reducedConfinement?: boolean; readonly settings?: { readonly [key: string]: unknown }; readonly spend?: { readonly [key: string]: { readonly price?: string } } } };
+  readonly plugins?: { readonly [key: string]: { readonly allow?: boolean; readonly approved?: { readonly bridgeSinks?: readonly string[]; readonly browsers?: readonly string[]; readonly direct?: boolean; readonly effects?: readonly string[]; readonly pageScript?: readonly string[]; readonly secretValues?: readonly string[]; readonly secrets?: readonly string[]; readonly sessionCredentials?: readonly string[]; readonly targetConnections?: boolean; readonly unblocker?: boolean }; readonly digest?: string; readonly reducedConfinement?: boolean; readonly settings?: { readonly [key: string]: unknown }; readonly spend?: { readonly [key: string]: { readonly price?: string } } } };
   readonly politeness?: {
     /**
      * Whether a Run sharing Politeness takes each key's Delegation: while no other engine of the user uses a key, its engine keeps the key's Permits and state in memory, each Permit with no transaction on the Politeness file, and writes to the file at once what a site asked (a 429, a `Retry-After`, a backoff, a halved ceiling, a new Crawl-delay). Another engine that needs the key recalls it, and one whose holder is gone reclaims it, its delay counted from the reclaim. `false` takes and gives back each Permit in transactions of the file, unless the Run's engine already holds the key's Delegation for another Run: the Permit then comes from memory too, so the key's limits hold across both Runs. Ignored at `politeness.sharing: run`.
@@ -774,6 +812,14 @@ export interface Settings {
       readonly watchRuns?: number;
     };
   };
+  readonly search?: {
+    /**
+     * The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default.
+     *
+     * `search.provider`.
+     */
+    readonly provider?: string | null;
+  };
   readonly secrets?: {
     /**
      * Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `form_field`, the one form field a Plugin's `net.fetch` may insert the value in, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
@@ -834,11 +880,11 @@ export interface Settings {
      */
     readonly httpCredentials?: readonly ({ readonly domains: readonly string[]; readonly password: string; readonly username: string })[];
     /**
-     * The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`.
+     * The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text; or `{ off: true }` to switch the Page check off, built-in detector included. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. With `{ off: true }`, no Page check runs, pages are delivered unchecked, `session.page_check` is listed in `weakened`, and a crawl's Verdict is `needs_review` with a reason naming this key. Set at a Run, a connection or a Session's own `settings`.
      *
      * `session.page_check`.
      */
-    readonly pageCheck?: { readonly expectedPage?: { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string } | { readonly kind: "css"; readonly selector: string } | { readonly kind: "xpath"; readonly selector: string } | { readonly kind: "text"; readonly text: string } | null; readonly loginPage?: { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string } | { readonly kind: "css"; readonly selector: string } | { readonly kind: "xpath"; readonly selector: string } | { readonly kind: "text"; readonly text: string } | null } | null;
+    readonly pageCheck?: { readonly expectedPage?: { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string } | { readonly kind: "css"; readonly selector: string } | { readonly kind: "xpath"; readonly selector: string } | { readonly kind: "text"; readonly text: string } | null; readonly loginPage?: { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string } | { readonly kind: "css"; readonly selector: string } | { readonly kind: "xpath"; readonly selector: string } | { readonly kind: "text"; readonly text: string } | null; readonly off?: boolean } | null;
     readonly recovery?: {
       /**
        * Whether the lost-login recovery ladder may run the built-in Agent login step (`true` by default). Set `false` to skip the Agent step so `logged_out` names why immediately.
@@ -1090,6 +1136,18 @@ export interface RunSettings {
      */
     readonly accessMode?: "standard" | "identified" | "stealth";
     /**
+     * The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`).
+     *
+     * `browser.backend`.
+     */
+    readonly backend?: string | null;
+    /**
+     * Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).
+     *
+     * `browser.block_classification`.
+     */
+    readonly blockClassification?: boolean;
+    /**
      * The resource kinds the Session's pages never load, failed as `BlockedByClient` by its interception before every navigation: any of `image`, `media`, `font` and `stylesheet`; none by default. The never-block list still loads a challenge's own. In `standard` and `stealth` the Run warns once per Session that the site can see the missing loads.
      *
      * `browser.block_resources`.
@@ -1201,6 +1259,14 @@ export interface RunSettings {
      * `cache.mode`.
      */
     readonly mode?: "off" | "revalidate" | "replay";
+  };
+  readonly challenge?: {
+    /**
+     * The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default.
+     *
+     * `challenge.solver`.
+     */
+    readonly solver?: string | null;
   };
   readonly checkpoint?: {
     /**
@@ -1473,11 +1539,17 @@ export interface RunSettings {
        */
       readonly contextsPerProcess?: number;
       /**
-       * The memory, in bytes, of a browser and its processes past which it is recycled; unset by default, when the cap is twice what the browser used once it had opened its first page.
+       * The memory, in bytes, of a browser and its processes past which it is recycled, during warm-up included; unset by default.
        *
        * `governor.browser.memory_cap`.
        */
       readonly memoryCap?: number | null;
+      /**
+       * The percent of a browser's warm-up memory past which it is recycled after its warm-up ends: 200; unset turns growth recycling off.
+       *
+       * `governor.browser.memory_growth`.
+       */
+      readonly memoryGrowth?: number | null;
       /**
        * The memory, in bytes, of one page's JavaScript heap and the buffers it holds, past which the Resource governor ends the page while memory is critical: 1 GiB. The page ends at its safe point, once no call on it is in flight, and its calls raise `page_memory_exceeded`, which is retryable.
        *
@@ -1485,17 +1557,29 @@ export interface RunSettings {
        */
       readonly pageMemoryCap?: number;
       /**
+       * How many browsers of a Run may drain for memory growth or request count at once: 1 (at least 1); unset means no limit. `memory_cap`, idleness and critical shedding never wait.
+       *
+       * `governor.browser.recycle_at_once`.
+       */
+      readonly recycleAtOnce?: number | null;
+      /**
        * How long a browser may hold no open page before it closes, each of its Sessions keeping its cookies and storage for the browser that replaces it: 5 minutes.
        *
        * `governor.browser.recycle_idle`.
        */
       readonly recycleIdle?: number;
       /**
-       * How many pages a browser opens before it is recycled: 100. Recycled, it opens no new page, closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
+       * How many requests a browser serves before it is recycled (at least 1); unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
        *
        * `governor.browser.recycle_pages`.
        */
-      readonly recyclePages?: number;
+      readonly recyclePages?: number | null;
+      /**
+       * How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32 (at least 1).
+       *
+       * `governor.browser.warm_up_pages`.
+       */
+      readonly warmUpPages?: number;
     };
     /**
      * The share, in percent, of each kind's concurrency one Run may hold at once, at least one: 100. An Operator policy cap bounds every Run's share.
@@ -1554,7 +1638,7 @@ export interface RunSettings {
   };
   readonly network?: {
     /**
-     * The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
+     * The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply, and a crawl's rendered document under `crawl.analysis.budget_scope: all_bodies`. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
      *
      * `network.max_body_size`.
      */
@@ -1589,7 +1673,7 @@ export interface RunSettings {
    *
    * `plugins`.
    */
-  readonly plugins?: { readonly [key: string]: { readonly allow?: boolean; readonly approved?: { readonly browsers?: readonly string[]; readonly direct?: boolean; readonly effects?: readonly string[]; readonly pageScript?: readonly string[]; readonly secretValues?: readonly string[]; readonly secrets?: readonly string[]; readonly sessionCredentials?: readonly string[]; readonly targetConnections?: boolean; readonly unblocker?: boolean }; readonly digest?: string; readonly reducedConfinement?: boolean; readonly settings?: { readonly [key: string]: unknown }; readonly spend?: { readonly [key: string]: { readonly price?: string } } } };
+  readonly plugins?: { readonly [key: string]: { readonly allow?: boolean; readonly approved?: { readonly bridgeSinks?: readonly string[]; readonly browsers?: readonly string[]; readonly direct?: boolean; readonly effects?: readonly string[]; readonly pageScript?: readonly string[]; readonly secretValues?: readonly string[]; readonly secrets?: readonly string[]; readonly sessionCredentials?: readonly string[]; readonly targetConnections?: boolean; readonly unblocker?: boolean }; readonly digest?: string; readonly reducedConfinement?: boolean; readonly settings?: { readonly [key: string]: unknown }; readonly spend?: { readonly [key: string]: { readonly price?: string } } } };
   readonly politeness?: {
     /**
      * Whether a Run sharing Politeness takes each key's Delegation: while no other engine of the user uses a key, its engine keeps the key's Permits and state in memory, each Permit with no transaction on the Politeness file, and writes to the file at once what a site asked (a 429, a `Retry-After`, a backoff, a halved ceiling, a new Crawl-delay). Another engine that needs the key recalls it, and one whose holder is gone reclaims it, its delay counted from the reclaim. `false` takes and gives back each Permit in transactions of the file, unless the Run's engine already holds the key's Delegation for another Run: the Permit then comes from memory too, so the key's limits hold across both Runs. Ignored at `politeness.sharing: run`.
@@ -1812,6 +1896,14 @@ export interface RunSettings {
       readonly watchRuns?: number;
     };
   };
+  readonly search?: {
+    /**
+     * The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default.
+     *
+     * `search.provider`.
+     */
+    readonly provider?: string | null;
+  };
   readonly secrets?: {
     /**
      * Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `form_field`, the one form field a Plugin's `net.fetch` may insert the value in, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
@@ -1872,11 +1964,11 @@ export interface RunSettings {
      */
     readonly httpCredentials?: readonly ({ readonly domains: readonly string[]; readonly password: string; readonly username: string })[];
     /**
-     * The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`.
+     * The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text; or `{ off: true }` to switch the Page check off, built-in detector included. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. With `{ off: true }`, no Page check runs, pages are delivered unchecked, `session.page_check` is listed in `weakened`, and a crawl's Verdict is `needs_review` with a reason naming this key. Set at a Run, a connection or a Session's own `settings`.
      *
      * `session.page_check`.
      */
-    readonly pageCheck?: { readonly expectedPage?: { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string } | { readonly kind: "css"; readonly selector: string } | { readonly kind: "xpath"; readonly selector: string } | { readonly kind: "text"; readonly text: string } | null; readonly loginPage?: { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string } | { readonly kind: "css"; readonly selector: string } | { readonly kind: "xpath"; readonly selector: string } | { readonly kind: "text"; readonly text: string } | null } | null;
+    readonly pageCheck?: { readonly expectedPage?: { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string } | { readonly kind: "css"; readonly selector: string } | { readonly kind: "xpath"; readonly selector: string } | { readonly kind: "text"; readonly text: string } | null; readonly loginPage?: { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string } | { readonly kind: "css"; readonly selector: string } | { readonly kind: "xpath"; readonly selector: string } | { readonly kind: "text"; readonly text: string } | null; readonly off?: boolean } | null;
     readonly recovery?: {
       /**
        * Whether the lost-login recovery ladder may run the built-in Agent login step (`true` by default). Set `false` to skip the Agent step so `logged_out` names why immediately.
@@ -2364,11 +2456,11 @@ export interface SessionSettings {
      */
     readonly httpCredentials?: readonly ({ readonly domains: readonly string[]; readonly password: string; readonly username: string })[];
     /**
-     * The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`.
+     * The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text; or `{ off: true }` to switch the Page check off, built-in detector included. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. With `{ off: true }`, no Page check runs, pages are delivered unchecked, `session.page_check` is listed in `weakened`, and a crawl's Verdict is `needs_review` with a reason naming this key. Set at a Run, a connection or a Session's own `settings`.
      *
      * `session.page_check`.
      */
-    readonly pageCheck?: { readonly expectedPage?: { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string } | { readonly kind: "css"; readonly selector: string } | { readonly kind: "xpath"; readonly selector: string } | { readonly kind: "text"; readonly text: string } | null; readonly loginPage?: { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string } | { readonly kind: "css"; readonly selector: string } | { readonly kind: "xpath"; readonly selector: string } | { readonly kind: "text"; readonly text: string } | null } | null;
+    readonly pageCheck?: { readonly expectedPage?: { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string } | { readonly kind: "css"; readonly selector: string } | { readonly kind: "xpath"; readonly selector: string } | { readonly kind: "text"; readonly text: string } | null; readonly loginPage?: { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string } | { readonly kind: "css"; readonly selector: string } | { readonly kind: "xpath"; readonly selector: string } | { readonly kind: "text"; readonly text: string } | null; readonly off?: boolean } | null;
     readonly recovery?: {
       /**
        * Whether the lost-login recovery ladder may run the built-in Agent login step (`true` by default). Set `false` to skip the Agent step so `logged_out` names why immediately.
@@ -2480,6 +2572,8 @@ const SPELLING: Spelling = {
   }],
   browser: ["browser", {
     accessMode: "access_mode",
+    backend: "backend",
+    blockClassification: "block_classification",
     blockResources: "block_resources",
     cdpCommandLog: "cdp_command_log",
     colorScheme: "color_scheme",
@@ -2502,11 +2596,15 @@ const SPELLING: Spelling = {
   browserCache: ["browser_cache", {
     maxUnusedAge: "max_unused_age",
     readOnly: "read_only",
+    verify: "verify",
   }],
   cache: ["cache", {
     maxAgeCeiling: "max_age_ceiling",
     maxSize: "max_size",
     mode: "mode",
+  }],
+  challenge: ["challenge", {
+    solver: "solver",
   }],
   checkpoint: ["checkpoint", {
     interval: "interval",
@@ -2558,6 +2656,8 @@ const SPELLING: Spelling = {
     advertiseURL: "advertise_url",
     drainGrace: "drain_grace",
     idleTimeout: "idle_timeout",
+    programTokens: "program_tokens",
+    setupToken: "setup_token",
     tls: ["tls", {
       certFile: "cert_file",
       keyFile: "key_file",
@@ -2601,9 +2701,12 @@ const SPELLING: Spelling = {
     browser: ["browser", {
       contextsPerProcess: "contexts_per_process",
       memoryCap: "memory_cap",
+      memoryGrowth: "memory_growth",
       pageMemoryCap: "page_memory_cap",
+      recycleAtOnce: "recycle_at_once",
       recycleIdle: "recycle_idle",
       recyclePages: "recycle_pages",
+      warmUpPages: "warm_up_pages",
     }],
     browserPage: ["browser_page", {
       ceiling: "ceiling",
@@ -2690,7 +2793,7 @@ const SPELLING: Spelling = {
       url: "url",
     }],
   }],
-  plugins: { setting: "plugins", value: { values: { fields: { "approved": ["approved", { fields: { "page_script": "pageScript", "secret_values": "secretValues", "session_credentials": "sessionCredentials", "target_connections": "targetConnections" } }], "reduced_confinement": "reducedConfinement" } } } },
+  plugins: { setting: "plugins", value: { values: { fields: { "approved": ["approved", { fields: { "bridge_sinks": "bridgeSinks", "page_script": "pageScript", "secret_values": "secretValues", "session_credentials": "sessionCredentials", "target_connections": "targetConnections" } }], "reduced_confinement": "reducedConfinement" } } } },
   politeness: ["politeness", {
     degradedMax: "degraded_max",
     delegation: "delegation",
@@ -2737,6 +2840,7 @@ const SPELLING: Spelling = {
     echoRepeats: "echo_repeats",
   }],
   savedIdentity: ["saved_identity", {
+    cookieExpiryWindow: "cookie_expiry_window",
     maxUnusedAge: "max_unused_age",
   }],
   schedule: ["schedule", {
@@ -2758,6 +2862,9 @@ const SPELLING: Spelling = {
     }],
     tick: "tick",
     wakeThreshold: "wake_threshold",
+  }],
+  search: ["search", {
+    provider: "provider",
   }],
   secretProviders: ["secret_providers", {
     awsSm: ["aws_sm", {

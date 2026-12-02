@@ -492,6 +492,7 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       },
       "description": "Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises `closed`.",
       "input_schema_keys": [
+        "attempt",
         "session_id",
         "settings"
       ],
@@ -511,5 +512,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "session.pages"
     }
   ],
-  "tools_list_bytes": 86058
+  "tools_list_bytes": 101401
 }

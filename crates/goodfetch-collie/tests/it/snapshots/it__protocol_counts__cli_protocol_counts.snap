@@ -40,6 +40,6 @@ totals: sent_requests=2 received_answers=2 received_events=0 sent_bytes=325 rece
 
 run finish
 1 x sent request hello, 223 bytes
-2 x received response, 147348 bytes
+2 x received response, 151271 bytes
 1 x sent request run.finish, 76 bytes
-totals: sent_requests=2 received_answers=2 received_events=0 sent_bytes=299 received_bytes=147348
+totals: sent_requests=2 received_answers=2 received_events=0 sent_bytes=299 received_bytes=151271

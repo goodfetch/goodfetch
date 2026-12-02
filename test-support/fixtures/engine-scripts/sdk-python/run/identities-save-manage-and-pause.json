@@ -1,0 +1,362 @@
+{
+  "description": "A Collie Client accesses `collie.identities` without I/O, saves a Session as a Saved identity, lists it, exports it as an age-encrypted bundle using a passphrase Secret reference, imports it, deletes the copy, receives `session_not_savable` naming `state_file` on a `profile_directory` Session, and receives `human_pause_declined` when a model Client's save, import, delete or export waits in a Human pause and is declined (ADRs 0056 and 0092; issue 1311). The `identities-save-manage-and-pause` client conformance case.",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_python",
+          "needs": "collie",
+          "product_version": "0.0.0",
+          "form": "python",
+          "log_level": "warn"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "collie",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.start",
+        "params": {}
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "lifecycle": "running",
+          "needs": "collie",
+          "started_as": "new"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.new_session",
+        "params": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "source": null
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "session_id": "s-fresh"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "session.save_identity",
+        "params": {
+          "session_id": "s-fresh",
+          "name": "portal"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "name": "portal"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "identity.list",
+        "params": {}
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "identities": [
+            {
+              "name": "portal",
+              "access_mode": "standard",
+              "browser_family": "chromium",
+              "domains": ["scope.test"],
+              "domain_expiries": [
+                {
+                  "domain": "scope.test",
+                  "earliest_expiry": "2027-01-01T00:00:00Z"
+                }
+              ],
+              "cookie_count": 1,
+              "origin_count": 1,
+              "was_lent": false,
+              "machine_bound": true,
+              "proxy_bound": false,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z",
+              "last_used_at": "2026-01-01T00:00:00Z",
+              "expires_at": "2026-01-31T00:00:00Z"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "identity.export",
+        "params": {
+          "name": "portal",
+          "passphrase": "env:PORTAL_EXPORT_PASS"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "name": "portal",
+          "bundle": "-----BEGIN AGE ENCRYPTED FILE-----\nYWdlLWVuY3J5cHRpb24ub3JnL3YxCg==\n-----END AGE ENCRYPTED FILE-----\n",
+          "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "cookie_count": 1,
+          "origin_count": 1
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "identity.import",
+        "params": {
+          "name": "portal-copy",
+          "source": {
+            "kind": "state_file",
+            "path": "/tmp/portal.age",
+            "format": "session_export",
+            "key": "env:PORTAL_EXPORT_PASS"
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "name": "portal-copy",
+          "access_mode": "standard",
+          "browser_family": "chromium",
+          "domains": ["scope.test"],
+          "domain_expiries": [
+            {
+              "domain": "scope.test",
+              "earliest_expiry": "2027-01-01T00:00:00Z"
+            }
+          ],
+          "cookie_count": 1,
+          "origin_count": 1,
+          "was_lent": false,
+          "machine_bound": true,
+          "proxy_bound": false,
+          "source_kind": "state_file",
+          "created_at": "2026-01-01T00:00:00Z",
+          "updated_at": "2026-01-01T00:00:00Z",
+          "last_used_at": "2026-01-01T00:00:00Z",
+          "expires_at": "2026-01-31T00:00:00Z"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "identity.delete",
+        "params": {
+          "name": "portal-copy"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "name": "portal-copy",
+          "deleted": true
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.new_session",
+        "params": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "source": {
+            "kind": "profile_directory",
+            "path": "/tmp/chrome-profile",
+            "browser": "chromium",
+            "domains": ["scope.test"]
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "session_id": "s-profile"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "session.save_identity",
+        "params": {
+          "session_id": "s-profile",
+          "name": "unsavable"
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32001,
+          "message": "A Session opened on a Profile directory in place cannot be saved directly as a Saved identity; export or import via `state_file` instead (ADR 0092).",
+          "data": {
+            "code": "session_not_savable",
+            "retryable": false,
+            "source": "profile_directory",
+            "alternative": "state_file"
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "session.save_identity",
+        "params": {
+          "session_id": "s-fresh",
+          "name": "model-save"
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32002,
+          "message": "A person declined saving Saved identity `model-save`.",
+          "data": {
+            "code": "human_pause_declined",
+            "retryable": false,
+            "person": "alice",
+            "note": "save requires approval"
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "identity.import",
+        "params": {
+          "name": "model-import",
+          "source": {
+            "kind": "state_file",
+            "path": "/tmp/portal.age",
+            "format": "session_export",
+            "key": "env:PORTAL_EXPORT_PASS"
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32002,
+          "message": "A person declined importing Saved identity `model-import`.",
+          "data": {
+            "code": "human_pause_declined",
+            "retryable": false,
+            "person": "alice",
+            "note": "import requires approval"
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "identity.delete",
+        "params": {
+          "name": "portal"
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32002,
+          "message": "A person declined deleting Saved identity `portal`.",
+          "data": {
+            "code": "human_pause_declined",
+            "retryable": false,
+            "person": "alice",
+            "note": "delete requires approval"
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "identity.export",
+        "params": {
+          "name": "portal",
+          "passphrase": "env:PORTAL_EXPORT_PASS"
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32002,
+          "message": "A person declined exporting Saved identity `portal`.",
+          "data": {
+            "code": "human_pause_declined",
+            "retryable": false,
+            "person": "alice",
+            "note": "export requires approval"
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.finish",
+        "params": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "lifecycle": "finished",
+          "verdict": "verified",
+          "completeness": "complete",
+          "started_at": "2026-01-01T00:00:00Z",
+          "ended_at": "2026-01-01T00:00:00Z",
+          "usage": {
+            "model": {
+              "calls": 0,
+              "tokens": 0,
+              "input_tokens": 0,
+              "cache_read_tokens": 0,
+              "cache_write_tokens": 0,
+              "output_tokens": 0,
+              "reasoning_tokens": 0,
+              "price": null
+            },
+            "browser_time": 0,
+            "proxy_bytes": 0,
+            "requests": 0
+          }
+        }
+      }
+    }
+  ]
+}

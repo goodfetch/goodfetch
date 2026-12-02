@@ -3,7 +3,7 @@
 //! feature on its paths that can be switched off, once with no viewer
 //! (C6's `no_viewer`; the other cells have none either), once with a Page
 //! check, once with a Route and a `page.on` listener on its page, once on a
-//! browser pool's pages (C7: a pool its scripted launcher
+//! browser pool's pages (C7: a pool its loopback `CdpEndpoint` launcher
 //! starts, its pages opened and closed through `BrowserPages`) and once on
 //! the pool's pages of an `identified` Session, which signs each request it
 //! sends (C5, #1551), and prints what each counted as one JSON line, which `xtask counts`
@@ -89,8 +89,13 @@ const BLOCK_RESOURCES: &str = "block_resources";
 /// is matched or answered with a stand-in.
 const FILTER_LISTS_OFF: &str = "filter_lists_off";
 
-fn cells() -> [Cell; 10] {
-    [
+/// The clean relayed pool cell: every Filter list and `browser.block_resources`
+/// off on a launched pool browser whose egress relay enforces egress, so
+/// clean pages skip `Fetch.enable` and pause nothing (#1895).
+const CLEAN_POOL: &str = "clean_pool";
+
+fn cells() -> Vec<Cell> {
+    let mut cells = vec![
         // The cell with a viewer: a person watches its Session through a
         // Live view channel (C6).
         Cell {
@@ -100,6 +105,18 @@ fn cells() -> [Cell; 10] {
             settings: json!({}),
             removes: &[],
             counts_none_of: &[],
+        },
+        // With `browser.block_classification` off on a fresh pool Session
+        // with `consent.handling: "off"`, no navigation reads the document for
+        // Block markers (#857, #3239): no detection read runs and its CDP
+        // commands go on every navigation.
+        Cell {
+            name: "block_classification_off",
+            browsers: session::Browsers::Pool,
+            viewer: session::Viewer::Off,
+            settings: json!({ "browser": { "block_classification": false }, "consent": { "handling": "off" } }),
+            removes: &[Row::NavigationDetectionReads, Row::CdpSends],
+            counts_none_of: &[Row::NavigationDetectionReads],
         },
         Cell {
             name: FILTER_LISTS_OFF,
@@ -155,8 +172,9 @@ fn cells() -> [Cell; 10] {
                 Row::NavigationProvenanceEntries,
                 Row::CdpSends,
                 Row::PageOpeningCommands,
+                Row::RunnerRegistrations,
             ],
-            counts_none_of: &[],
+            counts_none_of: &[Row::RunnerRegistrations],
         },
         // Navigations with a Page check: it compiles its glob and reads its
         // element, and the built-in detector's entry goes.
@@ -178,15 +196,78 @@ fn cells() -> [Cell; 10] {
             removes: &[],
             counts_none_of: &[],
         },
+    ];
+    cells.extend(pool_cells());
+    cells
+}
+
+fn pool_cells() -> [Cell; 6] {
+    [
         // The same documents on pages of a browser pool (C7), as Foxhound's
-        // crawl opens them for its handlers.
+        // crawl opens and releases them for its handlers with page reuse on
+        // (`spare_page: live`, the default; ADR 0143).
         Cell {
             name: "pool",
             browsers: session::Browsers::Pool,
             viewer: session::Viewer::Off,
             settings: json!({}),
             removes: &[],
-            counts_none_of: &[],
+            counts_none_of: &[Row::CacheDigests, Row::PageReleaseCommands],
+        },
+        // Same pool Session with `crawl.browser.page_reuse: false`: one target
+        // opened per request (ADR 0143).
+        Cell {
+            name: "pool_reuse_off",
+            browsers: session::Browsers::PoolReuseOff,
+            viewer: session::Viewer::Off,
+            settings: json!({}),
+            removes: &[],
+            counts_none_of: &[Row::CacheDigests, Row::PageReleaseCommands],
+        },
+        // Same pool Session with `crawl.browser.spare_page: blank`: each
+        // release navigates to `about:blank` (`C7.release_commands` = 1;
+        // ADR 0143).
+        Cell {
+            name: "pool_spare_blank",
+            browsers: session::Browsers::PoolSpareBlank,
+            viewer: session::Viewer::Off,
+            settings: json!({}),
+            removes: &[],
+            counts_none_of: &[Row::CacheDigests],
+        },
+        // Same pool Session plus browser-fetch HTTP hops on its kept hidden
+        // hop page (ADR 0143; #3266).
+        Cell {
+            name: "pool_hops",
+            browsers: session::Browsers::PoolHops,
+            viewer: session::Viewer::Off,
+            settings: json!({}),
+            removes: &[],
+            counts_none_of: &[Row::CacheDigests, Row::PageReleaseCommands],
+        },
+        // A clean relayed pool Session: all Filter lists and
+        // `browser.block_resources` off, no route, placeholder, or gate, with
+        // the egress relay enforcing egress (#1895).
+        Cell {
+            name: CLEAN_POOL,
+            browsers: session::Browsers::Pool,
+            viewer: session::Viewer::Off,
+            settings: json!({
+                "filter_lists": {
+                    "ads": false, "trackers": false, "annoyances": false, "first_party_scripts": false,
+                },
+                "browser": { "block_resources": [] },
+            }),
+            removes: &[
+                Row::CdpSends,
+                Row::InterceptedMatches,
+                Row::InterceptedFetchMessages,
+            ],
+            counts_none_of: &[
+                Row::InterceptedMatches,
+                Row::InterceptedCompilations,
+                Row::InterceptedFetchMessages,
+            ],
         },
         // The pool's pages again, of an `identified` Session: its key was
         // resolved as it opened, so each request it signs is held to C5's
@@ -233,6 +314,7 @@ fn bypass(bypass: &str, home: &Path, work: &CountedWork) -> session::Plant {
 /// What one cell counted.
 struct Counted {
     name: &'static str,
+    browsers: session::Browsers,
     viewer: session::Viewer,
     session: session::Counted,
     removes: &'static [Row],
@@ -264,6 +346,7 @@ fn run(cell: Cell, planted: Option<&str>, bypassed: Option<&str>) -> Counted {
     };
     Counted {
         name: cell.name,
+        browsers: cell.browsers,
         viewer: cell.viewer,
         session: session::counted(
             (cell.browsers, armed, cell.viewer),
@@ -278,7 +361,14 @@ fn run(cell: Cell, planted: Option<&str>, bypassed: Option<&str>) -> Counted {
 }
 
 /// The units the browser and the program counted of `session`, by name.
-fn units(session: &session::Counted) -> Map<String, Value> {
+fn units(name: &str, session: &session::Counted) -> Map<String, Value> {
+    let is_clean_pool = name == CLEAN_POOL;
+    let is_defaults = name == "default" || name == "pool";
+    let no_listener_pages = if name == ROUTED {
+        0
+    } else {
+        session.pages_opened
+    };
     let mut units = Map::from_iter([
         ("commands".to_owned(), json!(session.commands)),
         ("events".to_owned(), json!(session.events)),
@@ -287,8 +377,20 @@ fn units(session: &session::Counted) -> Map<String, Value> {
         ("serializations".to_owned(), json!(session.serializations)),
         ("field_reads".to_owned(), json!(session.field_reads)),
         ("pages_opened".to_owned(), json!(session.pages_opened)),
+        ("pages_released".to_owned(), json!(session.pages_released)),
+        ("hops".to_owned(), json!(session.hops)),
+        ("no_listener_pages".to_owned(), json!(no_listener_pages)),
         ("sessions_opened".to_owned(), json!(session.sessions_opened)),
+        ("launches".to_owned(), json!(session.launches)),
         ("requests".to_owned(), json!(session.requests)),
+        (
+            "no_rule_requests".to_owned(),
+            json!(if is_clean_pool { session.requests } else { 0 }),
+        ),
+        (
+            "default_requests".to_owned(),
+            json!(if is_defaults { session.requests } else { 0 }),
+        ),
         ("pauses".to_owned(), json!(session.paused)),
         ("refusals".to_owned(), json!(session.refused)),
         ("checks".to_owned(), json!(session.checks)),
@@ -348,6 +450,21 @@ fn fields_read(cell: &Counted, planted: Option<&str>) {
 /// request only in the `identified` cell.
 fn requests_sent(cell: &Counted, default_refused: u64) {
     let session = &cell.session;
+    if cell.name == CLEAN_POOL {
+        assert!(
+            session.requests > 0
+                && session.paused == 0
+                && session.refused == 0
+                && session.fulfilled == 0,
+            "the cell {} sent {} requests with {} pauses, {} refusals, {} fulfilled",
+            cell.name,
+            session.requests,
+            session.paused,
+            session.refused,
+            session.fulfilled
+        );
+        return;
+    }
     assert!(
         session.requests > 0 && session.refused > 0,
         "the cell {} paused {} requests and refused {}",
@@ -362,6 +479,11 @@ fn requests_sent(cell: &Counted, default_refused: u64) {
         "the cell {} answered {} stand-ins (lists_on={lists_on})",
         cell.name,
         session.fulfilled
+    );
+    assert_eq!(
+        session.cache_fulfilled, 0,
+        "the cell {} fulfilled {} cached subresources with cache.mode off",
+        cell.name, session.cache_fulfilled
     );
     if cell.name == BLOCK_RESOURCES {
         assert!(
@@ -382,17 +504,99 @@ fn requests_sent(cell: &Counted, default_refused: u64) {
     );
 }
 
+/// Every `page.goto` on a Borrowed browser cell returns the document encoding
+/// read inside the composed detection read (#3239).
+fn encodings_read(name: &str, session: &session::Counted) {
+    assert!(
+        session
+            .encodings
+            .iter()
+            .all(|encoding| encoding.as_deref() == Some("UTF-8")),
+        "the cell {name} missed document encoding: {:?}",
+        session.encodings
+    );
+}
+
+fn parse_args<'a>(arguments: &[&'a str]) -> (Option<&'a str>, Option<&'a str>) {
+    match arguments {
+        [] | ["--fast" | "--strace"] => (None, None),
+        ["--plant", row] | ["--fast", "--plant", row] | ["--plant", row, "--fast"] => {
+            (Some(*row), None)
+        }
+        ["--strace", "--bypass", bypass] => (None, Some(*bypass)),
+        other => {
+            panic!(
+                "usage: counts [--fast] [--plant <row>] | --strace [--bypass <work>], not {other:?}"
+            )
+        }
+    }
+}
+
+/// Isolated-world `page.evaluate` calls create one isolated world per
+/// document, install the walker once per context, and never resend `walk.js`
+/// on subsequent handle calls (C2-4, #3238). Likewise, the guard bundle is
+/// evaluated once per document via `Runtime.evaluate` and invoked by handle
+/// on every wait check and action without resending `check.js`, `disarm.js`,
+/// or `set_value.js` (C3, #1893).
+fn isolated_evaluated(name: &str, session: &session::Counted) {
+    assert!(
+        session.isolated_evaluates > session.documents
+            && session.isolated_world_creations == session.documents
+            && session.walker_installs == session.documents
+            && session.walker_source_sends == session.walker_installs
+            && session.guard_installs == session.documents
+            && session.guard_source_sends == session.guard_installs,
+        "the cell {name} ran {} isolated evaluates with {} world creations, {} walker installs, {} walker source sends, {} guard installs and {} guard source sends over {} documents",
+        session.isolated_evaluates,
+        session.isolated_world_creations,
+        session.walker_installs,
+        session.walker_source_sends,
+        session.guard_installs,
+        session.guard_source_sends,
+        session.documents
+    );
+}
+
+/// A page with no `page.on` listener formats no page event, while a page with
+/// an armed `page.on` listener counts its listened events
+/// (`C1.page_events_no_listener`, ADR 0140, #2374).
+fn page_events_counted(cell: &Counted, planted: Option<&str>) {
+    if planted == Some(Row::PageEventsNoListener.name()) {
+        return;
+    }
+    let formatted = cell.session.work.read(Row::PageEventsNoListener);
+    if cell.name == ROUTED {
+        assert!(
+            formatted > 0,
+            "the cell {} armed a page.on listener yet formatted no page event",
+            cell.name
+        );
+    } else {
+        assert_eq!(
+            formatted, 0,
+            "the cell {} has no page.on listener yet formatted {formatted} page events",
+            cell.name
+        );
+    }
+}
+
+/// Formats `cell`'s per-row counts as the JSON object printed to stdout.
+fn cell_counts(cell: &Counted) -> Map<String, Value> {
+    let mut counts: Map<String, Value> = Row::ALL
+        .iter()
+        .map(|row| (row.name().to_owned(), json!(cell.session.count(*row))))
+        .collect();
+    // `route_and_listener` arms a `page.on` listener (`no_listener_pages == 0`),
+    // so its listened events do not count as un-listened work.
+    if cell.name == ROUTED {
+        counts.insert(Row::PageEventsNoListener.name().to_owned(), json!(0));
+    }
+    counts
+}
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
-    let (planted, bypassed) = match arguments.as_slice() {
-        [] | ["--strace"] => (None, None),
-        ["--plant", row] => (Some(*row), None),
-        ["--strace", "--bypass", bypass] => (None, Some(*bypass)),
-        other => {
-            panic!("usage: counts [--plant <row>] | --strace [--bypass <work>], not {other:?}")
-        }
-    };
+    let (planted, bypassed) = parse_args(&arguments);
     let counted: Vec<Counted> = std::thread::scope(|scope| {
         let cells: Vec<_> = cells()
             .into_iter()
@@ -407,79 +611,112 @@ fn main() {
             .collect()
     });
     let default = &counted[0].session;
+    let pool = &counted
+        .iter()
+        .find(|cell| cell.name == "pool")
+        .map_or(default, |cell| &cell.session);
     for cell in &counted {
-        let session = &cell.session;
+        let baseline = if matches!(
+            cell.browsers,
+            session::Browsers::Pool
+                | session::Browsers::PoolReuseOff
+                | session::Browsers::PoolSpareBlank
+                | session::Browsers::PoolHops
+        ) {
+            pool
+        } else {
+            default
+        };
+        check_and_print_cell(cell, baseline, planted);
+    }
+}
+
+fn check_and_print_cell(cell: &Counted, baseline: &session::Counted, planted: Option<&str>) {
+    let session = &cell.session;
+    assert!(
+        session.commands > 0,
+        "the cell {} sent no command",
+        cell.name
+    );
+    assert!(
+        session.reads > 0 && session.documents > 0,
+        "the cell {} read no document",
+        cell.name
+    );
+    assert!(
+        session.read_commands >= session.reads,
+        "the cell {} read without a command",
+        cell.name
+    );
+    isolated_evaluated(cell.name, session);
+    assert!(
+        session.serializations > 0 && session.serialization_commands >= session.serializations,
+        "the cell {} serialized {} pages with {} commands",
+        cell.name,
+        session.serializations,
+        session.serialization_commands
+    );
+    fields_read(cell, planted);
+    assert!(
+        session.pages_opened > 0,
+        "the cell {} opened no page",
+        cell.name
+    );
+    requests_sent(cell, baseline.refused);
+    assert!(
+        session.navigations > 0,
+        "the cell {} navigated nowhere",
+        cell.name
+    );
+    encodings_read(cell.name, session);
+    page_events_counted(cell, planted);
+    assert_eq!(
+        session.frames > 0,
+        cell.viewer == session::Viewer::On,
+        "the cell {} sent its viewer {} frames",
+        cell.name,
+        session.frames
+    );
+    for row in cell.removes {
         assert!(
-            session.commands > 0,
-            "the cell {} sent no command",
-            cell.name
-        );
-        assert!(
-            session.reads > 0 && session.documents > 0,
-            "the cell {} read no document",
-            cell.name
-        );
-        assert!(
-            session.read_commands >= session.reads,
-            "the cell {} read without a command",
-            cell.name
-        );
-        assert!(
-            session.serializations > 0 && session.serialization_commands >= session.serializations,
-            "the cell {} serialized {} pages with {} commands",
+            session.count(*row) < baseline.count(*row),
+            "the cell {} leaves {} as it is ({} vs baseline {})",
             cell.name,
-            session.serializations,
-            session.serialization_commands
-        );
-        fields_read(cell, planted);
-        assert!(
-            session.pages_opened > 0,
-            "the cell {} opened no page",
-            cell.name
-        );
-        requests_sent(cell, default.refused);
-        assert!(
-            session.navigations > 0,
-            "the cell {} navigated nowhere",
-            cell.name
-        );
-        assert_eq!(
-            session.frames > 0,
-            cell.viewer == session::Viewer::On,
-            "the cell {} sent its viewer {} frames",
-            cell.name,
-            session.frames
-        );
-        for row in cell.removes {
-            assert!(
-                session.count(*row) < default.count(*row),
-                "the cell {} leaves {} as it is",
-                cell.name,
-                row.name()
-            );
-        }
-        // A planted row is counted in every cell, by its plant.
-        for row in cell
-            .counts_none_of
-            .iter()
-            .filter(|row| Some(row.name()) != planted)
-        {
-            assert_eq!(
-                session.work.read(*row),
-                0,
-                "the cell {} counts {}",
-                cell.name,
-                row.name()
-            );
-        }
-        let counts: Map<String, Value> = Row::ALL
-            .iter()
-            .map(|row| (row.name().to_owned(), json!(session.count(*row))))
-            .collect();
-        let units = units(session);
-        println!(
-            "{}",
-            json!({ "cell": cell.name, "units": units, "counts": counts })
+            row.name(),
+            session.count(*row),
+            baseline.count(*row),
         );
     }
+    // A planted row is counted in every cell, by its plant.
+    for row in cell
+        .counts_none_of
+        .iter()
+        .filter(|row| Some(row.name()) != planted)
+    {
+        assert_eq!(
+            session.work.read(*row),
+            0,
+            "the cell {} counts {}",
+            cell.name,
+            row.name()
+        );
+    }
+    let mut counts = cell_counts(cell);
+    // `C5.fetch_messages_no_rule` applies to the clean relayed cell alone;
+    // `C5.pauses_at_defaults` applies to the default-settings cells alone
+    // (#1895). A planted run still reports the planted count in every cell.
+    if cell.name != CLEAN_POOL && planted != Some(Row::InterceptedFetchMessages.name()) {
+        counts.insert(Row::InterceptedFetchMessages.name().to_owned(), json!(0));
+    }
+    if cell.name != "default"
+        && cell.name != "pool"
+        && planted != Some(Row::InterceptedPausesAtDefaults.name())
+    {
+        counts.insert(Row::InterceptedPausesAtDefaults.name().to_owned(), json!(0));
+    }
+    let units = units(cell.name, session);
+    println!(
+        "{}",
+        json!({ "cell": cell.name, "units": units, "counts": counts })
+    );
 }

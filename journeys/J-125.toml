@@ -1,0 +1,41 @@
+#:schema ./journey.schema.json
+id = "J-125"
+title = "Expose a Daemon over TLS with a program token declared in configuration"
+goal = """
+An operator exposes a Daemon over TLS from certificate files with a program \
+token declared in configuration as an `env:` Secret reference, completes its \
+one-time setup, and runs a program against it through the program token. The \
+program authenticating with the declared program token over TLS MUST succeed, \
+while a request over TLS without the token and a request over plain HTTP MUST \
+each be refused (ADR 0049)."""
+area = 4
+product = "collie"
+status = "active"
+covers = ["story:4-25", "story:4-28"]
+
+[surfaces]
+cli = "M4"
+sdk-rust = "M4"
+sdk-typescript = "M4"
+sdk-python = "M4"
+
+[[steps]]
+text = "Configure TLS certificate files and a program token declared with an `env:` Secret reference, and start the Exposed Daemon"
+
+[[steps]]
+text = "Complete the Exposed Daemon's one-time setup with its setup code"
+
+[[steps]]
+text = "Run a program against the Exposed Daemon over TLS using the declared program token"
+
+[[steps]]
+text = "Attempt a request over TLS without the token and a request over plain HTTP"
+
+[[expect]]
+text = "The program succeeds against the Exposed Daemon over TLS using the declared program token"
+
+[[expect]]
+text = "The request without the token is refused"
+
+[[expect]]
+text = "The request over plain HTTP is refused"

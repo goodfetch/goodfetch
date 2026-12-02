@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use goodfetch_protocol::run::{
-    HumanPause, Lifecycle, ProgressMessage, RUN_PROGRESS, RunId, RunProgress, RunStorage,
-    RunWriter, StopReason,
+    HumanPause, Lifecycle, ProgressMessage, RUN_PROGRESS, RunId, RunProgress, RunReport,
+    RunStorage, RunWriter, StopReason,
 };
 use rusqlite::{Connection, OptionalExtension as _};
 use serde_json::{Map, Value};
@@ -85,6 +85,11 @@ impl TypedParts {
         self.0.get(name)
     }
 
+    /// Stores `part` under `name`.
+    fn insert(&mut self, name: &'static str, part: TypedPart) {
+        self.0.insert(name, part);
+    }
+
     /// Encodes into `progress` each part it does not hold yet: those no
     /// [`ProgressPart`] encoded from the committed state.
     pub(super) fn encode_into(&self, progress: &mut RunProgress) {
@@ -104,16 +109,16 @@ impl TypedParts {
 pub(super) struct Progressing {
     /// Its position, which each change raises.
     position: u64,
-    pub(super) lifecycle: Lifecycle,
-    pub(super) writer: RunWriter,
-    pub(super) epoch: u64,
-    pub(super) checkpoint_at: Option<SystemTime>,
+    lifecycle: Lifecycle,
+    writer: RunWriter,
+    epoch: u64,
+    checkpoint_at: Option<SystemTime>,
     pauses: BTreeMap<u64, HumanPause>,
     next_pause: u64,
-    pub(super) message: Option<ProgressMessage>,
-    pub(super) storage: Option<RunStorage>,
-    pub(super) stop_reason: Option<StopReason>,
-    pub(super) last: bool,
+    message: Option<ProgressMessage>,
+    storage: Option<RunStorage>,
+    stop_reason: Option<StopReason>,
+    last: bool,
     kind_parts: Map<String, Value>,
     typed_parts: TypedParts,
 }
@@ -141,9 +146,109 @@ impl Progressing {
         }
     }
 
-    /// Its position.
-    pub(super) fn position(&self) -> u64 {
-        self.position
+    fn advance(&mut self) {
+        self.position = self.position.saturating_add(1);
+    }
+
+    /// Whether this progress answers a reader waiting past `after` (or is the
+    /// final progress value, which wakes every waiter).
+    pub(super) fn ready_after(&self, after: Option<u64>) -> bool {
+        self.last || after.is_none_or(|after| self.position > after)
+    }
+
+    /// Whether any Human pause is active.
+    fn is_paused(&self) -> bool {
+        !self.pauses.is_empty()
+    }
+
+    /// Takes up a resumed Run's `lifecycle` and status line `message`.
+    fn resume(&mut self, lifecycle: Lifecycle, message: Option<ProgressMessage>) {
+        self.lifecycle = lifecycle;
+        self.message = message;
+        self.advance();
+    }
+
+    /// Records the time of the Run's latest Checkpoint.
+    fn record_checkpoint(&mut self, at: SystemTime) {
+        self.checkpoint_at = Some(at);
+        self.advance();
+    }
+
+    /// Updates the Run's observed storage state.
+    fn set_storage(&mut self, storage: RunStorage) {
+        self.storage = Some(storage);
+        self.advance();
+    }
+
+    /// Updates the program's status line `message`.
+    fn set_message(&mut self, message: ProgressMessage) {
+        self.message = Some(message);
+        self.advance();
+    }
+
+    /// Records the Run's final state once its writer has gone.
+    fn mark_ended(&mut self, report: Option<&RunReport>) {
+        if let Some(report) = report {
+            self.lifecycle = report.lifecycle;
+            self.stop_reason.clone_from(&report.stop_reason);
+        }
+        self.writer = RunWriter::Absent;
+        self.last = true;
+        self.advance();
+    }
+
+    /// Sets the JSON kind part `name` to `part`, returning `true` when it
+    /// changed.
+    fn set_part(&mut self, name: &str, part: Value) -> bool {
+        if self.kind_parts.get(name) == Some(&part) {
+            return false;
+        }
+        self.kind_parts.insert(name.to_owned(), part);
+        self.advance();
+        true
+    }
+
+    /// Removes the JSON kind part `name`, returning `true` when it was
+    /// present.
+    fn clear_part(&mut self, name: &str) -> bool {
+        if self.kind_parts.remove(name).is_none() {
+            return false;
+        }
+        self.advance();
+        true
+    }
+
+    /// Sets the typed kind part `name` to `part`.
+    fn set_typed_part(&mut self, name: &'static str, part: TypedPart) {
+        self.typed_parts.insert(name, part);
+        self.advance();
+    }
+
+    /// Adds a Human pause and returns its removal key.
+    fn add_pause(&mut self, pause: HumanPause) -> u64 {
+        let id = self.next_pause;
+        self.next_pause += 1;
+        self.pauses.insert(id, pause);
+        self.advance();
+        id
+    }
+
+    /// Removes the Human pause with key `id`.
+    fn remove_pause(&mut self, id: u64) {
+        self.pauses.remove(&id);
+        self.advance();
+    }
+
+    /// What [`publish`] emits for `run_id` at `clock`'s time when `subscribed`,
+    /// paired with whether this is the final progress value.
+    fn publish_snapshot(
+        &self,
+        run_id: &RunId,
+        subscribed: bool,
+        clock: &Clock,
+    ) -> (Option<RunProgress>, bool) {
+        let value = subscribed.then(|| self.value(run_id, clock.point_in_time()));
+        (value, self.last)
     }
 
     /// The value of `run_id` it gives, read at `at`, before its parts fill
@@ -166,6 +271,7 @@ impl Progressing {
             pauses: self.pauses.values().cloned().collect(),
             message: self.message.clone(),
             storage: self.storage.clone(),
+            warning: None,
             stop_reason: self.stop_reason.clone(),
             last: self.last,
             kind_parts: self.kind_parts.clone(),
@@ -232,21 +338,35 @@ impl Progress {
         }
     }
 
-    /// Changes it as `change` does, a new value at a higher position.
-    pub(super) fn change(&self, change: impl FnOnce(&mut Progressing)) {
-        self.changes.send_modify(|progressing| {
-            change(progressing);
-            progressing.position = progressing.position.saturating_add(1);
-        });
-    }
-
     /// Takes up a resumed Run's `lifecycle` and the program's status line
     /// `message` its run state kept; a change.
     pub(super) fn resumed(&self, lifecycle: Lifecycle, message: Option<ProgressMessage>) {
-        self.change(|progressing| {
-            progressing.lifecycle = lifecycle;
-            progressing.message = message;
-        });
+        self.changes
+            .send_modify(|progressing| progressing.resume(lifecycle, message));
+    }
+
+    /// Records the time of the Run's latest Checkpoint; a change.
+    pub(super) fn record_checkpoint(&self, at: SystemTime) {
+        self.changes
+            .send_modify(|progressing| progressing.record_checkpoint(at));
+    }
+
+    /// Updates the Run's observed storage state; a change.
+    pub(super) fn set_storage(&self, storage: RunStorage) {
+        self.changes
+            .send_modify(|progressing| progressing.set_storage(storage));
+    }
+
+    /// Updates the program's status line `message`; a change.
+    pub(super) fn set_message(&self, message: ProgressMessage) {
+        self.changes
+            .send_modify(|progressing| progressing.set_message(message));
+    }
+
+    /// Records the Run's final state once its writer has gone; a change.
+    pub(super) fn mark_ended(&self, report: Option<&RunReport>) {
+        self.changes
+            .send_modify(|progressing| progressing.mark_ended(report));
     }
 
     /// Its values from now on.
@@ -257,42 +377,28 @@ impl Progress {
     /// Sets the part `name` its kind of Run adds to `part`: a change only
     /// when it differs from the part it held.
     pub fn set_part(&self, name: &str, part: Value) {
-        self.changes.send_if_modified(|progressing| {
-            if progressing.kind_parts.get(name) == Some(&part) {
-                return false;
-            }
-            progressing.kind_parts.insert(name.to_owned(), part);
-            progressing.position = progressing.position.saturating_add(1);
-            true
-        });
+        self.changes
+            .send_if_modified(|progressing| progressing.set_part(name, part));
     }
 
     /// Removes the part `name` its kind of Run added: a change only when it
     /// was present.
     pub fn clear_part(&self, name: &str) {
-        self.changes.send_if_modified(|progressing| {
-            if progressing.kind_parts.remove(name).is_none() {
-                return false;
-            }
-            progressing.position = progressing.position.saturating_add(1);
-            true
-        });
+        self.changes
+            .send_if_modified(|progressing| progressing.clear_part(name));
     }
 
     /// Sets the typed part `name` its kind of Run adds to `part`; a change.
     pub fn set_typed_part(&self, name: &'static str, part: TypedPart) {
-        self.change(|progressing| {
-            progressing.typed_parts.0.insert(name, part);
-        });
+        self.changes
+            .send_modify(|progressing| progressing.set_typed_part(name, part));
     }
 
     /// Adds `pause` to the pauses waiting; a change.
     pub fn pause(&self, pause: HumanPause) -> PauseHeld {
         let mut id = 0;
-        self.change(|progressing| {
-            id = progressing.next_pause;
-            progressing.next_pause += 1;
-            progressing.pauses.insert(id, pause);
+        self.changes.send_modify(|progressing| {
+            id = progressing.add_pause(pause);
         });
         PauseHeld {
             progress: self.clone(),
@@ -300,9 +406,14 @@ impl Progress {
         }
     }
 
+    fn end_pause(&self, id: u64) {
+        self.changes
+            .send_modify(|progressing| progressing.remove_pause(id));
+    }
+
     /// Whether any Human pause is active on this Run right now.
     pub fn is_paused(&self) -> bool {
-        !self.changes.borrow().pauses.is_empty()
+        self.changes.borrow().is_paused()
     }
 
     /// Subscribes to Human-pause state changes on this Run, for enclosing
@@ -327,9 +438,9 @@ impl Progress {
             if remaining.is_zero() {
                 return;
             }
-            if !changes.borrow_and_update().pauses.is_empty() {
+            if changes.borrow_and_update().is_paused() {
                 if changes
-                    .wait_for(|progressing| progressing.pauses.is_empty())
+                    .wait_for(|progressing| !progressing.is_paused())
                     .await
                     .is_err()
                 {
@@ -362,7 +473,7 @@ impl PauseWatcher {
     /// Marks the current state seen and reports whether any Human pause is
     /// currently active.
     pub fn is_paused(&mut self) -> bool {
-        !self.changes.borrow_and_update().pauses.is_empty()
+        self.changes.borrow_and_update().is_paused()
     }
 
     /// Waits until the Run's progress changes; returns `false` when the Run's
@@ -394,10 +505,7 @@ impl PauseHeld {
 
 impl Drop for PauseHeld {
     fn drop(&mut self) {
-        let id = self.id;
-        self.progress.change(|progressing| {
-            progressing.pauses.remove(&id);
-        });
+        self.progress.end_pause(self.id);
     }
 }
 
@@ -414,13 +522,10 @@ pub(super) async fn publish(
     clock: Clock,
 ) {
     while changes.changed().await.is_ok() {
-        let (value, last) = {
-            let current = changes.borrow_and_update();
-            let value = events
-                .subscribed()
-                .then(|| current.value(&run_id, clock.point_in_time()));
-            (value, current.last)
-        };
+        let (value, last) =
+            changes
+                .borrow_and_update()
+                .publish_snapshot(&run_id, events.subscribed(), &clock);
         if let Some(value) = value {
             events
                 .publish(&RUN_PROGRESS, Some(run_id.as_str()), &value)
@@ -472,6 +577,7 @@ pub(super) fn committed(
         pauses: Vec::new(),
         message: message.as_deref().and_then(ProgressMessage::parse),
         storage: None,
+        warning: None,
         stop_reason: stop_reason
             .as_deref()
             .map(serde_json::from_str)

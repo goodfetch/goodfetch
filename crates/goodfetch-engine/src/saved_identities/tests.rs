@@ -271,6 +271,506 @@ async fn expiry_after_30_days_unused_and_major_isolation_and_lowest_minor() {
     ));
 }
 
+#[tokio::test]
+async fn cookie_expiry_notifications_deduplicate_until_identity_refreshes_or_deletes() {
+    use goodfetch_protocol::page::identity::DomainCookieExpiry;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = product(1, 0);
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let store = SavedIdentityStore::of(
+        home.saved_identities(&version),
+        home.saved_identities_lock(&version),
+        &version,
+        None,
+        owner,
+    );
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let age = Some(Duration::from_hours(720));
+
+    // Missing store returns empty without creating any file.
+    assert_eq!(
+        store.pending_cookie_expiries(now, age).await.unwrap(),
+        Vec::new()
+    );
+    assert!(!home.saved_identities(&version).exists());
+
+    let expiry_early = now + Duration::from_hours(48);
+    let expiry_later = now + Duration::from_hours(120);
+    let mut id = sample_identity("portal", "tok-1");
+    id.domain_expiries = vec![
+        DomainCookieExpiry {
+            domain: "cdn.portal.test".to_owned(),
+            earliest_expiry: expiry_later,
+        },
+        DomainCookieExpiry {
+            domain: "auth.portal.test".to_owned(),
+            earliest_expiry: expiry_early,
+        },
+    ];
+    store
+        .save(id, "secretfile:k".to_owned(), kek("k"), now, age)
+        .await
+        .unwrap();
+
+    let pending = store.pending_cookie_expiries(now, age).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].name, "portal");
+    assert_eq!(pending[0].domain, "auth.portal.test");
+    assert_eq!(pending[0].earliest_expiry, expiry_early);
+
+    // Mark notified once; second mark returns false and pending is now empty.
+    assert!(
+        store
+            .mark_cookie_expiry_notified("portal".to_owned(), expiry_early, now)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .mark_cookie_expiry_notified("portal".to_owned(), expiry_early, now)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.pending_cookie_expiries(now, age).await.unwrap(),
+        Vec::new()
+    );
+
+    // Re-saving with a fresh expiry clears the old notification record.
+    let mut refreshed = sample_identity("portal", "tok-2");
+    refreshed.domain_expiries = vec![DomainCookieExpiry {
+        domain: "auth.portal.test".to_owned(),
+        earliest_expiry: expiry_later,
+    }];
+    store
+        .save(refreshed, "secretfile:k".to_owned(), kek("k"), now, age)
+        .await
+        .unwrap();
+    let pending_after_refresh = store.pending_cookie_expiries(now, age).await.unwrap();
+    assert_eq!(pending_after_refresh.len(), 1);
+    assert_eq!(pending_after_refresh[0].earliest_expiry, expiry_later);
+
+    // Deleting removes the identity and its pending entry.
+    assert!(store.delete("portal".to_owned()).await.unwrap());
+    assert_eq!(
+        store.pending_cookie_expiries(now, age).await.unwrap(),
+        Vec::new()
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_saved_identity_clears_its_response_cache_partition_and_leaves_others_and_no_canary()
+ {
+    use bytes::Bytes;
+    use goodfetch_counted_work::CountedWork;
+    use goodfetch_test_support::{Canaries, Output, SecretKind};
+
+    use crate::engine_context::CALLER;
+    use crate::response_cache::{
+        CacheRequest, Keeper, Lookup, Partition, ResponseCache, ResponseHead,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = product(1, 0);
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let cache_dir = home.response_cache(&version);
+    let cache = ResponseCache::of(
+        cache_dir.clone(),
+        None,
+        Arc::clone(&owner),
+        CountedWork::default(),
+    );
+    let store = SavedIdentityStore::of(
+        home.saved_identities(&version),
+        home.saved_identities_lock(&version),
+        &version,
+        None,
+        owner,
+    )
+    .with_response_cache(cache.clone(), CALLER);
+
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let age = Some(Duration::from_hours(720));
+    for name in ["shop-account", "other-account"] {
+        let id = sample_identity(name, "tok");
+        store
+            .save(id, "secretfile:k".to_owned(), kek("k"), now, age)
+            .await
+            .unwrap();
+    }
+
+    let mut canaries = Canaries::new(0x3887);
+    let secret_body = canaries.plant(SecretKind::SessionCookie).value().to_owned();
+    let req = |url: &str, cookie: bool| {
+        let headers = if cookie {
+            vec![("cookie".to_owned(), "sid=1".to_owned())]
+        } else {
+            Vec::new()
+        };
+        CacheRequest::new("GET", &url.parse().unwrap(), &headers, Bytes::new())
+    };
+    let (request, public_request) = (
+        req("https://shop.test/account", true),
+        req("https://shop.test/public", false),
+    );
+    let head = ResponseHead {
+        status: 200,
+        headers: vec![("cache-control".to_owned(), "max-age=3600".to_owned())],
+    };
+    let part = |keeper| Partition {
+        person: CALLER.to_owned(),
+        keeper,
+        ..Partition::default()
+    };
+    let (shop_part, other_part, public_part) = (
+        part(Some(Keeper::SavedIdentity("shop-account".to_owned()))),
+        part(Some(Keeper::SavedIdentity("other-account".to_owned()))),
+        part(None),
+    );
+    for (p, r, body) in [
+        (&shop_part, &request, format!("<html>{secret_body}</html>")),
+        (
+            &other_part,
+            &request,
+            "<html>other-account-kept</html>".to_owned(),
+        ),
+        (
+            &public_part,
+            &public_request,
+            "<html>public-kept</html>".to_owned(),
+        ),
+    ] {
+        assert!(cache.store(p, r, &head, Bytes::from(body), None, now).await);
+    }
+    assert!(
+        !canaries
+            .search(&[Output::Path(&cache_dir)])
+            .unwrap()
+            .is_empty(),
+        "expected canary in cache before delete"
+    );
+
+    assert!(store.delete("shop-account".to_owned()).await.unwrap());
+    assert!(matches!(
+        cache.lookup(&shop_part, &request, now).await,
+        Lookup::Miss
+    ));
+    assert!(matches!(
+        cache.lookup(&other_part, &request, now).await,
+        Lookup::Fresh(_)
+    ));
+    assert!(matches!(
+        cache.lookup(&public_part, &public_request, now).await,
+        Lookup::Fresh(_)
+    ));
+    let after_hits = canaries.search(&[Output::Path(&cache_dir)]).unwrap();
+    assert!(after_hits.is_empty(), "canary remained: {after_hits:?}");
+}
+
+#[tokio::test]
+async fn deleting_reserved_saved_identity_names_never_wipes_public_or_session_partitions() {
+    use bytes::Bytes;
+    use goodfetch_counted_work::CountedWork;
+    use goodfetch_protocol::page::SessionId;
+    use goodfetch_protocol::run::RunId;
+
+    use crate::engine_context::CALLER;
+    use crate::response_cache::{
+        CacheRequest, Keeper, Lookup, Partition, ResponseCache, ResponseHead,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = product(1, 0);
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let cache = ResponseCache::of(
+        home.response_cache(&version),
+        None,
+        Arc::clone(&owner),
+        CountedWork::default(),
+    );
+    let store = SavedIdentityStore::of(
+        home.saved_identities(&version),
+        home.saved_identities_lock(&version),
+        &version,
+        None,
+        owner,
+    )
+    .with_response_cache(cache.clone(), CALLER);
+
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let age = Some(Duration::from_hours(720));
+    let run_id = RunId::parse("live-run").unwrap();
+    let session_id = SessionId("sess-1".to_owned());
+    let session_name = format!("session:{run_id}:{}", session_id.0);
+
+    for name in ["public", session_name.as_str()] {
+        let id = sample_identity(name, "tok");
+        store
+            .save(id, "secretfile:k".to_owned(), kek("k"), now, age)
+            .await
+            .unwrap();
+    }
+
+    let head = ResponseHead {
+        status: 200,
+        headers: vec![("cache-control".to_owned(), "max-age=3600".to_owned())],
+    };
+    let public_request = CacheRequest::new(
+        "GET",
+        &"https://shop.test/public".parse().unwrap(),
+        &[],
+        Bytes::new(),
+    );
+    let session_request = CacheRequest::new(
+        "GET",
+        &"https://shop.test/session".parse().unwrap(),
+        &[("cookie".to_owned(), "sid=live".to_owned())],
+        Bytes::new(),
+    );
+    let public_part = Partition {
+        person: CALLER.to_owned(),
+        keeper: None,
+        ..Partition::default()
+    };
+    let session_part = Partition {
+        person: CALLER.to_owned(),
+        keeper: Some(Keeper::Session { run_id, session_id }),
+        ..Partition::default()
+    };
+    assert!(
+        cache
+            .store(
+                &public_part,
+                &public_request,
+                &head,
+                Bytes::from_static(b"<html>public-kept</html>"),
+                None,
+                now,
+            )
+            .await
+    );
+    assert!(
+        cache
+            .store(
+                &session_part,
+                &session_request,
+                &head,
+                Bytes::from_static(b"<html>session-kept</html>"),
+                None,
+                now,
+            )
+            .await
+    );
+
+    assert!(store.delete("public".to_owned()).await.unwrap());
+    assert!(store.delete(session_name).await.unwrap());
+
+    assert!(matches!(
+        cache.lookup(&public_part, &public_request, now).await,
+        Lookup::Fresh(_)
+    ));
+    assert!(matches!(
+        cache.lookup(&session_part, &session_request, now).await,
+        Lookup::Fresh(_)
+    ));
+}
+
+#[tokio::test]
+async fn pruning_expired_saved_identities_clears_their_response_cache_partitions() {
+    use bytes::Bytes;
+    use goodfetch_counted_work::CountedWork;
+    use goodfetch_test_support::{Canaries, Output, SecretKind};
+
+    use crate::engine_context::CALLER;
+    use crate::response_cache::{
+        CacheRequest, Keeper, Lookup, Partition, ResponseCache, ResponseHead,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = product(1, 0);
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let cache_dir = home.response_cache(&version);
+    let cache = ResponseCache::of(
+        cache_dir.clone(),
+        None,
+        Arc::clone(&owner),
+        CountedWork::default(),
+    );
+    let store = SavedIdentityStore::of(
+        home.saved_identities(&version),
+        home.saved_identities_lock(&version),
+        &version,
+        None,
+        owner,
+    )
+    .with_response_cache(cache.clone(), CALLER);
+
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let t1 = t0 + Duration::from_hours(20);
+    let max_age = Some(Duration::from_hours(24));
+    for (name, at) in [("stale-account", t0), ("fresh-account", t1)] {
+        store
+            .save(
+                sample_identity(name, "tok"),
+                "secretfile:k".to_owned(),
+                kek("k"),
+                at,
+                max_age,
+            )
+            .await
+            .unwrap();
+    }
+
+    let mut canaries = Canaries::new(0x3888);
+    let stale_secret = canaries.plant(SecretKind::SessionCookie).value().to_owned();
+    let request = CacheRequest::new(
+        "GET",
+        &"https://shop.test/account".parse().unwrap(),
+        &[("cookie".to_owned(), "sid=1".to_owned())],
+        Bytes::new(),
+    );
+    let head = ResponseHead {
+        status: 200,
+        headers: vec![("cache-control".to_owned(), "max-age=864000".to_owned())],
+    };
+    let part = |name: &str| Partition {
+        person: CALLER.to_owned(),
+        keeper: Some(Keeper::SavedIdentity(name.to_owned())),
+        ..Partition::default()
+    };
+    let (stale_part, fresh_part) = (part("stale-account"), part("fresh-account"));
+    for (p, body) in [
+        (&stale_part, format!("<html>{stale_secret}</html>")),
+        (&fresh_part, "<html>fresh-kept</html>".to_owned()),
+    ] {
+        assert!(
+            cache
+                .store(p, &request, &head, Bytes::from(body), None, t1)
+                .await
+        );
+    }
+
+    let t2 = t0 + Duration::from_hours(25);
+    assert_eq!(
+        store.prune_expired(t2, max_age).await.unwrap(),
+        vec!["stale-account".to_owned()]
+    );
+    assert!(matches!(
+        cache.lookup(&stale_part, &request, t2).await,
+        Lookup::Miss
+    ));
+    assert!(matches!(
+        cache.lookup(&fresh_part, &request, t2).await,
+        Lookup::Fresh(_)
+    ));
+    let after_hits = canaries.search(&[Output::Path(&cache_dir)]).unwrap();
+    assert!(after_hits.is_empty(), "canary remained: {after_hits:?}");
+}
+
+#[tokio::test]
+async fn deleting_saved_identity_stays_retryable_when_response_cache_clear_fails() {
+    use bytes::Bytes;
+    use goodfetch_counted_work::CountedWork;
+
+    use crate::engine_context::CALLER;
+    use crate::response_cache::{
+        CacheRequest, Keeper, Lookup, Partition, ResponseCache, ResponseHead,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = product(1, 0);
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let cache_dir = home.response_cache(&version);
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::write(cache_dir.join("index.sqlite"), b"not a sqlite database").unwrap();
+
+    let cache = ResponseCache::of(
+        cache_dir.clone(),
+        None,
+        Arc::clone(&owner),
+        CountedWork::default(),
+    );
+    let store = SavedIdentityStore::of(
+        home.saved_identities(&version),
+        home.saved_identities_lock(&version),
+        &version,
+        None,
+        owner,
+    )
+    .with_response_cache(cache.clone(), CALLER);
+
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    store
+        .save(
+            sample_identity("retry-account", "tok"),
+            "secretfile:k".to_owned(),
+            kek("k"),
+            now,
+            Some(Duration::from_hours(720)),
+        )
+        .await
+        .unwrap();
+
+    // First delete fails on the broken cache index, leaves the Saved identity
+    // row in place so `identity.delete` stays retryable, and includes a
+    // recovery command in the error message.
+    let err = store.delete("retry-account".to_owned()).await.unwrap_err();
+    assert!(
+        matches!(err, StoreError::ResponseCache { ref name, .. } if name == "retry-account"),
+        "expected StoreError::ResponseCache, got {err:?}"
+    );
+    let message = err.to_string();
+    assert!(
+        message.contains("cache clear --partition retry-account"),
+        "missing recovery command in error: {message}"
+    );
+    assert!(store.exists("retry-account").await.unwrap());
+
+    // Once the cache is healthy again, retrying `delete` clears the identity's
+    // cache partition and removes the identity row.
+    std::fs::remove_file(cache_dir.join("index.sqlite")).unwrap();
+    let request = CacheRequest::new(
+        "GET",
+        &"https://shop.test/account".parse().unwrap(),
+        &[("cookie".to_owned(), "sid=1".to_owned())],
+        Bytes::new(),
+    );
+    let head = ResponseHead {
+        status: 200,
+        headers: vec![("cache-control".to_owned(), "max-age=3600".to_owned())],
+    };
+    let part = Partition {
+        person: CALLER.to_owned(),
+        keeper: Some(Keeper::SavedIdentity("retry-account".to_owned())),
+        ..Partition::default()
+    };
+    assert!(
+        cache
+            .store(
+                &part,
+                &request,
+                &head,
+                Bytes::from_static(b"<html>retry-secret</html>"),
+                None,
+                now,
+            )
+            .await
+    );
+
+    assert!(store.delete("retry-account".to_owned()).await.unwrap());
+    assert!(!store.exists("retry-account").await.unwrap());
+    assert!(matches!(
+        cache.lookup(&part, &request, now).await,
+        Lookup::Miss
+    ));
+}
+
 fn walk(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];

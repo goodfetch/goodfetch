@@ -113,11 +113,37 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "No one answers for the Browser backend `browser.backend` names: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/BrowserBackendUnavailableDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "browser_backend_unavailable",
+      "product": "collie",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A Borrowed browser serves one Run at a time and cannot be shared across a second Run or across multiple Partitions of a Partitioned crawl.",
       "exit_code": null,
       "group": "refused",
       "json_rpc_class": -32002,
       "name": "browser_borrowed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Browser backend SDK handler `browser.backend` names raised an exception or answered `browser.launch` with an invalid shape. Fix the handler, or choose another Browser backend.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "browser_handler_failed",
       "product": "collie",
       "retryable": false
     },
@@ -312,6 +338,19 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "A Session with a certificate exception (`tls.accept_invalid_certs` or `tls.trusted_cas`) cannot open on a third-party CDP browser or a Borrowed browser, because the engine cannot make that browser trust its TLS relay. The exception is never silently ignored: remove it, or open the Session on a browser the engine or a Browser host launches.",
+      "details": {
+        "$ref": "#/$defs/CertificateExceptionUnsupportedDetails"
+      },
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "certificate_exception_unsupported",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A host's certificate failed verification and no exception covers its domain, so nothing was sent to it. The details name the host, the failure (`expired`, `not_yet_valid`, `unknown_issuer`, `name_mismatch`, `self_signed`, `revoked`, or another failure as text) and, in `fix`, the setting that makes an exception for that domain.",
       "details": {
         "$ref": "#/$defs/CertificateInvalidDetails"
@@ -322,6 +361,32 @@
       "name": "certificate_invalid",
       "product": "collie",
       "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Challenge solver SDK handler `challenge.solver` names raised an exception or answered `challenge.solve` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "challenge_handler_failed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "No one answers for the Challenge solver `challenge.solver` names: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/ChallengeSolverUnavailableDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "challenge_solver_unavailable",
+      "product": "collie",
+      "retryable": true
     },
     {
       "arrived_in": "0.1",
@@ -365,6 +430,32 @@
       "name": "closed",
       "product": "collie",
       "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Code source SDK handler raised an exception or answered `code.read` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "code_handler_failed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "No one answers for the named Code source: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/CodeSourceUnavailableDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "code_source_unavailable",
+      "product": "collie",
+      "retryable": true
     },
     {
       "arrived_in": "0.1",
@@ -505,6 +596,32 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The Decision provider SDK handler raised an exception or answered `decision.decide` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "decision_handler_failed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "No one answers for the named Decision provider: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/DecisionProviderUnavailableDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "decision_provider_unavailable",
+      "product": "collie",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A `detached` start of a Run that would die with its Connection, so no Run started: an Attached or linked engine ends with its Connection, and a Run whose handler is in the program waits on it. The details name what keeps the Run from detaching, `engine` or the key that gives it a handler in the program, and the fix.",
       "details": {
         "$ref": "#/$defs/DetachUnsupportedDetails"
@@ -532,6 +649,9 @@
     {
       "arrived_in": "0.1",
       "description": "A top-level navigation, new tab, or cookie operation targeted a registrable domain outside the Session source's bound `domains` (ADRs 0056 and 0092).",
+      "details": {
+        "$ref": "#/$defs/DomainNotAllowedDetails"
+      },
       "exit_code": null,
       "group": "refused",
       "json_rpc_class": -32002,
@@ -942,6 +1062,9 @@
     {
       "arrived_in": "0.1",
       "description": "A person declined the step `page.pause()` asked for, rather than finishing it. The details name the person and their note, when they gave one; the page stays open.",
+      "details": {
+        "$ref": "#/$defs/HumanPauseDeclinedDetails"
+      },
       "exit_code": null,
       "group": "refused",
       "json_rpc_class": -32002,
@@ -1156,6 +1279,19 @@
       "group": "page",
       "json_rpc_class": -32003,
       "name": "logged_out",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Model provider SDK handler raised an exception or answered `model.complete` with an invalid shape. Fix the handler, or choose another model.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "model_handler_failed",
       "product": "collie",
       "retryable": false
     },
@@ -1825,6 +1961,19 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The Proxy provider SDK handler `proxy.provider` names raised an exception or answered `proxy.acquire` with an invalid shape. Fix the handler, or choose another Proxy provider.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "proxy_handler_failed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The Session's Proxy provider answered through its proxy with a failure of its own: its traffic quota or balance is spent (`quota_exhausted`), the Session's sticky exit is gone (`sticky_session_expired`), or a failure Goodfetch does not recognize (`unrecognized`, whose text is logged, never returned). The details name the provider, the proxy and the failure, never the credentials. A provider's refusal of the credentials is `proxy_auth_failed` instead. Retry later, or open a new Session for a new exit.",
       "details": {
         "$ref": "#/$defs/ProxyProviderUnavailableDetails"
@@ -1913,7 +2062,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "A Record is no JSON object, fails its Dataset's JSON Schema, or lacks a field of its Dataset's key, so it was not staged. The details name the Dataset and each such Record by its position, from 0, among the Records pushed together, or the first such Record by its position among those of the handler's answer, with each of its issues by its path, a JSON Pointer into the Record. An SDK reading `run.records` raises it too when its native parser rejects a Record the engine committed, naming that Record by its `number` and ending the read. Caught in the handler, the attempt keeps its other outputs; escaping it, the request ends `failed` and is not retried, since the same Record fails the same way.",
+      "description": "A Record is no JSON object, has a top-level field whose name starts with `#` (reserved for the engine), fails its Dataset's JSON Schema, or lacks a field of its Dataset's key, so it was not staged. The details name the Dataset and each such Record by its position, from 0, among the Records pushed together, with each of its issues by its path, a JSON Pointer into the Record. An SDK reading `run.records` raises it too when its native parser rejects a Record the engine committed, naming that Record by its `number` and ending the read. Caught in the handler, the attempt keeps its other outputs; escaping it, the request ends `failed` and is not retried, since the same Record fails the same way.",
       "details": {
         "$ref": "#/$defs/RecordInvalidDetails"
       },
@@ -1972,7 +2121,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "A body or JSON the engine read from outside passed one of its limits, so the engine stopped reading it: more decoded bytes than `network.max_body_size`, more decoded bytes per received byte than `network.max_decompression_ratio` once past 1 MiB, or JSON nested deeper than `network.max_json_depth`. The details name the URL, the setting and its value; raise the setting for a site you trust.",
+      "description": "A body, rendered document (under `crawl.analysis.budget_scope: all_bodies`) or JSON the engine read from outside passed one of its limits, so the engine stopped reading it: more decoded bytes than `network.max_body_size`, more decoded bytes per received byte than `network.max_decompression_ratio` once past 1 MiB, or JSON nested deeper than `network.max_json_depth`. The details name the URL, the setting and its value; raise the setting for a site you trust.",
       "details": {
         "$ref": "#/$defs/ResponseLimitExceededDetails"
       },
@@ -2054,6 +2203,19 @@
       "name": "response_unavailable",
       "product": "foxhound",
       "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The handler called `keptResponse` or `keptResponses` on a crawl request whose Label keeps no responses (`fetch.kept_responses.urls` is empty). Set `fetch.kept_responses.urls` on the Label or the Run.",
+      "details": {
+        "$ref": "#/$defs/ResponsesNotKeptDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "responses_not_kept",
+      "product": "foxhound",
+      "retryable": false
     },
     {
       "arrived_in": "0.1",
@@ -2393,6 +2555,32 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The Search provider SDK handler `search.provider` names raised an exception or answered `search.query` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "search_handler_failed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "No one answers for the Search provider `search.provider` names: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/SearchProviderUnavailableDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "search_provider_unavailable",
+      "product": "collie",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A Secret placeholder's value would go to a domain outside its binding's `domains`: the field's frame or the request's URL. The details name the placeholder, the reference and the domain, never a value.",
       "details": {
         "$ref": "#/$defs/SecretDomainNotAllowedDetails"
@@ -2401,6 +2589,19 @@
       "group": "refused",
       "json_rpc_class": -32002,
       "name": "secret_domain_not_allowed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A named Secret provider SDK handler raised an exception or answered `secret.resolve` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "secret_handler_failed",
       "product": "collie",
       "retryable": false
     },
@@ -2485,6 +2686,9 @@
     {
       "arrived_in": "0.1",
       "description": "This Session's source cannot be saved as a Saved identity directly (for example, a Profile directory used in place or a Borrowed browser); import via the named alternative instead (ADRs 0056 and 0092).",
+      "details": {
+        "$ref": "#/$defs/SessionNotSavableDetails"
+      },
       "exit_code": null,
       "group": "program",
       "json_rpc_class": -32001,
@@ -2559,6 +2763,19 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "This Exposed Daemon requires its one-time setup code before taking any other request, or refused the setup code submitted to `daemon.setup` (wrong, expired after 24 hours, or already completed) (ADR 0049).",
+      "details": {
+        "$ref": "#/$defs/SetupRequiredDetails"
+      },
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "setup_required",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "An XLSX Export's one sheet would hold more than Excel opens: more than 1,048,576 rows, the header row included, more than 16,384 columns, or a cell, a column's name included, longer than 32,767 characters, counted in UTF-16 code units as Excel counts them. Nothing was written, and no file is left in the Run's folder. The details name the Dataset, the capacity passed (`rows`, `columns` or `cell_length`), the Dataset's figure and the most a sheet holds. Export the Dataset as `csv`, `jsonl` or `parquet`, which hold any number of rows, columns and characters.",
       "details": {
         "$ref": "#/$defs/SheetCapacityExceededDetails"
@@ -2582,6 +2799,26 @@
       "name": "sink_guarantee_unmet",
       "product": "foxhound",
       "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Sink Plugin or registered SDK Sink handler named by `sinks.<name>` raised an exception or answered a `sink.*` call with what the engine cannot take. For a process Plugin, its text is logged, never returned. Retried on ADR 0008's delivery schedule with the same delivery ID.",
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "sink_handler_failed",
+      "product": "foxhound",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "No one answers for the Sink named by `sinks.<name>`: no installed `sink` Plugin has its name, its process or Bridge Sink container cannot start or exited, or its registered SDK handler dropped the delivery. Retried on ADR 0008's delivery schedule with the same delivery ID.",
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "sink_unavailable",
+      "product": "foxhound",
+      "retryable": true
     },
     {
       "arrived_in": "0.1",
@@ -2794,6 +3031,18 @@
       "name": "events.resync",
       "payload": {
         "$ref": "#/$defs/Resync"
+      },
+      "product": "collie",
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "class": "telemetry",
+      "deprecated": null,
+      "description": "A call opening a browser page is waiting for the engine's Resource governor to admit it under load, so the Client can distinguish governor throttling from a hang (ADR 0040).",
+      "name": "governor.waiting_for_admission",
+      "payload": {
+        "$ref": "#/$defs/WaitingForAdmission"
       },
       "product": "collie",
       "stability": "experimental"
@@ -3281,7 +3530,7 @@
     {
       "arrived_in": "0.1",
       "deprecated": null,
-      "description": "Asks the program's handler to process one attempt of a work item under its lease. Its answer carries the Records the attempt staged, committed once while the lease holds, or the handler's skip, which ends the request `skipped`; a failure, or no answer before the lease ends, commits nothing, and the work item is retried under the Run's policy, while a failure with the Error code `blocked` ends it `blocked` with the Block cause its details name. A failure with the Error code `call_cancelled` by the program with nothing closed (details `{\"by\": \"program\"}`) gives the request back, the program's own stop (ADR 0093): it returns to pending with no attempt counted and is delivered again. When the lease ends first, the engine sends `$/cancel` for the request; an answer that still comes is a late commit, refused with `lease_lost`.",
+      "description": "Asks the program's handler to process one attempt of a work item under its lease. Records pushed through `crawl_request.push` during the attempt commit once when the handler returns while the lease holds, unless its answer carries a skip, which ends the request `skipped` and discards them; a failure, or no answer before the lease ends, commits nothing, and the work item is retried under the Run's policy, while a failure with the Error code `blocked` ends it `blocked` with the Block cause its details name. A failure with the Error code `call_cancelled` by the program with nothing closed (details `{\"by\": \"program\"}`) gives the request back, the program's own stop (ADR 0093): it returns to pending with no attempt counted and is delivered again. When the lease ends first, the engine sends `$/cancel` for the request; an answer that still comes is a late commit, refused with `lease_lost`.",
       "name": "crawl_request.handle",
       "params": {
         "$ref": "#/$defs/CrawlRequestHandleParams"
@@ -3436,14 +3685,15 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "The browsers the Daemon's Runs' pools recycled, by why: `pages`, after `governor.browser.recycle_pages`; `memory`, past `governor.browser.memory_cap`; `idle`, past `governor.browser.recycle_idle` with no open page; `shed`, by the Resource governor at critical (ADR 0040).",
+      "description": "The browsers the Daemon's Runs' pools recycled, by why: `pages`, after `governor.browser.recycle_pages`; `memory_growth`, past `governor.browser.memory_growth` percent of its warm-up size; `memory_cap`, past `governor.browser.memory_cap`; `idle`, past `governor.browser.recycle_idle` with no open page; `shed`, by the Resource governor at critical (ADRs 0040, 0143).",
       "instrument": "counter",
       "labels": [
         {
           "name": "reason",
           "values": [
             "pages",
-            "memory",
+            "memory_growth",
+            "memory_cap",
             "idle",
             "shed"
           ]
@@ -3530,8 +3780,7 @@
             "run_state",
             "run_trace",
             "sink_delivery",
-            "usage_charge",
-            "working_copy_update"
+            "usage_charge"
           ]
         },
         {
@@ -3546,9 +3795,11 @@
             "block_classifications",
             "builds",
             "cache_body_writes",
+            "cache_digests",
             "cache_file_opens",
             "cache_lookups",
             "calls",
+            "charset_refetches",
             "check_commands",
             "click_commands",
             "commands",
@@ -3563,8 +3814,6 @@
             "delegation_transactions",
             "delegations",
             "detection_reads",
-            "document_encodes",
-            "document_loads",
             "document_worlds",
             "due_window_reads",
             "effect_syncs",
@@ -3579,6 +3828,9 @@
             "fill_commands",
             "formatting_off",
             "handler_analysis_handoffs",
+            "hop_commands",
+            "hop_pages_opened",
+            "hop_pauses",
             "host_cache_bytes",
             "host_cache_entries",
             "human_input_commands",
@@ -3590,22 +3842,22 @@
             "log_transactions",
             "matches",
             "meminfo_opens",
-            "merge_round_trips",
             "messages_no_hook",
             "opening_commands",
             "opens",
             "origin_transactions",
             "owner_round_trips",
+            "page_events_no_listener",
             "page_learning",
             "page_tasks",
             "page_waits",
             "parses",
+            "pauses_at_defaults",
             "pending_orphans",
             "plugin_answer_parses",
             "plugin_serializations",
             "politeness_read_round_trips",
             "pool_walks",
-            "prepares",
             "press_commands",
             "process_reads",
             "provenance_entries",
@@ -3613,6 +3865,8 @@
             "read_commands",
             "readability_runs",
             "reads",
+            "relay_auth_pages",
+            "release_commands",
             "robots_parses",
             "robots_reads",
             "round_trips",
@@ -3621,6 +3875,7 @@
             "run_file_opens",
             "run_spawns",
             "run_transactions",
+            "runner_registrations",
             "script_compilations",
             "script_sends",
             "scroll_collect_commands",
@@ -3650,6 +3905,36 @@
       "product": "collie",
       "stability": "experimental",
       "unit": "{work}"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The time crawl Runs spent with admission held back by `crawl.analysis.max_pending_bytes`.",
+      "instrument": "counter",
+      "labels": [],
+      "name": "goodfetch.crawl.analysis_held_seconds",
+      "product": "foxhound",
+      "stability": "experimental",
+      "unit": "s"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The bytes of fetched pages waiting for analysis and their handlers across the live crawl Runs, summed over them.",
+      "instrument": "up_down_counter",
+      "labels": [],
+      "name": "goodfetch.crawl.analysis_pending_bytes",
+      "product": "foxhound",
+      "stability": "experimental",
+      "unit": "By"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The most bytes of fetched pages waiting for analysis and their handlers a crawl Run held at once.",
+      "instrument": "gauge",
+      "labels": [],
+      "name": "goodfetch.crawl.analysis_pending_bytes_peak",
+      "product": "foxhound",
+      "stability": "experimental",
+      "unit": "By"
     },
     {
       "arrived_in": "0.1",
@@ -3905,7 +4190,8 @@
             "run_state",
             "home",
             "trace",
-            "temp"
+            "temp",
+            "warc"
           ]
         }
       ],
@@ -3925,7 +4211,8 @@
             "run_state",
             "home",
             "trace",
-            "temp"
+            "temp",
+            "warc"
           ]
         }
       ],
@@ -3945,7 +4232,8 @@
             "run_state",
             "home",
             "trace",
-            "temp"
+            "temp",
+            "warc"
           ]
         }
       ],
@@ -4465,6 +4753,44 @@
     },
     {
       "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Returns the first kept response of the crawl request's own page whose URL matches `url`, in arrival order, waiting under `timeout.wait` for one to arrive from the start of the request's navigation (redirects and service workers included) until its attempt ends (ADRs 0110 and 0121). The response's body is read with `response.body`, raising `body_unavailable` naming `fetch.kept_responses.max_size` when it passed the cap. On a Label that sets no `fetch.kept_responses.urls`, fails at once with `responses_not_kept`. On `http` or `browser_fetch`, escalates under `fetch.tier: auto` and fails with `browser_required` under a forced tier. Past `timeout`, raises `deadline_exceeded` naming `timeout.wait` and the matcher, with a fix naming `fetch.kept_responses.urls`. Fails with `attempt_ended` once the attempt ends.",
+      "events": [],
+      "kind": "waiter",
+      "name": "crawl_request.kept_response",
+      "params": {
+        "$ref": "#/$defs/CrawlRequestKeptResponseParams"
+      },
+      "product": "foxhound",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/PageResponse"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Lists the kept responses of the crawl request's own page kept so far, optionally filtered by `url`, in arrival order and without waiting (ADRs 0110 and 0121). Each response's body is read with `response.body`, raising `body_unavailable` naming `fetch.kept_responses.max_size` when it passed the cap. On a Label that sets no `fetch.kept_responses.urls`, fails at once with `responses_not_kept`. On `http` or `browser_fetch`, escalates under `fetch.tier: auto` and fails with `browser_required` under a forced tier. Fails with `attempt_ended` once the attempt ends.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "crawl_request.kept_responses",
+      "params": {
+        "$ref": "#/$defs/CrawlRequestKeptResponsesParams"
+      },
+      "product": "foxhound",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/CrawlRequestKeptResponses"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
       "cancellable": false,
       "class": "read",
       "deprecated": null,
@@ -4487,7 +4813,7 @@
       "cancellable": false,
       "class": "idempotent_write",
       "deprecated": null,
-      "description": "Pushes one Record or several, in one message, into a Dataset the crawl declares from inside a handler's attempt, a handler context's `push`, and answers once they are staged: they commit once with the attempt's other outputs when the handler returns, and are discarded with them when the attempt ends any other way. Each Record is checked first. A push of no Record fails with `invalid_params`. A Dataset the crawl does not declare fails with `dataset_unknown`, and none of the Records is staged. A Record that is no JSON object, fails its Dataset's JSON Schema or lacks one of its key's fields is not staged: its rejection is staged instead, entering the Dataset's rejection table (`run.rejected_records`) if the attempt commits, while the Records that hold are staged and the attempt keeps what it staged before; the call then fails with `record_invalid`, naming each such Record by its position in the list and each of its issues by its path. An attempt that already ended fails with `attempt_ended`.",
+      "description": "Pushes one Record or several, in one message, into a Dataset the crawl declares from inside a handler's attempt, a handler context's `push`, and answers once they are staged: they commit once with the attempt's other outputs when the handler returns, and are discarded with them when the attempt ends any other way. Each Record is checked first. A push of no Record fails with `invalid_params`. A Dataset the crawl does not declare fails with `dataset_unknown`, and none of the Records is staged. A Record that is no JSON object, has a top-level field whose name starts with `#` (reserved for the engine), fails its Dataset's JSON Schema or lacks one of its key's fields is not staged: its rejection is staged instead, entering the Dataset's rejection table (`run.rejected_records`) if the attempt commits, while the Records that hold are staged and the attempt keeps what it staged before; the call then fails with `record_invalid`, naming each such Record by its position in the list and each of its issues by its path. An attempt that already ended fails with `attempt_ended`.",
       "events": [],
       "kind": "round_trip",
       "name": "crawl_request.push",
@@ -4517,6 +4843,25 @@
       "reach": "all_surfaces",
       "result": {
         "$ref": "#/$defs/DaemonHealth"
+      },
+      "stability": "stable"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Completes a fresh Exposed Daemon's one-time setup with its setup code (from `daemon.setup_token` or printed once at startup), lifting `setup_required` and recording `exposed_daemon_set_up` in the Audit log (ADR 0049).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "daemon.setup",
+      "params": {
+        "$ref": "#/$defs/DaemonSetupParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/DaemonSetupResult"
       },
       "stability": "stable"
     },
@@ -7681,7 +8026,103 @@
   "plugin_kinds": [
     {
       "arrived_in": "0.1",
+      "chosen_by": "browser.backend",
+      "description": "Supplies a Session's browser in place of the built-in browser launcher.",
+      "handler_failed": "browser_handler_failed",
+      "methods": [
+        {
+          "description": "Launches or allocates a browser for a Session and returns its CDP URL.",
+          "name": "launch",
+          "params": {
+            "$ref": "#/$defs/BrowserLaunchParams"
+          },
+          "result": {
+            "$ref": "#/$defs/BrowserLaunchResult"
+          }
+        }
+      ],
+      "name": "browser",
+      "product": "collie",
+      "sdk_builder": "browser_backend",
+      "sdk_option": "browser_backends",
+      "stability": "experimental",
+      "unavailable": "browser_backend_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
+      "chosen_by": "challenge.solver",
+      "description": "Solves a page Challenge when `challenge.solver` chooses it.",
+      "handler_failed": "challenge_handler_failed",
+      "methods": [
+        {
+          "description": "Attempts to solve one page Challenge and returns its outcome.",
+          "name": "solve",
+          "params": {
+            "$ref": "#/$defs/ChallengeSolveParams"
+          },
+          "result": {
+            "$ref": "#/$defs/ChallengeSolveResult"
+          }
+        }
+      ],
+      "name": "challenge",
+      "product": "collie",
+      "sdk_builder": "challenge_solver",
+      "sdk_option": "challenge_solvers",
+      "stability": "experimental",
+      "unavailable": "challenge_solver_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Reads a one-time login code when `secrets.placeholders.<name>.code_source` names it.",
+      "handler_failed": "code_handler_failed",
+      "methods": [
+        {
+          "description": "Reads one pending one-time login code.",
+          "name": "read",
+          "params": {
+            "$ref": "#/$defs/CodeReadParams"
+          },
+          "result": {
+            "$ref": "#/$defs/CodeReadResult"
+          }
+        }
+      ],
+      "name": "code",
+      "product": "collie",
+      "sdk_builder": "code_source",
+      "sdk_option": "code_sources",
+      "stability": "experimental",
+      "unavailable": "code_source_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Picks one of several options for a decision step.",
+      "handler_failed": "decision_handler_failed",
+      "methods": [
+        {
+          "description": "Chooses one option from the candidate list.",
+          "name": "decide",
+          "params": {
+            "$ref": "#/$defs/DecisionDecideParams"
+          },
+          "result": {
+            "$ref": "#/$defs/DecisionDecideResult"
+          }
+        }
+      ],
+      "name": "decision",
+      "product": "collie",
+      "sdk_builder": "decision_provider",
+      "sdk_option": "decision_providers",
+      "stability": "experimental",
+      "unavailable": "decision_provider_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
+      "chosen_by": "content.extractor",
       "description": "Reads a page's main content in place of the main-content step, on the page Collie is on.",
+      "handler_failed": "extract_handler_failed",
       "methods": [
         {
           "description": "Reads the main content of a page's document.",
@@ -7696,11 +8137,16 @@
       ],
       "name": "extract",
       "product": "collie",
-      "stability": "experimental"
+      "sdk_builder": "extractor",
+      "sdk_option": "extractors",
+      "stability": "experimental",
+      "unavailable": "extractor_unavailable"
     },
     {
       "arrived_in": "0.1",
+      "chosen_by": "fetch.backend",
       "description": "Carries the HTTP tiers' requests of a crawl, each hop checked under the page class and the Run's domain policy before the backend receives it.",
+      "handler_failed": "fetch_handler_failed",
       "methods": [
         {
           "description": "Sends one HTTP hop and answers its status, headers and body, returning 3xx responses unfollowed.",
@@ -7715,11 +8161,39 @@
       ],
       "name": "fetch",
       "product": "foxhound",
-      "stability": "experimental"
+      "sdk_builder": "fetch_backend",
+      "sdk_option": "fetch_backends",
+      "stability": "experimental",
+      "unavailable": "fetch_backend_unavailable"
     },
     {
       "arrived_in": "0.1",
+      "description": "Answers model calls for Model references naming this provider.",
+      "handler_failed": "model_handler_failed",
+      "methods": [
+        {
+          "description": "Runs one model completion request and returns its text and optional token counts.",
+          "name": "complete",
+          "params": {
+            "$ref": "#/$defs/ModelCompleteParams"
+          },
+          "result": {
+            "$ref": "#/$defs/ModelCompleteResult"
+          }
+        }
+      ],
+      "name": "model",
+      "product": "collie",
+      "sdk_builder": "model_provider",
+      "sdk_option": "model_providers",
+      "stability": "experimental",
+      "unavailable": "model_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
+      "chosen_by": "notifications.channels",
       "description": "Delivers a Notification to a channel Goodfetch does not ship, through ADR 0027's delivery ledger.",
+      "handler_failed": "notification_handler_failed",
       "methods": [
         {
           "description": "Delivers one Notification event and answers whether it was delivered.",
@@ -7734,7 +8208,34 @@
       ],
       "name": "notification",
       "product": "collie",
-      "stability": "experimental"
+      "sdk_builder": "notification_channel",
+      "sdk_option": "notification_channels",
+      "stability": "experimental",
+      "unavailable": "notification_channel_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
+      "chosen_by": "proxy.provider",
+      "description": "Supplies one proxy per Session when `proxy.provider` chooses it.",
+      "handler_failed": "proxy_handler_failed",
+      "methods": [
+        {
+          "description": "Acquires one proxy server and optional credentials for a Session.",
+          "name": "acquire",
+          "params": {
+            "$ref": "#/$defs/ProxyAcquireParams"
+          },
+          "result": {
+            "$ref": "#/$defs/ProxyAcquireResult"
+          }
+        }
+      ],
+      "name": "proxy",
+      "product": "collie",
+      "sdk_builder": "proxy_provider",
+      "sdk_option": "proxy_providers",
+      "stability": "experimental",
+      "unavailable": "proxy_provider_unavailable"
     },
     {
       "arrived_in": "0.1",
@@ -7776,7 +8277,32 @@
     },
     {
       "arrived_in": "0.1",
+      "chosen_by": "search.provider",
+      "description": "Answers search queries when `search.provider` chooses it.",
+      "handler_failed": "search_handler_failed",
+      "methods": [
+        {
+          "description": "Runs one search query and returns its ranked hits.",
+          "name": "query",
+          "params": {
+            "$ref": "#/$defs/SearchQueryParams"
+          },
+          "result": {
+            "$ref": "#/$defs/SearchQueryResult"
+          }
+        }
+      ],
+      "name": "search",
+      "product": "collie",
+      "sdk_builder": "search_provider",
+      "sdk_option": "search_providers",
+      "stability": "experimental",
+      "unavailable": "search_provider_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "Resolves Secret references under its manifest's declared scheme from a vault Goodfetch does not ship.",
+      "handler_failed": "secret_handler_failed",
       "methods": [
         {
           "description": "Resolves one Secret reference and returns its value.",
@@ -7791,7 +8317,55 @@
       ],
       "name": "secret",
       "product": "collie",
-      "stability": "experimental"
+      "sdk_builder": "secret_provider",
+      "sdk_option": "secret_providers",
+      "sdk_stream": "secret_provider_requests",
+      "stability": "experimental",
+      "unavailable": "secret_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
+      "chosen_by": "sinks",
+      "description": "Delivers a crawl's committed Records to an outside destination with ADR 0008's delivery ID and run epoch and ADR 0026's Guarantee-class probe.",
+      "handler_failed": "sink_handler_failed",
+      "methods": [
+        {
+          "description": "Probes the destination and reports its Guarantee class and per-Dataset watermarks for the Run copy.",
+          "name": "probe",
+          "params": {
+            "$ref": "#/$defs/SinkPluginProbeParams"
+          },
+          "result": {
+            "$ref": "#/$defs/SinkPluginProbeResult"
+          }
+        },
+        {
+          "description": "Delivers one commit-ordered Record batch carrying its delivery ID, run epoch, write mode and key.",
+          "name": "deliver",
+          "params": {
+            "$ref": "#/$defs/SinkPluginDeliverParams"
+          },
+          "result": {
+            "$ref": "#/$defs/SinkPluginDeliverResult"
+          }
+        },
+        {
+          "description": "Finalises delivery at the end of a finished Run (such as swapping a `replace` staging target).",
+          "name": "finish",
+          "params": {
+            "$ref": "#/$defs/SinkPluginFinishParams"
+          },
+          "result": {
+            "$ref": "#/$defs/SinkPluginFinishResult"
+          }
+        }
+      ],
+      "name": "sink",
+      "product": "foxhound",
+      "sdk_builder": "sink",
+      "sdk_option": "sinks",
+      "stability": "experimental",
+      "unavailable": "sink_unavailable"
     }
   ],
   "protocol_failures": [
@@ -7980,6 +8554,58 @@
       },
       "weakening": null,
       "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "not_by_recipe_or_model",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`).",
+      "fixed_for_run": false,
+      "name": "browser.backend",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": true,
+      "deprecated": null,
+      "description": "Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).",
+      "fixed_for_run": false,
+      "name": "browser.block_classification",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "boolean"
+      },
+      "weakening": {
+        "values": [
+          false
+        ]
+      },
+      "weakens": true
     },
     {
       "arrived_in": "0.1",
@@ -8626,6 +9252,30 @@
       "arrived_in": "0.1",
       "authority": "machine",
       "clearable": false,
+      "default": "changed",
+      "deprecated": null,
+      "description": "When a launch digests a held build's files in the Browser cache: `changed` by default, which walks the build's files and digests again only when a file's size, modification time, change time or identity differs from the last verified digest, a file was added or removed, or the digest record is missing or unreadable; `every_launch` digests every file at every launch. Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "browser_cache.verify",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "enum": [
+          "changed",
+          "every_launch"
+        ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": false,
       "default": 2592000000,
       "deprecated": null,
       "description": "How long the Response cache keeps an entry, whatever its freshness: 30 days, after which it is deleted in every mode. Set in user configuration or an Operator policy only.",
@@ -8691,6 +9341,30 @@
           "revalidate",
           "replay"
         ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "not_by_recipe_or_model",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default.",
+      "fixed_for_run": false,
+      "name": "challenge.solver",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "string"
       },
       "weakening": null,
       "weakens": false
@@ -9660,6 +10334,130 @@
         "minLength": 1,
         "pattern": "^([^/\\\\\\u0000-\\u001f\\u007f-\\u009f.][^/\\\\\\u0000-\\u001f\\u007f-\\u009f]*|\\.[^/\\\\\\u0000-\\u001f\\u007f-\\u009f.][^/\\\\\\u0000-\\u001f\\u007f-\\u009f]*|\\.\\.[^/\\\\\\u0000-\\u001f\\u007f-\\u009f]+)$",
         "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": "waiting",
+      "deprecated": null,
+      "description": "What `crawl.analysis.max_pending_bytes` counts. `waiting` counts complete pages until their analysis and handler finish. `all_bodies` also counts every body from the moment the Run commits to fetching it, at `network.max_body_size` until its real size is known: the bodies kept then never pass the budget, at most budget ÷ `network.max_body_size` requests download at once, a hedge's second copy is sent only when the budget has room for it, and a rendered page's document obeys `network.max_body_size` too. A body a browser hands over is judged once the engine has it and is not counted before, whereas the engine's own HTTP client reads piece by piece and stops at the limit. `all_bodies` with a per-body limit larger than the budget, or with no budget, is refused when the crawl starts.",
+      "fixed_for_run": false,
+      "name": "crawl.analysis.budget_scope",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "enum": [
+          "waiting",
+          "all_bodies"
+        ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": true,
+      "default": 16777216,
+      "deprecated": null,
+      "description": "The most bytes of fetched pages this Run lets wait for analysis. Past it, the Run starts no new request until analysis catches up. Under `waiting`, requests already started still finish, so the bytes held can pass it by their bodies, each at most `network.max_body_size`, and one request always goes through when nothing waits. It counts the bytes of bodies only: not what analysis builds from them, nor bytes still in the network stack or inside a browser; the Resource governor measures the engine's memory. Unset bounds waiting pages only by the handler slots.",
+      "fixed_for_run": false,
+      "name": "crawl.analysis.max_pending_bytes",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": true,
+      "deprecated": null,
+      "description": "Whether a crawl releases a healthy browser page back to its Session as a Spare page so the Session's next request navigates it instead of opening a new page target: on by default (ADR 0143). Off opens and closes one page target per request.",
+      "fixed_for_run": false,
+      "name": "crawl.browser.page_reuse",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "boolean"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": "live",
+      "deprecated": null,
+      "description": "What a Spare page holds while it waits for its Session's next request (ADR 0143). `live`, the default, keeps the last document loaded and closes the page if that document starts a main-frame navigation on its own; `blank` navigates it to `about:blank` at release.",
+      "fixed_for_run": false,
+      "name": "crawl.browser.spare_page",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "enum": [
+          "live",
+          "blank"
+        ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": true,
+      "default": 30000,
+      "deprecated": null,
+      "description": "How long a Spare page waits with no request before closing: 30 s by default (ADR 0143). Unset (`null`), it stays open until its Session retires, its browser is recycled, or the Resource governor closes it.",
+      "fixed_for_run": false,
+      "name": "crawl.browser.spare_page_idle",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "description": "A duration in milliseconds.",
+        "minimum": 0,
+        "type": "integer"
       },
       "weakening": null,
       "weakens": false
@@ -11388,6 +12186,55 @@
     {
       "arrived_in": "0.1",
       "authority": "machine",
+      "clearable": false,
+      "default": [],
+      "deprecated": null,
+      "description": "Program tokens declared in configuration for an Exposed Daemon, each entry a Secret reference such as `env:GOODFETCH_PROGRAM_TOKEN` (ADR 0049). Raw token values are refused with `setting_invalid`. Each resolved token authenticates a program on the Exposed Daemon's protocol listeners once setup completes, never in a query string and never on other listeners; removing an entry revokes the token at the next configuration reload. Empty by default. Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "daemon.program_tokens",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "items": {
+          "description": "A Secret reference, such as `env:NAME`.",
+          "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "The Secret reference of the one-time setup code a fresh Exposed Daemon accepts through `daemon.setup` before taking any other request (ADR 0049). When unset, a fresh Exposed Daemon generates a 256-bit code and prints it once to its log. The code expires 24 hours after the Daemon starts. Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "daemon.setup_token",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "description": "A Secret reference, such as `env:NAME`.",
+        "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
       "clearable": true,
       "default": null,
       "deprecated": null,
@@ -11527,7 +12374,7 @@
       "clearable": false,
       "default": true,
       "deprecated": null,
-      "description": "Whether the crawl keeps Records (ADR 0103): each Record a handler answers or pushes, or a code-free crawl reads from a page, checked against its Dataset's schema and committed with its attempt. On by default. Off, for a crawl that only fetches and follows, no Record is validated, encoded or committed, and a code-free crawl reads no format or field for one; a Record named for a Dataset the crawl does not declare is still refused with `dataset_unknown`. Each succeeded request's outcome says `records_off`, `run.records` reads none, and the Run report's warning `records_off` says why; it is recorded in the Audit log and listed in the run's result.",
+      "description": "Whether the crawl keeps Records (ADR 0103): each Record a handler pushes, or a code-free crawl reads from a page, checked against its Dataset's schema and committed with its attempt. On by default. Off, for a crawl that only fetches and follows, no Record is validated, encoded or committed, and a code-free crawl reads no format or field for one; a Record named for a Dataset the crawl does not declare is still refused with `dataset_unknown`. Each succeeded request's outcome says `records_off`, `run.records` reads none, and the Run report's warning `records_off` says why; it is recorded in the Audit log and listed in the run's result.",
       "fixed_for_run": false,
       "name": "dataset.records",
       "product": "foxhound",
@@ -12338,6 +13185,36 @@
       "arrived_in": "0.1",
       "authority": "every",
       "clearable": false,
+      "default": [],
+      "deprecated": null,
+      "description": "Fetch backend capabilities that must be proved before a crawl Run starts (`http2`, `proxies`, `tls_impersonation`); empty (`[]`) by default. When `fetch.backend` names a Plugin, every listed capability must be recorded as `proved` in its `fetch-backend` conformance result (from `plugin test` or the signed Plugin index); an unproved, failed or missing capability refuses the Run's start with `capability_unavailable`. When `fetch.backend` is unset, the engine's own HTTP client supplies `http2` and `proxies`, and `tls_impersonation` only under `browser.access_mode: stealth`. Set for the Run only.",
+      "fixed_for_run": false,
+      "name": "fetch.backend_capabilities",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "items": {
+          "enum": [
+            "http2",
+            "proxies",
+            "tls_impersonation"
+          ]
+        },
+        "type": "array"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
       "default": true,
       "deprecated": null,
       "description": "Whether each document a tier short of the browser serves, its request's own or one a handler's navigation reaches, is read by the Block classification rules (ADR 0035) for a Challenge or a captcha, which moves its request to the browser under `fetch.tier: auto` and ends it `blocked` under a forced tier. On by default. Off, no document is read by them, so nothing a page holds moves its request or ends it `blocked`, and a Challenge page is handled as the page it is; a status the Politeness rule reads, such as 429, still backs its domain off. It is recorded in the Audit log, listed in the run's result, and the Run report's warning `block_classification_off` says so; the Run's Verdict is then `needs_review`, with a reason naming this key (ADR 0029).",
@@ -12491,9 +13368,34 @@
       "arrived_in": "0.1",
       "authority": "every",
       "clearable": false,
+      "default": 16777216,
+      "deprecated": null,
+      "description": "The most bytes of kept response bodies one crawl attempt holds for its handler's `keptResponse` and `keptResponses`, 16 MiB (16777216) by default; set for the Run or for one of its Labels, whose own value wins for its requests. A matching response past it is still kept and listed, but reading its body raises `body_unavailable` naming this setting, and the Run trace records it.",
+      "fixed_for_run": false,
+      "name": "fetch.kept_responses.max_size",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "label"
+      ],
+      "value": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
       "default": [],
       "deprecated": null,
-      "description": "URL patterns, each a glob or a regular expression matched in the engine, naming the responses of a crawl request's own navigation kept for its handler's `keptResponse` and `keptResponses`, set for the Run or for one of its Labels, whose own list wins for its requests. None by default: nothing is kept. Only a tier that runs the page's scripts, or `discovered_api`, can keep them: forcing `http` or `browser_fetch` where a list is set fails the crawl's start with `setting_not_applicable`; any other list set is refused at the start with `capability_unavailable` until the engine keeps responses.",
+      "description": "URL patterns, each a glob or a regular expression matched in the engine, naming the responses of a crawl request's own navigation kept for its handler's `keptResponse` and `keptResponses`, set for the Run or for one of its Labels, whose own list wins for its requests. None by default: nothing is kept. Only a tier that runs the page's scripts, or `discovered_api`, can keep them: forcing `http` or `browser_fetch` where a list is set fails the crawl's start with `setting_not_applicable`.",
       "fixed_for_run": false,
       "name": "fetch.kept_responses.urls",
       "product": "foxhound",
@@ -12507,7 +13409,58 @@
       ],
       "value": {
         "items": {
-          "type": "string"
+          "anyOf": [
+            {
+              "description": "A glob, read as Playwright reads one.",
+              "type": "string"
+            },
+            {
+              "description": "An explicit glob or `regex`-crate expression.",
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "description": "A glob, such as `**/*.png`.",
+                  "properties": {
+                    "kind": {
+                      "const": "glob",
+                      "type": "string"
+                    },
+                    "pattern": {
+                      "arrived_in": "0.1",
+                      "description": "The glob.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "pattern"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "description": "A regular expression, matched anywhere in the URL.",
+                  "properties": {
+                    "kind": {
+                      "const": "regex",
+                      "type": "string"
+                    },
+                    "pattern": {
+                      "arrived_in": "0.1",
+                      "description": "The expression's source.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "pattern"
+                  ],
+                  "type": "object"
+                }
+              ]
+            }
+          ],
+          "description": "One entry of `fetch.kept_responses.urls` (ADR 0110): a glob string such as\n`**/api/**`, or an explicit [`UrlMatcher`] (glob or `regex`-crate\nexpression)."
         },
         "type": "array"
       },
@@ -12661,7 +13614,7 @@
       "clearable": false,
       "default": "auto",
       "deprecated": null,
-      "description": "The tier that fetches each crawl request's document, set for the Run or for one of its Labels: `auto` (the default) lets the engine choose, whether set or left at the built-in default: it learns the tier per Label on each domain by sample comparison, the first `fetch.sample.count` requests (3) of a Label on a domain each run on `http` and then on `browser`, whose run commits (sent from one Session, or from two that share nothing where `fetch.http_from` sends the Label's HTTP from the transport), and, under `fetch.http_from: learned`, where its `http` run differed, once more on `browser_fetch` from the hop page of the browser run's Session, its run discarded, the Label moving to `http` once all of them staged the same Records (compared after Unicode NFC and whitespace normalization of their strings, in any order) and the same enqueues, the browser's run never matching where it ended on another URL or read its document in another `document.characterSet`, and staying on `browser` for the Run where its browser sample met a consent wall; split by the first segment of its URL paths when its samples disagree by segment (a segment whose own samples disagree stays on `browser`; at most 16 segments per Label and domain, the rest on `browser`), to `browser_fetch` under `learned` once every sample matched there or over `http`, and on `browser` otherwise; a choice is sampled again as `fetch.sample.refresh_after` says; the choice is kept in the run file, so a resumed crawl takes it again, and Provenance records the tier that sent each attempt's document, `browser_fetch` where a document tier's request left from inside the Session's browser, as it does under `auto` unless `fetch.http_from` sends it from the Session's own transport, and whether it was forced; a request on `http` escalates to the browser at the first call that tier cannot serve exactly, in a Session of its own whose client is its browser where the request was sent from a Session's own transport; `http` and `browser` force those tiers, nothing escalating, and a call the forced tier cannot serve fails with `browser_required`; a `standard` Session forced onto `http` sends from its own transport, which presents its browser's `User-Agent` and document request headers (where the browser is an installed one, such as the distribution's Chromium on Linux arm64 and musl, those of the version its executable prints for `--version`, read once per Run without starting a browser; none, with the Run warned `browser_version_unread`, where no browser is installed or it does not print a version and exit within 10 seconds), as do the reads of robots.txt, sitemaps and AI-use signal files that transport sends under every tier, and keeps the Session's cookies in a jar of its own, over reqwest's TLS fingerprint, not the browser's; `light_browser` forces the Lightpanda tier where `fetch.light_browser` allows it, and under `auto` a Run that allows it also runs a sample on `light_browser` where its `http` run differed, the Label moving to `light_browser` once every sample matched there or over `http`; under `auto`, a sample whose `http` run escalated at a network wait also runs on `discovered_api` once its browser run answered: the JSON calls the browser's page made, read as a page-number or cursor plan, are replayed over HTTP for the same request, from the client its `http` run was sent from, and under `fetch.http_from: learned` once more from inside the Session's browser where that replay differed, each replayed call passing the navigation gate, a `page.wait_for_response` armed before a navigation of its page answered from the calls that navigation replays and any other escalating, and a Label whose samples all matched there, or over `http`, moves to `discovered_api`, its later requests replaying the plan for their own pages from the client every sample's replay matched from, its own transport where each matched there and the browser otherwise, which Provenance names in `calls_sent_on`; `browser_fetch` forces the HTTP tier sent from inside the Session's browser context, the one tier that sends HTTP with the browser's own TLS fingerprint, its cookies the Session's, nothing escalating; forcing `discovered_api` is refused with `capability_unavailable` at the crawl's start until a forced tier takes its browser sample.",
+      "description": "The tier that fetches each crawl request's document, set for the Run or for one of its Labels: `auto` (the default) lets the engine choose, whether set or left at the built-in default: it learns the tier per Label on each domain by sample comparison, the first `fetch.sample.count` requests (3) of a Label on a domain each run on `http` and then on `browser`, whose run commits (sent from one Session, or from two that share nothing where `fetch.http_from` sends the Label's HTTP from the transport), and, under `fetch.http_from: learned`, where its `http` run differed, once more on `browser_fetch` from the hop page of the browser run's Session, its run discarded, the Label moving to `http` once all of them staged the same Records (compared after Unicode NFC and whitespace normalization of their strings, in any order) and the same enqueues, the browser's run never matching where it ended on another URL or read its document in another `document.characterSet`, and staying on `browser` for the Run where its browser sample met a consent wall; split by the first segment of its URL paths when its samples disagree by segment (a segment whose own samples disagree stays on `browser`; at most 16 segments per Label and domain, the rest on `browser`), to `browser_fetch` under `learned` once every sample matched there or over `http`, and on `browser` otherwise; a choice is sampled again as `fetch.sample.refresh_after` says; the choice is kept in the run file, so a resumed crawl takes it again, and Provenance records the tier that sent each attempt's document, `browser_fetch` where a document tier's request left from inside the Session's browser, as it does under `auto` unless `fetch.http_from` sends it from the Session's own transport, and whether it was forced; a request on `http` escalates to the browser at the first call that tier cannot serve exactly, in a Session of its own whose client is its browser where the request was sent from a Session's own transport; `http` and `browser` force those tiers, nothing escalating, and a call the forced tier cannot serve fails with `browser_required`; a `standard` Session forced onto `http` sends from its own transport, which presents its browser's `User-Agent` and document request headers (where the browser is an installed one, such as the distribution's Chromium on Linux arm64 and musl, those of the version its executable prints for `--version`, read once per Run without starting a browser; none, with the Run warned `browser_version_unread`, where no browser is installed or it does not print a version and exit within 10 seconds), as do the reads of robots.txt, sitemaps and AI-use signal files that transport sends under every tier, and keeps the Session's cookies in a jar of its own, over reqwest's TLS fingerprint, not the browser's; `light_browser` forces the Lightpanda tier where `fetch.light_browser` allows it, and under `auto` a Run that allows it also runs a sample on `light_browser` where its `http` run differed, the Label moving to `light_browser` once every sample matched there or over `http`; under `auto`, a sample whose `http` run escalated at a network wait also runs on `discovered_api` once its browser run answered: the JSON calls the browser's page made, read as a page-number or cursor plan, are replayed over HTTP for the same request, from the client its `http` run was sent from, and under `fetch.http_from: learned` once more from inside the Session's browser where that replay differed, each replayed call passing the navigation gate, a `page.wait_for_response` armed before a navigation of its page answered from the calls that navigation replays and any other escalating, and a Label whose samples all matched there, or over `http`, moves to `discovered_api`, its later requests replaying the plan for their own pages from the client every sample's replay matched from, its own transport where each matched there and the browser otherwise, which Provenance names in `calls_sent_on`; `browser_fetch` forces the HTTP tier sent from inside the Session's browser context, the one tier that sends HTTP with the browser's own TLS fingerprint, its cookies the Session's, nothing escalating; `discovered_api` forces the discovered-API tier, taking one blocking-off browser sample for each Label on a domain to capture the replay plan and run the consent wall test, then replaying that plan for later requests; forced `http`, `browser_fetch` and `light_browser` take one blocking-off browser wall probe per Label on a domain when a browser is installed and `consent.handling` is not `off` (recording `no_wall_test` in the Run trace's Provenance when no browser is available).",
       "fixed_for_run": false,
       "name": "fetch.tier",
       "product": "foxhound",
@@ -12974,9 +13927,34 @@
       "clearable": true,
       "default": null,
       "deprecated": null,
-      "description": "The memory, in bytes, of a browser and its processes past which it is recycled; unset by default, when the cap is twice what the browser used once it had opened its first page.",
+      "description": "The memory, in bytes, of a browser and its processes past which it is recycled, during warm-up included; unset by default.",
       "fixed_for_run": false,
       "name": "governor.browser.memory_cap",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": true,
+      "default": 200,
+      "deprecated": null,
+      "description": "The percent of a browser's warm-up memory past which it is recycled after its warm-up ends: 200; unset turns growth recycling off.",
+      "fixed_for_run": false,
+      "name": "governor.browser.memory_growth",
       "product": "collie",
       "products": [
         "collie",
@@ -13021,6 +13999,31 @@
     {
       "arrived_in": "0.1",
       "authority": "every",
+      "clearable": true,
+      "default": 1,
+      "deprecated": null,
+      "description": "How many browsers of a Run may drain for memory growth or request count at once: 1 (at least 1); unset means no limit. `memory_cap`, idleness and critical shedding never wait.",
+      "fixed_for_run": false,
+      "name": "governor.browser.recycle_at_once",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "minimum": 1,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
       "clearable": false,
       "default": 300000,
       "deprecated": null,
@@ -13047,10 +14050,10 @@
     {
       "arrived_in": "0.1",
       "authority": "every",
-      "clearable": false,
-      "default": 100,
+      "clearable": true,
+      "default": null,
       "deprecated": null,
-      "description": "How many pages a browser opens before it is recycled: 100. Recycled, it opens no new page, closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.",
+      "description": "How many requests a browser serves before it is recycled (at least 1); unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.",
       "fixed_for_run": false,
       "name": "governor.browser.recycle_pages",
       "product": "collie",
@@ -13063,7 +14066,32 @@
         "run"
       ],
       "value": {
-        "minimum": 0,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": 32,
+      "deprecated": null,
+      "description": "How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32 (at least 1).",
+      "fixed_for_run": false,
+      "name": "governor.browser.warm_up_pages",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "minimum": 1,
         "type": "integer"
       },
       "weakening": null,
@@ -13639,6 +14667,33 @@
       "clearable": true,
       "default": null,
       "deprecated": null,
+      "description": "The contact address an `identified` Session's HTTP transport appends to its product `User-Agent`, as `goodfetch-foxhound/<version> (+<address>)`, such as `https://bot.example/contact` or `ops@bot.example`. None by default, in which case the header ends at the version. When the Access mode is not `identified`, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.",
+      "fixed_for_run": false,
+      "name": "identified.contact",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "description": "A contact URL or email address appended to an `identified` Session's product `User-Agent` as ` (+<address>)`.",
+        "maxLength": 512,
+        "minLength": 1,
+        "pattern": "^[!-'*-\\[\\]-~]+$",
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
       "description": "Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent`, in the string form Cloudflare accepts: the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.",
       "fixed_for_run": false,
       "name": "identified.signature_agent",
@@ -14056,7 +15111,7 @@
       "clearable": false,
       "default": 67108864,
       "deprecated": null,
-      "description": "The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.",
+      "description": "The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply, and a crawl's rendered document under `crawl.analysis.budget_scope: all_bodies`. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.",
       "fixed_for_run": false,
       "name": "network.max_body_size",
       "product": "collie",
@@ -14878,6 +15933,13 @@
               "additionalProperties": false,
               "description": "The permissions the Operator policy approved for the Plugin, each on its own. Only an Operator policy sets it.",
               "properties": {
+                "bridge_sinks": {
+                  "description": "The digest-pinned Bridge Sink container images it may run.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
                 "browsers": {
                   "description": "The digests of the browser downloads it may add.",
                   "items": {
@@ -16720,6 +17782,29 @@
       "arrived_in": "0.1",
       "authority": "machine",
       "clearable": true,
+      "default": 259200000,
+      "deprecated": null,
+      "description": "How far ahead of a Saved identity's earliest persistent cookie expiry a Daemon sends an `identity_cookie_expiry` Notification and an Attached engine warns at run start, in milliseconds: 3 days (259200000 ms) by default; `null` disables cookie-expiry warnings. Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "saved_identity.cookie_expiry_window",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "description": "A duration in milliseconds.",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": true,
       "default": 2592000000,
       "deprecated": null,
       "description": "How long an unused Saved identity stays in the install's store before it expires and is deleted, in milliseconds: 30 days (2592000000 ms) by default; `null` disables expiry. Each expiry deletion is recorded in the Audit log. Set in user configuration or an Operator policy only.",
@@ -17217,6 +18302,30 @@
         "description": "A duration in milliseconds.",
         "minimum": 0,
         "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "not_by_recipe_or_model",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default.",
+      "fixed_for_run": false,
+      "name": "search.provider",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "string"
       },
       "weakening": null,
       "weakens": false
@@ -17777,7 +18886,7 @@
       "clearable": true,
       "default": null,
       "deprecated": null,
-      "description": "The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`.",
+      "description": "The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text; or `{ off: true }` to switch the Page check off, built-in detector included. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. With `{ off: true }`, no Page check runs, pages are delivered unchecked, `session.page_check` is listed in `weakened`, and a crawl's Verdict is `needs_review` with a reason naming this key. Set at a Run, a connection or a Session's own `settings`.",
       "fixed_for_run": false,
       "name": "session.page_check",
       "product": "collie",
@@ -17793,7 +18902,7 @@
       ],
       "value": {
         "additionalProperties": false,
-        "description": "What `session.page_check` holds (ADR 0092): the Session's login page\nand its expected page, each optional. Without a login page no page is\njudged a login page; without an expected page every other page passes.",
+        "description": "What `session.page_check` holds (ADR 0092; ADR 0023): the Session's login\npage and its expected page, each optional, or `off: true` to switch the\nPage check off (built-in detector included). Without a login page no page\nis judged a login page; without an expected page every other page passes.",
         "properties": {
           "expected_page": {
             "anyOf": [
@@ -18022,12 +19131,17 @@
             ],
             "arrived_in": "0.1",
             "description": "The page a site shows instead of the expected page once the\nSession's login is lost."
+          },
+          "off": {
+            "arrived_in": "0.1",
+            "description": "Switches the Page check off, built-in detector included (ADR 0023;\nissue 3107). Cannot be combined with `login_page` or `expected_page`.",
+            "type": "boolean"
           }
         },
         "type": "object"
       },
       "weakening": null,
-      "weakens": false
+      "weakens": true
     },
     {
       "arrived_in": "0.1",
@@ -21026,9 +22140,9 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "The crawl ran with `fetch.block_classification` off: no document was read for a Challenge or a captcha, so a page a site blocked may be among its successes.",
+      "description": "The Run ran with `browser.block_classification` or `fetch.block_classification` off: no document on that path was read for a Block cause, so a page a site blocked may be among its results.",
       "name": "block_classification_off",
-      "product": "foxhound",
+      "product": "collie",
       "type": "run_warning_code"
     },
     {
@@ -21383,7 +22497,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "An Exposed Daemon's setup completed through its setup link (ADR 0049).",
+      "description": "An Exposed Daemon's setup completed through its one-time setup code (ADR 0049).",
       "name": "exposed_daemon_set_up",
       "product": "collie",
       "type": "audit_kind"
@@ -21404,9 +22518,9 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "A run switched off a per-page feature that is on by default, `provenance.log`, `dataset.records`, `fetch.block_classification`, `crawl.trap_links.avoid` or the browser-fetch of `fetch.http_from` (its value `transport`), once per run per key, with the key, its value, its built-in default and the layer that set it (ADR 0138): no page of the run does that feature's work.",
+      "description": "A run switched off a per-page feature that is on by default (`browser.block_classification`, or in Foxhound `provenance.log`, `dataset.records`, `fetch.block_classification`, `crawl.trap_links.avoid` or `fetch.http_from: transport`), once per run per key, with the key, its value, its built-in default and the layer that set it (ADR 0138): no page of the run does that feature's work.",
       "name": "feature_switched_off",
-      "product": "foxhound",
+      "product": "collie",
       "type": "audit_kind"
     },
     {
@@ -21481,6 +22595,13 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The Goodfetch home: the Usage ledger and the Politeness file.",
+      "name": "home",
+      "product": "collie",
+      "type": "sampled_folder"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A Session's human input fell back to plain input.",
       "name": "human_input_fallback",
       "product": "collie",
@@ -21540,6 +22661,13 @@
       "description": "A sitemap file of at least 10 entries carried the same `<lastmod>` on at least 90 % of its entries, so its dates were ignored as generated at build time.",
       "name": "lastmod_generated",
       "product": "foxhound",
+      "type": "run_warning_code"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Daemon group's Lead Daemon cannot be reached; live Runs keep spending held Slices until they need a new one (ADR 0055).",
+      "name": "lead_unreachable",
+      "product": "collie",
       "type": "run_warning_code"
     },
     {
@@ -22048,6 +23176,13 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The run folders: the run files and their Checkpoints.",
+      "name": "run_state",
+      "product": "collie",
+      "type": "sampled_folder"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A Run was stopped, by a Limit, a person or a program.",
       "name": "run_stopped",
       "product": "collie",
@@ -22223,6 +23358,13 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The engine's temporary folder.",
+      "name": "temp",
+      "product": "collie",
+      "type": "sampled_folder"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "An Exposed Daemon started with `daemon.tls.upstream`, TLS terminated in front of it (ADR 0049).",
       "name": "tls_terminated_upstream",
       "product": "collie",
@@ -22234,6 +23376,13 @@
       "name": "token",
       "product": "collie",
       "type": "limit_scope"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A Run trace's folder.",
+      "name": "trace",
+      "product": "collie",
+      "type": "sampled_folder"
     },
     {
       "arrived_in": "0.1",
@@ -22290,6 +23439,13 @@
       "name": "wall_refetch_stopped",
       "product": "collie",
       "type": "needs_you_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A crawl's WARC output folder; only Foxhound's engine reports it (ADR 0122).",
+      "name": "warc",
+      "product": "foxhound",
+      "type": "sampled_folder"
     },
     {
       "arrived_in": "0.1",

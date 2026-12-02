@@ -51,6 +51,7 @@ mod executables;
 mod facts;
 mod handles;
 mod helpers;
+mod inputs;
 mod launch_args;
 mod layer;
 mod lent_commands;
@@ -60,6 +61,7 @@ mod open_values;
 mod plugin_suites;
 mod projection;
 mod python;
+mod quality_register;
 mod refused;
 mod rust;
 mod settings_tree;
@@ -86,6 +88,7 @@ use emit::JOURNEY_FILES;
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::{daemon, naming};
+pub(crate) use inputs::matching_stdin;
 use layer::Layer;
 pub(crate) use members::{HandleMember, handle_entries, handle_members};
 pub(crate) use naming::{camel, pascal, rust_snake, rust_type, snake};
@@ -509,12 +512,19 @@ fn plan(
         deprecated_settings::generate(&catalog, &python_fields)?.into_bytes(),
     );
     helpers::add(&bundle, &mut files, &mut externals)?;
-    // The Release suite's skew jobs (ADR 0066).
-    files.insert(
-        compat::jobs::JOBS.to_owned(),
-        compat::jobs::jobs(root, &version)?.text()?,
-    );
+    // The Release suite's skew jobs (ADR 0066) and Quality register tables (ADR 0140).
+    files.extend(compat_and_register_files(root, &version)?);
     Ok(Plan { files, externals })
+}
+
+fn compat_and_register_files(root: &Path, version: &str) -> Result<[(String, Vec<u8>); 2]> {
+    Ok([
+        (
+            compat::jobs::JOBS.to_owned(),
+            compat::jobs::jobs(root, version)?.text()?,
+        ),
+        quality_register::generate(root)?,
+    ])
 }
 
 /// Collie's Rust client crate's files, then Foxhound's crate's own settings
@@ -859,8 +869,14 @@ pub(crate) struct Arguments {
     /// nothing: it writes every file in them and removes any other, so a
     /// merge's conflict there is settled by running it again (`just merge`,
     /// ADR 0135's note of 2026-11-26).
-    #[arg(long, conflicts_with = "check")]
+    #[arg(long, conflicts_with_all = ["check", "matching_inputs"])]
     pub(crate) folders: bool,
+    /// Reads repository-relative paths from standard input, one a line, and
+    /// prints those that are inputs of `xtask codegen`, writing nothing: a
+    /// clean merge with the base's tip whose two sides touch none of them
+    /// skips `just codegen` (`just merge`, ADR 0135's note of 2026-11-29).
+    #[arg(long, conflicts_with_all = ["check", "folders"])]
+    pub(crate) matching_inputs: bool,
     /// `json-schema-to-typescript`'s executable.
     #[arg(long, default_value = "node_modules/.bin/json2ts")]
     json2ts: PathBuf,

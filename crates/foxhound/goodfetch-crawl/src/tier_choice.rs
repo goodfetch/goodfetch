@@ -57,6 +57,10 @@
 //!
 //! The hand-over of a Collie page on the planned tier, and the attempt's
 //! runs, are the delivery's (`attempt`).
+//!
+//! Size: one state machine, the per-Label-on-domain tier choice (`Unit`,
+//! `AttemptPlan`, `TierChoices`, and its SQLite persistence), kept whole so
+//! every `auto` sample and forced-tier probe transition shares one owner.
 
 use std::collections::BTreeMap;
 
@@ -118,9 +122,31 @@ pub(crate) enum AttemptPlan {
     Syndication,
     /// On this tier, forced or learned.
     On(TierChoice),
+    /// On a forced non-browser tier when no browser is available for the
+    /// consent wall probe: records `no_wall_test: true` in Run trace
+    /// Provenance (ADR 0048; issue 1638).
+    OnNoWallTest(TierChoice),
     /// On `discovered_api`, its calls replayed as the Label's plan says,
     /// from the client the plan names.
     Replayed(Replay),
+    /// On a forced `discovered_api` tier after its browser sample: replays
+    /// the captured plan (when one was inferred) without escalating.
+    ForcedReplayed(TierChoice, Option<Replay>),
+    /// First request of a Label on a domain under a forced `http`,
+    /// `browser_fetch` or `light_browser` tier when `consent.handling` is
+    /// `answer` or `detect` and a browser is installed: runs one
+    /// blocking-off browser wall probe before serving on the forced tier.
+    ForcedProbe(ForcedSample),
+    /// First request of a Label on a domain under a forced `discovered_api`
+    /// tier: runs one blocking-off browser sample capturing JSON calls for
+    /// its replay plan (and checking for a consent wall when handling is
+    /// not `off`).
+    ForcedSample(ForcedSample),
+    /// Subsequent request of a Label on a domain whose forced-tier browser
+    /// sample met a consent wall outside `consent.domains` and
+    /// `wall_domains`: answers `blocked` with `consent_required` on every
+    /// tier.
+    ForcedWalled(TierChoice),
     /// A sample: on `http`, then on `browser`, whose run commits.
     Sample(Sampled),
     /// A race of a request on the document tier against a navigation
@@ -130,6 +156,43 @@ pub(crate) enum AttemptPlan {
 }
 
 impl AttemptPlan {
+    /// How many bodies this plan holds at the same time (spec #2194; #3247,
+    /// #3249):
+    /// - `Race`: 2 (document-tier fetch and browser navigation run in parallel;
+    ///   `delivery/attempt/race.rs:48-154`);
+    /// - `ForcedWalled`: 0 (returns blocked without fetching);
+    /// - `Sample`, `ForcedProbe`, `ForcedSample`, and all single-document
+    ///   plans: 1 (`Sample` runs `on_http`, `light_sampled`, `browser_sample`,
+    ///   and optional `replays`/`aside` sequentially, closing each page before
+    ///   the next; `delivery/attempt.rs:1722-1975`).
+    #[must_use]
+    pub(crate) fn bodies_held_together(&self) -> u64 {
+        match self {
+            Self::ForcedWalled(_) => 0,
+            Self::Race(_) => 2,
+            Self::Sitemap
+            | Self::Syndication
+            | Self::On(_)
+            | Self::OnNoWallTest(_)
+            | Self::Replayed(_)
+            | Self::ForcedReplayed(_, _)
+            | Self::ForcedProbe(_)
+            | Self::ForcedSample(_)
+            | Self::Sample(_) => 1,
+        }
+    }
+
+    /// Whether this plan fetches multiple documents sequentially in one attempt
+    /// (so under `all_bodies` its single-body reservation stays held across
+    /// phases until the attempt ends).
+    #[must_use]
+    pub(crate) fn holds_reservation_across_phases(&self) -> bool {
+        matches!(
+            self,
+            Self::Sample(_) | Self::ForcedProbe(_) | Self::ForcedSample(_)
+        )
+    }
+
     /// The client the attempt's Session sends from, which its draw asks
     /// the pool for, its Label's HTTP sent `from` that client under
     /// `auto` (`fetch.http_from`): a sitemap's fetch is read by an HTTP
@@ -146,17 +209,68 @@ impl AttemptPlan {
                 choice @ TierChoice {
                     forced: Some(_), ..
                 },
-            ) => sends_from(choice),
+            )
+            | Self::OnNoWallTest(choice)
+            | Self::ForcedWalled(choice) => sends_from(choice),
             Self::On(TierChoice {
                 tier: FetchTier::Http | FetchTier::DiscoveredApi,
                 forced: None,
             }) => from,
             Self::Replayed(replay) => replay.from,
-            Self::On(TierChoice { forced: None, .. }) | Self::Sample(_) | Self::Race(_) => {
-                SendsFrom::Browser
-            }
+            Self::ForcedReplayed(choice, replay) => replay
+                .as_ref()
+                .map_or_else(|| sends_from(choice), |r| r.from),
+            Self::On(TierChoice { forced: None, .. })
+            | Self::ForcedProbe(_)
+            | Self::ForcedSample(_)
+            | Self::Sample(_)
+            | Self::Race(_) => SendsFrom::Browser,
         }
     }
+}
+
+/// How a forced non-browser tier runs its one-shot consent wall probe
+/// (ADR 0048; issue 1638).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ForcedWallTest {
+    /// `consent.handling: off`: skip the wall probe for `http`,
+    /// `browser_fetch` and `light_browser` (forced `discovered_api` still
+    /// takes its browser sample for its replay plan).
+    Off,
+    /// `consent.handling` is `answer` or `detect` and a browser is already
+    /// installed: run one blocking-off browser probe per `(label, domain_key)`.
+    Probe,
+    /// `consent.handling` is `answer` or `detect` and no browser is
+    /// installed: skip launching or downloading a browser and record
+    /// `no_wall_test` in Run trace Provenance.
+    NoBrowser,
+}
+
+/// A Label on a domain taking its one-shot blocking-off browser sample under
+/// a forced non-browser tier (ADRs 0020 and 0048; issue 1638).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ForcedSample {
+    pub(crate) label: String,
+    pub(crate) domain_key: String,
+    pub(crate) choice: TierChoice,
+}
+
+/// What a forced tier's one-shot browser sample found for a Label on a
+/// domain (ADRs 0020 and 0048; issue 1638).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum ForcedOutcome {
+    /// The sample showed no unapproved consent wall; subsequent requests
+    /// run directly on the forced tier, replaying `replay` on
+    /// `discovered_api` when a plan was inferred.
+    Clear {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replay: Option<Replay>,
+    },
+    /// The sample met a consent wall outside `consent.domains` and
+    /// `wall_domains`: this and every later request of the Label on this
+    /// domain answers `blocked` with `consent_required` on every tier.
+    Walled,
 }
 
 /// The client a Session sends `choice`'s requests from. Under `auto`, a
@@ -268,6 +382,8 @@ pub(crate) enum Unit {
             with = "client"
         )]
         from: SendsFrom,
+        #[serde(default, skip_serializing_if = "is_false")]
+        blocking_off: bool,
     },
     /// One tier for every request, chosen at `since` (milliseconds since
     /// the Unix epoch) from samples sent `from` that client, having
@@ -285,6 +401,8 @@ pub(crate) enum Unit {
             with = "client"
         )]
         from: SendsFrom,
+        #[serde(default, skip_serializing_if = "is_false")]
+        blocking_off: bool,
     },
     /// A tier per path segment, in the order the segments came, chosen at
     /// `since` from samples sent `from` that client, having `served`
@@ -303,10 +421,28 @@ pub(crate) enum Unit {
             with = "client"
         )]
         from: SendsFrom,
+        #[serde(default, skip_serializing_if = "is_false")]
+        blocking_off: bool,
     },
     /// `browser` for every request, never sampled again: a browser sample
     /// showed a consent wall (ADR 0048).
-    Walled,
+    Walled {
+        #[serde(default, skip_serializing_if = "is_false")]
+        blocking_off: bool,
+    },
+    /// Outcome of a forced non-browser tier's one-shot blocking-off browser
+    /// sample (ADRs 0020 and 0048; issue 1638).
+    Forced { outcome: ForcedOutcome },
+}
+
+/// Whether `blocking_off` is false, left out of the run file so existing
+/// choices keep their exact JSON representation.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's `skip_serializing_if` passes the field by reference"
+)]
+fn is_false(flag: &bool) -> bool {
+    !*flag
 }
 
 /// Whether a choice served no request yet, its count then left out of
@@ -528,28 +664,149 @@ impl TierChoices {
         (plan, unit)
     }
 
+    /// How an attempt of a request of `label` on `domain_key` runs under a
+    /// forced tier `choice` (ADRs 0020 and 0048; issue 1638).
+    pub(crate) fn serve_forced(
+        &self,
+        label: &str,
+        domain_key: &str,
+        choice: TierChoice,
+        wall_test: ForcedWallTest,
+    ) -> AttemptPlan {
+        if choice.tier == FetchTier::Browser {
+            return AttemptPlan::On(choice);
+        }
+        let existing = self.units.get(&(label.to_owned(), domain_key.to_owned()));
+        let walled = matches!(
+            existing,
+            Some(
+                Unit::Forced {
+                    outcome: ForcedOutcome::Walled,
+                } | Unit::Walled { .. }
+            )
+        );
+        if choice.tier == FetchTier::DiscoveredApi {
+            if walled && wall_test != ForcedWallTest::Off {
+                return AttemptPlan::ForcedWalled(choice);
+            }
+            if let Some(Unit::Forced {
+                outcome: ForcedOutcome::Clear { replay },
+            }) = existing
+            {
+                return AttemptPlan::ForcedReplayed(choice, replay.clone());
+            }
+            return AttemptPlan::ForcedSample(ForcedSample {
+                label: label.to_owned(),
+                domain_key: domain_key.to_owned(),
+                choice,
+            });
+        }
+        match wall_test {
+            ForcedWallTest::Off => AttemptPlan::On(choice),
+            ForcedWallTest::NoBrowser => {
+                if walled {
+                    AttemptPlan::ForcedWalled(choice)
+                } else {
+                    AttemptPlan::OnNoWallTest(choice)
+                }
+            }
+            ForcedWallTest::Probe => {
+                if walled {
+                    AttemptPlan::ForcedWalled(choice)
+                } else if matches!(
+                    existing,
+                    Some(Unit::Forced {
+                        outcome: ForcedOutcome::Clear { .. },
+                    })
+                ) {
+                    AttemptPlan::On(choice)
+                } else {
+                    AttemptPlan::ForcedProbe(ForcedSample {
+                        label: label.to_owned(),
+                        domain_key: domain_key.to_owned(),
+                        choice,
+                    })
+                }
+            }
+        }
+    }
+
+    /// Records the `outcome` of a forced tier's one-shot browser sample for
+    /// `label` on `domain_key`, answering the unit for the run file. A
+    /// `Walled` outcome is sticky so a racing clear probe never clears it.
+    pub(crate) fn record_forced(
+        &mut self,
+        label: &str,
+        domain_key: &str,
+        outcome: ForcedOutcome,
+    ) -> &Unit {
+        let entry = self
+            .units
+            .entry((label.to_owned(), domain_key.to_owned()))
+            .or_insert_with(|| Unit::Forced {
+                outcome: outcome.clone(),
+            });
+        if !matches!(
+            entry,
+            Unit::Forced {
+                outcome: ForcedOutcome::Walled,
+            }
+        ) {
+            *entry = Unit::Forced { outcome };
+        }
+        entry
+    }
+
+    /// Whether `label` on `domain_key` learned to keep Filter-list blocking
+    /// off (ADR 0047; issue 1637).
+    pub(crate) fn blocking_off(&self, label: &str, domain_key: &str) -> bool {
+        self.units
+            .get(&(label.to_owned(), domain_key.to_owned()))
+            .is_some_and(Unit::blocking_off)
+    }
+
     /// Takes the sample `sampled`, as the weighing judged its runs at
-    /// `now`; answers its unit as it now stands, for the run file. A unit
-    /// learned from another client than the sample's starts sampling
-    /// again from the sample's.
-    pub(crate) fn classify(&mut self, sampled: &Sampled, weighed: Weighed, now: u64) -> &Unit {
+    /// `now` and whether it needed Filter-list blocking off (`blocking_off`);
+    /// answers its unit as it now stands, for the run file. A unit learned
+    /// from another client than the sample's starts sampling again from the
+    /// sample's.
+    pub(crate) fn classify(
+        &mut self,
+        sampled: &Sampled,
+        weighed: Weighed,
+        blocking_off: bool,
+        now: u64,
+    ) -> &Unit {
         let count = self.sampling.count;
         let fresh = || Unit::Sampling {
             samples: Vec::new(),
             replay: None,
             from: sampled.from,
+            blocking_off: false,
         };
         let unit = self
             .units
             .entry((sampled.label.clone(), sampled.domain_key.clone()))
             .or_insert_with(fresh);
-        if unit.from().is_some_and(|kept| kept != sampled.from) {
+        if unit.from().is_some_and(|kept| kept != sampled.from)
+            || matches!(
+                unit,
+                Unit::Forced {
+                    outcome: ForcedOutcome::Clear { .. }
+                }
+            )
+        {
             *unit = fresh();
         }
+        let keep_off = unit.blocking_off() || blocking_off;
         match weighed {
-            Weighed::Walled => *unit = Unit::Walled,
+            Weighed::Walled => {
+                *unit = Unit::Walled {
+                    blocking_off: keep_off,
+                }
+            }
             Weighed::Matched | Weighed::Differed(_) => {
-                unit.classify(&sampled.segment, weighed, (count, now));
+                unit.classify(&sampled.segment, weighed, keep_off, (count, now));
             }
         }
         unit
@@ -571,10 +828,11 @@ impl TierChoices {
                     samples: Vec::new(),
                     replay: None,
                     from: *from,
+                    blocking_off: false,
                 };
                 Some(unit)
             }
-            Unit::Sampling { .. } | Unit::Walled => None,
+            Unit::Sampling { .. } | Unit::Walled { .. } | Unit::Forced { .. } => None,
         }
     }
 }
@@ -587,14 +845,26 @@ enum Plan {
 }
 
 impl Unit {
+    /// Whether this Label on this domain keeps Filter-list blocking off
+    /// (ADR 0047; issue 1637).
+    pub(crate) fn blocking_off(&self) -> bool {
+        match self {
+            Self::Sampling { blocking_off, .. }
+            | Self::Learned { blocking_off, .. }
+            | Self::Split { blocking_off, .. }
+            | Self::Walled { blocking_off } => *blocking_off,
+            Self::Forced { .. } => false,
+        }
+    }
+
     /// The client its samples were sent from; none for a walled Label,
-    /// which stays on `browser` from either.
+    /// which stays on `browser` from either, or a forced-tier outcome.
     fn from(&self) -> Option<SendsFrom> {
         match self {
             Self::Sampling { from, .. } | Self::Learned { from, .. } | Self::Split { from, .. } => {
                 Some(*from)
             }
-            Self::Walled => None,
+            Self::Walled { .. } | Self::Forced { .. } => None,
         }
     }
 
@@ -602,10 +872,8 @@ impl Unit {
     fn holds(&self, tier: &FetchTier) -> bool {
         match self {
             Self::Learned { tier: learned, .. } => learned == tier,
-            Self::Split { segments, .. } => segments
-                .iter()
-                .any(|segment| segment.tier.as_ref() == Some(tier)),
-            Self::Sampling { .. } | Self::Walled => false,
+            Self::Split { segments, .. } => segments.iter().any(|segment| segment.holds(tier)),
+            Self::Sampling { .. } | Self::Walled { .. } | Self::Forced { .. } => false,
         }
     }
 
@@ -615,8 +883,14 @@ impl Unit {
         match self {
             Self::Sampling { replay, .. }
             | Self::Learned { replay, .. }
-            | Self::Split { replay, .. } => replay.as_ref(),
-            Self::Walled => None,
+            | Self::Split { replay, .. }
+            | Self::Forced {
+                outcome: ForcedOutcome::Clear { replay },
+            } => replay.as_ref(),
+            Self::Walled { .. }
+            | Self::Forced {
+                outcome: ForcedOutcome::Walled,
+            } => None,
         }
     }
 
@@ -627,7 +901,7 @@ impl Unit {
             Self::Learned { since, served, .. } | Self::Split { since, served, .. } => {
                 *served >= sampling.requests || now.saturating_sub(*since) >= sampling.after_ms
             }
-            Self::Sampling { .. } | Self::Walled => false,
+            Self::Sampling { .. } | Self::Walled { .. } | Self::Forced { .. } => false,
         }
     }
 
@@ -636,7 +910,7 @@ impl Unit {
     fn count_served(&mut self) {
         match self {
             Self::Learned { served, .. } | Self::Split { served, .. } => *served += 1,
-            Self::Sampling { .. } | Self::Walled => {}
+            Self::Sampling { .. } | Self::Walled { .. } | Self::Forced { .. } => {}
         }
     }
 
@@ -644,15 +918,18 @@ impl Unit {
     /// a segment of a split Label.
     fn plan(&self, segment: &str) -> Option<Plan> {
         match self {
-            Self::Sampling { .. } => Some(Plan::Sample),
+            Self::Sampling { .. }
+            | Self::Forced {
+                outcome: ForcedOutcome::Clear { .. },
+            } => Some(Plan::Sample),
             Self::Learned { tier, .. } => Some(Plan::On(tier.clone())),
-            Self::Walled => Some(Plan::On(FetchTier::Browser)),
+            Self::Walled { .. }
+            | Self::Forced {
+                outcome: ForcedOutcome::Walled,
+            } => Some(Plan::On(FetchTier::Browser)),
             Self::Split { segments, .. } => {
                 match segments.iter().find(|kept| kept.name == segment) {
-                    Some(Segment {
-                        tier: Some(tier), ..
-                    }) => Some(Plan::On(tier.clone())),
-                    Some(Segment { tier: None, .. }) => Some(Plan::Sample),
+                    Some(kept) => Some(kept.plan()),
                     None if segments.len() < MAX_SEGMENTS => None,
                     // The rest share the Label's choice.
                     None => Some(Plan::On(FetchTier::Browser)),
@@ -662,9 +939,16 @@ impl Unit {
     }
 
     /// Takes a sample in `segment` weighed as `weighed`, of `count`
-    /// samples a choice takes, at `now`. A choice once made stands until
-    /// it is sampled again.
-    fn classify(&mut self, segment: &str, weighed: Weighed, (count, now): (usize, u64)) {
+    /// samples a choice takes, at `now`, keeping `keep_off` when any sample
+    /// needed blocking off. A choice once made stands until it is sampled
+    /// again.
+    fn classify(
+        &mut self,
+        segment: &str,
+        weighed: Weighed,
+        keep_off: bool,
+        (count, now): (usize, u64),
+    ) {
         let (sample, replayed) = match weighed {
             Weighed::Differed(Between { api, fetch, light }) => (
                 Sample {
@@ -694,22 +978,28 @@ impl Unit {
             ),
         };
         match self {
-            Self::Learned { .. } | Self::Walled => {}
+            Self::Learned { .. } | Self::Walled { .. } | Self::Forced { .. } => {}
             Self::Sampling {
                 samples,
                 replay,
                 from,
+                blocking_off,
             } => {
+                *blocking_off = keep_off;
                 kept_with(replay, replayed);
                 samples.push(sample);
                 if samples.len() >= count {
                     let replay = replay.take();
-                    *self = Self::chosen(samples, count, (now, *from), replay);
+                    *self = Self::chosen(samples, count, (now, *from), replay, keep_off);
                 }
             }
             Self::Split {
-                segments, replay, ..
+                segments,
+                replay,
+                blocking_off,
+                ..
             } => {
+                *blocking_off = keep_off;
                 kept_with(replay, replayed);
                 Segment::take(segments, &sample, count);
             }
@@ -727,6 +1017,7 @@ impl Unit {
         count: usize,
         (now, from): (u64, SendsFrom),
         replay: Option<Replay>,
+        blocking_off: bool,
     ) -> Self {
         if samples.iter().all(Sample::matched) {
             let tier = samples
@@ -739,15 +1030,14 @@ impl Unit {
                 served: 0,
                 replay,
                 from,
+                blocking_off,
             };
         }
         let mut segments: Vec<Segment> = Vec::new();
         for sample in samples {
             Segment::take(&mut segments, sample, count);
         }
-        let some_matched = segments
-            .iter()
-            .any(|kept| kept.tier != Some(FetchTier::Browser));
+        let some_matched = segments.iter().any(Segment::is_cheaper_than_browser);
         if segments.len() > 1 && some_matched {
             Self::Split {
                 segments,
@@ -755,6 +1045,7 @@ impl Unit {
                 served: 0,
                 replay,
                 from,
+                blocking_off,
             }
         } else {
             Self::Learned {
@@ -763,6 +1054,7 @@ impl Unit {
                 served: 0,
                 replay: None,
                 from,
+                blocking_off,
             }
         }
     }
@@ -780,6 +1072,26 @@ fn kept_with(kept: &mut Option<Replay>, replayed: Option<Replay>) {
 }
 
 impl Segment {
+    /// Whether this segment's chosen tier is `tier`.
+    fn holds(&self, tier: &FetchTier) -> bool {
+        self.tier.as_ref() == Some(tier)
+    }
+
+    /// Whether this segment matched a tier cheaper than `browser` (or is still
+    /// sampling toward one).
+    fn is_cheaper_than_browser(&self) -> bool {
+        self.tier != Some(FetchTier::Browser)
+    }
+
+    /// What this segment plans for a request: its chosen tier, or another
+    /// sample while its choice is still being made.
+    fn plan(&self) -> Plan {
+        match &self.tier {
+            Some(tier) => Plan::On(tier.clone()),
+            None => Plan::Sample,
+        }
+    }
+
     /// Takes `sample` among `segments`, opening its segment while fewer
     /// than [`MAX_SEGMENTS`] are kept.
     fn take(segments: &mut Vec<Self>, sample: &Sample, count: usize) {

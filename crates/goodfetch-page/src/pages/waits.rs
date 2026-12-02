@@ -24,9 +24,9 @@ use goodfetch_protocol::page::{Locator, PageId};
 use super::{Pages, in_call, pattern_of};
 use crate::cdp::CdpPage;
 use crate::guard::{self, Awaited, Wait, Waited, Window};
+use crate::locator::LocatorRef;
 use crate::page_events::WaitDeadline;
 use crate::page_functions::{self, Injection, Matches};
-use crate::page_reads;
 use crate::sessions::PageEvent;
 
 /// How long `page.wait_for_function` leaves between two checks when the
@@ -52,10 +52,11 @@ fn with_armed_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             &PAGE_WAIT_FOR_REQUEST,
             move |params: WaitForExchangeParams, context: CallContext| {
                 let pages = requesting.clone();
+                let for_model = context.surface().acts_for_model();
                 let armed = pages.events(&params.page_id).and_then(|events| {
                     let pattern = params.url.as_ref().map(pattern_of).transpose()?;
                     let deadline = events.wait_deadline(params.timeout)?;
-                    Ok(events.wait_for_request(pattern, deadline))
+                    Ok(events.wait_for_request(pattern, deadline, for_model))
                 });
                 in_call((PAGE_WAIT_FOR_REQUEST.name, context.form()), async move {
                     let request = Box::pin(pages.waited(&params.page_id, armed?, &context)).await?;
@@ -70,14 +71,19 @@ fn with_armed_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             &PAGE_WAIT_FOR_RESPONSE,
             move |params: WaitForExchangeParams, context: CallContext| {
                 let pages = responding.clone();
+                let for_model = context.surface().acts_for_model();
+                let owner = pages.sessions.page_owners().get(&params.page_id);
                 let armed = pages.events(&params.page_id).and_then(|events| {
                     let pattern = params.url.as_ref().map(pattern_of).transpose()?;
                     let deadline = events.wait_deadline(params.timeout)?;
-                    Ok(events.wait_for_response(pattern, deadline))
+                    Ok(events.wait_for_response(pattern, deadline, for_model))
                 });
                 in_call((PAGE_WAIT_FOR_RESPONSE.name, context.form()), async move {
-                    let response =
-                        Box::pin(pages.waited(&params.page_id, armed?, &context)).await?;
+                    let armed = armed?;
+                    if let Some(owner) = owner {
+                        owner.interception().ensure_fetch().await?;
+                    }
+                    let response = Box::pin(pages.waited(&params.page_id, armed, &context)).await?;
                     pages
                         .judge_waited(&params.page_id, PAGE_WAIT_FOR_RESPONSE.name, &context)
                         .await?;
@@ -89,13 +95,15 @@ fn with_armed_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             &PAGE_WAIT_FOR_URL,
             move |params: WaitForUrlParams, context: CallContext| {
                 let pages = locating.clone();
+                let for_model = context.surface().acts_for_model();
                 let armed = pages.events(&params.page_id).and_then(|events| {
                     let pattern = pattern_of(&params.url)?;
                     let deadline = events.wait_deadline(params.timeout)?;
-                    Ok(events.wait_for_url(
+                    Ok(events.wait_for_url_for(
                         pattern,
                         params.wait_until.unwrap_or_default(),
                         deadline,
+                        for_model,
                     ))
                 });
                 // The document the navigation it waited for reached is
@@ -114,9 +122,14 @@ fn with_armed_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             &PAGE_WAIT_FOR_LOAD_STATE,
             move |params: WaitForLoadStateParams, context: CallContext| {
                 let pages = loading.clone();
+                let for_model = context.surface().acts_for_model();
                 let armed = pages.events(&params.page_id).and_then(|events| {
                     let deadline = events.wait_deadline(params.timeout)?;
-                    Ok(events.wait_for_load_state(params.state.unwrap_or_default(), deadline))
+                    Ok(events.wait_for_load_state_for(
+                        params.state.unwrap_or_default(),
+                        deadline,
+                        for_model,
+                    ))
                 });
                 in_call(
                     (PAGE_WAIT_FOR_LOAD_STATE.name, context.form()),
@@ -136,56 +149,9 @@ fn with_armed_handlers(contribution: Contribution, pages: &Pages) -> Contributio
 /// Adds the handlers of the waits that check the page from when their call
 /// arrives: the function waits and the locator waits.
 fn with_checking_handlers(contribution: Contribution, pages: &Pages) -> Contribution {
-    let (functioning, locating, waiting, counting) =
-        (pages.clone(), pages.clone(), pages.clone(), pages.clone());
+    let contribution = with_function_wait_handlers(contribution, pages);
+    let (waiting, counting) = (pages.clone(), pages.clone());
     contribution
-        .with_handler(Handler::new(
-            &PAGE_WAIT_FOR_FUNCTION,
-            move |params: WaitForFunctionParams, context: CallContext| {
-                let pages = functioning.clone();
-                in_call((PAGE_WAIT_FOR_FUNCTION.name, context.form()), async move {
-                    let expression =
-                        page_functions::expression(&params.function, params.arg.as_ref());
-                    let wait = FunctionWait {
-                        page_id: &params.page_id,
-                        expression: &expression,
-                        world: params.world,
-                        polling_interval: params.polling_interval,
-                        timeout: params.timeout,
-                        by: (Injection::WaitForFunction, PAGE_WAIT_FOR_FUNCTION.name),
-                    };
-                    Box::pin(pages.wait_for_function(wait, &context)).await
-                })
-            },
-        ))
-        .with_handler(Handler::new(
-            &LOCATOR_WAIT_FOR_FUNCTION,
-            move |params: LocatorWaitForFunctionParams, context: CallContext| {
-                let pages = locating.clone();
-                in_call(
-                    (LOCATOR_WAIT_FOR_FUNCTION.name, context.form()),
-                    async move {
-                        let expression = page_functions::on_locator(
-                            &params.function,
-                            params.arg.as_ref(),
-                            (&params.locator.selector, Matches::One),
-                        );
-                        let wait = FunctionWait {
-                            page_id: &params.locator.page_id,
-                            expression: &expression,
-                            world: params.world,
-                            polling_interval: params.polling_interval,
-                            timeout: params.timeout,
-                            by: (
-                                Injection::LocatorWaitForFunction,
-                                LOCATOR_WAIT_FOR_FUNCTION.name,
-                            ),
-                        };
-                        Box::pin(pages.wait_for_function(wait, &context)).await
-                    },
-                )
-            },
-        ))
         .with_handler(Handler::new(
             &LOCATOR_WAIT_FOR,
             move |params: LocatorWaitForParams, context: CallContext| {
@@ -236,13 +202,66 @@ fn with_checking_handlers(contribution: Contribution, pages: &Pages) -> Contribu
         ))
 }
 
+/// Adds the handlers of `page.wait_for_function` and `locator.wait_for_function`.
+fn with_function_wait_handlers(contribution: Contribution, pages: &Pages) -> Contribution {
+    let (functioning, locating) = (pages.clone(), pages.clone());
+    contribution
+        .with_handler(Handler::new(
+            &PAGE_WAIT_FOR_FUNCTION,
+            move |params: WaitForFunctionParams, context: CallContext| {
+                let pages = functioning.clone();
+                in_call((PAGE_WAIT_FOR_FUNCTION.name, context.form()), async move {
+                    let world = params.world.unwrap_or_default();
+                    let prepared =
+                        page_functions::prepare(&params.function, params.arg.as_ref(), world);
+                    let wait = FunctionWait {
+                        page_id: &params.page_id,
+                        prepared: &prepared,
+                        polling_interval: params.polling_interval,
+                        timeout: params.timeout,
+                        by: (Injection::WaitForFunction, PAGE_WAIT_FOR_FUNCTION.name),
+                    };
+                    Box::pin(pages.wait_for_function(wait, &context)).await
+                })
+            },
+        ))
+        .with_handler(Handler::new(
+            &LOCATOR_WAIT_FOR_FUNCTION,
+            move |params: LocatorWaitForFunctionParams, context: CallContext| {
+                let pages = locating.clone();
+                in_call(
+                    (LOCATOR_WAIT_FOR_FUNCTION.name, context.form()),
+                    async move {
+                        let world = params.world.unwrap_or_default();
+                        let prepared = page_functions::prepare_on_locator(
+                            &params.function,
+                            params.arg.as_ref(),
+                            (LocatorRef::of(&params.locator), Matches::One),
+                            world,
+                        )?;
+                        let wait = FunctionWait {
+                            page_id: &params.locator.page_id,
+                            prepared: &prepared,
+                            polling_interval: params.polling_interval,
+                            timeout: params.timeout,
+                            by: (
+                                Injection::LocatorWaitForFunction,
+                                LOCATOR_WAIT_FOR_FUNCTION.name,
+                            ),
+                        };
+                        Box::pin(pages.wait_for_function(wait, &context)).await
+                    },
+                )
+            },
+        ))
+}
+
 /// A function wait: its page, its page function's call as
-/// `page_functions` built it, its world, its interval and its deadline, as
+/// `page_functions` built it, its interval and its deadline, as
 /// its call gave them, and the operation it is with its Provenance mark.
 struct FunctionWait<'a> {
     page_id: &'a PageId,
-    expression: &'a str,
-    world: Option<World>,
+    prepared: &'a page_functions::Prepared,
     polling_interval: Option<u64>,
     #[expect(
         clippy::option_option,
@@ -281,7 +300,7 @@ impl Pages {
         }
         let page = self.opened(page_id, Some(context)).await?;
         page.life
-            .call(PageEvent::Read, async {
+            .call(PageEvent::read(context.surface().acts_for_model()), async {
                 match armed.await {
                     Err(error) if error.code() == CLOSED.name => {
                         Err(page.life.ending_or(error).await)
@@ -330,21 +349,20 @@ impl Pages {
             .events(wait.page_id)?
             .wait_deadline(wait.timeout)?
             .having_spent(spent);
-        let world = wait.world.unwrap_or_default();
-        if world == World::Main {
+        if wait.prepared.world() == World::Main {
             page.injections
                 .mark(&page.run.trace, &page.session, wait.page_id, injection)
                 .await;
         }
-        let cdp = &CdpPage::of(&page.driver);
-        let truthy = Box::pin(page_functions::until_truthy(
-            || page_reads::evaluate(cdp, wait.expression, world, operation),
-            operation,
-            (interval, deadline.clock()),
-            form,
-        ));
         page.life
-            .call(PageEvent::Read, async {
+            .call(PageEvent::read(context.surface().acts_for_model()), async {
+                let reads = page.owner.reads(CdpPage::of(&page.driver)).await?;
+                let truthy = Box::pin(page_functions::until_truthy(
+                    || reads.evaluate(wait.prepared, operation),
+                    operation,
+                    (interval, deadline.clock()),
+                    form,
+                ));
                 deadline.within(WaitedFor::FUNCTION, truthy).await?
             })
             .await
@@ -371,7 +389,7 @@ impl Pages {
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         let wait = Wait {
             operation,
-            selector: &locator.selector,
+            locator: LocatorRef::of(&locator),
             awaited,
             window: deadline.deadline().map(|deadline| Window {
                 limit: deadline.limit().clone(),
@@ -384,7 +402,7 @@ impl Pages {
         };
         page.life
             .call(
-                PageEvent::Read,
+                PageEvent::read(context.surface().acts_for_model()),
                 guard::wait(&page.driver, wait, &page.clock),
             )
             .await

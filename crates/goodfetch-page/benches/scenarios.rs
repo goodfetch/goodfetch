@@ -90,6 +90,10 @@ pub(crate) mod steps;
 )]
 pub(crate) mod terminate;
 #[path = "../src/cdp/driver/world.rs"]
+#[expect(
+    dead_code,
+    reason = "the scenario uses call_typed as the guard does, never the untyped call or guard-bundle handle helpers"
+)]
 mod world;
 
 use std::sync::Arc;
@@ -153,12 +157,13 @@ pub(crate) fn check_and_arm(count: usize) -> usize {
         let (_, ready, ()) = tokio::join!(
             driver.run(),
             async {
+                let check_script = goodfetch_page::locator::wrap_call_function(check::CHECK);
                 let mut ready = 0;
                 for _ in 0..count {
-                    let command = world::call(
-                        check::CHECK,
+                    let command = world::call_typed::<_, check::Seen>(
+                        &check_script,
                         check::argument(
-                            check::Target::Selector("#target"),
+                            check::Target::Locator("#target", &[]),
                             "pointer",
                             SLICE,
                             false,
@@ -169,7 +174,9 @@ pub(crate) fn check_and_arm(count: usize) -> usize {
                         .send(None, &command, Duration::from_secs(30))
                         .await
                         .expect("invariant: the browser end answers every check");
-                    let seen = check::Seen::read(&returned.result.value.unwrap_or_default())
+                    let seen = returned
+                        .result
+                        .value
                         .expect("invariant: the browser end answers a ready target");
                     if matches!(seen, check::Seen::Armed { .. }) {
                         ready += 1;
@@ -452,7 +459,7 @@ impl serve::Observe for Unobserved {
     fn reached(&self, _: &str) {}
     fn refused(&self, _: &goodfetch_engine::egress::Refused, _: &str) {}
     fn upstream(&self, _: &str, _: serve::Met) {}
-    fn unauthenticated(&self, _: bool) {}
+    async fn unauthenticated(&self, _: bool) {}
     fn terminated(&self, _: &str, _: Option<&goodfetch_engine::tls::ExceptionUsed>) {}
     fn stopped(&self, _: &str, _: &str, _: &terminate::Stop) {}
     fn client_hello(&self, _: &str, _: client_hello::ClientHello) {}
@@ -627,11 +634,14 @@ pub(crate) fn terminated() -> Terminated {
             goodfetch_engine::secrets::ExceptionHosts::default(),
         )
         .expect("invariant: the domain is a domain"),
-        examiner: goodfetch_engine::tls::Trust::default_roots()
-            .with_trusted_cas("example.test", vec![authority_der.into()])
-            .expect("invariant: the domain is a domain")
-            .examiner(goodfetch_engine::clock::Clock::system()),
+        examiner: Arc::new(
+            goodfetch_engine::tls::Trust::default_roots()
+                .with_trusted_cas("example.test", vec![authority_der.into()])
+                .expect("invariant: the domain is a domain")
+                .examiner(goodfetch_engine::clock::Clock::system()),
+        ),
         trust: goodfetch_engine::tls::Trust::default_roots(),
+        client_certificates: goodfetch_engine::tls::ClientCertificates::default(),
         application_settings: Arc::default(),
         sessions: Arc::default(),
     };

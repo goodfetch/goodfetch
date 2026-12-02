@@ -32,10 +32,12 @@ use goodfetch_protocol::page::{
 };
 use url::Url;
 
-use super::super::{FetchTiers, History, Opened, ServedPage};
-use super::{answered, leased, page_response, refused};
-use crate::chain::{Following, Gating, HopGate, Skip, Stop, follow};
-use crate::driver::{Fetched, Hop, fetch};
+use super::super::decoding::Opened;
+use super::super::provenance::page_response;
+use super::super::served::{History, Served, ServedPage};
+use super::{answered, leased, refused};
+use crate::chain::{Gating, HopGate, Skip, Stop, follow};
+use crate::driver::{Fetched, Hop};
 use crate::gate::{self, Gate, HandOver};
 use crate::untouched::UntouchedReaders;
 
@@ -66,44 +68,42 @@ pub(super) enum Step {
 /// hop once the attempt's lease ended or a Challenge under `auto`, and the
 /// chain's `too_many_redirects`, `response_unavailable` and
 /// `response_truncated`.
+fn resolve_step(page: &ServedPage, step: Step) -> Option<(String, History)> {
+    match step {
+        Step::To(url) => Some((url, History::Pushed)),
+        Step::Reload => page.history_entry(0),
+        Step::Back => page.history_entry(-1),
+        Step::Forward => page.history_entry(1),
+    }
+}
+
 pub(super) async fn navigate(
-    tiers: &FetchTiers,
+    tiers: &Served,
     page_id: &PageId,
     page: Arc<ServedPage>,
     step: Step,
     operation: &'static str,
 ) -> Result<Navigated, CallError> {
-    let entry = |entry: usize| {
-        page.history
-            .get(entry)
-            .map(|url| (url.clone(), History::At(entry)))
-    };
-    let target = match step {
-        Step::To(url) => Some((url, History::Pushed)),
-        Step::Reload => entry(page.at),
-        Step::Back => page.at.checked_sub(1).and_then(entry),
-        Step::Forward => entry(page.at + 1),
-    };
-    let Some((url, at)) = target else {
+    let Some((url, at)) = resolve_step(&page, step) else {
         return Ok(Navigated { response: None });
     };
     let url = Url::parse(&url).map_err(|error| failed(&url, &error))?;
-    let run = Arc::clone(&page.document.run);
+    let run = Arc::clone(&page.document().run);
     let gate = Navigating {
-        hand_over: Arc::clone(&page.hand_over),
+        hand_over: Arc::clone(page.hand_over()),
         operation,
     };
     let first = Hop::get(url);
     let mut permit = Some(gate.admit(&first).await.map_err(stopped)?);
     let identity = &run.identity;
     let clock = identity.clock();
-    let http = &page.http.with_lease(Arc::clone(&page.hand_over.lease));
+    let http = &page.http().with_attempt(
+        Arc::clone(&page.hand_over().lease),
+        &page.hand_over().label_settings,
+    );
     // A document tier runs no refresh: a handler's own navigation is given
     // the stub (ADR 0118).
-    let following = Following {
-        refresh: false,
-        ..http.following.clone()
-    };
+    let following = http.following_without_refresh();
     // The transport's refusal of a hop at its connection, which the chain
     // turns into a crawl request's skip: the call answers it as it is.
     let refused_at_connection = OnceLock::new();
@@ -114,7 +114,7 @@ pub(super) async fn navigate(
         let held = permit.take();
         let refused_at_connection = &refused_at_connection;
         async move {
-            let fetched = fetch(http.transport.as_ref(), &hop, &http.bounds, &clock).await;
+            let fetched = http.fetch_hop(&hop, &clock).await;
             drop(held);
             if let Err(failure) = &fetched
                 && failure.error().code() == EGRESS_REFUSED.name
@@ -129,15 +129,15 @@ pub(super) async fn navigate(
         (Stop::Skipped(_), Some(refused)) => refused.clone(),
         (other, _) => stopped(other),
     })?;
-    let extractor = page.document.extractor;
-    let (hand_over, forced) = (Arc::clone(&page.hand_over), page.choice.forced.is_some());
+    let extractor = page.document().extractor;
+    let (hand_over, forced) = (Arc::clone(page.hand_over()), page.choice().forced.is_some());
     // The page changes below, which would copy it while this call held it.
     drop(page);
     if let Err(refusal) = Gate::new(Arc::clone(&hand_over))
         .judge_document(&DocumentResponse {
             url: fetched.url.as_str(),
             status: fetched.status,
-            headers: &fetched.headers,
+            headers: fetched.headers.as_pairs(),
             body: &fetched.body,
         })
         .await
@@ -154,10 +154,10 @@ pub(super) async fn navigate(
     // leaves the page holding none, and a document only a guess could read
     // is never served. The document is read on the CPU pool.
     let opened = opened_on(&run, &fetched, (extractor, &hand_over.untouched)).await;
-    if opened.read.is_none() && opened.not_document.is_none() {
+    if opened.is_guess_only() {
         return Err(tiers.unserved(page_id, operation, false));
     }
-    if opened.not_document.is_none() {
+    if opened.is_document() {
         let reached = page_response(
             &fetched.url,
             fetched.status,
@@ -169,7 +169,7 @@ pub(super) async fn navigate(
         // `auto` the request moves to the browser, under a forced tier the
         // call fails with `blocked`.
         if let Some((_, error)) = tiers
-            .classified(&run.identity, reached, Arc::clone(&opened.document))
+            .classified(&run.identity, reached, Arc::clone(opened.document()))
             .await
             .filter(|(block, _)| block.checks_the_browser())
         {
@@ -181,7 +181,7 @@ pub(super) async fn navigate(
         }
     }
     let mut response = answered(tiers, page_id, &run.files, fetched).await?;
-    response.encoding = opened.read.map(|read| read.encoding.name().to_owned());
+    response.encoding = opened.encoding_name();
     tiers.navigated(page_id, opened, at);
     Ok(Navigated {
         response: Some(response),
@@ -217,10 +217,9 @@ fn blank(
     let empty = Fetched {
         url: url.clone(),
         status: 200,
-        headers: vec![(
-            "content-type".to_owned(),
-            "text/html; charset=utf-8".to_owned(),
-        )],
+        headers: [("content-type", "text/html; charset=utf-8")]
+            .into_iter()
+            .collect(),
         body: Bytes::new(),
         unaccepted: None,
         certificate_exception: None,

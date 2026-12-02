@@ -21,121 +21,98 @@
 //! does not judge. Each page keeps its request's own response, whose body
 //! `response.body` reads.
 //!
-//! Size: the crate's one composition value and the pages it serves, each
-//! method a step of one served page's life, from its fetch on the tier
-//! its Session takes to its close.
+//! Size: the crate's one composition value ([`FetchTiers`]) and its
+//! [`HandlerPages`]/[`RunOfCall`] seam implementations; HTTP transport
+//! construction (`http_tier`), provenance and hop helpers (`provenance`),
+//! document decoding/analysis (`decoding`), served-page/attempt tables
+//! (`served`), served-call dispatch (`calls`), browser interception
+//! (`reading`), and sitemap/syndication fetches (`sitemap`) live in their
+//! own submodules.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
-
-use crate::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock};
 
 use bytes::Bytes;
-use bytestring::ByteString;
 use encoding_rs::Encoding;
-use goodfetch_counted_work::{CountedWork, Row};
-use goodfetch_encoding::Kind;
+use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::deadline::Enclosing;
-use goodfetch_engine::dns::{HostMapping, ResolverSource};
-use goodfetch_engine::egress::Policy;
-use goodfetch_engine::happy_eyeballs::Delays;
 use goodfetch_engine::home::Home;
-use goodfetch_engine::known_certificates::ExceptionKind;
-use goodfetch_engine::retry_after::{self, RetryAfter};
-use goodfetch_engine::robots_txt::{Answer, MAX_SIZE};
 use goodfetch_engine::run_identity::RunIdentity;
-use goodfetch_engine::run_trace::RunTrace;
-use goodfetch_engine::runs::{ReportWarnings, RunKeys};
-use goodfetch_engine::settings::{Effective, Resolved, RunSettings, get_or_default};
-use goodfetch_engine::tls::{
-    CertificateExceptions, ClientCertificates, ExceptionUsed, PinBook, Trust,
-};
-use goodfetch_page::BrowserRun;
-
-use goodfetch_engine::response_cache::Caching;
+use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::{
-    Answered, CALLER, CallContext, CallError, EngineContext, GuardAnswer, ReadParams, RunOfCall,
-    named,
+    Answered, CallContext, CallError, GuardAnswer, ReadParams, RunOfCall, named,
 };
-use goodfetch_extractor::BuiltIn;
 use goodfetch_extractor::fields::Found;
-use goodfetch_page::HeaderPlaceholders;
+use goodfetch_page::BrowserRun;
 use goodfetch_page::blocks::Block;
-use goodfetch_page::document_request::{DocumentRequest, Unread};
 use goodfetch_page::page_value::{
-    BrowserPages, DiscoveredByClicking, HandlerPages, KeptFrom, KeptTree, Observer, OwnFetch,
-    PageValue, PooledSession, ProgramPages, Reader, ServedDocument, ServedFormatsAhead,
+    BrowserPages, BrowserSampleFacts, CosmeticSelectors, DiscoveredByClicking, HandlerPages,
+    Observer, OwnFetch, PageOpening, PageValue, PooledSession, ProgramPages, Reader,
+    ServedDocument,
 };
 use goodfetch_protocol::browser_cache::PinnedBy;
-use goodfetch_protocol::catalog::Setting;
 use goodfetch_protocol::connection::CLOSED;
-use goodfetch_protocol::foxhound::crawl::{
-    CRAWL_CONTENT_TYPES, CRAWL_HANDLE_STATUSES, CRAWL_START, CrawlRequest,
-};
+use goodfetch_protocol::foxhound::crawl::{CRAWL_CONTENT_TYPES, CRAWL_START, CrawlRequest};
 use goodfetch_protocol::foxhound::fetch::{
-    FETCH_BACKEND, FETCH_ENCODING, FETCH_HEDGE_ENABLED, FETCH_LIGHT_BROWSER, FETCH_REDIRECT_MAX,
-    FETCH_TIER, FETCH_TIER_RACE, FetchTier, REDIRECT_MAX_LIMIT,
+    FETCH_BACKEND, FETCH_ENCODING, FETCH_HEDGE_ENABLED, FETCH_LIGHT_BROWSER, FETCH_TIER,
+    FETCH_TIER_RACE, FetchTier,
 };
 use goodfetch_protocol::foxhound::frontier::{CRAWL_REQUEST_LINKS, HttpBody};
-use goodfetch_protocol::foxhound::outcomes::SkipReason;
-use goodfetch_protocol::foxhound::provenance::{
-    CertificateExceptionKind, CertificateExceptionMark,
-};
-use goodfetch_protocol::foxhound::provenance::{
-    EncodingProvenance, EncodingSource, ForcedBy, TierChosen, TierProvenance,
-};
-use goodfetch_protocol::foxhound::report::BROWSER_VERSION_UNREAD;
-use goodfetch_protocol::foxhound::settings::FETCH_BLOCK_CLASSIFICATION;
+use goodfetch_protocol::foxhound::provenance::{CertificateExceptionMark, EncodingProvenance};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
-use goodfetch_protocol::page::proxy::{PROXY_COUNTRY, PROXY_KIND, PROXY_PROVIDER, PROXY_SERVER};
 use goodfetch_protocol::page::read::PageField;
 use goodfetch_protocol::page::{
-    BLOCKED, BlockedDetails, BodyHandle, FormatsRequest, Navigated, PageFormats, PageId,
-    PageResponse, SessionId,
+    FormatsRequest, Navigated, PageFormats, PageId, PageResponse, SessionId,
 };
-use goodfetch_protocol::run::{RunId, RunWarning};
+use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::page_check::PageCheck;
 use goodfetch_protocol::settings::{
     CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SETTING_INVALID, SettingInvalidDetails,
     SettingsLayer,
 };
-use goodfetch_protocol::tls::{TLS_ACCEPT_INVALID_CERTS, TLS_CLIENT_CERTIFICATES};
 use url::Url;
 
-use crate::backend::{self, FetchBackendTransport};
+use crate::backend;
 use crate::cached;
 use crate::canonical::canonical;
-use crate::chain::{
-    Followed, Following, HopRead, Reading, Redirected, Skip, Stop, Unfollowed, follow_reading,
-};
-use crate::charset::{Read, Text};
-use crate::choice::{
-    ENCODING_CALL, LabelSettings, SetTier, TierChoice, Unserved, undeclared, unsendable, unserved,
-};
-use crate::content_types::{Accepts, ContentTypes, is_document, typed};
-use crate::cookies::{Jars, WithJar};
+use crate::chain::{Followed, Stop, Unfollowed, follow_reading};
+use crate::choice::{LabelSettings, RunTier, TierChoice, Unserved, unsendable, unserved};
+use crate::content_types::{Accepts, ContentTypes};
 use crate::discovered_api::Plan;
-use crate::document::{self, Matched, SelectorInvalid, matched};
-use crate::driver::{
-    FetchBounds, FetchFailure, Fetched, Hop, OwnDocument, Transport, fetch_accepting, fetch_start,
-};
+use crate::document::{self, matched};
+use crate::driver::{FetchOptions, OwnDocument, Transport, fetch_with};
 use crate::expected_page::{self, Verdict};
-use crate::gate::{Admitted, ChainGate, Gate, HandOver, Lease, RobotsTxtFetch};
-use crate::light_browser::LightBrowser;
-use crate::proxied::SessionProxies;
-use crate::redundant::{OfRun, Redundant, Requester};
-use crate::transports::{AddressCheck, BrowserFetch, LocalSource, Reqwest, TransportConfig};
-use crate::untouched::{self, Passed, UntouchedReaders};
-use crate::use_signals::UseSignals;
+use crate::gate::{Admitted, ChainGate, EndedLease, Gate, HandOver, Lease};
+use crate::redundant::{OfRun, Requester};
+use crate::transports::LocalSource;
 
 pub(crate) mod calls;
+mod decoding;
+mod http_tier;
+mod provenance;
 mod reading;
+mod served;
 mod sitemap;
-pub use sitemap::{SourceHeaders, SyndicationFetched, WebSubSubscribeError};
 #[cfg(test)]
 mod tests;
+
+pub use decoding::{FieldsFound, Judged, Lesson, PAGE_CHECK_CALL, PageFacts, Signed};
+pub use http_tier::{BuiltError, HttpTier};
+pub use provenance::{Chosen, Race, RaceEnd, record_race, record_tier, tier_provenance};
+pub use served::{AttemptPages, HandOverScope, LinksUnread, ServedLinks, TableCounts};
+pub use sitemap::{SourceHeaders, SyndicationFetched, WebSubSubscribeError};
+
+use decoding::{Classified, Decoding, Opened, OpenedReading, ReadAhead};
+use http_tier::proxied;
+use provenance::{
+    SecretHop, blocked, chosen_extractor, classifies_blocks, forced, mark, prepare_serve_hop,
+    refuse_redirect_max, unaccepted_content_type,
+};
+use served::{
+    BorrowedAttemptKey, OwnOpening, Served, ServedPage, light_session_id, page_reuse_enabled,
+    release_options,
+};
 
 /// Foxhound's fetch tiers: the pages they serve, which Collie's page
 /// crate reads through it as its [`HandlerPages`] seam, and
@@ -144,744 +121,6 @@ mod tests;
 #[derive(Clone, Default)]
 pub struct FetchTiers {
     served: Arc<Served>,
-}
-
-#[derive(Default)]
-struct Served {
-    pages: Mutex<Pages>,
-    /// What each Run's attempts handed over while their handlers run, in
-    /// the order they did, each under its number.
-    handed: Mutex<HandedOvers>,
-    /// How the browser tier opens Collie's pages, which the page crate
-    /// hands over once the engine is composed.
-    browser: OnceLock<Arc<dyn BrowserPages>>,
-    /// The light-browser tier's Lightpanda build, prepared at its first
-    /// run (ADR 0020).
-    light: LightBrowser,
-    /// What every Run's HTTP tier sends its hops with in place of reqwest:
-    /// the fetch tiers' test seam (ADR 0129's primitive), which a
-    /// benchmark fills with pages served from memory (ADR 0134); `None` in
-    /// every Product.
-    transport: Option<Arc<dyn Transport>>,
-}
-
-#[derive(Default)]
-struct HandedOvers {
-    /// The number of the last hand-over.
-    last: u64,
-    by_run: BTreeMap<RunId, Vec<(u64, Arc<HandOver>)>>,
-}
-
-/// A Run's pages handed over by one attempt, taken back when dropped.
-#[must_use = "the pages are taken back when this is dropped"]
-pub struct HandedOver {
-    served: Arc<Served>,
-    run: RunId,
-    number: u64,
-}
-
-impl Drop for HandedOver {
-    fn drop(&mut self) {
-        let Some(mut handed) = self.served.handed.lock_on_drop() else {
-            return;
-        };
-        if let Some(attempts) = handed.by_run.get_mut(&self.run) {
-            attempts.retain(|(number, _)| *number != self.number);
-            if attempts.is_empty() {
-                handed.by_run.remove(&self.run);
-            }
-        }
-    }
-}
-
-tokio::task_local! {
-    /// The hand-over of the attempt whose own browser page
-    /// [`FetchTiers::browser`] opens on this task: the page takes its
-    /// value as it opens, in its Session, while the Run's other attempts
-    /// hand its pages over at once.
-    static OPENING: Arc<HandOver>;
-}
-
-#[derive(Default)]
-struct Pages {
-    /// The number of the next page served.
-    next: u64,
-    /// Each open page's state, shared with the calls that read it: a
-    /// change after a call took it copies it, never a call (E1-5).
-    open: BTreeMap<PageId, Arc<ServedPage>>,
-    /// The `Link` header fields of each open page that had any, where
-    /// its `rel=canonical` may be.
-    links: BTreeMap<PageId, Vec<(String, String)>>,
-    /// The AI-use signals each open page's response carried.
-    use_signals: BTreeMap<PageId, UseSignals>,
-    /// The encoding each open page's document was decoded in.
-    encodings: BTreeMap<PageId, &'static Encoding>,
-    /// What the browser tier's document reader learned of each browser
-    /// page a handler holds (ADR 0119).
-    browser: BTreeMap<PageId, reading::BrowserRead>,
-    /// The plan each `discovered_api` page replays its calls by, and the
-    /// waits armed on it (ADR 0020).
-    replays: BTreeMap<PageId, Replaying>,
-}
-
-/// The calls a `discovered_api` page replays, and the waits armed for
-/// them.
-struct Replaying {
-    plan: Plan,
-    waiters: Vec<Waiter>,
-}
-
-/// A `page.wait_for_response` armed on a `discovered_api` page: answered
-/// with the first replayed call its pattern matches, or told none came.
-struct Waiter {
-    pattern: goodfetch_page::url_pattern::UrlPattern,
-    answer: tokio::sync::oneshot::Sender<Replayed>,
-}
-
-/// What a wait is told of the calls replayed for it.
-#[derive(Clone)]
-enum Replayed {
-    /// The call its pattern matched.
-    Answered(Box<goodfetch_protocol::page::events::PageExchange>),
-    /// That call's answer passed a limit: `response_limit_exceeded`.
-    PastALimit(goodfetch_engine::response_limits::LimitExceeded),
-    /// That call was refused by the Run's egress policy: `egress_refused`.
-    Refused(CallError),
-    /// None came, so it escalates.
-    NoneCame,
-}
-
-/// Why a page's links could not be read.
-#[derive(Debug)]
-pub enum LinksUnread {
-    /// The locator's selector is no CSS selector.
-    Selector(SelectorInvalid),
-    /// The browser page's read failed with this Error code.
-    Page(CallError),
-}
-
-/// The elements a locator matched in a served page's document, with what
-/// their links resolve against.
-#[derive(Clone, Debug)]
-pub struct ServedLinks {
-    /// The URL the document was reached at.
-    pub url: String,
-    /// The document's base URL.
-    pub base_url: String,
-    /// The encoding it was decoded in.
-    pub encoding: &'static Encoding,
-    /// Each element matched, in document order.
-    pub elements: Vec<Matched>,
-}
-
-/// A page served from a document: the document, the tier that fetched it
-/// and how that tier was chosen, the call that escalated it, if one did,
-/// and the bodies of the responses its `page.request`s got.
-#[derive(Clone)]
-struct ServedPage {
-    document: Arc<ServedDocument>,
-    /// The status its document was answered with.
-    status: u16,
-    http: HttpTier,
-    choice: TierChoice,
-    /// The first call its tier could not serve, under `auto`.
-    escalated: Option<&'static str>,
-    /// Its `page.request`s and navigations so far.
-    requests: u64,
-    bodies: BTreeMap<String, BodyHandle>,
-    /// The URLs of its history's entries, oldest first, and the entry it
-    /// is at.
-    history: Vec<String>,
-    at: usize,
-    /// The type of its response when that is no HTML document (ADR
-    /// 0119): the page then holds none.
-    not_document: Option<String>,
-    /// The encoding its document was read in and where that came from;
-    /// none for a page holding no document.
-    read: Option<Read>,
-    /// What the readers of its untouched page read of its crawl request's
-    /// own document, while the page holds it; nothing once a navigation
-    /// replaced it.
-    untouched: Arc<untouched::Read>,
-    /// The Block cause its document's hand-off to the CPU pool classified
-    /// (issue 2189); not classified once a navigation replaced the
-    /// document.
-    classified: Classified,
-    /// The response of its crawl request's own document and its body,
-    /// stored in the Run's folder only once `response.body` asks for it.
-    own: Option<(PageResponse, Bytes)>,
-    /// The invalid-certificate exception its document's host was reached
-    /// through (ADR 0042).
-    certificate_exception: Option<CertificateExceptionMark>,
-    /// The Response recording or Response cache that answered in place of
-    /// the network (ADRs 0046 and 0105, issue 802).
-    origin: Option<goodfetch_protocol::foxhound::provenance::ResponseOrigin>,
-    /// Whether an HTTP or HTTPS forward proxy forwarded its crawl request's
-    /// own document itself (ADR 0053).
-    forwarded: bool,
-    /// What the attempt it belongs to handed over: the navigation gate and
-    /// the lease its navigations and `page.request`s go through.
-    hand_over: Arc<HandOver>,
-    /// Each redirect hop its crawl request's chain followed to its
-    /// document, in order, which the Frontier learns from (ADR 0120).
-    redirects: Arc<[Redirected]>,
-    /// Deferred Response cache entries held until Block classification and
-    /// Page check pass (ADRs 0006 and 0046, issue 795).
-    pending_cache: cached::DeferredStores,
-}
-
-impl ServedPage {
-    /// The encoding its document was read in and where it came from, as
-    /// Provenance records them (ADR 0119); `None` for a page holding no
-    /// document, and on `light_browser`, where Lightpanda decoded the
-    /// document itself, in an encoding the engine does not learn.
-    fn encoding(&self) -> Option<EncodingProvenance> {
-        self.read
-            .filter(|_| self.choice.tier != FetchTier::LightBrowser)
-            .map(|read| EncodingProvenance {
-                encoding: read.encoding.name().to_owned(),
-                source: Some(read.source.provenance()),
-            })
-    }
-}
-
-/// What a served page holds of its crawl request's own document, read as
-/// one value ([`FetchTiers::facts`] while it is open, and
-/// [`FetchTiers::close`] as it closes): a run classifies its page and
-/// records its tier from it, so no read can come after the page closed
-/// and silently find nothing.
-#[derive(Clone, Debug)]
-pub struct PageFacts {
-    /// The response of its crawl request's own document, whose body
-    /// `response.body` reads under its `request_id`.
-    pub response: Option<PageResponse>,
-    /// The type of its response when that is no HTML document, the page
-    /// then holding none (ADR 0119).
-    pub not_document: Option<String>,
-    /// The encoding its document was read in and where it came from, as
-    /// Provenance records them (ADR 0119).
-    pub encoding: Option<EncodingProvenance>,
-    /// The invalid-certificate exception its document's host was reached
-    /// through, as Provenance marks it (ADR 0042, pitfall H03); `None`
-    /// when its certificate verified.
-    pub certificate_exception: Option<CertificateExceptionMark>,
-    /// The Response recording or Response cache that answered in place of
-    /// the network, as Provenance marks it (ADRs 0046 and 0105, issue 802).
-    pub origin: Option<goodfetch_protocol::foxhound::provenance::ResponseOrigin>,
-    /// Whether an HTTP or HTTPS forward proxy forwarded its crawl request's
-    /// own document itself (ADR 0053).
-    pub forwarded: bool,
-    /// The AI-use signals its response carried.
-    pub use_signals: UseSignals,
-    /// The call that escalated it to the browser, the first its tier could
-    /// not serve exactly under `auto`, as of the read: a document only a
-    /// guess could read is escalated as it is served (ADR 0119), and a
-    /// handler's call while it runs.
-    pub escalated: Option<&'static str>,
-    /// The Page signature computed during the single untouched Page analysis,
-    /// when requested by `frontier.learning` or a Continuous crawl (ADR 0138,
-    /// ADR 0139, ADR 0140).
-    pub signature: Option<[u8; 32]>,
-    /// RSS and Atom feed URLs discovered via `<link rel="alternate">` during
-    /// the untouched Page analysis (`crawl.syndication.discover`, ADR 0139).
-    pub discovered_feeds: Vec<Url>,
-}
-
-/// A document a fetch answered, read as a served page holds it: its text,
-/// its encoding, its `Link` header fields, its AI-use signals and what the
-/// readers of its untouched page read of it.
-struct Opened {
-    document: Arc<ServedDocument>,
-    /// The response's type when it is no HTML or XHTML document, its page
-    /// then holding none (ADR 0119).
-    not_document: Option<String>,
-    encoding: &'static Encoding,
-    /// The encoding ADR 0119's order found, and where; `None` when only a
-    /// guess could read the document, its text then read as UTF-8 and
-    /// never served.
-    read: Option<Read>,
-    links: Vec<(String, String)>,
-    use_signals: UseSignals,
-    /// What the readers of the untouched page read of a crawl request's
-    /// own document; nothing of a handler's own navigation's.
-    untouched: Arc<untouched::Read>,
-    /// The Block cause its hand-off to the CPU pool classified.
-    classified: Classified,
-}
-
-/// What a served document's hand-off to the CPU pool read of its Block
-/// cause (issue 2189).
-#[derive(Clone, Debug)]
-enum Classified {
-    /// The hand-off did not classify it: Block classification reads it in a
-    /// hand-off of its own when asked.
-    NotRead,
-    /// The hand-off classified it: its Block cause, none for a document no
-    /// rule classifies.
-    Read(Option<Block>),
-}
-
-/// What a crawl request's own document's one hand-off to the CPU pool
-/// reads beside its untouched readers (issue 2189): its formats, ahead of
-/// the code-free crawl's `page.formats`, and its Block cause. Neither
-/// takes a hand-off of its own when the document has one.
-#[derive(Clone, Default)]
-struct ReadAhead {
-    /// The reader of the formats a code-free crawl reads of each page.
-    formats: Option<Arc<dyn ServedFormatsAhead>>,
-    /// The Block classification of the engine's pages, under
-    /// `fetch.block_classification`.
-    blocks: Option<Arc<dyn BrowserPages>>,
-}
-
-/// A document a fetch answered, decoded, and read by the readers of its
-/// untouched page in one streaming pass when they can, on the page's own
-/// task (issue 2189): what its hand-off to the CPU pool, when it takes
-/// one, reads on.
-struct Decoding {
-    /// The response's type when it is no HTML or XHTML document.
-    not_document: Option<String>,
-    encoding: &'static Encoding,
-    read: Option<Read>,
-    /// Its text: empty for a response holding no document; a UTF-8 body
-    /// read in place, the bytes the fetch kept (issue 2187).
-    html: ByteString,
-    /// What the readers of its untouched page read of it in one streaming
-    /// pass; none when they read its tree.
-    streamed: Option<untouched::StreamRead>,
-}
-
-/// A document a fetch answered, decoded and parsed once, before the
-/// readers of its untouched page read its tree (ADR 0138).
-struct Decoded {
-    /// The response's type when it is no HTML or XHTML document.
-    not_document: Option<String>,
-    encoding: &'static Encoding,
-    read: Option<Read>,
-    /// Its text: empty for a response holding no document; a UTF-8 body
-    /// read in place, the bytes the fetch kept (issue 2187).
-    html: ByteString,
-    /// What the readers of its untouched page read it on.
-    untouched: Untouched,
-}
-
-/// What the readers of a document's untouched page read it on.
-enum Untouched {
-    /// The tree of its text, the one parse of the document.
-    Tree(goodfetch_counted_work::ParsedHtml),
-    /// What they read of it in one streaming pass, with no tree.
-    Streamed(untouched::StreamRead),
-}
-
-impl Decoding {
-    /// The document `fetched` answered for `run`, decoded in the encoding
-    /// ADR 0119's order finds, `forced` being `fetch.encoding`'s: a
-    /// response with no `Content-Type` is typed as Chromium's MIME sniffer
-    /// types it, and one of a type that is no HTML or XHTML holds no
-    /// document. `readers` read it in one streaming pass when they can:
-    /// `passed`, the pass the fetch read its text in as it arrived, when
-    /// that text is the one read here and `readers` read it (issue 2188),
-    /// else a pass over the whole text.
-    fn of(
-        run: &RunIdentity,
-        fetched: &crate::driver::Fetched,
-        (forced, readers, passed): (Option<&'static Encoding>, &UntouchedReaders, Option<Passed>),
-    ) -> Self {
-        let url = fetched.url.as_str();
-        let header = fetched
-            .headers
-            .iter()
-            .find(|(name, _)| name == "content-type")
-            .map(|(_, value)| value.as_str());
-        let (essence, charset) = typed(header, &fetched.body, fetched.url.path());
-        let not_document = (!is_document(&essence)).then_some(essence.clone());
-        // The fetch read the text of a document its `Content-Type` typed as
-        // its bytes arrived, under the same `fetch.encoding` unless a
-        // coalesced fetch read it for another request.
-        let text = not_document.is_none().then(|| match &fetched.text {
-            Some(streamed) if streamed.read_under(forced) => streamed.text(&fetched.body),
-            _ => (
-                Text::of(
-                    &fetched.body,
-                    Kind::of(&essence),
-                    charset.as_deref(),
-                    forced,
-                ),
-                false,
-            ),
-        });
-        // The pass read the text as it was handed out: it reads this text
-        // only when this is the text handed out.
-        let passed = passed
-            .filter(|_| text.as_ref().is_some_and(|(_, as_handed)| *as_handed))
-            .and_then(|passed| passed.by(readers));
-        let (html, read) = text.map_or_else(Default::default, |(text, _)| (text.html, text.read));
-        let encoding = read.map_or(encoding_rs::UTF_8, |read| {
-            tracing::debug!(run_id = %run.id(), url, encoding = read.encoding.name(), source = read.source.as_str(), "a document's encoding was found");
-            read.encoding
-        });
-        let streamed = passed.map_or_else(|| readers.stream(&html), Passed::read);
-        Self {
-            not_document,
-            encoding,
-            read,
-            html,
-            streamed,
-        }
-    }
-
-    /// Whether reading it further needs the CPU pool, its one hand-off
-    /// (issue 2189): its readers need its tree, or `ahead` reads its
-    /// formats, which a document only a guess could read never has.
-    fn on_pool(&self, ahead: &ReadAhead) -> bool {
-        self.streamed.is_none()
-            || (ahead.formats.is_some() && self.not_document.is_none() && self.read.is_some())
-    }
-
-    /// It, parsed once when its streaming pass did not read it.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "ADR 0138: a fetched document's one parse, for its untouched readers, when their streaming pass cannot vouch for it"
-    )]
-    fn parsed(self, run: &RunIdentity) -> Decoded {
-        let Self {
-            not_document,
-            encoding,
-            read,
-            html,
-            streamed,
-        } = self;
-        let untouched = match streamed {
-            Some(streamed) => Untouched::Streamed(streamed),
-            None => Untouched::Tree(
-                run.metrics()
-                    .counted_work()
-                    .parse_html(Row::PageParses, &html),
-            ),
-        };
-        Decoded {
-            not_document,
-            encoding,
-            read,
-            html,
-            untouched,
-        }
-    }
-}
-
-impl Decoded {
-    /// The refresh directive the markup of the HTML hop `fetched` holds,
-    /// read on its tree with `readers`: a body whose type sniffs as no
-    /// document is read whole for it, as the chain reads every HTML hop.
-    fn refresh(
-        &self,
-        fetched: &crate::driver::Fetched,
-        readers: &UntouchedReaders,
-        work: &CountedWork,
-    ) -> Option<crate::refresh::Refresh> {
-        if self.not_document.is_some() {
-            return crate::refresh::in_markup(&fetched.url, &fetched.body, work);
-        }
-        match &self.untouched {
-            Untouched::Tree(tree) => readers.refresh(&fetched.url, tree),
-            Untouched::Streamed(streamed) => streamed.refresh(&fetched.url),
-        }
-    }
-
-    /// The served page's read of this document, which `fetched` answered
-    /// for `run`, its formats read with `extractor`, its Label's
-    /// `content.extractor`: its `<base>` and AI-use signals, then, for a
-    /// crawl request's `own` document, what `ahead` reads of it on the
-    /// CPU pool, its formats on a copy of its tree, and what `readers`
-    /// read of it, its Page signature last, which consumes the tree.
-    fn opened(
-        self,
-        run: &Arc<BrowserRun>,
-        fetched: &crate::driver::Fetched,
-        (extractor, readers, own): (Option<BuiltIn>, &UntouchedReaders, bool),
-        ahead: Option<&ReadAhead>,
-    ) -> Opened {
-        let Self {
-            not_document,
-            encoding,
-            read,
-            html,
-            untouched,
-        } = self;
-        let url = fetched.url.to_string();
-        let base_href = match &untouched {
-            Untouched::Tree(tree) => readers.base_href(tree),
-            Untouched::Streamed(streamed) => streamed.base_href(),
-        };
-        let base_url = goodfetch_frontier::document_base(&url, base_href.as_deref())
-            .map_or_else(|| url.clone(), |base| base.to_string());
-        let signals = UseSignals::of(&fetched.headers);
-        let work = run.identity.metrics().counted_work();
-        // What the hand-off reads ahead, of a crawl request's own document.
-        let ahead = ahead.filter(|_| own && not_document.is_none());
-        let formats_of = |tree: Option<&goodfetch_counted_work::ParsedHtml>| {
-            let reader = ahead?.formats.as_ref().filter(|_| read.is_some())?;
-            Some(reader.read((&html, &url, &base_url), tree, work))
-        };
-        let (use_signals, untouched, kept, formats) = match untouched {
-            Untouched::Tree(tree) => {
-                let use_signals = readers.use_signals(signals, (&html, &tree), &fetched.url);
-                // The formats read a copy of the tree, before the Page
-                // signature takes it as served.
-                let formats = formats_of(Some(&tree));
-                let (untouched, kept) = if own {
-                    let signed = |tree| {
-                        goodfetch_extractor::page_signature_of(
-                            tree,
-                            &goodfetch_extractor::Document {
-                                html: &html,
-                                url: &url,
-                                base_url: &base_url,
-                                serialization: goodfetch_extractor::Serialization::Served,
-                            },
-                            chosen_extractor(&run.identity, extractor).extractor(),
-                            work,
-                        )
-                    };
-                    readers.read(tree, (&url, &base_url), (signed, work))
-                } else {
-                    (untouched::Read::default(), Some(tree))
-                };
-                (use_signals, untouched, kept.map(KeptFrom::Tree), formats)
-            }
-            Untouched::Streamed(streamed) => (
-                UntouchedReaders::streamed_use_signals(signals, &fetched.url),
-                if own {
-                    readers.read_streamed(streamed, &url, &base_url)
-                } else {
-                    untouched::Read::default()
-                },
-                None,
-                formats_of(None),
-            ),
-        };
-        let classified =
-            ahead
-                .and_then(|ahead| ahead.blocks.as_ref())
-                .map_or(Classified::NotRead, |pages| {
-                    work.count(Row::PageBlockClassifications);
-                    let response = calls::page_response(
-                        &fetched.url,
-                        fetched.status,
-                        fetched.headers.clone(),
-                        String::new(),
-                    );
-                    Classified::Read(pages.classify(&response, &html))
-                });
-        // A handler's reads keep the page's untouched tree, or its HTML,
-        // which the first read that needs a tree parses (ADR 0138).
-        let tree = (readers.keeps() && not_document.is_none()).then(|| {
-            KeptTree::keep(
-                &run.identity,
-                kept.unwrap_or_else(|| KeptFrom::Html(html.clone())),
-            )
-        });
-        let links = fetched
-            .headers
-            .iter()
-            .filter(|(name, _)| name == "link")
-            .cloned()
-            .collect();
-        Opened {
-            document: Arc::new(ServedDocument {
-                run: Arc::clone(run),
-                url,
-                base_url,
-                html,
-                extractor,
-                tree,
-                formats,
-            }),
-            not_document,
-            encoding,
-            read,
-            links,
-            use_signals,
-            untouched: Arc::new(untouched),
-            classified,
-        }
-    }
-}
-
-impl Opened {
-    /// The document `fetched` answered a handler's own navigation of
-    /// `run`, as [`Decoding::of`] reads it with the pass it holds, and
-    /// [`Decoded::opened`] with `extractor` and `readers`, on the CPU pool.
-    fn navigated(
-        run: &Arc<BrowserRun>,
-        mut fetched: crate::driver::Fetched,
-        extractor: Option<BuiltIn>,
-        readers: &UntouchedReaders,
-    ) -> Self {
-        let passed = fetched.pass.take();
-        let identity = &run.identity;
-        Decoding::of(identity, &fetched, (None, readers, passed))
-            .parsed(identity)
-            .opened(run, &fetched, (extractor, readers, false), None)
-    }
-}
-
-/// How a crawl request's chain reads each HTML hop's document: decoded and
-/// streamed on the page's own task, then its refresh directive on its one
-/// tree, and the document the chain ends on whole, on the same tree, with
-/// what `ahead` reads of it, in one hand-off to the CPU pool when it needs
-/// one (ADR 0138; issue 2189).
-struct OpenedReading {
-    run: Arc<BrowserRun>,
-    forced: Option<&'static Encoding>,
-    extractor: Option<BuiltIn>,
-    readers: Arc<UntouchedReaders>,
-    ahead: ReadAhead,
-}
-
-impl OpenedReading {
-    /// Whether reading `decoding`, the document `fetched` answered, needs
-    /// the CPU pool: its readers need its tree, `ahead` reads its formats,
-    /// or its body, typed as no document, is parsed for a refresh
-    /// directive.
-    fn pooled(&self, decoding: &Decoding) -> bool {
-        decoding.not_document.is_some() || decoding.on_pool(&self.ahead)
-    }
-}
-
-impl Reading for OpenedReading {
-    type Read = Opened;
-    type Decoded = (crate::driver::Fetched, Decoding);
-
-    fn decode(&self, mut fetched: crate::driver::Fetched) -> Self::Decoded {
-        let passed = fetched.pass.take();
-        let decoding = Decoding::of(
-            &self.run.identity,
-            &fetched,
-            (self.forced, &self.readers, passed),
-        );
-        (fetched, decoding)
-    }
-
-    fn on_pool(&self, (_, decoding): &Self::Decoded) -> bool {
-        self.pooled(decoding)
-    }
-
-    fn read(
-        &self,
-        (fetched, decoding): Self::Decoded,
-        follows: &dyn Fn(&crate::refresh::Refresh) -> bool,
-    ) -> HopRead<Opened> {
-        // `ahead` reads only in a hand-off the document takes anyway.
-        let ahead = self.pooled(&decoding).then_some(&self.ahead);
-        let decoded = decoding.parsed(&self.run.identity);
-        let work = self.work();
-        if let Some(refresh) = decoded
-            .refresh(&fetched, &self.readers, work)
-            .filter(|refresh| follows(refresh))
-        {
-            return HopRead::Refresh(refresh);
-        }
-        HopRead::Document(decoded.opened(
-            &self.run,
-            &fetched,
-            (self.extractor, &self.readers, true),
-            ahead,
-        ))
-    }
-
-    fn work(&self) -> &CountedWork {
-        self.run.identity.metrics().counted_work()
-    }
-}
-
-impl Pages {
-    /// Keeps what the served page `page_id` reads of its document
-    /// `opened` beside it: its encoding, links and AI-use signals.
-    fn opened(&mut self, page_id: &PageId, opened: Opened) {
-        self.encodings.insert(page_id.clone(), opened.encoding);
-        if opened.links.is_empty() {
-            self.links.remove(page_id);
-        } else {
-            self.links.insert(page_id.clone(), opened.links);
-        }
-        if opened.use_signals == UseSignals::default() {
-            self.use_signals.remove(page_id);
-        } else {
-            self.use_signals.insert(page_id.clone(), opened.use_signals);
-        }
-    }
-}
-
-/// Where a navigation's document goes in its served page's history.
-#[derive(Clone, Copy, Debug)]
-enum History {
-    /// A new entry after the one the page was at: `goto`.
-    Pushed,
-    /// This entry: `reload`, `goBack` and `goForward`.
-    At(usize),
-}
-
-/// How a served page fared against its Label's Page check.
-#[derive(Debug)]
-pub enum Judged {
-    /// It is the expected page: its handler is given it.
-    Passed,
-    /// Under `auto`, it failed its expected page, or its markup cannot
-    /// judge it: its request runs in the browser instead.
-    Escalated,
-    /// It fails with this error, its handler never given it.
-    Failed(CallError),
-}
-
-/// What Provenance names as the cause of an escalation by the Page check,
-/// in place of a call: the setting.
-pub const PAGE_CHECK_CALL: &str = "session.page_check";
-
-/// What each of a code-free crawl's fields found in a page, in the order of
-/// their names, with the document's base URL (ADRs 0123 and 0147).
-#[derive(Clone, Debug)]
-pub struct FieldsFound {
-    /// The document's base URL.
-    pub base_url: String,
-    /// What each field found.
-    pub found: Vec<Found>,
-}
-
-/// What the Frontier learns from a served page (ADRs 0005 and 0120): the
-/// redirect hops its crawl request's chain followed, and its document.
-#[derive(Clone, Debug)]
-pub struct Lesson {
-    /// Each redirect hop its chain followed to its document, in order.
-    pub redirects: Arc<[Redirected]>,
-    /// Its document's URL, page signature and `rel=canonical`; `None` for
-    /// a page holding no document, which teaches nothing more.
-    pub signed: Option<Signed>,
-}
-
-/// What the Frontier learns from a served page's document.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Signed {
-    /// The URL it was fetched at.
-    pub url: String,
-    /// Its page signature.
-    pub signature: [u8; 32],
-    /// The URL its `rel=canonical` names, resolved, when it names one.
-    pub canonical: Option<Url>,
-}
-
-/// The `proxy.*` keys that send a Run's Sessions through a proxy.
-const PROXY_KEYS: [&Setting; 3] = [&PROXY_SERVER, &PROXY_PROVIDER, &PROXY_KIND];
-
-/// The first `proxy.*` key `settings` send the Run's Sessions through a
-/// proxy with, and how it is set.
-fn proxied(settings: &Resolved) -> Option<(&'static str, &Effective)> {
-    PROXY_KEYS.iter().find_map(|setting| {
-        settings
-            .effective(setting)
-            .filter(|effective| !effective.value.is_null())
-            .map(|effective| (setting.name, effective))
-    })
 }
 
 /// Refuses a Run that allows the light-browser tier beside a proxy: the
@@ -959,12 +198,6 @@ fn light_unavailable(settings: &Resolved, layer: SettingsLayer, label: Option<&s
     )
 }
 
-/// Locks `mutex`, panicking and ending its owner if an earlier panic
-/// interrupted its state (ADR 0148).
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock()
-}
-
 impl FetchTiers {
     /// No tier serving any page yet.
     pub fn new() -> Self {
@@ -980,31 +213,28 @@ impl FetchTiers {
     /// it no hop goes through the Run's proxy.
     pub fn serving(transport: Arc<dyn Transport>) -> Self {
         Self {
-            served: Arc::new(Served {
-                transport: Some(transport),
-                ..Served::default()
-            }),
+            served: Arc::new(Served::with_transport(transport)),
         }
     }
 
-    /// Hands the pages that open in `hand_over`'s Run over to its attempt
-    /// until the answer drops: each takes the attempt's navigation gate and
-    /// lease check (the `gate` module).
-    pub fn hand_over(&self, hand_over: Arc<HandOver>) -> HandedOver {
-        let run = hand_over.run().identity.id().clone();
-        let mut handed = lock(&self.served.handed);
-        handed.last += 1;
-        let number = handed.last;
-        handed
-            .by_run
-            .entry(run.clone())
-            .or_default()
-            .push((number, hand_over));
-        HandedOver {
-            served: Arc::clone(&self.served),
-            run,
-            number,
-        }
+    /// Registers one crawl attempt under `(RunId, crawl_request_id, lease_epoch)`
+    /// and returns the [`AttemptPages`] guard that owns every page opened for it
+    /// until dropped.
+    pub fn attempt_pages(&self, hand_over: Arc<HandOver>) -> AttemptPages {
+        self.served.register_attempt(hand_over)
+    }
+
+    /// Live entry counts across [`FetchTiers`]'s per-attempt and per-page
+    /// tables.
+    #[must_use]
+    pub fn table_counts(&self) -> TableCounts {
+        self.served.table_counts()
+    }
+
+    /// Sweeps any remaining table entries owned by `run_id` when its crawl Run
+    /// finishes or stops abruptly.
+    pub fn sweep_run(&self, run_id: &RunId) {
+        self.served.sweep_run(run_id);
     }
 
     /// Refuses a Run whose `fetch.tier`, its own or one of its Labels' in
@@ -1026,7 +256,12 @@ impl FetchTiers {
     /// and a `fetch.redirect.max` outside 1 to 19 (ADR 0118);
     /// `setting_not_applicable` for hedges or `fetch.tier_race` switched on
     /// while a domain admits one request at a time (ADR 0086).
-    pub fn check(settings: &Resolved, labels: &LabelSettings) -> Result<(), CallError> {
+    pub fn check(
+        settings: &Resolved,
+        labels: &LabelSettings,
+        context: &CallContext,
+    ) -> Result<(), CallError> {
+        goodfetch_page::run_signing_plan(settings, context)?;
         goodfetch_frontier::refuse_second_copies(settings, &FETCH_HEDGE_ENABLED)?;
         goodfetch_frontier::refuse_second_copies(settings, &FETCH_TIER_RACE)?;
         refuse_redirect_max(settings)?;
@@ -1079,35 +314,31 @@ impl FetchTiers {
             .map(|(label, tier)| (tier, SettingsLayer::Run, Some(label)));
         let light = Self::light_allowed(settings);
         for (tier, layer, label) in run.into_iter().chain(by_label) {
-            if matches!(
-                tier,
-                FetchTier::Http | FetchTier::BrowserFetch | FetchTier::Browser
-            ) || (tier == FetchTier::LightBrowser && light)
-            {
-                continue;
-            }
-            if tier == FetchTier::LightBrowser {
+            if tier == FetchTier::LightBrowser && !light {
                 return Err(light_unavailable(settings, layer, label));
             }
-            let name = tier.as_str();
-            let set = label.map_or_else(
-                || layer.as_str().to_owned(),
-                |label| format!("the Label `{label}`"),
-            );
-            return Err(CallError::new(
-                &CAPABILITY_UNAVAILABLE,
-                format!(
-                    "This engine fetches no crawl request on the `{name}` tier, which `fetch.tier` forces in {set}: set `fetch.tier` to `auto`, `http`, `browser_fetch` or `browser`."
-                ),
-                &CapabilityUnavailableDetails {
-                    key: FETCH_TIER.name.to_owned(),
-                    layer,
-                    kind: name.to_owned(),
-                    fix: "`fetch.tier: auto`".to_owned(),
-                },
-            ));
         }
         Ok(())
+    }
+
+    /// Checks that every Fetch backend capability required by
+    /// `fetch.backend_capabilities` is proved before the crawl Run starts
+    /// (ADR 0033; spec #597, issue 1124).
+    ///
+    /// # Errors
+    ///
+    /// `capability_unavailable` when any required capability is unproved,
+    /// failed, or missing.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe. Reads Plugin store metadata without mutating any state.
+    pub async fn check_backend_capabilities(
+        settings: &Resolved,
+        home: &goodfetch_engine::home::Home,
+        blocking: &goodfetch_engine::tasks::BlockingThreads,
+    ) -> Result<(), CallError> {
+        backend::check_required_capabilities(settings, home, blocking).await
     }
 
     /// Starts reading what the formats of `run`'s served documents take
@@ -1115,16 +346,29 @@ impl FetchTiers {
     /// ([`BrowserPages::prepare_served_formats`]): a crawl whose pages read
     /// a format calls it as it starts (#2573).
     pub fn prepare_served_formats(&self, run: &Arc<BrowserRun>) {
-        if let Some(pages) = self.served.browser.get() {
+        if let Some(pages) = self.served.browser() {
             pages.prepare_served_formats(run);
+        }
+    }
+
+    /// Whether a browser can be started for `run` without downloading a
+    /// missing build into the Browser cache (ADR 0048; issue 1638).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops checking and changes no engine state.
+    pub async fn browser_available(&self, run: &BrowserRun, context: &CallContext) -> bool {
+        match self.served.browser() {
+            Some(pages) => pages.browser_available(run, context).await,
+            None => false,
         }
     }
 
     /// The Run's own `fetch.tier`: the tier it forces, else `auto`, set or
     /// the built-in default, under which the engine chooses each request's
     /// tier.
-    pub fn run_tier(settings: &Resolved) -> SetTier {
-        forced(settings).map_or(SetTier::Auto, |(tier, _)| SetTier::Forced(tier))
+    pub fn run_tier(settings: &Resolved) -> RunTier {
+        forced(settings).map_or(RunTier::Auto, |(tier, _)| RunTier::Forced(tier))
     }
 
     /// An HTTP tier for `run` under its settings, one per Run so its hops
@@ -1149,142 +393,19 @@ impl FetchTiers {
     pub async fn built(
         &self,
         run: &Arc<BrowserRun>,
-        engine: &EngineContext,
+        context: &CallContext,
         settings: &Resolved,
         local: Option<LocalSource>,
-    ) -> Result<HttpTier, String> {
-        let identity = &run.identity;
-        let egress = Policy::of(settings).map_err(|error| error.to_string())?;
-        let trust = Trust::of(settings, identity.owner()).await;
-        let client_certificates = ClientCertificates::listed(
-            settings.value(&TLS_CLIENT_CERTIFICATES),
-            run.keys.secrets().clone(),
-            settings
-                .effective(&TLS_CLIENT_CERTIFICATES)
-                .map(|effective| effective.layer),
-            Some(identity.id().clone()),
-        )
-        .map_err(|error| error.to_string())?;
-        let config = TransportConfig {
-            trust,
-            exceptions: exceptions_of((identity, &run.keys), engine, settings),
-            client_certificates: Some(client_certificates),
-            proxy: None,
-            resolve: HostMapping::of(settings),
-            egress: egress.clone(),
-            clock: identity.clock(),
-            resolver: ResolverSource::system(),
-            local,
-            delays: Delays::of(settings),
-        };
-        // Every Session of the Run launches one build, so the document
-        // request its own transport presents is read once, here.
-        let presents = match self.served.browser.get() {
-            Some(pages) => match pages.document_request(&run.identity).await {
-                Ok(request) => request,
-                Err(unread) => {
-                    warn_version_unread((identity, &run.warnings), &unread).await;
-                    None
-                }
-            },
-            None => None,
-        };
-        let reqwest = Reqwest::new(config.clone())
-            .map_err(|error| error.to_string())?
-            .presenting(presents.clone());
-        let addresses = reqwest.address_check();
-        let (site_transport, proxies): (Arc<dyn Transport>, _) = match &self.served.transport {
-            Some(transport) => (Arc::clone(transport), None),
-            None if proxied(settings).is_some() => {
-                let proxies = SessionProxies::new(
-                    run,
-                    settings,
-                    config.clone(),
-                    presents.clone(),
-                    Arc::new(reqwest),
-                );
-                (proxies.of_run(), Some(Arc::new(proxies)))
-            }
-            None => (Arc::new(reqwest), None),
-        };
-        let bounds = FetchBounds::of(settings);
-        let backend = self.configured_backend(
+    ) -> Result<HttpTier, BuiltError> {
+        HttpTier::build(
+            self.served.browser(),
+            self.served.transport_override(),
             run,
+            context,
             settings,
-            &addresses,
-            &bounds,
-            Arc::clone(&site_transport),
-        );
-        let uncached: Arc<dyn Transport> = match &backend {
-            Some(backend) => Arc::clone(backend) as Arc<dyn Transport>,
-            None => Arc::clone(&site_transport),
-        };
-        let caching = Caching::of(
-            engine
-                .response_source_for(run.identity.id(), settings)
-                .active_effects(run.send_window.active_bodies()),
-            CALLER,
-            run.identity.id().clone(),
-            run.identity.clock(),
+            local,
         )
-        .map(|caching| {
-            let caching = caching.with_masks(run.keys.secrets().mask().masks().clone());
-            match settings.value(&PROXY_COUNTRY).as_str() {
-                Some(country) if !country.is_empty() => caching.with_country(country),
-                _ => caching,
-            }
-        });
-        let state_owner = run.identity.owner().state_owner();
-        Ok(HttpTier {
-            addresses,
-            transport: answering(caching.as_ref(), &uncached),
-            uncached,
-            site_transport,
-            backend,
-            caching,
-            jar: None,
-            proxies,
-            session_proxy: None,
-            egress,
-            bounds,
-            redundant: Arc::new(Redundant::owned(settings, state_owner.clone())),
-            following: Following::of(settings),
-            sessions: Arc::new(SessionTransports::owned(config, presents, state_owner)),
-            jars: Arc::default(),
-            warc: None,
-        })
-    }
-
-    /// Builds the Run's configured Fetch backend transport when `fetch.backend`
-    /// is set and no test seam overrides the transport (spec #597).
-    fn configured_backend(
-        &self,
-        run: &Arc<BrowserRun>,
-        settings: &Resolved,
-        addresses: &AddressCheck,
-        bounds: &FetchBounds,
-        fallback: Arc<dyn Transport>,
-    ) -> Option<Arc<FetchBackendTransport>> {
-        if self.served.transport.is_some() {
-            return None;
-        }
-        let name = settings.value(&FETCH_BACKEND).as_str()?;
-        if name.is_empty() {
-            return None;
-        }
-        let timeout = if bounds.first_byte.duration() < bounds.navigation.duration() {
-            bounds.first_byte.clone()
-        } else {
-            bounds.navigation.clone()
-        };
-        Some(Arc::new(FetchBackendTransport::new(
-            name.to_owned(),
-            Arc::clone(run),
-            settings.clone(),
-            addresses.clone(),
-            timeout,
-            fallback,
-        )))
+        .await
     }
 
     /// The HTTP tier of an attempt of `run` in a Session that may move to
@@ -1303,26 +424,17 @@ impl FetchTiers {
         hand_over: &Arc<HandOver>,
         context: &CallContext,
     ) -> HttpTier {
-        let Some(pages) = self.served.browser.get() else {
+        let Some(pages) = self.served.browser() else {
             return http.clone();
         };
-        let transport: Arc<dyn Transport> = Arc::new(BrowserFetch {
-            pages: Arc::clone(pages),
-            run_id: run.id().clone(),
-            pooled: pooled.clone(),
-            value: PageValue::new(Admitted, Lease::new(Arc::clone(hand_over))),
-            context: context.clone(),
-            egress: http.egress.clone(),
-        });
-        // The browser decodes what it fetches, which the Response cache
-        // never stores, so it answers none of its hops.
-        HttpTier {
-            uncached: Arc::clone(&transport),
-            transport: wrap_warc_if_all(http.warc.as_ref(), transport),
-            backend: None,
-            caching: None,
-            ..http.clone()
-        }
+        http.in_browser(
+            Arc::clone(pages),
+            run,
+            pooled,
+            hand_over,
+            context,
+            release_options(run, true),
+        )
     }
 
     /// Fetches `request`'s document on `tier` for `run`, sent for
@@ -1373,13 +485,13 @@ impl FetchTiers {
         let clock = identity.clock();
         let mut first = true;
         let ahead = self.read_ahead(run, hand_over).await;
-        let reading = Arc::new(OpenedReading {
-            run: Arc::clone(run),
-            forced: hand_over.encoding,
-            extractor: hand_over.extractor,
-            readers: Arc::clone(&hand_over.untouched),
-            ahead: ahead.clone(),
-        });
+        let reading = Arc::new(OpenedReading::new(
+            Arc::clone(run),
+            hand_over.encoding,
+            hand_over.extractor,
+            Arc::clone(&hand_over.untouched),
+            ahead.clone(),
+        ));
         let on = (&clock, identity.owner(), &reading);
         let own = OwnDocument {
             accepts: &accepts,
@@ -1387,53 +499,52 @@ impl FetchTiers {
             readers: Some(&hand_over.untouched),
         };
         let tier_bound;
-        let tier = if tier.backend.is_some() {
-            tier_bound = tier.with_lease(Arc::clone(&hand_over.lease));
+        let tier = if tier.has_backend() {
+            tier_bound = tier.with_attempt(Arc::clone(&hand_over.lease), &hand_over.label_settings);
             &tier_bound
         } else {
             tier
         };
         let (serve_transport, deferred_cache) = tier.deferred_transport();
-        let secret_hop = bind_secret_hop(run, hand_over, tier, &serve_transport)?;
+        let mut secret_hop = SecretHop::bind(run, hand_over, tier, &serve_transport, &hop.url)?;
         let fetched = follow_reading(hop, &following, &gate, on, |mut hop| {
             let lead = std::mem::replace(&mut first, false);
             let clock = &clock;
             let serve_transport = Arc::clone(&serve_transport);
-            let secret_hop = secret_hop.clone();
+            let secret_hop = secret_hop.as_mut().map(|secret| secret.for_hop(&hop.url));
             async move {
-                if let Some(secret) = &secret_hop {
-                    return fetch_secret_hop(
-                        &secret.placeholders,
-                        secret.transport.as_ref(),
-                        &tier.bounds,
-                        &mut hop,
-                        clock,
-                        own,
-                    )
-                    .await;
+                if let Some((secret, drop_authorization)) = secret_hop {
+                    return secret
+                        .fetch(drop_authorization, tier.bounds(), &mut hop, clock, own)
+                        .await;
                 }
                 if lead {
-                    tier.redundant
+                    tier.redundant()
                         .fetch(
                             serve_transport.as_ref(),
-                            &tier.bounds,
+                            tier.bounds(),
                             OfRun {
                                 identity: &run.identity,
                                 trace: &run.trace,
                                 charging: &run.charging,
                                 governor: &run.governor,
+                                pending_bytes: &hand_over.of_run.pending_bytes,
                             },
                             (&hop, Some(own)),
                             requester,
                         )
                         .await
                 } else {
-                    fetch_accepting(
+                    let options = FetchOptions {
+                        own: Some(own),
+                        ..Default::default()
+                    };
+                    fetch_with(
                         serve_transport.as_ref(),
                         &hop,
-                        &tier.bounds,
+                        tier.bounds(),
                         clock,
-                        Some(own),
+                        options,
                     )
                     .await
                 }
@@ -1468,7 +579,7 @@ impl FetchTiers {
     /// extractor, and its Block cause, under `fetch.block_classification`.
     /// Nothing before the engine's pages were handed over.
     async fn read_ahead(&self, run: &Arc<BrowserRun>, hand_over: &HandOver) -> ReadAhead {
-        let Some(pages) = self.served.browser.get() else {
+        let Some(pages) = self.served.browser() else {
             return ReadAhead::default();
         };
         let formats = match hand_over.untouched.formats() {
@@ -1479,10 +590,10 @@ impl FetchTiers {
             }
             None => None,
         };
-        ReadAhead {
+        ReadAhead::new(
             formats,
-            blocks: classifies_blocks(&run.identity).then(|| Arc::clone(pages)),
-        }
+            classifies_blocks(&run.identity).then(|| Arc::clone(pages)),
+        )
     }
 
     /// Opens a page served from `fetched` on `tier` for `run`, its calls
@@ -1513,6 +624,7 @@ impl FetchTiers {
             fetched,
             read: opened,
             redirects,
+            body_guard,
         }: Followed<Opened>,
         (hand_over, forced, ahead, deferred_cache): (
             &Arc<HandOver>,
@@ -1546,107 +658,96 @@ impl FetchTiers {
                 identity
                     .owner()
                     .analysis(identity.metrics().counted_work(), move || {
-                        decoding.parsed(&reading.identity).opened(
+                        decoding.finish_for_serve(
                             &reading,
                             &fetched,
-                            (extractor, &readers, true),
+                            extractor,
+                            &readers,
                             Some(&ahead),
                         )
                     })
                     .await
             } else {
-                decoding.parsed(&run.identity).opened(
-                    run,
-                    &fetched,
-                    (extractor, &readers, true),
-                    None,
-                )
+                decoding.finish_for_serve(run, &fetched, extractor, &readers, None)
             }
         };
         // A document only a guess could read is never served: under a
         // forced tier it fails, and under `auto` its page escalates before
         // its handler runs (ADR 0119). A page holding no document is never
         // decoded.
-        let escalated = match (&opened.read, &choice.forced) {
-            _ if opened.not_document.is_some() => None,
-            (Some(_), _) => None,
-            (None, Some(forced)) => {
-                return Err(Stop::failed(undeclared(
-                    choice.tier.clone(),
-                    forced,
-                    &opened.document.url,
-                )));
-            }
-            (None, None) => Some(ENCODING_CALL),
-        };
-        let mut pages = lock(&self.served.pages);
-        pages.next += 1;
-        let page_id = PageId(format!("document-{}", pages.next));
-        let mut response =
-            calls::page_response(&url, status, headers, format!("{}-response", page_id.0));
-        response.encoding = opened.read.map(|read| read.encoding.name().to_owned());
-        pages.open.insert(
-            page_id.clone(),
-            Arc::new(ServedPage {
-                history: vec![opened.document.url.clone()],
-                at: 0,
-                document: Arc::clone(&opened.document),
-                status,
-                http: tier.clone(),
-                choice: choice.clone(),
-                escalated,
-                requests: 0,
-                bodies: BTreeMap::new(),
-                not_document: opened.not_document.clone(),
-                read: opened.read,
-                untouched: Arc::clone(&opened.untouched),
-                classified: opened.classified.clone(),
-                own: Some((response, body)),
-                certificate_exception,
-                origin,
-                forwarded,
-                hand_over: Arc::clone(hand_over),
-                redirects: redirects.into(),
-                pending_cache: deferred_cache,
-            }),
-        );
-        pages.opened(&page_id, opened);
-        Ok(page_id)
+        let escalated = opened.check_escalation(choice)?;
+        Ok(self.served.open_served_page(
+            (tier, choice, hand_over),
+            opened,
+            (&url, status, headers, body),
+            (escalated, certificate_exception, origin, forwarded),
+            (redirects, deferred_cache, body_guard),
+        ))
     }
 
-    /// Loads `request`'s URL on the `light_browser` tier for `run`:
-    /// Lightpanda, out of process, its build prepared in the Browser cache
-    /// of `home` at the tier's first run by the Product version
-    /// `pinned_by`, its requests sent only where `tier`, the Run's HTTP
-    /// tier, may connect (ADRs 0017 and 0020). It opens a page served from
-    /// the document the page's scripts left, whose calls are served as
-    /// `choice` says, and whose type its Label must take (ADR 0119).
+    /// Whether these fetch tiers serve from an in-memory [`Transport`]
+    /// fixture (benchmarks and in-memory tests) rather than the live network
+    /// and out-of-process Lightpanda.
+    #[must_use]
+    pub fn serves_in_memory(&self) -> bool {
+        self.served.transport_override().is_some()
+    }
+
+    /// Loads `request`'s URL on the `light_browser` tier from the in-memory
+    /// [`Transport`] fixture (for B1's `light_browser` counts cell, issue
+    /// 936/1653), serving the page through [`Self::open_served`]'s one-analysis
+    /// path without starting Lightpanda or opening a socket.
     ///
     /// # Errors
     ///
-    /// [`Stop::Failed`] with the Browser cache's Error codes or
-    /// `navigation_failed`; [`Stop::Skipped`] with `content_type` for a
-    /// type its Label does not take. [`Stop::Failed`], before anything is
-    /// sent, for a request Lightpanda cannot send (no `GET`, or a body):
-    /// with `browser_required` where `fetch.tier` forces the tier, else
-    /// with `attempt_ended`, which the attempt never meets, since it sends
-    /// such a request to the browser first (issue 2471).
+    /// As [`Self::serve`]'s.
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future kills Lightpanda and opens no page.
-    pub async fn light(
+    /// Dropping the future opens no page.
+    pub async fn light_in_memory(
         &self,
         tier: &HttpTier,
         run: &Arc<BrowserRun>,
         request: &CrawlRequest,
+        requester: &Requester<'_>,
+        choice: &TierChoice,
+        hand_over: &Arc<HandOver>,
+    ) -> Result<PageId, Unfollowed> {
+        self.serve(tier, run, request, requester, choice, hand_over)
+            .await
+    }
+
+    /// Opens a live Lightpanda CDP page (`lightpanda serve`, one process per
+    /// Session) for `request` through `goodfetch-cdp` and `goodfetch-page`'s
+    /// driver and interception (issue 1653).
+    ///
+    /// # Errors
+    ///
+    /// The Browser cache's Error codes, `navigation_failed`,
+    /// `certificate_invalid`, `certificate_changed`, a client-certificate
+    /// error when the bridge refuses upstream TLS (issue 1657), or
+    /// `goodfetch-page`'s navigation errors.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future releases the page slot and opens no guarded light
+    /// page.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors FetchTiers::light + browser_opening inputs for one cohesive entry point"
+    )]
+    pub async fn open_light(
+        &self,
+        tier: &HttpTier,
+        run: &Arc<BrowserRun>,
+        pooled: &PooledSession,
+        request: &CrawlRequest,
         choice: &TierChoice,
         hand_over: &Arc<HandOver>,
         (home, pinned_by): (&Home, &PinnedBy),
-    ) -> Result<PageId, Stop> {
-        // Lightpanda sends a bodiless `GET` alone; under `auto` the attempt
-        // sends any other request (including before-request Hook secret
-        // headers) to the browser before it comes here.
+        context: &CallContext,
+    ) -> Result<(PageId, Navigated), CallError> {
         let unsent = crate::light_browser::unsent(request).or_else(|| {
             (!hand_over.secret_headers.is_empty()).then_some(crate::light_browser::HEADERS_CALL)
         });
@@ -1657,92 +758,98 @@ impl FetchTiers {
                     Unserved::Escalated(error) | Unserved::Refused(error) => error,
                 },
             };
-            return Err(Stop::failed(error));
+            return Err(error);
         }
         let prepared = self
             .served
-            .light
+            .light()
             .prepared(&run.identity, home, pinned_by)
-            .await
-            .map_err(Stop::failed)?;
-        let rendered = crate::light_browser::render(
-            &run.identity,
-            &prepared.executable,
-            &request.url,
-            (tier.address_check(), &tier.bounds.limits),
-        )
-        .await
-        .map_err(Stop::failed)?;
-        let header = rendered
-            .headers
-            .iter()
-            .find(|(name, _)| name == "content-type")
-            .map(|(_, value)| value.clone());
-        let (essence, _) = typed(
-            header.as_deref(),
-            rendered.html.as_bytes(),
-            rendered.url.path(),
-        );
-        if !hand_over.content_types.accepts(&essence) {
-            return Err(Stop::Skipped(Skip {
-                reason: SkipReason::ContentType,
-                message: format!(
-                    "`{}` answered `{essence}`, which its Label's `crawl.content_types` does not list.",
-                    rendered.url
-                ),
-            }));
-        }
-        // The document is the one its scripts left, serialized as UTF-8:
-        // Lightpanda decoded what the site sent.
-        let mut headers: Vec<(String, String)> = rendered
-            .headers
-            .into_iter()
-            .filter(|(name, _)| name != "content-type")
-            .collect();
-        if is_document(&essence) {
-            headers.push((
-                "content-type".to_owned(),
-                format!("{essence}; charset=utf-8"),
-            ));
-        } else if let Some(header) = header {
-            headers.push(("content-type".to_owned(), header));
-        }
-        let fetched = crate::driver::Fetched {
-            url: rendered.url,
-            status: rendered.status,
-            headers,
-            body: rendered.html.into_bytes().into(),
-            unaccepted: None,
-            // Lightpanda makes its own TLS connections through the bridge,
-            // which relays them unread: no `tls.accept_invalid_certs`
-            // exception is taken on this tier.
-            certificate_exception: None,
-            origin: None,
-            forwarded: false,
-            text: None,
-            pass: None,
+            .await?;
+        let session = self
+            .served
+            .light()
+            .session(
+                &run.identity,
+                &pooled.id,
+                &prepared.executable,
+                tier.bridge_upstream(),
+            )
+            .await?;
+        let permit = session.acquire_page().await;
+        // Clear any TLS failure left over from a prior failed navigation on
+        // this Session before starting a new navigation.
+        let _ = session.tls_failure();
+        let light_pooled = PooledSession {
+            id: light_session_id(&pooled.id),
+            source: Some(None),
+            address_ordinal: pooled.address_ordinal,
+            proxy_kind: pooled.proxy_kind,
+            place: pooled.place.clone(),
+            local_cdp: Some(session.ws_url().to_owned()),
         };
-        // Lightpanda follows its redirects itself: the chain records none.
-        let followed = Followed {
-            fetched,
-            read: None,
-            redirects: Vec::new(),
-        };
-        let ahead = self.read_ahead(run, hand_over).await;
-        let light_tier = tier.without_backend();
-        self.open_served(
-            &light_tier,
-            run,
-            choice,
-            followed,
-            (hand_over, None, ahead, cached::DeferredStores::default()),
-        )
-        .await
+        let opened = self
+            .browser_opening(hand_over, &light_pooled, request, context, false, false)
+            .await;
+        match opened {
+            Ok((page_id, navigated)) => {
+                self.served.register_light_page(
+                    &page_id,
+                    choice,
+                    tier.without_backend(),
+                    hand_over,
+                    session,
+                    permit,
+                );
+                Ok((page_id, navigated))
+            }
+            Err(error) => {
+                if let Some(tls_failure) = session.tls_failure() {
+                    return Err(tls_failure.error(&request.url));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// The first call that escalated the live `light_browser` page `page_id`
+    /// under `auto`, if any.
+    pub fn light_escalated(&self, page_id: &PageId) -> Option<&'static str> {
+        self.served.light_escalated(page_id)
+    }
+
+    /// The invalid-certificate exception the light-browser bridge recorded
+    /// for `url`'s host on `page_id`, if any (issue 1657).
+    pub fn light_exception(&self, page_id: &PageId, url: &str) -> Option<CertificateExceptionMark> {
+        self.served.light_exception(page_id, url)
+    }
+
+    /// Closes the live `light_browser` page `page_id` in Lightpanda and
+    /// releases its Session's single open-page slot.
+    ///
+    /// # Cancel safety
+    ///
+    /// `page_id` is removed from `light_pages` before the first `.await`, so
+    /// dropping the future still releases the Session's single open-page slot
+    /// and never leaks the `LightPage` entry, though Lightpanda's CDP target
+    /// may stay open until the Session or Run ends.
+    pub async fn close_light(&self, page_id: &PageId) {
+        let held = self.served.take_light_page(page_id);
+        self.close_browser(page_id).await;
+        drop(held);
+    }
+
+    /// Synchronously detaches the live `light_browser` page `page_id` when its
+    /// owning attempt is cancelled or dropped before [`Self::close_light`]
+    /// runs, ensuring `light_pages` never leaks and Lightpanda's single
+    /// open-page slot is always released (issue 1653).
+    pub fn release_light(&self, page_id: &PageId) {
+        self.served.release_light(page_id);
     }
 
     /// Whether a Run's resolved `settings` let its crawl take the
     /// `light_browser` tier: `fetch.light_browser` is on, and this platform
-    /// has a pinned Lightpanda build (ADR 0020).
+    /// has a pinned Lightpanda build (ADR 0020), or the tiers serve from an
+    /// in-memory fixture.
     pub fn light_allowed(settings: &Resolved) -> bool {
         settings.get::<bool>(&FETCH_LIGHT_BROWSER) && crate::light_browser::pinned_here().is_some()
     }
@@ -1751,20 +858,7 @@ impl FetchTiers {
     /// document now, read as one value ([`PageFacts`]); `None` once the
     /// page closed, when [`FetchTiers::close`] answered its last.
     pub fn facts(&self, page_id: &PageId) -> Option<PageFacts> {
-        let pages = lock(&self.served.pages);
-        let page = pages.open.get(page_id)?;
-        Some(PageFacts {
-            response: page.own.as_ref().map(|(response, _)| response.clone()),
-            not_document: page.not_document.clone(),
-            encoding: page.encoding(),
-            certificate_exception: page.certificate_exception.clone(),
-            origin: page.origin.clone(),
-            forwarded: page.forwarded,
-            use_signals: pages.use_signals.get(page_id).cloned().unwrap_or_default(),
-            escalated: page.escalated,
-            signature: page.untouched.signed().map(|(signature, _)| signature),
-            discovered_feeds: page.untouched.discovered_feeds().to_vec(),
-        })
+        self.served.facts(page_id)
     }
 
     /// What the served page `page_id` teaches the Frontier (ADRs 0005 and
@@ -1778,7 +872,7 @@ impl FetchTiers {
     pub async fn lesson(&self, page_id: &PageId) -> Option<Lesson> {
         let page = self.served_page(page_id)?;
         Some(Lesson {
-            redirects: Arc::clone(&page.redirects),
+            redirects: Arc::clone(page.redirects()),
             signed: self.signed(page_id, &page).await,
         })
     }
@@ -1787,17 +881,13 @@ impl FetchTiers {
     /// served page `page_id`, read on its Run's blocking owner; `None` for
     /// a page holding no document.
     async fn signed(&self, page_id: &PageId, page: &ServedPage) -> Option<Signed> {
-        if page.not_document.is_some() {
+        if page.not_document().is_some() {
             return None;
         }
-        let served = Arc::clone(&page.document);
-        let links = lock(&self.served.pages)
-            .links
-            .get(page_id)
-            .cloned()
-            .unwrap_or_default();
+        let served = Arc::clone(page.document());
+        let links = self.served.page_links(page_id);
         // The readers of its untouched page signed it as they read it.
-        if let Some((signature, in_head)) = page.untouched.signed() {
+        if let Some((signature, in_head)) = page.untouched().signed() {
             let canonical = in_head.cloned().or_else(|| {
                 Url::parse(&served.url)
                     .ok()
@@ -1856,31 +946,29 @@ impl FetchTiers {
     /// Dropping the future loses only what it reads; the page stays open.
     pub async fn links(
         &self,
-        page_id: &PageId,
-        selector: &str,
+        locator: &goodfetch_protocol::page::Locator,
+        operation: &'static str,
         work: &CountedWork,
     ) -> Option<Result<ServedLinks, LinksUnread>> {
-        let opened = {
-            let pages = lock(&self.served.pages);
-            pages.open.get(page_id).map(|page| {
-                let encoding = pages
-                    .encodings
-                    .get(page_id)
-                    .copied()
-                    .unwrap_or(encoding_rs::UTF_8);
-                (
-                    Arc::clone(&page.document),
-                    encoding,
-                    Arc::clone(&page.untouched),
-                )
-            })
+        let Some((served, encoding, untouched)) = self.served.open_for_links(&locator.page_id)
+        else {
+            return self.browser_links(locator, work).await;
         };
-        let Some((served, encoding, untouched)) = opened else {
-            return self.browser_links(page_id, selector, work).await;
-        };
+        if !locator.steps.is_empty() {
+            if let Err(error) =
+                goodfetch_page::locator::validate(goodfetch_page::locator::LocatorRef::of(locator))
+            {
+                return Some(Err(LinksUnread::Page(error)));
+            }
+            return Some(Err(LinksUnread::Page(self.served.unserved(
+                &locator.page_id,
+                operation,
+                false,
+            ))));
+        }
         // The readers of its untouched page read the links the Run asked
         // for as they read it.
-        if let Some(read) = untouched.links(selector) {
+        if let Some(read) = untouched.links(&locator.selector) {
             return Some(
                 read.map(|elements| ServedLinks {
                     url: served.url.clone(),
@@ -1893,7 +981,7 @@ impl FetchTiers {
         }
         // Any other selector reads the page's kept tree while a handler
         // reads it, else a parse of its document (ADR 0138).
-        let selector = selector.to_owned();
+        let selector = locator.selector.clone();
         let work = served.run.identity.metrics().counted_work().clone();
         let document = Arc::clone(&served);
         let read = calls::on_tree(&served, move |tree| {
@@ -1927,11 +1015,16 @@ impl FetchTiers {
         work: &CountedWork,
     ) -> Option<Result<String, CallError>> {
         if let Some(page) = self.served_page(page_id) {
-            return Some(Ok(page.document.base_url.clone()));
+            return Some(Ok(page.document().base_url.clone()));
         }
         // A selector that matches nothing reads the document's base URL
         // alone.
-        let read = self.browser_links(page_id, ":not(*)", work).await?;
+        let read = self
+            .browser_links(
+                &goodfetch_protocol::page::Locator::new(page_id.clone(), ":not(*)"),
+                work,
+            )
+            .await?;
         Some(
             read.map(|read| read.base_url)
                 .map_err(|unread| match unread {
@@ -1964,14 +1057,7 @@ impl FetchTiers {
         page_id: &PageId,
         fields: &BTreeMap<String, PageField>,
     ) -> Option<Result<FieldsFound, CallError>> {
-        let served = {
-            let pages = lock(&self.served.pages);
-            pages
-                .open
-                .get(page_id)
-                .map(|page| (Arc::clone(&page.document), Arc::clone(&page.untouched)))
-        };
-        let Some((served, untouched)) = served else {
+        let Some((served, untouched)) = self.served.open_for_fields(page_id) else {
             return self.browser_field_elements(page_id, fields).await;
         };
         let invalid =
@@ -2007,12 +1093,13 @@ impl FetchTiers {
         page_id: &PageId,
         fields: &BTreeMap<String, PageField>,
     ) -> Option<Result<FieldsFound, CallError>> {
-        let pages = self.served.browser.get()?;
+        let pages = self.served.browser()?;
         let answer = match pages
             .read(
                 page_id,
                 goodfetch_page::fields::READ,
                 goodfetch_page::fields::argument(fields),
+                CosmeticSelectors::Omit,
                 CRAWL_START.name,
             )
             .await
@@ -2033,26 +1120,34 @@ impl FetchTiers {
         )
     }
 
-    /// The elements `selector` matches in the browser page `page_id`'s
-    /// document, as [`FetchTiers::links`] reads them; `None` for a page no
-    /// browser holds.
+    /// The elements `locator` matches in its browser page's document, as
+    /// [`FetchTiers::links`] reads them; `None` for a page no browser holds.
     async fn browser_links(
         &self,
-        page_id: &PageId,
-        selector: &str,
+        locator: &goodfetch_protocol::page::Locator,
         work: &CountedWork,
     ) -> Option<Result<ServedLinks, LinksUnread>> {
-        let pages = self.served.browser.get()?;
+        static READ_SCRIPT: LazyLock<String> = LazyLock::new(|| {
+            goodfetch_page::locator::wrap_call_function(goodfetch_frontier::trap_links::READ)
+        });
+        let pages = self.served.browser()?;
+        if !locator.steps.is_empty()
+            && let Err(error) =
+                goodfetch_page::locator::validate(goodfetch_page::locator::LocatorRef::of(locator))
+        {
+            return Some(Err(LinksUnread::Page(error)));
+        }
         // Checked through the engine's cache, so a Run's pages compile the
         // selector once between them (#1884's C2-3).
-        if let Err(invalid) = document::matcher(selector, work) {
+        if let Err(invalid) = document::matcher(&locator.selector, work) {
             return Some(Err(LinksUnread::Selector(invalid)));
         }
         let answer = match pages
             .read(
-                page_id,
-                goodfetch_frontier::trap_links::READ,
-                goodfetch_frontier::trap_links::read_params(selector),
+                &locator.page_id,
+                &READ_SCRIPT,
+                goodfetch_frontier::trap_links::read_params(&locator.selector, &locator.steps),
+                CosmeticSelectors::Include,
                 CRAWL_REQUEST_LINKS.name,
             )
             .await
@@ -2063,6 +1158,16 @@ impl FetchTiers {
             Err(error) if error.code() == CLOSED.name => return None,
             Err(error) => return Some(Err(LinksUnread::Page(error))),
         };
+        if let Some(invalid) = answer.get("invalid") {
+            let selector = invalid.get("selector").and_then(serde_json::Value::as_str);
+            let message = invalid
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("invalid locator");
+            return Some(Err(LinksUnread::Page(goodfetch_page::locator::unparsed(
+                selector, message,
+            ))));
+        }
         let Some((url, base_url, encoding, elements)) = document::browser_matched(&answer) else {
             return Some(Err(LinksUnread::Page(CallError::protocol(
                 ProtocolFailure::InternalError,
@@ -2091,27 +1196,20 @@ impl FetchTiers {
     /// Dropping the future loses only the verdict; the page stays open.
     pub async fn judge(&self, page_id: &PageId, check: &PageCheck) -> Option<Judged> {
         let page = self.served_page(page_id)?;
-        if page.not_document.is_some() {
+        if page.not_document().is_some() {
             return Some(Judged::Passed);
         }
-        let ServedPage {
-            document,
-            status,
-            choice,
-            own,
-            untouched,
-            ..
-        } = &*page;
-        let document = Arc::clone(document);
-        let status = *status;
+        let document = Arc::clone(page.document());
+        let status = page.status();
+        let choice = page.choice();
         let run = Arc::clone(&document.run);
         let url = document.url.clone();
-        let headers = own
-            .as_ref()
-            .map(|(response, _)| response.headers.clone())
+        let headers = page
+            .own_response()
+            .map(|response| response.headers.clone())
             .unwrap_or_default();
         // The readers of its untouched page judged it as they read it.
-        let (verdict, noindex) = if let Some((verdict, robots)) = untouched.judged(check) {
+        let (verdict, noindex) = if let Some((verdict, robots)) = page.untouched().judged(check) {
             let noindex = verdict == Verdict::NotExpected
                 && goodfetch_page::noindex::marked(&headers, robots);
             (verdict, noindex)
@@ -2127,7 +1225,7 @@ impl FetchTiers {
                 .await
         };
         if !matches!(verdict, Verdict::Expected) {
-            page.pending_cache.keep_out();
+            page.pending_cache().keep_out();
         }
         Some(match verdict {
             Verdict::Expected => Judged::Passed,
@@ -2156,22 +1254,23 @@ impl FetchTiers {
     /// Dropping the future loses only the verdict; the page stays open.
     pub async fn block(&self, page_id: &PageId) -> Option<(Block, CallError)> {
         let page = self.served_page(page_id)?;
-        if page.not_document.is_some() {
+        if page.not_document().is_some() {
             return None;
         }
-        let response = page.own.as_ref().map(|(response, _)| response.clone())?;
-        let run = Arc::clone(&page.document.run);
-        let found = if let Classified::Read(classified) = &page.classified {
+        let response = page.own_response()?.clone();
+        let run = Arc::clone(&page.document().run);
+        let found = if let Classified::Read(classified) = page.classified() {
             let received = run.identity.clock().wall();
             classified
                 .clone()
                 .map(|block| (block.clone(), blocked(block, &response, received)))
         } else {
-            self.classified(&run.identity, response, Arc::clone(&page.document))
+            self.served
+                .classified(&run.identity, response, Arc::clone(page.document()))
                 .await
         };
         if found.is_some() {
-            page.pending_cache.keep_out();
+            page.pending_cache().keep_out();
         }
         found
     }
@@ -2184,38 +1283,7 @@ impl FetchTiers {
         let Some(page) = self.served_page(page_id) else {
             return;
         };
-        page.pending_cache.commit().await;
-    }
-
-    /// The Block cause of `document`, which `response` answered for
-    /// `run`, as the Product's Block classification tells it (ADR 0035),
-    /// with the `blocked` its crawl request ends with when nothing moves
-    /// it, read on the CPU pool, and counted on `F1.block_classifications`.
-    /// `None` for a document no rule classifies, under
-    /// `fetch.block_classification` off, which reads none (ADR 0138), or
-    /// before the engine's pages were handed over.
-    async fn classified(
-        &self,
-        run: &RunIdentity,
-        response: PageResponse,
-        document: Arc<ServedDocument>,
-    ) -> Option<(Block, CallError)> {
-        if !classifies_blocks(run) {
-            return None;
-        }
-        let pages = Arc::clone(self.served.browser.get()?);
-        run.metrics()
-            .counted_work()
-            .count(Row::PageBlockClassifications);
-        let received = run.clock().wall();
-        let (block, response) = run
-            .owner()
-            .analysis(run.metrics().counted_work(), move || {
-                let block = pages.classify(&response, &document.html);
-                block.map(|block| (block, response))
-            })
-            .await?;
-        Some((block.clone(), blocked(block, &response, received)))
+        page.pending_cache().commit().await;
     }
 
     /// The formats `request` names of the page `page_id`, served or a
@@ -2235,7 +1303,7 @@ impl FetchTiers {
         page_id: &PageId,
         request: FormatsRequest,
     ) -> Option<Result<PageFormats, CallError>> {
-        let pages = Arc::clone(self.served.browser.get()?);
+        let pages = Arc::clone(self.served.browser()?);
         Some(pages.formats(page_id, request).await)
     }
 
@@ -2244,39 +1312,51 @@ impl FetchTiers {
     /// escalated it while its handler ran included; `None` for a page
     /// already closed.
     pub fn close(&self, page_id: &PageId) -> Option<PageFacts> {
-        let mut pages = lock(&self.served.pages);
-        pages.links.remove(page_id);
-        pages.encodings.remove(page_id);
-        pages.replays.remove(page_id);
-        let use_signals = pages.use_signals.remove(page_id).unwrap_or_default();
-        let page = Arc::unwrap_or_clone(pages.open.remove(page_id)?);
-        Some(PageFacts {
-            encoding: page.encoding(),
-            response: page.own.map(|(response, _)| response),
-            not_document: page.not_document,
-            certificate_exception: page.certificate_exception,
-            origin: page.origin,
-            forwarded: page.forwarded,
-            use_signals,
-            escalated: page.escalated,
-            signature: page.untouched.signed().map(|(signature, _)| signature),
-            discovered_feeds: page.untouched.discovered_feeds().to_vec(),
-        })
+        self.served.close(page_id)
     }
 
     /// Has the served page `page_id`, on `discovered_api`, replay the
     /// calls of `plan`, its Label's, for the documents its navigations
-    /// reach (ADR 0020).
+    /// reach (ADRs 0020 and 0110).
     pub fn replay_on(&self, page_id: &PageId, plan: Plan) {
-        let mut pages = lock(&self.served.pages);
-        if pages.open.contains_key(page_id) {
-            pages.replays.insert(
-                page_id.clone(),
-                Replaying {
-                    plan,
-                    waiters: Vec::new(),
-                },
-            );
+        self.served.replay_on(page_id, plan);
+    }
+
+    /// Whether the browser context of `pooled` in `run_id` has already
+    /// opened (spec #600; ADR 0102).
+    pub async fn browser_session_open(&self, run_id: &RunId, pooled: &PooledSession) -> bool {
+        match self.served.browser() {
+            Some(pages) => pages.is_session_open(run_id, pooled).await,
+            None => true,
+        }
+    }
+
+    /// Opens the browser context of `pooled` for `hand_over`'s Run before
+    /// opening a page, binding the Session's opening to `hand_over`'s attempt
+    /// so the Session takes its own Label's settings, reporting waiting reason
+    /// `session` while a new or replacement Session opens (spec #600; ADRs 0093
+    /// and 0102).
+    ///
+    /// # Errors
+    ///
+    /// Those of `run.new_session`.
+    pub async fn open_browser_session(
+        &self,
+        hand_over: &Arc<HandOver>,
+        pooled: &PooledSession,
+        context: &CallContext,
+    ) -> Result<(), CallError> {
+        let run_id = hand_over.run().identity.id();
+        let attempt = hand_over.attempt();
+        let lookup = BorrowedAttemptKey::from_hand_over(hand_over);
+        let _opening = OwnOpening::enter(&self.served, lookup, Arc::clone(hand_over));
+        match self.served.browser() {
+            Some(pages) => {
+                pages
+                    .open_session(run_id, pooled, Some(&attempt), context)
+                    .await
+            }
+            None => Ok(()),
         }
     }
 
@@ -2295,43 +1375,6 @@ impl FetchTiers {
     ///
     /// Those of `run.new_page` and `page.goto`.
     ///
-    /// Whether the browser context of `pooled` in `run_id` has already
-    /// opened (spec #600; ADR 0102).
-    pub async fn browser_session_open(&self, run_id: &RunId, pooled: &PooledSession) -> bool {
-        match self.served.browser.get() {
-            Some(pages) => pages.is_session_open(run_id, pooled).await,
-            None => true,
-        }
-    }
-
-    /// Opens the browser context of `pooled` for `hand_over`'s Run before
-    /// opening a page, scoped under [`OPENING`] so the Session takes its own
-    /// Label's settings, reporting waiting reason `session` while a new or
-    /// replacement Session opens (spec #600; ADRs 0093 and 0102).
-    ///
-    /// # Errors
-    ///
-    /// Those of `run.new_session`.
-    pub async fn open_browser_session(
-        &self,
-        hand_over: &Arc<HandOver>,
-        pooled: &PooledSession,
-        context: &CallContext,
-    ) -> Result<(), CallError> {
-        let run_id = hand_over.run().identity.id();
-        match self.served.browser.get() {
-            Some(pages) => {
-                OPENING
-                    .scope(
-                        Arc::clone(hand_over),
-                        pages.open_session(run_id, pooled, context),
-                    )
-                    .await
-            }
-            None => Ok(()),
-        }
-    }
-
     /// # Cancel safety
     ///
     /// Dropping the future once the page opened closes it, its navigation
@@ -2343,7 +1386,29 @@ impl FetchTiers {
         request: &CrawlRequest,
         context: &CallContext,
     ) -> Result<(PageId, Navigated), CallError> {
-        self.browser_opening(hand_over, pooled, request, context, false)
+        self.browser_opening(hand_over, pooled, request, context, false, false)
+            .await
+    }
+
+    /// As [`FetchTiers::browser`], disabling Filter-list blocking for the
+    /// opened page's lifetime (ADR 0047; issue 1637). The never-block list
+    /// and `browser.block_resources` stay.
+    ///
+    /// # Errors
+    ///
+    /// As [`FetchTiers::browser`].
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`FetchTiers::browser`].
+    pub async fn browser_without_blocking(
+        &self,
+        hand_over: &Arc<HandOver>,
+        pooled: &PooledSession,
+        request: &CrawlRequest,
+        context: &CallContext,
+    ) -> Result<(PageId, Navigated), CallError> {
+        self.browser_opening(hand_over, pooled, request, context, false, true)
             .await
     }
 
@@ -2368,23 +1433,26 @@ impl FetchTiers {
         locator: &goodfetch_protocol::page::Locator,
         context: &CallContext,
     ) -> Result<DiscoveredByClicking, CallError> {
-        let is_document_tier = lock(&self.served.pages).open.contains_key(&locator.page_id);
-        if is_document_tier {
-            return Err(self.unserved(
+        if self.served.is_served_page(&locator.page_id) {
+            return Err(self.served.unserved(
                 &locator.page_id,
                 goodfetch_protocol::foxhound::frontier::CRAWL_REQUEST_ENQUEUE_LINKS_BY_CLICKING_ELEMENTS.name,
                 false,
             ));
         }
-        let Some(pages) = self.served.browser.get() else {
+        if self.served.is_light_page(&locator.page_id) {
+            return Err(self.served.unserved_light(
+                &locator.page_id,
+                goodfetch_protocol::foxhound::frontier::CRAWL_REQUEST_ENQUEUE_LINKS_BY_CLICKING_ELEMENTS.name,
+            ));
+        }
+        let Some(pages) = self.served.browser() else {
             return Err(CallError::protocol(
                 ProtocolFailure::InternalError,
                 "the engine's composition handed the fetch tiers no browser pages",
             ));
         };
-        pages
-            .discover_links_by_clicking(&locator.page_id, &locator.selector, context)
-            .await
+        pages.discover_links_by_clicking(locator, context).await
     }
 
     /// As [`FetchTiers::browser`], bypassing the Session's HTTP cache for the
@@ -2405,9 +1473,23 @@ impl FetchTiers {
         pooled: &PooledSession,
         request: &CrawlRequest,
         context: &CallContext,
+        filter_lists_off: bool,
     ) -> Result<(PageId, Navigated), CallError> {
-        self.browser_opening(hand_over, pooled, request, context, true)
+        self.browser_opening(hand_over, pooled, request, context, true, filter_lists_off)
             .await
+    }
+
+    /// Filter-list blocking counts and extraction removal fields recorded on
+    /// the browser page `page_id` so far (ADRs 0047 and 0052; issue 1637).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops reading and changes no page state.
+    pub async fn browser_sample_facts(&self, page_id: &PageId) -> BrowserSampleFacts {
+        let Some(pages) = self.served.browser() else {
+            return BrowserSampleFacts::default();
+        };
+        pages.sample_facts(page_id).await
     }
 
     async fn browser_opening(
@@ -2417,27 +1499,51 @@ impl FetchTiers {
         request: &CrawlRequest,
         context: &CallContext,
         bypass_cache: bool,
+        filter_lists_off: bool,
     ) -> Result<(PageId, Navigated), CallError> {
-        let Some(pages) = self.served.browser.get() else {
+        let Some(pages) = self.served.browser() else {
             return Err(CallError::protocol(
                 ProtocolFailure::InternalError,
                 "the engine's composition handed the fetch tiers no browser pages",
             ));
         };
+        let hand_over = if hand_over.kept_responses.is_none() && hand_over.kept_config.is_some() {
+            Arc::new(hand_over.with_fresh_kept_responses())
+        } else {
+            Arc::clone(hand_over)
+        };
+        hand_over.browser_chain.start(
+            &request.url,
+            &request.method,
+            request
+                .body
+                .as_ref()
+                .map(|body| Bytes::copy_from_slice(body.bytes())),
+        );
         let run_id = hand_over.run().identity.id();
+        let attempt = hand_over.attempt();
+        let lookup = BorrowedAttemptKey::from_hand_over(&hand_over);
+        let _opening = OwnOpening::enter(&self.served, lookup, Arc::clone(&hand_over));
         let own = OwnFetch {
             url: &request.url,
             method: request.method.as_str(),
             headers: (!request.headers.is_empty()).then_some(&request.headers),
             body: request.body.as_ref().map(HttpBody::bytes),
             bypass_cache,
+            filter_lists_off,
+            page_reuse: page_reuse_enabled(&hand_over.run().identity),
+            attempt: Some(&attempt),
         };
-        OPENING
-            .scope(
-                Arc::clone(hand_over),
-                pages.open(run_id, pooled, own, context),
-            )
-            .await
+        let opened = pages.open(run_id, pooled, own, context).await?;
+        if let Some(kept) = &hand_over.kept_responses {
+            kept.bind_page(&opened.0);
+            if let Some(response) = &opened.1.response {
+                kept.exclude_own_document(&response.request_id);
+            }
+        }
+        self.served
+            .record_own_browser_page(lookup, &opened.0, &hand_over);
+        Ok(opened)
     }
 
     /// The invalid-certificate exception the browser page `page_id`
@@ -2449,7 +1555,7 @@ impl FetchTiers {
         page_id: &PageId,
         url: &str,
     ) -> Option<CertificateExceptionMark> {
-        let pages = self.served.browser.get()?;
+        let pages = self.served.browser()?;
         let url = Url::parse(url).ok()?;
         let host = url.host_str()?;
         pages
@@ -2472,7 +1578,7 @@ impl FetchTiers {
         if response.from_service_worker {
             return false;
         }
-        let Some(pages) = self.served.browser.get() else {
+        let Some(pages) = self.served.browser() else {
             return false;
         };
         pages.forwarded(page_id, &response.url).await
@@ -2497,10 +1603,17 @@ impl FetchTiers {
         pooled: &SessionId,
         context: &CallContext,
     ) -> Result<(), CallError> {
-        match self.served.browser.get() {
-            Some(pages) => pages.retire(run_id, pooled, context).await,
+        let light_id = light_session_id(pooled);
+        let result = match self.served.browser() {
+            Some(pages) => {
+                let first = pages.retire(run_id, pooled, context).await;
+                let _ = pages.retire(run_id, &light_id, context).await;
+                first
+            }
             None => Ok(()),
-        }
+        };
+        self.served.light().retire(run_id, pooled);
+        result
     }
 
     /// The type of the browser page `page_id`'s crawl request's own
@@ -2508,10 +1621,7 @@ impl FetchTiers {
     /// its navigation stopped at the interception, before anything read
     /// its body, and its request ends `skipped` (ADR 0119).
     pub fn browser_refused(&self, page_id: &PageId) -> Option<String> {
-        lock(&self.served.pages)
-            .browser
-            .get(page_id)
-            .and_then(|read| read.refused.clone())
+        self.served.browser_refused(page_id)
     }
 
     /// The encoding the browser page `page_id`'s crawl request's own
@@ -2523,33 +1633,27 @@ impl FetchTiers {
         page_id: &PageId,
         encoding: Option<&str>,
     ) -> Option<EncodingProvenance> {
-        let own = lock(&self.served.pages)
-            .browser
-            .get(page_id)
-            .and_then(|read| read.own);
-        let encoding = encoding
-            .map(str::to_owned)
-            .or_else(|| own.map(|read| read.encoding.name().to_owned()))?;
-        Some(EncodingProvenance {
-            encoding,
-            source: own.map(|read| read.source.provenance()),
-        })
+        self.served.browser_encoding(page_id, encoding)
     }
 
     /// The URL of the last main-frame document the browser page `page_id`
     /// reached, which a script's redirect moves past its navigation's
     /// answer (ADR 0118); `None` before it reached one.
     pub fn browser_ended_at(&self, page_id: &PageId) -> Option<String> {
-        lock(&self.served.pages)
-            .browser
-            .get(page_id)
-            .and_then(|read| read.ended_at.clone())
+        self.served.browser_ended_at(page_id)
     }
 
     /// Computes the Page signature of an open browser page `page_id` for a
     /// Continuous crawl revisit (ADR 0139): reads the rendered document HTML
-    /// via [`BrowserPages::read`] and hashes it on `run`'s analysis pool.
-    /// Returns `None` if the page is closed or cannot be read.
+    /// via [`BrowserPages::read`], enforces `network.max_body_size` under
+    /// `crawl.analysis.budget_scope: all_bodies` (spec #2194; #3250), and
+    /// hashes it on `run`'s analysis pool. Returns `Ok(None)` if the page is
+    /// closed or cannot be read.
+    ///
+    /// # Errors
+    ///
+    /// `response_limit_exceeded` naming `network.max_body_size` when under
+    /// `all_bodies` and the rendered HTML exceeds `network.max_body_size`.
     ///
     /// # Cancel safety
     ///
@@ -2561,18 +1665,34 @@ impl FetchTiers {
         page_id: &PageId,
         url: &str,
         extractor: Option<goodfetch_extractor::BuiltIn>,
-    ) -> Option<[u8; 32]> {
-        let pages = self.served.browser.get()?;
-        let value = pages
+    ) -> Result<Option<[u8; 32]>, CallError> {
+        let Some(pages) = self.served.browser() else {
+            return Ok(None);
+        };
+        let Ok(Some(value)) = pages
             .read(
                 page_id,
                 "() => ({ html: document.documentElement ? document.documentElement.outerHTML : '', base: document.baseURI || location.href })",
                 serde_json::json!({}),
+                CosmeticSelectors::Omit,
                 "revisit.signature",
             )
             .await
-            .ok()??;
-        let html = value.get("html")?.as_str()?.to_owned();
+        else {
+            return Ok(None);
+        };
+        let Some(html) = value.get("html").and_then(serde_json::Value::as_str) else {
+            return Ok(None);
+        };
+        let html = html.to_owned();
+        let bytes = u64::try_from(html.len()).unwrap_or(u64::MAX);
+        goodfetch_engine::response_limits::Limits::judge_rendered_document(
+            run.settings()
+                .map(goodfetch_engine::settings::RunSettings::resolved),
+            url,
+            bytes,
+        )
+        .map_err(|exceeded| exceeded.error())?;
         let base_url = value
             .get("base")
             .and_then(serde_json::Value::as_str)
@@ -2596,7 +1716,7 @@ impl FetchTiers {
                 )
             })
             .await;
-        Some(signature)
+        Ok(Some(signature))
     }
 
     /// Closes the browser page `page_id` [`FetchTiers::browser`] opened.
@@ -2605,109 +1725,116 @@ impl FetchTiers {
     ///
     /// Dropping the future may leave the page open, until its Run ends.
     pub async fn close_browser(&self, page_id: &PageId) {
-        lock(&self.served.pages).browser.remove(page_id);
-        if let Some(pages) = self.served.browser.get() {
+        self.served.detach_browser_page(page_id);
+        let held_light = self.served.take_light_page(page_id);
+        if let Some(pages) = self.served.browser() {
             pages.close(page_id).await;
         }
+        drop(held_light);
+    }
+
+    /// Releases the browser page `page_id` back to its Session as a Spare page
+    /// when `crawl.browser.page_reuse` is on and `healthy` is true, otherwise
+    /// closes it (ADR 0143; #2182). Lightpanda pages always close.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future may leave the page open, until its Run ends.
+    pub async fn release_browser(&self, run: &RunIdentity, page_id: &PageId, healthy: bool) {
+        self.served.detach_browser_page(page_id);
+        let held_light = self.served.take_light_page(page_id);
+        if let Some(pages) = self.served.browser() {
+            if held_light.is_some() {
+                pages.close(page_id).await;
+            } else {
+                pages.release(page_id, release_options(run, healthy)).await;
+            }
+        }
+        drop(held_light);
+    }
+
+    /// The [`KeptResponses`] collector attached to the open browser or
+    /// `light_browser` page `page_id`, if any (ADR 0110).
+    pub fn browser_kept_responses(
+        &self,
+        page_id: &PageId,
+    ) -> Option<crate::kept_responses::KeptResponses> {
+        self.served.browser_kept_responses(page_id)
+    }
+
+    /// Marks the served document-tier page `page_id` as escalated (under
+    /// `auto`) or returns `browser_required` (under a forced tier) for `call`.
+    pub fn unserved_call(&self, page_id: &PageId, call: &'static str) -> CallError {
+        self.served.unserved(page_id, call, false)
+    }
+
+    /// As [`Self::unserved_call`], for a wait no replayed call answered.
+    pub fn unserved_wait(&self, page_id: &PageId, call: &'static str) -> CallError {
+        self.served.unserved(page_id, call, true)
+    }
+
+    /// Answers `crawl_request.kept_response` on the `discovered_api` page
+    /// `page_id` from its replayed calls (ADRs 0093 and 0110).
+    ///
+    /// # Errors
+    ///
+    /// `egress_refused` when a replayed call violates the Run's egress policy,
+    /// `response_limit_exceeded` when a replayed JSON body nests past
+    /// `network.max_json_depth`, `attempt_ended` (`escalated`) under `auto` or
+    /// `browser_required` under a forced tier when no replayed call matches
+    /// `pattern`, or `closed` once the page closes.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe: dropping the future stops waiting; any call already
+    /// replayed remains kept in the page's collector for later reads, and any
+    /// in-flight call is retried on the next read without skipping the rest of
+    /// its series.
+    pub async fn replayed_kept_response(
+        &self,
+        page_id: &PageId,
+        pattern: &goodfetch_page::url_pattern::UrlPattern,
+    ) -> Result<PageResponse, CallError> {
+        calls::replayed::kept_response(&self.served, page_id, pattern).await
+    }
+
+    /// Answers `crawl_request.kept_responses` on the `discovered_api` page
+    /// `page_id` from its replayed calls (ADRs 0093 and 0110).
+    ///
+    /// # Errors
+    ///
+    /// `egress_refused`, `response_limit_exceeded`, `attempt_ended`
+    /// (`escalated`) under `auto` or `browser_required` under a forced tier
+    /// when replay breaks or keeps no matching call, or `closed` once the page
+    /// closes.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe: dropping the future stops stepping the replay cursor;
+    /// calls already replayed remain kept in the page's collector, and any
+    /// in-flight call is retried on the next read without skipping the rest of
+    /// its series.
+    pub async fn replayed_kept_responses(
+        &self,
+        page_id: &PageId,
+        filter: Option<&goodfetch_page::url_pattern::UrlPattern>,
+    ) -> Result<Vec<PageResponse>, CallError> {
+        calls::replayed::kept_responses(&self.served, page_id, filter).await
     }
 
     /// The served page `page_id`, while it is open.
     fn served_page(&self, page_id: &PageId) -> Option<Arc<ServedPage>> {
-        lock(&self.served.pages).open.get(page_id).map(Arc::clone)
+        self.served.served_page(page_id)
     }
 
-    /// The hand-over whose value, reader and observer a page of `run`
-    /// opening now takes: that of the attempt whose own browser page
-    /// [`FetchTiers::browser`] is opening, whichever attempt of the Run
-    /// handed its pages over since (#2083); else that of the attempt that
-    /// handed `run`'s pages over last.
-    fn handed_over(&self, run: &RunId) -> Option<Arc<HandOver>> {
-        if let Ok(opening) = OPENING.try_with(Arc::clone)
-            && opening.run().identity.id() == run
-        {
-            return Some(opening);
-        }
-        lock(&self.served.handed)
-            .by_run
-            .get(run)
-            .and_then(|attempts| attempts.last())
-            .map(|(_, hand_over)| Arc::clone(hand_over))
-    }
-
-    /// The ID of the next `page.request` of the served page `page_id`.
-    fn next_request(&self, page_id: &PageId) -> String {
-        let mut pages = lock(&self.served.pages);
-        let number = pages.open.get_mut(page_id).map_or(0, |page| {
-            let page = Arc::make_mut(page);
-            page.requests += 1;
-            page.requests
-        });
-        format!("{}-request-{number}", page_id.0)
-    }
-
-    /// Keeps `body`, the response body of the served page `page_id`'s
-    /// request `request_id`, for `response.body`.
-    fn keep_body(&self, page_id: &PageId, request_id: &str, body: BodyHandle) {
-        if let Some(page) = lock(&self.served.pages).open.get_mut(page_id) {
-            Arc::make_mut(page)
-                .bodies
-                .insert(request_id.to_owned(), body);
-        }
-    }
-
-    /// Puts the document `opened`, which a navigation of the served page
-    /// `page_id` reached, in its old one's place, where `at` says in the
-    /// page's history.
-    fn navigated(&self, page_id: &PageId, opened: Opened, at: History) {
-        let mut pages = lock(&self.served.pages);
-        let Some(page) = pages.open.get_mut(page_id) else {
-            return;
-        };
-        let page = Arc::make_mut(page);
-        match at {
-            History::Pushed => {
-                page.history.truncate(page.at + 1);
-                page.history.push(opened.document.url.clone());
-                page.at = page.history.len() - 1;
-            }
-            History::At(entry) => {
-                page.at = entry;
-                if let Some(url) = page.history.get_mut(entry) {
-                    url.clone_from(&opened.document.url);
-                }
-            }
-        }
-        page.document = Arc::clone(&opened.document);
-        page.not_document.clone_from(&opened.not_document);
-        page.read = opened.read;
-        page.untouched = Arc::clone(&opened.untouched);
-        page.classified = Classified::NotRead;
-        pages.opened(page_id, opened);
-    }
-
-    /// The error of `call` on the served page `page_id`, which its tier
-    /// cannot serve exactly: under `auto` the page is escalated, by its
-    /// first such call; under a forced tier `browser_required`. `waits`
-    /// when the call waits for content the document lacks.
-    fn unserved(&self, page_id: &PageId, call: &'static str, waits: bool) -> CallError {
-        let mut pages = lock(&self.served.pages);
-        let Some(page) = pages.open.get_mut(page_id) else {
-            return CallError::new(
-                &goodfetch_protocol::connection::CLOSED,
-                format!("the page `{}` is closed", page_id.0),
-                &serde_json::json!({ "page_id": page_id }),
-            );
-        };
-        let first = page.escalated.unwrap_or(call);
-        match unserved(&page.choice, first, waits) {
-            Unserved::Escalated(error) => {
-                if page.escalated.is_none() {
-                    Arc::make_mut(page).escalated = Some(first);
-                }
-                error
-            }
-            Unserved::Refused(error) => error,
-        }
+    #[cfg(test)]
+    fn lookup_attempt(
+        &self,
+        run: &RunId,
+        attempt: &goodfetch_protocol::page::PageAttempt,
+        own: bool,
+    ) -> Option<Arc<HandOver>> {
+        self.served.lookup_attempt(run, attempt, own)
     }
 }
 
@@ -2720,7 +1847,7 @@ impl RunOfCall for FetchTiers {
     ) -> Pin<Box<dyn Future<Output = Option<RunId>> + Send + 'a>> {
         let run = self
             .served_page(&PageId(page_id.to_owned()))
-            .map(|page| page.hand_over.run().identity.id().clone());
+            .map(|page| page.hand_over().run().identity.id().clone());
         Box::pin(std::future::ready(run))
     }
 
@@ -2730,85 +1857,114 @@ impl RunOfCall for FetchTiers {
 }
 
 impl HandlerPages for FetchTiers {
-    /// The value of the attempt opening its own browser page, else of the
-    /// one that handed its Run's pages over last, while its handler runs
-    /// ([`FetchTiers::handed_over`]); else a program's page's, empty.
-    fn value(&self, run: &RunId, session: &SessionId) -> PageValue {
-        match self.handed_over(run) {
-            Some(hand_over) => {
-                let (page_check, extractor) = (hand_over.page_check.clone(), hand_over.extractor);
-                PageValue::new(Gate::new(Arc::clone(&hand_over)), Lease::new(hand_over))
-                    .with_page_check(page_check)
-                    .with_extractor(extractor)
+    /// The value of the attempt named by `opening`: exact
+    /// `(crawl_request_id, lease_epoch)` match when live, an ended lease
+    /// failing closed with `attempt_ended` when stale, and empty for a
+    /// program's own page ([`PageOpening::Program`]).
+    fn value(&self, run: &RunId, session: &SessionId, opening: PageOpening<'_>) -> PageValue {
+        match opening {
+            PageOpening::Program => ProgramPages.value(run, session, opening),
+            PageOpening::Handler(attempt) | PageOpening::Own(attempt) => {
+                let own = matches!(opening, PageOpening::Own(_));
+                match self.served.lookup_attempt(run, attempt, own) {
+                    Some(hand_over) => {
+                        let (page_check, extractor) =
+                            (hand_over.page_check.clone(), hand_over.extractor);
+                        PageValue::new(Gate::new(Arc::clone(&hand_over)), Lease::new(hand_over))
+                            .with_page_check(page_check)
+                            .with_extractor(extractor)
+                    }
+                    None => PageValue::new(Admitted, EndedLease::new(attempt)),
+                }
             }
-            None => ProgramPages.value(run, session),
         }
     }
 
-    /// The capture of the attempt that handed its Run's pages over last,
-    /// while its handler runs, when it is a sample's browser run (the
-    /// `discovered_api` module); else a program's page's, none.
-    fn observer(&self, run: &RunId, session: &SessionId) -> Option<Observer> {
-        match self
-            .handed_over(run)
-            .and_then(|hand_over| hand_over.capture.clone())
-        {
-            Some(capture) => Some(Observer::new(capture)),
-            None => ProgramPages.observer(run, session),
+    /// The response observer of the attempt opening a page: an attempt's own
+    /// crawl page ([`PageOpening::Own`]) gets its kept-responses collector
+    /// (ADR 0110) and/or a sample's `discovered_api` capture; a page opened by
+    /// a handler ([`PageOpening::Handler`]) gets only the sample capture (no
+    /// kept-responses observer, ADR 0110); a program's page gets none.
+    fn observer(
+        &self,
+        run: &RunId,
+        session: &SessionId,
+        opening: PageOpening<'_>,
+    ) -> Option<Observer> {
+        match opening {
+            PageOpening::Program => ProgramPages.observer(run, session, opening),
+            PageOpening::Handler(attempt) => {
+                let hand_over = self.served.lookup_attempt(run, attempt, false)?;
+                hand_over.capture.clone().map(Observer::new)
+            }
+            PageOpening::Own(attempt) => {
+                let hand_over = self.served.lookup_attempt(run, attempt, true)?;
+                let kept = hand_over.kept_responses.clone();
+                let capture = hand_over.capture.clone();
+                match (capture, kept) {
+                    (Some(capture), Some(kept)) => Some(Observer::new(
+                        crate::kept_responses::CombinedObserver::new(capture, kept),
+                    )),
+                    (Some(capture), None) => Some(Observer::new(capture)),
+                    (None, Some(kept)) => Some(Observer::new(kept)),
+                    (None, None) => ProgramPages.observer(run, session, opening),
+                }
+            }
         }
     }
 
-    /// The browser tier's document reader of the attempt that handed its
-    /// Run's pages over last, while its handler runs; else a program's
-    /// page's, none.
-    fn reader(&self, run: &RunId, session: &SessionId) -> Option<Reader> {
-        let Some(hand_over) = self.handed_over(run) else {
-            return ProgramPages.reader(run, session);
-        };
-        let handled = hand_over
-            .run()
-            .identity
-            .settings()
-            .map(|settings| Following::of(settings.resolved()).handled)
-            .unwrap_or_default();
-        Some(Reader::new(reading::BrowserReader {
-            served: Arc::clone(&self.served),
-            hand_over,
-            handled,
-        }))
+    /// The browser tier's document reader of the attempt named by `opening`;
+    /// none for a program's page or a stale attempt.
+    fn reader(&self, run: &RunId, session: &SessionId, opening: PageOpening<'_>) -> Option<Reader> {
+        match opening {
+            PageOpening::Program => ProgramPages.reader(run, session, opening),
+            PageOpening::Handler(attempt) | PageOpening::Own(attempt) => {
+                let own = matches!(opening, PageOpening::Own(_));
+                let hand_over = self.served.lookup_attempt(run, attempt, own)?;
+                Some(Reader::new(reading::BrowserReader::new(
+                    Arc::clone(&self.served),
+                    hand_over,
+                )))
+            }
+        }
     }
 
     fn session_settings(
         &self,
         run: &RunId,
         _session: &SessionId,
+        opening: PageOpening<'_>,
     ) -> goodfetch_engine::settings::Values {
-        OPENING
-            .try_with(Arc::clone)
-            .ok()
-            .filter(|opening| opening.run().identity.id() == run)
-            .map(|hand_over| hand_over.label_settings.clone())
-            .unwrap_or_default()
+        match opening {
+            PageOpening::Own(attempt) => self
+                .served
+                .lookup_attempt(run, attempt, true)
+                .map(|hand_over| hand_over.label_settings.clone())
+                .unwrap_or_default(),
+            PageOpening::Program | PageOpening::Handler(_) => {
+                goodfetch_engine::settings::Values::default()
+            }
+        }
     }
 
     fn own_secret_headers(
         &self,
         run: &RunId,
         _session: &SessionId,
+        opening: PageOpening<'_>,
     ) -> BTreeMap<String, goodfetch_protocol::page::request::SecretHeader> {
-        OPENING
-            .try_with(Arc::clone)
-            .ok()
-            .filter(|opening| opening.run().identity.id() == run)
-            .map(|hand_over| hand_over.secret_headers.clone())
-            .unwrap_or_default()
+        match opening {
+            PageOpening::Own(attempt) => self
+                .served
+                .lookup_attempt(run, attempt, true)
+                .map(|hand_over| hand_over.secret_headers.clone())
+                .unwrap_or_default(),
+            PageOpening::Program | PageOpening::Handler(_) => BTreeMap::new(),
+        }
     }
 
     fn document(&self, page_id: &PageId) -> Option<Arc<ServedDocument>> {
-        lock(&self.served.pages)
-            .open
-            .get(page_id)
-            .map(|page| Arc::clone(&page.document))
+        self.served.document(page_id)
     }
 
     /// A crawl handler's call encloses the calls on its pages (ADR 0080).
@@ -2819,11 +1975,7 @@ impl HandlerPages for FetchTiers {
     /// The handler call enclosing the served page's attempt, through its
     /// lease (ADR 0080).
     fn enclosing(&self, page_id: &PageId) -> Option<Enclosing> {
-        let hand_over = lock(&self.served.pages)
-            .open
-            .get(page_id)
-            .map(|page| Arc::clone(&page.hand_over))?;
-        hand_over.lease.enclosing()
+        self.served.enclosing(page_id)
     }
 
     fn call(
@@ -2833,8 +1985,8 @@ impl HandlerPages for FetchTiers {
         params: ReadParams<'_>,
         context: &CallContext,
     ) -> Option<GuardAnswer> {
-        let served = calls::on_browser(self, page_id, operation, params)
-            .or_else(|| calls::answer(self, page_id, operation, params))?;
+        let served = calls::on_browser(&self.served, page_id, operation, params)
+            .or_else(|| calls::answer(&self.served, page_id, operation, params))?;
         let context = context.clone();
         Some(Box::pin(async move {
             Answered::encode(&context, &served.await?)
@@ -2842,1146 +1994,6 @@ impl HandlerPages for FetchTiers {
     }
 
     fn opened(&self, pages: Arc<dyn BrowserPages>) {
-        // A second composition of the same value keeps the first's pages.
-        let _ = self.served.browser.set(pages);
-    }
-}
-
-/// Hands the Run's report the warning that the installed browser's version
-/// was not read, so its Sessions' own transport presents no browser
-/// identity (ADR 0021).
-async fn warn_version_unread((run, warnings): (&RunIdentity, &ReportWarnings), unread: &Unread) {
-    let warning = RunWarning {
-        code: BROWSER_VERSION_UNREAD.to_owned(),
-        message: unread.to_string(),
-        sessions: Vec::new(),
-        folder: None,
-    };
-    if let Err(error) = warnings.warn(warning).await {
-        tracing::warn!(%error, run_id = %run.id(), "the warning that the installed browser's version was not read was not kept");
-    }
-}
-
-/// The HTTP tier of one Run: its transport, whose connections its hops
-/// share, and the engine's timeouts its fetches wait under.
-#[derive(Clone)]
-pub struct HttpTier {
-    /// reqwest, or browser-fetch in a Session that may move to the browser,
-    /// answering from `caching` first.
-    transport: Arc<dyn Transport>,
-    /// `transport` without `caching`, which a pool Session's own caching
-    /// is put over.
-    uncached: Arc<dyn Transport>,
-    /// The engine's own HTTP transport (reqwest, `SessionProxies`, or the test
-    /// seam), used for site-preference files (`robots.txt`, AI-use signals) so
-    /// a Fetch backend Plugin is not billed for them.
-    site_transport: Arc<dyn Transport>,
-    /// The Run's configured Fetch backend transport (`fetch.backend`), when
-    /// set (spec #597; ADRs 0033 and 0104).
-    backend: Option<Arc<FetchBackendTransport>>,
-    /// The Run's egress policy, which every transport judges each URL by.
-    egress: Policy,
-    /// The address check of the tier's reqwest connections, run ahead of a
-    /// request whatever transport then sends it.
-    addresses: AddressCheck,
-    /// The timeouts its fetches wait under and the limits they read under.
-    bounds: FetchBounds,
-    /// Its Run's hedges and requests in flight, which no other Run shares.
-    redundant: Arc<Redundant>,
-    /// What its requests' redirect chains follow.
-    following: Following,
-    /// The reqwest transports of the Run's Sessions that hold their own
-    /// local addresses, which every clone shares.
-    sessions: Arc<SessionTransports>,
-    /// The cookie jars of the Run's Sessions that send their HTTP
-    /// themselves, which every clone shares.
-    jars: Arc<Jars>,
-    /// The proxies of the Run's Sessions, when it sets one, which every
-    /// clone shares (#1640).
-    proxies: Option<Arc<SessionProxies>>,
-    /// The proxied transport of the specific Session [`HttpTier::of_session`]
-    /// bound this tier to, when the Run uses a proxy (spec #600).
-    session_proxy: Option<Arc<crate::proxied::Proxied>>,
-    /// What its transports answer from before they send, unless the Run
-    /// only sends (ADR 0046).
-    caching: Option<Arc<Caching>>,
-    /// The Session's cookie jar when [`HttpTier::keeping_cookies_of`] wrapped
-    /// the transport, kept so [`HttpTier::deferred_transport`] preserves it.
-    jar: Option<Arc<crate::cookies::Jar>>,
-    /// Per-attempt WARC capture tap when `warc.enabled` is true (ADRs 0105
-    /// and 0122; spec #582).
-    warc: Option<crate::warc::WarcCapture>,
-}
-
-/// The reqwest transport of each local source an open Session of the Run sends
-/// from (ADR 0044), built on its first use, so the hops of Sessions that share
-/// one share its connections. Each source stays kept only while at least one
-/// open Session holds it: when the last Session holding a source closes
-/// ([`SessionTransports::forget`]), the source's transport is dropped so a
-/// closed source keeps neither its connection pool nor its resolver
-/// (STYLE.md, bounded memory; #2369).
-struct SessionTransports {
-    /// The Run's transport configuration, its `local` replaced for each.
-    config: TransportConfig,
-    /// The document request each presents: its Sessions' browser's.
-    presents: Option<DocumentRequest>,
-    built: Mutex<Built>,
-}
-
-/// One kept local source: its shared transport and the open Sessions that
-/// currently hold it.
-struct KeptSource {
-    transport: (Arc<Reqwest>, AddressCheck),
-    holders: BTreeSet<SessionId>,
-}
-
-/// The transports a Run's open Sessions hold, indexed by local source and by
-/// open Session so closing a Session drops its source once no open Session
-/// holds it.
-#[derive(Default)]
-struct Built {
-    transports: BTreeMap<LocalSource, KeptSource>,
-    sessions: BTreeMap<SessionId, LocalSource>,
-}
-
-impl SessionTransports {
-    #[cfg(test)]
-    fn new(config: TransportConfig, presents: Option<DocumentRequest>) -> Self {
-        Self {
-            config,
-            presents,
-            built: Mutex::new(Built::default()),
-        }
-    }
-
-    fn owned(
-        config: TransportConfig,
-        presents: Option<DocumentRequest>,
-        owner: goodfetch_engine::sync::StateOwner,
-    ) -> Self {
-        Self {
-            config,
-            presents,
-            built: Mutex::owned(Built::default(), owner),
-        }
-    }
-
-    /// The transport of `local` held for `session`, built when no open Session
-    /// holds `local` yet.
-    ///
-    /// # Errors
-    ///
-    /// A message when its transport cannot be built.
-    fn of(
-        &self,
-        session: &SessionId,
-        local: &LocalSource,
-    ) -> Result<(Arc<Reqwest>, AddressCheck), String> {
-        let mut built = self.built.lock();
-        if built.sessions.get(session) == Some(local)
-            && let Some(kept) = built.transports.get(local)
-        {
-            return Ok(kept.transport.clone());
-        }
-        if let Some(previous) = built.sessions.remove(session) {
-            Self::detach(&mut built.transports, &previous, session);
-        }
-        if let Some(kept) = built.transports.get_mut(local) {
-            kept.holders.insert(session.clone());
-            let transport = kept.transport.clone();
-            built.sessions.insert(session.clone(), local.clone());
-            tracing::trace!(
-                target: "goodfetch::session_transports",
-                action = "attached",
-                kept = built.transports.len(),
-                open_sessions = built.sessions.len(),
-                "a Session shared a kept local source transport"
-            );
-            return Ok(transport);
-        }
-        let transport = Reqwest::new(TransportConfig {
-            local: Some(local.clone()),
-            ..self.config.clone()
-        })
-        .map_err(|error| error.to_string())?
-        .presenting(self.presents.clone());
-        let addresses = transport.address_check();
-        let transport = (Arc::new(transport), addresses);
-        built.transports.insert(
-            local.clone(),
-            KeptSource {
-                transport: transport.clone(),
-                holders: BTreeSet::from([session.clone()]),
-            },
-        );
-        built.sessions.insert(session.clone(), local.clone());
-        tracing::trace!(
-            target: "goodfetch::session_transports",
-            action = "built",
-            kept = built.transports.len(),
-            open_sessions = built.sessions.len(),
-            "built a local source transport for a Session"
-        );
-        Ok(transport)
-    }
-
-    /// Detaches `session` from its local source, dropping that source's
-    /// transport once no open Session holds it.
-    fn forget(&self, session: &SessionId) {
-        let mut built = self.built.lock();
-        let Some(local) = built.sessions.remove(session) else {
-            return;
-        };
-        let dropped = Self::detach(&mut built.transports, &local, session);
-        tracing::trace!(
-            target: "goodfetch::session_transports",
-            action = if dropped { "dropped" } else { "detached" },
-            kept = built.transports.len(),
-            open_sessions = built.sessions.len(),
-            "forgot a closed Session's local source"
-        );
-    }
-
-    /// Removes `session` from `local`'s holders, removing `local` from
-    /// `transports` and answering `true` when it was the last holder.
-    fn detach(
-        transports: &mut BTreeMap<LocalSource, KeptSource>,
-        local: &LocalSource,
-        session: &SessionId,
-    ) -> bool {
-        let remove = transports.get_mut(local).is_some_and(|kept| {
-            kept.holders.remove(session);
-            kept.holders.is_empty()
-        });
-        if remove {
-            transports.remove(local);
-        }
-        remove
-    }
-}
-
-/// `transport` answering from `caching` first, when the Run does not only
-/// send.
-fn answering(caching: Option<&Arc<Caching>>, transport: &Arc<dyn Transport>) -> Arc<dyn Transport> {
-    match caching {
-        Some(caching) => cached::over(caching, Arc::clone(transport)),
-        None => Arc::clone(transport),
-    }
-}
-
-/// Wraps `transport` with `warc`'s tap when `warc.content` is `all` (so
-/// non-document HTTP requests such as `robots.txt` and `page.request` are
-/// captured in addition to documents and redirect hops).
-fn wrap_warc_if_all(
-    warc: Option<&crate::warc::WarcCapture>,
-    transport: Arc<dyn Transport>,
-) -> Arc<dyn Transport> {
-    match warc {
-        Some(capture)
-            if capture.content == goodfetch_protocol::foxhound::warc::WarcContent::All =>
-        {
-            crate::warc::wrap(capture.clone(), transport)
-        }
-        _ => transport,
-    }
-}
-
-/// How many redirects a robots.txt fetch follows: RFC 9309 §2.3.1.2's
-/// least.
-const ROBOTS_TXT_REDIRECTS: usize = 5;
-
-impl HttpTier {
-    /// The tier as the pool Session `session`, holding the local addresses
-    /// `local`, sends on it: its connections and DNS queries leave from
-    /// them (ADR 0044), from the Run's for `None`, and, when the Run sets
-    /// a proxy, its hops go through the proxy the Session took on its first
-    /// hop, which it holds until it retires (#1640).
-    ///
-    /// # Errors
-    ///
-    /// A message when its transport cannot be built.
-    pub fn of_session(
-        &self,
-        session: &SessionId,
-        proxy_kind: Option<goodfetch_protocol::page::proxy::ProxyKind>,
-        local: Option<&LocalSource>,
-    ) -> Result<HttpTier, String> {
-        let own = local.filter(|local| self.sessions.config.local.as_ref() != Some(*local));
-        let (direct, addresses) = match own {
-            Some(local) => {
-                let (transport, addresses) = self.sessions.of(session, local)?;
-                (Some(transport as Arc<dyn Transport>), addresses)
-            }
-            None => (None, self.addresses.clone()),
-        };
-        let (uncached, session_proxy, backend) = if let Some(backend) = &self.backend {
-            let session_proxy = self
-                .proxies
-                .as_ref()
-                .map(|proxies| proxies.of(session, proxy_kind, own.cloned(), direct.clone()));
-            let fallback: Arc<dyn Transport> = match (&session_proxy, direct) {
-                (Some(proxy), _) => Arc::clone(proxy) as Arc<dyn Transport>,
-                (None, Some(direct)) => direct,
-                (None, None) => Arc::clone(&self.site_transport),
-            };
-            let bound =
-                Arc::new(backend.for_session(addresses.clone(), session_proxy.clone(), fallback));
-            let uncached: Arc<dyn Transport> = Arc::clone(&bound) as Arc<dyn Transport>;
-            (uncached, session_proxy, Some(bound))
-        } else {
-            match (&self.proxies, direct) {
-                (Some(proxies), direct) => {
-                    let bound = proxies.of(session, proxy_kind, own.cloned(), direct);
-                    let session_proxy = Arc::clone(&bound);
-                    (bound as Arc<dyn Transport>, Some(session_proxy), None)
-                }
-                (None, Some(direct)) => (direct, None, None),
-                // The Run's own transport, already answering from its source.
-                (None, None) => {
-                    return Ok(HttpTier {
-                        addresses,
-                        ..self.clone()
-                    });
-                }
-            }
-        };
-        Ok(HttpTier {
-            transport: wrap_warc_if_all(
-                self.warc.as_ref(),
-                answering(self.caching.as_ref(), &uncached),
-            ),
-            uncached,
-            backend,
-            session_proxy,
-            addresses,
-            ..self.clone()
-        })
-    }
-
-    /// Whether this Session's proxy has not finished opening yet (spec #600;
-    /// ADR 0102).
-    #[must_use]
-    pub fn needs_session_open(&self) -> bool {
-        self.session_proxy
-            .as_ref()
-            .is_some_and(|proxy| !proxy.is_open())
-    }
-
-    /// Opens this Session's proxy now if it has not opened yet, returning any
-    /// proxy open [`CallError`] (such as `proxy_unavailable` or
-    /// `setting_invalid`) without re-opening on the subsequent fetch (spec
-    /// #600; ADR 0102).
-    ///
-    /// # Errors
-    ///
-    /// A proxy open [`CallError`] when opening the Session's proxy failed.
-    pub async fn open_session(&self) -> Result<(), CallError> {
-        let Some(proxy) = &self.session_proxy else {
-            return Ok(());
-        };
-        match proxy.ensure_open().await {
-            Err(crate::driver::TransportFailure::Proxy(failure)) => Err(failure.0),
-            Ok(()) | Err(_) => Ok(()),
-        }
-    }
-
-    /// The tier as the pool Session `session` sends on it itself: its
-    /// hops carry the cookies the answers to its earlier hops set, a
-    /// redirect's among them, and keep those their own answers set (RFC
-    /// 6265), in a jar no other Session reads (ADR 0021); those it sends
-    /// with a cookie or a credential, or whose answer sets one, are
-    /// answered from and kept in its own partition of the Response cache,
-    /// which no other Session reads (ADR 0046).
-    #[must_use]
-    pub fn keeping_cookies_of(&self, session: &SessionId) -> HttpTier {
-        let own = self
-            .caching
-            .as_ref()
-            .map(|caching| caching.of_session(session));
-        let jar = self.jars.of(session);
-        let base: Arc<dyn Transport> = Arc::new(WithJar {
-            transport: answering(own.as_ref(), &self.uncached),
-            jar: Arc::clone(&jar),
-        });
-        HttpTier {
-            transport: wrap_warc_if_all(self.warc.as_ref(), base),
-            caching: own,
-            jar: Some(jar),
-            ..self.clone()
-        }
-    }
-
-    /// Attaches a per-attempt WARC capture tap to this tier (ADRs 0105 and
-    /// 0122; spec #582). Document fetches and their redirect hops are always
-    /// captured; non-document HTTP fetches (`robots.txt`, `page.request`) are
-    /// captured when `capture.content` is `all`.
-    #[must_use]
-    pub fn with_warc_capture(&self, capture: crate::warc::WarcCapture) -> HttpTier {
-        let base = answering(self.caching.as_ref(), &self.uncached);
-        let with_jar: Arc<dyn Transport> = match &self.jar {
-            Some(jar) => Arc::new(WithJar {
-                transport: base,
-                jar: Arc::clone(jar),
-            }),
-            None => base,
-        };
-        HttpTier {
-            transport: wrap_warc_if_all(Some(&capture), with_jar),
-            warc: Some(capture),
-            ..self.clone()
-        }
-    }
-
-    /// A transport for one served document fetch whose cache stores wait in
-    /// the returned [`cached::DeferredStores`] until Block classification and
-    /// Page check pass (ADRs 0006 and 0046, issue 795).
-    fn deferred_transport(&self) -> (Arc<dyn Transport>, cached::DeferredStores) {
-        let (base, deferred) = match &self.caching {
-            None => {
-                let with_jar: Arc<dyn Transport> = match &self.jar {
-                    Some(jar) => Arc::new(WithJar {
-                        transport: Arc::clone(&self.uncached),
-                        jar: Arc::clone(jar),
-                    }),
-                    None => Arc::clone(&self.uncached),
-                };
-                (with_jar, cached::DeferredStores::default())
-            }
-            Some(caching) => {
-                let deferred = cached::DeferredStores::default();
-                let cached_transport =
-                    cached::over_deferred(caching, Arc::clone(&self.uncached), deferred.clone());
-                let with_jar: Arc<dyn Transport> = match &self.jar {
-                    Some(jar) => Arc::new(WithJar {
-                        transport: cached_transport,
-                        jar: Arc::clone(jar),
-                    }),
-                    None => cached_transport,
-                };
-                (with_jar, deferred)
-            }
-        };
-        let transport = match &self.warc {
-            Some(capture) => crate::warc::wrap(capture.clone(), base),
-            None => base,
-        };
-        (transport, deferred)
-    }
-
-    /// Returns a clone whose Fetch backend transport is bound to `lease` so
-    /// every `fetch.request` checks and never outlives the attempt's lease
-    /// (ADRs 0033 and 0080).
-    pub(crate) fn with_lease(&self, lease: Arc<dyn goodfetch_engine::lease::LeaseCheck>) -> Self {
-        let Some(backend) = &self.backend else {
-            return self.clone();
-        };
-        let bound = Arc::new(backend.for_lease(lease));
-        let uncached: Arc<dyn Transport> = Arc::clone(&bound) as Arc<dyn Transport>;
-        let cached = answering(self.caching.as_ref(), &uncached);
-        let transport: Arc<dyn Transport> = match &self.jar {
-            Some(jar) => Arc::new(WithJar {
-                transport: cached,
-                jar: Arc::clone(jar),
-            }),
-            None => cached,
-        };
-        Self {
-            transport: wrap_warc_if_all(self.warc.as_ref(), transport),
-            uncached,
-            backend: Some(bound),
-            ..self.clone()
-        }
-    }
-
-    /// Returns a clone whose HTTP transport uses the engine's own client
-    /// rather than any configured Fetch backend, preserving caching and the
-    /// Session's cookie jar (used by `light_browser` pages so handler
-    /// `page.request` calls never route through `fetch.backend`, issue 1103).
-    #[must_use]
-    pub(crate) fn without_backend(&self) -> Self {
-        let Some(backend) = &self.backend else {
-            return self.clone();
-        };
-        let uncached = backend.fallback();
-        let cached = answering(self.caching.as_ref(), &uncached);
-        let transport: Arc<dyn Transport> = match &self.jar {
-            Some(jar) => Arc::new(WithJar {
-                transport: cached,
-                jar: Arc::clone(jar),
-            }),
-            None => cached,
-        };
-        Self {
-            transport: wrap_warc_if_all(self.warc.as_ref(), transport),
-            uncached,
-            backend: None,
-            ..self.clone()
-        }
-    }
-
-    /// The Session's engine HTTP transport, bypassing any Fetch backend while
-    /// keeping the Session's cookie jar (used by `page.request` inside a
-    /// declared Effect, ADR 0106).
-    pub(crate) fn engine_transport(&self) -> Arc<dyn Transport> {
-        let Some(backend) = &self.backend else {
-            return Arc::clone(&self.transport);
-        };
-        let fallback = backend.fallback();
-        let with_jar: Arc<dyn Transport> = match &self.jar {
-            Some(jar) => Arc::new(WithJar {
-                transport: fallback,
-                jar: Arc::clone(jar),
-            }),
-            None => fallback,
-        };
-        wrap_warc_if_all(self.warc.as_ref(), with_jar)
-    }
-
-    /// The tier Provenance names for a document this tier fetched under
-    /// the tier choice `chosen` (ADR 0023): the tier that sent its hops,
-    /// `browser_fetch` from inside the Session's browser and `http` on a
-    /// transport of its own, whoever chose it; `chosen` itself where it
-    /// names more than who sends, as `discovered_api` and `light_browser`
-    /// do.
-    #[must_use]
-    pub fn sent_on(&self, chosen: FetchTier) -> FetchTier {
-        match chosen {
-            FetchTier::Http | FetchTier::BrowserFetch => self.transport.tier(),
-            other => other,
-        }
-    }
-
-    /// Forgets the pool Session `session`, retired: its cookie jar, its
-    /// local-source transport (once no open Session holds that source, #2369),
-    /// its proxy and its own partition of the Response cache end with it (ADR
-    /// 0046), the Run warned when it outlived its provider's sticky
-    /// lifetime (#1640).
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future may leave the partition undeleted, which the
-    /// Run's discard deletes, or the warning unwritten; the jar, the local
-    /// source and the proxy are forgotten before its first `.await`.
-    pub async fn forget_session(&self, session: &SessionId) {
-        self.jars.forget(session);
-        self.sessions.forget(session);
-        let proxy = self
-            .proxies
-            .as_ref()
-            .and_then(|proxies| proxies.forget(session));
-        if let Some(caching) = &self.caching {
-            caching.forget(session).await;
-        }
-        if let Some(proxy) = proxy {
-            proxy.warn_if_outlived().await;
-        }
-    }
-
-    /// Whether this Run replays a Response recording (ADR 0105).
-    pub fn replaying(&self) -> bool {
-        self.caching
-            .as_ref()
-            .is_some_and(|caching| caching.replaying())
-    }
-
-    /// The address check of the tier's connections, which judges a crawl
-    /// request's URL, and the addresses its name resolves to, before
-    /// anything is sent for it (ADR 0017).
-    pub fn address_check(&self) -> AddressCheck {
-        self.addresses.clone()
-    }
-
-    /// [`HttpTier::robots_txt`] as the navigation gate fetches robots.txt.
-    pub fn robots_txt_fetch(&self) -> RobotsTxtFetch {
-        let tier = self.clone();
-        Arc::new(move |run, location| {
-            let tier = tier.clone();
-            Box::pin(async move { tier.robots_txt(&run, &location).await })
-        })
-    }
-
-    /// Fetches the AI-use signal file at `url` for `run`, `TDMRep`'s
-    /// well-known file or an RSL license, as [`HttpTier::robots_txt`]
-    /// fetches robots.txt: its body, its first 500 KiB, when it answers
-    /// `2xx`; `None` otherwise.
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future closes the fetch's connection.
-    pub async fn signal_file(&self, run: &RunIdentity, url: &Url) -> Option<Vec<u8>> {
-        match self.robots_txt(run, url).await {
-            Answer::Response { status, body } if (200..300).contains(&status) => Some(body),
-            _ => None,
-        }
-    }
-
-    /// Fetches the robots.txt at `location` for `run` (ADR 0086), following
-    /// up to five redirects as RFC 9309 §2.3.1.2 asks: a `3xx` past them,
-    /// or one naming no location, answers as itself, which disallows
-    /// everything until a later fetch; a failed fetch answers why. Only its
-    /// first 500 KiB are read and decoded, all RFC 9309 has a crawler
-    /// parse, under the Run's limits (ADR 0067).
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future closes the fetch's connection.
-    pub async fn robots_txt(&self, run: &RunIdentity, location: &Url) -> Answer {
-        let mut url = location.clone();
-        let mut redirects = 0;
-        loop {
-            let fetched = match fetch_start(
-                self.site_transport.as_ref(),
-                &Hop::get(url.clone()),
-                &self.bounds,
-                &run.clock(),
-                MAX_SIZE,
-            )
-            .await
-            {
-                Ok(fetched) => fetched,
-                Err(failure) => {
-                    if failure.error().code() == goodfetch_protocol::run::RESPONSE_NOT_RECORDED.name
-                    {
-                        // Under replay, a robots.txt the recording lacks is
-                        // already listed as a miss and reads as no rules
-                        // (ADR 0105).
-                        return Answer::Response {
-                            status: 404,
-                            body: Vec::new(),
-                        };
-                    }
-                    return Answer::Unreachable(failure.error().message().to_owned());
-                }
-            };
-            let next = (300..400)
-                .contains(&fetched.status)
-                .then(|| {
-                    fetched
-                        .headers
-                        .iter()
-                        .find(|(name, _)| name == "location")
-                        .and_then(|(_, to)| url.join(to).ok())
-                })
-                .flatten();
-            match next {
-                Some(next) if redirects < ROBOTS_TXT_REDIRECTS => {
-                    redirects += 1;
-                    url = next;
-                }
-                _ => {
-                    return Answer::Response {
-                        status: fetched.status,
-                        body: fetched.body.to_vec(),
-                    };
-                }
-            }
-        }
-    }
-}
-
-/// Provenance's action for the tier a crawl request's attempt ran on.
-const FETCH_TIER_ACTION: &str = "fetch_tier";
-
-/// How an attempt's run came to be on its tier, for its Provenance.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Chosen {
-    /// As its [`TierChoice`] says: forced, or the comparison's choice.
-    AsChosen,
-    /// One run of a sample of the crawl's sample comparison; on the
-    /// browser, the call its cheaper run escalated at, if it did.
-    Sample(Option<&'static str>),
-    /// An escalation to the browser at this call, which the cheaper tier
-    /// could not serve.
-    Escalated(&'static str),
-    /// The winning run of a race of browser-fetch against a navigation
-    /// (`fetch.tier_race`, ADR 0040).
-    Raced,
-}
-
-/// How `choice` came to fetch an attempt's document, as `how` says (ADR
-/// 0023): `forced`, with who forced it, the Run or the Label; `compared`
-/// under `auto`, the sample comparison's choice; `sample`, one run of a
-/// sample; `escalation` to the browser, naming the call the cheaper tier
-/// could not serve; or `race`, the winner of a tier race. It names no
-/// client for replayed calls: the attempt that replays them does.
-pub fn tier_provenance(choice: &TierChoice, how: Chosen) -> TierProvenance {
-    let (chosen, call) = match how {
-        Chosen::AsChosen if choice.forced.is_some() => (TierChosen::Forced, None),
-        Chosen::AsChosen => (TierChosen::Compared, None),
-        Chosen::Sample(call) => (TierChosen::Sample, call),
-        Chosen::Escalated(call) => (TierChosen::Escalation, Some(call)),
-        Chosen::Raced => (TierChosen::Race, None),
-    };
-    TierProvenance {
-        tier: choice.tier.clone(),
-        chosen,
-        forced_by: choice.forced.as_ref().map(|forced| {
-            if forced.label.is_some() {
-                ForcedBy::Label
-            } else {
-                ForcedBy::Run
-            }
-        }),
-        call: call.map(str::to_owned),
-        calls_sent_on: None,
-    }
-}
-
-/// Records in the Provenance of `trace`, its Run's, the tier `tier` for an attempt of the
-/// crawl request `request_id` of `label`, as [`tier_provenance`] gives it,
-/// and the `encoding` its document was read in, with where it came from
-/// (ADR 0119), when it read one; a document the browser read only by its
-/// guess, after an escalation at `fetch.encoding`, is recorded as
-/// `detected`. Answers that encoding as recorded.
-///
-/// # Cancel safety
-///
-/// Dropping the future never stops the line being written once it began.
-pub async fn record_tier(
-    trace: &RunTrace,
-    request_id: &str,
-    label: &str,
-    tier: &TierProvenance,
-    encoding: Option<EncodingProvenance>,
-    origin: Option<&goodfetch_protocol::foxhound::provenance::ResponseOrigin>,
-) -> Option<EncodingProvenance> {
-    // The browser reads a document only a guess decodes with its own
-    // detector (ADR 0119).
-    let encoding = if tier.call.as_deref() == Some(ENCODING_CALL) {
-        encoding.map(|encoding| EncodingProvenance {
-            source: Some(EncodingSource::Detected),
-            ..encoding
-        })
-    } else {
-        encoding
-    };
-    if !trace.logs_provenance() {
-        return encoding;
-    }
-    let mut entry = serde_json::json!({
-        "action": FETCH_TIER_ACTION,
-        "crawl_request_id": request_id,
-        "label": label,
-        "tier": tier.tier,
-        "chosen": tier.chosen,
-    });
-    if let Some(forced_by) = tier.forced_by {
-        entry["forced_by"] = serde_json::json!(forced_by);
-    }
-    if let Some(encoding) = &encoding {
-        entry["encoding"] = serde_json::json!(encoding.encoding);
-        if let Some(source) = encoding.source {
-            entry["encoding_source"] = serde_json::json!(source);
-        }
-    }
-    if let Some(call) = &tier.call {
-        entry["call"] = serde_json::json!(call);
-        if call == ENCODING_CALL && encoding.is_none() {
-            entry["encoding_source"] = serde_json::json!(EncodingSource::Detected);
-        }
-    }
-    if let Some(calls_sent_on) = &tier.calls_sent_on {
-        entry["calls_sent_on"] = serde_json::json!(calls_sent_on);
-    }
-    if let Some(origin) = origin {
-        entry["origin"] = serde_json::json!(origin);
-    }
-    provenance(trace, entry).await;
-    encoding
-}
-
-/// Records `entry`, one Provenance entry of a Run, such as of a request
-/// a fetch tier sent for it, as a line of `trace`, its Run trace's
-/// Provenance log; a line that cannot be written is logged and lost.
-///
-/// # Cancel safety
-///
-/// Dropping the future never stops a line being written once it began.
-pub(crate) async fn provenance(trace: &RunTrace, entry: serde_json::Value) {
-    if let Err(error) = trace.provenance(entry).await {
-        tracing::warn!(%error, "a Provenance entry of the Run trace cannot be written");
-    }
-}
-
-/// Provenance's action for a race of a crawl request's tiers.
-const TIER_RACE_ACTION: &str = "tier_race";
-
-/// How one run of a tier race ended (ADR 0040).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RaceEnd {
-    /// Its result passed the Page check and its Label's comparison first.
-    Won,
-    /// It answered no result that could win.
-    Failed,
-    /// It was sent, then cancelled once the other won.
-    Cancelled,
-    /// It was never sent: the other won first, or Usage had none left.
-    NotSent,
-}
-
-impl RaceEnd {
-    /// Its name in Provenance.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Won => "won",
-            Self::Failed => "failed",
-            Self::Cancelled => "cancelled",
-            Self::NotSent => "not_sent",
-        }
-    }
-}
-
-/// How a tier race of one crawl request ran, for its Provenance.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Race<'a> {
-    /// The crawl request's ID.
-    pub request_id: &'a str,
-    /// Its Label.
-    pub label: &'a str,
-    /// How long after its first request started the navigation was to
-    /// start.
-    pub after: Duration,
-    /// The tier that sent its first request: `browser_fetch` from inside
-    /// a Session's browser, `http` from a Session's own transport (#2421).
-    pub first_sent_on: FetchTier,
-    /// How its first request ended.
-    pub first: RaceEnd,
-    /// How the navigation ended.
-    pub navigation: RaceEnd,
-}
-
-/// Records in the Provenance of `trace`, its Run's, how a tier race ran (ADR 0040): its
-/// delay, how each run ended, the first request under the name of the tier
-/// that sent it, `browser_fetch` or `http`, and which won, that tier,
-/// `browser` or none.
-///
-/// # Cancel safety
-///
-/// Dropping the future never stops the line being written once it began.
-pub async fn record_race(trace: &RunTrace, race: &Race<'_>) {
-    let first = race.first_sent_on.as_str();
-    let winner = if race.first == RaceEnd::Won {
-        Some(first)
-    } else if race.navigation == RaceEnd::Won {
-        Some(FetchTier::Browser.as_str())
-    } else {
-        None
-    };
-    let mut entry = serde_json::json!({
-        "action": TIER_RACE_ACTION,
-        "crawl_request_id": race.request_id,
-        "label": race.label,
-        "after_ms": u64::try_from(race.after.as_millis()).unwrap_or(u64::MAX),
-        "navigation": race.navigation.as_str(),
-        "winner": winner,
-    });
-    entry[first] = serde_json::Value::from(race.first.as_str());
-    provenance(trace, entry).await;
-}
-
-/// Refuses a `fetch.redirect.max` outside 1 to 19, as many redirects as
-/// the browser follows (ADR 0118), with `setting_invalid`.
-fn refuse_redirect_max(settings: &Resolved) -> Result<(), CallError> {
-    let Some(effective) = settings.effective(&FETCH_REDIRECT_MAX) else {
-        return Ok(());
-    };
-    let max = effective.value.as_u64().unwrap_or_default();
-    if (1..=REDIRECT_MAX_LIMIT).contains(&max) {
-        return Ok(());
-    }
-    Err(CallError::new(
-        &SETTING_INVALID,
-        format!(
-            "`{}` is {max} in {}, but a fetch follows from 1 to {REDIRECT_MAX_LIMIT} redirects, as many as the browser follows: list a redirect status in `{}` to hand it to the handler unfollowed.",
-            named::setting_in(FETCH_REDIRECT_MAX.name, effective.layer),
-            effective.layer.as_str(),
-            named::setting_in(CRAWL_HANDLE_STATUSES.name, effective.layer),
-        ),
-        &SettingInvalidDetails {
-            key: FETCH_REDIRECT_MAX.name.to_owned(),
-            layer: Some(effective.layer),
-            reason: format!("expected a count from 1 to {REDIRECT_MAX_LIMIT}, found `{max}`"),
-            limit: None,
-            fix: None,
-        },
-    ))
-}
-
-/// The tier `fetch.tier` forces and the layer that set it; `None` under
-/// `auto`.
-fn forced(settings: &Resolved) -> Option<(FetchTier, SettingsLayer)> {
-    let effective = settings.effective(&FETCH_TIER)?;
-    let tier = FetchTier::named(effective.value.as_str()?)?;
-    Some((tier, effective.layer))
-}
-
-#[derive(Clone)]
-struct SecretHop {
-    placeholders: Arc<HeaderPlaceholders>,
-    transport: Arc<dyn Transport>,
-}
-
-/// Binds `hand_over`'s before-request Hook Secret placeholder headers and
-/// selects the transport for secret-bearing hops (replaying through
-/// `serve_transport` when replaying, else using the engine's own uncached
-/// transport with Session cookies via `WithJar` so plaintext resolved Secrets
-/// never cross into a Fetch backend, coalescing, or the Response cache —
-/// ADR 0033).
-fn bind_secret_hop(
-    run: &BrowserRun,
-    hand_over: &HandOver,
-    tier: &HttpTier,
-    serve_transport: &Arc<dyn Transport>,
-) -> Result<Option<SecretHop>, Unfollowed> {
-    if hand_over.secret_headers.is_empty() {
-        return Ok(None);
-    }
-    let effective = run.identity.settings().map(|settings| {
-        settings
-            .resolved()
-            .beneath(&hand_over.label_settings)
-            .expect("invariant: Label settings were validated at crawl start")
-    });
-    let Some(placeholders) = HeaderPlaceholders::bind(
-        (&run.identity, &run.keys),
-        effective.as_ref(),
-        &hand_over.secret_headers,
-    )
-    .map_err(|error| Unfollowed::from(Stop::failed(error)))?
-    else {
-        return Ok(None);
-    };
-    let uncached = tier
-        .backend
-        .as_ref()
-        .map_or_else(|| Arc::clone(&tier.uncached), |backend| backend.fallback());
-    let transport: Arc<dyn Transport> = if tier.replaying() {
-        Arc::clone(serve_transport)
-    } else {
-        let base: Arc<dyn Transport> = if let Some(jar) = &tier.jar {
-            Arc::new(WithJar {
-                transport: uncached,
-                jar: Arc::clone(jar),
-            })
-        } else {
-            uncached
-        };
-        match &tier.warc {
-            Some(capture) => crate::warc::wrap(capture.clone(), base),
-            None => base,
-        }
-    };
-    Ok(Some(SecretHop {
-        placeholders: Arc::new(placeholders),
-        transport,
-    }))
-}
-
-/// Checks `placeholders` against `hop`'s URL, resolves and injects the Secret
-/// headers, and fetches the hop through `transport` (which preserves Session
-/// cookies and replay recordings while bypassing coalescing and the Response
-/// cache on live Runs).
-async fn fetch_secret_hop(
-    placeholders: &HeaderPlaceholders,
-    transport: &dyn Transport,
-    bounds: &FetchBounds,
-    hop: &mut Hop,
-    clock: &goodfetch_engine::clock::Clock,
-    own: OwnDocument<'_>,
-) -> Result<Fetched, FetchFailure> {
-    placeholders.admit(hop.url.as_str())?;
-    placeholders
-        .apply_to_headers(hop.url.as_str(), &mut hop.headers)
-        .await?;
-    fetch_accepting(transport, hop, bounds, clock, Some(own)).await
-}
-
-/// The first hop of `request`'s fetch.
-///
-/// # Errors
-///
-/// `navigation_failed` for a URL that does not parse.
-fn first_hop(request: &CrawlRequest) -> Result<Hop, Stop> {
-    let url = Url::parse(&request.url).map_err(|error| {
-        Stop::failed(CallError::new(
-            &goodfetch_protocol::page::NAVIGATION_FAILED,
-            format!(
-                "The crawl request's URL `{}` does not parse: {error}.",
-                request.url
-            ),
-            &goodfetch_protocol::page::NavigationFailedDetails {
-                url: Some(request.url.clone()),
-                error: None,
-            },
-        ))
-    })?;
-    Ok(Hop {
-        url,
-        method: http::Method::from_bytes(request.method.as_str().as_bytes())
-            .unwrap_or(http::Method::GET),
-        headers: request
-            .headers
-            .iter()
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect(),
-        body: request
-            .body
-            .as_ref()
-            .map(|body| Bytes::copy_from_slice(body.bytes())),
-        // A crawl request is a read whatever its method (ADR 0106).
-        read: true,
-    })
-}
-
-/// The Provenance mark of the exception `used`.
-fn mark(used: &ExceptionUsed) -> CertificateExceptionMark {
-    CertificateExceptionMark {
-        kind: match used.kind {
-            ExceptionKind::Any => CertificateExceptionKind::Any,
-            _ => CertificateExceptionKind::TrustOnFirstUse,
-        },
-        spki_sha256: used.certificate.to_string(),
-    }
-}
-
-/// The invalid-certificate exceptions of `settings`' `tls.accept_invalid_certs`
-/// for the Run of `run`, whose Secrets `keys` hold, pinning in the person's
-/// known-certificates store of `engine`; none, logged, when an entry names
-/// no host.
-fn exceptions_of(
-    (run, keys): (&RunIdentity, &RunKeys),
-    engine: &EngineContext,
-    settings: &Resolved,
-) -> CertificateExceptions {
-    let book = PinBook {
-        store: engine.known_certificates().clone(),
-        person: CALLER.to_owned(),
-        run_id: Some(run.id().clone()),
-        audit: Arc::new(engine.audit().clone()),
-        clock: run.clock(),
-    };
-    CertificateExceptions::listed(
-        settings.value(&TLS_ACCEPT_INVALID_CERTS),
-        book,
-        keys.secrets().exception_hosts(),
-    )
-    .unwrap_or_else(|error| {
-        tracing::warn!(%error, "`tls.accept_invalid_certs` names no host, so it makes no exception");
-        CertificateExceptions::default()
-    })
-}
-
-/// The `blocked` a crawl request whose document `response` answered,
-/// received at `received`, ends with for `block`: its cause, URL, status
-/// and the time the site's `Retry-After` asks for (ADR 0079).
-/// Whether the Run `run` reads its documents for a Block cause, its
-/// `fetch.block_classification` (ADR 0138).
-fn classifies_blocks(run: &RunIdentity) -> bool {
-    get_or_default(
-        run.settings().map(RunSettings::resolved),
-        &FETCH_BLOCK_CLASSIFICATION,
-    )
-}
-
-fn blocked(block: Block, response: &PageResponse, received: std::time::SystemTime) -> CallError {
-    let retry_after = response
-        .headers
-        .get("retry-after")
-        .map(|value| {
-            retry_after::read(
-                value,
-                response.headers.get("date").map(String::as_str),
-                received,
-            )
-        })
-        .and_then(|asked| match asked {
-            RetryAfter::Until(until) => Some(until),
-            RetryAfter::NoWait | RetryAfter::Unparsable => None,
-        });
-    CallError::new(
-        &BLOCKED,
-        format!(
-            "The document of `{}`, answered with {}, is a block, `{}`: {} (rule `{}`). Its fetch tier is forced, so the request is not moved to the browser.",
-            response.url,
-            response.status,
-            block.cause.as_str(),
-            block.cause.description(),
-            block.rule,
-        ),
-        &BlockedDetails {
-            cause: block.cause,
-            url: response.url.clone(),
-            status: Some(response.status),
-            retry_after,
-        },
-    )
-}
-
-/// The main-content step a page of `run` is signed with, the one its
-/// formats read its main content with: the page crate's one resolver, given
-/// its Label's `content.extractor`, `label` (ADR 0138; spec #2164).
-fn chosen_extractor(run: &RunIdentity, label: Option<BuiltIn>) -> goodfetch_extractor::Chosen {
-    goodfetch_page::extractor::served(run.settings().map(RunSettings::resolved), label)
-}
-
-fn prepare_serve_hop(
-    tier: &HttpTier,
-    request: &CrawlRequest,
-    hand_over: &HandOver,
-) -> Result<(Hop, Following), Unfollowed> {
-    let mut hop = first_hop(request)?;
-    let mut following = tier.following.clone();
-    apply_conditional_revisit(
-        &mut hop,
-        &mut following,
-        hand_over.conditional_revisit.as_ref(),
-    );
-    Ok((hop, following))
-}
-
-fn unaccepted_content_type(
-    url: &Url,
-    refused: &str,
-    redirects: Vec<crate::chain::Redirected>,
-) -> Unfollowed {
-    Unfollowed {
-        stop: Stop::Skipped(Skip {
-            reason: SkipReason::ContentType,
-            message: format!(
-                "`{url}` answered `{refused}`, which its Label's `crawl.content_types` does not list: its body was not read."
-            ),
-        }),
-        redirects: redirects.into(),
-    }
-}
-
-/// Attaches a Continuous crawl revisit's stored `ETag` and `Last-Modified`
-/// validators to `hop` and enables `304 -> Stop::NotModified` on `following`
-/// (ADR 0139).
-fn apply_conditional_revisit(
-    hop: &mut Hop,
-    following: &mut Following,
-    conditional: Option<&crate::gate::ConditionalRevisit>,
-) {
-    let Some(conditional) = conditional else {
-        return;
-    };
-    following.conditional_revisit = true;
-    if let Some(etag) = &conditional.etag
-        && !hop
-            .headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("if-none-match"))
-    {
-        hop.headers.push(("if-none-match".to_owned(), etag.clone()));
-    }
-    if let Some(last_modified) = &conditional.last_modified
-        && !hop
-            .headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("if-modified-since"))
-    {
-        hop.headers
-            .push(("if-modified-since".to_owned(), last_modified.clone()));
+        self.served.set_browser(pages);
     }
 }

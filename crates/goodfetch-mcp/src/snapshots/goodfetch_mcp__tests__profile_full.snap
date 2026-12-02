@@ -127,6 +127,20 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
     },
     {
       "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Completes a fresh Exposed Daemon's one-time setup with its setup code (from `daemon.setup_token` or printed once at startup), lifting `setup_required` and recording `exposed_daemon_set_up` in the Audit log (ADR 0049).",
+      "input_schema_keys": [
+        "code"
+      ],
+      "name": "daemon_setup",
+      "operation": "daemon.setup"
+    },
+    {
+      "annotations": {
         "openWorldHint": false,
         "readOnlyHint": true
       },
@@ -927,6 +941,7 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       },
       "description": "Opens a page in the Run's default Session, which the first call opens with the Run's settings and every later call shares; `page.session()` reaches it. The first page launches the Run's browser, so a missing browser build raises its code from this call.",
       "input_schema_keys": [
+        "attempt",
         "run_id",
         "settings"
       ],
@@ -1176,6 +1191,7 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       },
       "description": "Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises `closed`.",
       "input_schema_keys": [
+        "attempt",
         "session_id",
         "settings"
       ],
@@ -1267,5 +1283,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "usage.set"
     }
   ],
-  "tools_list_bytes": 210301
+  "tools_list_bytes": 227869
 }

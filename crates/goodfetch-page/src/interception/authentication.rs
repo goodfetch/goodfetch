@@ -5,18 +5,23 @@
 //!   request, or one with no credentials to give, is cancelled as
 //!   `proxy_auth_failed`;
 //! - a site's 401 with `session.http_credentials` when the request's host is
-//!   on a listed entry's registrable domains, never on a browser other code
-//!   may read or a host reached through `tls.accept_invalid_certs` (each
-//!   cancelled with `secret_input_refused`), and once per request;
+//!   on a listed entry's registrable domains and the URL is `https:`, never on
+//!   plain `http:`, on a browser other code may read, or on a host reached
+//!   through `tls.accept_invalid_certs` (each cancelled with
+//!   `secret_input_refused`), and once per request; the Basic `Authorization`
+//!   header's base64 form joins the Run's [`Mask`](goodfetch_engine::mask::Mask);
 //! - an unlisted site's 401 goes on as the browser would answer it with no
 //!   credentials.
 
+use data_encoding::BASE64;
 use goodfetch_engine::CallError;
+use goodfetch_engine::mask::Reach;
 use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::secrets::{self, Purpose};
 use goodfetch_protocol::secrets::SecretInputRefusedReason;
 use goodfetch_protocol::settings::SESSION_HTTP_CREDENTIALS;
-use secrecy::ExposeSecret as _;
+use secrecy::zeroize::Zeroizing;
+use secrecy::{ExposeSecret as _, SecretString};
 
 use crate::cdp::driver::PageDriver;
 use crate::cdp::{AuthAnswer, AuthChallenge};
@@ -69,70 +74,95 @@ pub(crate) async fn answer(
     if !required.by_proxy()
         && let Some(credentials) = driver.egress_handle().http_credentials.as_deref()
     {
-        let host = host_of(required.url());
-        if let Some(entry) = credentials
-            .entries
-            .iter()
-            .find(|entry| secrets::allowed(&host, &entry.domains))
-        {
-            if driver.access_info().other_code_may_read {
-                return Challenged {
-                    response: AuthAnswer::Cancel,
-                    credentials_given: false,
-                    refused: Some(secret_input_refused(
-                        SESSION_HTTP_CREDENTIALS.name.to_owned(),
-                        entry.password.to_string(),
-                        host,
-                        SecretInputRefusedReason::OtherCodeMayRead,
-                    )),
-                };
-            }
-            if is_tls_exception(driver, required.url(), &host) {
-                return Challenged {
-                    response: AuthAnswer::Cancel,
-                    credentials_given: false,
-                    refused: Some(secret_input_refused(
-                        SESSION_HTTP_CREDENTIALS.name.to_owned(),
-                        entry.password.to_string(),
-                        host,
-                        SecretInputRefusedReason::InvalidCertificateException,
-                    )),
-                };
-            }
-            if given_before() {
-                return Challenged {
-                    response: AuthAnswer::Cancel,
-                    credentials_given: false,
-                    refused: None,
-                };
-            }
-            let purpose = Purpose {
-                placeholder: SESSION_HTTP_CREDENTIALS.name,
-                domain: Some(&host),
-                domains: &entry.domains,
-                layer: credentials.layer,
-                run_id: Some(&credentials.run_id),
-            };
-            return match credentials.secrets.resolve(&entry.password, &purpose).await {
-                Ok(password) => Challenged {
-                    response: AuthAnswer::ProvideCredentials {
-                        username: entry.username.clone(),
-                        password: password.expose_secret().to_owned(),
-                    },
-                    credentials_given: true,
-                    refused: None,
-                },
-                Err(error) => Challenged {
-                    response: AuthAnswer::Cancel,
-                    credentials_given: false,
-                    refused: Some(secret_error(&error)),
-                },
-            };
-        }
+        return answer_site_credentials(driver, required, credentials, given_before).await;
     }
     Challenged {
         response: AuthAnswer::Default,
         credentials_given: false,
         refused: None,
     }
+}
+
+/// Answers a site's 401 challenge against `session.http_credentials`:
+/// HTTPS-only, listed domains only, never when other code may read or through
+/// a TLS exception, masking the Basic `Authorization` base64 encoding.
+async fn answer_site_credentials(
+    driver: &PageDriver,
+    required: &AuthChallenge,
+    credentials: &crate::cdp::driver::HttpCredentials,
+    given_before: impl FnOnce() -> bool,
+) -> Challenged {
+    let host = host_of(required.url());
+    let Some(entry) = credentials
+        .entries
+        .iter()
+        .find(|entry| secrets::allowed(&host, &entry.domains))
+    else {
+        return Challenged {
+            response: AuthAnswer::Default,
+            credentials_given: false,
+            refused: None,
+        };
+    };
+    let refuse = |reason| Challenged {
+        response: AuthAnswer::Cancel,
+        credentials_given: false,
+        refused: Some(secret_input_refused(
+            SESSION_HTTP_CREDENTIALS.name.to_owned(),
+            entry.password.to_string(),
+            host.clone(),
+            reason,
+        )),
+    };
+    if !is_https(required.url()) {
+        return refuse(SecretInputRefusedReason::PlainHttp);
+    }
+    if driver.access_info().other_code_may_read {
+        return refuse(SecretInputRefusedReason::OtherCodeMayRead);
+    }
+    if is_tls_exception(driver, required.url(), &host) {
+        return refuse(SecretInputRefusedReason::InvalidCertificateException);
+    }
+    if given_before() {
+        return Challenged {
+            response: AuthAnswer::Cancel,
+            credentials_given: false,
+            refused: None,
+        };
+    }
+    let purpose = Purpose {
+        placeholder: SESSION_HTTP_CREDENTIALS.name,
+        domain: Some(&host),
+        domains: &entry.domains,
+        layer: credentials.layer,
+        run_id: Some(&credentials.run_id),
+    };
+    match credentials.secrets.resolve(&entry.password, &purpose).await {
+        Ok(password) => {
+            let pair = Zeroizing::new(format!("{}:{}", entry.username, password.expose_secret()));
+            let basic = SecretString::from(BASE64.encode(pair.as_bytes()));
+            credentials
+                .secrets
+                .mask()
+                .join(SESSION_HTTP_CREDENTIALS.name, &basic, Reach::Value);
+            Challenged {
+                response: AuthAnswer::ProvideCredentials {
+                    username: entry.username.clone(),
+                    password: password.expose_secret().to_owned(),
+                },
+                credentials_given: true,
+                refused: None,
+            }
+        }
+        Err(error) => Challenged {
+            response: AuthAnswer::Cancel,
+            credentials_given: false,
+            refused: Some(secret_error(&error)),
+        },
+    }
+}
+
+/// Whether `url` uses the `https:` scheme (ADR 0092).
+fn is_https(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "https")
 }

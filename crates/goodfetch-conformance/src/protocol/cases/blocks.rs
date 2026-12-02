@@ -163,6 +163,10 @@ fn kept_one_session(target: &EngineTarget, run_id: &str, checks: &mut Checks) ->
 /// # Errors
 ///
 /// When the file is there but cannot be read through.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "conformance test reads the Politeness store with one-off dynamic queries (ADR 0138)"
+)]
 fn politeness_names(target: &EngineTarget, host: &str) -> rusqlite::Result<bool> {
     let Some(home) = target.environment.get("GOODFETCH_HOME") else {
         return Ok(false);
@@ -521,7 +525,7 @@ fn owners(
             super::consent::walls::configure(major, before.as_deref()),
         );
     }
-    connection.keep(agent.take_exchanged());
+    connection.absorb(&mut agent);
     agent.close();
     met
 }

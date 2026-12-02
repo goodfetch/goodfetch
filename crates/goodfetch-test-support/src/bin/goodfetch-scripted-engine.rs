@@ -259,14 +259,7 @@ fn run(arguments: &Arguments) -> Result<Ending, Failure> {
         Mode::Socket => {
             let daemon = Daemon::publish(&home()?, arguments, ready)
                 .map_err(|error| format!("publish_failed: {error}"))?;
-            let ending = daemon.listener.play(&script, record);
-            if let Ok(Ending::Exit(_)) = ending {
-                daemon.abandon();
-                return ending;
-            }
-            // The play's own failure comes first: a test matches on its code.
-            let withdrawn = daemon.withdraw();
-            ending.and_then(|ending| withdrawn.map(|()| ending))
+            daemon.play(&script, record)
         }
     }
 }
@@ -327,6 +320,19 @@ impl Daemon {
             Ready::RuntimeFile => announce(&serde_json::to_value(&contents)?)?,
         }
         Ok(daemon)
+    }
+
+    /// Plays `script` to the Client connecting to this Daemon, abandoning
+    /// its files when the script exits or withdrawing them otherwise.
+    fn play(self, script: &Script, record: impl Write) -> Result<Ending, Failure> {
+        let ending = self.listener.play(script, record);
+        if let Ok(Ending::Exit(_)) = ending {
+            self.abandon();
+            return ending;
+        }
+        // The play's own failure comes first: a test matches on its code.
+        let withdrawn = self.withdraw();
+        ending.and_then(|ending| withdrawn.map(|()| ending))
     }
 
     /// Removes the runtime file and the socket, as a Daemon that stops.
@@ -696,6 +702,36 @@ impl Exchange {
         answered
     }
 
+    /// Reads the next bytes of the Client's posted JSON-RPC message,
+    /// answering the previous request before accepting the next one.
+    fn read_from(
+        &mut self,
+        listener: &TcpListener,
+        token: &str,
+        buffer: &mut [u8],
+    ) -> io::Result<usize> {
+        loop {
+            let read = self.posted.read(buffer)?;
+            if read > 0 || buffer.is_empty() {
+                return Ok(read);
+            }
+            // The play reads its next message: the last one is answered.
+            if !self.answered()? {
+                return Ok(0);
+            }
+            let Some(line) = self.next_message(listener, token)? else {
+                return Ok(0);
+            };
+            self.posted = io::Cursor::new(line);
+        }
+    }
+
+    /// Appends bytes written by the play to the pending HTTP answer.
+    fn write_answer(&mut self, buffer: &[u8]) -> usize {
+        self.answer.extend_from_slice(buffer);
+        buffer.len()
+    }
+
     fn connection(&mut self) -> io::Result<&mut BufReader<TcpStream>> {
         self.connection
             .as_mut()
@@ -709,28 +745,15 @@ fn invalid(what: &str) -> io::Error {
 
 impl Read for &HttpListener<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let mut exchange = self.exchange.borrow_mut();
-        loop {
-            let read = exchange.posted.read(buffer)?;
-            if read > 0 || buffer.is_empty() {
-                return Ok(read);
-            }
-            // The play reads its next message: the last one is answered.
-            if !exchange.answered()? {
-                return Ok(0);
-            }
-            let Some(line) = exchange.next_message(self.listener, self.token)? else {
-                return Ok(0);
-            };
-            exchange.posted = io::Cursor::new(line);
-        }
+        self.exchange
+            .borrow_mut()
+            .read_from(self.listener, self.token, buffer)
     }
 }
 
 impl Write for &HttpListener<'_> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.exchange.borrow_mut().answer.extend_from_slice(buffer);
-        Ok(buffer.len())
+        Ok(self.exchange.borrow_mut().write_answer(buffer))
     }
 
     fn flush(&mut self) -> io::Result<()> {

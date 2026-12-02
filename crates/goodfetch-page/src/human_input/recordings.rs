@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
 use goodfetch_engine::browser_cache::{
-    BrowserCache, CacheLocation, CacheMode, HeldArtifact, PinnedArtifact,
+    BrowserCache, CacheLocation, CacheMode, HeldArtifact, PinnedArtifact, VerifyMode,
 };
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::Home;
@@ -121,8 +121,12 @@ pub(crate) async fn load(home: &Home, run: &RunIdentity, pinned_by: &PinnedBy) -
             held: None,
         });
     }
-    let read_only = get_or_default(run.settings().map(RunSettings::resolved), &READ_ONLY);
-    let cache = BrowserCache::new(&location, blocking.clone()).in_mode(CacheMode::of(read_only));
+    let settings = run.settings().map(RunSettings::resolved);
+    let read_only = get_or_default(settings, &READ_ONLY);
+    let verify: &str = get_or_default(settings, &goodfetch_protocol::browser_cache::VERIFY);
+    let cache = BrowserCache::new(&location, blocking.clone())
+        .in_mode(CacheMode::of(read_only))
+        .with_verify(VerifyMode::of(verify));
     let fetching = match run.settings() {
         Some(settings) => Fetching::of(settings.resolved(), run.clock(), run.owner()).await,
         None => Fetching::new(run.clock()),

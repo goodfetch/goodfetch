@@ -20,7 +20,7 @@ use crate::catalog::{
 };
 use crate::storage::StorageLevel;
 
-use super::{Lifecycle, ProgressMessage, RunId, RunParams, RunReport, StopReason};
+use super::{Lifecycle, ProgressMessage, RunId, RunParams, RunReport, RunWarning, StopReason};
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
 
@@ -68,6 +68,11 @@ pub struct RunProgress {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub storage: Option<RunStorage>,
+    /// Current non-fatal warning on the Run, such as `lead_unreachable` when a
+    /// Daemon group's Lead Daemon cannot be reached (ADR 0055).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub warning: Option<RunWarning>,
     /// Why it stopped, once it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]

@@ -263,6 +263,26 @@ form = "read"
 [[member]]
 crate = "goodfetch-foxhound"
 receiver = "Foxhound"
+member = "fetch_requests"
+entry = "none"
+reason = "Opens the EventStream of `fetch.request` calls for a declared Fetch backend SDK handler by name (ADRs 0081 and 0104)."
+only = "TypeScript and Python pass `fetchBackends` / `fetch_backends` callbacks on connect(); Rust's async API spawns no tasks and reads declared handler calls from an EventStream (ADRs 0081 and 0104)."
+words = ["fetch", "requests"]
+form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "Foxhound"
+member = "sink_requests"
+entry = "none"
+reason = "Opens the EventStream of `sink.probe`, `sink.deliver`, and `sink.finish` calls for a declared Sink SDK handler by name (ADRs 0081 and 0104)."
+only = "TypeScript and Python pass `sinks` callbacks on connect(); Rust's async API spawns no tasks and reads declared handler calls from an EventStream (ADRs 0081 and 0104)."
+words = ["sink", "requests"]
+form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "Foxhound"
 member = "identities"
 entry = "none"
 reason = "The Saved identities of the engine's major, reached without a round trip (ADRs 0035 and 0056); `Connection::identities`'s member under the same name."
@@ -582,6 +602,16 @@ entry = "none"
 reason = "An extra request header a request seed is sent with, carried by `crawl.start`, with no round trip of its own."
 only = "TypeScript's `seed` takes it as its options' `headers`."
 words = ["header"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "Seed"
+member = "secret_header"
+entry = "none"
+reason = "A Secret-placeholder request header a request seed is sent with, carried by `crawl.start`, with no round trip of its own."
+only = "TypeScript's `seed` takes it as its options' `secretHeaders`."
+words = ["secret", "header"]
 form = "read"
 
 [[member]]
@@ -1370,6 +1400,22 @@ form = "round_trip"
 [[member]]
 crate = "goodfetch-foxhound"
 receiver = "CrawlContext"
+member = "kept_response"
+entry = "crawl_request.kept_response"
+words = ["kept", "response"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlContext"
+member = "kept_responses"
+entry = "crawl_request.kept_responses"
+words = ["kept", "responses"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlContext"
 member = "run"
 entry = "none"
 reason = "The crawl's Run bound to the attempt, from `crawl_request.handle`'s request (ADR 0093)."
@@ -1500,6 +1546,36 @@ form = "type"
 
 [[member]]
 crate = "goodfetch-foxhound"
+receiver = "(crate)"
+member = "KeptResponse"
+entry = "none"
+reason = "The builder `CrawlContext::kept_response` returns, awaited to send `crawl_request.kept_response` (ADRs 0099 and 0110)."
+only = "TypeScript's `keptResponse` takes its options as an object."
+words = ["kept", "response"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "KeptResponse"
+member = "timeout"
+entry = "none"
+reason = "How long `crawl_request.kept_response` waits for a matching kept response (ADRs 0080 and 0110)."
+only = "TypeScript's `keptResponse` takes it as its options' `timeout`."
+words = ["timeout"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "KeptResponse"
+member = "no_timeout"
+entry = "none"
+reason = "Waits for a matching kept response without a wait deadline (ADRs 0080 and 0110)."
+only = "TypeScript's `keptResponse` takes `timeout: null`."
+words = ["no", "timeout"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
 receiver = "Enqueue"
 member = "method"
 entry = "none"
@@ -1516,6 +1592,16 @@ entry = "none"
 reason = "An extra request header an enqueued request is sent with, carried by `crawl_request.enqueue`, with no round trip of its own."
 only = "TypeScript's `enqueue` takes it as its options' `headers`."
 words = ["header"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "Enqueue"
+member = "secret_header"
+entry = "none"
+reason = "A Secret-placeholder request header an enqueued request is sent with, carried by `crawl_request.enqueue`, with no round trip of its own."
+only = "TypeScript's `enqueue` takes it as its options' `secretHeaders`."
+words = ["secret", "header"]
 form = "read"
 
 [[member]]
@@ -2517,6 +2603,22 @@ form = "round_trip"
 [[member]]
 crate = "goodfetch-foxhound"
 receiver = "blocking::CrawlContext"
+member = "kept_response"
+entry = "crawl_request.kept_response"
+words = ["kept", "response"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlContext"
+member = "kept_responses"
+entry = "crawl_request.kept_responses"
+words = ["kept", "responses"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlContext"
 member = "enqueue"
 entry = "crawl_request.enqueue"
 words = ["enqueue"]
@@ -2645,6 +2747,46 @@ form = "type"
 
 [[member]]
 crate = "goodfetch-foxhound"
+receiver = "blocking"
+member = "KeptResponse"
+entry = "none"
+reason = "The builder `blocking::CrawlContext::kept_response` returns, whose `send()` sends `crawl_request.kept_response` (ADRs 0081 and 0110)."
+only = "TypeScript's `keptResponse` takes its options as an object."
+words = ["kept", "response"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::KeptResponse"
+member = "timeout"
+entry = "none"
+reason = "How long `crawl_request.kept_response` waits for a matching kept response (ADRs 0080 and 0110)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["timeout"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::KeptResponse"
+member = "no_timeout"
+entry = "none"
+reason = "Waits for a matching kept response without a wait deadline (ADRs 0080 and 0110)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["no", "timeout"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::KeptResponse"
+member = "send"
+entry = "none"
+reason = "Sends `crawl_request.kept_response` and blocks the calling thread until a matching kept response arrives."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["send"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
 receiver = "blocking::Enqueue"
 member = "method"
 entry = "none"
@@ -2661,6 +2803,16 @@ entry = "none"
 reason = "An extra request header an enqueued request is sent with, carried by `crawl_request.enqueue`, with no round trip of its own."
 only = "TypeScript's `enqueue` takes it as its options' `headers`."
 words = ["header"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::Enqueue"
+member = "secret_header"
+entry = "none"
+reason = "A Secret-placeholder request header an enqueued request is sent with, carried by `crawl_request.enqueue`, with no round trip of its own."
+only = "TypeScript's `enqueue` takes it as its options' `secretHeaders`."
+words = ["secret", "header"]
 form = "read"
 
 [[member]]

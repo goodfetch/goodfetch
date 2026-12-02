@@ -5,7 +5,8 @@
 use serde_json::{Map, Value, json};
 
 use crate::catalog::{
-    Entries, ErrorCodeDefinition, KindPart, Operation, Product, Setting, SharedType, Yielding,
+    Entries, ErrorCodeDefinition, KindPart, LabelValues, MetricLabel, Operation, Product, Setting,
+    SharedType, Yielding,
 };
 use crate::{
     accounts, audit, block, browser_cache, checkpoint, connection, daemon, dns, download, effect,
@@ -17,7 +18,7 @@ use crate::{
 };
 
 /// Every module that defines entries.
-pub const MODULES: [&Entries; 90] = [
+pub const MODULES: [&Entries; 91] = [
     &connection::ENTRIES,
     &log::ENTRIES,
     &mcp::ENTRIES,
@@ -77,6 +78,7 @@ pub const MODULES: [&Entries; 90] = [
     &group::ENTRIES,
     &plugin::hook::ENTRIES,
     &plugin::index::ENTRIES,
+    &plugin::kinds::ENTRIES,
     &plugin::manage::ENTRIES,
     &plugin::net::ENTRIES,
     &plugin::notification::ENTRIES,
@@ -116,7 +118,7 @@ pub const KIND_PARTS: [&KindPart; 1] = [&foxhound::progress::CRAWL_RUN_PROGRESS]
 
 /// Every setting value that yields to another setting, which
 /// `config explain` names in its `yields_to` (#2418).
-pub const YIELDING: [&Yielding; 45] = [
+pub const YIELDING: [&Yielding; 46] = [
     &foxhound::continuous::SINK_REPROBE_INTERVAL_YIELDS_TO_BATCH,
     &foxhound::continuous::SINK_FILES_ROTATE_SIZE_YIELDS_TO_BATCH,
     &foxhound::continuous::SINK_FILES_ROTATE_AFTER_YIELDS_TO_BATCH,
@@ -160,6 +162,7 @@ pub const YIELDING: [&Yielding; 45] = [
     &page::access_mode::ITEMS_YIELD_TO_THE_ACCESS_MODE[7],
     &page::access_mode::SIGNING_YIELDS_TO_THE_ACCESS_MODE[0],
     &page::access_mode::SIGNING_YIELDS_TO_THE_ACCESS_MODE[1],
+    &foxhound::fetch::CONTACT_YIELDS_TO_THE_ACCESS_MODE,
     &page::emulation::LOCALE_YIELDS_TO_AN_IMPORT,
     &page::emulation::TIMEZONE_YIELDS_TO_AN_IMPORT,
 ];
@@ -189,6 +192,32 @@ pub const PRESET_SOURCES: [PresetSource; 2] = [
     },
 ];
 
+/// Settings combining into the analysis budget's derived concurrency figure and
+/// rendered-document limit rule (spec #2194; #3247, #3250), exposed here so
+/// core engine crates read them without naming the `foxhound` module (ADR 0087).
+#[derive(Clone, Copy)]
+pub struct AnalysisBudgetRule {
+    /// `crawl.analysis.budget_scope`.
+    pub scope: &'static Setting,
+    /// Value that counts complete pages waiting for analysis (`"waiting"`).
+    pub waiting: &'static str,
+    /// Value that enables upfront per-body budgeting (`"all_bodies"`).
+    pub all_bodies: &'static str,
+    /// `crawl.analysis.max_pending_bytes`.
+    pub max_pending_bytes: &'static Setting,
+    /// `network.max_body_size`.
+    pub max_body_size: &'static Setting,
+}
+
+/// The analysis budget rule shared between `config explain` and response limits.
+pub const ANALYSIS_BUDGET_RULE: AnalysisBudgetRule = AnalysisBudgetRule {
+    scope: &foxhound::crawl::CRAWL_ANALYSIS_BUDGET_SCOPE,
+    waiting: foxhound::crawl::BUDGET_SCOPE_WAITING,
+    all_bodies: foxhound::crawl::BUDGET_SCOPE_ALL_BODIES,
+    max_pending_bytes: &foxhound::crawl::CRAWL_ANALYSIS_MAX_PENDING_BYTES,
+    max_body_size: &response_limits::NETWORK_MAX_BODY_SIZE,
+};
+
 /// The operations of `product`'s catalog: Collie's own for Collie, every
 /// operation for Foxhound, which contains Collie.
 pub fn operations_of(product: Product) -> impl Iterator<Item = &'static Operation> {
@@ -196,6 +225,21 @@ pub fn operations_of(product: Product) -> impl Iterator<Item = &'static Operatio
         .into_iter()
         .filter(move |entries| product.contains(Product::of_module(entries.defined_in)))
         .flat_map(|entries| entries.operations)
+}
+
+/// Every value declared for `label`: its static list, or every
+/// [`SharedTypeValue`](crate::catalog::SharedTypeValue) registered for its
+/// [`SharedType`] across all Products.
+pub fn metric_label_values(label: &MetricLabel) -> Vec<&'static str> {
+    match label.values {
+        LabelValues::Static(values) => values(),
+        LabelValues::SharedType(shared_type) => MODULES
+            .into_iter()
+            .flat_map(|entries| entries.shared_type_values)
+            .filter(|value| value.shared_type == shared_type)
+            .map(|value| value.name)
+            .collect(),
+    }
 }
 
 /// The Product that carries the value `name` of `shared_type`, such as the
@@ -508,11 +552,12 @@ mod tests {
     }
 
     /// Collie's operations, in the catalog's order.
-    const COLLIE: [&str; 161] = [
+    const COLLIE: [&str; 162] = [
         "connection.set_log_level",
         "daemon.status",
         "daemon.stop",
         "daemon.health",
+        "daemon.setup",
         "cache.stats",
         "cache.clear",
         "cache.verify",
@@ -686,6 +731,8 @@ mod tests {
                     "sample.crawl",
                     "crawl.start",
                     "crawl.serve",
+                    "crawl_request.kept_response",
+                    "crawl_request.kept_responses",
                     "run.seeds",
                     "run.add_seed",
                     "run.add_seeds",

@@ -52,6 +52,7 @@ from goodfetch_collie_client.generated.models import (
     Tags,
     UncertainEffect,
     UnreadField,
+    UrlMatcher,
     WeakenedSetting,
 )
 from goodfetch_collie_client.generated.open_values import Verdict
@@ -376,6 +377,70 @@ class CrawlRequestEnqueueLinksParams(BaseModel):
     """
     run_id: RunId
     """The crawl's Run."""
+
+
+class CrawlRequestKeptResponseParams(BaseModel):
+    """
+    What `crawl_request.kept_response` takes: the attempt and the URL matcher
+    to wait for among the responses kept for the request's navigation
+    (ADR 0110).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    crawl_request_id: str
+    """The ID of the crawl request whose attempt reads the response."""
+    lease_epoch: Annotated[int, Field(ge=0)]
+    """The attempt's lease epoch, as `crawl_request.handle` gave it."""
+    run_id: RunId
+    """The crawl's Run."""
+    timeout: Annotated[int | None, Field(ge=0)] = None
+    """
+    How long the wait may take, in milliseconds, at least 1: absent for
+    `timeout.wait`, `null` for none, though an enclosing timeout still
+    applies (ADR 0080).
+    """
+    url: UrlMatcher
+    """The URL matcher to wait for."""
+
+
+class CrawlRequestKeptResponses(BaseModel):
+    """
+    What `crawl_request.kept_responses` answers: the matching responses kept
+    so far for the attempt, in arrival order (ADR 0110).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    responses: list[PageResponse]
+    """The kept responses, in arrival order."""
+
+
+class CrawlRequestKeptResponsesParams(BaseModel):
+    """
+    What `crawl_request.kept_responses` takes: the attempt and an optional URL
+    matcher filtering the responses kept so far (ADR 0110).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    crawl_request_id: str
+    """The ID of the crawl request whose attempt lists the responses."""
+    lease_epoch: Annotated[int, Field(ge=0)]
+    """The attempt's lease epoch, as `crawl_request.handle` gave it."""
+    run_id: RunId
+    """The crawl's Run."""
+    url: UrlMatcher | None = None
+    """
+    Optional URL matcher; when absent, every kept response so far is
+    returned.
+    """
 
 
 class CrawlRequestLinksParams(BaseModel):
@@ -1270,6 +1335,12 @@ class InFlightPhase(StrEnum):
     its page waits for its domain's Politeness, and its handler timeout
     does not run meanwhile (ADR 0093).
     """
+    waiting_for_admission = "waiting_for_admission"
+    """
+    Its handler waits for the Resource governor's admission to open a
+    browser page; the wait still counts against the work item's lease so a
+    handler holding pages while asking for more cannot deadlock (ADR 0040).
+    """
 
 
 class InFlightRequest(BaseModel):
@@ -1809,6 +1880,7 @@ class RequestSeed(BaseModel):
 
     model_config = ConfigDict(
         extra="forbid",
+        arbitrary_types_allowed=True,
     )
     body: HttpBody | None = None
     """The body it is sent with, if any."""
@@ -1841,6 +1913,16 @@ class RequestSeed(BaseModel):
     Its priority among the requests of its domain: higher goes first,
     and a priority never orders requests of different domains (ADR
     0004); 0 by default.
+    """
+    secret_headers: dict[str, SecretHeader] | None = None
+    """
+    Extra request headers whose values hold Secret placeholders (ADRs 0092
+    and 0104): resolved last at interception step 7, checked against the
+    request's URL on every hop that keeps them, and never exposed to Hooks,
+    routes, logs or a program's Fetch backend. `Authorization` is allowed
+    here only when its whole value is a Secret placeholder, optionally
+    after an auth scheme such as `Bearer `, and is dropped on every
+    cross-origin hop (ADR 0118).
     """
     url: str
     """Its URL."""
@@ -1903,6 +1985,16 @@ class ResponseUnavailableDetails(BaseModel):
     """
     status: Annotated[int | None, Field(ge=0, le=65535)] = None
     """The response's HTTP status; `null` for a request held unsent."""
+
+
+class ResponsesNotKeptDetails(BaseModel):
+    """What `responses_not_kept` details (ADR 0110)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    label: str
+    """The crawl request's Label."""
 
 
 class RetriedFailed(BaseModel):
@@ -2389,6 +2481,99 @@ class SinkListParams(BaseModel):
     """
 
 
+class SinkPluginFinishParams(BaseModel):
+    """
+    What `sink.finish` hands a Sink Plugin or SDK handler at the end of a Run
+    (ADRs 0026 and 0033).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    handler: str | None = None
+    """
+    The registered SDK handler's name when routed to a Client's SDK handler;
+    absent for a process Plugin.
+    """
+    run_epoch: Annotated[int, Field(ge=0)]
+    """The run epoch of this copy of the Run."""
+    run_id: str
+    """The Run's ID."""
+
+
+class SinkPluginFinishResult(BaseModel):
+    """What a Sink Plugin or SDK handler answers to `sink.finish` (ADR 0026)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    delivered: bool
+    """Whether finalisation succeeded."""
+    superseded_run_epoch: Annotated[int | None, Field(ge=0)] = None
+    """Set when the destination holds a higher run epoch and refused this copy."""
+
+
+DeliveredAdditionalProperty = TypeAliasType(
+    "DeliveredAdditionalProperty", Annotated[int, Field(ge=0)]
+)
+
+
+class SinkPluginProbeResult(BaseModel):
+    """What a Sink Plugin or SDK handler answers to `sink.probe` (ADR 0026)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    delivered: dict[str, DeliveredAdditionalProperty] | None = None
+    """
+    For each Dataset, the last Record number already held from this Run
+    copy.
+    """
+    guarantee_class: GuaranteeClass
+    """The Guarantee class the destination holds."""
+
+
+class SinkPluginRecord(BaseModel):
+    """
+    One committed Record handed to a Sink Plugin or SDK handler inside
+    [`SinkPluginDeliverParams`] (ADRs 0008, 0026 and 0104).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    committed_at: str
+    """When it was committed, RFC 3339 in UTC."""
+    delivery_id: str
+    """
+    Its deterministic delivery ID (`<run_id>/<sink>/<dataset>/<number>`),
+    identical across retries and Run copies (ADR 0008).
+    """
+    key: list[Any] | None = None
+    """
+    Under a keyed write mode, the values of its key fields in order; absent
+    under `append`.
+    """
+    number: Annotated[int, Field(ge=0)]
+    """Its 1-based commit number in its Dataset."""
+    value: Any
+    """The committed Record value."""
+
+
+class SinkPluginRejectedRecord(BaseModel):
+    """One Record the destination rejected inside a `sink.deliver` answer."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    delivery_id: str
+    """The rejected Record's delivery ID."""
+    number: Annotated[int, Field(ge=0)]
+    """The rejected Record's number in its Dataset."""
+    reason: str
+    """Why the destination rejected it."""
+
+
 class SinkProbeOutcome1(BaseModel):
     """Its destination proved a Guarantee class."""
 
@@ -2796,6 +2981,24 @@ class WallMarker(BaseModel):
     """The vendor detected, when one was."""
 
 
+class WriteMode(StrEnum):
+    """
+    How a Sink writes the Records it receives (ADR 0026), keyed on its own
+    `key` or else each Dataset's (ADR 0103).
+    """
+
+    append = "append"
+    """Each Record is added."""
+    upsert = "upsert"
+    """A Record replaces the one of its key, or is added."""
+    insert_only = "insert_only"
+    """A Record is added unless one of its key is there."""
+    replace_ = "replace"
+    """The Records are written apart, then swapped in at once."""
+    history = "history"
+    """Each Record of a key is kept as a version, valid from and to."""
+
+
 class CrawlExtraction(BaseModel):
     """
     What a crawl with no handler reads from each page it fetches (spec
@@ -2907,6 +3110,16 @@ class CrawlRequestEnqueueParams(BaseModel):
     """
     run_id: RunId
     """The crawl's Run."""
+    secret_headers: dict[str, SecretHeader] | None = None
+    """
+    Extra request headers whose values hold Secret placeholders (ADRs 0092
+    and 0104): resolved last at interception step 7, checked against the
+    request's URL on every hop that keeps them, and never exposed to Hooks,
+    routes, logs or a program's Fetch backend. `Authorization` is allowed
+    here only when its whole value is a Secret placeholder, optionally
+    after an auth scheme such as `Bearer `, and is dropped on every
+    cross-origin hop (ADR 0118).
+    """
     url: str
     """The URL to add, absolute or relative to the document's base URL."""
 
@@ -2927,7 +3140,7 @@ class CrawlRequestHandleParams(BaseModel):
     """The work item."""
     lease_epoch: Annotated[int, Field(ge=0)]
     """The lease's epoch, which only goes up (ADR 0003)."""
-    page_id: PageId | None = None
+    page_id: PageId
     """
     The page served from the fetched document, which the handler reads
     as any page; every request names one.
@@ -2944,7 +3157,7 @@ class CrawlRequestHandleParams(BaseModel):
     """The crawl's Run."""
     session: ServingSession
     """The Session of the crawl's Session pool that serves the attempt."""
-    tier: FetchTier | None = None
+    tier: FetchTier
     """
     The tier that serves the request's page (`fetch.tier`): the engine
     fetches every request's document, so every request names one.
@@ -2953,15 +3166,22 @@ class CrawlRequestHandleParams(BaseModel):
 
 class CrawlRequestHandled(BaseModel):
     """
-    What a handler answers once its attempt returned: the outputs it staged,
-    which commit once, under the attempt's lease (ADR 0003), or its skip.
+    What a handler answers once its attempt returned: its skip, or its
+    declared expected Record total (ADR 0020); Records reach the engine
+    through `crawl_request.push` (ADR 0103) and commit once with the
+    attempt under its lease (ADR 0003).
     """
 
     model_config = ConfigDict(
         extra="forbid",
     )
-    records: Annotated[list[PushedRecord] | None, Field(validate_default=True)] = []
-    """The Records it pushed, in order."""
+    expected_records: Annotated[int | None, Field(ge=0)] = None
+    """
+    The total number of Records this page declared, when the handler read
+    one (ADR 0020): when the Records the attempt pushed do not match it on
+    a learned tier, the Label's tier choice on the domain is invalidated so
+    the next request samples again.
+    """
     skipped: HandlerSkip | None = None
     """
     Its handler's skip: the request ends `skipped` with the reason
@@ -3277,6 +3497,11 @@ class CrawlRunProgress(RunProgress):
     """
     waiting: list[WaitGroup] | None = None
     """Why its due requests wait, one group per reason."""
+    warning: RunWarning | None = None
+    """
+    Current non-fatal warning on the Run, such as `lead_unreachable` when a
+    Daemon group's Lead Daemon cannot be reached (ADR 0055).
+    """
     writer: RunWriter
     """Whether an engine works it."""
 
@@ -3543,10 +3768,7 @@ class InvalidRecord(BaseModel):
     issues: list[RecordIssue]
     """Each way it does not hold, at least one."""
     position: Annotated[int, Field(ge=0)]
-    """
-    Its position, from 0, among the Records pushed together, or among
-    those of the handler's answer.
-    """
+    """Its position, from 0, among the Records pushed together."""
 
 
 class LearnedRule(BaseModel):
@@ -3654,7 +3876,7 @@ class RecordInvalidDetails(BaseModel):
     """
     The Record's number in its Dataset when an SDK reading it from
     `run.records` could not parse it, which `records` then holds at
-    position 0; absent when a push or a handler's answer is refused.
+    position 0; absent when a push is refused.
     """
     records: list[InvalidRecord]
     """Each Record that does not hold, in position order, at least one."""
@@ -3755,6 +3977,93 @@ class SinkListEntry(BaseModel):
     """
     Its delivery status on the named Run; absent when listing
     configured Sinks outside a single Run.
+    """
+
+
+class SinkPluginDeliverParams(BaseModel):
+    """
+    What `sink.deliver` hands a Sink Plugin or SDK handler: one commit-ordered
+    batch of Records from one Dataset, carrying ADR 0008's delivery ID and run
+    epoch (ADRs 0008, 0026, 0033 and 0104). Fields a newer engine adds are
+    ignored by the receiver (ADRs 0077 and 0082).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    dataset: str
+    """The Dataset these Records belong to."""
+    declared_schema: Any | None = None
+    """The Dataset's declared JSON Schema, when declared."""
+    delivery_id: str
+    """
+    The batch's deterministic delivery ID (matching the leading Record's
+    delivery ID, identical on every retry of this batch).
+    """
+    handler: str | None = None
+    """
+    The registered SDK handler's name when routed to a Client's SDK handler;
+    absent for a process Plugin.
+    """
+    key: list[str] | None = None
+    """The Sink's key field names under a keyed write mode, when configured."""
+    records: list[SinkPluginRecord]
+    """The Records to deliver, in commit order with no gap."""
+    run_epoch: Annotated[int, Field(ge=0)]
+    """The run epoch of this copy of the Run (ADR 0003)."""
+    run_id: str
+    """The Run's ID."""
+    write_mode: WriteMode
+    """
+    The Sink's write mode (`append`, `upsert`, `insert_only`, `replace` or
+    `history`).
+    """
+
+
+class SinkPluginDeliverResult(BaseModel):
+    """
+    What a Sink Plugin or SDK handler answers to `sink.deliver` (ADRs 0026, 0033
+    and 0104). Unknown fields are refused and become `sink_handler_failed`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    delivered: bool
+    """Whether the batch landed at the destination."""
+    rejected: list[SinkPluginRejectedRecord] | None = None
+    """Records the destination rejected into dead letters (ADR 0026)."""
+    superseded_run_epoch: Annotated[int | None, Field(ge=0)] = None
+    """
+    Set when the destination holds a higher run epoch and refused this copy
+    as a zombie (ADR 0003).
+    """
+
+
+class SinkPluginProbeParams(BaseModel):
+    """
+    What `sink.probe` hands a Sink Plugin or SDK handler (ADRs 0026 and 0033).
+    Fields a newer engine adds are ignored by the receiver (ADRs 0077 and 0082).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    handler: str | None = None
+    """
+    The registered SDK handler's name when routed to a Client's SDK handler;
+    absent for a process Plugin.
+    """
+    key: list[str] | None = None
+    """The Sink's key field names under a keyed write mode, when configured."""
+    run_epoch: Annotated[int, Field(ge=0)]
+    """The run epoch of this copy of the Run (ADR 0003)."""
+    run_id: str
+    """The Run's ID."""
+    write_mode: WriteMode
+    """
+    The Sink's write mode (`append`, `upsert`, `insert_only`, `replace` or
+    `history`).
     """
 
 

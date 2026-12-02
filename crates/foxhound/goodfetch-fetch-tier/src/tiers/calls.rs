@@ -30,9 +30,14 @@
 //! - `page.close`, which closes the page;
 //! - `page.read`, each field found in the document's tree as a browser
 //!   finds it and read as on the browser tier (ADR 0147);
-//! - on `discovered_api`, `page.wait_for_response` and
-//!   `page.wait_for_request_finished`, answered from the calls the page's
-//!   next navigation replays (the `replayed` module).
+//! - on `discovered_api`, `page.wait_for_request`, `page.wait_for_response`,
+//!   `page.wait_for_request_finished` and `crawl_request.kept_response(s)`,
+//!   answered from the calls the page replays (the `replayed` module).
+//!
+//! Size: one concern — the served-page call dispatcher and its per-operation
+//! handlers (`answer`, `answer_light`, `on_browser`, locator waits, reads,
+//! `page.request`, and `response.body`) kept together so every tier's
+//! escalation, refusal, and served-call path shares one table.
 //!
 //! Any other call is one the tier cannot serve exactly. Once a call
 //! escalated, every later call on the page fails as it did. A navigation
@@ -45,8 +50,13 @@
 //! document fails at once with `response_not_document`, on every tier,
 //! never escalating; `response.body` reads its response's body, stored in
 //! the Run's folder once asked for.
+//!
+//! Size: one concern, dispatching and serving the JSON-RPC calls a
+//! document-tier page answers itself (waits, reads, `page.request`, and
+//! escalation), with its shared helpers right beside their callers;
+//! navigation, markup visibility, and `discovered_api` replay live in
+//! their own submodules.
 
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -72,8 +82,8 @@ use goodfetch_protocol::page::route::UrlMatcher;
 use goodfetch_protocol::page::session_pages::PAGE_CLOSE;
 use goodfetch_protocol::page::waits::{
     Count, Counted, ElementState, LOCATOR_WAIT_FOR, LOCATOR_WAIT_FOR_COUNT, LocatorWaitForParams,
-    PAGE_WAIT_FOR_LOAD_STATE, PAGE_WAIT_FOR_RESPONSE, PAGE_WAIT_FOR_URL, Reached,
-    WaitForCountParams, WaitForExchangeParams, WaitForLoadStateParams, WaitForUrlParams,
+    PAGE_WAIT_FOR_LOAD_STATE, PAGE_WAIT_FOR_REQUEST, PAGE_WAIT_FOR_RESPONSE, PAGE_WAIT_FOR_URL,
+    Reached, WaitForCountParams, WaitForExchangeParams, WaitForLoadStateParams, WaitForUrlParams,
 };
 use goodfetch_protocol::page::{
     GotoParams, NAVIGATION_FAILED, NavigationFailedDetails, PAGE_FORMATS, PAGE_GO_BACK,
@@ -86,8 +96,10 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 use url::Url;
 
-use super::{FetchTiers, ServedPage, lock};
-use crate::driver::{FetchFailure, Fetched, Hop, fetch};
+use super::http_tier::HttpTier;
+use super::provenance::page_response;
+use super::served::{Served as ServedState, ServedPage};
+use crate::driver::{FetchFailure, Fetched, Hop};
 use crate::gate::{self, Gate, HandOver};
 use crate::redirects;
 use crate::served_calls::{Row, Verdict, verdict};
@@ -96,35 +108,26 @@ use navigation::{Step, navigate};
 
 pub(crate) mod markup;
 mod navigation;
-mod replayed;
+pub(super) mod replayed;
 
 /// The answer to the call `operation`, its params `params`, on the served
 /// page `page_id`; `None` for a page no tier serves, a call the page crate
 /// answers from the document, or params that do not read, which the call's
 /// handler refuses.
 pub(super) fn answer(
-    tiers: &FetchTiers,
+    tiers: &Arc<ServedState>,
     page_id: &PageId,
     operation: &'static str,
     params: ReadParams<'_>,
 ) -> Option<Served> {
+    match answer_light(tiers, page_id, operation, params) {
+        LightAnswer::Served(served) => return Some(served),
+        LightAnswer::Forward => return None,
+        LightAnswer::NotLight => {}
+    }
     let page = tiers.served_page(page_id)?;
-    if let Some(content_type) = &page.not_document
-        && Row::of(operation).is_some_and(Row::reads_document)
-    {
-        return Some(ready(Err(not_document(content_type, operation))));
-    }
-    if let Some(call) = page.escalated {
-        drop(page);
-        return Some(ready(Err(tiers.unserved(page_id, call, false))));
-    }
-    let forced = page.choice.forced.is_some();
-    match verdict(operation, &page.choice.tier, forced) {
-        Some(Verdict::Serve(_)) => {}
-        Some(Verdict::Escalate | Verdict::BrowserRequired) | None => {
-            drop(page);
-            return Some(ready(Err(tiers.unserved(page_id, operation, false))));
-        }
+    if let Some(refused) = check_served_gate(tiers, page_id, &page, operation) {
+        return Some(refused);
     }
     match operation {
         name if name == PAGE_FORMATS.name => None,
@@ -141,25 +144,24 @@ pub(super) fn answer(
                 ElementState::Visible => Wait::Shown(Shown::Visible),
                 ElementState::Hidden => Wait::Shown(Shown::Hidden),
             };
-            Some(waited(
+            Some(waited_locator(
                 tiers,
                 page_id,
                 page,
                 operation,
-                params.locator.selector.clone(),
+                &params.locator,
                 wait,
             ))
         }
         name if name == LOCATOR_WAIT_FOR_COUNT.name => {
             let params: &WaitForCountParams = read(params)?;
-            let wait = Wait::Count(params.count);
-            Some(waited(
+            Some(waited_locator(
                 tiers,
                 page_id,
                 page,
                 operation,
-                params.locator.selector.clone(),
-                wait,
+                &params.locator,
+                Wait::Count(params.count),
             ))
         }
         name if name == PAGE_WAIT_FOR_URL.name => {
@@ -183,7 +185,7 @@ pub(super) fn answer(
         }
         name if name == PAGE_REQUEST.name => {
             let params: PageRequestParams = read::<PageRequestParams>(params)?.clone();
-            let tiers = tiers.clone();
+            let tiers = Arc::clone(tiers);
             let page_id = page_id.clone();
             Some(Box::pin(async move {
                 let response = request(&tiers, &page_id, page, params).await?;
@@ -194,15 +196,14 @@ pub(super) fn answer(
             let params: &ResponseBodyParams = read(params)?;
             Some(body(tiers, page_id, page, operation, &params.request_id))
         }
-        name if name == PAGE_WAIT_FOR_RESPONSE.name => {
-            let params: &WaitForExchangeParams = read(params)?;
-            let waited = (params.url.as_ref(), params.timeout);
-            Some(replayed::arm(tiers, page_id, &page, operation, waited))
-        }
-        name if name == PAGE_WAIT_FOR_REQUEST_FINISHED.name => {
-            let params: &WaitForRequestFinishedParams = read(params)?;
-            let waited = (params.url.as_ref(), params.timeout);
-            Some(replayed::arm(tiers, page_id, &page, operation, waited))
+        name if [
+            PAGE_WAIT_FOR_REQUEST.name,
+            PAGE_WAIT_FOR_RESPONSE.name,
+            PAGE_WAIT_FOR_REQUEST_FINISHED.name,
+        ]
+        .contains(&name) =>
+        {
+            arm_replayed(tiers, page_id, &page, name, params)
         }
         _ => {
             drop(page);
@@ -211,11 +212,44 @@ pub(super) fn answer(
     }
 }
 
+/// Arms a `discovered_api` replayed-call wait (`page.wait_for_request`,
+/// `page.wait_for_response`, or `page.wait_for_request_finished`).
+fn arm_replayed(
+    tiers: &Arc<ServedState>,
+    page_id: &PageId,
+    page: &ServedPage,
+    operation: &'static str,
+    params: ReadParams<'_>,
+) -> Option<Served> {
+    let (kind, waited) = if operation == PAGE_WAIT_FOR_REQUEST_FINISHED.name {
+        let params: &WaitForRequestFinishedParams = read(params)?;
+        (
+            replayed::WaitKind::Exchange,
+            (params.url.as_ref(), params.timeout),
+        )
+    } else {
+        let params: &WaitForExchangeParams = read(params)?;
+        let kind = if operation == PAGE_WAIT_FOR_REQUEST.name {
+            replayed::WaitKind::Request
+        } else {
+            replayed::WaitKind::Exchange
+        };
+        (kind, (params.url.as_ref(), params.timeout))
+    };
+    Some(replayed::arm(
+        tiers,
+        page_id,
+        page,
+        (operation, kind),
+        waited,
+    ))
+}
+
 /// `page.wait_for_url` with `params` on the served page `page_id`,
 /// `page`: reached when its URL already matches, else a call its tier
 /// cannot serve, a static document never navigating by itself.
 fn url_waited(
-    tiers: &FetchTiers,
+    tiers: &ServedState,
     page_id: &PageId,
     page: &ServedPage,
     operation: &'static str,
@@ -227,7 +261,7 @@ fn url_waited(
     };
     match pattern {
         Err(unsupported) => Err(unsupported.into()),
-        Ok(pattern) if pattern.matches(&page.document.url) => Ok(encoded(&Reached {})),
+        Ok(pattern) if pattern.matches(&page.document().url) => Ok(encoded(&Reached {})),
         Ok(_) => Err(tiers.unserved(page_id, operation, true)),
     }
 }
@@ -235,7 +269,7 @@ fn url_waited(
 /// The navigation `operation`, with `params`, of the served page
 /// `page_id`, `page`: `None` for params that do not read.
 fn navigated(
-    tiers: &FetchTiers,
+    tiers: &Arc<ServedState>,
     page_id: &PageId,
     page: Arc<ServedPage>,
     operation: &'static str,
@@ -247,7 +281,7 @@ fn navigated(
         name if name == PAGE_GO_BACK.name => Step::Back,
         _ => Step::Forward,
     };
-    let tiers = tiers.clone();
+    let tiers = Arc::clone(tiers);
     let page_id = page_id.clone();
     Some(Box::pin(async move {
         let navigated = navigate(&tiers, &page_id, page, step, operation).await?;
@@ -267,32 +301,31 @@ fn navigated(
 /// `response.body` of the request `request_id` on the served page
 /// `page_id`, `page`: a `page.request`'s or a navigation's body, kept, or
 /// its crawl request's own document's, stored once asked for.
-fn body(
-    tiers: &FetchTiers,
+pub(super) fn body(
+    tiers: &Arc<ServedState>,
     page_id: &PageId,
     page: Arc<ServedPage>,
     operation: &'static str,
     request_id: &str,
 ) -> Served {
-    if let Some(body) = page.bodies.get(request_id) {
+    if let Some(kept_body) = tiers.replayed_kept_body(page_id, request_id, &page.document().run) {
+        drop(page);
+        return Box::pin(async move {
+            let stored = kept_body.await?;
+            Ok(encoded(&stored))
+        });
+    }
+    if let Some(body) = page.body(request_id) {
         return ready(Ok(encoded(body)));
     }
-    let own = match &page.own {
-        Some((response, body)) if response.request_id == request_id => Some((
-            Arc::clone(&page.document.run),
-            response.url.clone(),
-            response.request_id.clone(),
-            body.clone(),
-        )),
-        _ => None,
-    };
+    let own = page.own_body_for(request_id);
     // `unserved` and `keep_body` change the page, which this call no longer
     // holds, so that it is changed without a copy.
     drop(page);
     let Some((run, url, request_id, body)) = own else {
         return ready(Err(tiers.unserved(page_id, operation, false)));
     };
-    let tiers = tiers.clone();
+    let tiers = Arc::clone(tiers);
     let page_id = page_id.clone();
     Box::pin(async move {
         let stored = run
@@ -312,34 +345,42 @@ fn body(
 /// `response.body` of its response reads the bytes kept; `None` for any
 /// other call or page, which the page crate answers.
 pub(super) fn on_browser(
-    tiers: &FetchTiers,
+    tiers: &ServedState,
     page_id: &PageId,
     operation: &'static str,
     params: ReadParams<'_>,
 ) -> Option<Served> {
-    let held = lock(&tiers.served.pages)
-        .browser
-        .get(page_id)
-        .and_then(|read| read.not_document.clone())?;
-    if Row::of(operation).is_some_and(Row::reads_document) {
-        return Some(ready(Err(not_document(&held.content_type, operation))));
+    let (held_not_document, kept_responses) = tiers.browser_page_state(page_id)?.into_parts();
+    if let Some(held) = held_not_document {
+        if Row::of(operation).is_some_and(Row::reads_document) {
+            return Some(ready(Err(not_document(held.content_type(), operation))));
+        }
+        if operation == RESPONSE_BODY.name
+            && let Some(asked) = read::<ResponseBodyParams>(params)
+            && held.matches_request(&asked.request_id)
+        {
+            let (run, request_id, body) = held.into_store_parts();
+            return Some(Box::pin(async move {
+                let stored = run
+                    .files
+                    .store_body(body)
+                    .await
+                    .map_err(|error| failed(&request_id, &error))?;
+                Ok(encoded(&stored))
+            }));
+        }
     }
-    if operation != RESPONSE_BODY.name {
-        return None;
+    if operation == RESPONSE_BODY.name
+        && let Some((kept, run)) = kept_responses
+        && let Some(asked) = read::<ResponseBodyParams>(params)
+        && let Some(body) = kept.body(&asked.request_id, &run)
+    {
+        return Some(Box::pin(async move {
+            let stored = body.await?;
+            Ok(encoded(&stored))
+        }));
     }
-    let asked: &ResponseBodyParams = read(params)?;
-    if asked.request_id != held.request_id {
-        return None;
-    }
-    Some(Box::pin(async move {
-        let stored = held
-            .run
-            .files
-            .store_body(held.body.clone())
-            .await
-            .map_err(|error| failed(&held.request_id, &error))?;
-        Ok(encoded(&stored))
-    }))
+    None
 }
 
 /// `response_not_document` for the call `operation` on a page whose
@@ -392,7 +433,7 @@ fn fields_read(page: Arc<ServedPage>, params: &PageReadParams) -> Served {
     let fields = params.fields.clone();
     let page_id = params.page_id.clone();
     Box::pin(async move {
-        let document = Arc::clone(&page.document);
+        let document = Arc::clone(page.document());
         let work = document.run.identity.metrics().counted_work().clone();
         let findings = crate::document::findings(&fields, &work)
             .map_err(|sentence| CallError::protocol(ProtocolFailure::InvalidParams, sentence))?;
@@ -430,23 +471,52 @@ enum Wait {
     Shown(Shown),
 }
 
+/// Serves a plain locator wait on the document tier, or validates and
+/// escalates/refuses a composed locator whose `steps` need the browser.
+fn waited_locator(
+    tiers: &Arc<ServedState>,
+    page_id: &PageId,
+    page: Arc<ServedPage>,
+    operation: &'static str,
+    locator: &goodfetch_protocol::page::Locator,
+    wait: Wait,
+) -> Served {
+    if !locator.steps.is_empty() {
+        if let Err(error) =
+            goodfetch_page::locator::validate(goodfetch_page::locator::LocatorRef::of(locator))
+        {
+            return ready(Err(error));
+        }
+        drop(page);
+        return ready(Err(tiers.unserved(page_id, operation, true)));
+    }
+    waited(
+        tiers,
+        page_id,
+        page,
+        operation,
+        locator.selector.clone(),
+        wait,
+    )
+}
+
 /// The wait `wait` on the served page `page_id`, answered at once when the
 /// document already meets it; any other, which a static document never
 /// meets later, is a call its tier cannot serve.
 fn waited(
-    tiers: &FetchTiers,
+    tiers: &Arc<ServedState>,
     page_id: &PageId,
     page: Arc<ServedPage>,
     operation: &'static str,
     selector: String,
     wait: Wait,
 ) -> Served {
-    let tiers = tiers.clone();
+    let tiers = Arc::clone(tiers);
     let page_id = page_id.clone();
     Box::pin(async move {
-        let document = Arc::clone(&page.document);
-        let work = page.document.run.identity.metrics().counted_work().clone();
-        let met = on_tree(&page.document, move |tree| match wait {
+        let document = Arc::clone(page.document());
+        let work = document.run.identity.metrics().counted_work().clone();
+        let met = on_tree(page.document(), move |tree| match wait {
             Wait::Shown(state) => {
                 let shown = shown((tree, &document.html), &selector, &work)?;
                 let met = shown == state || (state == Shown::Hidden && shown == Shown::Absent);
@@ -515,18 +585,115 @@ pub(crate) fn matches(
     u64::try_from(tree.select_matcher(&matcher).length()).ok()
 }
 
+/// Checks whether `operation` on the document-served `page` must be refused or
+/// escalated before dispatching it.
+fn check_served_gate(
+    tiers: &ServedState,
+    page_id: &PageId,
+    page: &ServedPage,
+    operation: &'static str,
+) -> Option<Served> {
+    if let Some(content_type) = page.not_document()
+        && Row::of(operation).is_some_and(Row::reads_document)
+    {
+        return Some(ready(Err(not_document(content_type, operation))));
+    }
+    if let Some(call) = page.escalated() {
+        return Some(ready(Err(tiers.unserved(page_id, call, false))));
+    }
+    let forced = page.choice().forced.is_some();
+    match verdict(operation, &page.choice().tier, forced) {
+        Some(Verdict::Serve(_)) => None,
+        Some(Verdict::Escalate | Verdict::BrowserRequired) | None => {
+            Some(ready(Err(tiers.unserved(page_id, operation, false))))
+        }
+    }
+}
+
+/// How [`answer_light`] disposes of a call.
+enum LightAnswer {
+    /// `page_id` is not a live `light_browser` page.
+    NotLight,
+    /// `page_id` is a live `light_browser` page and `goodfetch-page` should
+    /// serve the call directly on Lightpanda's CDP session.
+    Forward,
+    /// `answer_light` answered, refused, or escalated the call itself.
+    Served(Served),
+}
+
+/// Handles calls on a live `light_browser` CDP page (`lightpanda serve`,
+/// issue 1653): returns [`LightAnswer::NotLight`] for pages that are not live
+/// light pages, [`LightAnswer::Forward`] to let `goodfetch-page` serve the
+/// call directly on Lightpanda's CDP session, or [`LightAnswer::Served`] when
+/// the call is refused/escalated (`Layout`, `Gesture`) or served via the
+/// Session's HTTP transport (`page.request` and its `response.body`, avoiding
+/// opening a second target in Lightpanda).
+fn answer_light(
+    tiers: &Arc<ServedState>,
+    page_id: &PageId,
+    operation: &'static str,
+    params: ReadParams<'_>,
+) -> LightAnswer {
+    let body_request_id = if operation == RESPONSE_BODY.name {
+        read::<ResponseBodyParams>(params).map(|params| params.request_id.as_str())
+    } else {
+        None
+    };
+    let Some(state) = tiers.light_page_call(page_id, body_request_id) else {
+        return LightAnswer::NotLight;
+    };
+    if let Some(call) = state.escalated() {
+        return LightAnswer::Served(ready(Err(tiers.unserved_light(page_id, call))));
+    }
+    let forced = state.choice().forced.is_some();
+    match verdict(operation, &state.choice().tier, forced) {
+        Some(Verdict::Serve(_)) => {}
+        Some(Verdict::Escalate | Verdict::BrowserRequired) | None => {
+            return LightAnswer::Served(ready(Err(tiers.unserved_light(page_id, operation))));
+        }
+    }
+    if operation == PAGE_REQUEST.name {
+        let Some(params) = read::<PageRequestParams>(params).cloned() else {
+            return LightAnswer::Forward;
+        };
+        let (hand_over, http) = state.into_request_parts();
+        let tiers = Arc::clone(tiers);
+        let page_id = page_id.clone();
+        return LightAnswer::Served(Box::pin(async move {
+            let run = Arc::clone(hand_over.run());
+            let fetched = sent_with(&run, &hand_over, &http, &params).await?;
+            let request_id = tiers.next_light_request(&page_id)?;
+            let stored = run
+                .files
+                .store_body(fetched.body)
+                .await
+                .map_err(|error| failed(fetched.url.as_str(), &error))?;
+            tiers.keep_light_body(&page_id, request_id.clone(), stored);
+            let response = page_response(&fetched.url, fetched.status, fetched.headers, request_id);
+            Ok(encoded(&response))
+        }));
+    }
+    if let Some(body) = state.into_stored_body() {
+        return LightAnswer::Served(ready(Ok(encoded(&body))));
+    }
+    // Serve every other allowed row (`Read`, `Question`, `StateWait`,
+    // `NetworkWait`, `Script`, `Navigation`, `Lifecycle`, and network
+    // `response.body`) live on Lightpanda through `goodfetch-page`.
+    LightAnswer::Forward
+}
+
 /// `page.request` from the served page `page_id`, sent on its tier's HTTP
 /// transport through the navigation gate of the attempt the page belongs
 /// to, following up to its count of redirects as Fetch does, each hop
 /// through the gate and checking that attempt's lease first; its
 /// response's body is kept for `response.body`.
 async fn request(
-    tiers: &FetchTiers,
+    tiers: &ServedState,
     page_id: &PageId,
     page: Arc<ServedPage>,
     params: PageRequestParams,
 ) -> Result<PageResponse, CallError> {
-    let files = page.document.run.files.clone();
+    let files = page.document().run.files.clone();
     let fetched = sent(&page, &params).await?;
     // Its answer changes the page, which would copy it while this call
     // held it.
@@ -547,6 +714,15 @@ async fn request(
 /// whose AI-use signals refuse the Run's Purpose, and `attempt_ended` once
 /// the attempt's lease ended.
 async fn sent(page: &ServedPage, params: &PageRequestParams) -> Result<Fetched, CallError> {
+    sent_with(&page.document().run, page.hand_over(), page.http(), params).await
+}
+
+async fn sent_with(
+    run: &Arc<goodfetch_page::BrowserRun>,
+    hand_over: &Arc<HandOver>,
+    http: &HttpTier,
+    params: &PageRequestParams,
+) -> Result<Fetched, CallError> {
     let max_redirects = params.max_redirects.unwrap_or(MAX_REDIRECTS);
     if max_redirects > MAX_REDIRECTS {
         return Err(CallError::new(
@@ -564,8 +740,6 @@ async fn sent(page: &ServedPage, params: &PageRequestParams) -> Result<Fetched, 
             },
         ));
     }
-    let run = Arc::clone(&page.document.run);
-    let hand_over = &page.hand_over;
     let gate = Gate::new(Arc::clone(hand_over));
     let Asked {
         url,
@@ -580,45 +754,14 @@ async fn sent(page: &ServedPage, params: &PageRequestParams) -> Result<Fetched, 
         headers,
         body,
     };
+    let has_secrets = params
+        .secret_headers
+        .as_ref()
+        .is_some_and(|m| !m.is_empty())
+        || params.json_secrets.as_ref().is_some_and(|m| !m.is_empty());
     let mut chain = vec![hop.url.to_string()];
     loop {
-        leased(hand_over, PAGE_REQUEST.name)?;
-        // The Run's egress policy judges the hop before anything is sent
-        // for it, robots.txt included (spec #565).
-        hand_over
-            .of_run
-            .address_check(&hop.url)
-            .await
-            .map_err(|refused| refused.error())?;
-        let permit = {
-            let _waiting = hand_over.lease.permit_wait(hop.url.as_str());
-            gate.admitted(&hop.url)
-                .await
-                .map_err(|refusal| refused(hop.url.as_str(), &gate::refusal(refusal)))?
-        };
-        // The wait for the permit may outlast the lease.
-        leased(hand_over, PAGE_REQUEST.name)?;
-        // Each hop marks the attempt's send window before it goes out
-        // (ADR 0106).
-        run.send_window
-            .sending(Some(hand_over.lease.as_ref()), PAGE_REQUEST.name)
-            .await?;
-        // An Effect a handler sends through `page.request` inside a
-        // declaration never goes through a Fetch backend (ADR 0106).
-        let transport = if run.send_window.in_effect() {
-            page.http.engine_transport()
-        } else {
-            Arc::clone(&page.http.transport)
-        };
-        let fetched = fetch(
-            transport.as_ref(),
-            &hop,
-            &page.http.bounds,
-            &run.identity.clock(),
-        )
-        .await;
-        drop(permit);
-        let fetched = fetched.map_err(FetchFailure::into_error)?;
+        let fetched = send_hop(run, hand_over, &gate, http, &hop, has_secrets).await?;
         match location(&fetched) {
             // A count of 0 answers the 3xx itself.
             Some(_) if max_redirects == 0 => {}
@@ -642,13 +785,64 @@ async fn sent(page: &ServedPage, params: &PageRequestParams) -> Result<Fetched, 
         gate.judge_document(&DocumentResponse {
             url: fetched.url.as_str(),
             status: fetched.status,
-            headers: &fetched.headers,
+            headers: fetched.headers.as_pairs(),
             body: &fetched.body,
         })
         .await
         .map_err(|refusal| refused(fetched.url.as_str(), &refusal))?;
         return Ok(fetched);
     }
+}
+
+/// Admits, sends, and records latency for one hop of a served page's
+/// `page.request` (ADRs 0086 and 0106; #1621).
+async fn send_hop(
+    run: &Arc<goodfetch_page::BrowserRun>,
+    hand_over: &Arc<HandOver>,
+    gate: &Gate,
+    http: &HttpTier,
+    hop: &Hop,
+    has_secrets: bool,
+) -> Result<Fetched, CallError> {
+    leased(hand_over, PAGE_REQUEST.name)?;
+    // The Run's egress policy judges the hop before anything is sent
+    // for it, robots.txt included (spec #565).
+    hand_over
+        .of_run
+        .address_check(&hop.url)
+        .await
+        .map_err(|refused| refused.error())?;
+    let permit = {
+        let _waiting = hand_over.lease.permit_wait(hop.url.as_str());
+        gate.admitted(&hop.url)
+            .await
+            .map_err(|refusal| refused(hop.url.as_str(), &gate::refusal(refusal)))?
+    };
+    // The wait for the permit may outlast the lease.
+    leased(hand_over, PAGE_REQUEST.name)?;
+    // Record the hop's send for every run sharing its domain key before
+    // it leaves (ADR 0086; #1621).
+    hand_over.sent(hop.url.as_str(), false).await?;
+    // Each hop marks the attempt's send window before it goes out
+    // (ADR 0106).
+    run.send_window
+        .sending(Some(hand_over.lease.as_ref()), PAGE_REQUEST.name)
+        .await?;
+    // An Effect or Secret-bearing request a handler sends through
+    // `page.request` never goes through a Fetch backend (ADRs 0092, 0104
+    // and 0106).
+    let bypass_backend = run.send_window.in_effect() || has_secrets;
+    let sent = run.identity.clock().now();
+    let fetched = http
+        .send_page_request(hop, &run.identity.clock(), bypass_backend)
+        .await;
+    drop(permit);
+    let fetched = fetched.map_err(FetchFailure::into_error)?;
+    hand_over
+        .of_run
+        .answered(hop, run.identity.clock().now().duration_since(sent))
+        .await;
+    Ok(fetched)
 }
 
 /// Whether the lease of `hand_over`, the attempt a served page belongs
@@ -671,7 +865,7 @@ pub(super) fn leased(hand_over: &HandOver, operation: &str) -> Result<(), CallEr
 struct Asked {
     url: Url,
     method: http::Method,
-    headers: Vec<(String, String)>,
+    headers: crate::headers::Headers,
     body: Option<Bytes>,
 }
 
@@ -703,7 +897,7 @@ fn asked(params: &PageRequestParams) -> Result<Asked, CallError> {
         .headers
         .iter()
         .flatten()
-        .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+        .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
     let body = params
         .post_data
@@ -727,9 +921,8 @@ fn location(fetched: &Fetched) -> Option<Url> {
     }
     fetched
         .headers
-        .iter()
-        .find(|(name, _)| name == "location")
-        .and_then(|(_, to)| fetched.url.join(to).ok())
+        .get("location")
+        .and_then(|to| fetched.url.join(to).ok())
         .filter(|to| matches!(to.scheme(), "http" | "https"))
 }
 
@@ -737,7 +930,7 @@ fn location(fetched: &Fetched) -> Option<Url> {
 /// got, as the call answers it, its body kept in `files`, its Run's, for
 /// `response.body`.
 async fn answered(
-    tiers: &FetchTiers,
+    tiers: &ServedState,
     page_id: &PageId,
     files: &RunFiles,
     fetched: Fetched,
@@ -754,40 +947,6 @@ async fn answered(
         fetched.headers,
         request_id,
     ))
-}
-
-/// The response from `url` with `status` and `headers`, whose body
-/// `response.body` reads under `request_id`, as a call answers it: its
-/// headers joined by name, as the browser joins them.
-pub(in crate::tiers) fn page_response(
-    url: &Url,
-    status: u16,
-    received: Vec<(String, String)>,
-    request_id: String,
-) -> PageResponse {
-    let mut headers = BTreeMap::<String, String>::new();
-    for (name, value) in received {
-        headers
-            .entry(name)
-            .and_modify(|joined| {
-                joined.push_str(", ");
-                joined.push_str(&value);
-            })
-            .or_insert(value);
-    }
-    PageResponse {
-        url: url.to_string(),
-        status,
-        status_text: http::StatusCode::from_u16(status)
-            .ok()
-            .and_then(|status| status.canonical_reason())
-            .unwrap_or_default()
-            .to_owned(),
-        headers,
-        encoding: None,
-        request_id,
-        from_service_worker: false,
-    }
 }
 
 /// `navigation_failed` for a request to `url` that could not be sent.
@@ -818,6 +977,14 @@ fn refused(url: &str, refusal: &goodfetch_page::page_value::Refusal) -> CallErro
         ),
         Refusal::PastALimit(limit) => limit.error(),
         Refusal::Egress(refused) => refused.error(),
+        Refusal::Aborted { message } => CallError::new(
+            &goodfetch_protocol::page::NAVIGATION_FAILED,
+            message.clone(),
+            &goodfetch_protocol::page::NavigationFailedDetails {
+                url: Some(url.to_owned()),
+                error: Some("net::ERR_ABORTED".to_owned()),
+            },
+        ),
     }
 }
 

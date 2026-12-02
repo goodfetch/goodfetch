@@ -1,7 +1,8 @@
 #![expect(
-    clippy::disallowed_types,
-    reason = "ADR 0140: a test's own parse, on no Shared path"
+    clippy::disallowed_methods,
+    reason = "ADR 0138: a test's own parse, on no page's path"
 )]
+use goodfetch_counted_work::{CountedWork, Row};
 use proptest::prelude::*;
 use rstest::rstest;
 
@@ -27,7 +28,7 @@ const PAGE: &str = r##"<!DOCTYPE html><html id="html" lang="de"><head id="head">
 /// [`PAGE`].
 fn first(expression: &str) -> Option<String> {
     let parsed = Expression::parse(expression).expect("the expression is read");
-    let document = dom_query::Document::from(PAGE);
+    let document = CountedWork::default().parse_html(Row::PageParses, PAGE);
     let id = Document::of(&document).first_element(&parsed, None)?;
     document.tree.get(&id)?.attr("id").map(|id| id.to_string())
 }
@@ -226,7 +227,7 @@ fn every_element_an_expression_finds_from_its_context_node(
     #[case] expected: &[&str],
 ) {
     let parsed = Expression::parse(expression).expect("the expression is read");
-    let document = dom_query::Document::from(PAGE);
+    let document = CountedWork::default().parse_html(Row::PageParses, PAGE);
     let from = from.map(|id| {
         document
             .root()
@@ -254,7 +255,7 @@ proptest! {
         spaced in any::<bool>(),
     ) {
         let text = tokens.join(if spaced { " " } else { "" });
-        let document = dom_query::Document::from(PAGE);
+        let document = CountedWork::default().parse_html(Row::PageParses, PAGE);
         if let Ok(expression) = Expression::parse(&text) {
             Document::of(&document).elements(&expression, None);
         }

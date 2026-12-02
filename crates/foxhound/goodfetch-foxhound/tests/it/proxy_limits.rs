@@ -80,6 +80,10 @@ type Met = (
 );
 
 /// The Politeness file's ceilings, by proxy key.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+)]
 fn ceilings(file: &Path) -> BTreeSet<(String, Option<i64>)> {
     let connection = Connection::open(file).unwrap();
     let mut statement = connection
@@ -180,7 +184,7 @@ fn finished(engine: &mut Attached, params: &Value) {
             .expect("the engine closed before the Run ended");
         if message["method"] == "crawl_request.handle" {
             engine.send(&json!({
-                "jsonrpc": "2.0", "id": message["id"], "result": { "records": [] },
+                "jsonrpc": "2.0", "id": message["id"], "result": {},
             }));
         } else if message["id"] == "start" {
             assert_eq!(message["result"]["run_id"], RUN_ID, "{message}");

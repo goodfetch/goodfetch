@@ -51,7 +51,7 @@ use writer::Writers;
 const COMPAT: &str = "compat";
 
 /// What each release shipped (ADR 0066).
-const RELEASES: &str = "compat/releases.toml";
+pub(crate) const RELEASES: &str = "compat/releases.toml";
 
 /// The folder of a format's current version.
 const HEAD: &str = "head";
@@ -202,7 +202,8 @@ fn check_format(
             "no-writer",
             format!("{COMPAT}/{}", format.name),
             format!(
-                "a registered format needs a writer: a `{}` example in the package that owns it",
+                "a registered format needs a writer: register it in `{}` or add a `{}` example",
+                writer::CONSOLIDATED,
                 writer::example(format)
             ),
         ));

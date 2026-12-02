@@ -9,9 +9,9 @@ use goodfetch_protocol::run::{CatalogTarget, RunId};
 use goodfetch_protocol::settings::{ConfigExplainParams, SettingsExplanation};
 
 pub use goodfetch_collie_client::blocking::{
-    Call, Checkpoint, Connection, CreatedSchedule, EventIter, Exchange, HandlerlessStart,
-    Identities, KeyValueStore, KeyValueStoreView, Locator, Page, Query, RawCall, Response, Run,
-    RunTrace, RunView, SaveFile, Schedule, Schedules, Session, Start, events,
+    Call, Checkpoint, Connection, CreatedSchedule, DeclareEffect, EventIter, Exchange,
+    HandlerlessStart, Identities, KeyValueStore, KeyValueStoreView, Locator, Page, Query, RawCall,
+    Response, Run, RunTrace, RunView, SaveFile, Schedule, Schedules, Session, Start, events,
 };
 
 use crate::linked::{Composed, ConnectOptions, ProductConnection};
@@ -186,6 +186,8 @@ impl Collie {
         self.linked.close_blocking()
     }
 }
+
+goodfetch_collie_client::impl_blocking_collie_plugin_streams!(Collie, EventIter);
 
 /// The blocking Connection both Products' blocking connections implement
 /// (ADRs 0095 and 0099), so a helper taking `&impl blocking::Connection`

@@ -326,7 +326,7 @@ impl Stored {
                     drop(answer.send(self.hop_on_reader(hop, asks)));
                     return None;
                 }
-                if let HopAsk::Check = asks {
+                if matches!(asks, HopAsk::Check | HopAsk::Rewrite) {
                     self.work.count(Row::HopTransactions);
                 }
                 self.queue(answer, unsynced, move |connection| {
@@ -531,22 +531,29 @@ impl Stored {
         asks: HopAsk,
     ) -> rusqlite::Result<goodfetch_frontier::Hop> {
         match asks {
-            HopAsk::Check => goodfetch_frontier::admit_hop(
+            HopAsk::Check => self.invariants.frontier().admit_hop(
                 connection,
-                (
-                    self.invariants.frontier().scope(),
-                    self.invariants.frontier().unwritten(),
-                ),
                 &self.egress,
                 &hop.crawl_request,
                 (&hop.url, &hop.method, hop.body.as_deref()),
             ),
-            HopAsk::Reached => goodfetch_frontier::admit_reached(
+            HopAsk::Rewrite => match self.invariants.frontier().admit_rewrite(
                 connection,
-                self.invariants.frontier().unwritten(),
-                &hop.crawl_request,
-                (&hop.url, &hop.method, hop.body.as_deref()),
-            ),
+                &self.egress,
+                &hop.url,
+            )? {
+                Some(goodfetch_protocol::foxhound::outcomes::SkipReason::OutOfScope) => {
+                    Ok(goodfetch_frontier::Hop::OutOfScope)
+                }
+                Some(_) => Ok(goodfetch_frontier::Hop::DomainPolicy),
+                None => Ok(goodfetch_frontier::Hop::Follow),
+            },
+            HopAsk::Reached => goodfetch_frontier::VisitedStore::new(connection)
+                .with_unwritten(self.invariants.frontier().unwritten())
+                .admit_reached(
+                    &hop.crawl_request,
+                    (&hop.url, &hop.method, hop.body.as_deref()),
+                ),
         }
     }
 
@@ -562,12 +569,12 @@ impl Stored {
             let hop = Arc::new(hop);
             let unsynced = Syncing::Deferred { charged: 0 };
             match asks {
-                HopAsk::Check => {
+                HopAsk::Check | HopAsk::Rewrite => {
                     let before = this.commits();
                     let (reading, asked) = (this.clone(), Arc::clone(&hop));
                     let answer = this
                         .writer
-                        .read(move |connection| reading.hop(connection, &asked, HopAsk::Check))
+                        .read(move |connection| reading.hop(connection, &asked, asks))
                         .await?;
                     let widened = this
                         .invariants
@@ -583,7 +590,7 @@ impl Stored {
                     let writing = this.clone();
                     Ok(place
                         .write_with(unsynced, move |connection| {
-                            writing.hop(connection, &hop, HopAsk::Check)
+                            writing.hop(connection, &hop, asks)
                         })
                         .await?)
                 }
@@ -595,9 +602,8 @@ impl Stored {
                             let unwritten = invariants.frontier().unwritten().expect(
                                 "invariant: a hop is read only beside the unwritten visits",
                             );
-                            goodfetch_frontier::hold_reached(
+                            goodfetch_frontier::VisitedStore::new(connection).hold_reached(
                                 unwritten,
-                                connection,
                                 &hop.crawl_request,
                                 (&hop.url, &hop.method, hop.body.as_deref()),
                             )
@@ -615,11 +621,9 @@ impl Stored {
                     // wait for its batch, and dropping the future does not
                     // withdraw the visit.
                     drop(place.write_with(unsynced, move |connection| {
-                        goodfetch_frontier::visit_pending(
-                            connection,
-                            invariants.frontier().unwritten(),
-                            pending,
-                        )
+                        goodfetch_frontier::VisitedStore::new(connection)
+                            .with_unwritten(invariants.frontier().unwritten())
+                            .visit_pending(pending)
                     }));
                     Ok(goodfetch_frontier::Hop::Follow)
                 }

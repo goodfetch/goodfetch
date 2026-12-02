@@ -1,0 +1,44 @@
+name = "scaffold-node"
+display_name = "Node.js / TypeScript Scaffold"
+ecosystem = "node"
+tier = "scaffold"
+version = "1.0.0"
+lockfile = "stdlib"
+license = "MIT OR Apache-2.0"
+lifecycles = ["cold", "warm"]
+
+[build_cmd]
+default = []
+
+[run_cmd]
+default = ["node", "{dir}/adapter.mjs"]
+
+[profiles.base_matched]
+allocator = "v8"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Pure Node.js stdlib HTTP/1.1 scaffold with zero third-party dependencies."
+
+[profiles.peak_matched]
+allocator = "v8"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Pure Node.js stdlib HTTP/1.1 scaffold with zero third-party dependencies."
+
+[scenarios.raw]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.polite]
+supported = true
+guarantees = ["respects-robots-txt", "no-browser-on-http"]
+
+[scenarios.rendered]
+supported = false
+not_supported_reason = "Minimal HTTP scaffold does not include a headless JavaScript engine."
+
+[scenarios.browser]
+supported = false
+not_supported_reason = "Minimal HTTP scaffold does not drive a browser."

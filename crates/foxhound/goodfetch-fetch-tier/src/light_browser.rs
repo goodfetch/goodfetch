@@ -6,42 +6,54 @@
 //! first use into the Browser cache with the digest check and held there
 //! while the engine runs it.
 //!
-//! Each run on the tier starts one Lightpanda process, `lightpanda fetch`,
-//! which loads the request's URL, runs its scripts until the network is
-//! idle (at most [`WAIT_MS`]), and writes the document they left as JSON
-//! on its standard output, which the engine reads through a pipe; the
-//! process then exits, and dropping the run kills it. Every request it
-//! sends goes through the run's loopback [`bridge`], which connects only
-//! where the Run's HTTP tier may (ADR 0017). Its telemetry is off.
+//! Each Session on the tier starts one Lightpanda CDP server process,
+//! `lightpanda serve`, driven through `goodfetch-cdp` and `goodfetch-page`'s
+//! driver and interception (issue 1653). Every request it sends goes through
+//! the Session's loopback [`bridge`], which connects only where the Run's
+//! HTTP tier may (ADR 0017), binding the Session's local address and
+//! applying per-host `tls::SharedTrust` (issue 1657). Its telemetry is off.
 //!
-//! `lightpanda fetch` sends a bodiless `GET` alone: a crawl request with
-//! another method or a body ([`unsent`]) goes to the browser under `auto`,
-//! and fails with `browser_required` where `fetch.tier` forces the tier
-//! (issue 2471).
+//! A crawl request with a non-`GET` method, a body or extra headers
+//! ([`unsent`]) goes to the browser under `auto`, and fails with
+//! `browser_required` where `fetch.tier` forces the tier (issues 2471,
+//! 3660).
 //!
 //! A platform with no pinned build (Windows, musl) cannot take the tier.
+#![expect(
+    clippy::disallowed_types,
+    reason = "light_browser binds one loopback port to pick a free port for `lightpanda serve` and connects to loopback to wait until the CDP server listens; the session table lock is held for one map operation outside `.await` (ADR 0060)"
+)]
 
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
+
+use crate::sync::Mutex;
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::browser_cache::{
-    BrowserCache, BuildPlatform, CacheLocation, HeldArtifact, PinnedArtifact, Platform,
+    BrowserCache, BuildPlatform, CacheLocation, CacheMode, HeldArtifact, PinnedArtifact, Platform,
+    VerifyMode,
 };
 use goodfetch_engine::children::Children;
 use goodfetch_engine::executables;
 use goodfetch_engine::home::Home;
 use goodfetch_engine::pinned_download::Fetching;
-use goodfetch_engine::response_limits::Limits;
 use goodfetch_engine::run_identity::RunIdentity;
-use goodfetch_protocol::browser_cache::{ArtifactId, ArtifactKind, PinnedBy};
+use goodfetch_engine::settings::RunSettings;
+use goodfetch_engine::tls::ExceptionUsed;
+use goodfetch_protocol::browser_cache::{ArtifactId, ArtifactKind, PinnedBy, READ_ONLY, VERIFY};
 use goodfetch_protocol::foxhound::crawl::CrawlRequest;
-use goodfetch_protocol::page::{NAVIGATION_FAILED, NavigationFailedDetails};
-use serde::Deserialize;
+use goodfetch_protocol::page::{NAVIGATION_FAILED, NavigationFailedDetails, SessionId};
+use goodfetch_protocol::run::RunId;
 use serde_json::Value;
-use tokio::io::AsyncReadExt as _;
-use url::Url;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use crate::transports::{BridgeTlsFailure, BridgeUpstream};
 
 pub(crate) mod bridge;
 
@@ -91,11 +103,13 @@ pub const LIGHTPANDA: &str = "lightpanda";
 /// Where Lightpanda's release assets download from, by build.
 const RELEASES: &str = "https://github.com/lightpanda-io/browser/releases/download";
 
-/// How long Lightpanda waits for a page's network to go idle.
-pub(crate) const WAIT_MS: u64 = 10_000;
+/// How long the engine waits for `lightpanda serve` to open its loopback
+/// CDP port before failing the navigation.
+const STARTUP_WAIT: Duration = Duration::from_secs(10);
 
-/// How long its scripts may run before it stops them.
-const TERMINATE_MS: u64 = 30_000;
+/// How often the engine polls the loopback CDP port while `lightpanda serve`
+/// is starting up.
+const STARTUP_POLL: Duration = Duration::from_millis(10);
 
 /// The Browser cache's name for a platform, as `pins.json` spells it.
 fn platform_named(name: &str) -> Option<BuildPlatform> {
@@ -204,10 +218,65 @@ pub async fn prepare(
 }
 
 /// The engine's Lightpanda build, prepared once for every Run that takes
-/// the tier, then held while the engine lives.
+/// the tier, and one running `lightpanda serve` process per live Session
+/// (issue 1653).
 #[derive(Default)]
 pub(crate) struct LightBrowser {
     prepared: tokio::sync::OnceCell<Arc<Prepared>>,
+    sessions: Arc<Mutex<SessionMap>>,
+}
+
+#[derive(Default)]
+struct SessionMap {
+    /// One `lightpanda serve` process per `(RunId, SessionId)`, initialized
+    /// once and reused across every page of that Session until the Session
+    /// retires or its Run stops.
+    by_session: BTreeMap<(RunId, SessionId), Arc<tokio::sync::OnceCell<Arc<LightSession>>>>,
+    /// Runs that already have a cleanup task registered on their `TaskOwner`.
+    watched_runs: BTreeSet<RunId>,
+}
+
+/// One Session's running `lightpanda serve` CDP server and its loopback
+/// egress/TLS [`bridge::Bridge`] (issues 1653 and 1657).
+pub(crate) struct LightSession {
+    ws_url: String,
+    bridge: bridge::Bridge,
+    upstream: BridgeUpstream,
+    /// Lightpanda 1.0.2 permits one open page target per browser context at a
+    /// time; each open page holds this single permit until `close_light`
+    /// finishes closing its target.
+    page_slot: Arc<Semaphore>,
+    /// Held for its `Drop`, which kills the `lightpanda serve` process group.
+    _group: Children,
+    _child: Mutex<tokio::process::Child>,
+}
+
+impl LightSession {
+    /// The loopback WebSocket CDP URL `goodfetch-page` connects to.
+    pub(crate) fn ws_url(&self) -> &str {
+        &self.ws_url
+    }
+
+    /// Acquires the single open-page slot for this Session's Lightpanda
+    /// context.
+    pub(crate) async fn acquire_page(&self) -> OwnedSemaphorePermit {
+        Arc::clone(&self.page_slot)
+            .acquire_owned()
+            .await
+            .expect("invariant: LightSession page semaphore is never closed")
+    }
+
+    /// The first upstream TLS failure the bridge recorded since the last
+    /// check, if any (issue 1657).
+    pub(crate) fn tls_failure(&self) -> Option<BridgeTlsFailure> {
+        self.bridge.tls_failure()
+    }
+
+    /// The invalid-certificate exception recorded for `host` on this
+    /// Session's upstream TLS trust, if any (issue 1657).
+    pub(crate) fn exception(&self, host: &str) -> Option<ExceptionUsed> {
+        self.upstream.exception(host)
+    }
 }
 
 impl LightBrowser {
@@ -244,13 +313,21 @@ impl LightBrowser {
                         &serde_json::json!({}),
                     )
                 })?;
+                let settings = run.settings().map(RunSettings::resolved);
+                let read_only = settings.is_some_and(|resolved| resolved.get(&READ_ONLY));
+                let verify = settings.map_or(VerifyMode::Changed, |resolved| {
+                    VerifyMode::of(resolved.get(&VERIFY))
+                });
                 let cache = BrowserCache::new(
                     &CacheLocation::new(
                         home.root(),
                         home.browsers_path().map(std::path::Path::to_path_buf),
                     ),
                     run.owner().blocking_threads(),
-                );
+                )
+                .in_mode(CacheMode::of(read_only))
+                .with_verify(verify)
+                .with_work(run.metrics().counted_work().clone());
                 let fetching = match run.settings() {
                     Some(settings) => {
                         Fetching::of(settings.resolved(), run.clock(), run.owner()).await
@@ -265,157 +342,174 @@ impl LightBrowser {
             .await?;
         Ok(Arc::clone(prepared))
     }
-}
 
-/// The document Lightpanda left once its scripts ran, as its `fetch`
-/// command's JSON reports it.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Rendered {
-    /// The URL it ended on, its redirects followed.
-    pub(crate) url: Url,
-    /// The status its document was answered with.
-    pub(crate) status: u16,
-    /// That answer's headers, their names lower-cased, in order.
-    pub(crate) headers: Vec<(String, String)>,
-    /// The document as its scripts left it, serialized.
-    pub(crate) html: String,
-}
-
-#[derive(Deserialize)]
-struct Report {
-    url: String,
-    http_status: Option<u16>,
-    #[serde(default)]
-    headers: Vec<Header>,
-    content: Option<String>,
-    error: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct Header {
-    name: String,
-    value: String,
-}
-
-/// What Lightpanda's `fetch --json --dump html` wrote, `output`.
-///
-/// # Errors
-///
-/// What went wrong: its own error's name, or a report that does not read.
-pub(crate) fn rendered(output: &[u8]) -> Result<Rendered, String> {
-    let report: Report = serde_json::from_slice(output)
-        .map_err(|error| format!("its report does not read: {error}"))?;
-    if let Some(error) = report.error {
-        return Err(error);
+    /// Returns the running `lightpanda serve` Session for `(run, session_id)`,
+    /// spawning it once per Session and registering Run-end cleanup on `run`'s
+    /// owner (issue 1653).
+    ///
+    /// # Errors
+    ///
+    /// `executable_blocked_by_smart_app_control` when OS policy blocks
+    /// Lightpanda, or `navigation_failed` when the bridge or `lightpanda
+    /// serve` fails to start.
+    pub(crate) async fn session(
+        &self,
+        run: &RunIdentity,
+        session_id: &SessionId,
+        executable: &Path,
+        upstream: BridgeUpstream,
+    ) -> Result<Arc<LightSession>, CallError> {
+        let (cell, register_cleanup) = {
+            let mut map = self.sessions.lock();
+            let run_id = run.id().clone();
+            let register = map.watched_runs.insert(run_id.clone());
+            let cell = Arc::clone(
+                map.by_session
+                    .entry((run_id, session_id.clone()))
+                    .or_default(),
+            );
+            (cell, register)
+        };
+        if register_cleanup {
+            let sessions = Arc::clone(&self.sessions);
+            let run_id = run.id().clone();
+            let stop = run.owner().child_token();
+            run.spawn(async move {
+                stop.cancelled().await;
+                let removed: Vec<_> = {
+                    let mut map = sessions.lock();
+                    map.watched_runs.remove(&run_id);
+                    let keys: Vec<_> = map
+                        .by_session
+                        .keys()
+                        .filter(|(id, _)| id == &run_id)
+                        .cloned()
+                        .collect();
+                    keys.into_iter()
+                        .filter_map(|key| map.by_session.remove(&key))
+                        .collect()
+                };
+                drop(removed);
+            });
+        }
+        let session = cell
+            .get_or_try_init(|| async {
+                spawn_serve(run, executable, upstream).await.map(Arc::new)
+            })
+            .await?;
+        Ok(Arc::clone(session))
     }
-    Ok(Rendered {
-        url: Url::parse(&report.url).map_err(|error| format!("it names no URL: {error}"))?,
-        status: report.http_status.ok_or("it reached no document")?,
-        headers: report
-            .headers
-            .into_iter()
-            .map(|header| (header.name.to_ascii_lowercase(), header.value))
-            .collect(),
-        html: report.content.ok_or("it dumped no document")?,
-    })
+
+    /// Stops and removes the `lightpanda serve` process for `(run_id,
+    /// session_id)`, if one was started.
+    pub(crate) fn retire(&self, run_id: &RunId, session_id: &SessionId) {
+        let removed = self
+            .sessions
+            .lock()
+            .by_session
+            .remove(&(run_id.clone(), session_id.clone()));
+        drop(removed);
+    }
 }
 
-/// The arguments of a run of `fetch` on `url` through the bridge at
-/// `proxy`.
-pub(crate) fn arguments(url: &str, proxy: &str) -> Vec<String> {
+/// The arguments of `lightpanda serve` listening on loopback `port` and
+/// routing every outbound connection through `proxy`. Lightpanda disables its
+/// own TLS host verification because every connection goes through the
+/// loopback bridge, which terminates TLS and applies the Run's per-host
+/// `tls::SharedTrust` upstream (issues 1653, 1657).
+pub(crate) fn serve_arguments(port: u16, proxy: &str) -> Vec<String> {
     [
-        "fetch",
-        "--json",
-        "--dump",
-        "html",
+        "serve",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &port.to_string(),
         "--log-level",
         "fatal",
-        "--wait-until",
-        "networkidle",
-        "--wait-ms",
-        &WAIT_MS.to_string(),
-        "--terminate-ms",
-        &TERMINATE_MS.to_string(),
+        "--disable-metrics",
         "--http-version",
         "1.1",
+        "--insecure-disable-tls-host-verification",
         "--http-proxy",
         proxy,
-        url,
     ]
     .map(str::to_owned)
     .to_vec()
 }
 
-/// Loads `url` in Lightpanda's `executable` for `run`, its requests
-/// through a bridge where `check` lets them go, its report read up to
-/// `limits`' `network.max_body_size` (ADR 0067).
-///
-/// # Errors
-///
-/// `executable_blocked_by_smart_app_control` where Windows' Smart App
-/// Control or another App Control policy refuses Lightpanda (ADR 0039);
-/// `navigation_failed` when Lightpanda cannot start otherwise, fails, or
-/// reaches no document; `response_limit_exceeded` when its report passes
-/// `network.max_body_size`.
-///
-/// # Cancel safety
-///
-/// Dropping the future kills the process and closes the bridge.
-pub(crate) async fn render(
+/// Starts one `lightpanda serve` process behind its loopback bridge and waits
+/// until its loopback CDP port accepts connections.
+async fn spawn_serve(
     run: &RunIdentity,
-    executable: &std::path::Path,
-    url: &str,
-    (check, limits): (crate::transports::AddressCheck, &Limits),
-) -> Result<Rendered, CallError> {
+    executable: &Path,
+    upstream: BridgeUpstream,
+) -> Result<LightSession, CallError> {
     let failed = |reason: String| {
         CallError::new(
             &NAVIGATION_FAILED,
-            format!("Lightpanda did not load `{url}`: {reason}."),
+            format!("Lightpanda CDP server did not start: {reason}."),
             &NavigationFailedDetails {
-                url: Some(url.to_owned()),
+                url: None,
                 error: Some("net::ERR_FAILED".to_owned()),
             },
         )
     };
-    let bridge = bridge::Bridge::open(run, check)
+    let bridge = bridge::Bridge::open(run, upstream.clone())
         .await
         .map_err(|error| failed(error.to_string()))?;
+    let port = {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        listener
+            .local_addr()
+            .map_err(|error| failed(error.to_string()))?
+            .port()
+    };
     let mut command = tokio::process::Command::new(executable);
     command
-        .args(arguments(url, &bridge.proxy_url()))
+        .args(serve_arguments(port, &bridge.proxy_url()))
         .env_clear()
         .env("LIGHTPANDA_DISABLE_TELEMETRY", "true")
         .current_dir(run.folder())
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     let mut group = Children::new().map_err(|error| failed(error.to_string()))?;
     let mut child = group.spawn(command).map_err(|error| {
         executables::blocked_by_smart_app_control(executable, &error)
             .unwrap_or_else(|| failed(format!("it does not start: {error}")))
     })?;
-    let mut output = Vec::new();
-    if let Some(stdout) = child.stdout.take() {
-        stdout
-            .take(limits.max_body_size.saturating_add(1))
-            .read_to_end(&mut output)
-            .await
-            .map_err(|error| failed(error.to_string()))?;
+    let deadline = run.clock().now() + STARTUP_WAIT;
+    loop {
+        if let Ok(stream) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
+            drop(stream);
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Err(failed(format!("it exited before listening ({status})")));
+            }
+            Ok(None) => {}
+            Err(error) => return Err(failed(error.to_string())),
+        }
+        if run.clock().now() >= deadline {
+            return Err(failed(format!(
+                "it did not open port {port} within {}s",
+                STARTUP_WAIT.as_secs()
+            )));
+        }
+        run.clock().sleep(STARTUP_POLL).await;
     }
-    let read = u64::try_from(output.len()).unwrap_or(u64::MAX);
-    limits
-        .judge_decoded(url, read, None)
-        .map_err(|exceeded| exceeded.error())?;
-    let status = child
-        .wait()
-        .await
-        .map_err(|error| failed(error.to_string()))?;
-    drop(bridge);
-    match rendered(&output) {
-        Ok(rendered) => Ok(rendered),
-        Err(reason) if status.success() => Err(failed(reason)),
-        Err(reason) => Err(failed(format!("{reason} ({status})"))),
-    }
+    Ok(LightSession {
+        ws_url: format!("ws://127.0.0.1:{port}/"),
+        bridge,
+        upstream,
+        page_slot: Arc::new(Semaphore::new(1)),
+        _group: group,
+        _child: Mutex::new(child),
+    })
 }
 
 #[cfg(test)]

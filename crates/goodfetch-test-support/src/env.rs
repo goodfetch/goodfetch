@@ -105,6 +105,8 @@ pub struct TestEnv {
     /// Whether a failed test removes its folder on teardown instead of keeping
     /// it (`GOODFETCH_TEST_DROP_KEPT_FOLDER`, set by `ci/mutants.sh`).
     drop_kept_folder: bool,
+    /// Whether `T3` Swarm Testing is active (`GOODFETCH_SWARM_T3=1`).
+    swarm_t3: bool,
     record: Option<ExerciseRecord>,
 }
 
@@ -269,6 +271,7 @@ impl TestEnv {
             processes: ProcessTracker::default(),
             checks_home: Cell::new(false),
             drop_kept_folder: variables.drop_kept_folder(),
+            swarm_t3: variables.swarm_t3(),
             record,
         })
     }
@@ -311,6 +314,12 @@ impl TestEnv {
     /// `<folder>/home`, the `GOODFETCH_HOME` of everything the test starts.
     pub fn home(&self) -> &Path {
         &self.home
+    }
+
+    /// Whether `T3` Swarm Testing is enabled (`GOODFETCH_SWARM_T3=1`).
+    #[must_use]
+    pub fn swarm_t3(&self) -> bool {
+        self.swarm_t3
     }
 
     /// Makes its teardown also stop each process running from its home,
@@ -445,6 +454,29 @@ impl TestEnv {
             .envs(&self.env)
             .current_dir(self.folder());
         command
+    }
+
+    /// A command with the environment cleared, keeping `GOODFETCH_HOME` and
+    /// stripping every other `GOODFETCH_*` variable, run in the test's folder.
+    pub(crate) fn clean_command(&self, program: impl AsRef<OsStr>) -> std::process::Command {
+        let mut command = std::process::Command::new(program);
+        command.env_clear();
+        for (key, value) in &self.env {
+            if !key.starts_with("GOODFETCH_") || key == "GOODFETCH_HOME" {
+                command.env(key, value);
+            }
+        }
+        command.env("GOODFETCH_HOME", self.home());
+        command.current_dir(self.folder());
+        command
+    }
+
+    /// The cleared environment as `NAME=VALUE` assignments, for helpers that
+    /// pass the environment through `execve` or CLI flags.
+    pub(crate) fn env_assignments(&self) -> impl Iterator<Item = String> + '_ {
+        self.env
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
     }
 
     /// Starts `command` with the standard streams it sets, and records it,

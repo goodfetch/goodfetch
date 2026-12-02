@@ -4,7 +4,7 @@
 //! themselves, each a new link greeted with `hello` ahead of every call
 //! held.
 
-use std::future::{Future, poll_fn};
+use std::future::Future;
 use std::pin::pin;
 
 use goodfetch_protocol::connection::{EngineInstance, HELLO, HelloResult};
@@ -215,8 +215,8 @@ async fn meanwhile<T>(
             command = commands.recv() => if !calls.command(command) {
                 return None;
             },
-            Some(expired) = poll_fn(|context| calls.deadlines.poll_expired(context)) => {
-                calls.expire(expired.into_inner());
+            Some(id) = calls.next_expired() => {
+                calls.expire(id);
             }
         }
     }

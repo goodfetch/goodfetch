@@ -22,7 +22,6 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
 use goodfetch_collie_client::transport::{Endpoint, ExposedDaemon};
@@ -389,132 +388,6 @@ fn remote_reach(
     }))
 }
 
-/// Canonical error from [`parse_remote_url`]: `why` explains the refusal and
-/// `shown` says whether the input URL is safe to echo (false when it may hold
-/// credentials).
-pub(crate) struct RemoteUrlError {
-    pub(crate) why: &'static str,
-    pub(crate) shown: bool,
-}
-
-/// Parses a remote Daemon URL (`wss://<host>[:<port>]` on any host, port 443
-/// when omitted, or loopback `ws://<address>:<port>`) into an [`ExposedDaemon`].
-pub(crate) fn parse_remote_url(
-    url: &str,
-    ca_file: Option<PathBuf>,
-) -> Result<ExposedDaemon, RemoteUrlError> {
-    let refused = |why: &'static str, shown: bool| RemoteUrlError { why, shown };
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return Err(refused("is no URL", false));
-    };
-    let authority = rest.strip_suffix('/').unwrap_or(rest);
-    if authority.contains(['@', '?', '#', '/']) {
-        return Err(refused(
-            "holds more than an address: a Daemon's address has no user, password, path, query or fragment, and its token goes in its own setting",
-            false,
-        ));
-    }
-    if scheme.eq_ignore_ascii_case("wss") {
-        let (host, port) = parse_wss_authority(authority)?;
-        let lower = host.to_ascii_lowercase();
-        let bracketed = if lower.contains(':') {
-            format!("[{lower}]")
-        } else {
-            lower.clone()
-        };
-        let normalized = if port == 443 {
-            bracketed
-        } else {
-            format!("{bracketed}:{port}")
-        };
-        return Ok(ExposedDaemon {
-            host: lower,
-            port,
-            authority: normalized,
-            tls: true,
-            ca_file,
-        });
-    }
-    if !scheme.eq_ignore_ascii_case("ws") {
-        return Err(refused(
-            "names no Daemon: give wss://<host>[:<port>] or ws://<address>:<port>",
-            true,
-        ));
-    }
-    let no_port = || {
-        refused(
-            "has no port, where a ws:// Daemon's address has a port",
-            true,
-        )
-    };
-    let address = match authority.rsplit_once(':') {
-        Some((host, port)) if host.eq_ignore_ascii_case("localhost") => port
-            .parse::<u16>()
-            .map(|port| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
-            .map_err(|_| no_port())?,
-        Some(_) => authority.parse::<SocketAddr>().map_err(|_| {
-            refused(
-                "has no IP address or `localhost` with a port, such as ws://127.0.0.1:7878",
-                true,
-            )
-        })?,
-        None => return Err(no_port()),
-    };
-    if !address.ip().is_loopback() {
-        return Err(refused(
-            "names an address beyond loopback over plain ws://, where its token would cross the network in the clear: use wss:// or a loopback forwarder",
-            true,
-        ));
-    }
-    Ok(ExposedDaemon {
-        host: address.ip().to_string(),
-        port: address.port(),
-        authority: authority.to_ascii_lowercase(),
-        tls: false,
-        ca_file: None,
-    })
-}
-
-/// Splits a `wss://` authority (`host`, `host:port`, `[ipv6]`, `[ipv6]:port`)
-/// into `(host_without_brackets, port)` with default port 443.
-fn parse_wss_authority(authority: &str) -> Result<(&str, u16), RemoteUrlError> {
-    let invalid = |why: &'static str| RemoteUrlError { why, shown: true };
-    if authority.is_empty() {
-        return Err(invalid("has no host"));
-    }
-    if let Some(after_open) = authority.strip_prefix('[') {
-        let Some((ipv6, tail)) = after_open.split_once(']') else {
-            return Err(invalid("has an invalid IPv6 host"));
-        };
-        if ipv6.parse::<IpAddr>().is_err() {
-            return Err(invalid("has an invalid IPv6 host"));
-        }
-        if tail.is_empty() {
-            return Ok((ipv6, 443));
-        }
-        let Some(port_text) = tail.strip_prefix(':') else {
-            return Err(invalid("has an invalid port"));
-        };
-        let port = port_text
-            .parse::<u16>()
-            .map_err(|_| invalid("has an invalid port"))?;
-        return Ok((ipv6, port));
-    }
-    if let Some((host, port_text)) = authority.rsplit_once(':') {
-        if host.is_empty() {
-            return Err(invalid("has no host"));
-        }
-        if host.contains(':') {
-            return Err(invalid("has an invalid IPv6 host"));
-        }
-        let port = port_text
-            .parse::<u16>()
-            .map_err(|_| invalid("has an invalid port"))?;
-        return Ok((host, port));
-    }
-    Ok((authority, 443))
-}
-
 /// The Exposed Daemon a remote Daemon's URL, which `source` gave, names:
 /// `wss://<host>[:<port>]` (default port 443) or `ws://` with a loopback IP
 /// address or `localhost` and a port, and nothing else, so no credential in
@@ -530,7 +403,7 @@ fn remote_address(
     source: &str,
     ca_file: Option<PathBuf>,
 ) -> Result<ExposedDaemon, Error> {
-    parse_remote_url(url, ca_file).map_err(|error| {
+    ExposedDaemon::parse_remote_url(url, ca_file).map_err(|error| {
         let what = if error.shown {
             format!("{url} {}", error.why)
         } else {

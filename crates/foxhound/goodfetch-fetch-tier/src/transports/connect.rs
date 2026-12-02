@@ -33,11 +33,14 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::dns::LookupError;
 use goodfetch_engine::happy_eyeballs::{Delays, Families, Race, RaceError};
 use goodfetch_engine::local_addresses::Device;
+use goodfetch_engine::tls::{ClientCertificates, SharedTrust};
 use goodfetch_protocol::dns::IpFamily;
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::mpsc;
 
-use super::{LocalSource, ResolveFailure, Resolver, TransportConfig, family_of};
+use super::{
+    AddressCheck, BridgeUpstream, LocalSource, ResolveFailure, Resolver, TransportConfig, family_of,
+};
 
 /// What a connection that could not open fails with.
 type BoxError = Box<dyn Error + Send + Sync>;
@@ -81,6 +84,23 @@ impl Connect {
                     .as_ref()
                     .and_then(|local| local.interface.as_deref()),
             ),
+        }
+    }
+
+    /// Builds the light-browser bridge's upstream connection policy using this
+    /// connector's Session local address and bound interface device (issue 1657).
+    pub(super) fn bridge_upstream(
+        &self,
+        addresses: AddressCheck,
+        trust: SharedTrust,
+        client_certificates: Option<ClientCertificates>,
+    ) -> BridgeUpstream {
+        BridgeUpstream {
+            addresses,
+            local: self.local.clone(),
+            device: self.device.clone(),
+            trust,
+            client_certificates,
         }
     }
 
@@ -192,7 +212,7 @@ impl tower_service::Service<http::Uri> for Connect {
 
 /// One connection attempt to `address`, from `local` when the Session
 /// holds a local address of its family, bound to `device`.
-async fn attempt(
+pub(crate) async fn attempt(
     address: SocketAddr,
     local: Option<IpAddr>,
     device: &Device,

@@ -32,7 +32,6 @@
 use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 use crate::sync::{Mutex, MutexGuard};
 
@@ -40,11 +39,11 @@ use goodfetch_cdp::generated::{browser, emulation, fetch, network, runtime, targ
 use goodfetch_cdp::{Failure, RawEvent, SessionId as TargetSession, Subscription, SubscriptionEnd};
 use goodfetch_engine::CallError;
 use goodfetch_engine::run_identity::RunIdentity;
-use tokio::sync::{OnceCell, watch};
+use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
+use super::identity::{Emulated, metadata};
 use super::{Browser, PageDriver};
-use crate::cdp::{CdpPage, Emulated};
 
 /// The target type of a service worker.
 const SERVICE_WORKER: &str = "service_worker";
@@ -137,21 +136,13 @@ impl PageDriver {
         context: browser::BrowserContextID,
         worker: target::TargetID,
     ) -> Self {
-        Self {
-            page_reader: super::PageReader::new(&browser.connection, &session),
+        Self::new(
             browser,
             session,
-            egress: super::SessionEgress::default(),
+            super::SessionEgress::default(),
             context,
-            frame: worker,
-            started: Arc::new(watch::Sender::new(0)),
-            navigating: Arc::new(watch::Sender::new(0)),
-            other_code: Arc::new(watch::Sender::new(0)),
-            spent: Duration::ZERO,
-            value: super::RequestValue::new(crate::page_value::PageValue::empty()),
-            waits: None,
-            reader: None,
-        }
+            worker,
+        )
     }
 
     /// Its Session's proxy and egress relay, shared.
@@ -162,8 +153,9 @@ impl PageDriver {
     /// This driver with its Session's `egress`, whose challenges it
     /// answers: a service worker's requests reach the proxy, or the relay,
     /// of the context its pages are in.
-    pub(crate) fn with_egress(self, egress: super::SessionEgress) -> Self {
-        Self { egress, ..self }
+    pub(crate) fn with_egress(mut self, egress: super::SessionEgress) -> Self {
+        Arc::make_mut(&mut self.shared).egress = egress;
+        self
     }
 
     /// Chooses, once for the page's browser context, what becomes of the
@@ -223,7 +215,7 @@ impl Browser {
             .service_workers
             .scripts
             .get_or_try_init(|| async {
-                self.send(
+                self.send_browser_setup(
                     None,
                     &fetch::EnableParams {
                         patterns: Some(vec![fetch::RequestPattern {
@@ -429,7 +421,7 @@ async fn hold_then_run(
     {
         let driver =
             PageDriver::service_worker(browser.clone(), session.clone(), context, info.target_id);
-        if let Err(error) = CdpPage::of(&driver).emulate_worker_opening(&mask).await {
+        if let Err(error) = driver.emulate_worker_opening(&mask).await {
             tracing::debug!(%error, "a worker went before it took its Session's Fingerprint method's values");
         }
     }
@@ -536,10 +528,7 @@ impl ServiceWorkerChoices {
         let masked = self.mask_of(context).and_then(|mask| mask.user_agent);
         match masked {
             Some(agent) => Some(Shown {
-                hints: agent
-                    .client_hints
-                    .as_ref()
-                    .map(crate::cdp::masking::metadata),
+                hints: agent.client_hints.as_ref().map(metadata),
                 user_agent: agent.user_agent,
                 accept_language: agent.accept_language,
             }),

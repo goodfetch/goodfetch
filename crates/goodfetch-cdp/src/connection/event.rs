@@ -11,6 +11,16 @@ use serde_json::Value;
 
 use super::SessionId;
 
+/// Receives an [`Event`]'s routing intent — either the browser's own session
+/// or a target session — along with its connection sequence number.
+pub(super) trait SessionRouter {
+    /// Called when the event arrived on the browser's own session.
+    fn on_browser(&mut self, number: u64);
+
+    /// Called when the event arrived on a target's `session`.
+    fn on_target(&mut self, session: &SessionId, number: u64);
+}
+
 /// An event as the browser sent it: its method, which routed it, and the
 /// browser's message, which it keeps whole, so its params are decoded from
 /// the message's bytes once, by the first reader that reads them, and every
@@ -78,14 +88,32 @@ impl Event {
         }
     }
 
-    /// The target's session it came on; `None` for the browser's own.
-    pub fn session(&self) -> Option<&SessionId> {
-        self.session.as_ref()
+    /// Whether this event belongs to CDP `domain` (e.g. `"Network"` for
+    /// `"Network.requestWillBeSent"`).
+    pub fn in_domain(&self, domain: &str) -> bool {
+        self.method
+            .strip_prefix(domain)
+            .is_some_and(|rest| rest.starts_with('.'))
     }
 
-    /// Its number among the events the connection took in.
-    pub(super) fn number(&self) -> u64 {
-        self.number
+    /// Whether this event's method is one of `methods`.
+    pub fn is_any(&self, methods: &[&str]) -> bool {
+        methods.contains(&self.method.as_str())
+    }
+
+    /// Whether this event came on `session`.
+    pub fn is_on(&self, session: &SessionId) -> bool {
+        self.session.as_ref() == Some(session)
+    }
+
+    /// Routes this event to `router` by whether it arrived on the browser's
+    /// own session or a target's session, along with its connection sequence
+    /// number.
+    pub(super) fn route_to(&self, router: &mut dyn SessionRouter) {
+        match &self.session {
+            Some(session) => router.on_target(session, self.number),
+            None => router.on_browser(self.number),
+        }
     }
 
     /// Its params' JSON text: `null` when it has none.

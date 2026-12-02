@@ -17,7 +17,7 @@ use goodfetch_protocol::page::cdp_session::{
 };
 use goodfetch_protocol::page::session::{SESSION_CLOSE, SessionParams};
 use goodfetch_protocol::page::session_pages::{PAGE_CLOSE, PageCloseParams};
-use goodfetch_protocol::page::{BodyHandle, Locator, PageId, SessionId};
+use goodfetch_protocol::page::{BodyHandle, Locator, PageAttempt, PageId, SessionId};
 use goodfetch_protocol::run::{
     Checkpoint as WireCheckpoint, Lifecycle, RECORDING_SAVE_AS, RUN_ABORT, RecordingSaveAsParams,
     RecordingSaved, RunAbortParams, RunId, RunReport,
@@ -47,6 +47,9 @@ pub(crate) struct Host<Id> {
     /// none for the Run's own handle, whose replies say whether the Run
     /// ended.
     value: Option<Arc<HeldValue>>,
+    /// The crawl attempt bound to a handler's Session/Page handle, attached
+    /// to page-opening calls (`session.new_page`, `run.new_page`).
+    attempt: Option<PageAttempt>,
 }
 
 impl Host<RunId> {
@@ -58,11 +61,17 @@ impl Host<RunId> {
             id: run.run_id.clone(),
             run,
             value: None,
+            attempt: None,
         }
     }
 }
 
 impl<Id> Host<Id> {
+    /// Binds `attempt` to this host so page-opening calls carry it.
+    pub(crate) fn with_attempt(mut self, attempt: Option<PageAttempt>) -> Self {
+        self.attempt = attempt;
+        self
+    }
     /// The ID that names the handle's value.
     pub(crate) fn id(&self) -> &Id {
         &self.id
@@ -84,6 +93,12 @@ impl<Id> Host<Id> {
         future: impl Future<Output = Result<T, Error>> + Send + 'static,
     ) -> Result<T, Error> {
         self.run.wait(future)
+    }
+
+    /// Sends `method` with `params` without waiting for its reply, for
+    /// best-effort cleanup on drop (such as a cancelled Effect's `cut_short`).
+    pub(crate) fn send_and_forget(&self, method: &'static str, params: &impl Serialize) {
+        self.run.connection.send_and_forget(method, params);
     }
 
     /// Saves a file from `method` with `params` to `path`.
@@ -136,6 +151,13 @@ impl<Id> Host<Id> {
         P: Serialize + Send + 'static,
     {
         let call = self.run.open_call(method, self.open(params));
+        let call = if let Some(attempt) = &self.attempt
+            && method == "session.new_page"
+        {
+            call.wire_attempt(attempt.clone())
+        } else {
+            call
+        };
         let call = match self.note() {
             Some(note) => call.note(note),
             None => call,
@@ -292,6 +314,7 @@ impl<Id> Host<Id> {
             id,
             run: Arc::clone(&self.run),
             value: Some(Arc::new(value)),
+            attempt: self.attempt.clone(),
         }
     }
 
@@ -373,7 +396,12 @@ impl<Id> ConnectionHost<Id> {
         } else {
             Ok(params)
         };
-        Call::new(self.connection.sender(), method, params)
+        Call::new(
+            self.connection.sender(),
+            self.connection.redirect_slot(),
+            method,
+            params,
+        )
     }
 
     /// The raw call of `operation` on the handle's value (ADR 0099), of
@@ -396,7 +424,12 @@ impl<Id> ConnectionHost<Id> {
             closed: Box::new(move || connection.is_closed()),
             note: None,
         };
-        RawCall::new(self.connection.sender(), operation, Some(value))
+        RawCall::new(
+            self.connection.sender(),
+            self.connection.redirect_slot(),
+            operation,
+            Some(value),
+        )
     }
 }
 
@@ -629,11 +662,21 @@ impl HeldRun {
         T: DeserializeOwned + Send + 'static,
         P: Serialize + Send + 'static,
     {
-        Call::new(self.connection.sender(), method, params)
+        Call::new(
+            self.connection.sender(),
+            self.connection.redirect_slot(),
+            method,
+            params,
+        )
     }
 
     fn open_raw(&self, operation: &str, value: Option<RawValue>) -> RawCall {
-        RawCall::new(self.connection.sender(), operation, value)
+        RawCall::new(
+            self.connection.sender(),
+            self.connection.redirect_slot(),
+            operation,
+            value,
+        )
     }
 
     fn open_query<T, P>(&self, method: &'static str, params: Result<P, Error>) -> Query<T, P>
@@ -641,7 +684,12 @@ impl HeldRun {
         T: DeserializeOwned + Send + 'static,
         P: Serialize + Send + 'static,
     {
-        Query::new(self.connection.sender(), method, params)
+        Query::new(
+            self.connection.sender(),
+            self.connection.redirect_slot(),
+            method,
+            params,
+        )
     }
 
     fn open_listen<T>(
@@ -651,7 +699,14 @@ impl HeldRun {
         event: &'static str,
         decode: Box<dyn Fn(Value) -> Result<T, Error> + Send + Sync>,
     ) -> EventStream<T> {
-        EventStream::open(self.connection.sender(), method, params, event, decode)
+        EventStream::open(
+            self.connection.sender(),
+            self.connection.redirect_slot(),
+            method,
+            params,
+            event,
+            decode,
+        )
     }
 
     fn open_listen_opening<T>(
@@ -661,7 +716,14 @@ impl HeldRun {
         opens: Opens,
         build: Box<dyn Fn(Value, EventStream<Value>) -> Result<T, Error> + Send + Sync>,
     ) -> EventStream<T> {
-        EventStream::opening(self.connection.sender(), method, params, opens, build)
+        EventStream::opening(
+            self.connection.sender(),
+            self.connection.redirect_slot(),
+            method,
+            params,
+            opens,
+            build,
+        )
     }
 
     fn open_listen_published<T>(
@@ -679,7 +741,12 @@ impl HeldRun {
         method: &'static str,
         params: P,
     ) -> Call<Value, P> {
-        Call::new(self.connection.sender(), method, Ok(params))
+        Call::new(
+            self.connection.sender(),
+            self.connection.redirect_slot(),
+            method,
+            Ok(params),
+        )
     }
 
     fn save_file<T>(

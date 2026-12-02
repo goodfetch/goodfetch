@@ -70,6 +70,28 @@ pub mod browser {
         ],
     );
 
+    /// The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`).
+    ///
+    /// `browser.backend`. `None` clears it.
+    pub const BACKEND: crate::settings::Setting<Option<String>> = crate::settings::Setting::new(
+        "browser.backend",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+        ],
+    );
+
+    /// Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).
+    ///
+    /// `browser.block_classification`.
+    pub const BLOCK_CLASSIFICATION: crate::settings::Setting<bool> = crate::settings::Setting::new(
+        "browser.block_classification",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+        ],
+    );
+
     /// The resource kinds the Session's pages never load, failed as `BlockedByClient` by its interception before every navigation: any of `image`, `media`, `font` and `stylesheet`; none by default. The never-block list still loads a challenge's own. In `standard` and `stealth` the Run warns once per Session that the site can see the missing loads.
     ///
     /// `browser.block_resources`.
@@ -479,6 +501,21 @@ pub mod cache {
             }
         }
     }
+}
+
+/// The `challenge.*` settings.
+pub mod challenge {
+
+    /// The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default.
+    ///
+    /// `challenge.solver`. `None` clears it.
+    pub const SOLVER: crate::settings::Setting<Option<String>> = crate::settings::Setting::new(
+        "challenge.solver",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+        ],
+    );
 }
 
 /// The `checkpoint.*` settings.
@@ -1156,7 +1193,7 @@ pub mod governor {
                 ],
             );
 
-        /// The memory, in bytes, of a browser and its processes past which it is recycled; unset by default, when the cap is twice what the browser used once it had opened its first page.
+        /// The memory, in bytes, of a browser and its processes past which it is recycled, during warm-up included; unset by default.
         ///
         /// `governor.browser.memory_cap`. `None` clears it.
         pub const MEMORY_CAP: crate::settings::Setting<Option<u64>> = crate::settings::Setting::new(
@@ -1166,6 +1203,18 @@ pub mod governor {
                 ::goodfetch_protocol::catalog::SettingScope::Run,
             ],
         );
+
+        /// The percent of a browser's warm-up memory past which it is recycled after its warm-up ends: 200; unset turns growth recycling off.
+        ///
+        /// `governor.browser.memory_growth`. `None` clears it.
+        pub const MEMORY_GROWTH: crate::settings::Setting<Option<u64>> =
+            crate::settings::Setting::new(
+                "governor.browser.memory_growth",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
 
         /// The memory, in bytes, of one page's JavaScript heap and the buffers it holds, past which the Resource governor ends the page while memory is critical: 1 GiB. The page ends at its safe point, once no call on it is in flight, and its calls raise `page_memory_exceeded`, which is retryable.
         ///
@@ -1177,6 +1226,18 @@ pub mod governor {
                 ::goodfetch_protocol::catalog::SettingScope::Run,
             ],
         );
+
+        /// How many browsers of a Run may drain for memory growth or request count at once: 1 (at least 1); unset means no limit. `memory_cap`, idleness and critical shedding never wait.
+        ///
+        /// `governor.browser.recycle_at_once`. `None` clears it.
+        pub const RECYCLE_AT_ONCE: crate::settings::Setting<Option<u64>> =
+            crate::settings::Setting::new(
+                "governor.browser.recycle_at_once",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
 
         /// How long a browser may hold no open page before it closes, each of its Sessions keeping its cookies and storage for the browser that replaces it: 5 minutes.
         ///
@@ -1190,11 +1251,23 @@ pub mod governor {
                 ],
             );
 
-        /// How many pages a browser opens before it is recycled: 100. Recycled, it opens no new page, closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
+        /// How many requests a browser serves before it is recycled (at least 1); unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
         ///
-        /// `governor.browser.recycle_pages`.
-        pub const RECYCLE_PAGES: crate::settings::Setting<u64> = crate::settings::Setting::new(
-            "governor.browser.recycle_pages",
+        /// `governor.browser.recycle_pages`. `None` clears it.
+        pub const RECYCLE_PAGES: crate::settings::Setting<Option<u64>> =
+            crate::settings::Setting::new(
+                "governor.browser.recycle_pages",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
+
+        /// How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32 (at least 1).
+        ///
+        /// `governor.browser.warm_up_pages`.
+        pub const WARM_UP_PAGES: crate::settings::Setting<u64> = crate::settings::Setting::new(
+            "governor.browser.warm_up_pages",
             &[
                 ::goodfetch_protocol::catalog::SettingScope::Connection,
                 ::goodfetch_protocol::catalog::SettingScope::Run,
@@ -1315,7 +1388,7 @@ pub mod live_view {
 /// The `network.*` settings.
 pub mod network {
 
-    /// The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
+    /// The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply, and a crawl's rendered document under `crawl.analysis.budget_scope: all_bodies`. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
     ///
     /// `network.max_body_size`.
     pub const MAX_BODY_SIZE: crate::settings::Setting<u64> = crate::settings::Setting::new(
@@ -1934,6 +2007,21 @@ pub mod schedule {
     }
 }
 
+/// The `search.*` settings.
+pub mod search {
+
+    /// The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default.
+    ///
+    /// `search.provider`. `None` clears it.
+    pub const PROVIDER: crate::settings::Setting<Option<String>> = crate::settings::Setting::new(
+        "search.provider",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+        ],
+    );
+}
+
 /// The `secrets.*` settings.
 pub mod secrets {
 
@@ -2055,7 +2143,7 @@ pub mod session {
         ],
     );
 
-    /// The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`.
+    /// The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text; or `{ off: true }` to switch the Page check off, built-in detector included. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. With `{ off: true }`, no Page check runs, pages are delivered unchecked, `session.page_check` is listed in `weakened`, and a crawl's Verdict is `needs_review` with a reason naming this key. Set at a Run, a connection or a Session's own `settings`.
     ///
     /// `session.page_check`. `None` clears it.
     pub const PAGE_CHECK: crate::settings::Setting<

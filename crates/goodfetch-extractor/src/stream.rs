@@ -129,33 +129,18 @@ impl Streaming {
         }
         let text = {
             let state = Arc::clone(&state);
-            move |chunk: &mut TextChunk<'_>| -> HandlerResult {
-                let mut state = locked(&state)?;
-                state.flush_if(chunk.text_type())?;
-                state.text.push_str(chunk.as_str());
-                state.text_type = Some(chunk.text_type());
-                Ok(())
-            }
+            move |chunk: &mut TextChunk<'_>| -> HandlerResult { locked(&state)?.text(chunk) }
         };
         let comments = {
             let state = Arc::clone(&state);
             move |comment: &mut lol_html::html_content::Comment<'_>| -> HandlerResult {
-                let mut state = locked(&state)?;
-                state.flush()?;
-                state.accounted += end_tags_in(&comment.text());
-                state.drop_lf = false;
-                Ok(())
+                locked(&state)?.comment(&comment.text())
             }
         };
         let doctypes = {
             let state = Arc::clone(&state);
             move |_: &mut lol_html::html_content::Doctype<'_>| -> HandlerResult {
-                let mut state = locked(&state)?;
-                state.doctypes += 1;
-                if state.doctypes > 1 {
-                    return refused();
-                }
-                Ok(())
+                locked(&state)?.doctype()
             }
         };
         settings = settings.append_document_content_handler(
@@ -443,6 +428,33 @@ impl State {
         }
     }
 
+    /// Takes in one text chunk, flushing the prior text node when its type
+    /// changes.
+    fn text(&mut self, chunk: &TextChunk<'_>) -> HandlerResult {
+        self.flush_if(chunk.text_type())?;
+        self.text.push_str(chunk.as_str());
+        self.text_type = Some(chunk.text_type());
+        Ok(())
+    }
+
+    /// Takes in a comment's text, accounting for any end-tag-like spans
+    /// inside it.
+    fn comment(&mut self, text: &str) -> HandlerResult {
+        self.flush()?;
+        self.accounted += end_tags_in(text);
+        self.drop_lf = false;
+        Ok(())
+    }
+
+    /// Notes a doctype token, refusing documents with more than one.
+    fn doctype(&mut self) -> HandlerResult {
+        self.doctypes += 1;
+        if self.doctypes > 1 {
+            return refused();
+        }
+        Ok(())
+    }
+
     /// Ends the text node being read when the chunk next read is of
     /// another type.
     fn flush_if(&mut self, next: TextType) -> HandlerResult {
@@ -499,8 +511,13 @@ impl State {
     /// Reads the start tag of an element named `name`, with `raw`
     /// attributes, which lol-html reads as `read`: an HTML element or not,
     /// self-closing or not, and with content, so pushed on the stack, or
-    /// not.
-    fn start(&mut self, name: String, raw: Vec<(String, String)>, read: Read) -> HandlerResult {
+    /// not; answers the depth of the pushed element on the stack.
+    fn start(
+        &mut self,
+        name: String,
+        raw: Vec<(String, String)>,
+        read: Read,
+    ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
         self.flush()?;
         self.drop_lf = false;
         self.childless = None;
@@ -542,7 +559,7 @@ impl State {
         } else {
             self.childless = Some((held, html));
         }
-        Ok(())
+        Ok(self.stack.len().saturating_sub(1))
     }
 
     /// Refuses a start tag of `name` in the body that tree construction
@@ -728,11 +745,7 @@ fn started(state: &Arc<Mutex<State>>, element: &mut Element<'_, '_>) -> HandlerR
         .iter()
         .map(|attribute| (attribute.name(), attribute.value()))
         .collect();
-    let depth = {
-        let mut state = locked(state)?;
-        state.start(name.clone(), attributes, read)?;
-        state.stack.len().saturating_sub(1)
-    };
+    let depth = locked(state)?.start(name.clone(), attributes, read)?;
     if pushed {
         let state = Arc::clone(state);
         element.on_end_tag(Box::new(move |end| {
@@ -935,6 +948,12 @@ const BREAKOUT: [&str; 44] = [
     "ul",
     "var",
 ];
+
+mod differential;
+
+pub use differential::fuzz_stream_differential;
+#[cfg(test)]
+pub(crate) use differential::{DIFF_SELECTORS, on_the_tree};
 
 #[cfg(test)]
 mod tests;

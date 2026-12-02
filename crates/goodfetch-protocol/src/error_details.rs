@@ -106,12 +106,26 @@ impl ErrorDetails for crate::run::UncertainEffect {
     const CODES: &'static [ErrorCode] = &[ErrorCode::EFFECT_UNCERTAIN];
 }
 
+impl ErrorDetails for crate::plugin::kinds::PluginHandlerFailedDetails {
+    const CODES: &'static [ErrorCode] = &[
+        ErrorCode::BROWSER_HANDLER_FAILED,
+        ErrorCode::MODEL_HANDLER_FAILED,
+        ErrorCode::DECISION_HANDLER_FAILED,
+        ErrorCode::CHALLENGE_HANDLER_FAILED,
+        ErrorCode::PROXY_HANDLER_FAILED,
+        ErrorCode::SEARCH_HANDLER_FAILED,
+        ErrorCode::CODE_HANDLER_FAILED,
+        ErrorCode::SECRET_HANDLER_FAILED,
+    ];
+}
+
 details! {
     also: [
         crate::run::RunDetails,
         crate::run::ReachedLimit,
         crate::run::UncertainEffect,
         crate::foxhound::block::BlockedDetails,
+        crate::plugin::kinds::PluginHandlerFailedDetails,
     ];
     crate::accounts::PermissionDeniedDetails => ErrorCode::PERMISSION_DENIED,
     crate::browser_cache::ArtifactDownloadFailedDetails => ErrorCode::ARTIFACT_DOWNLOAD_FAILED,
@@ -136,6 +150,7 @@ details! {
     crate::daemon::DaemonDrainingDetails => ErrorCode::DAEMON_DRAINING,
     crate::daemon::DaemonUnreachableDetails => ErrorCode::DAEMON_UNREACHABLE,
     crate::daemon::NotADaemonDetails => ErrorCode::NOT_A_DAEMON,
+    crate::daemon::SetupRequiredDetails => ErrorCode::SETUP_REQUIRED,
     crate::dns::AddressFamilyUnavailableDetails => ErrorCode::ADDRESS_FAMILY_UNAVAILABLE,
     crate::dns::NameLookupFailedDetails => ErrorCode::NAME_LOOKUP_FAILED,
     crate::dns::NameNotResolvedDetails => ErrorCode::NAME_NOT_RESOLVED,
@@ -147,7 +162,7 @@ details! {
     crate::foxhound::crawl::CrawlNotImportableDetails => foxhound::CRAWL_NOT_IMPORTABLE,
     crate::foxhound::crawl::HandlerFailedDetails => foxhound::HANDLER_FAILED,
     crate::foxhound::crawl::LabelUnknownDetails => foxhound::LABEL_UNKNOWN,
-    crate::foxhound::crawl::ResponseUnavailableDetails => foxhound::RESPONSE_UNAVAILABLE,
+    crate::foxhound::crawl::ResponsesNotKeptDetails => foxhound::RESPONSES_NOT_KEPT,
     crate::foxhound::crawl::StagingFullDetails => foxhound::STAGING_FULL,
     crate::foxhound::dataset::DatasetDuplicateDetails => foxhound::DATASET_DUPLICATE,
     crate::foxhound::dataset::DatasetKeyInvalidDetails => foxhound::DATASET_KEY_INVALID,
@@ -163,6 +178,7 @@ details! {
     crate::foxhound::hook::HookIneffectiveDetails => foxhound::HOOK_INEFFECTIVE,
     crate::foxhound::hook::HookUndeclaredDetails => foxhound::HOOK_UNDECLARED,
     crate::foxhound::hook::HookUnknownDetails => foxhound::HOOK_UNKNOWN,
+    crate::foxhound::outcomes::ResponseUnavailableDetails => foxhound::RESPONSE_UNAVAILABLE,
     crate::foxhound::sink::SinkGuaranteeUnmetDetails => foxhound::SINK_GUARANTEE_UNMET,
     crate::foxhound::sql_tab::QueryInvalidDetails => foxhound::QUERY_INVALID,
     crate::foxhound::sql_tab::QueryMemoryExceededDetails => foxhound::QUERY_MEMORY_EXCEEDED,
@@ -204,6 +220,9 @@ details! {
     crate::page::functions::PageValueInvalidDetails => ErrorCode::PAGE_VALUE_INVALID,
     crate::page::identity::SavedIdentityMismatchDetails => ErrorCode::SAVED_IDENTITY_MISMATCH,
     crate::page::identity::SavedIdentityNotFoundDetails => ErrorCode::SAVED_IDENTITY_NOT_FOUND,
+    crate::page::pause::HumanPauseDeclinedDetails => ErrorCode::HUMAN_PAUSE_DECLINED,
+    crate::page::session::DomainNotAllowedDetails => ErrorCode::DOMAIN_NOT_ALLOWED,
+    crate::page::session::SessionNotSavableDetails => ErrorCode::SESSION_NOT_SAVABLE,
     crate::page::proxy::ProxyAuthFailedDetails => ErrorCode::PROXY_AUTH_FAILED,
     crate::page::proxy::ProxyProviderUnavailableDetails => ErrorCode::PROXY_PROVIDER_UNAVAILABLE,
     crate::page::proxy::ProxyRelayUnavailableDetails => ErrorCode::PROXY_RELAY_UNAVAILABLE,
@@ -222,6 +241,11 @@ details! {
     crate::plugin::extractor::ExtractorUnavailableDetails => ErrorCode::EXTRACTOR_UNAVAILABLE,
     crate::plugin::index::PluginIndexStaleDetails => ErrorCode::PLUGIN_INDEX_STALE,
     crate::plugin::index::PluginRevokedDetails => ErrorCode::PLUGIN_REVOKED,
+    crate::plugin::kinds::BrowserBackendUnavailableDetails => ErrorCode::BROWSER_BACKEND_UNAVAILABLE,
+    crate::plugin::kinds::ChallengeSolverUnavailableDetails => ErrorCode::CHALLENGE_SOLVER_UNAVAILABLE,
+    crate::plugin::kinds::CodeSourceUnavailableDetails => ErrorCode::CODE_SOURCE_UNAVAILABLE,
+    crate::plugin::kinds::DecisionProviderUnavailableDetails => ErrorCode::DECISION_PROVIDER_UNAVAILABLE,
+    crate::plugin::kinds::SearchProviderUnavailableDetails => ErrorCode::SEARCH_PROVIDER_UNAVAILABLE,
     crate::plugin::notification::NotificationChannelUnavailableDetails => ErrorCode::NOTIFICATION_CHANNEL_UNAVAILABLE,
     crate::plugin::notification::NotificationHandlerFailedDetails => ErrorCode::NOTIFICATION_HANDLER_FAILED,
     crate::plugin::spend::PluginPriceUnknownDetails => ErrorCode::PLUGIN_PRICE_UNKNOWN,
@@ -257,6 +281,7 @@ details! {
     crate::settings::SettingUnknownDetails => ErrorCode::SETTING_UNKNOWN,
     crate::settings::edit::PolicyConflictDetails => ErrorCode::POLICY_CONFLICT,
     crate::tls::CertificateChangedDetails => ErrorCode::CERTIFICATE_CHANGED,
+    crate::tls::CertificateExceptionUnsupportedDetails => ErrorCode::CERTIFICATE_EXCEPTION_UNSUPPORTED,
     crate::tls::CertificateInvalidDetails => ErrorCode::CERTIFICATE_INVALID,
     crate::usage::LimitNotUnderstoodDetails => ErrorCode::LIMIT_NOT_UNDERSTOOD,
     crate::usage::LimitRaiseRefusedDetails => ErrorCode::LIMIT_RAISE_REFUSED,

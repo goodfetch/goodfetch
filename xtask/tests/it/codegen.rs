@@ -60,6 +60,7 @@ fn generated_files(workspace: &Workspace) -> Vec<(String, String)> {
         ),
         (SCRIPT_SCHEMA.to_owned(), workspace.read_text(SCRIPT_SCHEMA)),
         (SKEW_JOBS.to_owned(), workspace.read_text(SKEW_JOBS)),
+        ("TESTING.md".to_owned(), workspace.read_text("TESTING.md")),
     ];
     let mut pending: Vec<String> = GENERATED_FOLDERS
         .iter()
@@ -1873,6 +1874,7 @@ fn wrappers_list_follows_the_folders_under_crates_foxhound() {
         "goodfetch-frontier",
         "goodfetch-politeness",
         "goodfetch-sink",
+        "goodfetch-bench",
         "xtask",
     ]
     .map(str::to_owned)
@@ -2036,4 +2038,86 @@ fn check_fails_when_the_special_purpose_registries_change_and_the_table_was_not_
         outcome.stderr
     );
     assert_eq!(outcome.code, 1);
+}
+
+/// Adding a fake `PluginKind` row to the catalog regenerates its `connect()`
+/// option, handler type, and Rust Call type in all three SDKs with no hand
+/// work (ADR 0104, issue 3400).
+/// Covers: story:1-57
+#[test]
+fn fake_plugin_kind_regenerates_option_handler_type_and_rust_call_in_all_three_sdks() {
+    let workspace = Workspace::from_fixture("codegen");
+    // Give the fixture workspace a minimal Rust client crate so Rust plugin
+    // codegen runs alongside TypeScript and Python.
+    workspace.write(
+        "crates/goodfetch-collie-client/Cargo.toml",
+        b"[package]\nname = \"goodfetch-collie-client\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+    );
+    workspace.write("crates/goodfetch-collie-client/src/lib.rs", b"");
+    workspace.edit(
+        SAMPLE,
+        "    plugin_kinds: &[PluginKind {\n        name: \"sample_store\",",
+        "    plugin_kinds: &[\n        PluginKind {\n            name: \"widget_forge\",\n            description: \"Forges fake widgets for generator tests.\",\n            methods: &[PluginMethod {\n                name: \"craft\",\n                description: \"Crafts one widget.\",\n                params: schema_of::<SampleStorePutParams>,\n                result: schema_of::<SampleStorePutResult>,\n            }],\n            chosen_by: None,\n            sdk_option: Some(\"widget_forges\"),\n            sdk_builder: Some(\"widget_forge\"),\n            sdk_stream: Some(\"widget_forge_requests\"),\n            handler_failed: None,\n            unavailable: None,\n            stability: Stability::Experimental,\n            arrived_in: ARRIVED_IN,\n        },\n        PluginKind {\n        name: \"sample_store\",",
+    );
+
+    codegen(&workspace);
+
+    let ts = workspace.read_text("sdks/typescript/collie-client/src/generated/plugins.ts");
+    assert!(
+        ts.contains("export type WidgetForgeHandler = (request: SampleStorePutParams, options: CallOptions) => SampleStorePutResult | Promise<SampleStorePutResult>;"),
+        "TS plugins.ts missing WidgetForgeHandler:\n{ts}"
+    );
+    assert!(
+        ts.contains(
+            "readonly widgetForges?: Readonly<Record<string, WidgetForgeHandler>> | undefined;"
+        ),
+        "TS plugins.ts missing widgetForges option:\n{ts}"
+    );
+    assert!(
+        ts.contains("wireMethod: \"widget_forge.craft\""),
+        "TS plugins.ts missing SDK_HANDLER_SPECS row:\n{ts}"
+    );
+
+    let py = workspace
+        .read_text("sdks/python/collie-client/src/goodfetch_collie_client/generated/plugins.py");
+    assert!(
+        py.contains("AsyncWidgetForgeHandler: TypeAlias = Callable[[SampleStorePutParams], Awaitable[SampleStorePutResult]]"),
+        "Python plugins.py missing AsyncWidgetForgeHandler:\n{py}"
+    );
+    assert!(
+        py.contains(
+            "WidgetForgeHandler: TypeAlias = Callable[[SampleStorePutParams], SampleStorePutResult]"
+        ),
+        "Python plugins.py missing WidgetForgeHandler:\n{py}"
+    );
+    assert!(
+        py.contains("widget_forges: Mapping[str, AsyncWidgetForgeHandler] | None"),
+        "Python plugins.py missing async widget_forges option:\n{py}"
+    );
+    assert!(
+        py.contains("widget_forges: Mapping[str, WidgetForgeHandler] | None"),
+        "Python plugins.py missing sync widget_forges option:\n{py}"
+    );
+    assert!(
+        py.contains("wire_method=\"widget_forge.craft\""),
+        "Python plugins.py missing SDK_HANDLER_SPECS row:\n{py}"
+    );
+
+    let rs = workspace.read_text("crates/goodfetch-collie-client/src/generated/plugins.rs");
+    assert!(
+        rs.contains("pub struct WidgetForgeCall"),
+        "Rust plugins.rs missing WidgetForgeCall:\n{rs}"
+    );
+    assert!(
+        rs.contains("pub fn widget_forge(mut self, name: impl Into<String>) -> Self"),
+        "Rust plugins.rs missing ConnectOptions::widget_forge builder:\n{rs}"
+    );
+    assert!(
+        rs.contains("pub fn widget_forge_requests("),
+        "Rust plugins.rs missing widget_forge_requests stream:\n{rs}"
+    );
+    assert!(
+        rs.contains("wire_method: \"widget_forge.craft\""),
+        "Rust plugins.rs missing PLUGIN_KIND_SPECS row:\n{rs}"
+    );
 }

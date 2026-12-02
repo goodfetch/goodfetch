@@ -110,7 +110,9 @@ impl Sessions {
             | PageEffect::Defer
             | PageEffect::Pause
             | PageEffect::EndPause
-            | PageEffect::Close => {}
+            | PageEffect::Close
+            | PageEffect::Spare
+            | PageEffect::Reuse => {}
         }
     }
 
@@ -124,7 +126,7 @@ impl Sessions {
         if let Some(page) = self.index.page(&page_id) {
             state
                 .crashed
-                .insert(page_id.clone(), (identity.id().clone(), page.life));
+                .insert(page_id.clone(), (identity.id().clone(), page.life.clone()));
             self.index.remove_page(&page_id);
         }
         drop(state);
@@ -263,16 +265,15 @@ impl Sessions {
     /// Session is seated there. Once its Run stops, or the engine closes
     /// its browser, its calls in flight end with the Run's close (ADR
     /// 0113), with no wait for an end that never comes.
-    pub(super) fn watch(&self, page: OpenPage, open: Arc<Session>, browser: u64) {
+    pub(super) fn watch(&self, page: &OpenPage, open: Arc<Session>, browser: u64) {
         let sessions = self.clone();
-        let OpenPage {
-            driver,
-            owner,
-            life,
-            run,
-            session,
-            ..
-        } = page;
+        let (driver, owner, life, run, session) = (
+            page.driver.clone(),
+            page.owner.clone(),
+            page.life.clone(),
+            Arc::clone(&page.run),
+            page.session.clone(),
+        );
         let (stopping, ended) = (run.identity.owner().child_token(), open.owner.child_token());
         let (open_owner, span) = (TaskStarter::clone(&open.owner), run.identity.span().clone());
         let task = async move {
@@ -308,10 +309,12 @@ impl Sessions {
                         page_id = %life.page_id().0,
                         "a task of the page's owner panicked: the engine closes the page alone"
                     );
+                    open.spares.drop_dead_target(&driver.target());
                     let ending = (Ending::Panicked(panicked), ENGINE_PANICKED.name);
                     return sessions.close_alone(&run, &life, &driver, ending).await;
                 }
             };
+            open.spares.drop_dead_target(&driver.target());
             let ending = match &lost {
                 Lost::RendererCrashed => Ending::RendererCrash,
                 Lost::Destroyed => {

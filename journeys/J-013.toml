@@ -9,6 +9,7 @@ share the running Daemon, one engine for both."""
 area = 3
 product = "collie"
 status = "active"
+smoke = true
 covers = ["row:RT-19", "story:3-1", "story:3-2"]
 
 [proving_ground]

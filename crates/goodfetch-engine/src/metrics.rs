@@ -7,8 +7,10 @@
 //! that measures what only it runs, such as Foxhound's crawl, makes its own
 //! instruments on the same meter, which each Run hands out.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::sync::{AtomicU64, Mutex, Ordering};
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::connection::{PanicEnded, Surface};
 use goodfetch_protocol::governor::{
@@ -62,6 +64,42 @@ struct Instruments {
     /// The counts `goodfetch.counted_work` reads whole at each collection,
     /// which each primitive adds to (ADR 0140).
     counted_work: CountedWork,
+    /// Monotonic high-water gauges shared across Runs on this engine's meter.
+    monotonic_gauges: Mutex<HashMap<&'static str, MonotonicU64Gauge>>,
+}
+
+/// What a sampled folder holds, the `holds` label of the storage metrics
+/// (ADR 0122): Collie's [`SampledFolder`] values, or a value contributed by a
+/// Product crate (such as Foxhound's `warc`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StorageHolds(&'static str);
+
+impl StorageHolds {
+    /// Wraps a protocol-declared [`SharedType::SampledFolder`](goodfetch_protocol::catalog::SharedType::SampledFolder)
+    /// `holds` label value.
+    pub const fn from_shared_type(
+        value: &'static goodfetch_protocol::catalog::SharedTypeValue,
+    ) -> Self {
+        assert!(
+            matches!(
+                value.shared_type,
+                goodfetch_protocol::catalog::SharedType::SampledFolder
+            ),
+            "StorageHolds requires a SharedType::SampledFolder value"
+        );
+        Self(value.name)
+    }
+
+    /// Its wire value for the `holds` metric label.
+    pub const fn as_str(self) -> &'static str {
+        self.0
+    }
+}
+
+impl From<SampledFolder> for StorageHolds {
+    fn from(folder: SampledFolder) -> Self {
+        Self(folder.as_str())
+    }
 }
 
 /// What a storage sample found of the filesystem holding one folder
@@ -69,7 +107,7 @@ struct Instruments {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FolderStorage {
     /// What the folder holds.
-    pub(crate) holds: SampledFolder,
+    pub(crate) holds: StorageHolds,
     /// Its filesystem's level.
     pub(crate) level: StorageLevel,
     /// The space left on it, in bytes.
@@ -222,6 +260,7 @@ impl Metrics {
                 .build(),
             storage,
             counted_work,
+            monotonic_gauges: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -282,6 +321,59 @@ impl Metrics {
             self.0
                 .meter
                 .u64_counter(metric.name)
+                .with_description(metric.description)
+                .with_unit(metric.unit)
+                .build(),
+        )
+    }
+
+    /// A shared up-down counter for `metric`, cloneable across tasks that
+    /// add and subtract exact deltas (such as pending bytes held by live
+    /// attempts).
+    pub fn shared_level(&self, metric: &goodfetch_protocol::catalog::Metric) -> SharedLevel {
+        SharedLevel(
+            self.0
+                .meter
+                .i64_up_down_counter(metric.name)
+                .with_description(metric.description)
+                .with_unit(metric.unit)
+                .build(),
+        )
+    }
+
+    /// A monotonic high-water `u64` gauge for `metric` with no label, shared
+    /// across every caller on this engine's meter so concurrent updates never
+    /// regress and starting a new Run never resets an earlier Run's peak.
+    pub fn monotonic_u64_gauge(
+        &self,
+        metric: &goodfetch_protocol::catalog::Metric,
+    ) -> MonotonicU64Gauge {
+        let mut map = self.0.monotonic_gauges.lock();
+        map.entry(metric.name)
+            .or_insert_with(|| {
+                let gauge = self
+                    .0
+                    .meter
+                    .u64_gauge(metric.name)
+                    .with_description(metric.description)
+                    .with_unit(metric.unit)
+                    .build();
+                MonotonicU64Gauge(Arc::new(MonotonicU64GaugeInner {
+                    gauge,
+                    peak: AtomicU64::new(0),
+                    write: Mutex::new(()),
+                }))
+            })
+            .clone()
+    }
+
+    /// An `f64` counter for `metric` with no label (for example, seconds
+    /// spent held back by a budget).
+    pub fn f64_counter(&self, metric: &goodfetch_protocol::catalog::Metric) -> F64Counter {
+        F64Counter(
+            self.0
+                .meter
+                .f64_counter(metric.name)
                 .with_description(metric.description)
                 .with_unit(metric.unit)
                 .build(),
@@ -417,6 +509,56 @@ impl Occurrences {
     /// Counts `count` more.
     pub fn add(&self, count: u64) {
         self.0.add(count, &[]);
+    }
+}
+
+/// An up-down counter shared across tasks, recording exact positive or
+/// negative deltas with no label.
+#[derive(Clone, Debug)]
+pub struct SharedLevel(UpDownCounter<i64>);
+
+impl SharedLevel {
+    /// Adjusts the level by `delta`.
+    pub fn add(&self, delta: i64) {
+        self.0.add(delta, &[]);
+    }
+}
+
+/// A monotonic high-water `u64` gauge with no label, shared per engine so
+/// concurrent updates never regress and new Runs never reset an earlier peak.
+#[derive(Clone, Debug)]
+pub struct MonotonicU64Gauge(Arc<MonotonicU64GaugeInner>);
+
+#[derive(Debug)]
+struct MonotonicU64GaugeInner {
+    gauge: Gauge<u64>,
+    peak: AtomicU64,
+    write: Mutex<()>,
+}
+
+impl MonotonicU64Gauge {
+    /// Records `value` if it strictly exceeds the highest value recorded so far
+    /// on this engine's meter.
+    pub fn raise(&self, value: u64) {
+        if value <= self.0.peak.load(Ordering::Acquire) {
+            return;
+        }
+        let _guard = self.0.write.lock();
+        if value > self.0.peak.load(Ordering::Relaxed) {
+            self.0.peak.store(value, Ordering::Release);
+            self.0.gauge.record(value, &[]);
+        }
+    }
+}
+
+/// An `f64` counter with no label, accumulating durations or fractional units.
+#[derive(Clone, Debug)]
+pub struct F64Counter(Counter<f64>);
+
+impl F64Counter {
+    /// Adds `value`.
+    pub fn add(&self, value: f64) {
+        self.0.add(value, &[]);
     }
 }
 

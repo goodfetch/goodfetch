@@ -123,6 +123,12 @@ impl Framer {
             self.buffer = BytesMut::from(&self.buffer[..]);
         }
     }
+
+    /// Whether the buffer holds no more room than it keeps once what it holds
+    /// fits that room.
+    fn room_bounded(&self) -> bool {
+        self.buffer.len() > self.kept || self.buffer.capacity() <= self.kept
+    }
 }
 
 /// The ID of the command the message opening with `bytes` answers, when it
@@ -216,9 +222,7 @@ pub(crate) fn fuzz_frames(stream: &[u8], cuts: &[u8], limit: usize) -> Vec<Bytes
             came_out = true;
         }
         assert!(
-            !came_out
-                || framer.buffer.len() > framer.kept
-                || framer.buffer.capacity() <= framer.kept,
+            !came_out || framer.room_bounded(),
             "the buffer lets go of a large message's room once it was read"
         );
     }
@@ -258,8 +262,9 @@ fn assert_names(named: Option<u64>, message: &[u8], limit: usize) {
 }
 
 /// `message` as the pipe carries it: its JSON, then a NUL.
-pub(crate) fn frame(message: &serde_json::Value) -> Vec<u8> {
-    let mut bytes = serde_json::to_vec(message).expect("invariant: a JSON value serializes");
+pub(crate) fn frame<T: serde::Serialize + ?Sized>(message: &T) -> Vec<u8> {
+    let mut bytes =
+        serde_json::to_vec(message).expect("invariant: a CDP message serializes to JSON");
     bytes.push(0);
     bytes
 }

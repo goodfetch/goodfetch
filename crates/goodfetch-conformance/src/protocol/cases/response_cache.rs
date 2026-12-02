@@ -8,20 +8,28 @@
 //! document, so the page tells which answer it ran, and the Proving
 //! ground counts the requests the site saw. The service worker line of the
 //! same ticket is a service worker case.
+//!
+//! Size: one cohesive conformance capability (`response_cache` in the page
+//! suite) sharing its session, navigation, and `cache.stats` helpers across
+//! all six Response cache cases.
 
 use goodfetch_protocol::effect::{EFFECT_CLOSE, EFFECT_OPEN};
+use goodfetch_protocol::home::RESPONSE_CACHE;
 use goodfetch_protocol::page::functions::PAGE_EVALUATE;
+use goodfetch_protocol::page::identity::{IDENTITY_DELETE, IDENTITY_IMPORT};
 use goodfetch_protocol::page::session::{RUN_NEW_SESSION, SESSION_CLOSE, SESSION_NEW_PAGE};
 use goodfetch_protocol::page::{BLOCKED, PAGE_CHECK_FAILED, PageOpened};
 use goodfetch_protocol::response_cache::CACHE_STATS;
 use goodfetch_protocol::run::RUN_START;
 use serde_json::{Value, json};
 
-use super::fetch_tiers::cached::HOST;
+use super::consent::walls::major_of;
 use super::navigation::{answered, call};
 use super::proxies::server as proxy_server;
-use super::routes::received;
-use super::{Checks, Site, finish_run, new_page, run_trace, start_run};
+use super::{
+    CACHE_HOST as HOST, Checks, Site, finish_run, new_page, received, run_trace, start_run,
+};
+use crate::canaries;
 use crate::protocol::connection::{Connection, Gone, code_of};
 use crate::protocol::target::EngineTarget;
 
@@ -36,6 +44,7 @@ pub(crate) enum Case {
     ExclusionsNeverCached,
     HitsMarkResults,
     EffectBypassesReplayAndNeverStores,
+    DeletingSavedIdentityDeletesPartition,
 }
 
 impl Case {
@@ -57,6 +66,9 @@ impl Case {
             "requests-inside-an-effect-body-bypass-replay-cache-and-are-never-stored" => {
                 Self::EffectBypassesReplayAndNeverStores
             }
+            "deleting-a-saved-identity-deletes-its-cache-partition-and-leaves-others-served" => {
+                Self::DeletingSavedIdentityDeletesPartition
+            }
             _ => return None,
         })
     }
@@ -76,6 +88,9 @@ impl Case {
             Self::HitsMarkResults => hits_mark_results(connection, target, site, checks),
             Self::EffectBypassesReplayAndNeverStores => {
                 effect_bypasses_replay_and_never_stores(connection, site, checks)
+            }
+            Self::DeletingSavedIdentityDeletesPartition => {
+                deleting_saved_identity_deletes_partition(connection, target, site, checks)
             }
         }
     }
@@ -349,7 +364,7 @@ fn partitions_isolate(
         return Ok(());
     };
     let run_id = "conformance-response-cache-partitions";
-    let mapped = site.mapped(&settings(), connection.acts_for_model());
+    let mapped = site.mapped(&settings(), connection);
     let started = connection.call(
         RUN_START.name,
         &json!({
@@ -754,5 +769,238 @@ fn effect_bypasses_replay_and_never_stores(
     }
 
     finish_run(connection, run_id)?;
+    Ok(())
+}
+
+/// Imports a `cookie_header` Saved identity named `name` for `HOST`.
+fn import_cookie_identity(
+    connection: &mut Connection,
+    name: &str,
+    cookie_header: &str,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let imported = connection.call(
+        IDENTITY_IMPORT.name,
+        &json!({
+            "name": name,
+            "source": {
+                "kind": "cookie_header",
+                "domain": HOST,
+                "header": cookie_header,
+            }
+        }),
+    )?;
+    checks.check(
+        format!("`identity.import` saves `{name}`"),
+        imported["result"]["name"] == json!(name),
+    );
+    Ok(())
+}
+
+/// Loads `url` in a Run under `cache.mode: revalidate` (optionally using Saved
+/// identity `identity`), returns its body text, and finishes the Run.
+fn load_text_in_run(
+    connection: &mut Connection,
+    site: &Site,
+    run_id: &str,
+    identity: Option<&str>,
+    url: &str,
+    checks: &mut Checks,
+) -> Result<String, Gone> {
+    let mut run_settings = settings();
+    if let Some(name) = identity {
+        run_settings["session"] = json!({
+            "source": { "kind": "saved_identity", "name": name }
+        });
+    }
+    start_run(connection, site, run_id, &run_settings, checks)?;
+    let text = if let Some(page) = new_page(connection, run_id, checks)? {
+        let loaded = connection.goto(&page, url)?;
+        answered(&loaded, run_id, url, 200, checks);
+        body_text(connection, &page)?
+    } else {
+        String::new()
+    };
+    finish_run(connection, run_id)?;
+    Ok(text)
+}
+
+/// Whether `cache.stats` lists `partition` with at least one entry.
+fn stats_has_partition(stats: &Value, partition: &str) -> bool {
+    stats["result"]["partitions"]
+        .as_array()
+        .is_some_and(|parts| {
+            parts.iter().any(|part| {
+                part["partition"] == json!(partition)
+                    && part["entries"].as_u64().is_some_and(|entries| entries > 0)
+            })
+        })
+}
+
+/// Checks whether `canary` appears in `cache_dir`, expecting `expect_present`.
+fn check_cache_canary(
+    cache_dir: Option<&std::path::Path>,
+    canary: &str,
+    expect_present: bool,
+    label: &str,
+    checks: &mut Checks,
+) {
+    let Some(cache_dir) = cache_dir else {
+        checks.check(
+            "the Response cache folder is found in GOODFETCH_HOME",
+            false,
+        );
+        return;
+    };
+    let hits = checks.needs(
+        &format!("canary search runs on Response cache ({label})"),
+        canaries::held_under(cache_dir, &[("deleted_identity", canary)]),
+    );
+    let ok = if expect_present {
+        hits.is_some_and(|found| !found.is_empty())
+    } else {
+        hits == Some(Vec::new())
+    };
+    checks.check(label, ok);
+}
+
+/// Seeds the three partitions used by [`deleting_saved_identity_deletes_partition`]:
+/// the Saved identity to delete, a second Saved identity to keep, and `public`.
+fn seed_saved_identity_partitions(
+    connection: &mut Connection,
+    site: &Site,
+    (deleted_id, kept_id, canary): (&str, &str, &str),
+    (deleted_url, kept_id_url, kept_public_url): (&str, &str, &str),
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    import_cookie_identity(connection, deleted_id, &format!("visitor={canary}"), checks)?;
+    import_cookie_identity(connection, kept_id, "visitor=kept-other", checks)?;
+    let first_deleted = load_text_in_run(
+        connection,
+        site,
+        "conformance-cache-id-del-1",
+        Some(deleted_id),
+        deleted_url,
+        checks,
+    )?;
+    checks.check(
+        "the Saved identity's first load receives its cookie canary",
+        first_deleted.contains("Answer 1") && first_deleted.contains(canary),
+    );
+    let _ = load_text_in_run(
+        connection,
+        site,
+        "conformance-cache-id-keep-1",
+        Some(kept_id),
+        kept_id_url,
+        checks,
+    )?;
+    let _ = load_text_in_run(
+        connection,
+        site,
+        "conformance-cache-id-pub-1",
+        None,
+        kept_public_url,
+        checks,
+    )?;
+    Ok(())
+}
+
+/// Deleting a Saved identity deletes its Response cache partition and leaves
+/// zero canary bytes in the cache's files, while other Saved identity and
+/// public partitions stay served (`story:6-45`, ADR 0046, #3887).
+fn deleting_saved_identity_deletes_partition(
+    connection: &mut Connection,
+    target: &EngineTarget,
+    site: &Site,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let Ok(planted) = site.plant_canary("session_cookie") else {
+        checks.check(
+            "the Proving ground plants a Session cookie canary for Saved identity deletion",
+            false,
+        );
+        return Ok(());
+    };
+    let canary = planted.value;
+    let (deleted_id, kept_id) = ("conformance-cache-delete-id", "conformance-cache-keep-id");
+    let (kept_id_path, kept_public_path) = ("/vary/id-keep-other", "/fresh/id-keep-public");
+    let (deleted_url, kept_id_url, kept_public_url) = (
+        site.named_url(HOST, "/vary/id-delete-canary"),
+        site.named_url(HOST, kept_id_path),
+        site.named_url(HOST, kept_public_path),
+    );
+    seed_saved_identity_partitions(
+        connection,
+        site,
+        (deleted_id, kept_id, &canary),
+        (&deleted_url, &kept_id_url, &kept_public_url),
+        checks,
+    )?;
+
+    let stats_before = connection.call(CACHE_STATS.name, &json!({}))?;
+    checks.check(
+        "`cache.stats` lists the Saved identity, the other Saved identity, and public partitions before deletion",
+        stats_has_partition(&stats_before, deleted_id)
+            && stats_has_partition(&stats_before, kept_id)
+            && stats_has_partition(&stats_before, "public"),
+    );
+    let cache_dir = target
+        .environment
+        .get("GOODFETCH_HOME")
+        .and_then(|home| major_of(home, "conformance-cache-id-del-1"))
+        .map(|major| major.join(RESPONSE_CACHE));
+    check_cache_canary(
+        cache_dir.as_deref(),
+        &canary,
+        true,
+        "the deleted Saved identity's canary is present in the Response cache before deletion",
+        checks,
+    );
+
+    let removed = connection.call(IDENTITY_DELETE.name, &json!({ "name": deleted_id }))?;
+    checks.check(
+        "`identity.delete` deletes the Saved identity",
+        removed["result"]["deleted"] == json!(true),
+    );
+    let stats_after = connection.call(CACHE_STATS.name, &json!({}))?;
+    checks.check(
+        "`cache.stats` drops the deleted Saved identity's partition while keeping the other partitions",
+        !stats_has_partition(&stats_after, deleted_id)
+            && stats_has_partition(&stats_after, kept_id)
+            && stats_has_partition(&stats_after, "public"),
+    );
+    check_cache_canary(
+        cache_dir.as_deref(),
+        &canary,
+        false,
+        "no canary of the deleted Saved identity remains in the Response cache's files",
+        checks,
+    );
+
+    let kept_id_again = load_text_in_run(
+        connection,
+        site,
+        "conformance-cache-id-keep-2",
+        Some(kept_id),
+        &kept_id_url,
+        checks,
+    )?;
+    let kept_pub_again = load_text_in_run(
+        connection,
+        site,
+        "conformance-cache-id-pub-2",
+        None,
+        &kept_public_url,
+        checks,
+    )?;
+    checks.check(
+        "other Saved identity and public partitions stay served from the Response cache",
+        kept_id_again.contains("Answer 1")
+            && received(site, HOST, kept_id_path) == 1
+            && kept_pub_again.contains("Answer 1")
+            && received(site, HOST, kept_public_path) == 1,
+    );
+    let _ = connection.call(IDENTITY_DELETE.name, &json!({ "name": kept_id }))?;
     Ok(())
 }

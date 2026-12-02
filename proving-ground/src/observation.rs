@@ -25,11 +25,16 @@
 //!   those of its host. A connection's host is the server name its TLS
 //!   handshake asked for, else the host of its first request.
 //!
-//! Only the host names the Proving ground serves are observed; its own
-//! address (the task list, the oracle, this record) is not. At most
+//! Only the host names the Proving ground serves are observed, plus the
+//! loopback URL-identity conformance targets (`/url-identity/` and
+//! `/api/url-identity/`); its own address's control routes (the task list,
+//! the oracle, this record) are not. At most
 //! [`RECORDED_REQUEST_LIMIT`] requests are kept in detail; later ones are counted in
 //! `unrecorded_requests` and in their host's bytes, and at most
 //! [`FINDING_LIMIT`] findings, later ones counted in `unrecorded_findings`.
+//!
+//! Size: one concern, the Proving ground's server-side observation store and
+//! its per-connection recorder, byte accounting, and `/observations` document.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
@@ -39,7 +44,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::client_hello::ClientHello;
 use crate::clock::Stopwatch;
-use crate::connection_record::{self, ConnectionRecord, Stamp};
+use crate::connection_record::{
+    self, Carried, ConnectionRecord, Outcome, RelayId, RelayRequest, Stamp,
+};
 use crate::interface::OWN_TARGETS;
 use crate::online::Verdict;
 use crate::sync::Mutex;
@@ -482,6 +489,16 @@ impl Observations {
         }
     }
 
+    /// Clears all recorded requests, effects, reports, verdicts, findings,
+    /// handshakes, and connection records for a fresh attempt while keeping
+    /// the served host table and bound network fixture addresses intact.
+    pub(crate) fn reset(&self) {
+        *self.state() = State::default();
+        self.record.reset();
+        *self.time_step.lock() = 0;
+        self.limited_hold.send_replace(false);
+    }
+
     /// Sets whether the `limited` proxy holds each request it counts until
     /// it is released, so a harness that sends two at once knows they meet
     /// there, however late the second arrives.
@@ -536,9 +553,9 @@ impl Observations {
             .count() as u64
     }
 
-    /// The host names observed, each with its task, if any.
-    pub(crate) fn hosts(&self) -> &BTreeMap<String, Option<String>> {
-        &self.hosts
+    /// The host names observed, in order.
+    pub(crate) fn host_names(&self) -> impl Iterator<Item = &str> {
+        self.hosts.keys().map(String::as_str)
     }
 
     /// The task of the host `authority` names, if the Proving ground serves
@@ -559,16 +576,61 @@ impl Observations {
     }
 
     /// The time step and the time now.
-    pub(crate) fn stamp(&self) -> Stamp {
+    fn stamp(&self) -> Stamp {
         Stamp {
             time_step: self.time_step(),
             at_microseconds: self.stopwatch.microseconds(),
         }
     }
 
-    /// The connection record.
-    pub(crate) fn connection_record(&self) -> &ConnectionRecord {
-        &self.record
+    /// Records a connection `listener` accepted and returns its ID.
+    pub(crate) fn record_accepted(
+        &self,
+        listener: &'static str,
+        source: SocketAddr,
+        destination: SocketAddr,
+    ) -> u64 {
+        self.record
+            .accepted(self.stamp(), listener, source, destination)
+    }
+
+    /// Records a forward-proxy relay, stamped with the current time step.
+    pub(crate) fn record_relay(
+        &self,
+        request: RelayRequest,
+        destination: Option<SocketAddr>,
+        source: Option<SocketAddr>,
+        outcome: Outcome,
+    ) -> Option<RelayId> {
+        self.record
+            .relay(self.stamp(), request, destination, source, outcome)
+    }
+
+    /// Records how a forward-proxy relay ended and the bytes it carried.
+    pub(crate) fn record_relay_ended(
+        &self,
+        relay: Option<RelayId>,
+        outcome: Outcome,
+        bytes: Carried,
+    ) {
+        self.record.ended(relay, outcome, bytes);
+    }
+
+    /// Records a query the DNS fixture received.
+    pub(crate) fn record_dns_query(&self, source: SocketAddr, name: &str, record_type: &str) {
+        self.record
+            .dns_query(self.stamp(), source, name, record_type);
+    }
+
+    /// Records a datagram the UDP fixture received.
+    pub(crate) fn record_udp_datagram(
+        &self,
+        source: SocketAddr,
+        destination: SocketAddr,
+        length: usize,
+    ) {
+        self.record
+            .udp_datagram(self.stamp(), source, destination, length);
     }
 
     fn state(&self) -> crate::sync::MutexGuard<'_, State> {
@@ -743,6 +805,25 @@ impl Observations {
     }
 }
 
+/// Path prefix for static and list pages of the URL-identity conformance
+/// cases, also observed on literal loopback addresses.
+pub(crate) const URL_IDENTITY_PREFIX: &str = "/url-identity/";
+
+/// Path prefix for the URL-identity JSON API, also observed on literal
+/// loopback addresses.
+pub(crate) const URL_IDENTITY_API_PREFIX: &str = "/api/url-identity/";
+
+/// Whether a request to a non-named host is a loopback URL-identity conformance
+/// target (`/url-identity/...` or `/api/url-identity/...`), which is observed
+/// while control routes (`/tasks`, `/observations`, `/oracle`, etc.) stay
+/// unobserved.
+fn is_observed_loopback_target(authority: &str, target: &str) -> bool {
+    host_name(authority)
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+        && (target.starts_with(URL_IDENTITY_PREFIX) || target.starts_with(URL_IDENTITY_API_PREFIX))
+}
+
 /// A host name without its port or a trailing dot, in lowercase.
 pub(crate) fn host_name(authority: &str) -> String {
     let name = if let Some(rest) = authority.strip_prefix('[') {
@@ -849,7 +930,15 @@ impl Connection {
             self.decide_host(&mut state, &head.authority);
             state.tls.clone()
         };
-        let (host, task) = self.observations.served(&head.authority)?;
+        let owned_loopback;
+        let (host, task) = match self.observations.served(&head.authority) {
+            Some(served) => served,
+            None if is_observed_loopback_target(&head.authority, &head.target) => {
+                owned_loopback = host_name(&head.authority);
+                (owned_loopback.as_str(), &None)
+            }
+            None => return None,
+        };
         let stream = head.http2.as_ref().map_or(0, |http2| http2.stream);
         let arrived = self.observations.stopwatch.microseconds();
         let mut state = self.observations.state();

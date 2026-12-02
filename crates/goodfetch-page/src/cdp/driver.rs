@@ -39,7 +39,7 @@ mod emulation;
 mod ending;
 mod gestures;
 mod hidden_pages;
-mod identity;
+pub(super) mod identity;
 
 pub(crate) mod navigation;
 mod page_reader;
@@ -56,7 +56,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_cdp::generated::{
-    browser, emulation as cdp_emulation, network, page, storage, target,
+    browser, emulation as cdp_emulation, fetch, network, page, storage, target,
 };
 use goodfetch_cdp::{
     Command, Connection, Failure, SessionId as TargetSession, Subscription, SubscriptionEnd,
@@ -79,7 +79,7 @@ use goodfetch_protocol::settings::{
 use tokio::sync::{OnceCell, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::sync::AsyncMutex as Mutex;
+use crate::sync::{AsyncMutex as Mutex, Mutex as SyncMutex};
 
 pub(crate) use self::carry::{CookieOp, Origins};
 pub(crate) use self::ending::{ENDING_KNOWN_WITHIN, Lost};
@@ -101,6 +101,7 @@ use crate::egress_relay::authority::Authority;
 use crate::emulation::SessionEmulation;
 use crate::errors::Call;
 use crate::page_value::{self, PageValue};
+use crate::page_worlds::PageWorlds;
 use crate::proxy::{ProxyPermit, SessionProxy};
 use identity::Identity;
 
@@ -205,6 +206,15 @@ pub(crate) struct Browser {
     /// from a crash; a Borrowed browser's ended connection is its quit
     /// (spec #594's decision 11).
     launched: bool,
+    /// Whether this browser uses its default browser context (a Borrowed
+    /// browser or a profile-directory launch), where `Target.createTarget`
+    /// omits `browserContextId`.
+    default_context: bool,
+    /// Whether this connection is to an engine-managed local CDP WebSocket
+    /// server (Lightpanda, issue 1653), which does not host out-of-process
+    /// child targets or service workers and treats `Target.setAutoAttach`
+    /// globally without target filtering.
+    local_cdp: bool,
     /// Its own state, its owner's: its service workers, its popups, its
     /// hidden pages.
     state: Arc<BrowserState>,
@@ -229,10 +239,20 @@ pub(crate) struct Browser {
 }
 
 tokio::task_local! {
-    /// Set while a page opens: each command sent meanwhile, awaited in
-    /// turn, counts on `C7.opening_commands` (ADR 0140). Work the opening
-    /// spawns, which it does not await, counts nothing there.
-    static OPENING: ();
+    /// Set `true` while a page opens: each command sent meanwhile, awaited in
+    /// turn, counts on `C7.opening_commands` (ADR 0140). Set `false` inside
+    /// per-Session relay authentication priming, which counts once per Session
+    /// on `C7.relay_auth_pages` (#1895). Work the opening spawns, which it
+    /// does not await, counts nothing there.
+    static OPENING: bool;
+
+    /// Set while a page releases to become a Spare page: each command sent
+    /// meanwhile counts on `C7.release_commands` (ADR 0143).
+    static RELEASING: ();
+
+    /// Set while a browser-fetch HTTP hop runs: each command sent meanwhile
+    /// counts on `C7.hop_commands` (ADR 0143; #3266).
+    static HOP: ();
 }
 
 /// Runs `opening`, a page's opening, from its target's creation to its last
@@ -241,8 +261,20 @@ tokio::task_local! {
 /// The opening is boxed, once a page: its two scopes would otherwise grow
 /// every future that awaits it.
 pub(crate) async fn counted_as_opening<F: Future>(work: &CountedWork, opening: F) -> F::Output {
-    let opening = Box::pin(OPENING.scope((), opening));
+    let opening = Box::pin(OPENING.scope(true, opening));
     tasks::counting_starts(work.clone(), Row::PageTasks, opening).await
+}
+
+/// Runs `releasing`, a page's release work to become a Spare page, counting
+/// each CDP command it sends on `C7.release_commands` (ADR 0143).
+pub(crate) async fn counted_as_releasing<F: Future>(releasing: F) -> F::Output {
+    Box::pin(RELEASING.scope((), releasing)).await
+}
+
+/// Runs `hop`, a browser-fetch HTTP hop, counting each CDP command it sends
+/// on `C7.hop_commands` (ADR 0143; #3266).
+pub(crate) async fn counted_as_hop<F: Future>(hop: F) -> F::Output {
+    Box::pin(HOP.scope((), hop)).await
 }
 
 /// What is a browser's own, which its owner's value holds and every handle
@@ -262,6 +294,19 @@ struct BrowserState {
     /// browser as crashed, so its connection's end reads as a crash
     /// whatever its exit (ADR 0148).
     panicked: CancellationToken,
+    /// The browser's task starter, which runs cleanup commands spawned on
+    /// drop (such as closing a cancelled target or context); `None` only on
+    /// an in-process test [`Browser::played`].
+    tasks: Option<TaskStarter>,
+}
+
+impl BrowserState {
+    fn with_tasks(tasks: TaskStarter) -> Self {
+        Self {
+            tasks: Some(tasks),
+            ..Self::default()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -269,6 +314,12 @@ impl Browser {
     /// A browser no Run holds, over `connection`, under the timeouts'
     /// declared defaults, as a test plays one in process.
     fn played(connection: Connection) -> Self {
+        Self::played_on(connection, CountedWork::default())
+    }
+
+    /// As [`Self::played`], sharing `work` with the played connection so
+    /// `PageDriver::work` sees CDP-layer counts alongside page-layer counts.
+    fn played_on(connection: Connection, work: CountedWork) -> Self {
         Self {
             connection,
             exit: watch::channel(None).1,
@@ -278,6 +329,8 @@ impl Browser {
             process: None,
             closing: CancellationToken::new(),
             launched: true,
+            default_context: false,
+            local_cdp: false,
             state: Arc::default(),
             root_fell_behind: CancellationToken::new(),
             request: None,
@@ -288,7 +341,7 @@ impl Browser {
                 action: Deadline::declared(&TIMEOUT_ACTION),
                 close: Deadline::declared(&TIMEOUT_CLOSE),
             }),
-            work: CountedWork::default(),
+            work,
         }
     }
 }
@@ -300,23 +353,20 @@ impl PageDriver {
     /// `connection`, as a test plays one in process: its reader is read
     /// once the test runs [`PageDriver::reading`].
     pub(crate) fn played(connection: Connection) -> Self {
-        let browser = Browser::played(connection);
+        Self::played_on(connection, CountedWork::default())
+    }
+
+    /// As [`Self::played`], sharing `work` with the played connection.
+    pub(crate) fn played_on(connection: Connection, work: CountedWork) -> Self {
+        let browser = Browser::played_on(connection, work);
         let session = TargetSession(replay::SESSION.to_owned());
-        Self {
-            page_reader: PageReader::new(&browser.connection, &session),
+        Self::new(
             browser,
             session,
-            egress: SessionEgress::default(),
-            context: "context".to_owned(),
-            frame: replay::FRAME.to_owned(),
-            started: Arc::new(watch::Sender::new(0)),
-            navigating: Arc::new(watch::Sender::new(0)),
-            other_code: Arc::new(watch::Sender::new(0)),
-            spent: Duration::ZERO,
-            value: RequestValue::new(PageValue::empty()),
-            waits: None,
-            reader: None,
-        }
+            SessionEgress::default(),
+            "context".to_owned(),
+            replay::FRAME.to_owned(),
+        )
     }
 }
 
@@ -346,6 +396,30 @@ impl Browser {
         params: &C,
     ) -> Result<C::Returns, Failure> {
         self.try_send_within(session, params, UNBOUNDED).await
+    }
+
+    /// Sends `params` on `session` as [`Self::send`] does, without counting
+    /// `Fetch` domain setup commands on per-request `C5.*` rows (#1895).
+    async fn send_browser_setup<C: Command>(
+        &self,
+        session: Option<&TargetSession>,
+        params: &C,
+        call: &Call,
+    ) -> Result<C::Returns, CallError> {
+        let limit = self.deadlines.command_limit(call);
+        let result = match self.leased::<C>() {
+            Ok(()) => {
+                self.counted();
+                self.connection
+                    .send_browser_setup(session, params, limit)
+                    .await
+            }
+            Err(failure) => Err(failure),
+        };
+        match result {
+            Ok(returned) => Ok(returned),
+            Err(failure) => Err(self.failed(call, &failure).await),
+        }
     }
 
     /// Sends `params` on `session`, waiting for its answer at most `limit`,
@@ -452,8 +526,14 @@ impl Browser {
         if let Some(row) = self.counting {
             self.work.count(row);
         }
-        if OPENING.try_with(|()| ()).is_ok() {
+        if OPENING.try_with(|&opening| opening).unwrap_or(false) {
             self.work.count(Row::PageOpeningCommands);
+        }
+        if RELEASING.try_with(|()| ()).is_ok() {
+            self.work.count(Row::PageReleaseCommands);
+        }
+        if HOP.try_with(|()| ()).is_ok() {
+            self.work.count(Row::HopCommands);
         }
     }
 
@@ -707,7 +787,10 @@ impl Behind {
     ///
     /// Dropping the future stops waiting: the browser still closes.
     pub(crate) async fn stop(&self) {
-        self.owned().0.stop().await;
+        match self {
+            Self::Launched(browser) => browser.close().await,
+            Self::Borrowed(browser) => browser.stop().await,
+        }
     }
 }
 
@@ -720,7 +803,10 @@ impl Connect for Behind {
     }
 
     fn borrowed(&self) -> bool {
-        matches!(self, Self::Borrowed(_))
+        match self {
+            Self::Launched(_) => false,
+            Self::Borrowed(browser) => browser.is_borrowed(),
+        }
     }
 
     fn uses_default_context(&self) -> bool {
@@ -748,6 +834,9 @@ pub(crate) enum BorrowedSource {
         connection: Connection,
         label: String,
     },
+    /// An engine-managed local WebSocket CDP server such as `lightpanda serve`
+    /// (own context, issue 1653).
+    Local(String),
 }
 
 enum BorrowedOrigin {
@@ -756,12 +845,13 @@ enum BorrowedOrigin {
         connection: Connection,
         label: String,
     },
+    Local(String),
 }
 
-/// A Borrowed browser reached through its `cdp_url` (ADRs 0056 and 0115) or
-/// relayed through `run.borrow()` (ADRs 0056 and 0089): the engine holds its
-/// own connection, which ends with the Run or borrow, and never closes the
-/// browser.
+/// A Borrowed browser reached through its `cdp_url` (ADRs 0056 and 0115),
+/// relayed through `run.borrow()` (ADRs 0056 and 0089), or an engine-managed
+/// loopback CDP WebSocket server (`lightpanda serve`, issue 1653): the engine
+/// holds its own connection, which ends with the Run or borrow.
 pub(crate) struct BorrowedBrowser {
     run: Arc<BrowserRun>,
     source: BorrowedOrigin,
@@ -790,15 +880,29 @@ impl BorrowedBrowser {
                 connection,
                 label,
             } => (owner, BorrowedOrigin::Relayed { connection, label }),
+            BorrowedSource::Local(ws_url) => {
+                (run.identity.owner().child(), BorrowedOrigin::Local(ws_url))
+            }
         };
+        let state = Arc::new(BrowserState::with_tasks(TaskStarter::clone(&owner)));
         Self {
             run,
             source,
             owner,
-            state: Arc::default(),
+            state,
             exit: watch::channel(None).1,
             connected: OnceCell::new(),
         }
+    }
+
+    /// Connects to an engine-managed loopback CDP WebSocket server (such as
+    /// `lightpanda serve`, issue 1653).
+    pub(crate) fn new_local(run: Arc<BrowserRun>, ws_url: String) -> Self {
+        Self::new(run, BorrowedSource::Local(ws_url))
+    }
+
+    fn is_borrowed(&self) -> bool {
+        !matches!(self.source, BorrowedOrigin::Local(_))
     }
 
     /// Resolves the browser context ID for `target_id` (via `Target.getTargetInfo`)
@@ -893,6 +997,10 @@ impl Connect for BorrowedBrowser {
                     BorrowedOrigin::Relayed { connection, label } => {
                         (connection.clone(), label.clone())
                     }
+                    BorrowedOrigin::Local(ws_url) => (
+                        borrowed::connect_local((&self.run, &tasks), ws_url).await?,
+                        ws_url.clone(),
+                    ),
                 };
                 let mut browser = Browser {
                     connection,
@@ -903,6 +1011,8 @@ impl Connect for BorrowedBrowser {
                     process: None,
                     closing: self.owner.child_token(),
                     launched: false,
+                    default_context: self.is_borrowed(),
+                    local_cdp: !self.is_borrowed(),
                     state: Arc::clone(&self.state),
                     root_fell_behind: CancellationToken::new(),
                     request: None,
@@ -916,9 +1026,15 @@ impl Connect for BorrowedBrowser {
                     .await
                     .map_err(|error| self.map_open_failure(error))?;
                 browser.product = Some(Arc::from(version.product));
-                service_workers::start(&browser, &tasks)
-                    .await
-                    .map_err(|error| self.map_open_failure(error))?;
+                // Local WebSocket endpoints (Lightpanda, issue 1653) do not
+                // host service workers and ignore `Target.setAutoAttach`'s
+                // target filter, which would auto-attach an extra session to
+                // every page target and siphon `Page.*`/`Network.*` events.
+                if self.is_borrowed() {
+                    service_workers::start(&browser, &tasks)
+                        .await
+                        .map_err(|error| self.map_open_failure(error))?;
+                }
                 Ok(browser)
             })
             .await
@@ -926,7 +1042,7 @@ impl Connect for BorrowedBrowser {
     }
 
     fn borrowed(&self) -> bool {
-        true
+        self.is_borrowed()
     }
 
     fn map_open_failure(&self, error: CallError) -> CallError {
@@ -970,6 +1086,10 @@ pub(crate) struct LocalBrowser {
     /// every task started for it, so its stop closes the browser and ends
     /// them all.
     owner: TaskOwner,
+    /// Cancelled when [`LocalBrowser::close`] shuts down this browser, after
+    /// the Run's Sessions have waited for any in-flight detached page closes
+    /// (#2181), rather than racing them on the Run's token.
+    close_browser: CancellationToken,
     /// The browser's own state, which its owner holds.
     state: Arc<BrowserState>,
     launched: OnceCell<Browser>,
@@ -998,6 +1118,7 @@ impl LocalBrowser {
         (gpc, profile): (bool, Option<crate::profile_directory::ProfileDirectory>),
     ) -> Self {
         let owner = run.identity.owner().child();
+        let state = Arc::new(BrowserState::with_tasks(TaskStarter::clone(&owner)));
         Self {
             run,
             launcher,
@@ -1006,7 +1127,8 @@ impl LocalBrowser {
             number,
             window,
             owner,
-            state: Arc::default(),
+            close_browser: CancellationToken::new(),
+            state,
             launched: OnceCell::new(),
             released: Mutex::new(None),
             authority,
@@ -1023,6 +1145,7 @@ impl LocalBrowser {
     ///
     /// Dropping the future stops waiting: the browser still closes.
     pub(crate) async fn close(&self) {
+        self.close_browser.cancel();
         self.owner.stop().await;
     }
 
@@ -1068,6 +1191,18 @@ impl LocalBrowser {
             None => std::future::pending().await,
         }
     }
+
+    /// How many hidden pages are still tracked on this browser.
+    #[cfg(test)]
+    pub(crate) fn hidden_count(&self) -> usize {
+        self.state.hidden.count()
+    }
+
+    /// How many in-flight own attaches are tracked on this browser.
+    #[cfg(test)]
+    pub(crate) fn attaching_count(&self) -> usize {
+        self.state.popups.attaching_count()
+    }
 }
 
 /// A browser launched and not yet up: closed, then killed, unless it comes
@@ -1080,6 +1215,12 @@ impl Attempt {
         if let Some(guard) = self.0.take() {
             guard.disarm();
         }
+    }
+}
+
+impl Drop for LocalBrowser {
+    fn drop(&mut self) {
+        self.close_browser.cancel();
     }
 }
 
@@ -1099,7 +1240,7 @@ impl Connect for LocalBrowser {
                     released.cancelled().await;
                 }
                 let tasks = self.run.identity.starting_on(&self.owner);
-                let attempt = self.owner.child_token();
+                let attempt = self.close_browser.child_token();
                 let launched = launch(
                     (&self.run, &tasks),
                     (&self.launcher, &self.home, &self.pins),
@@ -1124,6 +1265,8 @@ impl Connect for LocalBrowser {
                     process: launched.process,
                     closing: attempt,
                     launched: true,
+                    default_context: self.profile.is_some(),
+                    local_cdp: false,
                     state: Arc::clone(&self.state),
                     root_fell_behind: CancellationToken::new(),
                     request: None,
@@ -1210,7 +1353,164 @@ pub(crate) struct SessionDriver<B> {
     explicit_non_default_context: bool,
     /// The pages it opened in a Borrowed browser's default context, which
     /// its close closes.
-    opened: Mutex<Vec<target::TargetID>>,
+    opened: SyncMutex<Vec<target::TargetID>>,
+}
+
+/// Disposes a freshly created browser context if `context_in` fails or is
+/// dropped before storing it in `SessionDriver::context`.
+struct OpeningContext {
+    browser: Browser,
+    context_id: Option<browser::BrowserContextID>,
+}
+
+impl OpeningContext {
+    fn arm(browser: &Browser, context_id: browser::BrowserContextID) -> Self {
+        Self {
+            browser: browser.clone(),
+            context_id: Some(context_id),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.context_id = None;
+    }
+
+    async fn dispose_now(&mut self) {
+        let Some(browser_context_id) = self.context_id.clone() else {
+            return;
+        };
+        let _ = self
+            .browser
+            .try_send(
+                None,
+                &target::DisposeBrowserContextParams { browser_context_id },
+            )
+            .await;
+        self.context_id = None;
+    }
+}
+
+impl Drop for OpeningContext {
+    fn drop(&mut self) {
+        let Some(browser_context_id) = self.context_id.take() else {
+            return;
+        };
+        if let Some(tasks) = self.browser.state.tasks.clone() {
+            let browser = self.browser.clone();
+            tasks.spawn(async move {
+                let _ = browser
+                    .try_send(
+                        None,
+                        &target::DisposeBrowserContextParams { browser_context_id },
+                    )
+                    .await;
+            });
+        }
+    }
+}
+
+/// Closes a freshly created page target and removes its `HiddenPages` /
+/// default-context / own-session tracking if `SessionDriver::new_page_in`
+/// fails or is dropped before returning a `PageDriver`.
+struct OpeningTarget<'a> {
+    browser: Browser,
+    context: browser::BrowserContextID,
+    target_id: Option<target::TargetID>,
+    session: Option<TargetSession>,
+    opened: Option<&'a SyncMutex<Vec<target::TargetID>>>,
+    hidden: bool,
+}
+
+impl<'a> OpeningTarget<'a> {
+    fn arm(
+        browser: &Browser,
+        context: &browser::BrowserContextID,
+        target_id: target::TargetID,
+        opened: &'a SyncMutex<Vec<target::TargetID>>,
+        uses_default_context: bool,
+        visibility: Visibility,
+    ) -> Self {
+        let hidden = !uses_default_context && visibility == Visibility::Hidden;
+        let opened = if uses_default_context {
+            opened.lock().push(target_id.clone());
+            Some(opened)
+        } else {
+            if hidden {
+                browser.state.hidden.opened(context, &target_id);
+            }
+            None
+        };
+        Self {
+            browser: browser.clone(),
+            context: context.clone(),
+            target_id: Some(target_id),
+            session: None,
+            opened,
+            hidden,
+        }
+    }
+
+    fn attached(&mut self, session: &TargetSession) {
+        self.session = Some(session.clone());
+    }
+
+    fn disarm(&mut self) {
+        self.target_id = None;
+        self.session = None;
+    }
+
+    fn forget_tracking(&mut self, target_id: &target::TargetID) {
+        if self.hidden {
+            self.browser
+                .state
+                .hidden
+                .closed_on_drop(&self.context, target_id);
+        }
+        if let Some(session) = self.session.take() {
+            self.browser.state.popups.forget_on_drop(&session);
+        }
+        if let Some(opened) = self.opened
+            && let Some(mut targets) = opened.lock_on_drop()
+            && let Some(pos) = targets.iter().rposition(|id| id == target_id)
+        {
+            targets.remove(pos);
+        }
+    }
+
+    async fn close_now(&mut self) {
+        let Some(target_id) = self.target_id.clone() else {
+            return;
+        };
+        self.forget_tracking(&target_id);
+        if let Err(failure) = self
+            .browser
+            .send_unleased(None, &target::CloseTargetParams { target_id })
+            .await
+        {
+            tracing::debug!(%failure, "a page that did not open was gone already");
+        }
+        self.target_id = None;
+    }
+}
+
+impl Drop for OpeningTarget<'_> {
+    fn drop(&mut self) {
+        let Some(target_id) = self.target_id.take() else {
+            return;
+        };
+        self.forget_tracking(&target_id);
+        if let Some(tasks) = self.browser.state.tasks.clone() {
+            let browser = self.browser.clone();
+            tasks.spawn(async move {
+                if let Err(failure) = browser
+                    .send_unleased(None, &target::CloseTargetParams { target_id })
+                    .await
+                {
+                    tracing::debug!(%failure, "a page that did not open was gone already");
+                }
+            });
+        }
+    }
 }
 
 impl SessionDriver<Behind> {
@@ -1249,16 +1549,33 @@ impl<B: Connect> SessionDriver<B> {
             emulation,
             context,
             explicit_non_default_context,
-            opened: Mutex::new(Vec::new()),
+            opened: SyncMutex::new(Vec::new()),
         }
+    }
+
+    /// Connects to (or launches) the browser behind this Session, under
+    /// `timeout.launch` (ADR 0080, #2813).
+    pub(crate) async fn connect(&self) -> Result<Browser, CallError> {
+        self.browser.connect().await
+    }
+
+    /// Makes the Session's browser context in `browser`, which [`Self::connect`]
+    /// already brought up.
+    pub(crate) async fn open_context(&self, browser: &Browser) -> Result<(), CallError> {
+        self.context_in(browser).await.map(drop)
+    }
+
+    /// Whether the Session's browser context has already been created.
+    pub(crate) fn has_context(&self) -> bool {
+        self.context.get().is_some()
     }
 
     /// Makes the Session's browser context, connecting to its browser
     /// first: a missing build or a browser that does not start raises its
     /// code here.
     pub(crate) async fn open(&self) -> Result<(), CallError> {
-        let browser = self.browser.connect().await?;
-        self.context_in(&browser).await.map(drop)
+        let browser = self.connect().await?;
+        self.open_context(&browser).await
     }
 
     /// The Session's browser context in `browser`, made on first use; a
@@ -1320,20 +1637,15 @@ impl<B: Connect> SessionDriver<B> {
                     )
                     .await?;
                 browser.work.count(Row::ContextsCreated);
+                let mut guard = OpeningContext::arm(browser, created.browser_context_id.clone());
                 if let Err(error) = browser
                     .grant_permissions(&created.browser_context_id, &self.emulation, &opening)
                     .await
                 {
-                    let _ = browser
-                        .try_send(
-                            None,
-                            &target::DisposeBrowserContextParams {
-                                browser_context_id: created.browser_context_id,
-                            },
-                        )
-                        .await;
+                    guard.dispose_now().await;
                     return Err(error);
                 }
+                guard.disarm();
                 browser
                     .state
                     .emulations
@@ -1375,7 +1687,8 @@ impl<B: Connect> SessionDriver<B> {
         browser.state.service_workers.forget(context);
         if self.browser.uses_default_context() {
             browser.state.emulations.forget(context);
-            for target_id in std::mem::take(&mut *self.opened.lock().await) {
+            let opened = std::mem::take(&mut *self.opened.lock());
+            for target_id in opened {
                 if let Err(failure) = browser
                     .try_send(None, &target::CloseTargetParams { target_id })
                     .await
@@ -1410,11 +1723,20 @@ impl<B: Connect> SessionDriver<B> {
     }
 
     /// Opens a page in the Session, of `visibility`, its navigations'
-    /// deadline its Run's `timeout.navigation`.
+    /// deadline its Run's `timeout.navigation`, counted on
+    /// `C7.opening_commands` and `C7.page_tasks`.
     pub(crate) async fn new_page(&self, visibility: Visibility) -> Result<PageDriver, CallError> {
         let browser = self.browser.connect().await?;
         let work = browser.work.clone();
         counted_as_opening(&work, self.new_page_in(browser, visibility)).await
+    }
+
+    /// Opens an engine-internal hidden page (such as a browser-fetch HTTP hop
+    /// page) in the Session without counting its setup on program-page
+    /// `C7.opening_commands` / `C7.page_tasks` (#2100, #3266).
+    pub(crate) async fn new_engine_page(&self) -> Result<PageDriver, CallError> {
+        let browser = self.browser.connect().await?;
+        self.new_page_in(browser, Visibility::Hidden).await
     }
 
     /// Opens a page in the Session, of `visibility`, in its browser
@@ -1461,52 +1783,43 @@ impl<B: Connect> SessionDriver<B> {
             .await?;
         // A page's main frame has its target's ID.
         let frame = created.target_id.clone();
-        if self.browser.uses_default_context() {
-            self.opened.lock().await.push(created.target_id.clone());
-        } else if visibility == Visibility::Hidden {
-            browser.state.hidden.opened(&context, &created.target_id);
-        }
-        let prepared = async {
-            let session = browser.attach_own(&created.target_id, &opening).await?;
-            prepare(&browser, &session, &self.emulation)
-                .await
-                .map(|()| session)
-        };
-        // A target the page never became is closed, so no tab is left
-        // outside the Session's pages and the governor's count.
-        let session = match prepared.await {
-            Ok(session) => session,
-            Err(error) => {
-                browser.state.hidden.closed(&context, &created.target_id);
-                if let Err(failure) = browser
-                    .send_unleased(
-                        None,
-                        &target::CloseTargetParams {
-                            target_id: created.target_id,
-                        },
-                    )
-                    .await
-                {
-                    tracing::debug!(%failure, "a page that did not open was gone already");
+        // A target the page never became is closed — whether preparation
+        // fails or this future is dropped on timeout — so no tab or hidden
+        // entry is left outside the Session's pages and the governor's count.
+        let mut target = OpeningTarget::arm(
+            &browser,
+            &context,
+            created.target_id.clone(),
+            &self.opened,
+            self.browser.uses_default_context(),
+            visibility,
+        );
+        let session = match browser.attach_own(&created.target_id, &opening).await {
+            Ok(session) => {
+                target.attached(&session);
+                match prepare(&browser, &session, &self.emulation).await {
+                    Ok(()) => {
+                        target.disarm();
+                        session
+                    }
+                    Err(error) => {
+                        target.close_now().await;
+                        return Err(error);
+                    }
                 }
+            }
+            Err(error) => {
+                target.close_now().await;
                 return Err(error);
             }
         };
-        Ok(PageDriver {
-            page_reader: PageReader::new(&browser.connection, &session),
+        Ok(PageDriver::new(
             browser,
             session,
-            egress: self.egress.clone(),
+            self.egress.clone(),
             context,
             frame,
-            started: Arc::new(watch::Sender::new(0)),
-            navigating: Arc::new(watch::Sender::new(0)),
-            other_code: Arc::new(watch::Sender::new(0)),
-            spent: Duration::ZERO,
-            value: RequestValue::new(PageValue::empty()),
-            waits: None,
-            reader: None,
-        })
+        ))
     }
 
     /// Attaches to an existing page target in a Borrowed browser without
@@ -1521,21 +1834,13 @@ impl<B: Connect> SessionDriver<B> {
         let context = self.context_in(&browser).await?;
         let session = browser.attach_own(&target_id, &opening).await?;
         prepare(&browser, &session, &self.emulation).await?;
-        Ok(PageDriver {
-            page_reader: PageReader::new(&browser.connection, &session),
+        Ok(PageDriver::new(
             browser,
             session,
-            egress: self.egress.clone(),
+            self.egress.clone(),
             context,
-            frame: target_id,
-            started: Arc::new(watch::Sender::new(0)),
-            navigating: Arc::new(watch::Sender::new(0)),
-            other_code: Arc::new(watch::Sender::new(0)),
-            spent: Duration::ZERO,
-            value: RequestValue::new(PageValue::empty()),
-            waits: None,
-            reader: None,
-        })
+            target_id,
+        ))
     }
 }
 
@@ -1590,11 +1895,11 @@ async fn prepare(
     Ok(())
 }
 
-/// One page's target, driven over its CDP session.
+/// Shared per-page fields of [`PageDriver`], held behind one `Arc` so
+/// cloning a driver (e.g. for `counting(row)` or `CdpPage::of`) bumps one
+/// reference count instead of cloning every field (case C3-4).
 #[derive(Clone)]
-pub(crate) struct PageDriver {
-    browser: Browser,
-    session: TargetSession,
+pub(crate) struct PageShared {
     /// Its page's one reader, which its parts subscribe to, those of its
     /// frames' drivers included.
     page_reader: PageReader,
@@ -1615,9 +1920,6 @@ pub(crate) struct PageDriver {
     /// Lent page via `page.lend`): while non-zero, Secrets and HTTP
     /// credentials are refused with `secret_input_refused` (ADR 0092).
     other_code: Arc<watch::Sender<usize>>,
-    /// What the call driving it spent of its own deadline before its work
-    /// began ([`Self::having_spent`]).
-    spent: Duration,
     /// What it carries for Foxhound for the request it serves now: its
     /// navigation gate and lease check, the latter asked before each
     /// command its `browser` sends.
@@ -1627,8 +1929,62 @@ pub(crate) struct PageDriver {
     /// page's.
     waits: Option<Arc<PermitWaits>>,
     /// The document reader Foxhound registered on it, no part of its
-    /// value: none on a program's page (ADR 0119).
-    reader: Option<page_value::Reader>,
+    /// value: none on a program's page (ADR 0119), replaced with its
+    /// request part on Spare-page reuse (ADR 0143).
+    reader: Arc<watch::Sender<Option<page_value::Reader>>>,
+}
+
+/// One page's target, driven over its CDP session.
+#[derive(Clone)]
+pub(crate) struct PageDriver {
+    browser: Browser,
+    session: TargetSession,
+    /// What the call driving it spent of its own deadline before its work
+    /// began ([`Self::having_spent`]).
+    spent: Duration,
+    /// Shared worlds registry scoped to this driver's child session when
+    /// created by [`Self::on_child`]; `None` on the main page driver so
+    /// cloning a main driver adds zero `Arc` refcount traffic (case C3-4).
+    child_worlds: Option<PageWorlds>,
+    shared: Arc<PageShared>,
+}
+
+impl std::ops::Deref for PageDriver {
+    type Target = PageShared;
+
+    fn deref(&self) -> &Self::Target {
+        &self.shared
+    }
+}
+
+impl PageDriver {
+    pub(super) fn new(
+        browser: Browser,
+        session: TargetSession,
+        egress: SessionEgress,
+        context: browser::BrowserContextID,
+        frame: FrameId,
+    ) -> Self {
+        let page_reader = PageReader::new(&browser.connection, &session);
+        Self {
+            browser,
+            session,
+            spent: Duration::ZERO,
+            child_worlds: None,
+            shared: Arc::new(PageShared {
+                page_reader,
+                egress,
+                context,
+                frame,
+                started: Arc::new(watch::Sender::new(0)),
+                navigating: Arc::new(watch::Sender::new(0)),
+                other_code: Arc::new(watch::Sender::new(0)),
+                value: RequestValue::new(PageValue::empty()),
+                waits: None,
+                reader: Arc::new(watch::Sender::new(None)),
+            }),
+        }
+    }
 }
 
 /// What a page carries for Foxhound for the request it serves now, which
@@ -1638,8 +1994,13 @@ pub(crate) struct PageDriver {
 pub(crate) struct RequestValue(Arc<watch::Sender<Arc<PageValue>>>);
 
 impl RequestValue {
-    fn new(value: PageValue) -> Self {
+    pub(crate) fn new(value: PageValue) -> Self {
         Self(Arc::new(watch::Sender::new(Arc::new(value))))
+    }
+
+    /// Replaces the carried value with `value`.
+    pub(crate) fn replace(&self, value: PageValue) {
+        self.0.send_replace(Arc::new(value));
     }
 
     /// The value now.
@@ -1835,6 +2196,172 @@ impl PageDriver {
             || self.egress.http_credentials.is_some()
     }
 
+    /// Supplies this Session's egress relay credentials once in its browser
+    /// context via a hidden priming page so clean pages can skip
+    /// `Fetch.enable` without meeting a 407 challenge (ADR 0140, #1895, #2337).
+    ///
+    /// # Errors
+    ///
+    /// The code of opening a page if the browser rejects the priming page.
+    pub(crate) async fn prime_relay_auth(&self) -> Result<(), CallError> {
+        let Some(relay) = self.relay() else {
+            return Ok(());
+        };
+        let endpoint = relay.endpoint();
+        let (username, password) = (endpoint.username.to_owned(), endpoint.password.to_owned());
+        relay
+            .ensure_auth_primed(|| {
+                OPENING.scope(false, async move {
+                    let browser = &self.browser;
+                    let opening = browser.opening();
+                    let _creating_own = browser.creating_own_target(&self.context);
+                    browser.work.count(Row::RelayAuthPages);
+                    let created = browser
+                        .send(
+                            None,
+                            &target::CreateTargetParams {
+                                url: "about:blank".to_owned(),
+                                browser_context_id: (!browser.default_context)
+                                    .then(|| self.context.clone()),
+                                left: None,
+                                top: None,
+                                width: None,
+                                height: None,
+                                window_state: None,
+                                enable_begin_frame_control: None,
+                                new_window: None,
+                                background: Some(true),
+                                for_tab: None,
+                                hidden: Some(true),
+                                focus: None,
+                            },
+                            &opening,
+                        )
+                        .await?;
+                    let target_id = created.target_id;
+                    if !browser.default_context {
+                        browser.state.hidden.opened(&self.context, &target_id);
+                    }
+                    let primed = self
+                        .run_relay_auth_probe(&target_id, &username, &password, &opening)
+                        .await;
+                    if !browser.default_context {
+                        browser.state.hidden.closed(&self.context, &target_id);
+                    }
+                    let _ = browser
+                        .send_unleased(None, &target::CloseTargetParams { target_id })
+                        .await;
+                    primed
+                })
+            })
+            .await
+    }
+
+    /// Runs the one-request relay authentication handshake on the hidden target
+    /// `target_id` so the browser context caches the relay's credentials.
+    async fn run_relay_auth_probe(
+        &self,
+        target_id: &target::TargetID,
+        username: &str,
+        password: &str,
+        opening: &Call,
+    ) -> Result<(), CallError> {
+        let browser = &self.browser;
+        let session = browser.attach_own(target_id, opening).await?;
+        let _priming = browser.connection.mark_auth_priming(&session);
+        let mut events = browser.connection.subscribe(Some(&session));
+        browser
+            .send(Some(&session), &page::EnableParams::default(), opening)
+            .await?;
+        browser
+            .send(
+                Some(&session),
+                &fetch::EnableParams {
+                    patterns: Some(vec![fetch::RequestPattern {
+                        url_pattern: None,
+                        resource_type: Some(network::ResourceType::Document),
+                        request_stage: Some(fetch::RequestStage::Request),
+                    }]),
+                    handle_auth_requests: Some(true),
+                },
+                opening,
+            )
+            .await?;
+        let navigated = browser
+            .send(
+                Some(&session),
+                &page::NavigateParams {
+                    url: crate::egress_relay::serve::AUTH_PROBE_URL.to_owned(),
+                    referrer: None,
+                    transition_type: None,
+                    frame_id: None,
+                    referrer_policy: None,
+                },
+                opening,
+            )
+            .await?;
+        if let Some(error_text) = navigated.error_text {
+            return Err(CallError::protocol(
+                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                format!("relay auth priming navigation failed: {error_text}"),
+            ));
+        }
+        let deadline = browser.deadlines.navigation.duration();
+        let probe = async {
+            let mut auth_answered = false;
+            while let Some(event) = events.next().await {
+                if let Some(paused) = event.read::<fetch::RequestPausedEvent>() {
+                    browser
+                        .send(
+                            Some(&session),
+                            &fetch::ContinueRequestParams {
+                                request_id: paused.request_id,
+                                url: None,
+                                method: None,
+                                post_data: None,
+                                headers: None,
+                                intercept_response: None,
+                            },
+                            opening,
+                        )
+                        .await?;
+                } else if let Some(required) = event.read::<fetch::AuthRequiredEvent>() {
+                    browser
+                        .send(
+                            Some(&session),
+                            &fetch::ContinueWithAuthParams {
+                                request_id: required.request_id,
+                                auth_challenge_response: fetch::AuthChallengeResponse {
+                                    response:
+                                        fetch::AuthChallengeResponseResponse::ProvideCredentials,
+                                    username: Some(username.to_owned()),
+                                    password: Some(password.to_owned()),
+                                },
+                            },
+                            opening,
+                        )
+                        .await?;
+                    auth_answered = true;
+                } else if auth_answered
+                    && (event.read::<page::LoadEventFiredEvent>().is_some()
+                        || event.read::<page::FrameStoppedLoadingEvent>().is_some())
+                {
+                    return Ok(());
+                }
+            }
+            Err(CallError::protocol(
+                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                "relay auth priming event stream ended before authentication completed",
+            ))
+        };
+        tokio::time::timeout(deadline, probe).await.map_err(|_| {
+            CallError::protocol(
+                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                "relay auth priming timed out waiting for authentication",
+            )
+        })?
+    }
+
     /// The credentials the engine answers the browser's proxy's 407 with:
     /// the egress relay's own when the Session has one, which sends the
     /// upstream proxy's itself, else its proxy's, if it has any.
@@ -1868,8 +2395,9 @@ impl PageDriver {
         self.browser.request = Some(carried.clone());
         // Whether or not the value now has a gate: a later request part's
         // value, which every handle follows, may have one.
-        self.waits = Some(PermitWaits::new(clock));
-        self.value = carried;
+        let shared = Arc::make_mut(&mut self.shared);
+        shared.waits = Some(PermitWaits::new(clock));
+        shared.value = carried;
         self
     }
 
@@ -1881,19 +2409,14 @@ impl PageDriver {
         progress: goodfetch_engine::runs::Progress,
         clock: Clock,
     ) -> Self {
-        self.waits = Some(PermitWaits::with_progress(clock, Some(progress)));
+        Arc::make_mut(&mut self.shared).waits =
+            Some(PermitWaits::with_progress(clock, Some(progress)));
         self
     }
 
     /// What the page carries for Foxhound for the request it serves now.
     pub(crate) fn value(&self) -> Arc<PageValue> {
         self.value.now()
-    }
-
-    /// Its value, which a page that follows it carries
-    /// ([`Self::carrying`]).
-    pub(crate) fn carried(&self) -> RequestValue {
-        self.value.clone()
     }
 
     /// Replaces its value with `value`, its next request's, as its request
@@ -1906,14 +2429,25 @@ impl PageDriver {
 
     /// The page reading its documents through `reader`, when one is
     /// registered.
-    pub(crate) fn with_reader(mut self, reader: Option<page_value::Reader>) -> Self {
-        self.reader = reader;
+    pub(crate) fn with_reader(self, reader: Option<page_value::Reader>) -> Self {
+        self.reader.send_replace(reader);
         self
     }
 
+    /// Replaces the document reader registered on the page (shared across all
+    /// driver clones, including interception's reader task, ADR 0143).
+    pub(crate) fn replace_reader(&self, reader: Option<page_value::Reader>) {
+        self.reader.send_replace(reader);
+    }
+
     /// The document reader registered on the page, if any.
-    pub(crate) fn reader(&self) -> Option<&page_value::Reader> {
-        self.reader.as_ref()
+    pub(crate) fn reader(&self) -> Option<page_value::Reader> {
+        self.reader.borrow().clone()
+    }
+
+    /// Whether the page's target or its browser connection has already ended.
+    pub(crate) fn is_lost(&self) -> bool {
+        self.browser.connection.is_closed() || self.page_reader.is_ended()
     }
 
     /// Asks the page's navigation gate to admit `navigation`, answering its
@@ -1948,6 +2482,21 @@ impl PageDriver {
         if let Some(gate) = self.value().gate() {
             gate.sending(url).await;
         }
+    }
+
+    /// Tells the page's navigation gate that a request to `url` it
+    /// admitted answered `latency` after it was sent
+    /// ([`page_value::NavigationGate::answered`]); nothing on a page with no
+    /// gate.
+    pub(crate) async fn answered(&self, url: &str, latency: Duration) {
+        if let Some(gate) = self.value().gate() {
+            gate.answered(url, latency).await;
+        }
+    }
+
+    /// The Run's clock attached to this page when carrying a value.
+    pub(crate) fn clock(&self) -> Option<Clock> {
+        self.waits.as_ref().map(|waits| waits.clock())
     }
 
     /// A Permit for one hop of a navigation through its Session's proxy,
@@ -2094,6 +2643,25 @@ impl PageDriver {
             .map(drop)
     }
 
+    /// Navigates the page to `about:blank` during release (`spare_page: blank`,
+    /// ADR 0143), sending `Page.navigate` unleased so a released attempt's
+    /// ended lease does not withhold it.
+    pub(crate) async fn navigate_blank(&self) -> Result<(), Failure> {
+        self.browser
+            .send_unleased(
+                Some(&self.session),
+                &page::NavigateParams {
+                    url: "about:blank".to_owned(),
+                    referrer: None,
+                    transition_type: None,
+                    frame_id: None,
+                    referrer_policy: None,
+                },
+            )
+            .await
+            .map(drop)
+    }
+
     /// The events of the page's target, from when this answers, which its
     /// page's reader hands on.
     pub(crate) fn events(&self) -> Subscription {
@@ -2221,6 +2789,12 @@ impl PageDriver {
         &self.browser.work
     }
 
+    /// Whether this page runs on an engine-managed local CDP WebSocket server
+    /// (Lightpanda, issue 1653) rather than Chromium.
+    pub(crate) fn is_local_cdp(&self) -> bool {
+        self.browser.local_cdp
+    }
+
     /// Marks the start of a navigation the engine sends on the page, and
     /// answers whether the engine started another after it since: a
     /// navigation the browser cancelled for that one is superseded.
@@ -2246,12 +2820,23 @@ impl PageDriver {
         self.page_reader.after_events(command).await
     }
 
+    /// The isolated worlds registry shared across this page and its
+    /// out-of-process frames, scoped to this driver's target session.
+    pub(crate) fn worlds(&self) -> &PageWorlds {
+        self.child_worlds
+            .as_ref()
+            .unwrap_or_else(|| self.page_reader.worlds())
+    }
+
     /// The driver of the page's child target on `session`: its commands go
     /// there, and it shares everything else with the page's, so its page's
     /// main frame is never one of its own frames.
     pub(crate) fn on_child(&self, session: TargetSession) -> Self {
+        self.page_reader.watch_session(&session);
+        let child_worlds = Some(self.page_reader.worlds().for_session(session.0.clone()));
         Self {
             session,
+            child_worlds,
             ..self.clone()
         }
     }

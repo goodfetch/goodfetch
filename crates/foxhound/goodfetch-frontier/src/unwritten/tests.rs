@@ -21,10 +21,7 @@ use url::Url;
 
 use crate::admit::{Candidate, admit, admit_in};
 use crate::bounds::{self, Bounds};
-use crate::identity::{
-    self, Declared, Fixed, Hop, Key, Reached, Seen, admit_hop, admit_reached, fixed_only,
-    hold_reached, redirect_hop, seen, visit_pending,
-};
+use crate::identity::{self, Declared, Fixed, Hop, Reached, Seen, VisitedStore, seen};
 use crate::invariants::Invariants;
 use crate::scope::{self, Scope};
 use crate::staged::{Admitting, Staged};
@@ -128,16 +125,16 @@ fn looked_up(
     url: &str,
 ) -> rusqlite::Result<Seen> {
     let get = HttpMethod::get();
-    let identities = identity::identities(
-        identities_on,
-        &Key::of(&Url::parse(url).unwrap(), false),
+    let fixed = Fixed::of(
+        &Url::parse(url).unwrap(),
         Declared {
             method: &get,
             body: None,
             key: None,
             keeps_fragment: false,
         },
-    )?;
+    );
+    let identities = fixed.identities(identities_on, true, None)?;
     let holding = invariants.unwritten().unwrap().lock();
     seen(connection, &identities, None, Some(&holding))
 }
@@ -148,7 +145,7 @@ fn looked_up(
 fn visited(connection: &Connection, invariants: &Invariants, url: &str) -> rusqlite::Result<Seen> {
     let get = HttpMethod::get();
     let fixed = Fixed::of(
-        &Key::of(&Url::parse(url).unwrap(), false),
+        &Url::parse(url).unwrap(),
         Declared {
             method: &get,
             body: None,
@@ -157,7 +154,12 @@ fn visited(connection: &Connection, invariants: &Invariants, url: &str) -> rusql
         },
     );
     let holding = invariants.unwritten().unwrap().lock();
-    seen(connection, &fixed_only(&fixed), None, Some(&holding))
+    seen(
+        connection,
+        &fixed.identities(connection, false, Some(&holding))?,
+        None,
+        Some(&holding),
+    )
 }
 
 /// Commits the batch open on `file`'s writer, as the writer's commit
@@ -194,14 +196,14 @@ fn seed(connection: &Connection, invariants: &Invariants, url: &str, id: &str) -
 
 fn hop(connection: &Connection, invariants: &Invariants, crawl_request: &str, url: &str) -> Hop {
     let get = HttpMethod::get();
-    admit_hop(
-        connection,
-        (invariants.scope(), invariants.unwritten()),
-        &every_host(),
-        crawl_request,
-        (&Url::parse(url).unwrap(), &get, None),
-    )
-    .unwrap()
+    invariants
+        .admit_hop(
+            connection,
+            &every_host(),
+            crawl_request,
+            (&Url::parse(url).unwrap(), &get, None),
+        )
+        .unwrap()
 }
 
 fn reached(
@@ -211,13 +213,13 @@ fn reached(
     url: &str,
 ) -> Reached {
     let get = HttpMethod::get();
-    hold_reached(
-        invariants.unwritten().unwrap(),
-        connection,
-        crawl_request,
-        (&Url::parse(url).unwrap(), &get, None),
-    )
-    .unwrap()
+    VisitedStore::new(connection)
+        .hold_reached(
+            invariants.unwritten().unwrap(),
+            crawl_request,
+            (&Url::parse(url).unwrap(), &get, None),
+        )
+        .unwrap()
 }
 
 /// A seed the writer admitted in a batch not committed yet makes a
@@ -232,16 +234,14 @@ fn a_visit_in_an_uncommitted_batch_makes_a_readers_hop_a_duplicate() {
 
     file.writer.execute_batch("BEGIN").unwrap();
     seed(&file.writer, &invariants, "http://shop.test/a", "1");
-    let from_the_file_alone = redirect_hop(
-        &file.reader,
-        &Scope::default(),
-        &every_host(),
-        "2",
-        &Url::parse("http://shop.test/a").unwrap(),
-        &get,
-        None,
-    )
-    .unwrap();
+    let from_the_file_alone = VisitedStore::new(&file.reader)
+        .redirect_hop(
+            &Scope::default(),
+            &every_host(),
+            "2",
+            (&Url::parse("http://shop.test/a").unwrap(), &get, None),
+        )
+        .unwrap();
     let beside_memory = hop(&file.reader, &invariants, "2", "http://shop.test/a");
     file.writer.execute_batch("COMMIT").unwrap();
     commits.store(1, Ordering::SeqCst);
@@ -317,14 +317,14 @@ fn a_visited_chain_end_is_held_until_its_batch_commits() {
         panic!("a key no request holds is followed");
     };
     file.writer.execute_batch("BEGIN").unwrap();
-    visit_pending(&file.writer, invariants.unwritten(), pending).unwrap();
-    let on_the_writer = admit_reached(
-        &file.writer,
-        invariants.unwritten(),
-        "2",
-        (&Url::parse("http://shop.test/d").unwrap(), &get, None),
-    )
-    .unwrap();
+    let store = VisitedStore::new(&file.writer).with_unwritten(invariants.unwritten());
+    store.visit_pending(pending).unwrap();
+    let on_the_writer = store
+        .admit_reached(
+            "2",
+            (&Url::parse("http://shop.test/d").unwrap(), &get, None),
+        )
+        .unwrap();
     let before_the_commit = (
         hop(&file.reader, &invariants, "5", "http://shop.test/c"),
         hop(&file.reader, &invariants, "5", "http://shop.test/d"),
@@ -850,14 +850,10 @@ fn scoped(strategy: scope::Strategy, budget: u64, commits: &Arc<AtomicU64>) -> I
 /// seeds memory holds, read on `connection`.
 fn in_scope(connection: &Connection, invariants: &Invariants, url: &str) -> rusqlite::Result<bool> {
     let url = Url::parse(url).unwrap();
-    let scope = invariants.scope();
-    scope.reached(
-        connection,
-        &url,
-        &scope.asks(&url),
-        None,
-        invariants.unwritten(),
-    )
+    let Some(asked) = invariants.ask_scope(&url, scope::Narrowing::none()) else {
+        return Ok(false);
+    };
+    invariants.reached(connection, &url, &asked, None)
 }
 
 /// Once memory read every seed the run file holds, written there by a Run

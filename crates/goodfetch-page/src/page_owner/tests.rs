@@ -24,7 +24,6 @@ use crate::interception::tests::{hold_serving, session_side};
 use crate::live_run::{LiveRun, Served, played_page};
 use crate::page_events::PageEvents;
 use crate::page_events::tests::started;
-use crate::page_worlds::PageWorlds;
 
 /// The parts of the page whose request's Page ID `page_id` holds, which
 /// `driver` drives for the test's Run: `events` and `interception`, read
@@ -40,7 +39,7 @@ pub(crate) fn parts(
         browser: BrowserPagePart {
             walls: Walls::default(),
             hiding: Hiding::new(None, Arc::new(Sheets::new(driver, run))),
-            worlds: PageWorlds::default(),
+            worlds: driver.worlds().clone(),
         },
         request: RequestPart {
             page_id: Arc::clone(page_id),
@@ -161,4 +160,51 @@ fn an_ask_whose_owner_ended_without_a_panic_raises_closed() {
     }));
 
     assert_eq!(asked.code(), "closed");
+}
+
+/// Closing a page through the one teardown (`PageOwners::close`) clears any
+/// Consent wall left on the page and closes its events, dialogs and
+/// interception (#2181).
+#[test]
+fn closing_a_page_clears_its_consent_wall_and_tears_down_events_dialogs_and_routes() {
+    let page_id = PageId("page-wall".to_owned());
+
+    let (wall_after, pending_after, owner_removed) =
+        runtime().block_on(with_parts(&page_id, async |parts| {
+            let session = TaskOwner::root(BlockingPolicy::Inline);
+            let page = PageOwner::start(
+                (&session, session.child()),
+                &tracing::Span::none(),
+                (parts, GestureOrder::new().0),
+                page_closed(&page_id),
+                &Metrics::default(),
+            );
+            let walls = page.consent_walls().clone();
+            walls.detected();
+            walls.put(crate::consent_walls::Wall {
+                loader: "loader-1".to_owned(),
+                rule: "pay-or-accept",
+            });
+            assert!(walls.pending());
+
+            let owners = super::PageOwners::default();
+            owners.kept(page_id.clone(), page);
+            owners.close(std::slice::from_ref(&page_id));
+
+            let wall_after = walls.take();
+            let pending_after = walls.pending();
+            let owner_removed = owners.get(&page_id).is_none();
+            session.stop().await;
+            (wall_after, pending_after, owner_removed)
+        }));
+
+    assert!(
+        wall_after.is_none(),
+        "closed page must leave no Consent wall behind"
+    );
+    assert!(
+        !pending_after,
+        "closed page must clear pending Consent first-pass state"
+    );
+    assert!(owner_removed, "closed page must be removed from PageOwners");
 }

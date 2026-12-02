@@ -14,8 +14,14 @@ pub(crate) const CRAWL_START: &str = listed("crawl.start", OPERATIONS);
 /// `crawl_request.enqueue`.
 pub(crate) const CRAWL_REQUEST_ENQUEUE: &str = listed("crawl_request.enqueue", OPERATIONS);
 
+/// `crawl_request.push`.
+pub(crate) const CRAWL_REQUEST_PUSH: &str = listed("crawl_request.push", OPERATIONS);
+
 /// `run.add_seed`.
 pub(crate) const RUN_ADD_SEED: &str = listed("run.add_seed", OPERATIONS);
+
+/// `run.erase`.
+pub(crate) const RUN_ERASE: &str = listed("run.erase", OPERATIONS);
 
 /// `run.export`.
 pub(crate) const RUN_EXPORT: &str = listed("run.export", OPERATIONS);
@@ -43,6 +49,9 @@ pub(crate) const CRAWL_MAX_REQUESTS: &str = listed("crawl.max_requests", SETTING
 
 /// `fetch`, Foxhound's Fetch backend Plugin kind.
 pub(crate) const FETCH_KIND: &str = listed("fetch", PLUGIN_KINDS);
+
+/// `sink`, Foxhound's Sink Plugin kind.
+pub(crate) const SINK_KIND: &str = listed("sink", PLUGIN_KINDS);
 
 /// `$/record`, the notification that carries one Record `run.records`
 /// reads. `foxhound_names` lists no notifications yet, so this one is

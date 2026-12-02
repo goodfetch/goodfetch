@@ -38,7 +38,9 @@
 //! share its state; the machine's side is in [`files`] and [`service`].
 
 pub mod files;
+mod program_tokens;
 pub mod service;
+pub mod setup;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -52,8 +54,8 @@ use goodfetch_protocol::connection::{
     Surface,
 };
 use goodfetch_protocol::daemon::{
-    DaemonEndpoint, DaemonHealth, DaemonParams, DaemonState, DaemonStopping, HEALTH, NOT_A_DAEMON,
-    NotADaemonDetails, STATUS, STOP,
+    DaemonEndpoint, DaemonHealth, DaemonParams, DaemonSetupParams, DaemonSetupResult, DaemonState,
+    DaemonStopping, HEALTH, NOT_A_DAEMON, NotADaemonDetails, SETUP, STATUS, STOP, SetupRefusal,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -62,12 +64,15 @@ use tokio_util::sync::CancellationToken;
 use crate::accounts::AccountsStore;
 use crate::call_error::CallError;
 use crate::clock::Clock;
-use crate::composition::{Answering, CallContext, Closing, DaemonSide, Handler, Holding};
-use crate::endpoint::{Authorities, Exposure};
+use crate::composition::{
+    Answering, CallContext, Closing, DaemonSide, Handler, Holding, TokenAcceptance,
+};
+use crate::endpoint::{Authorities, Exposure, same_token};
 use crate::engine_context::EngineContext;
 use crate::events::Events;
 use crate::http_listener::{self, HttpListenerOptions};
 use crate::live_view::LiveView;
+use crate::mask::Redaction;
 use crate::metrics::Metrics;
 use crate::ops::{self, Health, Ops};
 use crate::product::{Channel, Identity};
@@ -78,6 +83,9 @@ use crate::sync::{AtomicU64, Ordering};
 use crate::tasks::{OwnerKind, TaskOwner};
 use crate::transition::engine::{self as table, EngineEvent, EngineState, InvalidEngineTransition};
 use crate::transport::{Connection, DaemonListener, TransportError};
+
+use self::program_tokens::ProgramTokens;
+use self::setup::{DaemonSetup, SetupConfig, setup_required_error};
 
 /// How long a Daemon asked to stop waits for the asking Client to read the
 /// answer and close before it closes that Connection itself.
@@ -249,6 +257,10 @@ impl Holds {
     fn held(&self) -> bool {
         *self.0.borrow() > 0
     }
+
+    fn subscribe(&self) -> watch::Receiver<u32> {
+        self.0.subscribe()
+    }
 }
 
 /// One hold on a Daemon.
@@ -271,6 +283,8 @@ pub(crate) struct Serving {
     pub(crate) engine: EngineContext,
     /// The runtime's metrics.
     pub(crate) metrics: Metrics,
+    /// One-time setup configuration for an Exposed Daemon, if any (ADR 0049).
+    pub(crate) setup: Option<SetupConfig>,
 }
 
 /// The Clients connected now.
@@ -328,7 +342,7 @@ enum Ending {
 /// The Daemon's state that each of its Connections reaches.
 struct Shared {
     identity: Arc<Identity>,
-    token: String,
+    token: Arc<str>,
     endpoint: DaemonEndpoint,
     pid: u32,
     idle_timeout: Duration,
@@ -358,6 +372,10 @@ struct Shared {
     /// Where the Daemon is, as its loop, which alone changes it, last
     /// said.
     state: watch::Receiver<EngineState>,
+    /// One-time setup gate for an Exposed Daemon, if any (ADR 0049).
+    setup: Option<DaemonSetup>,
+    /// Live program tokens declared in `daemon.program_tokens` (ADR 0049).
+    program_tokens: ProgramTokens,
 }
 
 impl Shared {
@@ -375,9 +393,28 @@ impl Shared {
             browsers: options.ops.browsers,
             blocking: Arc::new(blocking.child()),
         };
+        let setup = serving.setup.clone().map(|config| {
+            DaemonSetup::open(
+                config,
+                serving.engine.clock(),
+                serving.engine.audit().clone(),
+                blocking.child(),
+                serving.dispatch.masks.for_run(Redaction::On),
+            )
+        });
+        let per_major = serving
+            .engine
+            .home()
+            .per_major(&serving.dispatch.identity.product_version);
+        let program_tokens = ProgramTokens::new(
+            &per_major,
+            serving.engine.clone(),
+            blocking.child(),
+            serving.dispatch.masks.for_run(Redaction::On),
+        );
         Self {
             identity: Arc::clone(&serving.dispatch.identity),
-            token: options.token,
+            token: Arc::from(options.token),
             endpoint: options.endpoint,
             pid: options.pid,
             idle_timeout: options.idle_timeout,
@@ -398,11 +435,48 @@ impl Shared {
             blocking,
             asks,
             state,
+            setup,
+            program_tokens,
         }
     }
 
     fn kept_alive(&self) -> bool {
         self.keep_alive || self.holds.held()
+    }
+
+    async fn authenticates(&self, token: &str, exposed: bool) -> TokenAcceptance {
+        if same_token(token, &self.token) {
+            return TokenAcceptance::Program;
+        }
+        if exposed {
+            if self.program_tokens.authenticates(token).await {
+                return TokenAcceptance::Program;
+            }
+            if let Some(setup) = &self.setup
+                && setup.accepts_setup_code_at_hello(token)
+            {
+                return TokenAcceptance::SetupOnly;
+            }
+        }
+        TokenAcceptance::Rejected
+    }
+
+    fn requires_setup(&self) -> bool {
+        self.setup.as_ref().is_some_and(DaemonSetup::requires_setup)
+    }
+
+    async fn complete_setup(
+        &self,
+        code: &str,
+        surface: Surface,
+    ) -> Result<DaemonSetupResult, CallError> {
+        let Some(setup) = &self.setup else {
+            return Err(setup_required_error(
+                SetupRefusal::AlreadyCompleted,
+                "this Daemon does not require one-time setup",
+            ));
+        };
+        setup.complete(code, surface).await
     }
 
     /// Whether no Client that holds off a handover is connected and no Run
@@ -467,6 +541,158 @@ impl Shared {
                 .await,
         )
     }
+
+    fn connection_side(
+        self: &Arc<Self>,
+        connection: ConnectionId,
+        closing: Closing,
+    ) -> Arc<dyn DaemonSide> {
+        Arc::new(ConnectionSide {
+            shared: Arc::clone(self),
+            connection,
+            closing,
+            token: Arc::clone(&self.token),
+            live_view: self.live_view.clone(),
+        })
+    }
+
+    fn open_client(&self, surface: Surface, holding: Holding) -> Box<dyn Send + Sync> {
+        let counted = Presence::of_one(holding);
+        self.presence.send_modify(|presence| presence.add(counted));
+        self.metrics.clients(surface, 1);
+        Box::new(Opened {
+            presence: self.presence.clone(),
+            metrics: self.metrics.clone(),
+            surface,
+            counted,
+        })
+    }
+
+    async fn request_handover(&self, connection: ConnectionId) -> bool {
+        let (answer, answered) = oneshot::channel();
+        let asked = Ask::HandOver(connection, answer);
+        if self.asks.send(asked).await.is_ok()
+            && let Ok(began) = answered.await
+        {
+            return began;
+        }
+        // The loop decides nothing more: a handover it decided goes
+        // on, and the Client waits for it too.
+        *self.state.borrow() == EngineState::HandingOver
+    }
+
+    async fn status(&self) -> DaemonState {
+        let presence = *self.presence.borrow();
+        // Turned off since the Daemon started, its listener opens no
+        // channel, as each channel reads the setting again.
+        let live_view = match self.live_view_at {
+            Some(at) if crate::live_view::enabled(self.engine.settings()).await => Some(at),
+            _ => None,
+        };
+        DaemonState {
+            product: self.identity.product,
+            product_version: self.identity.product_version.clone(),
+            pid: self.pid,
+            endpoint: self.endpoint.clone(),
+            clients: presence.clients,
+            live_runs: count(self.runs.live_count().await),
+            kept_alive: self.kept_alive(),
+            idle_timeout: u64::try_from(self.idle_timeout.as_millis()).unwrap_or(u64::MAX),
+            accounts: self.accounts.is_some(),
+            heap: crate::heap::live(),
+            live_view,
+            http_listener: self.http_listener_at,
+        }
+    }
+
+    async fn check_health(&self) -> DaemonHealth {
+        self.health.check().await
+    }
+
+    async fn request_stop(&self, connection: ConnectionId, closing: CallError) -> DaemonStopping {
+        let live_runs = count(self.runs.live_count().await);
+        // Once the loop decides nothing more, the Daemon ends anyway.
+        let _ = self.asks.send(Ask::Stop(connection, closing)).await;
+        DaemonStopping { live_runs }
+    }
+
+    /// Records in the Audit log, when the Daemon is exposed behind TLS
+    /// terminated upstream, that choice (ADR 0049).
+    async fn record_termination(&self, serving: &Serving) {
+        if let Some(exposure) = &self.websocket {
+            let address = self.endpoint.to_string();
+            exposure
+                .record_upstream(serving.engine.audit(), address, serving.engine.now())
+                .await;
+        }
+    }
+
+    /// Serves the ops endpoint on `ops` when its starter opened one (ADR 0050),
+    /// a task of `owner`'s.
+    fn serve_ops(&self, ops: Option<ops::OpsOptions>, serving: &Serving, owner: &TaskOwner) {
+        if let Some(ops) = ops {
+            let (health, engine) = (self.health.clone(), serving.engine.clone());
+            owner.spawn(ops::serve(ops, health, owner.part("ops endpoint"), engine));
+        }
+    }
+
+    fn hold_outliving_run(&self) -> Held {
+        self.runs_held.hold()
+    }
+
+    fn access_for(&self, door: Door, side: Arc<dyn DaemonSide>) -> rpc::Access {
+        match (door, &self.websocket) {
+            (Door::LiveView(authorities), _) => rpc::Access::LiveView(side, authorities),
+            (Door::Listener, Some(exposure)) => rpc::Access::Exposed(side, Arc::clone(exposure)),
+            (Door::Listener, None) => rpc::Access::Daemon(side),
+        }
+    }
+
+    fn lockout(&self) -> Lockout {
+        Lockout::of(&self.runs)
+    }
+
+    async fn stop_tasks(&self) {
+        self.live_view.stop().await;
+        self.blocking.stop().await;
+    }
+
+    fn cancel_blocking(&self) -> usize {
+        self.blocking.cancel();
+        self.blocking.running()
+    }
+
+    /// Resolves once no Client that holds off the idle stop has been connected
+    /// (none but Kennels that only observe), and nothing has kept the Daemon
+    /// alive, neither a hold nor a live Run that outlived the CLI command that
+    /// started it, for `daemon.idle_timeout` on `clock`; never when it is kept
+    /// alive by `--keep-alive` or a service.
+    async fn wait_until_idle(&self, clock: Clock) {
+        if self.keep_alive {
+            return std::future::pending().await;
+        }
+        let mut presence = self.presence.subscribe();
+        let mut holds = self.holds.subscribe();
+        let mut runs_held = self.runs_held.subscribe();
+        loop {
+            let holding = presence.borrow_and_update().holding;
+            let held = *holds.borrow_and_update() + *runs_held.borrow_and_update();
+            if holding == 0 && held == 0 {
+                tokio::select! {
+                    () = clock.sleep(self.idle_timeout) => return,
+                    _ = presence.changed() => {}
+                    _ = holds.changed() => {}
+                    _ = runs_held.changed() => {}
+                }
+            } else {
+                tokio::select! {
+                    _ = presence.changed() => {}
+                    _ = holds.changed() => {}
+                    _ = runs_held.changed() => {}
+                }
+            }
+        }
+    }
 }
 
 /// What a Daemon locked out of the Run index watches to hand over once it
@@ -525,6 +751,8 @@ struct ConnectionSide {
     shared: Arc<Shared>,
     connection: ConnectionId,
     closing: Closing,
+    token: Arc<str>,
+    live_view: LiveView,
 }
 
 /// A Client counted while it is open.
@@ -545,7 +773,24 @@ impl Drop for Opened {
 
 impl DaemonSide for ConnectionSide {
     fn token(&self) -> &str {
-        &self.shared.token
+        &self.token
+    }
+
+    fn authenticates(&self, token: &str, exposed: bool) -> Answering<'_, TokenAcceptance> {
+        let token = token.to_owned();
+        Box::pin(async move { self.shared.authenticates(&token, exposed).await })
+    }
+
+    fn requires_setup(&self) -> bool {
+        self.shared.requires_setup()
+    }
+
+    fn complete_setup(
+        &self,
+        code: String,
+        surface: Surface,
+    ) -> Answering<'_, Result<DaemonSetupResult, CallError>> {
+        Box::pin(async move { self.shared.complete_setup(&code, surface).await })
     }
 
     fn closing(&self) -> &Closing {
@@ -553,105 +798,32 @@ impl DaemonSide for ConnectionSide {
     }
 
     fn opened(&self, surface: Surface, holding: Holding) -> Box<dyn Send + Sync> {
-        let counted = Presence::of_one(holding);
-        self.shared
-            .presence
-            .send_modify(|presence| presence.add(counted));
-        self.shared.metrics.clients(surface, 1);
-        Box::new(Opened {
-            presence: self.shared.presence.clone(),
-            metrics: self.shared.metrics.clone(),
-            surface,
-            counted,
-        })
+        self.shared.open_client(surface, holding)
     }
 
     fn refusing(&self) -> Answering<'_, bool> {
-        Box::pin(async {
-            let (answer, answered) = oneshot::channel();
-            let asked = Ask::HandOver(self.connection, answer);
-            if self.shared.asks.send(asked).await.is_ok()
-                && let Ok(began) = answered.await
-            {
-                return began;
-            }
-            // The loop decides nothing more: a handover it decided goes
-            // on, and the Client waits for it too.
-            *self.shared.state.borrow() == EngineState::HandingOver
-        })
+        Box::pin(self.shared.request_handover(self.connection))
     }
 
     fn status(&self) -> Answering<'_, DaemonState> {
-        Box::pin(async {
-            let shared = &self.shared;
-            let presence = *shared.presence.borrow();
-            // Turned off since the Daemon started, its listener opens no
-            // channel, as each channel reads the setting again.
-            let live_view = match shared.live_view_at {
-                Some(at) if crate::live_view::enabled(shared.engine.settings()).await => Some(at),
-                _ => None,
-            };
-            DaemonState {
-                product: shared.identity.product,
-                product_version: shared.identity.product_version.clone(),
-                pid: shared.pid,
-                endpoint: shared.endpoint.clone(),
-                clients: presence.clients,
-                live_runs: count(shared.runs.live_count().await),
-                kept_alive: shared.kept_alive(),
-                idle_timeout: u64::try_from(shared.idle_timeout.as_millis()).unwrap_or(u64::MAX),
-                accounts: shared.accounts.is_some(),
-                heap: crate::heap::live(),
-                live_view,
-                http_listener: shared.http_listener_at,
-            }
-        })
+        Box::pin(self.shared.status())
     }
 
     fn health(&self) -> Answering<'_, DaemonHealth> {
-        Box::pin(self.shared.health.check())
+        Box::pin(self.shared.check_health())
     }
 
     fn stop(&self, closing: CallError) -> Answering<'_, DaemonStopping> {
-        Box::pin(async {
-            let live_runs = count(self.shared.runs.live_count().await);
-            // Once the loop decides nothing more, the Daemon ends anyway.
-            let _ = self
-                .shared
-                .asks
-                .send(Ask::Stop(self.connection, closing))
-                .await;
-            DaemonStopping { live_runs }
-        })
+        Box::pin(self.shared.request_stop(self.connection, closing))
     }
 
     fn live_view(&self) -> LiveView {
-        self.shared.live_view.clone()
+        self.live_view.clone()
     }
 }
 
 fn count(live: usize) -> u32 {
     u32::try_from(live).unwrap_or(u32::MAX)
-}
-
-/// Records in the Audit log, when the Daemon is exposed behind TLS
-/// terminated upstream, that choice (ADR 0049).
-async fn record_termination(serving: &Serving, shared: &Shared) {
-    if let Some(exposure) = &shared.websocket {
-        let address = shared.endpoint.to_string();
-        exposure
-            .record_upstream(serving.engine.audit(), address, serving.engine.now())
-            .await;
-    }
-}
-
-/// Serves the ops endpoint on `ops` when its starter opened one (ADR 0050),
-/// a task of `owner`'s.
-fn serve_ops(ops: Option<ops::OpsOptions>, serving: &Serving, shared: &Shared, owner: &TaskOwner) {
-    if let Some(ops) = ops {
-        let (health, engine) = (shared.health.clone(), serving.engine.clone());
-        owner.spawn(ops::serve(ops, health, owner.part("ops endpoint"), engine));
-    }
 }
 
 /// Serves the HTTP JSON-RPC listener when its starter enabled one (ADR 0027),
@@ -668,21 +840,13 @@ fn serve_http_listener(
     let Some(options) = options else {
         return;
     };
-    let daemon: Arc<dyn DaemonSide> = Arc::new(ConnectionSide {
-        shared: Arc::clone(shared),
-        connection: u64::MAX,
-        closing: Closing::default(),
-    });
+    let daemon = shared.connection_side(u64::MAX, Closing::default());
     let shared_for_connection = Arc::clone(shared);
     let open_connection: Arc<dyn Fn(ConnectionId, Closing) -> Arc<dyn DaemonSide> + Send + Sync> =
         Arc::new(move |connection, closing| {
-            Arc::new(ConnectionSide {
-                shared: Arc::clone(&shared_for_connection),
-                connection,
-                closing,
-            })
+            shared_for_connection.connection_side(connection, closing)
         });
-    let runs_held = shared.runs_held.clone();
+    let shared_for_hold = Arc::clone(shared);
     let context = http_listener::DaemonContext {
         dispatch: Arc::clone(&serving.dispatch),
         runs: serving.runs.clone(),
@@ -693,7 +857,7 @@ fn serve_http_listener(
         opened,
         ended,
         next_connection_id: Arc::clone(next_connection_id),
-        hold_outliving: Arc::new(move || Box::new(runs_held.hold())),
+        hold_outliving: Arc::new(move || Box::new(shared_for_hold.hold_outliving_run())),
     };
     owner.spawn(http_listener::serve(
         options,
@@ -712,7 +876,7 @@ async fn start_auxiliaries(
 ) -> mpsc::Receiver<(ConnectionId, Closing)> {
     let (ops, http_listener) = auxiliaries;
     serving.metrics.draining(false);
-    record_termination(serving, shared).await;
+    shared.record_termination(serving).await;
     if let Some(http) = &http_listener {
         let scheme = match &http.exposure.termination {
             crate::endpoint::Termination::Tls(_) | crate::endpoint::Termination::Upstream(_) => {
@@ -732,7 +896,12 @@ async fn start_auxiliaries(
             )
             .await;
     }
-    serve_ops(ops, serving, shared, owner);
+    shared.serve_ops(ops, serving, owner);
+    owner.spawn(crate::notification::run_cookie_expiry_monitor(
+        serving.engine.clone(),
+        serving.dispatch.identity.product,
+        owner.token().clone(),
+    ));
     let (http_opened, http_opened_rx) = mpsc::channel::<(ConnectionId, Closing)>(64);
     serve_http_listener(
         http_listener,
@@ -800,12 +969,12 @@ pub(crate) async fn serve(
         start_auxiliaries(auxiliaries, &serving, &shared, &next, ended.clone(), owner).await;
     let connections_owner = owner.part("Daemon's listener");
     let mut open: BTreeMap<ConnectionId, Closing> = BTreeMap::new();
-    let idle = idle(&shared, clock);
+    let idle = shared.wait_until_idle(clock);
     tokio::pin!(idle);
     let mut accepts = Accepts::new(listener, clock);
     let (mut idled, mut drain_asked, mut panic_told) = (false, false, false);
     let mut panicked = std::pin::pin!(owner.panicked());
-    let mut lockout = Lockout::of(&shared.runs);
+    let mut lockout = shared.lockout();
     let end = loop {
         tokio::select! {
             biased;
@@ -816,9 +985,7 @@ pub(crate) async fn serve(
             Some(connection) = endings_of_connections.recv() => {
                 let _ = transition(&state, EngineEvent::ClientLost);
                 open.remove(&connection);
-                if shared.presence.borrow().holding == 0
-                    && let Some(begun) = shared.hand_over_if_not_the_pick(&state).await
-                {
+                if let Some(begun) = shared.hand_over_if_not_the_pick(&state).await {
                     break Ending::HandOver(begun, None);
                 }
             }
@@ -1212,50 +1379,38 @@ fn serve_connection(
 ) -> Closing {
     let token = connections.token().child_token();
     let closing = Closing::default();
-    let side: Arc<dyn DaemonSide> = Arc::new(ConnectionSide {
-        shared: Arc::clone(shared),
-        connection: id,
-        closing: closing.clone(),
-    });
+    let side = shared.connection_side(id, closing.clone());
+    let access = shared.access_for(door, side);
+    let shared = Arc::clone(shared);
     let (dispatch, runs, events, engine) = (
         Arc::clone(&serving.dispatch),
         serving.runs.on_connection(id),
         serving.events.clone(),
         serving.engine.clone(),
     );
-    let websocket = shared.websocket.clone();
-    let runs_held = shared.runs_held.clone();
     let its_owner = connections.child_for(OwnerKind::Connection);
     let cancelled = token.clone();
     connections.spawn(async move {
-        let served = async {
-            let access = match (door, websocket) {
-                (Door::LiveView(authorities), _) => rpc::Access::LiveView(side, authorities),
-                (Door::Listener, Some(exposure)) => rpc::Access::Exposed(side, exposure),
-                (Door::Listener, None) => rpc::Access::Daemon(side),
-            };
-            rpc::serve(
-                dispatch,
-                connection,
-                &its_owner,
-                runs.clone(),
-                events,
-                access,
-                engine,
-            )
-            .await;
-        };
+        let served = rpc::serve(
+            dispatch,
+            connection,
+            &its_owner,
+            runs.clone(),
+            events,
+            access,
+            engine,
+        );
         tokio::select! {
             biased;
             () = cancelled.cancelled() => {}
-            () = served => {}
+            _ = served => {}
         }
         its_owner.stop().await;
         let outliving = runs.stop_connection(id).await;
         // A Run that outlives the CLI command that started it holds the
         // Daemon from its idle stop until it ends, so it runs to its end
         // with no Client connected (ADR 0024's #1183 note).
-        let held = (!outliving.is_empty()).then(|| runs_held.hold());
+        let held = (!outliving.is_empty()).then(|| shared.hold_outliving_run());
         // Once the Daemon's loop stops receiving, during a drain or at the
         // Daemon's end, its channel may stay full: the Daemon's end cancels
         // this Connection's token, which ends the wait for room.
@@ -1349,8 +1504,7 @@ async fn drain_runs<Drains: Future<Output = Draining>>(
 /// Closes every Connection, then answers `end`.
 async fn finish(end: DaemonEnd, connections: &TaskOwner, shared: &Shared) -> DaemonEnd {
     connections.stop().await;
-    shared.live_view.stop().await;
-    shared.blocking.stop().await;
+    shared.stop_tasks().await;
     tracing::info!(end = ?end, "the Daemon stops");
     end
 }
@@ -1369,54 +1523,21 @@ async fn finish_by(
 ) -> DaemonEnd {
     let closed = async {
         connections.stop().await;
-        shared.live_view.stop().await;
-        shared.blocking.stop().await;
+        shared.stop_tasks().await;
     };
     tokio::select! {
         () = closed => {}
         () = clock.sleep_until(until) => {
-            shared.blocking.cancel();
+            let blocking = shared.cancel_blocking();
             tracing::warn!(
                 connections = connections.running(),
-                blocking = shared.blocking.running(),
+                blocking,
                 "the drain grace passed before the Daemon's Connections and blocking work stopped: it stops without them"
             );
         }
     }
     tracing::info!(end = ?end, "the Daemon stops");
     end
-}
-
-/// Resolves once no Client that holds off the idle stop has been connected
-/// (none but Kennels that only observe), and nothing has kept the Daemon
-/// alive, neither a hold nor a live Run that outlived the CLI command that
-/// started it, for `daemon.idle_timeout` on `clock`; never when it is kept
-/// alive by `--keep-alive` or a service.
-async fn idle(shared: &Shared, clock: Clock) {
-    if shared.keep_alive {
-        return std::future::pending().await;
-    }
-    let mut presence = shared.presence.subscribe();
-    let mut holds = shared.holds.0.subscribe();
-    let mut runs_held = shared.runs_held.0.subscribe();
-    loop {
-        let holding = presence.borrow_and_update().holding;
-        let held = *holds.borrow_and_update() + *runs_held.borrow_and_update();
-        if holding == 0 && held == 0 {
-            tokio::select! {
-                () = clock.sleep(shared.idle_timeout) => return,
-                _ = presence.changed() => {}
-                _ = holds.changed() => {}
-                _ = runs_held.changed() => {}
-            }
-        } else {
-            tokio::select! {
-                _ = presence.changed() => {}
-                _ = holds.changed() => {}
-                _ = runs_held.changed() => {}
-            }
-        }
-    }
 }
 
 /// How a Client the Daemon refused runs its own Product's executable.
@@ -1480,7 +1601,7 @@ pub fn refusal_fix(client: &RefusedClient<'_>) -> String {
 }
 
 /// The `daemon.*` handlers.
-pub(crate) fn handlers() -> [Handler; 3] {
+pub(crate) fn handlers() -> [Handler; 4] {
     [
         Handler::new(
             &STATUS,
@@ -1496,6 +1617,15 @@ pub(crate) fn handlers() -> [Handler; 3] {
             &HEALTH,
             |_: DaemonParams, context: CallContext| async move {
                 Ok::<_, CallError>(daemon_of(&context, HEALTH.name)?.health().await)
+            },
+        ),
+        Handler::new(
+            &SETUP,
+            |params: DaemonSetupParams, context: CallContext| async move {
+                let daemon = daemon_of(&context, SETUP.name)?;
+                daemon
+                    .complete_setup(params.code.expose().to_owned(), context.surface())
+                    .await
             },
         ),
     ]

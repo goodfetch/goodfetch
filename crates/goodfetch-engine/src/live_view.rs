@@ -286,7 +286,8 @@ pub enum WatchFailure {
     /// The browser answered nothing in time.
     CaptureTimedOut,
     /// The capture's events fell behind it, a passing state: the same
-    /// page's capture starts again, on the same tier.
+    /// page's capture starts again on the same tier up to a bound without
+    /// a published frame, then falls back to the next tier.
     FellBehind,
     /// The browser is gone.
     BrowserGone,

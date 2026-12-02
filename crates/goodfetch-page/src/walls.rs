@@ -371,8 +371,9 @@ async fn attempt_refetch<F, Fut>(
                 return;
             }
             let work = ctx.run.identity.metrics().counted_work();
-            if let Some(block) =
-                classify_reloaded_block(ctx.driver, work, ctx.blocks, &reloaded).await
+            if crate::blocks::enabled(&ctx.run.identity)
+                && let Some(block) =
+                    classify_reloaded_block(ctx.driver, work, ctx.blocks, &reloaded).await
             {
                 ctx.owner.interception().discard_cached_navigation();
                 record_refetch_stop(
@@ -455,25 +456,31 @@ async fn classify_reloaded_block(
         proxy::party(proxy.response(&response.url, proxy_status))
     });
     let markers = match party {
-        proxy::Party::Proxy => Vec::new(),
+        proxy::Party::Proxy => &[][..],
         proxy::Party::Site => blocks.markers(response.status),
     };
     let holding: Vec<String> = if markers.is_empty() {
         Vec::new()
     } else {
+        #[derive(serde::Serialize)]
+        struct MarkersArgument<'a> {
+            markers: &'a [&'a str],
+        }
         work.count(goodfetch_counted_work::Row::NavigationDetectionReads);
         Reads::of(CdpPage::of(driver))
-            .in_page(
+            .in_page_if_readable::<_, Vec<String>>(
                 BLOCK_MARKERS_READ,
-                json!({ "markers": markers }),
+                &MarkersArgument { markers },
                 "wall.refetch_block_check",
             )
             .await
             .ok()
             .flatten()
-            .and_then(|found| serde_json::from_value(found).ok())
             .unwrap_or_default()
     };
+    if holding.is_empty() {
+        return blocks.classify(response, party, "");
+    }
     blocks.classify(response, party, &holding.join("\n"))
 }
 

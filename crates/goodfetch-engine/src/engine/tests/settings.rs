@@ -352,6 +352,36 @@ fn browser_cache_max_unused_age_in_a_runs_settings_is_not_applicable() {
     );
 }
 
+/// Covers: error:setting_not_applicable, setting:browser_cache.verify
+#[test]
+fn browser_cache_verify_in_a_runs_settings_is_not_applicable() {
+    let env = TestEnv::new();
+
+    let (started, _) = start_and_finish(
+        &env,
+        Product::Collie,
+        json!({ "run_id": "set", "settings": { "browser_cache": { "verify": "every_launch" } } }),
+    );
+
+    let folder = env.home().join("1");
+    assert_eq!(
+        (
+            &started["error"]["data"]["code"],
+            &started["error"]["data"]["layer"],
+            &started["error"]["data"]["fix"],
+        ),
+        (
+            &json!("setting_not_applicable"),
+            &json!("run"),
+            &json!(format!(
+                "set `browser_cache.verify` in user configuration, `{}`, or an Operator policy, `{}`",
+                folder.join("configuration.toml").display(),
+                folder.join("operator-policy.toml").display()
+            )),
+        )
+    );
+}
+
 /// A program's code that declares a Notification channel is refused with
 /// the files that may hold it (ADR 0028).
 ///

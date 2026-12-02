@@ -164,13 +164,21 @@ use crate::ledger::{
 };
 use crate::local_addresses::{self, Rotation};
 use crate::mask::{Masks, Redaction, Scope};
+pub use crate::metrics::StorageHolds;
 use crate::metrics::{FolderStorage, Metrics};
+
+/// A folder a Product crate contributes to the storage metrics under its own
+/// `holds` label (ADR 0122), resolved from the engine's settings (such as
+/// Foxhound's `warc.folder` under `holds: warc`).
+pub type SampledFolderResolver =
+    Arc<dyn Fn(&crate::settings::Resolved) -> Option<PathBuf> + Send + Sync>;
 use crate::plugin_kinds::SdkHandlers;
 use crate::plugin_kinds::run_plugins::RunPlugins;
 use crate::politeness::{
     OnStorageFailures, OnStoreDegraded, PolitenessOptions, PolitenessTables, RunPoliteness,
     RunPolitenessParts, SharedPoliteness, SharedPolitenessParts, StoreDegradedStatus,
 };
+use crate::response_cache::ResponseCache;
 use crate::robots_txt::OwnCopies;
 use crate::run_files::{self, KeepError, KeptExport, RunFiles};
 use crate::run_identity::{self, RunIdentity, StopAsker};
@@ -321,9 +329,41 @@ pub(crate) struct RunsSetup {
     /// Observers notified once a Run's end is recorded, while its run state is
     /// still open (ADR 0027).
     pub(crate) run_end_observers: Vec<RunEndObserver>,
+    /// Extra folders contributed by Product crates for storage metrics
+    /// reporting under their own `holds` labels (ADR 0122).
+    pub(crate) sampled_folders: Vec<(StorageHolds, SampledFolderResolver)>,
 }
 
-/// How a live action reaches the engine that owns a Run (ADR 0031).
+/// How long a forwarded call waits for the owner's answer once `hello`
+/// succeeds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ForwardDeadline {
+    /// Bound the wait by this engine's `timeout.close`.
+    Default,
+    /// Wait without a client-side answer deadline (until the owner answers,
+    /// closes the Connection, or this engine stops): used for `run.stop`,
+    /// where the owner enforces the Run's `timeout.close`, Effect settlement
+    /// (#3537), or explicit `StopTimeout`.
+    None,
+}
+
+/// What forwarding a call to a Run's owner came to.
+#[derive(Debug, PartialEq)]
+pub(crate) enum ForwardedCall {
+    /// The owner answered the call: its result, or the failure it answered.
+    Answered(Result<Value, ErrorObject>),
+    /// The owner could not be reached or did not accept `hello` before the
+    /// call was sent.
+    Unreachable,
+    /// The owner accepted `hello` and received the call, then did not answer
+    /// it (its answer deadline passed or the Connection closed).
+    Unanswered,
+    /// This engine stopped while waiting for the owner's answer.
+    Cancelled,
+}
+
+/// How a live action or read reaches the engine that owns a Run (ADRs 0031
+/// and 0102).
 pub(crate) trait Forwarder: Send + Sync {
     /// Asks the engine at `owner` to abort `run_id` as its owner, for `by`,
     /// its blocking work under `tasks`, and answers the Run report it
@@ -337,24 +377,22 @@ pub(crate) trait Forwarder: Send + Sync {
         tasks: &'a TaskOwner,
     ) -> Pin<Box<dyn Future<Output = Option<RunReport>> + Send + 'a>>;
 
-    /// Asks the engine at `owner`, as a Client that needs `needs`, for the
-    /// read `method` with `params` of a Run it works (ADR 0102), its
-    /// blocking work under `tasks`, and answers what it answered: its
-    /// result, or the failure it answered; `None` when it did not answer.
-    fn read<'a>(
+    /// Forwards `method` with `params` to the engine at `owner`, as a Client
+    /// that needs `needs`, with answer deadline `deadline` and its blocking
+    /// work under `tasks`, and answers what the forwarded call came to.
+    fn forward<'a>(
         &'a self,
         owner: &'a RunOwner,
         needs: Product,
         method: &'static str,
         params: Value,
+        deadline: ForwardDeadline,
         tasks: &'a TaskOwner,
-    ) -> ReadAnswer<'a>;
+    ) -> ForwardAnswer<'a>;
 }
 
-/// What a read forwarded to a Run's owner answers: its result, or the
-/// failure it answered; `None` when it did not answer.
-pub(crate) type ReadAnswer<'a> =
-    Pin<Box<dyn Future<Output = Option<Result<Value, ErrorObject>>> + Send + 'a>>;
+/// What a call forwarded to a Run's owner answers.
+pub(crate) type ForwardAnswer<'a> = Pin<Box<dyn Future<Output = ForwardedCall> + Send + 'a>>;
 
 /// Writes a new Run's first rows, beside the engine's own, in the
 /// transaction that records the Run.
@@ -476,6 +514,9 @@ pub struct Resume {
     /// so its kind's [`Driving::reopen_check`] is not run: a start's
     /// resume, or `run.retry_failed` after one.
     pub redeclared: bool,
+    /// Whether the resumed Run outlives the Connection that resumed it
+    /// (ADR 0102): its start checked that nothing in the program serves it.
+    pub detached: bool,
     /// Third-party Plugins whose changed digest this resume accepts (ADR 0033).
     pub accept_plugin_change: Vec<String>,
     /// Who asked to accept any third-party Plugin digest change on resume,
@@ -1250,8 +1291,8 @@ struct ReportSnapshot {
     clock: Clock,
 }
 
-/// Where a read of a Run this engine does not run looks for the engine
-/// that does (ADR 0102).
+/// Where a forwarded call on a Run this engine does not run looks for the
+/// engine that does (ADRs 0031 and 0102).
 struct Located {
     folder: PathBuf,
     index: RunIndex,
@@ -1265,6 +1306,75 @@ struct Located {
 enum Waiting {
     Report(watch::Receiver<Option<Ended>>),
     TakeOver(oneshot::Receiver<Result<RunReport, RunError>>),
+}
+
+/// A handle waiting for the ending report of a Run owned or ended by this
+/// engine.
+pub(crate) struct LocalReport(watch::Receiver<Option<Ended>>);
+
+impl LocalReport {
+    /// Waits for the local Run's ending report.
+    pub(crate) async fn wait(self) -> Result<RunReport, RunError> {
+        wait_for(self.0).await
+    }
+}
+
+/// What a queued [`Runs::stop_at_safe_point`] waits on once the registry has
+/// handled the command.
+pub(crate) enum SafeStop {
+    /// The Run is live or ended in this engine: default `run.stop` waits under
+    /// this Run's resolved `timeout.close` and stop-phase watch (#3537).
+    Local {
+        /// The local ending report watcher.
+        report: LocalReport,
+        /// Resolved settings of the local Run, if still running, for
+        /// `timeout.close`.
+        settings: Option<Resolved>,
+        /// Stop-phase watch of the local Run, if still running.
+        phase: Option<watch::Receiver<StopPhase>>,
+    },
+    /// The Run is not live or ended in this engine (forwarded to its live
+    /// owner or taken over locally): the owner enforces the Run's own
+    /// `timeout.close` and `#3537` Effect settlement.
+    Remote(oneshot::Receiver<Result<RunReport, RunError>>),
+}
+
+/// A safe-point stop queued synchronously by [`Runs::stop_at_safe_point`]
+/// (#1743).
+pub struct Stopping {
+    answered: oneshot::Receiver<Result<SafeStop, RunError>>,
+}
+
+impl Stopping {
+    /// Waits for the Run report without applying a default `timeout.close`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Runs::stop_at_safe_point`].
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future ends only the wait; the stop was already queued.
+    pub async fn wait(self) -> Result<RunReport, RunError> {
+        match self.resolve().await? {
+            SafeStop::Local { report, .. } => report.wait().await,
+            SafeStop::Remote(taken) => taken.await.map_err(|_| RunError::Stopped)?,
+        }
+    }
+
+    /// Resolves whether the queued stop is handled locally or remotely.
+    ///
+    /// # Errors
+    ///
+    /// `Stopped` when the registry has stopped, or any immediate registry
+    /// error.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future ends only the wait; the stop was already queued.
+    pub(crate) async fn resolve(self) -> Result<SafeStop, RunError> {
+        self.answered.await.map_err(|_| RunError::Stopped)?
+    }
 }
 
 /// How a Run's driver ends it.
@@ -1405,6 +1515,7 @@ enum Command {
     StopConnection(ConnectionId, oneshot::Sender<ConnectionEnded>),
     Outlive(ConnectionId),
     SetSdkHandlers(Option<ConnectionId>, SdkHandlers),
+    SdkHandlers(Option<ConnectionId>, oneshot::Sender<Option<SdkHandlers>>),
     LiveCount(oneshot::Sender<usize>),
     LivePlugins(oneshot::Sender<Vec<(RunId, Arc<RunPlugins>)>>),
     Health(oneshot::Sender<RegistryHealth>),
@@ -1439,8 +1550,9 @@ enum Command {
     SafeStop(
         RunId,
         StoppedBy,
+        StopTimeout,
         Option<RawMark>,
-        oneshot::Sender<Result<Waiting, RunError>>,
+        oneshot::Sender<Result<SafeStop, RunError>>,
     ),
     Reader(RunId, oneshot::Sender<Result<RunReader, RunError>>),
     Progress(RunId, oneshot::Sender<Result<Followed, RunError>>),
@@ -1467,7 +1579,7 @@ enum Command {
 
 /// Per-Run storage action on [`Command::RunStorage`] (ADR 0122).
 enum RunStorageAction {
-    WatchEssential(PathBuf, oneshot::Sender<bool>),
+    WatchEssential(PathBuf, StorageHolds, oneshot::Sender<bool>),
     Failed(PathBuf, oneshot::Sender<()>),
 }
 
@@ -1501,7 +1613,7 @@ impl Command {
             | Self::Discard(run_id, _)
             | Self::Edit(run_id, _)
             | Self::RunStorage(run_id, _) => Reach::Run(run_id.clone()),
-            Self::Outlive(_) | Self::SetSdkHandlers(..) => Reach::InOrder,
+            Self::Outlive(_) | Self::SetSdkHandlers(..) | Self::SdkHandlers(..) => Reach::InOrder,
             Self::Drain(..) | Self::StopAll(..) | Self::StopConnection(..) => Reach::Every,
             Self::Ended(..)
             | Self::Checkpointed(..)
@@ -1912,6 +2024,73 @@ fn redaction(settings: Option<&RunSettings>) -> Redaction {
     }
 }
 
+/// What a check of the Run's writer lock and index found for a Run this
+/// engine does not run.
+enum RemoteWriter {
+    /// Another engine holds the writer lock, and the Run index names it as
+    /// `owner` (not this engine).
+    Owned(RunOwner),
+    /// Another engine holds the writer lock, but the Run index names no other
+    /// owner.
+    HeldUnowned,
+    /// No engine holds the writer lock.
+    Free,
+}
+
+/// What [`Runs::forward_to_owner`] does when another engine holds the Run's
+/// writer lock and its owner did not answer.
+#[derive(Clone, Copy)]
+enum OnLiveUnanswered {
+    /// Return `Ok(None)` so a read continues from committed state, or a
+    /// lock-taking fallback (such as `run.checkpoint`) checks the lock locally.
+    Fallback,
+    /// Return `Err(RunError::Busy)` while the writer lock stays held instead
+    /// of falling through to a local path that would answer `run_not_found`
+    /// for a live Run (such as `run.pause`).
+    Busy,
+}
+
+/// Checks whether another engine holds the writer lock of `run_id` in
+/// `folder` and, when it does, reads the owner the Run index names (excluding
+/// `reached_at`, this engine's own endpoint).
+async fn remote_writer(
+    folder: PathBuf,
+    run_id: &RunId,
+    index: &RunIndex,
+    reached_at: Option<&RunOwner>,
+    tasks: &TaskOwner,
+) -> RemoteWriter {
+    let live = tasks
+        .blocking(move || test_writer(&folder).ok() == Some(Writer::Live))
+        .await;
+    if !live {
+        return RemoteWriter::Free;
+    }
+    let owner = index
+        .read(run_id.clone())
+        .await
+        .ok()
+        .flatten()
+        .and_then(|row| row.owner)
+        .filter(|owner| Some(owner) != reached_at);
+    match owner {
+        Some(owner) => RemoteWriter::Owned(owner),
+        None => RemoteWriter::HeldUnowned,
+    }
+}
+
+/// The explicit `timeout` argument on `run.stop`, forwarded to the Run's owner
+/// when another engine writes it (#1656).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopTimeout {
+    /// Absent: use the Run's `timeout.close`.
+    Default,
+    /// `null`: wait with no deadline.
+    None,
+    /// Explicit wait bound in milliseconds.
+    Millis(u64),
+}
+
 impl Runs {
     /// Starts the registry as the task of an owner of its own under
     /// `owner`, which `owner`'s stop waits for, each Run's tasks under a
@@ -1986,6 +2165,7 @@ impl Runs {
             sdk_handlers: BTreeMap::new(),
             found_ended: std::collections::BTreeSet::new(),
             sampled: Vec::new(),
+            configured_folders: Vec::new(),
             discarding: std::collections::BTreeSet::new(),
             unrecorded: BTreeMap::new(),
             unrecorded_redone: BTreeMap::new(),
@@ -2049,6 +2229,31 @@ impl Runs {
         (&self.secrets, run_secrets(&self.secrets, None))
     }
 
+    /// A scoped [`RunPlugins`] for an on-demand operation outside a live Run
+    /// (such as `sink.probe` or `sink.deliver` against a past Run), using
+    /// `owner` so stopping `owner` stops any Plugin process it started.
+    #[must_use]
+    pub fn outside_a_run_plugins(
+        &self,
+        owner: &Arc<TaskOwner>,
+        run_id: RunId,
+        sdk_handlers: Option<SdkHandlers>,
+    ) -> Arc<RunPlugins> {
+        Arc::new(
+            RunPlugins::new(
+                self.engine.home(),
+                self.engine.places().cloned(),
+                self.limits.product,
+                run_id,
+                (Arc::clone(owner), self.engine.clock()),
+            )
+            .with_audit(self.engine.audit().clone())
+            .with_shim(self.engine.plugin_shim().clone())
+            .with_sdk_handlers(sdk_handlers)
+            .with_sandbox_probe(self.engine.sandbox_probe().clone()),
+        )
+    }
+
     /// What a call outside any Run (such as `identity.import` or
     /// `identity.export`) resolves Secret references through.
     pub fn outside_a_run_secrets(&self) -> RunSecrets {
@@ -2062,14 +2267,11 @@ impl Runs {
     ///
     /// Dropping the future loses only the answer.
     pub async fn saved_identity_max_unused_age(&self) -> Option<Duration> {
-        use goodfetch_protocol::page::identity::{
-            DEFAULT_MAX_UNUSED_AGE_MS, SAVED_IDENTITY_MAX_UNUSED_AGE,
-        };
-        let snapshot = self.engine.settings().snapshot().await;
-        match snapshot.resolved() {
-            Ok(resolved) => resolved.get::<Option<Duration>>(&SAVED_IDENTITY_MAX_UNUSED_AGE),
-            Err(_) => Some(Duration::from_millis(DEFAULT_MAX_UNUSED_AGE_MS)),
-        }
+        self.engine
+            .settings()
+            .snapshot()
+            .await
+            .saved_identity_max_unused_age()
     }
 
     /// Resolves the key-encryption key for writing to the Saved identity store
@@ -2286,6 +2488,9 @@ impl Runs {
         }
         let (settings, kind) = (start.settings.clone(), start.kind);
         let started = self.start_chosen(start, extra_limit_scopes).await;
+        if matches!(started, Ok(Started::New(_))) && self.limits.daemon.is_none() {
+            crate::notification::warn_attached_cookie_expiries(&self.engine).await;
+        }
         if let (Ok(Started::New(run)), Some(rules)) = (&started, &self.clean_up) {
             rules
                 .versions
@@ -2653,30 +2858,35 @@ impl Runs {
     /// Stops the Run `run_id` at its next safe point with a Checkpoint,
     /// `stopped` and `incomplete` as an abort by `by`, resumable by its Run
     /// ID, and answers its Run report once it ended (ADR 0102); an ended
-    /// Run's report is answered as it is, and a Run no engine runs is
-    /// stopped as [`Runs::abort`] stops it.
+    /// Run's report is answered as it is. A live Run another engine writes is
+    /// forwarded as `run.stop` with `timeout` to the owner the Run index
+    /// names (#1656); a Run with no reachable live owner falls back to local
+    /// takeover without forwarding `run.abort`.
     ///
     /// # Errors
     ///
-    /// As [`Runs::abort`].
+    /// As [`Runs::abort`], plus `Forwarded` with any failure the live owner
+    /// answered (such as `deadline_exceeded`).
     ///
     /// # Cancel safety
     ///
-    /// The stop is asked when this is called, before its future is first
-    /// polled: dropping the future ends only the wait (#1743).
+    /// The stop is asked when this is called, before its handle is first
+    /// awaited: dropping the future ends only the wait (#1743).
     pub fn stop_at_safe_point(
         &self,
         run_id: RunId,
         by: StoppedBy,
-    ) -> impl Future<Output = Result<RunReport, RunError>> + Send + use<> {
+        timeout: StopTimeout,
+    ) -> Stopping {
         let (answer, answered) = oneshot::channel();
-        self.send_now(Command::SafeStop(run_id, by, trace::raw_mark(), answer));
-        async move {
-            match answered.await.map_err(|_| RunError::Stopped)?? {
-                Waiting::Report(report) => wait_for(report).await,
-                Waiting::TakeOver(taken) => taken.await.map_err(|_| RunError::Stopped)?,
-            }
-        }
+        self.send_now(Command::SafeStop(
+            run_id,
+            by,
+            timeout,
+            trace::raw_mark(),
+            answer,
+        ));
+        Stopping { answered }
     }
 
     /// Registers `folder` as an additional essential folder for `run_id`
@@ -2689,11 +2899,16 @@ impl Runs {
     ///
     /// Dropping the future stops waiting; once queued, the folder stays
     /// watched for the Run's lifetime.
-    pub async fn watch_essential_folder(&self, run_id: RunId, folder: PathBuf) -> bool {
+    pub async fn watch_essential_folder(
+        &self,
+        run_id: RunId,
+        folder: PathBuf,
+        holds: StorageHolds,
+    ) -> bool {
         let (done, rx) = oneshot::channel();
         self.send_now(Command::RunStorage(
             run_id,
-            RunStorageAction::WatchEssential(folder, done),
+            RunStorageAction::WatchEssential(folder, holds, done),
         ));
         rx.await.unwrap_or(false)
     }
@@ -3193,7 +3408,8 @@ impl Runs {
         let value = loop {
             let ready = {
                 let current = changes.borrow_and_update();
-                (current.last || after.is_none_or(|after| current.position() > after))
+                current
+                    .ready_after(after)
                     .then(|| current.unencoded(&run_id, clock.point_in_time()))
             };
             if let Some(value) = ready {
@@ -3306,26 +3522,67 @@ impl Runs {
             .ok_or(RunError::NotFound(run_id))
     }
 
-    /// Reads `method` with `params` of the Run `run_id` through the engine
-    /// that works it (ADR 0102), when that is another engine, the owner
-    /// the Run index names while a reader's test finds its writer lock
+    /// Forwards `method` with `params` of the Run `run_id` through the engine
+    /// that works it (ADRs 0031 and 0102), when that is another engine, the
+    /// owner the Run index names while a reader's test finds its writer lock
     /// held, reached as a Client that needs `needs`: its answer, or `None`
     /// when this engine runs the Run, no engine does, or the owner did not
-    /// answer, for the read to go on here, from the Run's committed state.
+    /// answer, so the caller can continue locally (from committed state for
+    /// reads, or lock-checked local handling for actions like `run.checkpoint`).
     ///
     /// # Errors
     ///
-    /// `Forwarded` with the failure the owner answered.
+    /// `Forwarded` with the failure the owner answered, `Stopped` when the
+    /// registry has stopped.
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future only stops waiting.
+    /// Dropping the future stops waiting; when `method` is a live action
+    /// (such as `run.checkpoint`), the owner may still carry it out.
     pub async fn through_owner(
         &self,
         run_id: &RunId,
         needs: Product,
         method: &'static str,
         params: Value,
+    ) -> Result<Option<Value>, RunError> {
+        self.forward_to_owner(run_id, needs, method, params, OnLiveUnanswered::Fallback)
+            .await
+    }
+
+    /// As [`Self::through_owner`], for a live action (such as `run.pause`)
+    /// whose local fallback cannot distinguish a live Run owned elsewhere from
+    /// a missing Run: returns `RunError::Busy` when another engine keeps the
+    /// Run's writer lock and the owner did not answer.
+    ///
+    /// # Errors
+    ///
+    /// `Forwarded` with the failure the owner answered, `Busy` when another
+    /// engine holds the writer lock and did not answer, `Stopped` when the
+    /// registry has stopped.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting; the owner may still carry out the
+    /// forwarded action.
+    pub async fn through_owner_or_busy(
+        &self,
+        run_id: &RunId,
+        needs: Product,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Option<Value>, RunError> {
+        self.forward_to_owner(run_id, needs, method, params, OnLiveUnanswered::Busy)
+            .await
+    }
+
+    async fn forward_to_owner(
+        &self,
+        run_id: &RunId,
+        needs: Product,
+        method: &'static str,
+        params: Value,
+        on_unanswered: OnLiveUnanswered,
     ) -> Result<Option<Value>, RunError> {
         let (answer, answered) = oneshot::channel();
         self.commands
@@ -3342,26 +3599,62 @@ impl Runs {
             forwarder,
             tasks,
         } = located;
-        let live = tasks
-            .blocking(move || test_writer(&folder).ok() == Some(Writer::Live))
-            .await;
-        let owner = if live {
-            index
-                .read(run_id.clone())
-                .await
-                .ok()
-                .flatten()
-                .and_then(|row| row.owner)
-        } else {
-            None
+        let owner = match remote_writer(folder.clone(), run_id, &index, reached_at.as_ref(), &tasks)
+            .await
+        {
+            RemoteWriter::Owned(owner) => owner,
+            RemoteWriter::HeldUnowned => {
+                return match on_unanswered {
+                    OnLiveUnanswered::Fallback => Ok(None),
+                    OnLiveUnanswered::Busy => Err(RunError::Busy {
+                        run_id: run_id.clone(),
+                        folder,
+                    }),
+                };
+            }
+            RemoteWriter::Free => return Ok(None),
         };
-        let Some(owner) = owner.filter(|owner| Some(owner) != reached_at.as_ref()) else {
-            return Ok(None);
-        };
-        match forwarder.read(&owner, needs, method, params, &tasks).await {
-            Some(Ok(answer)) => Ok(Some(answer)),
-            Some(Err(failure)) => Err(RunError::Forwarded(Box::new(failure))),
-            None => Ok(None),
+        match forwarder
+            .forward(
+                &owner,
+                needs,
+                method,
+                params,
+                ForwardDeadline::Default,
+                &tasks,
+            )
+            .await
+        {
+            ForwardedCall::Answered(Ok(answer)) => Ok(Some(answer)),
+            ForwardedCall::Answered(Err(failure)) => Err(RunError::Forwarded(Box::new(failure))),
+            ForwardedCall::Cancelled => Err(RunError::Stopped),
+            ForwardedCall::Unanswered => match on_unanswered {
+                OnLiveUnanswered::Fallback => Ok(None),
+                OnLiveUnanswered::Busy => Err(RunError::Busy {
+                    run_id: run_id.clone(),
+                    folder,
+                }),
+            },
+            ForwardedCall::Unreachable => match on_unanswered {
+                OnLiveUnanswered::Fallback => Ok(None),
+                OnLiveUnanswered::Busy => {
+                    // Re-check whether the writer lock is still held: if the
+                    // owner ended the Run meanwhile, fall back so the caller
+                    // can answer the ended Run's report.
+                    let check_folder = folder.clone();
+                    let still_live = tasks
+                        .blocking(move || test_writer(&check_folder).ok() == Some(Writer::Live))
+                        .await;
+                    if still_live {
+                        Err(RunError::Busy {
+                            run_id: run_id.clone(),
+                            folder,
+                        })
+                    } else {
+                        Ok(None)
+                    }
+                }
+            },
         }
     }
 
@@ -3581,6 +3874,25 @@ impl Runs {
             .commands
             .send(Command::SetSdkHandlers(self.connection, handlers))
             .await;
+    }
+
+    /// Returns the SDK handlers registered on this Connection, if any
+    /// (ADR 0104).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future loses only the answer and leaves no state changed.
+    pub async fn sdk_handlers(&self) -> Option<SdkHandlers> {
+        let (answer, answered) = oneshot::channel();
+        if self
+            .commands
+            .send(Command::SdkHandlers(self.connection, answer))
+            .await
+            .is_err()
+        {
+            return None;
+        }
+        answered.await.ok().flatten()
     }
 
     /// Live Runs currently using the Plugin `name` (ADR 0033, issue 928).
@@ -3967,7 +4279,7 @@ struct Live {
     /// Additional essential folder (such as a crawl's WARC folder) sampled by
     /// the governor while the Run lives; `critical` stops the Run resumably
     /// (ADR 0122).
-    essential_folder: Option<(PathBuf, Held)>,
+    essential_folder: Option<WatchedFolder>,
     /// Channel feeding raw ending entries that arrive after the Run's end is
     /// decided into `Closing::end` before the trace writer stops (issue 3183).
     closing_endings: Option<mpsc::Sender<ClosingEnding>>,
@@ -3980,6 +4292,14 @@ struct Live {
 enum ClosingEnding {
     Line(Arc<RawCallLine>),
     Meta(RawCallMeta),
+}
+
+/// A folder sampled by the governor and reported in the storage metrics under
+/// its `holds` label (ADR 0122).
+struct WatchedFolder {
+    folder: PathBuf,
+    holds: StorageHolds,
+    _held: Held,
 }
 
 /// What a discard, which runs beside the registry, needs of it.
@@ -3995,6 +4315,9 @@ struct Erasing {
     install: Option<Arc<InstallDatabase>>,
     /// The Run index, as this engine opened it.
     index: RunIndex,
+    /// The Response cache, whose entries for the discarded Run are cleared
+    /// before `Discarded` releases the Run ID (ADRs 0001 and 0046).
+    response_cache: ResponseCache,
 }
 
 /// Why the run file a crash left at `off` of the Run `run_id` was not
@@ -4060,8 +4383,10 @@ struct Erased {
 }
 
 impl Erasing {
-    /// Erases the Run `run_id` in `folder` (ADRs 0001 and 0036): its state
-    /// under its writer lock, then its Run index row, marked *erased*.
+    /// Erases the Run `run_id` in `folder` (ADRs 0001, 0036 and 0046): its
+    /// state under its writer lock, then its Run index row (marked *erased*),
+    /// and finally its Response cache entries via
+    /// [`ResponseCache::forget_run`].
     async fn erase(mut self, run_id: RunId, folder: PathBuf) -> Erased {
         let discarding = discard::Discarding {
             owner: &self.owner,
@@ -4107,7 +4432,16 @@ impl Erasing {
             Ok(false) if discarded == discard::Discarded::Absent => {
                 Err(RunError::NotFound(run_id.clone()))
             }
-            Ok(_) => Ok(()),
+            Ok(_) => self
+                .response_cache
+                .forget_run(&run_id)
+                .await
+                .map_err(|error| RunError::Internal {
+                    run_id: run_id.clone(),
+                    message: format!(
+                        "the Run `{run_id}` was discarded, but the Response cache keeps what it fetched: {error}; `cache clear --run-id {run_id}` deletes it"
+                    ),
+                }),
             Err(error) => Err(error),
         };
         Erased {
@@ -4170,6 +4504,10 @@ struct Registry {
     /// the run folders', the Goodfetch home and the temporary folder (ADR
     /// 0122).
     sampled: Vec<Held>,
+    /// Extra folders contributed by Product crates (such as Foxhound's
+    /// configured `warc.folder`) sampled while the registry lives and reported
+    /// under their `holds` label (ADR 0122).
+    configured_folders: Vec<WatchedFolder>,
     /// The Runs whose stop their run file could not record, left
     /// interrupted until a start with their ID resumes them (ADR 0122).
     unrecorded: BTreeMap<RunId, Box<StorageExhausted>>,
@@ -4373,9 +4711,7 @@ impl Registry {
                 let (resume, _, _, _) = *resume;
                 let _ = answer.send(Err(RunError::Draining(resume.run_id)));
             }
-            Command::Drain(cause, answer) => {
-                let _ = answer.send(self.drain(cause).await);
-            }
+            Command::Drain(cause, answer) => _ = answer.send(self.drain(cause).await),
             Command::Start(start, connection, answer) => self.start(start, connection, answer),
             Command::Finish(run_id, letting, _, answer) => {
                 let finished = self.finish(&run_id, letting).await;
@@ -4402,18 +4738,18 @@ impl Registry {
                 let _ = answer.send(stopped);
             }
             Command::StopConnection(connection, answer) => {
-                let ended = self.connection_ended(connection).await;
-                let _ = answer.send(ended);
+                _ = answer.send(self.connection_ended(connection).await);
             }
             Command::Outlive(connection) => _ = self.outliving.insert(connection),
             Command::SetSdkHandlers(connection, handlers) => {
-                self.sdk_handlers.insert(connection, handlers);
+                _ = self.sdk_handlers.insert(connection, handlers);
+            }
+            Command::SdkHandlers(connection, answer) => {
+                _ = answer.send(self.sdk_handlers.get(&connection).cloned());
             }
             Command::LiveCount(answer) => _ = answer.send(self.live.len()),
             Command::LivePlugins(answer) => _ = answer.send(self.live_plugins()),
-            Command::Health(answer) => {
-                let _ = answer.send(self.health());
-            }
+            Command::Health(answer) => _ = answer.send(self.health()),
             Command::Folder(run_id, answer) => _ = answer.send(self.folder(&run_id)),
             Command::Governor(answer) => _ = answer.send(self.setup.governor.clone()),
             Command::Live(run_id, answer) => _ = answer.send(self.live_run(run_id)),
@@ -4422,9 +4758,7 @@ impl Registry {
             }
             Command::Checkpointed(run_id, checkpoint) => {
                 if let Some(live) = self.live.get_mut(&run_id) {
-                    let time = checkpoint.time;
-                    live.progress
-                        .change(|progressing| progressing.checkpoint_at = Some(time));
+                    live.progress.record_checkpoint(checkpoint.time);
                     live.checkpoint = Some(*checkpoint);
                 }
             }
@@ -4440,8 +4774,8 @@ impl Registry {
                 self.resume(resume, connection, answer);
             }
             Command::Machine(answer) => self.machine(answer),
-            Command::SafeStop(run_id, by, raw, answer) => {
-                let stopped = self.safe_stop(&run_id, by, raw).await;
+            Command::SafeStop(run_id, by, timeout, raw, answer) => {
+                let stopped = self.safe_stop(&run_id, by, timeout, raw);
                 self.reply(&run_id, stopped, answer);
             }
             Command::Reader(run_id, answer) => _ = answer.send(Ok(self.reader(&run_id))),
@@ -4474,21 +4808,86 @@ impl Registry {
         let mut samples = self.setup.governor.storage();
         let registry = self.runs.clone();
         let token = self.owner.token().clone();
+        let resolvers = self.setup.sampled_folders.clone();
+        let settings = self.setup.engine.settings().clone();
         self.owner.spawn(async move {
+            let mut last_configured: Vec<(StorageHolds, PathBuf)> = Vec::new();
+            let mut unread = None;
+            let mut first = true;
             loop {
+                if !resolvers.is_empty() {
+                    let snapshot = settings.snapshot().await;
+                    match snapshot.resolved() {
+                        Ok(resolved) => {
+                            if let Some(configured) = resolve_configured_folders(
+                                resolved,
+                                &resolvers,
+                                &mut last_configured,
+                            ) {
+                                let Some(registry) = registry.upgrade() else {
+                                    return;
+                                };
+                                if registry
+                                    .send(Command::Decide(Box::new(move |registry| {
+                                        registry.watch_configured_folders(configured);
+                                    })))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            if !unread
+                                .as_ref()
+                                .is_some_and(|warned| Arc::ptr_eq(warned, &snapshot))
+                            {
+                                tracing::warn!(
+                                    %error,
+                                    "storage sampling settings cannot be read: keeping previous configured folders"
+                                );
+                                unread = Some(Arc::clone(&snapshot));
+                            }
+                        }
+                    }
+                }
+                if first {
+                    first = false;
+                } else {
+                    let sample = Arc::clone(&samples.borrow_and_update());
+                    let Some(registry) = registry.upgrade() else {
+                        return;
+                    };
+                    if registry.send(Command::Storage(sample)).await.is_err() {
+                        return;
+                    }
+                }
                 tokio::select! {
                     () = token.cancelled() => return,
                     changed = samples.changed() => if changed.is_err() { return },
                 }
-                let sample = Arc::clone(&samples.borrow_and_update());
-                let Some(registry) = registry.upgrade() else {
-                    return;
-                };
-                if registry.send(Command::Storage(sample)).await.is_err() {
-                    return;
-                }
             }
         });
+    }
+
+    /// Registers extra folders contributed by Product crates (such as
+    /// Foxhound's configured `warc.folder`) with the governor so their
+    /// filesystems appear in the storage metrics (ADR 0122).
+    fn watch_configured_folders(&mut self, folders: Vec<(StorageHolds, PathBuf)>) {
+        let held = self
+            .setup
+            .governor
+            .sample_together(folders.iter().map(|(_, folder)| folder.clone()));
+        self.configured_folders = folders
+            .into_iter()
+            .zip(held)
+            .map(|((holds, folder), held)| WatchedFolder {
+                folder,
+                holds,
+                _held: held,
+            })
+            .collect();
     }
 
     /// Hands the governor's storage samples (ADR 0122) and whether each
@@ -4563,6 +4962,24 @@ impl Registry {
         self.memory_stop = MemoryStop::Stopping(run_id);
     }
 
+    /// Records the storage metrics for the engine's own folders plus any
+    /// configured or live-Run extra folders, picking the worst filesystem per
+    /// `holds` label (ADR 0122).
+    fn record_storage_metrics(&self, folders: &EngineFolders, sample: &StorageSample) {
+        let extra = self
+            .configured_folders
+            .iter()
+            .chain(
+                self.live
+                    .values()
+                    .filter_map(|live| live.essential_folder.as_ref()),
+            )
+            .map(|watched| (watched.holds, watched.folder.as_path()));
+        self.setup
+            .metrics
+            .storage(collect_storage_metrics(folders, extra, sample));
+    }
+
     /// Acts on a storage sample (ADR 0122): each live Run with an essential
     /// write on a filesystem at `critical` (its run file, or the Usage
     /// ledger and the Politeness file in the Goodfetch home) stops at its
@@ -4577,20 +4994,7 @@ impl Registry {
     /// several gives each its series.
     fn storage(&mut self, sample: &StorageSample) {
         let folders = self.engine_folders();
-        self.setup.metrics.storage(
-            folders
-                .labelled()
-                .into_iter()
-                .filter_map(|(holds, folder)| {
-                    let filesystem = sample.of(folder)?;
-                    Some(FolderStorage {
-                        holds,
-                        level: filesystem.level,
-                        free: filesystem.free,
-                        free_inodes: filesystem.free_inodes,
-                    })
-                }),
-        );
+        self.record_storage_metrics(&folders, sample);
         let (home, temporary) = (&folders.home, &folders.temporary);
         let install = self
             .setup
@@ -4625,7 +5029,10 @@ impl Registry {
                     }
                 });
             }
-            let extra_essential = live.essential_folder.as_ref().map(|(folder, _)| folder);
+            let extra_essential = live
+                .essential_folder
+                .as_ref()
+                .map(|watched| &watched.folder);
             let essential = [Some(run_state), Some(home), extra_essential];
             if let Some(folder) = essential
                 .into_iter()
@@ -4659,9 +5066,7 @@ impl Registry {
                 .map_or(StorageLevel::Normal, |storage| storage.level);
             if storage.level != was {
                 live.storage = Some(storage.clone());
-                let carried = storage.clone();
-                live.progress
-                    .change(|progressing| progressing.storage = Some(carried));
+                live.progress.set_storage(storage.clone());
             }
             if storage.level >= StorageLevel::Low && live.warned_low.insert(storage.folder.clone())
             {
@@ -4696,8 +5101,8 @@ impl Registry {
     /// Dispatches a per-Run storage action (ADR 0122).
     fn run_storage(&mut self, run_id: &RunId, action: RunStorageAction) {
         match action {
-            RunStorageAction::WatchEssential(folder, done) => {
-                self.watch_essential_folder(run_id, folder, done);
+            RunStorageAction::WatchEssential(folder, holds, done) => {
+                self.watch_essential_folder(run_id, folder, holds, done);
             }
             RunStorageAction::Failed(folder, done) => {
                 self.run_storage_failed(run_id, &folder);
@@ -4715,6 +5120,7 @@ impl Registry {
         &mut self,
         run_id: &RunId,
         folder: PathBuf,
+        holds: StorageHolds,
         done: oneshot::Sender<bool>,
     ) {
         let Some(live) = self.live.get_mut(run_id) else {
@@ -4722,7 +5128,11 @@ impl Registry {
             return;
         };
         let held = self.setup.governor.sample(folder.clone());
-        live.essential_folder = Some((folder.clone(), held));
+        live.essential_folder = Some(WatchedFolder {
+            folder: folder.clone(),
+            holds,
+            _held: held,
+        });
         let Some(run) = live.run.clone() else {
             let _ = done.send(false);
             return;
@@ -4943,14 +5353,7 @@ impl Registry {
                 ..
             } = live;
             drop(lock);
-            progress.change(|progressing| {
-                if let Some(report) = ended.report() {
-                    progressing.lifecycle = report.lifecycle;
-                    progressing.stop_reason.clone_from(&report.stop_reason);
-                }
-                progressing.writer = RunWriter::Absent;
-                progressing.last = true;
-            });
+            progress.mark_ended(ended.report());
             self.setup.metrics.run_ended(kind, ended.report());
             waiters.send_replace(Some(ended.clone()));
         }
@@ -5098,8 +5501,8 @@ impl Registry {
         }
     }
 
-    /// Where a read of the Run `run_id` that this engine does not run
-    /// looks for the engine that does; `None` when this engine runs it.
+    /// Where a forwarded call on the Run `run_id` that this engine does not
+    /// run looks for the engine that does; `None` when this engine runs it.
     fn locate(&self, run_id: &RunId) -> Option<Located> {
         if self.live.contains_key(run_id) {
             return None;
@@ -5150,6 +5553,7 @@ impl Registry {
             vfs: self.setup.run_state.vfs.clone(),
             install: self.setup.install.clone(),
             index: self.setup.engine.run_index().clone(),
+            response_cache: self.setup.engine.response_cache().clone(),
         };
         let registry = self.runs.clone();
         self.for_one_run.spawn(async move {
@@ -5237,7 +5641,10 @@ impl Registry {
             Command::Finish(_, _, _, answer) | Command::Stop(_, _, _, _, answer) => {
                 _ = answer.send(Err(refused()));
             }
-            Command::Abort(_, _, _, _, answer) | Command::SafeStop(_, _, _, answer) => {
+            Command::Abort(_, _, _, _, answer) => {
+                _ = answer.send(Err(refused()));
+            }
+            Command::SafeStop(_, _, _, _, answer) => {
                 _ = answer.send(Err(refused()));
             }
             Command::Checkpoint(_, _, answer) => _ = answer.send(Err(refused())),
@@ -5441,7 +5848,7 @@ impl Registry {
                 return;
             };
             opening::write_index(&index, row).await;
-            progress.change(|progressing| progressing.message = Some(message));
+            progress.set_message(message);
             let value = progress
                 .subscribe()
                 .borrow()
@@ -5980,7 +6387,7 @@ impl Registry {
         let (Command::Finish(run_id, _, raw, _)
         | Command::Abort(run_id, _, _, raw, _)
         | Command::Stop(run_id, _, _, raw, _)
-        | Command::SafeStop(run_id, _, raw, _)) = command
+        | Command::SafeStop(run_id, _, _, raw, _)) = command
         else {
             return;
         };
@@ -6011,27 +6418,111 @@ impl Registry {
     }
 
     /// Asks a live Run of this engine's to stop at its next safe point as an
-    /// abort by `by`, answers the report of an ended one, and stops one no
-    /// engine of its own runs as an abort does.
-    async fn safe_stop(
+    /// abort by `by`, answers the report of an ended one, forwards `run.stop`
+    /// to the owner of one another engine writes (#1656), and takes over one
+    /// with no reachable live owner locally without forwarding `run.abort`.
+    fn safe_stop(
         &mut self,
         run_id: &RunId,
         by: StoppedBy,
+        timeout: StopTimeout,
         raw: Option<RawMark>,
-    ) -> Reply<Result<Waiting, RunError>> {
+    ) -> Reply<Result<SafeStop, RunError>> {
         if let Some(live) = self.live.get(run_id) {
-            if let Some(run) = &live.run {
+            let (settings, phase) = if let Some(run) = &live.run {
                 stop_at_safe_point(run, Aborter::by(by).reason());
-            }
-            return Reply::Now(Ok(Waiting::Report(live.report.subscribe())));
+                (
+                    run.identity
+                        .settings()
+                        .map(|settings| settings.resolved().clone()),
+                    Some(run.shared.end.stop_phase()),
+                )
+            } else {
+                (None, None)
+            };
+            return Reply::Now(Ok(SafeStop::Local {
+                report: LocalReport(live.report.subscribe()),
+                settings,
+                phase,
+            }));
         }
         if self.ended.contains(run_id) || self.found_ended.contains(run_id) {
-            return self
-                .ended_report(run_id)
-                .map(|report| report.map(Waiting::Report));
+            return self.ended_report(run_id).map(|report| {
+                report.map(|report| SafeStop::Local {
+                    report: LocalReport(report),
+                    settings: None,
+                    phase: None,
+                })
+            });
         }
-        self.abort(run_id, Aborter::by(by), Forwarded::No, raw)
-            .await
+        let take_over = self.take_over(run_id, Aborter::by(by));
+        let reached_at = self.setup.reached_at.clone();
+        let (answer, answered) = oneshot::channel();
+        self.ending_owner.spawn(async move {
+            let run_stop = async move {
+                if let RemoteWriter::Owned(owner) = remote_writer(
+                    take_over.folder.clone(),
+                    &take_over.run_id,
+                    &take_over.index,
+                    reached_at.as_ref(),
+                    &take_over.owner,
+                )
+                .await
+                {
+                    let params = serde_json::to_value(goodfetch_protocol::run::RunStopParams {
+                        run_id: take_over.run_id.clone(),
+                        timeout: match timeout {
+                            StopTimeout::Default => None,
+                            StopTimeout::None => Some(None),
+                            StopTimeout::Millis(millis) => Some(Some(millis)),
+                        },
+                    })
+                    .expect("invariant: `run.stop` params encode");
+                    match take_over
+                        .forwarder
+                        .forward(
+                            &owner,
+                            Product::Collie,
+                            goodfetch_protocol::run::RUN_STOP.name,
+                            params,
+                            ForwardDeadline::None,
+                            &take_over.owner,
+                        )
+                        .await
+                    {
+                        ForwardedCall::Answered(Ok(value)) => {
+                            return serde_json::from_value(value).map_err(|error| {
+                                RunError::Internal {
+                                    run_id: take_over.run_id.clone(),
+                                    message: format!(
+                                        "the Run's owner answered `{}` with no Run report: {error}",
+                                        goodfetch_protocol::run::RUN_STOP.name
+                                    ),
+                                }
+                            });
+                        }
+                        ForwardedCall::Answered(Err(failure)) => {
+                            return Err(RunError::Forwarded(Box::new(failure)));
+                        }
+                        ForwardedCall::Unanswered => {
+                            return Err(RunError::Busy {
+                                run_id: take_over.run_id,
+                                folder: take_over.folder,
+                            });
+                        }
+                        ForwardedCall::Cancelled => return Err(RunError::Stopped),
+                        ForwardedCall::Unreachable => {}
+                    }
+                }
+                Box::pin(take_over.abort_local()).await
+            };
+            let stopped = match raw {
+                Some(mark) => trace::raw_call(mark, run_stop).await,
+                None => run_stop.await,
+            };
+            let _ = answer.send(stopped);
+        });
+        Reply::Now(Ok(SafeStop::Remote(answered)))
     }
 
     /// Stops a live Run of this engine's, answers the report of one it
@@ -6056,8 +6547,22 @@ impl Registry {
         if forwarded == Forwarded::Yes {
             return Reply::Now(Err(RunError::NotOwned(run_id.clone())));
         }
+        let take_over = self.take_over(run_id, by);
+        let (answer, answered) = oneshot::channel();
+        self.ending_owner.spawn(async move {
+            let aborted = match raw {
+                Some(mark) => trace::raw_call(mark, Box::pin(take_over.abort())).await,
+                None => Box::pin(take_over.abort()).await,
+            };
+            let _ = answer.send(aborted);
+        });
+        Reply::Now(Ok(Waiting::TakeOver(answered)))
+    }
+
+    /// Builds the [`TakeOver`] for taking the writer role of `run_id` as `by`.
+    fn take_over(&mut self, run_id: &RunId, by: Aborter) -> TakeOver {
         let folder = self.folder(run_id);
-        let take_over = TakeOver {
+        TakeOver {
             run_id: run_id.clone(),
             location: self.location(&folder),
             folder,
@@ -6073,16 +6578,7 @@ impl Registry {
             owner: Arc::new(self.ending_owner.child()),
             parts: self.setup.report_parts.clone(),
             work: self.setup.metrics.counted_work().clone(),
-        };
-        let (answer, answered) = oneshot::channel();
-        self.ending_owner.spawn(async move {
-            let aborted = match raw {
-                Some(mark) => trace::raw_call(mark, Box::pin(take_over.abort())).await,
-                None => Box::pin(take_over.abort()).await,
-            };
-            let _ = answer.send(aborted);
-        });
-        Reply::Now(Ok(Waiting::TakeOver(answered)))
+        }
     }
 
     /// Writes a Checkpoint of `run_id` in a task of its own, which answers
@@ -7696,4 +8192,306 @@ fn build_trace_copy(
         size,
         digest,
     }))
+}
+
+/// Resolves extra sampled folders from `resolved` and returns `Some(folders)`
+/// whenever the result differs from `last_configured` (including when cleared
+/// to empty), updating `last_configured`.
+fn resolve_configured_folders(
+    resolved: &Resolved,
+    resolvers: &[(StorageHolds, SampledFolderResolver)],
+    last_configured: &mut Vec<(StorageHolds, PathBuf)>,
+) -> Option<Vec<(StorageHolds, PathBuf)>> {
+    let configured: Vec<(StorageHolds, PathBuf)> = resolvers
+        .iter()
+        .filter_map(|(holds, resolve)| Some((*holds, resolve(resolved)?)))
+        .collect();
+    if configured == *last_configured {
+        return None;
+    }
+    last_configured.clone_from(&configured);
+    Some(configured)
+}
+
+/// Folds the engine's own folders and any configured or live-Run extra folders
+/// into one [`FolderStorage`] series per `holds` label, choosing the worst
+/// [`StorageLevel`] (and lowest free bytes on a tie) so duplicate `holds`
+/// series are never emitted (ADR 0122).
+fn collect_storage_metrics<'a>(
+    folders: &'a EngineFolders,
+    extra: impl IntoIterator<Item = (StorageHolds, &'a Path)>,
+    sample: &StorageSample,
+) -> Vec<FolderStorage> {
+    let mut by_holds: BTreeMap<StorageHolds, &Filesystem> = BTreeMap::new();
+    let all = folders
+        .labelled()
+        .into_iter()
+        .map(|(holds, folder)| (StorageHolds::from(holds), folder.as_path()))
+        .chain(extra);
+    for (holds, folder) in all {
+        let Some(filesystem) = sample.of(folder) else {
+            continue;
+        };
+        by_holds
+            .entry(holds)
+            .and_modify(|kept| {
+                if filesystem.level > kept.level
+                    || (filesystem.level == kept.level && filesystem.free < kept.free)
+                {
+                    *kept = filesystem;
+                }
+            })
+            .or_insert(filesystem);
+    }
+    by_holds
+        .into_iter()
+        .map(|(holds, filesystem)| FolderStorage {
+            holds,
+            level: filesystem.level,
+            free: filesystem.free,
+            free_inodes: filesystem.free_inodes,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod storage_metrics_tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use goodfetch_protocol::catalog::{Product, ProtocolVersion, SharedType, SharedTypeValue};
+    use goodfetch_protocol::ops::ADDRESS;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use goodfetch_protocol::storage::{SampledFolder, StorageLevel};
+    use serde_json::{Value, json};
+
+    use super::{
+        EngineFolders, Filesystem, FolderStorage, SampledFolderResolver, StorageHolds,
+        StorageSample, collect_storage_metrics, resolve_configured_folders,
+    };
+    use crate::settings::{Layers, Values, resolve};
+
+    const EXTRA_SAMPLED_FOLDER: SharedTypeValue = SharedTypeValue {
+        shared_type: SharedType::SampledFolder,
+        name: "extra",
+        description: "Test extra sampled folder.",
+        arrived_in: ProtocolVersion { major: 0, minor: 1 },
+    };
+
+    fn engine_folders() -> EngineFolders {
+        EngineFolders {
+            run_state: PathBuf::from("/disk/run_state"),
+            runs: PathBuf::from("/disk/runs"),
+            home: PathBuf::from("/disk/home"),
+            temporary: PathBuf::from("/disk/temp"),
+        }
+    }
+
+    fn filesystem(
+        folders: &[&str],
+        level: StorageLevel,
+        free: u64,
+        free_inodes: Option<u64>,
+    ) -> Filesystem {
+        Filesystem {
+            folders: folders.iter().map(PathBuf::from).collect(),
+            level,
+            free,
+            free_inodes,
+            limit: None,
+        }
+    }
+
+    fn by_holds(
+        metrics: Vec<FolderStorage>,
+    ) -> Vec<(&'static str, StorageLevel, u64, Option<u64>)> {
+        metrics
+            .into_iter()
+            .map(|entry| {
+                (
+                    entry.holds.as_str(),
+                    entry.level,
+                    entry.free,
+                    entry.free_inodes,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn collect_storage_metrics_picks_worst_level_and_lowest_free_bytes_per_holds() {
+        let folders = engine_folders();
+        let extra = StorageHolds::from_shared_type(&EXTRA_SAMPLED_FOLDER);
+        let run_state = StorageHolds::from(SampledFolder::RunState);
+        let sample = StorageSample {
+            number: 1,
+            filesystems: vec![
+                filesystem(
+                    &["/disk/run_state", "/disk/home", "/disk/temp"],
+                    StorageLevel::Normal,
+                    10_000,
+                    Some(100),
+                ),
+                filesystem(&["/extra/a"], StorageLevel::Low, 500, Some(50)),
+                filesystem(&["/extra/b"], StorageLevel::Critical, 1_000, Some(80)),
+                filesystem(&["/extra/c"], StorageLevel::Low, 200, Some(20)),
+                filesystem(&["/extra/run_state"], StorageLevel::Low, 300, Some(30)),
+            ],
+        };
+
+        // Worst level beats lower free bytes (Critical@1000 beats Low@500), and
+        // extra folder sharing a built-in holds deduplicates into one series.
+        let reported = by_holds(collect_storage_metrics(
+            &folders,
+            [
+                (extra, PathBuf::from("/extra/a").as_path()),
+                (extra, PathBuf::from("/extra/b").as_path()),
+                (run_state, PathBuf::from("/extra/run_state").as_path()),
+            ],
+            &sample,
+        ));
+        assert_eq!(
+            reported,
+            vec![
+                ("extra", StorageLevel::Critical, 1_000, Some(80)),
+                ("home", StorageLevel::Normal, 10_000, Some(100)),
+                ("run_state", StorageLevel::Low, 300, Some(30)),
+                ("temp", StorageLevel::Normal, 10_000, Some(100)),
+            ]
+        );
+
+        // Equal worst level breaks ties by lowest free bytes (Low@200 beats Low@500).
+        let tied = by_holds(collect_storage_metrics(
+            &folders,
+            [
+                (extra, PathBuf::from("/extra/a").as_path()),
+                (extra, PathBuf::from("/extra/c").as_path()),
+            ],
+            &sample,
+        ));
+        assert_eq!(
+            tied,
+            vec![
+                ("extra", StorageLevel::Low, 200, Some(20)),
+                ("home", StorageLevel::Normal, 10_000, Some(100)),
+                ("run_state", StorageLevel::Normal, 10_000, Some(100)),
+                ("temp", StorageLevel::Normal, 10_000, Some(100)),
+            ]
+        );
+    }
+
+    #[test]
+    fn collect_storage_metrics_reports_live_run_extra_without_configured_folder() {
+        let folders = engine_folders();
+        let extra = StorageHolds::from_shared_type(&EXTRA_SAMPLED_FOLDER);
+        let sample = StorageSample {
+            number: 1,
+            filesystems: vec![
+                filesystem(
+                    &["/disk/run_state", "/disk/home", "/disk/temp"],
+                    StorageLevel::Normal,
+                    10_000,
+                    Some(100),
+                ),
+                filesystem(&["/runs/r1/extra"], StorageLevel::Critical, 64, Some(4)),
+            ],
+        };
+
+        let reported = by_holds(collect_storage_metrics(
+            &folders,
+            [(extra, PathBuf::from("/runs/r1/extra").as_path())],
+            &sample,
+        ));
+        assert_eq!(
+            reported,
+            vec![
+                ("extra", StorageLevel::Critical, 64, Some(4)),
+                ("home", StorageLevel::Normal, 10_000, Some(100)),
+                ("run_state", StorageLevel::Normal, 10_000, Some(100)),
+                ("temp", StorageLevel::Normal, 10_000, Some(100)),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_configured_folders_tracks_set_change_and_clear() {
+        let extra = StorageHolds::from_shared_type(&EXTRA_SAMPLED_FOLDER);
+        let resolver: SampledFolderResolver = Arc::new(|settings| {
+            settings
+                .get::<Option<&str>>(&ADDRESS)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        });
+        let resolvers = vec![(extra, resolver)];
+        let mut last = Vec::new();
+
+        let resolve_with = |address: Option<&str>| {
+            let value = match address {
+                Some(addr) => json!({ "ops": { "address": addr } }),
+                None => json!({}),
+            };
+            let Value::Object(set) = value else {
+                panic!("settings are a table");
+            };
+            let layers = Layers {
+                user_configuration: Values::read(
+                    SettingsLayer::UserConfiguration,
+                    &set,
+                    Product::Collie,
+                )
+                .unwrap(),
+                ..Layers::default()
+            };
+            resolve(&layers, Product::Collie, Product::Collie).unwrap()
+        };
+
+        // Initially unset: no change from empty `last`.
+        assert_eq!(
+            resolve_configured_folders(&resolve_with(None), &resolvers, &mut last),
+            None
+        );
+
+        // Set at runtime.
+        assert_eq!(
+            resolve_configured_folders(
+                &resolve_with(Some("127.0.0.1:9001")),
+                &resolvers,
+                &mut last
+            ),
+            Some(vec![(extra, PathBuf::from("127.0.0.1:9001"))])
+        );
+
+        // Unchanged on next sample: no re-registration.
+        assert_eq!(
+            resolve_configured_folders(
+                &resolve_with(Some("127.0.0.1:9001")),
+                &resolvers,
+                &mut last
+            ),
+            None
+        );
+
+        // Changed to a different value.
+        assert_eq!(
+            resolve_configured_folders(
+                &resolve_with(Some("127.0.0.1:9002")),
+                &resolvers,
+                &mut last
+            ),
+            Some(vec![(extra, PathBuf::from("127.0.0.1:9002"))])
+        );
+
+        // Cleared back to unset: returns `Some(vec![])` so old watch is dropped.
+        assert_eq!(
+            resolve_configured_folders(&resolve_with(None), &resolvers, &mut last),
+            Some(vec![])
+        );
+        assert_eq!(last, Vec::new());
+
+        // Still unset: no further update.
+        assert_eq!(
+            resolve_configured_folders(&resolve_with(None), &resolvers, &mut last),
+            None
+        );
+    }
 }

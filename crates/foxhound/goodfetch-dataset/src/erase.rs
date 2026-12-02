@@ -4,6 +4,11 @@
 //! to a person's surface, before these handlers run. Each erase writes a
 //! `run_data_erased` Audit log entry without repeating any erased personal
 //! value.
+//!
+//! Size: one cohesive erasure concern (Dataset erasure and Run erasure across
+//! SQLite tables, Checkpoint, run folder files, and Response cache) kept in
+//! one module so every erasure path shares the same matching and scrubbing
+//! rules.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -11,9 +16,10 @@ use std::path::Path;
 
 use goodfetch_engine::audit::Origin;
 use goodfetch_engine::durable;
-use goodfetch_engine::response_cache::ResponseCacheError;
+use goodfetch_engine::host_name;
+use goodfetch_engine::response_cache::{Clearing, ResponseCacheError};
 use goodfetch_engine::run::{format_refusal, run_error};
-use goodfetch_engine::{CallContext, CallError, Handler};
+use goodfetch_engine::{CALLER, CallContext, CallError, Handler};
 use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::formats::RESPONSE_CACHE;
 use goodfetch_protocol::foxhound::erase::{
@@ -222,6 +228,43 @@ fn response_cache_error(error: ResponseCacheError) -> CallError {
     }
 }
 
+/// If `criteria` is a value-only erasure explicitly naming a host or domain
+/// ([`host_name::explicit_key`]), returns its normalized key for domain-scoped
+/// Response cache clearing (ADR 0046). Rejects single-label words and WHATWG
+/// IPv4 numeric shorthands (`2130706433`, `127.1`, `1.2`, `10.1.2`).
+fn domain_target(criteria: &MatchCriteria) -> Option<String> {
+    if criteria.key.is_some() {
+        return None;
+    }
+    host_name::explicit_key(criteria.value.as_deref()?)
+}
+
+/// Clears Response cache entries for a `run.erase` request: when `criteria`
+/// names a host or domain, clears that domain's entries across `CALLER`'s
+/// cache (ADR 0046), and always runs `erase_matching` on `run_id` so dotted
+/// personal values and cross-host body/header/query mentions are never
+/// skipped.
+async fn erase_response_cache(
+    cache: &goodfetch_engine::response_cache::ResponseCache,
+    run_id: &RunId,
+    criteria: &MatchCriteria,
+    needles: &[String],
+) -> Result<u64, ResponseCacheError> {
+    let mut entries = 0;
+    if let Some(domain) = domain_target(criteria) {
+        entries += cache
+            .clear(Clearing {
+                person: Some(CALLER.to_owned()),
+                domain: Some(domain),
+                ..Clearing::default()
+            })
+            .await?
+            .entries;
+    }
+    entries += cache.erase_matching(run_id, needles).await?;
+    Ok(entries)
+}
+
 async fn erase_run(params: RunEraseParams, context: CallContext) -> Result<RunErased, CallError> {
     let criteria = MatchCriteria::from_params(&params)?;
     let run_criteria = criteria.clone();
@@ -246,12 +289,14 @@ async fn erase_run(params: RunEraseParams, context: CallContext) -> Result<RunEr
         .await
         .map_err(|error| run_error(error, &context))?;
     let needles: Vec<String> = db_erased.value_needles.into_iter().collect();
-    let response_cache_entries = context
-        .engine()
-        .response_cache()
-        .erase_matching(&params.run_id, &needles)
-        .await
-        .map_err(response_cache_error)?;
+    let response_cache_entries = erase_response_cache(
+        context.engine().response_cache(),
+        &params.run_id,
+        &criteria,
+        &needles,
+    )
+    .await
+    .map_err(response_cache_error)?;
     record_audit(
         &context,
         &params.run_id,
@@ -418,6 +463,10 @@ fn erase_database(
 }
 
 /// Erases matching rows from any `baselines` table if present.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the Dataset erase store builds one-off dynamic SQL per table and column set (ADR 0138)"
+)]
 fn erase_baselines(
     connection: &Connection,
     criteria: &MatchCriteria,
@@ -608,6 +657,10 @@ struct RowUpdate {
     updates: Vec<(usize, String)>,
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the Dataset erase store builds one-off dynamic PRAGMA SQL per table (ADR 0138)"
+)]
 fn load_table_cols(connection: &Connection, table: &str) -> rusqlite::Result<Vec<TableCol>> {
     let mut stmt = connection.prepare(&format!("PRAGMA table_info(\"{table}\")"))?;
     let rows = stmt.query_map([], |row| {
@@ -673,6 +726,10 @@ fn scrub_generic_table(
     let mut to_delete: Vec<Vec<rusqlite::types::Value>> = Vec::new();
     let mut to_update: Vec<RowUpdate> = Vec::new();
     {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the Dataset erase store builds one-off dynamic SQL per table and column set (ADR 0138)"
+        )]
         let mut stmt = connection.prepare(&format!("SELECT {quoted_select} FROM \"{table}\""))?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -715,6 +772,10 @@ fn scrub_generic_table(
     )
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the Dataset erase store builds one-off dynamic DELETE/UPDATE SQL per table and column set (ADR 0138)"
+)]
 fn apply_generic_scrub(
     connection: &Connection,
     table: &str,

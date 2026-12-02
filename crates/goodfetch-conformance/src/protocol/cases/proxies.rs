@@ -183,13 +183,12 @@ fn relays(site: &Site) -> Vec<(Value, String)> {
 /// through the Session's loopback relay, which the proxy's record shows
 /// relaying with the Session's username (ADR 0037 / SA-22).
 fn socks5_relay(connection: &mut Connection, site: &Site, checks: &mut Checks) -> Result<(), Gone> {
-    let address = site.proxy("socks5");
-    let credentials = site.proxy_credentials();
+    let proxy = site.authenticated_proxy("socks5");
     checks.check(
         "the Proving ground serves its `socks5` proxy and the credentials it takes",
-        address.is_some() && credentials.is_some(),
+        proxy.is_some(),
     );
-    let (Some(address), Some(credentials)) = (address, credentials) else {
+    let Some((address, credentials)) = proxy else {
         return Ok(());
     };
     let run_id = "conformance-proxy-socks5-relay";
@@ -391,7 +390,7 @@ fn none_by_a_model(
     } else {
         Ok(())
     };
-    connection.keep(agent.take_exchanged());
+    connection.absorb(&mut agent);
     agent.close();
     ran
 }

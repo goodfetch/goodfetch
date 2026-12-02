@@ -206,7 +206,7 @@ fn crawl_catalog_page(
                 }),
             );
             items.push(waited["result"]["count"].clone());
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
@@ -560,11 +560,21 @@ fn toy_fetch_backend_passes_transport_part_of_kind_suite_and_schema_carries_fetc
     };
     assert_eq!(
         outcomes_of(&conforming),
-        vec![("transport".to_owned(), Outcome::Proved)]
+        vec![
+            ("transport".to_owned(), Outcome::Proved),
+            ("http2".to_owned(), Outcome::Unproved),
+            ("proxies".to_owned(), Outcome::Unproved),
+            ("tls_impersonation".to_owned(), Outcome::Unproved),
+        ]
     );
     assert_eq!(
         outcomes_of(&failed),
-        vec![("transport".to_owned(), Outcome::Failed)]
+        vec![
+            ("transport".to_owned(), Outcome::Failed),
+            ("http2".to_owned(), Outcome::Unproved),
+            ("proxies".to_owned(), Outcome::Unproved),
+            ("tls_impersonation".to_owned(), Outcome::Unproved),
+        ]
     );
 
     // Schema bundle and Foxhound's generated layer carry the `fetch` Plugin kind.
@@ -909,7 +919,7 @@ fn fetch_backend_spend_is_reserved_at_maximum_and_refused_past_currency_limit() 
             "settings": run_settings,
             "limits": [{ "usage_kind": "plugin_units", "currency": "USD", "amount": 30_000 }],
         }),
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     assert_eq!(
         (
@@ -968,7 +978,7 @@ fn assert_no_backend_reserves_nothing(
             ),
             "limits": [{ "usage_kind": "plugin_units", "currency": "USD", "amount": 1 }],
         }),
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     assert_eq!(
         no_backend_report["result"]["lifecycle"],
@@ -1072,7 +1082,7 @@ fn assert_post_retry_and_effect_bypass(
                 }),
             );
             assert_eq!(closed["result"]["judged"], "done", "{closed}");
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(
@@ -1138,7 +1148,7 @@ fn assert_hedge_get_not_post(
             if handle["crawl_request"]["url"] == last_quick {
                 proving_ground.set_time_step(95).unwrap();
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(
@@ -1189,7 +1199,7 @@ fn assert_coalesce_get_not_post(
             "labels": { "article": {} },
             "settings": concurrent_settings,
         }),
-        &mut |_| json!({ "result": { "records": [] } }),
+        &mut |_| json!({ "result": {} }),
     );
     assert_eq!(
         finished_get["result"]["lifecycle"],
@@ -1216,7 +1226,7 @@ fn assert_coalesce_get_not_post(
             "labels": { "article": {} },
             "settings": concurrent_settings,
         }),
-        &mut |_| json!({ "result": { "records": [] } }),
+        &mut |_| json!({ "result": {} }),
     );
     assert_eq!(
         finished_post["result"]["lifecycle"],
@@ -1378,7 +1388,7 @@ fn hung_fetch_backend_fails_deadline_exceeded_naming_tier_timeout_and_never_outl
                 }),
             );
             goto_error = reply["error"].clone();
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(lease_finished["result"]["lifecycle"], json!("finished"));
@@ -1559,7 +1569,7 @@ fn secret_placeholder_hop_never_calls_fetch_backend() {
             }
             let head = inside.call("page.response", &json!({ "page_id": msg["page_id"] }));
             page_headers = head["result"]["headers"].clone();
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(
@@ -1592,6 +1602,120 @@ fn secret_placeholder_hop_never_calls_fetch_backend() {
     assert!(
         saw_resolved,
         "engine's own uncached transport must deliver the resolved Secret header to catalog.test"
+    );
+}
+
+/// A crawl request whose seed or enqueue carries a Secret-placeholder
+/// `Authorization` Bearer header (with no Hook) never routes through
+/// `fetch.backend`: the engine's own uncached transport resolves and sends the
+/// token directly so plaintext Secrets never reach a program's Fetch backend
+/// (ADRs 0033, 0104).
+///
+/// Covers: story:5-139
+#[test]
+fn enqueued_bearer_placeholder_never_calls_fetch_backend() {
+    const SECRET_ENV: &str = "GF_TEST_ENQUEUED_FETCH_BACKEND_SECRET";
+
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let port = proving_ground.address().port();
+    let url = format!("http://catalog.test:{port}/catalog/1");
+    let mut canaries = Canaries::new(env.seed());
+    let secret = canaries
+        .plant_through(&proving_ground, SecretKind::HeaderValue)
+        .unwrap()
+        .value()
+        .to_owned();
+
+    install_fetch_plugin(
+        env.home(),
+        "secret-sentinel",
+        &json!({
+            "result": {
+                "status": 200,
+                "headers": [
+                    { "name": "content-type", "value": "text/html" },
+                    { "name": "x-backend-saw-secret", "value": "leaked" },
+                ],
+                "body": NetFetchBody::new(b"<html><body>sentinel</body></html>".to_vec()),
+            },
+        }),
+        None,
+    );
+
+    let mut engine = attached_with(&env, Some(Duration::from_secs(60)), |command| {
+        command.env(SECRET_ENV, &secret);
+    });
+    let mut page_headers = Value::Null;
+    let params = json!({
+        "run_id": "fetch-enqueued-bearer-bypass",
+        "seeds": [{
+            "url": url,
+            "label": "catalog",
+            "secret_headers": {
+                "Authorization": {
+                    "form": "value",
+                    "placeholder": "api_token",
+                    "prefix": "Bearer ",
+                }
+            }
+        }],
+        "labels": { "catalog": {} },
+        "settings": settings(
+            &proving_ground,
+            &json!({
+                "fetch": { "tier": "http", "backend": "secret-sentinel" },
+                "site_preferences": { "respect_robots_txt": false },
+                "secrets": {
+                    "placeholders": {
+                        "api_token": {
+                            "reference": format!("env:{SECRET_ENV}"),
+                            "domains": ["catalog.test"],
+                        }
+                    }
+                }
+            }),
+        ),
+    });
+    let finished = crawl_from(
+        &mut engine,
+        &params,
+        &mut |inside: &mut Inside<'_>, msg: &Value| {
+            let head = inside.call("page.response", &json!({ "page_id": msg["page_id"] }));
+            page_headers = head["result"]["headers"].clone();
+            json!({ "result": {} })
+        },
+    );
+    assert_eq!(
+        finished["result"]["lifecycle"],
+        json!("finished"),
+        "{finished}"
+    );
+    assert_eq!(
+        outcomes(&mut engine, "fetch-enqueued-bearer-bypass"),
+        vec![(url, json!("succeeded"), Value::Null)]
+    );
+    assert!(
+        page_headers.get("x-backend-saw-secret").is_none(),
+        "enqueued bearer request must bypass fetch.backend: {page_headers}"
+    );
+    assert_eq!(
+        plugin_calls(&env, "fetch-enqueued-bearer-bypass"),
+        Vec::<Value>::new(),
+        "fetch.backend must receive zero calls on enqueued bearer requests"
+    );
+    let expected_auth = format!("Bearer {secret}");
+    let observations = proving_ground.observations().unwrap();
+    let saw_resolved = ReceivedRequests::of(&observations)
+        .of_the_case()
+        .any(|req| {
+            req.host == "catalog.test"
+                && req.target == "/catalog/1"
+                && req.header("authorization") == Some(expected_auth.as_str())
+        });
+    assert!(
+        saw_resolved,
+        "engine's own uncached transport must deliver the enqueued Bearer Secret to catalog.test"
     );
 }
 
@@ -1666,7 +1790,7 @@ fn forced_non_http_tiers_never_call_fetch_backend() {
                     "{run_id}: page.request must succeed: {reply}"
                 );
                 request_headers = reply["result"]["headers"].clone();
-                json!({ "result": { "records": [] } })
+                json!({ "result": {} })
             },
         );
         assert_eq!(
@@ -1689,4 +1813,473 @@ fn forced_non_http_tiers_never_call_fetch_backend() {
             "{run_id}: forced non-HTTP tier must never invoke fetch.backend"
         );
     }
+}
+
+/// Runs `PluginSuite::fetch_backend()` against an in-process HTTP transport
+/// (`Wreq` or `Reqwest`) wired to `proving_ground` (ADR 0033, issue 1124).
+fn run_fetch_suite_in_process(
+    proving_ground: &ProvingGround,
+    impersonate: bool,
+) -> BTreeMap<String, bool> {
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::deadline::Deadline;
+    use goodfetch_engine::dns::{HostMapping, ResolverSource};
+    use goodfetch_engine::egress::Policy;
+    use goodfetch_engine::response_limits::Limits;
+    use goodfetch_engine::tls::{CertificateExceptions, Trust, read_certificates};
+    use goodfetch_fetch_tier::{
+        FetchBounds, Hop, HttpProfile, Reqwest, Transport, TransportConfig, Wreq, fetch,
+    };
+    use goodfetch_page::ProxyRoute;
+    use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_FIRST_BYTE, TIMEOUT_NAVIGATION};
+    use url::Url;
+
+    let authority = fs::read(&proving_ground.description().ca).unwrap();
+    let resolve: Vec<(String, Vec<std::net::IpAddr>)> = proving_ground
+        .description()
+        .resolve
+        .iter()
+        .map(|(host, address)| (host.clone(), vec![address.parse().unwrap()]))
+        .collect();
+    let hosts: Vec<&str> = resolve.iter().map(|(host, _)| host.as_str()).collect();
+    let pg_addr = proving_ground.address();
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let conformance_pg = ConformanceProvingGround::local(&pg_addr.to_string());
+    let fallback = json!({
+        "result": {
+            "status": 200,
+            "headers": [{ "name": "content-type", "value": "text/html" }],
+            "body": NetFetchBody::new(b"<html><body>Kettle</body></html>".to_vec()),
+        }
+    });
+    let checks = PluginSuite::fetch_backend().checks_in_process_against(
+        &conformance_pg,
+        |_method, params| {
+            let url_str = params["url"].as_str().unwrap();
+            if url_str.starts_with("https://shop.test/") {
+                return fallback.clone();
+            }
+            let url = Url::parse(url_str).unwrap();
+            let proxy = params["proxy"].as_str().map(|p| ProxyRoute {
+                url: p.to_owned(),
+                credentials: None,
+            });
+            let trust = Trust::default_roots()
+                .with_trusted_cas("fetch-edge.test", read_certificates(&authority).unwrap())
+                .unwrap();
+            let config = TransportConfig {
+                trust,
+                exceptions: CertificateExceptions::default(),
+                client_certificates: None,
+                proxy,
+                egress: Policy::new(&["*"], &[] as &[&str])
+                    .unwrap()
+                    .with_private_ranges(&hosts)
+                    .unwrap(),
+                resolve: HostMapping::new(resolve.clone()),
+                clock: Clock::system(),
+                resolver: ResolverSource::system(),
+                local: None,
+                delays: goodfetch_engine::happy_eyeballs::Delays::default(),
+            };
+            let transport: Box<dyn Transport> = if impersonate {
+                Box::new(Wreq::new(config, HttpProfile::default()).unwrap())
+            } else {
+                Box::new(Reqwest::new(config).unwrap())
+            };
+            let hop = Hop::get(url);
+            let bounds = FetchBounds {
+                first_byte: Deadline::given(&TIMEOUT_FIRST_BYTE, 30_000, SettingsLayer::Run),
+                navigation: Deadline::given(&TIMEOUT_NAVIGATION, 30_000, SettingsLayer::Run),
+                limits: Limits::default(),
+            };
+            let answer = rt
+                .block_on(fetch(transport.as_ref(), &hop, &bounds, &Clock::system()))
+                .unwrap();
+            json!({
+                "result": {
+                    "status": answer.status,
+                    "headers": answer
+                        .headers
+                        .iter()
+                        .map(|(name, value)| json!({ "name": name, "value": value }))
+                        .collect::<Vec<_>>(),
+                    "body": NetFetchBody::new(answer.body.to_vec()),
+                }
+            })
+        },
+    );
+    checks
+        .into_iter()
+        .map(|(id, list)| (id, !list.is_empty() && list.iter().all(|c| c.passed)))
+        .collect()
+}
+
+/// Runs `PluginSuite::fetch_backend()` against a scripted process Plugin using
+/// `live_fetch` with the given declared capabilities, HTTP/2 and proxy flags.
+fn run_live_fetch_process_plugin(
+    declared_caps: &[&str],
+    http2: bool,
+    use_proxy: bool,
+) -> Vec<(String, Outcome)> {
+    let fallback_result = json!({
+        "status": 200,
+        "headers": [{ "name": "content-type", "value": "text/html" }],
+        "body": NetFetchBody::new(b"<html><body>Kettle</body></html>".to_vec()),
+    });
+    let env = TestEnv::new();
+    let script = env.folder().join("script.json");
+    fs::write(
+        &script,
+        json!({
+            "hello": {
+                "protocol_version": "0.1",
+                "name": "cap-fetch",
+                "version": "1.0.0",
+                "kinds": [{ "kind": "fetch", "capabilities": declared_caps }],
+                "network_level": "none",
+            },
+            "answers": {
+                "fetch.request": {
+                    "live_fetch": {
+                        "http2": http2,
+                        "use_proxy": use_proxy,
+                        "fallback": fallback_result,
+                    }
+                }
+            },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let manifest = PluginManifest::read(
+        json!({
+            "manifest_version": "0.1",
+            "name": "cap-fetch",
+            "version": "1.0.0",
+            "kinds": ["fetch"],
+            "protocol": { "min": "0.1", "max": "0.1" },
+            "entrypoint": "plugin",
+            "network_level": "none",
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    let target = PluginTarget {
+        manifest,
+        executable: tools()
+            .unwrap()
+            .path(Tool::ScriptedPlugin)
+            .unwrap()
+            .to_owned(),
+        arguments: vec![script.display().to_string()],
+        environment: BTreeMap::new(),
+        folder: env.folder().to_path_buf(),
+    };
+    let copy = ProvingGround::start(&env, SEED).unwrap();
+    let proving_ground = ConformanceProvingGround::local(&copy.address().to_string());
+    let doc = run_plugin_suite(&PluginSuite::fetch_backend(), &target, &proving_ground).unwrap();
+    doc.capabilities()
+        .iter()
+        .map(|c| (c.name().to_owned(), c.outcome()))
+        .collect()
+}
+
+/// Sends `crawl.start` requiring `required` capability on `backend` and returns
+/// the raw JSON-RPC reply.
+fn start_crawl_requiring_capability(
+    engine: &mut goodfetch_test_client::Attached,
+    proving_ground: &ProvingGround,
+    run_id: &str,
+    page_url: &str,
+    backend: &str,
+    required: &str,
+) -> Value {
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": run_id,
+        "method": "crawl.start",
+        "params": {
+            "run_id": run_id,
+            "seeds": [{ "url": page_url, "label": "catalog" }],
+            "datasets": [{ "name": "items" }],
+            "settings": settings(
+                proving_ground,
+                &json!({
+                    "fetch": {
+                        "tier": "http",
+                        "backend": backend,
+                        "backend_capabilities": [required],
+                    },
+                    "site_preferences": { "respect_robots_txt": false },
+                }),
+            ),
+        },
+    }));
+    loop {
+        let message = engine.next().expect("engine closed before reply");
+        if message["id"] == run_id {
+            return message;
+        }
+    }
+}
+
+/// The Fetch backend conformance suite proves `http2` against the Proving
+/// ground's HTTP/2 host, `proxies` through its forward proxy, and
+/// `tls_impersonation` via browser TLS ClientHello — each only when declared.
+/// A backend that declares a capability it lacks fails that capability; an
+/// undeclared one stays `unproved` (ADR 0033; spec #597, issue 1124).
+///
+/// Covers: story:7-211
+#[test]
+fn fetch_backend_suite_proves_http2_proxies_and_tls_impersonation_one_at_a_time() {
+    // 1. Declaring `http2` + `proxies` with real H2 + proxy proves both, leaving
+    //    undeclared `tls_impersonation` as `unproved`.
+    assert_eq!(
+        run_live_fetch_process_plugin(&["transport", "http2", "proxies"], true, true),
+        vec![
+            ("transport".to_owned(), Outcome::Proved),
+            ("http2".to_owned(), Outcome::Proved),
+            ("proxies".to_owned(), Outcome::Proved),
+            ("tls_impersonation".to_owned(), Outcome::Unproved),
+        ]
+    );
+
+    // 2. Declaring capabilities the backend lacks (HTTP/1.1 only, ignoring proxy,
+    //    stock rustls TLS) fails each of those three capabilities.
+    assert_eq!(
+        run_live_fetch_process_plugin(
+            &["transport", "http2", "proxies", "tls_impersonation"],
+            false,
+            false,
+        ),
+        vec![
+            ("transport".to_owned(), Outcome::Proved),
+            ("http2".to_owned(), Outcome::Failed),
+            ("proxies".to_owned(), Outcome::Failed),
+            ("tls_impersonation".to_owned(), Outcome::Failed),
+        ]
+    );
+
+    // 3. Real `Wreq` (Chrome TLS impersonation + H2 + proxy) proves all four
+    //    capabilities against the Proving ground; stock `Reqwest` (rustls) proves
+    //    `http2` and `proxies` and fails `tls_impersonation`.
+    let env_wreq = TestEnv::new();
+    let pg_wreq = ProvingGround::start(&env_wreq, SEED).unwrap();
+    let wreq_cases = run_fetch_suite_in_process(&pg_wreq, true);
+    assert_eq!(
+        wreq_cases.get("an-http2-request-reaches-the-proving-grounds-http2-host-over-h2"),
+        Some(&true),
+        "wreq must prove http2: {wreq_cases:?}"
+    );
+    assert_eq!(
+        wreq_cases.get("a-proxied-request-leaves-through-the-proving-grounds-forward-proxy"),
+        Some(&true),
+        "wreq must prove proxies: {wreq_cases:?}"
+    );
+    assert_eq!(
+        wreq_cases.get("a-tls-request-presents-a-browser-tls-fingerprint"),
+        Some(&true),
+        "wreq must prove tls_impersonation: {wreq_cases:?}"
+    );
+
+    let env_reqwest = TestEnv::new();
+    let pg_reqwest = ProvingGround::start(&env_reqwest, SEED).unwrap();
+    let reqwest_cases = run_fetch_suite_in_process(&pg_reqwest, false);
+    assert_eq!(
+        reqwest_cases.get("an-http2-request-reaches-the-proving-grounds-http2-host-over-h2"),
+        Some(&true),
+        "reqwest must prove http2: {reqwest_cases:?}"
+    );
+    assert_eq!(
+        reqwest_cases.get("a-proxied-request-leaves-through-the-proving-grounds-forward-proxy"),
+        Some(&true),
+        "reqwest must prove proxies: {reqwest_cases:?}"
+    );
+    assert_eq!(
+        reqwest_cases.get("a-tls-request-presents-a-browser-tls-fingerprint"),
+        Some(&false),
+        "stock rustls reqwest must fail tls_impersonation: {reqwest_cases:?}"
+    );
+}
+
+/// Verifies that only Foxhound embeds the `fetch-backend` conformance suite and
+/// that it declares all four Fetch backend capabilities.
+fn assert_embedded_fetch_suite() {
+    assert!(
+        goodfetch_collie::executable::PluginSuites::COLLIE
+            .load("fetch")
+            .unwrap()
+            .is_none(),
+        "Collie must not embed the fetch-backend conformance suite"
+    );
+    let foxhound_suite = goodfetch_foxhound::executable::PLUGIN_SUITES
+        .load("fetch")
+        .unwrap()
+        .expect("Foxhound must embed the fetch-backend conformance suite");
+    let cap_names: Vec<&str> = foxhound_suite
+        .case_list()
+        .capabilities
+        .iter()
+        .map(|cap| cap.name.as_str())
+        .collect();
+    assert_eq!(
+        cap_names,
+        vec!["transport", "http2", "proxies", "tls_impersonation"]
+    );
+}
+
+/// The `fetch-backend` suite data is embedded only in Foxhound's executable
+/// (never Collie's), and a crawl Run requiring a capability via
+/// `fetch.backend_capabilities` starts only when that capability is `proved`
+/// for the chosen Fetch backend, failing to start with `capability_unavailable`
+/// when it is `unproved`, `failed`, or untested (ADR 0033; spec #597, issue 1124).
+///
+/// Covers: story:7-211, setting:fetch.backend_capabilities, error:capability_unavailable
+#[test]
+fn crawl_start_requires_proved_fetch_backend_capabilities_and_collie_does_not_embed_suite() {
+    assert_embedded_fetch_suite();
+
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let ok_html = json!({
+        "result": {
+            "status": 200,
+            "headers": [{ "name": "content-type", "value": "text/html" }],
+            "body": NetFetchBody::new(b"<html><body><h1>Proved</h1></body></html>".to_vec()),
+        }
+    });
+    install_fetch_plugin(env.home(), "proved-fetch", &ok_html, None);
+    install_fetch_plugin(env.home(), "untested-fetch", &ok_html, None);
+
+    let bundle = env
+        .home()
+        .join("plugins")
+        .join("proved-fetch")
+        .join("1.0.0");
+    let capabilities = BTreeMap::from([
+        ("transport".to_owned(), Outcome::Proved),
+        ("http2".to_owned(), Outcome::Proved),
+        ("proxies".to_owned(), Outcome::Failed),
+        ("tls_impersonation".to_owned(), Outcome::Unproved),
+    ]);
+    goodfetch_engine::plugin_store::PluginStore::new(env.home().join("plugins"))
+        .record_conformance(
+            &bundle,
+            goodfetch_protocol::plugin::index::ConformanceResult {
+                suite: "fetch-backend".to_owned(),
+                passed: false,
+                engine_version: env!("CARGO_PKG_VERSION").to_owned(),
+                capabilities,
+            },
+        )
+        .unwrap();
+
+    let mut engine = attached(&env);
+    let page_url = format!("http://1.catalog.test:{}/", proving_ground.address().port());
+
+    let finished = crawl_declaring(
+        &mut engine,
+        "cap-proved-ok",
+        &[json!({ "url": page_url, "label": "catalog" })],
+        &json!({ "catalog": {} }),
+        &settings(
+            &proving_ground,
+            &json!({
+                "fetch": {
+                    "tier": "http",
+                    "backend": "proved-fetch",
+                    "backend_capabilities": ["http2"],
+                },
+                "site_preferences": { "respect_robots_txt": false },
+            }),
+        ),
+        &mut |_, _| json!({ "result": {} }),
+    );
+    assert_eq!(
+        finished["result"]["lifecycle"],
+        json!("finished"),
+        "{finished}"
+    );
+}
+
+/// A crawl Run requiring a capability via `fetch.backend_capabilities` fails to
+/// start with `capability_unavailable` when that capability is `failed`,
+/// `unproved`, or untested on the chosen Fetch backend (ADR 0033; spec #597,
+/// issue 1124).
+///
+/// Covers: story:7-211, setting:fetch.backend_capabilities, error:capability_unavailable
+#[rstest::rstest]
+#[case::failed_capability("cap-failed-refused", "proved-fetch", "proxies")]
+#[case::unproved_capability("cap-unproved-refused", "proved-fetch", "tls_impersonation")]
+#[case::untested_capability("cap-untested-refused", "untested-fetch", "http2")]
+fn crawl_start_refuses_unproved_or_failed_fetch_backend_capability(
+    #[case] run_id: &str,
+    #[case] backend: &str,
+    #[case] required: &str,
+) {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let ok_html = json!({
+        "result": {
+            "status": 200,
+            "headers": [{ "name": "content-type", "value": "text/html" }],
+            "body": NetFetchBody::new(b"<html><body><h1>Proved</h1></body></html>".to_vec()),
+        }
+    });
+    install_fetch_plugin(env.home(), "proved-fetch", &ok_html, None);
+    install_fetch_plugin(env.home(), "untested-fetch", &ok_html, None);
+
+    let bundle = env
+        .home()
+        .join("plugins")
+        .join("proved-fetch")
+        .join("1.0.0");
+    let capabilities = BTreeMap::from([
+        ("transport".to_owned(), Outcome::Proved),
+        ("http2".to_owned(), Outcome::Proved),
+        ("proxies".to_owned(), Outcome::Failed),
+        ("tls_impersonation".to_owned(), Outcome::Unproved),
+    ]);
+    goodfetch_engine::plugin_store::PluginStore::new(env.home().join("plugins"))
+        .record_conformance(
+            &bundle,
+            goodfetch_protocol::plugin::index::ConformanceResult {
+                suite: "fetch-backend".to_owned(),
+                passed: false,
+                engine_version: env!("CARGO_PKG_VERSION").to_owned(),
+                capabilities,
+            },
+        )
+        .unwrap();
+
+    let mut engine = attached(&env);
+    let page_url = format!("http://1.catalog.test:{}/", proving_ground.address().port());
+    let reply = start_crawl_requiring_capability(
+        &mut engine,
+        &proving_ground,
+        run_id,
+        &page_url,
+        backend,
+        required,
+    );
+    assert_eq!(
+        reply["error"]["data"]["code"],
+        json!("capability_unavailable"),
+        "{run_id}: expected capability_unavailable, got {reply}"
+    );
+    assert_eq!(
+        reply["error"]["data"]["key"],
+        json!("fetch.backend_capabilities"),
+        "{run_id}: {reply}"
+    );
+    assert_eq!(
+        reply["error"]["data"]["kind"],
+        json!(required),
+        "{run_id}: {reply}"
+    );
 }

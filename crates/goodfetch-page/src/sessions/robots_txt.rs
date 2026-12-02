@@ -9,8 +9,9 @@
 //! allowed it, naming the group and the rule that decided. The groups are
 //! those area 5's selection picks for Foxhound's product token, with no
 //! operator token, since a Collie Run takes none; a robots.txt answered
-//! `4xx` has no rules, and one answered `429` or `5xx`, or not at all,
-//! disallows everything, as RFC 9309 §2.3.1 reads them. The reading gates,
+//! `4xx` or still redirecting past five redirects has no rules, and one
+//! answered `429` or `5xx`, or not at all, disallows everything, as RFC
+//! 9309 §2.3.1 reads them. The reading gates,
 //! delays and counts nothing: it starts once the document's response
 //! arrived, as a task of the page's owner, and the Run's own copy fetches each
 //! origin's file once, through the page's Session as `page.request` sends
@@ -26,7 +27,7 @@
 //! its reason and no verdict.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use goodfetch_engine::response_limits::Limits;
 use goodfetch_engine::robots_txt::{self, Answer, Fetched, Judgment, NotRead, RobotsTxt};
@@ -36,9 +37,10 @@ use goodfetch_protocol::site_preferences::{
     SITE_PREFERENCES_PURPOSE, SITE_PREFERENCES_READ_ROBOTS_TXT_FOR_NAVIGATION,
 };
 use serde_json::{Value, json};
+use tokio::sync::watch;
 use url::Url;
 
-use super::{EngineWork, Sessions};
+use super::{EngineWork, Session};
 use crate::browser_fetch::{self, Body};
 use crate::browser_run::BrowserRun;
 use crate::interception::{EngineRequests, OnDocument};
@@ -49,14 +51,15 @@ use crate::trace;
 /// How many redirects a robots.txt fetch follows: RFC 9309 §2.3.1.2's
 /// least.
 const REDIRECTS: u32 = 5;
+const _: () = assert!(REDIRECTS as usize == robots_txt::MAX_REDIRECTS);
 
 /// Where the documents of one page a program opened are read for
-/// robots.txt: its Session, its value, its Run and the Run's identity that
-/// starts its readings on the page's owner.
+/// robots.txt: its Session (weakly held to avoid an `Arc` cycle), its value,
+/// its Run and the Run's identity that starts its readings on the page's owner.
 #[derive(Clone)]
-pub(crate) struct Reader {
-    sessions: Sessions,
-    page_id: PageId,
+pub(super) struct Reader {
+    open: Weak<Session>,
+    page_id: watch::Receiver<PageId>,
     session: SessionId,
     value: PageValue,
     run: Arc<BrowserRun>,
@@ -73,16 +76,16 @@ impl OnDocument for Reader {
 }
 
 impl Reader {
-    /// The reader of the page `page_id` of the Session `session`, which
-    /// `value` carries in `run`, its readings started on `tasks`, the Run's
-    /// identity that starts them on the page's owner, when a program opened
-    /// it and the Run's `site_preferences.read_robots_txt_for_navigation` is
-    /// on: off, its default, nothing is read (ticket #2448), and a
+    /// The reader of the page `page_id` of the Session `session` (`open`),
+    /// which `value` carries in `run`, its readings started on `tasks`, the
+    /// Run's identity that starts them on the page's owner, when a program
+    /// opened it and the Run's `site_preferences.read_robots_txt_for_navigation`
+    /// is on: off, its default, nothing is read (ticket #2448), and a
     /// handler's page, whose value has a navigation gate, is Foxhound's to
     /// judge (ADR 0087).
-    pub(crate) fn of(
-        sessions: &Sessions,
-        page_id: &PageId,
+    pub(super) fn of(
+        open: Weak<Session>,
+        page_id: watch::Receiver<PageId>,
         session: &SessionId,
         value: &PageValue,
         (run, tasks): (&Arc<BrowserRun>, &RunIdentity),
@@ -100,8 +103,8 @@ impl Reader {
             })
             .into();
         (reads && value.gate().is_none()).then(|| Self {
-            sessions: sessions.clone(),
-            page_id: page_id.clone(),
+            open,
+            page_id,
             session: session.clone(),
             value: value.clone(),
             run: Arc::clone(run),
@@ -115,7 +118,7 @@ impl Reader {
     /// records the reading in Provenance, the engine's own requests sent through
     /// `steps`; a URL that is not HTTP's starts none. Nothing the page does
     /// waits for it.
-    pub(crate) fn read(&self, steps: EngineRequests, url: &str) {
+    pub(super) fn read(&self, steps: EngineRequests, url: &str) {
         let Ok(url) = Url::parse(url) else {
             return;
         };
@@ -134,8 +137,9 @@ impl Reader {
                     .copy_or_fetch(&location, reader.fetch(&steps, &location, limits)),
             )
             .await;
+            let page_id = reader.page_id.borrow().clone();
             let reading = Reading {
-                page_id: &reader.page_id,
+                page_id: &page_id,
                 session: &reader.session,
                 url: &url,
                 location: &location,
@@ -157,11 +161,15 @@ impl Reader {
     ) -> Result<Answer, NotRead> {
         // A navigation call cancelled meanwhile closes the engine's page as
         // it drops.
-        let engine_page = self
-            .sessions
-            .engine_page(&self.session, &self.value, EngineWork::ArrivingDocument)
+        let open = self
+            .open
+            .upgrade()
+            .ok_or_else(|| NotRead(Session::closed_error(&self.session).message().to_owned()))?;
+        let mut engine_page = open
+            .open_engine_page(&self.value, EngineWork::ArrivingDocument)
             .await
             .map_err(|error| NotRead(error.message().to_owned()))?;
+        drop(open);
         let request = browser_fetch::Request {
             url: location.as_str(),
             method: None,
@@ -173,9 +181,19 @@ impl Reader {
             read: browser_fetch::BodyRead::Streamed,
             placeholders: None,
         };
-        let fetched = browser_fetch::send(engine_page.driver(), steps, &request).await;
+        let (driver, document_continued) = engine_page.fetch_parts();
+        let fetched = browser_fetch::send(driver, document_continued, steps, &request).await;
         engine_page.close().await;
         let failed = match fetched {
+            Ok(fetched) if (300..400).contains(&fetched.response.status) => {
+                // A 3xx that `browser_fetch::send` did not follow named no
+                // `Location` (or is a non-redirect 3xx), not the five-redirect
+                // limit; treat it as unreachable rather than unavailable.
+                return Ok(Answer::Unreachable(format!(
+                    "answered {}",
+                    fetched.response.status
+                )));
+            }
             Ok(fetched) => match fetched.body {
                 Body::Whole(bytes) => {
                     return Ok(Answer::Response {
@@ -193,12 +211,25 @@ impl Reader {
                     body: Vec::new(),
                 });
             }
+            Err(error) if error.code() == goodfetch_protocol::page::TOO_MANY_REDIRECTS.name => {
+                // Still redirecting after five redirects: unavailable, as a
+                // 3xx past the redirect limit gives no rules (RFC 9309
+                // §2.3.1.2; ADR 0086).
+                return Ok(Answer::Response {
+                    status: 302,
+                    body: Vec::new(),
+                });
+            }
             Err(error) => error.message().to_owned(),
         };
         // A fetch the Session's end, its lease's or its browser's cut short
         // failed in the engine, not at the site: the browser aborts its
         // page's load as its context goes.
-        if self.sessions.serves(&self.session, &self.value) {
+        if self
+            .open
+            .upgrade()
+            .is_some_and(|open| open.serves_value(&self.value))
+        {
             Ok(Answer::Unreachable(failed))
         } else {
             Err(NotRead(failed))
@@ -252,6 +283,11 @@ impl Reading<'_> {
             Ok(Fetched::NotFound(status)) => {
                 entry["file"] = json!("not_found");
                 entry["status"] = json!(status);
+                entry["allowed"] = json!(true);
+            }
+            Ok(Fetched::Unavailable(reason)) => {
+                entry["file"] = json!("unavailable");
+                entry["reason"] = json!(reason);
                 entry["allowed"] = json!(true);
             }
             Ok(Fetched::Unreachable(reason)) => {

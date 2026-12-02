@@ -25,6 +25,26 @@ pub struct FieldValues<T> {
     pub unread: Vec<UnreadField>,
 }
 
+#[cfg(feature = "test-util")]
+impl<T> FieldValues<T> {
+    /// Builds a fake [`FieldValues`] for a program's unit tests (ADR 0105),
+    /// behind the `test-util` feature.
+    #[must_use]
+    pub fn fake(values: T) -> Self {
+        Self {
+            values,
+            unread: Vec::new(),
+        }
+    }
+
+    /// Sets the unread fields on a fake [`FieldValues`].
+    #[must_use]
+    pub fn with_unread(mut self, unread: Vec<UnreadField>) -> Self {
+        self.unread = unread;
+        self
+    }
+}
+
 impl Query<Answer<PageRead>, PageReadParams> {
     /// The read whose values are read into `T`, a type whose fields are
     /// named as the declared fields are, such as a struct deriving

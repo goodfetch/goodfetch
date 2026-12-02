@@ -50,6 +50,10 @@ fn chosen(env: &TestEnv, run_id: &str, labels: &[&str]) -> Vec<String> {
 }
 
 /// The Records the Run `run_id` committed, in order.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+)]
 fn committed(env: &TestEnv, run_id: &str) -> Vec<Value> {
     let connection = Connection::open(HomeLayout::of(env.home()).run_file(run_id)).unwrap();
     let mut statement = connection
@@ -140,7 +144,7 @@ fn a_listing_whose_links_appear_only_after_script_enqueues_nothing_over_http_and
                     links.len(),
                 ));
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -217,7 +221,7 @@ fn a_samples_discarded_http_run_teaches_the_frontier_nothing() {
                 .matches("<li class=\"item\">")
                 .count();
             push(inside, handle, &json!({ "items": items }));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let read = engine.call(
@@ -316,7 +320,7 @@ fn records_that_differ_only_in_whitespace_match_and_the_browsers_run_commits_eit
                 json!({ "path": path, "tier": handle["tier"] })
             };
             push(inside, handle, &data);
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -379,7 +383,8 @@ fn a_script_redirect_keeps_the_label_on_the_browser() {
                 &json!({ "page_id": handle["page_id"], "state": "load" }),
             );
             assert!(waited.get("result").is_some(), "{waited}");
-            json!({ "result": { "records": [{ "dataset": "pages", "data": { "moved": true } }] } })
+            inside.push(handle, "pages", json!({ "moved": true }));
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -429,7 +434,7 @@ fn a_sample_count_below_three_is_a_weakened_control() {
             &proving_ground,
             &json!({ "fetch": { "tier": "auto", "http_from": "browser", "sample": { "count": 1 } } }),
         ),
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     assert!(engine.finished());
 
@@ -497,7 +502,7 @@ fn a_choice_that_served_its_requests_is_sampled_again() {
         ),
         &mut |_, handle| {
             attempts.push(handle["attempt"].clone());
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -524,6 +529,504 @@ fn a_choice_that_served_its_requests_is_sampled_again() {
             ]
             .map(str::to_owned)
             .to_vec(),
+        )
+    );
+}
+
+/// With `browser.block_resources: ["image", "font"]` on a crawl's start, no
+/// browser run of a sample comparison (under `fetch.tier: auto`, whether
+/// HTTP samples come from the transport or `browser_fetch`) nor a forced
+/// `browser` run asks for an image or a font (ADR 0117; issue 1636).
+///
+/// Covers: story:5-114, setting:browser.block_resources
+#[rstest::rstest]
+#[case::auto_default(json!({ "tier": "auto" }), 6)]
+#[case::auto_browser_fetch(json!({ "tier": "auto", "http_from": "browser" }), 6)]
+#[case::forced_browser(json!({ "tier": "browser" }), 3)]
+fn block_resources_on_a_crawls_start_holds_on_every_browser_run_of_a_sample(
+    #[case] fetch: Value,
+    #[case] expected_runs: usize,
+) {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    let report = crawl_declaring(
+        &mut engine,
+        "sample-blocking",
+        &seeds(
+            &proving_ground,
+            &[
+                ("/pictured/1", "page"),
+                ("/pictured/2", "page"),
+                ("/pictured/3", "page"),
+            ],
+        ),
+        &json!({ "page": {} }),
+        &settings(
+            &proving_ground,
+            &json!({
+                "fetch": fetch,
+                "browser": { "block_resources": ["image", "font"] },
+            }),
+        ),
+        &mut |_, _| json!({ "result": {} }),
+    );
+    assert!(engine.finished());
+
+    let targets: Vec<String> = proving_ground
+        .received_requests()
+        .unwrap()
+        .of_the_case()
+        .filter(|request| request.host.split(':').next() == Some(HOST))
+        .map(|request| request.target.clone())
+        .collect();
+    assert_eq!(
+        (
+            &report["result"]["lifecycle"],
+            chosen(&env, "sample-blocking", &["page"]).len(),
+            targets
+                .iter()
+                .filter(|target| target.starts_with("/pictured/"))
+                .count(),
+            targets
+                .iter()
+                .filter(|target| target.starts_with("/images/") || target.starts_with("/fonts/"))
+                .collect::<Vec<_>>(),
+        ),
+        (
+            &json!("finished"),
+            expected_runs,
+            expected_runs,
+            Vec::<&String>::new()
+        )
+    );
+}
+
+/// The `tier_choices` JSON unit stored for `(label, domain_key)` in `run_id`.
+fn stored_tier_choice(env: &TestEnv, run_id: &str, label: &str, domain_key: &str) -> Value {
+    let connection = Connection::open(HomeLayout::of(env.home()).run_file(run_id)).unwrap();
+    let mut statement = connection
+        .prepare_cached("SELECT unit FROM tier_choices WHERE label = ?1 AND domain_key = ?2")
+        .unwrap();
+    let unit: String = statement
+        .query_row((label, domain_key), |row| row.get(0))
+        .unwrap();
+    serde_json::from_str(&unit).unwrap()
+}
+
+/// A page whose own content script is blocked by a Filter list (`clean-up.test/needs-script`,
+/// EasyList's `/ads.bundle.js$script`) differs between its blocking-on and blocking-off browser
+/// samples: the blocking-off browser attempt commits, and the Label learns `blocking_off: true`
+/// alongside its tier choice in the run file so subsequent requests load with blocking off on the
+/// first try (ADRs 0047 and 0103; issue 1637).
+///
+/// Covers: story:5-117, setting:fetch.tier
+#[test]
+fn a_page_that_needs_an_ad_script_keeps_blocking_off_for_its_label() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    let clean_up_host = "clean-up.test";
+    let clean_up_seeds: Vec<Value> = (1..=4)
+        .map(|n| {
+            json!({
+                "url": proving_ground.url(clean_up_host, &format!("/needs-script?{n}")),
+                "label": "article",
+            })
+        })
+        .collect();
+    let report = crawl_declaring(
+        &mut engine,
+        "sample-needs-script",
+        &clean_up_seeds,
+        &json!({ "article": {} }),
+        &settings(&proving_ground, &on_auto_from_the_browser()),
+        &mut |inside, handle| {
+            let reply = inside.call(
+                "page.formats",
+                &json!({ "page_id": handle["page_id"], "formats": { "text": true } }),
+            );
+            let text = reply["result"]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no text: {reply}"));
+            push(
+                inside,
+                handle,
+                &json!({
+                    "url": handle["crawl_request"]["url"],
+                    "text": text,
+                }),
+            );
+            json!({ "result": {} })
+        },
+    );
+    assert!(engine.finished());
+
+    let records = committed(&env, "sample-needs-script");
+    let choice = stored_tier_choice(&env, "sample-needs-script", "article", clean_up_host);
+    let targets: Vec<String> = proving_ground
+        .received_requests()
+        .unwrap()
+        .of_the_case()
+        .filter(|request| request.host.split(':').next() == Some(clean_up_host))
+        .map(|request| request.target.clone())
+        .collect();
+    let fourth_fetches = targets
+        .iter()
+        .filter(|target| target.as_str() == "/needs-script?4")
+        .count();
+    let script_fetches = targets
+        .iter()
+        .filter(|target| target.as_str() == "/js/ads.bundle.js")
+        .count();
+
+    assert_eq!(report["result"]["lifecycle"], json!("finished"));
+    assert_eq!(records.len(), 4, "{records:?}");
+    for record in &records {
+        assert!(
+            record["text"]
+                .as_str()
+                .is_some_and(|text| text
+                    .contains("The article's text, which the site's own script renders.")),
+            "every committed Record must come from the blocking-off browser run: {record}"
+        );
+    }
+    assert_eq!(
+        (&choice["kind"], &choice["tier"], &choice["blocking_off"]),
+        (&json!("learned"), &json!("browser"), &json!(true)),
+        "{choice}"
+    );
+    assert_eq!(
+        fourth_fetches, 1,
+        "after learning blocking_off, request 4 opens once with blocking off: {targets:?}"
+    );
+    assert!(
+        script_fetches >= 4,
+        "each of the 4 committing browser runs loaded /js/ads.bundle.js: {targets:?}"
+    );
+}
+
+/// A page whose blocked ads/trackers (`clean-up.test/ads`) do not change the
+/// extracted results keeps Filter-list blocking on and commits its blocking-on
+/// browser attempt during sampling (ADR 0047; issue 1637).
+///
+/// Covers: story:5-117
+#[test]
+fn a_page_whose_blocked_ads_do_not_change_results_keeps_blocking_on() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    let clean_up_host = "clean-up.test";
+    let clean_up_seeds: Vec<Value> = (1..=4)
+        .map(|n| {
+            json!({
+                "url": proving_ground.url(clean_up_host, &format!("/ads?{n}")),
+                "label": "article",
+            })
+        })
+        .collect();
+    let report = crawl_declaring(
+        &mut engine,
+        "sample-ads-kept-on",
+        &clean_up_seeds,
+        &json!({ "article": {} }),
+        &settings(&proving_ground, &on_auto_from_the_browser()),
+        &mut |inside, handle| {
+            let reply = inside.call(
+                "page.formats",
+                &json!({ "page_id": handle["page_id"], "formats": { "text": true } }),
+            );
+            let text = reply["result"]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no text: {reply}"));
+            push(
+                inside,
+                handle,
+                &json!({
+                    "url": handle["crawl_request"]["url"],
+                    "text": text,
+                }),
+            );
+            json!({ "result": {} })
+        },
+    );
+    assert!(engine.finished());
+
+    let records = committed(&env, "sample-ads-kept-on");
+    let choice = stored_tier_choice(&env, "sample-ads-kept-on", "article", clean_up_host);
+    assert_eq!(report["result"]["lifecycle"], json!("finished"));
+    assert_eq!(records.len(), 4, "{records:?}");
+    assert_eq!(
+        (&choice["kind"], &choice["tier"], choice.get("blocking_off")),
+        (&json!("learned"), &json!("http"), None),
+        "{choice}"
+    );
+}
+
+/// A handler that declares `expected_records` on `CrawlRequestHandled` keeps
+/// its Label's learned tier while the staged Record count matches, and
+/// invalidates the choice when it stops matching so the very next request
+/// runs as a sample again (ADR 0020; issue 1639).
+///
+/// Covers: story:5-114, story:5-116
+#[test]
+fn a_declared_total_mismatch_invalidates_the_learned_tier_and_samples_the_next_request() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    let report = crawl_declaring(
+        &mut engine,
+        "sample-declared-total",
+        &seeds(
+            &proving_ground,
+            &[
+                ("/products/1", "page"),
+                ("/products/2", "page"),
+                ("/products/3", "page"),
+                ("/products/4", "page"),
+            ],
+        ),
+        &json!({ "page": {} }),
+        &settings(
+            &proving_ground,
+            &json!({
+                "fetch": {
+                    "tier": "auto",
+                    "http_from": "browser",
+                    "sample": { "count": 1 },
+                },
+            }),
+        ),
+        &mut |inside, handle| {
+            let url = handle["crawl_request"]["url"].as_str().unwrap().to_owned();
+            push(inside, handle, &json!({ "url": url }));
+            // Request 3 declares a total of 2 while only 1 Record was staged,
+            // invalidating the learned tier so request 4 samples again.
+            let expected = if url.ends_with("/products/3") { 2 } else { 1 };
+            json!({ "result": { "expected_records": expected } })
+        },
+    );
+    assert!(engine.finished());
+
+    assert_eq!(
+        (
+            &report["result"]["lifecycle"],
+            chosen(&env, "sample-declared-total", &["page"]),
+        ),
+        (
+            &json!("finished"),
+            [
+                "page browser_fetch sample",
+                "page browser sample",
+                "page browser_fetch compared",
+                "page browser_fetch compared",
+                "page browser_fetch sample",
+                "page browser sample",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        )
+    );
+}
+
+/// Under a forced `http` tier with default `consent.handling: answer`, a
+/// Label's first request on a domain still runs a blocking-off browser wall
+/// probe (ADR 0048; issue 1638): on `consent.test/wall` outside
+/// `consent.domains`, the wall is recorded for that Label on that domain so
+/// that request and every later request answer `blocked` with
+/// `consent_required`, without fetching later pages.
+///
+/// Covers: story:5-118, setting:fetch.tier, block-cause:consent_required
+#[test]
+fn a_forced_http_tier_still_takes_one_browser_wall_probe_and_blocks_walled_domains_as_consent_required()
+ {
+    const CONSENT_HOST: &str = "consent.test";
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    let first = proving_ground.url(CONSENT_HOST, "/wall");
+    let second = proving_ground.url(CONSENT_HOST, "/wall?page=2");
+    let mut handled = 0_usize;
+    let report = crawl_declaring(
+        &mut engine,
+        "forced-http-walled",
+        &[
+            json!({ "url": first, "label": "page" }),
+            json!({ "url": second, "label": "page" }),
+        ],
+        &json!({ "page": {} }),
+        &settings(
+            &proving_ground,
+            &json!({
+                "fetch": { "tier": "http" },
+                "politeness": { "domain": { "concurrency": 1, "delay": 0 } },
+                "site_preferences": { "respect_robots_txt": false },
+            }),
+        ),
+        &mut |_, _| {
+            handled += 1;
+            json!({ "result": {} })
+        },
+    );
+    let outcomes_reply = engine.call(
+        "outcomes",
+        "run.outcomes",
+        &json!({ "run_id": "forced-http-walled" }),
+        &mut |_| None,
+    );
+    assert!(engine.finished());
+
+    let mut outcomes: Vec<(String, Value, Value)> = outcomes_reply["result"]["outcomes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no outcomes: {outcomes_reply}"))
+        .iter()
+        .map(|outcome| {
+            (
+                outcome["request"]["url"].as_str().unwrap().to_owned(),
+                outcome["kind"].clone(),
+                outcome["cause"].clone(),
+            )
+        })
+        .collect();
+    outcomes.sort_by(|left, right| left.0.cmp(&right.0));
+    let choice = stored_tier_choice(&env, "forced-http-walled", "page", CONSENT_HOST);
+    let wall_requests = proving_ground
+        .received_requests()
+        .unwrap()
+        .of_the_case()
+        .filter(|request| {
+            request.host.split(':').next() == Some(CONSENT_HOST)
+                && request.target.starts_with("/wall")
+        })
+        .count();
+    assert_eq!(
+        (
+            &report["result"]["lifecycle"],
+            handled,
+            outcomes,
+            choice,
+            wall_requests,
+        ),
+        (
+            &json!("finished"),
+            0,
+            vec![
+                (first, json!("blocked"), json!("consent_required")),
+                (second, json!("blocked"), json!("consent_required")),
+            ],
+            json!({ "kind": "forced", "outcome": { "kind": "walled" } }),
+            1,
+        )
+    );
+}
+
+/// When `consent.domains` lists `consent.test`, the forced `http` tier's
+/// blocking-off browser wall probe accepts the wall, records `clear`, and
+/// serves that request and later requests on the forced `http` tier (ADR
+/// 0048; issue 1638).
+///
+/// Covers: story:5-118, setting:fetch.tier, setting:consent.domains
+#[test]
+fn a_forced_http_tier_proceeds_when_consent_domains_accepts_the_wall() {
+    const CONSENT_HOST: &str = "consent.test";
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    env.user_configuration(&format!("consent.domains = [\"{CONSENT_HOST}\"]\n"));
+    let mut engine = engine(&env);
+
+    let first = proving_ground.url(CONSENT_HOST, "/wall");
+    let second = proving_ground.url(CONSENT_HOST, "/wall?page=2");
+    let mut tiers_seen = Vec::new();
+    let report = crawl_declaring(
+        &mut engine,
+        "forced-http-consent-domain",
+        &[
+            json!({ "url": first, "label": "page" }),
+            json!({ "url": second, "label": "page" }),
+        ],
+        &json!({ "page": {} }),
+        &settings(
+            &proving_ground,
+            &json!({
+                "fetch": { "tier": "http" },
+                "politeness": { "domain": { "concurrency": 1, "delay": 0 } },
+                "site_preferences": { "respect_robots_txt": false },
+            }),
+        ),
+        &mut |_, handle| {
+            tiers_seen.push(handle["tier"].clone());
+            json!({ "result": {} })
+        },
+    );
+    assert!(engine.finished());
+
+    let choice = stored_tier_choice(&env, "forced-http-consent-domain", "page", CONSENT_HOST);
+    assert_eq!(
+        (
+            &report["result"]["lifecycle"],
+            &report["result"]["requests"]["succeeded"],
+            tiers_seen,
+            chosen(&env, "forced-http-consent-domain", &["page"]),
+            choice,
+        ),
+        (
+            &json!("finished"),
+            &json!(2),
+            vec![json!("http"), json!("http")],
+            vec!["page http forced".to_owned(), "page http forced".to_owned()],
+            json!({ "kind": "forced", "outcome": { "kind": "clear" } }),
+        )
+    );
+}
+
+/// Under a forced `http` tier with default `consent.handling: answer` and no
+/// browser installed in the Browser cache, Foxhound downloads nothing and
+/// records `no_wall_test: true` in the Run trace's `fetch_tier` Provenance
+/// entry (ADR 0048; issue 1638).
+///
+/// Covers: story:5-118, setting:fetch.tier
+#[test]
+fn a_forced_http_tier_without_an_installed_browser_records_no_wall_test_in_provenance() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = crate::attached(&env);
+
+    let report = crawl_declaring(
+        &mut engine,
+        "forced-http-no-browser",
+        &seeds(&proving_ground, &[("/products/1", "page")]),
+        &json!({ "page": {} }),
+        &settings(
+            &proving_ground,
+            &json!({
+                "fetch": { "tier": "http" },
+                "site_preferences": { "respect_robots_txt": false },
+            }),
+        ),
+        &mut |_, _| json!({ "result": {} }),
+    );
+    assert!(engine.finished());
+
+    let entries = crate::fetch_tiers::provenance(&env, "forced-http-no-browser", "fetch_tier");
+    assert_eq!(
+        (
+            &report["result"]["lifecycle"],
+            entries.len(),
+            entries[0]["tier"].clone(),
+            entries[0]["chosen"].clone(),
+            entries[0]["no_wall_test"].clone(),
+        ),
+        (
+            &json!("finished"),
+            1,
+            json!("http"),
+            json!("forced"),
+            json!(true),
         )
     );
 }

@@ -16,6 +16,7 @@ import { basename } from "node:path";
 import type { CallOptions, Caller, OperationTypes } from "./caller.ts";
 import type { ClientConnection, Stream } from "./client-connection.ts";
 import { saveFile } from "./file-saving.ts";
+import { runEffect, type Effect, type EffectOptions, type EffectResult } from "./effect.ts";
 import {
   CallCancelledError,
   ClosedError,
@@ -24,7 +25,9 @@ import {
   collieOperations,
   type CollieOperationTypes,
   type KeyValueStoreAttempt,
+  type PageAttempt,
   type PageId,
+  type PageResponse,
   type RecordingSaved,
   type RunProgress,
   type RunStarted,
@@ -33,6 +36,7 @@ import {
 } from "./generated/index.ts";
 import { FOLLOWED_VALUE, followed } from "./followed.ts";
 import { Page, Session } from "./generated/handles.ts";
+import { Response } from "./response.ts";
 import { runtimeMessage, spelledOperation, type OperationNames } from "./goodfetch-error.ts";
 import { collieWire } from "./generated/wire.ts";
 import type { HandleHost, Listener, Opens, Subscription } from "./handle.ts";
@@ -503,7 +507,44 @@ function signalled<Types extends Record<keyof Types, OperationTypes>>(
   };
 }
 
-let pageIn: (run: Run, pageId: PageId, sessionId: SessionId, signal: AbortSignal) => Page;
+/** `calls`, with `attempt` attached to page-opening calls when absent. */
+function withPageAttempt<Types extends Record<keyof Types, OperationTypes>>(
+  calls: Caller<Types>,
+  attempt: PageAttempt,
+): Caller<Types> {
+  return {
+    call<Name extends keyof Types & string>(
+      operation: Name,
+      params: Types[Name]["params"],
+      options: CallOptions,
+    ): Promise<Types[Name]["result"]> {
+      if (
+        operation === "session.new_page" &&
+        typeof params === "object" &&
+        params !== null &&
+        !("attempt" in params)
+      ) {
+        return calls.call(operation, { ...params, attempt }, options);
+      }
+      return calls.call(operation, params, options);
+    },
+  };
+}
+
+let pageIn: (
+  run: Run,
+  pageId: PageId,
+  sessionId: SessionId,
+  signal: AbortSignal,
+  attempt?: PageAttempt,
+) => Page;
+let responseIn: (
+  run: Run,
+  pageId: PageId,
+  sessionId: SessionId,
+  signal: AbortSignal,
+  response: PageResponse,
+) => Response;
 let openIn: (run: Run, operation: string) => void;
 let attemptStoreIn: (run: Run, attempt: KeyValueStoreAttempt, signal: AbortSignal) => KeyValueStore;
 
@@ -526,10 +567,32 @@ export function attemptStoreOf(
  * attempt (ADR 0093), in its Session `sessionId`: a Collie `Page`, whose
  * calls fail with `closed` once the Run is, and each of which stops when
  * `signal`, the attempt's, aborts. Its `session()` is that Session, answered
- * without a call (ADR 0092), whose calls stop with `signal` too.
+ * without a call (ADR 0092), whose calls stop with `signal` too and attach
+ * `attempt` when opening pages.
  */
-export function pageOf(run: Run, pageId: PageId, sessionId: SessionId, signal: AbortSignal): Page {
-  return pageIn(run, pageId, sessionId, signal);
+export function pageOf(
+  run: Run,
+  pageId: PageId,
+  sessionId: SessionId,
+  signal: AbortSignal,
+  attempt?: PageAttempt,
+): Page {
+  return pageIn(run, pageId, sessionId, signal, attempt);
+}
+
+/**
+ * Wraps `response`, a `PageResponse` belonging to `pageId` of `run` in
+ * `sessionId`, as a Collie `Response` whose body reads through that page's
+ * host (ADR 0110).
+ */
+export function responseOf(
+  run: Run,
+  pageId: PageId,
+  sessionId: SessionId,
+  signal: AbortSignal,
+  response: PageResponse,
+): Response {
+  return responseIn(run, pageId, sessionId, signal, response);
 }
 
 /**
@@ -547,11 +610,23 @@ export class Run extends RunMembers implements AsyncDisposable {
     openIn = (run, operation) => {
       ensureOpen(run.#scope, operation);
     };
-    pageIn = (run, pageId, sessionId, signal) => {
+    const pageHostIn = (
+      run: Run,
+      pageId: PageId,
+      sessionId: SessionId,
+      signal: AbortSignal,
+      attempt?: PageAttempt,
+    ): {
+      readonly sessionHost: HandleHost<SessionId, CollieOperationTypes>;
+      readonly pageHost: HandleHost<PageId, CollieOperationTypes>;
+    } => {
+      const signalledCalls = signalled(run.#host.calls, signal);
+      const calls =
+        attempt === undefined ? signalledCalls : withPageAttempt(signalledCalls, attempt);
       const sessionHost = hostIn(
         {
           connection: run.#host.connection,
-          calls: signalled(run.#host.calls, signal),
+          calls,
           raw: (operation, params, options) =>
             run.#host.raw(operation, params, { signal: alsoStoppedBy(options.signal, signal) }),
           stream: (method, params, options) =>
@@ -566,7 +641,15 @@ export class Run extends RunMembers implements AsyncDisposable {
         valueIn(undefined),
         sessionId,
       );
-      return new Page(sessionHost.child(pageId), new Session(sessionHost));
+      return { sessionHost, pageHost: sessionHost.child(pageId) };
+    };
+    pageIn = (run, pageId, sessionId, signal, attempt) => {
+      const { sessionHost, pageHost } = pageHostIn(run, pageId, sessionId, signal, attempt);
+      return new Page(pageHost, new Session(sessionHost));
+    };
+    responseIn = (run, pageId, sessionId, signal, response) => {
+      const { pageHost } = pageHostIn(run, pageId, sessionId, signal);
+      return new Response(pageHost, response);
     };
     attemptStoreIn = (run, attempt, signal) =>
       new KeyValueStore(
@@ -744,6 +827,40 @@ export class Run extends RunMembers implements AsyncDisposable {
       regrant: 1,
       signal: options.signal,
     });
+  }
+
+  /**
+   * Undeclared calls run again whenever the code runs again (ADR 0003). Name
+   * the Run with a fixed Run ID when declaring Effects so a restart finds them
+   * in the Effect journal.
+   *
+   * Declares an Effect (ADR 0106): writes its entry in the Run's Effect
+   * journal before its body starts and answers `perform` with the entry and an
+   * `idempotency_key`, or the journal's answer, `journal` with the output an
+   * earlier attempt or start returned or `reconciled` after a person's "it
+   * happened", when the body must not run. An uncertain Effect raises
+   * `effect_uncertain`; a key declared again in one attempt while its body runs
+   * or after its answer raises `effect_key_reused`; across attempts of one
+   * namespace, the call waits until a body still running under its key is
+   * judged. Called by the SDKs' `run.effect` only.
+   *
+   * Records how an Effect's body ended (ADR 0106), judged by whether the engine
+   * sent anything for it: a body that returned a value the Effect journal keeps
+   * is `done` and never runs again; one that did not, with nothing sent or
+   * repeatable, is `dropped`, and runs at its next declaration; one that sent
+   * something and is not repeatable is `uncertain` until a person reconciles
+   * it. A returned value larger than `effect.output.max_size` with nothing sent
+   * raises `effect_output_invalid`. Called by the SDKs' `run.effect` only.
+   *
+   * @experimental
+   */
+  async effect<T>(
+    key: string,
+    body: (effect: Effect) => Promise<T> | T,
+    options?: EffectOptions,
+  ): Promise<EffectResult<T>> {
+    ensureOpen(this.#scope, "effect.open");
+    return runEffect(this.#host.calls, this.#scope.id, key, body, options);
   }
 
   /**

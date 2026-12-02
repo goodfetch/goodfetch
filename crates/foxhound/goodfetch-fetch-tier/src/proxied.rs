@@ -20,16 +20,19 @@ use std::sync::Arc;
 use crate::sync::{AtomicU64, Mutex, Ordering};
 
 use bytes::Bytes;
+use goodfetch_engine::request_signing::SignedHeaders;
 use goodfetch_engine::settings::Resolved;
-use goodfetch_page::document_request::DocumentRequest;
 use goodfetch_page::{BrowserRun, TransportPermit, TransportProxy};
 use goodfetch_protocol::page::SessionId;
 use goodfetch_protocol::page::proxy::ProxyKind;
 use tokio::sync::OnceCell;
 use url::Url;
 
-use crate::driver::{Body, CallFailure, Hop, Reuse, Sending, Sent, Transport, TransportFailure};
-use crate::transports::{LocalSource, Reqwest, TransportConfig};
+use crate::driver::{
+    Body, CallFailure, Finishing, Hop, Reuse, Sending, Sent, Transport, TransportFailure,
+};
+use crate::headers::Headers;
+use crate::transports::{LocalSource, Reqwest, TransportConfig, TransportIdentity};
 
 /// The proxies of a Run's Sessions on its HTTP tier, by Session, each
 /// opened on its Session's first hop; a retired Session's leaves with it.
@@ -39,8 +42,9 @@ pub(crate) struct SessionProxies {
     /// The Run's transport configuration, which each Session's proxied
     /// transport takes with its own local addresses and proxy.
     config: TransportConfig,
-    /// The document request each presents: its Sessions' browser's.
-    presents: Option<DocumentRequest>,
+    /// The identity each presents: its Sessions' browser document request
+    /// or `identified` user agent and signer.
+    presents: Option<TransportIdentity>,
     /// The Run's own transport, sending directly: a Session's hops around
     /// the proxy go on it, unless the Session holds addresses of its own.
     direct: Arc<dyn Transport>,
@@ -57,7 +61,7 @@ impl SessionProxies {
         run: &Arc<BrowserRun>,
         settings: &Resolved,
         config: TransportConfig,
-        presents: Option<DocumentRequest>,
+        presents: Option<TransportIdentity>,
         direct: Arc<dyn Transport>,
     ) -> Self {
         Self {
@@ -149,7 +153,7 @@ pub(crate) struct Proxied {
     ordinal: u64,
     /// Its transport's configuration, without the proxy.
     config: TransportConfig,
-    presents: Option<DocumentRequest>,
+    presents: Option<TransportIdentity>,
     /// Its transport around the proxy, for the hops `proxy.bypass` names.
     direct: Arc<dyn Transport>,
     /// Its proxy and the transport through it, once opened; none when the
@@ -161,6 +165,37 @@ pub(crate) struct Proxied {
 struct Opened {
     proxy: TransportProxy,
     transport: Reqwest,
+}
+
+/// How a Session's resolved proxy applies to a Fetch backend hop (ADRs 0033,
+/// 0092 and 0104; spec #597 stories 7-205 and 7-207).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BackendProxy {
+    /// The Session has no proxy or `proxy.bypass` excludes this URL.
+    None,
+    /// An unauthenticated proxy server URL safe to hand to a Fetch backend.
+    Plain(String),
+    /// A proxy whose route carries credentials (a password or username); the
+    /// engine must send this hop itself instead of handing it to a Fetch backend.
+    Credentialed,
+}
+
+impl BackendProxy {
+    /// Classifies `route` for a Fetch backend hop: any proxy carrying
+    /// `route.credentials` or URL userinfo must stay inside the engine
+    /// (story 7-205); an unauthenticated proxy is forwarded by URL (story 7-207).
+    pub(crate) fn from_route(route: &goodfetch_page::ProxyRoute) -> Self {
+        if route.credentials.is_some() {
+            return Self::Credentialed;
+        }
+        let Ok(parsed) = Url::parse(&route.url) else {
+            return Self::None;
+        };
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Self::Credentialed;
+        }
+        Self::Plain(parsed.to_string())
+    }
 }
 
 impl Proxied {
@@ -205,27 +240,24 @@ impl Proxied {
         Ok(Some(Opened { proxy, transport }))
     }
 
-    /// The Session's proxy server URL with no credentials for a hop to `url`,
-    /// or `None` when the Session has no proxy or `proxy.bypass` bypasses it
-    /// (ADRs 0033 and 0104; spec #597).
-    pub(crate) async fn proxy_server_for(
+    /// Classifies the Session's proxy for a Fetch backend hop to `url`:
+    /// [`BackendProxy::None`] when unproxied or bypassed,
+    /// [`BackendProxy::Plain`] with the unauthenticated proxy URL, or
+    /// [`BackendProxy::Credentialed`] when the proxy route carries a password
+    /// or username so the engine sends the hop itself (ADRs 0033, 0092 and
+    /// 0104; spec #597 stories 7-205 and 7-207).
+    pub(crate) async fn proxy_for_backend(
         &self,
         url: &Url,
-    ) -> Result<Option<String>, TransportFailure> {
+    ) -> Result<BackendProxy, TransportFailure> {
         let opened = self.opened.get_or_try_init(|| self.open()).await?;
         let Some(opened) = opened
             .as_ref()
             .filter(|opened| !opened.proxy.bypasses(url.as_str()))
         else {
-            return Ok(None);
+            return Ok(BackendProxy::None);
         };
-        let route = opened.proxy.route();
-        let Ok(mut parsed) = Url::parse(&route.url) else {
-            return Ok(None);
-        };
-        let _ = parsed.set_username("");
-        let _ = parsed.set_password(None);
-        Ok(Some(parsed.to_string()))
+        Ok(BackendProxy::from_route(&opened.proxy.route()))
     }
 
     /// Warns the Run, once, when the Session outlived its provider's sticky
@@ -252,11 +284,7 @@ impl Transport for Proxied {
             let permit = opened.proxy.permit().await;
             match opened.transport.send(hop, reuse).await {
                 Ok(sent) => {
-                    let proxy_status = sent
-                        .headers
-                        .iter()
-                        .find(|(name, _)| name == "proxy-status")
-                        .map(|(_, value)| value.as_str());
+                    let proxy_status = sent.headers.get("proxy-status");
                     if let Some(error) = opened.proxy.answered(url, sent.status, proxy_status) {
                         if let Some(permit) = permit
                             && opened
@@ -294,10 +322,14 @@ impl Transport for Proxied {
         })
     }
 
-    fn presents(&self, url: &Url) -> Vec<(String, String)> {
+    fn presents(&self, url: &Url) -> Headers {
         // Its transport through the proxy presents what the direct one
-        // does: its Sessions' browser's document request.
+        // does: its Sessions' browser's document request or declared identity.
         self.direct.presents(url)
+    }
+
+    fn sign(&self, url: &Url) -> Option<SignedHeaders> {
+        self.direct.sign(url)
     }
 }
 
@@ -316,5 +348,13 @@ impl Body for Holding {
             }
             chunk
         })
+    }
+
+    fn finish(&mut self) -> Finishing<'_> {
+        self.body.finish()
+    }
+
+    fn truncated(&mut self) -> Finishing<'_> {
+        self.body.truncated()
     }
 }

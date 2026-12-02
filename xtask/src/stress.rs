@@ -13,11 +13,11 @@
 //!   file that change (`--since` the earlier run's head) changed. A test with
 //!   clean passes the plan kept (`--earned`, #2233) runs what its count still
 //!   owes, so it has its whole count across those runs.
-//!   `just merge`'s full gate gives as the base the head of the last full
-//!   gate, when a test reads what merged since (`xtask gate plan`'s
-//!   `stress.base`): everything here reads its range from the base, so the
-//!   tests the quick merges since then added or changed are selected, and the
-//!   tests they deleted judged, with the change's own.
+//!   Stress runs are always scoped to the pull request's merge base (cumulative
+//!   `stress.base` walkback was retired in spec #4186 / #4205), tiered into
+//!   synchronous `T2` (`--tier t2`, lightweight PR-diff tests 20x) and
+//!   asynchronous `T3` (`--tier t3`, heavy browser/container/E2E/integration
+//!   tests), with stratified quarantine exit (`200` lightweight / `50` heavy).
 //!   A test the base lists and the head does not fails the selection,
 //!   unless a `Quality-change` trailer of the change names its ID (the
 //!   Floor; `deleted`).
@@ -53,8 +53,34 @@ use crate::runners::{Runner, TestId};
 /// How many times a new or changed test runs (ADR 0064).
 const CHANGED_RUNS: u32 = 20;
 
-/// How many times a test taken off the quarantine list runs (ADR 0064).
-const UNQUARANTINED_RUNS: u32 = 200;
+/// Cost tier for stress test selection (ADR 0064, amended 2026-11-30;
+/// spec #4186, #4205).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum StressTier {
+    /// Synchronous `T2` stress: strictly lightweight (`hermetic`, non-browser,
+    /// non-container, non-E2E) new/changed tests of the current PR diff.
+    #[default]
+    T2,
+    /// Asynchronous `T3` stress: heavy (`browser`, `container`, E2E, `lazyfs`,
+    /// `soak`, `journeys`) tests deferred out of synchronous `T2`.
+    T3,
+    /// Both lightweight and heavy tests (diagnostic / full cross-runner checks).
+    All,
+}
+
+impl StressTier {
+    fn includes(self, heavy: bool) -> bool {
+        match self {
+            Self::T2 => !heavy,
+            Self::T3 => heavy,
+            Self::All => true,
+        }
+    }
+}
+
+/// Canonical heavy-test cost-tier classifier owned by `runners` (#4205, #4214).
+#[cfg(test)]
+use crate::runners::is_heavy_test;
 
 /// The file a runner's saved listing is written to, in its commit's folder.
 fn saved_file(runner: Runner) -> &'static str {
@@ -196,6 +222,57 @@ fn changed_since(root: &Path, commit: &str) -> Result<BTreeSet<String>> {
     .collect())
 }
 
+/// Evaluates the required stress count for a single listed test after
+/// applying quarantine exit stratification, tier filtering, and earned passes.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "selection inputs are distinct read-only sets from select()"
+)]
+fn owed_count(
+    runner: Runner,
+    listed: &Listed,
+    test_file: Option<&str>,
+    listed_in_the_change: &BTreeSet<(Runner, TestId)>,
+    listed_at_base: &BTreeSet<TestId>,
+    reached: &BTreeSet<TestId>,
+    changed: &BTreeSet<String>,
+    since: &BTreeSet<String>,
+    narrowing: Option<&Narrowing>,
+    tier: StressTier,
+    deferred_heavy: &mut usize,
+) -> Option<u32> {
+    let exit_tier = quarantine::exit_tier(runner, &listed.test, test_file);
+    let heavy = exit_tier.is_heavy();
+    let unquarantined_runs = exit_tier.runs();
+    let pull_request = if listed_in_the_change.contains(&(runner, listed.test.clone())) {
+        Some(unquarantined_runs)
+    } else if !listed_at_base.contains(&listed.test)
+        || reached.contains(&listed.test)
+        || test_file.is_some_and(|file| changed.contains(file))
+    {
+        Some(CHANGED_RUNS)
+    } else {
+        None
+    }
+    .filter(|_| narrowing.is_none_or(|narrowing| narrowing.holds(&listed.location)));
+    let changed_since_earlier = test_file
+        .is_some_and(|file| since.contains(file))
+        .then_some(CHANGED_RUNS);
+    let count = pull_request.max(changed_since_earlier)?;
+    if !tier.includes(heavy) {
+        if heavy && tier == StressTier::T2 {
+            *deferred_heavy += 1;
+        }
+        return None;
+    }
+    let earned = narrowing
+        .and_then(|narrowing| narrowing.earned.get(listed.test.as_str()))
+        .copied()
+        .unwrap_or(0);
+    let owed = count.saturating_sub(earned);
+    (owed > 0).then_some(owed)
+}
+
 /// The tests the change from `base` to the workspace at `root` stresses,
 /// and those it deletes.
 fn select(
@@ -204,6 +281,7 @@ fn select(
     base: &str,
     saved: Option<&Path>,
     narrowing: Option<&Narrowing>,
+    tier: StressTier,
 ) -> Result<Selection> {
     let base = git::commit(root, base)?;
     let changed = changed_since(root, &base)?;
@@ -229,6 +307,7 @@ fn select(
     let root = canonical(root)?;
 
     let mut selection = Vec::new();
+    let mut deferred_heavy = 0usize;
     let mut head_listings = BTreeMap::new();
     for runner in Runner::ALL.into_iter().filter(|runner| lists(*runner)) {
         let head = listing::parse(runner, &root, &runners.output(runner, &root, None)?)?;
@@ -248,45 +327,37 @@ fn select(
             Runner::Nextest | Runner::Pytest => BTreeSet::new(),
         };
         let listed_at_base = &base_listings[&runner];
-        for Listed { test, location } in head {
-            if head_list.contains(&(runner, test.clone())) {
+        for listed in head {
+            if head_list.contains(&(runner, listed.test.clone())) {
                 continue;
             }
-            let test_file = file(&root, &packages, &location, &test);
-            let pull_request = if listed_in_the_change.contains(&(runner, test.clone())) {
-                Some(UNQUARANTINED_RUNS)
-            } else if !listed_at_base.contains(&test)
-                || reached.contains(&test)
-                || test_file
-                    .as_ref()
-                    .is_some_and(|file| changed.contains(file))
-            {
-                Some(CHANGED_RUNS)
-            } else {
-                None
-            }
-            .filter(|_| narrowing.is_none_or(|narrowing| narrowing.holds(&location)));
-            let changed_since_earlier = test_file
-                .as_ref()
-                .is_some_and(|file| since.contains(file))
-                .then_some(CHANGED_RUNS);
-            let Some(count) = pull_request.max(changed_since_earlier) else {
+            let test_file = file(&root, &packages, &listed.location, &listed.test);
+            let Some(owed) = owed_count(
+                runner,
+                &listed,
+                test_file.as_deref(),
+                &listed_in_the_change,
+                listed_at_base,
+                &reached,
+                &changed,
+                &since,
+                narrowing,
+                tier,
+                &mut deferred_heavy,
+            ) else {
                 continue;
             };
-            let earned = narrowing
-                .and_then(|narrowing| narrowing.earned.get(test.as_str()))
-                .copied()
-                .unwrap_or(0);
-            let owed = count.saturating_sub(earned);
-            if owed == 0 {
-                continue;
-            }
             selection.push(Selected {
                 count: owed,
                 runner,
-                test,
+                test: listed.test,
             });
         }
+    }
+    if deferred_heavy > 0 {
+        output::error(&format!(
+            "stress(t2): deferred {deferred_heavy} heavy (browser/container/E2E) test(s) to asynchronous T3 stress (ADR 0064)"
+        ));
     }
     let deleted = deleted::judge(&root, &base, &base_listings, &head_listings)?;
     Ok(Selection {
@@ -612,6 +683,10 @@ pub(crate) enum Command {
         /// does not fail the selection.
         #[arg(long, requires = "within")]
         merged: bool,
+        /// Cost tier to select (`t2` lightweight-only [default], `t3` heavy-only,
+        /// or `all`; ADR 0064, amended 2026-11-30).
+        #[arg(long, value_enum, default_value_t = StressTier::T2)]
+        tier: StressTier,
     },
     /// Saves each runner's listing of the workspace into `<out>/<HEAD's
     /// commit>/`, for the changes whose base it is.
@@ -635,6 +710,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             since,
             earned,
             merged,
+            tier,
         } => {
             let runners = Runners {
                 cargo: &environment.cargo,
@@ -653,7 +729,14 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
                     }),
                 })
             };
-            let selection = select(root, &runners, &base, saved.as_deref(), narrowing.as_ref())?;
+            let selection = select(
+                root,
+                &runners,
+                &base,
+                saved.as_deref(),
+                narrowing.as_ref(),
+                tier,
+            )?;
             // Stdout is the selection, which `just stress` reads.
             check::note_to(&selection.accepted, output::error);
             if merged {
@@ -683,4 +766,49 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heavy_classification_defers_real_container_browser_and_compile_fail_modules() {
+        let heavy_cases = [
+            "goodfetch-sink::it postgres::writes_rows",
+            "goodfetch-sink::it cloud_stores::s3_roundtrip",
+            "goodfetch-sink::it mysql_duckdb_smtp::mysql_insert",
+            "goodfetch-sink::it sftp_ftp::upload_and_read",
+            "goodfetch-collie::it navigation_egress::blocks_private_ip",
+            "goodfetch-collie::it request_kinds::blocks_fonts",
+            "goodfetch-collie::it page::navigates_to_url",
+            "goodfetch-collie::it page_events::emits_console",
+            "goodfetch-collie::it locator::clicks_button",
+            "goodfetch-collie::it sessions::isolates_cookies",
+            "goodfetch-collie::it source_build::smoke",
+            "goodfetch-foxhound::it light_browser::renders_page",
+            "goodfetch-fetch-tier::it light_browser::fallback",
+            "goodfetch-foxhound-compile-fail::it compile_fail::rejects_invalid_state",
+        ];
+        for raw in heavy_cases {
+            let id = TestId::parse(Runner::Nextest, raw).unwrap();
+            assert!(
+                is_heavy_test(Runner::Nextest, &id, None),
+                "expected heavy T3 classification for `{raw}`"
+            );
+        }
+
+        let lightweight_cases = [
+            "goodfetch-engine::goodfetch-engine router::matches_path",
+            "goodfetch-sink::goodfetch-sink batch::flushes_on_limit",
+            "goodfetch-collie::goodfetch-collie selector::parses_css",
+        ];
+        for raw in lightweight_cases {
+            let id = TestId::parse(Runner::Nextest, raw).unwrap();
+            assert!(
+                !is_heavy_test(Runner::Nextest, &id, None),
+                "expected lightweight T2 classification for `{raw}`"
+            );
+        }
+    }
 }

@@ -48,20 +48,22 @@
 # suites, so a red one shows before hours of suites and stress runs (issue
 # 2040); the stress run of the new and changed tests
 # (`just stress`) runs after the Pre-merge suite, whose build its listings
-# reuse. In the full gate it takes the tests new and changed since the last
-# full gate's head, when a test reads what merged since (the plan's
-# `stress.base`), so those a quick merge added get their runs there.
+# reuse, scoped to the current PR's merge base (cumulative `stress.base`
+# walkback was retired in spec #4186 / #4205).
 #
-# A red step ends no form of the gate (ADR 0135's amendment of 2026-11-10):
-# every other step still runs, the steps beside to their own end, each step
-# of the full gate records its result, and the gate's end names every red
-# step and fails with the first one's exit status, as `just quick` reports
-# every failure of its run. So a change meets all its reds in one gate, and
-# the next gate reuses each green result the fix does not reach. Any red
-# still means no merge. What ends the gate where it is, stopping the steps
-# beside, is a fault of the gate itself: a setup of the OS services that
-# fails, a step list or a plan the script cannot read, a result that cannot
-# be recorded, or a stop.
+# Ordered stage fail-fast and T2 circuit breaker (ADR 0135's note of
+# 2026-11-30, spec #4186 / #4202): steps execute in four ordered stages
+# (`pre-filter` -> `cross-compile` -> `quick-and-lint` -> `t2-integration`).
+# Stages fail fast when an earlier stage goes red, `quick-and-lint` keeps going
+# across its sibling steps to report all quick/lint faults together, and
+# `t2-integration` halts remaining chunks/steps once the bounded circuit
+# breaker trips (> 15 new failing tests, >= 3 failing packages, or an infra
+# fault), recording completed green crates via `--halted` so the next gate
+# reuses them. Asynchronous `T3` runs (`GOODFETCH_GATE_FAIL_FAST=0`) keep
+# running every step for full diagnostics. Any red still means no merge. What
+# ends the gate where it is, stopping the steps beside, is a fault of the gate
+# itself: a setup of the OS services that fails, a step list or a plan the
+# script cannot read, a result that cannot be recorded, or a stop.
 #
 # `all` and `quick` are incremental (ADR 0135): on a head that descends from
 # a head whose gate already ran, they reuse the green results of the steps,
@@ -89,12 +91,16 @@ set -euo pipefail
 # Runs a step's command between the lines that say when it started and
 # ended, in UTC, and returns its exit status.
 timed() {
-  local step=$1 status=0 started
+  local step=$1 status=0 started elapsed
   shift
   started=$(date -u +%s)
   echo "Gate step $step: started at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   "$@" || status=$?
-  echo "Gate step $step: ended at $(date -u +%Y-%m-%dT%H:%M:%SZ) after $(($(date -u +%s) - started)) s, exit status $status"
+  elapsed=$(($(date -u +%s) - started))
+  echo "Gate step $step: ended at $(date -u +%Y-%m-%dT%H:%M:%SZ) after $elapsed s, exit status $status"
+  if [[ -n ${GOODFETCH_GATE_TIMING_FILE:-} ]]; then
+    printf 'step\t%s\t%s\t%s\n' "$step" "$elapsed" "$status" >>"$GOODFETCH_GATE_TIMING_FILE" || true
+  fi
   return "$status"
 }
 
@@ -102,37 +108,74 @@ timed() {
 # met them, and the gate's own status: the first one's.
 red=()
 verdict=0
-# Notes that a step ended red with an exit status; the gate goes on.
+halted_reason=""
+# Hybrid fail-fast (`spec #4186`, #4202): enabled by default on T1/T2
+# (stage-level fail-fast between pre-filter -> cross-compile -> quick-and-lint
+# -> t2-integration, keep-going within quick-and-lint, and bounded circuit
+# breaker inside t2-integration). Set GOODFETCH_GATE_FAIL_FAST=0 for T3
+# (`fail-fast = false`).
+fail_fast=${GOODFETCH_GATE_FAIL_FAST:-1}
+# Notes that a step ended red with an exit status.
 went_red() {
   red+=("$1: exit status $2")
   [[ $verdict -ne 0 ]] || verdict=$2
 }
-# The gate's end: passes when no step ended red, else names each red step
-# and fails with the first one's status.
+# Tracks whether any test-producing step actually executed during this gate run
+# so early pre-filter or cross-compile halts do not ingest stale JUnit XML.
+ran_test_step=0
+mark_test_step() {
+  case $1 in
+    quick | pre-merge | t2-suite | stress | smoke-journeys | linux | visual | features-tests | kennel | simulation)
+      ran_test_step=1
+      ;;
+  esac
+}
+# Automatically ingests pass and fail JUnit XML outputs from every planned T1
+# and T2 gate run that executed at least one test step into the persistent
+# local history store (`GOODFETCH_RESULTS_DIR`; spec #4186, #4203). Non-fatal
+# if ingestion warns so it never masks a gate verdict.
+ingest_local_results() {
+  [[ -n ${planning:-} && ${ran_test_step:-0} -eq 1 ]] || return 0
+  local outcome=pass
+  [[ ${1:-0} -eq 0 ]] || outcome=fail
+  just _gate-ingest-results "$form" "$outcome" ||
+    echo "warning: local JUnit history ingest failed for $form ($outcome)" >&2
+}
+# The gate's end: ingests local T1/T2 JUnit results on both pass and fail,
+# passes when no step ended red, else names each red step and fails with the
+# first one's status.
 conclude() {
-  [[ ${#red[@]} -gt 0 ]] || exit 0
+  if [[ ${#red[@]} -eq 0 ]]; then
+    ingest_local_results 0
+    exit 0
+  fi
+  ingest_local_results "$verdict"
   local noun=steps
   [[ ${#red[@]} -gt 1 ]] || noun=step
-  echo "error: the gate is red: ${#red[@]} $noun failed, and every other step ran" >&2
+  if [[ -n $halted_reason ]]; then
+    echo "error: the gate is red: ${#red[@]} $noun failed ($halted_reason)" >&2
+  else
+    echo "error: the gate is red: ${#red[@]} $noun failed, and every other step ran" >&2
+  fi
   printf '  %s\n' "${red[@]}" >&2
   exit "$verdict"
 }
 
 all=${1:-}
 case "$all" in
-  all | quick | batch | docs | preflight | "") ;;
+  all | t2 | quick | batch | docs | preflight | "") ;;
   *)
-    echo "error: the argument is \`all\`, \`quick\`, \`batch\`, \`docs\` or \`preflight\`, not $all" >&2
+    echo "error: the argument is \`all\`, \`t2\`, \`quick\`, \`batch\`, \`docs\` or \`preflight\`, not $all" >&2
     exit 2
     ;;
 esac
 form=${all:-changed}
 # The forms the plan reads and the record keeps: the full gate's,
-# preflight's units of it, and the quick gate's and a batch's, whose
-# hosted-owned units a hosted run on the tree already holds (ADR 0135's
-# amendment of 2026-11-22).
+# preflight's units of it, `t2` (no-new-red ratchet mode, D2), and the quick
+# gate's and a batch's, whose hosted-owned units a hosted run on the tree
+# already holds (ADR 0135's amendment of 2026-11-22).
 planning=""
-[[ $form != all && $form != preflight && $form != quick && $form != batch ]] || planning=yes
+[[ $form != all && $form != t2 && $form != preflight && $form != quick && $form != batch ]] || planning=yes
 # The layer the record names for each result this run gives (`xtask gate
 # record --by`): `preflight` for that form, else `GOODFETCH_GATE_LAYER`'s,
 # which the backstop and the hosted jobs set, and `merge` by default. A
@@ -143,6 +186,8 @@ layer=${GOODFETCH_GATE_LAYER:-merge}
 
 # shellcheck source=ci/output-value.sh
 source "$(dirname "${BASH_SOURCE[0]}")/output-value.sh"
+# shellcheck source=ci/gate-host.sh
+source "$(dirname "${BASH_SOURCE[0]}")/gate-host.sh"
 
 # On Linux the host runs the tests only Linux decides itself (ci/linux.sh),
 # so it sets up every OS service they use first, as a CI job does, and every
@@ -162,21 +207,35 @@ os_services() {
   export GOODFETCH_TEST_DNS_NAMESPACE=${GOODFETCH_TEST_DNS_NAMESPACE:-sudo}
 }
 
-# The gate's forms use every thread, whatever the shell that started them
-# capped: a caller's NEXTEST_TEST_THREADS or CARGO_BUILD_JOBS, such as the
-# server's shared settings export for implementers, would cap nextest and
-# Cargo for the whole gate (the test-gate audit's F1). A run over what
-# changed keeps the caller's.
+# Dynamically size NEXTEST_TEST_THREADS and CARGO_BUILD_JOBS from the gate's
+# allocated core and RAM budget (spec #4186, #4201) instead of blindly
+# unsetting them and starving concurrent agents. A run over what changed keeps
+# the caller's values.
 if [[ $form != changed ]]; then
-  removed=()
-  for variable in NEXTEST_TEST_THREADS CARGO_BUILD_JOBS; do
-    if [[ -n ${!variable+set} ]]; then
-      removed+=("$variable=${!variable}")
-      unset "$variable"
-    fi
+  gate_compute_budget
+  if [[ -z ${GOODFETCH_GATE_IN_CGROUP:-} ]]; then
+    echo "Gate budget: cores=$gate_cores/$gate_total_cpus (AllowedCPUs=$gate_cpus), MemoryHigh=${gate_memory_high_gb}G, NEXTEST_TEST_THREADS=$NEXTEST_TEST_THREADS, CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS"
+  fi
+fi
+
+# Pre-flight checks and Linux cgroup v2 isolation for planned T1/T2 gates
+# (spec #4186, #4201): reject narrowing variables, fail closed below the free
+# disk floor (default 65 GB), and enter the delegated cgroup v2 scope before
+# taking locks or running any step.
+records=""
+if [[ -n $planning ]]; then
+  narrowing=$(compgen -e |
+    grep -E '^(GOODFETCH_TEST_SELECTION|GOODFETCH_TEST_ENGINE|GOODFETCH_ORDER_SEED|PYTEST_ADDOPTS|PYTEST_PLUGINS|PYTEST_DISABLE_PLUGIN_AUTOLOAD|INSTA_.*|VITEST_.*|NEXTEST_.*|PWTEST_.*|PW_TEST_.*)$' |
+    grep -Ev '^NEXTEST_(DOUBLE_SPAWN|TEST_THREADS|STATUS_LEVEL|FINAL_STATUS_LEVEL|FAILURE_OUTPUT|SUCCESS_OUTPUT|HIDE_PROGRESS_BAR|SHOW_PROGRESS|MAX_PROGRESS_BAR_WIDTH|NO_INPUT_HANDLER|COLOR)$' || true)
+  for variable in $narrowing; do
+    echo "error: $variable is set, which narrows or changes what \`just pre-merge $form\` runs; unset it for a gate run" >&2
   done
-  if [[ ${#removed[@]} -gt 0 ]]; then
-    echo "The gate removed ${removed[*]} from its environment, so every step uses every thread"
+  [[ -z $narrowing ]] || exit 2
+
+  records=$("$(dirname "${BASH_SOURCE[0]}")/gate-records.sh")
+  if [[ -z ${GOODFETCH_GATE_IN_CGROUP:-} ]]; then
+    gate_check_free_disk target "The gate's target/"
+    gate_maybe_enter_cgroup "${BASH_SOURCE[0]}" "$@"
   fi
 fi
 
@@ -188,13 +247,21 @@ listing=$(just _gate-steps "$form")
 order=$(output_value steps "$listing")
 read -ra steps <<<"$order"
 
-rm -rf target/skipped.txt target/red-steps
+rm -rf target/skipped.txt target/red-steps target/t2-junit target/t2-logs target/smoke-junit target/non-junit-failure.txt target/junit target/nextest/*/junit.xml
 # The docs form runs its steps one after the other on the host, recording
-# nothing.
+# nothing, with stage-level fail-fast between pre-filter and quick-and-lint.
 if [[ $form == docs ]]; then
   trap 'just _skips-report' EXIT
   echo "The docs gate: the change is documents alone, so only the checks that read its commits, the bar and documents run; the code lints and every suite do not (xtask affected's gate=docs, ADR 0135)."
+  current_stage=""
   for step in "${steps[@]}"; do
+    stage=$(output_value "$step.stage" "$listing")
+    if [[ -n $current_stage && $stage != "$current_stage" && $fail_fast != 0 && ${#red[@]} -gt 0 ]]; then
+      halted_reason="halted after stage $current_stage before $stage"
+      echo "Gate stage $current_stage: halted before $stage (stage fail-fast; ${#red[@]} red step(s))" >&2
+      conclude
+    fi
+    current_stage=$stage
     arguments=$(output_value "$step.just" "$listing")
     read -ra command <<<"$arguments"
     status=0
@@ -225,9 +292,12 @@ beside() {
 ended=""
 # shellcheck disable=SC2329 # called through timed
 beside_step() {
-  local name=$1 status=0
+  local name=$1 status=0 log_file="target/t2-logs/$1.log"
   shift
-  just "$@" || status=$?
+  mkdir -p target/t2-logs
+  : >"$log_file"
+  just "$@" 2>"$log_file" || status=$?
+  [[ ! -s $log_file ]] || cat "$log_file" >&2
   echo "$status" >"$ended/$name"
   return "$status"
 }
@@ -252,36 +322,11 @@ on_exit() {
     done
   fi
   [[ -z $ended ]] || rm -rf "$ended"
+  gate_release_quiet_share_lock
   [[ ${#locks[@]} -eq 0 ]] || rm -rf "${locks[@]}"
   just _skips-report
 }
 trap on_exit EXIT
-
-# A whole-workspace gate run that narrows what runs, swaps the executables
-# under test or lets a failing assertion pass would record results a normal
-# run then reuses, so it fails before any step (ADR 0135): the test
-# selection, engine and order seed; pytest's added options and plugins
-# (`PYTEST_ADDOPTS` can add `-k` or `--deselect`); every variable of insta
-# (`INSTA_FORCE_PASS`, `INSTA_GLOB_FILTER`, `INSTA_UPDATE`…), Vitest,
-# Playwright's test runner (`PWTEST_*`, `PW_TEST_*`), and nextest
-# (`NEXTEST_*`, e.g. retries, profiles, filters, no-tests) except nextest's
-# output, display and parallelism settings (`NEXTEST_TEST_THREADS`, already
-# unset above; `NEXTEST_DOUBLE_SPAWN`, exported by the justfile; and
-# `NEXTEST_STATUS_LEVEL`, `NEXTEST_FINAL_STATUS_LEVEL`,
-# `NEXTEST_FAILURE_OUTPUT`, `NEXTEST_SUCCESS_OUTPUT`,
-# `NEXTEST_HIDE_PROGRESS_BAR`, `NEXTEST_SHOW_PROGRESS`,
-# `NEXTEST_MAX_PROGRESS_BAR_WIDTH`, `NEXTEST_NO_INPUT_HANDLER`,
-# `NEXTEST_COLOR`). The rest of the environment that changes how tests run
-# is part of the record's host fingerprint.
-if [[ -n $planning ]]; then
-  narrowing=$(compgen -e |
-    grep -E '^(GOODFETCH_TEST_SELECTION|GOODFETCH_TEST_ENGINE|GOODFETCH_ORDER_SEED|PYTEST_ADDOPTS|PYTEST_PLUGINS|PYTEST_DISABLE_PLUGIN_AUTOLOAD|INSTA_.*|VITEST_.*|NEXTEST_.*|PWTEST_.*|PW_TEST_.*)$' |
-    grep -Ev '^NEXTEST_(DOUBLE_SPAWN|TEST_THREADS|STATUS_LEVEL|FINAL_STATUS_LEVEL|FAILURE_OUTPUT|SUCCESS_OUTPUT|HIDE_PROGRESS_BAR|SHOW_PROGRESS|MAX_PROGRESS_BAR_WIDTH|NO_INPUT_HANDLER|COLOR)$' || true)
-  for variable in $narrowing; do
-    echo "error: $variable is set, which narrows or changes what \`just pre-merge $form\` runs; unset it for a gate run" >&2
-  done
-  [[ -z $narrowing ]] || exit 2
-fi
 
 # Takes the lock `$1` for this run, a folder holding its process ID, or
 # fails before any step naming what it guards (`$2`) while the process that
@@ -302,15 +347,14 @@ take_lock() {
   echo "$$" >"$1/pid"
 }
 # One gate run at a time in a worktree, since two would share the tests'
-# JUnit files and exercise records; and one at a time on a head, in whichever
+# JUnit files and exercise records; one at a time on a head, in whichever
 # worktree, since every worktree records into the one folder
-# (ci/gate-records.sh), where a second run's plan would replace the first's
-# record and plan of that head while the first still records into them.
-records=""
+# (ci/gate-records.sh); and mutually exclusive with `strict-exclusive`
+# benchmarks via the shared `quiet share` host lock (#4152, #4201).
 if [[ -n $planning ]]; then
-  records=$("$(dirname "${BASH_SOURCE[0]}")/gate-records.sh")
   take_lock target/gate-lock "this worktree's gate"
   take_lock "$records/$(git rev-parse --verify --quiet HEAD 2>/dev/null || echo none).lock" "the record of this head"
+  gate_acquire_quiet_share_lock "gate:$form" "$records"
 fi
 
 os_services
@@ -326,25 +370,25 @@ os_services
 # is recorded once its whole step has ended (`just _gate-record`), for the
 # planned head only, which is `none` on a working tree with uncommitted
 # changes. Over what changed there is no plan, and every step runs in full.
-#
-# The plan also names the head the stress run compares this one with in
-# place of the change's base (`stress.base`, `-` for the change's base): the
-# head of the last full gate `main` holds, so the run covers the tests the
-# quick merges since then added or changed (ADR 0135's amendment of
-# 2026-11-10). `stress_base` is empty for the change's base, as `just
-# stress` takes it.
 plan=""
 previous=""
 planned=""
-stress_base=""
+perf_base=""
 if [[ -n $planning ]]; then
   [[ $form != preflight ]] || echo "Preflight: the full gate's units only the gate host runs, the counted rows and the stress run, recorded by the layer preflight in $records, so the full gate on the same tree reuses them (ADR 0135)."
-  [[ $form != quick ]] || echo "The quick gate: no test reads this change, so perf, the Linux-only and visual tests, the Pre-merge suite, the stress run, TLC, the MSRV build, Miri, loom, the Simulation and the Windows build under Wine do not run (xtask affected's gate=quick, ADR 0135)."
+  [[ $form != quick ]] || echo "The quick gate: no test reads this change, so perf, the Linux-only and visual tests, the Pre-merge suite, the stress run, TLC, the MSRV build, Miri, loom and the Simulation do not run (xtask affected's gate=quick, ADR 0135)."
+  if [[ $form == t2 ]]; then
+    if [[ ${GOODFETCH_OBSERVE_T2:-0} == 1 ]]; then
+      echo "The T2 gate (no-new-red ratchet mode, --observe-t2 observation window; ADR 0135, D2): runs affected hermetic integration suites, non-Rust surfaces, path-triggered formal checks, lightweight stress and the 8-Journey E2E Smoke Core."
+    else
+      echo "The T2 gate (no-new-red ratchet mode; ADR 0135, D2): runs affected hermetic integration suites, non-Rust surfaces, path-triggered formal checks, lightweight stress and the 8-Journey E2E Smoke Core."
+    fi
+  fi
   plan=$(just _gate-plan "$form" "$layer")
   previous=$(output_value previous "$plan")
   planned=$(output_value head "$plan")
-  stress_base=$(output_value stress.base "$plan")
-  [[ $stress_base != - ]] || stress_base=""
+  perf_base=$(output_value perf.base "$plan")
+  [[ $perf_base != - ]] || perf_base=""
 fi
 # A step's action in the plan: `run` without one.
 action() {
@@ -387,11 +431,31 @@ record() {
     just _gate-record "$layer" "$planned" "$1" pass
     return
   fi
-  local evidence=() folder
+  local evidence=() folder file halted=${3:-}
   case $1 in
     # Only after nextest's tests alone failed (the suite's 100, kept when
-    # the exercise audit passed).
-    pre-merge) [[ $2 -ne 100 ]] || evidence=(--junit target/nextest/ci/junit.xml) ;;
+    # the exercise audit passed), or after a circuit-breaker halt that left
+    # completed green crates' JUnit files (never when `features-audit` failed).
+    pre-merge | t2-suite)
+      local junit_file=target/nextest/ci/junit.xml
+      [[ $1 != t2-suite ]] || junit_file=target/nextest/t2/junit.xml
+      if [[ ${suite_audit_failed:-0} -eq 0 ]]; then
+        if [[ ${pre_merge_chunked:-0} -eq 1 ]]; then
+          if [[ $halted == --halted || ${suite_nextest_status:-0} -eq 100 ]]; then
+            for file in target/t2-junit/*.xml; do
+              [[ ! -f $file ]] || evidence+=(--junit "$file")
+            done
+            if [[ $halted == --halted && ${#evidence[@]} -gt 0 ]]; then
+              evidence+=(--halted)
+            fi
+          fi
+        elif [[ $halted == --halted && ${suite_nextest_status:-0} -ne 0 && -f $junit_file ]]; then
+          evidence=(--junit "$junit_file" --halted)
+        elif [[ ${suite_nextest_status:-0} -eq 100 && $2 -eq 100 ]]; then
+          evidence=(--junit "$junit_file")
+        fi
+      fi
+      ;;
     stress)
       evidence=(--selection target/stress-selection.tsv
         --red-commands target/stress-red-commands.tsv --started "$started")
@@ -402,11 +466,116 @@ record() {
   esac
   just _gate-record "$layer" "$planned" "$1" fail ${evidence[@]+"${evidence[@]}"}
 }
+# Evaluates the `t2-integration` bounded circuit breaker (#4202): returns 0
+# to continue or 1 when tripped (setting `breaker_tripped` and `halted_reason`).
+breaker_tripped=""
+check_t2_circuit_breaker() {
+  local step=$1 status=$2 log_file=${3:-} min_free_gb on free_gb file breaker_args=() has_chunks=0
+  [[ $fail_fast != 0 ]] || return 0
+  min_free_gb=${GOODFETCH_GATE_MIN_FREE_GB:-$GATE_DEFAULT_MIN_FREE_GB}
+  on=$(gate_existing_path target)
+  free_gb=$(df -Pk "$on" | awk 'NR == 2 { print int($4 / 1048576) }')
+  breaker_args=(--min-free-gb "$min_free_gb" --free-disk-gb "$free_gb" --exit-status "$status")
+  if [[ -n $log_file && -f $log_file ]]; then
+    breaker_args+=(--log "$log_file")
+  fi
+  for file in target/t2-junit/*.xml; do
+    if [[ -f $file ]]; then
+      breaker_args+=(--junit "$file")
+      has_chunks=1
+    fi
+  done
+  if [[ $has_chunks -eq 0 && -f target/nextest/ci/junit.xml ]]; then
+    breaker_args+=(--junit target/nextest/ci/junit.xml)
+  fi
+  if [[ $has_chunks -eq 0 && -f target/nextest/t2/junit.xml ]]; then
+    breaker_args+=(--junit target/nextest/t2/junit.xml)
+  fi
+  for file in target/junit/*.xml; do
+    [[ ! -f $file ]] || breaker_args+=(--junit "$file")
+  done
+  if ! just _gate-circuit-breaker "${breaker_args[@]}"; then
+    breaker_tripped="circuit breaker tripped after $step"
+    halted_reason="circuit breaker tripped in stage t2-integration after $step"
+    return 1
+  fi
+  return 0
+}
+# Evaluates `T2` test results against the known-failures ratchet in no-new-red
+# mode (`D2`, spec #4187 / #4212): returns 0 when every failure is accounted
+# for (or `--observe-t2` is active), and emits `note[ratchet-cleanup]`
+# reminders whenever a listed failure now passes. Strictly isolates JUnit
+# inputs per step (or explicit chunk path `$3`) so stale JUnit from an earlier
+# step or chunk can never mask a failure in another.
+evaluate_t2_ratchet() {
+  local step=$1 status=$2 explicit_junit=${3:-} file has_junit=0 ratchet_args=()
+  [[ $form == t2 ]] || return "$status"
+  ratchet_args=(--exit-status "$status")
+  if [[ ${GOODFETCH_OBSERVE_T2:-0} == 1 ]]; then
+    ratchet_args+=(--observe-t2)
+  fi
+  if [[ -s target/non-junit-failure.txt ]]; then
+    ratchet_args+=(--non-test-failure)
+  fi
+  if [[ -n $explicit_junit ]]; then
+    if [[ -f $explicit_junit || -d $explicit_junit ]]; then
+      ratchet_args+=(--junit "$explicit_junit")
+      has_junit=1
+    fi
+  elif [[ $step == smoke-journeys ]]; then
+    for file in target/smoke-junit/*.xml; do
+      if [[ -f $file ]]; then
+        ratchet_args+=(--junit "$file")
+        has_junit=1
+      fi
+    done
+  else
+    if [[ -f target/nextest/t2/junit.xml ]]; then
+      ratchet_args+=(--junit target/nextest/t2/junit.xml)
+      has_junit=1
+    fi
+    for file in target/junit/*.xml; do
+      if [[ -f $file ]]; then
+        ratchet_args+=(--junit "$file")
+        has_junit=1
+      fi
+    done
+  fi
+  if [[ $status -eq 0 && $has_junit -eq 0 && ! -s target/non-junit-failure.txt ]]; then
+    return 0
+  fi
+  if just _gate-evaluate-ratchet "${ratchet_args[@]}"; then
+    if [[ $status -ne 0 ]]; then
+      if [[ ${GOODFETCH_OBSERVE_T2:-0} == 1 ]]; then
+        echo "Gate step $step: non-blocking under --observe-t2 observation window (exit status $status)" >&2
+      else
+        echo "Gate step $step: all failures accounted for in the known-failures ratchet (no-new-red T2 pass)" >&2
+      fi
+    fi
+    return 0
+  fi
+  return "$status"
+}
+# Captures a `t2-integration` command's stderr into `$1` while echoing it back
+# to stderr unchanged so `check_t2_circuit_breaker --log` can inspect service
+# and infrastructure fault markers without disturbing stdout.
+# shellcheck disable=SC2329 # called through timed
+run_logged() {
+  local log_file=$1 status=0
+  shift
+  mkdir -p target/t2-logs
+  : >"$log_file"
+  "$@" 2>"$log_file" || status=$?
+  [[ ! -s $log_file ]] || cat "$log_file" >&2
+  return "$status"
+}
 # Removes what an earlier run of a step left of the files its record reads,
 # so they are this run's.
 clear_evidence() {
   case $1 in
     stress) rm -rf target/stress-selection.tsv target/stress-red-commands.tsv target/junit/repeat-* ;;
+    smoke-journeys) rm -rf target/smoke-junit target/non-junit-failure.txt ;;
+    t2-suite) rm -rf target/t2-junit target/nextest/t2/junit.xml target/junit/*.xml target/non-junit-failure.txt ;;
   esac
 }
 # When the gated step began, which a failed stress run's clean passes age from.
@@ -421,7 +590,7 @@ started=""
 # folder or a copy that cannot be made only warns: it changes no verdict.
 keep_results() {
   local kept=target/red-steps/$1 results
-  for results in target/nextest target/junit; do
+  for results in target/nextest target/junit target/smoke-junit; do
     [[ -e $results ]] || continue
     if ! { mkdir -p "$kept" && cp -R "$results" "$kept/"; }; then
       echo "warning: $results, as the red step $1 left it, was not kept in $kept" >&2
@@ -432,11 +601,38 @@ keep_results() {
 # its result files and notes the step. A result that cannot be recorded ends
 # the gate.
 gated() {
-  local step=$1 status=0
+  local step=$1 status=0 log_file=""
   shift
+  mark_test_step "$step"
   clear_evidence "$step"
   started=$(date +%s)
-  timed "$step" "$@" || status=$?
+  if [[ ${current_stage:-} == t2-integration && $fail_fast != 0 ]]; then
+    log_file="target/t2-logs/${step}.log"
+    if [[ $form == t2 && $step == smoke-journeys ]]; then
+      timed "$step" run_logged "$log_file" env GOODFETCH_TEST_KEEP_GOING=1 "$@" || status=$?
+    else
+      timed "$step" run_logged "$log_file" "$@" || status=$?
+    fi
+  else
+    if [[ $form == t2 && $step == smoke-journeys ]]; then
+      timed "$step" env GOODFETCH_TEST_KEEP_GOING=1 "$@" || status=$?
+    else
+      timed "$step" "$@" || status=$?
+    fi
+  fi
+  if [[ $form == t2 && ${current_stage:-} == t2-integration ]]; then
+    if [[ $step == smoke-journeys ]]; then
+      if evaluate_t2_ratchet "$step" "$status"; then
+        status=0
+      fi
+    elif [[ $status -ne 0 && ${GOODFETCH_OBSERVE_T2:-0} == 1 ]]; then
+      echo "note[observe-t2] gate step $step exited $status during --observe-t2 ramp (non-blocking)" >&2
+      status=0
+    fi
+  fi
+  if [[ $status -ne 0 && ${current_stage:-} == t2-integration && $fail_fast != 0 ]]; then
+    check_t2_circuit_breaker "$step" "$status" "$log_file" || true
+  fi
   record "$step" "$status"
   [[ $status -eq 0 ]] || keep_results "$step"
   [[ $status -eq 0 ]] || went_red "$step" "$status"
@@ -448,41 +644,195 @@ gated() {
 # audit passes: `record` then judges each crate by the run's JUnit file (the
 # test-gate audit's option 4b).
 suite=()
+suite_step=pre-merge
+suite_nextest_status=0
+suite_audit_failed=0
+pre_merge_chunked=0
 # shellcheck disable=SC2329 # called through timed
 suite_and_audit() {
-  local status=0
-  just "${suite[@]}" || status=$?
+  local status=0 audit_status=0
+  suite_nextest_status=0
+  suite_audit_failed=0
+  if [[ $suite_step == t2-suite ]]; then
+    GOODFETCH_TEST_KEEP_GOING=1 just "${suite[@]}" || status=$?
+  else
+    just "${suite[@]}" || status=$?
+  fi
+  suite_nextest_status=$status
+  [[ $suite_step == pre-merge ]] || return "$status"
   [[ $status -eq 0 || $status -eq 100 ]] || return "$status"
-  just features-audit || return
+  just features-audit || audit_status=$?
+  if [[ $audit_status -ne 0 ]]; then
+    suite_audit_failed=1
+    return "$audit_status"
+  fi
   return "$status"
 }
 pre_merge_suite() {
-  local status=0
+  local step_name=$1 status=0 halted="" log_file=""
+  shift
+  suite_step=$step_name
+  log_file="target/t2-logs/${step_name}.log"
+  mark_test_step "$step_name"
+  clear_evidence "$step_name"
+  pre_merge_chunked=0
   suite=("$@")
-  timed pre-merge suite_and_audit || status=$?
-  record pre-merge "$status"
-  [[ $status -eq 0 ]] || keep_results pre-merge
-  [[ $status -eq 0 ]] || went_red pre-merge "$status"
+  if [[ $fail_fast != 0 ]]; then
+    timed "$step_name" run_logged "$log_file" suite_and_audit || status=$?
+  else
+    timed "$step_name" suite_and_audit || status=$?
+  fi
+  if [[ $step_name == t2-suite ]]; then
+    if evaluate_t2_ratchet "$step_name" "$status"; then
+      status=0
+    fi
+  fi
+  if [[ $status -ne 0 && $fail_fast != 0 ]]; then
+    if ! check_t2_circuit_breaker "$step_name" "$status" "$log_file"; then
+      halted="--halted"
+    fi
+  fi
+  record "$step_name" "$status" "$halted"
+  [[ $status -eq 0 ]] || keep_results "$step_name"
+  [[ $status -eq 0 ]] || went_red "$step_name" "$status"
+}
+# Runs a `pre-merge` or `t2-suite` Rust crate list in chunks of
+# `GOODFETCH_GATE_T2_CHUNK_SIZE` (default 8 when `$fail_fast != 0`), checking
+# the bounded circuit breaker after each failing chunk and preserving collected
+# JUnit XML from every completed green chunk (#4202). Runs non-Rust suites
+# (`--shuffled-all --non-rust-only`) and, for `pre-merge`, `just features-audit`
+# once after Rust chunks finish without tripping the breaker.
+pre_merge_suite_chunked() {
+  local step_name=$1 chunk_size=$2 suite_name=pre-merge junit_file=target/nextest/ci/junit.xml
+  shift 2
+  if [[ $step_name == t2-suite ]]; then
+    suite_name=t2
+    junit_file=target/nextest/t2/junit.xml
+  fi
+  local rust_crates=("$@") idx=0 chunk_num=0 overall=0 chunk_status halted="" non_rust_status=0 chunk_log=""
+  mark_test_step "$step_name"
+  pre_merge_chunked=1
+  suite_nextest_status=0
+  suite_audit_failed=0
+  rm -rf target/t2-junit target/non-junit-failure.txt
+  mkdir -p target/t2-junit
+  for ((idx = 0; idx < ${#rust_crates[@]}; idx += chunk_size)); do
+    [[ -z $halted ]] || continue
+    local chunk=("${rust_crates[@]:idx:chunk_size}")
+    chunk_num=$((chunk_num + 1))
+    chunk_status=0
+    chunk_log="target/t2-logs/${step_name}-chunk-${chunk_num}.log"
+    rm -f "$junit_file" target/non-junit-failure.txt
+    if [[ $step_name == t2-suite ]]; then
+      timed "$step_name" run_logged "$chunk_log" env GOODFETCH_TEST_KEEP_GOING=1 just test "$suite_name" "${chunk[@]}" || chunk_status=$?
+    else
+      timed "$step_name" run_logged "$chunk_log" just test "$suite_name" "${chunk[@]}" || chunk_status=$?
+    fi
+    if [[ -f $junit_file ]]; then
+      cp "$junit_file" "target/t2-junit/chunk-${chunk_num}.xml"
+    fi
+    if [[ $step_name == t2-suite ]]; then
+      if evaluate_t2_ratchet "$step_name" "$chunk_status" "target/t2-junit/chunk-${chunk_num}.xml"; then
+        chunk_status=0
+      fi
+    fi
+    if [[ $chunk_status -ne 0 ]]; then
+      [[ $overall -ne 0 ]] || overall=$chunk_status
+      if [[ $suite_nextest_status -eq 0 ]]; then
+        suite_nextest_status=$chunk_status
+      elif [[ $chunk_status -ne 100 ]]; then
+        suite_nextest_status=$chunk_status
+      fi
+      if ! check_t2_circuit_breaker "$step_name" "$chunk_status" "$chunk_log"; then
+        halted="--halted"
+      fi
+    fi
+  done
+  if [[ -z $halted ]]; then
+    local non_rust_log="target/t2-logs/${step_name}-non-rust.log"
+    rm -rf target/junit/*.xml target/non-junit-failure.txt
+    if [[ $step_name == t2-suite ]]; then
+      timed "$step_name" run_logged "$non_rust_log" env GOODFETCH_TEST_KEEP_GOING=1 just test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
+      if evaluate_t2_ratchet "$step_name" "$non_rust_status" "target/junit"; then
+        non_rust_status=0
+      fi
+    else
+      timed "$step_name" run_logged "$non_rust_log" just test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
+    fi
+    if [[ $non_rust_status -ne 0 ]]; then
+      [[ $overall -ne 0 ]] || overall=$non_rust_status
+      if ! check_t2_circuit_breaker "$step_name" "$non_rust_status" "$non_rust_log"; then
+        halted="--halted"
+      fi
+    fi
+  fi
+  if [[ $step_name == pre-merge && -z $halted && ( $overall -eq 0 || $overall -eq 100 ) ]]; then
+    local audit_status=0
+    timed "$step_name" just features-audit || audit_status=$?
+    if [[ $audit_status -ne 0 ]]; then
+      suite_audit_failed=1
+      overall=$audit_status
+    fi
+  fi
+  if [[ $step_name == t2-suite && -n $halted && ${GOODFETCH_OBSERVE_T2:-0} == 1 ]]; then
+    echo "note[observe-t2] chunked $step_name halted ($breaker_tripped) during --observe-t2 ramp (non-blocking)" >&2
+    overall=0
+    halted=""
+    breaker_tripped=""
+    halted_reason=""
+  fi
+  record "$step_name" "$overall" "$halted"
+  [[ $overall -eq 0 ]] || keep_results "$step_name"
+  [[ $overall -eq 0 ]] || went_red "$step_name" "$overall"
+}
+# Routes `pre-merge` or `t2-suite` (`action=part` or `action=run`) through
+# chunked Rust execution whenever `$fail_fast != 0` and the planned Rust crate
+# count exceeds `GOODFETCH_GATE_T2_CHUNK_SIZE` (default 8; set `0` to disable
+# chunking).
+maybe_run_pre_merge() {
+  local step_name=$1 mode=$2 suite_name=pre-merge
+  shift 2
+  [[ $step_name != t2-suite ]] || suite_name=t2
+  local t2_chunk_size=${GOODFETCH_GATE_T2_CHUNK_SIZE:-8}
+  local members_raw="" members=() rust_crates=() member
+  if [[ $mode == part ]]; then
+    members=("$@")
+  elif [[ -n $plan ]]; then
+    members_raw=$(output_value members "$plan" 2>/dev/null || true)
+    read -ra members <<<"$members_raw"
+  fi
+  for member in ${members[@]+"${members[@]}"}; do
+    if [[ $member != */* && $member != :* && ! -f "$member/package.json" && ! -f "$member/pyproject.toml" && ! -f "$member" ]]; then
+      rust_crates+=("$member")
+    fi
+  done
+  if [[ $fail_fast != 0 && $t2_chunk_size =~ ^[0-9]+$ ]] && ((t2_chunk_size > 0 && ${#rust_crates[@]} > t2_chunk_size)); then
+    pre_merge_suite_chunked "$step_name" "$t2_chunk_size" "${rust_crates[@]}"
+  elif [[ $mode == part ]]; then
+    pre_merge_suite "$step_name" test "$suite_name" --shuffled-all "${members[@]}"
+  else
+    pre_merge_suite "$step_name" "$@"
+  fi
 }
 # A part of a step run per member: the Pre-merge suite reruns every Vitest,
 # Playwright and pytest test, as a full run does, in the head's order
 # (`--shuffled-all`), and nextest over its crates; the stress
 # run takes the new and changed tests of the members the change since the
 # earlier run reaches, and each test that change changed, each running what
-# its count still owes after the clean passes the plan kept (#2233); new and
-# changed since the plan's `stress.base`, when it names one.
+# its count still owes after the clean passes the plan kept (#2233) against
+# the change's own merge base.
 run_part() {
   local part members=()
   case $1 in
-    pre-merge)
+    pre-merge | t2-suite)
       part=$(members_of "$1")
       read -ra members <<<"$part"
-      pre_merge_suite test pre-merge --shuffled-all "${members[@]}"
+      maybe_run_pre_merge "$1" part ${members[@]+"${members[@]}"}
       ;;
     stress)
       part=$(output_value stress.members "$plan")
       read -ra members <<<"$part"
-      gated stress just stress "$stress_base" "$previous" "$records/$planned.earned" "" "${members[@]}"
+      gated stress just stress "" "$previous" "$records/$planned.earned" "" "${members[@]}"
       ;;
     quick)
       part=$(members_of "$1")
@@ -511,8 +861,7 @@ red_elsewhere() {
   went_red "$1 ($why)" 1
 }
 # A step on the host, as its plan has it: reused, run in part, or run in
-# full with its `just` command, the stress run's with the plan's
-# `stress.base` when it names one.
+# full with its `just` command.
 run_step() {
   local step=$1 planned_action
   shift
@@ -523,10 +872,8 @@ run_step() {
     red) red_elsewhere "$step" ;;
     part) run_part "$step" ;;
     run)
-      if [[ $step == pre-merge ]]; then
-        pre_merge_suite "$@"
-      elif [[ $step == stress && -n $stress_base ]]; then
-        gated stress just "$@" "$stress_base"
+      if [[ $step == pre-merge || $step == t2-suite ]]; then
+        maybe_run_pre_merge "$step" run "$@"
       else
         gated "$step" just "$@"
       fi
@@ -546,7 +893,14 @@ start_beside() {
     reuse) reused "$1" ;;
     covered | left) not_run "$1" ;;
     red) red_elsewhere "$1" ;;
-    *) beside "$@" ;;
+    *)
+      mark_test_step "$1"
+      if [[ $1 == perf && -n $perf_base ]]; then
+        beside "$@" "$perf_base"
+      else
+        beside "$@"
+      fi
+      ;;
   esac
 }
 # Waits for each step started beside the host's and records it: they run
@@ -557,19 +911,38 @@ wait_beside() {
     echo "Waiting for ${beside_names[i]}…"
     status=0
     wait "${beside_pids[i]}" || status=$?
+    if [[ $status -ne 0 && $form == t2 && ${GOODFETCH_OBSERVE_T2:-0} == 1 ]]; then
+      echo "note[observe-t2] gate step ${beside_names[i]} exited $status during --observe-t2 ramp (non-blocking)" >&2
+      status=0
+    fi
+    if [[ $status -ne 0 && $fail_fast != 0 ]]; then
+      check_t2_circuit_breaker "${beside_names[i]}" "$status" "target/t2-logs/${beside_names[i]}.log" || true
+    fi
     record "${beside_names[i]}" "$status"
     [[ $status -eq 0 ]] || went_red "${beside_names[i]}" "$status"
   done
   beside_names=()
   beside_pids=()
 }
-# The form's steps in their order: the whole change's checks, the steps
-# beside, then the host's others, and last those that run after every
-# other.
+# The form's steps in explicit ordered stages (`pre-filter` -> `cross-compile`
+# -> `quick-and-lint` -> `t2-integration`; spec #4186, #4202).
 after=()
+current_stage=""
 for step in "${steps[@]}"; do
   if [[ -n ${GOODFETCH_GATE_ONLY:-} && $step != "$GOODFETCH_GATE_ONLY" ]]; then
     echo "Gate step $step: not run (this job runs $GOODFETCH_GATE_ONLY alone)"
+    continue
+  fi
+  stage=$(output_value "$step.stage" "$listing")
+  if [[ -n $current_stage && $stage != "$current_stage" && $fail_fast != 0 && ${#red[@]} -gt 0 ]]; then
+    wait_beside
+    halted_reason="halted after stage $current_stage before $stage"
+    echo "Gate stage $current_stage: halted before $stage (stage fail-fast; ${#red[@]} red step(s))" >&2
+    conclude
+  fi
+  current_stage=$stage
+  if [[ -n $breaker_tripped && $stage == t2-integration ]]; then
+    echo "Gate step $step: skipped ($breaker_tripped)" >&2
     continue
   fi
   arguments=$(output_value "$step.just" "$listing")
@@ -594,11 +967,18 @@ wait_beside
 
 # Each step after every other starts once those have ended and been
 # recorded, alone on the host, as a step beside it is started and waited
-# for, so a stop of the gate stops it the same way.
-for step in ${after[@]+"${after[@]}"}; do
-  arguments=$(output_value "$step.just" "$listing")
-  read -ra command <<<"$arguments"
-  start_beside "$step" "${command[@]}"
-  wait_beside
-done
+# for, so a stop of the gate stops it the same way; skipped when the
+# `t2-integration` circuit breaker already tripped.
+if [[ -z $breaker_tripped ]]; then
+  for step in ${after[@]+"${after[@]}"}; do
+    arguments=$(output_value "$step.just" "$listing")
+    read -ra command <<<"$arguments"
+    start_beside "$step" "${command[@]}"
+    wait_beside
+  done
+else
+  for step in ${after[@]+"${after[@]}"}; do
+    echo "Gate step $step: skipped ($breaker_tripped)" >&2
+  done
+fi
 conclude

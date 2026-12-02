@@ -15,6 +15,7 @@
 use url::Url;
 
 use crate::driver::Hop;
+use crate::headers::Headers;
 
 /// What follows a hop's answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,19 +81,15 @@ const REQUEST_BODY_HEADERS: [&str; 4] = [
 /// `Authorization` is removed when `url` is of another origin.
 pub(crate) fn hop_to(hop: &Hop, url: Url, to_get: bool) -> Hop {
     let cross_origin = hop.url.origin() != url.origin();
-    let headers = hop
+    let headers: Headers = hop
         .headers
         .iter()
         .filter(|(name, _)| {
-            let dropped_with_body = to_get
-                && (REQUEST_BODY_HEADERS
-                    .iter()
-                    .any(|header| name.eq_ignore_ascii_case(header))
-                    || name.eq_ignore_ascii_case("content-length"));
-            let dropped_cross_origin = cross_origin && name.eq_ignore_ascii_case("authorization");
+            let dropped_with_body =
+                to_get && (REQUEST_BODY_HEADERS.contains(name) || *name == "content-length");
+            let dropped_cross_origin = cross_origin && *name == "authorization";
             !(dropped_with_body || dropped_cross_origin)
         })
-        .cloned()
         .collect();
     let (method, body) = if to_get {
         (http::Method::GET, None)

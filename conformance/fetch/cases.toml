@@ -11,7 +11,7 @@ product = "foxhound"
 
 [suite]
 name = "fetch"
-version = "10"
+version = "14"
 
 [[capability]]
 name = "fetch.tier.http"
@@ -20,14 +20,18 @@ name = "fetch.tier.http"
 id = "a-request-fetched-over-http-hands-its-handler-the-document-on-a-page"
 covers = ["story:5-128"]
 
-# The fetch edge cases of the `http` tier (ADR 0118), over plain HTTP/1.1
-# on `fetch-edge.test`: the HTTP/2 forms, which the Run's trust does not
-# reach yet, are proved through the fetch-tier crate's own tests.
+# The fetch edge cases of the `http` tier (ADR 0118), on `fetch-edge.test`,
+# over plain HTTP/1.1 and over HTTP/2 with the Proving ground's CA trusted
+# through `tls.trusted_cas`.
 [[capability]]
 name = "fetch.edge.http"
 
 [[capability.case]]
 id = "a-cut-body-fails-its-attempt-with-response-truncated-and-never-reaches-the-handler"
+covers = ["story:5-126"]
+
+[[capability.case]]
+id = "an-http2-cut-body-fails-its-attempt-with-response-truncated-and-never-reaches-the-handler"
 covers = ["story:5-126"]
 
 [[capability.case]]
@@ -45,6 +49,10 @@ covers = ["story:5-124", "setting:fetch.redirect.max", "error:too_many_redirects
 [[capability.case]]
 id = "each-redirect-status-sends-its-next-hop-with-the-method-and-body-fetch-specifies"
 covers = ["story:5-124"]
+
+[[capability.case]]
+id = "an-authorization-header-is-dropped-across-origins-and-kept-on-the-same-origin"
+covers = ["story:5-124", "story:5-139"]
 
 [[capability.case]]
 id = "a-3xx-fetch-does-not-follow-fails-with-response-not-ok-unless-crawl-handle-statuses-lists-it"
@@ -126,9 +134,10 @@ covers = ["story:6-43", "setting:storage.low_free"]
 id = "at-the-critical-storage-level-no-run-starts-and-nothing-held-is-lost"
 covers = ["story:6-43", "setting:storage.critical_free"]
 
-# The cache's upkeep (ADRs 0001 and 0046): what a discard, a verify and a
-# clear delete or report, each page's next crawl telling whether the cache
-# still holds it. The domain case clears `cache.test`, so it comes last.
+# The cache's upkeep (ADRs 0001 and 0046): what a discard, a verify, a
+# clear and a domain erasure delete or report, each page's next crawl telling
+# whether the cache still holds it. The domain clear case clears `cache.test`,
+# so it comes after the partition case.
 [[capability.case]]
 id = "discarding-a-run-deletes-its-cache-entries-and-no-other-runs"
 covers = ["operation:run.discard"]
@@ -144,3 +153,29 @@ covers = ["story:6-44", "operation:cache.clear", "operation:cache.stats"]
 [[capability.case]]
 id = "cache-clear-of-a-domain-leaves-the-other-domains-entries-served"
 covers = ["story:6-44", "operation:cache.clear"]
+
+[[capability.case]]
+id = "erasing-a-domain-deletes-its-entries-and-subdomains-and-leaves-no-canary"
+covers = ["story:6-45", "operation:run.erase"]
+
+# Response recording replay for crawls (ADRs 0086 and 0105, #1024): a crawl
+# replaying a recording of a Proving ground site visits the same pages (start
+# URLs, sitemaps, robots.txt and discovered links) and commits the same Records
+# with the Proving ground receiving nothing; Politeness takes no slot, delay,
+# Crawl-delay, Retry-After or backoff and leaves shared Politeness state
+# unchanged; and a request the recording lacks ends `failed` with
+# `response_not_recorded` (not retried) and is listed in the Run report.
+[[capability]]
+name = "fetch.response_recording"
+
+[[capability.case]]
+id = "a-replaying-crawl-visits-the-same-pages-and-commits-the-same-records-with-the-proving-ground-receiving-nothing"
+covers = ["story:6-249", "story:6-52", "operation:crawl.start", "operation:run.finish", "operation:run.records", "operation:run.outcomes"]
+
+[[capability.case]]
+id = "a-replaying-crawl-takes-no-politeness-delay-or-backoff-leaves-shared-politeness-unchanged-and-reads-robots-txt-from-the-file"
+covers = ["story:6-249", "story:6-52", "operation:crawl.start", "operation:run.finish", "operation:run.outcomes"]
+
+[[capability.case]]
+id = "a-crawl-request-the-recording-lacks-ends-as-response-not-recorded-and-is-listed-in-the-report"
+covers = ["story:6-249", "story:6-53", "error:response_not_recorded", "operation:crawl.start", "operation:run.finish", "operation:run.outcomes"]

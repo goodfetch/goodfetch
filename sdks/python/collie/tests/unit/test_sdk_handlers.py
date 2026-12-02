@@ -15,7 +15,9 @@ from anyio.abc import ByteStream
 from goodfetch_collie import (
     ExtractContentParams,
     ExtractContentResult,
-    ExtractHandler,
+    NotificationSendParams,
+    ProxyAcquireParams,
+    ProxyAcquireResult,
     SettingInvalidError,
     ValueInvalidError,
 )
@@ -25,7 +27,9 @@ from opentelemetry import trace
 if TYPE_CHECKING:
     from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
-COVERS = pytest.mark.covers("story:7-72", "story:7-73", "story:7-114", "story:7-76")
+COVERS = pytest.mark.covers(
+    "story:7-72", "story:7-73", "story:7-114", "story:7-76", "story:11-57"
+)
 
 
 class _MemoryByteStream(ByteStream):
@@ -102,44 +106,59 @@ async def test_async_sdk_handler_routes_errors_cancel_and_trace_context() -> Non
     seen_traces: list[tuple[int, int, str]] = []
     cancelled_event = anyio.Event()
     started_slow = anyio.Event()
+    program_marker = "visible-in-py-program"
 
-    class MyExtractor(ExtractHandler):
-        async def content(self, params: ExtractContentParams) -> ExtractContentResult:
-            ctx = trace.get_current_span().get_span_context()
-            if ctx.is_valid:
-                seen_traces.append(
-                    (ctx.trace_id, ctx.span_id, ctx.trace_state.to_header())
-                )
-            if "goodfetch-error" in params.url:
-                raise ValueInvalidError("bad html", details={"value": "html"})
-            if "boom" in params.url:
-                msg = "py extractor exploded"
-                raise RuntimeError(msg)
-            if "slow" in params.url:
-                started_slow.set()
-                try:
-                    await anyio.sleep(60)
-                except anyio.get_cancelled_exc_class():
-                    cancelled_event.set()
-                    raise
-            return ExtractContentResult(
-                title="Title",
-                text=f"text:{params.html}",
-                markdown=f"# {params.html}",
-                metadata={"source_kind": "sdk"},
-            )
+    async def custom_extractor(params: ExtractContentParams) -> ExtractContentResult:
+        ctx = trace.get_current_span().get_span_context()
+        if ctx.is_valid:
+            seen_traces.append((ctx.trace_id, ctx.span_id, ctx.trace_state.to_header()))
+        if "goodfetch-error" in params.url:
+            raise ValueInvalidError("bad html", details={"value": "html"})
+        if "boom" in params.url:
+            msg = "py extractor exploded"
+            raise RuntimeError(msg)
+        if "slow" in params.url:
+            started_slow.set()
+            try:
+                await anyio.sleep(60)
+            except anyio.get_cancelled_exc_class():
+                cancelled_event.set()
+                raise
+        return ExtractContentResult(
+            title="Title",
+            text=f"text:{params.html}:{program_marker}",
+            markdown=f"# {params.html}",
+            metadata={"source_kind": "sdk"},
+        )
+
+    async def custom_proxy(params: ProxyAcquireParams) -> ProxyAcquireResult:
+        return ProxyAcquireResult(
+            server=f"http://proxy.test:8080/{params.session_id}",
+            username=program_marker,
+        )
+
+    delivered: list[str] = []
+
+    async def custom_notification(params: NotificationSendParams) -> None:
+        if params.event_id == "e-boom":
+            raise RuntimeError("smtp down")
+        delivered.append(f"{params.event_id}:{params.text}")
 
     async def engine_driver() -> None:
         hello = await peer.next_from_client()
         assert hello["method"] == "hello"
-        assert hello["params"]["handlers"] == {"extract": ["custom"]}
+        assert hello["params"]["handlers"] == {
+            "extract": ["custom"],
+            "notification": ["ops"],
+            "proxy": ["corp"],
+        }
         await peer.send_from_engine({"id": hello["id"], "result": _hello_result()})
 
         # Trigger client call so reader loop is active while engine sends requests.
         req = await peer.next_from_client()
         assert req["method"] == "config.explain"
 
-        # 1. Happy path + incoming Trace context.
+        # 1. Happy path + incoming Trace context + program variable visibility.
         traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
         await peer.send_from_engine(
             {
@@ -160,10 +179,94 @@ async def test_async_sdk_handler_routes_errors_cancel_and_trace_context() -> Non
         assert ok_reply["id"] == 201
         assert ok_reply["result"] == {
             "title": "Title",
-            "text": "text:<p>hi</p>",
+            "text": f"text:<p>hi</p>:{program_marker}",
             "markdown": "# <p>hi</p>",
             "metadata": {"source_kind": "sdk"},
         }
+
+        # 1b. Proxy provider handler + Notification channel returning None.
+        await peer.send_from_engine(
+            {
+                "id": 205,
+                "method": "proxy.acquire",
+                "params": {"session_id": "s-1", "handler": "corp"},
+            }
+        )
+        proxy_reply = await peer.next_from_client()
+        assert proxy_reply["id"] == 205
+        assert proxy_reply["result"] == {
+            "server": "http://proxy.test:8080/s-1",
+            "username": program_marker,
+        }
+
+        await peer.send_from_engine(
+            {
+                "id": 206,
+                "method": "notification.send",
+                "params": {
+                    "event_id": "e-1",
+                    "event": "run_failed",
+                    "text": "Stopped",
+                    "handler": "ops",
+                },
+            }
+        )
+        notif_reply = await peer.next_from_client()
+        assert notif_reply["id"] == 206
+        assert notif_reply["result"] == {"delivered": True}
+
+        # 1c. Notification handler failure includes required channel & event_id,
+        # and missing handlers emit schema-matching unavailable details.
+        await peer.send_from_engine(
+            {
+                "id": 207,
+                "method": "notification.send",
+                "params": {
+                    "event_id": "e-boom",
+                    "event": "run_failed",
+                    "text": "Stopped",
+                    "handler": "ops",
+                },
+            }
+        )
+        notif_boom = await peer.next_from_client()
+        assert notif_boom["id"] == 207
+        assert notif_boom["error"]["data"]["code"] == "notification_handler_failed"
+        assert notif_boom["error"]["data"]["channel"] == "ops"
+        assert notif_boom["error"]["data"]["event_id"] == "e-boom"
+        assert notif_boom["error"]["data"]["exception_type"] == "RuntimeError"
+
+        await peer.send_from_engine(
+            {
+                "id": 208,
+                "method": "notification.send",
+                "params": {
+                    "event_id": "e-missing",
+                    "event": "run_failed",
+                    "text": "Stopped",
+                    "handler": "missing-chan",
+                },
+            }
+        )
+        notif_missing = await peer.next_from_client()
+        assert notif_missing["id"] == 208
+        assert (
+            notif_missing["error"]["data"]["code"] == "notification_channel_unavailable"
+        )
+        assert notif_missing["error"]["data"]["channel"] == "missing-chan"
+
+        await peer.send_from_engine(
+            {
+                "id": 209,
+                "method": "proxy.acquire",
+                "params": {"session_id": "s-missing", "handler": "missing-proxy"},
+            }
+        )
+        proxy_missing = await peer.next_from_client()
+        assert proxy_missing["id"] == 209
+        assert proxy_missing["error"]["data"]["code"] == "proxy_provider_unavailable"
+        assert proxy_missing["error"]["data"]["provider"] == "missing-proxy"
+        assert proxy_missing["error"]["data"]["failure"] == "unrecognized"
 
         # 2. GoodfetchError keeps its code.
         await peer.send_from_engine(
@@ -230,10 +333,14 @@ async def test_async_sdk_handler_routes_errors_cancel_and_trace_context() -> Non
     async with anyio.create_task_group() as tg:
         tg.start_soon(engine_driver)
         async with async_connect_over(
-            peer.client_stream, extractors={"custom": MyExtractor()}
+            peer.client_stream,
+            extractors={"custom": custom_extractor},
+            proxy_providers={"corp": custom_proxy},
+            notification_channels={"ops": custom_notification},
         ) as collie:
             await collie.explain_settings()
 
+    assert delivered == ["e-1:Stopped"]
     assert seen_traces == [
         (0x4BF92F3577B34DA6A3CE929D0E0E4736, 0x00F067AA0BA902B7, "vendor=py")
     ]
@@ -282,6 +389,9 @@ async def test_async_connect_fails_with_setting_invalid_for_two_handlers() -> No
 def test_sync_sdk_handler_discards_late_answer_on_cancel_and_nests_trace() -> None:
     """Sync handler runs on worker thread, nests trace, discards late answer."""
     seen_traces: list[tuple[int, int, str]] = []
+    handler_thread_ids: list[int] = []
+    private_loop_thread_ids: list[int] = []
+    main_thread_id = threading.get_ident()
     slow_started = threading.Event()
     release_slow = threading.Event()
     slow_finished = threading.Event()
@@ -325,6 +435,7 @@ def test_sync_sdk_handler_discards_late_answer_on_cancel_and_nests_trace() -> No
             return chunk
 
         async def send(self, item: bytes) -> None:
+            private_loop_thread_ids.append(threading.get_ident())
             self._engine_buf += item
             while b"\n" in self._engine_buf:
                 raw, self._engine_buf = self._engine_buf.split(b"\n", 1)
@@ -392,6 +503,7 @@ def test_sync_sdk_handler_discards_late_answer_on_cancel_and_nests_trace() -> No
             self._close_engine()
 
     def sync_handler(params: ExtractContentParams) -> ExtractContentResult:
+        handler_thread_ids.append(threading.get_ident())
         ctx = trace.get_current_span().get_span_context()
         if ctx.is_valid:
             seen_traces.append((ctx.trace_id, ctx.span_id, ctx.trace_state.to_header()))
@@ -416,6 +528,14 @@ def test_sync_sdk_handler_discards_late_answer_on_cancel_and_nests_trace() -> No
     assert seen_traces == [
         (0x4BF92F3577B34DA6A3CE929D0E0E4736, 0x1122334455667788, "vendor=sync")
     ]
+    # Sync handler runs on the Connection's thread pool, never on the private
+    # loop thread or the calling thread (ADR 0081 and 0104).
+    assert handler_thread_ids
+    assert private_loop_thread_ids
+    private_loop_tid = private_loop_thread_ids[0]
+    assert all(
+        tid not in {private_loop_tid, main_thread_id} for tid in handler_thread_ids
+    )
     # Only one reply for id 302 (the call_cancelled), never a second late result!
     replies_302 = [msg for msg in client_replies if msg.get("id") == 302]
     assert len(replies_302) == 1

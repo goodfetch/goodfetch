@@ -14,28 +14,64 @@
 //! declaration's values, which `xtask codegen` writes from this crate's
 //! table of rows.
 
-mod compiled;
 mod html;
 mod sync;
 
 pub use html::MAX_HTML_NESTING_DEPTH;
 
+use std::any::Any;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use compiled::Compiled;
+use moka::Equivalent;
 use sync::Count;
 
-/// A tree of an HTML document, parsed by [`CountedWork::parse_html`]: its
-/// name for a signature, as `dom_query::Document` is refused outside this
-/// crate (`clippy.toml`, ADR 0140).
+/// A tree of an HTML document, parsed by [`CountedWork::parse_html`] (ADR 0140).
+///
+/// A type of its own with no `From` implementation, so callers outside
+/// `goodfetch-counted-work` cannot parse HTML uncounted through `From`,
+/// `.into()`, or `fragment` (ADR 0138).
 #[expect(
     clippy::disallowed_types,
-    reason = "the one name other crates' signatures hold a parsed tree under (ADR 0140)"
+    reason = "the one newtype other crates hold a parsed tree under (ADR 0140)"
 )]
-pub type ParsedHtml = dom_query::Document;
+#[derive(Default)]
+pub struct ParsedHtml(dom_query::Document);
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "the one newtype other crates hold a parsed tree under (ADR 0140)"
+)]
+impl ParsedHtml {
+    /// Hands out the inner tree by value for a library entry that consumes it
+    /// (such as `dom-smoothie` or `rs-trafilatura`).
+    #[must_use]
+    pub fn into_inner(self) -> dom_query::Document {
+        self.0
+    }
+
+    /// Re-wraps a tree returned by a library that took one by value through
+    /// [`Self::into_inner`]. Refused by `clippy.toml`'s `disallowed-methods`
+    /// so no caller can wrap an uncounted parse without an explicit `#[expect]`.
+    #[must_use]
+    pub fn from_document(document: dom_query::Document) -> Self {
+        Self(document)
+    }
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "the one newtype other crates hold a parsed tree under (ADR 0140)"
+)]
+impl std::ops::Deref for ParsedHtml {
+    type Target = dom_query::Document;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 /// Declares [`Row`] from one table, a line per row: its variant, its name in
 /// the Quality register, its Shared path and its work. Every list of rows
@@ -261,6 +297,15 @@ rows! {
     /// `C1.event_decodes`: a decode of an event's params from the
     /// browser's message, by its reader or by the connection's driver.
     CdpEventDecodes => "C1.event_decodes", "cdp_command", "event_decodes";
+    /// `C1.decodes`: a decode of a command's answer from the browser's
+    /// message, straight into its typed returns (or a `Value` for a raw
+    /// command).
+    CdpDecodes => "C1.decodes", "cdp_command", "decodes";
+    /// `C1.page_events_no_listener`: a page event built and encoded for a
+    /// `page.on` listener, which happens only when a call listens to that
+    /// event: on a page with no listener armed, none is formatted (ADR 0140,
+    /// #2374).
+    PageEventsNoListener => "C1.page_events_no_listener", "cdp_command", "page_events_no_listener";
     /// `C3.script_sends`: a send of `check.js`'s source for a guard's check.
     ActionScriptSends => "C3.script_sends", "action", "script_sends";
     /// `C3.check_commands`: a CDP command a guard's check sent.
@@ -328,25 +373,6 @@ rows! {
     /// `C4.provenance_entries`: a Provenance entry a navigation's judgement
     /// writes.
     NavigationProvenanceEntries => "C4.provenance_entries", "navigation", "provenance_entries";
-    /// `E7.merge_round_trips`: a round trip to the Merge host for a
-    /// Working-copy update.
-    WorkingCopyMergeRoundTrips => "E7.merge_round_trips", "working_copy_update", "merge_round_trips";
-    /// `E7.document_loads`: a whole document loaded for a Working-copy update.
-    WorkingCopyDocumentLoads => "E7.document_loads", "working_copy_update", "document_loads";
-    /// `E7.document_encodes`: a whole document encoded for a Working-copy
-    /// update.
-    WorkingCopyDocumentEncodes => "E7.document_encodes", "working_copy_update", "document_encodes";
-    /// `E7.opens`: a store opened for a Working-copy update.
-    WorkingCopyOpens => "E7.opens", "working_copy_update", "opens";
-    /// `E7.prepares`: a statement prepared for a Working-copy update.
-    WorkingCopyPrepares => "E7.prepares", "working_copy_update", "prepares";
-    /// `E7.transactions`: a transaction for a Working-copy update.
-    WorkingCopyTransactions => "E7.transactions", "working_copy_update", "transactions";
-    /// `E7.syncs`: a sync for a Working-copy update.
-    WorkingCopySyncs => "E7.syncs", "working_copy_update", "syncs";
-    /// `E7.encodes`: an encode of a Working-copy update for the Connections
-    /// that follow it.
-    WorkingCopyEncodes => "E7.encodes", "working_copy_update", "encodes";
     /// `E2.configuration_reads`: a read of the machine's settings files for
     /// an Audit entry.
     AuditConfigurationReads => "E2.configuration_reads", "audit_entry", "configuration_reads";
@@ -426,8 +452,7 @@ rows! {
     /// `C2.commands`: a CDP command an engine read in a frame sends.
     PageReadCommands => "C2.commands", "page_read", "commands";
     /// `C2.world_creations`: a `Page.createIsolatedWorld` an engine read
-    /// sends past its document's first. The driver keeps no registry of each
-    /// frame's document yet, so every read's creation counts (X10).
+    /// sends past its document's first.
     PageReadWorldCreations => "C2.world_creations", "page_read", "world_creations";
     /// `C2.document_worlds`: a `Page.createIsolatedWorld` an engine read
     /// sends, held per document and frame read.
@@ -472,9 +497,36 @@ rows! {
     /// its target's creation to its last set-up (ADR 0146): a task one of
     /// those starts later counts nothing here.
     PageTasks => "C7.page_tasks", "page_opening", "page_tasks";
+    /// `C7.runner_registrations`: a Consent prompt runner bundle registration
+    /// (`Page.addScriptToEvaluateOnNewDocument`) on a page target created
+    /// (ADR 0143).
+    RunnerRegistrations => "C7.runner_registrations", "page_opening", "runner_registrations";
+    /// `C7.release_commands`: a CDP command sent while releasing a page to
+    /// its Session as a Spare page (ADR 0143): removing armed init scripts,
+    /// disabling `Runtime` when a handler enabled it, or navigating to
+    /// `about:blank` under `spare_page: blank`.
+    PageReleaseCommands => "C7.release_commands", "page_opening", "release_commands";
+    /// `C7.hop_pages_opened`: a hidden page target created for a browser-fetch
+    /// HTTP hop (ADR 0143; #3266).
+    HopPagesOpened => "C7.hop_pages_opened", "page_opening", "hop_pages_opened";
+    /// `C7.hop_commands`: a CDP command sent while driving a browser-fetch HTTP
+    /// hop (ADR 0143; #3266).
+    HopCommands => "C7.hop_commands", "page_opening", "hop_commands";
+    /// `C7.hop_pauses`: a `Fetch.requestPaused` event answered while driving a
+    /// browser-fetch HTTP hop (ADR 0143; #3266).
+    HopPauses => "C7.hop_pauses", "page_opening", "hop_pauses";
+    /// `C7.relay_auth_pages`: a hidden page opened once per Session to answer
+    /// its egress relay's 407 challenge so clean pages pause nothing (#1895).
+    RelayAuthPages => "C7.relay_auth_pages", "page_opening", "relay_auth_pages";
+    /// `C7.cache_digests`: a full content digest of a held build's files in
+    /// the Browser cache at a browser launch (#2180).
+    CacheDigests => "C7.cache_digests", "page_opening", "cache_digests";
     /// `C5.fetch_messages_no_rule`: a message of CDP's `Fetch` domain, a
     /// command sent or an event read, for a page's requests.
     InterceptedFetchMessages => "C5.fetch_messages_no_rule", "intercepted_request", "fetch_messages_no_rule";
+    /// `C5.pauses_at_defaults`: a `Fetch.requestPaused` event received for a
+    /// page's request or response (ADR 0140, #1895).
+    InterceptedPausesAtDefaults => "C5.pauses_at_defaults", "intercepted_request", "pauses_at_defaults";
     /// `C5.spawns`: a task started for a paused request or response whose
     /// verdict needs no wait, which the Page's reader answers itself.
     InterceptedSpawns => "C5.spawns", "intercepted_request", "spawns";
@@ -502,6 +554,9 @@ rows! {
     /// `C5.cache_body_writes`: a body file of the Response cache written to
     /// store a response, or its bodies' folder made; a hit writes none.
     CacheBodyWrites => "C5.cache_body_writes", "intercepted_request", "cache_body_writes";
+    /// `C5.charset_refetches`: a second GET sent to verify whether a chunked or
+    /// content-coded document on the charset path was cut (ADR 0118, #1783).
+    CharsetRefetches => "C5.charset_refetches", "intercepted_request", "charset_refetches";
 }
 
 /// The counts of one engine's Counted work, shared by every clone. A thread
@@ -566,7 +621,7 @@ impl CountedWork {
     #[must_use]
     pub fn parse_html(&self, row: Row, html: &str) -> ParsedHtml {
         self.count(row);
-        html::parse_html(html)
+        ParsedHtml(html::parse_html(html))
     }
 
     /// A copy of the tree `tree`, counted on `row`: the one function a parsed
@@ -574,7 +629,7 @@ impl CountedWork {
     #[must_use]
     pub fn copy_tree(&self, row: Row, tree: &ParsedHtml) -> ParsedHtml {
         self.count(row);
-        tree.clone()
+        ParsedHtml(tree.0.clone())
     }
 
     /// `selector` compiled, counted on `row`, none when it is no selector: the
@@ -682,8 +737,7 @@ impl CountedWork {
         })
     }
 
-    /// How many selectors the engine's cache keeps, at most
-    /// [`compiled::CAPACITY`].
+    /// How many selectors the engine's cache keeps, at most [`CAPACITY`].
     #[cfg(test)]
     fn kept(&self) -> u64 {
         self.0.compiled.selectors()
@@ -747,6 +801,187 @@ impl CountedWork {
     pub fn create_dir_all(&self, row: Row, path: &Path) -> io::Result<()> {
         self.count(row);
         std::fs::create_dir_all(path)
+    }
+}
+
+/// The most selectors the cache keeps: well above the 613 B1's default
+/// Filter lists compile for a Run, and the few dozen the engine's own readers
+/// and a Run's fields and handlers hold. A selector takes about a kilobyte,
+/// so they stay under about 16 MB.
+const CAPACITY: u64 = 16_384;
+
+/// The most regular expressions, apart the most globs, and apart the most
+/// built values, the cache keeps: a Run's fields, Scope and Payload rules
+/// hold a few dozen, and its fields a few locales and `XPath` locators.
+const PATTERN_CAPACITY: u64 = 1_024;
+
+/// A compilation's key: the Clean-up rules' digest for one of their
+/// selectors, or the type of a built value, and its text.
+#[derive(Debug, Hash, PartialEq, Eq)]
+struct Key {
+    rules: Option<Box<str>>,
+    text: Box<str>,
+}
+
+/// A [`Key`] borrowed for a lookup, so a hit allocates nothing. Its derived
+/// hash is the key's, field for field.
+#[derive(Hash)]
+struct Lookup<'a> {
+    rules: Option<&'a str>,
+    text: &'a str,
+}
+
+impl Equivalent<Key> for Lookup<'_> {
+    fn equivalent(&self, key: &Key) -> bool {
+        self.rules == key.rules.as_deref() && self.text == &*key.text
+    }
+}
+
+impl Lookup<'_> {
+    fn owned(&self) -> Key {
+        Key {
+            rules: self.rules.map(Box::from),
+            text: Box::from(self.text),
+        }
+    }
+}
+
+/// One kind's part of the cache: what its counted function answered for
+/// each text kept, in a cache of at most `capacity` it builds for the first
+/// text asked for.
+struct Part<V> {
+    capacity: u64,
+    cache: OnceLock<moka::sync::Cache<Key, V>>,
+}
+
+impl<V: Clone + Send + Sync + 'static> Part<V> {
+    const fn bounded(capacity: u64) -> Self {
+        Self {
+            capacity,
+            cache: OnceLock::new(),
+        }
+    }
+
+    /// What `compile` answers for `lookup`, compiled only when it is not
+    /// kept, then kept. Two threads that miss the same text at once compile
+    /// it once.
+    fn kept(&self, lookup: &Lookup<'_>, compile: impl FnOnce() -> V) -> V {
+        let cache = self
+            .cache
+            .get_or_init(|| moka::sync::Cache::new(self.capacity));
+        if let Some(kept) = cache.get(lookup) {
+            return kept;
+        }
+        cache.get_with(lookup.owned(), compile)
+    }
+
+    /// How many it keeps, as its cache counted them last; `None` before its
+    /// first text built the cache.
+    fn count(&self) -> Option<u64> {
+        self.cache.get().map(moka::sync::Cache::entry_count)
+    }
+
+    /// How many it keeps now, its evictions done; none before its first
+    /// text.
+    #[cfg(test)]
+    fn len(&self) -> u64 {
+        self.cache.get().map_or(0, |cache| {
+            cache.run_pending_tasks();
+            cache.entry_count()
+        })
+    }
+}
+
+/// The engine's bounded cache of compiled selectors, regular expressions,
+/// globs and built values, shared by every clone of one engine's
+/// [`CountedWork`].
+struct Compiled {
+    selectors: Part<Option<dom_query::Matcher>>,
+    regexes: Part<Result<regex::Regex, regex::Error>>,
+    globs: Part<Result<glob::Pattern, Arc<glob::PatternError>>>,
+    built: Part<Option<Arc<dyn Any + Send + Sync>>>,
+}
+
+impl Default for Compiled {
+    fn default() -> Self {
+        Self {
+            selectors: Part::bounded(CAPACITY),
+            regexes: Part::bounded(PATTERN_CAPACITY),
+            globs: Part::bounded(PATTERN_CAPACITY),
+            built: Part::bounded(PATTERN_CAPACITY),
+        }
+    }
+}
+
+// Each part as how many it keeps, or `None` while its cache is not built.
+impl std::fmt::Debug for Compiled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Compiled")
+            .field("selectors", &self.selectors.count())
+            .field("regexes", &self.regexes.count())
+            .field("globs", &self.globs.count())
+            .field("built", &self.built.count())
+            .finish()
+    }
+}
+
+impl Compiled {
+    /// The selector `text`, of the Clean-up rules of the digest `rules` when
+    /// some, as `compile` answers it.
+    fn selector(
+        &self,
+        rules: Option<&str>,
+        text: &str,
+        compile: impl FnOnce() -> Option<dom_query::Matcher>,
+    ) -> Option<dom_query::Matcher> {
+        self.selectors.kept(&Lookup { rules, text }, compile)
+    }
+
+    /// The regular expression `text`, as `compile` answers it.
+    fn regex(
+        &self,
+        text: &str,
+        compile: impl FnOnce() -> Result<regex::Regex, regex::Error>,
+    ) -> Result<regex::Regex, regex::Error> {
+        self.regexes.kept(&Lookup { rules: None, text }, compile)
+    }
+
+    /// The glob `text`, as `compile` answers it.
+    fn glob(
+        &self,
+        text: &str,
+        compile: impl FnOnce() -> Result<glob::Pattern, glob::PatternError>,
+    ) -> Result<glob::Pattern, Arc<glob::PatternError>> {
+        self.globs.kept(&Lookup { rules: None, text }, || {
+            compile().map_err(Arc::new)
+        })
+    }
+
+    /// The value of type `T` built of `text`, as `build` answers it, kept
+    /// apart from another type's of the same text.
+    fn built<T: Send + Sync + 'static>(
+        &self,
+        text: &str,
+        build: impl FnOnce() -> Option<T>,
+    ) -> Option<Arc<T>> {
+        let lookup = Lookup {
+            rules: Some(std::any::type_name::<T>()),
+            text,
+        };
+        self.built
+            .kept(&lookup, || {
+                build().map(|built| Arc::new(built) as Arc<dyn Any + Send + Sync>)
+            })
+            .map(|built| {
+                Arc::downcast(built).expect("invariant: a value is kept under its own type's name")
+            })
+    }
+
+    /// How many selectors it keeps now, its evictions done.
+    #[cfg(test)]
+    fn selectors(&self) -> u64 {
+        self.selectors.len()
     }
 }
 

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_protocol::catalog::SettingScope;
-use goodfetch_protocol::page::{PageId, SessionId};
+use goodfetch_protocol::page::{PageAttempt, PageId, SessionId};
 use goodfetch_protocol::run::{
     RECORDING_INVALID, RECORDING_SAVE_AS, RUN_PROGRESS_READ, RUN_START, Recording,
     RecordingInvalidDetails, RecordingMode, RecordingSaveAsParams, RecordingSaved, RunId,
@@ -137,6 +137,19 @@ impl Start {
     /// ```
     pub fn accept_plugin_change(mut self, name: impl Into<String>) -> Self {
         self.params.accept_plugin_change.push(name.into());
+        self
+    }
+
+    /// Pins the Run to the named Group member in a Daemon group (ADR 0055).
+    ///
+    /// ```no_run
+    /// # async fn start(connection: goodfetch_collie_client::ClientConnection) -> Result<(), goodfetch_collie_client::Error> {
+    /// let run = connection.start().group_member("member-b").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn group_member(mut self, member: impl Into<String>) -> Self {
+        self.params.group_member = Some(member.into());
         self
     }
 
@@ -516,13 +529,26 @@ impl Run {
     /// which the engine opened rather than the program, such as the page a
     /// Product serves a crawl attempt's document on (ADR 0093). It sends
     /// nothing, and dropping it leaves the page open: what opened the page
-    /// closes it. Its [`Page::session`] is the one the Run keeps of that
-    /// ID, which its other pages there share.
+    /// closes it. When `attempt` is `Some`, its [`Page::session`] is bound to
+    /// that attempt so pages opened through it carry `(crawl_request_id,
+    /// lease_epoch)` and never collide with concurrent attempts in the same
+    /// Session; when `None`, it shares the Run's Session handle for
+    /// `session_id`.
     #[must_use]
-    pub fn page_of(&self, page_id: PageId, session_id: SessionId) -> Page {
-        let session = self.sessions.share(session_id, |id| Session {
-            host: self.host.reached(id),
-        });
+    pub fn page_of(
+        &self,
+        page_id: PageId,
+        session_id: SessionId,
+        attempt: Option<PageAttempt>,
+    ) -> Page {
+        let session = match attempt {
+            Some(attempt) => Session {
+                host: self.host.reached(session_id).with_attempt(Some(attempt)),
+            },
+            None => self.sessions.share(session_id, |id| Session {
+                host: self.host.reached(id),
+            }),
+        };
         Page {
             host: session.host.reached(page_id),
             session,
@@ -644,6 +670,7 @@ impl ClientConnection {
         crate::markers::warn_operation(CONFIG_EXPLAIN.name);
         Query::new(
             self.sender(),
+            self.redirect_slot(),
             CONFIG_EXPLAIN.name,
             Ok(ConfigExplainParams {
                 project: self.project().cloned(),

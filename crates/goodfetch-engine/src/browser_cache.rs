@@ -23,6 +23,7 @@ mod clean_up;
 mod copy;
 mod extract;
 mod platform;
+mod record;
 mod runtime;
 mod store;
 #[cfg(test)]
@@ -33,6 +34,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::browser_cache::{
     ARTIFACT_DOWNLOAD_FAILED, ARTIFACT_UNAVAILABLE_OFFLINE, ArtifactDownloadFailedDetails,
     ArtifactId, ArtifactKind, ArtifactUnavailableOfflineDetails, BROWSER_NOT_INSTALLED,
@@ -80,6 +82,11 @@ impl CacheLocation {
     /// The cache's root folder.
     pub fn root(&self) -> &Path {
         &self.0
+    }
+
+    /// The folder where `id`'s unpacked files sit in the cache, if present.
+    pub fn artifact_files(&self, id: &ArtifactId) -> PathBuf {
+        store::files(&store::entry_folder(&self.0, id))
     }
 }
 
@@ -280,23 +287,51 @@ impl CacheMode {
     }
 }
 
+/// When a launch digests a held build's files in the Browser cache, which
+/// `browser_cache.verify` chooses (#2180).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VerifyMode {
+    /// Walks the build's files and compares against its saved digest record;
+    /// digests again only when anything differs or the record is missing or
+    /// unreadable (the default).
+    #[default]
+    Changed,
+    /// Digests every file at every launch, even with a matching record.
+    EveryLaunch,
+}
+
+impl VerifyMode {
+    /// The mode `browser_cache.verify`'s value `verify` names.
+    #[must_use]
+    pub fn of(verify: &str) -> Self {
+        match verify {
+            "every_launch" => Self::EveryLaunch,
+            _ => Self::Changed,
+        }
+    }
+}
+
 /// The Browser cache at one location.
 #[derive(Clone, Debug)]
 pub struct BrowserCache {
     root: PathBuf,
     blocking: BlockingThreads,
     mode: CacheMode,
+    verify: VerifyMode,
+    work: CountedWork,
 }
 
 impl BrowserCache {
     /// The cache at `location`, whose hashing, unpacking and other file
-    /// work runs on `blocking`, in [`CacheMode::ReadWrite`]; nothing is
-    /// read until it is used.
+    /// work runs on `blocking`, in [`CacheMode::ReadWrite`] and
+    /// [`VerifyMode::Changed`]; nothing is read until it is used.
     pub fn new(location: &CacheLocation, blocking: BlockingThreads) -> Self {
         Self {
             root: location.root().to_owned(),
             blocking,
             mode: CacheMode::ReadWrite,
+            verify: VerifyMode::Changed,
+            work: CountedWork::default(),
         }
     }
 
@@ -304,6 +339,19 @@ impl BrowserCache {
     #[must_use]
     pub fn in_mode(self, mode: CacheMode) -> Self {
         Self { mode, ..self }
+    }
+
+    /// The same cache, verifying held builds with `verify`.
+    #[must_use]
+    pub fn with_verify(self, verify: VerifyMode) -> Self {
+        Self { verify, ..self }
+    }
+
+    /// The same cache, counting full content digests on `work`
+    /// (`C7.cache_digests`).
+    #[must_use]
+    pub fn with_work(self, work: CountedWork) -> Self {
+        Self { work, ..self }
     }
 
     /// Its root folder.
@@ -536,35 +584,59 @@ impl BrowserCache {
             Locking::Missing => None,
         };
         let files = store::files(folder);
-        // A tree it cannot read now is no tampered one: it stays.
-        let digest = if files.is_dir() {
-            Some(content_digest(&files).map_err(CacheError::cache(&files))?)
-        } else {
-            None
-        };
-        if digest == Some(expected) {
-            if let Some(mut entry) = entry
-                && self.writes()
-            {
-                entry.used_at = SystemTime::from(now);
-                // A launch still runs when its use cannot be recorded; the
-                // clean-up then counts the build unused since its last
-                // recorded use.
-                if let Err(error) = store::write_entry(folder, &entry) {
-                    tracing::warn!(
-                        folder = %folder.display(),
-                        %error,
-                        "the use of a build in the Browser cache could not be recorded",
-                    );
-                }
-            }
-            return Ok(VerifyOutcome::Held(HeldArtifact {
-                folder: folder.to_path_buf(),
-                _lock: lock,
-            }));
+        if !files.is_dir() {
+            drop(lock);
+            return Ok(VerifyOutcome::Mismatch(entry));
         }
-        drop(lock);
-        Ok(VerifyOutcome::Mismatch(entry))
+        let expected_text = expected.to_string();
+        // Walk first under `VerifyMode::Changed`; a file or directory the walk
+        // cannot read is the cache's failure (`internal_error`) and keeps the
+        // build. Only a missing/stale/unreadable record falls through to a
+        // full content digest, and only a digest that differs is a mismatch.
+        let matched = if self.verify == VerifyMode::Changed {
+            let current = record::walk_stats(&files).map_err(CacheError::cache(&files))?;
+            record::read(folder).is_some_and(|saved| saved.matches(&expected_text, &current))
+        } else {
+            false
+        };
+        if !matched {
+            self.work.count(Row::CacheDigests);
+            let (digest, stats) =
+                record::digest_with_stats(&files).map_err(CacheError::cache(&files))?;
+            if digest != expected {
+                drop(lock);
+                return Ok(VerifyOutcome::Mismatch(entry));
+            }
+            if self.writes()
+                && let Some(stats) = stats
+                && let Err(error) = record::write(folder, &expected_text, stats)
+            {
+                tracing::warn!(
+                    folder = %folder.display(),
+                    %error,
+                    "the digest record of a build in the Browser cache could not be written",
+                );
+            }
+        }
+        if let Some(mut entry) = entry
+            && self.writes()
+        {
+            entry.used_at = SystemTime::from(now);
+            // A launch still runs when its use cannot be recorded; the
+            // clean-up then counts the build unused since its last
+            // recorded use.
+            if let Err(error) = store::write_entry(folder, &entry) {
+                tracing::warn!(
+                    folder = %folder.display(),
+                    %error,
+                    "the use of a build in the Browser cache could not be recorded",
+                );
+            }
+        }
+        Ok(VerifyOutcome::Held(HeldArtifact {
+            folder: folder.to_path_buf(),
+            _lock: lock,
+        }))
     }
 
     /// The artifact `id` when the cache holds a self-consistent entry for it
@@ -651,9 +723,14 @@ impl BrowserCache {
     ) -> Result<(Digest, HeldArtifact), CacheError> {
         let partial = store::partial(&self.root).map_err(CacheError::cache(&self.root))?;
         let folder = store::files(partial.path());
-        let digest = store::write_files(&folder, files)
-            .and_then(|()| content_digest(&folder))
+        let (digest, stats) = store::write_files(&folder, files)
+            .and_then(|()| record::digest_with_stats(&folder))
             .map_err(CacheError::cache(partial.path()))?;
+        let digest_text = digest.to_string();
+        if let Some(stats) = stats {
+            record::write(partial.path(), &digest_text, stats)
+                .map_err(CacheError::cache(partial.path()))?;
+        }
         let id = ArtifactId {
             kind,
             name: name.to_owned(),
@@ -662,7 +739,7 @@ impl BrowserCache {
         let entry = BrowserCacheEntry {
             format_version: BROWSER_CACHE.version,
             artifact: id.clone(),
-            digest: digest.to_string(),
+            digest: digest_text,
             installed_at: SystemTime::from(now),
             used_at: SystemTime::from(now),
         };
@@ -737,7 +814,8 @@ impl BrowserCache {
             return Err(self.failed(failure, (artifact, pinned_by), &host, archive));
         }
         let files = store::files(partial.path());
-        if unpacked(&self.blocking, archive.clone(), files, file_name).await? != artifact.digest {
+        let (digest, stats) = unpacked(&self.blocking, archive.clone(), files, file_name).await?;
+        if digest != artifact.digest {
             return Err(self.failed(
                 Failure::DigestMismatch,
                 (artifact, pinned_by),
@@ -745,21 +823,28 @@ impl BrowserCache {
                 archive,
             ));
         }
-        self.commit_partial(partial, &artifact.id, artifact.digest.to_string(), now)
-            .await
+        self.commit_partial(
+            partial,
+            &artifact.id,
+            artifact.digest.to_string(),
+            stats,
+            now,
+        )
+        .await
     }
 
-    pub(super) async fn commit_partial(
+    async fn commit_partial(
         &self,
         partial: tempfile::TempDir,
         id: &ArtifactId,
         digest: String,
+        stats: Option<Vec<record::FileStat>>,
         now: jiff::Timestamp,
     ) -> Result<Option<HeldArtifact>, CacheError> {
         let entry = BrowserCacheEntry {
             format_version: BROWSER_CACHE.version,
             artifact: id.clone(),
-            digest,
+            digest: digest.clone(),
             installed_at: SystemTime::from(now),
             used_at: SystemTime::from(now),
         };
@@ -767,7 +852,12 @@ impl BrowserCache {
         let (root, id) = (self.root.clone(), id.clone());
         let placed = self
             .blocking
-            .run(move || store::install(&root, partial, &id, &entry))
+            .run(move || {
+                if let Some(stats) = stats {
+                    record::write(partial.path(), &digest, stats)?;
+                }
+                store::install(&root, partial, &id, &entry)
+            })
             .await
             .map_err(CacheError::cache(&folder))?;
         if !placed {
@@ -944,7 +1034,7 @@ async fn unpacked(
     archive: PathBuf,
     files: PathBuf,
     file_name: String,
-) -> Result<Digest, CacheError> {
+) -> Result<(Digest, Option<Vec<record::FileStat>>), CacheError> {
     let written = files.clone();
     blocking
         .run(move || {
@@ -956,7 +1046,7 @@ async fn unpacked(
             } else {
                 extract::place(&archive, &files, &file_name)?;
             }
-            content_digest(&files)
+            record::digest_with_stats(&files)
         })
         .await
         .map_err(CacheError::cache(&written))

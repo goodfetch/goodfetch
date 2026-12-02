@@ -32,6 +32,7 @@ mod attached;
 mod audit;
 #[cfg(unix)]
 mod background_traffic;
+mod block_classification;
 #[cfg(unix)]
 mod borrowed_browser;
 mod browser;
@@ -175,6 +176,7 @@ mod session_emulation;
 mod session_permissions;
 mod sessions;
 mod settings_flags;
+mod setup;
 #[cfg(unix)]
 mod shedding;
 mod signing_key;

@@ -19,8 +19,12 @@ use goodfetch_engine::{CallContext, CallError, hostile_input};
 use goodfetch_protocol::foxhound::crawl::{CrawlRequest, HANDLER_FAILED, PushedRecord};
 use goodfetch_protocol::foxhound::hook::{
     CRAWL_HOOK_HANDLE, CrawlHookDeclaration, CrawlHookHandled, CrawlHookStage,
+    is_allowed_crawl_secret_header,
 };
-use goodfetch_protocol::hook::{HOOK_FAILED, HookFailedDetails};
+use goodfetch_protocol::hook::{
+    HEADER_FORBIDDEN, HOOK_FAILED, HeaderForbiddenDetails, HookFailedDetails,
+    is_forbidden_request_header,
+};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::request::SecretHeader;
 use goodfetch_protocol::run::RunId;
@@ -33,7 +37,7 @@ use crate::delivery::failure::AttemptFailure;
 use crate::hooks::Hooks;
 use crate::lease::WorkItemLease;
 use crate::policy::lease_for;
-use crate::work_items::Leased;
+use crate::work_items::{Leased, is_http_token_byte};
 
 /// What one Hook call needs from its attempt, borrowed without pulling the
 /// rest of the attempt into this module.
@@ -88,64 +92,142 @@ pub(super) async fn before_request(
         return Ok(None);
     }
     let mut request = target.leased.crawl_request.clone();
-    let mut secret_headers: BTreeMap<String, SecretHeader> = BTreeMap::new();
+    let mut secret_headers: BTreeMap<String, SecretHeader> = target.leased.secret_headers.clone();
     for hook in hooks {
         let handled = call_hook(target, hook, &request, &secret_headers, None).await?;
-        let claimed_before: Vec<String> = secret_headers.keys().cloned().collect();
-        if let Some(returned) = handled.headers {
-            for (name, value) in returned {
-                hostile_input::check_header_value(&name, &name)
-                    .map_err(|invalid| failed(&invalid.error()))?;
-                hostile_input::check_header_value(&name, &value)
-                    .map_err(|invalid| failed(&invalid.error()))?;
-                // A later Hook cannot overwrite a header an earlier Hook
-                // claimed as a Secret placeholder.
-                if claimed_before
-                    .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(&name))
-                {
-                    continue;
-                }
-                request
-                    .headers
-                    .retain(|existing, _| !existing.eq_ignore_ascii_case(&name));
-                request.headers.insert(name, value);
-            }
-        }
-        if let Some(returned) = handled.secret_headers {
-            let mut added_by_hook: Vec<String> = Vec::new();
-            for (name, secret_header) in returned {
-                hostile_input::check_header_value(&name, &name)
-                    .map_err(|invalid| failed(&invalid.error()))?;
-                if added_by_hook
-                    .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(&name))
-                {
-                    return Err(failed(&CallError::protocol(
-                        ProtocolFailure::InvalidParams,
-                        format!("the header `{name}` is named twice in `secret_headers`"),
-                    )));
-                }
-                // A later Hook cannot overwrite an earlier Hook's secret
-                // header.
-                if claimed_before
-                    .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(&name))
-                {
-                    continue;
-                }
-                added_by_hook.push(name.clone());
-                request
-                    .headers
-                    .retain(|existing, _| !existing.eq_ignore_ascii_case(&name));
-                secret_headers.insert(name, secret_header);
-            }
-        }
+        apply_before_request_headers(
+            hook,
+            label,
+            handled,
+            &mut request.headers,
+            &mut secret_headers,
+        )?;
     }
     Ok(Some(BeforeRequestChanges {
         headers: request.headers,
         secret_headers,
     }))
+}
+
+fn apply_before_request_headers(
+    hook: &CrawlHookDeclaration,
+    label: &str,
+    handled: CrawlHookHandled,
+    plain_headers: &mut BTreeMap<String, String>,
+    secret_headers: &mut BTreeMap<String, SecretHeader>,
+) -> Result<(), Answer> {
+    let claimed_before: Vec<String> = secret_headers.keys().cloned().collect();
+    let mut plain_added_by_hook: Vec<String> = Vec::new();
+    if let Some(returned) = handled.headers {
+        for (name, value) in returned {
+            check_hook_header_name(&name)?;
+            if is_forbidden_request_header(&name) {
+                return Err(forbidden_header_in_hook(hook, label, &name));
+            }
+            hostile_input::check_header_value(&name, &value)
+                .map_err(|invalid| failed(&invalid.error()))?;
+            if claimed_before
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&name))
+            {
+                continue;
+            }
+            plain_added_by_hook.push(name.clone());
+            plain_headers.retain(|existing, _| !existing.eq_ignore_ascii_case(&name));
+            plain_headers.insert(name, value);
+        }
+    }
+    if let Some(returned) = handled.secret_headers {
+        let mut added_by_hook: Vec<String> = Vec::new();
+        for (name, secret_header) in returned {
+            check_hook_header_name(&name)?;
+            if !is_allowed_crawl_secret_header(&name, &secret_header) {
+                return Err(forbidden_header_in_hook(hook, label, &name));
+            }
+            if added_by_hook
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&name))
+            {
+                return Err(failed(&CallError::protocol(
+                    ProtocolFailure::InvalidParams,
+                    format!("the header `{name}` is named twice in `secret_headers`"),
+                )));
+            }
+            if plain_added_by_hook
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&name))
+            {
+                return Err(failed(&CallError::protocol(
+                    ProtocolFailure::InvalidParams,
+                    format!(
+                        "the header `{name}` cannot appear in both `headers` and `secret_headers`"
+                    ),
+                )));
+            }
+            check_secret_header_parts(&name, &secret_header)?;
+            if claimed_before
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&name))
+            {
+                continue;
+            }
+            added_by_hook.push(name.clone());
+            plain_headers.retain(|existing, _| !existing.eq_ignore_ascii_case(&name));
+            secret_headers.insert(name, secret_header);
+        }
+    }
+    Ok(())
+}
+
+fn check_hook_header_name(name: &str) -> Result<(), Answer> {
+    hostile_input::check_header_value(name, name).map_err(|invalid| failed(&invalid.error()))?;
+    if name.is_empty() || !name.bytes().all(is_http_token_byte) {
+        return Err(failed(&CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            format!("The header name `{name}` is not a valid HTTP header token."),
+        )));
+    }
+    Ok(())
+}
+
+fn check_secret_header_parts(name: &str, header: &SecretHeader) -> Result<(), Answer> {
+    match header {
+        SecretHeader::Value {
+            prefix: Some(prefix),
+            ..
+        } => {
+            hostile_input::check_header_value(name, prefix)
+                .map_err(|invalid| failed(&invalid.error()))?;
+        }
+        SecretHeader::Basic { username, .. } => {
+            hostile_input::check_header_value(name, username)
+                .map_err(|invalid| failed(&invalid.error()))?;
+        }
+        SecretHeader::Value { prefix: None, .. } => {}
+    }
+    Ok(())
+}
+
+/// Wraps `header_forbidden` in `hook_failed` for a `before_request` Hook that
+/// returned a forbidden header (ADRs 0033 and 0104).
+fn forbidden_header_in_hook(hook: &CrawlHookDeclaration, label: &str, name: &str) -> Answer {
+    let error = CallError::new(
+        &HEADER_FORBIDDEN,
+        format!(
+            "The header `{name}` is forbidden on a crawl request: remove it and use the engine's session, proxy or method APIs instead."
+        ),
+        &HeaderForbiddenDetails {
+            name: name.to_owned(),
+        },
+    );
+    let empty = Map::new();
+    Answer::failed(raised(
+        &hook.stage,
+        (&hook.name, label),
+        (error.code().to_owned(), error.retryable()),
+        error.message(),
+        error.details().unwrap_or(&empty),
+    ))
 }
 
 /// The attempt through the Hooks of the request or page stage `stage` its
@@ -170,7 +252,10 @@ pub(super) async fn ended_in_stage(
             },
             changes.secret_headers,
         ),
-        None => (target.leased.crawl_request.clone(), BTreeMap::new()),
+        None => (
+            target.leased.crawl_request.clone(),
+            target.leased.secret_headers.clone(),
+        ),
     };
     for hook in hooks {
         if let Err(answer) = call_hook(target, hook, &request, &secret_headers, None).await {
@@ -205,7 +290,7 @@ async fn call_hook(
     let label = target.leased.crawl_request.label.as_str();
     let stage = &hook.stage;
     let calling = Calling {
-        run_id: target.run.identity.id(),
+        run_id: target.run.browser.identity.id(),
         hook: &hook.name,
         stage,
         crawl_request,
@@ -226,7 +311,7 @@ async fn call_hook(
     else {
         return Err(Answer::ClientGone);
     };
-    let clock = target.run.identity.clock();
+    let clock = target.run.browser.identity.clock();
     let raised = |code, message: &str, details: &Map<String, Value>| {
         Answer::failed(raised(stage, (&hook.name, label), code, message, details))
     };

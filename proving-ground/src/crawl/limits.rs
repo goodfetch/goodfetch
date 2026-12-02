@@ -71,6 +71,13 @@ pub(super) struct State {
     in_flight: Arc<Mutex<BTreeMap<String, usize>>>,
 }
 
+impl State {
+    pub(super) fn reset(&self) {
+        self.addresses.lock().clear();
+        self.in_flight.lock().clear();
+    }
+}
+
 /// What a rule makes of one request.
 #[derive(Debug, PartialEq, Eq)]
 enum Admission {

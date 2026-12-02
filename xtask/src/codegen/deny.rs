@@ -28,16 +28,20 @@ const COLLIE_BEGIN: &str = "# xtask codegen: begin, Foxhound's crates, which Col
 const LICENSES_BEGIN: &str = "# xtask codegen: begin, ADR 0018's license allowlist, from license-allowlist.toml. Never edit by hand; run `xtask codegen`.";
 const END: &str = "# xtask codegen: end";
 
-/// The only crate outside `crates/foxhound/` that may depend on one inside.
-const BUILD_TOOL: &str = "xtask";
+/// The non-product tooling crates outside `crates/foxhound/` that may depend on
+/// Foxhound crates (ADR 0087, amended 2026-11-30).
+const NON_PRODUCT_TOOLS: [&str; 2] = ["goodfetch-bench", "xtask"];
 
 /// Collie's cargo-deny configuration, rooted at its executable crate.
 pub(super) const COLLIE: &str = "ci/deny/collie.toml";
 
+/// The folder holding Foxhound's crates (ADR 0087).
+pub(super) const FOXHOUND_CRATES: &str = "crates/foxhound";
+
 /// Foxhound's crates, by folder name, sorted.
 pub(super) fn foxhound_crates(root: &Path) -> Result<Vec<String>> {
     let mut crates = Vec::new();
-    let mut pending = vec![root.join("crates/foxhound")];
+    let mut pending = vec![root.join(FOXHOUND_CRATES)];
     while let Some(folder) = pending.pop() {
         let Ok(entries) = std::fs::read_dir(&folder) else {
             continue;
@@ -113,7 +117,7 @@ fn wrappers_region(crates: &[String]) -> String {
     let wrappers = crates
         .iter()
         .map(String::as_str)
-        .chain(std::iter::once(BUILD_TOOL))
+        .chain(NON_PRODUCT_TOOLS)
         .map(|name| format!("{name:?}"))
         .collect::<Vec<_>>()
         .join(", ");
@@ -121,7 +125,7 @@ fn wrappers_region(crates: &[String]) -> String {
     for name in crates {
         let _ = write!(
             text,
-            "[[bans.deny]]\ncrate = {name:?}\nwrappers = [{wrappers}]\nreason = \"only Foxhound's crates and xtask depend on a crate under crates/foxhound/ (ADR 0087)\"\n\n",
+            "[[bans.deny]]\ncrate = {name:?}\nwrappers = [{wrappers}]\nreason = \"only Foxhound's crates, goodfetch-bench and xtask depend on a crate under crates/foxhound/ (ADR 0087)\"\n\n",
         );
     }
     let _ = writeln!(text, "{END}");

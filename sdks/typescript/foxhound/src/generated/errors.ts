@@ -3,7 +3,7 @@
 import { PageError, ProgramError, RefusedError, UnavailableError, detailsOf, isCollieError, isGoodfetchError, retryAfterOf } from "@goodfetch/collie-client/generated";
 import type { CollieError, ErrorClass, ErrorFields } from "@goodfetch/collie-client/generated";
 import type { RunDetails } from "@goodfetch/collie-client/generated/types";
-import type { BrowserRequiredDetails, CrawlNotImportableDetails, DatasetDuplicateDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails } from "./types.ts";
+import type { BrowserRequiredDetails, CrawlNotImportableDetails, DatasetDuplicateDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails } from "./types.ts";
 import { foxhoundWire } from "./wire.ts";
 
 /**
@@ -353,7 +353,7 @@ export class QueryMemoryExceededError extends ProgramError<"query_memory_exceede
 }
 
 /**
- * A Record is no JSON object, fails its Dataset's JSON Schema, or lacks a field of its Dataset's key, so it was not staged. The details name the Dataset and each such Record by its position, from 0, among the Records pushed together, or the first such Record by its position among those of the handler's answer, with each of its issues by its path, a JSON Pointer into the Record. An SDK reading `run.records` raises it too when its native parser rejects a Record the engine committed, naming that Record by its `number` and ending the read. Caught in the handler, the attempt keeps its other outputs; escaping it, the request ends `failed` and is not retried, since the same Record fails the same way.
+ * A Record is no JSON object, has a top-level field whose name starts with `#` (reserved for the engine), fails its Dataset's JSON Schema, or lacks a field of its Dataset's key, so it was not staged. The details name the Dataset and each such Record by its position, from 0, among the Records pushed together, with each of its issues by its path, a JSON Pointer into the Record. An SDK reading `run.records` raises it too when its native parser rejects a Record the engine committed, naming that Record by its `number` and ending the read. Caught in the handler, the attempt keeps its other outputs; escaping it, the request ends `failed` and is not retried, since the same Record fails the same way.
  */
 export class RecordInvalidError extends ProgramError<"record_invalid"> {
   /**
@@ -414,6 +414,22 @@ export class ResponseUnavailableError extends PageError<"response_unavailable"> 
     super(message, { ...fields, name: "ResponseUnavailableError", code: "response_unavailable", group: "page", retryable: true });
     this.retryAfter = retryAfterOf(fields.details);
     this.typedDetails = detailsOf<ResponseUnavailableDetails>(fields.details, [], { path: { type: "ResponseUnavailableDetails" }, types: foxhoundWire.types });
+  }
+}
+
+/**
+ * The handler called `keptResponse` or `keptResponses` on a crawl request whose Label keeps no responses (`fetch.kept_responses.urls` is empty). Set `fetch.kept_responses.urls` on the Label or the Run.
+ */
+export class ResponsesNotKeptError extends ProgramError<"responses_not_kept"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<ResponsesNotKeptDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "ResponsesNotKeptError", code: "responses_not_kept", group: "program", retryable: false });
+    this.typedDetails = detailsOf<ResponsesNotKeptDetails>(fields.details, ["label"]);
   }
 }
 
@@ -484,6 +500,24 @@ export class SinkGuaranteeUnmetError extends RefusedError<"sink_guarantee_unmet"
 }
 
 /**
+ * The Sink Plugin or registered SDK Sink handler named by `sinks.<name>` raised an exception or answered a `sink.*` call with what the engine cannot take. For a process Plugin, its text is logged, never returned. Retried on ADR 0008's delivery schedule with the same delivery ID.
+ */
+export class SinkHandlerFailedError extends ProgramError<"sink_handler_failed"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "SinkHandlerFailedError", code: "sink_handler_failed", group: "program", retryable: true });
+  }
+}
+
+/**
+ * No one answers for the Sink named by `sinks.<name>`: no installed `sink` Plugin has its name, its process or Bridge Sink container cannot start or exited, or its registered SDK handler dropped the delivery. Retried on ADR 0008's delivery schedule with the same delivery ID.
+ */
+export class SinkUnavailableError extends UnavailableError<"sink_unavailable"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "SinkUnavailableError", code: "sink_unavailable", group: "unavailable", retryable: true });
+  }
+}
+
+/**
  * The call would stage one more admission (an enqueue, an `enqueueLinks` call or a seed added through `ctx.run`) with an attempt that already staged `crawl.max_staged_enqueues` of them, which the attempt holds in the engine's memory until it commits. Nothing was staged. Enqueue many links with one `enqueueLinks` call, or raise the setting, which `limit` names.
  */
 export class StagingFullError extends ProgramError<"staging_full"> {
@@ -540,11 +574,14 @@ export const foxhoundErrorClasses: Readonly<Record<string, ErrorClass>> = {
   response_not_document: ResponseNotDocumentError,
   response_not_ok: ResponseNotOKError,
   response_unavailable: ResponseUnavailableError,
+  responses_not_kept: ResponsesNotKeptError,
   retry_requested: RetryRequestedError,
   run_not_continuous: RunNotContinuousError,
   sample_crawl_refused: SampleCrawlRefusedError,
   sheet_capacity_exceeded: SheetCapacityExceededError,
   sink_guarantee_unmet: SinkGuaranteeUnmetError,
+  sink_handler_failed: SinkHandlerFailedError,
+  sink_unavailable: SinkUnavailableError,
   staging_full: StagingFullError,
   websub_listener_required: WebsubListenerRequiredError,
 };
@@ -581,15 +618,18 @@ export type FoxhoundErrorCode =
   | "response_not_document"
   | "response_not_ok"
   | "response_unavailable"
+  | "responses_not_kept"
   | "retry_requested"
   | "run_not_continuous"
   | "sample_crawl_refused"
   | "sheet_capacity_exceeded"
   | "sink_guarantee_unmet"
+  | "sink_handler_failed"
+  | "sink_unavailable"
   | "staging_full"
   | "websub_listener_required";
 
-const foxhoundErrorCodes: ReadonlySet<string> = new Set<FoxhoundErrorCode>(["attempt_ended", "browser_required", "client_gone", "crawl_not_importable", "dataset_duplicate", "dataset_key_invalid", "dataset_unknown", "effect_staging_refused", "fetch_backend_unavailable", "fetch_handler_failed", "handler_failed", "handler_lost", "hook_ineffective", "hook_undeclared", "hook_unknown", "label_duplicate", "label_unhandled", "label_unknown", "lease_lost", "partitions_exceed_group_members", "partitions_need_group", "payload_invalid", "payload_schema_changed", "query_failed", "query_invalid", "query_memory_exceeded", "record_invalid", "response_not_document", "response_not_ok", "response_unavailable", "retry_requested", "run_not_continuous", "sample_crawl_refused", "sheet_capacity_exceeded", "sink_guarantee_unmet", "staging_full", "websub_listener_required"]);
+const foxhoundErrorCodes: ReadonlySet<string> = new Set<FoxhoundErrorCode>(["attempt_ended", "browser_required", "client_gone", "crawl_not_importable", "dataset_duplicate", "dataset_key_invalid", "dataset_unknown", "effect_staging_refused", "fetch_backend_unavailable", "fetch_handler_failed", "handler_failed", "handler_lost", "hook_ineffective", "hook_undeclared", "hook_unknown", "label_duplicate", "label_unhandled", "label_unknown", "lease_lost", "partitions_exceed_group_members", "partitions_need_group", "payload_invalid", "payload_schema_changed", "query_failed", "query_invalid", "query_memory_exceeded", "record_invalid", "response_not_document", "response_not_ok", "response_unavailable", "responses_not_kept", "retry_requested", "run_not_continuous", "sample_crawl_refused", "sheet_capacity_exceeded", "sink_guarantee_unmet", "sink_handler_failed", "sink_unavailable", "staging_full", "websub_listener_required"]);
 
 /** An error with one of the Error codes Foxhound raises, which its `code` narrows to the code's class. */
 export type FoxhoundError =
@@ -624,11 +664,14 @@ export type FoxhoundError =
   | ResponseNotDocumentError
   | ResponseNotOKError
   | ResponseUnavailableError
+  | ResponsesNotKeptError
   | RetryRequestedError
   | RunNotContinuousError
   | SampleCrawlRefusedError
   | SheetCapacityExceededError
   | SinkGuaranteeUnmetError
+  | SinkHandlerFailedError
+  | SinkUnavailableError
   | StagingFullError
   | WebsubListenerRequiredError;
 

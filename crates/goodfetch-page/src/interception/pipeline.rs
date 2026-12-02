@@ -18,6 +18,7 @@ use std::sync::{Arc, Weak};
 
 use crate::sync::Mutex;
 
+use bytes::Bytes;
 use data_encoding::BASE64;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
@@ -33,8 +34,12 @@ use goodfetch_engine::run_trace::RequestLog;
 use goodfetch_engine::runs::outcome::record_outcome;
 use goodfetch_engine::tasks;
 use goodfetch_protocol::connection::CLOSED;
+use goodfetch_protocol::hook::is_allowed_crawl_secret_header;
 use goodfetch_protocol::jsonrpc::ErrorData;
 use goodfetch_protocol::page::events::RequestFailure;
+use goodfetch_protocol::page::functions::{
+    PAGE_VALUE_INVALID, PageValueDirection, PageValueInvalidDetails, PageValueKind,
+};
 use goodfetch_protocol::page::route::{
     AbortReason, PAGE_HANDLER_FAILED, PageHandler, PageHandlerFailedDetails, ROUTE_HANDLE,
     RouteFetched, RouteHandleParams, RouteHandled, RouteId, RouteRequest,
@@ -54,24 +59,26 @@ use super::hops;
 use super::lookups::Lookups;
 use super::routes::Route;
 use super::steps::{self, Blocking, Overrides, Stopped, entries};
-use super::{PageState, RunPowers, is_safe_discovery_method, lock};
+use super::{CharsetVerification, PageState, RunPowers, is_safe_discovery_method, lock};
 use crate::approvals::{ApprovalAction, ApprovalWait, Approvals, SourceDomains};
 use crate::browser_run::BrowserRun;
 use crate::cdp::driver::{PageDriver, cdp_response};
 use crate::cdp::{
     AuthChallenge, CdpPage, ContinueRequest, Fulfill, Header, InterceptionEvent,
-    InterceptionEvents, LoadingFailed, NetworkId, PausedId, PausedRequest,
+    InterceptionEvents, LoadingFailed, NetworkId, PausedId, PausedRequest, RedirectHop,
 };
 use crate::errors::{gate_failure, gate_refused};
-use crate::page_events::Refusals;
+use crate::page_events::{Refusals, StagedBody};
 use crate::page_value::{
-    DocumentResponse, Navigation, NavigationKind, Permit, ReadDocument, Reader, Reading, Refusal,
-    SiteResponse,
+    DocumentResponse, Navigation, NavigationKind, Permit, ReadDocument, Reader, Reading,
+    RedirectAction, RedirectResponse, Refusal, SiteResponse,
 };
 use crate::paused_body;
 use crate::proxy::{self, PROXY_STATUS, ProxyPermit};
 
 mod cached;
+#[cfg(test)]
+mod tests;
 
 /// Whose requests a pipeline holds.
 pub(crate) enum Sender {
@@ -174,10 +181,33 @@ pub(super) struct PageContext {
     /// Shared Human pause approval registry for model/Recipe unlisted-domain
     /// navigation prompts (ADR 0056; ticket #745).
     approvals: Option<(Approvals, Arc<BrowserRun>, String)>,
+    /// Monotonic send instants of gated navigation requests in flight, keyed
+    /// by interception ID, so [`Self::responded`] measures send-to-response
+    /// latency for `NavigationGate::answered` (#1621). Bounded to 64 entries.
+    sent_at: Mutex<BTreeMap<PausedId, (Option<NetworkId>, tokio::time::Instant)>>,
     /// The Run trace's request log, where a refusal no page's event
     /// reports is recorded.
     log: Arc<RequestLog>,
+    /// The Run's response-size limits, read once on page open instead of per
+    /// fetched or staged response (C5-7, #1895).
+    response_limits: Limits,
+    /// Bounded map of in-flight requests tracked only while CDP `Fetch` is off
+    /// on a clean relayed page so `Network.responseReceivedExtraInfo` 3xx
+    /// redirects to disallowed schemes can be checked against `hops::redirect`
+    /// (ADRs 0017 and 0120, #1895).
+    in_flight_requests: Mutex<BTreeMap<String, InFlightRequest>>,
 }
+
+/// Request metadata held while a non-`Fetch` clean relayed page's request is
+/// in flight so 3xx `Location` redirects to non-HTTP schemes are refused.
+struct InFlightRequest {
+    url: String,
+    method: String,
+    main_document: bool,
+}
+
+/// Maximum number of non-`Fetch` in-flight requests tracked per page.
+const IN_FLIGHT_LIMIT: usize = 512;
 
 /// `(header_name, bound_domains)` pairs tracked per `NetworkId` for redirect
 /// stripping (ADR 0092, ticket #733).
@@ -190,22 +220,33 @@ struct Fetching {
     response: oneshot::Sender<PausedRequest>,
 }
 
-/// The latest requests the Session's proxy credentials were given for, so a
-/// second 407 for one of them is a refusal (STYLE.md: every buffer is
-/// bounded).
-#[derive(Default)]
-struct Authenticated {
-    requests: BTreeSet<PausedId>,
-    order: VecDeque<PausedId>,
+/// Which side issued an HTTP authentication challenge for a paused request:
+/// the Session's proxy/egress relay (`407`) and the origin site (`401`) share
+/// the same CDP `requestId` on one navigation, so each is answered once
+/// independently (ADRs 0053 and 0092).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AuthScope {
+    Proxy,
+    Server,
 }
 
-/// The most requests [`Authenticated`] keeps.
+/// The latest requests credentials were given for, keyed by `(request, scope)`,
+/// so a second 407 or second 401 for the same request is a refusal while a
+/// relay 407 never suppresses a site's 401 (STYLE.md: every buffer is bounded).
+#[derive(Default)]
+struct Authenticated {
+    requests: BTreeSet<(PausedId, AuthScope)>,
+    order: VecDeque<(PausedId, AuthScope)>,
+}
+
+/// The most `(request, scope)` entries [`Authenticated`] keeps.
 const AUTHENTICATED_LIMIT: usize = 1024;
 
 impl Authenticated {
-    /// Records `request`; whether it was recorded already.
-    fn seen(&mut self, request: &PausedId) -> bool {
-        if self.requests.contains(request) {
+    /// Records `(request, scope)`; whether it was recorded already.
+    fn seen(&mut self, request: &PausedId, scope: AuthScope) -> bool {
+        let key = (request.clone(), scope);
+        if self.requests.contains(&key) {
             return true;
         }
         if self.order.len() == AUTHENTICATED_LIMIT
@@ -213,8 +254,8 @@ impl Authenticated {
         {
             self.requests.remove(&oldest);
         }
-        self.requests.insert(request.clone());
-        self.order.push_back(request.clone());
+        self.requests.insert(key.clone());
+        self.order.push_back(key);
         false
     }
 }
@@ -235,6 +276,7 @@ impl PageContext {
         run: RunPowers,
     ) -> Self {
         let owner = run.identity().owner().state_owner();
+        let response_limits = Limits::of_run(run.identity().settings());
         Self {
             cdp: CdpPage::of(&driver),
             driver,
@@ -252,11 +294,14 @@ impl PageContext {
             authenticated: Mutex::owned(Authenticated::default(), owner.clone()),
             secret_headers: Mutex::owned(BTreeMap::new(), owner.clone()),
             permit: Mutex::owned(None, owner.clone()),
-            proxy_permit: Mutex::owned(None, owner),
+            proxy_permit: Mutex::owned(None, owner.clone()),
             lookups: None,
             source_domains: None,
             approvals: None,
+            sent_at: Mutex::owned(BTreeMap::new(), owner.clone()),
             log: Arc::new(RequestLog::new(&run.lists.trace)),
+            response_limits,
+            in_flight_requests: Mutex::owned(BTreeMap::new(), owner),
             run,
         }
     }
@@ -313,15 +358,7 @@ pub(super) async fn dispatch(mut events: InterceptionEvents, context: Arc<PageCo
             break;
         };
         match event {
-            InterceptionEvent::Loaded => {
-                if matches!(context.sender, Sender::Page(_)) {
-                    // The navigation's last hop ends with the page's `load`.
-                    drop(lock(&context.permit).take());
-                    drop(lock(&context.proxy_permit).take());
-                    context.clear_recorded_responses();
-                    context.state.navigation.ended();
-                }
-            }
+            InterceptionEvent::Loaded => context.on_loaded(),
             InterceptionEvent::NavigationStarted {
                 frame,
                 url,
@@ -339,9 +376,37 @@ pub(super) async fn dispatch(mut events: InterceptionEvents, context: Arc<PageCo
             InterceptionEvent::NavigationScheduled { frame, url } => {
                 context.scheduled(&frame, &url);
             }
+            InterceptionEvent::RequestSent {
+                network_id,
+                url,
+                method,
+                frame,
+                document,
+                redirect,
+            } => {
+                context.request_sent(
+                    network_id,
+                    url,
+                    method,
+                    frame.as_deref(),
+                    document,
+                    redirect,
+                );
+            }
             InterceptionEvent::LoadingFailed(failed) => context.loading_failed(&failed),
-            InterceptionEvent::ResponseSetCookie { network_id, values } => {
-                context.state.note_set_cookie(network_id, values);
+            InterceptionEvent::ResponseExtra {
+                network_id,
+                set_cookie,
+                redirect,
+            } => {
+                if !set_cookie.is_empty() {
+                    context
+                        .state
+                        .note_set_cookie(network_id.clone(), set_cookie);
+                }
+                if let Some((status, location)) = redirect {
+                    context.response_redirect(&network_id, status, &location);
+                }
             }
             InterceptionEvent::WebSocketCreated { url } => context.web_socket(&url),
             InterceptionEvent::AuthRequired(required) => {
@@ -354,9 +419,7 @@ pub(super) async fn dispatch(mut events: InterceptionEvents, context: Arc<PageCo
     }
     // The target went: no `fetch` it sent on gets a response now, and what
     // the reader answers itself ends as the browser fails its answers.
-    lock(&context.responses).clear();
-    lock(&context.storing).clear();
-    context.clear_recorded_responses();
+    context.clear_on_close();
     while answering.answers.next().await.is_some() {}
 }
 
@@ -418,6 +481,18 @@ fn dispatch_paused(context: &Arc<PageContext>, paused: PausedRequest, answering:
     });
 }
 
+/// Outcome of Step 6 ([`PageContext::admit_gate`]) needed when sending the
+/// request on.
+enum GateAdmitted {
+    /// Normal navigation or non-carried request.
+    None,
+    /// First main-frame request of a crawl request's own fetch, whose
+    /// `NavigationGate::admit` already settled the lead send (#1621).
+    OwnDocument,
+    /// Service worker request carrying a page's navigation.
+    Carried(Arc<PageState>),
+}
+
 /// A paused request as it goes: as the page sent it, with the overrides of
 /// the routes it passed.
 struct Held {
@@ -426,6 +501,9 @@ struct Held {
     /// Whether it loads the document of the page's main frame, so the
     /// navigation waits on it.
     navigation: bool,
+    /// Whether this main-frame document fetch belongs to a crawl request's own
+    /// document load (ADR 0104), holding routes to Hook rules.
+    own_fetch: bool,
 }
 
 impl Held {
@@ -440,20 +518,38 @@ impl Held {
             .unwrap_or(self.paused.method())
     }
 
+    fn body_base64(&self) -> Option<String> {
+        self.overrides
+            .post_data
+            .clone()
+            .or_else(|| self.paused.body().map(|body| BASE64.encode(&body)))
+    }
+
     /// Takes `overrides` over its own, part by part.
     fn apply(&mut self, overrides: Overrides) {
         self.overrides = std::mem::take(&mut self.overrides).then(overrides);
     }
 
     /// The request as a route sees it, with Playwright's values (ADR
-    /// 0085's #703 note): without the Session's cookies, its body masked
-    /// with `masks` as the page's events mask it.
-    fn view(&self, masks: &Masks) -> RouteRequest {
-        let headers = self.overrides.headers.clone().unwrap_or_else(|| {
-            let mut headers = self.paused.headers().by_name();
-            headers.remove(COOKIE);
-            headers
-        });
+    /// 0085's #703 note): without the Session's cookies or any Secret
+    /// placeholder header owned by the navigation, its body masked with
+    /// `masks` as the page's events mask it.
+    fn view(
+        &self,
+        masks: &Masks,
+        hidden_secrets: Option<&crate::placeholders::HeaderPlaceholders>,
+    ) -> RouteRequest {
+        let mut headers = self.overrides.headers.as_ref().map_or_else(
+            || {
+                let mut headers = self.paused.headers().by_name();
+                headers.remove(COOKIE);
+                headers
+            },
+            |headers| headers.iter().cloned().collect(),
+        );
+        if let Some(secrets) = hidden_secrets {
+            headers.retain(|name, _| !secrets.contains_header(name));
+        }
         RouteRequest {
             url: self.url().to_owned(),
             method: self.method().to_owned(),
@@ -493,17 +589,48 @@ enum Stage {
     Fetched(Taken),
 }
 
+/// What a single response-stage `Fetch.getResponseBody` call returned.
+pub(super) enum ReadBody {
+    /// The whole content-decoded body bytes.
+    Whole(Bytes),
+    /// The browser gave no body or Base64 that did not decode.
+    Missing,
+    /// The browser's answer exceeded one CDP message.
+    PastAMessage,
+}
+
+impl ReadBody {
+    /// The bytes as a slice, empty when none were read.
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Whole(bytes) => bytes.as_ref(),
+            Self::Missing | Self::PastAMessage => &[],
+        }
+    }
+}
+
+/// Result of judging a paused document response by the page's navigation gate.
+enum DocumentJudgment {
+    /// The gate refused the document and answered it with a blank page.
+    Refused(CallError),
+    /// The gate allowed the document (or no gate applied), carrying the body
+    /// when the gate read it.
+    Allowed(Option<ReadBody>),
+}
+
 /// What a route's `fetch` took of the response it got.
 enum Taken {
-    /// Nothing: it was refused before its body was read, so the response
-    /// still goes on as it came.
-    Nothing,
-    /// Its body, read whole from the browser's stream: the response goes on
-    /// as this, its body after any content coding.
+    /// Nothing: the response still goes on as it came (carrying its staged
+    /// outcome when the navigation gate already read its body).
+    Nothing(Option<StagedBody>),
+    /// Its body, read whole from the browser's stream or a Response
+    /// recording: the response goes on as this, its body after any
+    /// content coding, with its Base64 form encoded once (C5-7, #1895).
     Body {
         status: u16,
         headers: Vec<Header>,
-        body: Vec<u8>,
+        body: Bytes,
+        body_base64: String,
     },
     /// Part of its body, until a limit refused it: the rest is gone, so the
     /// request fails rather than go on.
@@ -517,8 +644,13 @@ impl PageContext {
     async fn authenticate(&self, required: AuthChallenge) {
         let navigation =
             required.loads_document() && required.frame() == self.driver.main_frame().as_str();
+        let scope = if required.by_proxy() {
+            AuthScope::Proxy
+        } else {
+            AuthScope::Server
+        };
         let challenged = authentication::answer(&self.driver, &required, || {
-            lock(&self.authenticated).seen(required.id())
+            lock(&self.authenticated).seen(required.id(), scope)
         })
         .await;
         let cancel_navigation = navigation
@@ -531,6 +663,9 @@ impl PageContext {
             }
         }
         let credentials_given = challenged.credentials_given;
+        if credentials_given && navigation && self.driver.value().gate().is_some() {
+            self.record_sent_at(required.id(), None);
+        }
         let answered = self
             .cdp
             .continue_with_auth(required.id(), challenged.response)
@@ -615,9 +750,15 @@ impl PageContext {
         if document && self.driver.proxy().is_some() {
             return true;
         }
-        let judged = paused.responded()
+        let responded = paused.responded();
+        if document
+            && responded
             && !cdp_response::redirects(paused.status())
-            && self.driver.value().gate().is_some();
+            && self.driver.reader().is_some()
+        {
+            return true;
+        }
+        let judged = responded && self.driver.value().gate().is_some();
         judged && (document || lock(&self.carried).contains_key(paused.id()))
     }
 
@@ -654,21 +795,30 @@ impl PageContext {
                 return;
             }
         }
+        let own_fetch = navigation && self.state.is_own_fetch();
         let mut held = Held {
             paused,
             overrides: Overrides::default(),
             navigation,
+            own_fetch,
         };
         // Step 1: a crawl request's own document fetch has its Hooks
         // applied already (ADR 0104); nothing here runs a Hook. Its method
         // and body replace the browser's `GET` on the main frame's request
         // for its URL, unless a redirect sent it, so the routes see the
         // request it is (issue 2471).
-        if held.navigation
-            && !held.paused.redirected()
-            && let Some(own) = self.state.own(held.paused.url(), held.paused.headers())
-        {
-            held.apply(own);
+        if held.navigation {
+            if !held.paused.redirected() {
+                if let Some(own) = self.state.own(held.paused.url(), held.paused.headers()) {
+                    held.apply(own);
+                }
+            } else if let Some(own) = self.state.own_redirect(
+                held.paused.url(),
+                held.paused.method(),
+                held.paused.headers(),
+            ) {
+                held.apply(own);
+            }
         }
         // Step 2: page routes, the latest first, then Session routes.
         let routes = self
@@ -677,26 +827,50 @@ impl PageContext {
             .latest_first()
             .into_iter()
             .chain(self.state.session.latest_first());
+        // Settled handlers' reply futures are awaited at the end of this route
+        // task rather than spawning a second watcher task per route (C5-2, #1895).
+        let mut watchers = Vec::new();
+        let mut settled = false;
         for route in routes {
             if !route.matches(held.url()) {
                 continue;
             }
-            match self.ask(&route, &mut held).await {
+            match self.ask(&route, &mut held, &mut watchers).await {
                 Routed::Fallback(overrides) => held.apply(overrides),
-                Routed::Ended => return,
+                Routed::Ended => {
+                    settled = true;
+                    break;
+                }
             }
         }
-        let _ = self.send_on(&held, false).await;
+        if !settled {
+            let _ = self.send_on(&held, false).await;
+        }
+        for (route, url, mut sent) in watchers {
+            if let Err(ClientRequestError::Failed { message, .. }) = sent.answer().await {
+                let live = route.fail(handler_failed(&url, &message));
+                self.remove(&route);
+                if live {
+                    self.state.leave(handler_failed(&url, &message));
+                }
+            }
+        }
     }
 
     /// Asks `route`'s handler about `held`, and acts on its first answer.
-    async fn ask(&self, route: &Arc<Route>, held: &mut Held) -> Routed {
+    async fn ask(
+        &self,
+        route: &Arc<Route>,
+        held: &mut Held,
+        watchers: &mut Vec<(Arc<Route>, String, Sent<RouteHandled>)>,
+    ) -> Routed {
         let (route_id, mut slot) = self.answers.open();
+        let hidden_secrets = held.navigation.then(|| self.state.own_secrets()).flatten();
         let params = RouteHandleParams {
             id: route.call.clone(),
             route_id: route_id.clone(),
             page_id: self.sender.page_id(),
-            request: held.view(self.run.secrets.mask().masks()),
+            request: held.view(self.run.secrets.mask().masks(), hidden_secrets.as_deref()),
         };
         let Ok(mut sent) = route
             .client
@@ -716,7 +890,7 @@ impl PageContext {
                     let _ = reply.send(replied);
                     if let Some(routed) = routed {
                         drop(slot);
-                        self.watch(route, held, sent);
+                        watchers.push((Arc::clone(route), held.url().to_owned(), sent));
                         return routed;
                     }
                 }
@@ -738,6 +912,9 @@ impl PageContext {
         answer: Answer,
     ) -> (Result<Reply, CallError>, Option<Routed>) {
         let id = held.paused.id().clone();
+        if let Some(rejected) = self.reject_own_fetch_override(held, stage, &answer).await {
+            return (Err(rejected), Some(Routed::Ended));
+        }
         match (answer, &*stage) {
             (Answer::Fallback(overrides), Stage::Unanswered) => {
                 (Ok(Reply::Answered), Some(Routed::Fallback(overrides)))
@@ -772,38 +949,45 @@ impl PageContext {
                     () = self.run.identity().owner().cancelled() => None,
                 };
                 lock(&self.responses).remove(&id);
-                match paused {
-                    Some(paused) => {
-                        // The gate judges a main-frame document before the
-                        // route gets it.
-                        let status = paused.status();
-                        // A document the gate judges is read whole, as the
-                        // gate reads it, and goes on as it came; one whose
-                        // gate reads no body is read as the route reads it.
-                        let judged = held.navigation
-                            && self
-                                .driver
-                                .value()
-                                .gate()
-                                .is_some_and(|gate| gate.reads_document_body())
-                            && !cdp_response::redirects(status);
-                        let read = if judged {
-                            Some(self.body(paused.id()).await)
-                        } else {
-                            None
-                        };
-                        if held.navigation
-                            && let Some(refused) = self
-                                .refused_document(&paused, status, None, read.as_deref())
-                                .await
-                        {
-                            return (Err(refused), Some(Routed::Ended));
-                        }
-                        let (reply, taken) = self.fetched(&paused, read).await;
-                        *stage = Stage::Fetched(taken);
-                        (reply, None)
+                if let Some(paused) = paused {
+                    let carried = lock(&self.carried)
+                        .remove(paused.id())
+                        .and_then(|page| page.upgrade());
+                    self.record_answered(&paused, held.navigation, carried.as_deref())
+                        .await;
+                    // The gate judges a main-frame document before the
+                    // route gets it.
+                    let status = paused.status();
+                    // A document the gate judges is read whole, as the
+                    // gate reads it, and goes on as it came; one whose
+                    // gate reads no body is read as the route reads it.
+                    let judged = held.navigation
+                        && self
+                            .driver
+                            .value()
+                            .gate()
+                            .is_some_and(|gate| gate.reads_document_body())
+                        && !cdp_response::redirects(status);
+                    let read = if judged {
+                        Some(self.read_paused_body(paused.id()).await)
+                    } else {
+                        None
+                    };
+                    let judged_slice = read.as_ref().map(ReadBody::as_slice);
+                    if held.navigation
+                        && let DocumentJudgment::Refused(refused) = self
+                            .refused_document(&paused, status, None, judged_slice)
+                            .await
+                    {
+                        return (Err(refused), Some(Routed::Ended));
                     }
-                    None => (Err(gone(held.url())), Some(Routed::Ended)),
+                    let (reply, taken) = self.fetched(&paused, read).await;
+                    *stage = Stage::Fetched(taken);
+                    (reply, None)
+                } else {
+                    lock(&self.sent_at).remove(&id);
+                    lock(&self.carried).remove(&id);
+                    (Err(gone(held.url())), Some(Routed::Ended))
                 }
             }
             (Answer::Fulfill(fulfillment), _) => {
@@ -817,11 +1001,40 @@ impl PageContext {
             }
             // After `fetch`, sending on passes the response it got.
             (Answer::Continue(_) | Answer::Fallback(_), Stage::Fetched(taken)) => {
-                self.send_on_fetched(&id, taken).await;
+                self.send_on_fetched(held, taken).await;
                 (Ok(Reply::Answered), Some(Routed::Ended))
             }
             (Answer::Fetch(_), Stage::Fetched(_)) => (Err(already_handled(route_id)), None),
         }
+    }
+
+    /// Holds a route's overrides on a crawl request's own document fetch to a
+    /// Hook's rules (ADR 0104, issue 777): fails the route with
+    /// `page_value_invalid` and aborts the request when the route changes the
+    /// method or body, sets `Cookie`, sets literal `Authorization`, or sets
+    /// any forbidden header outside allowed Secret-placeholder `Authorization`.
+    async fn reject_own_fetch_override(
+        &self,
+        held: &Held,
+        stage: &Stage,
+        answer: &Answer,
+    ) -> Option<CallError> {
+        if !held.own_fetch || !matches!(stage, Stage::Unanswered) {
+            return None;
+        }
+        let overrides = match answer {
+            Answer::Continue(overrides)
+            | Answer::Fallback(overrides)
+            | Answer::Fetch(overrides) => overrides,
+            Answer::Fulfill(_) | Answer::Abort(_) => return None,
+        };
+        let error =
+            validate_own_fetch_overrides(held.method(), held.body_base64().as_deref(), overrides)
+                .err()?;
+        self.state.leave(error.clone());
+        record_outcome(self.run.identity(), error.code());
+        self.fail(held.paused.id(), AbortReason::Failed).await;
+        Some(error)
     }
 
     /// The response a `fetch` got, its body read under the Run's limits
@@ -838,27 +1051,62 @@ impl PageContext {
     async fn fetched(
         &self,
         paused: &PausedRequest,
-        read: Option<Vec<u8>>,
+        read: Option<ReadBody>,
     ) -> (Result<Reply, CallError>, Taken) {
         let headers = paused.response_headers();
-        let limits = Limits::of_run(self.run.identity().settings());
+        let limits = &self.response_limits;
         let url = paused.url();
-        if let Err(refused) = paused_body::declared_within_limits(url, &headers, &limits) {
-            return (Err(refused), Taken::Nothing);
+        if let Err(refused) = paused_body::declared_within_limits(url, &headers, limits) {
+            return (Err(refused), Taken::Nothing(None));
         }
         let declared = cdp_response::declared_length(&headers);
         let status = paused.status();
-        let (read, streamed) = match read {
-            Some(read) => {
+        let (body_base64, taken) = match read {
+            Some(ReadBody::Whole(read)) => {
                 let decoded = u64::try_from(read.len()).unwrap_or(u64::MAX);
                 if let Err(exceeded) = limits.judge_decoded(url, decoded, declared) {
-                    return (Err(exceeded.error()), Taken::Nothing);
+                    let error = exceeded.error();
+                    return (
+                        Err(error.clone()),
+                        Taken::Nothing(Some(StagedBody::PastLimit(error))),
+                    );
                 }
-                (read, false)
+                let staged = if cdp_response::short_of_declared(
+                    Some(paused.method()),
+                    status,
+                    &headers,
+                    read.len(),
+                ) {
+                    StagedBody::Cut
+                } else {
+                    StagedBody::Whole(read.clone())
+                };
+                (BASE64.encode(&read), Taken::Nothing(Some(staged)))
             }
+            Some(ReadBody::PastAMessage) => {
+                let error = limits.past_the_size(url).error();
+                return (
+                    Err(error.clone()),
+                    Taken::Nothing(Some(StagedBody::PastLimit(error))),
+                );
+            }
+            Some(ReadBody::Missing) => (String::new(), Taken::Nothing(None)),
             None => {
-                match paused_body::streamed(&self.cdp, paused.id(), url, declared, &limits).await {
-                    Ok(read) => (read, true),
+                match paused_body::streamed(&self.cdp, paused.id(), url, declared, limits).await {
+                    Ok(read) => {
+                        let body = Bytes::from(read);
+                        let body_base64 = BASE64.encode(&body);
+                        // The body read is after its content coding, so the
+                        // headers that describe the coded one go.
+                        let taken = Taken::Body {
+                            status,
+                            headers: paused
+                                .response_headers_without(&["content-encoding", "content-length"]),
+                            body,
+                            body_base64: body_base64.clone(),
+                        };
+                        (body_base64, taken)
+                    }
                     Err(refused) => return (Err(refused), Taken::Refused),
                 }
             }
@@ -867,34 +1115,47 @@ impl PageContext {
             status,
             status_text: paused.status_text().to_owned(),
             headers,
-            body: BASE64.encode(&read),
+            body: body_base64,
         });
-        let taken = if streamed {
-            // The body read is after its content coding, so the headers
-            // that describe the coded one go.
-            Taken::Body {
-                status,
-                headers: paused.response_headers_without(&["content-encoding", "content-length"]),
-                body: read,
-            }
-        } else {
-            Taken::Nothing
-        };
         (Ok(reply), taken)
     }
 
-    /// Sends on the response paused at `id` after a route's `fetch` took
+    /// Sends on the response paused for `held` after a route's `fetch` took
     /// `taken` of it: as it came, as the body read, or failed when a limit
     /// left only part of its body.
-    async fn send_on_fetched(&self, id: &PausedId, taken: &Taken) {
+    async fn send_on_fetched(&self, held: &Held, taken: &Taken) {
+        let id = held.paused.id();
         match taken {
-            Taken::Nothing => self.continue_response(id).await,
+            Taken::Nothing(staged) => {
+                if let Some(staged) = staged
+                    && let Some(network_id) = held.paused.network_id()
+                    && self.sender.is_pages()
+                    && self.state.bodies.is_attached()
+                    && (!matches!(staged, StagedBody::Whole(_))
+                        || self.should_stage_whole(held.navigation, held.url()))
+                {
+                    self.state
+                        .bodies
+                        .stage(network_id.as_str().to_owned(), staged.clone());
+                }
+                self.continue_response(id).await;
+            }
             Taken::Body {
                 status,
                 headers,
                 body,
+                body_base64,
             } => {
-                self.fulfill_whole(id, *status, headers.clone(), body).await;
+                self.stage_fulfilled(
+                    held.paused.network_id(),
+                    held.navigation,
+                    held.method(),
+                    held.url(),
+                    *status,
+                    body,
+                );
+                self.fulfill_encoded(id, *status, headers.clone(), body_base64.clone())
+                    .await;
             }
             Taken::Refused => self.fail(id, AbortReason::Failed).await,
         }
@@ -925,30 +1186,10 @@ impl PageContext {
             (_, Stage::Unanswered) => Routed::Fallback(Overrides::default()),
             // Ended after `fetch`: the page gets the response it got.
             (_, Stage::Fetched(taken)) => {
-                self.send_on_fetched(id, taken).await;
+                self.send_on_fetched(held, taken).await;
                 Routed::Ended
             }
         }
-    }
-
-    /// Watches the handler that answered `held` until it ends: one that
-    /// fails then still loses its route and leaves its failure.
-    fn watch(&self, route: &Arc<Route>, held: &Held, mut sent: Sent<RouteHandled>) {
-        let (route, state, url) = (
-            Arc::clone(route),
-            Arc::clone(&self.state),
-            held.url().to_owned(),
-        );
-        self.run.identity().spawn(async move {
-            if let Err(ClientRequestError::Failed { message, .. }) = sent.answer().await {
-                let live = route.fail(handler_failed(&url, &message));
-                state.routes.remove(&route);
-                state.session.remove(&route);
-                if live {
-                    state.leave(handler_failed(&url, &message));
-                }
-            }
-        });
     }
 
     /// `route`'s handler failed on `held`: its route goes, its subscription
@@ -1038,16 +1279,18 @@ impl PageContext {
                 // Step 6: the page's navigation gate; its lease check is
                 // asked before the command that sends the request on.
                 let gated = self.admit_gate(held, &mut command).await?;
-                // Step 7: Secret placeholder headers from before-request Hooks,
-                // added after routes and navigation gate on every admitted hop
-                // (ADRs 0092 and 0104).
-                if let Some(secrets) = &own_secrets {
-                    self.fill_own_secrets(held, secrets, &mut command).await?;
+                // Step 7: Secret placeholder headers from before-request Hooks
+                // or the crawl request, added after routes and navigation gate
+                // on every admitted hop (ADRs 0092 and 0104).
+                if let Some((secrets, drop_authorization)) = &own_secrets {
+                    self.fill_own_secrets(held, secrets, *drop_authorization, &mut command)
+                        .await?;
                 }
                 self.trace_service_worker(held, None);
                 (command, gated)
             }
             Ok(steps::Sent::StandIn(stand_in)) => {
+                self.state.blocked_by_lists();
                 self.trace_service_worker(held, None);
                 if let Err(failure) = self.cdp.fulfill(stand_in).await {
                     tracing::debug!(
@@ -1060,6 +1303,9 @@ impl PageContext {
             Err(Stopped::Blocked { by_list }) => {
                 if by_list {
                     self.state.blocked_by_lists();
+                    if goodfetch_clean_up_rules::matching::is_wall_script(held.url(), paused.kind) {
+                        self.state.blocked_wall_script();
+                    }
                 }
                 return Err(self.blocked(held).await);
             }
@@ -1079,7 +1325,13 @@ impl PageContext {
         // Step 7: route-override Secret placeholders and cross-domain
         // redirect stripping (ADR 0092, ticket #733).
         self.step_seven_secrets(held, &mut command).await?;
-        self.sent_on(held, command, fetch, gated.as_deref()).await
+        if self.sender.is_pages()
+            && !held.paused.loads_document()
+            && self.state.bodies.wants_response_body(held.url())
+        {
+            command.intercept_response = true;
+        }
+        self.sent_on(held, command, fetch, &gated).await
     }
 
     /// Runs post-egress guards on a request cleared to continue: step 3's
@@ -1228,7 +1480,7 @@ impl PageContext {
         let Some(placeholders) = crate::placeholders::Placeholders::bind_headers(
             (self.run.identity(), &self.run.secrets),
             settings.as_ref(),
-            held.overrides.headers.as_ref(),
+            held.overrides.headers.as_deref(),
             secret_headers,
         )?
         else {
@@ -1249,19 +1501,24 @@ impl PageContext {
     }
 
     /// Checks a main-frame navigation's Secret placeholder headers against
-    /// `held`'s URL before any hop is sent, failing with `BlockedByClient` if
-    /// the hop leaves any placeholder's bound domains.
+    /// `held`'s URL before any hop is sent, dropping `Authorization` across
+    /// origins (ADR 0118) and failing with `BlockedByClient` if any remaining
+    /// placeholder leaves its bound domains.
     async fn admit_own_secrets(
         &self,
         held: &Held,
-    ) -> Result<Option<Arc<crate::placeholders::HeaderPlaceholders>>, CallError> {
-        let Some(secrets) = held.navigation.then(|| self.state.own_secrets()).flatten() else {
+    ) -> Result<Option<(Arc<crate::placeholders::HeaderPlaceholders>, bool)>, CallError> {
+        let Some((secrets, drop_authorization)) = held
+            .navigation
+            .then(|| self.state.own_secrets_for_hop(held.url()))
+            .flatten()
+        else {
             return Ok(None);
         };
-        if let Err(error) = secrets.admit(held.url()) {
+        if let Err(error) = secrets.admit_for_hop(held.url(), drop_authorization) {
             return Err(self.fail_own_secrets(held, error).await);
         }
-        Ok(Some(secrets))
+        Ok(Some((secrets, drop_authorization)))
     }
 
     /// Resolves and injects `secrets` into `command` for an admitted hop,
@@ -1271,10 +1528,16 @@ impl PageContext {
         &self,
         held: &Held,
         secrets: &crate::placeholders::HeaderPlaceholders,
+        drop_authorization: bool,
         command: &mut ContinueRequest,
     ) -> Result<(), CallError> {
         if let Err(error) = secrets
-            .fill_command(held.url(), held.paused.headers(), command)
+            .fill_command_for_hop(
+                held.url(),
+                drop_authorization,
+                held.paused.headers(),
+                command,
+            )
             .await
         {
             return Err(self.fail_own_secrets(held, error).await);
@@ -1293,32 +1556,40 @@ impl PageContext {
     }
 
     /// Runs Step 6 (the page's or carried service worker's navigation gate)
-    /// for `held`, returning the carried page when a service worker's response
-    /// must also be intercepted.
+    /// for `held`, returning whether `OwnDocument` already settled the send
+    /// or a carried service worker page's response must also be intercepted.
     async fn admit_gate(
         &self,
         held: &Held,
         command: &mut ContinueRequest,
-    ) -> Result<Option<Arc<PageState>>, CallError> {
+    ) -> Result<GateAdmitted, CallError> {
         let admitted = if held.navigation {
             self.admit(held)
                 .await
-                .map(|()| None)
+                .map(|own_document| {
+                    if own_document {
+                        GateAdmitted::OwnDocument
+                    } else {
+                        GateAdmitted::None
+                    }
+                })
                 .map_err(|refusal| (refusal, None))
         } else {
-            self.admit_for_worker(held).await
+            self.admit_for_worker(held)
+                .await
+                .map(|carried| carried.map_or(GateAdmitted::None, GateAdmitted::Carried))
         };
         match admitted {
             Err((refusal, carried)) => {
                 Err(self.gate_refused(held, &refusal, carried.as_deref()).await)
             }
             // The document it brings back is judged when it arrives.
-            Ok(Some(carried)) => {
+            Ok(GateAdmitted::Carried(carried)) => {
                 lock(&self.carried).insert(held.paused.id().clone(), Arc::downgrade(&carried));
                 command.intercept_response = true;
-                Ok(Some(carried))
+                Ok(GateAdmitted::Carried(carried))
             }
-            Ok(None) => Ok(None),
+            Ok(other) => Ok(other),
         }
     }
 
@@ -1335,14 +1606,67 @@ impl PageContext {
         if replaying {
             return steps::send_on_replaying(paused, &self.policy, blocking, additions, fetch);
         }
-        match steps::send_on(paused, &self.policy, blocking, additions, fetch) {
-            Ok(steps::Sent::Continue(command)) => {
-                match self.judged_addresses(held.url(), paused.egress).await {
+        match steps::send_on_judged(paused, &self.policy, blocking, additions, fetch) {
+            Ok((steps::Sent::Continue(command), judged)) => {
+                match self
+                    .judged_addresses(held.url(), paused.egress, judged)
+                    .await
+                {
                     Ok(()) => Ok(steps::Sent::Continue(command)),
                     Err(refused) => Err(Stopped::Refused(refused)),
                 }
             }
-            other => other,
+            Ok((other, _)) => Ok(other),
+            Err(stopped) => Err(stopped),
+        }
+    }
+
+    /// Records the monotonic send instant of a gated navigation request,
+    /// bounded to 64 in-flight entries (STYLE.md: every buffer is bounded).
+    fn record_sent_at(&self, id: &PausedId, network_id: Option<NetworkId>) {
+        let mut sent = lock(&self.sent_at);
+        let existing_net = sent.get(id).and_then(|(net, _)| net.clone());
+        if !sent.contains_key(id)
+            && sent.len() >= 64
+            && let Some(oldest) = sent
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(key, _)| key.clone())
+        {
+            sent.remove(&oldest);
+        }
+        sent.insert(
+            id.clone(),
+            (
+                network_id.or(existing_net),
+                self.run.identity().clock().now(),
+            ),
+        );
+    }
+
+    /// Removes `paused`'s send instant and, when the site answered, reports
+    /// send-to-response latency through the navigation gate (#1621).
+    async fn record_answered(
+        &self,
+        paused: &PausedRequest,
+        document: bool,
+        carried: Option<&PageState>,
+    ) {
+        let sent_at = lock(&self.sent_at).remove(paused.id()).map(|(_, at)| at);
+        if paused.responded()
+            && let Some(sent) = sent_at
+        {
+            let latency = self.run.identity().clock().now().duration_since(sent);
+            if document {
+                self.driver.answered(paused.url(), latency).await;
+            } else if let Some(carried) = carried {
+                carried
+                    .navigating
+                    .as_ref()
+                    .map_or(&self.driver, |navigating| &navigating.driver)
+                    .answered(paused.url(), latency)
+                    .await;
+            }
         }
     }
 
@@ -1350,8 +1674,9 @@ impl PageContext {
     /// becoming the page's document, then tells the gate that admitted it
     /// that the browser took the command, so a delay counts from its send
     /// (ADR 0086): the page's own for a hop of its main frame's
-    /// navigation, the page's whose navigation it carries, `carried`, for a
-    /// service worker's.
+    /// navigation (unless `OwnDocument` admission already settled the lead
+    /// send), or the page's whose navigation it carries for a service
+    /// worker's.
     ///
     /// # Errors
     ///
@@ -1361,7 +1686,7 @@ impl PageContext {
         held: &Held,
         command: ContinueRequest,
         fetch: bool,
-        carried: Option<&PageState>,
+        gated: &GateAdmitted,
     ) -> Result<(), CallError> {
         if held.navigation {
             *lock(&self.document) = Arc::from(held.url());
@@ -1369,7 +1694,29 @@ impl PageContext {
                 .prepare_page_scriptlets(&self.cdp, held.url())
                 .await;
         }
+        let carried = match gated {
+            GateAdmitted::Carried(page) => Some(page.as_ref()),
+            GateAdmitted::None | GateAdmitted::OwnDocument => None,
+        };
+        let track_latency = if held.navigation {
+            self.driver.value().gate().is_some()
+        } else {
+            carried.is_some_and(|page| {
+                page.navigating
+                    .as_ref()
+                    .map_or(&self.driver, |navigating| &navigating.driver)
+                    .value()
+                    .gate()
+                    .is_some()
+            })
+        };
+        if track_latency {
+            self.record_sent_at(held.paused.id(), held.paused.network_id().cloned());
+        }
         if let Err(failure) = self.cdp.continue_request(command).await {
+            if track_latency {
+                lock(&self.sent_at).remove(held.paused.id());
+            }
             tracing::debug!(?failure, "a paused request went before it was sent on");
             // A `fetch` whose request was never sent on gets no response.
             if fetch {
@@ -1378,7 +1725,9 @@ impl PageContext {
             return Ok(());
         }
         if held.navigation {
-            self.driver.sent(held.url()).await;
+            if !matches!(gated, GateAdmitted::OwnDocument) {
+                self.driver.sent(held.url()).await;
+            }
         } else if let Some(carried) = carried {
             carried
                 .navigating
@@ -1413,6 +1762,9 @@ impl PageContext {
     /// request leaves unchecked.
     async fn cookies_withheld(&self, url: &str) -> Option<CallError> {
         let relay = self.driver.relay()?;
+        if !relay.has_exceptions() {
+            return None;
+        }
         let parsed = url::Url::parse(url).ok()?;
         let host = parsed.host_str()?.to_ascii_lowercase();
         if !matches!(parsed.scheme(), "https" | "wss") || !relay.excepts(&host) {
@@ -1464,15 +1816,23 @@ impl PageContext {
     ///
     /// [`Refused`] naming the first address a page may not reach, or
     /// `network.resolve` for a name the engine cannot resolve.
-    async fn judged_addresses(&self, url: &str, kind: RequestKind) -> Result<(), Refused> {
+    async fn judged_addresses(
+        &self,
+        url: &str,
+        kind: RequestKind,
+        judged: Option<goodfetch_engine::egress::Judged<'_, '_>>,
+    ) -> Result<(), Refused> {
         let Some(lookups) = &self.lookups else {
             return Ok(());
         };
-        let judged = Gate::Session {
-            policy: &self.policy,
-            kind,
-        }
-        .judge(url)?;
+        let judged = match judged {
+            Some(judged) => judged,
+            None => Gate::Session {
+                policy: &self.policy,
+                kind,
+            }
+            .judge(url)?,
+        };
         let Some(port) = judged.port().filter(|_| !judged.host().is_empty()) else {
             return Ok(());
         };
@@ -1492,10 +1852,10 @@ impl PageContext {
 
     /// Admits `held`, a hop of the main frame's navigation: by the page's
     /// navigation gate, then by its Session's proxy's limits.
-    async fn admit(&self, held: &Held) -> Result<(), Refusal> {
-        self.admit_by_gate(held).await?;
+    async fn admit(&self, held: &Held) -> Result<bool, Refusal> {
+        let own_document = self.admit_by_gate(held).await?;
         self.admit_through_proxy(held).await;
-        Ok(())
+        Ok(own_document)
     }
 
     /// Takes a Permit of the Session's proxy's limits for `held`, a hop of
@@ -1531,6 +1891,29 @@ impl PageContext {
         }
     }
 
+    /// Ends the current navigation hop on the page's `load` event: releases
+    /// navigation permits and clears per-load tracking.
+    fn on_loaded(&self) {
+        if matches!(self.sender, Sender::Page(_)) {
+            // The navigation's last hop ends with the page's `load`.
+            drop(lock(&self.permit).take());
+            drop(lock(&self.proxy_permit).take());
+            self.clear_recorded_responses();
+            lock(&self.in_flight_requests).clear();
+            self.state.navigation.ended();
+        }
+    }
+
+    /// Clears pending response, timing, and in-flight tracking once the target
+    /// has closed and no more interception events will arrive.
+    fn clear_on_close(&self) {
+        lock(&self.responses).clear();
+        lock(&self.storing).clear();
+        lock(&self.sent_at).clear();
+        lock(&self.in_flight_requests).clear();
+        self.clear_recorded_responses();
+    }
+
     /// Ends what waited on the request that `failed` failed: a `fetch` that
     /// sent it on gets no response, and the hop of the main frame's
     /// navigation gives its Permits back.
@@ -1540,6 +1923,7 @@ impl PageContext {
             fetching.network_id.as_ref().map(NetworkId::as_str) != network_id
         });
         lock(&self.storing).retain(|_, storing| !storing.sent_as(failed.network_id()));
+        lock(&self.sent_at).retain(|_, (id, _)| id.as_ref().map(NetworkId::as_str) != network_id);
         if let Some(sequence) = lock(&self.recorded_responses).remove(failed.network_id())
             && crate::cdp::driver::cdp_response::cut_after_sent_on(&failed.error())
             && let Some(caching) = self.state.caching.as_ref()
@@ -1556,6 +1940,7 @@ impl PageContext {
         drop(permit);
         self.proxy_hop_failed(failed);
         self.refused_by_relay(failed);
+        lock(&self.in_flight_requests).remove(failed.network_id());
     }
 
     /// Leaves for the waiting navigation, or the page's next call, the
@@ -1624,29 +2009,37 @@ impl PageContext {
     /// refresh stub ended it. The wait counts against no deadline of the
     /// page, and its lease check holds the lease through it. A page with no
     /// gate admits it at once.
-    async fn admit_by_gate(&self, held: &Held) -> Result<(), Refusal> {
+    async fn admit_by_gate(&self, held: &Held) -> Result<bool, Refusal> {
         if self.driver.value().gate().is_none() {
-            return Ok(());
+            return Ok(false);
         }
         let network_id = held.paused.network_id().cloned();
         let before = lock(&self.permit).take();
-        let redirect = before
-            .as_ref()
-            .is_some_and(|(id, _)| id.is_some() && *id == network_id);
+        let redirect = held.paused.redirected()
+            || before
+                .as_ref()
+                .is_some_and(|(id, _)| id.is_some() && *id == network_id);
         drop(before);
         let navigation = Navigation {
             url: held.url().to_owned(),
             method: held.method().to_owned(),
-            kind: if redirect {
+            kind: if held.own_fetch && held.overrides.url.is_some() {
+                NavigationKind::RouteRewrite
+            } else if held.own_fetch && redirect {
+                NavigationKind::OwnRedirect
+            } else if held.own_fetch && self.state.take_own_lead(held.url()) {
+                NavigationKind::OwnDocument
+            } else if redirect {
                 NavigationKind::Redirect
             } else {
                 NavigationKind::Document
             },
         };
+        let own_document = navigation.kind == NavigationKind::OwnDocument;
         if let Some(permit) = self.driver.admit(&navigation).await? {
             *lock(&self.permit) = Some((network_id, permit));
         }
-        Ok(())
+        Ok(own_document)
     }
 
     /// Asks the navigation gate to admit `held`, a service worker's request,
@@ -1758,6 +2151,98 @@ impl PageContext {
         }
     }
 
+    /// Tracks in-flight requests and checks `redirectResponse` hops when CDP
+    /// `Fetch` is off on a clean relayed page so 3xx redirects to disallowed
+    /// schemes still raise `egress_refused` (`rule: "scheme"`; ADRs 0017, 0120).
+    fn request_sent(
+        &self,
+        network_id: String,
+        url: String,
+        method: String,
+        frame: Option<&str>,
+        document: bool,
+        redirect: Option<RedirectHop>,
+    ) {
+        if self.state.is_fetch_active() {
+            return;
+        }
+        let main_document =
+            self.sender.is_pages() && document && frame == Some(self.driver.main_frame().as_str());
+        if let Some(hop) = redirect
+            && let Some(refused) =
+                hops::redirect(&hop.url, hop.status, hop.location.as_deref(), &self.policy)
+        {
+            self.record_non_fetch_redirect_refusal(
+                &network_id,
+                &hop.url,
+                &method,
+                main_document,
+                &refused,
+            );
+        }
+        let mut in_flight = lock(&self.in_flight_requests);
+        if in_flight.len() >= IN_FLIGHT_LIMIT
+            && !in_flight.contains_key(&network_id)
+            && let Some(oldest) = in_flight.keys().next().cloned()
+        {
+            in_flight.remove(&oldest);
+        }
+        in_flight.insert(
+            network_id,
+            InFlightRequest {
+                url,
+                method,
+                main_document,
+            },
+        );
+    }
+
+    /// Checks a 3xx `Location` reported on `Network.responseReceivedExtraInfo`
+    /// while CDP `Fetch` is off on a clean relayed page, catching redirects
+    /// such as `http(s): -> file:` that Chromium rejects before sending a
+    /// follow-up `Network.requestWillBeSent` (ADRs 0017 and 0120).
+    fn response_redirect(&self, network_id: &str, status: u16, location: &str) {
+        if self.state.is_fetch_active() {
+            return;
+        }
+        let Some((url, method, main_document)) = lock(&self.in_flight_requests)
+            .get(network_id)
+            .map(|req| (req.url.clone(), req.method.clone(), req.main_document))
+        else {
+            return;
+        };
+        if let Some(refused) = hops::redirect(&url, status, Some(location), &self.policy) {
+            self.record_non_fetch_redirect_refusal(
+                network_id,
+                &url,
+                &method,
+                main_document,
+                &refused,
+            );
+        }
+    }
+
+    /// Records a 3xx non-HTTP redirect refusal discovered via `Network` events
+    /// on a clean relayed page running without `Fetch`.
+    fn record_non_fetch_redirect_refusal(
+        &self,
+        network_id: &str,
+        url: &str,
+        method: &str,
+        main_document: bool,
+        refused: &Refused,
+    ) {
+        if self.sender.records_at_once() {
+            self.record_refusal(url, method, refused.failure());
+        } else {
+            self.refusals
+                .leave(network_id, refused.failure(), !main_document);
+        }
+        if main_document {
+            self.state.leave(refused.error());
+        }
+    }
+
     /// Refuses the redirect paused at `paused`, whose `Location` names a
     /// scheme no request may use, as step 3 refuses a request: it fails
     /// carrying the refusal, which the navigation waiting on it raises, or
@@ -1805,8 +2290,54 @@ impl PageContext {
             .and_then(|page| page.upgrade());
         let storing = lock(&self.storing).remove(paused.id());
         let status = paused.status();
+        self.record_answered(paused, document, carried.as_deref())
+            .await;
         if document {
             self.proxy_answered(paused, status).await;
+        }
+        if document
+            && paused.responded()
+            && self.state.is_own_fetch()
+            && (300..400).contains(&status)
+            && let Some(gate) = self.driver.value().gate()
+        {
+            let headers = paused.response_header_list();
+            let redirect = RedirectResponse {
+                url: paused.url(),
+                method: paused.method(),
+                status,
+                headers: &headers,
+            };
+            match gate.judge_redirect(&redirect).await {
+                RedirectAction::Follow => {
+                    self.stored_or_sent_on(paused, storing, None).await;
+                    return;
+                }
+                RedirectAction::Handle => {
+                    if let Some(reader) = self.driver.reader() {
+                        self.read_document(&reader, paused, status, true).await;
+                    } else {
+                        let read = self.read_paused_body(paused.id()).await;
+                        self.stage_read_paused(paused, &read);
+                        let entries = paused.response_headers_without(&[
+                            "location",
+                            "content-encoding",
+                            "content-length",
+                        ]);
+                        self.fulfill_whole(paused.id(), status, entries, read.as_slice())
+                            .await;
+                    }
+                    return;
+                }
+                RedirectAction::Abort(message) => {
+                    self.fail_navigation(
+                        paused,
+                        gate_refused(paused.url(), &Refusal::Aborted { message }),
+                    )
+                    .await;
+                    return;
+                }
+            }
         }
         if let Some(refused) = hops::redirect(
             paused.url(),
@@ -1824,21 +2355,23 @@ impl PageContext {
             && !cdp_response::redirects(status)
             && let Some(reader) = self.driver.reader()
         {
-            self.read_document(reader, paused, status).await;
+            self.read_document(&reader, paused, status, false).await;
             return;
         }
         // A response that never came (an error-stage pause) has no document
         // to judge.
-        if (document || carried.is_some())
-            && paused.responded()
-            && self
+        let already_read = if (document || carried.is_some()) && paused.responded() {
+            match self
                 .refused_document(paused, status, carried.as_deref(), None)
                 .await
-                .is_some()
-        {
-            return;
-        }
-        self.stored_or_sent_on(paused, storing).await;
+            {
+                DocumentJudgment::Refused(_) => return,
+                DocumentJudgment::Allowed(read) => read,
+            }
+        } else {
+            None
+        };
+        self.stored_or_sent_on(paused, storing, already_read).await;
     }
 
     /// Reads the main frame's document whose response is paused at
@@ -1848,7 +2381,13 @@ impl PageContext {
     /// on as it came, in the charset the reader names, or not at all, the
     /// page then left on a blank document and no download started. The
     /// navigation it answers keeps the site's own headers.
-    async fn read_document(&self, reader: &Reader, paused: &PausedRequest, status: u16) {
+    async fn read_document(
+        &self,
+        reader: &Reader,
+        paused: &PausedRequest,
+        status: u16,
+        strip_location: bool,
+    ) {
         let Some(page_id) = self.sender.page_id() else {
             return;
         };
@@ -1868,19 +2407,72 @@ impl PageContext {
         let mut body = None;
         let mut reading = reader.read(&document, None);
         if reading == Reading::Body {
-            let read = self.body(paused.id()).await;
-            reading = reader.read(&document, Some(&read));
+            let read = self.read_paused_body(paused.id()).await;
+            reading = reader.read(&document, Some(read.as_slice()));
             body = Some(read);
         }
+        match reading {
+            Reading::Redirect(target) => {
+                reader.expect_own();
+                self.fulfill(
+                    paused.id(),
+                    Fulfillment {
+                        status: 303,
+                        headers: BTreeMap::from([("location".to_owned(), target)]),
+                        body: String::new(),
+                    },
+                )
+                .await;
+                return;
+            }
+            Reading::Abort(message) => {
+                self.fail_navigation(
+                    paused,
+                    gate_refused(paused.url(), &Refusal::Aborted { message }),
+                )
+                .await;
+                return;
+            }
+            _ => {}
+        }
         // A response read no further is judged by its headers alone.
-        let judged = body.as_deref().unwrap_or_default();
-        if self
-            .refused_document(paused, status, None, Some(judged))
-            .await
-            .is_some()
-        {
+        let judged = body.as_ref().map_or(&[][..], ReadBody::as_slice);
+        if matches!(
+            self.refused_document(paused, status, None, Some(judged))
+                .await,
+            DocumentJudgment::Refused(_)
+        ) {
             return;
         }
+        self.apply_reading(
+            reader,
+            paused,
+            status,
+            &headers,
+            request_id,
+            body.as_ref(),
+            reading,
+            strip_location,
+        )
+        .await;
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "finishes one paused main-frame document read with the parts already extracted by `read_document`"
+    )]
+    async fn apply_reading(
+        &self,
+        reader: &Reader,
+        paused: &PausedRequest,
+        status: u16,
+        headers: &[(String, String)],
+        request_id: &str,
+        body: Option<&ReadBody>,
+        reading: Reading,
+        strip_location: bool,
+    ) {
+        let judged = body.map_or(&[][..], ReadBody::as_slice);
         let site = |stopped| SiteResponse {
             headers: headers.iter().cloned().collect(),
             stopped,
@@ -1906,7 +2498,16 @@ impl PageContext {
                 .await;
             }
             Reading::Charset(charset) => {
+                if !self
+                    .verify_charset_body(paused, status, headers, judged.len())
+                    .await
+                {
+                    return;
+                }
                 reader.keep(request_id, site(false));
+                if let Some(read) = body {
+                    self.stage_read_paused(paused, read);
+                }
                 let essence = headers
                     .iter()
                     .find(|(name, _)| name == "content-type")
@@ -1914,14 +2515,17 @@ impl PageContext {
                     .map(str::trim)
                     .filter(|essence| !essence.is_empty())
                     .unwrap_or("text/html");
-                // The body was read, after its content codings, so it is
-                // answered whole: the browser takes a charset only from
-                // the response it decodes.
-                let mut entries = paused.response_headers_without(&[
-                    "content-type",
-                    "content-encoding",
-                    "content-length",
-                ]);
+                let drop_headers: &[&str] = if strip_location {
+                    &[
+                        "content-type",
+                        "content-encoding",
+                        "content-length",
+                        "location",
+                    ]
+                } else {
+                    &["content-type", "content-encoding", "content-length"]
+                };
+                let mut entries = paused.response_headers_without(drop_headers);
                 entries.push(Header {
                     name: "Content-Type".to_owned(),
                     value: format!("{essence}; charset={charset}"),
@@ -1930,9 +2534,94 @@ impl PageContext {
                     .await;
             }
             Reading::AsItCame | Reading::Body => {
-                self.continue_response(paused.id()).await;
+                if strip_location {
+                    let fetched;
+                    let read = if let Some(read) = body {
+                        read
+                    } else {
+                        fetched = self.read_paused_body(paused.id()).await;
+                        &fetched
+                    };
+                    self.stage_read_paused(paused, read);
+                    reader.keep(request_id, site(false));
+                    let entries = paused.response_headers_without(&[
+                        "location",
+                        "content-encoding",
+                        "content-length",
+                    ]);
+                    self.fulfill_whole(paused.id(), status, entries, read.as_slice())
+                        .await;
+                } else {
+                    if let Some(read) = body {
+                        self.stage_read_paused(paused, read);
+                    } else {
+                        self.stage_response_body(paused).await;
+                    }
+                    self.continue_response(paused.id()).await;
+                }
+            }
+            Reading::Redirect(_) | Reading::Abort(_) => {}
+        }
+    }
+
+    /// Ensures a document about to be answered via `Fetch.fulfillRequest` on
+    /// the charset path was not cut by the network (ADR 0118, D13, #1783).
+    /// Returns `true` when safe to fulfill, or `false` after failing the
+    /// navigation with `response_truncated` (or the verification error).
+    async fn verify_charset_body(
+        &self,
+        paused: &PausedRequest,
+        status: u16,
+        headers: &[(String, String)],
+        received: usize,
+    ) -> bool {
+        match charset_completeness(paused.method(), status, headers, received) {
+            CharsetCompleteness::Whole => true,
+            CharsetCompleteness::Cut { received, expected } => {
+                self.fail_navigation(
+                    paused,
+                    crate::errors::truncated(paused.url(), received, Some(expected)),
+                )
+                .await;
+                false
+            }
+            CharsetCompleteness::VerifyWithRefetch => {
+                let Some(refetch) = &self.state.charset_refetch else {
+                    return true;
+                };
+                match refetch
+                    .verify(paused.url(), &self.state.engine_requests)
+                    .await
+                {
+                    CharsetVerification::Whole => true,
+                    CharsetVerification::Cut { received, expected } => {
+                        self.fail_navigation(
+                            paused,
+                            crate::errors::truncated(paused.url(), received, expected),
+                        )
+                        .await;
+                        false
+                    }
+                    CharsetVerification::Failed(error) => {
+                        self.fail_navigation(paused, error).await;
+                        false
+                    }
+                }
             }
         }
+    }
+
+    /// Fails the main-frame navigation paused at `paused` with `error`,
+    /// leaving `error` for a waiting navigation call or recording it on the
+    /// page's refusals when no call waits.
+    async fn fail_navigation(&self, paused: &PausedRequest, error: CallError) {
+        if self.driver.navigation_waits() {
+            self.state.leave(error);
+        } else {
+            self.refusals.refuse_navigation(paused.url(), error.clone());
+            record_outcome(self.run.identity(), error.code());
+        }
+        self.fail(paused.id(), AbortReason::Failed).await;
     }
 
     /// Judges the main-frame document whose response is paused at `paused`
@@ -1950,19 +2639,18 @@ impl PageContext {
         status: u16,
         carried: Option<&PageState>,
         body: Option<&[u8]>,
-    ) -> Option<CallError> {
+    ) -> DocumentJudgment {
         let value = self.driver.value();
-        let gate = value.gate().filter(|_| !cdp_response::redirects(status))?;
-        let read;
-        let body = match body {
-            Some(body) => body,
-            // A gate that reads no body costs the browser no read of it.
-            None if !gate.reads_document_body() => &[],
-            None => {
-                read = self.body(paused.id()).await;
-                &read
-            }
+        let Some(gate) = value.gate().filter(|_| !cdp_response::redirects(status)) else {
+            return DocumentJudgment::Allowed(None);
         };
+        let read = match body {
+            Some(_) => None,
+            // A gate that reads no body costs the browser no read of it.
+            None if !gate.reads_document_body() => None,
+            None => Some(self.read_paused_body(paused.id()).await),
+        };
+        let body = body.unwrap_or_else(|| read.as_ref().map_or(&[][..], ReadBody::as_slice));
         let headers = paused.response_header_list();
         let response = DocumentResponse {
             url: paused.url(),
@@ -1970,7 +2658,9 @@ impl PageContext {
             headers: &headers,
             body,
         };
-        let refusal = gate.judge_document(&response).await.err()?;
+        let Err(refusal) = gate.judge_document(&response).await else {
+            return DocumentJudgment::Allowed(read);
+        };
         let error = gate_refused(paused.url(), &refusal);
         let page = carried.and_then(|state| state.navigating.as_ref().map(|page| (state, page)));
         let (state, driver, refusals) = match page {
@@ -1998,16 +2688,153 @@ impl PageContext {
             },
         )
         .await;
-        Some(error)
+        DocumentJudgment::Refused(error)
     }
 
-    /// The body of the response paused at `id`, after any content coding;
-    /// empty, and logged why, when the browser gives none, one past what a
-    /// message carries, or one that does not decode.
-    async fn body(&self, id: &PausedId) -> Vec<u8> {
-        cdp_response::whole_body(&self.driver, id.as_str())
-            .await
-            .unwrap_or_default()
+    /// Reads the body of the response paused at `id`, after any content
+    /// coding, distinguishing whole bytes, missing/undecodable answers, and
+    /// bodies exceeding one CDP message.
+    pub(super) async fn read_paused_body(&self, id: &PausedId) -> ReadBody {
+        match cdp_response::whole_body_if_read(&self.driver, id.as_str()).await {
+            Ok(Some(bytes)) => ReadBody::Whole(Bytes::from(bytes)),
+            Ok(None) => ReadBody::Missing,
+            Err(cdp_response::PastAMessage) => ReadBody::PastAMessage,
+        }
+    }
+
+    /// Whether this pipeline should stage whole wire bytes for `url`: a
+    /// main-frame document is always staged on a page, and any other response
+    /// (iframe document or subresource) is staged only when a waiter,
+    /// observer or listener wants its body.
+    fn should_stage_whole(&self, main_document: bool, url: &str) -> bool {
+        self.sender.is_pages()
+            && self.state.bodies.is_attached()
+            && (main_document || self.state.bodies.wants_response_body(url))
+    }
+
+    /// Evaluates `read` against ADR 0118 cut rules and the Run's response
+    /// limits and stages the resulting [`StagedBody`] for `paused`.
+    pub(super) fn stage_read_paused(&self, paused: &PausedRequest, read: &ReadBody) {
+        if !self.sender.is_pages() || !self.state.bodies.is_attached() || !paused.responded() {
+            return;
+        }
+        let headers = paused.response_headers();
+        self.stage_read_paused_with_headers(paused, &headers, read);
+    }
+
+    /// Same as [`Self::stage_read_paused`], reusing already-collected response
+    /// `headers`.
+    pub(super) fn stage_read_paused_with_headers(
+        &self,
+        paused: &PausedRequest,
+        headers: &BTreeMap<String, String>,
+        read: &ReadBody,
+    ) {
+        if !self.sender.is_pages() || !self.state.bodies.is_attached() || !paused.responded() {
+            return;
+        }
+        let status = paused.status();
+        if cdp_response::redirects(status) || cdp_response::bodiless(Some(paused.method()), status)
+        {
+            return;
+        }
+        let Some(network_id) = paused.network_id() else {
+            return;
+        };
+        let limits = self.response_limits;
+        let staged = match read {
+            ReadBody::Whole(bytes) => {
+                if cdp_response::short_of_declared(
+                    Some(paused.method()),
+                    status,
+                    headers,
+                    bytes.len(),
+                ) {
+                    StagedBody::Cut
+                } else {
+                    if !self.should_stage_whole(self.main_document(paused), paused.url()) {
+                        return;
+                    }
+                    let decoded = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                    let declared = cdp_response::declared_length(headers);
+                    match limits.judge_decoded(paused.url(), decoded, declared) {
+                        Ok(()) => StagedBody::Whole(bytes.clone()),
+                        Err(exceeded) => StagedBody::PastLimit(exceeded.error()),
+                    }
+                }
+            }
+            ReadBody::PastAMessage => {
+                StagedBody::PastLimit(limits.past_the_size(paused.url()).error())
+            }
+            ReadBody::Missing => return,
+        };
+        self.state
+            .bodies
+            .stage(network_id.as_str().to_owned(), staged);
+    }
+
+    /// Stages wire bytes for a response the interception fulfills directly
+    /// (cache hit, 304 revalidation, Response recording replay, or
+    /// `route.fetch` + continue/fallback), before `Fetch.fulfillRequest` runs.
+    pub(super) fn stage_fulfilled(
+        &self,
+        network_id: Option<&NetworkId>,
+        main_document: bool,
+        method: &str,
+        url: &str,
+        status: u16,
+        body: &Bytes,
+    ) {
+        if cdp_response::redirects(status)
+            || cdp_response::bodiless(Some(method), status)
+            || !self.should_stage_whole(main_document, url)
+        {
+            return;
+        }
+        let Some(network_id) = network_id else {
+            return;
+        };
+        let limits = self.response_limits;
+        let decoded = u64::try_from(body.len()).unwrap_or(u64::MAX);
+        let staged = match limits.judge_decoded(url, decoded, None) {
+            Ok(()) => StagedBody::Whole(body.clone()),
+            Err(exceeded) => StagedBody::PastLimit(exceeded.error()),
+        };
+        self.state
+            .bodies
+            .stage(network_id.as_str().to_owned(), staged);
+    }
+
+    /// Reads the response-stage wire bytes of `paused` (after content coding,
+    /// before the renderer's charset decoding) and stages them for
+    /// [`PageEvents`](crate::page_events::PageEvents) when the response is the
+    /// main-frame document or matched a page waiter, observer or listener
+    /// (ADRs 0118 and 0119, issue #2919). Skips bodiless, redirect, and
+    /// declared-oversize responses so the browser's navigation and C5 counts
+    /// stay untouched.
+    pub(super) async fn stage_response_body(&self, paused: &PausedRequest) {
+        if !paused.responded() {
+            return;
+        }
+        let status = paused.status();
+        if cdp_response::redirects(status) || cdp_response::bodiless(Some(paused.method()), status)
+        {
+            return;
+        }
+        if !self.should_stage_whole(self.main_document(paused), paused.url()) {
+            return;
+        }
+        if paused.network_id().is_none() {
+            return;
+        }
+        let headers = paused.response_headers();
+        if paused_body::declared_within_limits(paused.url(), &headers, &self.response_limits)
+            .is_err()
+        {
+            return;
+        }
+        let read = self.read_paused_body(paused.id()).await;
+        self.stage_read_paused_with_headers(paused, &headers, &read);
     }
 
     /// Fails `held`, which step 4 blocked, as `BlockedByClient`, as a
@@ -2025,16 +2852,12 @@ impl PageContext {
             format!("{url} was blocked by the Session's Filter lists or `browser.block_resources`"),
             &details,
         );
-        let details = match serde_json::to_value(&details) {
-            Ok(serde_json::Value::Object(details)) => details,
-            _ => serde_json::Map::new(),
-        };
         self.leave_refusal(
             held,
             ErrorData {
                 code: NAVIGATION_FAILED.name.to_owned(),
                 retryable: NAVIGATION_FAILED.retryable,
-                details,
+                details: error.details().cloned().unwrap_or_default(),
             },
         );
         self.fail(held.paused.id(), AbortReason::BlockedByClient)
@@ -2152,20 +2975,33 @@ impl PageContext {
     }
 
     /// Answers the request `id` with `status`, `headers`, each as given,
-    /// and `body`.
-    async fn fulfill_whole(&self, id: &PausedId, status: u16, headers: Vec<Header>, body: &[u8]) {
+    /// and pre-encoded Base64 `body` (C5-7, #1895).
+    async fn fulfill_encoded(
+        &self,
+        id: &PausedId,
+        status: u16,
+        headers: Vec<Header>,
+        body: String,
+    ) {
         let fulfilled = self
             .cdp
             .fulfill(Fulfill {
                 id: id.clone(),
                 status,
                 headers,
-                body: BASE64.encode(body),
+                body,
             })
             .await;
         if let Err(failure) = fulfilled {
             tracing::debug!(?failure, "a paused request went before it was fulfilled");
         }
+    }
+
+    /// Answers the request `id` with `status`, `headers`, each as given,
+    /// and `body`.
+    async fn fulfill_whole(&self, id: &PausedId, status: u16, headers: Vec<Header>, body: &[u8]) {
+        self.fulfill_encoded(id, status, headers, BASE64.encode(body))
+            .await;
     }
 
     /// Lets the response paused at `id` go on as it came.
@@ -2186,6 +3022,101 @@ fn gone(url: &str) -> CallError {
     )
 }
 
+/// Validates a route's overrides on a crawl request's own document fetch
+/// against Hook rules (ADR 0104, issue 777): no method change, no body change,
+/// no `Cookie` or literal `Authorization` (nor `Proxy-*` / method-override
+/// headers), and `secret_headers` must satisfy [`is_allowed_crawl_secret_header`].
+fn validate_own_fetch_overrides(
+    current_method: &str,
+    current_body_base64: Option<&str>,
+    overrides: &Overrides,
+) -> Result<(), CallError> {
+    if overrides
+        .method
+        .as_deref()
+        .is_some_and(|method| method != current_method)
+    {
+        return Err(own_fetch_override_invalid(
+            "$.method",
+            "a route cannot change the method of a crawl request's own document fetch",
+            "Enqueue the request with the method you need instead of changing it in a route.",
+        ));
+    }
+    if overrides
+        .post_data
+        .as_deref()
+        .is_some_and(|body| Some(body) != current_body_base64)
+    {
+        return Err(own_fetch_override_invalid(
+            "$.post_data",
+            "a route cannot change the body of a crawl request's own document fetch",
+            "Enqueue the request with the body you need instead of changing it in a route.",
+        ));
+    }
+    if let Some(headers) = &overrides.headers {
+        for (name, _) in headers {
+            let trimmed = name.trim();
+            if trimmed.eq_ignore_ascii_case("cookie") {
+                return Err(own_fetch_override_invalid(
+                    "$.headers.cookie",
+                    "a route cannot set `Cookie` on a crawl request's own document fetch",
+                    "Manage cookies through the Session API instead of overriding `Cookie` in a route.",
+                ));
+            }
+            if trimmed.eq_ignore_ascii_case("authorization") {
+                return Err(own_fetch_override_invalid(
+                    "$.headers.authorization",
+                    "a route cannot set a literal `Authorization` header on a crawl request's own document fetch",
+                    "Pass a Secret placeholder through `secret_headers` instead of a literal `Authorization` header.",
+                ));
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "x-http-method-override" | "x-http-method" | "x-method-override"
+            ) || lower.starts_with("proxy-")
+            {
+                return Err(own_fetch_override_invalid(
+                    &format!("$.headers.{lower}"),
+                    &format!(
+                        "a route cannot set `{trimmed}` on a crawl request's own document fetch"
+                    ),
+                    "Remove the forbidden header and use the engine's session, proxy or method APIs instead.",
+                ));
+            }
+        }
+    }
+    if let Some(secret_headers) = &overrides.secret_headers {
+        for (name, header) in secret_headers {
+            if !is_allowed_crawl_secret_header(name, header) {
+                let lower = name.trim().to_ascii_lowercase();
+                return Err(own_fetch_override_invalid(
+                    &format!("$.secret_headers.{lower}"),
+                    &format!(
+                        "a route cannot set `{name}` in `secret_headers` on a crawl request's own document fetch"
+                    ),
+                    "Use `Authorization` with a Secret placeholder value (optionally prefixed with an HTTP auth scheme such as `Bearer `) or a non-forbidden header.",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn own_fetch_override_invalid(path: &str, message: &str, fix: &str) -> CallError {
+    CallError::new(
+        &PAGE_VALUE_INVALID,
+        message,
+        &PageValueInvalidDetails {
+            direction: PageValueDirection::Argument,
+            path: path.to_owned(),
+            kind: PageValueKind::Object,
+            constructor: None,
+            fix: fix.to_owned(),
+        },
+    )
+}
+
 /// `page_handler_failed` for a route's handler that failed on a request to
 /// `url`, saying `message`.
 fn handler_failed(url: &str, message: &str) -> CallError {
@@ -2198,4 +3129,215 @@ fn handler_failed(url: &str, message: &str) -> CallError {
             failure: message.to_owned(),
         },
     )
+}
+
+/// How the charset path tells whether a document paused before
+/// `Fetch.fulfillRequest` was cut (ADR 0118, D13, #1783).
+#[derive(Debug, PartialEq, Eq)]
+enum CharsetCompleteness {
+    /// Safe to fulfill without a second GET.
+    Whole,
+    /// Plain `Content-Length` body shorter than declared: cut with no refetch.
+    Cut { received: u64, expected: u64 },
+    /// Chunked, content-coded, or lengthless `GET`: must verify with one
+    /// second GET.
+    VerifyWithRefetch,
+}
+
+/// Decides how to verify completeness of a document read through
+/// [`Reading::Charset`].
+fn charset_completeness(
+    method: &str,
+    status: u16,
+    headers: &[(String, String)],
+    received: usize,
+) -> CharsetCompleteness {
+    if cdp_response::bodiless(Some(method), status) {
+        return CharsetCompleteness::Whole;
+    }
+    let coded = headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("content-encoding")
+            && !value.trim().is_empty()
+            && !value.trim().eq_ignore_ascii_case("identity")
+    });
+    let chunked = headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+    });
+    let declared = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse::<u64>().ok());
+    if !coded
+        && !chunked
+        && let Some(expected) = declared
+    {
+        let received = u64::try_from(received).unwrap_or(u64::MAX);
+        return if received < expected {
+            CharsetCompleteness::Cut { received, expected }
+        } else {
+            CharsetCompleteness::Whole
+        };
+    }
+    if method.eq_ignore_ascii_case("GET") {
+        CharsetCompleteness::VerifyWithRefetch
+    } else {
+        CharsetCompleteness::Whole
+    }
+}
+
+#[cfg(test)]
+mod charset_completeness_tests {
+    use super::{CharsetCompleteness, charset_completeness};
+
+    fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn plain_content_length_compares_bytes_without_refetch() {
+        let h = headers(&[("content-type", "text/html"), ("content-length", "200")]);
+        assert_eq!(
+            charset_completeness("GET", 200, &h, 100),
+            CharsetCompleteness::Cut {
+                received: 100,
+                expected: 200,
+            }
+        );
+        assert_eq!(
+            charset_completeness("GET", 200, &h, 200),
+            CharsetCompleteness::Whole
+        );
+    }
+
+    #[test]
+    fn chunked_and_coded_get_requests_refetch_while_non_get_and_bodiless_do_not() {
+        let chunked = headers(&[
+            ("content-type", "text/html"),
+            ("transfer-encoding", "chunked"),
+        ]);
+        assert_eq!(
+            charset_completeness("GET", 200, &chunked, 100),
+            CharsetCompleteness::VerifyWithRefetch
+        );
+        assert_eq!(
+            charset_completeness("POST", 200, &chunked, 100),
+            CharsetCompleteness::Whole
+        );
+
+        let gzip = headers(&[
+            ("content-type", "text/html"),
+            ("content-encoding", "gzip"),
+            ("content-length", "200"),
+        ]);
+        assert_eq!(
+            charset_completeness("GET", 200, &gzip, 300),
+            CharsetCompleteness::VerifyWithRefetch
+        );
+
+        assert_eq!(
+            charset_completeness("GET", 204, &chunked, 0),
+            CharsetCompleteness::Whole
+        );
+        assert_eq!(
+            charset_completeness("HEAD", 200, &gzip, 0),
+            CharsetCompleteness::Whole
+        );
+    }
+
+    #[test]
+    fn own_fetch_overrides_reject_forbidden_changes_and_allow_bearer_placeholder() {
+        use std::collections::BTreeMap;
+
+        use goodfetch_protocol::page::functions::PAGE_VALUE_INVALID;
+        use goodfetch_protocol::page::request::SecretHeader;
+
+        use super::{Overrides, validate_own_fetch_overrides};
+
+        let empty = Overrides::default();
+        assert!(validate_own_fetch_overrides("GET", None, &empty).is_ok());
+
+        let same_method = Overrides {
+            method: Some("GET".to_owned()),
+            ..Overrides::default()
+        };
+        assert!(validate_own_fetch_overrides("GET", None, &same_method).is_ok());
+
+        let changed_method = Overrides {
+            method: Some("POST".to_owned()),
+            ..Overrides::default()
+        };
+        assert_eq!(
+            validate_own_fetch_overrides("GET", None, &changed_method)
+                .unwrap_err()
+                .code(),
+            PAGE_VALUE_INVALID.name
+        );
+
+        let changed_body = Overrides {
+            post_data: Some("aGVsbG8=".to_owned()),
+            ..Overrides::default()
+        };
+        assert_eq!(
+            validate_own_fetch_overrides("GET", None, &changed_body)
+                .unwrap_err()
+                .code(),
+            PAGE_VALUE_INVALID.name
+        );
+        assert!(validate_own_fetch_overrides("POST", Some("aGVsbG8="), &changed_body).is_ok());
+
+        let cookie = Overrides {
+            headers: Some(vec![("Cookie".to_owned(), "a=b".to_owned())]),
+            ..Overrides::default()
+        };
+        assert_eq!(
+            validate_own_fetch_overrides("GET", None, &cookie)
+                .unwrap_err()
+                .code(),
+            PAGE_VALUE_INVALID.name
+        );
+
+        let literal_auth = Overrides {
+            headers: Some(vec![("Authorization".to_owned(), "Bearer raw".to_owned())]),
+            ..Overrides::default()
+        };
+        assert_eq!(
+            validate_own_fetch_overrides("GET", None, &literal_auth)
+                .unwrap_err()
+                .code(),
+            PAGE_VALUE_INVALID.name
+        );
+
+        let secret_cookie = Overrides {
+            secret_headers: Some(BTreeMap::from([(
+                "Cookie".to_owned(),
+                SecretHeader::Value {
+                    placeholder: "tok".to_owned(),
+                    prefix: None,
+                },
+            )])),
+            ..Overrides::default()
+        };
+        assert_eq!(
+            validate_own_fetch_overrides("GET", None, &secret_cookie)
+                .unwrap_err()
+                .code(),
+            PAGE_VALUE_INVALID.name
+        );
+
+        let bearer_placeholder = Overrides {
+            secret_headers: Some(BTreeMap::from([(
+                "Authorization".to_owned(),
+                SecretHeader::Value {
+                    placeholder: "api_token".to_owned(),
+                    prefix: Some("Bearer ".to_owned()),
+                },
+            )])),
+            ..Overrides::default()
+        };
+        assert!(validate_own_fetch_overrides("GET", None, &bearer_placeholder).is_ok());
+    }
 }

@@ -334,13 +334,16 @@ impl Drop for ErasureSyncHold {
 #[derive(Clone, Debug)]
 pub struct ResponseCache {
     store: Arc<KeptStore<CacheFile>>,
+    /// The hits' uses not written yet, shared with [`CacheFile`] and
+    /// [`FlushGuard`] so drop clears `flushing` without exposing the file.
+    uses: Arc<Mutex<Uses>>,
     /// Set once the index was found of a version this engine cannot read.
     without: Arc<OnceLock<()>>,
     /// Set while a non-lead Group member's deferred startup erasure sync is
     /// retrying in the background, pausing cache reads so erased entries are
     /// never served before sync completes (ADRs 0046 and 0055).
     erasure_sync_pending: Arc<AtomicBool>,
-    /// Where a flush of the hits' uses runs.
+    /// Where upkeep's blocking body scans run (`erase_run`, `verify`).
     owner: Arc<TaskOwner>,
     bounds: Bounds,
     /// The governor's samples of the filesystem holding the cache; none
@@ -368,7 +371,7 @@ struct CacheFile {
     /// Numbers this engine's partial body files.
     partials: Mutex<u64>,
     /// The hits' uses not written yet.
-    uses: Mutex<Uses>,
+    uses: Arc<Mutex<Uses>>,
 }
 
 /// The hits' uses not written yet, and whether a flush of them is on its
@@ -377,6 +380,36 @@ struct CacheFile {
 struct Uses {
     pending: Vec<Use>,
     flushing: bool,
+}
+
+/// Clears `uses.flushing` on drop unless disarmed right before
+/// `CacheFile::flush` takes `uses`: handles full/closed mailboxes,
+/// missing-index skips, open/`BEGIN IMMEDIATE` errors, and dropped unexecuted
+/// jobs without stomping on a later hit's flush.
+struct FlushGuard {
+    uses: Option<Arc<Mutex<Uses>>>,
+}
+
+impl FlushGuard {
+    fn new(uses: &Arc<Mutex<Uses>>) -> Self {
+        Self {
+            uses: Some(Arc::clone(uses)),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.uses = None;
+    }
+}
+
+impl Drop for FlushGuard {
+    fn drop(&mut self) {
+        if let Some(uses) = self.uses.take()
+            && let Some(mut uses) = uses.lock_if_live()
+        {
+            uses.flushing = false;
+        }
+    }
 }
 
 /// A hit's use of an entry, which makes it the most recently used.
@@ -404,14 +437,15 @@ impl ResponseCache {
         work: CountedWork,
     ) -> Self {
         let state_owner = owner.state_owner();
+        let uses = Arc::new(Mutex::owned(Uses::default(), state_owner.clone()));
         let file = CacheFile {
             index: folder.join(INDEX),
             folder,
             vfs,
             work,
             bodies_made: OnceLock::new(),
-            partials: Mutex::owned(0, state_owner.clone()),
-            uses: Mutex::owned(Uses::default(), state_owner),
+            partials: Mutex::owned(0, state_owner),
+            uses: Arc::clone(&uses),
         };
         Self {
             store: Arc::new(KeptStore::of(
@@ -419,6 +453,7 @@ impl ResponseCache {
                 "response-cache-writer",
                 Arc::clone(&owner),
             )),
+            uses,
             without: Arc::default(),
             erasure_sync_pending: Arc::new(AtomicBool::new(false)),
             owner,
@@ -451,6 +486,15 @@ impl ResponseCache {
     /// format version it cannot read.
     pub fn running_without(&self) -> bool {
         self.without.get().is_some()
+    }
+
+    /// Starts the writer actor once, outside any per-request Shared path, so
+    /// intercepted requests and responses never start an actor on `C5.spawns`
+    /// (ADR 0140). Does nothing while running without the cache.
+    pub(crate) fn warm(&self) {
+        if !self.running_without() {
+            self.store.start();
+        }
     }
 
     /// Pauses serving cached entries until the returned [`ErasureSyncHold`] is
@@ -814,19 +858,23 @@ impl ResponseCache {
     }
 
     /// Writes the hits' uses recorded so far, in one transaction on the
-    /// writer, after the lookup that recorded the first of them answered.
+    /// writer, after the lookup that recorded the first of them answered,
+    /// without starting a task per hit (`C5.spawns`, ADR 0140).
     fn flush_uses(&self) {
         let cache = self.clone();
-        self.owner.spawn(async move {
-            let flushed = cache
-                .store
-                .write(None, |file, connection| {
-                    sqlite_store::immediate(connection, |connection| file.flush(connection))
-                        .map_err(|error| file.failed(&error))
+        let mut guard = FlushGuard::new(&self.uses);
+        let _ = self.store.try_write(
+            move |file, connection| {
+                sqlite_store::immediate(connection, |connection| {
+                    guard.disarm();
+                    file.flush(connection)
                 })
-                .await;
-            cache.settled(flushed);
-        });
+                .map_err(|error| file.failed(&error))
+            },
+            move |flushed| {
+                cache.settled(flushed);
+            },
+        );
     }
 
     /// `answer`'s value; none for an error, which is logged, and after

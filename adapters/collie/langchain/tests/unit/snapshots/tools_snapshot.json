@@ -531,6 +531,13 @@
       "read_only": true
     },
     {
+      "description": "Completes a fresh Exposed Daemon's one-time setup with its setup code (from `daemon.setup_token` or printed once at startup), lifting `setup_required` and recording `exposed_daemon_set_up` in the Audit log (ADR 0049).",
+      "has_object_schema": true,
+      "name": "daemon_setup",
+      "operation_class": "effect",
+      "read_only": false
+    },
+    {
       "description": "Says what the Daemon runs as, where it listens, how many Clients and live Runs it has, when it stops idle, and its live heap.",
       "has_object_schema": true,
       "name": "daemon_status",

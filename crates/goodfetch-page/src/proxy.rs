@@ -36,13 +36,18 @@ use data_encoding::BASE64;
 use crate::sync::AsyncMutex as Mutex;
 use tokio::time::Instant;
 
+use goodfetch_engine::client::Client;
 use goodfetch_engine::clock::Clock;
+use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::dns::HostMapping;
 use goodfetch_engine::egress::{EndpointPolicy, Gate};
 use goodfetch_engine::endpoint::Refusals;
 use goodfetch_engine::http_client;
 use goodfetch_engine::ledger::RunCharging;
+use goodfetch_engine::mask::Reach;
 use goodfetch_engine::net_error::NetError;
+use goodfetch_engine::plugin_kinds::run_plugins::RunPlugins;
+use goodfetch_engine::plugin_kinds::{Failure as PluginFailure, call_sdk_handler};
 use goodfetch_engine::politeness::RunPoliteness;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::runs::ReportWarnings;
@@ -50,17 +55,22 @@ use goodfetch_engine::secrets::{Purpose, RunSecrets, secret_error};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::{CallError, named};
 use goodfetch_protocol::catalog::Setting;
+use goodfetch_protocol::connection::WaitedFor;
 use goodfetch_protocol::page::SessionId;
 use goodfetch_protocol::page::proxy::{
     CountryCode, PROXY_AUTH_FAILED, PROXY_BYPASS, PROXY_COUNTRY, PROXY_KIND, PROXY_PASSWORD,
-    PROXY_PROVIDER, PROXY_PROVIDERS, PROXY_RELAY_UNAVAILABLE, PROXY_SERVER, PROXY_STICKY_LIFETIME,
-    PROXY_UNAVAILABLE, PROXY_USERNAME, ProxyAuthFailedDetails, ProxyKind,
-    ProxyProviderConfiguration, ProxyRelayUnavailableDetails, ProxyScheme, ProxyServer,
-    ProxyUnavailableDetails,
+    PROXY_PROVIDER, PROXY_PROVIDER_UNAVAILABLE, PROXY_PROVIDERS, PROXY_RELAY_UNAVAILABLE,
+    PROXY_SERVER, PROXY_STICKY_LIFETIME, PROXY_UNAVAILABLE, PROXY_USERNAME, ProxyAuthFailedDetails,
+    ProxyKind, ProxyProviderConfiguration, ProxyProviderFailure, ProxyProviderUnavailableDetails,
+    ProxyRelayUnavailableDetails, ProxyScheme, ProxyServer, ProxyUnavailableDetails,
+};
+use goodfetch_protocol::plugin::kinds::{
+    PROXY_ACQUIRE, PROXY_HANDLER_FAILED, ProxyAcquireParams, ProxyAcquireResult,
+    ProxyHandlerFailedDetails,
 };
 use goodfetch_protocol::politeness::POLITENESS_PROXY_CONCURRENCY;
 use goodfetch_protocol::secret_reference::SecretReference;
-use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails};
+use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, TIMEOUT_PLUGIN};
 use secrecy::{ExposeSecret as _, SecretString};
 
 use self::limits::{Account, ProxyLimits};
@@ -93,12 +103,16 @@ pub(crate) struct RunPowers {
     pub(crate) charging: RunCharging,
     /// The user's Audit log, where a relay records wrong credentials.
     pub(crate) refusals: Refusals,
+    /// The Run's Plugins and SDK handlers, for SDK Proxy providers (ADR 0104).
+    pub(crate) plugins: Arc<RunPlugins>,
 }
 
 /// A Session's proxy, as it opened.
 pub(crate) struct SessionProxy {
     server: ProxyServer,
     bypass: Option<String>,
+    /// Pre-compiled `proxy.bypass` rules (C5-6), parsed once on open.
+    bypass_rules: bypass::BypassRules,
     username: Option<String>,
     password: Option<SecretString>,
     /// The loopback relay of a SOCKS5 proxy with credentials, and of every
@@ -361,32 +375,57 @@ fn configured_driver(
     Ok((configuration, driver))
 }
 
+/// Parses and validates an SDK Proxy provider's `server` URL, refusing
+/// `https://` because the Session's loopback relay speaks no TLS to it.
+fn parse_sdk_proxy_server(
+    name: &str,
+    raw: &str,
+    handler_failed: &impl Fn(&str) -> CallError,
+) -> Result<ProxyServer, CallError> {
+    let server = ProxyServer::parse(raw).map_err(|error| {
+        tracing::warn!(provider = name, %error, "SDK proxy.acquire returned an invalid server URL");
+        handler_failed(&format!("invalid proxy server URL: {error}"))
+    })?;
+    if server.scheme == ProxyScheme::Https {
+        tracing::warn!(
+            provider = name,
+            "SDK proxy.acquire returned an https:// server, which the loopback relay cannot speak TLS to"
+        );
+        return Err(handler_failed(
+            "an SDK Proxy provider's `server` is `http://`, `socks5://` or `socks5h://`: the Session's loopback relay speaks no TLS to it, so its credentials would cross in clear",
+        ));
+    }
+    Ok(server)
+}
+
 /// How the relay reaches the proxy a Proxy provider chose: SOCKS5 or HTTP,
-/// with its credentials.
+/// with its optional credentials.
 ///
 /// # Errors
 ///
 /// `setting_invalid` for credentials too long for a SOCKS5 proxy.
-fn provided_mode(
+fn relay_mode(
     settings: &Resolved,
-    chosen: &Chosen,
+    setting: &Setting,
+    server: &ProxyServer,
+    username: Option<&str>,
     password: Option<&SecretString>,
 ) -> Result<Mode, CallError> {
-    Ok(match (&chosen.username, chosen.server.scheme.is_socks()) {
+    Ok(match (username, server.scheme.is_socks()) {
         (Some(username), true) => {
-            fits_socks5(settings, Some(&PROXY_PROVIDERS), username, password)?;
+            fits_socks5(settings, Some(setting), username, password)?;
             Mode::Socks5 {
                 credentials: Some(Credentials {
-                    username: username.clone(),
+                    username: username.to_owned(),
                     password: password.cloned().unwrap_or_else(|| SecretString::from("")),
                 }),
             }
         }
         (None, true) => Mode::Socks5 { credentials: None },
         (username, false) => Mode::Http {
-            authorization: username.as_deref().map(|username| {
-                let password = password.map_or("", |password| password.expose_secret());
-                SecretString::from(basic(username, password))
+            authorization: username.map(|username| {
+                let secret = password.map_or("", SecretString::expose_secret);
+                SecretString::from(basic(username, secret))
             }),
         },
     })
@@ -510,9 +549,12 @@ impl SessionProxy {
         let limits = ProxyLimits::open(settings, run, account)
             .await
             .map_err(|reason| invalid(settings, &POLITENESS_PROXY_CONCURRENCY, reason))?;
+        let bypass = text(&PROXY_BYPASS);
+        let bypass_rules = bypass::BypassRules::parse(bypass.as_deref());
         Ok(Some(Self {
             server,
-            bypass: text(&PROXY_BYPASS),
+            bypass,
+            bypass_rules,
             username,
             password,
             relay,
@@ -532,6 +574,9 @@ impl SessionProxy {
         opening: &Opening<'_>,
         name: &str,
     ) -> Result<Self, CallError> {
+        if let Some((client, clock)) = run.plugins.sdk_handler("proxy", name).await {
+            return Self::provided_by_sdk(settings, run, opening, name, client, clock).await;
+        }
         let (configuration, driver) = configured_driver(settings, name)?;
         let hosted = driver.is_hosted();
         let mut ask = wanted(settings);
@@ -569,7 +614,13 @@ impl SessionProxy {
             lookup(&chosen.server, settings)
         })
         .await?;
-        let mode = provided_mode(settings, &chosen, password.as_ref())?;
+        let mode = relay_mode(
+            settings,
+            &PROXY_PROVIDERS,
+            &chosen.server,
+            chosen.username.as_deref(),
+            password.as_ref(),
+        )?;
         let usage = Arc::new(ProxyUsage::new(
             run.identity.clone(),
             run.charging.clone(),
@@ -596,12 +647,15 @@ impl SessionProxy {
         let limits = ProxyLimits::open(settings, run, account)
             .await
             .map_err(|reason| invalid(settings, &POLITENESS_PROXY_CONCURRENCY, reason))?;
+        let bypass = settings
+            .get::<Option<&str>>(&PROXY_BYPASS)
+            .map(str::to_owned);
+        let bypass_rules = bypass::BypassRules::parse(bypass.as_deref());
         Ok(Self {
             limits,
             server: chosen.server.clone(),
-            bypass: settings
-                .get::<Option<&str>>(&PROXY_BYPASS)
-                .map(str::to_owned),
+            bypass,
+            bypass_rules,
             username: chosen.username.clone(),
             password,
             relay: Some(relay),
@@ -613,6 +667,112 @@ impl SessionProxy {
                 clock: run.identity.clock(),
                 warned: Mutex::new(false),
             }),
+            through_relay: Outcomes::default(),
+            judged,
+        })
+    }
+
+    /// Acquires a Session's proxy from a registered Proxy provider SDK handler
+    /// via `proxy.acquire` (ADRs 0021, 0104 and 0129; issue 1354).
+    async fn provided_by_sdk(
+        settings: &Resolved,
+        run: &RunPowers,
+        opening: &Opening<'_>,
+        name: &str,
+        client: Client,
+        clock: Clock,
+    ) -> Result<Self, CallError> {
+        let params = ProxyAcquireParams {
+            session_id: opening.session.0.clone(),
+            domain: None,
+            replacing: None,
+            handler: Some(name.to_owned()),
+        };
+        let deadline = Deadline::of_resolved(Some(settings), &TIMEOUT_PLUGIN);
+        let unavailable = || {
+            CallError::new(
+                &PROXY_PROVIDER_UNAVAILABLE,
+                format!("SDK proxy provider handler `{name}` is unavailable"),
+                &ProxyProviderUnavailableDetails {
+                    provider: name.to_owned(),
+                    proxy: String::new(),
+                    url: None,
+                    failure: ProxyProviderFailure::Unrecognized,
+                },
+            )
+        };
+        let handler_failed = |reason: &str| {
+            CallError::new(
+                &PROXY_HANDLER_FAILED,
+                format!("Proxy provider SDK handler `{name}` failed: {reason}"),
+                &ProxyHandlerFailedDetails {
+                    handler: name.to_owned(),
+                    exception_type: None,
+                    exception_message: Some(reason.to_owned()),
+                    exception_stack: None,
+                },
+            )
+        };
+        let received = call_sdk_handler(
+            &client,
+            &clock,
+            PROXY_ACQUIRE,
+            &params,
+            (Some((&deadline, WaitedFor::PLUGIN_ANSWER)), None),
+            unavailable,
+            (PROXY_HANDLER_FAILED.name, &[("handler", name)]),
+        )
+        .await
+        .map_err(|failure| {
+            PluginFailure::of(failure, || {
+                handler_failed("handler returned an unrecognized failure")
+            })
+            .into_error()
+        })?;
+        let acquired: ProxyAcquireResult = received.read().map_err(|error| {
+            tracing::warn!(provider = name, %error, "SDK proxy.acquire returned an invalid shape");
+            handler_failed("invalid `proxy.acquire` answer shape")
+        })?;
+        let password = acquired.password.map(SecretString::from);
+        if let Some(secret) = password.as_ref() {
+            run.secrets
+                .mask()
+                .join(PROXY_PASSWORD.name, secret, Reach::Value);
+        }
+        let server = parse_sdk_proxy_server(name, &acquired.server, &handler_failed)?;
+        let judged = EndpointPolicy::of(settings);
+        let addresses =
+            proxy_addresses(&server, judged, true, || lookup(&server, settings)).await?;
+        let mode = relay_mode(
+            settings,
+            &PROXY_PROVIDER,
+            &server,
+            acquired.username.as_deref(),
+            password.as_ref(),
+        )?;
+        let relay = Relay::open(run, addresses, mode, None, false)
+            .await
+            .map_err(|error| relay_unavailable(&server, &error))?;
+        let account = Account::Proxy {
+            server: &server,
+            username: acquired.username.as_deref(),
+        };
+        let limits = ProxyLimits::open(settings, run, account)
+            .await
+            .map_err(|reason| invalid(settings, &POLITENESS_PROXY_CONCURRENCY, reason))?;
+        let bypass = settings
+            .get::<Option<&str>>(&PROXY_BYPASS)
+            .map(str::to_owned);
+        let bypass_rules = bypass::BypassRules::parse(bypass.as_deref());
+        Ok(Self {
+            limits,
+            server,
+            bypass,
+            bypass_rules,
+            username: acquired.username,
+            password,
+            relay: Some(relay),
+            provided: None,
             through_relay: Outcomes::default(),
             judged,
         })
@@ -839,7 +999,7 @@ impl SessionProxy {
     /// Whether a request to `url` goes around the proxy, as its
     /// `proxy.bypass` says.
     pub(crate) fn bypasses(&self, url: &str) -> bool {
-        bypass::bypassed(self.bypass.as_deref(), url)
+        self.bypass_rules.matches(url)
     }
 
     /// Whether a request to `url` is forwarded directly by an HTTP or HTTPS
@@ -847,9 +1007,10 @@ impl SessionProxy {
     /// sent through a SOCKS proxy): the only case where the proxy itself
     /// can write a `Proxy-Status` member on a response that reaches callers.
     pub(crate) fn forwarded(&self, url: &str) -> bool {
-        url::Url::parse(url).is_ok_and(|url| url.scheme() == "http")
-            && !self.bypasses(url)
-            && !self.server.scheme.is_socks()
+        !self.server.scheme.is_socks()
+            && url::Url::parse(url).is_ok_and(|parsed| {
+                parsed.scheme() == "http" && !self.bypass_rules.matches_url(&parsed)
+            })
     }
 
     /// A response to `url` through the proxy, carrying the `Proxy-Status`
@@ -861,8 +1022,9 @@ impl SessionProxy {
     /// connection, so a site's own `Proxy-Status` naming the relay is still
     /// the site's, whatever another connection met.
     pub(crate) fn response<'a>(&self, url: &str, proxy_status: Option<&'a str>) -> Answer<'a> {
-        let plain = url::Url::parse(url).is_ok_and(|url| url.scheme() == "http");
-        let proxied = plain && !self.bypasses(url);
+        let proxied = url::Url::parse(url).is_ok_and(|parsed| {
+            parsed.scheme() == "http" && !self.bypass_rules.matches_url(&parsed)
+        });
         let socks = self.server.scheme.is_socks();
         let relays = socks
             && proxy_status.is_some_and(party::relays)

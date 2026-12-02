@@ -25,9 +25,8 @@ use goodfetch_protocol::page::request::PAGE_REQUEST;
 use goodfetch_protocol::run::{RECORDING_INVALID, RESPONSE_NOT_RECORDED, RUN_FINISH, RUN_START};
 use serde_json::{Value, json};
 
-use super::fetch_tiers::cached::HOST as CACHE_HOST;
 use super::navigation::{answered, call};
-use super::{Checks, Site, new_page, poll, run_trace};
+use super::{CACHE_HOST, Checks, Site, new_page, poll, run_trace};
 use crate::protocol::connection::{Connection, Gone};
 use crate::protocol::target::EngineTarget;
 
@@ -331,7 +330,7 @@ fn start_with_recording(
     settings: &Value,
     path: &Path,
 ) -> Result<Value, Gone> {
-    let mut settings = site.mapped(settings, connection.acts_for_model());
+    let mut settings = site.mapped(settings, connection);
     settings["network"]["resolve"] = json!({});
     let id = connection.request(
         RUN_START.name,

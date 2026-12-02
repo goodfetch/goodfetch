@@ -46,6 +46,10 @@ pub struct Journey {
     pub product: Product,
     /// Whether the Journey is still run.
     pub status: Status,
+    /// Whether this Journey belongs to the E2E Smoke Core run in T2 (`just
+    /// journeys --smoke`, spec `#4187`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub smoke: bool,
     /// The Journeys that hold a retired Journey's goal now, possibly none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replaced_by: Vec<JourneyId>,

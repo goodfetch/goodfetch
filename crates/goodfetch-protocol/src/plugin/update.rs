@@ -220,7 +220,8 @@ fn find_widening(
         Permission::Secret { .. }
         | Permission::Direct
         | Permission::TargetConnections
-        | Permission::Unblocker => None,
+        | Permission::Unblocker
+        | Permission::BridgeSink { .. } => None,
     }
 }
 

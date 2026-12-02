@@ -10,17 +10,21 @@
 
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::entries;
+use goodfetch_protocol::error_code::ErrorCode;
+use goodfetch_protocol::page::PageAttempt;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::oneshot;
 
 use crate::error::Error;
-use crate::rpc::{CallId, Deadline, KeptBy, Outgoing, Sender};
+use crate::redirect::RedirectSlot;
+use crate::rpc::{CallId, Deadline, KeptBy, Outgoing, OutgoingParams, Sender};
 use crate::trace_context::{self, TraceContext};
 
 /// A call's reply, as `.await` gives it.
@@ -85,6 +89,9 @@ pub struct Call<T, P = Value> {
     /// `timeout.navigation`, when it takes one, which the call's then sets
     /// instead of a timer of the client's (ADR 0080).
     wire: Option<&'static str>,
+    /// The crawl attempt `(crawl_request_id, lease_epoch)` bound to a
+    /// handler's page-opening call (`session.new_page`, `run.new_page`).
+    attempt: Option<PageAttempt>,
     read: Read<T>,
     after: Option<After>,
 }
@@ -92,11 +99,17 @@ pub struct Call<T, P = Value> {
 impl<T: DeserializeOwned, P> Call<T, P> {
     /// The call of `method` with `params` over `sender`, its reply read
     /// as `T`.
-    pub(crate) fn new(sender: Sender, method: &str, params: Result<P, Error>) -> Self {
+    pub(crate) fn new(
+        sender: Sender,
+        redirect: RedirectSlot,
+        method: &str,
+        params: Result<P, Error>,
+    ) -> Self {
         Self {
-            request: Request::new(sender, method, params),
+            request: Request::new(sender, redirect, method, params),
             timeout: Timeout::Default,
             wire: None,
+            attempt: None,
             read: read(),
             after: None,
         }
@@ -127,17 +140,24 @@ impl<T, P> Call<T, P> {
     /// that of `setting`, rather than keeping a timer of the client's (ADR
     /// 0080); until the call is sent, it bounds its wait for a place among
     /// the engine's calls in flight.
-    pub(crate) fn wire_timeout(mut self, setting: &'static str) -> Self {
+    #[doc(hidden)]
+    pub fn wire_timeout(mut self, setting: &'static str) -> Self {
         self.wire = Some(setting);
+        self
+    }
+
+    /// Sends `attempt` as the operation's `attempt` member on page-opening
+    /// calls made from a crawl handler's Session (`session.new_page` /
+    /// `run.new_page`).
+    pub(crate) fn wire_attempt(mut self, attempt: PageAttempt) -> Self {
+        self.attempt = Some(attempt);
         self
     }
 
     /// Changes the params before they are sent: an option's builder
     /// method.
     pub(crate) fn edit(mut self, edit: impl FnOnce(&mut P)) -> Self {
-        if let Ok(params) = &mut self.request.params {
-            edit(params);
-        }
+        self.request.edit(edit);
         self
     }
 
@@ -145,17 +165,13 @@ impl<T, P> Call<T, P> {
     /// error `edit` returns, which it then answers without sending: an
     /// option's builder method that checks its value, as `settings` does.
     pub(crate) fn try_edit(mut self, edit: impl FnOnce(&mut P) -> Result<(), Error>) -> Self {
-        if let Ok(params) = &mut self.request.params
-            && let Err(error) = edit(params)
-        {
-            self.request.params = Err(error);
-        }
+        self.request.try_edit(edit);
         self
     }
 
     /// Runs `note` with the reply's JSON once it has come.
     pub(crate) fn note(mut self, note: impl FnOnce(&Value) + Send + 'static) -> Self {
-        self.request.note = Some(Box::new(note));
+        self.request.set_note(note);
         self
     }
 
@@ -165,7 +181,7 @@ impl<T, P> Call<T, P> {
         mut self,
         settled: impl FnOnce() -> Option<Value> + Send + 'static,
     ) -> Self {
-        self.request.settled = Some(Box::new(settled));
+        self.request.set_settled(settled);
         self
     }
 
@@ -186,6 +202,7 @@ impl<T, P> Call<T, P> {
             request: self.request,
             timeout: self.timeout,
             wire: self.wire,
+            attempt: self.attempt,
             read: Box::new(move |value| read(value).map(map)),
             after: self.after,
         }
@@ -205,6 +222,7 @@ impl<T, P> Call<T, P> {
             request: self.request,
             timeout: self.timeout,
             wire: self.wire,
+            attempt: self.attempt,
             read: Box::new(move |value| read(value).and_then(map)),
             after: self.after,
         }
@@ -220,6 +238,7 @@ impl<T: Send + 'static, P: Serialize + Send + 'static> IntoFuture for Call<T, P>
             request,
             timeout,
             wire,
+            attempt,
             read,
             after,
         } = self;
@@ -234,15 +253,16 @@ impl<T: Send + 'static, P: Serialize + Send + 'static> IntoFuture for Call<T, P>
             }),
             _ => None,
         };
-        let trace_context = request.sender.trace_context();
+        let sent = request.send_into_future(deadline, move |params| {
+            if wire.is_some() {
+                set_wire_timeout(params, timeout);
+            }
+            if let Some(attempt) = &attempt {
+                set_wire_attempt(params, attempt);
+            }
+        });
         Box::pin(async move {
-            let outcome = request
-                .send(trace_context, deadline, |params| {
-                    if wire.is_some() {
-                        set_wire_timeout(params, timeout);
-                    }
-                })
-                .await;
+            let outcome = sent.await;
             let reply = match after {
                 Some(hook) => hook(outcome).await?,
                 None => outcome?,
@@ -266,9 +286,14 @@ pub struct Query<T, P = Value> {
 impl<T: DeserializeOwned, P> Query<T, P> {
     /// The query of `method` with `params` over `sender`, its answer read
     /// as `T`.
-    pub(crate) fn new(sender: Sender, method: &str, params: Result<P, Error>) -> Self {
+    pub(crate) fn new(
+        sender: Sender,
+        redirect: RedirectSlot,
+        method: &str,
+        params: Result<P, Error>,
+    ) -> Self {
         Self {
-            request: Request::new(sender, method, params),
+            request: Request::new(sender, redirect, method, params),
             read: read(),
         }
     }
@@ -278,9 +303,7 @@ impl<T, P> Query<T, P> {
     /// Changes the params before they are sent: an option's builder
     /// method, as `config.explain`'s `keys`.
     pub(crate) fn edit(mut self, edit: impl FnOnce(&mut P)) -> Self {
-        if let Ok(params) = &mut self.request.params {
-            edit(params);
-        }
+        self.request.edit(edit);
         self
     }
 
@@ -323,29 +346,66 @@ impl<T: Send + 'static, P: Serialize + Send + 'static> IntoFuture for Query<T, P
 
     fn into_future(self) -> Self::IntoFuture {
         let Self { request, read } = self;
-        let trace_context = request.sender.trace_context();
-        Box::pin(async move { read(request.send(trace_context, None, |_| ()).await?) })
+        let sent = request.send_into_future(None, |_| ());
+        Box::pin(async move { read(sent.await?) })
     }
 }
 
 /// What a call or a query sends.
 struct Request<P> {
     sender: Sender,
-    method: String,
+    redirect: RedirectSlot,
+    method: Arc<str>,
     params: Result<P, Error>,
     note: Option<Note>,
     settled: Option<Settled>,
 }
 
 impl<P> Request<P> {
-    fn new(sender: Sender, method: &str, params: Result<P, Error>) -> Self {
+    fn new(sender: Sender, redirect: RedirectSlot, method: &str, params: Result<P, Error>) -> Self {
         Self {
             sender,
-            method: method.to_owned(),
+            redirect,
+            method: Arc::from(method),
             params,
             note: None,
             settled: None,
         }
+    }
+
+    fn edit(&mut self, edit: impl FnOnce(&mut P)) {
+        if let Ok(params) = &mut self.params {
+            edit(params);
+        }
+    }
+
+    fn try_edit(&mut self, edit: impl FnOnce(&mut P) -> Result<(), Error>) {
+        if let Ok(params) = &mut self.params
+            && let Err(error) = edit(params)
+        {
+            self.params = Err(error);
+        }
+    }
+
+    fn set_note(&mut self, note: impl FnOnce(&Value) + Send + 'static) {
+        self.note = Some(Box::new(note));
+    }
+
+    fn set_settled(&mut self, settled: impl FnOnce() -> Option<Value> + Send + 'static) {
+        self.settled = Some(Box::new(settled));
+    }
+}
+
+impl<P: Serialize + Send + 'static> Request<P> {
+    /// Captures the calling thread's Trace context synchronously and returns
+    /// the future that sends the request (ADR 0132).
+    fn send_into_future(
+        self,
+        timeout: Option<Deadline>,
+        edit: impl FnOnce(&mut Value) + Send + 'static,
+    ) -> impl Future<Output = Result<Value, Error>> + Send + 'static {
+        let trace_context = self.sender.trace_context();
+        self.send(trace_context, timeout, edit)
     }
 }
 
@@ -376,23 +436,53 @@ impl<P: Serialize> Request<P> {
         edit(&mut params);
         trace_context::carry(&mut params, trace_context);
         let (reply, replied) = oneshot::channel();
+        let (call_method, call_params, redirect_saved) = if self.redirect.is_enabled() {
+            let shared = Arc::new(params);
+            (
+                Arc::clone(&self.method),
+                OutgoingParams::Shared(Arc::clone(&shared)),
+                Some((self.method, shared)),
+            )
+        } else {
+            (self.method, OutgoingParams::Owned(params), None)
+        };
+        let engine_cancels = cancellable(&call_method);
         let call = Outgoing {
-            method: self.method,
-            params,
+            method: call_method,
+            params: call_params,
             timeout,
             reply,
             notified: None,
             streams_itself: false,
         };
-        let engine_cancels = cancellable(&call.method);
         let mut waiting = Waiting {
             call: self.sender.call_noted(call, engine_cancels),
-            sender: self.sender,
+            sender: self.sender.clone(),
             replied: false,
         };
         let replied = replied.await;
         waiting.replied = true;
-        let result = replied.map_err(|_| Error::closed())??;
+        let result = match replied.map_err(|_| Error::closed())? {
+            Ok(value) => value,
+            Err(error)
+                if error.code() == ErrorCode::RUN_MOVED
+                    && let Some(advertise_url) =
+                        error.detail_text("advertise_url").map(str::to_owned)
+                    && let Some((method, shared)) = redirect_saved =>
+            {
+                self.redirect
+                    .follow_once(
+                        &advertise_url,
+                        method,
+                        OutgoingParams::Shared(shared),
+                        timeout,
+                        engine_cancels,
+                        error,
+                    )
+                    .await?
+            }
+            Err(error) => return Err(error),
+        };
         if let Some(note) = self.note {
             note(&result);
         }
@@ -448,6 +538,18 @@ fn set_wire_timeout(params: &mut Value, timeout: Timeout) {
         Timeout::After(after) => {
             members.insert(WIRE_TIMEOUT.to_owned(), Value::from(wire_millis(after)));
         }
+    }
+}
+
+/// Sets the handler's `attempt` pair in `params` when absent.
+fn set_wire_attempt(params: &mut Value, attempt: &PageAttempt) {
+    let Value::Object(members) = params else {
+        return;
+    };
+    if !members.contains_key("attempt")
+        && let Ok(value) = serde_json::to_value(attempt)
+    {
+        members.insert("attempt".to_owned(), value);
     }
 }
 

@@ -84,6 +84,18 @@ class ConnectionBrowserSettings(TypedDict):
     `browser.access_mode`.
     """
 
+    backend: NotRequired[str | None]
+    """The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`).
+
+    `browser.backend`.
+    """
+
+    block_classification: NotRequired[bool]
+    """Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).
+
+    `browser.block_classification`.
+    """
+
     block_resources: NotRequired[list[Literal["image", "media", "font", "stylesheet"]]]
     """The resource kinds the Session's pages never load, failed as `BlockedByClient` by its interception before every navigation: any of `image`, `media`, `font` and `stylesheet`; none by default. The never-block list still loads a challenge's own. In `standard` and `stealth` the Run warns once per Session that the site can see the missing loads.
 
@@ -198,6 +210,16 @@ class ConnectionCacheSettings(TypedDict):
     """What the per-user Response cache does: `off` (the default) stores and serves nothing, so a run never serves a stale page silently; `revalidate` stores GET and HEAD responses, serves a fresh one with no request and revalidates a stale one with `ETag` and `Last-Modified` under RFC 9111, serving the stored body on a 304; `replay`, for development, stores every response, whatever its method, status or freshness, and serves it again with no request and no revalidation. A response sent with or setting a cookie or a credential, or marked `private`, is kept in the partition of the Session that fetched it, which no other Session reads, until that Session ends; one fetched outside a Session is not stored. Every tier shares the cache: a browser page's requests are served through its interception, and a request a site's service worker answers never reaches it. The key is the method, the URL without its fragment, the request headers the response's `Vary` names and, under `replay`, the SHA-256 of the request's canonical body: a JSON body with its object keys sorted, a form with its fields sorted by name and each name's values in their order, a body sent with no `Content-Type` read as JSON or a form by its bytes; a `Vary: *` response is never stored. A Schedule's target never sets `replay`. An engine that finds a cache written by a newer format runs without it, reading and writing nothing. When a site's service worker answers a request the Response cache must serve, set `browser.service_workers` to `block` (ADR 0121).
 
     `cache.mode`.
+    """
+
+
+class ConnectionChallengeSettings(TypedDict):
+    """The `challenge` settings of `Settings`."""
+
+    solver: NotRequired[str | None]
+    """The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default.
+
+    `challenge.solver`.
     """
 
 
@@ -655,9 +677,15 @@ class ConnectionGovernorBrowserSettings(TypedDict):
     """
 
     memory_cap: NotRequired[int | None]
-    """The memory, in bytes, of a browser and its processes past which it is recycled; unset by default, when the cap is twice what the browser used once it had opened its first page.
+    """The memory, in bytes, of a browser and its processes past which it is recycled, during warm-up included; unset by default.
 
     `governor.browser.memory_cap`.
+    """
+
+    memory_growth: NotRequired[int | None]
+    """The percent of a browser's warm-up memory past which it is recycled after its warm-up ends: 200; unset turns growth recycling off.
+
+    `governor.browser.memory_growth`.
     """
 
     page_memory_cap: NotRequired[int]
@@ -666,16 +694,28 @@ class ConnectionGovernorBrowserSettings(TypedDict):
     `governor.browser.page_memory_cap`.
     """
 
+    recycle_at_once: NotRequired[int | None]
+    """How many browsers of a Run may drain for memory growth or request count at once: 1 (at least 1); unset means no limit. `memory_cap`, idleness and critical shedding never wait.
+
+    `governor.browser.recycle_at_once`.
+    """
+
     recycle_idle: NotRequired[timedelta]
     """How long a browser may hold no open page before it closes, each of its Sessions keeping its cookies and storage for the browser that replaces it: 5 minutes.
 
     `governor.browser.recycle_idle`.
     """
 
-    recycle_pages: NotRequired[int]
-    """How many pages a browser opens before it is recycled: 100. Recycled, it opens no new page, closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
+    recycle_pages: NotRequired[int | None]
+    """How many requests a browser serves before it is recycled (at least 1); unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
 
     `governor.browser.recycle_pages`.
+    """
+
+    warm_up_pages: NotRequired[int]
+    """How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32 (at least 1).
+
+    `governor.browser.warm_up_pages`.
     """
 
 
@@ -798,7 +838,7 @@ class ConnectionNetworkSettings(TypedDict):
     """The `network` settings of `Settings`."""
 
     max_body_size: NotRequired[int]
-    """The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
+    """The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply, and a crawl's rendered document under `crawl.analysis.budget_scope: all_bodies`. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
 
     `network.max_body_size`.
     """
@@ -830,6 +870,9 @@ class ConnectionNetworkSettings(TypedDict):
 
 class PluginsEntryApproved(TypedDict):
     """The permissions the Operator policy approved for the Plugin, each on its own. Only an Operator policy sets it."""
+
+    bridge_sinks: NotRequired[list[str]]
+    """The digest-pinned Bridge Sink container images it may run."""
 
     browsers: NotRequired[list[str]]
     """The digests of the browser downloads it may add."""
@@ -1142,6 +1185,16 @@ class ConnectionScheduleSettings(TypedDict):
     retention: NotRequired[ConnectionScheduleRetentionSettings]
 
 
+class ConnectionSearchSettings(TypedDict):
+    """The `search` settings of `Settings`."""
+
+    provider: NotRequired[str | None]
+    """The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default.
+
+    `search.provider`.
+    """
+
+
 class SecretsPlaceholdersEntry1(TypedDict):
     """A value of `SecretsPlaceholdersEntry1`."""
 
@@ -1293,9 +1346,10 @@ class SessionPageCheckText(TypedDict):
 
 
 class SessionPageCheck(TypedDict):
-    """What `session.page_check` holds (ADR 0092): the Session's login page
-    and its expected page, each optional. Without a login page no page is
-    judged a login page; without an expected page every other page passes.
+    """What `session.page_check` holds (ADR 0092; ADR 0023): the Session's login
+    page and its expected page, each optional, or `off: true` to switch the
+    Page check off (built-in detector included). Without a login page no page
+    is judged a login page; without an expected page every other page passes.
     """
 
     expected_page: NotRequired[SessionPageCheckGlob | SessionPageCheckRegex | SessionPageCheckCSS | SessionPageCheckXpath | SessionPageCheckText | None]
@@ -1304,6 +1358,11 @@ class SessionPageCheck(TypedDict):
     login_page: NotRequired[SessionPageCheckGlob | SessionPageCheckRegex | SessionPageCheckCSS | SessionPageCheckXpath | SessionPageCheckText | None]
     """The page a site shows instead of the expected page once the
     Session's login is lost.
+    """
+
+    off: NotRequired[bool]
+    """Switches the Page check off, built-in detector included (ADR 0023;
+    issue 3107). Cannot be combined with `login_page` or `expected_page`.
     """
 
 
@@ -1470,7 +1529,7 @@ class ConnectionSessionSettings(TypedDict):
     """
 
     page_check: NotRequired[SessionPageCheck | None]
-    """The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`.
+    """The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text; or `{ off: true }` to switch the Page check off, built-in detector included. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. With `{ off: true }`, no Page check runs, pages are delivered unchecked, `session.page_check` is listed in `weakened`, and a crawl's Verdict is `needs_review` with a reason naming this key. Set at a Run, a connection or a Session's own `settings`.
 
     `session.page_check`.
     """
@@ -1721,6 +1780,8 @@ class Settings(TypedDict):
 
     cache: NotRequired[ConnectionCacheSettings]
 
+    challenge: NotRequired[ConnectionChallengeSettings]
+
     checkpoint: NotRequired[ConnectionCheckpointSettings]
 
     clean_up: NotRequired[ConnectionCleanUpSettings]
@@ -1777,6 +1838,8 @@ class Settings(TypedDict):
 
     schedule: NotRequired[ConnectionScheduleSettings]
 
+    search: NotRequired[ConnectionSearchSettings]
+
     secrets: NotRequired[ConnectionSecretsSettings]
 
     security: NotRequired[ConnectionSecuritySettings]
@@ -1811,6 +1874,18 @@ class RunBrowserSettings(TypedDict):
     """The Access mode a Session opens in and keeps for its life: `standard` (the default), the browser's own identity; `identified`, which declares who the program is, signing each request it sends with `identified.signing_key` (Web Bot Auth), and masks nothing; or `stealth`, which turns on the whole stealth catalog, each `stealth.*` item of which can be switched off. A non-`none` `stealth.fingerprint_method` makes the Session `stealth`; an explicit `standard` or `identified` beside one at the same scope is `setting_invalid` naming both keys. A stealth item set explicitly where a `standard` Session opens is `setting_not_applicable`, and one set explicitly on an `identified` Session is `setting_invalid` naming both keys; an inherited one yields, which `config explain` names in the item's `yields_to`. `stealth` on WebKit is `capability_unavailable`; a Borrowed browser stays `standard` with its own identity, and `stealth` set where one opens is `setting_not_applicable`, as is `identified` at an import or on a Profile directory used in place. Changing the mode, the Identity profile or the proxy means opening a new Session. A Label refuses it with `setting_not_applicable`.
 
     `browser.access_mode`.
+    """
+
+    backend: NotRequired[str | None]
+    """The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`).
+
+    `browser.backend`.
+    """
+
+    block_classification: NotRequired[bool]
+    """Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).
+
+    `browser.block_classification`.
     """
 
     block_resources: NotRequired[list[Literal["image", "media", "font", "stylesheet"]]]
@@ -1927,6 +2002,16 @@ class RunCacheSettings(TypedDict):
     """What the per-user Response cache does: `off` (the default) stores and serves nothing, so a run never serves a stale page silently; `revalidate` stores GET and HEAD responses, serves a fresh one with no request and revalidates a stale one with `ETag` and `Last-Modified` under RFC 9111, serving the stored body on a 304; `replay`, for development, stores every response, whatever its method, status or freshness, and serves it again with no request and no revalidation. A response sent with or setting a cookie or a credential, or marked `private`, is kept in the partition of the Session that fetched it, which no other Session reads, until that Session ends; one fetched outside a Session is not stored. Every tier shares the cache: a browser page's requests are served through its interception, and a request a site's service worker answers never reaches it. The key is the method, the URL without its fragment, the request headers the response's `Vary` names and, under `replay`, the SHA-256 of the request's canonical body: a JSON body with its object keys sorted, a form with its fields sorted by name and each name's values in their order, a body sent with no `Content-Type` read as JSON or a form by its bytes; a `Vary: *` response is never stored. A Schedule's target never sets `replay`. An engine that finds a cache written by a newer format runs without it, reading and writing nothing. When a site's service worker answers a request the Response cache must serve, set `browser.service_workers` to `block` (ADR 0121).
 
     `cache.mode`.
+    """
+
+
+class RunChallengeSettings(TypedDict):
+    """The `challenge` settings of `RunSettings`."""
+
+    solver: NotRequired[str | None]
+    """The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default.
+
+    `challenge.solver`.
     """
 
 
@@ -2236,9 +2321,15 @@ class RunGovernorBrowserSettings(TypedDict):
     """
 
     memory_cap: NotRequired[int | None]
-    """The memory, in bytes, of a browser and its processes past which it is recycled; unset by default, when the cap is twice what the browser used once it had opened its first page.
+    """The memory, in bytes, of a browser and its processes past which it is recycled, during warm-up included; unset by default.
 
     `governor.browser.memory_cap`.
+    """
+
+    memory_growth: NotRequired[int | None]
+    """The percent of a browser's warm-up memory past which it is recycled after its warm-up ends: 200; unset turns growth recycling off.
+
+    `governor.browser.memory_growth`.
     """
 
     page_memory_cap: NotRequired[int]
@@ -2247,16 +2338,28 @@ class RunGovernorBrowserSettings(TypedDict):
     `governor.browser.page_memory_cap`.
     """
 
+    recycle_at_once: NotRequired[int | None]
+    """How many browsers of a Run may drain for memory growth or request count at once: 1 (at least 1); unset means no limit. `memory_cap`, idleness and critical shedding never wait.
+
+    `governor.browser.recycle_at_once`.
+    """
+
     recycle_idle: NotRequired[timedelta]
     """How long a browser may hold no open page before it closes, each of its Sessions keeping its cookies and storage for the browser that replaces it: 5 minutes.
 
     `governor.browser.recycle_idle`.
     """
 
-    recycle_pages: NotRequired[int]
-    """How many pages a browser opens before it is recycled: 100. Recycled, it opens no new page, closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
+    recycle_pages: NotRequired[int | None]
+    """How many requests a browser serves before it is recycled (at least 1); unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
 
     `governor.browser.recycle_pages`.
+    """
+
+    warm_up_pages: NotRequired[int]
+    """How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32 (at least 1).
+
+    `governor.browser.warm_up_pages`.
     """
 
 
@@ -2326,7 +2429,7 @@ class RunNetworkSettings(TypedDict):
     """The `network` settings of `RunSettings`."""
 
     max_body_size: NotRequired[int]
-    """The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
+    """The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply, and a crawl's rendered document under `crawl.analysis.budget_scope: all_bodies`. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
 
     `network.max_body_size`.
     """
@@ -2610,6 +2713,16 @@ class RunScheduleSettings(TypedDict):
     retention: NotRequired[RunScheduleRetentionSettings]
 
 
+class RunSearchSettings(TypedDict):
+    """The `search` settings of `RunSettings`."""
+
+    provider: NotRequired[str | None]
+    """The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default.
+
+    `search.provider`.
+    """
+
+
 class RunSecretsSettings(TypedDict):
     """The `secrets` settings of `RunSettings`."""
 
@@ -2698,7 +2811,7 @@ class RunSessionSettings(TypedDict):
     """
 
     page_check: NotRequired[SessionPageCheck | None]
-    """The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`.
+    """The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text; or `{ off: true }` to switch the Page check off, built-in detector included. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. With `{ off: true }`, no Page check runs, pages are delivered unchecked, `session.page_check` is listed in `weakened`, and a crawl's Verdict is `needs_review` with a reason naming this key. Set at a Run, a connection or a Session's own `settings`.
 
     `session.page_check`.
     """
@@ -2933,6 +3046,8 @@ class RunSettings(TypedDict):
 
     cache: NotRequired[RunCacheSettings]
 
+    challenge: NotRequired[RunChallengeSettings]
+
     checkpoint: NotRequired[RunCheckpointSettings]
 
     clean_up: NotRequired[RunCleanUpSettings]
@@ -2986,6 +3101,8 @@ class RunSettings(TypedDict):
     sample: NotRequired[RunSampleSettings]
 
     schedule: NotRequired[RunScheduleSettings]
+
+    search: NotRequired[RunSearchSettings]
 
     secrets: NotRequired[RunSecretsSettings]
 
@@ -3304,7 +3421,7 @@ class SessionSessionSettings(TypedDict):
     """
 
     page_check: NotRequired[SessionPageCheck | None]
-    """The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`.
+    """The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text; or `{ off: true }` to switch the Page check off, built-in detector included. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. With `{ off: true }`, no Page check runs, pages are delivered unchecked, `session.page_check` is listed in `weakened`, and a crawl's Verdict is `needs_review` with a reason naming this key. Set at a Run, a connection or a Session's own `settings`.
 
     `session.page_check`.
     """

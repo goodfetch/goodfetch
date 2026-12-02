@@ -35,7 +35,7 @@ use goodfetch_protocol::catalog::Setting;
 use goodfetch_protocol::governor::{
     CRITICAL, Concurrency, CpuReading, GovernorLevel, HOST_MEMORY, KindConcurrency,
     LAST_RESORT_AFTER, MEMORY_ALLOWANCE, MemoryReading, PRESSURE, SAMPLE_INTERVAL, SystemInfo,
-    WorkKind,
+    WaitingForAdmission, WorkKind,
 };
 use goodfetch_protocol::storage::StorageLevel;
 use tokio::sync::watch;
@@ -58,11 +58,11 @@ pub use browsers::{BrowserUse, GovernedBrowser, PageHold};
 pub use ladder::{Weight, last_resort_run};
 pub use plugins::GovernedPlugin;
 pub use published::{PublishedCeilingsError, PublishedGovernorCeilings, PublishedWorkKindCeilings};
-pub use shares::{Permit, RunShare};
+pub use shares::{OwedBrowserPages, Permit, RunShare};
 pub use storage::{
     Filesystem, FilesystemInodes, FilesystemReading, FilesystemSource, Held, StorageSample,
 };
-pub use system::{System, footprint_of};
+pub use system::System;
 
 use plugins::Plugins;
 use storage::{Disks, Folders, Settled};
@@ -111,6 +111,36 @@ impl RunGovernor {
     /// sampled: what a Run's progress says of its concurrency.
     pub fn system_info(&self) -> Option<SystemInfo> {
         self.system_info.borrow().clone()
+    }
+
+    /// Waits until the governor has recorded its first sample, returning at
+    /// once if a sample is already available.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future loses nothing: callers can await it again.
+    pub async fn wait_for_first_sample(&self) {
+        if self.system_info.borrow().is_some() {
+            return;
+        }
+        let mut rx = self.system_info.clone();
+        let _ = rx.wait_for(Option::is_some).await;
+    }
+
+    /// Snapshot describing a call waiting on the Resource governor for `kind`
+    /// (ADR 0040, FQ107), combining live `(in_use, target)` with the latest
+    /// pressure sample when available.
+    #[must_use]
+    pub fn waiting_info(&self, kind: WorkKind) -> WaitingForAdmission {
+        let (in_use, target) = self.share.usage(kind);
+        let sample = self.system_info.borrow();
+        WaitingForAdmission {
+            work_kind: kind,
+            level: sample.as_ref().map(|info| info.level),
+            pressure_source: sample.as_ref().and_then(|info| info.pressure_source),
+            in_use,
+            target,
+        }
     }
 }
 
@@ -309,6 +339,10 @@ impl HostGovernor {
 
     /// The host reported `info`, what its governor read and decided.
     pub fn report(&self, info: &SystemInfo) {
+        // Publish pressure before lowering targets so watchers waking on
+        // `owes_more` observe Memory pressure instead of classifying eviction
+        // as `lowered_count` (ADR 0143).
+        self.shares.sampled(info.level, info.pressure_source);
         self.shares
             .set_targets(WorkKind::ALL.map(|kind| info.concurrency.of(kind).target));
     }
@@ -443,8 +477,10 @@ impl Sampler {
                     in_use: self.shares.in_use(),
                 },
             );
+            // Publish pressure before lowering targets so Spare watchers waking
+            // on `owes_more` observe Memory pressure first (ADR 0143).
+            self.shares.sampled(decision.level, decision.source);
             self.shares.set_targets(decision.admits);
-            self.shares.sampled(decision.level);
             if decision.level == GovernorLevel::Critical {
                 for process in self.shares.browsers().shed_at_critical() {
                     tracing::info!(process, "memory is critical: the governor sheds a browser");

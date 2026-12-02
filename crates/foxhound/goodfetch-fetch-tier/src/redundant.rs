@@ -40,8 +40,10 @@ use tokio::sync::watch;
 
 use crate::content_types::Accepts;
 use crate::driver::{
-    FetchBounds, FetchFailure, Fetched, Hop, OwnDocument, Transport, fetch_accepting, fetch_anew,
+    FetchBounds, FetchFailure, FetchOptions, Fetched, Hop, OwnDocument, Reuse, Transport,
+    fetch_with,
 };
+use crate::headers::Headers;
 use crate::hedging::{Budget, Latencies, repeatable};
 
 /// Provenance's action for a response a request shared with an identical
@@ -72,7 +74,8 @@ pub struct Requester<'a> {
 }
 
 /// What a redundant request reads of its Run (ADR 0145): its clock, the
-/// room its share of the Resource governor and its Usage give a hedge, and
+/// room its share of the Resource governor and its Usage give a hedge,
+/// its Run's analysis byte budget (`all_bodies`; #3249), and
 /// its Run trace, where a hedge or a shared response is recorded.
 #[derive(Clone, Copy)]
 pub(crate) struct OfRun<'a> {
@@ -80,6 +83,7 @@ pub(crate) struct OfRun<'a> {
     pub(crate) trace: &'a RunTrace,
     pub(crate) charging: &'a RunCharging,
     pub(crate) governor: &'a RunGovernor,
+    pub(crate) pending_bytes: &'a crate::PendingBytes,
 }
 
 /// A fetch's outcome, which an identical request in flight may share.
@@ -111,7 +115,7 @@ struct Identity {
     session: SessionId,
     method: String,
     url: String,
-    headers: Vec<(String, String)>,
+    headers: Headers,
     body: Option<Bytes>,
     /// The types its handler takes: requests that take others never share
     /// an answer.
@@ -124,11 +128,7 @@ impl Identity {
             session: session.clone(),
             method: hop.method.as_str().to_owned(),
             url: hop.url.as_str().to_owned(),
-            headers: hop
-                .headers
-                .iter()
-                .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
-                .collect(),
+            headers: hop.headers.clone(),
             body: hop.body.clone(),
             accepts: accepts.cloned(),
         }
@@ -160,7 +160,7 @@ impl Redundant {
     /// reads: the
     /// answer of an identical request in flight from its Session when one
     /// is, else its own, hedged when its route is slow, of its `own`
-    /// document as [`fetch_accepting`] says. Requests whose
+    /// document as [`fetch_with`] says. Requests whose
     /// `fetch.encoding` differs share an answer: each reads its text under
     /// its own.
     ///
@@ -249,12 +249,31 @@ impl Redundant {
             lock(&hedges.budget).sent();
         }
         let Some(hedges) = self.hedges.as_ref().filter(|_| repeatable) else {
-            return fetch_accepting(transport, hop, bounds, &clock, own).await;
+            return fetch_with(
+                transport,
+                hop,
+                bounds,
+                &clock,
+                FetchOptions {
+                    own,
+                    ..FetchOptions::default()
+                },
+            )
+            .await;
         };
         let route = format!("{}@{}", requester.label, requester.domain_key);
         let threshold = lock(&hedges.latencies).threshold(&route);
         let started = clock.now();
-        let first = fetch_accepting(transport, hop, bounds, &clock, own);
+        let first = fetch_with(
+            transport,
+            hop,
+            bounds,
+            &clock,
+            FetchOptions {
+                own,
+                ..FetchOptions::default()
+            },
+        );
         tokio::pin!(first);
         let outcome = match threshold {
             None => first.await,
@@ -368,13 +387,28 @@ async fn hedged(
             },
         }
     };
-    let governed = run.governor.share().try_admit(WorkKind::Http);
+    let hedge_bytes = run.pending_bytes.try_reserve_hedge();
+    let governed = hedge_bytes
+        .as_ref()
+        .and_then(|_| run.governor.share().try_admit(WorkKind::Http));
     let spent = governed.is_some() && lock(&hedges.budget).spend();
     if !spent || run.charging.charge(REQUESTS, 1).await.is_err() {
+        drop(governed);
+        drop(hedge_bytes);
         requester.second_copies.give_back(copy).await;
         return first.await;
     }
-    let hedge = fetch_anew(transport, hop, bounds, &clock, own);
+    let hedge = fetch_with(
+        transport,
+        hop,
+        bounds,
+        &clock,
+        FetchOptions {
+            reuse: Reuse::Never,
+            own,
+            keep: None,
+        },
+    );
     tokio::pin!(hedge);
     let (outcome, answered_by) = tokio::select! {
         biased;
@@ -388,6 +422,7 @@ async fn hedged(
         },
     };
     drop(governed);
+    drop(hedge_bytes);
     requester.second_copies.give_back(copy).await;
     provenance(
         run.trace,

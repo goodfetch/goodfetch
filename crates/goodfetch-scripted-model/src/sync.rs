@@ -20,6 +20,6 @@ impl<T> Mutex<T> {
     pub(crate) fn lock(&self) -> MutexGuard<'_, T> {
         self.0
             .lock()
-            .expect("state interrupted by an earlier panic")
+            .expect("invariant: state interrupted by an earlier panic")
     }
 }

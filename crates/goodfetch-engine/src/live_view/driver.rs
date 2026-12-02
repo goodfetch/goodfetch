@@ -48,6 +48,10 @@ use crate::tasks::{OwnerKind, TaskOwner};
 /// How long a tier has to start, and a stopped one to say it stopped.
 const START_WITHIN: Duration = Duration::from_secs(10);
 
+/// How many consecutive `FellBehind` restarts a tier gets without publishing
+/// a frame before the driver falls back to the next tier.
+const MAX_FELL_BEHIND_RESTARTS: u32 = 3;
+
 /// The screens that watch one Session, by viewer.
 type Viewers = BTreeMap<u64, LiveViewScreen>;
 
@@ -318,6 +322,7 @@ impl LiveView {
             source,
             sources,
             capturing: None,
+            fell_behind_restarts: 0,
             frames: 0,
             viewers: watching,
             showing,
@@ -404,6 +409,9 @@ struct Feed {
     sources: VecDeque<Box<dyn FrameSource>>,
     /// What the source captures, once it started.
     capturing: Option<(PageId, FrameSize)>,
+    /// Consecutive `FellBehind` restarts on the current tier with no frame
+    /// published since.
+    fell_behind_restarts: u32,
     /// How many frames it published, which numbers the next.
     frames: u64,
     viewers: watch::Receiver<Viewers>,
@@ -970,10 +978,18 @@ impl Feed {
                 self.gone.insert(page);
                 None
             }
-            // The loop starts the same page's capture again.
             WatchFailure::FellBehind => {
-                tracing::debug!(%failure, "a Live view starts its capture again");
-                None
+                if self.fell_behind_restarts < MAX_FELL_BEHIND_RESTARTS {
+                    self.fell_behind_restarts += 1;
+                    tracing::debug!(
+                        %failure,
+                        restart = self.fell_behind_restarts,
+                        "a Live view starts its capture again",
+                    );
+                    None
+                } else {
+                    self.fall_back(&failure)
+                }
             }
             WatchFailure::CaptureRefused(_)
             | WatchFailure::CaptureTimedOut
@@ -996,6 +1012,7 @@ impl Feed {
             return Some(LiveViewEnd::CaptureLost);
         };
         self.source = source;
+        self.fell_behind_restarts = 0;
         let tier = self.source.tier();
         tracing::warn!(%failure, tier = ?failed, next = ?tier, "a Live view falls back to another tier");
         self.showing.send_modify(|showing| showing.tier = tier);
@@ -1007,6 +1024,7 @@ impl Feed {
         let Some((page, _)) = &self.capturing else {
             return;
         };
+        self.fell_behind_restarts = 0;
         self.frames += 1;
         let frame = Arc::new(Frame::new(self.frames, page.clone(), frame));
         self.showing

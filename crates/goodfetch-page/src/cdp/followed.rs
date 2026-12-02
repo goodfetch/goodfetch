@@ -13,7 +13,7 @@ use goodfetch_engine::mask::Masks;
 use goodfetch_protocol::page::events::{ConsoleMessage, WebError};
 use goodfetch_protocol::page::{PageId, PageResponse};
 
-use super::driver::cdp_response::{bytes_of, headers, response_of};
+use super::driver::cdp_response::{bytes_of, from_the_network, headers, response_of};
 use super::paused::{LoadingFailed, NotTaken, is_navigation, post_data, resource_type};
 use super::runtime_values::{console_message, web_error};
 use super::{CdpPage, TargetSession};
@@ -32,8 +32,12 @@ pub(crate) enum FollowedEvent {
     /// `length` decoded bytes of the body of the request's hop
     /// `network_id` arrived.
     DataReceived { network_id: String, length: u64 },
-    /// The request's hop `network_id` finished.
-    LoadingFinished { network_id: String },
+    /// The request's hop `network_id` finished, counting `encoded_length`
+    /// bytes on the wire.
+    LoadingFinished {
+        network_id: String,
+        encoded_length: f64,
+    },
     /// A request failed.
     LoadingFailed(LoadingFailed),
     /// The page opened the WebSocket `id` to `url`.
@@ -63,6 +67,8 @@ pub(crate) enum FollowedEvent {
         loader: String,
         name: String,
     },
+    /// The page started a download (`Page.downloadWillBegin`, ADR 0143).
+    DownloadWillBegin,
 }
 
 impl FollowedEvent {
@@ -82,6 +88,7 @@ impl FollowedEvent {
         } else if let Some(finished) = event.read::<network::LoadingFinishedEvent>() {
             Some(Self::LoadingFinished {
                 network_id: finished.request_id,
+                encoded_length: finished.encoded_data_length,
             })
         } else {
             Self::of_document(event).or_else(|| Self::of_other(event))
@@ -92,6 +99,8 @@ impl FollowedEvent {
     fn of_document(event: &RawEvent) -> Option<Self> {
         if let Some(navigated) = event.read::<page::FrameNavigatedEvent>() {
             Some(Self::FrameNavigated(FrameNavigated::of(navigated)))
+        } else if event.read::<page::DownloadWillBeginEvent>().is_some() {
+            Some(Self::DownloadWillBegin)
         } else if let Some(within) = event.read::<page::NavigatedWithinDocumentEvent>() {
             Some(Self::NavigatedWithinDocument {
                 frame: within.frame_id,
@@ -216,6 +225,12 @@ impl BrowserResponse<'_> {
     pub(crate) fn of(&self, request_id: &str) -> PageResponse {
         response_of(request_id, self.0)
     }
+
+    /// Whether the response came from the network rather than a cache or
+    /// service worker.
+    pub(crate) fn came_from_the_network(&self) -> bool {
+        from_the_network(self.0)
+    }
 }
 
 /// A request's response, arrived.
@@ -322,9 +337,6 @@ pub(crate) struct FollowedEvents {
     frame: bool,
 }
 
-/// The prefix of the `Network` domain's events.
-const NETWORK: &str = "Network.";
-
 /// The events of the `Runtime` domain a frame's own console and uncaught
 /// exceptions come as.
 const FRAME_RUNTIME: [&str; 2] = ["Runtime.consoleAPICalled", "Runtime.exceptionThrown"];
@@ -338,10 +350,7 @@ impl FollowedEvents {
     /// Dropping the future loses no event.
     pub(crate) async fn next(&mut self) -> Option<FollowedEvent> {
         while let Some(event) = self.events.next().await {
-            if self.frame
-                && !event.method.starts_with(NETWORK)
-                && !FRAME_RUNTIME.contains(&event.method.as_str())
-            {
+            if self.frame && !event.in_domain("Network") && !event.is_any(&FRAME_RUNTIME) {
                 continue;
             }
             if let Some(followed) = FollowedEvent::of(&event) {
@@ -423,6 +432,30 @@ impl CdpPage {
             .map_err(NotTaken)
     }
 
+    /// Disables `Runtime` on the page at release so a reused page reads as
+    /// one where `Runtime` was never enabled (ADR 0143; #2182).
+    ///
+    /// # Errors
+    ///
+    /// When the page cannot take `Runtime.disable`.
+    pub(crate) async fn stop_console(&self) -> Result<(), NotTaken> {
+        self.taken(&runtime::DisableParams {}).await.map(drop)
+    }
+
+    /// Disables `Runtime` on the out-of-process frame on `session` at release
+    /// (ADR 0143; #2182).
+    ///
+    /// # Errors
+    ///
+    /// When the frame cannot take `Runtime.disable`.
+    pub(crate) async fn stop_frame_console(&self, session: &TargetSession) -> Result<(), NotTaken> {
+        self.page
+            .command_on(session, &runtime::DisableParams {})
+            .await
+            .map(drop)
+            .map_err(NotTaken)
+    }
+
     /// Has the page's out-of-process frame on `session` report its
     /// network, from now.
     ///
@@ -442,21 +475,33 @@ impl CdpPage {
 
     /// The body of the finished request's hop `network_id`, after any
     /// content coding, as the browser holds it, read on the out-of-process
-    /// frame's `session` its events came on, else the page's; none when the
-    /// browser no longer holds it.
+    /// frame's `session` its events came on, else the page's; `Ok(None)`
+    /// when the browser no longer holds it, and `Err(PastAMessage)` when
+    /// the browser's answer was past what one CDP message carries.
+    ///
+    /// # Errors
+    ///
+    /// [`PastAMessage`](super::driver::cdp_response::PastAMessage) when the
+    /// browser's answer was past what one message carries.
     pub(crate) async fn response_body(
         &self,
         network_id: &str,
         session: Option<&TargetSession>,
-    ) -> Option<Vec<u8>> {
+    ) -> Result<Option<Vec<u8>>, super::driver::cdp_response::PastAMessage> {
         let params = network::GetResponseBodyParams {
             request_id: network_id.to_owned(),
         };
         let read = match session {
             Some(session) => self.page.command_on(session, &params).await,
             None => self.page.command(&params).await,
-        }
-        .ok()?;
-        bytes_of(read.body, read.base64_encoded).ok()
+        };
+        let read = match read {
+            Ok(read) => read,
+            Err(goodfetch_cdp::Failure::TooLarge { .. }) => {
+                return Err(super::driver::cdp_response::PastAMessage);
+            }
+            Err(_) => return Ok(None),
+        };
+        Ok(bytes_of(read.body, read.base64_encoded).ok())
     }
 }

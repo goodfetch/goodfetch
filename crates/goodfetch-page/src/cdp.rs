@@ -14,12 +14,11 @@
 //! marked Chromium only (ADR 0146's note of 2026-11-11). A primitive is
 //! anything of the module the rest of the crate calls that sends the
 //! browser a command or reads its events: [`CdpPage`]'s, and the driver's
-//! own. What sends nothing takes no row: [`CdpPage::of`],
-//! [`CdpPage::session`] and [`CdpPage::frame`] name a page, its target's
-//! session or one of its frames, and [`CdpPage::counting`],
-//! [`CdpPage::work`], [`CdpPage::main_frame`] and [`CdpPage::raised`] read
-//! what the driver holds. The Playwright column names what its driver's
-//! protocol offers a client. The list, one row a primitive:
+//! own. What sends nothing takes no row: [`CdpPage::of`] and
+//! [`CdpPage::frame`] name a page or one of its frames, and
+//! [`CdpPage::counting`], [`CdpPage::work`], [`CdpPage::main_frame`] and
+//! [`CdpPage::raised`] read what the driver holds. The Playwright column names
+//! what its driver's protocol offers a client. The list, one row a primitive:
 //!
 //! | Primitive | CDP | `WebDriver BiDi` | Playwright's driver |
 //! |---|---|---|---|
@@ -63,13 +62,12 @@
 //! | [`CdpPage::take_styles_opening`] and [`CdpPage::take_styles`]: the page's target, or an out-of-process frame's, takes style sheets | `DOM.enable` and `CSS.enable` | none: nothing is enabled first | none: nothing is enabled first |
 //! | [`CdpPage::create_style_sheet`] and [`CdpPage::set_style_sheet`]: a style sheet no element of a document owns, which `document.styleSheets` never lists, and its text | `CSS.createStyleSheet` and `CSS.setStyleSheetText` | none: Chromium only | none: Chromium only |
 //! | [`CdpPage::guard_world`] and [`CdpPage::call_in_world`]: the guard's isolated world in a frame's document, made or found by its name, and a function called there with an argument, its promise awaited and its value answered by value | `Page.createIsolatedWorld` and `Runtime.callFunctionOn` with an `executionContextId` | `script.callFunction` in a `sandbox` realm | `Frame.evaluateExpression` in the `utility` world; a world named by the engine is Chromium only |
-//! | [`CdpPage::page_function_world`] and [`CdpPage::evaluate`]: a page function evaluated in the main frame's main world, or in the page functions' isolated world, its promise awaited and its value answered by value | `Page.createIsolatedWorld` and `Runtime.evaluate` | `script.evaluate` in the window realm or a `sandbox` | `Frame.evaluateExpression` in the `main` or `utility` world |
+//! | [`CdpPage::page_function_world`], [`CdpPage::install_page_function_walker`], [`CdpPage::call_page_function`] and [`CdpPage::evaluate`]: a page function evaluated in the main frame's main world, or in the page functions' isolated world kept per frame and document with its result walker installed once per context and called by handle, its promise awaited and its value answered by value | `Page.createIsolatedWorld`, `Runtime.callFunctionOn` (handle install and calls) and `Runtime.evaluate` (main world) | `script.evaluate` in the window realm or a `sandbox` | `Frame.evaluateExpression` in the `main` or `utility` world |
 //! | [`CdpPage::serialized_document`]: the page's document as the DOM holds it, serialized once with every shadow root, and its URL and base URL | `DOM.getDocument` and `DOM.getOuterHTML` with `includeShadowDOM` | `script.callFunction` reading `getHTML` with the `shadowRoots` that a node's serialization with `includeShadowTree: "all"` reaches, closed ones included | `Frame.content` with `includeShadow`, which reads `element.shadowRoot` and so misses closed roots: closed shadow roots are Chromium only |
 //! | [`CdpPage::document_url`]: the URL of the main frame's document, or the one it could not reach | `Page.getFrameTree` | `browsingContext.getTree` | a frame's `url`; the URL behind the browser's error page is Chromium only |
 //! | [`CdpPage::insert_text`]: text inserted where the focused element's selection is, as an input method commits it | `Input.insertText` | `input.performActions` with a `key` source for each character | `keyboardInsertText` |
 //! | [`CdpPage::history_entry`]: the URL of the entry some steps away in the page's history, and the command that goes there | `Page.getNavigationHistory` | none: Chromium only, as `browsingContext.traverseHistory` takes the step itself | none: Chromium only, as `goBack` and `goForward` take the step themselves |
 //! | [`CdpPage::navigation_events`] and [`CdpPage::navigate`]: a navigation to a URL, a reload or a step in the history, followed until it ends or reaches the state it waits for, a renderer that crashed under it told apart | `Page.navigate`, `Page.reload` or `Page.navigateToHistoryEntry`, then `Page.frameStartedNavigating`, `frameRequestedNavigation`, `frameNavigated`, `navigatedWithinDocument`, `frameStoppedLoading`, `lifecycleEvent` and `downloadWillBegin`, `Network.requestWillBeSent`, `responseReceived`, `dataReceived`, `loadingFinished` and `loadingFailed`, `Inspector.targetCrashed`, and `Page.getFrameTree` to tell a crashed renderer | `browsingContext.navigate`, `reload` or `traverseHistory` with `wait`, and the `network` and `browsingContext` events | `goto`, `reload`, `goBack` and `goForward` with `waitUntil` |
-//! | [`CdpPage::document_encoding`]: the encoding a world's document was decoded with | `Runtime.evaluate` in the world | `script.evaluate` in a `sandbox` realm | `Frame.evaluateExpression` in the `utility` world |
 //! | [`CdpPage::child_events`], [`CdpPage::attach_children_opening`] and [`CdpPage::attach_children`]: the page's out-of-process frames and dedicated workers, and each frame's own, attached before they run and told when they go | `Target.setAutoAttach` with `waitForDebuggerOnStart` and a filter, `Target.attachedToTarget` and `detachedFromTarget` | `browsingContext.contextCreated` and `contextDestroyed`, `script.realmCreated` and `realmDestroyed`; a child held before it runs is Chromium only | a frame's `attached` and `detached`, and `worker`; a child held before it runs is Chromium only |
 //! | [`CdpPage::let_run`]: a child held before it runs let run | `Runtime.runIfWaitingForDebugger` | none: Chromium only | none: Chromium only |
 //! | [`CdpPage::memory_held`]: what the page holds in memory, its JavaScript heap, its embedder's and its buffers | `Runtime.getHeapUsage` | none: Chromium only | none: Chromium only |
@@ -98,6 +96,7 @@ pub(crate) mod driver;
 mod failures;
 mod followed;
 mod functions;
+mod guard_frames;
 mod hiding;
 mod hop;
 pub(crate) mod import;
@@ -123,6 +122,18 @@ pub(crate) use goodfetch_cdp::SessionId as TargetSession;
 /// The browser's ID of a frame.
 pub(crate) type FrameId = String;
 
+/// The driver of a browser's connection, which its supervisor runs.
+pub(crate) type Driving = std::pin::Pin<Box<dyn Future<Output = goodfetch_cdp::Ended> + Send>>;
+
+/// What kind of child of a page a target is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChildKind {
+    /// A frame the browser runs out of process.
+    Frame,
+    /// A dedicated worker of the page or of one of its frames.
+    Worker,
+}
+
 /// The browser's ID of a world in a document.
 pub(crate) type ExecutionContextId = i64;
 
@@ -142,9 +153,10 @@ pub(crate) struct KeyPress(Vec<goodfetch_cdp::generated::input::DispatchKeyEvent
 pub(crate) const CREATE_TARGET: &str = goodfetch_cdp::generated::target::CreateTargetParams::METHOD;
 
 pub(crate) use self::carried::ConsentAcceptedItems;
-pub(crate) use self::children::{AttachedChild, ChildEvent, ChildEvents, ChildKind};
+pub(crate) use self::children::{AttachedChild, ChildEvent, ChildEvents};
 pub(crate) use self::consent::{ConsentEvent, ConsentEvents};
 pub(crate) use self::dialogs::{DialogEvent, DialogEvents, OpenedDialog};
+pub(crate) use self::driver::identity::{Emulated, Geolocation, ScreenSize, UserAgentOverride};
 use self::driver::{PageDriver, mouse_event, pointer_click};
 pub(crate) use self::followed::{
     FollowedEvent, FollowedEvents, FrameNavigated, RequestSent, SocketFrame,
@@ -153,11 +165,10 @@ pub(crate) use self::hiding::{HidingEvent, HidingEvents};
 pub(crate) use self::hop::{HopEvent, HopEvents};
 pub(crate) use self::init_scripts::InitScriptId;
 pub(crate) use self::input::Press;
-pub(crate) use self::masking::{Emulated, Geolocation, ScreenSize, UserAgentOverride};
 pub(crate) use self::navigation::Going;
 pub(crate) use self::paused::{
     AuthAnswer, AuthChallenge, InterceptionEvent, InterceptionEvents, LoadingFailed, NetworkId,
-    NotTaken, PausedRequest,
+    NotTaken, PausedRequest, RedirectHop,
 };
 pub(crate) use self::reads::SerializedDocument;
 pub(crate) use self::requests::{ContinueRequest, Fulfill, Header, PausedId, RequestHeaders};

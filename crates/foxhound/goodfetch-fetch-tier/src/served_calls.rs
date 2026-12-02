@@ -10,27 +10,32 @@
 //! | Row | Document tiers | `light_browser` | `browser` |
 //! |---|---|---|---|
 //! | [`Row::Read`] | served | served | served |
-//! | [`Row::Question`] | from markup | from markup | served |
-//! | [`Row::StateWait`] | when already true | when already true | served |
-//! | [`Row::NetworkWait`] | `discovered_api` from replayed calls | escalates | served |
-//! | [`Row::Script`] | escalates | escalates | served |
+//! | [`Row::Question`] | from markup | served | served |
+//! | [`Row::StateWait`] | when already true | served | served |
+//! | [`Row::NetworkWait`] | `discovered_api` from replayed calls | served | served |
+//! | [`Row::Script`] | escalates | served | served |
 //! | [`Row::Layout`] | escalates | escalates | served |
 //! | [`Row::Gesture`] | escalates | escalates | served |
-//! | [`Row::Navigation`] | over the same tier | escalates | served |
+//! | [`Row::Navigation`] | over the same tier | served | served |
 //! | [`Row::Request`] | served | served | served |
 //! | [`Row::Lifecycle`] | served | served | served |
 //!
-//! The `light_browser` tier's page is the document Lightpanda's run of the
-//! page's scripts left (the `light_browser` module): its markup answers
-//! what a document tier's does, a wait for scripted content included,
-//! while a script of the handler's, a network wait and a navigation, which
-//! would need a live page, escalate (#771's first build).
+//! The `light_browser` tier drives a live Lightpanda CDP server
+//! (`lightpanda serve`, one per Session, issue 1653) through
+//! `goodfetch-cdp` and `goodfetch-page`'s driver and interception: reads,
+//! questions from the DOM's computed state, state waits, network waits,
+//! scripts, navigations, requests and lifecycle calls are served live,
+//! while layout/pixel reads and gestures escalate to the browser (or fail
+//! with `browser_required` under a forced tier).
 //!
 //! On a page with no document (ADR 0119), a call of a row that
 //! [reads the document](Row::reads_document) fails with
 //! `response_not_document` instead, and never escalates.
 
 use goodfetch_protocol::catalog::Operation;
+use goodfetch_protocol::foxhound::crawl::{
+    CRAWL_REQUEST_KEPT_RESPONSE, CRAWL_REQUEST_KEPT_RESPONSES,
+};
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::frontier::CRAWL_REQUEST_ENQUEUE_LINKS_BY_CLICKING_ELEMENTS;
 use goodfetch_protocol::page::borrow::RUN_BORROW;
@@ -76,7 +81,7 @@ use goodfetch_protocol::page::{
 };
 
 /// The row of each call the catalog's page entries hold.
-const ROWS: [(&Operation, Row); 74] = [
+const ROWS: [(&Operation, Row); 76] = [
     (&PAGE_FORMATS, Row::Read),
     (&PAGE_READ, Row::Read),
     (&LOCATOR_WAIT_FOR, Row::StateWait),
@@ -86,6 +91,8 @@ const ROWS: [(&Operation, Row); 74] = [
     (&PAGE_WAIT_FOR_REQUEST, Row::NetworkWait),
     (&PAGE_WAIT_FOR_RESPONSE, Row::NetworkWait),
     (&PAGE_WAIT_FOR_REQUEST_FINISHED, Row::NetworkWait),
+    (&CRAWL_REQUEST_KEPT_RESPONSE, Row::NetworkWait),
+    (&CRAWL_REQUEST_KEPT_RESPONSES, Row::NetworkWait),
     (&PAGE_ON, Row::NetworkWait),
     (&SESSION_ON, Row::NetworkWait),
     (&PAGE_ROUTE, Row::NetworkWait),
@@ -250,11 +257,7 @@ impl Row {
             tier,
             FetchTier::Http | FetchTier::BrowserFetch | FetchTier::DiscoveredApi
         );
-        let rendered = *tier == FetchTier::LightBrowser;
         match self {
-            Self::Question if rendered => Service::FromMarkup,
-            Self::StateWait if rendered => Service::WhenAlreadyTrue,
-            Self::NetworkWait | Self::Script | Self::Navigation if rendered => Service::Escalates,
             Self::Question if document => Service::FromMarkup,
             Self::StateWait if document => Service::WhenAlreadyTrue,
             Self::NetworkWait if *tier == FetchTier::DiscoveredApi => Service::FromReplayedCalls,

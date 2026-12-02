@@ -2,10 +2,6 @@
 //! validation, Spider allocator promotion (`RowClass::Main`), license isolation
 //! (zero AGPL/GPL linked into Foxhound/Collie), and live Proving ground
 //! validation.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "integration tests read manifests, inspect cargo metadata, and run competitor validation"
-)]
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

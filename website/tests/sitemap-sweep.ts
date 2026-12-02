@@ -6,7 +6,7 @@ import { expect } from "@goodfetch/test-support/playwright";
 import { resolveDocsPageConcurrency } from "@goodfetch/test-support/runner-grants";
 import type { BrowserContext, Page } from "@playwright/test";
 
-export const PAGE_CONCURRENCY = resolveDocsPageConcurrency(process.env);
+export const PAGE_CONCURRENCY: number = resolveDocsPageConcurrency(process.env);
 
 /** Minimal URL resolver for a served docs site or fixture site. */
 export interface SiteUrls {

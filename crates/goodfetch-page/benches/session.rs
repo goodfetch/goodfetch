@@ -45,13 +45,16 @@
 //! robots.txt reading leaves alone: that reading fetches through a page of
 //! its own, which this browser does not play.
 //!
-//! Each navigation reaches its document with a 200 response, in its `Network`
-//! events (its interception's response pause keeps its `304`), so the Session
-//! judges it as it judges a real one (C4): its Block markers, its Page check
-//! when the Run declares one, and the Consent prompt runner, which the last
-//! page shows a prompt to. The browser plays the runner's bundle in the guard's world:
-//! started in that page's document, it reports the prompt found, hidden and
-//! its first pass settled, as the bundle reports through its binding.
+//! Each navigation reaches its document with a 200 response (403 on the
+//! challenge page), in its `Network` events (its interception's response pause
+//! keeps its `304`), so the Session judges it as it judges a real one (C4): its
+//! Block markers (finding `BlockCause::Challenge` on the challenge page), its
+//! document encoding (`Shift_JIS` on the `Shift_JIS` page, `UTF-8` elsewhere),
+//! its Page check when the Run declares one, and the Consent prompt runner,
+//! which the Consent page shows a prompt to. The browser plays the runner's
+//! bundle in the guard's world: started in that page's document, it reports the
+//! prompt found, hidden and its first pass settled, as the bundle reports
+//! through its binding.
 //!
 //! The engine runs as a Daemon on the in-memory network, as a person's
 //! Live view needs one (ADR 0031): the program speaks to it in lines, and
@@ -97,6 +100,7 @@ use goodfetch_page::page_value::{
     PooledSession, ReleaseOptions, SparePageMode,
 };
 use goodfetch_page::{Launcher, Party};
+use goodfetch_protocol::block::BlockCause;
 use goodfetch_protocol::browser_cache::{ArtifactId, ArtifactKind};
 use goodfetch_protocol::catalog::{
     Operation, OperationClass, OperationKind, PROTOCOL_VERSION, Product, Reach, Stability,
@@ -105,7 +109,7 @@ use goodfetch_protocol::catalog::{
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::daemon::DaemonEndpoint;
 use goodfetch_protocol::live_view::CHANNEL_PATH;
-use goodfetch_protocol::page::{PageId, PageResponse, SessionId};
+use goodfetch_protocol::page::{BLOCKED, PageId, PageResponse, SessionId};
 use goodfetch_protocol::run::RunId;
 use goodfetch_test_support::CertifiedFakeCdp;
 use serde_json::{Map, Value, json};
@@ -196,16 +200,30 @@ const IDLE: Duration = Duration::from_millis(200);
 const FRAME_DATA: &str = "/9j/2Q==";
 
 /// The pages the scenario navigates to, a navigation in the middle of a
-/// Session's life, the last one showing a Consent prompt. Literal addresses
-/// with no network: the browser answers.
-const PAGES: [&str; 3] = [
+/// Session's life, including a `Shift_JIS` page (#699, #3241), a page showing
+/// a Consent prompt, and a challenge page that finds a Block cause (#849,
+/// #3241). Literal addresses with no network: the browser answers.
+const PAGES: [&str; 5] = [
     "http://192.0.2.1/first",
     "http://192.0.2.1/second",
+    SHIFT_JIS_PAGE,
     CONSENT_PAGE,
+    CHALLENGE_PAGE,
 ];
+
+/// A page served and decoded in `Shift_JIS` (#699, #3241).
+const SHIFT_JIS_PAGE: &str = "http://192.0.2.1/shift-jis";
 
 /// The page whose document shows a Consent prompt the runner hides.
 const CONSENT_PAGE: &str = "http://192.0.2.1/consent";
+
+/// A challenge page whose document holds [`CHALLENGE_MARKER`] so
+/// [`ReadsMarkers`] finds `BlockCause::Challenge` (#849, #3241).
+const CHALLENGE_PAGE: &str = "http://192.0.2.1/challenge";
+
+/// Lowercase Block marker returned on [`CHALLENGE_PAGE`] and classified by
+/// [`ReadsMarkers`].
+const CHALLENGE_MARKER: &str = "captcha-delivery";
 
 /// The binding the Consent prompt runner reports through (`consent/messages.rs`).
 const CONSENT_BINDING: &str = "__goodfetch_consent__";
@@ -426,8 +444,10 @@ pub(crate) struct Counted {
     pub(crate) frames: u64,
     /// Its Counted work.
     pub(crate) work: CountedWork,
-    /// The `response.encoding` each `page.goto` returned (Borrowed browser).
+    /// The `response.encoding` each non-blocked `page.goto` returned (Borrowed browser).
     pub(crate) encodings: Vec<Option<String>>,
+    /// The navigations that raised `blocked` with `BlockCause::Challenge` (#849, #3241).
+    pub(crate) blocks_found: u64,
     /// What [`READ_ROWS`], [`SERIALIZATION_ROWS`], [`FIELD_READ_ROWS`] and
     /// [`ACTION_ROWS`] counted while the program read.
     during_reads: BTreeMap<&'static str, u64>,
@@ -559,6 +579,10 @@ fn client_hints() -> Value {
 /// The document the browser serializes each page as: the program reads its
 /// links.
 const SERIALIZED: &str = r#"<!doctype html><html><head><title>Page</title></head><body><main><a href="/next">Next</a></main></body></html>"#;
+
+/// The document the browser serializes [`SHIFT_JIS_PAGE`] as (Chromium's
+/// `DOM.getOuterHTML` returns decoded UTF-8 markup).
+const SHIFT_JIS_SERIALIZED: &str = r#"<!doctype html><html><head><meta charset="Shift_JIS"><title>日本語</title></head><body><main><a href="/next">次へ</a></main></body></html>"#;
 
 /// The states a locator wait waits for, as its check's argument names them.
 const WAITED: [&str; 4] = ["attached", "detached", "visible", "hidden"];
@@ -808,9 +832,14 @@ impl Requests {
                         ]),
                     )
                 } else if request.kind == "Document" {
+                    let content_type = if request.url == SHIFT_JIS_PAGE {
+                        "text/html; charset=Shift_JIS"
+                    } else {
+                        "text/html"
+                    };
                     (
                         304,
-                        json!([{ "name": "Content-Type", "value": "text/html" }]),
+                        json!([{ "name": "Content-Type", "value": content_type }]),
                     )
                 } else if request.url == CACHED_SUBRESOURCE {
                     (
@@ -993,18 +1022,25 @@ impl Requests {
     }
 }
 
-/// A Block classification whose rules read a 200's document for a marker, as
-/// one of Collie's does (its `block_detection` rules): every navigation's
-/// document is then read for its Block markers. It finds no Block cause.
+/// A Block classification whose rules read every navigation's document for
+/// [`CHALLENGE_MARKER`], as one of Collie's does (its `block_detection`
+/// rules): every navigation's document is read for its Block markers, and
+/// [`CHALLENGE_PAGE`] finds `BlockCause::Challenge` (#849, #3241).
 struct ReadsMarkers;
 
 impl BlockClassifier for ReadsMarkers {
-    fn classify(&self, _response: &PageResponse, _party: Party, _markup: &str) -> Option<Block> {
-        None
+    fn classify(&self, _response: &PageResponse, party: Party, markup: &str) -> Option<Block> {
+        if party == Party::Proxy {
+            return None;
+        }
+        markup.contains(CHALLENGE_MARKER).then_some(Block {
+            cause: BlockCause::Challenge,
+            rule: "scripted-challenge",
+        })
     }
 
     fn markers(&self, _status: u16) -> &'static [&'static str] {
-        &["captcha-delivery"]
+        &[CHALLENGE_MARKER]
     }
 }
 
@@ -1116,7 +1152,14 @@ fn benchmark_answered(
             } }),
             Vec::new(),
         ),
-        "DOM.getOuterHTML" => (json!({ "outerHTML": SERIALIZED }), Vec::new()),
+        "DOM.getOuterHTML" => {
+            let outer_html = if page.loader == SHIFT_JIS_PAGE {
+                SHIFT_JIS_SERIALIZED
+            } else {
+                SERIALIZED
+            };
+            (json!({ "outerHTML": outer_html }), Vec::new())
+        }
         "Network.getCookies" => (json!({ "cookies": [] }), Vec::new()),
         "Fetch.getResponseBody" => (
             json!({ "body": "/* cached */", "base64Encoded": false }),
@@ -1260,6 +1303,15 @@ fn called(params: &Value, document: &str) -> (Value, Vec<Value>) {
     }
     let consent = document == CONSENT_PAGE;
     if function.contains("function pageCheck(") {
+        let markers: Vec<&str> = if document == CHALLENGE_PAGE
+            && argument["markers"]
+                .as_array()
+                .is_some_and(|asked| asked.iter().any(|m| m.as_str() == Some(CHALLENGE_MARKER)))
+        {
+            vec![CHALLENGE_MARKER]
+        } else {
+            Vec::new()
+        };
         let matches = argument["matches"].as_array().map_or(0, Vec::len);
         let found = vec![true; matches];
         let stands = if argument["check_consent"] == json!(true) && consent {
@@ -1267,10 +1319,15 @@ fn called(params: &Value, document: &str) -> (Value, Vec<Value>) {
         } else {
             "none"
         };
-        let encoding = (argument["read_encoding"] == json!(true)).then_some("UTF-8");
+        let encoding =
+            (argument["read_encoding"] == json!(true)).then_some(if document == SHIFT_JIS_PAGE {
+                "Shift_JIS"
+            } else {
+                "UTF-8"
+            });
         return (
             value(json!({
-                "markers": [],
+                "markers": markers,
                 "found": found,
                 "password": false,
                 "robots": [],
@@ -1393,8 +1450,18 @@ fn socket_and_console_events(request: &str) -> [Value; 6] {
 }
 
 /// Document network events (`requestWillBeSent`, `responseReceived`,
-/// `dataReceived`, `loadingFinished`) for a 200 HTML navigation to `url`.
+/// `dataReceived`, `loadingFinished`) for a document navigation to `url`.
 fn document_network_events(url: &str, request: &str, frame_id: &str) -> [Value; 4] {
+    let (status, status_text) = if url == CHALLENGE_PAGE {
+        (403, "Forbidden")
+    } else {
+        (200, "OK")
+    };
+    let (content_type, charset) = if url == SHIFT_JIS_PAGE {
+        ("text/html; charset=Shift_JIS", "Shift_JIS")
+    } else {
+        ("text/html", "utf-8")
+    };
     [
         json!({
             "method": "Network.requestWillBeSent",
@@ -1428,11 +1495,11 @@ fn document_network_events(url: &str, request: &str, frame_id: &str) -> [Value; 
                 "type": "Document",
                 "response": {
                     "url": url,
-                    "status": 200,
-                    "statusText": "OK",
-                    "headers": { "Content-Type": "text/html" },
+                    "status": status,
+                    "statusText": status_text,
+                    "headers": { "Content-Type": content_type },
                     "mimeType": "text/html",
-                    "charset": "utf-8",
+                    "charset": charset,
                     "connectionReused": false,
                     "connectionId": 1.0,
                     "encodedDataLength": 100.0,
@@ -2225,15 +2292,43 @@ async fn daemon(
     );
 }
 
+/// Verifies that `reply` is a `blocked` JSON-RPC error carrying
+/// `BlockCause::Challenge` for [`CHALLENGE_PAGE`].
+fn assert_challenge_blocked(method: &str, reply: &Value) {
+    let data = &reply["error"]["data"];
+    assert_eq!(
+        data["code"].as_str(),
+        Some(BLOCKED.name),
+        "`{method}` on {CHALLENGE_PAGE} expected `blocked`, got: {reply}"
+    );
+    assert_eq!(
+        data["cause"].as_str(),
+        Some(BlockCause::Challenge.as_str()),
+        "`{method}` on {CHALLENGE_PAGE} expected `challenge` cause, got: {reply}"
+    );
+    assert_eq!(
+        data["status"].as_u64(),
+        Some(403),
+        "`{method}` on {CHALLENGE_PAGE} expected status 403, got: {reply}"
+    );
+    assert_eq!(
+        data["url"].as_str(),
+        Some(CHALLENGE_PAGE),
+        "`{method}` on {CHALLENGE_PAGE} expected url {CHALLENGE_PAGE}, got: {reply}"
+    );
+}
+
 /// What a program does on a Session: on a Borrowed browser, opens a page and
 /// navigates it to each of [`PAGES`], so a navigation sits in the middle; in
-/// the browser pool, opens a page at each and closes it after. On each
-/// document, it does [`on_page`]'s work. Answers once the browser heard all
-/// of it, with the actions the engine answered, by kind, and the Sessions it
-/// opened. On a Borrowed browser, `armed` is armed on the page once it
+/// the browser pool, opens a page at each and releases it after. On each
+/// non-challenge document, it does [`on_page`]'s work; on [`CHALLENGE_PAGE`],
+/// it verifies `blocked` with `BlockCause::Challenge` (when Block
+/// classification is on) and skips [`on_page`]. Answers once the browser heard
+/// all of it, with the actions the engine answered, by kind, and the Sessions
+/// it opened. On a Borrowed browser, `armed` is armed on the page once it
 /// opens, and it hands its Session to `watch`, when given, once its page
-/// opened, and goes on once the viewer got its first frame and that
-/// frame's work ended.
+/// opened, and goes on once the viewer got its first frame and that frame's
+/// work ended.
 #[expect(
     clippy::too_many_lines,
     reason = "B2 benchmark driver exercises both Borrowed and Pool (pages + hops) modes in sequence"
@@ -2244,16 +2339,11 @@ async fn program(
     (heard, work): (&Heard, &CountedWork),
     (during_reads, by_fields): (&mut BTreeMap<&'static str, u64>, &mut ByFields),
     watch: Option<oneshot::Sender<Watch>>,
-) -> (
-    BTreeMap<&'static str, u64>,
-    u64,
-    u64,
-    u64,
-    Vec<Option<String>>,
-) {
+) -> Programmed {
     client.start_run(settings).await;
     let mut attempts = BTreeMap::new();
     let mut encodings = Vec::new();
+    let mut blocks_found = 0_u64;
     if matches!(
         browsers,
         Browsers::Pool | Browsers::PoolReuseOff | Browsers::PoolSpareBlank | Browsers::PoolHops
@@ -2267,12 +2357,41 @@ async fn program(
         // Every page opens in the one Session `pooled` names.
         let mut released = 0_u64;
         for url in PAGES {
-            let opened = client
-                .call(
+            let id = client
+                .start(
                     OPEN_POOL_PAGE.name,
                     &json!({ "run_id": RUN, "url": url, "page_reuse": reuse }),
                 )
                 .await;
+            let reply = client.answer(id).await;
+            if url == CHALLENGE_PAGE {
+                quiet(&heard.units, work).await;
+                if let Some(opened) = reply.get("result") {
+                    // With `browser.block_classification` off, the challenge
+                    // page loads without raising `blocked`; release it without
+                    // running `on_page` so `block_classification_off` keeps
+                    // the same document workload as `pool`.
+                    client
+                        .call(
+                            RELEASE_POOL_PAGE.name,
+                            &json!({
+                                "page_id": opened["page_id"],
+                                "reuse": reuse,
+                                "spare_page": spare_page,
+                            }),
+                        )
+                        .await;
+                    released += 1;
+                    quiet(&heard.units, work).await;
+                } else {
+                    assert_challenge_blocked(OPEN_POOL_PAGE.name, &reply);
+                    blocks_found += 1;
+                }
+                continue;
+            }
+            let opened = reply
+                .get("result")
+                .unwrap_or_else(|| panic!("`{}` failed: {reply}", OPEN_POOL_PAGE.name));
             quiet(&heard.units, work).await;
             on_page(
                 client,
@@ -2324,7 +2443,15 @@ async fn program(
                 during_reads.insert(row.name(), work.read(row) - start);
             }
         }
-        return (attempts, 1, released, hops, encodings);
+        return Programmed {
+            attempts,
+            sessions_opened: 1,
+            pages_released: released,
+            hops,
+            frames: 0,
+            encodings,
+            blocks_found,
+        };
     }
     let session = client
         .call(
@@ -2367,12 +2494,24 @@ async fn program(
         quiet(&heard.units, work).await;
     }
     for url in PAGES {
-        let navigated = client
-            .call(
+        let id = client
+            .start(
                 "page.goto",
                 &json!({ "page_id": opened["page_id"], "url": url }),
             )
             .await;
+        let reply = client.answer(id).await;
+        if url == CHALLENGE_PAGE {
+            quiet(&heard.units, work).await;
+            if reply.get("result").is_none() {
+                assert_challenge_blocked("page.goto", &reply);
+                blocks_found += 1;
+            }
+            continue;
+        }
+        let navigated = reply
+            .get("result")
+            .unwrap_or_else(|| panic!("`page.goto` failed: {reply}"));
         encodings.push(
             navigated["response"]["encoding"]
                 .as_str()
@@ -2387,7 +2526,15 @@ async fn program(
         )
         .await;
     }
-    (attempts, 1, 0, 0, encodings)
+    Programmed {
+        attempts,
+        sessions_opened: 1,
+        pages_released: 0,
+        hops: 0,
+        frames: 0,
+        encodings,
+        blocks_found,
+    }
 }
 
 /// What [`FIELD_READ_ROWS`] counted and the commands the browser read over
@@ -3014,74 +3161,62 @@ pub(crate) fn counted(
         .enable_all()
         .build()
         .expect("invariant: the runtime starts");
-    let ((attempts, sessions_opened, pages_released, hops, encodings), frames) =
-        runtime.block_on(async {
-            let (listener, cdp_url) = devtools_listener().await;
-            // The pool reads its loopback CDP endpoint's memory from this process's.
-            let launcher = Launcher::cdp_endpoint(&cdp_url, Some(std::process::id()));
-            let engine = engine_with_pins(metrics, launcher, pins);
-            let (daemon_listener, dialer) = in_memory_daemon(SOCKET);
-            let (live_view_listener, live_view_dialer) = in_memory_daemon("b2-daemon-address");
-            let served: std::pin::Pin<Box<dyn Future<Output = ()>>> = match browsers {
-                Browsers::Borrowed => Box::pin(browser_end(listener, heard.clone(), plant)),
-                Browsers::Pool
-                | Browsers::PoolReuseOff
-                | Browsers::PoolSpareBlank
-                | Browsers::PoolHops => Box::pin(pool_ends(listener, heard.clone(), plant, None)),
-            };
-            let (watch, watched) = oneshot::channel();
-            let watch = (viewer == Viewer::On).then_some(watch);
-            let (leave, left) = oneshot::channel();
-            let client = async {
-                let mut client = Client::connected(&dialer).await;
-                let driven = async {
-                    let programmed = program(
-                        &mut client,
-                        (browsers, armed, &cdp_url, settings),
-                        (&heard, &work),
-                        (&mut during_reads, &mut by_fields),
-                        watch,
-                    )
-                    .await;
-                    quiet(&heard.units, &work).await;
-                    let _ = leave.send(());
-                    programmed
-                };
-                let watching = view(&live_view_dialer, watched, left);
-                let (programmed, frames) = tokio::join!(driven, watching);
-                // The screencast stops once its viewer left.
-                quiet(&heard.units, &work).await;
-                client.close().await;
-                (programmed, frames)
-            };
-            let dependencies = dependencies(home);
-            let ran = async {
-                tokio::join!(
-                    daemon(&engine, (daemon_listener, live_view_listener), dependencies),
-                    client
+    let programmed = runtime.block_on(async {
+        let (listener, cdp_url) = devtools_listener().await;
+        // The pool reads its loopback CDP endpoint's memory from this process's.
+        let launcher = Launcher::cdp_endpoint(&cdp_url, Some(std::process::id()));
+        let engine = engine_with_pins(metrics, launcher, pins);
+        let (daemon_listener, dialer) = in_memory_daemon(SOCKET);
+        let (live_view_listener, live_view_dialer) = in_memory_daemon("b2-daemon-address");
+        let served: std::pin::Pin<Box<dyn Future<Output = ()>>> = match browsers {
+            Browsers::Borrowed => Box::pin(browser_end(listener, heard.clone(), plant)),
+            Browsers::Pool
+            | Browsers::PoolReuseOff
+            | Browsers::PoolSpareBlank
+            | Browsers::PoolHops => Box::pin(pool_ends(listener, heard.clone(), plant, None)),
+        };
+        let (watch, watched) = oneshot::channel();
+        let watch = (viewer == Viewer::On).then_some(watch);
+        let (leave, left) = oneshot::channel();
+        let client = async {
+            let mut client = Client::connected(&dialer).await;
+            let driven = async {
+                let programmed = program(
+                    &mut client,
+                    (browsers, armed, &cdp_url, settings),
+                    (&heard, &work),
+                    (&mut during_reads, &mut by_fields),
+                    watch,
                 )
+                .await;
+                quiet(&heard.units, &work).await;
+                let _ = leave.send(());
+                programmed
             };
-            tokio::pin!(ran);
-            // The pool's browsers are played until the engine is done with them.
-            let ((), programmed) = tokio::select! {
-                ran = &mut ran => ran,
-                () = served => ran.await,
-            };
+            let watching = view(&live_view_dialer, watched, left);
+            let (mut programmed, frames) = tokio::join!(driven, watching);
+            programmed.frames = frames;
+            // The screencast stops once its viewer left.
+            quiet(&heard.units, &work).await;
+            client.close().await;
             programmed
-        });
-    build_counted(
-        &heard,
-        work,
-        Programmed {
-            attempts,
-            sessions_opened,
-            pages_released,
-            hops,
-            frames,
-            encodings,
-        },
-        (during_reads, by_fields),
-    )
+        };
+        let dependencies = dependencies(home);
+        let ran = async {
+            tokio::join!(
+                daemon(&engine, (daemon_listener, live_view_listener), dependencies),
+                client
+            )
+        };
+        tokio::pin!(ran);
+        // The pool's browsers are played until the engine is done with them.
+        let ((), programmed) = tokio::select! {
+            ran = &mut ran => ran,
+            () = served => ran.await,
+        };
+        programmed
+    });
+    build_counted(&heard, work, programmed, (during_reads, by_fields))
 }
 
 struct Programmed {
@@ -3091,6 +3226,7 @@ struct Programmed {
     hops: u64,
     frames: u64,
     encodings: Vec<Option<String>>,
+    blocks_found: u64,
 }
 
 fn build_counted(
@@ -3106,6 +3242,7 @@ fn build_counted(
         hops,
         frames,
         encodings,
+        blocks_found,
     } = programmed;
     let reading = &heard.reading;
     let [commands, requests, paused, refused] = heard.units.reading();
@@ -3146,6 +3283,7 @@ fn build_counted(
         frames,
         work,
         encodings,
+        blocks_found,
         during_reads,
     }
 }

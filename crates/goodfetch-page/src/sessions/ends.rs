@@ -54,7 +54,7 @@ impl Sessions {
                 }
                 let owner = {
                     let _table = self.state.lock().await;
-                    self.page_owners().get(&life.page_id())
+                    self.page_owner(&life.page_id())
                 };
                 if let Some(owner) = owner {
                     owner
@@ -74,7 +74,7 @@ impl Sessions {
                 let mut state = self.state.lock().await;
                 let page_id = life.page_id();
                 if effect != PageEffect::Quit
-                    && let Some(owner) = self.page_owners().get(&page_id)
+                    && let Some(owner) = self.page_owner(&page_id)
                 {
                     owner
                         .events()
@@ -94,7 +94,7 @@ impl Sessions {
                 }
                 self.index.remove_page(&page_id);
                 drop(state);
-                self.page_owners().close(&[page_id]);
+                self.close_page_owners(&[page_id]);
             }
             // A crashed page releases what is left, its admission and its
             // place in its browser, and stays `Crashed`: its later calls
@@ -130,7 +130,7 @@ impl Sessions {
             self.index.remove_page(&page_id);
         }
         drop(state);
-        self.page_owners().close(&[page_id]);
+        self.close_page_owners(&[page_id]);
     }
 
     /// The Session `open` takes the loss `lost` of its browser `browser`: a

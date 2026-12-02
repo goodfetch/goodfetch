@@ -12,19 +12,25 @@
 //! interception, which its owner holds (ADR 0146); the Session lists its
 //! pages, which its service workers' pipelines search.
 
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use crate::sync::Mutex;
 
 use super::{PageState, lock};
-use crate::cdp::driver::PageDriver;
+use crate::cdp::driver::{AttachedTarget, Browser, PageDriver};
 use crate::page_events::Refusals;
 use crate::page_value::Permit;
 
 /// A Session's pages, whose pending navigations its service workers'
 /// pipelines take: each page's own pipeline records its own.
 #[derive(Default)]
-pub(super) struct Pending(Mutex<Vec<Weak<PageState>>>);
+pub(super) struct Pending {
+    pages: Mutex<Vec<Weak<PageState>>>,
+    /// Browser handle for wrapping attached service and shared workers;
+    /// dropped with the owning `SessionInterception` (`OnWorker` holds only a
+    /// `Weak<SessionInterception>`, so no reference cycle forms).
+    worker_browser: OnceLock<Browser>,
+}
 
 /// One page's main-frame navigation, while one is pending.
 #[derive(Default)]
@@ -57,14 +63,27 @@ impl Pending {
     /// Lists `page`, one of the Session's pages, whose navigations its
     /// service workers' requests may carry; a page gone leaves the list.
     pub(super) fn join(&self, page: &Arc<PageState>) {
-        let mut pages = lock(&self.0);
+        let mut pages = lock(&self.pages);
         pages.retain(|page| page.strong_count() > 0);
         pages.push(Arc::downgrade(page));
     }
 
     /// The Session's pages that are still held.
     pub(super) fn pages(&self) -> Vec<Arc<PageState>> {
-        lock(&self.0).iter().filter_map(Weak::upgrade).collect()
+        lock(&self.pages).iter().filter_map(Weak::upgrade).collect()
+    }
+
+    /// Records the browser handle used to wrap this Session's attached
+    /// service and shared workers.
+    pub(super) fn record_worker_browser(&self, browser: Browser) {
+        let _ = self.worker_browser.set(browser);
+    }
+
+    /// Wraps an attached worker target in a [`PageDriver`] on this Session's
+    /// browser.
+    pub(super) fn worker_driver(&self, attached: AttachedTarget) -> Option<PageDriver> {
+        let browser = self.worker_browser.get()?.clone();
+        Some(PageDriver::service_worker(browser, attached))
     }
 
     /// Whether any navigation is pending.

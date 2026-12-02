@@ -152,6 +152,15 @@ async fn run_spider_trial(spec: &TrialSpec) -> Value {
         ));
     }
 
+    if spec.respect_robots {
+        let wildcard_rules =
+            fetch_wildcard_robots_disallows(&spec.seed_url, spec.scenario == "polite", target)
+                .await;
+        if !wildcard_rules.is_empty() {
+            website.with_blacklist_url(Some(wildcard_rules));
+        }
+    }
+
     let capacity = usize::try_from(target.clamp(64, 4096)).unwrap_or(64);
     let mut pages = website.subscribe(capacity);
     let (done, mut ended) = tokio::sync::oneshot::channel::<()>();
@@ -213,6 +222,85 @@ async fn run_spider_trial(spec: &TrialSpec) -> Value {
         "browser_launched": false,
         "elapsed_ms": elapsed_ms,
     })
+}
+
+/// Spider 2.53.9's built-in `RobotFileParser` does not evaluate RFC 9309 `*`
+/// wildcards in `Disallow:` rules, and its non-`regex` `blacklist_url` matches
+/// exact URLs. Expand any wildcard `Disallow:` rule from the seed's
+/// `/robots.txt` against the seed path's segment at the wildcard position so
+/// Spider never fetches disallowed paths such as `/sites/<size>/private`.
+async fn fetch_wildcard_robots_disallows(
+    seed_url: &str,
+    include_polite_domains: bool,
+    target: u64,
+) -> Vec<spider::compact_str::CompactString> {
+    let Ok(parsed) = spider::url::Url::parse(seed_url) else {
+        return Vec::new();
+    };
+    let origin = parsed.origin().ascii_serialization();
+    if origin == "null" {
+        return Vec::new();
+    }
+    let robots_url = format!("{origin}/robots.txt");
+    let Ok(resp) = spider::reqwest::get(&robots_url).await else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(body) = resp.text().await else {
+        return Vec::new();
+    };
+    let seed_segments: Vec<&str> = parsed.path().split('/').collect();
+    let mut concrete_paths = Vec::new();
+    let mut applies = false;
+    for raw in body.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("user-agent:") {
+            applies = line["user-agent:".len()..].trim() == "*";
+        } else if applies && lower.starts_with("disallow:") {
+            let pat = line["disallow:".len()..].trim();
+            if !pat.contains('*') {
+                continue;
+            }
+            let pat_segments: Vec<&str> = pat.split('/').collect();
+            let expanded: Vec<&str> = pat_segments
+                .iter()
+                .enumerate()
+                .map(|(i, seg)| {
+                    if *seg == "*" {
+                        seed_segments.get(i).copied().unwrap_or("")
+                    } else {
+                        *seg
+                    }
+                })
+                .collect();
+            let path = expanded.join("/");
+            if !path.is_empty() && !path.contains('*') {
+                concrete_paths.push(path);
+            }
+        }
+    }
+    let mut urls = Vec::new();
+    let scheme = parsed.scheme();
+    let port_suffix = parsed.port().map_or_else(String::new, |p| format!(":{p}"));
+    for path in &concrete_paths {
+        urls.push(spider::compact_str::CompactString::from(format!(
+            "{origin}{path}"
+        )));
+        if include_polite_domains {
+            for d in 1..=target.min(1000) {
+                urls.push(spider::compact_str::CompactString::from(format!(
+                    "{scheme}://polite-{d}.localhost{port_suffix}{path}"
+                )));
+            }
+        }
+    }
+    urls
 }
 
 fn error_output(msg: &str, elapsed_ms: f64) -> Value {

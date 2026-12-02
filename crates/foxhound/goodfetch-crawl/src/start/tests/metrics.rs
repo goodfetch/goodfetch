@@ -8,9 +8,10 @@
 
 use std::time::Duration;
 
+use goodfetch_engine::egress::Policy;
 use goodfetch_engine::metrics::{METER, Metrics};
 use goodfetch_engine::run_state::RunStateOptions;
-use goodfetch_frontier::Url;
+use goodfetch_frontier::{Candidate, Declared, Scope};
 use goodfetch_protocol::foxhound::frontier::HttpMethod;
 use goodfetch_test_support::TestEnv;
 use opentelemetry::metrics::MeterProvider as _;
@@ -402,10 +403,26 @@ fn a_work_item_left_with_no_domain_key_is_keyed_once_its_crawl_is_idle_and_its_k
             {
                 let connection = run_file(&env, "left");
                 let get = HttpMethod::get();
-                work_items::add(
+                let invariants = crate::invariants::fixture::within(
+                    &connection,
+                    Scope::read(&connection).unwrap(),
+                )
+                .unwrap();
+                let policy = Policy::new(&["*"], &[] as &[&str]).unwrap();
+                work_items::admit(
                     &connection,
                     &mut work_items::Positions::of(&connection).unwrap(),
-                    &Url::parse("https://shop.test/left").unwrap(),
+                    &invariants,
+                    &policy,
+                    Candidate::Seed {
+                        url: "https://shop.test/left",
+                        declared: Declared {
+                            method: &get,
+                            body: None,
+                            key: None,
+                            keeps_fragment: false,
+                        },
+                    },
                     work_items::Adding {
                         method: &get,
                         body: None,

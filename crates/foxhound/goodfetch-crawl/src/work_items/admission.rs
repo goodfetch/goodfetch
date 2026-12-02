@@ -1061,7 +1061,7 @@ impl Positions {
 /// Adds a request to `url`, the URL it is fetched at, as a pending work
 /// item at its position from `positions`, its Payload kept apart in the
 /// Frontier's own table, and answers its ID, its position.
-pub(crate) fn add(
+pub(super) fn add(
     connection: &Connection,
     positions: &mut Positions,
     url: &Url,

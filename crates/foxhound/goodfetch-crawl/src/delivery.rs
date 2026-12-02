@@ -3574,7 +3574,7 @@ async fn returned(
         if again == Again::Retried {
             count_retry(run.identity());
         }
-        if again.waits() {
+        if !matches!(again, Again::Not) {
             admission.enqueue(waiting);
         }
     }

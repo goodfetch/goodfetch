@@ -143,12 +143,92 @@ fn gate_build_env_falls_back_cleanly_when_mold_is_missing() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "RF=<unset>\n");
 }
 
+fn run_xtask_with_path(
+    workspace: &Path,
+    bin: &Path,
+    base_path: &str,
+    args: &[&str],
+) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(args)
+        .env("PATH", format!("{}:{base_path}", bin.display()))
+        .current_dir(workspace)
+        .output()
+        .unwrap()
+}
+
+fn record_and_close_quick_pass(
+    workspace: &Path,
+    bin: &Path,
+    base_path: &str,
+    records: &str,
+    head: &str,
+    host_tag: &str,
+) {
+    let record = run_xtask_with_path(
+        workspace,
+        bin,
+        base_path,
+        &[
+            "gate",
+            "record",
+            "--by",
+            "merge",
+            "--records",
+            records,
+            "--head",
+            head,
+            "--now",
+            "1800000000",
+            "--step",
+            "quick",
+            "--status",
+            "pass",
+            "--host-tag",
+            host_tag,
+        ],
+    );
+    assert!(
+        record.status.success(),
+        "{}",
+        String::from_utf8_lossy(&record.stderr)
+    );
+    let close = run_xtask_with_path(
+        workspace,
+        bin,
+        base_path,
+        &[
+            "gate",
+            "close",
+            "--records",
+            records,
+            "--head",
+            head,
+            "--host-tag",
+            host_tag,
+        ],
+    );
+    assert!(
+        close.status.success(),
+        "{}",
+        String::from_utf8_lossy(&close.stderr)
+    );
+}
+
 #[test]
 fn host_fingerprint_changes_when_mold_version_changes() {
     let workspace = crate::affected::repository();
     let records_dir = tempfile::tempdir().unwrap();
-    let records = records_dir.path().join("gate-runs");
-    let target = records_dir.path().join("target");
+    let records = records_dir
+        .path()
+        .join("gate-runs")
+        .to_string_lossy()
+        .into_owned();
+    let target = records_dir
+        .path()
+        .join("target")
+        .to_string_lossy()
+        .into_owned();
 
     let bin_v1 = tempfile::tempdir().unwrap();
     write_executable(
@@ -162,69 +242,49 @@ fn host_fingerprint_changes_when_mold_version_changes() {
     );
 
     let base_path = std::env::var("PATH").unwrap_or_default();
-    let run_plan = |bin: &Path| {
-        Command::new(env!("CARGO_BIN_EXE_xtask"))
-            .args([
-                "gate",
-                "plan",
-                "--records",
-                &records.to_string_lossy(),
-                "--now",
-                "1800000000",
-                "--target-dir",
-                &target.to_string_lossy(),
-                "--environment",
-                "CI=",
-                "--form",
-                "quick",
-            ])
-            .env("PATH", format!("{}:{base_path}", bin.display()))
-            .current_dir(workspace.path())
-            .output()
-            .unwrap()
-    };
-
-    // Plan and record under mold 2.34.0.
-    let first = run_plan(bin_v1.path());
+    let plan_args = [
+        "gate",
+        "plan",
+        "--records",
+        &records,
+        "--now",
+        "1800000000",
+        "--target-dir",
+        &target,
+        "--environment",
+        "CI=",
+        "--form",
+        "quick",
+    ];
+    let first = run_xtask_with_path(workspace.path(), bin_v1.path(), &base_path, &plan_args);
     assert!(
         first.status.success(),
         "{}",
         String::from_utf8_lossy(&first.stderr)
     );
-    let head = String::from_utf8_lossy(&first.stdout)
+    let first_stdout = String::from_utf8_lossy(&first.stdout);
+    let head = first_stdout
         .lines()
-        .find_map(|line| line.strip_prefix("head="))
+        .find_map(|l| l.strip_prefix("head="))
         .unwrap()
         .to_owned();
-    let record = Command::new(env!("CARGO_BIN_EXE_xtask"))
-        .args([
-            "gate",
-            "record",
-            "--by",
-            "merge",
-            "--records",
-            &records.to_string_lossy(),
-            "--head",
-            &head,
-            "--now",
-            "1800000000",
-            "--step",
-            "quick",
-            "--status",
-            "pass",
-        ])
-        .env("PATH", format!("{}:{base_path}", bin_v1.path().display()))
-        .current_dir(workspace.path())
-        .output()
-        .unwrap();
-    assert!(
-        record.status.success(),
-        "{}",
-        String::from_utf8_lossy(&record.stderr)
+    let host_tag = first_stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("host.tag="))
+        .unwrap()
+        .to_owned();
+
+    record_and_close_quick_pass(
+        workspace.path(),
+        bin_v1.path(),
+        &base_path,
+        &records,
+        &head,
+        &host_tag,
     );
 
     // Re-plan on the exact same tree under mold 2.34.0 -> reuses `quick`.
-    let same = run_plan(bin_v1.path());
+    let same = run_xtask_with_path(workspace.path(), bin_v1.path(), &base_path, &plan_args);
     assert!(same.status.success());
     let same_stdout = String::from_utf8_lossy(&same.stdout);
     assert!(
@@ -233,7 +293,7 @@ fn host_fingerprint_changes_when_mold_version_changes() {
     );
 
     // Re-plan on the exact same tree under mold 2.35.0 -> fingerprint changed, must rerun `quick`.
-    let upgraded = run_plan(bin_v2.path());
+    let upgraded = run_xtask_with_path(workspace.path(), bin_v2.path(), &base_path, &plan_args);
     assert!(upgraded.status.success());
     let upgraded_stdout = String::from_utf8_lossy(&upgraded.stdout);
     assert!(

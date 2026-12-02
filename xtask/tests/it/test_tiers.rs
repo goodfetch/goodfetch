@@ -196,7 +196,9 @@ fn test_slice_dry_run_resolves_foxhound_ts_hermetic_command() {
     );
     let slice_out = String::from_utf8_lossy(&slice.stdout);
     assert!(
-        slice_out.contains("vitest\tpnpm exec vitest run --project unit sdks/typescript/foxhound"),
+        slice_out.contains(
+            "vitest\tpnpm exec vitest run --tags-filter=!browser && !container && !registry sdks/typescript/foxhound"
+        ),
         "unexpected test-slice output:\n{slice_out}"
     );
 }

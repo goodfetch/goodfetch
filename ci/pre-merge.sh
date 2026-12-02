@@ -431,6 +431,32 @@ if [[ -n $planning ]]; then
   perf_base=$(output_value perf.base "$plan")
   [[ $perf_base != - ]] || perf_base=""
 fi
+# Per-step and per-chunk dirty-worktree guard (`E2`, #4321): when a planned
+# run begins on a clean git worktree, verify cleanliness after every step and
+# chunk boundary so a step that modifies tracked files or creates untracked
+# non-ignored files fails immediately and names the exact dirty files.
+worktree_guard=0
+dirty_worktree_halted=""
+if [[ -n $planning && $planned != none ]] &&
+  git rev-parse --is-inside-work-tree >/dev/null 2>&1 &&
+  [[ -z $(git status --porcelain --untracked-files=all 2>/dev/null || true) ]]; then
+  worktree_guard=1
+fi
+check_worktree_clean() {
+  local label=$1 dirty="" line=""
+  [[ ${worktree_guard:-0} -eq 1 ]] || return 0
+  dirty=$(git status --porcelain --untracked-files=all 2>/dev/null || true)
+  if [[ -n $dirty ]]; then
+    echo "error: gate step $label dirtied the worktree:" >&2
+    while IFS= read -r line; do
+      echo "  $line" >&2
+    done <<<"$dirty"
+    dirty_worktree_halted="worktree dirtied by $label"
+    halted_reason=$dirty_worktree_halted
+    return 1
+  fi
+  return 0
+}
 # A step's action in the plan: `run` without one.
 action() {
   if [[ -z $plan ]]; then
@@ -701,7 +727,12 @@ gated() {
       [[ $status -ne 0 ]] || status=1
     fi
   fi
-  if [[ $form == t2 && ${current_stage:-} == t2-integration && $manifest_missing -eq 0 ]]; then
+  local dirty_tree=0
+  if ! check_worktree_clean "$step"; then
+    dirty_tree=1
+    [[ $status -ne 0 ]] || status=1
+  fi
+  if [[ $form == t2 && ${current_stage:-} == t2-integration && $manifest_missing -eq 0 && $dirty_tree -eq 0 ]]; then
     if [[ $step == smoke-journeys ]]; then
       if evaluate_t2_ratchet "$step" "$status" "$ev_dir"; then
         status=0
@@ -771,7 +802,12 @@ pre_merge_suite() {
     manifest_missing=1
     [[ $status -ne 0 ]] || status=1
   fi
-  if [[ $step_name == t2-suite && $manifest_missing -eq 0 ]]; then
+  local dirty_tree=0
+  if ! check_worktree_clean "$step_name"; then
+    dirty_tree=1
+    [[ $status -ne 0 ]] || status=1
+  fi
+  if [[ $step_name == t2-suite && $manifest_missing -eq 0 && $dirty_tree -eq 0 ]]; then
     if evaluate_t2_ratchet "$step_name" "$status" "$suite_evidence_dir"; then
       status=0
     fi
@@ -829,6 +865,13 @@ pre_merge_suite_chunked() {
       chunk_manifest_missing=1
       [[ $chunk_status -ne 0 ]] || chunk_status=1
     fi
+    if ! check_worktree_clean "${step_name} chunk-${chunk_num}"; then
+      [[ $chunk_status -ne 0 ]] || chunk_status=1
+      [[ $overall -ne 0 ]] || overall=$chunk_status
+      halted="--halted"
+      breaker_tripped=$dirty_worktree_halted
+      break
+    fi
     if [[ $step_name == t2-suite && $chunk_manifest_missing -eq 0 ]]; then
       if [[ -f $chunk_ev_dir/nextest.xml ]]; then
         if evaluate_t2_ratchet "$step_name" "$chunk_status" "$chunk_ev_dir"; then
@@ -856,6 +899,7 @@ pre_merge_suite_chunked() {
     non_rust_ev_dir=$current_evidence_dir
     step_evidence_dirs+=("$non_rust_ev_dir")
     non_rust_manifest_missing=0
+    local non_rust_dirty=0
     rm -rf target/junit/*.xml target/non-junit-failure.txt
     if [[ $step_name == t2-suite ]]; then
       timed "$step_name" run_logged "$non_rust_log" env GOODFETCH_EVIDENCE_DIR="$non_rust_ev_dir" GOODFETCH_EVIDENCE_STEP="$step_name" GOODFETCH_EVIDENCE_CHUNK="non-rust" GOODFETCH_TEST_KEEP_GOING=1 just test "$suite_name" --shuffled-all --non-rust-only || non_rust_status=$?
@@ -863,7 +907,11 @@ pre_merge_suite_chunked() {
         non_rust_manifest_missing=1
         [[ $non_rust_status -ne 0 ]] || non_rust_status=1
       fi
-      if [[ $non_rust_manifest_missing -eq 0 ]]; then
+      if ! check_worktree_clean "${step_name} non-rust"; then
+        non_rust_dirty=1
+        [[ $non_rust_status -ne 0 ]] || non_rust_status=1
+      fi
+      if [[ $non_rust_manifest_missing -eq 0 && $non_rust_dirty -eq 0 ]]; then
         if evaluate_t2_ratchet "$step_name" "$non_rust_status" "$non_rust_ev_dir"; then
           non_rust_status=0
         fi
@@ -874,10 +922,17 @@ pre_merge_suite_chunked() {
         non_rust_manifest_missing=1
         [[ $non_rust_status -ne 0 ]] || non_rust_status=1
       fi
+      if ! check_worktree_clean "${step_name} non-rust"; then
+        non_rust_dirty=1
+        [[ $non_rust_status -ne 0 ]] || non_rust_status=1
+      fi
     fi
     if [[ $non_rust_status -ne 0 ]]; then
       [[ $overall -ne 0 ]] || overall=$non_rust_status
-      if ! check_t2_circuit_breaker "$step_name" "$non_rust_status" "$non_rust_log"; then
+      if [[ $non_rust_dirty -eq 1 ]]; then
+        halted="--halted"
+        breaker_tripped=$dirty_worktree_halted
+      elif ! check_t2_circuit_breaker "$step_name" "$non_rust_status" "$non_rust_log"; then
         halted="--halted"
       fi
     fi
@@ -890,7 +945,7 @@ pre_merge_suite_chunked() {
       overall=$audit_status
     fi
   fi
-  if [[ $step_name == t2-suite && -n $halted && ${GOODFETCH_OBSERVE_T2:-0} == 1 ]]; then
+  if [[ $step_name == t2-suite && -n $halted && -z $dirty_worktree_halted && ${GOODFETCH_OBSERVE_T2:-0} == 1 ]]; then
     echo "note[observe-t2] chunked $step_name halted ($breaker_tripped) during --observe-t2 ramp (non-blocking)" >&2
     overall=0
     halted=""
@@ -1022,12 +1077,17 @@ start_beside() {
 # Waits for each step started beside the host's and records it: they run
 # to their own end, whatever the host's steps gave.
 wait_beside() {
-  local i status
+  local i status beside_dirty
   for i in "${!beside_names[@]}"; do
     echo "Waiting for ${beside_names[i]}…"
     status=0
+    beside_dirty=0
     wait "${beside_pids[i]}" || status=$?
-    if [[ $status -ne 0 && $form == t2 && ${GOODFETCH_OBSERVE_T2:-0} == 1 ]]; then
+    if [[ -z $dirty_worktree_halted ]] && ! check_worktree_clean "${beside_names[i]}"; then
+      beside_dirty=1
+      [[ $status -ne 0 ]] || status=1
+    fi
+    if [[ $status -ne 0 && $beside_dirty -eq 0 && $form == t2 && ${GOODFETCH_OBSERVE_T2:-0} == 1 ]]; then
       echo "note[observe-t2] gate step ${beside_names[i]} exited $status during --observe-t2 ramp (non-blocking)" >&2
       status=0
     fi
@@ -1068,6 +1128,9 @@ for step in "${steps[@]}"; do
     command)
       status=0
       timed "$step" just "${command[@]}" || status=$?
+      if ! check_worktree_clean "$step"; then
+        [[ $status -ne 0 ]] || status=1
+      fi
       [[ $status -eq 0 ]] || went_red "$step" "$status"
       ;;
     beside) start_beside "$step" "${command[@]}" ;;
@@ -1078,6 +1141,10 @@ for step in "${steps[@]}"; do
       exit 1
       ;;
   esac
+  if [[ -n $dirty_worktree_halted ]]; then
+    wait_beside
+    conclude
+  fi
 done
 wait_beside
 

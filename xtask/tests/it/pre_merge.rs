@@ -3171,3 +3171,140 @@ fi
         );
     }
 }
+
+fn init_clean_git_fixture(workspace: &Workspace) {
+    workspace.git(&["init", "--quiet"]);
+    workspace.write(
+        ".gitignore",
+        b"/stand-in/\n/target/\n/records/\n/runner-temp/\n",
+    );
+    workspace.write("README.md", b"# clean fixture\n");
+    workspace.git(&["add", "--all"]);
+    workspace.git(&["commit", "--quiet", "--no-verify", "-m", "clean fixture"]);
+}
+
+#[test]
+fn step_that_dirties_worktree_fails_immediately_names_files_and_does_not_record_green() {
+    let workspace = Workspace::from_fixture("empty");
+    init_clean_git_fixture(&workspace);
+    let stand_in = stand_in_just(&workspace);
+    std::fs::write(stand_in.join("plan"), no_earlier_run(&workspace, "planned")).unwrap();
+
+    let just_path = stand_in.join("just");
+    let orig = std::fs::read_to_string(&just_path).unwrap();
+    let hook = r#"
+if [ "$1" = lint ]; then
+  echo "dirty edit" >>README.md
+  echo "untracked" >stray-artifact.tmp
+fi
+"#;
+    let patched = orig.replacen("#!/bin/sh\n", &format!("#!/bin/sh\n{hook}\n"), 1);
+    std::fs::write(&just_path, patched).unwrap();
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["quick"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
+    );
+
+    assert_ne!(
+        run.code,
+        Some(0),
+        "step that dirtied worktree must fail red:\nstdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("lint")
+            && run.stderr.contains("README.md")
+            && run.stderr.contains("stray-artifact.tmp"),
+        "stderr must name offending step and dirty files:\n{}",
+        run.stderr
+    );
+    assert!(
+        run.gate
+            .contains(&"_gate-record merge planned lint fail".to_owned())
+            && !run
+                .gate
+                .contains(&"_gate-record merge planned lint pass".to_owned()),
+        "dirty step must record fail, never pass: {:?}",
+        run.gate
+    );
+    assert!(
+        !run.calls.iter().any(|c| c.starts_with("_suite quick")),
+        "downstream steps must not run after dirty worktree: {:?}",
+        run.calls
+    );
+}
+
+#[test]
+fn chunk_that_dirties_worktree_fails_immediately_without_running_subsequent_chunks() {
+    let workspace = Workspace::from_fixture("empty");
+    init_clean_git_fixture(&workspace);
+    let stand_in = stand_in_just(&workspace);
+    let part_plan = plan(
+        &workspace,
+        "earlier",
+        "planned",
+        "crate-a crate-b crate-c",
+        "-",
+        &[(
+            "t2-suite",
+            "part",
+            "crate-a crate-b crate-c",
+            "members to rerun",
+        )],
+    );
+    std::fs::write(stand_in.join("plan"), part_plan).unwrap();
+
+    let just_path = stand_in.join("just");
+    let orig = std::fs::read_to_string(&just_path).unwrap();
+    let hook = r#"
+if [ "$1" = test ] && [ "$2" = t2 ] && [ "$3" = crate-a ]; then
+  echo "leaked" >leaked-by-chunk.txt
+fi
+"#;
+    let patched = orig.replacen("#!/bin/sh\n", &format!("#!/bin/sh\n{hook}\n"), 1);
+    std::fs::write(&just_path, patched).unwrap();
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["t2"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_T2_CHUNK_SIZE", "1"),
+        ],
+    );
+
+    assert_ne!(
+        run.code,
+        Some(0),
+        "chunk that dirtied worktree must fail red:\nstdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("t2-suite chunk-1") && run.stderr.contains("leaked-by-chunk.txt"),
+        "stderr must name offending chunk and dirty file:\n{}",
+        run.stderr
+    );
+    assert!(
+        !run.calls.iter().any(|c| c.contains("crate-b")
+            || c.contains("crate-c")
+            || c.contains("--non-rust-only")),
+        "subsequent chunks must not run on dirty tree: {:?}",
+        run.calls
+    );
+    assert!(
+        !run.gate
+            .contains(&"_gate-record merge planned t2-suite pass".to_owned()),
+        "dirty chunk must not record t2-suite green: {:?}",
+        run.gate
+    );
+}

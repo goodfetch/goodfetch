@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "unit tests write sidecar fixtures and run async tests"
+)]
+
 use goodfetch_protocol::jsonrpc::RequestId;
 use goodfetch_protocol::plugin::index::{
     ProvenanceAttestation, ProvenanceStatement, SignerIdentity,

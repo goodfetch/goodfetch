@@ -78,6 +78,10 @@ if [[ $form != changed ]]; then
   if [[ -z ${GOODFETCH_GATE_IN_CGROUP:-} ]]; then
     echo "Gate budget: cores=$gate_cores/$gate_total_cpus (AllowedCPUs=$gate_cpus, co_tenant_slots=$gate_co_tenant_slots, slot_job_budget=$gate_slot_job_budget), MemoryHigh=${gate_memory_high_gb}G, NEXTEST_TEST_THREADS=$NEXTEST_TEST_THREADS, CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS"
   fi
+else
+  gate_detect_host_capacity
+  gate_cores=$gate_total_cpus
+  gate_memory_high_gb=$gate_total_mem_gb
 fi
 
 # Pre-flight checks and Linux cgroup v2 isolation for planned T1/T2 gates:
@@ -147,17 +151,30 @@ build_dag_args() {
     --form "$form"
     --layer "$layer"
     --listing-file "$run_tmp/listing"
-    --records "$records"
     --budget-cores "$gate_cores"
     --budget-memory-gib "$gate_memory_high_gb"
     --fail-fast "$fail_fast_flag"
     --t2-chunk-size "$t2_chunk_size"
     --min-free-gb "$min_free_gb"
   )
+  [[ -z $records ]] || dag_args+=(--records "$records")
   [[ ${GOODFETCH_OBSERVE_T2:-0} != 1 ]] || dag_args+=(--observe-t2)
   [[ -z ${GOODFETCH_GATE_ONLY:-} ]] || dag_args+=(--only "$GOODFETCH_GATE_ONLY")
   [[ -z ${GOODFETCH_GATE_TIMING_FILE:-} ]] || dag_args+=(--timing-file "$GOODFETCH_GATE_TIMING_FILE")
   [[ ! -f $run_tmp/plan ]] || dag_args+=(--plan-file "$run_tmp/plan")
+}
+
+# Spawns `xtask gate run` directly when the prebuilt binary is available so
+# `dag_pid` IS `xtask` and receives `SIGTERM`/`SIGINT` directly (real `just`
+# traps `SIGTERM` without forwarding it to a shebang child).
+start_gate_dag() {
+  local xtask_bin="${GOODFETCH_XTASK_BIN:-${CARGO_TARGET_DIR:-target}/debug/xtask}"
+  if [[ -x $xtask_bin ]]; then
+    "$xtask_bin" gate run "${dag_args[@]}" &
+  else
+    just _gate-run "${dag_args[@]}" &
+  fi
+  dag_pid=$!
 }
 
 # The docs form runs its steps without locks or OS services.
@@ -165,8 +182,7 @@ if [[ $form == docs ]]; then
   echo "The docs gate: the change is documents alone, so only the checks that read its commits, the bar and documents run; the code lints and every suite do not (xtask affected's gate=docs, ADR 0135)."
   build_dag_args
   status=0
-  just _gate-run "${dag_args[@]}" &
-  dag_pid=$!
+  start_gate_dag
   wait "$dag_pid" || status=$?
   dag_pid=""
   exit "$status"
@@ -210,13 +226,12 @@ if [[ -n $planning ]]; then
       echo "The T2 gate (no-new-red ratchet mode; ADR 0135, D2): runs affected hermetic integration suites, non-Rust surfaces, path-triggered formal checks, lightweight stress and the 8-Journey E2E Smoke Core."
     fi
   fi
-  gate_exec_without_launcher_vars just _gate-plan "$form" "$layer" >"$run_tmp/plan"
+  gate_exec_without_runtime_vars just _gate-plan "$form" "$layer" >"$run_tmp/plan"
 fi
 
 build_dag_args
 status=0
-just _gate-run "${dag_args[@]}" &
-dag_pid=$!
+start_gate_dag
 wait "$dag_pid" || status=$?
 dag_pid=""
 exit "$status"

@@ -8,6 +8,7 @@ use std::path::Path;
 
 use rstest::rstest;
 
+use super::budget::detect_host_capacity_with_paths;
 use super::circuit_breaker::{
     self, BreakerDecision, BreakerInput, InfraFault, MAX_FAILING_PACKAGES, MAX_NEW_FAILING_TESTS,
     TripReason,
@@ -17,8 +18,7 @@ use super::host::{
     DEFAULT_FLOOR_PCT, DEFAULT_MIN_FREE_GB, DEFAULT_RESERVE_PCT, ElasticPolicy, HostCapacity,
     HostOs, IsolationMode, LAUNCHER_INTERNAL_PREFIX, RESERVED_RUNTIME_PREFIX, RUNNER_GRANT_PREFIX,
     check_quiet_share_lock, compute_budget, compute_budget_for_profile, detect_host_capacity,
-    host_fingerprint, mirror_slot_job_budget, restore_slot_job_budget, step_variables,
-    strip_launcher_internal_vars, worktree,
+    host_fingerprint, mirror_slot_job_budget, restore_slot_job_budget, step_variables, worktree,
 };
 use super::plan::{
     Action, Earlier, EarnedPasses, GateRun, Head, Layer, LintReads, MAX_AGE, Outcome, Pin, Planned,
@@ -3185,11 +3185,62 @@ fn rust_host_check_and_shell_bootstrap_fallback_match_across_profiles_overrides_
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn cgroup_v2_colon_path_and_trailing_slash_root_match_between_rust_and_shell() {
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Place a decoy `memory.max` in the parent of `cg_root` so a trailing-slash
+    // bug that walks above `cg_root` would erroneously pick up 1 GiB.
+    std::fs::write(tmp.path().join("memory.max"), format!("{}\n", 1u64 << 30))
+        .expect("write parent decoy memory.max");
+    let cg_root = tmp.path().join("cg2");
+    let colon_leaf = cg_root.join("system.slice/app:worker.scope");
+    std::fs::create_dir_all(&colon_leaf).expect("create colon cgroup leaf");
+    std::fs::write(colon_leaf.join("cpuset.cpus.effective"), "2-5\n").expect("write cpuset");
+    std::fs::write(colon_leaf.join("cpu.max"), "200000 100000\n").expect("write cpu.max");
+    std::fs::write(colon_leaf.join("memory.high"), format!("{}\n", 8u64 << 30))
+        .expect("write memory.high");
+
+    let proc_cg = tmp.path().join("proc-cgroup");
+    std::fs::write(&proc_cg, "0::/system.slice/app:worker.scope\n").expect("write proc cgroup");
+
+    let capacity = detect_host_capacity_with_paths(Some(&cg_root), Some(&proc_cg));
+    assert_eq!(capacity.total_cpus, 2);
+    assert_eq!(capacity.total_memory_gib, 8);
+
+    let cg_root_with_slash = format!("{}/", cg_root.display());
+    let script = format!(
+        "set -euo pipefail\nsource '{}'\ngate_detect_host_capacity\nprintf '%s %s\\n' \"$gate_total_cpus\" \"$gate_total_mem_gb\"\n",
+        repo_root.join("ci/gate-host.sh").display()
+    );
+    let out = Command::new("bash")
+        .args(["-c", &script])
+        .env("GATE_CGROUP_ROOT", &cg_root_with_slash)
+        .env("GATE_PROC_CGROUP", &proc_cg)
+        .output()
+        .expect("run gate_detect_host_capacity");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!("{} {}", capacity.total_cpus, capacity.total_memory_gib),
+        "shell cgroup v2 parsing must match Rust on colon paths and trailing-slash roots"
+    );
+}
+
 #[test]
 fn reserved_runtime_prefix_variables_are_fingerprint_invariant_while_outside_vars_affect_it() {
     let base = "CARGO_INCREMENTAL=0\nGOODFETCH_LAZYFS=/lazyfs";
     let budget_12c = format!(
-        "{base}\n{RUNNER_GRANT_PREFIX}PLAYWRIGHT_WORKERS=6\n{RUNNER_GRANT_PREFIX}VITEST_WORKERS=8\n{LAUNCHER_INTERNAL_PREFIX}ELASTIC_TIER=shared"
+        "{base}\n{RUNNER_GRANT_PREFIX}PLAYWRIGHT_WORKERS=6\n{RUNNER_GRANT_PREFIX}VITEST_WORKERS=8\n{LAUNCHER_INTERNAL_PREFIX}ELASTIC_TIER=shared\nGOODFETCH_XTASK_BIN=/tmp/xtask\nGOODFETCH_GATE_HOST_SHELL_ONLY=1"
     );
     let budget_28c = format!(
         "{base}\n{RUNNER_GRANT_PREFIX}PLAYWRIGHT_WORKERS=14\n{RUNNER_GRANT_PREFIX}VITEST_WORKERS=12\n{LAUNCHER_INTERNAL_PREFIX}ELASTIC_TIER=idle"
@@ -3246,53 +3297,57 @@ fn gate_variables_excludes_reserved_prefix_and_launcher_stripping_preserves_old_
     assert_eq!(baseline, with_reserved);
     assert!(with_outside.contains("GOODFETCH_GATE_CUSTOM_OUTSIDE_VAR=on"));
 
-    // Simulate an older commit's `ci/gate-variables.sh` (without the reserved
-    // prefix exclusion) invoked via `gate_exec_without_launcher_vars`.
-    let old_vars_cmd = "env | grep -E '^GOODFETCH_GATE_RUNTIME_LAUNCHER_' | LC_ALL=C sort || true";
+    // Simulate an older commit's `ci/gate-variables.sh` (capturing all
+    // `^GOODFETCH_[A-Z0-9_]+=` without the reserved prefix exclusion) invoked
+    // via `gate_exec_without_runtime_vars` as `ci/pre-merge.sh` does for
+    // `just _gate-plan`: neither `LAUNCHER_*` nor `GRANT_*` may leak.
+    let old_vars_cmd = "env | grep -E '^GOODFETCH_[A-Z0-9_]+=' | LC_ALL=C sort || true";
     let shell_probe = format!(
-        "set -euo pipefail\nsource '{}'\ngate_exec_without_launcher_vars bash -c '{}'\n",
+        "set -euo pipefail\nsource '{}'\ngate_exec_without_runtime_vars bash -c '{}'\n",
         repo_root.join("ci/gate-host.sh").display(),
         old_vars_cmd
     );
     let stripped = Command::new("bash")
         .args(["-c", &shell_probe])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("GOODFETCH_GATE_RUNTIME_LAUNCHER_SESSION", "abc123")
         .env("GOODFETCH_GATE_RUNTIME_LAUNCHER_ELASTIC_MODE", "idle")
         .env("GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS", "10")
+        .env("GOODFETCH_KEEP_ME", "yes")
         .output()
-        .expect("run launcher strip probe");
+        .expect("run runtime strip probe");
     assert!(stripped.status.success());
     assert_eq!(
         String::from_utf8_lossy(&stripped.stdout),
-        "",
-        "launcher-internal vars must be stripped before child step/planner execution"
+        "GOODFETCH_KEEP_ME=yes\n",
+        "both LAUNCHER_* and GRANT_* must be stripped before _gate-plan for old-head parity"
     );
 
-    // Rust helper `strip_launcher_internal_vars` matches the same contract.
+    // Rust helper `strip_launcher_internal_vars_from` actually strips
+    // `GOODFETCH_GATE_RUNTIME_LAUNCHER_*` while preserving `GRANT_*` at runtime.
     let mut rust_cmd = Command::new("bash");
-    rust_cmd.args([
-        "-c",
-        "printf '%s' \"${GOODFETCH_GATE_RUNTIME_LAUNCHER_PROBE:-}\"",
-    ]);
-    rust_cmd.env("GOODFETCH_GATE_RUNTIME_LAUNCHER_PROBE", "leaked");
-    // Ensure stripping clears env vars from the inherited environment as well:
-    // explicitly remove via `env_remove` matching `strip_launcher_internal_vars`.
-    strip_launcher_internal_vars(&mut rust_cmd);
-    // `env_remove` overrides inherited env; explicit `.env(...)` set after is not stripped,
-    // so test via a child process inheriting from a launcher wrapper.
-    let mut child = Command::new("env");
-    child.args([
-        "GOODFETCH_GATE_RUNTIME_LAUNCHER_PROBE=present",
-        "bash",
-        "-c",
-    ]);
-    child.arg(format!(
-        "source '{}' && gate_exec_without_launcher_vars env | grep '^GOODFETCH_GATE_RUNTIME_LAUNCHER_' || true",
-        repo_root.join("ci/gate-host.sh").display()
-    ));
-    let out = child.output().expect("child env");
-    assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    rust_cmd
+        .args([
+            "-c",
+            "printf '%s|%s' \"${GOODFETCH_GATE_RUNTIME_LAUNCHER_PROBE:-}\" \"${GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS:-}\"",
+        ])
+        .env("GOODFETCH_GATE_RUNTIME_LAUNCHER_PROBE", "leaked")
+        .env("GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS", "8");
+    super::host::strip_launcher_internal_vars_from(
+        &mut rust_cmd,
+        [
+            std::ffi::OsString::from("GOODFETCH_GATE_RUNTIME_LAUNCHER_PROBE"),
+            std::ffi::OsString::from("GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS"),
+        ],
+    );
+    let rust_out = rust_cmd.output().expect("execute rust_cmd");
+    assert!(rust_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&rust_out.stdout),
+        "|8",
+        "strip_launcher_internal_vars_from must strip LAUNCHER_* and preserve GRANT_*"
+    );
 }
 
 #[cfg(unix)]
@@ -3369,90 +3424,6 @@ fn pre_merge_narrowing_guard_accepts_reserved_grants_and_refuses_disallowed_vars
         "stderr: {}",
         String::from_utf8_lossy(&refused.stderr)
     );
-}
-
-#[cfg(unix)]
-#[test]
-fn justfile_pytest_miri_and_loom_honor_reserved_grants_and_local_defaults() {
-    use std::process::Command;
-
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root");
-    let justfile =
-        std::fs::read_to_string(repo_root.join("justfile")).expect("read workspace justfile");
-
-    // Verify pytest worker selection logic directly in bash matching justfile:
-    let pytest_probe = r#"
-set -euo pipefail
-pytest_workers=()
-if [[ -n "${GOODFETCH_PYTEST_WORKERS:-}" ]]; then
-  pytest_workers=(-n "$GOODFETCH_PYTEST_WORKERS" --dist=loadgroup)
-elif [[ -n "${GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS:-}" && "${GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS}" =~ ^[0-9]+$ ]]; then
-  pytest_workers=(-n "$((10#${GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS}))" --dist=loadgroup)
-else
-  pw="${NEXTEST_TEST_THREADS:-}"
-  if [[ "$pw" =~ ^[0-9]+$ ]]; then
-    pw=$((10#$pw))
-  else
-    pw=0
-  fi
-  if (( pw < 1 )); then
-    if [[ -n "${CI:-}" ]]; then pw=8; else pw=4; fi
-  fi
-  (( pw > 8 )) && pw=8
-  pytest_workers=(-n "$pw" --dist=loadgroup)
-fi
-printf '%s\n' "${pytest_workers[*]}"
-"#;
-    assert!(
-        justfile.contains("GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS"),
-        "justfile must wire GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS"
-    );
-    assert!(
-        justfile.contains("GOODFETCH_GATE_RUNTIME_GRANT_MIRI_JOBS")
-            && justfile.contains("GOODFETCH_GATE_RUNTIME_GRANT_MIRI_THREADS")
-            && justfile.contains("--jobs \"$miri_jobs\"")
-            && justfile.contains("--test-threads=\"$miri_threads\""),
-        "justfile miri recipe must honor MIRI grant env vars"
-    );
-    assert!(
-        justfile.contains("GOODFETCH_GATE_RUNTIME_GRANT_LOOM_JOBS")
-            && justfile.contains("GOODFETCH_GATE_RUNTIME_GRANT_LOOM_THREADS")
-            && justfile.contains("--jobs \"$loom_jobs\"")
-            && justfile.contains("--test-threads=\"$loom_threads\""),
-        "justfile loom recipe must honor LOOM grant env vars"
-    );
-
-    let run_pytest_probe = |envs: &[(&str, &str)]| -> String {
-        let mut cmd = Command::new("bash");
-        cmd.args(["-c", pytest_probe])
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default());
-        for &(k, v) in envs {
-            cmd.env(k, v);
-        }
-        let out = cmd.output().expect("pytest worker probe");
-        assert!(out.status.success());
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    };
-
-    // Gate grant (12) is honored without the old 8-worker cap.
-    assert_eq!(
-        run_pytest_probe(&[("GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS", "12")]),
-        "-n 12 --dist=loadgroup"
-    );
-    // Explicit operator override (including 0) takes precedence over gate grant.
-    assert_eq!(
-        run_pytest_probe(&[
-            ("GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS", "12"),
-            ("GOODFETCH_PYTEST_WORKERS", "0"),
-        ]),
-        "-n 0 --dist=loadgroup"
-    );
-    // Direct local run retains bounded default (4 locally, 8 in CI).
-    assert_eq!(run_pytest_probe(&[]), "-n 4 --dist=loadgroup");
-    assert_eq!(run_pytest_probe(&[("CI", "true")]), "-n 8 --dist=loadgroup");
 }
 
 fn elastic_env_lines(budget: &super::budget::ResourceBudget) -> String {

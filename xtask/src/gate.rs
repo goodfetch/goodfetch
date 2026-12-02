@@ -283,10 +283,6 @@ pub(crate) struct HostCheckArguments {
     /// slots (`<dir>/slots/slot-*/owner`).
     #[arg(long)]
     slot_run_dir: Option<std::path::PathBuf>,
-    /// Optional coordination directory where the remaining non-gate slot
-    /// job budget is mirrored (`<dir>/job-budget-gate`).
-    #[arg(long)]
-    mirror_slot_budget: Option<std::path::PathBuf>,
     /// Internal test seam: override Linux cgroup v2 mount root.
     #[arg(long, hide = true)]
     cgroup_root: Option<std::path::PathBuf>,
@@ -537,10 +533,6 @@ fn run_host_check(
         arguments.proc_cgroup.as_deref(),
     );
     let budget = budget::compute_budget_for_profile(&capacity, arguments.profile, overrides);
-    if let Some(mirror_dir) = arguments.mirror_slot_budget {
-        let resolved = environment.path(&mirror_dir);
-        budget::mirror_slot_job_budget(&resolved, budget.slot_job_budget)?;
-    }
     output::line(&budget::render_budget(&budget));
     Ok(())
 }

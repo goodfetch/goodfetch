@@ -19,7 +19,9 @@ use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command as Process;
 
-use anyhow::{Context as _, Result, bail};
+#[cfg(test)]
+use anyhow::Context as _;
+use anyhow::{Result, bail};
 
 /// Default portable fraction of effective host capacity reserved for the host
 /// OS, coordinator, and background daemons (`S6`, spec `#4312` / `#4330`).
@@ -43,6 +45,7 @@ pub(super) const DEFAULT_CO_TENANT_SLOT_PCT: u64 = 12;
 pub(super) const DEFAULT_MIN_FREE_GB: u64 = 65;
 
 /// Filename read every second by the host slot job broker while a gate runs.
+#[cfg(test)]
 pub(super) const SLOT_JOB_BUDGET_GATE_FILE: &str = "job-budget-gate";
 
 /// Operating system family for gate resource isolation planning.
@@ -283,13 +286,7 @@ pub(super) struct RunnerGrants {
 impl RunnerGrants {
     /// Returns the `GOODFETCH_GATE_RUNTIME_GRANT_*` environment variable pairs
     /// exported for child runners inside a gate.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "consumed by S3 DAG executor (#4331) and S2 grant parity tests"
-        )
-    )]
+    #[cfg(test)]
     pub(super) fn env_vars(&self) -> [(&'static str, String); 11] {
         [
             (
@@ -414,6 +411,7 @@ pub(super) struct ResourceBudget {
 
 /// Snapshot returned when mirroring the remaining non-gate slot job budget into
 /// a host coordination directory so callers can restore the prior value on exit.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SlotBudgetMirror {
     pub(super) path: PathBuf,
@@ -511,6 +509,7 @@ pub(super) fn resolve_slot_run_dir(root: &Path, explicit: Option<&Path>) -> Opti
 ///
 /// Never signals, terminates, or modifies any running implementer slot or its
 /// `slots/slot-*/owner` marker.
+#[cfg(test)]
 pub(super) fn mirror_slot_job_budget(
     run_dir: &Path,
     slot_job_budget: usize,

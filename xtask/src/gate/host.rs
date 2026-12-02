@@ -84,7 +84,7 @@ fn read_quiet_share_holder(lock_path: &Path) -> String {
 /// once a figure past its threshold fails `perf`, it changes the step's
 /// verdict and leaves this list. None changes what a step runs or how beyond
 /// what the key holds, so every layer fingerprints one host alike.
-const LAUNCHER_VARIABLES: [&str; 34] = [
+const LAUNCHER_VARIABLES: [&str; 36] = [
     "GOODFETCH_GATE_CGROUP",
     "GOODFETCH_GATE_CEILING_PCT",
     "GOODFETCH_GATE_CO_TENANT_CORES",
@@ -95,6 +95,7 @@ const LAUNCHER_VARIABLES: [&str; 34] = [
     "GOODFETCH_GATE_FAIL_FAST",
     "GOODFETCH_GATE_FLOOR_PCT",
     "GOODFETCH_GATE_FULL",
+    "GOODFETCH_GATE_HOST_SHELL_ONLY",
     "GOODFETCH_GATE_IN_CGROUP",
     "GOODFETCH_GATE_KEY",
     "GOODFETCH_GATE_MEMORY_HIGH_GB",
@@ -119,6 +120,7 @@ const LAUNCHER_VARIABLES: [&str; 34] = [
     "GOODFETCH_GATE_ONLY",
     "GOODFETCH_GATE_RUNNER_IMAGE",
     "GOODFETCH_PERF_PULL_REQUEST",
+    "GOODFETCH_XTASK_BIN",
 ];
 
 /// The variables of the keep-going steps (`ci/keep-going.sh`), which
@@ -152,10 +154,12 @@ pub(super) const LAUNCHER_INTERNAL_PREFIX: &str = "GOODFETCH_GATE_RUNTIME_LAUNCH
 pub(super) const RUNNER_GRANT_PREFIX: &str = "GOODFETCH_GATE_RUNTIME_GRANT_";
 
 /// Removes every launcher-internal `GOODFETCH_GATE_RUNTIME_LAUNCHER_*` variable
-/// currently present in this process's environment from `command` before step
-/// execution.
-pub(super) fn strip_launcher_internal_vars(command: &mut Process) {
-    for (key, _) in std::env::vars_os() {
+/// present in `keys` from `command` before step execution.
+pub(super) fn strip_launcher_internal_vars_from(
+    command: &mut Process,
+    keys: impl IntoIterator<Item = std::ffi::OsString>,
+) {
+    for key in keys {
         if key
             .to_str()
             .is_some_and(|name| name.starts_with(LAUNCHER_INTERNAL_PREFIX))
@@ -163,6 +167,13 @@ pub(super) fn strip_launcher_internal_vars(command: &mut Process) {
             command.env_remove(key);
         }
     }
+}
+
+/// Removes every launcher-internal `GOODFETCH_GATE_RUNTIME_LAUNCHER_*` variable
+/// currently present in this process's environment from `command` before step
+/// execution.
+pub(super) fn strip_launcher_internal_vars(command: &mut Process) {
+    strip_launcher_internal_vars_from(command, std::env::vars_os().map(|(key, _)| key));
 }
 
 /// The parallelism variables dynamically sized by `ci/gate-host.sh` from the

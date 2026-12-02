@@ -8,11 +8,14 @@
 //!
 //! Size: one cohesive concern — the declarative step graph, resource-token
 //! pool, plan resolver, and deterministic DAG scheduling loop.
+#![expect(
+    clippy::disallowed_types,
+    reason = "xtask is a host CLI tool outside the engine loom/sync policy (STYLE.md)"
+)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -111,6 +114,14 @@ impl TokenPool {
         self.active_count = self.active_count.saturating_add(1);
     }
 
+    pub(crate) fn try_acquire(&mut self, demand: ResourceDemand) -> bool {
+        if !self.can_acquire(demand) {
+            return false;
+        }
+        self.acquire(demand);
+        true
+    }
+
     pub(crate) fn release(&mut self, demand: ResourceDemand) {
         let (cpu, mem) = self.effective(demand);
         self.used_cpu = self.used_cpu.saturating_sub(cpu);
@@ -119,6 +130,28 @@ impl TokenPool {
             self.active_exclusives.remove(&token);
         }
         self.active_count = self.active_count.saturating_sub(1);
+    }
+
+    /// Temporarily releases only the CPU and memory tokens of `demand` while
+    /// keeping any [`ExclusiveToken`] and `active_count` held (used when a
+    /// parent suite delegates its non-Rust phase to a nested DAG sharing this
+    /// pool).
+    pub(crate) fn release_compute(&mut self, demand: ResourceDemand) {
+        let (cpu, mem) = self.effective(demand);
+        self.used_cpu = self.used_cpu.saturating_sub(cpu);
+        self.used_memory_gib = self.used_memory_gib.saturating_sub(mem);
+    }
+
+    /// Reacquires the CPU and memory tokens previously released by
+    /// [`Self::release_compute`] before the outer scheduler releases `demand`.
+    pub(crate) fn reacquire_compute(&mut self, demand: ResourceDemand) {
+        let (cpu, mem) = self.effective(demand);
+        self.used_cpu = self.used_cpu.saturating_add(cpu);
+        self.used_memory_gib = self.used_memory_gib.saturating_add(mem);
+    }
+
+    pub(crate) fn has_used_compute(&self) -> bool {
+        self.used_cpu > 0 || self.used_memory_gib > 0
     }
 
     #[cfg(test)]
@@ -219,11 +252,32 @@ pub(crate) fn step_demand(
             memory_gib_tokens: total_memory_gib,
             exclusive: Some(ExclusiveToken::ExclusiveHost),
         },
-        Kind::Beside => ResourceDemand {
-            cpu_tokens: (total_cpu / 4).clamp(1, 4),
-            memory_gib_tokens: (total_memory_gib / 4).clamp(1, 8),
-            exclusive: None,
-        },
+        Kind::Beside => {
+            let grants = derive_runner_grants(total_cpu, total_memory_gib);
+            let (cpu_tokens, memory_gib_tokens) = match Step::from_name(name) {
+                Some(Step::Tlc) => (
+                    grants.tlc_workers.clamp(1, total_cpu),
+                    grants.tlc_heap_mb.div_ceil(1024).clamp(1, total_memory_gib),
+                ),
+                Some(Step::Miri) => (
+                    grants.miri_jobs.clamp(1, total_cpu),
+                    (total_memory_gib / 4).clamp(1, 8).min(total_memory_gib),
+                ),
+                Some(Step::Loom) => (
+                    grants.loom_jobs.clamp(1, total_cpu),
+                    (total_memory_gib / 4).clamp(1, 8).min(total_memory_gib),
+                ),
+                _ => (
+                    (total_cpu / 4).clamp(1, 4).min(total_cpu),
+                    (total_memory_gib / 4).clamp(1, 8).min(total_memory_gib),
+                ),
+            };
+            ResourceDemand {
+                cpu_tokens,
+                memory_gib_tokens,
+                exclusive: None,
+            }
+        }
         Kind::Step | Kind::Command => {
             let heavy = matches!(
                 Step::from_name(name),
@@ -693,6 +747,15 @@ pub(crate) struct SchedulerConfig {
     pub(crate) plan_header: PlanHeader,
 }
 
+impl SchedulerConfig {
+    pub(crate) fn new_pool(&self) -> Arc<Mutex<TokenPool>> {
+        Arc::new(Mutex::new(TokenPool::new(
+            self.total_cpu,
+            self.total_memory_gib,
+        )))
+    }
+}
+
 /// Aggregate result of running the step DAG.
 #[derive(Clone, Debug)]
 pub(crate) struct DagSummary {
@@ -826,8 +889,9 @@ struct SchedulerState<'a> {
     executor: &'a Arc<dyn StepExecutor>,
     all_plan_members: Vec<String>,
     name_to_idx: BTreeMap<&'a str, usize>,
-    pool: TokenPool,
+    pool: Arc<Mutex<TokenPool>>,
     states: Vec<NodeState>,
+    scheduled_actions: Vec<StepAction>,
     outcomes: Vec<Option<StepOutcome>>,
     red: Vec<(String, i32)>,
     first_red_status: Option<i32>,
@@ -846,6 +910,7 @@ impl<'a> SchedulerState<'a> {
         nodes: &'a [DagNode],
         config: &'a SchedulerConfig,
         executor: &'a Arc<dyn StepExecutor>,
+        pool: Arc<Mutex<TokenPool>>,
     ) -> Self {
         let all_plan_members = config
             .plan
@@ -865,8 +930,9 @@ impl<'a> SchedulerState<'a> {
             executor,
             all_plan_members,
             name_to_idx,
-            pool: TokenPool::new(config.total_cpu, config.total_memory_gib),
+            pool,
             states: vec![NodeState::Pending; nodes.len()],
+            scheduled_actions: vec![StepAction::Run; nodes.len()],
             outcomes: vec![None; nodes.len()],
             red: Vec::new(),
             first_red_status: None,
@@ -899,7 +965,11 @@ impl<'a> SchedulerState<'a> {
         }
         for (idx, exec_res) in std::mem::take(&mut self.deferred_beside) {
             let _ = self.executor.record(&self.nodes[idx], &exec_res);
-            self.outcomes[idx] = Some(outcome_from_execution(&self.nodes[idx], exec_res));
+            self.outcomes[idx] = Some(outcome_from_execution(
+                &self.nodes[idx],
+                self.scheduled_actions[idx],
+                exec_res,
+            ));
         }
         self.take_summary(Some(sig))
     }
@@ -917,7 +987,10 @@ impl<'a> SchedulerState<'a> {
     fn wait_one_completion(&mut self) -> Result<(), FatalGateError> {
         if let Ok((idx, res)) = self.rx.recv_timeout(Duration::from_millis(25)) {
             self.running_count -= 1;
-            self.pool.release(self.nodes[idx].demand);
+            self.pool
+                .lock()
+                .expect("invariant: token pool lock not poisoned")
+                .release(self.nodes[idx].demand);
             self.states[idx] = NodeState::Done;
             let exec_res = res?;
             if exec_res.ran_test_step {
@@ -963,7 +1036,11 @@ impl<'a> SchedulerState<'a> {
             self.first_red_status
                 .get_or_insert(exec_res.effective_status);
         }
-        self.outcomes[idx] = Some(outcome_from_execution(node, exec_res));
+        self.outcomes[idx] = Some(outcome_from_execution(
+            node,
+            self.scheduled_actions[idx],
+            exec_res,
+        ));
         Ok(())
     }
 
@@ -1046,13 +1123,18 @@ impl<'a> SchedulerState<'a> {
                 admitted_any = true;
                 continue;
             }
-            if !self.pool.can_acquire(self.nodes[i].demand) {
-                continue;
-            }
             let (action, members, why) =
                 resolve_plan_for_node(&self.nodes[i], self.config.plan.as_ref())?;
             if self.handle_non_running_plan_action(i, action, why) {
                 admitted_any = true;
+                continue;
+            }
+            if !self
+                .pool
+                .lock()
+                .expect("invariant: token pool lock not poisoned")
+                .try_acquire(self.nodes[i].demand)
+            {
                 continue;
             }
             self.spawn_step(i, action, members);
@@ -1159,7 +1241,7 @@ impl<'a> SchedulerState<'a> {
     }
 
     fn spawn_step(&mut self, idx: usize, action: StepAction, members: Vec<String>) {
-        self.pool.acquire(self.nodes[idx].demand);
+        self.scheduled_actions[idx] = action;
         self.states[idx] = NodeState::Running;
         self.running_count += 1;
         let request = StepExecutionRequest {
@@ -1225,7 +1307,11 @@ impl<'a> SchedulerState<'a> {
     }
 }
 
-fn outcome_from_execution(node: &DagNode, exec_res: RawExecutionResult) -> StepOutcome {
+fn outcome_from_execution(
+    node: &DagNode,
+    action: StepAction,
+    exec_res: RawExecutionResult,
+) -> StepOutcome {
     let verdict = if exec_res.effective_status == 0 {
         StepVerdict::Passed
     } else if exec_res.halted {
@@ -1236,7 +1322,7 @@ fn outcome_from_execution(node: &DagNode, exec_res: RawExecutionResult) -> StepO
     StepOutcome {
         step: node.name.clone(),
         stage: node.stage,
-        action: StepAction::Run,
+        action,
         raw_exit_status: Some(exec_res.raw_exit_status),
         verdict,
         elapsed_secs: exec_res.elapsed_secs,
@@ -1248,15 +1334,28 @@ fn outcome_from_execution(node: &DagNode, exec_res: RawExecutionResult) -> StepO
     }
 }
 
-/// Schedules and executes `nodes` under the resource-token pool, preserving
-/// ordered stages, predecessor edges, exclusive barriers, fail-fast, circuit
-/// breaker halting, `GOODFETCH_GATE_ONLY`, and clean `SIGTERM`/`SIGINT` teardown.
+/// Schedules and executes `nodes` under a fresh resource-token pool sized from
+/// `config`.
+#[cfg(test)]
 pub(crate) fn schedule_dag(
     nodes: &[DagNode],
     config: &SchedulerConfig,
     executor: &Arc<dyn StepExecutor>,
 ) -> Result<DagSummary, FatalGateError> {
-    let mut scheduler = SchedulerState::new(nodes, config, executor);
+    schedule_dag_with_pool(nodes, config, executor, config.new_pool())
+}
+
+/// Schedules and executes `nodes` under a caller-supplied shared
+/// [`TokenPool`], preserving ordered stages, predecessor edges, exclusive
+/// barriers, fail-fast, circuit breaker halting, `GOODFETCH_GATE_ONLY`, and
+/// clean `SIGTERM`/`SIGINT` teardown.
+pub(crate) fn schedule_dag_with_pool(
+    nodes: &[DagNode],
+    config: &SchedulerConfig,
+    executor: &Arc<dyn StepExecutor>,
+    pool: Arc<Mutex<TokenPool>>,
+) -> Result<DagSummary, FatalGateError> {
+    let mut scheduler = SchedulerState::new(nodes, config, executor, pool);
     let mut active_stage: Option<Stage> = None;
 
     loop {
@@ -1328,6 +1427,15 @@ pub(crate) fn schedule_dag(
                 return Err(fatal);
             }
         } else if !admitted_any {
+            if scheduler
+                .pool
+                .lock()
+                .expect("invariant: token pool lock not poisoned")
+                .has_used_compute()
+            {
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
             scheduler.abort_running();
             return Err(FatalGateError {
                 exit_code: 1,
@@ -1340,15 +1448,14 @@ pub(crate) fn schedule_dag(
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::disallowed_types,
-    reason = "fake step executor uses host std::sync atomics and mutexes in unit tests"
-)]
 mod tests {
+    use std::sync::mpsc;
+
     use super::{
-        DagNode, ExclusiveToken, FailureClass, KeyValues, ListedStep, PlanHeader,
+        DagNode, ExclusiveToken, FailureClass, FatalGateError, KeyValues, ListedStep, PlanHeader,
         RawExecutionResult, ResourceDemand, SchedulerConfig, StepAction, StepExecutionRequest,
-        StepExecutor, StepOutcome, StepVerdict, TokenPool, build_dag, parse_listing, schedule_dag,
+        StepExecutor, StepOutcome, StepVerdict, TokenPool, build_dag, build_non_rust_dag,
+        derive_runner_grants, parse_listing, schedule_dag, schedule_dag_with_pool, step_demand,
     };
     use crate::gate::steps::{Kind, Stage};
     use std::collections::{BTreeMap, BTreeSet};
@@ -2131,5 +2238,262 @@ smoke-journeys.action=run\n";
                 .iter()
                 .any(|s| s == "docs-samples-check")
         );
+    }
+
+    struct SharedPoolExecutor {
+        pool: Arc<Mutex<TokenPool>>,
+        peak_cpu: Arc<std::sync::atomic::AtomicUsize>,
+        peak_mem: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl SharedPoolExecutor {
+        fn sample(&self) {
+            let guard = self.pool.lock().unwrap();
+            self.peak_cpu
+                .fetch_max(guard.used_cpu, std::sync::atomic::Ordering::SeqCst);
+            self.peak_mem
+                .fetch_max(guard.used_memory_gib, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl StepExecutor for SharedPoolExecutor {
+        fn execute(
+            &self,
+            request: &StepExecutionRequest,
+        ) -> Result<RawExecutionResult, FatalGateError> {
+            self.sample();
+            if request.node.name == "t2-suite" {
+                self.pool
+                    .lock()
+                    .unwrap()
+                    .release_compute(request.node.demand);
+                let sub_nodes = build_non_rust_dag("t2", 24, 64, None, false);
+                let sub_cfg = SchedulerConfig {
+                    total_cpu: 24,
+                    total_memory_gib: 64,
+                    fail_fast: true,
+                    only: None,
+                    plan: None,
+                    plan_header: PlanHeader::default(),
+                };
+                let sub_exec: Arc<dyn StepExecutor> = Arc::new(SharedPoolExecutor {
+                    pool: Arc::clone(&self.pool),
+                    peak_cpu: Arc::clone(&self.peak_cpu),
+                    peak_mem: Arc::clone(&self.peak_mem),
+                });
+                let sub_summary = schedule_dag_with_pool(
+                    &sub_nodes,
+                    &sub_cfg,
+                    &sub_exec,
+                    Arc::clone(&self.pool),
+                )?;
+                self.pool
+                    .lock()
+                    .unwrap()
+                    .reacquire_compute(request.node.demand);
+                assert_eq!(sub_summary.red, []);
+            } else {
+                std::thread::sleep(Duration::from_millis(15));
+                self.sample();
+            }
+            Ok(RawExecutionResult {
+                raw_exit_status: 0,
+                effective_status: 0,
+                elapsed_secs: 0,
+                failure_class: FailureClass::None,
+                log_path: None,
+                junit_path: None,
+                halted: false,
+                breaker_reason: None,
+                record_evidence: Vec::new(),
+                ran_test_step: true,
+                interrupted: false,
+            })
+        }
+    }
+
+    struct WaitForReuseExecutor {
+        reused_tx: Mutex<mpsc::Sender<String>>,
+        reused_rx: Mutex<mpsc::Receiver<String>>,
+    }
+
+    impl StepExecutor for WaitForReuseExecutor {
+        fn execute(
+            &self,
+            request: &StepExecutionRequest,
+        ) -> Result<RawExecutionResult, FatalGateError> {
+            if request.node.name == "tlc" {
+                // Block `tlc` until `t2-suite` resolves as `Reuse` while
+                // `tlc` still holds 100% of the pool's CPU tokens.
+                let resolved = self
+                    .reused_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("t2-suite must resolve as Reuse without waiting for tlc");
+                assert_eq!(resolved, "t2-suite");
+            }
+            Ok(RawExecutionResult {
+                raw_exit_status: 0,
+                effective_status: 0,
+                elapsed_secs: 0,
+                failure_class: FailureClass::None,
+                log_path: None,
+                junit_path: None,
+                halted: false,
+                breaker_reason: None,
+                record_evidence: Vec::new(),
+                ran_test_step: false,
+                interrupted: false,
+            })
+        }
+
+        fn on_non_executed(&self, outcome: &StepOutcome) {
+            if outcome.action == StepAction::Reuse {
+                let _ = self.reused_tx.lock().unwrap().send(outcome.step.clone());
+            }
+        }
+    }
+
+    #[test]
+    fn beside_formal_steps_derive_demands_from_runner_grants_and_share_pool_with_nested_dag() {
+        let grants = derive_runner_grants(24, 64);
+        let tlc = step_demand("tlc", Kind::Beside, 24, 64);
+        assert_eq!(tlc.cpu_tokens, grants.tlc_workers.clamp(1, 24));
+        assert_eq!(
+            tlc.memory_gib_tokens,
+            grants.tlc_heap_mb.div_ceil(1024).clamp(1, 64)
+        );
+        let miri = step_demand("miri", Kind::Beside, 24, 64);
+        assert_eq!(miri.cpu_tokens, grants.miri_jobs.clamp(1, 24));
+        let loom = step_demand("loom", Kind::Beside, 24, 64);
+        assert_eq!(loom.cpu_tokens, grants.loom_jobs.clamp(1, 24));
+
+        // Shared pool prevents outer Beside + nested non-Rust DAG from exceeding 24c/64GiB.
+        let pool = Arc::new(Mutex::new(TokenPool::new(24, 64)));
+        let peak_cpu = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak_mem = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+        let entries = vec![
+            ListedStep {
+                name: "tlc".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["_tlc".to_owned()],
+            },
+            ListedStep {
+                name: "miri".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["miri".to_owned()],
+            },
+            ListedStep {
+                name: "t2-suite".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::T2Integration,
+                just: vec!["_suite".to_owned(), "t2".to_owned()],
+            },
+        ];
+        let nodes = build_dag(&entries, 24, 64);
+        let cfg = SchedulerConfig {
+            total_cpu: 24,
+            total_memory_gib: 64,
+            fail_fast: true,
+            only: None,
+            plan: None,
+            plan_header: PlanHeader::default(),
+        };
+        let exec: Arc<dyn StepExecutor> = Arc::new(SharedPoolExecutor {
+            pool: Arc::clone(&pool),
+            peak_cpu: Arc::clone(&peak_cpu),
+            peak_mem: Arc::clone(&peak_mem),
+        });
+        let summary = schedule_dag_with_pool(&nodes, &cfg, &exec, Arc::clone(&pool))
+            .expect("shared-pool DAG completes without deadlock");
+        assert_eq!(summary.red, []);
+        assert!(
+            peak_cpu.load(std::sync::atomic::Ordering::SeqCst) <= 24,
+            "peak CPU exceeded 24"
+        );
+        assert!(
+            peak_mem.load(std::sync::atomic::Ordering::SeqCst) <= 64,
+            "peak RAM exceeded 64 GiB"
+        );
+    }
+
+    #[test]
+    fn part_scheduled_step_preserves_part_action_in_outcome() {
+        let entries = vec![ListedStep {
+            name: "t2-suite".to_owned(),
+            kind: Kind::Step,
+            stage: Stage::T2Integration,
+            just: vec!["_suite".to_owned(), "t2".to_owned()],
+        }];
+        let nodes = build_dag(&entries, 8, 16);
+        let plan = KeyValues::parse(
+            "previous=none\nhead=abc\nperf.base=-\nunowned=-\nt2-suite.action=part\nt2-suite.members=crate-a\n",
+        );
+        let cfg = SchedulerConfig {
+            total_cpu: 8,
+            total_memory_gib: 16,
+            fail_fast: true,
+            only: None,
+            plan: Some(plan),
+            plan_header: PlanHeader::default(),
+        };
+        let exec: Arc<dyn StepExecutor> = Arc::new(FakeExecutor::new(1));
+        let summary = schedule_dag(&nodes, &cfg, &exec).expect("dag runs");
+        let outcome = summary
+            .outcomes
+            .iter()
+            .find(|o| o.step == "t2-suite")
+            .expect("t2-suite outcome");
+        assert_eq!(outcome.action, StepAction::Part);
+        assert_eq!(outcome.verdict, StepVerdict::Passed);
+    }
+
+    #[test]
+    fn reused_host_step_resolves_while_beside_step_occupies_full_pool() {
+        let entries = vec![
+            ListedStep {
+                name: "tlc".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["_tlc".to_owned()],
+            },
+            ListedStep {
+                name: "t2-suite".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::T2Integration,
+                just: vec!["_suite".to_owned(), "t2".to_owned()],
+            },
+        ];
+        // On a 4c/8GiB pool, `tlc` takes all 4 CPU tokens.
+        let nodes = build_dag(&entries, 4, 8);
+        let plan = KeyValues::parse(
+            "previous=prev\nhead=abc\nperf.base=-\nunowned=-\ntlc.action=run\nt2-suite.action=reuse\nt2-suite.why=green on prev\n",
+        );
+        let (reused_tx, reused_rx) = mpsc::channel::<String>();
+
+        let cfg = SchedulerConfig {
+            total_cpu: 4,
+            total_memory_gib: 8,
+            fail_fast: true,
+            only: None,
+            plan: Some(plan),
+            plan_header: PlanHeader::default(),
+        };
+        let exec: Arc<dyn StepExecutor> = Arc::new(WaitForReuseExecutor {
+            reused_tx: Mutex::new(reused_tx),
+            reused_rx: Mutex::new(reused_rx),
+        });
+        let summary = schedule_dag(&nodes, &cfg, &exec).expect("dag completes");
+        let t2 = summary
+            .outcomes
+            .iter()
+            .find(|o| o.step == "t2-suite")
+            .unwrap();
+        assert_eq!(t2.action, StepAction::Reuse);
+        assert_eq!(t2.verdict, StepVerdict::Reused);
     }
 }

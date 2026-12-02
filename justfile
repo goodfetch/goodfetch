@@ -738,12 +738,14 @@ test suite *packages:
     # exercise records or racing on `_test-tools` / `docs-samples check`.
     shuffled_all=false
     non_rust_only=false
+    rust_only=false
     vitest_only=false
     playwright_only=false
     pytest_only=false
     for package in {{ packages }}; do
       if [[ "$package" == --shuffled-all ]]; then shuffled_all=true
       elif [[ "$package" == --non-rust-only ]]; then non_rust_only=true
+      elif [[ "$package" == --rust-only ]]; then rust_only=true
       elif [[ "$package" == --vitest-only ]]; then vitest_only=true
       elif [[ "$package" == --playwright-only ]]; then playwright_only=true
       elif [[ "$package" == --pytest-only ]]; then pytest_only=true
@@ -772,6 +774,14 @@ test suite *packages:
     fi
     if $non_rust_only; then
       rust=false
+    fi
+    if $rust_only; then
+      rust=true
+      typescript=false
+      vitest_given=false
+      playwright_given=false
+      python=false
+      [[ ${#packages[@]} -gt 0 ]] || packages=(--workspace)
     fi
     if $vitest_only || $playwright_only || $pytest_only; then
       rust=false
@@ -932,7 +942,7 @@ test suite *packages:
     pytest_workers=()
     if [[ -n "${GOODFETCH_PYTEST_WORKERS:-}" ]]; then
       pytest_workers=(-n "$GOODFETCH_PYTEST_WORKERS" --dist=loadgroup)
-    elif [[ -n "${GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS:-}" && "${GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS}" =~ ^[0-9]+$ ]]; then
+    elif [[ -n "${GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS:-}" && "${GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS}" =~ ^[1-9][0-9]*$ ]]; then
       pytest_workers=(-n "$((10#${GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS}))" --dist=loadgroup)
     else
       pw="${NEXTEST_TEST_THREADS:-}"
@@ -2485,12 +2495,30 @@ _test-tools *arguments:
 _clear-exercise-records:
     rm -rf target/test-records target/nextest/ci/junit.xml target/nextest/t2/junit.xml target/non-junit-failure.txt
 
+# Extracts docs code samples into `target/docs-samples/` before concurrent
+# suite runners start so doctests and non-Rust runners share one manifest
+# without racing (`S4`, spec #4312 / #4333).
+_docs-samples-extract:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    xtask_bin="${GOODFETCH_XTASK_BIN:-${CARGO_TARGET_DIR:-target}/debug/xtask}"
+    if [[ -x "$xtask_bin" ]]; then
+      exec "$xtask_bin" docs-samples extract
+    fi
+    exec cargo run --quiet --bin xtask -- docs-samples extract
+
 # Verifies extracted docs code samples against language-check and every runner
 # count file left by doctests, Vitest, and pytest (`S4`, spec #4312 / #4333).
 _docs-samples-check:
     #!/usr/bin/env bash
     set -euo pipefail
-    [[ -f "target/docs-samples/manifest.json" ]] || exit 0
+    if [[ ! -f "target/docs-samples/manifest.json" ]]; then
+      if [[ -f "target/docs-site/language-check.json" ]]; then
+        echo "error: target/docs-site/language-check.json exists but target/docs-samples/manifest.json is missing; run \`xtask docs-samples extract\` first" >&2
+        exit 1
+      fi
+      exit 0
+    fi
     docs_check_args=()
     if [[ -f "target/docs-site/language-check.json" ]]; then
       docs_check_args+=(--language-check target/docs-site/language-check.json)
@@ -2577,14 +2605,15 @@ _gate-steps form:
 # Executes a gate form through the resource-token step DAG scheduler
 # (`xtask gate run`, S3, spec #4312 / #4331). Uses a prebuilt `xtask` binary
 # when available so `SIGTERM` reaches the scheduler directly via `exec`.
+[positional-arguments]
 _gate-run *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    xtask_bin="${GOODFETCH_XTASK_BIN:-target/debug/xtask}"
+    xtask_bin="${GOODFETCH_XTASK_BIN:-${CARGO_TARGET_DIR:-target}/debug/xtask}"
     if [[ -x "$xtask_bin" ]]; then
-      exec "$xtask_bin" gate run {{ args }}
+      exec "$xtask_bin" gate run "$@"
     fi
-    exec cargo run --quiet --bin xtask -- gate run {{ args }}
+    exec cargo run --quiet --bin xtask -- gate run "$@"
 
 # The incremental gate's plan for HEAD (ADR 0135), from the results earlier
 # gate runs of every layer recorded in the folder every worktree shares

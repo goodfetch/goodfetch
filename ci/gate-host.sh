@@ -105,10 +105,11 @@ gate_detect_host_capacity() {
 
   if [[ $gate_host_os == Linux ]]; then
     local cg_root=${GATE_CGROUP_ROOT:-/sys/fs/cgroup}
+    [[ $cg_root == "/" ]] || cg_root=${cg_root%/}
     local proc_cg=${GATE_PROC_CGROUP:-/proc/self/cgroup}
     if [[ -r $proc_cg && -d $cg_root ]]; then
       local rel
-      rel=$(awk -F: '$1 == "0" { print $3; exit }' "$proc_cg" 2>/dev/null || true)
+      rel=$(awk '/^0::/ { print substr($0, 4); exit }' "$proc_cg" 2>/dev/null || true)
       if [[ -n $rel ]]; then
         local dir
         if [[ $rel == "/" ]]; then
@@ -282,6 +283,26 @@ gate_exec_without_launcher_vars() {
   fi
 }
 
+# Executes `"$@"` with the entire `GOODFETCH_GATE_RUNTIME_*` prefix (both
+# `LAUNCHER_*` and `GRANT_*`) stripped from the child environment. Used for
+# non-runner planner invocations (`just _gate-plan`) so older commits'
+# `ci/gate-variables.sh` hash to the exact same host fingerprint (#4312).
+gate_exec_without_runtime_vars() {
+  if declare -F "$1" >/dev/null 2>&1; then
+    "$@"
+    return
+  fi
+  local unset_args=() name
+  while IFS= read -r name; do
+    [[ -z $name ]] || unset_args+=(-u "$name")
+  done < <(compgen -e | grep -E '^GOODFETCH_GATE_RUNTIME_[A-Z0-9_]+$' || true)
+  if [[ ${#unset_args[@]} -gt 0 ]]; then
+    env "${unset_args[@]}" "$@"
+  else
+    "$@"
+  fi
+}
+
 # Half-up integer percentage scaling matching `xtask::gate::budget::scale_pct_*`.
 gate_scale_pct() {
   printf '%s\n' $((($1 * $2 + 50) / 100))
@@ -443,7 +464,7 @@ gate_compute_budget() {
     active_slots=$(gate_detect_co_tenant_slots "$slot_run_dir")
   fi
 
-  local xtask_bin=${GOODFETCH_XTASK_BIN:-target/debug/xtask} hc_out="" hc_args=()
+  local xtask_bin=${GOODFETCH_XTASK_BIN:-${CARGO_TARGET_DIR:-target}/debug/xtask} hc_out="" hc_args=()
   if [[ -x $xtask_bin && -z ${GOODFETCH_GATE_HOST_SHELL_ONLY:-} ]]; then
     hc_args=(
       gate host-check --lock-held --profile "$profile"

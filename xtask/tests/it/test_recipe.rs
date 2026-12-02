@@ -699,4 +699,183 @@ fn skip_docs_samples_check_env_and_private_docs_samples_check_recipe() {
                 .contains("--runner-counts target/docs-samples/counts/vitest-collie.json"),
         "_docs-samples-check must pass language-check and all runner-counts files:\n{calls_after}"
     );
+
+    // Fail-closed: if language-check.json exists without manifest.json, _docs-samples-check must fail.
+    std::fs::remove_file(workspace.path().join("target/docs-samples/manifest.json")).unwrap();
+    let missing_manifest = workspace
+        .just(&stand_in)
+        .arg("_docs-samples-check")
+        .env("CARGO_NET_OFFLINE", "true")
+        .output()
+        .unwrap();
+    assert_ne!(
+        missing_manifest.status.code(),
+        Some(0),
+        "_docs-samples-check must fail closed when language-check.json exists without manifest.json"
+    );
+}
+
+#[test]
+fn justfile_pytest_miri_and_loom_honor_reserved_grants_and_reject_zero_grant() {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+
+    // 1. Real `just test t2 --shuffled-all --pytest-only` worker selection.
+    let run_pytest = |envs: &[(&str, &str)]| -> String {
+        let (workspace, stand_in) = setup_split_runner_fixture(&repository);
+        workspace.write("target/test-tools.json", b"{}\n");
+        let mut cmd = workspace.just(&stand_in);
+        cmd.args(["test", "t2", "--shuffled-all", "--pytest-only"])
+            .env_remove("CI")
+            .env_remove("NEXTEST_TEST_THREADS")
+            .env_remove("GOODFETCH_PYTEST_WORKERS")
+            .env_remove("GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS")
+            .env("GOODFETCH_GATE_RUNTIME_TEST_TOOLS_READY", "1")
+            .env("GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK", "1")
+            .env("CARGO_NET_OFFLINE", "true");
+        for &(k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::read_to_string(stand_in.join("runner-calls")).unwrap_or_default()
+    };
+
+    let grant_12 = run_pytest(&[("GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS", "12")]);
+    assert!(
+        grant_12.contains("-n 12 --dist=loadgroup"),
+        "expected grant 12 in pytest invocation:\n{grant_12}"
+    );
+    let override_0 = run_pytest(&[
+        ("GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS", "12"),
+        ("GOODFETCH_PYTEST_WORKERS", "0"),
+    ]);
+    assert!(
+        override_0.contains("-n 0 --dist=loadgroup"),
+        "expected operator override 0 in pytest invocation:\n{override_0}"
+    );
+    let zero_grant_local = run_pytest(&[("GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS", "0")]);
+    assert!(
+        zero_grant_local.contains("-n 4 --dist=loadgroup"),
+        "zero grant must be rejected and fall back to local default 4:\n{zero_grant_local}"
+    );
+    let zero_grant_ci = run_pytest(&[
+        ("GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS", "0"),
+        ("CI", "true"),
+    ]);
+    assert!(
+        zero_grant_ci.contains("-n 8 --dist=loadgroup"),
+        "zero grant in CI must fall back to CI default 8:\n{zero_grant_ci}"
+    );
+}
+
+#[test]
+fn justfile_miri_and_loom_honor_reserved_grants_and_reject_zero_grant() {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+
+    // Real `just miri` and `just loom` recipes with stand-in `uv` (real python3) and `cargo`.
+    let workspace = create_fixture_workspace(&repository);
+    workspace.write(
+        "ci/miri.toml",
+        b"toolchain = \"nightly-2026-01-01\"\n[[module]]\ncrate = \"goodfetch-engine\"\nfilter = \"lease::\"\n",
+    );
+    workspace.write(
+        "ci/loom.toml",
+        b"preemptions = 2\n[[module]]\ncrate = \"goodfetch-engine\"\nfilter = \"loom::\"\n",
+    );
+    let stand_in = workspace.path().join("stand-in");
+    std::fs::create_dir_all(&stand_in).unwrap();
+    let cargo_calls = stand_in.join("cargo-calls");
+    write_executable(
+        &stand_in.join("cargo"),
+        &format!(
+            "#!/bin/sh\necho \"$*\" >>\"{}\"\nexit 0\n",
+            cargo_calls.display()
+        ),
+    );
+    write_executable(
+        &stand_in.join("uv"),
+        "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    python) shift; exec python3 \"$@\" ;;\n    *) shift ;;\n  esac\ndone\nexit 1\n",
+    );
+
+    let run_recipe = |recipe: &str, envs: &[(&str, &str)]| -> String {
+        let _ = std::fs::remove_file(&cargo_calls);
+        let mut cmd = workspace.just(&stand_in);
+        cmd.arg(recipe)
+            .env_remove("GOODFETCH_GATE_RUNTIME_GRANT_MIRI_JOBS")
+            .env_remove("GOODFETCH_GATE_RUNTIME_GRANT_MIRI_THREADS")
+            .env_remove("GOODFETCH_GATE_RUNTIME_GRANT_LOOM_JOBS")
+            .env_remove("GOODFETCH_GATE_RUNTIME_GRANT_LOOM_THREADS");
+        for &(k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{recipe} failed:\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::read_to_string(&cargo_calls).unwrap_or_default()
+    };
+
+    let miri_granted = run_recipe(
+        "miri",
+        &[
+            ("GOODFETCH_GATE_RUNTIME_GRANT_MIRI_JOBS", "8"),
+            ("GOODFETCH_GATE_RUNTIME_GRANT_MIRI_THREADS", "6"),
+        ],
+    );
+    assert!(
+        miri_granted.contains("--jobs 8") && miri_granted.contains("--test-threads=6"),
+        "miri must honor grants:\n{miri_granted}"
+    );
+    let miri_default = run_recipe(
+        "miri",
+        &[
+            ("GOODFETCH_GATE_RUNTIME_GRANT_MIRI_JOBS", "0"),
+            ("GOODFETCH_GATE_RUNTIME_GRANT_MIRI_THREADS", "0"),
+        ],
+    );
+    assert!(
+        miri_default.contains("--jobs 4") && miri_default.contains("--test-threads=4"),
+        "miri must reject 0 grants and fall back to 4/4:\n{miri_default}"
+    );
+
+    let loom_granted = run_recipe(
+        "loom",
+        &[
+            ("GOODFETCH_GATE_RUNTIME_GRANT_LOOM_JOBS", "7"),
+            ("GOODFETCH_GATE_RUNTIME_GRANT_LOOM_THREADS", "5"),
+        ],
+    );
+    assert!(
+        loom_granted.contains("--jobs 7") && loom_granted.contains("--test-threads=5"),
+        "loom must honor grants:\n{loom_granted}"
+    );
+    let loom_default = run_recipe(
+        "loom",
+        &[
+            ("GOODFETCH_GATE_RUNTIME_GRANT_LOOM_JOBS", "0"),
+            ("GOODFETCH_GATE_RUNTIME_GRANT_LOOM_THREADS", "0"),
+        ],
+    );
+    assert!(
+        loom_default.contains("--jobs 4") && loom_default.contains("--test-threads=4"),
+        "loom must reject 0 grants and fall back to 4/4:\n{loom_default}"
+    );
 }

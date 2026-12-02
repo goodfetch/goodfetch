@@ -1725,8 +1725,9 @@ fn a_proxied_session_answers_407_and_holds_interception_and_proxy_permits_to_the
 /// A proxied pool Session with no `politeness.proxy.*` limit and no learned
 /// ceiling counts no Politeness work per hop beyond ADR 0142's contract (0
 /// `E6.transactions`, 0 per-permit `E6.opens`, 1 Delegation), and under
-/// `politeness.sharing: "run"` opens no Politeness file and uses at most 1
-/// in-memory message per proxy Permit (#2376).
+/// `politeness.sharing: "run"` opens no Politeness file and uses 2 in-memory
+/// actor round trips per proxy Permit (1 `take` + 1 `give_back`, within ADR
+/// 0142's `<= 2` `F3.politeness_read_round_trips` cap; #2376).
 ///
 /// Covers: setting:proxy.server, setting:politeness.sharing
 #[test]

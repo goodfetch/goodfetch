@@ -1566,27 +1566,17 @@ fn response_observer_counts_each_observed_body_read_and_ignores_unmatched() {
         assert_eq!(work.read(Row::ObservedBodyReads), 0);
 
         let check = async {
+            let empty = json!({});
             // 1. Unstaged matching response -> reads via Network.getResponseBody (count = 1).
-            assert!(
-                played
-                    .send(&network_events(
-                        "req-cdp",
-                        "https://site.test/observed/cdp",
-                        &json!({}),
-                        12.0,
-                    ))
-                    .await
-            );
+            let cdp = network_events("req-cdp", "https://site.test/observed/cdp", &empty, 12.0);
+            assert!(played.send(&cdp).await);
             let command = played.command().await;
             assert_eq!(command["method"], "Network.getResponseBody");
-            assert!(
-                played
-                    .send(&[answer(
-                        &command,
-                        json!({ "body": "from-cdp", "base64Encoded": false }),
-                    )])
-                    .await
-            );
+            let reply = [answer(
+                &command,
+                json!({ "body": "from-cdp", "base64Encoded": false }),
+            )];
+            assert!(played.send(&reply).await);
             let (url, body) = seen_rx.recv().await.expect("observer sees cdp response");
             assert_eq!(url, "https://site.test/observed/cdp");
             assert_eq!(body, Some(b"from-cdp".to_vec()));
@@ -1597,32 +1587,46 @@ fn response_observer_counts_each_observed_body_read_and_ignores_unmatched() {
                 "req-staged".to_owned(),
                 StagedBody::Whole(Bytes::from_static(b"from-staged")),
             );
-            assert!(
-                played
-                    .send(&network_events(
-                        "req-staged",
-                        "https://site.test/observed/staged",
-                        &json!({}),
-                        11.0,
-                    ))
-                    .await
+            let staged = network_events(
+                "req-staged",
+                "https://site.test/observed/staged",
+                &empty,
+                11.0,
             );
+            assert!(played.send(&staged).await);
             let (url, body) = seen_rx.recv().await.expect("observer sees staged response");
             assert_eq!(url, "https://site.test/observed/staged");
             assert_eq!(body, Some(b"from-staged".to_vec()));
             assert_eq!(work.read(Row::ObservedBodyReads), 2);
 
-            // 3. Unmatched response -> not observed, count stays 2.
+            // 3. Unmatched response -> not observed, and a waiter-driven body
+            //    read on it still counts zero on `C5.observed_body_reads`.
             let mut loaded = events.listen(PageEventName::Load, false);
             let mut batch = Vec::from(network_events(
                 "req-ignored",
                 "https://site.test/other",
-                &json!({}),
+                &empty,
                 10.0,
             ));
             batch.push(event("Page.loadEventFired", json!({ "timestamp": 2.0 })));
             assert!(played.send(&batch).await);
             assert!(loaded.heard().await.is_some());
+            assert_eq!(work.read(Row::ObservedBodyReads), 2);
+
+            let deadline = events
+                .wait_deadline(Some(Some(5_000)))
+                .expect("invariant: five seconds is a valid wait");
+            let (handle, ()) =
+                tokio::join!(events.body("req-ignored", Form::Catalog, deadline), async {
+                    let command = played.command().await;
+                    assert_eq!(command["method"], "Network.getResponseBody");
+                    let reply = [answer(
+                        &command,
+                        json!({ "body": "from-waiter", "base64Encoded": false }),
+                    )];
+                    assert!(played.send(&reply).await);
+                });
+            assert!(handle.is_ok(), "waiter body read succeeds: {handle:?}");
             assert_eq!(work.read(Row::ObservedBodyReads), 2);
         };
 

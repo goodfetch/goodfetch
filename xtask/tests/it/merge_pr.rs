@@ -321,10 +321,6 @@ fn merge_command(workspace: &Workspace, stand_in: &Path, variables: &[(&str, &st
     command
         .arg(NUMBER)
         .env("PATH", format!("{}:/usr/bin:/bin", stand_in.display()))
-        .env(
-            "GOODFETCH_GATE_BACKSTOP_LOG",
-            workspace.path().join("no-backstop"),
-        )
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .envs(variables.iter().copied());

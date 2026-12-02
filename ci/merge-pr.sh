@@ -657,7 +657,7 @@ take_the_bases_side() (
 )
 
 # Reads the pull request, its state, head, base, head branch and title, and
-# refuses one the gate cannot merge: closed, a draft, past the merge cap,
+# refuses one the gate cannot merge: closed, a draft,
 # moved while it was read, whose merge would close other issues than its
 # `Closes` lines name, or in conflict with its base's tip outside the
 # folders `xtask codegen` owns. A head without that tip leaves in
@@ -801,7 +801,7 @@ fi
 # backstop that sees this gate lets it end first and says so in its lock, and
 # the gate then goes on (ci/gate-worktree.sh). Behind a backstop the wait can
 # last hours, so a gate that waited reads its pull request again: it judges
-# the head, the base and the merge cap as they are once it starts.
+# the head and the base as they are once it starts.
 waiting_for=""
 while ahead=$(run_in_the_backstops_worktree "$$") && [[ -n $ahead ]]; do
   if [[ $ahead != "$waiting_for" ]]; then

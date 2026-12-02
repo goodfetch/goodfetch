@@ -161,6 +161,20 @@ conclude() {
   exit "$verdict"
 }
 
+orig_args=("$@")
+gate_xtask_bin=""
+while [[ ${1:-} == --xtask ]]; do
+  gate_xtask_bin=${2:?usage: ci/pre-merge.sh [--xtask <path>] [all|t2|quick|batch|docs|preflight]}
+  shift 2
+done
+if [[ -n $gate_xtask_bin ]]; then
+  # Pass the resolved xtask binary path explicitly into every `just` recipe
+  # invoked by this gate (never via an ambient environment variable; Spec #4301 / #4311).
+  just() {
+    command just xtask_bin="$gate_xtask_bin" "$@"
+  }
+fi
+
 all=${1:-}
 case "$all" in
   all | t2 | quick | batch | docs | preflight | "") ;;
@@ -212,7 +226,7 @@ os_services() {
 # unsetting them and starving concurrent agents. A run over what changed keeps
 # the caller's values.
 if [[ $form != changed ]]; then
-  gate_compute_budget
+  gate_compute_budget "$gate_xtask_bin"
   if [[ -z ${GOODFETCH_GATE_IN_CGROUP:-} ]]; then
     echo "Gate budget: cores=$gate_cores/$gate_total_cpus (AllowedCPUs=$gate_cpus), MemoryHigh=${gate_memory_high_gb}G, NEXTEST_TEST_THREADS=$NEXTEST_TEST_THREADS, CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS"
   fi
@@ -235,7 +249,7 @@ if [[ -n $planning ]]; then
   records=$("$(dirname "${BASH_SOURCE[0]}")/gate-records.sh")
   if [[ -z ${GOODFETCH_GATE_IN_CGROUP:-} ]]; then
     gate_check_free_disk target "The gate's target/"
-    gate_maybe_enter_cgroup "${BASH_SOURCE[0]}" "$@"
+    gate_maybe_enter_cgroup "${BASH_SOURCE[0]}" ${orig_args[@]+"${orig_args[@]}"}
   fi
 fi
 
@@ -855,7 +869,11 @@ pre_merge_suite_chunked() {
       docs_check_args+=(--language-check target/docs-site/language-check.json)
     fi
     local docs_check_status=0
-    timed "$step_name" cargo run --quiet --bin xtask -- docs-samples check "${docs_check_args[@]}" || docs_check_status=$?
+    if [[ -n $gate_xtask_bin ]]; then
+      timed "$step_name" "$gate_xtask_bin" docs-samples check "${docs_check_args[@]}" || docs_check_status=$?
+    else
+      timed "$step_name" cargo run --quiet --bin xtask -- docs-samples check "${docs_check_args[@]}" || docs_check_status=$?
+    fi
     if [[ $docs_check_status -ne 0 ]]; then
       mkdir -p target
       echo "docs-samples-check:$docs_check_status" >> target/non-junit-failure.txt

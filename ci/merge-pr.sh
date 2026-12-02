@@ -288,6 +288,14 @@ write_failure_summary() {
 # warns. The exit status comes last, as the caller ends on it.
 started=""
 locked=""
+gate_xtask_bin=""
+run_gate_xtask() {
+  if [[ -n $gate_xtask_bin ]]; then
+    (cd "$worktree" && "$gate_xtask_bin" "$@")
+  else
+    (cd "$worktree" && cargo run --quiet --locked --bin xtask -- "$@")
+  fi
+}
 on_exit() {
   local status=$?
   trap '' TERM HUP INT
@@ -296,7 +304,7 @@ on_exit() {
   fi
   record_gate_timing "$status"
   if [[ -n $started ]]; then
-    (cd "$worktree" && cargo run --quiet --locked --bin xtask -- sweep-target --read-since "$started") ||
+    run_gate_xtask sweep-target --read-since "$started" ||
       echo "warning: the gate's target/ was not swept" >&2
   fi
   if declare -F gate_release_quiet_share_lock >/dev/null 2>&1; then
@@ -771,10 +779,26 @@ fi
 
 gate_worktree_checkout "$head"
 
+# Build xtask once from the gated commit after merge settlement and codegen,
+# and pass its resolved path explicitly across all downstream gate commands so
+# a stale binary from an earlier commit can never run (Spec #4301 / #4311).
+build_gate_xtask() {
+  (cd "$worktree" && cargo build --quiet --locked --bin xtask)
+  local target_dir="${CARGO_TARGET_DIR:-$worktree/target}"
+  local candidate="$target_dir/debug/xtask"
+  if [[ ! -x $candidate && -x "$candidate.exe" ]]; then
+    candidate="$candidate.exe"
+  fi
+  if [[ -x $candidate ]]; then
+    gate_xtask_bin=$candidate
+  fi
+}
+build_gate_xtask
+
 # The head's own `xtask affected` says what the change is; a selection
 # without a `gate=` line or with a gate this script does not know fails
 # before any step.
-selection=$(cd "$worktree" && cargo run --quiet --locked --bin xtask -- affected --base "origin/$base" --head "$head")
+selection=$(run_gate_xtask affected --base "origin/$base" --head "$head")
 affected=$(output_value gate "$selection")
 case $affected in
   quick | docs | full) ;;
@@ -841,11 +865,13 @@ set -m
   # fails the gate.
   COMPILER_CACHE_REQUIRED=1 "$compiler_cache"
   just fetch
+  pre_merge_just_args=()
+  [[ -z $gate_xtask_bin ]] || pre_merge_just_args+=(xtask_bin="$gate_xtask_bin")
   if [[ $gate == quick || $gate == docs || $gate == t2 ]]; then
     if [[ $gate == t2 && -n $observe_t2 ]]; then
-      GOODFETCH_OBSERVE_T2=1 just pre-merge "$gate"
+      GOODFETCH_OBSERVE_T2=1 just "${pre_merge_just_args[@]}" pre-merge "$gate"
     else
-      just pre-merge "$gate"
+      just "${pre_merge_just_args[@]}" pre-merge "$gate"
     fi
   else
     # What the pull request's "Performance change" section and its owner's
@@ -854,13 +880,13 @@ set -m
     # table: no figure past its threshold fails (ADR 0134, as amended on
     # 2026-10-22). So a read that fails, GitHub's API being down, is said and
     # leaves the verdict to the gate's steps.
-    if GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token)}" cargo run --quiet --locked --bin xtask -- \
+    if GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token)}" run_gate_xtask \
       perf pull-request --number "$number" --save target/perf-pull-request.json; then
       export GOODFETCH_PERF_PULL_REQUEST="$worktree/target/perf-pull-request.json"
     else
       echo "warning: the pull request's acceptance could not be read; the gate's steps decide" >&2
     fi
-    just pre-merge all
+    just "${pre_merge_just_args[@]}" pre-merge all
   fi
 ) &
 steps=$!
@@ -927,7 +953,7 @@ elif [[ $gate == quick || $gate == docs ]]; then
   fi
 elif [[ $(git rev-parse "$merged^{tree}") == $(git rev-parse "$head^{tree}") ]] &&
   (cd "$worktree" && rm -rf "$listings" &&
-    cargo run --quiet --locked --bin xtask -- stress listings --cargo-profile test --out "$listings" &&
+    run_gate_xtask stress listings --cargo-profile test --out "$listings" &&
     mv "$listings/$head" "$listings/$merged"); then
   echo "Saved the stress listings of $merged for the next gate"
 else

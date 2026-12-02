@@ -34,9 +34,11 @@ gate_detect_host_capacity() {
 # explicit overrides (`GOODFETCH_GATE_CORES`, `GOODFETCH_GATE_CPUS`,
 # `GOODFETCH_GATE_MEMORY_HIGH_GB`), exporting `NEXTEST_TEST_THREADS` and
 # `CARGO_BUILD_JOBS` while preserving `.config/nextest.toml` concurrency groups.
-# Calls a prebuilt `xtask gate host-check` when available and falls back to the
-# equivalent shell math before `xtask` is built.
+# Calls an explicitly passed prebuilt `xtask` binary (`gate_compute_budget
+# [xtask_bin]`) when provided and falls back to the equivalent shell math when
+# omitted (never reading an unverified ambient binary path; Spec #4301 / #4311).
 gate_compute_budget() {
+  local xtask_bin=${1:-} hc_out="" hc_args=()
   gate_detect_host_capacity
 
   if [[ -n ${GOODFETCH_GATE_CORES:-} ]] && { ! [[ $GOODFETCH_GATE_CORES =~ ^[0-9]+$ ]] || ((GOODFETCH_GATE_CORES < 1)); }; then
@@ -48,8 +50,7 @@ gate_compute_budget() {
     exit 2
   fi
 
-  local xtask_bin=${GOODFETCH_XTASK_BIN:-target/debug/xtask} hc_out="" hc_args=()
-  if [[ -x $xtask_bin && -z ${GOODFETCH_GATE_HOST_SHELL_ONLY:-} ]]; then
+  if [[ -n $xtask_bin && -x $xtask_bin && -z ${GOODFETCH_GATE_HOST_SHELL_ONLY:-} ]]; then
     hc_args=(gate host-check --lock-held)
     [[ -z ${GOODFETCH_GATE_CORES:-} ]] || hc_args+=(--cores "$GOODFETCH_GATE_CORES")
     [[ -z ${GOODFETCH_GATE_CPUS:-} ]] || hc_args+=(--cpus "$GOODFETCH_GATE_CPUS")

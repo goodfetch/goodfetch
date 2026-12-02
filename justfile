@@ -42,6 +42,15 @@ export RUSTC_WRAPPER := if GOODFETCH_SCCACHE != "" { justfile_directory() / "ci/
 # In CI, test builds use the `ci-test` Cargo profile (ADR 0061).
 test_profile := if env("CI", "") != "" { "ci-test" } else { "test" }
 
+# Explicit prebuilt xtask binary path passed by the gate orchestrator
+# (`just xtask_bin=/abs/path/to/xtask ...`) after building from the gated
+# commit (Spec #4301 / #4311). Never read from an ambient environment variable:
+# standalone developer invocations leave it empty and fall back to Cargo.
+xtask_bin := ""
+_xtask := if xtask_bin != "" { quote(xtask_bin) } else { "cargo run --quiet --bin xtask --" }
+_xtask_build := if xtask_bin != "" { "test -x " + quote(xtask_bin) } else { "cargo build --quiet --bin xtask" }
+_just_xtask := if xtask_bin != "" { "xtask_bin=" + quote(xtask_bin) } else { "" }
+
 # The exercise audit's verdict in the Pre-merge and Release suites (ADR 0072):
 # `gate`, so a declaring test that never reached its Feature fails them;
 # `report` lists the findings and fails nothing, for a local look
@@ -87,13 +96,13 @@ lint-documents:
     steps_begin lint-documents
     step fmt-check '{{ just_executable() }} fmt-check'
     step typos 'ci/tool.sh typos typos'
-    step xtask 'cargo build --quiet --bin xtask'
-    step --after xtask xtask-register 'cargo run --quiet --bin xtask -- register check'
-    step --after xtask xtask-features 'cargo run --quiet --bin xtask -- features check'
-    step --after xtask xtask-wording 'cargo run --quiet --bin xtask -- wording'
-    step --after xtask xtask-nextest-parity 'cargo run --quiet --bin xtask -- nextest-parity'
-    step --after xtask xtask-journeys 'cargo run --quiet --bin xtask -- journeys check'
-    step --after xtask xtask-docs-samples '{{ just_executable() }} docs-samples'
+    step xtask '{{ _xtask_build }}'
+    step --after xtask xtask-register '{{ _xtask }} register check'
+    step --after xtask xtask-features '{{ _xtask }} features check'
+    step --after xtask xtask-wording '{{ _xtask }} wording'
+    step --after xtask xtask-nextest-parity '{{ _xtask }} nextest-parity'
+    step --after xtask xtask-journeys '{{ _xtask }} journeys check'
+    step --after xtask xtask-docs-samples '{{ just_executable() }} {{ _just_xtask }} docs-samples'
     step repository-files 'ci/repository-files.sh'
     steps_end
 
@@ -103,7 +112,7 @@ lint-documents:
 docs-samples:
     #!/usr/bin/env bash
     set -euo pipefail
-    cargo run --quiet --bin xtask -- docs-samples extract
+    {{ _xtask }} docs-samples extract
     check_args=()
     if [[ -f "target/docs-site/language-check.json" ]]; then
       check_args+=(--language-check target/docs-site/language-check.json)
@@ -114,7 +123,7 @@ docs-samples:
         check_args+=(--runner-counts "$count_file")
       fi
     done
-    cargo run --quiet --bin xtask -- docs-samples check ${check_args[@]+"${check_args[@]}"}
+    {{ _xtask }} docs-samples check ${check_args[@]+"${check_args[@]}"}
 
 # The checks of `just lint` that a combination of changes can fail though
 # each change passed them alone: the lockfiles and the workspace-hack match
@@ -136,16 +145,16 @@ lint-drift:
     step uv-lock 'uv lock --check --offline'
     # The workspace-hack is current and every member takes it (ADR 0094).
     step workspace-hack 'ci/tool.sh cargo-hakari ci/workspace-hack.sh check'
-    step xtask 'cargo build --quiet --bin xtask'
-    step --after xtask xtask-modules 'cargo run --quiet --bin xtask -- modules'
-    step --after xtask xtask-codegen 'cargo run --quiet --bin xtask -- codegen --check'
-    step --after xtask xtask-clients 'cargo run --quiet --bin xtask -- clients check'
-    step --after xtask xtask-mcp 'cargo run --quiet --bin xtask -- mcp check'
-    step --after xtask xtask-sdk-manifests 'cargo run --quiet --bin xtask -- sdk-manifests'
-    step --after xtask xtask-sdk-exports 'cargo run --quiet --bin xtask -- sdk-exports'
-    step --after xtask xtask-compat 'cargo run --quiet --bin xtask -- compat check'
-    step --after xtask xtask-api-check 'cargo run --quiet --bin xtask -- api-check'
-    step --after xtask xtask-sdk-api 'cargo run --quiet --bin xtask -- sdk-api'
+    step xtask '{{ _xtask_build }}'
+    step --after xtask xtask-modules '{{ _xtask }} modules'
+    step --after xtask xtask-codegen '{{ _xtask }} codegen --check'
+    step --after xtask xtask-clients '{{ _xtask }} clients check'
+    step --after xtask xtask-mcp '{{ _xtask }} mcp check'
+    step --after xtask xtask-sdk-manifests '{{ _xtask }} sdk-manifests'
+    step --after xtask xtask-sdk-exports '{{ _xtask }} sdk-exports'
+    step --after xtask xtask-compat '{{ _xtask }} compat check'
+    step --after xtask xtask-api-check '{{ _xtask }} api-check'
+    step --after xtask xtask-sdk-api '{{ _xtask }} sdk-api'
     steps_end
 
 # The type checks of the TypeScript and Python code, over the workspace: the
@@ -211,53 +220,53 @@ lint:
     step cargo-shear 'ci/tool.sh cargo-shear cargo shear'
     step tool-versions 'ci/tool-versions.sh'
     steps_lane_end
-    step lint-documents '{{ just_executable() }} lint-documents'
+    step lint-documents '{{ just_executable() }} {{ _just_xtask }} lint-documents'
     step ignored-sources 'ci/ignored-sources.sh'
     step cargo-lock 'cargo metadata --locked --format-version 1 > /dev/null'
     step kennel-lock 'cd kennel && cargo metadata --locked --offline --format-version 1 > /dev/null'
-    step lint-drift '{{ just_executable() }} lint-drift'
-    step xtask 'cargo build --quiet --bin xtask'
+    step lint-drift '{{ just_executable() }} {{ _just_xtask }} lint-drift'
+    step xtask '{{ _xtask_build }}'
     step --after cargo-lock clippy 'cargo clippy --workspace --all-targets --all-features -- -D warnings'
     # The first-party crates the workspace excludes, the forks under vendor/ aside.
     step --after cargo-lock --after kennel-lock clippy-excluded 'ci/clippy-excluded.sh'
     # External competitor lockfiles discovered declaratively from
     # `goodfetch-bench/competitors/*/competitor.toml` (spec #4144).
     step competitors-install 'bash -euo pipefail -c "for d in goodfetch-bench/competitors/*; do [[ -f \"\$d/competitor.toml\" ]] || continue; if [[ -f \"\$d/pnpm-lock.yaml\" ]]; then pnpm install --frozen-lockfile --reporter=silent --dir \"\$d\"; fi; if [[ -f \"\$d/uv.lock\" ]]; then uv sync --frozen --quiet --directory \"\$d\"; fi; done"'
-    step --after xtask --after competitors-install xtask-notices 'cargo run --quiet --bin xtask -- notices --competitors-dir goodfetch-bench/competitors'
+    step --after xtask --after competitors-install xtask-notices '{{ _xtask }} notices --competitors-dir goodfetch-bench/competitors'
     # The Kennel's manifest's lints, `rust-version` and shared dependency
     # versions against the root's (ADR 0141).
-    step --after xtask xtask-kennel-manifest 'cargo run --quiet --bin xtask -- kennel-manifest'
-    step --after xtask xtask-workflow-policy 'cargo run --quiet --bin xtask -- workflow-policy'
-    step --after xtask xtask-egress 'cargo run --quiet --bin xtask -- egress check'
-    step --after xtask xtask-os-services 'cargo run --quiet --bin xtask -- os-services workflows'
-    step --after xtask xtask-fixture-size 'cargo run --quiet --bin xtask -- fixture-size'
-    step --after xtask xtask-image-pins 'cargo run --quiet --bin xtask -- image-pins'
+    step --after xtask xtask-kennel-manifest '{{ _xtask }} kennel-manifest'
+    step --after xtask xtask-workflow-policy '{{ _xtask }} workflow-policy'
+    step --after xtask xtask-egress '{{ _xtask }} egress check'
+    step --after xtask xtask-os-services '{{ _xtask }} os-services workflows'
+    step --after xtask xtask-fixture-size '{{ _xtask }} fixture-size'
+    step --after xtask xtask-image-pins '{{ _xtask }} image-pins'
     # The SDKs' runtime matrix holds ADR 0069's runtimes in each suite's set.
-    step --after xtask xtask-runtimes 'cargo run --quiet --bin xtask -- runtimes'
-    step --after xtask xtask-output-scans 'cargo run --quiet --bin xtask -- output-scans'
-    step --after xtask xtask-screenshots 'cargo run --quiet --bin xtask -- screenshots check'
-    step --after xtask xtask-dependency-direction 'cargo run --quiet --bin xtask -- dependency-direction'
-    step --after xtask xtask-package-dependencies 'cargo run --quiet --bin xtask -- package-dependencies'
-    step --after xtask xtask-mocking-lockfile 'cargo run --quiet --bin xtask -- mocking-lockfile'
-    step --after xtask xtask-telemetry 'cargo run --quiet --bin xtask -- telemetry'
-    step --after xtask xtask-no-retry 'cargo run --quiet --bin xtask -- no-retry'
-    step --after xtask xtask-child-cargo 'cargo run --quiet --bin xtask -- child-cargo'
-    step --after xtask xtask-test-seams 'cargo run --quiet --bin xtask -- test-seams'
-    step --after xtask xtask-test-tiers 'cargo run --quiet --bin xtask -- test-tiers'
-    step --after xtask xtask-received-requests 'cargo run --quiet --bin xtask -- received-requests'
-    step --after xtask xtask-recordings 'cargo run --quiet --bin xtask -- recordings check'
-    step --after xtask xtask-mask-writers 'cargo run --quiet --bin xtask -- mask-writers'
-    step --after xtask xtask-interrupted-locks 'cargo run --quiet --bin xtask -- interrupted-locks'
-    step --after xtask xtask-expect-invariant 'cargo run --quiet --bin xtask -- expect-invariant'
-    step --after xtask xtask-quarantine 'GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token 2>/dev/null || true)}" cargo run --quiet --bin xtask -- quarantine check --cargo-profile {{ test_profile }}'
+    step --after xtask xtask-runtimes '{{ _xtask }} runtimes'
+    step --after xtask xtask-output-scans '{{ _xtask }} output-scans'
+    step --after xtask xtask-screenshots '{{ _xtask }} screenshots check'
+    step --after xtask xtask-dependency-direction '{{ _xtask }} dependency-direction'
+    step --after xtask xtask-package-dependencies '{{ _xtask }} package-dependencies'
+    step --after xtask xtask-mocking-lockfile '{{ _xtask }} mocking-lockfile'
+    step --after xtask xtask-telemetry '{{ _xtask }} telemetry'
+    step --after xtask xtask-no-retry '{{ _xtask }} no-retry'
+    step --after xtask xtask-child-cargo '{{ _xtask }} child-cargo'
+    step --after xtask xtask-test-seams '{{ _xtask }} test-seams'
+    step --after xtask xtask-test-tiers '{{ _xtask }} test-tiers'
+    step --after xtask xtask-received-requests '{{ _xtask }} received-requests'
+    step --after xtask xtask-recordings '{{ _xtask }} recordings check'
+    step --after xtask xtask-mask-writers '{{ _xtask }} mask-writers'
+    step --after xtask xtask-interrupted-locks '{{ _xtask }} interrupted-locks'
+    step --after xtask xtask-expect-invariant '{{ _xtask }} expect-invariant'
+    step --after xtask xtask-quarantine 'GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token 2>/dev/null || true)}" {{ _xtask }} quarantine check --cargo-profile {{ test_profile }}'
     # The Goodfetch Chromium's patches each have a tested row of the surface
     # table, and the driver's CDP use is in the build's protocol JSON
     # (ADR 0074); both pass while `chromium/` is empty.
-    step --after xtask xtask-chromium-surfaces 'cargo run --quiet --bin xtask -- chromium surfaces check --cargo-profile {{ test_profile }}'
-    step --after xtask xtask-chromium-protocol 'cargo run --quiet --bin xtask -- chromium protocol check'
-    step --after xtask xtask-probes 'cargo run --quiet --bin xtask -- probes check'
-    step --after xtask xtask-seccomp 'cargo run --quiet --bin xtask -- seccomp check'
-    step --after xtask xtask-containment 'cargo run --quiet --bin xtask -- containment'
+    step --after xtask xtask-chromium-surfaces '{{ _xtask }} chromium surfaces check --cargo-profile {{ test_profile }}'
+    step --after xtask xtask-chromium-protocol '{{ _xtask }} chromium protocol check'
+    step --after xtask xtask-probes '{{ _xtask }} probes check'
+    step --after xtask xtask-seccomp '{{ _xtask }} seccomp check'
+    step --after xtask xtask-containment '{{ _xtask }} containment'
     steps_end
 
 # Regenerates every file generated from goodfetch-protocol's types: the JSON
@@ -274,8 +283,8 @@ codegen:
 # a seed no Journey uses (ADR 0063). Commit what it writes. `--check` writes
 # nothing and fails on a list that differs: the Pre-merge suite's drift check.
 journeys-tasks *check:
-    {{ just_executable() }} _test-tools
-    proving_ground=$(cargo run --quiet --bin xtask -- test-tools path proving_ground --manifest target/test-tools.json); cargo run --quiet --bin xtask -- journeys tasks --proving-ground "$proving_ground" {{ check }}
+    {{ just_executable() }} {{ _just_xtask }} _test-tools
+    proving_ground=$({{ _xtask }} test-tools path proving_ground --manifest target/test-tools.json); {{ _xtask }} journeys tasks --proving-ground "$proving_ground" {{ check }}
 
 # ADR 0063's rule on the tests of each Journey variant, in the Pre-merge
 # suite: lists the four runners' tests into target/journey-listings/ (nextest
@@ -342,7 +351,7 @@ features-audit scope="ran" verdict=exercise_audit:
       *) echo "error: the scope is ran or all, not {{ scope }}" >&2; exit 2 ;;
     esac
     status=0
-    cargo run --quiet --bin xtask -- features audit ${audit[@]+"${audit[@]}"} || status=$?
+    {{ _xtask }} features audit ${audit[@]+"${audit[@]}"} || status=$?
     if [[ $status -eq 1 && "{{ verdict }}" == report ]]; then
       echo "The exercise audit reports its findings above and fails nothing: the verdict is report, not the suites' gate."
       exit 0
@@ -838,7 +847,7 @@ test suite *packages:
       if [[ "${GOODFETCH_TEST_TOOLS_PREPARED:-0}" == 1 && -f "${GOODFETCH_TEST_TOOLS:-}" ]]; then
         export GOODFETCH_TEST_TOOLS
       else
-        {{ just_executable() }} _test-tools ${GOODFETCH_TEST_ENGINE:+--engine "$GOODFETCH_TEST_ENGINE"} ${tool_args[@]+"${tool_args[@]}"}
+        {{ just_executable() }} {{ _just_xtask }} _test-tools ${GOODFETCH_TEST_ENGINE:+--engine "$GOODFETCH_TEST_ENGINE"} ${tool_args[@]+"${tool_args[@]}"}
         export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
       fi
       if [[ -n "${GOODFETCH_TEST_ENGINE:-}" ]]; then
@@ -895,7 +904,7 @@ test suite *packages:
     if [[ -n "${GOODFETCH_TEST_QUARANTINE_FILE:-}" && -s "$GOODFETCH_TEST_QUARANTINE_FILE" ]]; then
       exclusions=$(cat "$GOODFETCH_TEST_QUARANTINE_FILE")
     else
-      exclusions=$(cargo run --quiet --bin xtask -- quarantine exclude)
+      exclusions=$({{ _xtask }} quarantine exclude)
     fi
     for runner in vitest playwright pytest; do
       arguments=$(jq -r --arg runner "$runner" '.[$runner][]' <<< "$exclusions")
@@ -1095,7 +1104,7 @@ test suite *packages:
             docs_check_args+=(--require-runner-counts --expected-run-id "$GOODFETCH_DOCS_SAMPLES_RUN_ID")
           fi
           if [[ ${#docs_check_args[@]} -gt 0 ]]; then
-            cargo run --quiet --bin xtask -- docs-samples check "${docs_check_args[@]}" \
+            {{ _xtask }} docs-samples check "${docs_check_args[@]}" \
               || { code=$?; mkdir -p target; echo "docs-samples-check:$code" >> target/non-junit-failure.txt; runner_failed docs-samples-check "$code"; }
           fi
         fi
@@ -1537,7 +1546,7 @@ batch-check base="origin/main":
 # members' tests the change since then reaches, with every whole-change
 # check, and reuses the other green results (ADR 0135, `xtask gate`).
 pre-merge *all:
-    PATH="$(dirname "{{ just_executable() }}"):$PATH" ci/pre-merge.sh {{ all }}
+    PATH="$(dirname "{{ just_executable() }}"):$PATH" ci/pre-merge.sh {{ if xtask_bin != "" { "--xtask " + quote(xtask_bin) + " " } else { "" } }}{{ all }}
 
 # This host's cell of the Release suite. The other cells run in CI only:
 # `just release-ci`.
@@ -2262,7 +2271,7 @@ dco base="" head="HEAD":
     set -euo pipefail
     base="{{ base }}"
     [[ -n "$base" ]] || base=$(git merge-base origin/main "{{ head }}")
-    cargo run --quiet --bin xtask -- dco --base "$base" --head "{{ head }}" \
+    {{ _xtask }} dco --base "$base" --head "{{ head }}" \
       --records "$(ci/gate-records.sh)"
 
 # The recorded starting point of the Conventional Commits rule
@@ -2280,7 +2289,7 @@ commit-messages base="" head="HEAD":
     set -euo pipefail
     base="{{ base }}"
     [[ -n "$base" ]] || base=$(git merge-base origin/main "{{ head }}")
-    cargo run --quiet --bin xtask -- commit-messages --base "$base" --head "{{ head }}" \
+    {{ _xtask }} commit-messages --base "$base" --head "{{ head }}" \
       --since "{{ conventional_commits_since }}" --records "$(ci/gate-records.sh)"
 
 # Whether this checkout's builds reuse the C and C++ objects other checkouts
@@ -2312,7 +2321,7 @@ preflight:
 # since the merge base with `base` does to the bar. A flagged change passes only
 # when a `Quality-change: <file or row>: <reason>` trailer of the change names it.
 floor-guard base="origin/main" head="HEAD":
-    cargo run --quiet --bin xtask -- floor-guard --base "{{ base }}" --head "{{ head }}"
+    {{ _xtask }} floor-guard --base "{{ base }}" --head "{{ head }}"
 
 # Removes from ci/copies.json the copies of Rust code the tree no longer
 # holds, after a change that removed one (ci/copies.sh, a step of `just
@@ -2397,12 +2406,12 @@ rosetta-trial:
 # recipe starts.
 [positional-arguments]
 _test-tools *arguments:
-    cargo run --quiet --bin xtask -- test-tools build --cargo-profile {{ test_profile }} --out "$PWD/target/test-tools.json" "$@"
+    {{ _xtask }} test-tools build --cargo-profile {{ test_profile }} --out "$PWD/target/test-tools.json" "$@"
 
 # Prints the quarantine exclusions JSON once so chunked T2/pre-merge runs
 # hoist the lookup before chunk 1 (Spec #4301 / #4307).
 _quarantine-exclude:
-    cargo run --quiet --bin xtask -- quarantine exclude
+    {{ _xtask }} quarantine exclude
 
 # Runs Rust doctests over the selected library crates (or `--workspace` when
 # none are named), with the local Proving ground and docs-samples count
@@ -2614,7 +2623,7 @@ _visual-elsewhere:
 # `batch`, `docs` or `preflight`), in their order, with each one's `just` command, which
 # ci/pre-merge.sh follows (`xtask gate steps`, ADR 0135).
 _gate-steps form:
-    cargo run --quiet --bin xtask -- gate steps --form {{ form }}
+    {{ _xtask }} gate steps --form {{ form }}
 
 # The incremental gate's plan for HEAD (ADR 0135), from the results earlier
 # gate runs of every layer recorded in the folder every worktree shares
@@ -2632,7 +2641,7 @@ _gate-steps form:
 # names; a hosted job's fingerprint names its runner image
 # (GOODFETCH_GATE_RUNNER_IMAGE).
 _gate-plan form="all" layer="merge":
-    ci/gate-plan.sh {{ form }} {{ layer }}
+    ci/gate-plan.sh {{ form }} {{ layer }} {{ quote(xtask_bin) }}
 
 # Records a gate step's result (`pass` or `fail`) for the head the plan was
 # made for, which must still be checked out on a clean tree (ADR 0135), by
@@ -2640,34 +2649,34 @@ _gate-plan form="all" layer="merge":
 # step run per member's `evidence` (`--junit`, `--selection`) records each
 # crate that passed in full green.
 _gate-record by head step status *evidence:
-    cargo run --quiet --bin xtask -- gate record --records "$(ci/gate-records.sh)" --by {{ by }} --head {{ head }} \
+    {{ _xtask }} gate record --records "$(ci/gate-records.sh)" --by {{ by }} --head {{ head }} \
       --now "$(date +%s)" --step {{ step }} --status {{ status }} {{ evidence }}
 
 # Evaluates the `t2-integration` bounded circuit breaker (`#4202`): exits 0
 # to continue or 1 when tripped (> 15 new failing tests excluding
 # `ci/known-failures.toml`, >= 3 failing packages, or an infrastructure fault).
 _gate-circuit-breaker *args:
-    cargo run --quiet --bin xtask -- gate circuit-breaker {{ args }}
+    {{ _xtask }} gate circuit-breaker {{ args }}
 
 # Evaluates T2 JUnit XML outcomes against `ci/known-failures.toml` in
 # no-new-red ratchet mode (`D2`, spec #4187 / #4212): exits 0 when every
 # failure is accounted for (or `--observe-t2` is active) and emits
 # `note[ratchet-cleanup]` reminders whenever a listed failure now passes.
 _gate-evaluate-ratchet *args:
-    cargo run --quiet --bin xtask -- gate evaluate-ratchet {{ args }}
+    {{ _xtask }} gate evaluate-ratchet {{ args }}
 
 # Automatically ingests passing and failing JUnit XML outputs from a local T1
 # or T2 gate run into the persistent local history store (`GOODFETCH_RESULTS_DIR`,
 # defaulting to `<git-common-dir>/goodfetch-test-results`; spec #4186, #4203).
 _gate-ingest-results form status:
-    cargo run --quiet --bin xtask -- results ingest --local --store "$(ci/results/store-dir.sh)" --form {{ form }} --status {{ status }}
+    {{ _xtask }} results ingest --local --store "$(ci/results/store-dir.sh)" --form {{ form }} --status {{ status }}
 
 # Checks a gate run's signed verdict before `just merge` merges it (ADR 0135):
 # every unit of every required step of `form` holds a signed green result on
 # `head` or reused from an earlier signed run on an ancestor with that
 # ancestor's tree. Prints each reused ancestor as `origin\t<commit>`.
 _gate-verify form head:
-    cargo run --quiet --bin xtask -- gate verify --records "$(ci/gate-records.sh)" --form {{ form }} --head {{ head }}
+    {{ _xtask }} gate verify --records "$(ci/gate-records.sh)" --form {{ form }} --head {{ head }}
 
 # Exits 0, naming the run, when `just quick` in the form `form` (`changed` or
 # `all`) already passed on `head`'s tree against `base`, on this host and in
@@ -2682,7 +2691,7 @@ _quick-held head base form:
     variables=$(ci/gate-variables.sh)
     zizmor_token="${GH_TOKEN:-}${GITHUB_TOKEN:-}${ZIZMOR_GITHUB_TOKEN:-}"
     GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token 2>/dev/null || true)}" \
-      cargo run --quiet --bin xtask -- gate quick held --records "$records" --head "{{ head }}" \
+      {{ _xtask }} gate quick held --records "$records" --head "{{ head }}" \
       --base "{{ base }}" --form {{ form }} --now "$(date +%s)" --environment "$variables" \
       ${zizmor_token:+--zizmor-online}
 

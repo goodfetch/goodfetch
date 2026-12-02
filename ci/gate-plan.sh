@@ -10,8 +10,9 @@
 # member it would have narrowed, so it never runs less than the gate would.
 set -euo pipefail
 
-form=${1:?usage: ci/gate-plan.sh <form> <layer>}
-layer=${2:?usage: ci/gate-plan.sh <form> <layer>}
+form=${1:?usage: ci/gate-plan.sh <form> <layer> [xtask_bin]}
+layer=${2:?usage: ci/gate-plan.sh <form> <layer> [xtask_bin]}
+xtask_bin=${3:-}
 cd "$(dirname "$0")/.."
 
 records=$(ci/gate-records.sh)
@@ -31,9 +32,14 @@ optional=()
 [[ -n ${GOODFETCH_GATE_FULL:-} ]] && optional+=(--full)
 [[ -n $zizmor_token ]] && optional+=(--zizmor-online)
 
+xtask_cmd=(cargo run --quiet --bin xtask --)
+if [[ -n $xtask_bin ]]; then
+  xtask_cmd=("$xtask_bin")
+fi
+
 GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token 2>/dev/null || true)}" \
   GOODFETCH_TEST_SUITE=pre-merge GOODFETCH_TEST_TOOLS="$PWD/target/gate-listing-tools.json" \
-  cargo run --quiet --bin xtask -- gate plan --records "$records" --now "$(date +%s)" \
+  "${xtask_cmd[@]}" gate plan --records "$records" --now "$(date +%s)" \
   --form "$form" --layer "$layer" --head-repository "${GOODFETCH_GATE_REPOSITORY:-}" \
   --runner-image "${GOODFETCH_GATE_RUNNER_IMAGE:-}" ${hosted[@]+"${hosted[@]}"} \
   --environment "$variables" ${optional[@]+"${optional[@]}"}

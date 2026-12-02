@@ -2705,3 +2705,127 @@ fn merge_pr_fails_closed_when_shared_quiet_share_lock_is_held() {
     );
     assert!(!gate_lock(&workspace).exists());
 }
+
+fn plant_stale_and_gated_xtask_stand_ins(
+    workspace: &Workspace,
+    stand_in: &Path,
+) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let direct_calls = stand_in.join("direct-xtask-calls");
+    let worktree_target_debug = workspace.path().join(".git/goodfetch-gate/target/debug");
+    std::fs::create_dir_all(&worktree_target_debug).unwrap();
+    let stale_xtask = worktree_target_debug.join("xtask");
+    std::fs::write(
+        &stale_xtask,
+        "#!/bin/sh\necho \"STALE_XTASK $*\" >>\"$0.log\"\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&stale_xtask, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cargo_path = stand_in.join("cargo");
+    let cargo_script = std::fs::read_to_string(&cargo_path).unwrap();
+    let build_hook = format!(
+        "  *\" build --quiet --locked --bin xtask \"*)\n\
+           mkdir -p \"$PWD/target/debug\"\n\
+           cat >\"$PWD/target/debug/xtask\" <<'XTASK_EOF'\n\
+#!/bin/sh\n\
+echo \"direct $*\" >>\"{direct_calls}\"\n\
+case \"$1\" in\n\
+  affected) echo \"gate=quick\" ;;\n\
+  planted-lint) echo \"planted lint failure from gated head\" >&2; exit 1 ;;\n\
+  sweep-target) exit 0 ;;\n\
+  *) exit 0 ;;\n\
+esac\n\
+XTASK_EOF\n\
+           chmod +x \"$PWD/target/debug/xtask\"\n\
+           exit 0\n\
+           ;;\n",
+        direct_calls = direct_calls.display()
+    );
+    let patched_cargo = cargo_script.replacen(
+        "case \" $* \" in\n",
+        &format!("case \" $* \" in\n{build_hook}"),
+        1,
+    );
+    std::fs::write(&cargo_path, patched_cargo).unwrap();
+
+    let just_path = stand_in.join("just");
+    let just_script = std::fs::read_to_string(&just_path).unwrap();
+    let just_hook = r#"
+case "$1" in
+  xtask_bin=*)
+    xbin="${1#xtask_bin=}"
+    shift
+    if [ "$1" = pre-merge ]; then
+      "$xbin" planted-lint
+      exit $?
+    fi
+    ;;
+esac
+"#;
+    let patched_just = just_script.replacen(
+        "if [ \"$1\" = codegen ]; then",
+        &format!("{just_hook}\nif [ \"$1\" = codegen ]; then"),
+        1,
+    );
+    std::fs::write(&just_path, patched_just).unwrap();
+    (stale_xtask, direct_calls)
+}
+
+#[test]
+fn gate_builds_xtask_once_from_gated_head_replaces_stale_binary_and_fails_on_planted_lint() {
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    let (stale_xtask, direct_calls) = plant_stale_and_gated_xtask_stand_ins(&workspace, &stand_in);
+
+    let run = merge(
+        &workspace,
+        &stand_in,
+        &[("GOODFETCH_GATE_MIN_FREE_GB", "0")],
+    );
+
+    assert_ne!(
+        run.code,
+        Some(0),
+        "gate must turn red on planted lint from rebuilt gated xtask (not stale binary):\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        !stale_xtask.with_extension("log").exists(),
+        "stale xtask binary from earlier commit must never run"
+    );
+    let build_calls: Vec<&String> = run
+        .calls
+        .iter()
+        .filter(|c| c.starts_with("cargo build --quiet --locked --bin xtask "))
+        .collect();
+    assert_eq!(
+        build_calls.len(),
+        1,
+        "gate must build xtask exactly once from gated worktree: {:?}",
+        run.calls
+    );
+    assert!(
+        !run.calls.iter().any(
+            |c| c.contains("cargo run --quiet --locked --bin xtask -- affected")
+                || c.contains("cargo run --quiet --locked --bin xtask -- sweep-target")
+        ),
+        "downstream affected and sweep-target must invoke the built xtask binary directly: {:?}",
+        run.calls
+    );
+    assert!(
+        run.calls.iter().any(|c| c.starts_with("just xtask_bin=")
+            && c.contains("/target/debug/xtask pre-merge quick")),
+        "merge-pr must pass resolved xtask path explicitly as xtask_bin=<path>: {:?}",
+        run.calls
+    );
+    let direct = std::fs::read_to_string(&direct_calls).unwrap_or_default();
+    assert!(
+        direct.contains("direct affected ")
+            && direct.contains("direct planted-lint")
+            && direct.contains("direct sweep-target "),
+        "expected direct invocations of rebuilt gated xtask binary, got:\n{direct}"
+    );
+}

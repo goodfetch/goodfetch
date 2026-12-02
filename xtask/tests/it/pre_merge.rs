@@ -3047,3 +3047,84 @@ fi
         run.gate
     );
 }
+
+#[test]
+fn pre_merge_passes_explicit_xtask_arg_and_ignores_ambient_env() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+    let xtask_calls = stand_in.join("explicit-xtask-calls");
+    let explicit_xtask = stand_in.join("gated-xtask");
+    std::fs::write(
+        &explicit_xtask,
+        format!(
+            "#!/bin/sh\necho \"$*\" >>\"{}\"\n\
+             if [ \"$1\" = gate ] && [ \"$2\" = host-check ]; then\n\
+               printf 'allocated_cpus=4\\nallowed_cpus=0-3\\nmemory_high_gib=8\\nnextest_test_threads=4\\ncargo_build_jobs=4\\n'\n\
+             fi\n",
+            xtask_calls.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&explicit_xtask, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Update stand-in `just` to unwrap leading `xtask_bin=...` before dispatching `_gate-steps`.
+    let just_path = stand_in.join("just");
+    let just_script = std::fs::read_to_string(&just_path).unwrap();
+    let unwrap = "echo \"$*\" >>";
+    let patched = just_script.replacen(
+        "if [ \"$1\" = _gate-steps ]; then",
+        "case \"$1\" in xtask_bin=*) shift ;; esac\nif [ \"$1\" = _gate-steps ]; then",
+        1,
+    );
+    assert!(patched.contains(unwrap));
+    std::fs::write(&just_path, patched).unwrap();
+
+    let ambient_stale = stand_in.join("ambient-stale-xtask");
+    let ambient_log = stand_in.join("ambient-stale.log");
+    std::fs::write(
+        &ambient_stale,
+        format!(
+            "#!/bin/sh\necho \"$*\" >>\"{}\"\nexit 0\n",
+            ambient_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ambient_stale, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["--xtask", explicit_xtask.to_str().unwrap(), "docs"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_XTASK_BIN", ambient_stale.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(
+        run.code,
+        Some(0),
+        "stdout:{}\nstderr:{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        !ambient_log.exists(),
+        "gate_compute_budget must ignore ambient GOODFETCH_XTASK_BIN"
+    );
+    let explicit_log = std::fs::read_to_string(&xtask_calls).unwrap_or_default();
+    assert!(
+        explicit_log.contains("gate host-check --lock-held"),
+        "expected explicit xtask binary to run host-check, got:\n{explicit_log}"
+    );
+    let expected_prefix = format!("xtask_bin={} ", explicit_xtask.display());
+    assert!(
+        run.calls
+            .iter()
+            .any(|c| c.starts_with(&expected_prefix) && c.contains("lint-documents")),
+        "expected pre-merge.sh to pass explicit xtask_bin= to downstream just calls: {:?}",
+        run.calls
+    );
+}
